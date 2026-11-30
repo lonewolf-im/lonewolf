@@ -233,7 +233,8 @@ fn run_internal(
                             source: error.source,
                         })?;
                 let mut services = BTreeMap::new();
-                for registry in enabled_extensions.values() {
+                let mut service_owners = BTreeMap::new();
+                for (owner, registry) in &enabled_extensions {
                     for (domain, handler) in registry.services() {
                         if hosts.is_local_host(domain) || services.contains_key(domain) {
                             return Err(RunError::ServiceDomain {
@@ -252,9 +253,11 @@ fn run_internal(
                                 Arc::clone(handler),
                             ),
                         );
+                        service_owners.insert(domain.clone(), owner.clone());
                         tracing::info!(service_domain = %domain, "service registered");
                     }
                 }
+                hosts.set_service_owners(service_owners);
                 let mut server_metrics = metrics::ServerMetrics::new(&build, dropped_logs);
                 server_metrics.registry().register_collector(Box::new(
                     metrics::StorageCollector::new(

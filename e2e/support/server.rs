@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use lonewolf_core::test_support::spawn_child;
 use lonewolf_extension::RegistrationError;
+use lonewolf_storage::RedbStorage;
+use lonewolf_util::arena::GlobalChunkAllocator;
 use parking_lot::{Condvar as PlCondvar, Mutex as PlMutex};
 use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
 
@@ -61,6 +63,13 @@ enum RegistrationFailure {
     InvalidOptions { extension: String, reason: String },
 }
 
+fn builtin_extension(name: &str) -> Option<&'static str> {
+    lonewolf_extension::builtin::<GlobalChunkAllocator, RedbStorage>("")
+        .iter()
+        .map(|factory| factory.name())
+        .find(|builtin| *builtin == name)
+}
+
 impl RunFailure {
     fn from_error(error: &lonewolf_core::RunError) -> Option<Self> {
         match error {
@@ -81,7 +90,7 @@ impl RunFailure {
             lonewolf_core::RunError::Extensions {
                 host,
                 source: RegistrationError::InvalidOptions { extension, reason },
-            } => Some(Self::Extensions {
+            } if builtin_extension(extension).is_some() => Some(Self::Extensions {
                 host: host.clone(),
                 source: RegistrationFailure::InvalidOptions {
                     extension: (*extension).into(),
@@ -105,8 +114,7 @@ impl RunFailure {
             } => lonewolf_core::RunError::Extensions {
                 host,
                 source: RegistrationError::InvalidOptions {
-                    // The error type requires a static name; a failed startup ends the test process soon after.
-                    extension: Box::leak(extension.into_boxed_str()),
+                    extension: builtin_extension(&extension).unwrap_or_default(),
                     reason,
                 },
             },

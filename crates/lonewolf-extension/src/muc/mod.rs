@@ -200,28 +200,22 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc {
                         return Err(StanzaErrorCondition::ItemNotFound.into());
                     }
                     let mut arena = context.outbound.arena().map_err(|_| REPLY_FAILURE)?;
-                    let payload = disco::service_answer(query.kind, &mut arena).map_err(|_| {
-                        HandlerError::Stanza(StanzaErrorCondition::ResourceConstraint)
-                    })?;
-                    let request = view
-                        .to_builder_in(&mut arena)
-                        .and_then(|builder| builder.build())
+                    let reply = disco::service_reply(&view, query.kind, &mut arena)
                         .map_err(|_| REPLY_FAILURE)?;
-                    let reply = request
-                        .reply_in(&mut arena)
-                        .and_then(|builder| builder.child(payload))
-                        .and_then(|builder| builder.build())
-                        .map_err(|_| REPLY_FAILURE)?;
-                    tracing::debug!(
-                        service_domain = service.domain(),
-                        outcome = "answered",
-                        "conference discovery answered"
-                    );
-                    return context
+                    let outcome = match context
                         .outbound
                         .route(RoutedStanza::from_parts(reply, arena))
                         .await
-                        .map_err(|_| REPLY_FAILURE);
+                    {
+                        Ok(()) => "answered",
+                        Err(_) => "undeliverable",
+                    };
+                    tracing::debug!(
+                        service_domain = service.domain(),
+                        outcome,
+                        "conference discovery answered"
+                    );
+                    return Ok(());
                 }
             };
             tracing::debug!(

@@ -8,7 +8,7 @@ use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use aws_lc_rs::digest::{SHA256, SHA384, SHA512, digest};
 use aws_lc_rs::rand::SystemRandom;
@@ -41,6 +41,7 @@ use service_identity::{XmppService, verify_service_identity};
 pub struct Hosts {
     default_host_index: usize,
     hosts: Arc<[Host]>,
+    service_owners: Arc<OnceLock<BTreeMap<String, String>>>,
 }
 
 #[derive(Debug)]
@@ -294,7 +295,14 @@ impl Hosts {
         Ok(Self {
             default_host_index,
             hosts: sorted_hosts.into(),
+            service_owners: Arc::new(OnceLock::new()),
         })
+    }
+
+    /// Maps each extension service domain to the host that enabled it, for every clone of these hosts.
+    /// Only the first call takes effect.
+    pub(crate) fn set_service_owners(&self, owners: BTreeMap<String, String>) {
+        self.service_owners.get_or_init(|| owners);
     }
 
     pub fn default_host_name(&self) -> &str {
@@ -419,9 +427,14 @@ impl Hosts {
 
     fn certificate_snapshot_for(&self, domain: &str) -> Option<(&Host, Arc<TlsSnapshot>)> {
         let identity = tls_identity(domain).ok()?;
+        let owner = self
+            .service_owners
+            .get()
+            .and_then(|owners| owners.get(domain));
         for host in self
             .hosts
             .iter()
+            .filter(|host| owner.is_none_or(|owner| *owner == host.domain))
             .filter(|host| self.federates(&host.domain))
         {
             let Some(snapshot) = host.tls.read().clone() else {

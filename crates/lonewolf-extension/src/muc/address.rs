@@ -2,7 +2,6 @@
 
 use lonewolf_xmpp::jid::JidRef;
 
-/// A resourcepart may contain `@` and `/`, so only the first `@` and the first `/` split the JID.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Address<'a> {
     Service,

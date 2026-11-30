@@ -367,3 +367,22 @@ fn conference_domain_collisions_prevent_startup() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn service_discovery_with_a_node_gets_item_not_found() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    for namespace in [DISCO_INFO, DISCO_ITEMS] {
+        alice.send(&format!(
+            "<iq type='get' to='{SERVICE}' id='node'><query xmlns='{namespace}' node='x'/></iq>"
+        ))?;
+        expect_error(
+            &alice.receive()?,
+            CLIENT,
+            "iq",
+            ("node", SERVICE, ALICE),
+            ("item-not-found", "cancel"),
+        )?;
+    }
+    alice.close()
+}

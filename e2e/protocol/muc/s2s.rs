@@ -2,7 +2,7 @@
 
 use std::net::Ipv4Addr;
 
-use crate::support::federation::workflow::{ACCOUNTS, iq_reply, workflow_options};
+use crate::support::federation::workflow::{ACCOUNTS, iq_reply, stanza_error, workflow_options};
 use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{PASSWORD, TestResult};
 
@@ -42,6 +42,34 @@ fn remote_peer_discovers_the_conference_service() -> TestResult {
         "<iq type='get' id='service-info' to='{service}'><query xmlns='{DISCO_INFO}'/></iq>"
     ))?;
     assert_service_info(&b.receive()?, CLIENT, ("service-info", &service, &bob))?;
+    b.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn conference_domain_of_a_non_federating_host_does_not_federate() -> TestResult {
+    let (ad, _, bd, bn) = ACCOUNTS;
+    let owner = format!("owner.{ad}");
+    let service = format!("conference.{owner}");
+    let mut options = workflow_options();
+    options.a_certificate_names = vec![owner.clone(), service.clone()];
+    options.a_extra_toml = format!(
+        "[hosts.'{owner}']\nfederation=false\nextensions=['muc']\n[hosts.'{owner}'.tls]\ncertificate_chain_path='certificate-host.pem'\nprivate_key_path='private-key-host.pem'"
+    );
+    let mut pair = FederatedPair::start(ad, bd, options)?;
+    let port = pair.a.s2s_addresses()?[0].port();
+    pair.dns
+        .srv(&service, &[(0, 0, port, "conference-host.test")]);
+    pair.dns.a("conference-host.test", Ipv4Addr::LOCALHOST);
+    pair.b.create_account(bn, PASSWORD)?;
+    let bob = format!("{bn}@{bd}/phone");
+    let mut b = pair.b.connect(bn, PASSWORD, "phone")?;
+    b.send(&format!(
+        "<iq type='get' id='service-info' to='{service}'><query xmlns='{DISCO_INFO}'/></iq>"
+    ))?;
+    let reply = iq_reply(&mut b, "service-info", "error", &service, &bob)?;
+    stanza_error(&reply, "remote-server-timeout")?;
     b.close()?;
     pair.stop()?;
     Ok(())

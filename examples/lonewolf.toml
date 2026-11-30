@@ -87,8 +87,9 @@
 # Keep muc in this host's extension list when configuring these settings.
 # [hosts."example.com".muc]
 # Choose the domain that serves chat rooms. The default adds the conference. prefix to the host name.
-# Use a name that no host, component, or route uses. Other servers reach it only when the
-# host certificate and DNS also cover it. Hosts that are IP literals must set it.
+# Use a name that no host, component, or route uses. Other servers reach it only when this host
+# federates, its own certificate names the domain, and DNS resolves it.
+# Hosts that are IP literals must set it.
 # domain = "conference.example.com"
 # Limit how many rooms this domain keeps at once. Use a positive integer.
 # max_rooms = 1_024

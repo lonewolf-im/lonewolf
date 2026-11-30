@@ -474,16 +474,7 @@ impl Stanza {
         text: StanzaErrorText,
     ) -> Result<StanzaBuilder<'a, A>, BuildError> {
         let mut header = arena.get(self.data)?.header;
-        header.stanza_type = match header.stanza_type {
-            StanzaType::Iq(IqType::Get | IqType::Set) => StanzaType::Iq(IqType::Error),
-            StanzaType::Message(_) if !header.stanza_type.is_error() => {
-                StanzaType::Message(MessageType::Error)
-            }
-            StanzaType::Presence(_) if !header.stanza_type.is_error() => {
-                StanzaType::Presence(PresenceType::Error)
-            }
-            _ => return Err(BuildError::InvalidErrorSource),
-        };
+        header.stanza_type = error_reply_type(header.stanza_type)?;
         header.original_message_type = None;
         let children = arena.get(self.data)?.children;
         let error = error::error_element_with_class_in(
@@ -503,6 +494,19 @@ impl Stanza {
             children: SliceBuilder::from_slice(children),
         }
         .child(error)
+    }
+}
+
+fn error_reply_type(stanza_type: StanzaType) -> Result<StanzaType, BuildError> {
+    match stanza_type {
+        StanzaType::Iq(IqType::Get | IqType::Set) => Ok(StanzaType::Iq(IqType::Error)),
+        StanzaType::Message(_) if !stanza_type.is_error() => {
+            Ok(StanzaType::Message(MessageType::Error))
+        }
+        StanzaType::Presence(_) if !stanza_type.is_error() => {
+            Ok(StanzaType::Presence(PresenceType::Error))
+        }
+        _ => Err(BuildError::InvalidErrorSource),
     }
 }
 
@@ -706,6 +710,71 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
                 .map(|lang| arena.try_alloc_str(lang))
                 .transpose()?,
         })
+    }
+
+    /// Builds the reply of [`Stanza::error_reply_described_in`] in `arena`.
+    ///
+    /// Copies only the addresses, ID, language and payload that the reply
+    /// serializes, so `arena` retains no other source data.
+    pub fn error_reply_copied_in<'b, A: ChunkAllocator>(
+        &self,
+        arena: &'b mut Arena<A>,
+        condition: StanzaErrorCondition,
+        application: Option<ApplicationCondition>,
+        text: StanzaErrorText,
+    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
+        self.error_reply_with_class_copied_in(
+            arena,
+            condition,
+            condition.error_class(),
+            application,
+            text,
+        )
+    }
+
+    /// Like [`Self::error_reply_copied_in`] with an explicit error class.
+    pub fn error_reply_with_class_copied_in<'b, A: ChunkAllocator>(
+        &self,
+        arena: &'b mut Arena<A>,
+        condition: StanzaErrorCondition,
+        class: StanzaErrorClass,
+        application: Option<ApplicationCondition>,
+        text: StanzaErrorText,
+    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
+        let stanza_type = error_reply_type(self.stanza_type())?;
+        let header = Header {
+            stanza_type,
+            original_message_type: None,
+            namespace: self.namespace(),
+            from: self.to()?.map(|jid| jid.clone_in(arena)).transpose()?,
+            to: self.from()?.map(|jid| jid.clone_in(arena)).transpose()?,
+            id: self.id()?.map(|id| arena.try_alloc_str(id)).transpose()?,
+            lang: self
+                .lang()?
+                .map(|lang| arena.try_alloc_str(lang))
+                .transpose()?,
+        };
+        let mut copies = NamespaceCopies::default();
+        let mut children = SliceBuilder::new();
+        for child in self.children()? {
+            children.push(child?.clone_with_namespaces(arena, &mut copies)?, arena)?;
+        }
+        let error = error::error_element_with_class_in(
+            header.namespace,
+            condition,
+            class,
+            application,
+            text,
+            arena,
+        )?;
+        StanzaBuilder {
+            arena,
+            header,
+            namespaces: NamespaceContext::default(),
+            attributes: AttributesBuilder::new(),
+            children,
+        }
+        .child(error)
     }
 
     /// Copies the stanza into an element with its header written as attributes.

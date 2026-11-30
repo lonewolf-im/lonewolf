@@ -2295,6 +2295,46 @@ fn explicit_empty_ids_are_valid_for_every_stanza_kind() -> TestResult {
 }
 
 #[test]
+fn copied_error_replies_serialize_like_in_place_replies() -> TestResult {
+    block_on(async {
+        for input in [
+            "<message type='chat' id='m1' xml:lang='es' xmlns:x='urn:attr' x:flag='yes'><body>hello</body><x:extra a='1'/></message>",
+            "<iq type='set' id='i1' xmlns:p='urn:payload' p:note='n'><p:query xmlns:q='urn:unused'><p:item/></p:query></iq>",
+            "<presence type='subscribe' id='p1' xmlns:x='urn:attr' x:flag='yes'><status>hi</status></presence>",
+        ] {
+            let input = format!("{OPEN}{input}");
+            let mut parser = XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator);
+            open(&mut parser).await?;
+            let (original, mut arena) = stanza(&mut parser).await?.into_parts();
+            let in_place = original
+                .error_reply_described_in(
+                    &mut arena,
+                    StanzaErrorCondition::ServiceUnavailable,
+                    None,
+                    StanzaErrorCondition::ServiceUnavailable.default_text(),
+                )?
+                .build()?;
+            let mut expected = String::new();
+            in_place.resolve(&arena)?.write_xml(&mut expected)?;
+            let mut destination = Arena::try_new(Default::default())?;
+            let copied = original
+                .resolve(&arena)?
+                .error_reply_copied_in(
+                    &mut destination,
+                    StanzaErrorCondition::ServiceUnavailable,
+                    None,
+                    StanzaErrorCondition::ServiceUnavailable.default_text(),
+                )?
+                .build()?;
+            let mut actual = String::new();
+            copied.resolve(&destination)?.write_xml(&mut actual)?;
+            assert_eq!(actual, expected);
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn original_message_type_survives_copying_and_is_cleared_for_new_types() -> TestResult {
     block_on(async {
         for raw_type in [None, Some("normal"), Some("future-type"), Some("")] {

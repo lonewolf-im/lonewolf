@@ -1002,8 +1002,11 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                 ..
             } => {
                 let mut arena = Arena::try_new_in(Default::default(), self.allocator.clone())?;
-                let request = stanza.resolve()?.clone_in(&mut arena)?;
-                let reply = iq::error_reply(&request, &mut arena, condition, None)?;
+                let reply = stanza
+                    .resolve()?
+                    .error_reply_copied_in(&mut arena, condition, None, condition.default_text())?
+                    .to(None)?
+                    .build()?;
                 self.outbox.push(Output::Owned {
                     stanza: reply,
                     arena,

@@ -44,6 +44,7 @@ use crate::stages::ingress::iq::{
     AnswerStanzas, IqAnswer, IqDisposition, IqInput, handle, handle_request, render_answer,
 };
 use crate::stages::iq::{error_reply_omitting_payload, result_reply};
+use crate::test_allocator::ReservedBytes;
 
 const FIRST_CARD: &str = "<vCard xmlns='vcard-temp'><FN>First</FN></vCard>";
 const SECOND_CARD: &str = "<vCard xmlns='vcard-temp'><FN>Second</FN></vCard>";
@@ -684,7 +685,11 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
             }
         };
         let legacy_allocations = allocator.0.load(Ordering::SeqCst) - before;
-        assert_eq!(legacy_allocations, shared_allocations + 1);
+        if error_payload == Some(IqErrorPayload::Include) {
+            assert!(shared_allocations <= legacy_allocations);
+        } else {
+            assert_eq!(legacy_allocations, shared_allocations + 1);
+        }
         let mut expected = String::new();
         legacy.resolve(&legacy_arena)?.write_xml(&mut expected)?;
         assert_eq!(actual, expected);
@@ -1414,4 +1419,114 @@ fn remote_iq_destinations_reject_remote_origins_but_service_origins_get_federati
         fixture.router.shutdown().await?;
         Ok(())
     })
+}
+
+fn padded_request(
+    allocator: Arc<ReservedBytes>,
+    padding: usize,
+) -> TestResult<RoutedStanza<Arc<ReservedBytes>>> {
+    let mut arena = Arena::try_new_in(Default::default(), allocator)?;
+    let sender = Jid::parse_in("alice@remote.test/desk", &mut arena)?;
+    let target = Jid::parse_in("bob@localhost", &mut arena)?;
+    let payload = Element::builder_in("query", "urn:test:shared-iq", &mut arena)?
+        .text("payload")?
+        .build()?;
+    let mut builder = Stanza::builder_in(
+        StanzaType::Iq(IqType::Get),
+        StanzaNamespace::Client,
+        &mut arena,
+    )
+    .id(Some("request"))?
+    .from(Some(sender))?
+    .to(Some(target))?
+    .child(payload)?;
+    if padding > 0 {
+        builder = builder.attribute("padding", "urn:test:padding", &"x".repeat(padding))?;
+    }
+    let stanza = builder.build()?;
+    Ok(RoutedStanza::from_parts(stanza, arena))
+}
+
+fn retained_by_reply<T>(
+    build: impl Fn(&Arc<ReservedBytes>, &RoutedStanza<Arc<ReservedBytes>>) -> TestResult<(String, T)>,
+) -> TestResult<Vec<usize>> {
+    let mut retained = Vec::new();
+    for padding in [0, 1024, 256 * 1024] {
+        let allocator = Arc::new(ReservedBytes::default());
+        let source = padded_request(allocator.clone(), padding)?;
+        let before = allocator.live();
+        let (xml, reply) = build(&allocator, &source)?;
+        assert!(!xml.contains("padding"));
+        assert!(xml.contains("payload"));
+        retained.push(allocator.live() - before);
+        drop(reply);
+    }
+    Ok(retained)
+}
+
+#[test]
+fn rejection_reply_copies_only_serialized_parts() -> TestResult {
+    let retained = retained_by_reply(|allocator, source| {
+        let reply = crate::stages::ingress::rejection_reply(
+            allocator,
+            source,
+            StanzaErrorCondition::Forbidden,
+            None,
+            StanzaErrorCondition::Forbidden.default_text(),
+        )
+        .map_err(|_| "rejection failed")?;
+        let mut xml = String::new();
+        reply.resolve()?.write_xml(&mut xml)?;
+        Ok((xml, reply))
+    })?;
+    assert_eq!(retained[0], retained[1]);
+    assert_eq!(retained[0], retained[2]);
+    Ok(())
+}
+
+#[test]
+fn outbound_blocked_reply_copies_only_serialized_parts() -> TestResult {
+    let retained = retained_by_reply(|allocator, source| {
+        let reply = crate::stages::ingress::outbound_blocked_reply(allocator, source)
+            .map_err(|_| "blocked reply failed")?;
+        let mut xml = String::new();
+        reply.resolve()?.write_xml(&mut xml)?;
+        Ok((xml, reply))
+    })?;
+    assert_eq!(retained[0], retained[1]);
+    assert_eq!(retained[0], retained[2]);
+    Ok(())
+}
+
+#[test]
+fn routed_handler_error_reply_copies_only_serialized_parts() -> TestResult {
+    let retained = retained_by_reply(|allocator, source| {
+        let (request, arena, sender) = IqInput::Routed(source.clone())
+            .into_owned(allocator)
+            .map_err(|_| "conversion failed")?;
+        let condition = StanzaErrorCondition::Forbidden;
+        let answer = IqAnswer {
+            request,
+            arena,
+            sender,
+            response: Arena::try_new_in(Default::default(), allocator.clone())?,
+            reply: Err(IqError::from(HandlerError::from(condition))),
+            results: Vec::new(),
+        };
+        let origin: Origin<'_, Arc<ReservedBytes>> = Origin::Remote {
+            local: "localhost",
+            remote: "remote.test",
+        };
+        let AnswerStanzas::One { stanza, arena } =
+            render_answer(&origin, allocator, answer).map_err(|_| "render failed")?
+        else {
+            return Err("unexpected results".into());
+        };
+        let mut xml = String::new();
+        stanza.resolve(&arena)?.write_xml(&mut xml)?;
+        Ok((xml, arena))
+    })?;
+    assert_eq!(retained[0], retained[1]);
+    assert_eq!(retained[0], retained[2]);
+    Ok(())
 }

@@ -81,9 +81,8 @@ fn reply<A: ChunkAllocator + Clone>(
     }
     let kind = source.kind();
     let mut arena = Arena::try_new_in(Default::default(), allocator).ok()?;
-    let source = source.clone_in(&mut arena).ok()?;
     let reply = source
-        .error_reply_described_in(
+        .error_reply_copied_in(
             &mut arena,
             StanzaErrorCondition::RemoteServerTimeout,
             None,

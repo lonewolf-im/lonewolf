@@ -556,9 +556,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         let mut arena = Arena::try_new_in(Default::default(), self.local.allocator())
             .map_err(|_| RouterError::Unavailable)?;
         let reply = view
-            .clone_in(&mut arena)
-            .map_err(|_| RouterError::Unavailable)?
-            .error_reply_described_in(&mut arena, condition, None, text)
+            .error_reply_copied_in(&mut arena, condition, None, text)
             .map_err(|_| RouterError::Unavailable)?
             .bare_to()
             .build()

@@ -872,8 +872,23 @@ fn reference_configuration_settings_match_documented_defaults() -> TestResult {
         "example.com".into(),
         HostConfig {
             federation: true,
-            extensions: DEFAULT_EXTENSIONS.into_iter().map(String::from).collect(),
+            extensions: DEFAULT_EXTENSIONS
+                .into_iter()
+                .chain(["muc"])
+                .map(String::from)
+                .collect(),
             options: BTreeMap::from([
+                (
+                    "muc".into(),
+                    toml::Table::from_iter([
+                        (
+                            "domain".into(),
+                            toml::Value::String("conference.example.com".into()),
+                        ),
+                        ("max_rooms".into(), toml::Value::Integer(1_024)),
+                        ("max_occupants_per_room".into(), toml::Value::Integer(256)),
+                    ]),
+                ),
                 (
                     "private".into(),
                     toml::Table::from_iter([
@@ -965,9 +980,11 @@ fn reference_configuration_extensions_enable_for_each_host() -> TestResult {
     let (uncommented, _) = documented_settings_and_examples()?;
     let file = config_file(&uncommented)?;
     let loaded = Config::load(Some(file.path()))?;
-    for domain in ["localhost", "example.com"] {
-        assert_eq!(loaded.hosts[domain].extensions, DEFAULT_EXTENSIONS);
-    }
+    assert_eq!(loaded.hosts["localhost"].extensions, DEFAULT_EXTENSIONS);
+    assert_eq!(
+        loaded.hosts["example.com"].extensions,
+        [DEFAULT_EXTENSIONS.as_slice(), &["muc"]].concat()
+    );
     let mut extensions = Extensions::<GlobalChunkAllocator, RedbStorage>::default();
     for factory in lonewolf_extension::builtin(env!("CARGO_PKG_VERSION")) {
         extensions.register_factory(factory)?;
@@ -986,6 +1003,15 @@ fn reference_configuration_extensions_enable_for_each_host() -> TestResult {
         enabled.keys().map(String::as_str).collect::<Vec<_>>(),
         ["example.com", "localhost"]
     );
+    assert_eq!(
+        enabled["example.com"]
+            .services()
+            .iter()
+            .map(|(domain, _)| domain.as_str())
+            .collect::<Vec<_>>(),
+        ["conference.example.com"]
+    );
+    assert!(enabled["localhost"].services().is_empty());
     Ok(())
 }
 

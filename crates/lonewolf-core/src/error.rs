@@ -24,6 +24,9 @@ pub enum RunError {
     ServiceDomain {
         domain: String,
     },
+    ServiceRoute {
+        domain: String,
+    },
     ComponentSecret {
         domain: String,
         source: io::Error,
@@ -72,6 +75,10 @@ impl fmt::Display for RunError {
             Self::ServiceDomain { domain } => write!(
                 formatter,
                 "service domain {domain:?} conflicts with a served host or another service"
+            ),
+            Self::ServiceRoute { domain } => write!(
+                formatter,
+                "service domain {domain:?} must not have an s2s route"
             ),
             Self::ComponentSecret { domain, source } => write!(
                 formatter,
@@ -133,7 +140,7 @@ impl Error for RunError {
             Self::ComponentSecret { source, .. } => Some(source),
             Self::StorageDirectory { source, .. } => Some(source),
             Self::Storage { source, .. } => Some(source),
-            Self::UnknownStore(_) | Self::ServiceDomain { .. } => None,
+            Self::UnknownStore(_) | Self::ServiceDomain { .. } | Self::ServiceRoute { .. } => None,
         }
     }
 }

@@ -240,6 +240,11 @@ fn run_internal(
                                 domain: domain.clone(),
                             });
                         }
+                        if config.s2s.routes.contains_key(domain) {
+                            return Err(RunError::ServiceRoute {
+                                domain: domain.clone(),
+                            });
+                        }
                         services.insert(
                             domain.clone(),
                             ServiceRoute::extension(

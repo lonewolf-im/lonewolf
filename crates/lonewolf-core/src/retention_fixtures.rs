@@ -72,9 +72,17 @@ pub(crate) async fn removed_delay<A: ChunkAllocator + Clone>(
 pub(crate) async fn dense_elements<A: ChunkAllocator + Clone>(
     allocator: A,
 ) -> TestResult<RoutedStanza<A>> {
+    dense_message_to("bob@localhost/desk", allocator).await
+}
+
+/// Many tiny elements addressed to `to`.
+pub(crate) async fn dense_message_to<A: ChunkAllocator + Clone>(
+    to: &str,
+    allocator: A,
+) -> TestResult<RoutedStanza<A>> {
     let (stanza, arena) = parse(
         &format!(
-            "<message from='alice@remote.test/desk' to='bob@localhost/desk' type='chat' id='m'><x xmlns='urn:test:x'>{}</x></message>",
+            "<message from='alice@remote.test/desk' to='{to}' type='chat' id='m'><x xmlns='urn:test:x'>{}</x></message>",
             "<a/>".repeat(25_000)
         ),
         allocator,

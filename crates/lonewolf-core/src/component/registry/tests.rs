@@ -201,7 +201,8 @@ fn producers_preserve_their_order_through_next() -> TestResult {
 }
 
 #[test]
-fn sparse_stanzas_are_copied_before_queueing_and_charge_their_written_length() -> TestResult {
+fn queued_sparse_stanzas_are_copied_and_charge_the_larger_of_written_length_and_retained_charge()
+-> TestResult {
     run(async {
         for sparse in [
             retention_fixtures::redundant_declarations(GlobalChunkAllocator).await?,

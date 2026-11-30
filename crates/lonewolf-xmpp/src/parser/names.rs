@@ -236,7 +236,7 @@ pub(super) fn frame<A: ChunkAllocator>(
     Ok(frame)
 }
 
-/// Finds the URI that the context already stores for `prefix`, so elements share one copy.
+/// Finds the URI that the context already stores for `prefix` when it equals `expected`.
 fn shared_namespace<A: ChunkAllocator>(
     namespaces: &NamespaceContext,
     prefix: &str,
@@ -247,8 +247,7 @@ fn shared_namespace<A: ChunkAllocator>(
         return None;
     }
     let handle = namespaces.namespace_of(prefix, arena).ok().flatten()?;
-    debug_assert_eq!(arena.get(handle).ok(), Some(expected));
-    Some(handle)
+    (arena.get(handle).ok()? == expected).then_some(handle)
 }
 
 fn normalized<'a>(attribute: &Attribute<'a>) -> Result<std::borrow::Cow<'a, str>, ParseError> {

@@ -753,7 +753,7 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
     fn copy_content_in<A: ChunkAllocator>(
         &self,
         arena: &mut Arena<A>,
-        copies: &mut NamespaceCopies,
+        copies: &mut NamespaceCopies<'a>,
     ) -> Result<(NamespaceContext, SliceBuilder<Element>), BuildError> {
         let namespaces = self.data.namespaces.copy_within_in(
             self.arena,
@@ -770,10 +770,9 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         Ok((namespaces, children))
     }
 
-    /// Copies the stanza into `arena` without storage that its serialized form omits.
+    /// Copies the stanza into `arena` and leaves out storage that the source arena holds for removed content.
     ///
-    /// Shadowed and redundant namespace declarations, removed children and removed
-    /// attributes are left out, and each namespace URI is stored once. The copy
+    /// Shadowed and redundant namespace declarations are left out, and each namespace URI is stored once. The copy
     /// keeps the per-element and per-attribute storage of the source, so it is not
     /// smaller than the stanza's own structure.
     ///

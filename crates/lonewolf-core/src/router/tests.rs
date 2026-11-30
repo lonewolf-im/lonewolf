@@ -17,6 +17,7 @@ use crate::delivery::RouterDelivery;
 use crate::hosts::Hosts;
 use crate::retention_fixtures;
 use crate::router::local::{LocalRouter, RetireCause};
+use crate::router::metrics::MailboxOutcome;
 use crate::router::presence_error_reply;
 use crate::router::{
     Admitted, DeliveryScope, Destination, Registration, RoutedStanza, Router, RouterError,
@@ -795,6 +796,14 @@ fn mailboxes_bound_the_storage_their_dense_stanzas_retain() -> TestResult {
             assert!(accepted < 64);
         };
         assert_eq!(outcome, RouterError::Busy);
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Refused),
+            1
+        );
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            0
+        );
         assert!(accepted >= 1);
         let charge = crate::xml_stream::retained_charge(&dense);
         assert!(accepted * charge <= 4 * 1024 * 1024 + charge);
@@ -852,7 +861,11 @@ fn storage_refusals_drop_presence_without_retiring_the_recipient() -> TestResult
         assert!(desk.liveness().is_alive());
         let queued = desk.take_queued();
         assert!(!queued.is_empty() && queued.len() < 4, "{}", queued.len());
-        assert!(handle.metrics().mailbox_refusals() > 0);
+        assert!(handle.metrics().mailbox_rejections(MailboxOutcome::Dropped) > 0);
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Refused),
+            0
+        );
         drop((queued, desk));
         router.shutdown().await?;
         Ok(())
@@ -2156,6 +2169,77 @@ fn full_mailboxes_retire_the_copy_target() -> TestResult {
         );
         assert!(phone.liveness().is_alive());
         drop((desk, phone));
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn storage_refusals_retire_the_copy_target() -> TestResult {
+    run_test(async {
+        let router = setup()?;
+        let handle = router.handle();
+        let owner = account("alice@localhost")?;
+        let desk = handle
+            .register(&owner, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        desk.handle().tag(SessionTag::Carbons).await?;
+        let dense =
+            retention_fixtures::dense_message_to("alice@localhost/desk", GlobalChunkAllocator)
+                .await?;
+        for _ in 0..8 {
+            if !desk.liveness().is_alive() {
+                break;
+            }
+            let copy = dense.clone();
+            handle
+                .copy_to_tagged(
+                    &owner,
+                    SessionTag::Carbons,
+                    &[],
+                    Box::new(move |_| Ok(vec![copy])),
+                )
+                .await?;
+        }
+        assert_eq!(
+            desk.wait_retired().await?.cause,
+            RetireCause::MailboxOverflow
+        );
+        assert!(!desk.liveness().is_alive());
+        drop(desk);
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn storage_refusals_retire_the_pushed_resource() -> TestResult {
+    run_test(async {
+        let router = setup()?;
+        let handle = router.handle();
+        let owner = account("alice@localhost")?;
+        let desk = handle
+            .register(&owner, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        desk.handle().tag(SessionTag::Interested).await?;
+        let dense =
+            retention_fixtures::dense_message_to("alice@localhost/desk", GlobalChunkAllocator)
+                .await?;
+        for _ in 0..8 {
+            if !desk.liveness().is_alive() {
+                break;
+            }
+            let push = dense.clone();
+            handle
+                .route_to_tagged(&owner, SessionTag::Interested, move |_| Ok(push.clone()))
+                .await?;
+        }
+        assert_eq!(
+            desk.wait_retired().await?.cause,
+            RetireCause::MailboxOverflow
+        );
+        assert!(!desk.liveness().is_alive());
+        drop(desk);
         router.shutdown().await?;
         Ok(())
     })

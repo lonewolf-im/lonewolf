@@ -23,7 +23,7 @@ use parking_lot::Mutex as PlMutex;
 use super::AvailabilityChange;
 use super::shard::DirectedRecipient;
 use super::shards::{LocalRouterHandle, PendingCleanup};
-use crate::router::metrics::RouterMetrics;
+use crate::router::metrics::{MailboxOutcome, RouterMetrics};
 use crate::router::{PresenceDelivery, RoutedStanza, RouterError};
 use crate::xml_stream::{compact, retained_charge};
 
@@ -214,13 +214,12 @@ pub(crate) struct StoredRelease<A: ChunkAllocator> {
 /// stanza leaves the queue unchanged. An empty mailbox always admits one entry, so
 /// the retained storage is at most the budget in charged bytes plus that entry's
 /// charge, times the retention ratio.
-const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct MailboxCharge(Option<(Arc<AtomicUsize>, usize)>);
 
 impl MailboxCharge {
-    #[cfg(test)]
     pub(crate) fn attached(used: Arc<AtomicUsize>, bytes: usize) -> Self {
         used.fetch_add(bytes, Ordering::Relaxed);
         Self(Some((used, bytes)))
@@ -277,8 +276,9 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         }
     }
 
+    /// Counts refusals in metrics that nothing reads.
     #[cfg(test)]
-    pub(super) fn unmetered(channel: Sender<MailboxEntry<A>>) -> Self {
+    pub(super) fn with_private_metrics(channel: Sender<MailboxEntry<A>>) -> Self {
         Self::new(
             channel,
             Arc::new(RouterMetrics::new(1, std::num::NonZeroUsize::MIN)),
@@ -292,7 +292,10 @@ impl<A: ChunkAllocator> MailboxSender<A> {
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
         match self.charged(entry) {
             Ok(entry) => self.channel.try_send(entry),
-            Err(entry) => Err(TrySendError::Full(entry)),
+            Err(entry) => {
+                self.metrics.mailbox_rejection(MailboxOutcome::Refused);
+                Err(TrySendError::Full(entry))
+            }
         }
     }
 
@@ -305,7 +308,10 @@ impl<A: ChunkAllocator> MailboxSender<A> {
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
         match self.charged(entry) {
             Ok(entry) => self.channel.try_send(entry),
-            Err(_) => Ok(()),
+            Err(_) => {
+                self.metrics.mailbox_rejection(MailboxOutcome::Dropped);
+                Ok(())
+            }
         }
     }
 
@@ -318,7 +324,6 @@ impl<A: ChunkAllocator> MailboxSender<A> {
                     .then_some(used.saturating_add(bytes))
             });
         if reserved.is_err() {
-            self.metrics.mailbox_refusal();
             return Err(entry);
         }
         entry.charge = MailboxCharge(Some((Arc::clone(&self.used), bytes)));

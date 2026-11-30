@@ -1446,7 +1446,7 @@ impl S2sMetrics {
             ),
             (
                 "s2s_outbound_queued_bytes",
-                "XML bytes queued across outbound links.",
+                "Bytes charged to stanzas queued across outbound links.",
                 snapshot.queued_bytes,
             ),
         ] {

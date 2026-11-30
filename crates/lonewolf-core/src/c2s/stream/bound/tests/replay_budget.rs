@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use lonewolf_extension::presence::PresenceHandler;
+use lonewolf_storage::roster::{PendingPage, RosterJid};
+use lonewolf_xmpp::jid::Jid;
+
+use super::*;
+use crate::router::RESOURCE_QUEUE_BYTES;
+use crate::xml_stream::retained_charge;
+
+#[derive(Default)]
+struct HoldingWriter {
+    held: Vec<Outgoing<GlobalChunkAllocator>>,
+    peak: usize,
+    largest: usize,
+    flushes: usize,
+    written: usize,
+}
+
+impl OutboxWriter<GlobalChunkAllocator> for HoldingWriter {
+    async fn write(&mut self, output: Outgoing<GlobalChunkAllocator>) -> Result<(), CloseOutcome> {
+        let charge = match &output {
+            Outgoing::Routed(stanza) | Outgoing::Delivered { stanza, .. } => {
+                retained_charge(stanza)
+            }
+            Outgoing::Owned { .. } => 0,
+        };
+        self.largest = self.largest.max(charge);
+        self.held.push(output);
+        self.written += 1;
+        self.peak = self.peak.max(
+            self.held
+                .iter()
+                .map(|held| match held {
+                    Outgoing::Delivered { stanza, .. } => retained_charge(stanza),
+                    _ => 0,
+                })
+                .sum(),
+        );
+        Ok(())
+    }
+
+    async fn flush(&mut self, _: OutputSequence) -> Result<(), CloseOutcome> {
+        self.held.clear();
+        self.flushes += 1;
+        Ok(())
+    }
+}
+
+struct NoPending;
+
+impl PresenceHandler<GlobalChunkAllocator, RedbStorage> for NoPending {}
+
+fn dense(prefix: &str) -> Vec<u8> {
+    format!(
+        "{prefix}<x xmlns='urn:test:x'>{}</x>",
+        "<a/>".repeat(25_000)
+    )
+    .into_bytes()
+}
+
+#[test]
+fn offline_replay_waits_for_written_records_instead_of_holding_them_all() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let records: Vec<Vec<u8>> = (0..4)
+            .map(|index| {
+                let mut record = dense(&format!(
+                    "<message xmlns='jabber:client' to='bob@localhost/old' type='chat' id='stored{index}'>"
+                ));
+                record.extend_from_slice(b"</message>");
+                record
+            })
+            .collect();
+        let slices: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let fixture = Fixture::new(&slices).await?;
+        let mut outbox = fixture.outbox(GlobalChunkAllocator, HoldingWriter::default());
+        let counts = outbox
+            .write_offline(
+                fixture.backlog().await?,
+                Arc::new(Offline::new(Default::default())),
+                None,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(counts.written, 4);
+        assert_eq!(outbox.writer.written, 4);
+        assert!(outbox.writer.flushes >= 1);
+        assert!(outbox.writer.peak <= RESOURCE_QUEUE_BYTES + outbox.writer.largest);
+        drop(outbox);
+        fixture.finish().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn pending_subscription_replay_waits_for_written_records_instead_of_holding_them_all() -> TestResult
+{
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[]).await?;
+        let mut arena = Arena::try_new(Default::default())?;
+        let sender = RosterJid::from(Jid::parse_in("alice@remote.example", &mut arena)?.resolve(&arena)?);
+        let mut page = PendingPage::new();
+        page.start_read();
+        for _ in 0..4 {
+            let mut record = dense(
+                "<presence xmlns='jabber:client' from='alice@remote.example' to='bob@localhost' type='subscribe'>",
+            );
+            record.extend_from_slice(b"</presence>");
+            page.push(sender.clone(), &record);
+        }
+        page.finish_read(true);
+        let mut outbox = fixture.outbox(GlobalChunkAllocator, HoldingWriter::default());
+        let written = outbox
+            .write_pending_requests(
+                page,
+                "desk".into(),
+                Arc::new(NoPending),
+                fixture.router.handle(),
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(written, 4);
+        assert_eq!(outbox.writer.written, 4);
+        assert!(outbox.writer.flushes >= 1);
+        assert!(outbox.writer.peak <= RESOURCE_QUEUE_BYTES + outbox.writer.largest);
+        drop(outbox);
+        fixture.finish().await?;
+        Ok(())
+    })
+}

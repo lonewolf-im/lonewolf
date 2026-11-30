@@ -1709,8 +1709,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             }
             if !session.alive.load(Ordering::Acquire) || session.outbound.is_closed() {
                 failed.push((resource, token, RetireCause::Evicted));
-            } else if let Err(error) = session.outbound.try_send_or_drop(MailboxEntry::new(stanza))
-            {
+            } else if let Err(error) = session.outbound.try_send(MailboxEntry::new(stanza)) {
                 failed.push((resource, token, mailbox_retire_cause(error)));
             }
         }
@@ -1776,9 +1775,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                 }
                 if !session.alive.load(Ordering::Acquire) {
                     failed.push((resource, token, RetireCause::Evicted));
-                } else if let Err(error) =
-                    session.outbound.try_send_or_drop(MailboxEntry::new(stanza))
-                {
+                } else if let Err(error) = session.outbound.try_send(MailboxEntry::new(stanza)) {
                     failed.push((resource, token, mailbox_retire_cause(error)));
                 }
             }

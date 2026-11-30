@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lonewolf_extension::message::{Backlog, MessageHandler};
 use lonewolf_storage::account::AccountKey;
@@ -16,13 +17,18 @@ use super::{
     StoredRecordError, acknowledge_backlog, acknowledge_messages, close_storage_failure,
 };
 use crate::delivery::report_handler_failure;
-use crate::router::{Destination, RoutedStanza, RouterHandle};
+use crate::router::{Destination, MailboxCharge, RESOURCE_QUEUE_BYTES, RoutedStanza, RouterHandle};
 use crate::stages::policy::{self, ReplayDisposition, Selection};
+use crate::xml_stream::retained_charge;
 
 pub(super) struct ReplayPolicy<A: ChunkAllocator> {
     pub(super) router: RouterHandle<A>,
     pub(super) resource: Box<str>,
 }
+
+/// Bounds the storage that replayed records keep alive while they wait to be written.
+#[derive(Default)]
+pub(super) struct ReplayBudget(Arc<AtomicUsize>);
 
 #[derive(Default)]
 pub(super) struct ReplayCounts {
@@ -31,6 +37,30 @@ pub(super) struct ReplayCounts {
 }
 
 impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
+    /// Waits for earlier records to be written once the unwritten ones would keep too much storage.
+    pub(super) async fn write_replayed(
+        &mut self,
+        stanza: RoutedStanza<A>,
+        budget: &ReplayBudget,
+    ) -> Result<(), CloseOutcome> {
+        let bytes = retained_charge(&stanza);
+        loop {
+            let used = budget.0.load(Ordering::Relaxed);
+            if used == 0 || used.saturating_add(bytes) <= RESOURCE_QUEUE_BYTES {
+                break;
+            }
+            self.writer.flush(self.written).await?;
+            if budget.0.load(Ordering::Relaxed) >= used {
+                break;
+            }
+        }
+        let charge = MailboxCharge::attached(Arc::clone(&budget.0), bytes);
+        self.written = self.written.next();
+        self.writer
+            .write(Outgoing::Delivered { stanza, charge })
+            .await
+    }
+
     pub(super) async fn write_offline(
         &mut self,
         backlog: Backlog,
@@ -58,6 +88,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
         let Backlog { through, mut page } = backlog;
         let kind = ReplayKind::OfflineMessage;
         let mut counts = ReplayCounts::default();
+        let budget = ReplayBudget::default();
         let mut deferred = false;
         let mut acknowledged = Vec::new();
         'pages: loop {
@@ -74,8 +105,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                 match record {
                     Ok(None) => continue,
                     Ok(Some((stanza, ReplayDisposition::Deliver))) => {
-                        self.written = self.written.next();
-                        self.writer.write(Outgoing::Routed(stanza)).await?;
+                        self.write_replayed(stanza, &budget).await?;
                         self.metrics
                             .replay_records(kind, ReplayOutcome::Delivered, 1);
                         counts.written += 1;

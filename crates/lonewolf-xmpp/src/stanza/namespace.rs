@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::marker::PhantomData;
 
 use futures_util::io::{AsyncWrite, AsyncWriteExt};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, Handle, HandleError};
@@ -33,21 +34,23 @@ struct Binding {
 
 type StringKey = (usize, usize);
 
+/// Remembers copies of source storage; it cannot outlive the borrow of the source it copies.
 #[derive(Default)]
-pub(super) struct NamespaceCopies {
+pub(super) struct NamespaceCopies<'s> {
     inline: SmallVec<[(*const Binding, Handle<Binding>); 8]>,
     copied: Option<HashMap<*const Binding, Handle<Binding>>>,
     strings: SmallVec<[(StringKey, Handle<str>); 4]>,
     interned: Option<HashMap<StringKey, Handle<str>>>,
+    source: PhantomData<&'s ()>,
 }
 
-impl NamespaceCopies {
+impl<'s> NamespaceCopies<'s> {
     /// Copies each distinct source string once, identified by its address in the source arena.
     ///
     /// Source strings that share storage share one copy.
     pub(super) fn intern<A: ChunkAllocator>(
         &mut self,
-        value: &str,
+        value: &'s str,
         arena: &mut Arena<A>,
     ) -> Result<Handle<str>, BuildError> {
         let key = (value.as_ptr() as usize, value.len());
@@ -191,32 +194,32 @@ impl NamespaceContext {
         Ok(None)
     }
 
-    pub(super) fn clone_in<A: ChunkAllocator>(
+    pub(super) fn clone_in<'s, A: ChunkAllocator>(
         self,
-        source: &impl ArenaRead,
+        source: &'s impl ArenaRead,
         arena: &mut Arena<A>,
-        copies: &mut NamespaceCopies,
+        copies: &mut NamespaceCopies<'s>,
     ) -> Result<Self, BuildError> {
         self.copy_in(source, arena, copies, None)
     }
 
-    pub(super) fn rescope_in<A: ChunkAllocator>(
+    pub(super) fn rescope_in<'s, A: ChunkAllocator>(
         self,
-        from: &str,
-        to: &str,
-        source: &impl ArenaRead,
+        from: &'s str,
+        to: &'s str,
+        source: &'s impl ArenaRead,
         arena: &mut Arena<A>,
-        copies: &mut NamespaceCopies,
+        copies: &mut NamespaceCopies<'s>,
     ) -> Result<Self, BuildError> {
         self.copy_in(source, arena, copies, Some((from, to)))
     }
 
-    pub(super) fn rescope_shared_in<A: ChunkAllocator>(
+    pub(super) fn rescope_shared_in<'s, A: ChunkAllocator>(
         self,
         from: &str,
         to: Handle<str>,
         arena: &mut Arena<A>,
-        copies: &mut NamespaceCopies,
+        copies: &mut NamespaceCopies<'s>,
     ) -> Result<Self, BuildError> {
         let mut missing = SmallVec::<[Handle<Binding>; 8]>::new();
         let mut current = self;
@@ -254,12 +257,12 @@ impl NamespaceContext {
     ///
     /// `source_parent` is the source context of that parent and `parent` its copy.
     /// Shadowed bindings and bindings that `parent` already resolves identically are skipped.
-    pub(super) fn copy_within_in<A: ChunkAllocator>(
+    pub(super) fn copy_within_in<'s, A: ChunkAllocator>(
         self,
-        source: &impl ArenaRead,
+        source: &'s impl ArenaRead,
         source_parent: Self,
         arena: &mut Arena<A>,
-        copies: &mut NamespaceCopies,
+        copies: &mut NamespaceCopies<'s>,
         parent: Self,
     ) -> Result<Self, BuildError> {
         let Some(head) = self.0 else {
@@ -369,12 +372,12 @@ impl NamespaceContext {
         Ok(false)
     }
 
-    fn copy_in<A: ChunkAllocator>(
+    fn copy_in<'s, A: ChunkAllocator>(
         self,
-        source: &impl ArenaRead,
+        source: &'s impl ArenaRead,
         arena: &mut Arena<A>,
-        copies: &mut NamespaceCopies,
-        rescope: Option<(&str, &str)>,
+        copies: &mut NamespaceCopies<'s>,
+        rescope: Option<(&'s str, &'s str)>,
     ) -> Result<Self, BuildError> {
         let mut missing = SmallVec::<[Handle<Binding>; 8]>::new();
         let mut current = self;

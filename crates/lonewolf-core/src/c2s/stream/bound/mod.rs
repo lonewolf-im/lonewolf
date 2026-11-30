@@ -1936,6 +1936,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
         router: RouterHandle<A>,
     ) -> Result<usize, CloseOutcome> {
         let mut written = 0;
+        let budget = replay::ReplayBudget::default();
         let kind = ReplayKind::SubscriptionRequest;
         'pages: loop {
             for (sender, bytes) in page.iter() {
@@ -1945,8 +1946,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                 let stanza = self
                     .parse_stored(bytes, StoredKind::Subscription(sender))
                     .await?;
-                self.written = self.written.next();
-                self.writer.write(Outgoing::Routed(stanza)).await?;
+                self.write_replayed(stanza, &budget).await?;
                 written += 1;
                 self.metrics
                     .replay_records(kind, ReplayOutcome::Delivered, 1);

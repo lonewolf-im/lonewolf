@@ -79,6 +79,34 @@ fn serialized_len_stops_counting_past_the_limit() -> TestResult {
 }
 
 #[test]
+fn stanzas_sharing_an_arena_split_the_retained_storage_charge() -> TestResult {
+    use lonewolf_util::arena::Arena;
+    use lonewolf_xmpp::stanza::{Element, MessageType, Stanza, StanzaType};
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    let body = Element::builder_in("body", "urn:test", &mut arena)?
+        .text(&"x".repeat(40_000))?
+        .build()?;
+    let mut stanzas = Vec::new();
+    for _ in 0..2 {
+        stanzas.push(
+            Stanza::builder_in(
+                StanzaType::Message(MessageType::Chat),
+                StanzaNamespace::Client,
+                &mut arena,
+            )
+            .child(body)?
+            .build()?,
+        );
+    }
+    let second = stanzas.remove(1);
+    let (first, second) = RoutedStanza::from_parts_pair(stanzas.remove(0), second, arena);
+    let reserved = first.retained_bytes();
+    assert_eq!(retained_charge(&first), reserved / 2 / 4);
+    assert_eq!(retained_charge(&second), reserved / 2 / 4);
+    Ok(())
+}
+
+#[test]
 fn attributes_escape_reserved_characters_and_preserve_whitespace() {
     let mut output = String::new();
     escape_attribute(&mut output, "a&<'\"\n\r\t>");

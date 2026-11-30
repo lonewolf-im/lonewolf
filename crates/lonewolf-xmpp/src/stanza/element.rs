@@ -43,10 +43,10 @@ impl Name {
         })
     }
 
-    fn copied<A: ChunkAllocator>(
+    fn copied<'s, A: ChunkAllocator>(
         local: &str,
-        namespace: &str,
-        copies: &mut NamespaceCopies,
+        namespace: &'s str,
+        copies: &mut NamespaceCopies<'s>,
         arena: &mut Arena<A>,
     ) -> Result<Self, BuildError> {
         let namespace = copies.intern(namespace, arena)?;
@@ -217,11 +217,11 @@ impl ElementFrame {
             .push_with_namespace(name, namespace, value, arena)
     }
 
-    pub(super) fn append_attributes_from<A: ChunkAllocator>(
+    pub(super) fn append_attributes_from<'s, A: ChunkAllocator>(
         &mut self,
         values: StoredSlice<Attribute>,
-        source: &impl ArenaRead,
-        copies: &mut NamespaceCopies,
+        source: &'s impl ArenaRead,
+        copies: &mut NamespaceCopies<'s>,
         arena: &mut Arena<A>,
     ) -> Result<(), BuildError> {
         self.attributes.append_from(values, source, copies, arena)
@@ -318,12 +318,12 @@ impl Element {
         Ok(std::ptr::eq(arena.get(self.data)?, arena.get(other.data)?))
     }
 
-    pub(super) fn rescope_shared_in<A: ChunkAllocator>(
+    pub(super) fn rescope_shared_in<'s, A: ChunkAllocator>(
         self,
         from: &str,
         to: Handle<str>,
         arena: &mut Arena<A>,
-        copies: &mut NamespaceCopies,
+        copies: &mut NamespaceCopies<'s>,
     ) -> Result<Element, BuildError> {
         let data = *arena.get(self.data)?;
         if arena.get(data.name.namespace)? != from {
@@ -451,11 +451,11 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
 
     pub(super) fn rescope_with_namespaces<A: ChunkAllocator>(
         &self,
-        from: &str,
-        to: &str,
+        from: &'a str,
+        to: &'a str,
         arena: &mut Arena<A>,
-        copies: &mut NamespaceCopies,
-        rescoped: &mut NamespaceCopies,
+        copies: &mut NamespaceCopies<'a>,
+        rescoped: &mut NamespaceCopies<'a>,
     ) -> Result<Element, BuildError> {
         if self.namespace != from || from == to {
             return self.clone_with_namespaces(arena, copies);
@@ -491,7 +491,7 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
     pub(super) fn clone_with_namespaces<A: ChunkAllocator>(
         &self,
         arena: &mut Arena<A>,
-        copies: &mut NamespaceCopies,
+        copies: &mut NamespaceCopies<'a>,
     ) -> Result<Element, BuildError> {
         self.to_builder_with_namespaces(arena, copies)?.build()
     }
@@ -500,7 +500,7 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
     pub(super) fn clone_within_in<A: ChunkAllocator>(
         &self,
         arena: &mut Arena<A>,
-        copies: &mut NamespaceCopies,
+        copies: &mut NamespaceCopies<'a>,
         source_parent: NamespaceContext,
         parent: NamespaceContext,
     ) -> Result<Element, BuildError> {
@@ -540,7 +540,7 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
     fn to_builder_with_namespaces<'b, A: ChunkAllocator>(
         &self,
         arena: &'b mut Arena<A>,
-        copies: &mut NamespaceCopies,
+        copies: &mut NamespaceCopies<'a>,
     ) -> Result<ElementBuilder<'b, A>, BuildError> {
         let namespaces = self.data.namespaces.clone_in(self.arena, arena, copies)?;
         let name = Name::copied(self.name, self.namespace, copies, arena)?;
@@ -989,10 +989,10 @@ impl AttributesBuilder {
         Ok(None)
     }
 
-    pub(super) fn copy_from<A: ChunkAllocator>(
+    pub(super) fn copy_from<'s, A: ChunkAllocator>(
         values: StoredSlice<Attribute>,
-        source: &impl ArenaRead,
-        copies: &mut NamespaceCopies,
+        source: &'s impl ArenaRead,
+        copies: &mut NamespaceCopies<'s>,
         arena: &mut Arena<A>,
     ) -> Result<Self, BuildError> {
         let mut result = Self::new();
@@ -1001,11 +1001,11 @@ impl AttributesBuilder {
     }
 
     /// Incoming attribute names must be unique and absent from this builder.
-    pub(super) fn append_from<A: ChunkAllocator>(
+    pub(super) fn append_from<'s, A: ChunkAllocator>(
         &mut self,
         values: StoredSlice<Attribute>,
-        source: &impl ArenaRead,
-        copies: &mut NamespaceCopies,
+        source: &'s impl ArenaRead,
+        copies: &mut NamespaceCopies<'s>,
         arena: &mut Arena<A>,
     ) -> Result<(), BuildError> {
         for value in values.get(source)? {

@@ -31,10 +31,12 @@ const RETENTION_RATIO: usize = 4;
 
 /// Returns the bytes a queue charges for the storage a stanza keeps alive.
 ///
+/// Stanzas built together in one arena each answer for an equal part of it.
+///
 /// A queue that charges at least this much per entry keeps its retained storage within
 /// `RETENTION_RATIO` times its byte budget, plus the entry it always admits when empty.
 pub(crate) fn retained_charge<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> usize {
-    stanza.retained_bytes() / RETENTION_RATIO
+    stanza.retained_share() / RETENTION_RATIO
 }
 
 /// Copies a stanza into a smaller arena when its arena reserves far more than a copy needs.

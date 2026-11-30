@@ -38,6 +38,7 @@ mod iq_errors;
 mod iq_policy;
 mod observers;
 mod remote;
+mod replay_budget;
 mod replay_policy;
 mod session_iq;
 mod vcard;

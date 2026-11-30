@@ -11,6 +11,7 @@ use crate::parser::Parsed;
 pub struct RoutedStanza<A: ChunkAllocator> {
     stanza: Stanza,
     arena: SharedArena<A>,
+    sharers: NonZeroUsize,
 }
 
 impl<A: ChunkAllocator> RoutedStanza<A> {
@@ -23,6 +24,7 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
         Self {
             stanza,
             arena: arena.freeze(),
+            sharers: NonZeroUsize::MIN,
         }
     }
 
@@ -33,10 +35,12 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
             Self {
                 stanza: first,
                 arena: arena.clone(),
+                sharers: NonZeroUsize::MIN.saturating_add(1),
             },
             Self {
                 stanza: second,
                 arena,
+                sharers: NonZeroUsize::MIN.saturating_add(1),
             },
         )
     }
@@ -48,14 +52,17 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
             return Vec::new();
         };
         let arena = arena.freeze();
+        let sharers = NonZeroUsize::MIN.saturating_add(stanzas.len());
         let mut routed = Vec::with_capacity(stanzas.len() + 1);
         routed.extend(stanzas.map(|stanza| Self {
             stanza,
             arena: arena.clone(),
+            sharers,
         }));
         routed.push(Self {
             stanza: last,
             arena,
+            sharers,
         });
         routed
     }
@@ -74,6 +81,13 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
     /// Returns the storage that this stanza's arena reserves.
     pub fn retained_bytes(&self) -> usize {
         self.arena.stats().reserved_bytes
+    }
+
+    /// Returns the part of [`Self::retained_bytes`] that this stanza answers for.
+    ///
+    /// Stanzas built together in one arena split its storage evenly.
+    pub fn retained_share(&self) -> usize {
+        self.retained_bytes() / self.sharers
     }
 }
 
@@ -95,6 +109,7 @@ impl<A: ChunkAllocator> Clone for RoutedStanza<A> {
         Self {
             stanza: self.stanza,
             arena: self.arena.clone(),
+            sharers: self.sharers,
         }
     }
 }
@@ -136,6 +151,52 @@ mod tests {
             assert_eq!(result.namespace(), "urn:lonewolf:test:results");
             assert_eq!(result.name(), "result");
             assert_eq!(result.attribute("index", "")?, Some(index));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stanzas_built_in_one_arena_split_its_retained_storage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        fn stanzas(
+            count: usize,
+        ) -> Result<
+            (
+                Vec<Stanza>,
+                Arena<lonewolf_util::arena::GlobalChunkAllocator>,
+            ),
+            Box<dyn std::error::Error>,
+        > {
+            let mut arena = Arena::try_new(Default::default())?;
+            let body = Element::builder_in("body", "urn:lonewolf:test", &mut arena)?
+                .text(&"x".repeat(40_000))?
+                .build()?;
+            let mut stanzas = Vec::new();
+            for _ in 0..count {
+                stanzas.push(
+                    Stanza::builder_in(
+                        StanzaType::Message(MessageType::Normal),
+                        StanzaNamespace::Client,
+                        &mut arena,
+                    )
+                    .child(body)?
+                    .build()?,
+                );
+            }
+            Ok((stanzas, arena))
+        }
+        let (mut single, arena) = stanzas(1)?;
+        let single = RoutedStanza::from_parts(single.remove(0), arena);
+        assert_eq!(single.retained_share(), single.retained_bytes());
+        let (mut pair, arena) = stanzas(2)?;
+        let second = pair.remove(1);
+        let (first, second) = RoutedStanza::from_parts_pair(pair.remove(0), second, arena);
+        assert_eq!(first.retained_share(), first.retained_bytes() / 2);
+        assert_eq!(first.retained_share(), second.retained_share());
+        let (batch, arena) = stanzas(3)?;
+        let batch = RoutedStanza::from_parts_shared(batch, arena);
+        for stanza in &batch {
+            assert_eq!(stanza.retained_share(), stanza.retained_bytes() / 3);
         }
         Ok(())
     }

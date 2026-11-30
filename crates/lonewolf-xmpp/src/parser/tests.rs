@@ -3838,19 +3838,22 @@ fn elements_in_one_long_namespace_store_the_uri_once() -> TestResult {
         let mut sizes = Vec::new();
         for uri_length in [20, 2000, 40_000] {
             let uri = format!("urn:test:{}", "n".repeat(uri_length));
-            let items = "<a b:c='1' xmlns:b='urn:b'/>".repeat(0) + &"<a/>".repeat(500);
-            let prefixed = format!("<p:a xmlns:p='{uri}' p:k='v'/>").repeat(0);
+            let items = "<a q:b='1' q:c='2'/>".repeat(300)
+                + &"<p:a xmlns:p='{uri}' p:k='v'/>"
+                    .replace("{uri}", &uri)
+                    .repeat(3);
             let xml = format!(
-                "<message type='chat' id='m' xmlns:q='{uri}' q:flag='1'><x xmlns='{uri}'>{items}<q:z q:k='v'/>{prefixed}</x></message>"
+                "<message type='chat' id='m' xmlns:q='{uri}' q:flag='1'><x xmlns='{uri}'>{items}<q:z q:k='v'/></x></message>"
             );
+            let occurrences = xml.matches(&uri).count();
             let (parsed, copied, written) = parse_reserved(&xml).await?;
             assert!(written.contains(&uri));
-            sizes.push((parsed, copied));
+            sizes.push((parsed, copied, occurrences * uri.len()));
         }
-        assert!(sizes[1].0 - sizes[0].0 <= 8192, "{sizes:?}");
-        assert!(sizes[2].0 - sizes[0].0 <= 2 * 40_000 + 8192, "{sizes:?}");
-        assert!(sizes[1].1 - sizes[0].1 <= 8192, "{sizes:?}");
-        assert!(sizes[2].1 - sizes[0].1 <= 2 * 40_000 + 8192, "{sizes:?}");
+        for size in &sizes[1..] {
+            assert!(size.0 - sizes[0].0 <= size.2 + 8192, "{sizes:?}");
+            assert!(size.1 - sizes[0].1 <= size.2 + 8192, "{sizes:?}");
+        }
         Ok(())
     })
 }

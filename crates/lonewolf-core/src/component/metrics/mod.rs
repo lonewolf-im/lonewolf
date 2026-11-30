@@ -503,7 +503,7 @@ impl Collector for ComponentCollector {
             ),
             (
                 "component_queued_bytes",
-                "XML bytes queued across all component connections.",
+                "Bytes charged to stanzas queued across all component connections.",
                 snapshot.bytes,
             ),
         ] {

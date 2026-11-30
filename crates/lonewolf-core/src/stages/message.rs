@@ -54,6 +54,7 @@ pub(crate) enum DeliveryOutcome<A: ChunkAllocator> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Refusal {
     Policy,
+    PolicyFailure,
     Router(RouterError),
     Declined,
 }
@@ -90,6 +91,7 @@ enum StorePreparation<A: ChunkAllocator> {
     Policy {
         stanza: RoutedStanza<A>,
         verdict: Verdict,
+        failed: bool,
     },
     Committed(Pending<Result<crate::delivery::StoreAdmission, crate::delivery::EffectsError>>),
 }
@@ -401,7 +403,7 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
                 );
                 StageFailure
             })?;
-            let verdict = checks::check_selected(
+            let evaluated = checks::check_selected_flagged(
                 (stage.router, stage.storage),
                 source,
                 Some(&recipient),
@@ -411,10 +413,11 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
                 Selection::Explicit,
             )
             .await?;
-            if verdict != Verdict::Allow {
+            if evaluated.verdict != Verdict::Allow {
                 return Ok(StorePreparation::Policy {
                     stanza: routed,
-                    verdict,
+                    verdict: evaluated.verdict,
+                    failed: evaluated.failed,
                 });
             }
             source
@@ -498,9 +501,17 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
         )),
         StorePreparation::Discarded => Ok(Resolved::plain(DeliveryOutcome::Discarded)),
         StorePreparation::Retired => Ok(Resolved::plain(DeliveryOutcome::Retired)),
-        StorePreparation::Policy { stanza, verdict } => Ok(Resolved::refused(
+        StorePreparation::Policy {
+            stanza,
+            verdict,
+            failed,
+        } => Ok(Resolved::refused(
             DeliveryOutcome::Policy { stanza, verdict },
-            Refusal::Policy,
+            if failed {
+                Refusal::PolicyFailure
+            } else {
+                Refusal::Policy
+            },
         )),
         StorePreparation::Committed(pending) => {
             let admission = pending

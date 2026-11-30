@@ -17,22 +17,24 @@ use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
 };
 use lonewolf_extension::blocking::Blocking;
-use lonewolf_extension::delivery::{DeliveryError, HandlerError};
+use lonewolf_extension::delivery::{DeliveryError, Failure, FailureKind, HandlerError};
+use lonewolf_extension::policy::{PolicyFuture, PolicyHandler, PolicyRequest};
 use lonewolf_extension::service::{
     FanOut, LaneId, Outgoing, ServiceContext, ServiceHandler, StanzaSource, Undeliverable,
     UndeliverableReport,
 };
-use lonewolf_extension::{ExtensionFuture, Extensions};
-use lonewolf_storage::RedbStorage;
+use lonewolf_extension::{Extension, ExtensionFuture, Extensions, RegistrationError, Slots};
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::account::{AccountWrites, NewAccount};
 use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
 use lonewolf_storage::roster::RosterJid;
+use lonewolf_storage::{RedbRead, RedbStorage, StorageErrorKind};
 use lonewolf_storage::{Storage, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_util::core_dispatcher::CoreDispatcher;
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
+use lonewolf_xmpp::stanza::StanzaErrorCondition;
 use parking_lot::Mutex as PlMutex;
 use prometheus_client::registry::Registry;
 
@@ -131,6 +133,45 @@ impl ServiceHandler<A, RedbStorage> for Handler {
                 let _ = gate.await;
             }
         })
+    }
+}
+
+struct FailingPolicy;
+
+impl Extension<A, RedbStorage> for FailingPolicy {
+    fn name(&self) -> &'static str {
+        "failing-policy"
+    }
+
+    fn register(
+        self: Arc<Self>,
+        _: &str,
+        slots: &mut Slots<'_, A, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        slots.policy(self);
+        Ok(())
+    }
+}
+
+impl PolicyHandler<RedbStorage> for FailingPolicy {
+    fn check<'a>(&'a self, _: PolicyRequest<'a>, _: &'a RedbRead) -> PolicyFuture<'a> {
+        Box::pin(async {
+            Err(HandlerError::Internal {
+                condition: StanzaErrorCondition::InternalServerError,
+                failure: Failure {
+                    kind: FailureKind::Storage(StorageErrorKind::Unavailable),
+                    operation: "test_policy_read",
+                },
+            })
+        })
+    }
+}
+
+struct PanickingSource;
+
+impl StanzaSource<A> for PanickingSource {
+    fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        panic!("extension source failure")
     }
 }
 
@@ -246,6 +287,7 @@ struct Fixture {
 struct Setup {
     workers: usize,
     blocking: bool,
+    failing_policy: bool,
     hosts: Option<Hosts>,
     remote: Option<crate::s2s::outbound::RemoteRouter<A>>,
     services: Vec<(String, Option<ComponentRegistry<A>>)>,
@@ -256,6 +298,7 @@ impl Setup {
         Self {
             workers,
             blocking: false,
+            failing_policy: false,
             hosts: None,
             remote: None,
             services: vec![(DOMAIN.into(), None)],
@@ -264,6 +307,11 @@ impl Setup {
 
     fn blocking(mut self) -> Self {
         self.blocking = true;
+        self
+    }
+
+    fn failing_policy(mut self) -> Self {
+        self.failing_policy = true;
         self
     }
 }
@@ -317,12 +365,18 @@ impl Fixture {
         if let Some(remote) = setup.remote {
             router = router.with_remote(remote);
         }
-        if setup.blocking {
+        if setup.blocking || setup.failing_policy {
             let mut catalog = Extensions::default();
             catalog.register(Arc::new(Blocking))?;
+            catalog.register(Arc::new(FailingPolicy))?;
+            let enabled = if setup.failing_policy {
+                "failing-policy"
+            } else {
+                "blocking"
+            };
             router = router.with_extensions(BTreeMap::from([(
                 "localhost".into(),
-                catalog.enable_host("localhost", ["blocking"])?,
+                catalog.enable_host("localhost", [enabled])?,
             )]));
         }
         let handle = router.handle();
@@ -439,7 +493,7 @@ fn sources_on_one_lane_deliver_in_submission_order() -> TestResult {
             2,
             Box::new(messages(to, &["4", "5"]).await?),
         );
-        fixture.sample("lonewolf_router_service_lane_queued_stanzas 4")?;
+        fixture.sample("lonewolf_router_service_lane_queued_stanzas{lane=\"0\"} 4")?;
         let mut consumers = fixture.consumers();
         let mut seen = Vec::new();
         pump(&mut consumers, || {
@@ -450,7 +504,7 @@ fn sources_on_one_lane_deliver_in_submission_order() -> TestResult {
         assert_eq!(seen, ["1", "2", "3", "4", "5"]);
         drop(reservation);
         assert_eq!(queued(&fixture.metrics(), 0), 0);
-        fixture.sample("lonewolf_router_service_lane_queued_stanzas 0")?;
+        fixture.sample("lonewolf_router_service_lane_queued_stanzas{lane=\"0\"} 0")?;
         fixture.sample("lonewolf_router_service_lane_queued_stanzas_limit 16384")?;
         fixture.router.shutdown().await?;
         Ok(())
@@ -537,7 +591,8 @@ fn lane_admission_is_all_or_nothing() -> TestResult {
         assert_eq!(queued(&metrics, 1), 0);
         drop(full);
         assert_eq!(queued(&metrics, 0), 0);
-        fixture.sample("lonewolf_router_service_lane_queued_stanzas 0")?;
+        fixture.sample("lonewolf_router_service_lane_queued_stanzas{lane=\"0\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_queued_stanzas{lane=\"1\"} 0")?;
         fixture.router.shutdown().await?;
         Ok(())
     })
@@ -713,6 +768,13 @@ fn missing_resource_reports_gone_even_when_it_blocked_the_sender() -> TestResult
                 ]
             );
             assert!(other.take_queued().is_empty());
+            assert_eq!(
+                fixture
+                    .handle
+                    .metrics()
+                    .messages(crate::router::metrics::MessageOutcome::Rejected),
+                1
+            );
             fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"gone\"} 2")?;
             fixture.router.shutdown().await?;
         }
@@ -911,7 +973,7 @@ fn component_destination_reports_unroutable() -> TestResult {
 }
 
 #[test]
-fn storage_failure_is_counted_and_not_reported() -> TestResult {
+fn internal_failures_are_counted_and_not_reported() -> TestResult {
     run(async {
         let mut fixture = Fixture::new(1)?;
         let alice = fixture.register("alice@localhost", "desk").await?;
@@ -952,6 +1014,149 @@ fn storage_failure_is_counted_and_not_reported() -> TestResult {
         pump(&mut consumers, || metrics.failures() == 3).await;
         assert!(alice.take_queued().is_empty());
         assert_eq!(metrics.undeliverables(Undeliverable::Gone), 0);
+        Ok(())
+    })
+}
+
+#[test]
+fn policy_handler_failure_is_counted_and_not_reported() -> TestResult {
+    run(async {
+        let mut fixture = Fixture::assemble(Setup::new(1).failing_policy())?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let to = "alice@localhost/desk";
+        let stanzas = vec![
+            (message(to, "failed-message").await?, 1),
+            (presence(to, "failed-presence").await?, 2),
+        ];
+        fixture
+            .fan_out()?
+            .submit_unmetered(LANE_0, Box::new(items(stanzas).await));
+        let mut consumers = fixture.consumers();
+        let metrics = fixture.metrics();
+        pump(&mut consumers, || metrics.failures() == 2).await;
+        assert!(alice.take_queued().is_empty());
+        assert!(fixture.reports().is_empty());
+        fixture.sample("lonewolf_router_service_stanzas_failed_total 2")?;
+        fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"gone\"} 0")?;
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_panicking_source_is_counted_and_the_lane_keeps_consuming() -> TestResult {
+    run(async {
+        let mut fixture = Fixture::new(1)?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        let mut reservation = fan_out.reserve(&[(LANE_0, 1)]).ok_or("reservation")?;
+        fan_out.submit(&mut reservation, LANE_0, 1, Box::new(PanickingSource));
+        fan_out.submit_unmetered(
+            LANE_0,
+            Box::new(messages("alice@localhost/desk", &["after"]).await?),
+        );
+        let mut consumers = fixture.consumers();
+        let mut seen = Vec::new();
+        pump(&mut consumers, || {
+            seen.extend(delivered(&alice).unwrap_or_default());
+            !seen.is_empty()
+        })
+        .await;
+        assert_eq!(seen, ["after"]);
+        assert_eq!(fixture.metrics().failures(), 1);
+        assert_eq!(queued(&fixture.metrics(), 0), 0);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn unmetered_submission_to_an_unknown_lane_is_counted_as_failed() -> TestResult {
+    run(async {
+        let fixture = Fixture::new(1)?;
+        fixture
+            .fan_out()?
+            .submit_unmetered(LaneId::new(7), Box::new(Items(VecDeque::new())));
+        assert_eq!(fixture.metrics().failures(), 1);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn unmetered_sources_are_capped_per_lane_and_slots_return_after_delivery() -> TestResult {
+    run(async {
+        let mut fixture = Fixture::new(1)?;
+        let fan_out = fixture.fan_out()?;
+        for _ in 0..UNMETERED_SOURCES_PER_LANE {
+            fan_out.submit_unmetered(LANE_0, Box::new(Items(VecDeque::new())));
+        }
+        assert_eq!(fixture.metrics().failures(), 0);
+        let dropped = Arc::new(AtomicBool::new(false));
+        fan_out.submit_unmetered(
+            LANE_0,
+            Box::new(Tracked {
+                items: Items(VecDeque::new()),
+                dropped: Arc::clone(&dropped),
+            }),
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(fixture.metrics().failures(), 1);
+        let mut consumers = fixture.consumers();
+        let counters = Arc::clone(&fixture.lanes.hub().core.unmetered);
+        for _ in 0..=UNMETERED_SOURCES_PER_LANE {
+            assert!(poll!(consumers[0].as_mut()).is_pending());
+        }
+        assert_eq!(counters[0].load(Ordering::Relaxed), 0);
+        fan_out.submit_unmetered(LANE_0, Box::new(Items(VecDeque::new())));
+        assert_eq!(fixture.metrics().failures(), 1);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_metered_source_of_weight_zero_is_dropped() -> TestResult {
+    run(async {
+        let fixture = Fixture::new(1)?;
+        let fan_out = fixture.fan_out()?;
+        let mut reservation = fan_out.reserve(&[(LANE_0, 0)]).ok_or("reservation")?;
+        let dropped = Arc::new(AtomicBool::new(false));
+        fan_out.submit(
+            &mut reservation,
+            LANE_0,
+            0,
+            Box::new(Tracked {
+                items: messages("alice@localhost/desk", &["free"]).await?,
+                dropped: Arc::clone(&dropped),
+            }),
+        );
+        assert!(dropped.load(Ordering::SeqCst));
+        assert_eq!(fixture.metrics().failures(), 1);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_metered_source_is_stopped_after_its_weight() -> TestResult {
+    run(async {
+        let mut fixture = Fixture::new(1)?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        let mut reservation = fan_out.reserve(&[(LANE_0, 2)]).ok_or("reservation")?;
+        fan_out.submit(
+            &mut reservation,
+            LANE_0,
+            2,
+            Box::new(messages("alice@localhost/desk", &["1", "2", "3", "4"]).await?),
+        );
+        let mut consumers = fixture.consumers();
+        let metrics = fixture.metrics();
+        pump(&mut consumers, || metrics.failures() == 1).await;
+        assert_eq!(delivered(&alice)?, ["1", "2"]);
+        assert_eq!(queued(&metrics, 0), 0);
+        fixture.router.shutdown().await?;
         Ok(())
     })
 }
@@ -1132,7 +1337,7 @@ fn shutdown_stops_consumers_before_the_deadline_and_drops_queued_sources() -> Te
         assert_eq!(queued(&fixture.metrics(), 1), 0);
         fan_out.submit_unmetered(LANE_0, Box::new(Items(VecDeque::new())));
         drop((release, reservation));
-        fixture.sample("lonewolf_router_service_lane_queued_stanzas 0")?;
+        fixture.sample("lonewolf_router_service_lane_queued_stanzas{lane=\"0\"} 0")?;
         fixture.router.shutdown().await?;
         Ok(())
     })

@@ -140,12 +140,6 @@ impl ServiceMetrics {
         self.failed.current().fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(crate) fn queued(&self) -> u64 {
-        self.queued.iter().fold(0u64, |sum, slot| {
-            sum.saturating_add(u64::from(slot.load(Ordering::Relaxed)))
-        })
-    }
-
     pub(crate) fn refusals(&self) -> u64 {
         self.refused.sum(|slot| slot.load(Ordering::Relaxed))
     }
@@ -200,6 +194,11 @@ struct MessageLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct LaneLabels {
+    lane: usize,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct CauseLabels {
     cause: &'static str,
 }
@@ -207,14 +206,21 @@ struct CauseLabels {
 impl RouterCollector {
     fn encode_service(&self, encoder: &mut DescriptorEncoder) -> Result<(), fmt::Error> {
         let service = self.service.as_deref();
-        ConstGauge::new(service.map_or(0, ServiceMetrics::queued)).encode(
-            encoder.encode_descriptor(
+        {
+            let mut family = encoder.encode_descriptor(
                 "router_service_lane_queued_stanzas",
-                "Stanzas reserved or queued on service delivery lanes.",
+                "Stanzas reserved or queued on a service delivery lane, by worker index.",
                 None,
                 MetricType::Gauge,
-            )?,
-        )?;
+            )?;
+            for (lane, slot) in service
+                .iter()
+                .flat_map(|service| service.queued.iter().enumerate())
+            {
+                ConstGauge::new(u64::from(slot.load(Ordering::Relaxed)))
+                    .encode(family.encode_family(&LaneLabels { lane })?)?;
+            }
+        }
         ConstGauge::new(u64::from(LANE_BUDGET_STANZAS)).encode(encoder.encode_descriptor(
             "router_service_lane_queued_stanzas_limit",
             "Stanzas one service delivery lane accepts before refusing reservations.",
@@ -380,7 +386,8 @@ mod tests {
             "lonewolf_router_messages_total{outcome=\"failed\"} 1",
             "lonewolf_router_detached_tasks 1",
             "lonewolf_router_detached_tasks_limit 4096",
-            "lonewolf_router_service_lane_queued_stanzas 12",
+            "lonewolf_router_service_lane_queued_stanzas{lane=\"0\"} 5",
+            "lonewolf_router_service_lane_queued_stanzas{lane=\"1\"} 7",
             "lonewolf_router_service_lane_queued_stanzas_limit 16384",
             "lonewolf_router_service_lane_reservations_refused_total 1",
             "lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 2",
@@ -426,7 +433,7 @@ mod tests {
         let mut output = String::new();
         encode(&mut output, &registry)?;
         for sample in [
-            "lonewolf_router_service_lane_queued_stanzas 0",
+            "# TYPE lonewolf_router_service_lane_queued_stanzas gauge",
             "lonewolf_router_service_lane_queued_stanzas_limit 16384",
             "lonewolf_router_service_lane_reservations_refused_total 0",
             "lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 0",

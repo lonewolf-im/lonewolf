@@ -8,19 +8,23 @@ use lonewolf_extension::policy::Verdict;
 use lonewolf_extension::service::{FanOut, ServiceContext, ServiceOutbound, UndeliverableReport};
 use lonewolf_storage::RedbStorage;
 use lonewolf_storage::account::AccountKey;
-use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::JidRef;
-use lonewolf_xmpp::stanza::{IqType, MessageType, PresenceType, StanzaErrorCondition, StanzaType};
+use lonewolf_xmpp::stanza::{
+    IqType, MessageType, PresenceType, StanzaErrorCondition, StanzaRef, StanzaType,
+};
 
 use super::ingress::{
     Origin,
     checks::{self, Snapshot},
-    message::{self, MessageDisposition},
+    message::{self, Handled, MessageDisposition},
 };
 use super::message::Refusal;
 use super::{Stage, StageFailure};
 use crate::component::registry::ComponentRegistry;
 use crate::delivery::WorkHandle;
+use crate::order::Ticket;
+use crate::router::metrics::MessageOutcome;
 use crate::router::{
     Destination, RoutedStanza, RouterError, RouterHandle, ServiceRoute, ServiceTask,
 };
@@ -198,7 +202,10 @@ impl<A: ChunkAllocator + Clone + 'static> ServiceOutbound<A> for Outbound<'_, A>
                 allocator: self.allocator,
                 work: self.work,
             };
-            if route_checked(&stage, self.domain, stanza).await.ok {
+            if route_checked(&stage, self.domain, stanza, Caller::Handler)
+                .await
+                .ok
+            {
                 Ok(())
             } else {
                 Err(DeliveryError)
@@ -279,15 +286,26 @@ pub(crate) async fn route_from_service<A: ChunkAllocator + Clone + 'static>(
     if !in_domain {
         return ServiceDelivery::Failed;
     }
-    route_checked(stage, domain, stanza).await.delivery
+    route_checked(stage, domain, stanza, Caller::Lane)
+        .await
+        .delivery
+}
+
+/// Handlers keep the historical result order. Only lanes learn that a resource is gone before
+/// the recipient's policy runs, so a handler cannot probe whether a blocker's resource is online.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Caller {
+    Handler,
+    Lane,
 }
 
 async fn route_checked<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
     domain: &str,
     stanza: RoutedStanza<A>,
+    caller: Caller,
 ) -> Routed {
-    try_route(stage, domain, stanza)
+    try_route(stage, domain, stanza, caller)
         .await
         .unwrap_or(Routed::FAILED)
 }
@@ -296,6 +314,7 @@ async fn try_route<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
     domain: &str,
     stanza: RoutedStanza<A>,
+    caller: Caller,
 ) -> Result<Routed, DeliveryError> {
     let router = stage.router;
     let view = stanza.resolve()?;
@@ -315,68 +334,118 @@ async fn try_route<A: ChunkAllocator + Clone + 'static>(
     }
     let policies = !router.policies(to.domainpart()).is_empty();
     let kind = view.stanza_type();
-    // A chat message to a missing resource falls back to the bare address, so it is not gone.
-    if policies
-        && destination == Destination::Resource
-        && kind != StanzaType::Message(MessageType::Chat)
-    {
-        let account = AccountKey::try_from(to.bare()).map_err(|_| DeliveryError)?;
-        let resource = to.resourcepart().ok_or(DeliveryError)?;
-        match router.resource_match(&account, resource).await {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                let ok = matches!(kind, StanzaType::Presence(_));
-                return Ok(Routed::new(ServiceDelivery::Gone, ok));
-            }
-            Err(error) => return Ok(Routed::from_error(error, false)),
-        }
-    }
-    if let StanzaType::Message(message_kind) = kind {
-        let origin = Origin::Service { domain };
-        let handled = message::handle_typed(stage, &origin, stanza, message_kind)
-            .await
-            .map_err(|_| DeliveryError)?;
-        let delivery = match handled.refusal {
-            None => ServiceDelivery::Delivered,
-            Some(Refusal::Policy) => ServiceDelivery::Filtered,
-            Some(Refusal::Router(error)) => delivery_for(error),
-            Some(Refusal::Declined) => ServiceDelivery::Failed,
-        };
-        return Ok(Routed::new(
-            delivery,
-            matches!(handled.disposition, MessageDisposition::Done),
-        ));
-    }
-    let admission = if policies {
-        let origin = Origin::Service { domain };
-        let parties =
-            checks::parties(router, &origin, to, view.kind()).map_err(|_| DeliveryError)?;
-        let ordered =
-            checks::fix_explicit_snapshot(router, stage.storage, None, parties.recipient.as_ref())
-                .await
-                .map_err(|_| DeliveryError)?;
-        let snapshot = ordered
-            .as_ref()
-            .map_or(Snapshot::Fresh, |(read, _)| Snapshot::Ordered(read));
-        match checks::check(stage, &origin, &view, &parties, snapshot)
-            .await
-            .map_err(|_| DeliveryError)?
-        {
-            Verdict::Allow => {}
-            Verdict::Drop | Verdict::OutboundBlocked => {
-                return Ok(Routed::new(ServiceDelivery::Filtered, true));
-            }
-            Verdict::Reject { .. } => return Ok(Routed::new(ServiceDelivery::Filtered, false)),
-        }
-        let mut admission = ordered.map(|(_, ticket)| ticket);
-        if let Some(ticket) = &mut admission {
-            ticket.turn().await;
-        }
-        admission
+    let origin = Origin::Service { domain };
+    let parties = if policies {
+        Some(checks::parties(router, &origin, to, view.kind()).map_err(|_| DeliveryError)?)
     } else {
         None
     };
-    let routed = match kind {
+    // A chat message to a missing resource falls back to the bare address, so it is not gone.
+    if caller == Caller::Lane
+        && destination == Destination::Resource
+        && kind != StanzaType::Message(MessageType::Chat)
+        && let Some(recipient) = parties
+            .as_ref()
+            .and_then(|parties| parties.recipient.as_ref())
+        && let Some(gone) = missing_resource(router, to, kind, recipient).await?
+    {
+        return Ok(gone);
+    }
+    if let StanzaType::Message(message_kind) = kind {
+        let handled = message::handle_typed(stage, &origin, stanza, message_kind, parties)
+            .await
+            .map_err(|_| DeliveryError)?;
+        return Ok(message_routed(&handled));
+    }
+    let admission = match &parties {
+        Some(parties) => match admit(stage, &origin, &view, parties).await? {
+            Ok(admission) => admission,
+            Err(refused) => return Ok(refused),
+        },
+        None => None,
+    };
+    let routed = deliver_local(router, stanza, kind, destination).await;
+    drop(admission);
+    Ok(routed)
+}
+
+async fn missing_resource<A: ChunkAllocator + Clone>(
+    router: &RouterHandle<A>,
+    to: JidRef<'_>,
+    kind: StanzaType,
+    recipient: &AccountKey,
+) -> Result<Option<Routed>, DeliveryError> {
+    let resource = to.resourcepart().ok_or(DeliveryError)?;
+    Ok(match router.resource_match(recipient, resource).await {
+        Ok(Some(_)) => None,
+        Ok(None) => {
+            if matches!(kind, StanzaType::Message(_)) {
+                router.metrics().message(MessageOutcome::Rejected);
+            }
+            Some(Routed::new(ServiceDelivery::Gone, false))
+        }
+        Err(error) => Some(Routed::from_error(error, false)),
+    })
+}
+
+fn message_routed<A: ChunkAllocator>(handled: &Handled<A>) -> Routed {
+    let delivery = match handled.refusal {
+        None => ServiceDelivery::Delivered,
+        Some(Refusal::Policy) => ServiceDelivery::Filtered,
+        Some(Refusal::PolicyFailure | Refusal::Declined) => ServiceDelivery::Failed,
+        Some(Refusal::Router(error)) => delivery_for(error),
+    };
+    Routed::new(
+        delivery,
+        matches!(handled.disposition, MessageDisposition::Done),
+    )
+}
+
+/// The inner error carries the outcome of a stanza that the recipient's policy refused.
+async fn admit<A: ChunkAllocator + Clone, R: ArenaRead>(
+    stage: &Stage<'_, A>,
+    origin: &Origin<'_, A>,
+    view: &StanzaRef<'_, R>,
+    parties: &checks::Parties,
+) -> Result<Result<Option<Ticket>, Routed>, DeliveryError> {
+    let ordered = checks::fix_explicit_snapshot(
+        stage.router,
+        stage.storage,
+        None,
+        parties.recipient.as_ref(),
+    )
+    .await
+    .map_err(|_| DeliveryError)?;
+    let snapshot = ordered
+        .as_ref()
+        .map_or(Snapshot::Fresh, |(read, _)| Snapshot::Ordered(read));
+    let evaluated = checks::check_flagged(stage, origin, view, parties, snapshot)
+        .await
+        .map_err(|_| DeliveryError)?;
+    let refused = if evaluated.failed {
+        ServiceDelivery::Failed
+    } else {
+        ServiceDelivery::Filtered
+    };
+    match evaluated.verdict {
+        Verdict::Allow => {}
+        Verdict::Drop | Verdict::OutboundBlocked => return Ok(Err(Routed::new(refused, true))),
+        Verdict::Reject { .. } => return Ok(Err(Routed::new(refused, false))),
+    }
+    let mut admission = ordered.map(|(_, ticket)| ticket);
+    if let Some(ticket) = &mut admission {
+        ticket.turn().await;
+    }
+    Ok(Ok(admission))
+}
+
+async fn deliver_local<A: ChunkAllocator + Clone>(
+    router: &RouterHandle<A>,
+    stanza: RoutedStanza<A>,
+    kind: StanzaType,
+    destination: Destination,
+) -> Routed {
+    match kind {
         StanzaType::Presence(presence) => {
             let delivered = if presence == PresenceType::Error {
                 router.route_presence_error(stanza).await
@@ -398,9 +467,7 @@ async fn try_route<A: ChunkAllocator + Clone + 'static>(
             Err(error) => Routed::from_error(error, false),
         },
         _ => Routed::FAILED,
-    };
-    drop(admission);
-    Ok(routed)
+    }
 }
 
 /// Awaits the service handler's report; the caller counts the event.
@@ -433,5 +500,7 @@ pub(crate) async fn report_undeliverable<A: ChunkAllocator + Clone + 'static>(
         .await;
 }
 
+#[cfg(test)]
+mod outbound_tests;
 #[cfg(test)]
 mod tests;

@@ -58,6 +58,7 @@ pub trait FanOut<A: ChunkAllocator>: Send + Sync {
 
     /// Moves `weight` from the reservation to the source.
     /// Panics if the reservation holds less than `weight` on `lane`.
+    /// A source of weight 0 is dropped, and the lane stops a source that yields more than `weight` stanzas.
     fn submit(
         &self,
         reservation: &mut Reservation,
@@ -66,7 +67,7 @@ pub trait FanOut<A: ChunkAllocator>: Send + Sync {
         source: Box<dyn StanzaSource<A>>,
     );
 
-    /// For events that shrink state.
+    /// For events that shrink state. The lane drops the source when too many unmetered sources are queued.
     fn submit_unmetered(&self, lane: LaneId, source: Box<dyn StanzaSource<A>>);
 }
 

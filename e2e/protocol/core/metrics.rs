@@ -74,7 +74,7 @@ fn router_sessions_and_message_outcomes_are_reported() -> TestResult {
 }
 
 const SERVICE_FAMILIES: [&str; 9] = [
-    "lonewolf_router_service_lane_queued_stanzas 0",
+    "# TYPE lonewolf_router_service_lane_queued_stanzas gauge",
     "lonewolf_router_service_lane_queued_stanzas_limit 16384",
     "lonewolf_router_service_lane_reservations_refused_total 0",
     "lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 0",
@@ -110,8 +110,14 @@ fn service_lane_queue_drains_after_a_broadcast() -> TestResult {
     for _ in 0..3 {
         bob.receive()?;
     }
-    let body = suite.wait_for_metric("lonewolf_router_service_lane_queued_stanzas 0")?;
-    for sample in SERVICE_FAMILIES {
+    let body = suite.wait_for_metric("lonewolf_router_service_tasks 0")?;
+    let lanes: Vec<_> = body
+        .lines()
+        .filter(|line| line.starts_with("lonewolf_router_service_lane_queued_stanzas{lane="))
+        .collect();
+    assert!(!lanes.is_empty(), "{body}");
+    assert!(lanes.iter().all(|line| line.ends_with(" 0")), "{body}");
+    for sample in SERVICE_FAMILIES[1..].iter().copied() {
         assert!(body.lines().any(|line| line == sample), "{body}");
     }
     alice.close()?;

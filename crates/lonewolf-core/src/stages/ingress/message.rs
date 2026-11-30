@@ -49,7 +49,7 @@ pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
     routed: RoutedStanza<A>,
     kind: MessageType,
 ) -> Result<MessageDisposition<A>, StageFailure> {
-    handle_typed(stage, origin, routed, kind)
+    handle_typed(stage, origin, routed, kind, None)
         .await
         .map(|handled| handled.disposition)
 }
@@ -59,6 +59,7 @@ pub(crate) async fn handle_typed<A: ChunkAllocator + Clone + 'static>(
     origin: &Origin<'_, A>,
     routed: RoutedStanza<A>,
     kind: MessageType,
+    parties: Option<checks::Parties>,
 ) -> Result<Handled<A>, StageFailure> {
     let session = origin.session().map(crate::router::Registration::handle);
     let missing_recipient = if matches!(origin, Origin::Service { .. }) {
@@ -66,7 +67,15 @@ pub(crate) async fn handle_typed<A: ChunkAllocator + Clone + 'static>(
     } else {
         MissingRecipientPolicy::Discard
     };
-    handle_typed_from(stage, session.as_ref(), routed, kind, missing_recipient).await
+    handle_typed_from(
+        stage,
+        session.as_ref(),
+        routed,
+        kind,
+        missing_recipient,
+        parties,
+    )
+    .await
 }
 
 pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
@@ -76,7 +85,7 @@ pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
     kind: MessageType,
     missing_recipient: MissingRecipientPolicy,
 ) -> Result<MessageDisposition<A>, StageFailure> {
-    handle_typed_from(stage, session, routed, kind, missing_recipient)
+    handle_typed_from(stage, session, routed, kind, missing_recipient, None)
         .await
         .map(|handled| handled.disposition)
 }
@@ -87,11 +96,15 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
     routed: RoutedStanza<A>,
     kind: MessageType,
     missing_recipient: MissingRecipientPolicy,
+    parties: Option<checks::Parties>,
 ) -> Result<Handled<A>, StageFailure> {
     let view = routed.resolve()?;
     let to = view.to()?.ok_or(StageFailure)?;
     let sender = session.map(SessionHandle::account);
-    let parties = checks::parties_for(stage.router, sender, to, view.kind())?;
+    let parties = match parties {
+        Some(parties) => parties,
+        None => checks::parties_for(stage.router, sender, to, view.kind())?,
+    };
     let mut ordered = checks::fix_explicit_snapshot(
         stage.router,
         stage.storage,
@@ -102,7 +115,7 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
     let snapshot = ordered
         .as_ref()
         .map_or(Snapshot::Fresh, |(read, _)| Snapshot::Ordered(read));
-    let verdict = checks::check_from(
+    let evaluated = checks::check_from_flagged(
         stage.router,
         stage.storage,
         sender,
@@ -112,8 +125,8 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
         snapshot,
     )
     .await?;
-    if verdict != Verdict::Allow {
-        return policy_handled(stage.allocator, routed, verdict);
+    if evaluated.verdict != Verdict::Allow {
+        return policy_handled(stage.allocator, routed, evaluated.verdict, evaluated.failed);
     }
     if let Some((_, ticket)) = &mut ordered {
         ticket.turn().await;
@@ -137,7 +150,7 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
     {
         MessageRecipients::Allowed(recipients) => recipients,
         MessageRecipients::Refused(verdict) => {
-            return policy_handled(stage.allocator, routed, verdict);
+            return policy_handled(stage.allocator, routed, verdict, false);
         }
     };
     let archive_needed = sender
@@ -198,7 +211,8 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
     let mut outcome = match outcome {
         DeliveryOutcome::Retired => return Ok(Handled::done()),
         DeliveryOutcome::Policy { stanza, verdict } => {
-            return policy_handled(stage.allocator, stanza, verdict);
+            let failed = refusal == Some(Refusal::PolicyFailure);
+            return policy_handled(stage.allocator, stanza, verdict, failed);
         }
         accepted => accepted,
     };
@@ -262,6 +276,7 @@ fn policy_handled<A: ChunkAllocator + Clone>(
     allocator: &A,
     stanza: RoutedStanza<A>,
     verdict: Verdict,
+    failed: bool,
 ) -> Result<Handled<A>, StageFailure> {
     let disposition = match verdict {
         Verdict::Allow | Verdict::Drop => MessageDisposition::Done,
@@ -281,6 +296,10 @@ fn policy_handled<A: ChunkAllocator + Clone>(
     };
     Ok(Handled {
         disposition,
-        refusal: Some(Refusal::Policy),
+        refusal: Some(if failed {
+            Refusal::PolicyFailure
+        } else {
+            Refusal::Policy
+        }),
     })
 }

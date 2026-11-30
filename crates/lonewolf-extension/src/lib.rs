@@ -33,6 +33,7 @@ pub mod disco;
 pub mod discovery;
 pub mod iq;
 pub mod message;
+pub mod muc;
 pub mod observer;
 pub mod offline;
 pub mod ping;

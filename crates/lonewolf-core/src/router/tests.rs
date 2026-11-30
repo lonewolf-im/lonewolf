@@ -15,6 +15,7 @@ use crate::component::registry::{ComponentRegistry, NOT_CONNECTED_TEXT};
 use crate::config::{ComponentLimits, ComponentsConfig, Config};
 use crate::delivery::RouterDelivery;
 use crate::hosts::Hosts;
+use crate::retention_fixtures;
 use crate::router::local::{LocalRouter, RetireCause};
 use crate::router::presence_error_reply;
 use crate::router::{
@@ -716,6 +717,88 @@ fn full_jid_messages_report_the_addressed_session() -> TestResult {
         assert_eq!(receive_routed(&phone).await?.resolve()?.id()?, Some("full"));
         assert!(desk.take_queued().is_empty());
         drop((desk, phone));
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn sparse_stanzas_are_copied_before_mailbox_delivery() -> TestResult {
+    run_test(async {
+        let router = setup()?;
+        let handle = router.handle();
+        let desk = handle
+            .register(&account("bob@localhost")?, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        for sparse in [
+            retention_fixtures::redundant_declarations(GlobalChunkAllocator).await?,
+            retention_fixtures::removed_delay(GlobalChunkAllocator).await?,
+        ] {
+            handle.route_full(sparse.clone()).await?;
+            let queued = receive_routed(&desk).await?;
+            assert!(queued.retained_bytes() <= sparse.retained_bytes() / 4);
+            let (mut before, mut after) = (String::new(), String::new());
+            sparse.resolve()?.write_xml(&mut before)?;
+            queued.resolve()?.write_xml(&mut after)?;
+            assert_eq!(after, before);
+        }
+        drop(desk);
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn tight_stanzas_are_delivered_to_mailboxes_without_copying() -> TestResult {
+    run_test(async {
+        let allocator = Arc::new(ReservedBytes::default());
+        let router = Router::new(
+            Hosts::new(&Config::default().hosts, None)?,
+            LocalRouter::new(allocator.clone()),
+        );
+        let handle = router.handle();
+        let desk = handle
+            .register(&account("bob@localhost")?, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        let tight = parse_stanza_in(
+            "<message from='alice@remote.test/desk' to='bob@localhost/desk' type='chat' id='m'><body>hi</body></message>",
+            allocator.clone(),
+        )
+        .await?;
+        let before = allocator.allocations();
+        handle.route_full(tight.clone()).await?;
+        assert_eq!(allocator.allocations(), before);
+        let queued = receive_routed(&desk).await?;
+        assert_eq!(queued.retained_bytes(), tight.retained_bytes());
+        drop(desk);
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn mailboxes_bound_the_storage_their_dense_stanzas_retain() -> TestResult {
+    run_test(async {
+        let router = setup()?;
+        let handle = router.handle();
+        let desk = handle
+            .register(&account("bob@localhost")?, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        let dense = retention_fixtures::dense_elements(GlobalChunkAllocator).await?;
+        let mut accepted = 0;
+        let outcome = loop {
+            match handle.route_full(dense.clone()).await {
+                Ok(()) => accepted += 1,
+                Err(error) => break error,
+            }
+            assert!(accepted < 64);
+        };
+        assert_eq!(outcome, RouterError::Busy);
+        assert!(accepted >= 1);
+        assert!(accepted * dense.retained_excess() <= 4 * 1024 * 1024 + dense.retained_excess());
+        drop(desk.take_queued());
+        handle.route_full(dense).await?;
+        drop(desk);
         router.shutdown().await?;
         Ok(())
     })
@@ -1626,9 +1709,9 @@ async fn unavailable_presence(
     .await
 }
 
-async fn receive_routed(
-    registration: &Registration<GlobalChunkAllocator>,
-) -> Result<RoutedStanza<GlobalChunkAllocator>, Box<dyn Error>> {
+async fn receive_routed<A: ChunkAllocator>(
+    registration: &Registration<A>,
+) -> Result<RoutedStanza<A>, Box<dyn Error>> {
     registration
         .recv()
         .await

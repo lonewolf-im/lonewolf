@@ -8,12 +8,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use async_channel::{Receiver, Sender, TrySendError};
 use lonewolf_auth::component::ComponentSecret;
 use lonewolf_util::arena::ChunkAllocator;
-use lonewolf_xmpp::stanza::RoutedStanza;
+use lonewolf_xmpp::stanza::{RoutedStanza, StanzaNamespace};
 use parking_lot::Mutex as PlMutex;
 
 use super::metrics::{AdmissionReason, ComponentMetrics, DropReason, QueueSnapshot, QueueStats};
 use crate::config::{ComponentBalancing, ComponentLimits, ComponentsConfig};
-use crate::xml_stream::serialized_len;
+use crate::xml_stream::charged_len;
 
 pub(crate) const NOT_CONNECTED_TEXT: &str =
     "The service at this domain is not connected. Try again later.";
@@ -207,7 +207,7 @@ impl<A: ChunkAllocator + Clone> ComponentRegistry<A> {
     }
 }
 
-impl<A: ChunkAllocator> Inner<A> {
+impl<A: ChunkAllocator + Clone> Inner<A> {
     fn admit(
         &self,
         domain: &str,
@@ -219,7 +219,9 @@ impl<A: ChunkAllocator> Inner<A> {
                 return Err(EnqueueError::Stopped);
             }
             let slot = self.slots.get(domain).ok_or(EnqueueError::NotConnected)?;
-            let bytes = serialized_len(&stanza, self.limits.bytes).ok_or(EnqueueError::Busy)?;
+            let stanza = stanza.compacted().map_err(|_| EnqueueError::Busy)?;
+            let bytes = charged_len(&stanza, StanzaNamespace::ComponentAccept, self.limits.bytes)
+                .ok_or(EnqueueError::Busy)?;
             let key = balancing_key(slot.balancing, domain, &stanza).ok_or(EnqueueError::Busy)?;
             let attachments = slot.attachments.lock();
             if self.stopped.load(Ordering::Acquire) {
@@ -242,7 +244,9 @@ impl<A: ChunkAllocator> Inner<A> {
         }
         result
     }
+}
 
+impl<A: ChunkAllocator> Inner<A> {
     fn select<'a>(
         &self,
         attachments: &'a [Attachment<A>],

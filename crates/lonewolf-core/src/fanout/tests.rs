@@ -3232,7 +3232,8 @@ fn a_shared_arena_stanza_is_charged_for_the_arena() -> TestResult {
     }
     let routed = RoutedStanza::from_parts_shared(stanzas, arena);
     let first = routed.first().ok_or("stanza")?;
-    let written = crate::xml_stream::serialized_len(first, usize::MAX).ok_or("unmeasurable")?;
+    let written = crate::xml_stream::serialized_len(first, StanzaNamespace::Client, usize::MAX)
+        .ok_or("unmeasurable")?;
     assert!(first.reserved_bytes() > 4 * written);
     assert_eq!(measure(first), first.reserved_bytes());
     Ok(())

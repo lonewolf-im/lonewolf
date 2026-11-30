@@ -522,7 +522,7 @@ fn closing_selected_bare_recipient_rechecks_eligibility_without_retrying_a_sibli
                         Session {
                             token,
                             alive: Arc::new(AtomicBool::new(true)),
-                            outbound,
+                            outbound: MailboxSender::new(outbound),
                             inbound: inbound.clone(),
                             priority,
                             tags: SessionTags::default(),
@@ -570,7 +570,7 @@ fn headline_prefers_success_then_busy_and_keeps_closed_sessions() -> Result<(), 
                 Session {
                     token,
                     alive: Arc::new(AtomicBool::new(true)),
-                    outbound,
+                    outbound: MailboxSender::new(outbound),
                     inbound: inbound.clone(),
                     priority: Some(0),
                     tags: SessionTags::default(),
@@ -2055,7 +2055,7 @@ fn retirement_session(
             Session {
                 token,
                 alive: Arc::new(AtomicBool::new(true)),
-                outbound,
+                outbound: MailboxSender::new(outbound),
                 inbound: inbound.clone(),
                 priority: Some(0),
                 tags: SessionTags::default(),

@@ -50,6 +50,8 @@ mod metrics;
 mod order;
 mod panic;
 mod readiness;
+#[cfg(test)]
+mod retention_fixtures;
 pub(crate) mod router;
 mod s2s;
 mod shutdown;

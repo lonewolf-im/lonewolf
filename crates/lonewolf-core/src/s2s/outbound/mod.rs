@@ -18,7 +18,7 @@ use futures_util::io::{ReadHalf, WriteHalf};
 use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::race::race;
-use lonewolf_xmpp::stanza::RoutedStanza;
+use lonewolf_xmpp::stanza::{RoutedStanza, StanzaNamespace};
 use parking_lot::Mutex as PlMutex;
 use rustls::pki_types::CertificateDer;
 use tokio::io::BufReader;
@@ -37,7 +37,7 @@ use crate::config::{TlsMode, limits::S2sLimits};
 use crate::delivery::{WorkGroup, WorkGuard, WorkHandle};
 use crate::hosts::{Hosts, peer_identity::PeerTrust};
 use crate::router::RouterHandle;
-use crate::xml_stream::serialized_len;
+use crate::xml_stream::charged_len;
 use crate::xml_stream::traffic::ObservedIo;
 
 mod bidi;
@@ -416,7 +416,17 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
         remote: &str,
         stanza: RoutedStanza<A>,
     ) -> Result<Option<Launch<A>>, RemoteError> {
-        let bytes = serialized_len(&stanza, self.inner.limits.max_queued_bytes_per_link.get());
+        let Ok(stanza) = stanza.compacted() else {
+            self.inner
+                .metrics
+                .admission_rejected(AdmissionReason::QueueFull);
+            return Err(RemoteError::Busy);
+        };
+        let bytes = charged_len(
+            &stanza,
+            StanzaNamespace::Server,
+            self.inner.limits.max_queued_bytes_per_link.get(),
+        );
         let mut state = self.inner.state.lock();
         if state.stopped {
             self.inner

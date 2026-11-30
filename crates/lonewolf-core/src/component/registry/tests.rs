@@ -14,6 +14,7 @@ use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{MessageType, Stanza, StanzaNamespace, StanzaType};
 
 use super::*;
+use crate::retention_fixtures;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Registry = ComponentRegistry<GlobalChunkAllocator>;
@@ -199,11 +200,77 @@ fn producers_preserve_their_order_through_next() -> TestResult {
 }
 
 #[test]
+fn sparse_stanzas_are_copied_before_queueing_and_charge_their_written_length() -> TestResult {
+    run(async {
+        for sparse in [
+            retention_fixtures::redundant_declarations(GlobalChunkAllocator).await?,
+            retention_fixtures::removed_delay(GlobalChunkAllocator).await?,
+        ] {
+            let mut written = Vec::new();
+            sparse
+                .resolve()?
+                .write_xml_async_as(StanzaNamespace::ComponentAccept, &mut written)
+                .await?;
+            assert!(sparse.retained_bytes() > 16 * written.len());
+            let registry = registry(ComponentBalancing::Source, 1, 4, 65536)?;
+            let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
+            registry
+                .enqueue("muc.localhost", sparse.clone())
+                .map_err(|_| "enqueue")?;
+            assert_eq!(registry.inner.snapshot().bytes, written.len() as u64);
+            let queued = link.next().await.ok_or("stanza")?;
+            assert!(queued.retained_bytes() <= sparse.retained_bytes() / 4);
+            let (mut before, mut after) = (String::new(), String::new());
+            sparse.resolve()?.write_xml(&mut before)?;
+            queued.resolve()?.write_xml(&mut after)?;
+            assert_eq!(after, before);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn tight_stanzas_are_queued_without_copying() -> TestResult {
+    run(async {
+        let registry = registry(ComponentBalancing::Source, 1, 4, 65536)?;
+        let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
+        let tight = stanza(Some("alice@source.test/r"), "muc.localhost", "0")?;
+        registry
+            .enqueue("muc.localhost", tight.clone())
+            .map_err(|_| "enqueue")?;
+        let queued = link.next().await.ok_or("stanza")?;
+        assert_eq!(queued.retained_bytes(), tight.retained_bytes());
+        Ok(())
+    })
+}
+
+#[test]
+fn dense_stanzas_charge_their_storage() -> TestResult {
+    run(async {
+        let dense = retention_fixtures::dense_elements(GlobalChunkAllocator).await?;
+        let mut written = Vec::new();
+        dense
+            .resolve()?
+            .write_xml_async_as(StanzaNamespace::ComponentAccept, &mut written)
+            .await?;
+        let registry = registry(ComponentBalancing::Source, 1, 4, written.len())?;
+        let _link = registry.attach("muc.localhost").map_err(|_| "attach")?;
+        assert_eq!(
+            registry.enqueue("muc.localhost", dense),
+            Err(EnqueueError::Busy)
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn stanza_and_byte_limits_release_reservations_when_received() -> TestResult {
     run(async {
         let source = stanza(Some("alice@source.test/r"), "muc.localhost", "0")?;
         let mut xml = String::new();
-        source.resolve()?.write_xml(&mut xml)?;
+        source
+            .resolve()?
+            .write_xml_as(StanzaNamespace::ComponentAccept, &mut xml)?;
         for (capacity, bytes) in [(1, 65536), (4, xml.len())] {
             let registry = registry(ComponentBalancing::Source, 1, capacity, bytes)?;
             let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
@@ -763,7 +830,9 @@ fn detaching_moves_fifo_and_transfers_the_full_queue_reservation() -> TestResult
     let counters = Arc::clone(&first.counters);
     let source = message(0, 0, ComponentBalancing::Source)?;
     let mut xml = String::new();
-    source.resolve()?.write_xml(&mut xml)?;
+    source
+        .resolve()?
+        .write_xml_as(StanzaNamespace::ComponentAccept, &mut xml)?;
     registry
         .reply("muc.localhost", first.id(), source)
         .map_err(|_| "first stanza")?;

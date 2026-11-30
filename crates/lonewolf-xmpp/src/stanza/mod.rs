@@ -716,6 +716,90 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         })
     }
 
+    /// Counts the stanza and every node below it.
+    pub(super) fn node_count(&self) -> Result<usize, HandleError> {
+        let mut nodes: usize = 1;
+        for child in self.children()? {
+            nodes = nodes.saturating_add(child?.size().1);
+        }
+        Ok(nodes)
+    }
+
+    fn copy_content_in<A: ChunkAllocator>(
+        &self,
+        arena: &mut Arena<A>,
+    ) -> Result<(NamespaceContext, SliceBuilder<Element>), BuildError> {
+        let namespaces = self.data.namespaces.copy_within_in(
+            self.arena,
+            NamespaceContext::default(),
+            arena,
+            NamespaceContext::default(),
+        )?;
+        let mut children = SliceBuilder::new();
+        for child in self.children()? {
+            let child = child?.clone_within_in(arena, self.data.namespaces, namespaces)?;
+            children.push(child, arena)?;
+        }
+        Ok((namespaces, children))
+    }
+
+    /// Copies the stanza into `arena` without storage that its serialized form omits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Access`] for an unresolved handle or
+    /// [`BuildError::Allocation`] if allocation fails.
+    pub fn compact_in<A: ChunkAllocator>(
+        &self,
+        arena: &mut Arena<A>,
+    ) -> Result<Stanza, BuildError> {
+        let header = self.copy_header_in(arena)?;
+        let attributes = AttributesBuilder::copy_from(self.data.attributes, self.arena, arena)?;
+        let (namespaces, children) = self.copy_content_in(arena)?;
+        StanzaBuilder {
+            arena,
+            header,
+            namespaces,
+            attributes,
+            children,
+        }
+        .build_validated()
+    }
+
+    /// Counts the bytes of [`Self::write_xml_as`] and stops once the count passes `limit`.
+    ///
+    /// Returns `limit + 1` for a longer stanza.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::Access`] for an unresolved handle.
+    pub fn written_len_as(
+        &self,
+        namespace: StanzaNamespace,
+        limit: usize,
+    ) -> Result<usize, WriteError> {
+        struct Counter {
+            len: usize,
+            limit: usize,
+        }
+        impl fmt::Write for Counter {
+            fn write_str(&mut self, value: &str) -> fmt::Result {
+                self.len = self
+                    .len
+                    .checked_add(value.len())
+                    .filter(|len| *len <= self.limit)
+                    .ok_or(fmt::Error)?;
+                Ok(())
+            }
+        }
+        let mut counter = Counter { len: 0, limit };
+        match self.write_xml_as(namespace, &mut counter) {
+            Ok(()) => Ok(counter.len),
+            Err(WriteError::Output(_)) => Ok(limit.saturating_add(1)),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Builds the reply of [`Stanza::error_reply_described_in`] in `arena`.
     ///
     /// Copies only the addresses, ID, language, payload and the namespace
@@ -758,17 +842,7 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
                 .map(|lang| arena.try_alloc_str(lang))
                 .transpose()?,
         };
-        let namespaces = self.data.namespaces.copy_within_in(
-            self.arena,
-            NamespaceContext::default(),
-            arena,
-            NamespaceContext::default(),
-        )?;
-        let mut children = SliceBuilder::new();
-        for child in self.children()? {
-            let child = child?.clone_within_in(arena, self.data.namespaces, namespaces)?;
-            children.push(child, arena)?;
-        }
+        let (namespaces, children) = self.copy_content_in(arena)?;
         let error = error::error_element_with_class_in(
             header.namespace,
             condition,

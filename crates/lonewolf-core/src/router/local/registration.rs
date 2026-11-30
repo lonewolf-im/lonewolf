@@ -5,9 +5,9 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::mem;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use async_channel::{Receiver, TrySendError, WeakSender};
+use async_channel::{Receiver, Sender, TrySendError, WeakSender};
 use futures_channel::oneshot;
 use futures_util::future::Shared;
 use lonewolf_extension::delivery::{SessionId, SessionTag, TagChange};
@@ -65,7 +65,7 @@ pub(super) struct Links<A: ChunkAllocator> {
     pub(super) retired: Retirement<A>,
     pub(super) inbound: Receiver<MailboxEntry<A>>,
     pub(super) blocked: Receiver<()>,
-    pub(super) mailbox: WeakSender<MailboxEntry<A>>,
+    pub(super) mailbox: WeakMailboxSender<A>,
     pub(super) shard: usize,
     pub(super) router: LocalRouterHandle<A>,
 }
@@ -206,16 +206,109 @@ pub(crate) struct StoredRelease<A: ChunkAllocator> {
     pub(crate) sequence: OfflineSequence,
 }
 
+/// Bounds the retained storage that one resource's queued stanzas keep alive.
+const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+pub(crate) struct MailboxCharge(Option<(Arc<AtomicUsize>, usize)>);
+
+impl Drop for MailboxCharge {
+    fn drop(&mut self) {
+        if let Some((used, bytes)) = self.0.take() {
+            used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) struct MailboxEntry<A: ChunkAllocator> {
     pub(crate) stanza: RoutedStanza<A>,
     pub(crate) release: Option<StoredRelease<A>>,
+    pub(crate) charge: MailboxCharge,
 }
 
 impl<A: ChunkAllocator> MailboxEntry<A> {
     pub(crate) fn new(stanza: RoutedStanza<A>) -> Self {
+        Self::with_release(stanza, None)
+    }
+
+    pub(crate) fn with_release(stanza: RoutedStanza<A>, release: Option<StoredRelease<A>>) -> Self {
         Self {
             stanza,
-            release: None,
+            release,
+            charge: MailboxCharge::default(),
+        }
+    }
+}
+
+/// Rejects an entry as full when the queued stanzas retain too much storage.
+pub(super) struct MailboxSender<A: ChunkAllocator> {
+    channel: Sender<MailboxEntry<A>>,
+    used: Arc<AtomicUsize>,
+}
+
+pub(super) struct WeakMailboxSender<A: ChunkAllocator> {
+    channel: WeakSender<MailboxEntry<A>>,
+    used: Arc<AtomicUsize>,
+}
+
+impl<A: ChunkAllocator> MailboxSender<A> {
+    pub(super) fn new(channel: Sender<MailboxEntry<A>>) -> Self {
+        Self {
+            channel,
+            used: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(super) fn try_send(
+        &self,
+        mut entry: MailboxEntry<A>,
+    ) -> Result<(), TrySendError<MailboxEntry<A>>> {
+        let bytes = entry.stanza.retained_excess();
+        if bytes > 0 {
+            let reserved = self
+                .used
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    (used == 0 || used.saturating_add(bytes) <= RESOURCE_QUEUE_BYTES)
+                        .then_some(used + bytes)
+                });
+            if reserved.is_err() {
+                return Err(TrySendError::Full(entry));
+            }
+            entry.charge = MailboxCharge(Some((Arc::clone(&self.used), bytes)));
+        }
+        self.channel.try_send(entry)
+    }
+
+    pub(super) fn close(&self) -> bool {
+        self.channel.close()
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.channel.is_closed()
+    }
+
+    pub(super) fn downgrade(&self) -> WeakMailboxSender<A> {
+        WeakMailboxSender {
+            channel: self.channel.downgrade(),
+            used: Arc::clone(&self.used),
+        }
+    }
+}
+
+impl<A: ChunkAllocator> WeakMailboxSender<A> {
+    pub(super) fn upgrade(&self) -> Option<MailboxSender<A>> {
+        Some(MailboxSender {
+            channel: self.channel.upgrade()?,
+            used: Arc::clone(&self.used),
+        })
+    }
+}
+
+impl<A: ChunkAllocator> Clone for WeakMailboxSender<A> {
+    fn clone(&self) -> Self {
+        Self {
+            channel: self.channel.clone(),
+            used: Arc::clone(&self.used),
         }
     }
 }
@@ -246,7 +339,7 @@ pub(crate) struct SessionHandle<A: ChunkAllocator> {
     retired: Retirement<A>,
     pub(super) router: LocalRouterHandle<A>,
     pub(super) liveness: SessionLiveness,
-    pub(super) mailbox: WeakSender<MailboxEntry<A>>,
+    pub(super) mailbox: WeakMailboxSender<A>,
 }
 
 impl<A: ChunkAllocator + Clone> Clone for SessionHandle<A> {

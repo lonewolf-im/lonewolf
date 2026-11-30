@@ -59,12 +59,21 @@ fn serialized_len_stops_counting_past_the_limit() -> TestResult {
             return Err("missing stanza".into());
         };
         let stanza = RoutedStanza::from_parsed(parsed);
-        let full = serialized_len(&stanza, usize::MAX).ok_or("length")?;
+        let full = serialized_len(&stanza, StanzaNamespace::Client, usize::MAX).ok_or("length")?;
         assert!(full > 500);
-        assert_eq!(serialized_len(&stanza, full), Some(full));
-        assert_eq!(serialized_len(&stanza, full - 1), Some(full));
-        assert_eq!(serialized_len(&stanza, 10), Some(11));
-        assert_eq!(serialized_len(&stanza, 0), Some(1));
+        assert_eq!(
+            serialized_len(&stanza, StanzaNamespace::Client, full),
+            Some(full)
+        );
+        assert_eq!(
+            serialized_len(&stanza, StanzaNamespace::Client, full - 1),
+            Some(full)
+        );
+        assert_eq!(
+            serialized_len(&stanza, StanzaNamespace::Client, 10),
+            Some(11)
+        );
+        assert_eq!(serialized_len(&stanza, StanzaNamespace::Client, 0), Some(1));
         Ok(())
     })
 }

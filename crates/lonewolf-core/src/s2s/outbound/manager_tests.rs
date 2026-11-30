@@ -20,8 +20,11 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::*;
 use crate::config::{Config, S2sRouteEndpoint};
+use crate::retention_fixtures;
 use crate::router::{Router, RouterError, local::LocalRouter};
 use crate::s2s::stream::response_header_xml;
+use crate::test_allocator::ReservedBytes;
+use crate::xml_stream::serialized_len;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Manager = RemoteRouter<GlobalChunkAllocator>;
@@ -117,6 +120,123 @@ pub(super) fn render(metrics: &Arc<S2sMetrics>) -> TestResult<String> {
 }
 
 #[test]
+fn sparse_stanzas_are_copied_before_queueing_and_charge_their_written_length() -> TestResult {
+    run(async {
+        for sparse in [
+            retention_fixtures::redundant_declarations(GlobalChunkAllocator).await?,
+            retention_fixtures::removed_delay(GlobalChunkAllocator).await?,
+        ] {
+            let written =
+                serialized_len(&sparse, StanzaNamespace::Server, usize::MAX).ok_or("length")?;
+            assert!(sparse.retained_bytes() > 16 * written);
+            let manager = manager(S2sLimits::default())?;
+            let task = manager
+                .admit("localhost", "remote.test", sparse.clone())
+                .map_err(|error| format!("{error:?}"))?
+                .ok_or("launch")?;
+            assert_eq!(task.queue.counters.bytes.load(Ordering::Relaxed), written);
+            let queued = task.queue.receiver.recv().await?.into_stanza();
+            assert!(queued.retained_bytes() <= sparse.retained_bytes() / 4);
+            let (mut before, mut after) = (String::new(), String::new());
+            sparse.resolve()?.write_xml(&mut before)?;
+            queued.resolve()?.write_xml(&mut after)?;
+            assert_eq!(after, before);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn tight_stanzas_are_queued_without_copying() -> TestResult {
+    run(async {
+        let allocator = Arc::new(ReservedBytes::default());
+        let manager = manager_with_allocator(S2sLimits::default(), allocator.clone())?;
+        let tight = stanza_in(
+            "<message from='alice@localhost/desk' to='bob@remote.test/phone'><body>payload</body></message>",
+            allocator.clone(),
+        )
+        .await?;
+        let before = allocator.allocations();
+        let task = manager
+            .admit("localhost", "remote.test", tight.clone())
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("launch")?;
+        assert_eq!(allocator.allocations(), before);
+        let queued = task.queue.receiver.recv().await?.into_stanza();
+        assert_eq!(queued.retained_bytes(), tight.retained_bytes());
+        Ok(())
+    })
+}
+
+#[test]
+fn dense_stanzas_are_not_copied_and_charge_their_storage() -> TestResult {
+    run(async {
+        let allocator = Arc::new(ReservedBytes::default());
+        let dense = retention_fixtures::dense_elements(allocator.clone()).await?;
+        let written =
+            serialized_len(&dense, StanzaNamespace::Server, usize::MAX).ok_or("length")?;
+        assert!(dense.retained_bytes() > 8 * written);
+        let manager = manager_with_allocator(S2sLimits::default(), allocator.clone())?;
+        let before = allocator.allocations();
+        let task = manager
+            .admit("localhost", "remote.test", dense.clone())
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("launch")?;
+        assert_eq!(allocator.allocations(), before);
+        assert!(task.queue.counters.bytes.load(Ordering::Relaxed) > written);
+        let limits = S2sLimits {
+            max_queued_bytes_per_link: NonZeroUsize::new(written).ok_or("bytes")?,
+            ..Default::default()
+        };
+        let manager = manager_with_allocator(limits, allocator)?;
+        assert!(matches!(
+            manager.admit("localhost", "remote.test", dense),
+            Err(RemoteError::Busy)
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn charged_length_equals_the_server_form_the_link_writes_for_rescoped_stanzas() -> TestResult {
+    run(async {
+        let xml = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='m'><body>payload</body><x xmlns='urn:test:x'><y/></x><z xmlns='jabber:server'/></message>";
+        let mut parser = XmppParser::new(
+            xml.as_bytes(),
+            ParserConfig {
+                max_stanza_bytes: NonZeroUsize::new(65536).ok_or("size")?,
+                arena: ArenaConfig::default(),
+            },
+            GlobalChunkAllocator,
+        );
+        assert!(matches!(
+            parser.next_event().await?,
+            Some(StreamEvent::StreamStart { .. })
+        ));
+        let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
+            return Err("expected stanza".into());
+        };
+        let (stanza, mut arena) = parsed.into_parts();
+        let stanza = stanza.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
+        let routed = RoutedStanza::from_parts(stanza, arena);
+        let mut written = Vec::new();
+        routed
+            .resolve()?
+            .write_xml_async_as(StanzaNamespace::Server, &mut written)
+            .await?;
+        assert_eq!(
+            serialized_len(&routed, StanzaNamespace::Server, usize::MAX),
+            Some(written.len())
+        );
+        assert_eq!(
+            serialized_len(&routed, StanzaNamespace::Client, usize::MAX),
+            Some(written.len())
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn count_and_byte_refusals_release_only_their_own_reservations() -> TestResult {
     run(async {
         let mut limits = S2sLimits {
@@ -125,7 +245,7 @@ fn count_and_byte_refusals_release_only_their_own_reservations() -> TestResult {
         };
         let manager = manager(limits.clone())?;
         let message = message().await?;
-        let bytes = serialized_len(&message, usize::MAX).ok_or("size")?;
+        let bytes = charged_len(&message, StanzaNamespace::Server, usize::MAX).ok_or("size")?;
         let task = manager
             .admit("localhost", "remote.test", message.clone())
             .map_err(|error| format!("{error:?}"))?

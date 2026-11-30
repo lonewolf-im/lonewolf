@@ -2,7 +2,7 @@
 
 use lonewolf_util::arena::{ChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::StreamEvent;
-use lonewolf_xmpp::stanza::{NodeRef, RoutedStanza, STREAM_NAMESPACE};
+use lonewolf_xmpp::stanza::{NodeRef, RoutedStanza, STREAM_NAMESPACE, StanzaNamespace};
 use lonewolf_xmpp::stream::{STREAM_ERROR_NAMESPACE, StreamError, StreamErrorCondition};
 
 pub(crate) mod limiter;
@@ -13,31 +13,24 @@ pub(crate) mod writer;
 
 pub(crate) const STREAM_FOOTER: &str = "</stream:stream>";
 
-/// Stops counting once the length exceeds `limit` and returns `limit + 1`.
+/// Counts the bytes a stream in `namespace` writes and stops once the count passes `limit`.
+///
+/// Returns `limit + 1` for a longer stanza.
 pub(crate) fn serialized_len<A: ChunkAllocator>(
     stanza: &RoutedStanza<A>,
+    namespace: StanzaNamespace,
     limit: usize,
 ) -> Option<usize> {
-    struct Counter {
-        len: usize,
-        limit: usize,
-    }
-    impl std::fmt::Write for Counter {
-        fn write_str(&mut self, value: &str) -> std::fmt::Result {
-            self.len = self
-                .len
-                .checked_add(value.len())
-                .filter(|len| *len <= self.limit)
-                .ok_or(std::fmt::Error)?;
-            Ok(())
-        }
-    }
-    let mut counter = Counter { len: 0, limit };
-    match stanza.resolve().ok()?.write_xml(&mut counter) {
-        Ok(()) => Some(counter.len),
-        Err(lonewolf_xmpp::stanza::WriteError::Output(_)) => Some(limit.saturating_add(1)),
-        Err(_) => None,
-    }
+    stanza.resolve().ok()?.written_len_as(namespace, limit).ok()
+}
+
+/// Returns the bytes a queue charges: the written length or, if larger, the stanza's retained storage share.
+pub(crate) fn charged_len<A: ChunkAllocator>(
+    stanza: &RoutedStanza<A>,
+    namespace: StanzaNamespace,
+    limit: usize,
+) -> Option<usize> {
+    serialized_len(stanza, namespace, limit).map(|len| len.max(stanza.retained_excess()))
 }
 
 pub(crate) fn version_components(version: &str) -> Option<(&str, &str)> {

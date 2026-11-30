@@ -21,9 +21,9 @@ use super::AvailabilityChange;
 #[cfg(test)]
 use super::registration::SessionHandle;
 use super::registration::{
-    DirectedWithdrawal, Links, MailboxEntry, PresenceChange, Registration, ResourceMatch,
-    RetireCause, Retired, SessionLiveness, SharedDirectedWithdrawal, StoredRelease, Withdrawal,
-    take_queued,
+    DirectedWithdrawal, Links, MailboxEntry, MailboxSender, PresenceChange, Registration,
+    ResourceMatch, RetireCause, Retired, SessionLiveness, SharedDirectedWithdrawal, StoredRelease,
+    Withdrawal, take_queued,
 };
 use super::shards::LocalRouterHandle;
 #[cfg(test)]
@@ -117,7 +117,7 @@ impl<A: ChunkAllocator> RetiredPresence<A> {
 pub(super) struct Session<A: ChunkAllocator> {
     token: u64,
     alive: Arc<AtomicBool>,
-    outbound: Sender<MailboxEntry<A>>,
+    outbound: MailboxSender<A>,
     inbound: Receiver<MailboxEntry<A>>,
     pub(super) priority: Option<i8>,
     tags: SessionTags,
@@ -697,6 +697,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         let (retired, retired_reply) = oneshot::channel();
         let (wake, blocked) = async_channel::bounded(1);
         let alive = Arc::new(AtomicBool::new(true));
+        let outbound = MailboxSender::new(outbound);
         let mailbox = outbound.downgrade();
         sessions.insert(
             resource.clone(),
@@ -1025,10 +1026,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             } else if session.alive.load(Ordering::Acquire) {
                 session
                     .outbound
-                    .try_send(MailboxEntry {
-                        stanza: stanza.clone(),
-                        release: release.take(),
-                    })
+                    .try_send(MailboxEntry::with_release(stanza.clone(), release.take()))
                     .map(|()| Some(Admitted::One(SessionId::new(session.token))))
                     .map_err(|error| {
                         let closed = error.is_closed();
@@ -1809,7 +1807,7 @@ fn enqueue_bare_message<A: ChunkAllocator>(
 ) -> Result<Admitted, RouterError> {
     match recipient
         .outbound
-        .try_send(MailboxEntry { stanza, release })
+        .try_send(MailboxEntry::with_release(stanza, release))
     {
         Err(TrySendError::Closed(_)) if !sessions.values().any(Session::accepts_bare_message) => {
             Err(RouterError::Offline)

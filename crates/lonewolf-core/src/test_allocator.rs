@@ -50,11 +50,15 @@ pub(crate) fn allocations_during(operation: impl FnOnce()) -> usize {
 }
 
 #[derive(Default)]
-pub(crate) struct ReservedBytes(AtomicUsize);
+pub(crate) struct ReservedBytes(AtomicUsize, AtomicUsize);
 
 impl ReservedBytes {
     pub(crate) fn live(&self) -> usize {
         self.0.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn allocations(&self) -> usize {
+        self.1.load(Ordering::SeqCst)
     }
 }
 
@@ -63,6 +67,7 @@ unsafe impl ChunkAllocator for ReservedBytes {
     fn allocate(&self, layout: std::alloc::Layout) -> Result<Chunk, AllocationError> {
         let chunk = GlobalChunkAllocator.allocate(layout)?;
         self.0.fetch_add(chunk.capacity(), Ordering::SeqCst);
+        self.1.fetch_add(1, Ordering::SeqCst);
         Ok(chunk)
     }
 

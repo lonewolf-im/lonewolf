@@ -461,6 +461,7 @@ fn delivered_release_waits_for_the_covering_flush() -> TestResult {
             .await
             .map_err(|_| "invalid stored message")?;
         outbox.push(Output::Delivered(MailboxEntry {
+            charge: Default::default(),
             stanza: stanza.clone(),
             release: Some(StoredRelease {
                 handler: handler.clone(),
@@ -473,6 +474,7 @@ fn delivered_release_waits_for_the_covering_flush() -> TestResult {
         assert_eq!(fixture.count().await?, 1);
         outbox.writer.fail_flush = false;
         outbox.push(Output::Delivered(MailboxEntry {
+            charge: Default::default(),
             stanza,
             release: Some(StoredRelease { handler, sequence }),
         }));
@@ -544,6 +546,7 @@ fn live_release_waiting_for_a_writer_cannot_delete_a_recreated_accounts_message(
             .await
             .map_err(|_| "invalid stored message")?;
         outbox.push(Output::Delivered(MailboxEntry {
+            charge: Default::default(),
             stanza,
             release: Some(StoredRelease {
                 handler: Arc::new(Offline::new(Default::default())),
@@ -600,6 +603,7 @@ fn repeated_live_flushes_coalesce_into_one_worker_and_release_each_sequence() ->
                 .await
                 .map_err(|_| "invalid stored message")?;
             outbox.push(Output::Delivered(MailboxEntry {
+                charge: Default::default(),
                 stanza,
                 release: Some(StoredRelease {
                     handler: handler.clone(),

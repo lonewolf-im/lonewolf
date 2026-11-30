@@ -17,8 +17,8 @@ use crate::parser::{
 };
 use crate::stanza::{
     BuildError, CLIENT_NAMESPACE, COMPONENT_ACCEPT_NAMESPACE, Element, ElementRef,
-    MAX_ELEMENT_DEPTH, MAX_ELEMENT_NODES, MessageType, NodeRef, Stanza, StanzaErrorCondition,
-    StanzaNamespace, StanzaRejection, StanzaType, XML_NAMESPACE,
+    MAX_ELEMENT_DEPTH, MAX_ELEMENT_NODES, MessageType, NodeRef, RoutedStanza, Stanza,
+    StanzaErrorCondition, StanzaNamespace, StanzaRejection, StanzaType, XML_NAMESPACE,
 };
 use compio_io::compat::AsyncReadStream;
 use futures_executor::block_on;
@@ -3780,6 +3780,73 @@ fn inherited_space_obeys_wire_attribute_and_arena_limits() -> TestResult {
                 limit: MAX_STREAM_HEADER_BYTES
             })
         ));
+        Ok(())
+    })
+}
+
+#[test]
+fn compacted_stanzas_serialize_like_their_sources() -> TestResult {
+    block_on(async {
+        for input in [
+            "<message type='chat' id='m1' xml:lang='es' xmlns:x='urn:attr' x:flag='yes'><body>hello</body><x:extra a='1'/></message>",
+            "<message id='m2' type='future-type' from='a@b/c' to='d@e'><query xmlns='urn:q' xmlns:a='urn:a'><x/><y xmlns:a='urn:a'/><w xmlns:a='urn:b'/></query><p xmlns='urn:p'/></message>",
+            "<iq type='set' id='i1' xmlns:p='urn:payload' p:note='n'><p:query xmlns:q='urn:unused'><p:item/></p:query></iq>",
+            "<presence type='subscribe' id='p1'><status>hi</status></presence>",
+            "<presence/>",
+        ] {
+            let input = format!("{OPEN}{input}");
+            let mut parser = XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator);
+            open(&mut parser).await?;
+            let (original, source) = stanza(&mut parser).await?.into_parts();
+            let mut expected = String::new();
+            original.resolve(&source)?.write_xml(&mut expected)?;
+            let mut destination = Arena::try_new(Default::default())?;
+            let copy = original.resolve(&source)?.compact_in(&mut destination)?;
+            let mut actual = String::new();
+            copy.resolve(&destination)?.write_xml(&mut actual)?;
+            assert_eq!(actual, expected);
+            let view = copy.resolve(&destination)?;
+            let original_view = original.resolve(&source)?;
+            assert_eq!(view.lang()?, original_view.lang()?);
+            assert_eq!(view.stanza_type(), original_view.stanza_type());
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn routed_stanzas_are_compacted_only_when_their_arena_is_much_larger_than_a_copy() -> TestResult {
+    block_on(async {
+        let padding = "r".repeat(1000);
+        let redundant = format!("<y xmlns:a='urn:test:{padding}'/>").repeat(40);
+        let sparse = format!(
+            "<message type='chat' id='m'><query xmlns='urn:q' xmlns:a='urn:test:{padding}'>{redundant}</query></message>"
+        );
+        let dense = format!(
+            "<message type='chat' id='m'><x xmlns='urn:t'>{}</x></message>",
+            "<a/>".repeat(2000)
+        );
+        let tight = "<message type='chat' id='m'><body>hello</body></message>".to_owned();
+        let mut results = Vec::new();
+        for input in [sparse, dense, tight] {
+            let input = format!("{OPEN}{input}");
+            let mut parser =
+                XmppParser::new(input.as_bytes(), config(1 << 16)?, GlobalChunkAllocator);
+            open(&mut parser).await?;
+            let (stanza, arena) = stanza(&mut parser).await?.into_parts();
+            let routed = RoutedStanza::from_parts(stanza, arena);
+            let before = routed.retained_bytes();
+            let mut original = String::new();
+            routed.resolve()?.write_xml(&mut original)?;
+            let compacted = routed.clone().compacted()?;
+            let mut copied = String::new();
+            compacted.resolve()?.write_xml(&mut copied)?;
+            assert_eq!(copied, original);
+            results.push((before, compacted.retained_bytes()));
+        }
+        assert!(results[0].1 <= results[0].0 / 4, "{results:?}");
+        assert_eq!(results[1].1, results[1].0, "{results:?}");
+        assert_eq!(results[2].1, results[2].0, "{results:?}");
         Ok(())
     })
 }

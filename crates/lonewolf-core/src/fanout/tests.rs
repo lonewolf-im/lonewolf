@@ -1108,8 +1108,8 @@ fn unmetered_sources_are_capped_per_lane_and_slots_return_after_delivery() -> Te
         }
         assert_eq!(fixture.metrics().drops(DropReason::UnmeteredLimit), 0);
         fixture
-            .sample("lonewolf_router_service_lane_queued_sources_unmetered{lane=\"0\"} 65536")?;
-        fixture.sample("lonewolf_router_service_lane_queued_sources_unmetered_limit 65536")?;
+            .sample("lonewolf_router_service_lane_queued_unmetered_sources{lane=\"0\"} 65536")?;
+        fixture.sample("lonewolf_router_service_lane_queued_unmetered_sources_limit 65536")?;
         let dropped = Arc::new(AtomicBool::new(false));
         fan_out.submit_unmetered(
             LANE_0,
@@ -1128,7 +1128,7 @@ fn unmetered_sources_are_capped_per_lane_and_slots_return_after_delivery() -> Te
         for _ in 0..=UNMETERED_SOURCES_PER_LANE {
             assert!(poll!(consumers[0].as_mut()).is_pending());
         }
-        fixture.sample("lonewolf_router_service_lane_queued_sources_unmetered{lane=\"0\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_queued_unmetered_sources{lane=\"0\"} 0")?;
         fan_out.submit_unmetered(LANE_0, Box::new(Items(VecDeque::new())));
         assert_eq!(fixture.metrics().drops(DropReason::UnmeteredLimit), 1);
         fixture.router.shutdown().await?;

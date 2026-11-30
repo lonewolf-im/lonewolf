@@ -276,7 +276,7 @@ impl RouterCollector {
         }
         {
             let mut family = encoder.encode_descriptor(
-                "router_service_lane_queued_sources_unmetered",
+                "router_service_lane_queued_unmetered_sources",
                 "Unmetered sources queued on a service delivery lane, by worker index.",
                 None,
                 MetricType::Gauge,
@@ -291,7 +291,7 @@ impl RouterCollector {
         }
         ConstGauge::new(u64::from(UNMETERED_SOURCES_PER_LANE)).encode(
             encoder.encode_descriptor(
-                "router_service_lane_queued_sources_unmetered_limit",
+                "router_service_lane_queued_unmetered_sources_limit",
                 "Unmetered sources one service delivery lane accepts before dropping new ones.",
                 None,
                 MetricType::Gauge,
@@ -491,9 +491,9 @@ mod tests {
             "lonewolf_router_service_undeliverable_total{cause=\"gone\"} 1",
             "lonewolf_router_service_undeliverable_total{cause=\"unroutable\"} 0",
             "lonewolf_router_service_stanzas_failed_total 1",
-            "lonewolf_router_service_lane_queued_sources_unmetered{lane=\"0\"} 0",
-            "lonewolf_router_service_lane_queued_sources_unmetered{lane=\"1\"} 3",
-            "lonewolf_router_service_lane_queued_sources_unmetered_limit 65536",
+            "lonewolf_router_service_lane_queued_unmetered_sources{lane=\"0\"} 0",
+            "lonewolf_router_service_lane_queued_unmetered_sources{lane=\"1\"} 3",
+            "lonewolf_router_service_lane_queued_unmetered_sources_limit 65536",
             "lonewolf_router_service_sources_dropped_total{reason=\"unmetered_limit\"} 0",
             "lonewolf_router_service_sources_dropped_total{reason=\"weight\"} 0",
             "lonewolf_router_service_sources_dropped_total{reason=\"over_yield\"} 2",
@@ -545,8 +545,8 @@ mod tests {
             "lonewolf_router_service_undeliverable_total{cause=\"gone\"} 0",
             "lonewolf_router_service_undeliverable_total{cause=\"unroutable\"} 0",
             "lonewolf_router_service_stanzas_failed_total 0",
-            "# TYPE lonewolf_router_service_lane_queued_sources_unmetered gauge",
-            "lonewolf_router_service_lane_queued_sources_unmetered_limit 65536",
+            "# TYPE lonewolf_router_service_lane_queued_unmetered_sources gauge",
+            "lonewolf_router_service_lane_queued_unmetered_sources_limit 65536",
             "lonewolf_router_service_sources_dropped_total{reason=\"unmetered_limit\"} 0",
             "lonewolf_router_service_sources_dropped_total{reason=\"weight\"} 0",
             "lonewolf_router_service_sources_dropped_total{reason=\"over_yield\"} 0",

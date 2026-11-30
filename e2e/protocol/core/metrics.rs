@@ -81,8 +81,8 @@ const SERVICE_FAMILIES: [&str; 16] = [
     "lonewolf_router_service_undeliverable_total{cause=\"gone\"} 0",
     "lonewolf_router_service_undeliverable_total{cause=\"unroutable\"} 0",
     "lonewolf_router_service_stanzas_failed_total 0",
-    "# TYPE lonewolf_router_service_lane_queued_sources_unmetered gauge",
-    "lonewolf_router_service_lane_queued_sources_unmetered_limit 65536",
+    "# TYPE lonewolf_router_service_lane_queued_unmetered_sources gauge",
+    "lonewolf_router_service_lane_queued_unmetered_sources_limit 65536",
     "lonewolf_router_service_sources_dropped_total{reason=\"unmetered_limit\"} 0",
     "lonewolf_router_service_sources_dropped_total{reason=\"weight\"} 0",
     "lonewolf_router_service_sources_dropped_total{reason=\"over_yield\"} 0",
@@ -128,7 +128,7 @@ fn service_lane_queue_drains_after_a_broadcast() -> TestResult {
     };
     let queued = "lonewolf_router_service_lane_queued_stanzas{lane=";
     suite.wait_for_metrics(queued, drained(queued))?;
-    let unmetered = "lonewolf_router_service_lane_queued_sources_unmetered{lane=";
+    let unmetered = "lonewolf_router_service_lane_queued_unmetered_sources{lane=";
     let body = suite.wait_for_metrics(unmetered, drained(unmetered))?;
     for sample in SERVICE_FAMILIES[1..].iter().copied() {
         assert!(body.lines().any(|line| line == sample), "{body}");

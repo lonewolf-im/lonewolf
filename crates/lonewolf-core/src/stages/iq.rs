@@ -172,7 +172,7 @@ pub(crate) fn result_reply<A: ChunkAllocator>(
 }
 
 pub(crate) fn error_reply_omitting_payload<A: ChunkAllocator>(
-    request: &StanzaRef<'_, Arena<A>>,
+    request: &StanzaRef<'_, impl ArenaRead>,
     sender: JidRef<'_>,
     condition: StanzaErrorCondition,
     text: StanzaErrorText,

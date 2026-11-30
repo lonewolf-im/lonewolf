@@ -193,6 +193,76 @@ impl NamespaceContext {
         Ok(result)
     }
 
+    /// Copies the bindings that the writer emits for an element nested in `parent`.
+    ///
+    /// `source_parent` is the source context of that parent and `parent` its copy.
+    /// Shadowed bindings and bindings that `parent` already resolves identically are skipped.
+    pub(super) fn copy_within_in<A: ChunkAllocator>(
+        self,
+        source: &impl ArenaRead,
+        source_parent: Self,
+        arena: &mut Arena<A>,
+        parent: Self,
+    ) -> Result<Self, BuildError> {
+        let Some(head) = self.0 else {
+            return Ok(Self::default());
+        };
+        let parent_head = source_parent
+            .0
+            .map(|handle| source.get(handle).map(std::ptr::from_ref))
+            .transpose()?;
+        if parent_head == Some(std::ptr::from_ref(source.get(head)?)) {
+            return Ok(parent);
+        }
+        let mut own = SmallVec::<[Handle<Binding>; 8]>::new();
+        let mut current = self;
+        let mut extends_parent = parent_head.is_none();
+        while let Some(handle) = current.0 {
+            let binding = source.get(handle)?;
+            if parent_head == Some(std::ptr::from_ref(binding)) {
+                extends_parent = true;
+                break;
+            }
+            own.push(handle);
+            current = binding.parent;
+        }
+        let base = if extends_parent {
+            parent
+        } else {
+            Self::default()
+        };
+        let mut kept = SmallVec::<[Handle<Binding>; 8]>::new();
+        for (index, handle) in own.iter().enumerate() {
+            let binding = source.get(*handle)?;
+            let prefix = source.get(binding.prefix)?;
+            let shadowed = own[..index].iter().try_fold(false, |shadowed, nearer| {
+                let nearer = source.get(source.get(*nearer)?.prefix)?;
+                Ok::<_, HandleError>(shadowed || nearer == prefix)
+            })?;
+            if shadowed {
+                continue;
+            }
+            let namespace = source.get(binding.namespace)?;
+            let inherited = match base.binding(prefix, arena)? {
+                Some(inherited) => arena.get(inherited.namespace)? == namespace,
+                None => false,
+            };
+            if !inherited {
+                kept.push(*handle);
+            }
+        }
+        let mut result = base;
+        for handle in kept.into_iter().rev() {
+            let binding = source.get(handle)?;
+            result.bind(
+                source.get(binding.prefix)?,
+                source.get(binding.namespace)?,
+                arena,
+            )?;
+        }
+        Ok(result)
+    }
+
     fn copy_in<A: ChunkAllocator>(
         self,
         source: &impl ArenaRead,

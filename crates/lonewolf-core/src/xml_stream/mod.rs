@@ -13,17 +13,31 @@ pub(crate) mod writer;
 
 pub(crate) const STREAM_FOOTER: &str = "</stream:stream>";
 
-pub(crate) fn serialized_len<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> Option<usize> {
-    struct Counter(usize);
+/// Stops counting once the length exceeds `limit` and returns `limit + 1`.
+pub(crate) fn serialized_len<A: ChunkAllocator>(
+    stanza: &RoutedStanza<A>,
+    limit: usize,
+) -> Option<usize> {
+    struct Counter {
+        len: usize,
+        limit: usize,
+    }
     impl std::fmt::Write for Counter {
         fn write_str(&mut self, value: &str) -> std::fmt::Result {
-            self.0 = self.0.checked_add(value.len()).ok_or(std::fmt::Error)?;
+            self.len = self
+                .len
+                .checked_add(value.len())
+                .filter(|len| *len <= self.limit)
+                .ok_or(std::fmt::Error)?;
             Ok(())
         }
     }
-    let mut counter = Counter(0);
-    stanza.resolve().ok()?.write_xml(&mut counter).ok()?;
-    Some(counter.0)
+    let mut counter = Counter { len: 0, limit };
+    match stanza.resolve().ok()?.write_xml(&mut counter) {
+        Ok(()) => Some(counter.len),
+        Err(lonewolf_xmpp::stanza::WriteError::Output(_)) => Some(limit.saturating_add(1)),
+        Err(_) => None,
+    }
 }
 
 pub(crate) fn version_components(version: &str) -> Option<(&str, &str)> {

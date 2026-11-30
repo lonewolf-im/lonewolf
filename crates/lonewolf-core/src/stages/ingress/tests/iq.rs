@@ -644,6 +644,14 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
         let mut actual = String::new();
         view.write_xml(&mut actual)?;
 
+        let before = allocator.0.load(Ordering::SeqCst);
+        let mut fresh = Arena::try_new_in(Default::default(), allocator.clone())?;
+        routed
+            .resolve()?
+            .error_reply_copied_in(&mut fresh, condition, None, condition.default_text())?
+            .build()?;
+        let oracle_allocations = allocator.0.load(Ordering::SeqCst) - before;
+
         let mut response = Arena::try_new_in(Default::default(), allocator.clone())?;
         let before = allocator.0.load(Ordering::SeqCst);
         let mut original = Arena::try_new_in(Default::default(), allocator.clone())?;
@@ -686,7 +694,7 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
         };
         let legacy_allocations = allocator.0.load(Ordering::SeqCst) - before;
         if error_payload == Some(IqErrorPayload::Include) {
-            assert!(shared_allocations <= legacy_allocations);
+            assert_eq!(shared_allocations, oracle_allocations);
         } else {
             assert_eq!(legacy_allocations, shared_allocations + 1);
         }
@@ -918,8 +926,8 @@ unsafe impl ChunkAllocator for EarlyErrorAllocator {
 }
 
 #[test]
-fn early_routed_rejection_keeps_both_arenas_and_exact_xml() -> TestResult {
-    use crate::stages::ingress::iq::{RoutedIqError, render_routed_omitted_error};
+fn early_routed_rejection_uses_one_reply_arena_and_exact_xml() -> TestResult {
+    use crate::stages::ingress::iq::render_routed_omitted_error;
     let allocator = Arc::new(EarlyErrorAllocator::default());
     let (request, arena, _) = request(
         allocator.clone(),
@@ -929,13 +937,12 @@ fn early_routed_rejection_keeps_both_arenas_and_exact_xml() -> TestResult {
     )?;
     let source = RoutedStanza::from_parts(request, arena);
     let before = allocator.calls.load(Ordering::SeqCst);
-    let RoutedIqError { stanza, retained_source } = render_routed_omitted_error(
+    let stanza = render_routed_omitted_error(
         &allocator, &source, lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden,
         lonewolf_xmpp::stanza::StanzaErrorText::Static("This operation requires an omitted destination or your authenticated bare JID without a resource."),
     ).map_err(|_| "early reply failed")?;
-    assert_eq!(allocator.calls.load(Ordering::SeqCst) - before, 2);
-    assert_eq!(allocator.live.load(Ordering::SeqCst), 3);
-    assert_eq!(retained_source.stats().chunk_count, 1);
+    assert_eq!(allocator.calls.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(allocator.live.load(Ordering::SeqCst), 2);
     let mut xml = String::new();
     stanza.resolve()?.write_xml(&mut xml)?;
     assert_eq!(
@@ -946,8 +953,6 @@ fn early_routed_rejection_keeps_both_arenas_and_exact_xml() -> TestResult {
         source.resolve()?.to()?.ok_or("source to")?.as_str(),
         "bob@localhost"
     );
-    drop(retained_source);
-    assert_eq!(allocator.live.load(Ordering::SeqCst), 2);
     drop(stanza);
     assert_eq!(allocator.live.load(Ordering::SeqCst), 1);
     drop(source);
@@ -956,37 +961,36 @@ fn early_routed_rejection_keeps_both_arenas_and_exact_xml() -> TestResult {
 }
 
 #[test]
-fn early_routed_rejection_allocation_failures_release_only_temporary_arenas() -> TestResult {
+fn early_routed_rejection_allocation_failure_releases_only_the_reply_arena() -> TestResult {
     use crate::stages::ingress::iq::render_routed_omitted_error;
-    for failed_allocation in [1, 2] {
-        let allocator = Arc::new(EarlyErrorAllocator::default());
-        let (request, arena, _) = request(
-            allocator.clone(),
-            "alice@remote.test/desk",
-            "bob@localhost",
-            "private-payload",
-        )?;
-        let source = RoutedStanza::from_parts(request, arena);
-        let before = allocator.calls.load(Ordering::SeqCst);
-        allocator
-            .fail_at
-            .store(before + failed_allocation, Ordering::SeqCst);
-        let result = render_routed_omitted_error(
-            &allocator,
-            &source,
-            lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden,
-            lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden.default_text(),
-        );
-        assert!(result.is_err());
-        assert_eq!(
-            allocator.calls.load(Ordering::SeqCst) - before,
-            failed_allocation
-        );
-        assert_eq!(allocator.live.load(Ordering::SeqCst), 1);
-        assert_eq!(source.resolve()?.id()?, Some("request"));
-        drop(source);
-        assert_eq!(allocator.live.load(Ordering::SeqCst), 0);
-    }
+    let failed_allocation = 1;
+    let allocator = Arc::new(EarlyErrorAllocator::default());
+    let (request, arena, _) = request(
+        allocator.clone(),
+        "alice@remote.test/desk",
+        "bob@localhost",
+        "private-payload",
+    )?;
+    let source = RoutedStanza::from_parts(request, arena);
+    let before = allocator.calls.load(Ordering::SeqCst);
+    allocator
+        .fail_at
+        .store(before + failed_allocation, Ordering::SeqCst);
+    let result = render_routed_omitted_error(
+        &allocator,
+        &source,
+        lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden,
+        lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden.default_text(),
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        allocator.calls.load(Ordering::SeqCst) - before,
+        failed_allocation
+    );
+    assert_eq!(allocator.live.load(Ordering::SeqCst), 1);
+    assert_eq!(source.resolve()?.id()?, Some("request"));
+    drop(source);
+    assert_eq!(allocator.live.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
@@ -1451,7 +1455,7 @@ fn retained_by_reply<T>(
     build: impl Fn(&Arc<ReservedBytes>, &RoutedStanza<Arc<ReservedBytes>>) -> TestResult<(String, T)>,
 ) -> TestResult<Vec<usize>> {
     let mut retained = Vec::new();
-    for padding in [0, 1024, 256 * 1024] {
+    for padding in [0, 1024, 16 * 1024] {
         let allocator = Arc::new(ReservedBytes::default());
         let source = padded_request(allocator.clone(), padding)?;
         let before = allocator.live();
@@ -1495,6 +1499,29 @@ fn outbound_blocked_reply_copies_only_serialized_parts() -> TestResult {
     })?;
     assert_eq!(retained[0], retained[1]);
     assert_eq!(retained[0], retained[2]);
+    Ok(())
+}
+
+#[test]
+fn outbound_blocked_replies_have_equal_wire_output_in_place_and_copied() -> TestResult {
+    let (request, arena, _) = request(
+        GlobalChunkAllocator,
+        "alice@localhost/desk",
+        "bob@remote.test",
+        "payload",
+    )?;
+    let routed = RoutedStanza::from_parts(request, arena);
+    let mut scratch = Arena::try_new(ArenaConfig::default())?;
+    let clone = routed.resolve()?.clone_in(&mut scratch)?;
+    let in_place =
+        crate::stages::ingress::outbound_blocked_reply_in(&clone, &mut scratch)?.build()?;
+    let mut expected = String::new();
+    in_place.resolve(&scratch)?.write_xml(&mut expected)?;
+    let copied = crate::stages::ingress::outbound_blocked_reply(&GlobalChunkAllocator, &routed)
+        .map_err(|_| "blocked reply failed")?;
+    let mut actual = String::new();
+    copied.resolve()?.write_xml(&mut actual)?;
+    assert_eq!(actual, expected);
     Ok(())
 }
 

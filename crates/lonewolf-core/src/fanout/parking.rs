@@ -141,7 +141,7 @@ pub(super) enum Front {
 /// The larger of the written length and the arena the stanza keeps alive, which other stanzas may share.
 /// A stanza that cannot be measured is charged the entry limit, so it cannot slip past the byte bounds.
 pub(super) fn measure<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> usize {
-    serialized_len(stanza)
+    serialized_len(stanza, usize::MAX)
         .unwrap_or(PARKED_BYTES)
         .max(stanza.reserved_bytes())
 }

@@ -553,18 +553,8 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         ) {
             return Ok(());
         }
-        let mut arena = Arena::try_new_in(Default::default(), self.local.allocator())
-            .map_err(|_| RouterError::Unavailable)?;
-        let reply = view
-            .error_reply_copied_in(&mut arena, condition, None, text)
-            .map_err(|_| RouterError::Unavailable)?
-            .bare_to()
-            .build()
-            .map_err(|_| RouterError::Unavailable)?;
-        match self
-            .route_presence_error(RoutedStanza::from_parts(reply, arena))
-            .await
-        {
+        let reply = presence_error_reply(&view, self.local.allocator(), condition, text)?;
+        match self.route_presence_error(reply).await {
             Err(error @ (RouterError::Stopped | RouterError::Unavailable)) => Err(error),
             _ => Ok(()),
         }
@@ -1724,6 +1714,23 @@ fn presence_peers<'a>(
 
 fn bare_jid_domain(jid: &str) -> &str {
     jid.split_once('@').map_or(jid, |(_, domain)| domain)
+}
+
+fn presence_error_reply<A: ChunkAllocator + Clone>(
+    source: &StanzaRef<'_, impl ArenaRead>,
+    allocator: A,
+    condition: StanzaErrorCondition,
+    text: StanzaErrorText,
+) -> Result<RoutedStanza<A>, RouterError> {
+    let mut arena =
+        Arena::try_new_in(Default::default(), allocator).map_err(|_| RouterError::Unavailable)?;
+    let reply = source
+        .error_reply_copied_in(&mut arena, condition, None, text)
+        .map_err(|_| RouterError::Unavailable)?
+        .bare_to()
+        .build()
+        .map_err(|_| RouterError::Unavailable)?;
+    Ok(RoutedStanza::from_parts(reply, arena))
 }
 
 #[cfg(test)]

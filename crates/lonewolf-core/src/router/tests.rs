@@ -16,10 +16,12 @@ use crate::config::{ComponentLimits, ComponentsConfig, Config};
 use crate::delivery::RouterDelivery;
 use crate::hosts::Hosts;
 use crate::router::local::{LocalRouter, RetireCause};
+use crate::router::presence_error_reply;
 use crate::router::{
     Admitted, DeliveryScope, Destination, Registration, RoutedStanza, Router, RouterError,
     ServiceRoute, StoredRelease,
 };
+use crate::test_allocator::ReservedBytes;
 use compio::runtime::Runtime;
 use compio::time::timeout;
 use lonewolf_extension::ExtensionFuture;
@@ -31,11 +33,12 @@ use lonewolf_storage::RedbStorage;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::offline::OfflineSequence;
 use lonewolf_storage::roster::RosterJid;
-use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_util::core_dispatcher::CoreDispatcher;
 use lonewolf_util::pool::{PoolConfig, PooledChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
+use lonewolf_xmpp::stanza::StanzaErrorCondition;
 use lonewolf_xmpp::stanza::{
     Element, IqType, PresenceType, Stanza, StanzaKind, StanzaNamespace, StanzaType,
 };
@@ -265,6 +268,36 @@ fn component_bounce_answers_each_subscription_type_when_not_connected() -> TestR
         }
         drop(desk);
         fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn presence_error_reply_copies_only_serialized_parts() -> TestResult {
+    run_test(async {
+        let mut retained = Vec::new();
+        for padding in [0, 1024] {
+            let allocator = Arc::new(ReservedBytes::default());
+            let attribute = format!(" xmlns:x='urn:test:pad' x:pad='{}'", "q".repeat(padding));
+            let source = parse_stanza_in(
+                &format!("<presence from='alice@localhost/desk' to='room@muc.localhost' type='subscribe' id='s'{attribute}><status>hello</status></presence>"),
+                allocator.clone(),
+            )
+            .await?;
+            let before = allocator.live();
+            let reply = presence_error_reply(
+                &source.resolve()?,
+                allocator.clone(),
+                StanzaErrorCondition::RemoteServerTimeout,
+                StanzaErrorCondition::RemoteServerTimeout.default_text(),
+            )?;
+            retained.push(allocator.live() - before);
+            let mut xml = String::new();
+            reply.resolve()?.write_xml(&mut xml)?;
+            assert!(xml.contains("hello"), "{xml}");
+            assert!(!xml.contains("qqqq"), "{xml}");
+        }
+        assert_eq!(retained[0], retained[1]);
         Ok(())
     })
 }
@@ -1538,6 +1571,13 @@ fn account(value: &str) -> Result<AccountKey, Box<dyn Error>> {
 }
 
 async fn parse_stanza(xml: &str) -> Result<RoutedStanza<GlobalChunkAllocator>, Box<dyn Error>> {
+    parse_stanza_in(xml, GlobalChunkAllocator).await
+}
+
+async fn parse_stanza_in<A: ChunkAllocator + Clone>(
+    xml: &str,
+    allocator: A,
+) -> Result<RoutedStanza<A>, Box<dyn Error>> {
     let xml = format!(
         "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client' version='1.0'>{xml}"
     );
@@ -1547,7 +1587,7 @@ async fn parse_stanza(xml: &str) -> Result<RoutedStanza<GlobalChunkAllocator>, B
             max_stanza_bytes: STANZA_BYTES,
             arena: ArenaConfig::default(),
         },
-        GlobalChunkAllocator,
+        allocator,
     );
     assert!(matches!(
         parser.next_event().await?,

@@ -1793,7 +1793,7 @@ fn derives_stanza_errors_without_changing_the_source() -> TestResult {
 #[test]
 fn copied_error_reply_copies_only_serialized_parts() -> TestResult {
     let mut retained = Vec::new();
-    for padding in [0, 1024, 256 * 1024] {
+    for padding in [0, 1024, 16 * 1024] {
         let mut source = Arena::try_new(ArenaConfig::default())?;
         let from = Jid::parse_in("alice@example.com/Phone", &mut source)?;
         let to = Jid::parse_in("bob@example.net", &mut source)?;

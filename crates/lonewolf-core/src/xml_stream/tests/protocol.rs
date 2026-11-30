@@ -42,6 +42,34 @@ fn peer_error_classifier_ignores_text_and_requires_exact_root_namespace() -> Tes
 }
 
 #[test]
+fn serialized_len_stops_counting_past_the_limit() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let body = "x".repeat(500);
+        let xml = format!("{HEADER}<message type='chat' id='m'><body>{body}</body></message>");
+        let mut input = parser(xml.as_bytes());
+        input
+            .next_event()
+            .await
+            .map_err(|outcome| format!("{outcome:?}"))?;
+        let Some(lonewolf_xmpp::parser::StreamEvent::Stanza(parsed)) = input
+            .next_event()
+            .await
+            .map_err(|outcome| format!("{outcome:?}"))?
+        else {
+            return Err("missing stanza".into());
+        };
+        let stanza = RoutedStanza::from_parsed(parsed);
+        let full = serialized_len(&stanza, usize::MAX).ok_or("length")?;
+        assert!(full > 500);
+        assert_eq!(serialized_len(&stanza, full), Some(full));
+        assert_eq!(serialized_len(&stanza, full - 1), Some(full));
+        assert_eq!(serialized_len(&stanza, 10), Some(11));
+        assert_eq!(serialized_len(&stanza, 0), Some(1));
+        Ok(())
+    })
+}
+
+#[test]
 fn attributes_escape_reserved_characters_and_preserve_whitespace() {
     let mut output = String::new();
     escape_attribute(&mut output, "a&<'\"\n\r\t>");

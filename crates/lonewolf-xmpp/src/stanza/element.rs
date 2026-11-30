@@ -438,6 +438,41 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         self.to_builder_with_namespaces(arena, copies)?.build()
     }
 
+    /// Copies the element without bindings that the writer would not emit under `parent`.
+    pub(super) fn clone_within_in<A: ChunkAllocator>(
+        &self,
+        arena: &mut Arena<A>,
+        source_parent: NamespaceContext,
+        parent: NamespaceContext,
+    ) -> Result<Element, BuildError> {
+        let namespaces =
+            self.data
+                .namespaces
+                .copy_within_in(self.arena, source_parent, arena, parent)?;
+        let name = Name::new(self.name, self.namespace, false, arena)?;
+        let attributes = AttributesBuilder::copy_from(self.data.attributes, self.arena, arena)?;
+        let mut children = SliceBuilder::new();
+        for node in self.children()? {
+            let node = match node? {
+                NodeRef::Element(element) => Node::Element(element.clone_within_in(
+                    arena,
+                    self.data.namespaces,
+                    namespaces,
+                )?),
+                NodeRef::Text(text) => Node::Text(arena.try_alloc_str(text)?),
+            };
+            children.push(node, arena)?;
+        }
+        ElementBuilder {
+            arena,
+            name,
+            namespaces,
+            attributes,
+            children,
+        }
+        .build()
+    }
+
     fn to_builder_with_namespaces<'b, A: ChunkAllocator>(
         &self,
         arena: &'b mut Arena<A>,

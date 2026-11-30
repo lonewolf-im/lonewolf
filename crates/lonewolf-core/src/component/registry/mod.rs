@@ -219,7 +219,7 @@ impl<A: ChunkAllocator> Inner<A> {
                 return Err(EnqueueError::Stopped);
             }
             let slot = self.slots.get(domain).ok_or(EnqueueError::NotConnected)?;
-            let bytes = serialized_len(&stanza).ok_or(EnqueueError::Busy)?;
+            let bytes = serialized_len(&stanza, self.limits.bytes).ok_or(EnqueueError::Busy)?;
             let key = balancing_key(slot.balancing, domain, &stanza).ok_or(EnqueueError::Busy)?;
             let attachments = slot.attachments.lock();
             if self.stopped.load(Ordering::Acquire) {

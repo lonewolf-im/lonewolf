@@ -19,6 +19,7 @@ use crate::component::registry::ComponentRegistry;
 use crate::config::ComponentsConfig;
 use crate::delivery::WorkGroup;
 use crate::router::{Router, local::LocalRouter};
+use crate::test_allocator::ReservedBytes;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const DOMAIN: &str = "muc.localhost";
@@ -89,6 +90,10 @@ async fn stanza<A: ChunkAllocator + Clone>(
     let xml = format!(
         "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'><{name}{kind} id='{id}' from='alice@localhost/desk' to='room@muc.localhost/member'>{payload}{error}</{name}>"
     );
+    parse(&xml, allocator).await
+}
+
+async fn parse<A: ChunkAllocator + Clone>(xml: &str, allocator: A) -> TestResult<RoutedStanza<A>> {
     let mut parser = XmppParser::new(
         xml.as_bytes(),
         ParserConfig {
@@ -105,6 +110,31 @@ async fn stanza<A: ChunkAllocator + Clone>(
         Some(StreamEvent::Stanza(stanza)) => Ok(RoutedStanza::from_parsed(stanza)),
         _ => Err("missing stanza".into()),
     }
+}
+
+#[test]
+fn replies_copy_only_serialized_parts() -> TestResult {
+    run(async {
+        let mut retained = Vec::new();
+        for padding in [0, 1024] {
+            let allocator = Arc::new(ReservedBytes::default());
+            let attribute = format!(" xmlns:x='urn:test:pad' x:pad='{}'", "q".repeat(padding));
+            let source = parse(
+                &format!("<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'><message type='chat' id='m' from='alice@localhost/desk' to='room@muc.localhost'{attribute}><body>keep payload</body></message>"),
+                allocator.clone(),
+            )
+            .await?;
+            let before = allocator.live();
+            let (_, reply) = reply(&source, allocator.clone()).ok_or("reply")?;
+            retained.push(allocator.live() - before);
+            let mut xml = String::new();
+            reply.resolve()?.write_xml(&mut xml)?;
+            assert!(xml.contains("keep payload"), "{xml}");
+            assert!(!xml.contains("qqqq"), "{xml}");
+        }
+        assert_eq!(retained[0], retained[1]);
+        Ok(())
+    })
 }
 
 async fn chat(id: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {

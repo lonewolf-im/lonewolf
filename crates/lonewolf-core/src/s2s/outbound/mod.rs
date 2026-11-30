@@ -416,7 +416,7 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
         remote: &str,
         stanza: RoutedStanza<A>,
     ) -> Result<Option<Launch<A>>, RemoteError> {
-        let bytes = serialized_len(&stanza);
+        let bytes = serialized_len(&stanza, self.inner.limits.max_queued_bytes_per_link.get());
         let mut state = self.inner.state.lock();
         if state.stopped {
             self.inner

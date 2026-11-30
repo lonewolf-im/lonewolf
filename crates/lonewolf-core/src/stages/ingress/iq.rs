@@ -1478,6 +1478,7 @@ fn include_error_reply<A: ChunkAllocator + Clone>(
     text: StanzaErrorText,
 ) -> Result<AnswerStanzas<A>, ReplyError> {
     match sender {
+        // The session's own parse arena is reused because its reply is written before the session reads another stanza.
         Some(sender) => {
             let stanza = request
                 .error_reply_described_in(&mut arena, condition, None, text)?
@@ -1499,20 +1500,13 @@ fn include_error_reply<A: ChunkAllocator + Clone>(
     }
 }
 
-pub(crate) struct RoutedIqError<A: ChunkAllocator> {
-    pub(crate) stanza: RoutedStanza<A>,
-    pub(crate) retained_source: Arena<A>,
-}
-
 pub(crate) fn render_routed_omitted_error<A: ChunkAllocator + Clone>(
     allocator: &A,
     source: &RoutedStanza<A>,
     condition: StanzaErrorCondition,
     text: StanzaErrorText,
-) -> Result<RoutedIqError<A>, ReplyError> {
-    let mut original = Arena::try_new_in(Default::default(), allocator.clone())?;
-    let request = source.resolve()?.clone_in(&mut original)?;
-    let view = request.resolve(&original)?;
+) -> Result<RoutedStanza<A>, ReplyError> {
+    let view = source.resolve()?;
     let mut response = Arena::try_new_in(Default::default(), allocator.clone())?;
     let stanza = error_reply_omitting_payload(
         &view,
@@ -1521,8 +1515,5 @@ pub(crate) fn render_routed_omitted_error<A: ChunkAllocator + Clone>(
         text,
         &mut response,
     )?;
-    Ok(RoutedIqError {
-        stanza: RoutedStanza::from_parts(stanza, response),
-        retained_source: original,
-    })
+    Ok(RoutedStanza::from_parts(stanza, response))
 }

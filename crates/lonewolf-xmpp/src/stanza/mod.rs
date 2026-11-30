@@ -476,7 +476,11 @@ impl Stanza {
         let mut header = arena.get(self.data)?.header;
         header.stanza_type = error_reply_type(header.stanza_type)?;
         header.original_message_type = None;
-        let children = arena.get(self.data)?.children;
+        let StanzaData {
+            children,
+            namespaces,
+            ..
+        } = *arena.get(self.data)?;
         let error = error::error_element_with_class_in(
             header.namespace,
             condition,
@@ -489,7 +493,7 @@ impl Stanza {
         StanzaBuilder {
             arena,
             header,
-            namespaces: NamespaceContext::default(),
+            namespaces,
             attributes: AttributesBuilder::new(),
             children: SliceBuilder::from_slice(children),
         }
@@ -714,8 +718,8 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
 
     /// Builds the reply of [`Stanza::error_reply_described_in`] in `arena`.
     ///
-    /// Copies only the addresses, ID, language and payload that the reply
-    /// serializes, so `arena` retains no other source data.
+    /// Copies only the addresses, ID, language, payload and the namespace
+    /// declarations that the reply writes, so the source attributes are not retained.
     pub fn error_reply_copied_in<'b, A: ChunkAllocator>(
         &self,
         arena: &'b mut Arena<A>,
@@ -754,10 +758,16 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
                 .map(|lang| arena.try_alloc_str(lang))
                 .transpose()?,
         };
-        let mut copies = NamespaceCopies::default();
+        let namespaces = self.data.namespaces.copy_within_in(
+            self.arena,
+            NamespaceContext::default(),
+            arena,
+            NamespaceContext::default(),
+        )?;
         let mut children = SliceBuilder::new();
         for child in self.children()? {
-            children.push(child?.clone_with_namespaces(arena, &mut copies)?, arena)?;
+            let child = child?.clone_within_in(arena, self.data.namespaces, namespaces)?;
+            children.push(child, arena)?;
         }
         let error = error::error_element_with_class_in(
             header.namespace,
@@ -770,7 +780,7 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         StanzaBuilder {
             arena,
             header,
-            namespaces: NamespaceContext::default(),
+            namespaces,
             attributes: AttributesBuilder::new(),
             children,
         }

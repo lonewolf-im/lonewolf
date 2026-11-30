@@ -2334,6 +2334,72 @@ fn copied_error_replies_serialize_like_in_place_replies() -> TestResult {
     })
 }
 
+async fn copied_reply_for(
+    stanza_xml: &str,
+) -> TestResult<(String, String, lonewolf_util::arena::ArenaStats)> {
+    let input = format!("{OPEN}{stanza_xml}");
+    let mut parser = XmppParser::new(input.as_bytes(), config(1 << 16)?, GlobalChunkAllocator);
+    open(&mut parser).await?;
+    let (original, mut source) = stanza(&mut parser).await?.into_parts();
+    let condition = StanzaErrorCondition::ServiceUnavailable;
+    let mut destination = Arena::try_new(Default::default())?;
+    let copied = original
+        .resolve(&source)?
+        .error_reply_copied_in(&mut destination, condition, None, condition.default_text())?
+        .build()?;
+    let mut copied_xml = String::new();
+    copied.resolve(&destination)?.write_xml(&mut copied_xml)?;
+    let in_place = original
+        .error_reply_described_in(&mut source, condition, None, condition.default_text())?
+        .build()?;
+    let mut in_place_xml = String::new();
+    in_place.resolve(&source)?.write_xml(&mut in_place_xml)?;
+    Ok((copied_xml, in_place_xml, destination.stats()))
+}
+
+#[test]
+fn error_replies_declare_inherited_namespaces_once() -> TestResult {
+    block_on(async {
+        let declarations: String = (0..20)
+            .map(|index| format!(" xmlns:p{index}='urn:test:{index}:{}'", "d".repeat(100)))
+            .collect();
+        let children = "<item xmlns='urn:test:item'/>".repeat(40);
+        let request = format!("<message type='chat' id='m'{declarations}>{children}</message>");
+        let (copied, in_place, _) = copied_reply_for(&request).await?;
+        assert_eq!(copied, in_place);
+        assert!(copied.len() < request.len() + 600, "{}", copied.len());
+        assert_eq!(copied.matches("xmlns:p0=").count(), 1);
+        assert_eq!(copied.matches("<item").count(), 40);
+        Ok(())
+    })
+}
+
+#[test]
+fn copied_error_replies_skip_redundant_namespace_declarations() -> TestResult {
+    block_on(async {
+        let padding = "r".repeat(1000);
+        let mut retained = Vec::new();
+        for count in [1, 20] {
+            let payload = format!("<y xmlns:a='urn:test:{padding}'/>").repeat(count);
+            let nested = format!(
+                "<message type='chat' id='m'><query xmlns='urn:q' xmlns:a='urn:test:{padding}'>{payload}</query></message>"
+            );
+            let stanza_level = format!(
+                "<message type='chat' id='m' xmlns:a='urn:test:{padding}'>{}</message>",
+                format!("<y xmlns:a='urn:test:{padding}'/>").repeat(count)
+            );
+            let (nested, _, nested_stats) = copied_reply_for(&nested).await?;
+            let (stanza_level, _, stanza_stats) = copied_reply_for(&stanza_level).await?;
+            assert_eq!(nested.matches(&padding).count(), 1);
+            assert_eq!(stanza_level.matches(&padding).count(), 1);
+            retained.push((nested_stats.used_bytes, stanza_stats.used_bytes));
+        }
+        assert!(retained[1].0 - retained[0].0 < 19 * 256, "{retained:?}");
+        assert!(retained[1].1 - retained[0].1 < 19 * 256, "{retained:?}");
+        Ok(())
+    })
+}
+
 #[test]
 fn original_message_type_survives_copying_and_is_cleared_for_new_types() -> TestResult {
     block_on(async {

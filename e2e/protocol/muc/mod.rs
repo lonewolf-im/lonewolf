@@ -269,7 +269,7 @@ fn presence_and_non_requests_to_the_service_are_ignored() -> TestResult {
 #[test]
 fn component_senders_get_service_unavailable_and_their_presence_is_ignored() -> TestResult {
     let mut suite = C2sSuite::with_components(&format!(
-        "{COMPONENT}\n[hosts.localhost]\nextensions=['disco', 'muc']"
+        "{COMPONENT}\n[hosts.localhost]\nextensions=['disco', 'ping', 'muc']"
     ))?;
     let mut component =
         ComponentClient::authenticated(&suite, "muc.localhost", "component-test-secret-0001")?;

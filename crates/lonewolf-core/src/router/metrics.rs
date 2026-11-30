@@ -3,9 +3,10 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crossbeam_utils::CachePadded;
+use lonewolf_extension::service::Undeliverable;
 use lonewolf_metrics::PerWorker;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::{DescriptorEncoder, EncodeLabelSet, EncodeMetric};
@@ -13,6 +14,7 @@ use prometheus_client::metrics::{MetricType, counter::ConstCounter, gauge::Const
 use prometheus_client::registry::Unit;
 
 use super::{DetachedWork, MAX_DETACHED};
+use crate::fanout::{LANE_BUDGET_STANZAS, UNMETERED_SOURCES_PER_LANE};
 use crate::order::Order;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -80,9 +82,131 @@ impl RouterMetrics {
     }
 }
 
+const UNDELIVERABLE_CAUSES: [Undeliverable; 3] = [
+    Undeliverable::Overflow,
+    Undeliverable::Gone,
+    Undeliverable::Unroutable,
+];
+
+fn cause_index(cause: Undeliverable) -> usize {
+    match cause {
+        Undeliverable::Overflow => 0,
+        Undeliverable::Gone => 1,
+        Undeliverable::Unroutable => 2,
+    }
+}
+
+fn cause_label(cause: Undeliverable) -> &'static str {
+    match cause {
+        Undeliverable::Overflow => "overflow",
+        Undeliverable::Gone => "gone",
+        Undeliverable::Unroutable => "unroutable",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DropReason {
+    UnmeteredLimit,
+    Weight,
+    OverYield,
+    Panic,
+    UnknownLane,
+}
+
+impl DropReason {
+    const ALL: [Self; 5] = [
+        Self::UnmeteredLimit,
+        Self::Weight,
+        Self::OverYield,
+        Self::Panic,
+        Self::UnknownLane,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::UnmeteredLimit => "unmetered_limit",
+            Self::Weight => "weight",
+            Self::OverYield => "over_yield",
+            Self::Panic => "panic",
+            Self::UnknownLane => "unknown_lane",
+        }
+    }
+}
+
+/// The per-lane slots count both the stanzas queued and those reserved for submission.
+pub(crate) struct ServiceMetrics {
+    queued: Box<[CachePadded<AtomicU32>]>,
+    unmetered: Box<[CachePadded<AtomicU32>]>,
+    dropped: PerWorker<[AtomicU64; DropReason::ALL.len()]>,
+    refused: PerWorker<AtomicU64>,
+    undeliverable: PerWorker<[AtomicU64; UNDELIVERABLE_CAUSES.len()]>,
+    failed: PerWorker<AtomicU64>,
+}
+
+impl ServiceMetrics {
+    pub(crate) fn new(workers: NonZeroUsize) -> Self {
+        Self {
+            queued: (0..workers.get())
+                .map(|_| CachePadded::new(AtomicU32::new(0)))
+                .collect(),
+            unmetered: (0..workers.get())
+                .map(|_| CachePadded::new(AtomicU32::new(0)))
+                .collect(),
+            dropped: PerWorker::new(workers),
+            refused: PerWorker::new(workers),
+            undeliverable: PerWorker::new(workers),
+            failed: PerWorker::new(workers),
+        }
+    }
+
+    pub(crate) fn lane(&self, lane: usize) -> Option<&AtomicU32> {
+        self.queued.get(lane).map(|slot| &**slot)
+    }
+
+    pub(crate) fn unmetered_lane(&self, lane: usize) -> Option<&AtomicU32> {
+        self.unmetered.get(lane).map(|slot| &**slot)
+    }
+
+    pub(crate) fn dropped(&self, reason: DropReason) {
+        self.dropped.current()[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn drops(&self, reason: DropReason) -> u64 {
+        self.dropped
+            .sum(|slot| slot[reason as usize].load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn refused(&self) {
+        self.refused.current().fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn undeliverable(&self, cause: Undeliverable) {
+        self.undeliverable.current()[cause_index(cause)].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn failed(&self) {
+        self.failed.current().fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn refusals(&self) -> u64 {
+        self.refused.sum(|slot| slot.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn undeliverables(&self, cause: Undeliverable) -> u64 {
+        self.undeliverable
+            .sum(|slot| slot[cause_index(cause)].load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn failures(&self) -> u64 {
+        self.failed.sum(|slot| slot.load(Ordering::Relaxed))
+    }
+}
+
 pub(in crate::router) struct RouterCollector {
     metrics: Arc<RouterMetrics>,
     detached: DetachedWork,
+    service_tasks: DetachedWork,
+    service: Option<Arc<ServiceMetrics>>,
     order: Arc<Order>,
 }
 
@@ -90,11 +214,15 @@ impl RouterCollector {
     pub(in crate::router) fn new(
         metrics: Arc<RouterMetrics>,
         detached: DetachedWork,
+        service_tasks: DetachedWork,
+        service: Option<Arc<ServiceMetrics>>,
         order: Arc<Order>,
     ) -> Self {
         Self {
             metrics,
             detached,
+            service_tasks,
+            service,
             order,
         }
     }
@@ -111,6 +239,127 @@ impl fmt::Debug for RouterCollector {
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct MessageLabels {
     outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct LaneLabels {
+    lane: usize,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct ReasonLabels {
+    reason: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct CauseLabels {
+    cause: &'static str,
+}
+
+impl RouterCollector {
+    fn encode_service(&self, encoder: &mut DescriptorEncoder) -> Result<(), fmt::Error> {
+        let service = self.service.as_deref();
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_service_lane_queued_stanzas",
+                "Stanzas reserved or queued on a service delivery lane, by worker index.",
+                None,
+                MetricType::Gauge,
+            )?;
+            for (lane, slot) in service
+                .iter()
+                .flat_map(|service| service.queued.iter().enumerate())
+            {
+                ConstGauge::new(u64::from(slot.load(Ordering::Relaxed)))
+                    .encode(family.encode_family(&LaneLabels { lane })?)?;
+            }
+        }
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_service_lane_queued_unmetered_sources",
+                "Unmetered sources queued on a service delivery lane, by worker index.",
+                None,
+                MetricType::Gauge,
+            )?;
+            for (lane, slot) in service
+                .iter()
+                .flat_map(|service| service.unmetered.iter().enumerate())
+            {
+                ConstGauge::new(u64::from(slot.load(Ordering::Relaxed)))
+                    .encode(family.encode_family(&LaneLabels { lane })?)?;
+            }
+        }
+        ConstGauge::new(u64::from(UNMETERED_SOURCES_PER_LANE)).encode(
+            encoder.encode_descriptor(
+                "router_service_lane_queued_unmetered_sources_limit",
+                "Unmetered sources one service delivery lane accepts before dropping new ones.",
+                None,
+                MetricType::Gauge,
+            )?,
+        )?;
+        ConstGauge::new(u64::from(LANE_BUDGET_STANZAS)).encode(encoder.encode_descriptor(
+            "router_service_lane_queued_stanzas_limit",
+            "Stanzas one service delivery lane accepts before refusing reservations.",
+            None,
+            MetricType::Gauge,
+        )?)?;
+        ConstCounter::new(service.map_or(0, ServiceMetrics::refusals)).encode(
+            encoder.encode_descriptor(
+                "router_service_lane_reservations_refused",
+                "Service lane reservations refused for lack of budget.",
+                None,
+                MetricType::Counter,
+            )?,
+        )?;
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_service_undeliverable",
+                "Service stanzas that could not be delivered, by cause.",
+                None,
+                MetricType::Counter,
+            )?;
+            for cause in UNDELIVERABLE_CAUSES {
+                let count = service.map_or(0, |service| service.undeliverables(cause));
+                ConstCounter::new(count).encode(family.encode_family(&CauseLabels {
+                    cause: cause_label(cause),
+                })?)?;
+            }
+        }
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_service_sources_dropped",
+                "Service stanza sources dropped as a whole, by reason.",
+                None,
+                MetricType::Counter,
+            )?;
+            for reason in DropReason::ALL {
+                let count = service.map_or(0, |service| service.drops(reason));
+                ConstCounter::new(count).encode(family.encode_family(&ReasonLabels {
+                    reason: reason.label(),
+                })?)?;
+            }
+        }
+        ConstCounter::new(service.map_or(0, ServiceMetrics::failures)).encode(
+            encoder.encode_descriptor(
+                "router_service_stanzas_failed",
+                "Service stanzas dropped after an internal failure.",
+                None,
+                MetricType::Counter,
+            )?,
+        )?;
+        ConstGauge::new(self.service_tasks.active() as u64).encode(encoder.encode_descriptor(
+            "router_service_tasks",
+            "Service tasks currently running.",
+            None,
+            MetricType::Gauge,
+        )?)?;
+        ConstGauge::new(self.service_tasks.limit() as u64).encode(encoder.encode_descriptor(
+            "router_service_tasks_limit",
+            "Service tasks allowed before new tasks are refused.",
+            None,
+            MetricType::Gauge,
+        )?)
+    }
 }
 
 impl Collector for RouterCollector {
@@ -148,6 +397,7 @@ impl Collector for RouterCollector {
             None,
             MetricType::Gauge,
         )?)?;
+        self.encode_service(&mut encoder)?;
         self.order
             .wait_duration()
             .encode(encoder.encode_descriptor(
@@ -170,6 +420,7 @@ mod tests {
     use prometheus_client::encoding::text::encode;
     use prometheus_client::registry::Registry;
 
+    use super::super::MAX_SERVICE_TASKS;
     use super::*;
 
     #[test]
@@ -183,13 +434,44 @@ mod tests {
         metrics.publish_sessions(3, 1);
         let detached = DetachedWork::default();
         let guard = detached.try_start().ok_or("available detached slot")?;
+        let service_tasks = DetachedWork::with_limit(8);
+        let task = service_tasks
+            .try_start()
+            .ok_or("available service task slot")?;
+        let service = Arc::new(ServiceMetrics::new(NonZeroUsize::MIN.saturating_add(1)));
+        service
+            .lane(0)
+            .ok_or("lane 0")?
+            .fetch_add(5, Ordering::Relaxed);
+        service
+            .lane(1)
+            .ok_or("lane 1")?
+            .fetch_add(7, Ordering::Relaxed);
+        service.refused();
+        service.undeliverable(Undeliverable::Overflow);
+        service.undeliverable(Undeliverable::Overflow);
+        service.undeliverable(Undeliverable::Gone);
+        service.failed();
+        service.dropped(DropReason::Panic);
+        service.dropped(DropReason::OverYield);
+        service.dropped(DropReason::OverYield);
+        service
+            .unmetered_lane(1)
+            .ok_or("lane 1")?
+            .fetch_add(3, Ordering::Relaxed);
         let order = Order::new();
         order.wait_duration().observe(0.002);
         order.hold_duration().observe(0.003);
         let mut registry = Registry::default();
         registry
             .sub_registry_with_prefix("lonewolf")
-            .register_collector(Box::new(RouterCollector::new(metrics, detached, order)));
+            .register_collector(Box::new(RouterCollector::new(
+                metrics,
+                detached,
+                service_tasks,
+                Some(service),
+                order,
+            )));
         let mut output = String::new();
         encode(&mut output, &registry)?;
         for sample in [
@@ -201,6 +483,24 @@ mod tests {
             "lonewolf_router_messages_total{outcome=\"failed\"} 1",
             "lonewolf_router_detached_tasks 1",
             "lonewolf_router_detached_tasks_limit 4096",
+            "lonewolf_router_service_lane_queued_stanzas{lane=\"0\"} 5",
+            "lonewolf_router_service_lane_queued_stanzas{lane=\"1\"} 7",
+            "lonewolf_router_service_lane_queued_stanzas_limit 16384",
+            "lonewolf_router_service_lane_reservations_refused_total 1",
+            "lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 2",
+            "lonewolf_router_service_undeliverable_total{cause=\"gone\"} 1",
+            "lonewolf_router_service_undeliverable_total{cause=\"unroutable\"} 0",
+            "lonewolf_router_service_stanzas_failed_total 1",
+            "lonewolf_router_service_lane_queued_unmetered_sources{lane=\"0\"} 0",
+            "lonewolf_router_service_lane_queued_unmetered_sources{lane=\"1\"} 3",
+            "lonewolf_router_service_lane_queued_unmetered_sources_limit 65536",
+            "lonewolf_router_service_sources_dropped_total{reason=\"unmetered_limit\"} 0",
+            "lonewolf_router_service_sources_dropped_total{reason=\"weight\"} 0",
+            "lonewolf_router_service_sources_dropped_total{reason=\"over_yield\"} 2",
+            "lonewolf_router_service_sources_dropped_total{reason=\"panic\"} 1",
+            "lonewolf_router_service_sources_dropped_total{reason=\"unknown_lane\"} 0",
+            "lonewolf_router_service_tasks 1",
+            "lonewolf_router_service_tasks_limit 8",
             "lonewolf_router_order_lock_wait_duration_seconds_count 1",
             "lonewolf_router_order_lock_wait_duration_seconds_bucket{le=\"0.0025\"} 1",
             "lonewolf_router_order_lock_hold_duration_seconds_count 1",
@@ -209,14 +509,54 @@ mod tests {
             assert!(output.lines().any(|line| line == sample), "{output}");
         }
         drop(guard);
+        drop(task);
         output.clear();
         encode(&mut output, &registry)?;
-        assert!(
-            output
-                .lines()
-                .any(|line| line == "lonewolf_router_detached_tasks 0"),
-            "{output}"
-        );
+        for sample in [
+            "lonewolf_router_detached_tasks 0",
+            "lonewolf_router_service_tasks 0",
+        ] {
+            assert!(output.lines().any(|line| line == sample), "{output}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn service_families_are_encoded_without_registered_services()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let metrics = Arc::new(RouterMetrics::new(1, NonZeroUsize::MIN));
+        let mut registry = Registry::default();
+        registry
+            .sub_registry_with_prefix("lonewolf")
+            .register_collector(Box::new(RouterCollector::new(
+                metrics,
+                DetachedWork::default(),
+                DetachedWork::with_limit(MAX_SERVICE_TASKS),
+                None,
+                Order::new(),
+            )));
+        let mut output = String::new();
+        encode(&mut output, &registry)?;
+        for sample in [
+            "# TYPE lonewolf_router_service_lane_queued_stanzas gauge",
+            "lonewolf_router_service_lane_queued_stanzas_limit 16384",
+            "lonewolf_router_service_lane_reservations_refused_total 0",
+            "lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 0",
+            "lonewolf_router_service_undeliverable_total{cause=\"gone\"} 0",
+            "lonewolf_router_service_undeliverable_total{cause=\"unroutable\"} 0",
+            "lonewolf_router_service_stanzas_failed_total 0",
+            "# TYPE lonewolf_router_service_lane_queued_unmetered_sources gauge",
+            "lonewolf_router_service_lane_queued_unmetered_sources_limit 65536",
+            "lonewolf_router_service_sources_dropped_total{reason=\"unmetered_limit\"} 0",
+            "lonewolf_router_service_sources_dropped_total{reason=\"weight\"} 0",
+            "lonewolf_router_service_sources_dropped_total{reason=\"over_yield\"} 0",
+            "lonewolf_router_service_sources_dropped_total{reason=\"panic\"} 0",
+            "lonewolf_router_service_sources_dropped_total{reason=\"unknown_lane\"} 0",
+            "lonewolf_router_service_tasks 0",
+            "lonewolf_router_service_tasks_limit 4096",
+        ] {
+            assert!(output.lines().any(|line| line == sample), "{output}");
+        }
         Ok(())
     }
 

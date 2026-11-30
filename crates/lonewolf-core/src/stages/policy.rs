@@ -64,6 +64,20 @@ pub(crate) async fn evaluate_with<A: ChunkAllocator + Clone>(
     evaluate_selected(router, storage, kind, checks, Selection::All).await
 }
 
+/// `failed` marks a verdict that a failing policy handler produced.
+#[derive(Clone, Copy)]
+pub(crate) struct Evaluated {
+    pub(crate) verdict: Verdict,
+    pub(crate) failed: bool,
+}
+
+impl Evaluated {
+    pub(crate) const ALLOWED: Self = Self {
+        verdict: Verdict::Allow,
+        failed: false,
+    };
+}
+
 pub(crate) async fn evaluate_selected<A: ChunkAllocator + Clone>(
     router: &RouterHandle<A>,
     storage: &RedbStorage,
@@ -71,11 +85,23 @@ pub(crate) async fn evaluate_selected<A: ChunkAllocator + Clone>(
     checks: &[Check<'_>],
     selection: Selection,
 ) -> Result<Verdict, StageFailure> {
+    evaluate_selected_flagged(router, storage, kind, checks, selection)
+        .await
+        .map(|evaluated| evaluated.verdict)
+}
+
+pub(crate) async fn evaluate_selected_flagged<A: ChunkAllocator + Clone>(
+    router: &RouterHandle<A>,
+    storage: &RedbStorage,
+    kind: StanzaType,
+    checks: &[Check<'_>],
+    selection: Selection,
+) -> Result<Evaluated, StageFailure> {
     if checks
         .iter()
         .all(|check| !selection.configured(router, check.account.domain()))
     {
-        return Ok(Verdict::Allow);
+        return Ok(Evaluated::ALLOWED);
     }
     let transaction = storage.begin_read().await.map_err(|error| {
         report_failure(
@@ -84,7 +110,7 @@ pub(crate) async fn evaluate_selected<A: ChunkAllocator + Clone>(
         );
         StageFailure
     })?;
-    evaluate_selected_in(router, &transaction, kind, checks, selection).await
+    evaluate_selected_in_flagged(router, &transaction, kind, checks, selection).await
 }
 
 pub(crate) async fn evaluate_in<A: ChunkAllocator + Clone>(
@@ -103,6 +129,18 @@ pub(crate) async fn evaluate_selected_in<A: ChunkAllocator + Clone>(
     checks: &[Check<'_>],
     selection: Selection,
 ) -> Result<Verdict, StageFailure> {
+    evaluate_selected_in_flagged(router, transaction, kind, checks, selection)
+        .await
+        .map(|evaluated| evaluated.verdict)
+}
+
+pub(crate) async fn evaluate_selected_in_flagged<A: ChunkAllocator + Clone>(
+    router: &RouterHandle<A>,
+    transaction: &RedbRead,
+    kind: StanzaType,
+    checks: &[Check<'_>],
+    selection: Selection,
+) -> Result<Evaluated, StageFailure> {
     evaluate_checks(router, transaction, kind, checks, false, |_, handler| {
         selection.includes(handler)
     })
@@ -116,8 +154,9 @@ async fn evaluate_checks<A: ChunkAllocator + Clone>(
     checks: &[Check<'_>],
     fail_on_error: bool,
     includes: impl Fn(&str, &dyn PolicyHandler<RedbStorage>) -> bool,
-) -> Result<Verdict, StageFailure> {
+) -> Result<Evaluated, StageFailure> {
     let mut verdict = Verdict::Allow;
+    let mut failed = false;
     let mut decided_by = None;
     'checks: for check in checks {
         for (name, handler) in router.policies(check.account.domain()) {
@@ -142,6 +181,7 @@ async fn evaluate_checks<A: ChunkAllocator + Clone>(
                     if fail_on_error {
                         return Err(StageFailure);
                     }
+                    failed = true;
                     Verdict::Reject {
                         condition: error.condition(),
                         application: None,
@@ -174,7 +214,7 @@ async fn evaluate_checks<A: ChunkAllocator + Clone>(
             "policy decided"
         );
     }
-    Ok(verdict)
+    Ok(Evaluated { verdict, failed })
 }
 
 #[derive(Clone, Copy)]
@@ -204,6 +244,7 @@ pub(crate) async fn check_offline_replay<A: ChunkAllocator + Clone>(
             selection.includes(handler)
         })
         .await
+        .map(|evaluated| evaluated.verdict)
     };
     if selection.configured(router, owner.domain())
         && check(Check {
@@ -257,6 +298,7 @@ pub(crate) async fn allows_block_transition<A: ChunkAllocator + Clone>(
         },
     )
     .await?
+    .verdict
         == Verdict::Allow)
 }
 

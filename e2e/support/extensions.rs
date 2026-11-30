@@ -34,7 +34,9 @@ use lonewolf_extension::presence::{
     PresenceAudience, PresenceDecorator, PresenceFuture, PresenceHandler, PresenceRequest,
     PresenceRequestType, PresenceTransition, PresenceUpdate,
 };
-use lonewolf_extension::service::{ServiceContext, ServiceHandler};
+use lonewolf_extension::service::{
+    FanOut, LaneId, Outgoing, ServiceContext, ServiceHandler, StanzaSource,
+};
 use lonewolf_extension::{
     Effects, Extension, ExtensionFuture, Extensions, RegistrationError, Slots,
 };
@@ -128,6 +130,9 @@ pub fn catalog() -> TestResult<Extensions<Arc<PooledChunkAllocator>, RedbStorage
     }))?;
     extensions.register(Arc::new(TestHostService))?;
     extensions.register(Arc::new(TestFederatedService))?;
+    extensions.register(Arc::new(TestFanOutService {
+        occupants: PlMutex::new(Vec::new()),
+    }))?;
     extensions.register(Arc::new(TestArchive {
         next: AtomicU64::new(1),
         entries: PlMutex::new(Vec::new()),
@@ -594,6 +599,190 @@ impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestFederatedService {
                 joined: PlMutex::new(BTreeSet::new()),
             }),
         )
+    }
+}
+
+const FANOUT_PARTS: usize = 3;
+
+struct TestFanOutService {
+    occupants: PlMutex<Vec<(String, LaneId)>>,
+}
+
+impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestFanOutService {
+    fn name(&self) -> &'static str {
+        "test-fanout-service"
+    }
+
+    fn register(
+        self: Arc<Self>,
+        host: &str,
+        slots: &mut Slots<'_, A, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        slots.service(&format!("fan.{host}"), self)
+    }
+}
+
+struct Broadcast<A: ChunkAllocator> {
+    fan_out: Arc<dyn FanOut<A>>,
+    from: String,
+    body: String,
+    recipients: Vec<String>,
+    next: usize,
+}
+
+impl<A: ChunkAllocator> Broadcast<A> {
+    fn build(&self, to: &str) -> Result<Outgoing<A>, DeliveryError> {
+        let mut arena = self.fan_out.arena()?;
+        let from = Jid::parse_in(&self.from, &mut arena)?;
+        let to = Jid::parse_in(to, &mut arena)?;
+        let body = Element::builder_in("body", "jabber:client", &mut arena)?
+            .text(&self.body)?
+            .build()?;
+        let stanza = Stanza::builder_in(
+            StanzaType::Message(MessageType::Groupchat),
+            StanzaNamespace::Client,
+            &mut arena,
+        )
+        .from(Some(from))?
+        .to(Some(to))?
+        .child(body)?
+        .build()?;
+        Ok(Outgoing {
+            stanza: RoutedStanza::from_parts(stanza, arena),
+            recipient: 0,
+        })
+    }
+}
+
+impl<A: ChunkAllocator> StanzaSource<A> for Broadcast<A> {
+    fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        let to = self.recipients.get(self.next)?;
+        self.next += 1;
+        Some(self.build(to))
+    }
+}
+
+impl TestFanOutService {
+    fn lanes(&self) -> Vec<(LaneId, Vec<String>)> {
+        let mut lanes: Vec<(LaneId, Vec<String>)> = Vec::new();
+        for (jid, lane) in self.occupants.lock().iter() {
+            match lanes.iter_mut().find(|(other, _)| other == lane) {
+                Some((_, jids)) => jids.push(jid.clone()),
+                None => lanes.push((*lane, vec![jid.clone()])),
+            }
+        }
+        lanes
+    }
+
+    fn broadcast<A: ChunkAllocator>(
+        &self,
+        fan_out: &Arc<dyn FanOut<A>>,
+        from: &str,
+        body: &str,
+    ) -> Result<(), DeliveryError> {
+        let lanes = self.lanes();
+        let weights: Vec<(LaneId, u32)> = lanes
+            .iter()
+            .map(|(lane, jids)| (*lane, (jids.len() * FANOUT_PARTS) as u32))
+            .collect();
+        let mut reservation = fan_out.reserve(&weights).ok_or(DeliveryError)?;
+        for part in 1..=FANOUT_PARTS {
+            for (lane, jids) in &lanes {
+                fan_out.submit(
+                    &mut reservation,
+                    *lane,
+                    jids.len() as u32,
+                    Box::new(Broadcast {
+                        fan_out: Arc::clone(fan_out),
+                        from: from.into(),
+                        body: format!("{body}-{part}"),
+                        recipients: jids.clone(),
+                        next: 0,
+                    }),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<A: ChunkAllocator> ServiceHandler<A, RedbStorage> for TestFanOutService {
+    fn route<'a>(
+        &'a self,
+        stanza: RoutedStanza<A>,
+        context: ServiceContext<'a, A, RedbStorage>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
+            let result = async {
+                let view = stanza.resolve()?;
+                let from = view.from()?.ok_or(DeliveryError)?;
+                let hub = format!("room@{}/hub", context.domain);
+                match view.stanza_type() {
+                    StanzaType::Presence(PresenceType::Available) => {
+                        let lane = context.outbound.fan_out().ok_or(DeliveryError)?.current();
+                        self.occupants.lock().push((from.as_str().into(), lane));
+                        let mut arena = context.outbound.arena()?;
+                        let notice_from = Jid::parse_in(&hub, &mut arena)?;
+                        let notice_to = Jid::parse_in(from.as_str(), &mut arena)?;
+                        let body = Element::builder_in("body", "jabber:client", &mut arena)?
+                            .text("joined")?
+                            .build()?;
+                        let notice = Stanza::builder_in(
+                            StanzaType::Message(MessageType::Chat),
+                            StanzaNamespace::Client,
+                            &mut arena,
+                        )
+                        .from(Some(notice_from))?
+                        .to(Some(notice_to))?
+                        .child(body)?
+                        .build()?;
+                        context
+                            .outbound
+                            .route(RoutedStanza::from_parts(notice, arena))
+                            .await
+                    }
+                    StanzaType::Presence(PresenceType::Unavailable) => {
+                        self.occupants
+                            .lock()
+                            .retain(|(jid, _)| jid != from.as_str());
+                        Ok(())
+                    }
+                    StanzaType::Message(MessageType::Groupchat) => {
+                        let fan_out = context.outbound.fan_out().ok_or(DeliveryError)?;
+                        let text = view
+                            .child("body", "jabber:client")?
+                            .map(|body| body.text())
+                            .transpose()?
+                            .flatten()
+                            .unwrap_or_default();
+                        if text != "task" {
+                            return self.broadcast(&fan_out, &hub, text);
+                        }
+                        let lanes = self.lanes();
+                        let task = Box::pin(async move {
+                            compio::time::sleep(Duration::from_millis(50)).await;
+                            for (lane, recipients) in lanes {
+                                fan_out.submit_unmetered(
+                                    lane,
+                                    Box::new(Broadcast {
+                                        fan_out: Arc::clone(&fan_out),
+                                        from: hub.clone(),
+                                        body: "task-done".into(),
+                                        recipients,
+                                        next: 0,
+                                    }),
+                                );
+                            }
+                        });
+                        context.outbound.detach(task).map_err(|_| DeliveryError)
+                    }
+                    _ => Ok(()),
+                }
+            };
+            result.await.map_err(|_: DeliveryError| {
+                HandlerError::Stanza(StanzaErrorCondition::InternalServerError)
+            })
+        })
     }
 }
 

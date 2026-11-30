@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::time::Duration;
+
+use compio::runtime::Runtime;
+use lonewolf_auth::scram::{
+    SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
+};
+use lonewolf_extension::blocking::Blocking;
+use lonewolf_extension::delivery::HandlerError;
+use lonewolf_extension::service::ServiceHandler;
+use lonewolf_extension::{ExtensionFuture, Extensions};
+use lonewolf_storage::account::{AccountKey, AccountWrites, NewAccount};
+use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
+use lonewolf_storage::roster::RosterJid;
+use lonewolf_storage::{Storage, WriteTransaction};
+use lonewolf_util::arena::{ArenaConfig, GlobalChunkAllocator};
+use lonewolf_xmpp::jid::Jid;
+use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
+
+use super::*;
+use crate::config::Config;
+use crate::delivery::WorkGroup;
+use crate::hosts::Hosts;
+use crate::router::Router;
+use crate::router::local::LocalRouter;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+struct Silent;
+
+impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for Silent {
+    fn route<'a>(
+        &'a self,
+        _: RoutedStanza<GlobalChunkAllocator>,
+        _: ServiceContext<'a, GlobalChunkAllocator, RedbStorage>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+async fn parsed(xml: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
+    let input = format!(
+        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'>{xml}"
+    );
+    let mut parser = XmppParser::new(
+        input.as_bytes(),
+        ParserConfig {
+            max_stanza_bytes: NonZeroUsize::new(4096).ok_or("zero stanza limit")?,
+            arena: ArenaConfig::default(),
+        },
+        GlobalChunkAllocator,
+    );
+    assert!(matches!(
+        parser.next_event().await?,
+        Some(StreamEvent::StreamStart { .. })
+    ));
+    match parser.next_event().await? {
+        Some(StreamEvent::Stanza(stanza)) => Ok(RoutedStanza::from_parsed(stanza)),
+        _ => Err("expected stanza".into()),
+    }
+}
+
+#[test]
+fn handler_routing_keeps_reporting_success_for_a_missing_resource_of_a_blocker() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
+        let config = Config::default();
+        let mut catalog = Extensions::default();
+        catalog.register(Arc::new(Blocking))?;
+        let router = Router::new(
+            Hosts::new(&config.hosts, None)?,
+            LocalRouter::new(GlobalChunkAllocator),
+        )
+        .with_services(BTreeMap::from([(
+            "echo.localhost".into(),
+            ServiceRoute::extension(Arc::from("echo.localhost"), Arc::new(Silent)),
+        )]))
+        .with_extensions(BTreeMap::from([(
+            "localhost".into(),
+            catalog.enable_host("localhost", ["blocking"])?,
+        )]));
+        let handle = router.handle();
+        let mut arena = lonewolf_util::arena::Arena::try_new(ArenaConfig::default())?;
+        let owner =
+            AccountKey::try_from(Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?)?;
+        let blocked = Jid::parse_in("room@echo.localhost", &mut arena)?;
+        let mut write = storage.begin_write().await?;
+        write
+            .create_account(NewAccount {
+                key: owner.clone(),
+                credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
+                    [21; 16],
+                    SCRAM_POLICY_ITERATIONS,
+                    [22; 20],
+                    [23; 20],
+                ))),
+            })
+            .await?;
+        write
+            .change_blocklist(
+                &owner,
+                BlockChange::Block(&[RosterJid::from(blocked.resolve(&arena)?)]),
+            )
+            .await?;
+        write.commit().await?;
+        let work = WorkGroup::new().handle();
+        let outbound = Outbound {
+            router: &handle,
+            storage: &storage,
+            allocator: &GlobalChunkAllocator,
+            work: &work,
+            domain: "echo.localhost",
+            component_reply: None,
+        };
+        for xml in [
+            concat!(
+                "<message type='error' from='room@echo.localhost/nick' to='alice@localhost/desk'>",
+                "<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error>",
+                "</message>"
+            ),
+            "<iq type='result' id='r' from='room@echo.localhost/nick' to='alice@localhost/desk'/>",
+        ] {
+            assert!(outbound.route(parsed(xml).await?).await.is_ok(), "{xml}");
+        }
+        router.shutdown().await?;
+        Ok(())
+    }))?
+}

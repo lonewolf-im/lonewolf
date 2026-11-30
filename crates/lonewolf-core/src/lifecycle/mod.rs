@@ -8,6 +8,7 @@ use lonewolf_util::arena::ChunkAllocator;
 
 use crate::component::registry::ComponentRegistry;
 use crate::connection::ListenerSet;
+use crate::fanout::Lanes;
 use crate::router::{Router, RouterFailure, RouterState};
 use crate::s2s::outbound::RemoteRouter;
 use crate::{RunError, shutdown_timeout};
@@ -16,6 +17,7 @@ pub(crate) struct Serving<A: ChunkAllocator> {
     pub(crate) router: Option<Router<A>>,
     pub(crate) remote: Option<RemoteRouter<A>>,
     pub(crate) components: Option<ComponentRegistry<A>>,
+    pub(crate) lanes: Option<Lanes<A>>,
     pub(crate) c2s: Option<ListenerSet>,
     pub(crate) s2s: Option<ListenerSet>,
     pub(crate) component: Option<ListenerSet>,
@@ -28,6 +30,7 @@ impl<A: ChunkAllocator + Clone> Serving<A> {
             router: None,
             remote: None,
             components: None,
+            lanes: None,
             c2s: None,
             s2s: None,
             component: None,
@@ -45,6 +48,9 @@ impl<A: ChunkAllocator + Clone> Serving<A> {
         }
         if let Some(listeners) = &mut self.component {
             listeners.stop(deadline);
+        }
+        if let Some(lanes) = &mut self.lanes {
+            lanes.stop(deadline);
         }
         if let Some(router) = &self.router {
             router.stop();
@@ -76,6 +82,7 @@ impl<A: ChunkAllocator + Clone> Serving<A> {
         let Self {
             router,
             remote,
+            lanes,
             c2s,
             s2s,
             component,
@@ -93,13 +100,21 @@ impl<A: ChunkAllocator + Clone> Serving<A> {
                 }
             },
             async {
-                match router.take() {
+                let lanes = match lanes {
+                    Some(lanes) => compio::time::timeout_at(deadline, lanes.join())
+                        .await
+                        .unwrap_or_else(|_| Err(shutdown_timeout()))
+                        .map_err(RunError::DispatcherShutdown),
+                    None => Ok(()),
+                };
+                let router = match router.take() {
                     Some(router) => compio::time::timeout_at(deadline, router.shutdown())
                         .await
                         .unwrap_or_else(|_| Err(shutdown_timeout()))
                         .map_err(RunError::RouterShutdown),
                     None => Ok(()),
-                }
+                };
+                lanes.and(router)
             },
         )
         .await

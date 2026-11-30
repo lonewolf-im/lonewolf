@@ -2,8 +2,10 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,12 +19,13 @@ use lonewolf_extension::message::MessageHandler;
 use lonewolf_extension::observer::{MessageObserver, SessionObserver};
 use lonewolf_extension::policy::PolicyHandler;
 use lonewolf_extension::presence::PresenceRegistry;
-use lonewolf_extension::service::ServiceHandler;
+use lonewolf_extension::service::{FanOut, ServiceHandler};
 use lonewolf_extension::{ExtensionRegistry, RegisteredDecoration, RegisteredHandler};
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::roster::RosterJid;
 use lonewolf_storage::{RedbRead, RedbStorage};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
+use lonewolf_util::race::race;
 use lonewolf_xmpp::jid::{Jid, JidRef};
 use lonewolf_xmpp::stanza::{
     Element, MessageType, PresenceType, Stanza, StanzaNamespace, StanzaRef, StanzaType,
@@ -32,6 +35,7 @@ use prometheus_client::registry::Registry;
 
 use crate::component::registry::{ComponentRegistry, EnqueueError, NOT_CONNECTED_TEXT};
 use crate::component::service::ComponentService;
+use crate::fanout::LaneHub;
 use crate::hosts::Hosts;
 use crate::order::Order;
 use crate::stages::policy::{PresencePolicy, Selection};
@@ -47,6 +51,7 @@ use iq_requests::IqRequests;
 use metrics::{RouterCollector, RouterMetrics};
 
 const MAX_DETACHED: usize = 4096;
+const MAX_SERVICE_TASKS: usize = 4096;
 
 /// Sessions of the recipient account that a message was enqueued to.
 #[derive(Debug, Eq, PartialEq)]
@@ -90,9 +95,16 @@ impl Admitted {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct DetachedWork {
     active: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl Default for DetachedWork {
+    fn default() -> Self {
+        Self::with_limit(MAX_DETACHED)
+    }
 }
 
 pub(crate) struct DetachedGuard {
@@ -100,14 +112,25 @@ pub(crate) struct DetachedGuard {
 }
 
 impl DetachedWork {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            active: Arc::default(),
+            limit,
+        }
+    }
+
     pub(crate) fn active(&self) -> usize {
         self.active.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn limit(&self) -> usize {
+        self.limit
     }
 
     pub(crate) fn try_start(&self) -> Option<DetachedGuard> {
         self.active
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |active| {
-                (active < MAX_DETACHED).then_some(active + 1)
+                (active < self.limit).then_some(active + 1)
             })
             .ok()
             .map(|_| DetachedGuard {
@@ -119,6 +142,48 @@ impl DetachedWork {
 impl Drop for DetachedGuard {
     fn drop(&mut self) {
         self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) type ServiceTask = Pin<Box<dyn Future<Output = ()>>>;
+
+/// Runs service tasks on the calling worker under a limit separate from detached delivery work.
+#[derive(Clone)]
+pub(crate) struct ServiceTasks {
+    work: DetachedWork,
+    stop: async_channel::Sender<()>,
+    stopped: async_channel::Receiver<()>,
+}
+
+impl ServiceTasks {
+    fn new() -> Self {
+        let (stop, stopped) = async_channel::bounded(1);
+        Self {
+            work: DetachedWork::with_limit(MAX_SERVICE_TASKS),
+            stop,
+            stopped,
+        }
+    }
+
+    pub(crate) fn stop(&self) {
+        self.stop.close();
+    }
+
+    /// Returns the task when the limit is reached or the server is stopping.
+    pub(crate) fn spawn(&self, task: ServiceTask) -> Result<(), ServiceTask> {
+        if self.stop.is_closed() {
+            return Err(task);
+        }
+        let Some(guard) = self.work.try_start() else {
+            return Err(task);
+        };
+        let stopped = self.stopped.clone();
+        compio::runtime::spawn(async move {
+            let _guard = guard;
+            let _ = race(task, stopped.recv()).await;
+        })
+        .detach();
+        Ok(())
     }
 }
 
@@ -168,6 +233,8 @@ pub(crate) struct RouterHandle<A: ChunkAllocator> {
     order: Arc<Order>,
     iq_requests: Arc<IqRequests<A>>,
     detached_work: DetachedWork,
+    service_tasks: ServiceTasks,
+    lanes: Option<Arc<LaneHub<A>>>,
 }
 
 pub(crate) struct ServiceRoute<A: ChunkAllocator> {
@@ -280,6 +347,8 @@ impl<A: ChunkAllocator + Clone> Router<A> {
             order: Order::new(),
             iq_requests: IqRequests::new(),
             detached_work: DetachedWork::default(),
+            service_tasks: ServiceTasks::new(),
+            lanes: None,
         };
         Self { local, handle }
     }
@@ -297,6 +366,8 @@ impl<A: ChunkAllocator + Clone> Router<A> {
         registry.register_collector(Box::new(RouterCollector::new(
             Arc::clone(self.handle.local.metrics()),
             self.handle.detached_work.clone(),
+            self.handle.service_tasks.work.clone(),
+            self.handle.lanes.as_ref().map(|lanes| lanes.metrics()),
             Arc::clone(&self.handle.order),
         )));
     }
@@ -325,7 +396,13 @@ impl<A: ChunkAllocator + Clone> Router<A> {
         self
     }
 
+    pub(crate) fn with_lanes(mut self, lanes: Arc<LaneHub<A>>) -> Self {
+        self.handle.lanes = Some(lanes);
+        self
+    }
+
     pub(crate) fn stop(&self) {
+        self.handle.service_tasks.stop();
         self.local.stop();
     }
 
@@ -351,6 +428,8 @@ impl<A: ChunkAllocator + Clone> Clone for RouterHandle<A> {
             order: Arc::clone(&self.order),
             iq_requests: Arc::clone(&self.iq_requests),
             detached_work: self.detached_work.clone(),
+            service_tasks: self.service_tasks.clone(),
+            lanes: self.lanes.clone(),
         }
     }
 }
@@ -504,6 +583,10 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         &self.detached_work
     }
 
+    pub(crate) fn service_tasks(&self) -> &ServiceTasks {
+        &self.service_tasks
+    }
+
     pub(crate) fn state(&self) -> RouterState {
         self.local.state()
     }
@@ -545,6 +628,13 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         self.service_presence
             .as_ref()
             .map(|gates| gates.gate(source))
+    }
+
+    pub(crate) fn fan_out(&self, domain: &str) -> Option<Arc<dyn FanOut<A>>>
+    where
+        A: 'static,
+    {
+        self.lanes.as_ref()?.fan_out(domain)
     }
 
     pub(crate) fn iq_handlers(&self, domain: &str) -> Option<&IqRegistry<A, RedbStorage>> {

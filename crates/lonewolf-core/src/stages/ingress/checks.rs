@@ -15,6 +15,7 @@ use crate::order::Ticket;
 use crate::router::local::SessionHandle;
 use crate::router::{Destination, RouterHandle};
 use crate::stages::message::DeliveryOutcome;
+use crate::stages::policy::Evaluated;
 use crate::stages::{Stage, StageFailure, observe, policy};
 
 pub(crate) struct Parties {
@@ -128,6 +129,7 @@ pub(crate) fn explicit_applies<A: ChunkAllocator + Clone>(
             .any(|account| policy::Selection::Explicit.configured(router, account.domain()))
 }
 
+#[cfg(test)]
 pub(crate) async fn check<A: ChunkAllocator + Clone, R: ArenaRead>(
     stage: &Stage<'_, A>,
     origin: &Origin<'_, A>,
@@ -135,11 +137,23 @@ pub(crate) async fn check<A: ChunkAllocator + Clone, R: ArenaRead>(
     parties: &Parties,
     snapshot: Snapshot<'_>,
 ) -> Result<Verdict, StageFailure> {
+    check_flagged(stage, origin, view, parties, snapshot)
+        .await
+        .map(|evaluated| evaluated.verdict)
+}
+
+pub(crate) async fn check_flagged<A: ChunkAllocator + Clone, R: ArenaRead>(
+    stage: &Stage<'_, A>,
+    origin: &Origin<'_, A>,
+    view: &StanzaRef<'_, R>,
+    parties: &Parties,
+    snapshot: Snapshot<'_>,
+) -> Result<Evaluated, StageFailure> {
     let to = view.to()?.ok_or(StageFailure)?;
     if !policy_applies(stage.router, origin, to, parties) {
-        return Ok(Verdict::Allow);
+        return Ok(Evaluated::ALLOWED);
     }
-    check_from(
+    check_from_flagged(
         stage.router,
         stage.storage,
         origin.sender(),
@@ -160,7 +174,29 @@ pub(crate) async fn check_from<A: ChunkAllocator + Clone, R: ArenaRead>(
     authenticated_from: Option<JidRef<'_>>,
     snapshot: Snapshot<'_>,
 ) -> Result<Verdict, StageFailure> {
-    check_selected(
+    check_from_flagged(
+        router,
+        storage,
+        source,
+        recipient,
+        view,
+        authenticated_from,
+        snapshot,
+    )
+    .await
+    .map(|evaluated| evaluated.verdict)
+}
+
+pub(crate) async fn check_from_flagged<A: ChunkAllocator + Clone, R: ArenaRead>(
+    router: &RouterHandle<A>,
+    storage: &RedbStorage,
+    source: Option<&AccountKey>,
+    recipient: Option<&AccountKey>,
+    view: &StanzaRef<'_, R>,
+    authenticated_from: Option<JidRef<'_>>,
+    snapshot: Snapshot<'_>,
+) -> Result<Evaluated, StageFailure> {
+    check_selected_flagged(
         (router, storage),
         source,
         recipient,
@@ -173,7 +209,7 @@ pub(crate) async fn check_from<A: ChunkAllocator + Clone, R: ArenaRead>(
 }
 
 pub(crate) async fn check_selected<A: ChunkAllocator + Clone, R: ArenaRead>(
-    (router, storage): (&RouterHandle<A>, &RedbStorage),
+    context: (&RouterHandle<A>, &RedbStorage),
     source: Option<&AccountKey>,
     recipient: Option<&AccountKey>,
     view: &StanzaRef<'_, R>,
@@ -181,6 +217,28 @@ pub(crate) async fn check_selected<A: ChunkAllocator + Clone, R: ArenaRead>(
     snapshot: Snapshot<'_>,
     selection: policy::Selection,
 ) -> Result<Verdict, StageFailure> {
+    check_selected_flagged(
+        context,
+        source,
+        recipient,
+        view,
+        authenticated_from,
+        snapshot,
+        selection,
+    )
+    .await
+    .map(|evaluated| evaluated.verdict)
+}
+
+pub(crate) async fn check_selected_flagged<A: ChunkAllocator + Clone, R: ArenaRead>(
+    (router, storage): (&RouterHandle<A>, &RedbStorage),
+    source: Option<&AccountKey>,
+    recipient: Option<&AccountKey>,
+    view: &StanzaRef<'_, R>,
+    authenticated_from: Option<JidRef<'_>>,
+    snapshot: Snapshot<'_>,
+    selection: policy::Selection,
+) -> Result<Evaluated, StageFailure> {
     let to = view
         .to()?
         .or_else(|| {
@@ -194,14 +252,14 @@ pub(crate) async fn check_selected<A: ChunkAllocator + Clone, R: ArenaRead>(
         || (source.is_none_or(|source| !selection.configured(router, source.domain()))
             && recipient.is_none_or(|recipient| !selection.configured(router, recipient.domain())))
     {
-        return Ok(Verdict::Allow);
+        return Ok(Evaluated::ALLOWED);
     }
     let from = match authenticated_from {
         Some(sender) => sender,
         None => view.from()?.ok_or(StageFailure)?,
     };
     let Some(account) = source.or(recipient) else {
-        return Ok(Verdict::Allow);
+        return Ok(Evaluated::ALLOWED);
     };
     let checks = [
         policy::Check {
@@ -218,11 +276,24 @@ pub(crate) async fn check_selected<A: ChunkAllocator + Clone, R: ArenaRead>(
     let checks = &checks[usize::from(source.is_none())..if recipient.is_some() { 2 } else { 1 }];
     match snapshot {
         Snapshot::Fresh => {
-            policy::evaluate_selected(router, storage, view.stanza_type(), checks, selection).await
+            policy::evaluate_selected_flagged(
+                router,
+                storage,
+                view.stanza_type(),
+                checks,
+                selection,
+            )
+            .await
         }
         Snapshot::Ordered(transaction) => {
-            policy::evaluate_selected_in(router, transaction, view.stanza_type(), checks, selection)
-                .await
+            policy::evaluate_selected_in_flagged(
+                router,
+                transaction,
+                view.stanza_type(),
+                checks,
+                selection,
+            )
+            .await
         }
     }
 }

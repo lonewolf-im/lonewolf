@@ -196,6 +196,29 @@ fn extension_option_tables_are_kept_per_host() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn muc_option_tables_are_kept_per_host() -> TestResult {
+    let file = config_file(
+        "[xmpp]\ndefault_host='localhost'\n[hosts.localhost]\nextensions=['muc']\n[hosts.localhost.muc]\nmax_rooms = 7\ndomain = 'rooms.localhost'\n[hosts.'example.com']\nextensions=['muc']\n[hosts.'example.com'.muc]\nmax_occupants_per_room = 9\n[hosts.'example.com'.tls]\ncertificate_chain_path='cert.pem'\nprivate_key_path='key.pem'\n",
+    )?;
+    let config = Config::load(Some(file.path()))?;
+    assert_eq!(
+        config.hosts["localhost"].options["muc"],
+        toml::Table::from_iter([
+            ("max_rooms".into(), toml::Value::Integer(7)),
+            (
+                "domain".into(),
+                toml::Value::String("rooms.localhost".into())
+            ),
+        ]),
+    );
+    assert_eq!(
+        config.hosts["example.com"].options["muc"],
+        toml::Table::from_iter([("max_occupants_per_room".into(), toml::Value::Integer(9))]),
+    );
+    Ok(())
+}
+
 fn builtin_catalog() -> Result<Extensions<GlobalChunkAllocator, RedbStorage>, RegistrationError> {
     let mut catalog = Extensions::default();
     for factory in lonewolf_extension::builtin(env!("CARGO_PKG_VERSION")) {

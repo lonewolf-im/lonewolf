@@ -11,6 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use lonewolf_core::test_support::spawn_child;
+use lonewolf_extension::RegistrationError;
+use lonewolf_storage::RedbStorage;
+use lonewolf_util::arena::GlobalChunkAllocator;
 use parking_lot::{Condvar as PlCondvar, Mutex as PlMutex};
 use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
 
@@ -43,9 +46,28 @@ enum RunFailure {
     ServiceDomain {
         domain: String,
     },
+    ServiceRoute {
+        domain: String,
+    },
+    Extensions {
+        host: String,
+        source: RegistrationFailure,
+    },
     RouterFailed {
         shard_id: usize,
     },
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+enum RegistrationFailure {
+    InvalidOptions { extension: String, reason: String },
+}
+
+fn builtin_extension(name: &str) -> Option<&'static str> {
+    lonewolf_extension::builtin::<GlobalChunkAllocator, RedbStorage>("")
+        .iter()
+        .map(|factory| factory.name())
+        .find(|builtin| *builtin == name)
 }
 
 impl RunFailure {
@@ -62,6 +84,19 @@ impl RunFailure {
             lonewolf_core::RunError::ServiceDomain { domain } => Some(Self::ServiceDomain {
                 domain: domain.clone(),
             }),
+            lonewolf_core::RunError::ServiceRoute { domain } => Some(Self::ServiceRoute {
+                domain: domain.clone(),
+            }),
+            lonewolf_core::RunError::Extensions {
+                host,
+                source: RegistrationError::InvalidOptions { extension, reason },
+            } if builtin_extension(extension).is_some() => Some(Self::Extensions {
+                host: host.clone(),
+                source: RegistrationFailure::InvalidOptions {
+                    extension: (*extension).into(),
+                    reason: reason.clone(),
+                },
+            }),
             lonewolf_core::RunError::RouterFailed(failure) => Some(Self::RouterFailed {
                 shard_id: failure.shard_id,
             }),
@@ -72,6 +107,17 @@ impl RunFailure {
     fn into_error(self) -> lonewolf_core::RunError {
         match self {
             Self::ServiceDomain { domain } => lonewolf_core::RunError::ServiceDomain { domain },
+            Self::ServiceRoute { domain } => lonewolf_core::RunError::ServiceRoute { domain },
+            Self::Extensions {
+                host,
+                source: RegistrationFailure::InvalidOptions { extension, reason },
+            } => lonewolf_core::RunError::Extensions {
+                host,
+                source: RegistrationError::InvalidOptions {
+                    extension: builtin_extension(&extension).unwrap_or_default(),
+                    reason,
+                },
+            },
             Self::RouterFailed { shard_id } => {
                 lonewolf_core::RunError::RouterFailed(lonewolf_core::RouterFailure { shard_id })
             }

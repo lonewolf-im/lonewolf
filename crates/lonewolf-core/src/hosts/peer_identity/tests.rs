@@ -795,6 +795,62 @@ fn service_hosts(fixture: &Fixture, service_name: GeneralName) -> TestResult<Hos
     Ok(Hosts::new(&configs, Some("example.test"))?)
 }
 
+#[test]
+fn extension_service_certificates_come_only_from_the_federating_owner() -> TestResult {
+    let fixture = Fixture::new(30)?;
+    let name = || dns_name("svc.example.test");
+    let owned = |owner: &str| -> TestResult<Hosts> {
+        let hosts = service_hosts(&fixture, name()?)?;
+        hosts.set_service_owners(BTreeMap::from([("svc.example.test".into(), owner.into())]));
+        Ok(hosts)
+    };
+
+    for owner in ["a.test", "b.test", "example.test"] {
+        assert_eq!(
+            owned(owner)?.certificate_host_for("svc.example.test"),
+            Some(owner)
+        );
+    }
+
+    let mut hosts = service_hosts(&fixture, name()?)?;
+    let entries = Arc::get_mut(&mut hosts.hosts).ok_or("shared hosts")?;
+    entries[1].config.federation = false;
+    hosts.set_service_owners(BTreeMap::from([(
+        "svc.example.test".into(),
+        "b.test".into(),
+    )]));
+    assert_eq!(hosts.certificate_host_for("svc.example.test"), None);
+    assert!(
+        hosts
+            .s2s_client_config(
+                "svc.example.test",
+                &fixture.trust()?,
+                crate::config::TlsMode::StartTls
+            )
+            .is_none()
+    );
+
+    let hosts = owned("b.test")?;
+    replace_service_snapshot(&fixture, &hosts, "b.test", false, None)?;
+    assert_eq!(hosts.certificate_host_for("svc.example.test"), None);
+
+    assert_eq!(
+        owned("missing.test")?.certificate_host_for("svc.example.test"),
+        None
+    );
+
+    let hosts = service_hosts(&fixture, name()?)?;
+    hosts.set_service_owners(BTreeMap::from([(
+        "other.example.test".into(),
+        "b.test".into(),
+    )]));
+    assert_eq!(
+        hosts.certificate_host_for("svc.example.test"),
+        Some("a.test")
+    );
+    Ok(())
+}
+
 fn replace_service_snapshot(
     fixture: &Fixture,
     hosts: &Hosts,

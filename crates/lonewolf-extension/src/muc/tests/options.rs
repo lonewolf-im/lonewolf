@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeMap;
+use std::error::Error;
+
+use lonewolf_storage::RedbStorage;
+use lonewolf_util::arena::GlobalChunkAllocator;
+
+use crate::muc::options::{DEFAULT_MAX_OCCUPANTS_PER_ROOM, DEFAULT_MAX_ROOMS, MucOptions};
+use crate::muc::{Limits, Muc};
+use crate::{EnableError, Extensions, HostOptions, HostSelection, RegistrationError, builtin};
+
+type TestResult = Result<(), Box<dyn Error>>;
+
+fn catalog() -> Result<Extensions<GlobalChunkAllocator, RedbStorage>, RegistrationError> {
+    let mut catalog = Extensions::default();
+    for factory in builtin(env!("CARGO_PKG_VERSION")) {
+        catalog.register_factory(factory)?;
+    }
+    Ok(catalog)
+}
+
+fn enable(hosts: &[(&str, Option<&str>)]) -> Result<BTreeMap<String, Vec<String>>, Box<dyn Error>> {
+    let names = ["muc".to_owned()];
+    let tables = hosts
+        .iter()
+        .map(|(_, options)| {
+            options
+                .map(|options| {
+                    toml::from_str::<toml::Table>(options)
+                        .map(|table| BTreeMap::from([("muc".to_owned(), table)]))
+                })
+                .transpose()
+                .map(Option::unwrap_or_default)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let selections = hosts
+        .iter()
+        .zip(&tables)
+        .map(|((domain, _), options)| HostSelection {
+            domain,
+            extensions: &names,
+            options,
+        })
+        .collect::<Vec<_>>();
+    let enabled = catalog()?.enable(&selections)?;
+    Ok(enabled
+        .into_iter()
+        .map(|(host, registry)| {
+            let domains = registry
+                .services()
+                .iter()
+                .map(|(domain, _)| domain.clone())
+                .collect();
+            (host, domains)
+        })
+        .collect())
+}
+
+fn failure(hosts: &[(&str, Option<&str>)]) -> Result<EnableError, Box<dyn Error>> {
+    enable(hosts)
+        .err()
+        .ok_or("invalid options accepted")?
+        .downcast::<EnableError>()
+        .map(|error| *error)
+        .map_err(|error| format!("unexpected error: {error}").into())
+}
+
+fn assert_names_host(hosts: &[(&str, Option<&str>)], host: &str) -> TestResult {
+    let error = failure(hosts)?;
+    assert_eq!(error.host, host, "{hosts:?}");
+    assert!(
+        matches!(
+            error.source,
+            RegistrationError::InvalidOptions { extension: "muc", ref reason } if !reason.is_empty()
+        ),
+        "{hosts:?}: {error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn muc_options_default_and_validate_per_host() -> TestResult {
+    let defaults: MucOptions = toml::from_str("")?;
+    assert_eq!(defaults.domain, None);
+    assert_eq!(defaults.max_rooms, DEFAULT_MAX_ROOMS);
+    assert_eq!(defaults.max_rooms.get(), 1_024);
+    assert_eq!(
+        defaults.max_occupants_per_room,
+        DEFAULT_MAX_OCCUPANTS_PER_ROOM
+    );
+    assert_eq!(defaults.max_occupants_per_room.get(), 256);
+
+    let enabled = enable(&[
+        ("default.example", None),
+        ("empty.example", Some("")),
+        ("explicit.example", Some("domain = 'rooms.example'")),
+        ("[::1]", Some("domain = 'rooms.invalid'")),
+    ])?;
+    assert_eq!(enabled["default.example"], ["conference.default.example"]);
+    assert_eq!(enabled["empty.example"], ["conference.empty.example"]);
+    assert_eq!(enabled["explicit.example"], ["rooms.example"]);
+    assert_eq!(enabled["[::1]"], ["rooms.invalid"]);
+
+    let table: toml::Table = toml::from_str("max_rooms = 3\nmax_occupants_per_room = 5")?;
+    let hosts = [
+        HostOptions {
+            domain: "limits.example",
+            options: Some(&table),
+        },
+        HostOptions {
+            domain: "default.example",
+            options: None,
+        },
+    ];
+    let muc = Muc::from_hosts(&hosts).map_err(|error| error.reason)?;
+    let limits = muc
+        .services()
+        .iter()
+        .map(|service| (service.host(), service.domain(), service.limits()))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        limits,
+        [
+            (
+                "limits.example",
+                "conference.limits.example",
+                Limits {
+                    max_rooms: 3.try_into()?,
+                    max_occupants_per_room: 5.try_into()?,
+                },
+            ),
+            (
+                "default.example",
+                "conference.default.example",
+                Limits {
+                    max_rooms: DEFAULT_MAX_ROOMS,
+                    max_occupants_per_room: DEFAULT_MAX_OCCUPANTS_PER_ROOM,
+                },
+            ),
+        ]
+    );
+
+    for setting in [
+        "unknown = 1",
+        "max_rooms = 0",
+        "max_rooms = -1",
+        "max_rooms = '1'",
+        "max_occupants_per_room = 0",
+        "max_occupants_per_room = 1.5",
+        "domain = 7",
+        "domain = ''",
+        "domain = 'Conference.invalid.example'",
+        "domain = 'conference..invalid.example'",
+        "domain = 'conference.invalid.example.'",
+        "domain = 'room@conference.invalid.example'",
+        "domain = 'valid.example'",
+        "domain = 'invalid.example'",
+    ] {
+        assert_names_host(
+            &[("valid.example", None), ("invalid.example", Some(setting))],
+            "invalid.example",
+        )?;
+    }
+
+    for host in ["[::1]", "192.0.2.1"] {
+        assert_names_host(&[("valid.example", None), (host, None)], host)?;
+        assert_names_host(&[("valid.example", None), (host, Some(""))], host)?;
+    }
+
+    assert_names_host(
+        &[
+            ("valid.example", None),
+            ("invalid.example", Some("domain = 'valid.example'")),
+        ],
+        "invalid.example",
+    )?;
+    assert_names_host(
+        &[("conference.example", None), ("example", None)],
+        "example",
+    )?;
+    assert_names_host(
+        &[
+            ("valid.example", Some("domain = 'rooms.example'")),
+            ("invalid.example", Some("domain = 'rooms.example'")),
+        ],
+        "invalid.example",
+    )?;
+    assert_names_host(
+        &[
+            ("a.example", None),
+            ("b.example", Some("domain = 'conference.a.example'")),
+        ],
+        "b.example",
+    )?;
+    Ok(())
+}

@@ -380,7 +380,7 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for Shared<A, S> {
 /// `server_version` is the release that software version replies report.
 pub fn builtin<A: ChunkAllocator, S: Storage>(
     server_version: &'static str,
-) -> [Box<dyn ExtensionFactory<A, S>>; 9] {
+) -> [Box<dyn ExtensionFactory<A, S>>; 10] {
     [
         Box::new(roster::RosterFactory),
         Box::new(vcard::VCardFactory),
@@ -391,6 +391,7 @@ pub fn builtin<A: ChunkAllocator, S: Storage>(
         Box::new(version::VersionFactory::new(server_version)),
         Box::new(private::PrivateFactory),
         Box::new(Shared(Arc::new(blocking::Blocking))),
+        Box::new(muc::MucFactory),
     ]
 }
 

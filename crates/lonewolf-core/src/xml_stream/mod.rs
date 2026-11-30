@@ -24,13 +24,50 @@ pub(crate) fn serialized_len<A: ChunkAllocator>(
     stanza.resolve().ok()?.written_len_as(namespace, limit).ok()
 }
 
-/// Returns the bytes a queue charges: the written length or, if larger, the stanza's retained storage share.
+/// Arenas that reserve no more than this are never copied before queueing.
+const COMPACTION_FLOOR: usize = 16 * 1024;
+/// A queue charges one part in this many of a stanza's retained storage.
+const RETENTION_RATIO: usize = 4;
+
+/// Returns the bytes a queue charges for the storage a stanza keeps alive.
+///
+/// A queue that charges at least this much per entry keeps its retained storage within
+/// `RETENTION_RATIO` times its byte budget, plus the entry it always admits when empty.
+pub(crate) fn retained_charge<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> usize {
+    stanza.retained_bytes() / RETENTION_RATIO
+}
+
+/// Copies a stanza into a smaller arena when its arena reserves far more than a copy needs.
+///
+/// Stanzas in arenas up to `COMPACTION_FLOOR` and stanzas whose structure
+/// dominates their storage are returned unchanged, without allocating. A copy that
+/// does not need at most three quarters of the original storage is discarded.
+pub(crate) fn compact<A: ChunkAllocator + Clone>(stanza: RoutedStanza<A>) -> RoutedStanza<A> {
+    let reserved = stanza.retained_bytes();
+    if reserved <= COMPACTION_FLOOR {
+        return stanza;
+    }
+    let limit = reserved / RETENTION_RATIO;
+    let worthwhile = stanza
+        .resolve()
+        .and_then(|view| view.compact_estimate(limit))
+        .is_ok_and(|estimate| estimate <= limit);
+    if !worthwhile {
+        return stanza;
+    }
+    match stanza.copied_within(reserved / 4 * 3) {
+        Some(copy) => copy,
+        None => stanza,
+    }
+}
+
+/// Returns the bytes a queue charges: the written length or, if larger, the retained-storage charge.
 pub(crate) fn charged_len<A: ChunkAllocator>(
     stanza: &RoutedStanza<A>,
     namespace: StanzaNamespace,
     limit: usize,
 ) -> Option<usize> {
-    serialized_len(stanza, namespace, limit).map(|len| len.max(stanza.retained_excess()))
+    serialized_len(stanza, namespace, limit).map(|len| len.max(retained_charge(stanza)))
 }
 
 pub(crate) fn version_components(version: &str) -> Option<(&str, &str)> {

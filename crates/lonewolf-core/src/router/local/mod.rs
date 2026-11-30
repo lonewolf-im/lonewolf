@@ -7,8 +7,8 @@ mod shard;
 mod shards;
 
 pub(crate) use registration::{
-    DirectedWithdrawal, Mailbox, MailboxEntry, Registration, ResourceMatch, RetireCause,
-    SessionHandle, SessionLiveness, StoredRelease, release_deferred,
+    DirectedWithdrawal, Mailbox, MailboxCharge, MailboxEntry, Registration, ResourceMatch,
+    RetireCause, SessionHandle, SessionLiveness, StoredRelease, release_deferred,
 };
 pub(crate) use shard::DirectedRecipient;
 pub(crate) use shards::LocalRouter;

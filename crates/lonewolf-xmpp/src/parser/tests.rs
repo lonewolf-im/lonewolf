@@ -2298,6 +2298,7 @@ fn explicit_empty_ids_are_valid_for_every_stanza_kind() -> TestResult {
 fn copied_error_replies_serialize_like_in_place_replies() -> TestResult {
     block_on(async {
         for input in [
+            "<message type='chat' id='m3'><p:x xmlns:p='urn:X'><p:y xmlns:q='urn:X' xmlns:p='urn:X' p:k='v'/></p:x></message>",
             "<message type='chat' id='m1' xml:lang='es' xmlns:x='urn:attr' x:flag='yes'><body>hello</body><x:extra a='1'/></message>",
             "<iq type='set' id='i1' xmlns:p='urn:payload' p:note='n'><p:query xmlns:q='urn:unused'><p:item/></p:query></iq>",
             "<presence type='subscribe' id='p1' xmlns:x='urn:attr' x:flag='yes'><status>hi</status></presence>",
@@ -3788,6 +3789,7 @@ fn inherited_space_obeys_wire_attribute_and_arena_limits() -> TestResult {
 fn compacted_stanzas_serialize_like_their_sources() -> TestResult {
     block_on(async {
         for input in [
+            "<message type='chat' id='m3'><p:x xmlns:p='urn:X'><p:y xmlns:q='urn:X' xmlns:p='urn:X' p:k='v'/></p:x></message>",
             "<message type='chat' id='m1' xml:lang='es' xmlns:x='urn:attr' x:flag='yes'><body>hello</body><x:extra a='1'/></message>",
             "<message id='m2' type='future-type' from='a@b/c' to='d@e'><query xmlns='urn:q' xmlns:a='urn:a'><x/><y xmlns:a='urn:a'/><w xmlns:a='urn:b'/></query><p xmlns='urn:p'/></message>",
             "<iq type='set' id='i1' xmlns:p='urn:payload' p:note='n'><p:query xmlns:q='urn:unused'><p:item/></p:query></iq>",
@@ -3814,8 +3816,70 @@ fn compacted_stanzas_serialize_like_their_sources() -> TestResult {
     })
 }
 
+async fn parse_reserved(xml: &str) -> TestResult<(usize, usize, String)> {
+    let input = format!("{OPEN}{xml}");
+    let mut parser = XmppParser::new(input.as_bytes(), config(1 << 20)?, GlobalChunkAllocator);
+    open(&mut parser).await?;
+    let (stanza, arena) = stanza(&mut parser).await?.into_parts();
+    let mut written = String::new();
+    stanza.resolve(&arena)?.write_xml(&mut written)?;
+    let mut copy = Arena::try_new(Default::default())?;
+    stanza.resolve(&arena)?.compact_in(&mut copy)?;
+    Ok((
+        arena.stats().reserved_bytes,
+        copy.stats().reserved_bytes,
+        written,
+    ))
+}
+
 #[test]
-fn routed_stanzas_are_compacted_only_when_their_arena_is_much_larger_than_a_copy() -> TestResult {
+fn elements_in_one_long_namespace_store_the_uri_once() -> TestResult {
+    block_on(async {
+        let mut sizes = Vec::new();
+        for uri_length in [20, 2000, 40_000] {
+            let uri = format!("urn:test:{}", "n".repeat(uri_length));
+            let items = "<a b:c='1' xmlns:b='urn:b'/>".repeat(0) + &"<a/>".repeat(500);
+            let prefixed = format!("<p:a xmlns:p='{uri}' p:k='v'/>").repeat(0);
+            let xml = format!(
+                "<message type='chat' id='m' xmlns:q='{uri}' q:flag='1'><x xmlns='{uri}'>{items}<q:z q:k='v'/>{prefixed}</x></message>"
+            );
+            let (parsed, copied, written) = parse_reserved(&xml).await?;
+            assert!(written.contains(&uri));
+            sizes.push((parsed, copied));
+        }
+        assert!(sizes[1].0 - sizes[0].0 <= 8192, "{sizes:?}");
+        assert!(sizes[2].0 - sizes[0].0 <= 2 * 40_000 + 8192, "{sizes:?}");
+        assert!(sizes[1].1 - sizes[0].1 <= 8192, "{sizes:?}");
+        assert!(sizes[2].1 - sizes[0].1 <= 2 * 40_000 + 8192, "{sizes:?}");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_few_elements_in_a_long_namespace_compact_to_their_written_size() -> TestResult {
+    block_on(async {
+        let uri = format!("urn:{}", "n".repeat(2000));
+        let xml = format!(
+            "<message type='chat' id='m'><x xmlns='{uri}'>{}</x></message>",
+            "<a/>".repeat(30)
+        );
+        let (parsed, copied, written) = parse_reserved(&xml).await?;
+        assert!(
+            parsed <= 3 * written.len() + 8192,
+            "{parsed} {}",
+            written.len()
+        );
+        assert!(
+            copied <= 3 * written.len() + 8192,
+            "{copied} {}",
+            written.len()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn copies_of_routed_stanzas_stay_within_their_storage_budget() -> TestResult {
     block_on(async {
         let padding = "r".repeat(1000);
         let redundant = format!("<y xmlns:a='urn:test:{padding}'/>").repeat(40);
@@ -3826,27 +3890,64 @@ fn routed_stanzas_are_compacted_only_when_their_arena_is_much_larger_than_a_copy
             "<message type='chat' id='m'><x xmlns='urn:t'>{}</x></message>",
             "<a/>".repeat(2000)
         );
-        let tight = "<message type='chat' id='m'><body>hello</body></message>".to_owned();
-        let mut results = Vec::new();
-        for input in [sparse, dense, tight] {
+        let mut outcomes = Vec::new();
+        for input in [sparse, dense] {
             let input = format!("{OPEN}{input}");
             let mut parser =
                 XmppParser::new(input.as_bytes(), config(1 << 16)?, GlobalChunkAllocator);
             open(&mut parser).await?;
             let (stanza, arena) = stanza(&mut parser).await?.into_parts();
             let routed = RoutedStanza::from_parts(stanza, arena);
-            let before = routed.retained_bytes();
-            let mut original = String::new();
-            routed.resolve()?.write_xml(&mut original)?;
-            let compacted = routed.clone().compacted()?;
-            let mut copied = String::new();
-            compacted.resolve()?.write_xml(&mut copied)?;
-            assert_eq!(copied, original);
-            results.push((before, compacted.retained_bytes()));
+            let reserved = routed.retained_bytes();
+            let estimate = routed.resolve()?.compact_estimate(usize::MAX - 1)?;
+            let copy = routed.copied_within(reserved / 4 * 3);
+            if let Some(copy) = &copy {
+                let (mut original, mut copied) = (String::new(), String::new());
+                routed.resolve()?.write_xml(&mut original)?;
+                copy.resolve()?.write_xml(&mut copied)?;
+                assert_eq!(copied, original);
+                assert!(copy.retained_bytes() <= reserved / 4 * 3);
+            }
+            outcomes.push((reserved, estimate, copy.map(|copy| copy.retained_bytes())));
         }
-        assert!(results[0].1 <= results[0].0 / 4, "{results:?}");
-        assert_eq!(results[1].1, results[1].0, "{results:?}");
-        assert_eq!(results[2].1, results[2].0, "{results:?}");
+        assert!(outcomes[0].2.is_some(), "{outcomes:?}");
+        assert!(outcomes[0].1 <= outcomes[0].0 / 4, "{outcomes:?}");
+        assert!(outcomes[1].2.is_none(), "{outcomes:?}");
+        assert!(outcomes[1].1 > outcomes[1].0 / 4, "{outcomes:?}");
+        Ok(())
+    })
+}
+
+#[test]
+fn copies_of_rescoped_stanzas_do_not_repeat_stanza_level_declarations_per_child() -> TestResult {
+    block_on(async {
+        let declarations: String = (0..100)
+            .map(|index| format!(" xmlns:p{index}='urn:test:declaration:{index}'"))
+            .collect();
+        let mut retained = Vec::new();
+        for count in [1, 40] {
+            let children: String = (0..count)
+                .map(|index| format!("<x xmlns='urn:test:{index}'/>"))
+                .collect();
+            let input = format!(
+                "{}<message from='a@remote.test/r' to='b@localhost' type='chat'{declarations}>{children}</message>",
+                OPEN.replace("jabber:client", "jabber:server")
+            );
+            let mut parser =
+                XmppParser::new(input.as_bytes(), config(1 << 18)?, GlobalChunkAllocator);
+            open(&mut parser).await?;
+            let (original, mut source) = stanza(&mut parser).await?.into_parts();
+            let rescoped = original.rescope_derive_in(StanzaNamespace::Client, &mut source)?;
+            let mut expected = String::new();
+            rescoped.resolve(&source)?.write_xml(&mut expected)?;
+            let mut copy = Arena::try_new(Default::default())?;
+            let copied = rescoped.resolve(&source)?.compact_in(&mut copy)?;
+            let mut actual = String::new();
+            copied.resolve(&copy)?.write_xml(&mut actual)?;
+            assert_eq!(actual, expected);
+            retained.push(copy.stats().used_bytes);
+        }
+        assert!(retained[1] - retained[0] < 39 * 600, "{retained:?}");
         Ok(())
     })
 }

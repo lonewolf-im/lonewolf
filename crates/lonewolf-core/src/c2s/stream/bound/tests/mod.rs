@@ -30,7 +30,7 @@ use super::*;
 use crate::config::Config;
 use crate::hosts::Hosts;
 use crate::router::local::{LocalRouter, RetireCause};
-use crate::router::{Router, StoredRelease};
+use crate::router::{MailboxCharge, Router, StoredRelease};
 
 mod blocking;
 mod iq_destinations;
@@ -110,7 +110,9 @@ impl ControlledWriter {
 impl<A: ChunkAllocator> OutboxWriter<A> for ControlledWriter {
     async fn write(&mut self, output: Outgoing<A>) -> Result<(), CloseOutcome> {
         match output {
-            Outgoing::Routed(stanza) => self.write_stanza(&stanza.resolve()?).await,
+            Outgoing::Routed(stanza) | Outgoing::Delivered { stanza, .. } => {
+                self.write_stanza(&stanza.resolve()?).await
+            }
             Outgoing::Owned { stanza, arena } => self.write_stanza(&stanza.resolve(&arena)?).await,
         }
     }
@@ -439,6 +441,30 @@ fn failed_write_or_flush_keeps_backlog_for_a_successful_retry() -> TestResult {
             drop(outbox);
             fixture.finish().await?;
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn delivered_entries_keep_their_mailbox_charge_until_written() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[MESSAGE]).await?;
+        let used = Arc::new(AtomicUsize::new(0));
+        let mut outbox = fixture.outbox(GlobalChunkAllocator, ControlledWriter::default());
+        let stanza = outbox
+            .parse_stored(MESSAGE, StoredKind::Message)
+            .await
+            .map_err(|_| "invalid stored message")?;
+        outbox.push(Output::Delivered(MailboxEntry {
+            charge: MailboxCharge::attached(used.clone(), 100),
+            stanza,
+            release: None,
+        }));
+        assert_eq!(used.load(Ordering::Relaxed), 100);
+        outbox.flush().await.map_err(|error| format!("{error:?}"))?;
+        assert_eq!(used.load(Ordering::Relaxed), 0);
+        drop(outbox);
+        fixture.finish().await?;
         Ok(())
     })
 }

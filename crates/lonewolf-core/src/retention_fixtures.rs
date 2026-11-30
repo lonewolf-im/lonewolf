@@ -82,3 +82,34 @@ pub(crate) async fn dense_elements<A: ChunkAllocator + Clone>(
     .await?;
     Ok(RoutedStanza::from_parts(stanza, arena))
 }
+
+/// A dense available presence from `alice@localhost/phone` to `alice@localhost`.
+pub(crate) async fn dense_presence<A: ChunkAllocator + Clone>(
+    allocator: A,
+) -> TestResult<RoutedStanza<A>> {
+    let (stanza, arena) = parse(
+        &format!(
+            "<presence from='alice@localhost/phone' to='alice@localhost'><x xmlns='urn:test:x'>{}</x></presence>",
+            "<a/>".repeat(25_000)
+        ),
+        allocator,
+    )
+    .await?;
+    Ok(RoutedStanza::from_parts(stanza, arena))
+}
+
+/// An available presence from `alice@localhost/desk` with many redundant namespace declarations.
+pub(crate) async fn redundant_declarations_presence<A: ChunkAllocator + Clone>(
+    allocator: A,
+) -> TestResult<RoutedStanza<A>> {
+    let value = format!("urn:test:{}", "n".repeat(1000));
+    let items = format!("<item xmlns:a='{value}'/>").repeat(40);
+    let (stanza, arena) = parse(
+        &format!(
+            "<presence from='alice@localhost/desk'><x xmlns='urn:test:x' xmlns:a='{value}'>{items}</x></presence>"
+        ),
+        allocator,
+    )
+    .await?;
+    Ok(RoutedStanza::from_parts(stanza, arena))
+}

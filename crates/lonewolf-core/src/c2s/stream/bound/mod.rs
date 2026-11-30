@@ -231,6 +231,10 @@ impl<A: ChunkAllocator> OutboxWriter<A> for Writer {
     async fn write(&mut self, output: Outgoing<A>) -> Result<(), CloseOutcome> {
         match output {
             Outgoing::Routed(stanza) => Writer::write_routed(self, &stanza).await,
+            Outgoing::Delivered {
+                stanza,
+                charge: _charge,
+            } => Writer::write_routed(self, &stanza).await,
             Outgoing::Owned { stanza, arena } => {
                 let stanza = stanza.resolve(&arena)?;
                 Writer::write_stanza(self, &stanza).await
@@ -1848,7 +1852,12 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
             match output {
                 Output::Delivered(entry) => {
                     self.written = self.written.next();
-                    self.writer.write(Outgoing::Routed(entry.stanza)).await?;
+                    self.writer
+                        .write(Outgoing::Delivered {
+                            stanza: entry.stanza,
+                            charge: entry.charge,
+                        })
+                        .await?;
                     if let Some(release) = entry.release {
                         self.releases.push_back((
                             self.written,

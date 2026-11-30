@@ -30,6 +30,29 @@ impl Name {
         })
     }
 
+    /// Reuses a namespace URI that the caller already validated and stored.
+    fn shared<A: ChunkAllocator>(
+        local: &str,
+        namespace: Handle<str>,
+        arena: &mut Arena<A>,
+    ) -> Result<Self, BuildError> {
+        xml::validate_local(local)?;
+        Ok(Self {
+            local: arena.try_alloc_str(local)?,
+            namespace,
+        })
+    }
+
+    fn copied<A: ChunkAllocator>(
+        local: &str,
+        namespace: &str,
+        copies: &mut NamespaceCopies,
+        arena: &mut Arena<A>,
+    ) -> Result<Self, BuildError> {
+        let namespace = copies.intern(namespace, arena)?;
+        Self::shared(local, namespace, arena)
+    }
+
     fn matches(
         &self,
         local: &str,
@@ -140,6 +163,20 @@ impl ElementFrame {
         })
     }
 
+    /// `namespace` must be a stored URI that was validated when it was declared.
+    pub(super) fn with_namespace<A: ChunkAllocator>(
+        name: &str,
+        namespace: Handle<str>,
+        arena: &mut Arena<A>,
+    ) -> Result<Self, BuildError> {
+        Ok(Self {
+            name: Name::shared(name, namespace, arena)?,
+            namespaces: NamespaceContext::default(),
+            attributes: AttributesBuilder::new(),
+            children: SliceBuilder::new(),
+        })
+    }
+
     pub(crate) fn namespaces(&self) -> NamespaceContext {
         self.namespaces
     }
@@ -161,13 +198,33 @@ impl ElementFrame {
         self.attributes.set(name, namespace, value, arena)
     }
 
+    /// `namespace` must be a stored URI that was validated when it was declared.
+    pub(super) fn attribute_with_namespace<A: ChunkAllocator>(
+        &mut self,
+        name: &str,
+        namespace: Handle<str>,
+        value: &str,
+        arena: &mut Arena<A>,
+    ) -> Result<(), BuildError> {
+        if self
+            .attributes
+            .find_stored(name, namespace, arena)?
+            .is_some()
+        {
+            return Err(BuildError::DuplicateAttribute);
+        }
+        self.attributes
+            .push_with_namespace(name, namespace, value, arena)
+    }
+
     pub(super) fn append_attributes_from<A: ChunkAllocator>(
         &mut self,
         values: StoredSlice<Attribute>,
         source: &impl ArenaRead,
+        copies: &mut NamespaceCopies,
         arena: &mut Arena<A>,
     ) -> Result<(), BuildError> {
-        self.attributes.append_from(values, source, arena)
+        self.attributes.append_from(values, source, copies, arena)
     }
 
     pub(super) fn text<A: ChunkAllocator>(
@@ -403,12 +460,13 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         if self.namespace != from || from == to {
             return self.clone_with_namespaces(arena, copies);
         }
-        let mut frame = ElementFrame::new(self.name, to, arena)?;
+        let namespace = rescoped.intern(to, arena)?;
+        let mut frame = ElementFrame::with_namespace(self.name, namespace, arena)?;
         frame.namespaces = self
             .data
             .namespaces
             .rescope_in(from, to, self.arena, arena, rescoped)?;
-        frame.append_attributes_from(self.data.attributes, self.arena, arena)?;
+        frame.append_attributes_from(self.data.attributes, self.arena, copies, arena)?;
         for node in self.children()? {
             match node? {
                 NodeRef::Element(element) => {
@@ -442,20 +500,26 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
     pub(super) fn clone_within_in<A: ChunkAllocator>(
         &self,
         arena: &mut Arena<A>,
+        copies: &mut NamespaceCopies,
         source_parent: NamespaceContext,
         parent: NamespaceContext,
     ) -> Result<Element, BuildError> {
-        let namespaces =
-            self.data
-                .namespaces
-                .copy_within_in(self.arena, source_parent, arena, parent)?;
-        let name = Name::new(self.name, self.namespace, false, arena)?;
-        let attributes = AttributesBuilder::copy_from(self.data.attributes, self.arena, arena)?;
+        let namespaces = self.data.namespaces.copy_within_in(
+            self.arena,
+            source_parent,
+            arena,
+            copies,
+            parent,
+        )?;
+        let name = Name::copied(self.name, self.namespace, copies, arena)?;
+        let attributes =
+            AttributesBuilder::copy_from(self.data.attributes, self.arena, copies, arena)?;
         let mut children = SliceBuilder::new();
         for node in self.children()? {
             let node = match node? {
                 NodeRef::Element(element) => Node::Element(element.clone_within_in(
                     arena,
+                    copies,
                     self.data.namespaces,
                     namespaces,
                 )?),
@@ -479,8 +543,9 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         copies: &mut NamespaceCopies,
     ) -> Result<ElementBuilder<'b, A>, BuildError> {
         let namespaces = self.data.namespaces.clone_in(self.arena, arena, copies)?;
-        let name = Name::new(self.name, self.namespace, false, arena)?;
-        let attributes = AttributesBuilder::copy_from(self.data.attributes, self.arena, arena)?;
+        let name = Name::copied(self.name, self.namespace, copies, arena)?;
+        let attributes =
+            AttributesBuilder::copy_from(self.data.attributes, self.arena, copies, arena)?;
         let mut children = SliceBuilder::new();
         for node in self.children()? {
             let node = match node? {
@@ -525,6 +590,20 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
 
     pub(super) fn size(&self) -> (usize, usize) {
         (self.data.depth, self.data.nodes)
+    }
+
+    /// Counts this element and its descendants, and their attributes.
+    pub(super) fn counts(&self) -> Result<(usize, usize), HandleError> {
+        let mut elements: usize = 1;
+        let mut attributes = self.data.attributes.get(self.arena)?.len();
+        for node in self.children()? {
+            if let NodeRef::Element(child) = node? {
+                let (child_elements, child_attributes) = child.counts()?;
+                elements = elements.saturating_add(child_elements);
+                attributes = attributes.saturating_add(child_attributes);
+            }
+        }
+        Ok((elements, attributes))
     }
 
     pub(super) fn write_in(
@@ -859,6 +938,31 @@ impl AttributesBuilder {
         }
     }
 
+    pub(super) fn push_with_namespace<A: ChunkAllocator>(
+        &mut self,
+        name: &str,
+        namespace: Handle<str>,
+        value: &str,
+        arena: &mut Arena<A>,
+    ) -> Result<(), BuildError> {
+        xml::validate_text(value)?;
+        let value = Attribute {
+            name: Name::shared(name, namespace, arena)?,
+            value: arena.try_alloc_str(value)?,
+        };
+        self.values.push(value, arena)
+    }
+
+    pub(super) fn find_stored(
+        &self,
+        name: &str,
+        namespace: Handle<str>,
+        arena: &impl ArenaRead,
+    ) -> Result<Option<usize>, HandleError> {
+        let namespace = arena.get(namespace)?;
+        self.find(name, namespace, arena)
+    }
+
     pub(super) fn remove<A: ChunkAllocator>(
         &mut self,
         name: &str,
@@ -888,10 +992,11 @@ impl AttributesBuilder {
     pub(super) fn copy_from<A: ChunkAllocator>(
         values: StoredSlice<Attribute>,
         source: &impl ArenaRead,
+        copies: &mut NamespaceCopies,
         arena: &mut Arena<A>,
     ) -> Result<Self, BuildError> {
         let mut result = Self::new();
-        result.append_from(values, source, arena)?;
+        result.append_from(values, source, copies, arena)?;
         Ok(result)
     }
 
@@ -900,12 +1005,13 @@ impl AttributesBuilder {
         &mut self,
         values: StoredSlice<Attribute>,
         source: &impl ArenaRead,
+        copies: &mut NamespaceCopies,
         arena: &mut Arena<A>,
     ) -> Result<(), BuildError> {
         for value in values.get(source)? {
             let value = value.resolve(source)?;
             let value = Attribute {
-                name: Name::new(value.name, value.namespace, true, arena)?,
+                name: Name::copied(value.name, value.namespace, copies, arena)?,
                 value: arena.try_alloc_str(value.value)?,
             };
             self.values.push(value, arena)?;

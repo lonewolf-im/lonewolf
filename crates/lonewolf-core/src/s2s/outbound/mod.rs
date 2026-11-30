@@ -37,8 +37,8 @@ use crate::config::{TlsMode, limits::S2sLimits};
 use crate::delivery::{WorkGroup, WorkGuard, WorkHandle};
 use crate::hosts::{Hosts, peer_identity::PeerTrust};
 use crate::router::RouterHandle;
-use crate::xml_stream::charged_len;
 use crate::xml_stream::traffic::ObservedIo;
+use crate::xml_stream::{charged_len, compact};
 
 mod bidi;
 pub(crate) mod connect;
@@ -416,12 +416,7 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
         remote: &str,
         stanza: RoutedStanza<A>,
     ) -> Result<Option<Launch<A>>, RemoteError> {
-        let Ok(stanza) = stanza.compacted() else {
-            self.inner
-                .metrics
-                .admission_rejected(AdmissionReason::QueueFull);
-            return Err(RemoteError::Busy);
-        };
+        let stanza = compact(stanza);
         let bytes = charged_len(
             &stanza,
             StanzaNamespace::Server,

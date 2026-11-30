@@ -116,7 +116,7 @@ async fn parse<A: ChunkAllocator + Clone>(xml: &str, allocator: A) -> TestResult
 fn replies_copy_only_serialized_parts() -> TestResult {
     run(async {
         let mut retained = Vec::new();
-        for padding in [0, 1024] {
+        for padding in [0, 24 * 1024] {
             let allocator = Arc::new(ReservedBytes::default());
             let attribute = format!(" xmlns:x='urn:test:pad' x:pad='{}'", "q".repeat(padding));
             let source = parse(

@@ -24,7 +24,7 @@ use crate::retention_fixtures;
 use crate::router::{Router, RouterError, local::LocalRouter};
 use crate::s2s::stream::response_header_xml;
 use crate::test_allocator::ReservedBytes;
-use crate::xml_stream::serialized_len;
+use crate::xml_stream::{retained_charge, serialized_len};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Manager = RemoteRouter<GlobalChunkAllocator>;
@@ -134,9 +134,10 @@ fn sparse_stanzas_are_copied_before_queueing_and_charge_their_written_length() -
                 .admit("localhost", "remote.test", sparse.clone())
                 .map_err(|error| format!("{error:?}"))?
                 .ok_or("launch")?;
-            assert_eq!(task.queue.counters.bytes.load(Ordering::Relaxed), written);
+            let charged = task.queue.counters.bytes.load(Ordering::Relaxed);
             let queued = task.queue.receiver.recv().await?.into_stanza();
             assert!(queued.retained_bytes() <= sparse.retained_bytes() / 4);
+            assert_eq!(charged, written.max(retained_charge(&queued)));
             let (mut before, mut after) = (String::new(), String::new());
             sparse.resolve()?.write_xml(&mut before)?;
             queued.resolve()?.write_xml(&mut after)?;
@@ -198,13 +199,17 @@ fn dense_stanzas_are_not_copied_and_charge_their_storage() -> TestResult {
 }
 
 #[test]
-fn charged_length_equals_the_server_form_the_link_writes_for_rescoped_stanzas() -> TestResult {
+fn admission_charges_the_server_form_the_link_writes_for_rescoped_stanzas() -> TestResult {
     run(async {
-        let xml = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='m'><body>payload</body><x xmlns='urn:test:x'><y/></x><z xmlns='jabber:server'/></message>";
+        let text = "t".repeat(40_000);
+        let foreign = "<q:z xmlns:q='urn:q'><body xmlns='jabber:server'/></q:z>".repeat(50);
+        let xml = format!(
+            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='m'><body>{text}</body>{foreign}</message>"
+        );
         let mut parser = XmppParser::new(
             xml.as_bytes(),
             ParserConfig {
-                max_stanza_bytes: NonZeroUsize::new(65536).ok_or("size")?,
+                max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("size")?,
                 arena: ArenaConfig::default(),
             },
             GlobalChunkAllocator,
@@ -224,13 +229,17 @@ fn charged_length_equals_the_server_form_the_link_writes_for_rescoped_stanzas() 
             .resolve()?
             .write_xml_async_as(StanzaNamespace::Server, &mut written)
             .await?;
+        let client =
+            serialized_len(&routed, StanzaNamespace::Client, usize::MAX).ok_or("client")?;
+        assert_ne!(client, written.len());
+        let manager = manager(S2sLimits::default())?;
+        let task = manager
+            .admit("localhost", "remote.test", routed)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("launch")?;
         assert_eq!(
-            serialized_len(&routed, StanzaNamespace::Server, usize::MAX),
-            Some(written.len())
-        );
-        assert_eq!(
-            serialized_len(&routed, StanzaNamespace::Client, usize::MAX),
-            Some(written.len())
+            task.queue.counters.bytes.load(Ordering::Relaxed),
+            written.len()
         );
         Ok(())
     })

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::arena::{Arena, ChunkAllocator, Handle};
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, attributes::Attribute};
 use quick_xml::name::{Namespace, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
@@ -146,22 +146,11 @@ pub(super) fn frame<A: ChunkAllocator>(
         COMPONENT_ACCEPT_NAMESPACE => Some(StanzaNamespace::ComponentAccept),
         _ => None,
     };
-    let mut frame = if root
-        && matches!(name, "message" | "presence" | "iq")
-        && let Some(namespace) = stanza_namespace
-    {
-        if start.name().prefix().is_some() {
-            return Err(ParseError::BadNamespacePrefix);
-        }
-        let kind = match name {
-            "message" => StanzaKind::Message,
-            "presence" => StanzaKind::Presence,
-            _ => StanzaKind::Iq,
-        };
-        Frame::stanza(kind, namespace)
-    } else {
-        Frame::element(name, namespace, arena)?
-    };
+    let stanza_namespace =
+        stanza_namespace.filter(|_| root && matches!(name, "message" | "presence" | "iq"));
+    if stanza_namespace.is_some() && start.name().prefix().is_some() {
+        return Err(ParseError::BadNamespacePrefix);
+    }
     let mut namespaces = parent_namespaces.unwrap_or_default();
     if parent_namespaces.is_some() {
         for attribute in start.attributes() {
@@ -175,15 +164,36 @@ pub(super) fn frame<A: ChunkAllocator>(
             }
         }
     } else {
-        namespaces.bind("", content_namespace(resolver)?, arena)?;
+        let content = content_namespace(resolver)?;
+        xml::validate_text(content).map_err(|_| ParseError::NotWellFormed)?;
+        namespaces.bind("", content, arena)?;
         for (prefix, namespace) in resolver.bindings() {
             if let PrefixDeclaration::Named(prefix) = prefix
                 && !matches!(prefix, "xml" | "xmlns")
             {
-                namespaces.bind(prefix, namespace.into_inner(), arena)?;
+                let namespace = namespace.into_inner();
+                xml::validate_text(namespace).map_err(|_| ParseError::NotWellFormed)?;
+                namespaces.bind(prefix, namespace, arena)?;
             }
         }
     }
+    let mut frame = if let Some(namespace) = stanza_namespace {
+        let kind = match name {
+            "message" => StanzaKind::Message,
+            "presence" => StanzaKind::Presence,
+            _ => StanzaKind::Iq,
+        };
+        Frame::stanza(kind, namespace)
+    } else {
+        let prefix = start
+            .name()
+            .prefix()
+            .map_or("", |prefix| prefix.into_inner());
+        match shared_namespace(&namespaces, prefix, namespace, arena) {
+            Some(handle) => Frame::element_with_namespace(name, handle, arena)?,
+            None => Frame::element(name, namespace, arena)?,
+        }
+    };
     frame.set_namespaces(namespaces);
     let mut has_lang = false;
     let mut has_space = false;
@@ -198,15 +208,21 @@ pub(super) fn frame<A: ChunkAllocator>(
         let value = normalized(&attribute)?;
         has_lang |= name == "lang" && namespace == XML_NAMESPACE;
         has_space |= name == "space" && namespace == XML_NAMESPACE;
-        frame
-            .attribute(name, namespace, &value, arena)
-            .map_err(|error| {
-                if matches!(error, BuildError::DuplicateAttribute) {
-                    ParseError::NotWellFormed
-                } else {
-                    error.into()
-                }
-            })?;
+        let shared = match attribute.key.prefix() {
+            Some(prefix) => shared_namespace(&namespaces, prefix.into_inner(), namespace, arena),
+            None => None,
+        };
+        match shared {
+            Some(handle) => frame.attribute_with_namespace(name, handle, &value, arena),
+            None => frame.attribute(name, namespace, &value, arena),
+        }
+        .map_err(|error| {
+            if matches!(error, BuildError::DuplicateAttribute) {
+                ParseError::NotWellFormed
+            } else {
+                error.into()
+            }
+        })?;
     }
     if root && !has_lang && !stream_lang.is_empty() {
         frame.attribute("lang", XML_NAMESPACE, stream_lang, arena)?;
@@ -218,6 +234,21 @@ pub(super) fn frame<A: ChunkAllocator>(
         frame.attribute("space", XML_NAMESPACE, space, arena)?;
     }
     Ok(frame)
+}
+
+/// Finds the URI that the context already stores for `prefix`, so elements share one copy.
+fn shared_namespace<A: ChunkAllocator>(
+    namespaces: &NamespaceContext,
+    prefix: &str,
+    expected: &str,
+    arena: &Arena<A>,
+) -> Option<Handle<str>> {
+    if expected.is_empty() {
+        return None;
+    }
+    let handle = namespaces.namespace_of(prefix, arena).ok().flatten()?;
+    debug_assert_eq!(arena.get(handle).ok(), Some(expected));
+    Some(handle)
 }
 
 fn normalized<'a>(attribute: &Attribute<'a>) -> Result<std::borrow::Cow<'a, str>, ParseError> {

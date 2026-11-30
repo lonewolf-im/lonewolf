@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::num::NonZeroUsize;
+
 use lonewolf_util::arena::{Arena, ChunkAllocator, HandleError, SharedArena};
 
-use super::{BuildError, Stanza, StanzaRef, WriteError};
+use super::{Stanza, StanzaRef};
 use crate::parser::Parsed;
 
 /// Retains a parsed stanza and its immutable arena across workers.
@@ -10,13 +12,6 @@ pub struct RoutedStanza<A: ChunkAllocator> {
     stanza: Stanza,
     arena: SharedArena<A>,
 }
-
-/// Arenas up to this many reserved bytes are never copied.
-const COMPACTION_FLOOR: usize = 16 * 1024;
-/// Larger arenas are copied when they reserve more than this multiple of what a copy would need.
-const COMPACTION_RATIO: usize = 4;
-/// Upper estimate of the arena bytes that a copy spends per node.
-const COMPACTED_NODE_BYTES: usize = 256;
 
 impl<A: ChunkAllocator> RoutedStanza<A> {
     pub fn from_parsed(parsed: Parsed<Stanza, A>) -> Self {
@@ -76,15 +71,6 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
 }
 
 impl<A: ChunkAllocator> RoutedStanza<A> {
-    /// Returns the share of this stanza's retained storage that a queue should charge.
-    ///
-    /// A queue that charges the larger of this and the written length keeps
-    /// retained storage within a small multiple of its budget. Stanzas in small
-    /// arenas return zero.
-    pub fn retained_excess(&self) -> usize {
-        self.retained_bytes().saturating_sub(COMPACTION_FLOOR) / COMPACTION_RATIO
-    }
-
     /// Returns the storage that this stanza's arena reserves.
     pub fn retained_bytes(&self) -> usize {
         self.arena.stats().reserved_bytes
@@ -92,35 +78,15 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
 }
 
 impl<A: ChunkAllocator + Clone> RoutedStanza<A> {
-    /// Copies the stanza into a right-sized arena when its arena reserves far more than it writes.
+    /// Copies the stanza with [`StanzaRef::compact_in`] into an arena that reserves at most `max_reserved_bytes`.
     ///
-    /// Returns the stanza itself, without allocating, when its arena is small or well used.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BuildError::Allocation`] if the copy cannot be allocated.
-    pub fn compacted(self) -> Result<Self, BuildError> {
-        let reserved = self.arena.stats().reserved_bytes;
-        if reserved <= COMPACTION_FLOOR {
-            return Ok(self);
-        }
-        let view = self.resolve()?;
-        let structure = view.node_count()?.saturating_mul(COMPACTED_NODE_BYTES);
-        let Some(limit) = (reserved / COMPACTION_RATIO).checked_sub(structure) else {
-            return Ok(self);
-        };
-        let written = match view.written_len_as(view.namespace(), limit) {
-            Ok(written) => written,
-            Err(WriteError::Access(error)) => return Err(error.into()),
-            Err(WriteError::Output(_)) => return Ok(self),
-        };
-        if written > limit {
-            return Ok(self);
-        }
-        let mut arena = Arena::try_new_in(self.arena.config(), self.arena.allocator().clone())
-            .map_err(BuildError::from)?;
-        let stanza = view.compact_in(&mut arena)?;
-        Ok(Self::from_parts(stanza, arena))
+    /// Returns `None` when the copy does not fit, so a caller keeps this stanza.
+    pub fn copied_within(&self, max_reserved_bytes: usize) -> Option<Self> {
+        let mut config = self.arena.config();
+        config.max_reserved_bytes = NonZeroUsize::new(max_reserved_bytes)?;
+        let mut arena = Arena::try_new_in(config, self.arena.allocator().clone()).ok()?;
+        let stanza = self.resolve().ok()?.compact_in(&mut arena).ok()?;
+        Some(Self::from_parts(stanza, arena))
     }
 }
 

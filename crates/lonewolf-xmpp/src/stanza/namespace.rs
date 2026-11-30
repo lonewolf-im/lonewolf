@@ -31,13 +31,50 @@ struct Binding {
     namespace: Handle<str>,
 }
 
+type StringKey = (usize, usize);
+
 #[derive(Default)]
 pub(super) struct NamespaceCopies {
     inline: SmallVec<[(*const Binding, Handle<Binding>); 8]>,
     copied: Option<HashMap<*const Binding, Handle<Binding>>>,
+    strings: SmallVec<[(StringKey, Handle<str>); 4]>,
+    interned: Option<HashMap<StringKey, Handle<str>>>,
 }
 
 impl NamespaceCopies {
+    /// Copies each distinct source string once, identified by its address in the source arena.
+    ///
+    /// Source strings that share storage share one copy.
+    pub(super) fn intern<A: ChunkAllocator>(
+        &mut self,
+        value: &str,
+        arena: &mut Arena<A>,
+    ) -> Result<Handle<str>, BuildError> {
+        let key = (value.as_ptr() as usize, value.len());
+        let known = match &self.interned {
+            Some(map) => map.get(&key).copied(),
+            None => self
+                .strings
+                .iter()
+                .find_map(|(source, copied)| (*source == key).then_some(*copied)),
+        };
+        if let Some(copied) = known {
+            return Ok(copied);
+        }
+        let copied = arena.try_alloc_str(value)?;
+        if let Some(map) = &mut self.interned {
+            map.insert(key, copied);
+        } else if self.strings.len() < 4 {
+            self.strings.push((key, copied));
+        } else {
+            let mut map = HashMap::with_capacity(5);
+            map.extend(self.strings.drain(..));
+            map.insert(key, copied);
+            self.interned = Some(map);
+        }
+        Ok(copied)
+    }
+
     fn get(&self, original: *const Binding) -> Option<Handle<Binding>> {
         match &self.copied {
             Some(copied) => copied.get(&original).copied(),
@@ -108,14 +145,34 @@ impl NamespaceContext {
         namespace: &str,
         arena: &mut Arena<A>,
     ) -> Result<(), BuildError> {
-        let prefix = arena.try_alloc_str(prefix)?;
         let namespace = arena.try_alloc_str(namespace)?;
+        self.bind_stored(prefix, namespace, arena)
+    }
+
+    fn bind_stored<A: ChunkAllocator>(
+        &mut self,
+        prefix: &str,
+        namespace: Handle<str>,
+        arena: &mut Arena<A>,
+    ) -> Result<(), BuildError> {
+        let prefix = arena.try_alloc_str(prefix)?;
         self.0 = Some(arena.try_alloc(Binding {
             parent: *self,
             prefix,
             namespace,
         })?);
         Ok(())
+    }
+
+    /// Returns the stored URI that this context binds to `prefix`.
+    pub(crate) fn namespace_of(
+        self,
+        prefix: &str,
+        arena: &impl ArenaRead,
+    ) -> Result<Option<Handle<str>>, HandleError> {
+        Ok(self
+            .binding(prefix, arena)?
+            .map(|binding| binding.namespace))
     }
 
     fn binding<'a>(
@@ -202,6 +259,7 @@ impl NamespaceContext {
         source: &impl ArenaRead,
         source_parent: Self,
         arena: &mut Arena<A>,
+        copies: &mut NamespaceCopies,
         parent: Self,
     ) -> Result<Self, BuildError> {
         let Some(head) = self.0 else {
@@ -226,7 +284,7 @@ impl NamespaceContext {
             own.push(handle);
             current = binding.parent;
         }
-        let base = if extends_parent {
+        let base = if extends_parent || source_parent.binds_all_prefixes_in(self, source)? {
             parent
         } else {
             Self::default()
@@ -247,20 +305,68 @@ impl NamespaceContext {
                 Some(inherited) => arena.get(inherited.namespace)? == namespace,
                 None => false,
             };
-            if !inherited {
+            if !inherited || Self::has_alias(*handle, source, base, arena, &own)? {
                 kept.push(*handle);
             }
         }
         let mut result = base;
         for handle in kept.into_iter().rev() {
             let binding = source.get(handle)?;
-            result.bind(
-                source.get(binding.prefix)?,
-                source.get(binding.namespace)?,
-                arena,
-            )?;
+            let namespace = copies.intern(source.get(binding.namespace)?, arena)?;
+            result.bind_stored(source.get(binding.prefix)?, namespace, arena)?;
         }
         Ok(result)
+    }
+
+    /// Reports whether `other` binds every prefix that this context binds.
+    fn binds_all_prefixes_in(
+        self,
+        other: Self,
+        source: &impl ArenaRead,
+    ) -> Result<bool, HandleError> {
+        let mut current = self;
+        while let Some(handle) = current.0 {
+            let binding = source.get(handle)?;
+            if other
+                .binding(source.get(binding.prefix)?, source)?
+                .is_none()
+            {
+                return Ok(false);
+            }
+            current = binding.parent;
+        }
+        Ok(true)
+    }
+
+    /// Reports whether another binding maps the same URI under a different prefix.
+    ///
+    /// The writer picks the first such prefix, so dropping a redundant binding
+    /// could change which prefix it picks.
+    fn has_alias<A: ChunkAllocator>(
+        handle: Handle<Binding>,
+        source: &impl ArenaRead,
+        base: Self,
+        arena: &Arena<A>,
+        own: &[Handle<Binding>],
+    ) -> Result<bool, HandleError> {
+        let binding = source.get(handle)?;
+        let prefix = source.get(binding.prefix)?;
+        let namespace = source.get(binding.namespace)?;
+        for other in own {
+            let other = source.get(*other)?;
+            if source.get(other.prefix)? != prefix && source.get(other.namespace)? == namespace {
+                return Ok(true);
+            }
+        }
+        let mut current = base;
+        while let Some(handle) = current.0 {
+            let other = arena.get(handle)?;
+            if arena.get(other.prefix)? != prefix && arena.get(other.namespace)? == namespace {
+                return Ok(true);
+            }
+            current = other.parent;
+        }
+        Ok(false)
     }
 
     fn copy_in<A: ChunkAllocator>(
@@ -290,7 +396,8 @@ impl NamespaceContext {
                 Some((from, to)) if prefix.is_empty() && namespace == from => to,
                 _ => namespace,
             };
-            result.bind(prefix, namespace, arena)?;
+            let namespace = copies.intern(namespace, arena)?;
+            result.bind_stored(prefix, namespace, arena)?;
             if let Some(copied) = result.0 {
                 copies.insert(std::ptr::from_ref(binding), copied);
             }

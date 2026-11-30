@@ -632,7 +632,8 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
             arena,
             &mut rescoped,
         )?;
-        let attributes = AttributesBuilder::copy_from(self.data.attributes, self.arena, arena)?;
+        let attributes =
+            AttributesBuilder::copy_from(self.data.attributes, self.arena, &mut copies, arena)?;
         let mut children = SliceBuilder::new();
         for child in self.children()? {
             let child = child?.rescope_with_namespaces(
@@ -674,7 +675,8 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
             .data
             .namespaces
             .clone_in(self.arena, arena, &mut copies)?;
-        let attributes = AttributesBuilder::copy_from(self.data.attributes, self.arena, arena)?;
+        let attributes =
+            AttributesBuilder::copy_from(self.data.attributes, self.arena, &mut copies, arena)?;
         let mut children = SliceBuilder::new();
         for child in self.children()? {
             let child = child?;
@@ -716,34 +718,64 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         })
     }
 
-    /// Counts the stanza and every node below it.
-    pub(super) fn node_count(&self) -> Result<usize, HandleError> {
-        let mut nodes: usize = 1;
+    /// Estimates the arena bytes that [`Self::compact_in`] needs, stopping once the estimate passes `limit`.
+    ///
+    /// The estimate is the written length plus a typical fixed cost per element and
+    /// attribute. It is a heuristic for choosing whether a copy is worth trying and
+    /// is not a bound. Returns `limit + 1` for a larger estimate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HandleError::WrongArena`] for an unresolved handle.
+    pub fn compact_estimate(&self, limit: usize) -> Result<usize, HandleError> {
+        const ELEMENT_BYTES: usize = 256;
+        const ATTRIBUTE_BYTES: usize = 320;
+        let mut elements: usize = 1;
+        let mut attributes = self.data.attributes.get(self.arena)?.len();
         for child in self.children()? {
-            nodes = nodes.saturating_add(child?.size().1);
+            let (child_elements, child_attributes) = child?.counts()?;
+            elements = elements.saturating_add(child_elements);
+            attributes = attributes.saturating_add(child_attributes);
         }
-        Ok(nodes)
+        let structure = elements
+            .saturating_mul(ELEMENT_BYTES)
+            .saturating_add(attributes.saturating_mul(ATTRIBUTE_BYTES));
+        let Some(remaining) = limit.checked_sub(structure) else {
+            return Ok(limit.saturating_add(1));
+        };
+        match self.written_len_as(self.namespace(), remaining) {
+            Ok(written) => Ok(structure.saturating_add(written)),
+            Err(WriteError::Access(error)) => Err(error),
+            Err(WriteError::Output(_)) => Ok(limit.saturating_add(1)),
+        }
     }
 
     fn copy_content_in<A: ChunkAllocator>(
         &self,
         arena: &mut Arena<A>,
+        copies: &mut NamespaceCopies,
     ) -> Result<(NamespaceContext, SliceBuilder<Element>), BuildError> {
         let namespaces = self.data.namespaces.copy_within_in(
             self.arena,
             NamespaceContext::default(),
             arena,
+            copies,
             NamespaceContext::default(),
         )?;
         let mut children = SliceBuilder::new();
         for child in self.children()? {
-            let child = child?.clone_within_in(arena, self.data.namespaces, namespaces)?;
+            let child = child?.clone_within_in(arena, copies, self.data.namespaces, namespaces)?;
             children.push(child, arena)?;
         }
         Ok((namespaces, children))
     }
 
     /// Copies the stanza into `arena` without storage that its serialized form omits.
+    ///
+    /// Shadowed and redundant namespace declarations, removed children and removed
+    /// attributes are left out, and each namespace URI is stored once. The copy
+    /// keeps the per-element and per-attribute storage of the source, so it is not
+    /// smaller than the stanza's own structure.
     ///
     /// # Errors
     ///
@@ -754,8 +786,10 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         arena: &mut Arena<A>,
     ) -> Result<Stanza, BuildError> {
         let header = self.copy_header_in(arena)?;
-        let attributes = AttributesBuilder::copy_from(self.data.attributes, self.arena, arena)?;
-        let (namespaces, children) = self.copy_content_in(arena)?;
+        let mut copies = NamespaceCopies::default();
+        let attributes =
+            AttributesBuilder::copy_from(self.data.attributes, self.arena, &mut copies, arena)?;
+        let (namespaces, children) = self.copy_content_in(arena, &mut copies)?;
         StanzaBuilder {
             arena,
             header,
@@ -842,7 +876,8 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
                 .map(|lang| arena.try_alloc_str(lang))
                 .transpose()?,
         };
-        let (namespaces, children) = self.copy_content_in(arena)?;
+        let (namespaces, children) =
+            self.copy_content_in(arena, &mut NamespaceCopies::default())?;
         let error = error::error_element_with_class_in(
             header.namespace,
             condition,
@@ -883,8 +918,8 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         if let Some(lang) = self.lang()? {
             frame.attribute("lang", XML_NAMESPACE, lang, arena)?;
         }
-        frame.append_attributes_from(self.data.attributes, self.arena, arena)?;
         let mut copies = NamespaceCopies::default();
+        frame.append_attributes_from(self.data.attributes, self.arena, &mut copies, arena)?;
         frame.namespaces = self
             .data
             .namespaces

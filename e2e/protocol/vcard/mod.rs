@@ -747,7 +747,8 @@ fn vcard_exact_encoded_quota_counts_context_namespaces_unicode_escaping_and_attr
 }
 
 #[test]
-fn vcard_whole_stanza_and_namespace_amplification_keep_ingress_stream_outcomes() -> TestResult {
+fn vcard_whole_stanza_limit_closes_the_stream_and_repeated_long_namespaces_are_stored() -> TestResult
+{
     let suite = C2sSuite::with_limits("max_stanza_bytes=32768")?;
     suite.create_account("alice", PASSWORD)?;
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
@@ -773,12 +774,12 @@ fn vcard_whole_stanza_and_namespace_amplification_keep_ingress_stream_outcomes()
     );
     assert!(xml.len() < 32768);
     alice.send(&xml)?;
-    alice.expect_stream_error("policy-violation")?;
-    let mut alice = suite.connect("alice", PASSWORD, "final")?;
-    assert_eq!(
-        own_card(&mut alice, "final")?.child(VCARD, "FN")?.text,
-        "old"
+    assert!(
+        result(&mut alice, "amplification", None, "alice@localhost/again")?
+            .children
+            .is_empty()
     );
+    assert_eq!(own_card(&mut alice, "again")?.children.len(), 1000);
     alice.close()
 }
 

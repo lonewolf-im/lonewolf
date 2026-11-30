@@ -31,6 +31,7 @@ use crate::router::{
     Admitted, MessageTarget, PresenceDelivery, PresenceTarget, RoutedStanza, RouterError,
     RouterFailure, RouterState,
 };
+use crate::xml_stream::compact;
 
 const SHARD_COUNT: usize = 256;
 
@@ -191,10 +192,6 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         self.inner.allocator.clone()
     }
 
-    fn compacted(&self, stanza: RoutedStanza<A>) -> Result<RoutedStanza<A>, RouterError> {
-        stanza.compacted().map_err(|_| RouterError::Busy)
-    }
-
     pub(crate) async fn account_resources(
         &self,
         account: &AccountKey,
@@ -294,7 +291,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.full_target_shard(&view)?
         };
-        let stanza = self.compacted(stanza)?;
+        let stanza = compact(stanza);
         self.with_shard(shard, |shard| {
             shard.deliver_full_with_filter(
                 stanza,
@@ -317,7 +314,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.full_target_shard(&view)?
         };
-        let stanza = self.compacted(stanza)?;
+        let stanza = compact(stanza);
         self.with_shard(shard, |shard| {
             shard.deliver_iq_request(stanza, subscribed, source)
         })
@@ -346,7 +343,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.bare_target_shard(&view)?
         };
-        let stanza = self.compacted(stanza)?;
+        let stanza = compact(stanza);
         self.with_shard(shard, |shard| {
             if source.as_ref().is_some_and(|session| !session.is_alive()) {
                 return Ok(None);
@@ -424,7 +421,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.full_target_shard(&view)?
         };
-        let stanza = self.compacted(stanza)?;
+        let stanza = compact(stanza);
         self.with_shard(shard, |shard| {
             shard.deliver_blocking_presence(stanza, target, require_available, source)
         })
@@ -442,7 +439,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.bare_target_shard(&view)?
         };
-        let stanza = self.compacted(stanza)?;
+        let stanza = compact(stanza);
         self.with_shard(shard, |shard| {
             shard.deliver_filtered_presence(stanza, tag, allowed, || {
                 source.is_none_or(SessionLiveness::is_alive)
@@ -459,7 +456,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.bare_target_shard(&view)?
         };
-        let stanza = self.compacted(stanza)?;
+        let stanza = compact(stanza);
         self.with_shard(shard, |shard| shard.deliver_presence(stanza, None))
             .await?
     }
@@ -477,7 +474,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             to.localpart().ok_or(RouterError::InvalidTarget)?;
             self.shard_index(to.bare().as_str())
         };
-        let stanza = self.compacted(stanza)?;
+        let stanza = compact(stanza);
         self.with_shard(shard, |shard| shard.deliver_subscription_presence(stanza))
             .await?
     }
@@ -518,7 +515,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             }
             self.bare_target_shard(&view)?
         };
-        let stanza = self.compacted(stanza)?;
+        let stanza = compact(stanza);
         self.with_shard(shard, |shard| {
             if source.as_ref().is_some_and(|session| !session.is_alive()) {
                 return Ok(());
@@ -539,7 +536,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.bare_target_shard(&view)?
         };
-        let stanza = self.compacted(stanza)?;
+        let stanza = compact(stanza);
         self.with_shard(shard, |shard| shard.deliver_presence_to_tagged(tag, stanza))
             .await?
     }

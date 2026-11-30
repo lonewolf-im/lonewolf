@@ -23,7 +23,9 @@ use parking_lot::Mutex as PlMutex;
 use super::AvailabilityChange;
 use super::shard::DirectedRecipient;
 use super::shards::{LocalRouterHandle, PendingCleanup};
+use crate::router::metrics::RouterMetrics;
 use crate::router::{PresenceDelivery, RoutedStanza, RouterError};
+use crate::xml_stream::{compact, retained_charge};
 
 type Retirement<A> = Shared<oneshot::Receiver<Retired<A>>>;
 
@@ -206,11 +208,24 @@ pub(crate) struct StoredRelease<A: ChunkAllocator> {
     pub(crate) sequence: OfflineSequence,
 }
 
-/// Bounds the retained storage that one resource's queued stanzas keep alive.
+/// Bounds the storage that one resource's queued stanzas keep alive.
+///
+/// Queued entries charge a share of their stanza's retained storage, and a refused
+/// stanza leaves the queue unchanged. An empty mailbox always admits one entry, so
+/// the retained storage is at most the budget in charged bytes plus that entry's
+/// charge, times the retention ratio.
 const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct MailboxCharge(Option<(Arc<AtomicUsize>, usize)>);
+
+impl MailboxCharge {
+    #[cfg(test)]
+    pub(crate) fn attached(used: Arc<AtomicUsize>, bytes: usize) -> Self {
+        used.fetch_add(bytes, Ordering::Relaxed);
+        Self(Some((used, bytes)))
+    }
+}
 
 impl Drop for MailboxCharge {
     fn drop(&mut self) {
@@ -240,43 +255,74 @@ impl<A: ChunkAllocator> MailboxEntry<A> {
     }
 }
 
-/// Rejects an entry as full when the queued stanzas retain too much storage.
+/// Charges each entry's retained storage against the resource's budget.
 pub(super) struct MailboxSender<A: ChunkAllocator> {
     channel: Sender<MailboxEntry<A>>,
     used: Arc<AtomicUsize>,
+    metrics: Arc<RouterMetrics>,
 }
 
 pub(super) struct WeakMailboxSender<A: ChunkAllocator> {
     channel: WeakSender<MailboxEntry<A>>,
     used: Arc<AtomicUsize>,
+    metrics: Arc<RouterMetrics>,
 }
 
 impl<A: ChunkAllocator> MailboxSender<A> {
-    pub(super) fn new(channel: Sender<MailboxEntry<A>>) -> Self {
+    pub(super) fn new(channel: Sender<MailboxEntry<A>>, metrics: Arc<RouterMetrics>) -> Self {
         Self {
             channel,
             used: Arc::new(AtomicUsize::new(0)),
+            metrics,
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn unmetered(channel: Sender<MailboxEntry<A>>) -> Self {
+        Self::new(
+            channel,
+            Arc::new(RouterMetrics::new(1, std::num::NonZeroUsize::MIN)),
+        )
+    }
+
+    /// Reports a stanza that the storage budget refuses as a full mailbox.
     pub(super) fn try_send(
         &self,
-        mut entry: MailboxEntry<A>,
+        entry: MailboxEntry<A>,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
-        let bytes = entry.stanza.retained_excess();
-        if bytes > 0 {
-            let reserved = self
-                .used
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    (used == 0 || used.saturating_add(bytes) <= RESOURCE_QUEUE_BYTES)
-                        .then_some(used + bytes)
-                });
-            if reserved.is_err() {
-                return Err(TrySendError::Full(entry));
-            }
-            entry.charge = MailboxCharge(Some((Arc::clone(&self.used), bytes)));
+        match self.charged(entry) {
+            Ok(entry) => self.channel.try_send(entry),
+            Err(entry) => Err(TrySendError::Full(entry)),
         }
-        self.channel.try_send(entry)
+    }
+
+    /// Drops a stanza that the storage budget refuses, so the caller keeps the resource.
+    ///
+    /// A full queue still reports an error.
+    pub(super) fn try_send_or_drop(
+        &self,
+        entry: MailboxEntry<A>,
+    ) -> Result<(), TrySendError<MailboxEntry<A>>> {
+        match self.charged(entry) {
+            Ok(entry) => self.channel.try_send(entry),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn charged(&self, mut entry: MailboxEntry<A>) -> Result<MailboxEntry<A>, MailboxEntry<A>> {
+        let bytes = retained_charge(&entry.stanza);
+        let reserved = self
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used == 0 || used.saturating_add(bytes) <= RESOURCE_QUEUE_BYTES)
+                    .then_some(used.saturating_add(bytes))
+            });
+        if reserved.is_err() {
+            self.metrics.mailbox_refusal();
+            return Err(entry);
+        }
+        entry.charge = MailboxCharge(Some((Arc::clone(&self.used), bytes)));
+        Ok(entry)
     }
 
     pub(super) fn close(&self) -> bool {
@@ -291,6 +337,7 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         WeakMailboxSender {
             channel: self.channel.downgrade(),
             used: Arc::clone(&self.used),
+            metrics: Arc::clone(&self.metrics),
         }
     }
 }
@@ -300,6 +347,7 @@ impl<A: ChunkAllocator> WeakMailboxSender<A> {
         Some(MailboxSender {
             channel: self.channel.upgrade()?,
             used: Arc::clone(&self.used),
+            metrics: Arc::clone(&self.metrics),
         })
     }
 }
@@ -309,6 +357,7 @@ impl<A: ChunkAllocator> Clone for WeakMailboxSender<A> {
         Self {
             channel: self.channel.clone(),
             used: Arc::clone(&self.used),
+            metrics: Arc::clone(&self.metrics),
         }
     }
 }
@@ -357,7 +406,7 @@ impl<A: ChunkAllocator + Clone> Clone for SessionHandle<A> {
     }
 }
 
-impl<A: ChunkAllocator> SessionHandle<A> {
+impl<A: ChunkAllocator + Clone> SessionHandle<A> {
     pub(crate) fn account(&self) -> &AccountKey {
         &self.account
     }
@@ -531,6 +580,8 @@ impl<A: ChunkAllocator> SessionHandle<A> {
         stanza: RoutedStanza<A>,
         unavailable: Option<RoutedStanza<A>>,
     ) -> Result<PresenceChange<A>, RouterError> {
+        let stanza = compact(stanza);
+        let unavailable = unavailable.map(compact);
         self.router
             .with_shard(self.shard, |shard| {
                 shard.presence(

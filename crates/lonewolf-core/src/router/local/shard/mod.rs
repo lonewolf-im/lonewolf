@@ -250,7 +250,7 @@ impl<A: ChunkAllocator> Shard<A> {
                         && recipient.priority.is_some()
                         && let Err(error) = recipient
                             .outbound
-                            .try_send(MailboxEntry::new(unavailable.clone()))
+                            .try_send_or_drop(MailboxEntry::new(unavailable.clone()))
                     {
                         let cause = targets
                             .iter()
@@ -408,7 +408,9 @@ impl<A: ChunkAllocator> Shard<A> {
                 if session.token != token
                     && session.alive.load(Ordering::Acquire)
                     && session.priority.is_some()
-                    && let Err(error) = session.outbound.try_send(MailboxEntry::new(stanza.clone()))
+                    && let Err(error) = session
+                        .outbound
+                        .try_send_or_drop(MailboxEntry::new(stanza.clone()))
                 {
                     failed.push((
                         recipient_resource.clone(),
@@ -465,7 +467,7 @@ impl<A: ChunkAllocator> Shard<A> {
                     && recipient.priority.is_some()
                     && let Err(error) = recipient
                         .outbound
-                        .try_send(MailboxEntry::new(stanza.clone()))
+                        .try_send_or_drop(MailboxEntry::new(stanza.clone()))
                 {
                     failed.push((
                         recipient_resource.clone(),
@@ -697,7 +699,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         let (retired, retired_reply) = oneshot::channel();
         let (wake, blocked) = async_channel::bounded(1);
         let alive = Arc::new(AtomicBool::new(true));
-        let outbound = MailboxSender::new(outbound);
+        let outbound = MailboxSender::new(outbound, Arc::clone(router.metrics()));
         let mailbox = outbound.downgrade();
         sessions.insert(
             resource.clone(),
@@ -1422,7 +1424,10 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             return Err(RouterError::NotFound);
         }
         let cause = if session.alive.load(Ordering::Acquire) {
-            match session.outbound.try_send(MailboxEntry::new(stanza.clone())) {
+            match session
+                .outbound
+                .try_send_or_drop(MailboxEntry::new(stanza.clone()))
+            {
                 Ok(()) => return Ok(()),
                 Err(error) => mailbox_retire_cause(error),
             }
@@ -1578,7 +1583,10 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             if !valid() {
                 continue;
             }
-            match session.outbound.try_send(MailboxEntry::new(stanza.clone())) {
+            match session
+                .outbound
+                .try_send_or_drop(MailboxEntry::new(stanza.clone()))
+            {
                 Ok(()) => delivered = true,
                 Err(TrySendError::Full(_)) => {
                     busy = true;
@@ -1701,7 +1709,8 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             }
             if !session.alive.load(Ordering::Acquire) || session.outbound.is_closed() {
                 failed.push((resource, token, RetireCause::Evicted));
-            } else if let Err(error) = session.outbound.try_send(MailboxEntry::new(stanza)) {
+            } else if let Err(error) = session.outbound.try_send_or_drop(MailboxEntry::new(stanza))
+            {
                 failed.push((resource, token, mailbox_retire_cause(error)));
             }
         }
@@ -1767,7 +1776,9 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                 }
                 if !session.alive.load(Ordering::Acquire) {
                     failed.push((resource, token, RetireCause::Evicted));
-                } else if let Err(error) = session.outbound.try_send(MailboxEntry::new(stanza)) {
+                } else if let Err(error) =
+                    session.outbound.try_send_or_drop(MailboxEntry::new(stanza))
+                {
                     failed.push((resource, token, mailbox_retire_cause(error)));
                 }
             }

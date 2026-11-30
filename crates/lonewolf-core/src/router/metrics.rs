@@ -51,6 +51,7 @@ impl MessageOutcome {
 pub(crate) struct RouterMetrics {
     sessions: Box<[CachePadded<AtomicU64>]>,
     messages: PerWorker<[AtomicU64; MessageOutcome::ALL.len()]>,
+    mailbox_refusals: AtomicU64,
 }
 
 impl RouterMetrics {
@@ -60,6 +61,7 @@ impl RouterMetrics {
                 .map(|_| CachePadded::new(AtomicU64::new(0)))
                 .collect(),
             messages: PerWorker::new(workers),
+            mailbox_refusals: AtomicU64::new(0),
         }
     }
 
@@ -70,6 +72,14 @@ impl RouterMetrics {
 
     pub(crate) fn message(&self, outcome: MessageOutcome) {
         self.messages.current()[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mailbox_refusal(&self) {
+        self.mailbox_refusals.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mailbox_refusals(&self) -> u64 {
+        self.mailbox_refusals.load(Ordering::Relaxed)
     }
 
     pub(crate) fn sessions(&self) -> u64 {
@@ -533,6 +543,12 @@ impl Collector for RouterCollector {
                 )?)?;
             }
         }
+        ConstCounter::new(self.metrics.mailbox_refusals()).encode(encoder.encode_descriptor(
+            "router_mailbox_storage_refusals",
+            "Stanzas refused because a resource's queued stanzas would keep too much storage.",
+            None,
+            MetricType::Counter,
+        )?)?;
         ConstGauge::new(self.detached.active() as u64).encode(encoder.encode_descriptor(
             "router_detached_tasks",
             "Detached delivery tasks currently running.",
@@ -578,6 +594,7 @@ mod tests {
         metrics.message(MessageOutcome::Routed);
         metrics.message(MessageOutcome::Routed);
         metrics.message(MessageOutcome::Failed);
+        metrics.mailbox_refusal();
         metrics.publish_sessions(0, 3);
         metrics.publish_sessions(3, 1);
         let detached = DetachedWork::default();
@@ -652,6 +669,7 @@ mod tests {
             "lonewolf_router_messages_total{outcome=\"discarded\"} 0",
             "lonewolf_router_messages_total{outcome=\"rejected\"} 0",
             "lonewolf_router_messages_total{outcome=\"failed\"} 1",
+            "lonewolf_router_mailbox_storage_refusals_total 1",
             "lonewolf_router_detached_tasks 1",
             "lonewolf_router_detached_tasks_limit 4096",
             "lonewolf_router_service_lane_queued_stanzas{lane=\"0\"} 5",

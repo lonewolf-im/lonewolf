@@ -15,6 +15,7 @@ use lonewolf_xmpp::stanza::{MessageType, Stanza, StanzaNamespace, StanzaType};
 
 use super::*;
 use crate::retention_fixtures;
+use crate::xml_stream::{charged_len, retained_charge};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Registry = ComponentRegistry<GlobalChunkAllocator>;
@@ -164,7 +165,7 @@ fn detached_and_unknown_domains_reject_admission() -> TestResult {
 #[test]
 fn producers_preserve_their_order_through_next() -> TestResult {
     run(async {
-        let registry = registry(ComponentBalancing::Source, 1, 256, 65536)?;
+        let registry = registry(ComponentBalancing::Source, 1, 256, 1048576)?;
         let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
         let mut producers = Vec::with_capacity(2);
         for producer in 0..2 {
@@ -217,9 +218,10 @@ fn sparse_stanzas_are_copied_before_queueing_and_charge_their_written_length() -
             registry
                 .enqueue("muc.localhost", sparse.clone())
                 .map_err(|_| "enqueue")?;
-            assert_eq!(registry.inner.snapshot().bytes, written.len() as u64);
+            let charged = registry.inner.snapshot().bytes;
             let queued = link.next().await.ok_or("stanza")?;
             assert!(queued.retained_bytes() <= sparse.retained_bytes() / 4);
+            assert_eq!(charged, written.len().max(retained_charge(&queued)) as u64);
             let (mut before, mut after) = (String::new(), String::new());
             sparse.resolve()?.write_xml(&mut before)?;
             queued.resolve()?.write_xml(&mut after)?;
@@ -267,23 +269,21 @@ fn dense_stanzas_charge_their_storage() -> TestResult {
 fn stanza_and_byte_limits_release_reservations_when_received() -> TestResult {
     run(async {
         let source = stanza(Some("alice@source.test/r"), "muc.localhost", "0")?;
-        let mut xml = String::new();
-        source
-            .resolve()?
-            .write_xml_as(StanzaNamespace::ComponentAccept, &mut xml)?;
-        for (capacity, bytes) in [(1, 65536), (4, xml.len())] {
+        let charge =
+            charged_len(&source, StanzaNamespace::ComponentAccept, usize::MAX).ok_or("charge")?;
+        for (capacity, bytes) in [(1, 65536), (4, charge)] {
             let registry = registry(ComponentBalancing::Source, 1, capacity, bytes)?;
             let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
             registry
                 .enqueue("muc.localhost", source.clone())
                 .map_err(|_| "enqueue")?;
             assert_eq!(registry.inner.snapshot().stanzas, 1);
-            assert_eq!(registry.inner.snapshot().bytes, xml.len() as u64);
+            assert_eq!(registry.inner.snapshot().bytes, charge as u64);
             assert_eq!(
                 registry.enqueue("muc.localhost", source.clone()),
                 Err(EnqueueError::Busy)
             );
-            assert_eq!(registry.inner.snapshot().bytes, xml.len() as u64);
+            assert_eq!(registry.inner.snapshot().bytes, charge as u64);
             link.next().await.ok_or("stanza")?;
             assert_eq!(registry.inner.snapshot().stanzas, 0);
             assert_eq!(registry.inner.snapshot().bytes, 0);
@@ -331,7 +331,7 @@ fn keyed_policies_keep_each_key_on_one_connection() -> TestResult {
         ComponentBalancing::Destination,
         ComponentBalancing::BareDestination,
     ] {
-        let registry = registry(policy, 3, 1024, 1048576)?;
+        let registry = registry(policy, 3, 1024, 16777216)?;
         let mut links = (0..3)
             .map(|_| registry.attach("muc.localhost").map_err(|_| "attach"))
             .collect::<Result<Vec<_>, _>>()?;
@@ -353,7 +353,7 @@ fn removing_an_attachment_remaps_only_its_keys_and_moves_queued_stanzas() -> Tes
         ComponentBalancing::Destination,
         ComponentBalancing::BareDestination,
     ] {
-        let registry = registry(policy, 3, 2048, 1048576)?;
+        let registry = registry(policy, 3, 2048, 16777216)?;
         let mut links = (0..3)
             .map(|_| registry.attach("muc.localhost").map_err(|_| "attach"))
             .collect::<Result<Vec<_>, _>>()?;
@@ -394,7 +394,7 @@ fn removing_an_attachment_remaps_only_its_keys_and_moves_queued_stanzas() -> Tes
 
 #[test]
 fn random_balancing_reaches_all_connections_without_concentrating_traffic() -> TestResult {
-    let registry = registry(ComponentBalancing::Random, 3, 3000, 1048576)?;
+    let registry = registry(ComponentBalancing::Random, 3, 3000, 16777216)?;
     let mut links = (0..3)
         .map(|_| registry.attach("muc.localhost").map_err(|_| "attach"))
         .collect::<Result<Vec<_>, _>>()?;
@@ -627,7 +627,7 @@ fn stale_link_cleanup_never_removes_its_replacement() -> TestResult {
 
 #[test]
 fn detach_and_concurrent_admission_preserve_the_moved_keys_order() -> TestResult {
-    let registry = registry(ComponentBalancing::Source, 2, 4096, 1048576)?;
+    let registry = registry(ComponentBalancing::Source, 2, 4096, 16777216)?;
     let mut first = registry.attach("muc.localhost").map_err(|_| "first")?;
     let mut second = registry.attach("muc.localhost").map_err(|_| "second")?;
     let mut chosen = None;
@@ -829,10 +829,8 @@ fn detaching_moves_fifo_and_transfers_the_full_queue_reservation() -> TestResult
     let mut second = registry.attach("muc.localhost").map_err(|_| "second")?;
     let counters = Arc::clone(&first.counters);
     let source = message(0, 0, ComponentBalancing::Source)?;
-    let mut xml = String::new();
-    source
-        .resolve()?
-        .write_xml_as(StanzaNamespace::ComponentAccept, &mut xml)?;
+    let charge =
+        charged_len(&source, StanzaNamespace::ComponentAccept, usize::MAX).ok_or("charge")?;
     registry
         .reply("muc.localhost", first.id(), source)
         .map_err(|_| "first stanza")?;
@@ -852,7 +850,7 @@ fn detaching_moves_fifo_and_transfers_the_full_queue_reservation() -> TestResult
     sample(&registry, "lonewolf_component_queued_stanzas 2")?;
     sample(
         &registry,
-        &format!("lonewolf_component_queued_bytes {}", xml.len() * 2),
+        &format!("lonewolf_component_queued_bytes {}", charge * 2),
     )?;
     assert_eq!(id(&second.try_next().ok_or("first moved stanza")?)?, "0:0");
     assert_eq!(id(&second.try_next().ok_or("second moved stanza")?)?, "0:1");

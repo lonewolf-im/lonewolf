@@ -13,7 +13,7 @@ use parking_lot::Mutex as PlMutex;
 
 use super::metrics::{AdmissionReason, ComponentMetrics, DropReason, QueueSnapshot, QueueStats};
 use crate::config::{ComponentBalancing, ComponentLimits, ComponentsConfig};
-use crate::xml_stream::charged_len;
+use crate::xml_stream::{charged_len, compact};
 
 pub(crate) const NOT_CONNECTED_TEXT: &str =
     "The service at this domain is not connected. Try again later.";
@@ -219,7 +219,7 @@ impl<A: ChunkAllocator + Clone> Inner<A> {
                 return Err(EnqueueError::Stopped);
             }
             let slot = self.slots.get(domain).ok_or(EnqueueError::NotConnected)?;
-            let stanza = stanza.compacted().map_err(|_| EnqueueError::Busy)?;
+            let stanza = compact(stanza);
             let bytes = charged_len(&stanza, StanzaNamespace::ComponentAccept, self.limits.bytes)
                 .ok_or(EnqueueError::Busy)?;
             let key = balancing_key(slot.balancing, domain, &stanza).ok_or(EnqueueError::Busy)?;

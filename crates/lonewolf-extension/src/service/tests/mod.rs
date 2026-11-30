@@ -2,6 +2,7 @@
 
 use std::error::Error;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, Ordering};
 
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use parking_lot::Mutex as PlMutex;
@@ -11,7 +12,11 @@ use crate::delivery::DeliveryError;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-type Submitted = (u32, Box<dyn StanzaSource<GlobalChunkAllocator>>);
+pub(crate) struct Submission {
+    pub(crate) weight: Option<u32>,
+    pub(crate) source: Box<dyn StanzaSource<GlobalChunkAllocator>>,
+    _hold: Option<Reservation>,
+}
 
 struct Budget {
     limit: u32,
@@ -26,27 +31,33 @@ impl Budget {
 
 pub(crate) struct RecordingFanOut {
     budget: Arc<Budget>,
-    submissions: PlMutex<Vec<Vec<Submitted>>>,
+    release: Arc<dyn Fn(LaneId, u32) + Send + Sync>,
+    current: AtomicU16,
+    submissions: PlMutex<Vec<Vec<Submission>>>,
 }
 
 impl RecordingFanOut {
     pub(crate) fn new(lanes: usize, limit: u32) -> Self {
+        let budget = Arc::new(Budget {
+            limit,
+            used: PlMutex::new(vec![0; lanes]),
+        });
+        let release_budget = Arc::clone(&budget);
         Self {
-            budget: Arc::new(Budget {
-                limit,
-                used: PlMutex::new(vec![0; lanes]),
-            }),
+            budget,
+            release: Arc::new(move |lane, weight| release_budget.release(lane, weight)),
+            current: AtomicU16::new(0),
             submissions: PlMutex::new((0..lanes).map(|_| Vec::new()).collect()),
         }
     }
 
-    /// Removes the submissions recorded on `lane` in submission order and releases their weight.
-    pub(crate) fn take_submissions(&self, lane: LaneId) -> Vec<Submitted> {
-        let submissions = std::mem::take(&mut self.submissions.lock()[lane.get() as usize]);
-        for (weight, _) in &submissions {
-            self.budget.release(lane, *weight);
-        }
-        submissions
+    pub(crate) fn set_current(&self, lane: LaneId) {
+        self.current.store(lane.get(), Ordering::Relaxed);
+    }
+
+    /// Removes the submissions recorded on `lane` in order. Dropping them releases their weight.
+    pub(crate) fn take_submissions(&self, lane: LaneId) -> Vec<Submission> {
+        std::mem::take(&mut self.submissions.lock()[lane.get() as usize])
     }
 }
 
@@ -56,7 +67,7 @@ impl FanOut<GlobalChunkAllocator> for RecordingFanOut {
     }
 
     fn current(&self) -> LaneId {
-        LaneId::new(0)
+        LaneId::new(self.current.load(Ordering::Relaxed))
     }
 
     fn arena(&self) -> Result<Arena<GlobalChunkAllocator>, DeliveryError> {
@@ -86,11 +97,7 @@ impl FanOut<GlobalChunkAllocator> for RecordingFanOut {
         }
         drop(used);
 
-        let budget = Arc::clone(&self.budget);
-        Some(Reservation::new(
-            held,
-            Box::new(move |lane, weight| budget.release(lane, weight)),
-        ))
+        Some(Reservation::new(&held, Arc::clone(&self.release)))
     }
 
     fn submit(
@@ -100,15 +107,22 @@ impl FanOut<GlobalChunkAllocator> for RecordingFanOut {
         weight: u32,
         source: Box<dyn StanzaSource<GlobalChunkAllocator>>,
     ) {
-        assert!(
-            reservation.take(lane, weight),
-            "submitted weight exceeds the reservation"
-        );
-        self.submissions.lock()[lane.get() as usize].push((weight, source));
+        let Some(hold) = reservation.split(lane, weight) else {
+            panic!("submitted weight exceeds the reservation");
+        };
+        self.submissions.lock()[lane.get() as usize].push(Submission {
+            weight: Some(weight),
+            source,
+            _hold: Some(hold),
+        });
     }
 
     fn submit_unmetered(&self, lane: LaneId, source: Box<dyn StanzaSource<GlobalChunkAllocator>>) {
-        self.submissions.lock()[lane.get() as usize].push((0, source));
+        self.submissions.lock()[lane.get() as usize].push(Submission {
+            weight: None,
+            source,
+            _hold: None,
+        });
     }
 }
 
@@ -160,12 +174,15 @@ fn reserve_is_all_or_nothing() {
         fan_out.reserve(&[(first, 4), (second, 4)]).is_some(),
         "refused reservations left weight behind"
     );
+    assert!(fan_out.reserve(&[]).is_some());
 }
 
 #[test]
 fn submissions_are_recorded_per_lane_in_order() -> TestResult {
     let (first, second) = (LaneId::new(0), LaneId::new(1));
     let fan_out = RecordingFanOut::new(2, 8);
+    fan_out.set_current(second);
+    assert_eq!(fan_out.current(), second);
     let mut reservation = fan_out
         .reserve(&[(first, 4), (second, 4)])
         .ok_or("reservation refused")?;
@@ -175,17 +192,50 @@ fn submissions_are_recorded_per_lane_in_order() -> TestResult {
     fan_out.submit(&mut reservation, first, 2, Box::new(NoStanzas));
     fan_out.submit_unmetered(first, Box::new(NoStanzas));
 
-    let first_weights: Vec<u32> = fan_out
-        .take_submissions(first)
-        .into_iter()
-        .map(|(weight, _)| weight)
+    let mut first_submissions = fan_out.take_submissions(first);
+    assert!(
+        first_submissions
+            .iter_mut()
+            .all(|submission| submission.source.next().is_none())
+    );
+    let first_weights: Vec<Option<u32>> = first_submissions
+        .iter()
+        .map(|submission| submission.weight)
         .collect();
-    let second_weights: Vec<u32> = fan_out
+    let second_weights: Vec<Option<u32>> = fan_out
         .take_submissions(second)
-        .into_iter()
-        .map(|(weight, _)| weight)
+        .iter()
+        .map(|submission| submission.weight)
         .collect();
-    assert_eq!(first_weights, [1, 2, 0]);
-    assert_eq!(second_weights, [3]);
+    assert_eq!(first_weights, [Some(1), Some(2), None]);
+    assert_eq!(second_weights, [Some(3)]);
     Ok(())
+}
+
+#[test]
+fn split_refuses_unheld_or_excess_weight_without_changing_the_reservation() -> TestResult {
+    let (first, second) = (LaneId::new(0), LaneId::new(1));
+    let fan_out = RecordingFanOut::new(2, 4);
+    let mut reservation = fan_out
+        .reserve(&[(first, 4)])
+        .ok_or("reservation refused")?;
+
+    assert!(reservation.split(second, 1).is_none());
+    assert!(reservation.split(first, 5).is_none());
+    let part = reservation.split(first, 4);
+    assert!(part.is_some(), "refused splits changed the reservation");
+    drop(reservation);
+    drop(part);
+
+    assert!(
+        fan_out.reserve(&[(first, 4)]).is_some(),
+        "dropped weight is available again"
+    );
+    Ok(())
+}
+
+#[test]
+fn reservation_is_send() {
+    fn assert_send<T: Send>() {}
+    assert_send::<Reservation>();
 }

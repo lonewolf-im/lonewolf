@@ -52,9 +52,12 @@ pub trait FanOut<A: ChunkAllocator>: Send + Sync {
     fn arena(&self) -> Result<Arena<A>, DeliveryError>;
 
     /// Reserves `weight` stanzas on every listed lane, or none. Never waits.
+    /// Duplicate lanes add up, and an unknown lane refuses the reservation.
+    /// An empty list succeeds with nothing held.
     fn reserve(&self, lanes: &[(LaneId, u32)]) -> Option<Reservation>;
 
     /// Moves `weight` from the reservation to the source.
+    /// Panics if the reservation holds less than `weight` on `lane`.
     fn submit(
         &self,
         reservation: &mut Reservation,
@@ -69,36 +72,58 @@ pub trait FanOut<A: ChunkAllocator>: Send + Sync {
 
 /// Returns the weight it still holds when dropped.
 pub struct Reservation {
-    held: Vec<(LaneId, u32)>,
-    release: Box<dyn FnMut(LaneId, u32) + Send>,
+    held: Held,
+    release: Arc<dyn Fn(LaneId, u32) + Send + Sync>,
+}
+
+enum Held {
+    One(LaneId, u32),
+    Many(Box<[(LaneId, u32)]>),
 }
 
 impl Reservation {
     /// Lists each lane at most once. Drop passes each lane's remaining weight to `release`.
-    pub fn new(held: Vec<(LaneId, u32)>, release: Box<dyn FnMut(LaneId, u32) + Send>) -> Self {
+    pub fn new(held: &[(LaneId, u32)], release: Arc<dyn Fn(LaneId, u32) + Send + Sync>) -> Self {
+        let held = match held {
+            [(lane, weight)] => Held::One(*lane, *weight),
+            lanes => Held::Many(lanes.into()),
+        };
         Self { held, release }
     }
 
-    /// Moves `weight` held on `lane` out of the reservation, or returns false and changes nothing.
-    pub fn take(&mut self, lane: LaneId, weight: u32) -> bool {
-        match self
-            .held
-            .iter_mut()
-            .find(|(held_lane, _)| *held_lane == lane)
-        {
-            Some((_, held)) if *held >= weight => {
-                *held -= weight;
-                true
-            }
-            _ => false,
+    /// Moves `weight` held on `lane` into a new reservation, or returns None and changes nothing.
+    pub fn split(&mut self, lane: LaneId, weight: u32) -> Option<Reservation> {
+        let held = self.held_mut(lane)?;
+        if *held < weight {
+            return None;
+        }
+        *held -= weight;
+        Some(Reservation {
+            held: Held::One(lane, weight),
+            release: Arc::clone(&self.release),
+        })
+    }
+
+    fn held_mut(&mut self, lane: LaneId) -> Option<&mut u32> {
+        match &mut self.held {
+            Held::One(held_lane, held) => (*held_lane == lane).then_some(held),
+            Held::Many(lanes) => lanes
+                .iter_mut()
+                .find(|(held_lane, _)| *held_lane == lane)
+                .map(|(_, held)| held),
         }
     }
 }
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        for &(lane, weight) in &self.held {
-            (self.release)(lane, weight);
+        match &self.held {
+            Held::One(lane, weight) => (self.release)(*lane, *weight),
+            Held::Many(lanes) => {
+                for &(lane, weight) in lanes.iter() {
+                    (self.release)(lane, weight);
+                }
+            }
         }
     }
 }
@@ -129,10 +154,12 @@ pub trait ServiceOutbound<A: ChunkAllocator>: HostLookup {
         None
     }
 
-    /// Runs on the calling worker until the future ends or the server stops.
-    fn detach(&self, task: Pin<Box<dyn Future<Output = ()>>>) -> Result<(), DeliveryError> {
-        drop(task);
-        Err(DeliveryError)
+    /// Runs on the calling worker until the future ends or the server stops; a rejected task is returned.
+    fn detach(
+        &self,
+        task: Pin<Box<dyn Future<Output = ()>>>,
+    ) -> Result<(), Pin<Box<dyn Future<Output = ()>>>> {
+        Err(task)
     }
 }
 

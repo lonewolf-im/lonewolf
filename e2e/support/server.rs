@@ -17,7 +17,17 @@ use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
 use super::readiness::ReadinessSocket;
 use super::{Client, PlainClient, Signal, TIMEOUT, TestResult, tls};
 
-static ACTIVE_SERVERS: PlMutex<usize> = PlMutex::new(0);
+const MAX_ACTIVE_SERVERS: usize = 4;
+
+struct ServerSlots {
+    active: usize,
+    holders: Vec<thread::ThreadId>,
+}
+
+static SERVER_SLOTS: PlMutex<ServerSlots> = PlMutex::new(ServerSlots {
+    active: 0,
+    holders: Vec::new(),
+});
 static SERVER_SLOT: PlCondvar = PlCondvar::new();
 
 const RUN_FAILURE: &str = "run-failure.json";
@@ -88,21 +98,37 @@ impl RunFailure {
     }
 }
 
-pub(super) struct C2sSuitePermit;
+pub(super) struct C2sSuitePermit {
+    owner: thread::ThreadId,
+}
 
 impl C2sSuitePermit {
     pub(super) fn acquire() -> Self {
-        let mut active = ACTIVE_SERVERS.lock();
-        SERVER_SLOT.wait_while(&mut active, |count| *count >= 4);
-        *active += 1;
-        Self
+        let [permit] = Self::take();
+        permit
     }
 
     pub(super) fn pair() -> [Self; 2] {
-        let mut active = ACTIVE_SERVERS.lock();
-        SERVER_SLOT.wait_while(&mut active, |count| *count > 2);
-        *active += 2;
-        [Self, Self]
+        Self::take()
+    }
+
+    /// Takes all `N` slots at once, and refuses to wait while the calling thread already holds one.
+    ///
+    /// Waiting while holding a slot deadlocks the shared-process run as soon as every slot belongs
+    /// to a test that waits for another, so that misuse fails deterministically instead.
+    fn take<const N: usize>() -> [Self; N] {
+        let owner = thread::current().id();
+        let mut slots = SERVER_SLOTS.lock();
+        assert!(
+            !slots.holders.contains(&owner),
+            "this test already holds a protocol server; drop it before starting another \
+             (a shadowed or reassigned suite stays alive until the end of its scope), \
+             or start federated servers together"
+        );
+        SERVER_SLOT.wait_while(&mut slots, |slots| slots.active + N > MAX_ACTIVE_SERVERS);
+        slots.active += N;
+        slots.holders.extend([owner; N]);
+        [(); N].map(|()| Self { owner })
     }
 }
 
@@ -133,8 +159,11 @@ fn spawn_process(directory: &Path, readiness: &ReadinessSocket) -> TestResult<Ch
 
 impl Drop for C2sSuitePermit {
     fn drop(&mut self) {
-        let mut active = ACTIVE_SERVERS.lock();
-        *active -= 1;
+        let mut slots = SERVER_SLOTS.lock();
+        slots.active -= 1;
+        if let Some(index) = slots.holders.iter().position(|owner| *owner == self.owner) {
+            slots.holders.swap_remove(index);
+        }
         SERVER_SLOT.notify_all();
     }
 }

@@ -2411,6 +2411,7 @@ fn roster_features_are_advertised_only_where_the_roster_is_enabled() -> TestResu
     features.child("urn:xmpp:features:pre-approval", "sub")?;
     assert_eq!(features.children.len(), 3);
     client.close()?;
+    drop(with_roster);
 
     let without_roster = C2sSuite::with_extensions("")?;
     without_roster.create_account("alice", PASSWORD)?;

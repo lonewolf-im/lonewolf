@@ -1454,6 +1454,7 @@ fn external_absent_for_no_certificate_no_candidates_and_disabled_policy() -> Tes
         )?;
         client.close()?;
     }
+    drop(suite);
     let mut material = None;
     let suite = C2sSuite::with_extensions_and_setup("", |directory| {
         material = Some(crate::support::tls::ClientCertificates::configure(

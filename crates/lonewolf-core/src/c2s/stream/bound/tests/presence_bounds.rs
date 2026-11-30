@@ -66,7 +66,12 @@ async fn assert_refused(presence: String) -> TestResult {
         .await
         .map_err(|error| format!("{error:?}"))?;
     assert_eq!(sender.outbox.writer.written.len(), 1);
-    assert!(sender.outbox.writer.written[0].contains("not-acceptable"));
+    let reply = &sender.outbox.writer.written[0];
+    assert!(reply.contains("not-acceptable"));
+    assert!(reply.contains("Presence exceeds the 64 KiB memory or 512-element limit."));
+    assert!(reply.contains(r#"type="error""#));
+    assert!(!reply.contains("<a/>") && !reply.contains("urn:test:x"));
+    assert!(reply.len() < 1024);
     assert!(sender.presence.priority.is_none());
     assert!(sibling.registration.take_queued().is_empty());
     sender
@@ -132,6 +137,49 @@ fn ordinary_presence_with_a_status_and_payload_is_accepted() -> TestResult {
         assert!(session.presence.priority.is_some());
         assert!(!session.outbox.writer.written[0].contains("not-acceptable"));
         drop(session);
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn dense_unavailable_presence_still_goes_offline_and_is_broadcast_without_its_payload() -> TestResult
+{
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[]).await?;
+        let mut sender = bind(&fixture, "desk").await?;
+        let mut sibling = bind(&fixture, "phone").await?;
+        for session in [&mut sender, &mut sibling] {
+            session
+                .handle_availability(parsed("<presence/>").await?, true)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            session
+                .outbox
+                .flush()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        drop(sibling.registration.take_queued());
+        sender
+            .handle_availability(
+                parsed_large(&format!(
+                    "<presence type='unavailable' id='away'><x xmlns='urn:test:x'>{}</x></presence>",
+                    "<a/>".repeat(25_000)
+                ))
+                .await?,
+                false,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(sender.presence.priority.is_none());
+        let queued = sibling.registration.take_queued();
+        assert_eq!(queued.len(), 1);
+        let mut xml = String::new();
+        queued[0].stanza.resolve()?.write_xml(&mut xml)?;
+        assert!(xml.contains(r#"type="unavailable""#), "{xml}");
+        assert!(xml.contains("alice@localhost/desk") || xml.contains("bob@localhost/desk"), "{xml}");
+        assert!(!xml.contains("urn:test:x") && !xml.contains("<a/>"), "{xml}");
+        drop((sender, sibling, queued));
         fixture.finish().await
     })
 }

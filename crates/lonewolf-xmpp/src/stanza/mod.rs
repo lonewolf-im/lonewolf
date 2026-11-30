@@ -876,6 +876,28 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         application: Option<ApplicationCondition>,
         text: StanzaErrorText,
     ) -> Result<StanzaBuilder<'b, A>, BuildError> {
+        self.error_reply_parts_in(arena, condition, class, application, text, true)
+    }
+
+    /// Copies only the addresses, ID and language into an error reply, with the condition's class.
+    pub fn error_reply_without_payload_in<'b, A: ChunkAllocator>(
+        &self,
+        arena: &'b mut Arena<A>,
+        condition: StanzaErrorCondition,
+        text: StanzaErrorText,
+    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
+        self.error_reply_parts_in(arena, condition, condition.error_class(), None, text, false)
+    }
+
+    fn error_reply_parts_in<'b, A: ChunkAllocator>(
+        &self,
+        arena: &'b mut Arena<A>,
+        condition: StanzaErrorCondition,
+        class: StanzaErrorClass,
+        application: Option<ApplicationCondition>,
+        text: StanzaErrorText,
+        keep_payload: bool,
+    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
         let stanza_type = error_reply_type(self.stanza_type())?;
         let header = Header {
             stanza_type,
@@ -889,8 +911,11 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
                 .map(|lang| arena.try_alloc_str(lang))
                 .transpose()?,
         };
-        let (namespaces, children) =
-            self.copy_content_in(arena, &mut NamespaceCopies::default())?;
+        let (namespaces, children) = if keep_payload {
+            self.copy_content_in(arena, &mut NamespaceCopies::default())?
+        } else {
+            (NamespaceContext::default(), SliceBuilder::new())
+        };
         let error = error::error_element_with_class_in(
             header.namespace,
             condition,

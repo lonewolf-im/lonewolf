@@ -82,6 +82,20 @@ pub(crate) fn rejection_reply<A: ChunkAllocator + Clone>(
     Ok(RoutedStanza::from_parts(reply, arena))
 }
 
+pub(crate) fn rejection_reply_without_payload<A: ChunkAllocator + Clone>(
+    allocator: &A,
+    source: &RoutedStanza<A>,
+    condition: StanzaErrorCondition,
+    text: StanzaErrorText,
+) -> Result<RoutedStanza<A>, StageFailure> {
+    let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
+    let reply = source
+        .resolve()?
+        .error_reply_without_payload_in(&mut arena, condition, text)?
+        .build()?;
+    Ok(RoutedStanza::from_parts(reply, arena))
+}
+
 pub(crate) fn peer_rejection_reply<A: ChunkAllocator + Clone>(
     allocator: &A,
     source: &RoutedStanza<A>,

@@ -105,23 +105,31 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
     }
 
     fn unavailable_notice(&self) -> Result<RoutedStanza<A>, CloseOutcome> {
-        let mut arena = Arena::try_new_in(Default::default(), self.allocator.clone())?;
-        let account = self.registration.account();
-        let from = Jid::from_trusted_parts_in(
-            Some(account.username()),
-            account.domain(),
-            Some(self.registration.resource()),
-            &mut arena,
-        )?;
-        let stanza = Stanza::builder_in(
-            StanzaType::Presence(PresenceType::Unavailable),
-            StanzaNamespace::Client,
-            &mut arena,
-        )
-        .from(Some(from))?
-        .build()?;
-        Ok(RoutedStanza::from_parts(stanza, arena))
+        minimal_unavailable(&self.registration, &self.allocator)
     }
+}
+
+/// Builds the unavailable presence that the server sends for a resource without client content.
+fn minimal_unavailable<A: ChunkAllocator + Clone>(
+    registration: &Registration<A>,
+    allocator: &A,
+) -> Result<RoutedStanza<A>, CloseOutcome> {
+    let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
+    let account = registration.account();
+    let from = Jid::from_trusted_parts_in(
+        Some(account.username()),
+        account.domain(),
+        Some(registration.resource()),
+        &mut arena,
+    )?;
+    let stanza = Stanza::builder_in(
+        StanzaType::Presence(PresenceType::Unavailable),
+        StanzaNamespace::Client,
+        &mut arena,
+    )
+    .from(Some(from))?
+    .build()?;
+    Ok(RoutedStanza::from_parts(stanza, arena))
 }
 
 pub(super) struct PresenceWork<A: ChunkAllocator> {

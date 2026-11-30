@@ -12,7 +12,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::Poll;
 use std::time::Instant;
 
-use crossbeam_utils::CachePadded;
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Either, Shared};
@@ -29,15 +28,14 @@ use lonewolf_util::race::race;
 use crate::delivery::WorkGroup;
 use crate::router::RoutedStanza;
 use crate::router::RouterHandle;
-use crate::router::metrics::ServiceMetrics;
+use crate::router::metrics::{DropReason, ServiceMetrics};
 use crate::stages::Stage;
 use crate::stages::service::{ServiceDelivery, report_undeliverable, route_from_service};
 
 pub(crate) const LANE_BUDGET_STANZAS: u32 = 16_384;
 
-/// Bounds the memory that unmetered sources hold. It covers 256 rooms of 256 occupants leaving
-/// one lane at the same time, which is far above any ordinary burst of shrinking events.
-const UNMETERED_SOURCES_PER_LANE: u32 = 65_536;
+/// Caps queued unmetered sources per lane so a misbehaving extension cannot grow the queue without bound.
+pub(crate) const UNMETERED_SOURCES_PER_LANE: u32 = 65_536;
 
 type Stop = Shared<BoxFuture<'static, Instant>>;
 #[cfg(test)]
@@ -61,19 +59,20 @@ enum Admission {
 }
 
 struct UnmeteredSlot {
-    counters: Arc<[CachePadded<AtomicU32>]>,
+    metrics: Arc<ServiceMetrics>,
     lane: usize,
 }
 
 impl Drop for UnmeteredSlot {
     fn drop(&mut self) {
-        self.counters[self.lane].fetch_sub(1, Ordering::Relaxed);
+        if let Some(slot) = self.metrics.unmetered_lane(self.lane) {
+            slot.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }
 
 struct Core<A: ChunkAllocator> {
     inboxes: Box<[async_channel::Sender<Queued<A>>]>,
-    unmetered: Arc<[CachePadded<AtomicU32>]>,
     metrics: Arc<ServiceMetrics>,
     release: Arc<dyn Fn(LaneId, u32) + Send + Sync>,
 }
@@ -112,16 +111,17 @@ impl<A: ChunkAllocator> Core<A> {
         }
     }
 
-    fn unmetered_slot(&self, lane: LaneId) -> Option<UnmeteredSlot> {
+    fn unmetered_slot(&self, lane: LaneId) -> Result<UnmeteredSlot, DropReason> {
         let index = usize::from(lane.get());
-        self.unmetered
-            .get(index)?
+        self.metrics
+            .unmetered_lane(index)
+            .ok_or(DropReason::UnknownLane)?
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
                 (queued < UNMETERED_SOURCES_PER_LANE).then_some(queued + 1)
             })
-            .ok()?;
-        Some(UnmeteredSlot {
-            counters: Arc::clone(&self.unmetered),
+            .map_err(|_| DropReason::UnmeteredLimit)?;
+        Ok(UnmeteredSlot {
+            metrics: Arc::clone(&self.metrics),
             lane: index,
         })
     }
@@ -192,7 +192,7 @@ impl<A: ChunkAllocator + Clone> FanOut<A> for Handle<A> {
             panic!("the reservation holds less than the submitted weight");
         };
         if weight == 0 {
-            self.core.metrics.failed();
+            self.core.metrics.dropped(DropReason::Weight);
             return;
         }
         self.core.send(
@@ -209,9 +209,12 @@ impl<A: ChunkAllocator + Clone> FanOut<A> for Handle<A> {
     }
 
     fn submit_unmetered(&self, lane: LaneId, source: Box<dyn StanzaSource<A>>) {
-        let Some(slot) = self.core.unmetered_slot(lane) else {
-            self.core.metrics.failed();
-            return;
+        let slot = match self.core.unmetered_slot(lane) {
+            Ok(slot) => slot,
+            Err(reason) => {
+                self.core.metrics.dropped(reason);
+                return;
+            }
         };
         self.core.send(
             lane,
@@ -262,9 +265,6 @@ impl<A: ChunkAllocator + Clone> Lanes<A> {
         let release_metrics = Arc::clone(&metrics);
         let core = Arc::new(Core {
             inboxes: senders.into_boxed_slice(),
-            unmetered: (0..workers.get())
-                .map(|_| CachePadded::new(AtomicU32::new(0)))
-                .collect(),
             metrics,
             release: Arc::new(move |lane, weight| {
                 if let Some(slot) = release_metrics.lane(usize::from(lane.get())) {
@@ -390,7 +390,7 @@ async fn consume<A: ChunkAllocator + Clone>(
             while let Ok(queued) = inbox.recv().await {
                 let delivery = AssertUnwindSafe(deliver_source(&stage, &lane.metrics, queued));
                 if delivery.catch_unwind().await.is_err() {
-                    lane.metrics.failed();
+                    lane.metrics.dropped(DropReason::Panic);
                     tracing::error!("service lane source panicked");
                 }
                 yield_to_runtime().await;
@@ -427,7 +427,7 @@ async fn deliver_source<A: ChunkAllocator + Clone + 'static>(
     };
     while let Some(next) = source.next() {
         let Some(left) = remaining.checked_sub(1) else {
-            metrics.failed();
+            metrics.dropped(DropReason::OverYield);
             return;
         };
         remaining = left;

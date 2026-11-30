@@ -46,6 +46,7 @@ use crate::config::limits::default_max_directed_presence_recipients_per_resource
 use crate::config::{ComponentLimits, ComponentsConfig, Config};
 use crate::hosts::Hosts;
 use crate::router::local::LocalRouter;
+use crate::router::metrics::{DropReason, MessageOutcome};
 use crate::router::{Registration, Router, ServiceRoute};
 use crate::s2s::outbound::RemoteFailure;
 use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
@@ -225,6 +226,13 @@ async fn parsed(xml: &str) -> TestResult<RoutedStanza<A>> {
 async fn message(to: &str, id: &str) -> TestResult<RoutedStanza<A>> {
     parsed(&format!(
         "<message type='groupchat' id='{id}' from='room@{DOMAIN}/nick' to='{to}'/>"
+    ))
+    .await
+}
+
+async fn error_message(to: &str) -> TestResult<RoutedStanza<A>> {
+    parsed(&format!(
+        "<message type='error' id='error' from='room@{DOMAIN}/nick' to='{to}'><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></message>"
     ))
     .await
 }
@@ -745,13 +753,14 @@ fn missing_resource_reports_gone_even_when_it_blocked_the_sender() -> TestResult
             let stanzas = vec![
                 (message(to, "gone-message").await?, 1),
                 (presence(to, "gone-presence").await?, 2),
+                (error_message(to).await?, 3),
             ];
             fixture
                 .fan_out()?
                 .submit_unmetered(LANE_0, Box::new(items(stanzas).await));
             let mut consumers = fixture.consumers();
             let service = Arc::clone(&fixture.service);
-            pump(&mut consumers, || service.reports.lock().len() == 2).await;
+            pump(&mut consumers, || service.reports.lock().len() == 3).await;
             assert_eq!(
                 fixture.reports(),
                 [
@@ -765,17 +774,18 @@ fn missing_resource_reports_gone_even_when_it_blocked_the_sender() -> TestResult
                         recipient: 2,
                         cause: Undeliverable::Gone
                     },
+                    Report {
+                        to: to.into(),
+                        recipient: 3,
+                        cause: Undeliverable::Gone
+                    },
                 ]
             );
             assert!(other.take_queued().is_empty());
-            assert_eq!(
-                fixture
-                    .handle
-                    .metrics()
-                    .messages(crate::router::metrics::MessageOutcome::Rejected),
-                1
-            );
-            fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"gone\"} 2")?;
+            let outcomes = fixture.handle.metrics();
+            assert_eq!(outcomes.messages(MessageOutcome::Rejected), 1);
+            assert_eq!(outcomes.messages(MessageOutcome::Discarded), 1);
+            fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"gone\"} 3")?;
             fixture.router.shutdown().await?;
         }
         Ok(())
@@ -1063,21 +1073,26 @@ fn a_panicking_source_is_counted_and_the_lane_keeps_consuming() -> TestResult {
         })
         .await;
         assert_eq!(seen, ["after"]);
-        assert_eq!(fixture.metrics().failures(), 1);
+        assert_eq!(fixture.metrics().drops(DropReason::Panic), 1);
+        assert_eq!(fixture.metrics().failures(), 0);
         assert_eq!(queued(&fixture.metrics(), 0), 0);
+        fixture.sample("lonewolf_router_service_sources_dropped_total{reason=\"panic\"} 1")?;
         fixture.router.shutdown().await?;
         Ok(())
     })
 }
 
 #[test]
-fn unmetered_submission_to_an_unknown_lane_is_counted_as_failed() -> TestResult {
+fn unmetered_submission_to_an_unknown_lane_is_counted_as_dropped() -> TestResult {
     run(async {
         let fixture = Fixture::new(1)?;
         fixture
             .fan_out()?
             .submit_unmetered(LaneId::new(7), Box::new(Items(VecDeque::new())));
-        assert_eq!(fixture.metrics().failures(), 1);
+        assert_eq!(fixture.metrics().drops(DropReason::UnknownLane), 1);
+        assert_eq!(fixture.metrics().failures(), 0);
+        fixture
+            .sample("lonewolf_router_service_sources_dropped_total{reason=\"unknown_lane\"} 1")?;
         fixture.router.shutdown().await?;
         Ok(())
     })
@@ -1091,7 +1106,10 @@ fn unmetered_sources_are_capped_per_lane_and_slots_return_after_delivery() -> Te
         for _ in 0..UNMETERED_SOURCES_PER_LANE {
             fan_out.submit_unmetered(LANE_0, Box::new(Items(VecDeque::new())));
         }
-        assert_eq!(fixture.metrics().failures(), 0);
+        assert_eq!(fixture.metrics().drops(DropReason::UnmeteredLimit), 0);
+        fixture
+            .sample("lonewolf_router_service_lane_queued_sources_unmetered{lane=\"0\"} 65536")?;
+        fixture.sample("lonewolf_router_service_lane_queued_sources_unmetered_limit 65536")?;
         let dropped = Arc::new(AtomicBool::new(false));
         fan_out.submit_unmetered(
             LANE_0,
@@ -1101,15 +1119,18 @@ fn unmetered_sources_are_capped_per_lane_and_slots_return_after_delivery() -> Te
             }),
         );
         assert!(dropped.load(Ordering::SeqCst));
-        assert_eq!(fixture.metrics().failures(), 1);
+        assert_eq!(fixture.metrics().drops(DropReason::UnmeteredLimit), 1);
+        assert_eq!(fixture.metrics().failures(), 0);
+        fixture.sample(
+            "lonewolf_router_service_sources_dropped_total{reason=\"unmetered_limit\"} 1",
+        )?;
         let mut consumers = fixture.consumers();
-        let counters = Arc::clone(&fixture.lanes.hub().core.unmetered);
         for _ in 0..=UNMETERED_SOURCES_PER_LANE {
             assert!(poll!(consumers[0].as_mut()).is_pending());
         }
-        assert_eq!(counters[0].load(Ordering::Relaxed), 0);
+        fixture.sample("lonewolf_router_service_lane_queued_sources_unmetered{lane=\"0\"} 0")?;
         fan_out.submit_unmetered(LANE_0, Box::new(Items(VecDeque::new())));
-        assert_eq!(fixture.metrics().failures(), 1);
+        assert_eq!(fixture.metrics().drops(DropReason::UnmeteredLimit), 1);
         fixture.router.shutdown().await?;
         Ok(())
     })
@@ -1132,7 +1153,9 @@ fn a_metered_source_of_weight_zero_is_dropped() -> TestResult {
             }),
         );
         assert!(dropped.load(Ordering::SeqCst));
-        assert_eq!(fixture.metrics().failures(), 1);
+        assert_eq!(fixture.metrics().drops(DropReason::Weight), 1);
+        assert_eq!(fixture.metrics().failures(), 0);
+        fixture.sample("lonewolf_router_service_sources_dropped_total{reason=\"weight\"} 1")?;
         fixture.router.shutdown().await?;
         Ok(())
     })
@@ -1153,9 +1176,11 @@ fn a_metered_source_is_stopped_after_its_weight() -> TestResult {
         );
         let mut consumers = fixture.consumers();
         let metrics = fixture.metrics();
-        pump(&mut consumers, || metrics.failures() == 1).await;
+        pump(&mut consumers, || metrics.drops(DropReason::OverYield) == 1).await;
         assert_eq!(delivered(&alice)?, ["1", "2"]);
         assert_eq!(queued(&metrics, 0), 0);
+        assert_eq!(metrics.failures(), 0);
+        fixture.sample("lonewolf_router_service_sources_dropped_total{reason=\"over_yield\"} 1")?;
         fixture.router.shutdown().await?;
         Ok(())
     })

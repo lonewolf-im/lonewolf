@@ -291,8 +291,7 @@ pub(crate) async fn route_from_service<A: ChunkAllocator + Clone + 'static>(
         .delivery
 }
 
-/// Handlers keep the historical result order. Only lanes learn that a resource is gone before
-/// the recipient's policy runs, so a handler cannot probe whether a blocker's resource is online.
+/// Handlers keep the results they had before lanes; only lanes check for a missing resource before policy.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Caller {
     Handler,
@@ -379,8 +378,12 @@ async fn missing_resource<A: ChunkAllocator + Clone>(
     Ok(match router.resource_match(recipient, resource).await {
         Ok(Some(_)) => None,
         Ok(None) => {
-            if matches!(kind, StanzaType::Message(_)) {
-                router.metrics().message(MessageOutcome::Rejected);
+            match kind {
+                StanzaType::Message(MessageType::Error) => {
+                    router.metrics().message(MessageOutcome::Discarded);
+                }
+                StanzaType::Message(_) => router.metrics().message(MessageOutcome::Rejected),
+                _ => {}
             }
             Some(Routed::new(ServiceDelivery::Gone, false))
         }

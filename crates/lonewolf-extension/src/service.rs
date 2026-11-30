@@ -68,6 +68,7 @@ pub trait FanOut<A: ChunkAllocator>: Send + Sync {
     );
 
     /// For events that shrink state. The lane drops the source when too many unmetered sources are queued.
+    /// A queued source should build its stanzas in `next` and hold only shared, reference-counted state.
     fn submit_unmetered(&self, lane: LaneId, source: Box<dyn StanzaSource<A>>);
 }
 

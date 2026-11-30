@@ -42,6 +42,7 @@ pub mod config;
 mod connection;
 mod delivery;
 mod error;
+mod fanout;
 pub mod hosts;
 mod lifecycle;
 mod logging;
@@ -410,9 +411,21 @@ fn run_internal(
                         .max_directed_presence_recipients_per_resource,
                     worker_count,
                 );
+                let lanes = (!services.is_empty()).then(|| {
+                    fanout::Lanes::new(
+                        worker_count,
+                        services.keys().map(String::as_str),
+                        &stanza_pool,
+                    )
+                });
                 let serving_router = Router::new(hosts.clone(), local)
                     .with_extensions(enabled_extensions)
                     .with_services(services);
+                let serving_router = if let Some(lanes) = &lanes {
+                    serving_router.with_lanes(lanes.hub())
+                } else {
+                    serving_router
+                };
                 let serving_router = if let Some(remote) = &serving.remote {
                     serving_router.with_remote(remote.clone())
                 } else {
@@ -421,6 +434,13 @@ fn run_internal(
                 let serving_router = serving.router.insert(serving_router);
                 serving_router.register_metrics(server_metrics.registry());
                 let router_handle = serving_router.handle();
+                if let Some(mut lanes) = lanes {
+                    let started = lanes
+                        .start(&dispatcher.handle(), &router_handle, &storage)
+                        .await;
+                    serving.lanes = Some(lanes);
+                    started.map_err(RunError::Dispatcher)?;
+                }
                 let deletion_router = router_handle.clone();
                 let deletion_storage = storage.clone();
                 serving.c2s = Some(

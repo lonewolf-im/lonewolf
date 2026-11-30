@@ -10,7 +10,7 @@ use super::checks::{self, Snapshot};
 use super::{Origin, outbound_blocked_reply, rejection_reply};
 use crate::router::local::SessionHandle;
 use crate::stages::message::{
-    self, DeliveryAdmission, DeliveryOutcome, MessageRecipients, MissingRecipientPolicy,
+    self, DeliveryAdmission, DeliveryOutcome, MessageRecipients, MissingRecipientPolicy, Refusal,
 };
 use crate::stages::{Stage, StageFailure, archive};
 
@@ -29,19 +29,44 @@ pub(crate) enum MessageDisposition<A: ChunkAllocator> {
     Reply(Reply<A>),
 }
 
+pub(crate) struct Handled<A: ChunkAllocator> {
+    pub(crate) disposition: MessageDisposition<A>,
+    pub(crate) refusal: Option<Refusal>,
+}
+
+impl<A: ChunkAllocator> Handled<A> {
+    fn done() -> Self {
+        Self {
+            disposition: MessageDisposition::Done,
+            refusal: None,
+        }
+    }
+}
+
 pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
     origin: &Origin<'_, A>,
     routed: RoutedStanza<A>,
     kind: MessageType,
 ) -> Result<MessageDisposition<A>, StageFailure> {
+    handle_typed(stage, origin, routed, kind)
+        .await
+        .map(|handled| handled.disposition)
+}
+
+pub(crate) async fn handle_typed<A: ChunkAllocator + Clone + 'static>(
+    stage: &Stage<'_, A>,
+    origin: &Origin<'_, A>,
+    routed: RoutedStanza<A>,
+    kind: MessageType,
+) -> Result<Handled<A>, StageFailure> {
     let session = origin.session().map(crate::router::Registration::handle);
     let missing_recipient = if matches!(origin, Origin::Service { .. }) {
         MissingRecipientPolicy::Reject
     } else {
         MissingRecipientPolicy::Discard
     };
-    handle_from(stage, session.as_ref(), routed, kind, missing_recipient).await
+    handle_typed_from(stage, session.as_ref(), routed, kind, missing_recipient).await
 }
 
 pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
@@ -51,6 +76,18 @@ pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
     kind: MessageType,
     missing_recipient: MissingRecipientPolicy,
 ) -> Result<MessageDisposition<A>, StageFailure> {
+    handle_typed_from(stage, session, routed, kind, missing_recipient)
+        .await
+        .map(|handled| handled.disposition)
+}
+
+async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
+    stage: &Stage<'_, A>,
+    session: Option<&SessionHandle<A>>,
+    routed: RoutedStanza<A>,
+    kind: MessageType,
+    missing_recipient: MissingRecipientPolicy,
+) -> Result<Handled<A>, StageFailure> {
     let view = routed.resolve()?;
     let to = view.to()?.ok_or(StageFailure)?;
     let sender = session.map(SessionHandle::account);
@@ -76,14 +113,14 @@ pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
     )
     .await?;
     if verdict != Verdict::Allow {
-        return policy_disposition(stage.allocator, routed, verdict);
+        return policy_handled(stage.allocator, routed, verdict);
     }
     if let Some((_, ticket)) = &mut ordered {
         ticket.turn().await;
     }
     let liveness = session.map(SessionHandle::liveness);
     if liveness.is_some_and(|session| !session.is_alive()) {
-        return Ok(MessageDisposition::Done);
+        return Ok(Handled::done());
     }
     let recipients = match message::concrete_recipients(
         stage.router,
@@ -100,7 +137,7 @@ pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
     {
         MessageRecipients::Allowed(recipients) => recipients,
         MessageRecipients::Refused(verdict) => {
-            return policy_disposition(stage.allocator, routed, verdict);
+            return policy_handled(stage.allocator, routed, verdict);
         }
     };
     let archive_needed = sender
@@ -127,12 +164,15 @@ pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
             condition,
             text,
         } => {
-            return Ok(MessageDisposition::Reply(Reply::Error {
-                stanza,
-                condition,
-                application: None,
-                text,
-            }));
+            return Ok(Handled {
+                disposition: MessageDisposition::Reply(Reply::Error {
+                    stanza,
+                    condition,
+                    application: None,
+                    text,
+                }),
+                refusal: Some(Refusal::Declined),
+            });
         }
     };
     let view = stanza.resolve()?;
@@ -142,7 +182,7 @@ pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
         || (parties.local_recipient
             && !stage.router.message_observers(to.domainpart()).is_empty()))
     .then(|| stanza.clone());
-    let outcome = message::deliver_addressed(
+    let message::Resolved { outcome, refusal } = message::deliver_resolved(
         stage,
         stanza,
         kind,
@@ -156,9 +196,9 @@ pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
     )
     .await?;
     let mut outcome = match outcome {
-        DeliveryOutcome::Retired => return Ok(MessageDisposition::Done),
+        DeliveryOutcome::Retired => return Ok(Handled::done()),
         DeliveryOutcome::Policy { stanza, verdict } => {
-            return policy_disposition(stage.allocator, stanza, verdict);
+            return policy_handled(stage.allocator, stanza, verdict);
         }
         accepted => accepted,
     };
@@ -192,7 +232,7 @@ pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
         )
         .await;
     }
-    Ok(match outcome {
+    let disposition = match outcome {
         DeliveryOutcome::Rejected {
             stanza,
             condition,
@@ -211,15 +251,19 @@ pub(crate) async fn handle_from<A: ChunkAllocator + Clone + 'static>(
         | DeliveryOutcome::Discarded
         | DeliveryOutcome::Retired
         | DeliveryOutcome::Policy { .. } => MessageDisposition::Done,
+    };
+    Ok(Handled {
+        disposition,
+        refusal,
     })
 }
 
-fn policy_disposition<A: ChunkAllocator + Clone>(
+fn policy_handled<A: ChunkAllocator + Clone>(
     allocator: &A,
     stanza: RoutedStanza<A>,
     verdict: Verdict,
-) -> Result<MessageDisposition<A>, StageFailure> {
-    Ok(match verdict {
+) -> Result<Handled<A>, StageFailure> {
+    let disposition = match verdict {
         Verdict::Allow | Verdict::Drop => MessageDisposition::Done,
         Verdict::OutboundBlocked => {
             MessageDisposition::Reply(Reply::Built(outbound_blocked_reply(allocator, &stanza)?))
@@ -234,5 +278,9 @@ fn policy_disposition<A: ChunkAllocator + Clone>(
             application,
             text: text.unwrap_or_else(|| condition.default_text()),
         }),
+    };
+    Ok(Handled {
+        disposition,
+        refusal: Some(Refusal::Policy),
     })
 }

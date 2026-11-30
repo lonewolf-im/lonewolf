@@ -73,6 +73,52 @@ fn router_sessions_and_message_outcomes_are_reported() -> TestResult {
     suite.stop()
 }
 
+const SERVICE_FAMILIES: [&str; 9] = [
+    "lonewolf_router_service_lane_queued_stanzas 0",
+    "lonewolf_router_service_lane_queued_stanzas_limit 16384",
+    "lonewolf_router_service_lane_reservations_refused_total 0",
+    "lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 0",
+    "lonewolf_router_service_undeliverable_total{cause=\"gone\"} 0",
+    "lonewolf_router_service_undeliverable_total{cause=\"unroutable\"} 0",
+    "lonewolf_router_service_stanzas_failed_total 0",
+    "lonewolf_router_service_tasks 0",
+    "lonewolf_router_service_tasks_limit 4096",
+];
+
+#[test]
+fn service_lane_families_are_reported_without_services() -> TestResult {
+    let mut suite = C2sSuite::start()?;
+    let body = suite.wait_for_metric(SERVICE_FAMILIES[0])?;
+    for sample in SERVICE_FAMILIES {
+        assert!(body.lines().any(|line| line == sample), "{body}");
+    }
+    suite.stop()
+}
+
+#[test]
+fn service_lane_queue_drains_after_a_broadcast() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'test-fanout-service'")?;
+    suite.create_account("alice", ALTERNATE_PASSWORD)?;
+    suite.create_account("bob", OTHER_PASSWORD)?;
+    let mut alice = suite.connect("alice", ALTERNATE_PASSWORD, "desk")?;
+    let mut bob = suite.connect("bob", OTHER_PASSWORD, "desk")?;
+    bob.send("<presence to='room@fan.localhost/nick'/>")?;
+    bob.receive()?;
+    alice.send(
+        "<message type='groupchat' to='room@fan.localhost' id='broadcast'><body>hello</body></message>",
+    )?;
+    for _ in 0..3 {
+        bob.receive()?;
+    }
+    let body = suite.wait_for_metric("lonewolf_router_service_lane_queued_stanzas 0")?;
+    for sample in SERVICE_FAMILIES {
+        assert!(body.lines().any(|line| line == sample), "{body}");
+    }
+    alice.close()?;
+    bob.close()?;
+    suite.stop()
+}
+
 #[test]
 fn client_connection_lifecycle_is_reported() -> TestResult {
     let mut suite = C2sSuite::start()?;

@@ -264,3 +264,56 @@ fn wait_for_count(client: &mut Client, expected: usize) -> TestResult {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+fn fan_out_client(suite: &C2sSuite, name: &str) -> TestResult<Client> {
+    suite.create_account(name, PASSWORD)?;
+    suite.connect(name, PASSWORD, "desk")
+}
+
+fn expect_fan_out_message(client: &mut Client, to: &str, body: &str) -> TestResult {
+    let message = client.receive()?;
+    message.assert_name("jabber:client", "message");
+    assert_eq!(message.attribute("from"), Some("room@fan.localhost/hub"));
+    assert_eq!(message.attribute("to"), Some(to));
+    assert_eq!(message.child("jabber:client", "body")?.text, body);
+    Ok(())
+}
+
+fn join_fan_out(client: &mut Client, to: &str) -> TestResult {
+    client.send("<presence to='room@fan.localhost/nick'/>")?;
+    expect_fan_out_message(client, to, "joined")
+}
+
+#[test]
+fn lane_broadcast_reaches_every_occupant_in_submission_order() -> TestResult {
+    let suite = C2sSuite::with_extensions("'test-fanout-service'")?;
+    let mut alice = fan_out_client(&suite, "alice")?;
+    let mut bob = fan_out_client(&suite, "bob")?;
+    let mut carol = fan_out_client(&suite, "carol")?;
+    join_fan_out(&mut bob, "bob@localhost/desk")?;
+    join_fan_out(&mut carol, "carol@localhost/desk")?;
+    alice.send(
+        "<message type='groupchat' to='room@fan.localhost' id='broadcast'><body>hello</body></message>",
+    )?;
+    for part in 1..=3 {
+        expect_fan_out_message(&mut bob, "bob@localhost/desk", &format!("hello-{part}"))?;
+        expect_fan_out_message(&mut carol, "carol@localhost/desk", &format!("hello-{part}"))?;
+    }
+    alice.close()?;
+    bob.close()?;
+    carol.close()
+}
+
+#[test]
+fn service_task_broadcasts_after_the_handler_returned() -> TestResult {
+    let suite = C2sSuite::with_extensions("'test-fanout-service'")?;
+    let mut alice = fan_out_client(&suite, "alice")?;
+    let mut bob = fan_out_client(&suite, "bob")?;
+    join_fan_out(&mut bob, "bob@localhost/desk")?;
+    alice.send(
+        "<message type='groupchat' to='room@fan.localhost' id='task'><body>task</body></message>",
+    )?;
+    expect_fan_out_message(&mut bob, "bob@localhost/desk", "task-done")?;
+    alice.close()?;
+    bob.close()
+}

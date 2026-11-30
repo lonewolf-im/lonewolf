@@ -50,10 +50,40 @@ pub(crate) enum DeliveryOutcome<A: ChunkAllocator> {
     },
 }
 
+/// Separates a policy verdict from a routing failure for callers that act on the difference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Refusal {
+    Policy,
+    Router(RouterError),
+    Declined,
+}
+
+pub(crate) struct Resolved<A: ChunkAllocator> {
+    pub(crate) outcome: DeliveryOutcome<A>,
+    pub(crate) refusal: Option<Refusal>,
+}
+
+impl<A: ChunkAllocator> Resolved<A> {
+    fn plain(outcome: DeliveryOutcome<A>) -> Self {
+        Self {
+            outcome,
+            refusal: None,
+        }
+    }
+
+    fn refused(outcome: DeliveryOutcome<A>, refusal: Refusal) -> Self {
+        Self {
+            outcome,
+            refusal: Some(refusal),
+        }
+    }
+}
+
 enum StorePreparation<A: ChunkAllocator> {
     Rejected {
         stanza: RoutedStanza<A>,
         error: HandlerError,
+        refusal: Refusal,
     },
     Discarded,
     Retired,
@@ -142,7 +172,7 @@ pub(crate) struct DeliveryAdmission<'a> {
     pub(crate) recipients: Option<Vec<SessionId>>,
 }
 
-/// Requires a stanza with an authenticated sender.
+#[cfg(test)]
 pub(crate) async fn deliver_addressed<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
     routed: RoutedStanza<A>,
@@ -150,13 +180,41 @@ pub(crate) async fn deliver_addressed<A: ChunkAllocator + Clone + 'static>(
     missing_recipient: MissingRecipientPolicy,
     admission: DeliveryAdmission<'_>,
 ) -> Result<DeliveryOutcome<A>, StageFailure> {
+    deliver_resolved(stage, routed, kind, missing_recipient, admission)
+        .await
+        .map(|resolved| resolved.outcome)
+}
+
+/// Requires a stanza with an authenticated sender.
+pub(crate) async fn deliver_resolved<A: ChunkAllocator + Clone + 'static>(
+    stage: &Stage<'_, A>,
+    routed: RoutedStanza<A>,
+    kind: MessageType,
+    missing_recipient: MissingRecipientPolicy,
+    admission: DeliveryAdmission<'_>,
+) -> Result<Resolved<A>, StageFailure> {
     let result = deliver_unrecorded(stage, routed, kind, missing_recipient, admission).await;
     let outcome = match &result {
-        Ok(DeliveryOutcome::Routed { .. }) => MessageOutcome::Routed,
-        Ok(DeliveryOutcome::Stored { .. }) => MessageOutcome::Stored,
-        Ok(DeliveryOutcome::Discarded) => MessageOutcome::Discarded,
-        Ok(DeliveryOutcome::Retired | DeliveryOutcome::Policy { .. }) => return result,
-        Ok(DeliveryOutcome::Rejected { .. }) => MessageOutcome::Rejected,
+        Ok(Resolved {
+            outcome: DeliveryOutcome::Routed { .. },
+            ..
+        }) => MessageOutcome::Routed,
+        Ok(Resolved {
+            outcome: DeliveryOutcome::Stored { .. },
+            ..
+        }) => MessageOutcome::Stored,
+        Ok(Resolved {
+            outcome: DeliveryOutcome::Discarded,
+            ..
+        }) => MessageOutcome::Discarded,
+        Ok(Resolved {
+            outcome: DeliveryOutcome::Retired | DeliveryOutcome::Policy { .. },
+            ..
+        }) => return result,
+        Ok(Resolved {
+            outcome: DeliveryOutcome::Rejected { .. },
+            ..
+        }) => MessageOutcome::Rejected,
         Err(_) => MessageOutcome::Failed,
     };
     stage.router.metrics().message(outcome);
@@ -191,7 +249,7 @@ async fn deliver_unrecorded<A: ChunkAllocator + Clone + 'static>(
     kind: MessageType,
     missing_recipient: MissingRecipientPolicy,
     admission: DeliveryAdmission<'_>,
-) -> Result<DeliveryOutcome<A>, StageFailure> {
+) -> Result<Resolved<A>, StageFailure> {
     let DeliveryAdmission {
         source,
         liveness,
@@ -199,7 +257,7 @@ async fn deliver_unrecorded<A: ChunkAllocator + Clone + 'static>(
         recipients,
     } = admission;
     if liveness.is_some_and(|session| !session.is_alive()) {
-        return Ok(DeliveryOutcome::Retired);
+        return Ok(Resolved::plain(DeliveryOutcome::Retired));
     }
     let (bare, destination) = {
         let view = routed.resolve()?;
@@ -210,14 +268,17 @@ async fn deliver_unrecorded<A: ChunkAllocator + Clone + 'static>(
         && kind == MessageType::Error
         && !(destination == Destination::Remote && stage.router.federation_enabled())
     {
-        return Ok(DeliveryOutcome::Discarded);
+        return Ok(Resolved::plain(DeliveryOutcome::Discarded));
     }
     if bare && kind == MessageType::Groupchat && destination != Destination::Remote {
-        return Ok(DeliveryOutcome::Rejected {
-            stanza: routed,
-            condition: StanzaErrorCondition::ServiceUnavailable,
-            text: StanzaErrorCondition::ServiceUnavailable.default_text(),
-        });
+        return Ok(Resolved::refused(
+            DeliveryOutcome::Rejected {
+                stanza: routed,
+                condition: StanzaErrorCondition::ServiceUnavailable,
+                text: StanzaErrorCondition::ServiceUnavailable.default_text(),
+            },
+            Refusal::Declined,
+        ));
     }
     let route = stage
         .router
@@ -225,19 +286,22 @@ async fn deliver_unrecorded<A: ChunkAllocator + Clone + 'static>(
         .await;
     let admitted = match route {
         Ok(Some(admitted)) => admitted,
-        Ok(None) => return Ok(DeliveryOutcome::Retired),
+        Ok(None) => return Ok(Resolved::plain(DeliveryOutcome::Retired)),
         Err(error) => {
             if kind == MessageType::Error
                 || (bare && kind == MessageType::Headline && error == RouterError::NotFound)
                 || (kind == MessageType::Headline && error == RouterError::Offline)
             {
-                return Ok(DeliveryOutcome::Discarded);
+                return Ok(Resolved::refused(
+                    DeliveryOutcome::Discarded,
+                    Refusal::Router(error),
+                ));
             }
             if error == RouterError::Offline
                 && matches!(kind, MessageType::Normal | MessageType::Chat)
             {
                 drop(ticket);
-                return store(stage, routed, missing_recipient, source, liveness).await;
+                return store_resolved(stage, routed, missing_recipient, source, liveness).await;
             }
             let condition = match error {
                 RouterError::Busy
@@ -258,19 +322,23 @@ async fn deliver_unrecorded<A: ChunkAllocator + Clone + 'static>(
                     return Err(StageFailure);
                 }
             };
-            return Ok(DeliveryOutcome::Rejected {
-                stanza: routed,
-                condition,
-                text: condition.default_text(),
-            });
+            return Ok(Resolved::refused(
+                DeliveryOutcome::Rejected {
+                    stanza: routed,
+                    condition,
+                    text: condition.default_text(),
+                },
+                Refusal::Router(error),
+            ));
         }
     };
-    Ok(DeliveryOutcome::Routed {
+    Ok(Resolved::plain(DeliveryOutcome::Routed {
         admitted,
         copies: recipients,
-    })
+    }))
 }
 
+#[cfg(test)]
 async fn store<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
     routed: RoutedStanza<A>,
@@ -278,6 +346,18 @@ async fn store<A: ChunkAllocator + Clone + 'static>(
     source: Option<&AccountKey>,
     liveness: Option<&SessionLiveness>,
 ) -> Result<DeliveryOutcome<A>, StageFailure> {
+    store_resolved(stage, routed, missing_recipient, source, liveness)
+        .await
+        .map(|resolved| resolved.outcome)
+}
+
+async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
+    stage: &Stage<'_, A>,
+    routed: RoutedStanza<A>,
+    missing_recipient: MissingRecipientPolicy,
+    source: Option<&AccountKey>,
+    liveness: Option<&SessionLiveness>,
+) -> Result<Resolved<A>, StageFailure> {
     let recipient = AccountKey::try_from(routed.resolve()?.to()?.ok_or(StageFailure)?.bare())
         .map_err(|_| StageFailure)?;
     let Some(handler) = stage.router.message_handler(recipient.domain()).cloned() else {
@@ -288,11 +368,14 @@ async fn store<A: ChunkAllocator + Clone + 'static>(
             recipient_jid = ?recipient.as_str(),
             "offline message policy decided"
         );
-        return Ok(DeliveryOutcome::Rejected {
-            stanza: routed,
-            condition: StanzaErrorCondition::ServiceUnavailable,
-            text: StanzaErrorCondition::ServiceUnavailable.default_text(),
-        });
+        return Ok(Resolved::refused(
+            DeliveryOutcome::Rejected {
+                stanza: routed,
+                condition: StanzaErrorCondition::ServiceUnavailable,
+                text: StanzaErrorCondition::ServiceUnavailable.default_text(),
+            },
+            Refusal::Router(RouterError::Offline),
+        ));
     };
     let bytes = if tracing::enabled!(tracing::Level::INFO) {
         stanza_bytes(&routed)?
@@ -366,6 +449,7 @@ async fn store<A: ChunkAllocator + Clone + 'static>(
                 StorePreparation::Rejected {
                     stanza: routed,
                     error,
+                    refusal: Refusal::Declined,
                 }
             }
             Ok(StoreOutcome::Discarded) => {
@@ -379,6 +463,7 @@ async fn store<A: ChunkAllocator + Clone + 'static>(
                     MissingRecipientPolicy::Reject => StorePreparation::Rejected {
                         stanza: routed,
                         error: StanzaErrorCondition::ServiceUnavailable.into(),
+                        refusal: Refusal::Router(RouterError::Offline),
                     },
                 }
             }
@@ -399,26 +484,34 @@ async fn store<A: ChunkAllocator + Clone + 'static>(
         })
     };
     match prepare.await? {
-        StorePreparation::Rejected { stanza, error } => Ok(DeliveryOutcome::Rejected {
+        StorePreparation::Rejected {
             stanza,
-            condition: error.condition(),
-            text: error.text(),
-        }),
-        StorePreparation::Discarded => Ok(DeliveryOutcome::Discarded),
-        StorePreparation::Retired => Ok(DeliveryOutcome::Retired),
-        StorePreparation::Policy { stanza, verdict } => {
-            Ok(DeliveryOutcome::Policy { stanza, verdict })
-        }
+            error,
+            refusal,
+        } => Ok(Resolved::refused(
+            DeliveryOutcome::Rejected {
+                stanza,
+                condition: error.condition(),
+                text: error.text(),
+            },
+            refusal,
+        )),
+        StorePreparation::Discarded => Ok(Resolved::plain(DeliveryOutcome::Discarded)),
+        StorePreparation::Retired => Ok(Resolved::plain(DeliveryOutcome::Retired)),
+        StorePreparation::Policy { stanza, verdict } => Ok(Resolved::refused(
+            DeliveryOutcome::Policy { stanza, verdict },
+            Refusal::Policy,
+        )),
         StorePreparation::Committed(pending) => {
             let admission = pending
                 .finished()
                 .await
                 .ok_or(StageFailure)?
                 .map_err(|_| StageFailure)?;
-            Ok(DeliveryOutcome::Stored {
+            Ok(Resolved::plain(DeliveryOutcome::Stored {
                 admitted: admission.admitted,
                 copies: admission.copies,
-            })
+            }))
         }
     }
 }

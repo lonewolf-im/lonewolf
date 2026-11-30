@@ -27,6 +27,18 @@ use crate::router::local::AvailabilityChange;
 use crate::router::{MailboxEntry, Registration, RoutedStanza, RouterError};
 use crate::stages::service::ServicePresenceLease;
 use crate::stages::{Stage, observe, policy};
+use crate::xml_stream::compact;
+
+const MAX_PRESENCE_BYTES: usize = 64 * 1024;
+const MAX_PRESENCE_ELEMENTS: usize = 512;
+
+fn within_presence_bounds<A: ChunkAllocator>(presence: &RoutedStanza<A>) -> bool {
+    presence.retained_bytes() <= MAX_PRESENCE_BYTES
+        && presence
+            .resolve()
+            .and_then(|view| view.descendant_elements())
+            .is_ok_and(|elements| elements <= MAX_PRESENCE_ELEMENTS)
+}
 
 impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
     pub(in super::super) async fn handle_availability(
@@ -353,6 +365,14 @@ impl<A: ChunkAllocator + Clone> AvailabilityRequest<A> {
             }
             None => (RoutedStanza::from_parts(stamped, arena), None),
         };
+        let routed = compact(routed);
+        if available && !within_presence_bounds(&routed) {
+            drop(ticket);
+            return Ok(Preparation::Rejected(
+                routed,
+                HandlerError::from(StanzaErrorCondition::NotAcceptable),
+            ));
+        }
         let (service_presence, completion) = service.unzip();
         let work = PresenceWork {
             context: PresenceContext::capture(registration, stage),

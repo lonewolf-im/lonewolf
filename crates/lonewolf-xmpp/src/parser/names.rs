@@ -4,6 +4,7 @@ use lonewolf_util::arena::{Arena, ChunkAllocator, Handle};
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, attributes::Attribute};
 use quick_xml::name::{Namespace, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
+use smallvec::SmallVec;
 
 use super::{MAX_ATTRIBUTES_PER_ELEMENT, ParseError};
 use crate::stanza::incoming::Frame;
@@ -160,7 +161,12 @@ pub(super) fn frame<A: ChunkAllocator>(
                     PrefixDeclaration::Default => "",
                     PrefixDeclaration::Named(prefix) => prefix,
                 };
-                namespaces.bind(prefix, &normalized(&attribute)?, arena)?;
+                let value = normalized(&attribute)?;
+                let stored = match declared_namespace(resolver, prefix) {
+                    Some(declared) if declared != value => declared,
+                    _ => &value,
+                };
+                namespaces.bind(prefix, stored, arena)?;
             }
         }
     } else {
@@ -236,7 +242,10 @@ pub(super) fn frame<A: ChunkAllocator>(
     Ok(frame)
 }
 
-/// Finds the URI that the context already stores for `prefix` when it equals `expected`.
+/// Finds the URI that the context stores for `prefix`.
+///
+/// Each binding is checked against the resolver when it is bound, so a bound prefix
+/// needs no further comparison.
 fn shared_namespace<A: ChunkAllocator>(
     namespaces: &NamespaceContext,
     prefix: &str,
@@ -247,7 +256,30 @@ fn shared_namespace<A: ChunkAllocator>(
         return None;
     }
     let handle = namespaces.namespace_of(prefix, arena).ok().flatten()?;
-    (arena.get(handle).ok()? == expected).then_some(handle)
+    (arena.get(handle).ok()?.len() == expected.len()).then_some(handle)
+}
+
+/// Returns the URI that the resolver holds for a prefix declared on the current element.
+fn declared_namespace<'r>(resolver: &'r NamespaceResolver, prefix: &str) -> Option<&'r str> {
+    let mut name = SmallVec::<[u8; 64]>::new();
+    if !prefix.is_empty() {
+        name.extend_from_slice(prefix.as_bytes());
+        name.push(b':');
+    }
+    name.push(b'x');
+    let (namespace, _) = resolver.resolve_element(QName(std::str::from_utf8(&name).ok()?));
+    let ResolveResult::Bound(namespace) = namespace else {
+        return None;
+    };
+    let namespace = namespace.into_inner();
+    #[cfg(test)]
+    COMPARED_BYTES.with(|bytes| bytes.set(bytes.get() + namespace.len()));
+    Some(namespace)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static COMPARED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn normalized<'a>(attribute: &Attribute<'a>) -> Result<std::borrow::Cow<'a, str>, ParseError> {

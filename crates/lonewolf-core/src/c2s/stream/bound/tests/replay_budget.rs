@@ -15,6 +15,7 @@ struct HoldingWriter {
     largest: usize,
     flushes: usize,
     written: usize,
+    ids: Vec<String>,
 }
 
 impl OutboxWriter<GlobalChunkAllocator> for HoldingWriter {
@@ -26,6 +27,10 @@ impl OutboxWriter<GlobalChunkAllocator> for HoldingWriter {
             Outgoing::Owned { .. } => 0,
         };
         self.largest = self.largest.max(charge);
+        if let Outgoing::Delivered { stanza, .. } | Outgoing::Routed(stanza) = &output {
+            self.ids
+                .push(stanza.resolve()?.id()?.unwrap_or_default().to_owned());
+        }
         self.held.push(output);
         self.written += 1;
         self.peak = self.peak.max(
@@ -84,6 +89,10 @@ fn offline_replay_waits_for_written_records_instead_of_holding_them_all() -> Tes
             .map_err(|error| format!("{error:?}"))?;
         assert_eq!(counts.written, 4);
         assert_eq!(outbox.writer.written, 4);
+        assert_eq!(
+            outbox.writer.ids,
+            ["stored0", "stored1", "stored2", "stored3"]
+        );
         assert!(outbox.writer.flushes >= 1);
         assert!(outbox.writer.peak <= RESOURCE_QUEUE_BYTES + outbox.writer.largest);
         drop(outbox);
@@ -101,10 +110,10 @@ fn pending_subscription_replay_waits_for_written_records_instead_of_holding_them
         let sender = RosterJid::from(Jid::parse_in("alice@remote.example", &mut arena)?.resolve(&arena)?);
         let mut page = PendingPage::new();
         page.start_read();
-        for _ in 0..4 {
-            let mut record = dense(
-                "<presence xmlns='jabber:client' from='alice@remote.example' to='bob@localhost' type='subscribe'>",
-            );
+        for index in 0..4 {
+            let mut record = dense(&format!(
+                "<presence xmlns='jabber:client' from='alice@remote.example' to='bob@localhost' type='subscribe' id='pending{index}'>"
+            ));
             record.extend_from_slice(b"</presence>");
             page.push(sender.clone(), &record);
         }
@@ -121,6 +130,10 @@ fn pending_subscription_replay_waits_for_written_records_instead_of_holding_them
             .map_err(|error| format!("{error:?}"))?;
         assert_eq!(written, 4);
         assert_eq!(outbox.writer.written, 4);
+        assert_eq!(
+            outbox.writer.ids,
+            ["pending0", "pending1", "pending2", "pending3"]
+        );
         assert!(outbox.writer.flushes >= 1);
         assert!(outbox.writer.peak <= RESOURCE_QUEUE_BYTES + outbox.writer.largest);
         drop(outbox);

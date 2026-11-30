@@ -28,31 +28,50 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
         }
     }
 
-    /// Freezes one arena shared by both stanzas.
+    /// Freezes one arena shared by both stanzas, which may go to different queues.
+    ///
+    /// Each stanza answers for the whole arena.
     pub fn from_parts_pair(first: Stanza, second: Stanza, arena: Arena<A>) -> (Self, Self) {
         let arena = arena.freeze();
         (
             Self {
                 stanza: first,
                 arena: arena.clone(),
-                sharers: NonZeroUsize::MIN.saturating_add(1),
+                sharers: NonZeroUsize::MIN,
             },
             Self {
                 stanza: second,
                 arena,
-                sharers: NonZeroUsize::MIN.saturating_add(1),
+                sharers: NonZeroUsize::MIN,
             },
         )
     }
 
-    /// Freezes one arena shared by every stanza.
+    /// Freezes one arena shared by stanzas that all go to one queue.
+    ///
+    /// Each stanza answers for an equal part of the arena.
     pub fn from_parts_shared(stanzas: Vec<Stanza>, arena: Arena<A>) -> Vec<Self> {
+        Self::freeze_shared(stanzas, arena, true)
+    }
+
+    /// Freezes one arena shared by stanzas that go to different queues.
+    ///
+    /// Each stanza answers for the whole arena.
+    pub fn from_parts_independent(stanzas: Vec<Stanza>, arena: Arena<A>) -> Vec<Self> {
+        Self::freeze_shared(stanzas, arena, false)
+    }
+
+    fn freeze_shared(stanzas: Vec<Stanza>, arena: Arena<A>, split: bool) -> Vec<Self> {
         let mut stanzas = stanzas.into_iter();
         let Some(last) = stanzas.next_back() else {
             return Vec::new();
         };
         let arena = arena.freeze();
-        let sharers = NonZeroUsize::MIN.saturating_add(stanzas.len());
+        let sharers = if split {
+            NonZeroUsize::MIN.saturating_add(stanzas.len())
+        } else {
+            NonZeroUsize::MIN
+        };
         let mut routed = Vec::with_capacity(stanzas.len() + 1);
         routed.extend(stanzas.map(|stanza| Self {
             stanza,
@@ -191,12 +210,16 @@ mod tests {
         let (mut pair, arena) = stanzas(2)?;
         let second = pair.remove(1);
         let (first, second) = RoutedStanza::from_parts_pair(pair.remove(0), second, arena);
-        assert_eq!(first.retained_share(), first.retained_bytes() / 2);
+        assert_eq!(first.retained_share(), first.retained_bytes());
         assert_eq!(first.retained_share(), second.retained_share());
         let (batch, arena) = stanzas(3)?;
         let batch = RoutedStanza::from_parts_shared(batch, arena);
         for stanza in &batch {
             assert_eq!(stanza.retained_share(), stanza.retained_bytes() / 3);
+        }
+        let (copies, arena) = stanzas(3)?;
+        for stanza in RoutedStanza::from_parts_independent(copies, arena) {
+            assert_eq!(stanza.retained_share(), stanza.retained_bytes());
         }
         Ok(())
     }

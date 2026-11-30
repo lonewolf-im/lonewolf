@@ -340,7 +340,7 @@
 # Increase the stanza allowance per connection when short traffic bursts fill its queue.
 # max_queued_stanzas = 4_096
 
-# Increase the byte allowance per connection when larger stanzas fill its queue.
+# Increase the byte allowance per connection when queued stanzas reach it.
 # Each queued stanza counts the larger of its written length and a quarter of the memory it keeps,
 # about 1 KiB for a small stanza.
 # max_queued_bytes = 16_777_216

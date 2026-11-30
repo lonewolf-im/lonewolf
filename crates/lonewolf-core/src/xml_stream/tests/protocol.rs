@@ -79,7 +79,7 @@ fn serialized_len_stops_counting_past_the_limit() -> TestResult {
 }
 
 #[test]
-fn stanzas_sharing_an_arena_split_the_retained_storage_charge() -> TestResult {
+fn stanzas_in_one_pair_arena_each_answer_for_the_whole_arena() -> TestResult {
     use lonewolf_util::arena::Arena;
     use lonewolf_xmpp::stanza::{Element, MessageType, Stanza, StanzaType};
     let mut arena = Arena::try_new(ArenaConfig::default())?;
@@ -101,8 +101,8 @@ fn stanzas_sharing_an_arena_split_the_retained_storage_charge() -> TestResult {
     let second = stanzas.remove(1);
     let (first, second) = RoutedStanza::from_parts_pair(stanzas.remove(0), second, arena);
     let reserved = first.retained_bytes();
-    assert_eq!(retained_charge(&first), reserved / 2 / 4);
-    assert_eq!(retained_charge(&second), reserved / 2 / 4);
+    assert_eq!(retained_charge(&first), reserved / 4);
+    assert_eq!(retained_charge(&second), reserved / 4);
     Ok(())
 }
 

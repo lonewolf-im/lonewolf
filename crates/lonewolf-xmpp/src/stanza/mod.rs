@@ -718,6 +718,19 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         })
     }
 
+    /// Counts the elements below the stanza.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HandleError::WrongArena`] for an unresolved handle.
+    pub fn descendant_elements(&self) -> Result<usize, HandleError> {
+        let mut elements: usize = 0;
+        for child in self.children()? {
+            elements = elements.saturating_add(child?.counts()?.0);
+        }
+        Ok(elements)
+    }
+
     /// Estimates the arena bytes that [`Self::compact_in`] needs, stopping once the estimate passes `limit`.
     ///
     /// The estimate is the written length plus a typical fixed cost per element and
@@ -772,7 +785,8 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
 
     /// Copies the stanza into `arena` and leaves out storage that the source arena holds for removed content.
     ///
-    /// Shadowed and redundant namespace declarations are left out, and each namespace URI is stored once. The copy
+    /// Shadowed namespace declarations and redundant ones are left out, unless another prefix maps the same URI,
+    /// and each namespace URI is stored once. The copy
     /// keeps the per-element and per-attribute storage of the source, so it is not
     /// smaller than the stanza's own structure.
     ///

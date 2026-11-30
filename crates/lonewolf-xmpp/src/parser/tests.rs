@@ -3954,3 +3954,27 @@ fn copies_of_rescoped_stanzas_do_not_repeat_stanza_level_declarations_per_child(
         Ok(())
     })
 }
+
+#[test]
+fn verifying_shared_namespaces_costs_each_declaration_once() -> TestResult {
+    block_on(async {
+        let mut measured = Vec::new();
+        for uri_length in [1000, 100_000] {
+            for elements in [50, 5000] {
+                let uri = format!("urn:test:{}", "n".repeat(uri_length));
+                let xml = format!(
+                    "<message type='chat' id='m'><x xmlns='{uri}' xmlns:q='{uri}'>{}</x></message>",
+                    "<q:a q:k='v'/><b/>".repeat(elements)
+                );
+                super::names::COMPARED_BYTES.with(|bytes| bytes.set(0));
+                parse_reserved(&xml).await?;
+                let compared = super::names::COMPARED_BYTES.with(std::cell::Cell::get);
+                measured.push((uri.len(), elements, compared));
+            }
+        }
+        for (uri_length, _, compared) in &measured {
+            assert_eq!(*compared, 2 * uri_length, "{measured:?}");
+        }
+        Ok(())
+    })
+}

@@ -248,6 +248,7 @@ fn sha512_pending_proofs_obey_authentication_deadline_and_shutdown() -> TestResu
         suite.wait_for_closed("authentication_timeout", (index + 1) as u64)?;
     }
     suite.stop()?;
+    drop(suite);
     let mut suite = C2sSuite::with_auth_mechanisms(ALL_SCRAM_MECHANISMS)?;
     let mut normal = suite.unauthenticated_client()?;
     let mut plus = suite.unauthenticated_client()?;

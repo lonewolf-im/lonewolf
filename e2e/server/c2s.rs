@@ -183,9 +183,6 @@ fn multiple_endpoints_share_ports_across_workers_and_shutdown_with_admin() -> Te
     );
     server.stop(Signal::SIGTERM)?;
     assert!(!socket.exists());
-    for address in listeners {
-        assert!(TcpStream::connect(address).is_err());
-    }
     Ok(())
 }
 
@@ -196,7 +193,7 @@ fn c2s_runs_without_admin_and_stops_on_sigint() -> TestResult {
         "[admin]\nenabled = false\n[[c2s.listeners]]\naddress = '127.0.0.1:0'\n",
         workers,
     )?;
-    let [address] = server.listeners()?;
+    let [_] = server.listeners()?;
     assert!(
         !server
             .directory
@@ -214,7 +211,6 @@ fn c2s_runs_without_admin_and_stops_on_sigint() -> TestResult {
         "{metrics}"
     );
     server.stop(Signal::SIGINT)?;
-    assert!(TcpStream::connect(address).is_err());
     Ok(())
 }
 

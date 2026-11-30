@@ -538,6 +538,7 @@ fn shutdown_with_crl_file_checks_is_clean() -> TestResult {
         assert_eq!(state.queued_bytes, 0);
     }
     pair.dns.stop()?;
+    drop(pair);
     let directory = tempfile::tempdir()?;
     let ca = Arc::new(FederationCa::new(directory.path())?);
     let mut dns = FakeDns::start()?;

@@ -340,6 +340,7 @@ fn bare_ping_uses_existing_account_authorization() -> TestResult {
     )?;
     alice.expect_xml("<iq xmlns='jabber:client' type='result' from='bob@localhost' to='alice@localhost/desk' id='offline'/>")?;
     alice.close()?;
+    drop(suite);
 
     let suite = C2sSuite::with_extensions("'disco', 'ping'")?;
     for name in ["alice", "bob"] {

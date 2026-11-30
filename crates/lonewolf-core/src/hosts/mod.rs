@@ -300,9 +300,10 @@ impl Hosts {
     }
 
     /// Maps each extension service domain to the host that enabled it, for every clone of these hosts.
-    /// Only the first call takes effect.
+    /// Must be called once, before any federation decision.
     pub(crate) fn set_service_owners(&self, owners: BTreeMap<String, String>) {
-        self.service_owners.get_or_init(|| owners);
+        let stored = self.service_owners.set(owners);
+        debug_assert!(stored.is_ok(), "service owners were already set");
     }
 
     pub fn default_host_name(&self) -> &str {

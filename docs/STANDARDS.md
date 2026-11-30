@@ -71,7 +71,7 @@ Outbound federation combines `_xmpp-server._tcp` and `_xmpps-server._tcp` SRV re
 
 ### Hosted services and delivery
 
-Registered hosted services, including component domains, can federate when a federating host's current certificate covers the service domain. Managed certificates cover only their own host, not separate service domains.
+Registered hosted services, including component domains, can federate when a federating host's current certificate covers the service domain. Managed certificates cover only their own host, not separate service domains. A service enabled by an extension, such as the conference service, uses only the certificate of the host that enables it, and that host must federate. Components keep the rule above.
 
 To add a contact on another server, use a full account address such as `user@example.com`. A bare domain does not work.
 

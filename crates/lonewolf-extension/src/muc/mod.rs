@@ -202,20 +202,20 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc {
                     let mut arena = context.outbound.arena().map_err(|_| REPLY_FAILURE)?;
                     let reply = disco::service_reply(&view, query.kind, &mut arena)
                         .map_err(|_| REPLY_FAILURE)?;
-                    let outcome = match context
+                    let delivered = context
                         .outbound
                         .route(RoutedStanza::from_parts(reply, arena))
-                        .await
-                    {
-                        Ok(()) => "answered",
-                        Err(_) => "undeliverable",
-                    };
+                        .await;
                     tracing::debug!(
                         service_domain = service.domain(),
-                        outcome,
+                        outcome = if delivered.is_ok() {
+                            "answered"
+                        } else {
+                            "undeliverable"
+                        },
                         "conference discovery answered"
                     );
-                    return Ok(());
+                    return delivered.map_err(|_| INTERNAL);
                 }
             };
             tracing::debug!(

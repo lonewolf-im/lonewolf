@@ -10,9 +10,9 @@ use crate::discovery::{INFO_NAMESPACE, ITEMS_NAMESPACE, QueryKind};
 use crate::muc::disco::service_reply;
 
 type TestResult = Result<(), Box<dyn Error>>;
-type TestArena = Arena<GlobalChunkAllocator>;
+pub(super) type TestArena = Arena<GlobalChunkAllocator>;
 
-fn request(padding: usize, arena: &mut TestArena) -> Result<Stanza, Box<dyn Error>> {
+pub(super) fn request(padding: usize, arena: &mut TestArena) -> Result<Stanza, Box<dyn Error>> {
     let from = Jid::parse_in("alice@localhost/desk", arena)?;
     let to = Jid::parse_in("conference.localhost", arena)?;
     let extra = if padding > 0 {

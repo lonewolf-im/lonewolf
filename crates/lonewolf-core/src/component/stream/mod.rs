@@ -11,9 +11,7 @@ use std::time::{Duration, Instant};
 use futures_util::io::AsyncWrite;
 use lonewolf_util::arena::{ArenaConfig, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_util::rate_limited_reader::RateLimitedReader;
-use lonewolf_xmpp::parser::{
-    INGRESS_NAMESPACE_BINDINGS, ParseError, ParserConfig, StreamEvent, XmppParser,
-};
+use lonewolf_xmpp::parser::{ParseError, ParserConfig, StreamEvent, XmppParser};
 use lonewolf_xmpp::stanza::{AsyncWriteError, StanzaNamespace, StanzaRef};
 use lonewolf_xmpp::stream::StreamErrorCondition;
 use tokio::io::{AsyncBufRead, AsyncReadExt as _};
@@ -87,8 +85,7 @@ impl<A: ChunkAllocator + Clone, R: AsyncBufRead + Unpin + 'static> ComponentRead
                 arena: ArenaConfig::default(),
             },
             allocator,
-        )
-        .with_namespace_limit(INGRESS_NAMESPACE_BINDINGS);
+        );
         let stanzas = &limits.incoming_stanzas_per_connection;
         Self {
             inner: XmlReader::new(

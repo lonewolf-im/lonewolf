@@ -648,15 +648,33 @@ fn shutdown_during_delivery_keeps_whole_stanzas_before_shutdown_error() -> TestR
     })
 }
 
+fn declarations(count: usize) -> String {
+    (0..count)
+        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+        .collect()
+}
+
 #[test]
 fn component_stanzas_over_the_namespace_limit_close_with_a_policy_violation() -> TestResult {
     let suite = C2sSuite::with_components(CONFIG)?;
     let mut component = ComponentClient::authenticated(&suite, DOMAIN, SECRET)?;
-    let declarations = (0..55)
-        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
-        .collect::<String>();
     component.send(&format!(
-        "<message from='room@muc.localhost' to='alice@localhost/desk'{declarations}/>"
+        "<message from='room@muc.localhost' to='alice@localhost/desk'{}/>",
+        declarations(63)
     ))?;
     close_error(&mut component, "policy-violation")
+}
+
+#[test]
+fn component_stanzas_at_the_namespace_limit_are_accepted() -> TestResult {
+    let mut suite = C2sSuite::with_components(CONFIG)?;
+    let mut component = ComponentClient::authenticated(&suite, DOMAIN, SECRET)?;
+    component.send(&format!(
+        "<message type='error' from='room@muc.localhost' to='alice@localhost/desk'{}/>",
+        declarations(62)
+    ))?;
+    query(&mut component, "barrier")?;
+    assert_reply(&component.receive()?, "barrier")?;
+    component.close()?;
+    suite.stop()
 }

@@ -209,6 +209,14 @@ impl From<ParseError> for StoredRecordError {
     }
 }
 
+/// Separates an address that cannot be valid from a failure to store it.
+fn is_invalid_address(error: &JidError) -> bool {
+    matches!(
+        error,
+        JidError::EmptyPart(_) | JidError::PartTooLong(_) | JidError::InvalidPart(_)
+    )
+}
+
 impl From<HandleError> for StoredRecordError {
     fn from(_: HandleError) -> Self {
         Self::ReplayFailure
@@ -2026,8 +2034,10 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
         sender: &RosterJid,
     ) -> Result<Option<RoutedStanza<A>>, CloseOutcome> {
         let mut arena = Arena::try_new_in(Default::default(), self.allocator.clone())?;
-        let Ok(from) = Jid::parse_in(sender.as_str(), &mut arena) else {
-            return Ok(None);
+        let from = match Jid::parse_in(sender.as_str(), &mut arena) {
+            Ok(from) => from,
+            Err(error) if is_invalid_address(&error) => return Ok(None),
+            Err(error) => return Err(error.into()),
         };
         let to = Jid::parse_in(self.account.as_str(), &mut arena)?;
         let stanza = Stanza::builder_in(

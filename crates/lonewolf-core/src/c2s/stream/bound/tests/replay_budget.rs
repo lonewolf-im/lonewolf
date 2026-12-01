@@ -272,3 +272,26 @@ fn parser_limits_while_replaying_are_invalid_content_and_other_failures_are_not(
         ));
     }
 }
+
+#[test]
+fn only_invalid_stored_senders_are_skipped_and_storage_failures_are_not() {
+    use lonewolf_util::arena::ArenaError;
+    use lonewolf_xmpp::jid::{JidError, JidPart};
+
+    use super::super::is_invalid_address;
+    for part in [
+        JidPart::Localpart,
+        JidPart::Domainpart,
+        JidPart::Resourcepart,
+    ] {
+        assert!(is_invalid_address(&JidError::EmptyPart(part)));
+        assert!(is_invalid_address(&JidError::PartTooLong(part)));
+        assert!(is_invalid_address(&JidError::InvalidPart(part)));
+    }
+    assert!(!is_invalid_address(&JidError::AllocationFailed(
+        ArenaError::ArenaLimitExceeded
+    )));
+    assert!(!is_invalid_address(&JidError::AccessFailed(
+        lonewolf_util::arena::HandleError::WrongArena
+    )));
+}

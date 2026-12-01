@@ -207,7 +207,9 @@ fn pending_records_beyond_the_replay_budget_replay_without_payload_and_later_one
             format!("{}</presence>", head("last")).as_bytes(),
         );
         page.finish_read(true);
+        let metrics = crate::c2s::metrics::C2sMetrics::detached();
         let mut outbox = fixture.outbox(GlobalChunkAllocator, HoldingWriter::default());
+        outbox.metrics = metrics.worker(0, 0);
         let written = outbox
             .write_pending_requests(
                 page,
@@ -219,6 +221,14 @@ fn pending_records_beyond_the_replay_budget_replay_without_payload_and_later_one
             .map_err(|error| format!("{error:?}"))?;
         assert_eq!(written, 3);
         assert_eq!(outbox.writer.ids, ["first", "", "last"]);
+        let body = metrics.render()?;
+        for outcome in [("delivered", 3), ("invalid", 0)] {
+            let sample = format!(
+                r#"lonewolf_c2s_replay_records_total{{listener="0",kind="subscription_request",outcome="{}"}} {}"#,
+                outcome.0, outcome.1
+            );
+            assert!(body.lines().any(|line| line == sample), "{body}");
+        }
         let Outgoing::Delivered { stanza, .. } = &outbox.writer.held[1] else {
             return Err("missing replayed request".into());
         };

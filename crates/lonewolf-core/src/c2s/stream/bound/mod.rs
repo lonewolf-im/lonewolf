@@ -1960,8 +1960,13 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                 {
                     Ok(stanza) => stanza,
                     Err(StoredRecordError::InvalidContent) => {
-                        self.metrics.replay_records(kind, ReplayOutcome::Invalid, 1);
-                        self.payload_free_request(sender)?
+                        match self.payload_free_request(sender)? {
+                            Some(stanza) => stanza,
+                            None => {
+                                self.metrics.replay_records(kind, ReplayOutcome::Invalid, 1);
+                                continue;
+                            }
+                        }
                     }
                     Err(error) => return Err(error.into()),
                 };
@@ -2014,9 +2019,16 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
     }
 
     /// Rebuilds a stored subscription request without its payload, so the owner can still act on it.
-    fn payload_free_request(&self, sender: &RosterJid) -> Result<RoutedStanza<A>, CloseOutcome> {
+    /// The stored sender key is authoritative for these rebuilt requests.
+    /// Returns `None` when the stored sender is not a valid address.
+    fn payload_free_request(
+        &self,
+        sender: &RosterJid,
+    ) -> Result<Option<RoutedStanza<A>>, CloseOutcome> {
         let mut arena = Arena::try_new_in(Default::default(), self.allocator.clone())?;
-        let from = Jid::parse_in(sender.as_str(), &mut arena)?;
+        let Ok(from) = Jid::parse_in(sender.as_str(), &mut arena) else {
+            return Ok(None);
+        };
         let to = Jid::parse_in(self.account.as_str(), &mut arena)?;
         let stanza = Stanza::builder_in(
             StanzaType::Presence(PresenceType::Subscribe),
@@ -2026,7 +2038,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
         .from(Some(from))?
         .to(Some(to))?
         .build()?;
-        Ok(RoutedStanza::from_parts(stanza, arena))
+        Ok(Some(RoutedStanza::from_parts(stanza, arena)))
     }
 
     fn release_through(&mut self, flushed: OutputSequence) {

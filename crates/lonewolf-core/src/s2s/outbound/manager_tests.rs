@@ -24,7 +24,7 @@ use crate::retention_fixtures;
 use crate::router::{Router, RouterError, local::LocalRouter};
 use crate::s2s::stream::response_header_xml;
 use crate::test_allocator::ReservedBytes;
-use crate::xml_stream::{retained_charge, serialized_len};
+use crate::xml_stream::{charged_len, retained_charge, serialized_len};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Manager = RemoteRouter<GlobalChunkAllocator>;
@@ -246,6 +246,59 @@ fn admission_charges_the_server_form_the_link_writes_for_rescoped_stanzas() -> T
         assert_eq!(
             task.queue.counters.bytes.load(Ordering::Relaxed),
             written.len()
+        );
+        Ok(())
+    })
+}
+
+async fn peer_stanza(own_declarations: usize) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
+    let declarations: String = (0..own_declarations)
+        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+        .collect();
+    let xml = format!(
+        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='m'{declarations}><body>hi</body></message>"
+    );
+    let mut parser = XmppParser::new(
+        xml.as_bytes(),
+        ParserConfig {
+            max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("size")?,
+            arena: ArenaConfig::default(),
+        },
+        GlobalChunkAllocator,
+    );
+    assert!(matches!(
+        parser.next_event().await?,
+        Some(StreamEvent::StreamStart { .. })
+    ));
+    let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
+        return Err("expected stanza".into());
+    };
+    let (stanza, mut arena) = parsed.into_parts();
+    let stanza = stanza.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
+    Ok(RoutedStanza::from_parts(stanza, arena))
+}
+
+#[test]
+fn relaying_a_stanza_that_the_next_hop_would_reject_for_its_declarations_is_refused() -> TestResult
+{
+    run(async {
+        let manager = manager(S2sLimits::default())?;
+        let refused = peer_stanza(61).await?;
+        assert!(matches!(
+            manager.admit("localhost", "remote.test", refused),
+            Err(RemoteError::TooManyNamespaces)
+        ));
+        assert!(manager.inner.state.lock().entries.is_empty());
+        assert!(
+            render(&manager.inner.metrics)?
+                .contains("s2s_admission_rejections_total{reason=\"unsupported\"} 1")
+        );
+        let accepted = peer_stanza(60).await?;
+        assert!(
+            manager
+                .admit("localhost", "remote.test", accepted)
+                .map_err(|error| format!("{error:?}"))?
+                .is_some()
         );
         Ok(())
     })

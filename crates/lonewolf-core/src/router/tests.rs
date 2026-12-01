@@ -549,6 +549,39 @@ fn broadcast_presence_skips_component_subscribers() -> TestResult {
 }
 
 #[test]
+fn relaying_a_stanza_with_too_many_declarations_to_a_peer_is_refused_before_the_link() -> TestResult
+{
+    use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
+
+    run_test(async {
+        let mut remote = RemoteFixture::new(AdmissionState::Link)?;
+        let router = Router::new(remote.hosts(), LocalRouter::new(GlobalChunkAllocator))
+            .with_remote(remote.remote());
+        let handle = router.handle();
+        for (count, admitted) in [(62, false), (60, true)] {
+            let declarations: String = (0..count)
+                .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+                .collect();
+            let stanza = parse_stanza(&format!(
+                "<message from='alice@example.com/desk' to='bob@remote.test/phone' type='chat'{declarations}><body>x</body></message>"
+            ))
+            .await?;
+            let result = handle.route_remote(stanza);
+            if admitted {
+                assert!(result.is_ok(), "{count}");
+                assert!(remote.receive()?.is_some(), "{count}");
+            } else {
+                assert_eq!(result, Err(RouterError::ResourceLimit), "{count}");
+                assert!(remote.receive()?.is_none(), "{count}");
+            }
+        }
+        remote.finish(Instant::now() + TIMEOUT).await?;
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
 fn component_domain_lookup_distinguishes_components_from_services_and_hosts() -> TestResult {
     run_test(async {
         let fixture = ComponentRouting::new(NonZeroUsize::MIN)?;

@@ -235,6 +235,13 @@ pub enum BuildError {
     TreeLimitExceeded,
 }
 
+/// The size of a serialized stanza.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WrittenExtent {
+    pub len: usize,
+    pub declarations: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteError {
     Access(HandleError),
@@ -828,6 +835,23 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         namespace: StanzaNamespace,
         limit: usize,
     ) -> Result<usize, WriteError> {
+        self.written_extent_as(namespace, limit)
+            .map(|extent| extent.len)
+    }
+
+    /// Measures the bytes of [`Self::write_xml_as`] and the declarations it keeps in scope.
+    ///
+    /// The length stops at `limit` and reports `limit + 1` for a longer stanza.
+    /// The declarations are the most that any element has in scope at once, not counting the stream header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::Access`] for an unresolved handle.
+    pub fn written_extent_as(
+        &self,
+        namespace: StanzaNamespace,
+        limit: usize,
+    ) -> Result<WrittenExtent, WriteError> {
         struct Counter {
             len: usize,
             limit: usize,
@@ -843,9 +867,16 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
             }
         }
         let mut counter = Counter { len: 0, limit };
-        match self.write_xml_as(namespace, &mut counter) {
-            Ok(()) => Ok(counter.len),
-            Err(WriteError::Output(_)) => Ok(limit.saturating_add(1)),
+        let mut scope = Scope::measuring();
+        match self.write_scoped(namespace, &mut counter, &mut scope) {
+            Ok(()) => Ok(WrittenExtent {
+                len: counter.len,
+                declarations: scope.widest(),
+            }),
+            Err(WriteError::Output(_)) => Ok(WrittenExtent {
+                len: limit.saturating_add(1),
+                declarations: scope.widest(),
+            }),
             Err(error) => Err(error),
         }
     }
@@ -1042,8 +1073,19 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         namespace: StanzaNamespace,
         output: &mut impl fmt::Write,
     ) -> Result<(), WriteError> {
+        self.write_scoped(namespace, output, &mut Scope::default())
+    }
+
+    fn write_scoped<'s>(
+        &self,
+        namespace: StanzaNamespace,
+        output: &mut impl fmt::Write,
+        scope: &mut Scope<'s>,
+    ) -> Result<(), WriteError>
+    where
+        'a: 's,
+    {
         let rescope = self.rescope(namespace);
-        let mut scope = Scope::default();
         scope.open(
             ContextView {
                 context: self.data.namespaces,
@@ -1058,7 +1100,7 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         output.write_str(name)?;
         scope.write(output, prefix, namespace.as_str(), None)?;
         self.write_header_attributes(output)?;
-        element::write_attributes(self.data.attributes, &mut scope, prefix, self.arena, output)?;
+        element::write_attributes(self.data.attributes, scope, prefix, self.arena, output)?;
         if self.data.children.get(self.arena)?.is_empty() {
             output.write_str("/>")?;
             return Ok(());
@@ -1068,7 +1110,7 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         for child in self.children()? {
             let child = child?;
             let child_rescope = rescope.filter(|rescope| child.namespace() == rescope.from);
-            child.write_in(output, namespace, &mut scope, child_rescope)?;
+            child.write_in(output, namespace, scope, child_rescope)?;
         }
         output.write_str("</")?;
         prefix.write(output)?;

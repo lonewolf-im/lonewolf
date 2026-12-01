@@ -20,6 +20,7 @@ use crate::s2s::outbound::manager_tests::{run as test, stanza_in};
 use crate::s2s::revocation::{RevocationSource, RevocationStatus, RevocationVerdict};
 use crate::s2s::stream::S2sReaderLimits;
 use crate::s2s::validity::ValidityMonitor;
+use crate::xml_stream::charged_len;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server' version='1.0'>";

@@ -478,6 +478,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
             .map_err(|error| match error {
                 RemoteError::Busy => RouterError::Busy,
                 RemoteError::Stopped => RouterError::Stopped,
+                RemoteError::TooManyNamespaces => RouterError::ResourceLimit,
                 RemoteError::Backoff(RemoteFailure::NotFound) => RouterError::RemoteNotFound,
                 RemoteError::Backoff(RemoteFailure::Timeout) => RouterError::RemoteTimeout,
             })
@@ -488,7 +489,9 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         stanza: RoutedStanza<A>,
     ) -> Result<(), RouterError> {
         let condition = match self.route_remote(stanza.clone()) {
-            Err(RouterError::Busy) => StanzaErrorCondition::ResourceConstraint,
+            Err(RouterError::Busy | RouterError::ResourceLimit) => {
+                StanzaErrorCondition::ResourceConstraint
+            }
             Err(RouterError::RemoteNotFound) => StanzaErrorCondition::RemoteServerNotFound,
             Err(RouterError::RemoteTimeout) => StanzaErrorCondition::RemoteServerTimeout,
             result => return result,

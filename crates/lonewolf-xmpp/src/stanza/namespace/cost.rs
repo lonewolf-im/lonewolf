@@ -1,16 +1,43 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::fmt;
 
 use lonewolf_util::arena::{Arena, ArenaConfig};
 
-use super::scope::{COMPARED_BYTES, HEAP_STRUCTURES, OPERATIONS};
+use super::scope::{COMPARED_BYTES, OPERATIONS};
 use super::*;
 use crate::jid::Jid;
 use crate::stanza::element::ElementFrame;
 use crate::stanza::{
     CLIENT_NAMESPACE, Element, MessageType, SERVER_NAMESPACE, Stanza, StanzaNamespace, StanzaType,
 };
+
+struct CountingAllocator;
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCATIONS.with(|total| total.set(total.get() + 1));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(pointer, layout) }
+    }
+
+    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        ALLOCATIONS.with(|total| total.set(total.get() + 1));
+        unsafe { System.realloc(pointer, layout, size) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -38,7 +65,7 @@ struct Work {
     operations: usize,
     compared: usize,
     output: usize,
-    structures: usize,
+    allocations: usize,
 }
 
 fn chain(
@@ -250,10 +277,10 @@ fn measure(shape: &Shape) -> TestResult<Work> {
     let view = shape.stanza.resolve(&shape.arena)?;
     OPERATIONS.with(|operations| operations.set(0));
     COMPARED_BYTES.with(|bytes| bytes.set(0));
-    HEAP_STRUCTURES.with(|total| total.set(0));
     let mut counter = Counter(0);
+    ALLOCATIONS.with(|total| total.set(0));
     view.write_xml_as(shape.target, &mut counter)?;
-    let structures = HEAP_STRUCTURES.with(std::cell::Cell::get);
+    let allocations = ALLOCATIONS.with(Cell::get);
     let mut asynchronous = Vec::new();
     futures_executor::block_on(view.write_xml_async_as(shape.target, &mut asynchronous))?;
     assert_eq!(asynchronous.len(), counter.0);
@@ -261,7 +288,7 @@ fn measure(shape: &Shape) -> TestResult<Work> {
         operations: OPERATIONS.with(std::cell::Cell::get),
         compared: COMPARED_BYTES.with(std::cell::Cell::get),
         output: counter.0,
-        structures,
+        allocations,
     })
 }
 
@@ -352,9 +379,18 @@ fn writing_a_long_uri_does_not_compare_or_hash_it_per_element() -> TestResult {
     Ok(())
 }
 
-fn small_stanza(foreign: bool, empty_context: bool, derive: bool) -> TestResult<Shape> {
+#[derive(Clone, Copy, Default)]
+struct Small {
+    foreign: bool,
+    empty_context: bool,
+    derive: bool,
+    root_own: usize,
+    child_declarations: usize,
+}
+
+fn small_stanza(shape: Small) -> TestResult<Shape> {
     let mut arena = Arena::try_new(ArenaConfig::default())?;
-    let source = if derive {
+    let source = if shape.derive {
         StanzaNamespace::Server
     } else {
         StanzaNamespace::Client
@@ -362,6 +398,13 @@ fn small_stanza(foreign: bool, empty_context: bool, derive: bool) -> TestResult<
     let mut context = NamespaceContext::default();
     context.bind("", source.as_str(), &mut arena)?;
     context.bind("stream", crate::stanza::STREAM_NAMESPACE, &mut arena)?;
+    for index in 0..shape.root_own {
+        context.bind(
+            &format!("r{index}"),
+            &format!("urn:test:r{index}"),
+            &mut arena,
+        )?;
+    }
     let mut children = vec![element(
         &mut arena,
         "body",
@@ -370,7 +413,25 @@ fn small_stanza(foreign: bool, empty_context: bool, derive: bool) -> TestResult<
         &[],
         Vec::new(),
     )?];
-    if foreign {
+    if shape.child_declarations > 0 {
+        let mut inner = context;
+        for index in 0..shape.child_declarations {
+            inner.bind(
+                &format!("c{index}"),
+                &format!("urn:test:c{index}"),
+                &mut arena,
+            )?;
+        }
+        children.push(element(
+            &mut arena,
+            "c",
+            source.as_str(),
+            inner,
+            &[],
+            Vec::new(),
+        )?);
+    }
+    if shape.foreign {
         let mut inner = context;
         inner.bind("", "urn:test:foreign", &mut arena)?;
         children.push(element(
@@ -382,7 +443,7 @@ fn small_stanza(foreign: bool, empty_context: bool, derive: bool) -> TestResult<
             Vec::new(),
         )?);
     }
-    if empty_context {
+    if shape.empty_context {
         children.push(element(
             &mut arena,
             "stanza-id",
@@ -393,27 +454,76 @@ fn small_stanza(foreign: bool, empty_context: bool, derive: bool) -> TestResult<
         )?);
     }
     let target = StanzaNamespace::Client;
-    let mut shape = stanza(arena, source, context, children, target)?;
-    if derive {
-        shape.stanza = shape.stanza.rescope_derive_in(target, &mut shape.arena)?;
+    let mut stanza = stanza(arena, source, context, children, target)?;
+    if shape.derive {
+        stanza.stanza = stanza.stanza.rescope_derive_in(target, &mut stanza.arena)?;
     }
-    Ok(shape)
+    Ok(stanza)
 }
 
 #[test]
-fn writing_small_stanzas_builds_no_heap_backed_scope_structures() -> TestResult {
-    for (foreign, empty_context, derive) in [
-        (false, false, false),
-        (true, false, true),
-        (false, true, false),
-        (true, true, true),
-        (true, true, false),
+fn writing_small_stanzas_allocates_nothing() -> TestResult {
+    let plain = Small::default();
+    for (label, shape) in [
+        ("plain", plain),
+        (
+            "foreign child",
+            Small {
+                foreign: true,
+                derive: true,
+                ..plain
+            },
+        ),
+        (
+            "empty context child",
+            Small {
+                empty_context: true,
+                ..plain
+            },
+        ),
+        (
+            "foreign and empty context children",
+            Small {
+                foreign: true,
+                empty_context: true,
+                derive: true,
+                ..plain
+            },
+        ),
+        (
+            "child with four declarations",
+            Small {
+                child_declarations: 4,
+                ..plain
+            },
+        ),
+        (
+            "derived child with four declarations",
+            Small {
+                child_declarations: 4,
+                derive: true,
+                foreign: true,
+                ..plain
+            },
+        ),
+        (
+            "root with two own declarations",
+            Small {
+                root_own: 2,
+                ..plain
+            },
+        ),
+        (
+            "eight bindings in scope",
+            Small {
+                root_own: 4,
+                child_declarations: 2,
+                ..plain
+            },
+        ),
     ] {
-        let work = measure(&small_stanza(foreign, empty_context, derive)?)?;
-        assert_eq!(
-            work.structures, 0,
-            "foreign {foreign}, empty {empty_context}, derived {derive}"
-        );
+        let work = measure(&small_stanza(shape)?)?;
+        assert_eq!(work.allocations, 0, "{label}");
     }
     Ok(())
 }
@@ -459,6 +569,67 @@ fn writing_equal_length_uris_does_not_compare_them_per_element() -> TestResult {
     }
     for (_, length, bytes) in &compared {
         assert!(*bytes <= 16 * length, "{compared:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_written_extent_counts_the_declarations_kept_in_scope() -> TestResult {
+    let plain = Small::default();
+    for (shape, expected) in [
+        (plain, 2),
+        (
+            Small {
+                root_own: 4,
+                ..plain
+            },
+            6,
+        ),
+        (
+            Small {
+                root_own: 4,
+                child_declarations: 2,
+                ..plain
+            },
+            8,
+        ),
+        (
+            Small {
+                foreign: true,
+                ..plain
+            },
+            3,
+        ),
+        (
+            Small {
+                empty_context: true,
+                ..plain
+            },
+            3,
+        ),
+        (
+            Small {
+                child_declarations: 3,
+                foreign: true,
+                ..plain
+            },
+            5,
+        ),
+    ] {
+        let built = small_stanza(shape)?;
+        let extent = built
+            .stanza
+            .resolve(&built.arena)?
+            .written_extent_as(built.target, usize::MAX)?;
+        assert_eq!(extent.declarations, expected);
+        assert_eq!(
+            Some(extent.len),
+            built
+                .stanza
+                .resolve(&built.arena)?
+                .written_len_as(built.target, usize::MAX)
+                .ok()
+        );
     }
     Ok(())
 }

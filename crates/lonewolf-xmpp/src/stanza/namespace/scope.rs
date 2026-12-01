@@ -19,8 +19,9 @@ use crate::stanza::{
 };
 
 const NONE: usize = usize::MAX;
-const INLINE_ENTRIES: usize = 5;
-const INLINE_DECLARATIONS: usize = 3;
+const INLINE_ENTRIES: usize = 8;
+const INLINE_DECLARATIONS: usize = 8;
+const INDEX_ENTRIES: usize = 16;
 const LONG_URI_BYTES: usize = 64;
 const GENERATED_WORDS: usize = 2;
 const GENERATED_LIMIT: usize = GENERATED_WORDS * u64::BITS as usize;
@@ -44,17 +45,7 @@ fn index_of(slot: Slot) -> usize {
 thread_local! {
     pub(in crate::stanza) static OPERATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(in crate::stanza) static COMPARED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    pub(in crate::stanza) static HEAP_STRUCTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
-
-#[cfg(test)]
-fn heap_structure() {
-    HEAP_STRUCTURES.with(|total| total.set(total.get() + 1));
-}
-
-#[cfg(not(test))]
-#[inline(always)]
-fn heap_structure() {}
 
 #[cfg(test)]
 fn operation() {
@@ -122,13 +113,12 @@ struct Index<'a> {
 }
 
 impl<'a> Index<'a> {
-    fn new() -> Self {
-        heap_structure();
+    fn new(capacity: usize) -> Self {
         Self {
-            prefixes: HashMap::with_capacity(16),
-            classes: HashMap::with_capacity(16),
+            prefixes: HashMap::with_capacity(capacity),
+            classes: HashMap::with_capacity(capacity),
             addresses: HashMap::new(),
-            newest: Vec::with_capacity(16),
+            newest: Vec::new(),
         }
     }
 
@@ -306,8 +296,8 @@ impl<'a> Core<'a> {
         });
         if let Some(lookup) = &mut self.index {
             lookup.link(&mut self.entries, index);
-        } else if self.entries.len() > INLINE_ENTRIES || uri.len() > LONG_URI_BYTES {
-            let mut lookup = Box::new(Index::new());
+        } else if self.entries.len() > INDEX_ENTRIES || uri.len() > LONG_URI_BYTES {
+            let mut lookup = Box::new(Index::new(self.entries.len() * 2));
             for index in 0..self.entries.len() {
                 lookup.link(&mut self.entries, index);
             }
@@ -329,8 +319,7 @@ impl<'a> Core<'a> {
     fn track_entry(&mut self, index: usize, node: usize, differs: bool) {
         if let Some(nodes) = &mut self.nodes {
             nodes.0.insert(node, slot(index));
-        } else if self.entries.len() > INLINE_ENTRIES {
-            heap_structure();
+        } else if self.entries.len() > INDEX_ENTRIES {
             let nodes = self
                 .entries
                 .iter()
@@ -552,9 +541,6 @@ impl<'a> Cores<'a> {
         if index == 1 {
             self.inline[1].reset();
         } else {
-            if self.rest.capacity() == 0 {
-                heap_structure();
-            }
             if let Some(core) = self.rest.get_mut(index - 2) {
                 core.reset();
             } else {
@@ -612,6 +598,7 @@ pub(in crate::stanza) struct Mark<'a> {
     cores: Slot,
     alternate: Slot,
     empty: bool,
+    written: usize,
     head: Option<usize>,
     rescope: Option<Rescope<'a>>,
 }
@@ -632,6 +619,9 @@ pub(in crate::stanza) struct Scope<'a> {
     current: usize,
     pending: SmallVec<[&'a Binding; INLINE_DECLARATIONS]>,
     declared: SmallVec<[(&'a str, &'a str); INLINE_DECLARATIONS]>,
+    measuring: bool,
+    written: usize,
+    widest: usize,
 }
 
 impl Default for Scope<'_> {
@@ -641,17 +631,54 @@ impl Default for Scope<'_> {
             current: 0,
             pending: SmallVec::new(),
             declared: SmallVec::new(),
+            measuring: false,
+            written: 0,
+            widest: 0,
         }
     }
 }
 
 impl<'a> Scope<'a> {
+    /// Makes the scope count the declarations that the written elements keep in scope.
+    pub(in crate::stanza) fn measuring() -> Self {
+        Self {
+            measuring: true,
+            ..Self::default()
+        }
+    }
+
     /// Makes the bindings of `view` current and records the declarations that the element writes.
     ///
     /// # Errors
     ///
     /// Returns [`HandleError::WrongArena`] for a handle from another arena.
     pub(in crate::stanza) fn open(
+        &mut self,
+        view: ContextView<'a>,
+        arena: &'a impl ArenaRead,
+    ) -> Result<Mark<'a>, HandleError> {
+        let mark = self.open_context(view, arena)?;
+        Ok(mark)
+    }
+
+    /// Counts a declaration that the element writes beyond the changed bindings.
+    pub(in crate::stanza) fn count_declaration(&mut self) {
+        if self.measuring {
+            self.count(1);
+        }
+    }
+
+    fn count(&mut self, declarations: usize) {
+        self.written += declarations;
+        self.widest = self.widest.max(self.written);
+    }
+
+    /// Returns the most declarations that the written elements had in scope at once.
+    pub(in crate::stanza) fn widest(&self) -> usize {
+        self.widest
+    }
+
+    fn open_context(
         &mut self,
         view: ContextView<'a>,
         arena: &'a impl ArenaRead,
@@ -665,6 +692,7 @@ impl<'a> Scope<'a> {
             cores: slot(self.cores.len()),
             alternate: core.alternate,
             empty: core.empty,
+            written: self.written,
             head: core.head,
             rescope: core.rescope,
         };
@@ -701,6 +729,7 @@ impl<'a> Scope<'a> {
         }
         self.cores.truncate(index_of(mark.cores));
         self.current = from;
+        self.written = mark.written;
     }
 
     /// Collects the bindings that the chain adds below a node that an existing core holds, nearest first.
@@ -933,15 +962,21 @@ impl<'a> Scope<'a> {
     }
 
     pub(in crate::stanza) fn write(
-        &self,
+        &mut self,
         output: &mut impl fmt::Write,
         element_prefix: Prefix<'_>,
         namespace: &str,
         parent_namespace: Option<&str>,
     ) -> Result<(), WriteError> {
         let empty = self.cores[self.current].empty;
+        if self.measuring {
+            self.count(self.declared.len());
+        }
         for (prefix, namespace) in &self.declared {
             write_binding(output, prefix, namespace)?;
+        }
+        if declares_extra(element_prefix, empty, namespace, parent_namespace) {
+            self.count_declaration();
         }
         match element_prefix {
             Prefix::Generated(index) => {
@@ -961,22 +996,19 @@ impl<'a> Scope<'a> {
     }
 
     pub(in crate::stanza) async fn write_async<W: AsyncWrite + Unpin>(
-        &self,
+        &mut self,
         output: &mut W,
         element_prefix: Prefix<'_>,
         namespace: &str,
         parent_namespace: Option<&str>,
     ) -> Result<(), AsyncWriteError> {
         let empty = self.cores[self.current].empty;
-        for (prefix, namespace) in &self.declared {
-            output.write_all(b" xmlns").await?;
-            if !prefix.is_empty() {
-                output.write_all(b":").await?;
-                output.write_all(prefix.as_bytes()).await?;
-            }
-            output.write_all(b"=\"").await?;
-            xml::escape_async(output, namespace, true).await?;
-            output.write_all(b"\"").await?;
+        if self.measuring {
+            self.count(self.declared.len());
+        }
+        write_declared_async(output, &self.declared).await?;
+        if declares_extra(element_prefix, empty, namespace, parent_namespace) {
+            self.count_declaration();
         }
         match element_prefix {
             Prefix::Generated(index) => {
@@ -996,6 +1028,38 @@ impl<'a> Scope<'a> {
         }
         Ok(())
     }
+}
+
+/// Reports whether the start tag declares a namespace beyond the changed bindings.
+fn declares_extra(
+    prefix: Prefix<'_>,
+    empty: bool,
+    namespace: &str,
+    parent_namespace: Option<&str>,
+) -> bool {
+    match prefix {
+        Prefix::Generated(_) => true,
+        Prefix::Named("stream") => empty,
+        Prefix::Default => empty && Some(namespace) != parent_namespace,
+        Prefix::Named(_) => false,
+    }
+}
+
+async fn write_declared_async<W: AsyncWrite + Unpin>(
+    output: &mut W,
+    declared: &[(&str, &str)],
+) -> Result<(), AsyncWriteError> {
+    for (prefix, namespace) in declared {
+        output.write_all(b" xmlns").await?;
+        if !prefix.is_empty() {
+            output.write_all(b":").await?;
+            output.write_all(prefix.as_bytes()).await?;
+        }
+        output.write_all(b"=\"").await?;
+        xml::escape_async(output, namespace, true).await?;
+        output.write_all(b"\"").await?;
+    }
+    Ok(())
 }
 
 fn write_binding(output: &mut impl fmt::Write, prefix: &str, namespace: &str) -> fmt::Result {

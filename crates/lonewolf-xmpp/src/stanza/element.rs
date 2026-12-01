@@ -1060,6 +1060,7 @@ pub(super) fn write_attributes<'a>(
         generated = generated.max(index);
         let prefix = scope.attribute_prefix(value.namespace, &mut generated);
         if let Prefix::Generated(index) = prefix {
+            scope.count_declaration();
             write!(output, " xmlns:ns{index}=\"")?;
             xml::escape(output, value.namespace, true)?;
             output.write_char('"')?;
@@ -1090,6 +1091,7 @@ pub(super) async fn write_attributes_async<'a, W: AsyncWrite + Unpin>(
         generated = generated.max(index);
         let prefix = scope.attribute_prefix(value.namespace, &mut generated);
         if let Prefix::Generated(index) = prefix {
+            scope.count_declaration();
             output.write_all(b" xmlns:ns").await?;
             xml::number_async(output, index).await?;
             output.write_all(b"=\"").await?;

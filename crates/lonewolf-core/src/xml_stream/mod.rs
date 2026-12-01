@@ -83,6 +83,25 @@ pub(crate) fn charged_len<A: ChunkAllocator>(
     })
 }
 
+/// Like [`charged_len`], and also returns the most declarations that the written stanza keeps in scope.
+pub(crate) fn charged_extent<A: ChunkAllocator>(
+    stanza: &RoutedStanza<A>,
+    namespace: StanzaNamespace,
+    limit: usize,
+) -> Option<(usize, usize)> {
+    let extent = stanza
+        .resolve()
+        .ok()?
+        .written_extent_as(namespace, limit)
+        .ok()?;
+    let len = if extent.len > limit {
+        extent.len
+    } else {
+        extent.len.max(retained_charge(stanza).min(limit))
+    };
+    Some((len, extent.declarations))
+}
+
 pub(crate) fn version_components(version: &str) -> Option<(&str, &str)> {
     let (major, minor) = version.split_once('.')?;
     if major.is_empty()

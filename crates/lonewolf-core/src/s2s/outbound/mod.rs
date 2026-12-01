@@ -18,6 +18,7 @@ use futures_util::io::{ReadHalf, WriteHalf};
 use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::race::race;
+use lonewolf_xmpp::parser::{MAX_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
 use lonewolf_xmpp::stanza::{RoutedStanza, StanzaNamespace};
 use parking_lot::Mutex as PlMutex;
 use rustls::pki_types::CertificateDer;
@@ -38,7 +39,7 @@ use crate::delivery::{WorkGroup, WorkGuard, WorkHandle};
 use crate::hosts::{Hosts, peer_identity::PeerTrust};
 use crate::router::RouterHandle;
 use crate::xml_stream::traffic::ObservedIo;
-use crate::xml_stream::{charged_len, compact};
+use crate::xml_stream::{charged_extent, compact};
 
 mod bidi;
 pub(crate) mod connect;
@@ -93,6 +94,7 @@ pub(crate) enum RemoteFailure {
 pub(crate) enum RemoteError {
     Busy,
     Stopped,
+    TooManyNamespaces,
     Backoff(RemoteFailure),
 }
 
@@ -436,11 +438,20 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
             }
         }
         let stanza = compact(stanza);
-        let bytes = charged_len(
+        let extent = charged_extent(
             &stanza,
             StanzaNamespace::Server,
             self.inner.limits.max_queued_bytes_per_link.get(),
         );
+        let bytes = extent.map(|(bytes, _)| bytes);
+        if extent.is_some_and(|(_, declarations)| {
+            declarations + STREAM_HEADER_NAMESPACE_BINDINGS > MAX_NAMESPACE_BINDINGS
+        }) {
+            self.inner
+                .metrics
+                .admission_rejected(AdmissionReason::Unsupported);
+            return Err(RemoteError::TooManyNamespaces);
+        }
         let mut state = self.inner.state.lock();
         if state.stopped {
             self.inner

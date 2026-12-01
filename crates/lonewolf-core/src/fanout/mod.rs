@@ -24,6 +24,7 @@ use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_util::core_dispatcher::{DispatchHandle, Task, current_worker_index};
 use lonewolf_util::race::race;
+use lonewolf_xmpp::jid::Jid;
 
 use crate::delivery::WorkGroup;
 use crate::router::metrics::{DropReason, ParkTrigger, ServiceMetrics};
@@ -33,7 +34,7 @@ use crate::stages::service::{
     Admitted, LaneDelivery, ServiceDelivery, report_undeliverable, route_from_service,
     write_admitted,
 };
-use parking::{Cause, Entry, Front, Held, KeyRef, Limits, Parking, Room, Seen, owner_of};
+use parking::{Cause, Entry, Front, Held, KeyRef, Limits, Parking, Room, Seen, measure, owner_of};
 
 mod parking;
 
@@ -44,6 +45,12 @@ pub(crate) const PARKED_STANZAS: usize = 64;
 
 /// Parked recipients per lane. With a full buffer each, they hold as many stanzas as the lane budget admits.
 pub(crate) const MAX_PARKED_RECIPIENTS: usize = 256;
+
+/// Serialized bytes buffered per parked recipient, counted like the s2s link queue counts them.
+pub(crate) const PARKED_BYTES: usize = 1 << 20;
+
+/// Serialized bytes parked on one lane.
+pub(crate) const LANE_PARKED_BYTES: usize = 64 << 20;
 
 /// Parked recipients per owner once the lane is at its limit.
 pub(crate) const PARKED_PER_OWNER: usize = 16;
@@ -443,7 +450,9 @@ async fn consume<A: ChunkAllocator + Clone + 'static>(
                 let Ok(queued) = received else {
                     break;
                 };
-                drive(&ctx, &mut parking, Run::new(queued, &lane.metrics)).await;
+                if let Some(run) = Run::new(queued, &lane.metrics) {
+                    drive(&ctx, &mut parking, run).await;
+                }
                 yield_to_runtime().await;
             }
         };
@@ -518,13 +527,14 @@ struct Run<A: ChunkAllocator> {
 }
 
 impl<A: ChunkAllocator> Run<A> {
-    fn new(queued: Queued<A>, metrics: &ServiceMetrics) -> Self {
+    /// A source whose declaration panics is dropped.
+    fn new(queued: Queued<A>, metrics: &ServiceMetrics) -> Option<Self> {
         let remaining = match &queued.admission {
             Admission::Metered { weight, .. } => *weight,
             Admission::Unmetered { .. } => u32::MAX,
         };
-        let declared = caught_sync(metrics, || queued.source.single_recipient()).unwrap_or(false);
-        Self {
+        let declared = caught_sync(metrics, || queued.source.single_recipient())?;
+        Some(Self {
             source: queued.source,
             domain: queued.domain,
             remaining,
@@ -532,7 +542,7 @@ impl<A: ChunkAllocator> Run<A> {
             declared,
             pinned: None,
             admission: Some(queued.admission),
-        }
+        })
     }
 
     fn release_budget(&mut self) {
@@ -597,20 +607,24 @@ impl<A: ChunkAllocator> Run<A> {
     }
 }
 
-struct Lost<A: ChunkAllocator> {
+struct Lost {
     key: KeyRef,
     recipient: u64,
-    report: RoutedStanza<A>,
+    from: Box<str>,
     cause: Undeliverable,
     trigger: Option<ParkTrigger>,
 }
 
-impl<A: ChunkAllocator> Lost<A> {
-    fn of(entry: &Entry<A>, cause: Undeliverable, trigger: Option<ParkTrigger>) -> Self {
+impl Lost {
+    fn of<A: ChunkAllocator>(
+        entry: &mut Entry<A>,
+        cause: Undeliverable,
+        trigger: Option<ParkTrigger>,
+    ) -> Self {
         Self {
             key: entry.key().clone(),
             recipient: entry.recipient,
-            report: entry.report().clone(),
+            from: entry.take_from(),
             cause,
             trigger,
         }
@@ -621,7 +635,7 @@ impl<A: ChunkAllocator> Lost<A> {
 async fn give_up<A: ChunkAllocator + Clone + 'static>(
     ctx: &Ctx<'_, A>,
     parking: &mut Parking<A>,
-    lost: Lost<A>,
+    lost: Lost,
 ) {
     parking.tombstone(
         lost.key.clone(),
@@ -641,10 +655,11 @@ async fn give_up<A: ChunkAllocator + Clone + 'static>(
     );
     caught(
         ctx.metrics,
-        notify(
+        notify_parsed(
             ctx.stage,
             lost.key.domain(),
-            &lost.report,
+            &lost.from,
+            lost.key.to(),
             lost.recipient,
             lost.cause,
         ),
@@ -737,23 +752,43 @@ async fn drive<A: ChunkAllocator + Clone + 'static>(
                 None => return,
             },
             Verdict::Seen(Seen::Free) => {
-                let report = out.stanza.clone();
+                let original = out.stanza.clone();
                 match route(ctx, &run.domain, out.stanza).await {
                     Written::Delivered | Written::Skipped => {}
                     Written::Lost(cause) => {
                         ctx.metrics.undeliverable(cause);
+                        if run.declared {
+                            ctx.metrics.dropped(DropReason::Lost);
+                            let key =
+                                parts(&original, |from, to| KeyRef::new(&run.domain, from, to));
+                            if let Some(key) = key {
+                                let until = crate::clock::now() + PARK_TIMEOUT;
+                                parking.tombstone(key, out.recipient, until);
+                            }
+                        }
                         caught(
                             ctx.metrics,
-                            notify(ctx.stage, &run.domain, &report, out.recipient, cause),
+                            notify(ctx.stage, &run.domain, &original, out.recipient, cause),
                         )
                         .await;
+                        if run.declared {
+                            return;
+                        }
                     }
                     Written::Busy(admitted) => {
                         yield_to_runtime().await;
-                        let parked = park(ctx, parking, &run.domain, out.recipient, admitted).await;
+                        let parked = park(
+                            ctx,
+                            parking,
+                            &run.domain,
+                            out.recipient,
+                            &original,
+                            admitted,
+                        )
+                        .await;
                         if let (true, Some(key)) = (run.declared, parked) {
                             if let Some(entry) = parking.entry_mut(&key) {
-                                entry.hold(Held { run, carried: None });
+                                entry.hold(Held { run, carried: None }, 0);
                             }
                             return;
                         }
@@ -771,33 +806,51 @@ async fn place<A: ChunkAllocator + Clone + 'static>(
     run: Run<A>,
     out: Outgoing<A>,
 ) -> Option<Run<A>> {
-    let key = parts(&out.stanza, |from, to| {
-        parking
-            .lookup_key(&run.domain, from, to)
-            .map(|entry| (entry.key().clone(), entry.holds_source(), entry.buffered()))
+    let found = parts(&out.stanza, |from, to| {
+        parking.lookup_key(&run.domain, from, to).map(|entry| {
+            (
+                entry.key().clone(),
+                entry.holds_source(),
+                entry.buffered(),
+                entry.bytes(),
+            )
+        })
     })
     .flatten();
-    let Some((key, holds, buffered)) = key else {
+    let Some((key, holds, buffered, held_bytes)) = found else {
         ctx.metrics.failed();
         return Some(run);
     };
-    if run.declared && !holds {
+    let limits = parking.limits();
+    let bytes = measure(&out.stanza);
+    let over_entry = held_bytes.saturating_add(bytes) > limits.entry_bytes;
+    let over_lane = parking.lane_bytes().saturating_add(bytes) > limits.lane_bytes;
+    let holding = run.declared && !holds;
+    if holding && !over_entry && !over_lane {
         if let Some(entry) = parking.entry_mut(&key) {
-            entry.hold(Held {
-                run,
-                carried: Some(out),
-            });
+            entry.hold(
+                Held {
+                    run,
+                    carried: Some(out),
+                },
+                bytes,
+            );
         }
         return None;
     }
-    if buffered < PARKED_STANZAS {
+    if !holding && buffered < PARKED_STANZAS && !over_entry && !over_lane {
         if let Some(entry) = parking.entry_mut(&key) {
-            entry.buffer(out);
+            entry.buffer(out, bytes);
         }
         return Some(run);
     }
-    if let Some(entry) = parking.take(&key) {
-        let lost = Lost::of(&entry, Undeliverable::Overflow, Some(ParkTrigger::Buffer));
+    let trigger = if over_entry || (!holding && buffered >= PARKED_STANZAS) {
+        ParkTrigger::Buffer
+    } else {
+        ParkTrigger::Cap
+    };
+    if let Some(mut entry) = parking.take(&key) {
+        let lost = Lost::of(&mut entry, Undeliverable::Overflow, Some(trigger));
         drop(entry);
         give_up(ctx, parking, lost).await;
     }
@@ -810,34 +863,42 @@ async fn park<A: ChunkAllocator + Clone + 'static>(
     parking: &mut Parking<A>,
     domain: &Arc<str>,
     recipient: u64,
+    original: &RoutedStanza<A>,
     admitted: Admitted<A>,
 ) -> Option<KeyRef> {
-    let key = parts(admitted.stanza(), |from, to| KeyRef::new(domain, from, to));
-    let remote = remote_target(ctx.stage.router, admitted.stanza());
-    let (Some(key), Some(remote)) = (key, remote) else {
+    let key = parts(original, |from, to| KeyRef::new(domain, from, to));
+    let from = full_from(original);
+    let remote = remote_target(ctx.stage.router, original);
+    let (Some(key), Some(from), Some(remote)) = (key, from, remote) else {
         ctx.metrics.failed();
         return None;
     };
-    let refused = match parking.room(owner_of(key.to(), remote)) {
-        Room::Free => None,
-        Room::GiveUpNewcomer(cause) => Some(match cause {
-            Cause::Quota => ParkTrigger::Quota,
-            Cause::Cap => ParkTrigger::Cap,
-        }),
-        Room::Evict(victim) => {
-            if let Some(entry) = parking.take(&victim) {
-                let lost = Lost::of(&entry, Undeliverable::Overflow, Some(ParkTrigger::Quota));
+    let bytes = measure(admitted.stanza());
+    let owner = owner_of(key.to(), remote);
+    let refused = loop {
+        match parking.room(owner, bytes) {
+            Room::Free => break None,
+            Room::GiveUpNewcomer(Cause::Quota) => break Some(ParkTrigger::Quota),
+            Room::GiveUpNewcomer(Cause::Cap) => break Some(ParkTrigger::Cap),
+            Room::Evict(victim) => {
+                let Some(mut entry) = parking.take(&victim) else {
+                    break Some(ParkTrigger::Cap);
+                };
+                let lost = Lost::of(
+                    &mut entry,
+                    Undeliverable::Overflow,
+                    Some(ParkTrigger::Quota),
+                );
                 drop(entry);
                 give_up(ctx, parking, lost).await;
             }
-            None
         }
     };
     if let Some(trigger) = refused {
         let lost = Lost {
             key,
             recipient,
-            report: admitted.stanza().clone(),
+            from,
             cause: Undeliverable::Overflow,
             trigger: Some(trigger),
         };
@@ -847,12 +908,19 @@ async fn park<A: ChunkAllocator + Clone + 'static>(
     let entry = parking.create(
         key.clone(),
         recipient,
-        remote,
-        admitted,
+        owner,
+        from,
+        (admitted, bytes),
         crate::clock::now(),
     );
     parking.insert(entry);
     Some(key)
+}
+
+fn full_from<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> Option<Box<str>> {
+    let view = stanza.resolve().ok()?;
+    let from = view.from().ok()??;
+    Some(Box::from(from.as_str()))
 }
 
 fn remote_target<A: ChunkAllocator + Clone>(
@@ -870,17 +938,18 @@ enum Advance {
     Busy { progress: bool },
 }
 
+/// Writes the head, then the backlog in order, until the recipient's queue is full again.
 async fn advance<A: ChunkAllocator + Clone + 'static>(
     ctx: &Ctx<'_, A>,
     entry: &mut Entry<A>,
 ) -> Advance {
     let mut progress = false;
-    if let Some(head) = entry.take_head() {
+    if let Some((head, bytes)) = entry.take_head() {
         match write(ctx, head).await {
             Written::Delivered => progress = true,
             Written::Skipped => {}
             Written::Busy(admitted) => {
-                entry.set_head(admitted);
+                entry.set_head(admitted, bytes);
                 return Advance::Busy { progress };
             }
             Written::Lost(cause) => return Advance::Lost(cause),
@@ -888,19 +957,19 @@ async fn advance<A: ChunkAllocator + Clone + 'static>(
     }
     let domain = Arc::clone(entry.key().domain());
     loop {
-        let out = match entry.front() {
+        let taken = match entry.front() {
             Front::Empty => return Advance::Drained,
             Front::Stanza => entry.pop_stanza(),
             Front::Source => entry.source_next(ctx.metrics),
         };
-        let Some(out) = out else {
+        let Some((out, bytes)) = taken else {
             continue;
         };
         match route(ctx, &domain, out.stanza).await {
             Written::Delivered => progress = true,
             Written::Skipped => {}
             Written::Busy(admitted) => {
-                entry.set_head(admitted);
+                entry.set_head(admitted, bytes);
                 return Advance::Busy { progress };
             }
             Written::Lost(cause) => return Advance::Lost(cause),
@@ -911,12 +980,13 @@ async fn advance<A: ChunkAllocator + Clone + 'static>(
 /// Advances every entry that is due, earliest first, and touches no other entry.
 async fn retry<A: ChunkAllocator + Clone + 'static>(ctx: &Ctx<'_, A>, parking: &mut Parking<A>) {
     let due = crate::clock::now();
+    parking.prune(due);
     while let Some(mut entry) = parking.detach_due(due) {
         let advanced = advance(ctx, &mut entry).await;
         let progress = match advanced {
             Advance::Drained => continue,
             Advance::Lost(cause) => {
-                let lost = Lost::of(&entry, cause, None);
+                let lost = Lost::of(&mut entry, cause, None);
                 drop(entry);
                 give_up(ctx, parking, lost).await;
                 continue;
@@ -936,7 +1006,7 @@ async fn retry<A: ChunkAllocator + Clone + 'static>(ctx: &Ctx<'_, A>, parking: &
             None
         };
         if let Some(trigger) = trigger {
-            let lost = Lost::of(&entry, Undeliverable::Overflow, Some(trigger));
+            let lost = Lost::of(&mut entry, Undeliverable::Overflow, Some(trigger));
             drop(entry);
             give_up(ctx, parking, lost).await;
             continue;
@@ -949,6 +1019,39 @@ async fn retry<A: ChunkAllocator + Clone + 'static>(ctx: &Ctx<'_, A>, parking: &
         entry.next_at = now + entry.backoff;
         parking.insert(entry);
     }
+}
+
+async fn notify_parsed<A: ChunkAllocator + Clone + 'static>(
+    stage: &Stage<'_, A>,
+    domain: &str,
+    from: &str,
+    to: &str,
+    recipient: u64,
+    cause: Undeliverable,
+) {
+    let Ok(mut arena) = Arena::try_new_in(Default::default(), stage.allocator.clone()) else {
+        return;
+    };
+    let (Ok(from), Ok(to)) = (
+        Jid::parse_in(from, &mut arena),
+        Jid::parse_in(to, &mut arena),
+    ) else {
+        return;
+    };
+    let (Ok(from), Ok(to)) = (from.resolve(&arena), to.resolve(&arena)) else {
+        return;
+    };
+    report_undeliverable(
+        stage,
+        domain,
+        UndeliverableReport {
+            from,
+            to,
+            recipient,
+            cause,
+        },
+    )
+    .await;
 }
 
 async fn notify<A: ChunkAllocator + Clone + 'static>(

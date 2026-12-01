@@ -382,6 +382,70 @@ fn default_declaration<'a>(
     (!inherited.is_some_and(|inherited| same_uri(inherited, value))).then_some(("", value))
 }
 
+/// Holds the first core inline, so the common case builds no vector.
+struct Cores<'a> {
+    first: Core<'a>,
+    rest: Vec<Core<'a>>,
+}
+
+impl<'a> Cores<'a> {
+    fn new() -> Self {
+        Self {
+            first: Core::empty(),
+            rest: Vec::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        1 + self.rest.len()
+    }
+
+    fn get(&self, index: usize) -> Option<&Core<'a>> {
+        match index {
+            0 => Some(&self.first),
+            _ => self.rest.get(index - 1),
+        }
+    }
+
+    fn push(&mut self, core: Core<'a>) {
+        self.rest.push(core);
+    }
+
+    fn truncate(&mut self, length: usize) {
+        self.rest.truncate(length.saturating_sub(1));
+    }
+
+    /// Borrows a core and a later one together.
+    fn pair(&mut self, lower: usize, upper: usize) -> (&Core<'a>, &mut Core<'a>) {
+        if lower == 0 {
+            (&self.first, &mut self.rest[upper - 1])
+        } else {
+            let (before, after) = self.rest.split_at_mut(upper - 1);
+            (&before[lower - 1], &mut after[0])
+        }
+    }
+}
+
+impl<'a> std::ops::Index<usize> for Cores<'a> {
+    type Output = Core<'a>;
+
+    fn index(&self, index: usize) -> &Core<'a> {
+        match index {
+            0 => &self.first,
+            _ => &self.rest[index - 1],
+        }
+    }
+}
+
+impl std::ops::IndexMut<usize> for Cores<'_> {
+    fn index_mut(&mut self, index: usize) -> &mut Self::Output {
+        match index {
+            0 => &mut self.first,
+            _ => &mut self.rest[index - 1],
+        }
+    }
+}
+
 pub(in crate::stanza) struct Mark<'a> {
     from: usize,
     target: usize,
@@ -405,7 +469,7 @@ enum Relation {
 /// bindings stay intact while the child is open. The core that served the latest such child stays
 /// available to its siblings, which then pay only for the bindings they add to the shared tail.
 pub(in crate::stanza) struct Scope<'a> {
-    cores: SmallVec<[Core<'a>; 1]>,
+    cores: Cores<'a>,
     current: usize,
     pending: SmallVec<[&'a Binding; INLINE_ENTRIES]>,
     declared: SmallVec<[(&'a str, &'a str); INLINE_ENTRIES]>,
@@ -414,7 +478,7 @@ pub(in crate::stanza) struct Scope<'a> {
 impl Default for Scope<'_> {
     fn default() -> Self {
         Self {
-            cores: SmallVec::from_buf([Core::empty()]),
+            cores: Cores::new(),
             current: 0,
             pending: SmallVec::new(),
             declared: SmallVec::new(),
@@ -585,9 +649,7 @@ impl<'a> Scope<'a> {
         view: ContextView<'a>,
         arena: &'a impl ArenaRead,
     ) -> Result<(), HandleError> {
-        let (lower, upper) = self.cores.split_at_mut(target);
-        let parent = &lower[mark.from];
-        let core = &mut upper[0];
+        let (parent, core) = self.cores.pair(mark.from, target);
         core.alternate = None;
         core.rescope = view.rescope;
         core.head = head;

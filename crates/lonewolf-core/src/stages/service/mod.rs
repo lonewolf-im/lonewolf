@@ -17,7 +17,7 @@ use lonewolf_xmpp::stanza::{
 use super::ingress::{
     Origin,
     checks::{self, Snapshot},
-    message::{self, Handled, MessageDisposition},
+    message::{self, Handled, MessageDisposition, Reply},
 };
 use super::message::Refusal;
 use super::{Stage, StageFailure};
@@ -232,21 +232,49 @@ pub(crate) enum ServiceDelivery {
     Failed,
 }
 
-/// `ok` is the result `Outbound::route` returns for the outcome.
-struct Routed {
-    delivery: ServiceDelivery,
-    ok: bool,
+/// A stanza that passed every check and found the recipient's queue full.
+/// Only this module builds it, and `write_admitted` is the only way to write it again.
+pub(crate) struct Admitted<A: ChunkAllocator> {
+    stanza: RoutedStanza<A>,
 }
 
-impl Routed {
+impl<A: ChunkAllocator> Admitted<A> {
+    pub(crate) fn stanza(&self) -> &RoutedStanza<A> {
+        &self.stanza
+    }
+}
+
+pub(crate) enum LaneDelivery<A: ChunkAllocator> {
+    /// Never `ServiceDelivery::Busy`.
+    Done(ServiceDelivery),
+    Busy(Admitted<A>),
+}
+
+/// `ok` is the result `Outbound::route` returns for the outcome.
+struct Routed<A: ChunkAllocator> {
+    delivery: ServiceDelivery,
+    ok: bool,
+    offered: Option<RoutedStanza<A>>,
+}
+
+impl<A: ChunkAllocator> Routed<A> {
     const FAILED: Self = Self::new(ServiceDelivery::Failed, false);
 
     const fn new(delivery: ServiceDelivery, ok: bool) -> Self {
-        Self { delivery, ok }
+        Self {
+            delivery,
+            ok,
+            offered: None,
+        }
     }
 
     fn from_error(error: RouterError, ok: bool) -> Self {
         Self::new(delivery_for(error), ok)
+    }
+
+    fn offered(mut self, stanza: Option<RoutedStanza<A>>) -> Self {
+        self.offered = stanza;
+        self
     }
 }
 
@@ -278,15 +306,65 @@ pub(crate) async fn route_from_service<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
     domain: &str,
     stanza: RoutedStanza<A>,
-) -> ServiceDelivery {
+) -> LaneDelivery<A> {
     let in_domain = stanza
         .resolve()
         .and_then(|view| view.from())
         .is_ok_and(|from| sender_in_domain(from, domain));
     if !in_domain {
-        return ServiceDelivery::Failed;
+        return LaneDelivery::Done(ServiceDelivery::Failed);
     }
-    route_checked(stage, domain, stanza, Caller::Lane)
+    let routed = route_checked(stage, domain, stanza, Caller::Lane).await;
+    match (routed.delivery, routed.offered) {
+        (ServiceDelivery::Busy, Some(stanza)) => LaneDelivery::Busy(Admitted { stanza }),
+        (ServiceDelivery::Busy, None) => LaneDelivery::Done(ServiceDelivery::Failed),
+        (delivery, _) => LaneDelivery::Done(delivery),
+    }
+}
+
+/// Repeats only the final write of an admitted stanza: no policy check, snapshot or order ticket.
+pub(crate) async fn write_admitted<A: ChunkAllocator + Clone + 'static>(
+    stage: &Stage<'_, A>,
+    admitted: Admitted<A>,
+) -> LaneDelivery<A> {
+    let offered = admitted.stanza.clone();
+    match write(stage.router, admitted.stanza).await {
+        ServiceDelivery::Busy => LaneDelivery::Busy(Admitted { stanza: offered }),
+        delivery => LaneDelivery::Done(delivery),
+    }
+}
+
+async fn write<A: ChunkAllocator + Clone + 'static>(
+    router: &RouterHandle<A>,
+    stanza: RoutedStanza<A>,
+) -> ServiceDelivery {
+    let (destination, kind) = {
+        let Ok(view) = stanza.resolve() else {
+            return ServiceDelivery::Failed;
+        };
+        let Ok(Some(to)) = view.to() else {
+            return ServiceDelivery::Failed;
+        };
+        (router.destination(to), view.stanza_type())
+    };
+    match destination {
+        Destination::Remote => {
+            return router
+                .route_remote(stanza)
+                .map_or_else(delivery_for, |()| ServiceDelivery::Delivered);
+        }
+        Destination::Account | Destination::Resource => {}
+        Destination::Service | Destination::Server | Destination::ServerResource => {
+            return ServiceDelivery::Unroutable;
+        }
+    }
+    if matches!(kind, StanzaType::Message(_)) {
+        return router
+            .route_addressed_message(stanza, None, None)
+            .await
+            .map_or_else(delivery_for, |_| ServiceDelivery::Delivered);
+    }
+    deliver_local(router, stanza, kind, destination, false)
         .await
         .delivery
 }
@@ -303,7 +381,7 @@ async fn route_checked<A: ChunkAllocator + Clone + 'static>(
     domain: &str,
     stanza: RoutedStanza<A>,
     caller: Caller,
-) -> Routed {
+) -> Routed<A> {
     try_route(stage, domain, stanza, caller)
         .await
         .unwrap_or(Routed::FAILED)
@@ -314,16 +392,17 @@ async fn try_route<A: ChunkAllocator + Clone + 'static>(
     domain: &str,
     stanza: RoutedStanza<A>,
     caller: Caller,
-) -> Result<Routed, DeliveryError> {
+) -> Result<Routed<A>, DeliveryError> {
     let router = stage.router;
     let view = stanza.resolve()?;
     let to = view.to()?.ok_or(DeliveryError)?;
     let destination = router.destination(to);
     match destination {
         Destination::Remote => {
+            let offered = (caller == Caller::Lane).then(|| stanza.clone());
             return Ok(match router.route_remote(stanza) {
                 Ok(()) => Routed::new(ServiceDelivery::Delivered, true),
-                Err(error) => Routed::from_error(error, false),
+                Err(error) => Routed::from_error(error, false).offered(offered),
             });
         }
         Destination::Account | Destination::Resource => {}
@@ -351,10 +430,11 @@ async fn try_route<A: ChunkAllocator + Clone + 'static>(
         return Ok(gone);
     }
     if let StanzaType::Message(message_kind) = kind {
+        let fallback = (caller == Caller::Lane).then(|| stanza.clone());
         let handled = message::handle_typed(stage, &origin, stanza, message_kind, parties)
             .await
             .map_err(|_| DeliveryError)?;
-        return Ok(message_routed(&handled));
+        return Ok(message_routed(handled, fallback));
     }
     let admission = match &parties {
         Some(parties) => match admit(stage, &origin, &view, parties).await? {
@@ -363,7 +443,7 @@ async fn try_route<A: ChunkAllocator + Clone + 'static>(
         },
         None => None,
     };
-    let routed = deliver_local(router, stanza, kind, destination).await;
+    let routed = deliver_local(router, stanza, kind, destination, caller == Caller::Lane).await;
     drop(admission);
     Ok(routed)
 }
@@ -373,7 +453,7 @@ async fn missing_resource<A: ChunkAllocator + Clone>(
     to: JidRef<'_>,
     kind: StanzaType,
     recipient: &AccountKey,
-) -> Result<Option<Routed>, DeliveryError> {
+) -> Result<Option<Routed<A>>, DeliveryError> {
     let resource = to.resourcepart().ok_or(DeliveryError)?;
     Ok(match router.resource_match(recipient, resource).await {
         Ok(Some(_)) => None,
@@ -391,17 +471,23 @@ async fn missing_resource<A: ChunkAllocator + Clone>(
     })
 }
 
-fn message_routed<A: ChunkAllocator>(handled: &Handled<A>) -> Routed {
+/// `fallback` stands in for the offered stanza when the message path discards a busy message without returning it.
+fn message_routed<A: ChunkAllocator>(
+    handled: Handled<A>,
+    fallback: Option<RoutedStanza<A>>,
+) -> Routed<A> {
     let delivery = match handled.refusal {
         None => ServiceDelivery::Delivered,
         Some(Refusal::Policy) => ServiceDelivery::Filtered,
         Some(Refusal::PolicyFailure | Refusal::Declined) => ServiceDelivery::Failed,
         Some(Refusal::Router(error)) => delivery_for(error),
     };
-    Routed::new(
-        delivery,
-        matches!(handled.disposition, MessageDisposition::Done),
-    )
+    let ok = matches!(handled.disposition, MessageDisposition::Done);
+    let offered = match handled.disposition {
+        MessageDisposition::Reply(Reply::Error { stanza, .. }) => Some(stanza),
+        _ => fallback,
+    };
+    Routed::new(delivery, ok).offered(offered)
 }
 
 /// The inner error carries the outcome of a stanza that the recipient's policy refused.
@@ -410,7 +496,7 @@ async fn admit<A: ChunkAllocator + Clone, R: ArenaRead>(
     origin: &Origin<'_, A>,
     view: &StanzaRef<'_, R>,
     parties: &checks::Parties,
-) -> Result<Result<Option<Ticket>, Routed>, DeliveryError> {
+) -> Result<Result<Option<Ticket>, Routed<A>>, DeliveryError> {
     let ordered = checks::fix_explicit_snapshot(
         stage.router,
         stage.storage,
@@ -447,7 +533,23 @@ async fn deliver_local<A: ChunkAllocator + Clone>(
     stanza: RoutedStanza<A>,
     kind: StanzaType,
     destination: Destination,
-) -> Routed {
+    retain: bool,
+) -> Routed<A> {
+    let offered = retain.then(|| stanza.clone());
+    let routed = deliver_local_once(router, stanza, kind, destination).await;
+    if routed.delivery == ServiceDelivery::Busy {
+        routed.offered(offered)
+    } else {
+        routed
+    }
+}
+
+async fn deliver_local_once<A: ChunkAllocator + Clone>(
+    router: &RouterHandle<A>,
+    stanza: RoutedStanza<A>,
+    kind: StanzaType,
+    destination: Destination,
+) -> Routed<A> {
     match kind {
         StanzaType::Presence(presence) => {
             let delivered = if presence == PresenceType::Error {

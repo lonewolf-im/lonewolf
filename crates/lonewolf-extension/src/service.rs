@@ -40,6 +40,13 @@ pub struct Outgoing<A: ChunkAllocator> {
 pub trait StanzaSource<A: ChunkAllocator>: Send {
     /// Yields stanzas in delivery order, each from the service domain to one full JID.
     fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>>;
+
+    /// Declares that every stanza has the same `to`, bare `from` and `recipient` as the first.
+    /// While that recipient is parked the lane may then hold the source without building its stanzas.
+    /// The lane stops a declared source at the first stanza that differs.
+    fn single_recipient(&self) -> bool {
+        false
+    }
 }
 
 /// Bound to one service domain.

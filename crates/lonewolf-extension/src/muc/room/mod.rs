@@ -23,6 +23,7 @@ use super::Limits;
 use crate::service::{FanOut, LaneId, Reservation, StanzaSource};
 
 pub(super) const ROOM_MAILBOX: usize = 256;
+pub(super) const RELIABLE_HEADROOM: usize = 32;
 pub(super) const OWNER_HEADROOM: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -272,7 +273,7 @@ pub(super) trait Render<A: ChunkAllocator>: Send + Sync {
     /// Turns one output into sources: at most one undeclared source per lane, plus, on the joiner's lane,
     /// the joiner's source, which declares `StanzaSource::single_recipient`.
     /// A metered source weighs the stanzas it yields and draws on the outcome's hold.
-    fn sources(&self, output: Output<A>) -> Vec<Sourced<A>>;
+    fn sources(&self, output: Output<A>, into: &mut Vec<Sourced<A>>);
 }
 
 struct Ctx<'a, A: ChunkAllocator> {

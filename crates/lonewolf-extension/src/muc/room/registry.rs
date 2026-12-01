@@ -11,11 +11,14 @@ use lonewolf_util::arena::ChunkAllocator;
 use parking_lot::{Mutex as PlMutex, MutexGuard as PlMutexGuard};
 
 use super::actor::{self, Actor};
-use super::{Command, CommandKind, ROOM_MAILBOX, Render, Room, VisitNumbers};
+use super::{
+    Command, CommandKind, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Room, VisitNumbers, bare_jid,
+};
 use crate::muc::Limits;
 use crate::service::ServiceOutbound;
 
 const SHARDS: usize = 16;
+const ROOMS_PER_CREATOR_DIVISOR: usize = 16;
 
 pub(super) type Shard<A> = HashMap<Box<str>, Sender<Command<A>>>;
 
@@ -25,7 +28,7 @@ pub(super) enum Refusal {
     Absent,
     /// The room mailbox is full.
     Full,
-    /// The service already holds `max_rooms` rooms.
+    /// The service holds `max_rooms` rooms, or the creator holds its share of them.
     Exhausted,
     /// No fan-out is bound or the actor could not start.
     Unavailable,
@@ -49,7 +52,7 @@ struct Shared<A: ChunkAllocator> {
     limits: Limits,
     hasher: RandomState,
     shards: Box<[PlMutex<Shard<A>>]>,
-    rooms: Arc<AtomicUsize>,
+    rooms: Arc<Rooms>,
     numbers: Arc<VisitNumbers>,
     render: Arc<dyn Render<A>>,
 }
@@ -85,7 +88,7 @@ impl<A: ChunkAllocator> Registry<A> {
     }
 
     pub(super) fn rooms(&self) -> usize {
-        self.shared.rooms.load(Ordering::Relaxed)
+        self.shared.rooms.held.load(Ordering::Relaxed)
     }
 
     /// Enqueues a refusable command without waiting. Only a join creates the room.
@@ -98,6 +101,13 @@ impl<A: ChunkAllocator> Registry<A> {
         let mut shard = self.shared.shard(room);
         let command = match shard.get(room) {
             None => command,
+            Some(sender) if sender.is_closed() => {
+                shard.remove(room);
+                command
+            }
+            Some(sender) if sender.len() >= ROOM_MAILBOX => {
+                return Err(refused(Refusal::Full, command));
+            }
             Some(sender) => match sender.try_send(command) {
                 Ok(()) => return Ok(()),
                 Err(TrySendError::Full(command)) => return Err(refused(Refusal::Full, command)),
@@ -131,11 +141,16 @@ impl<A: ChunkAllocator> Registry<A> {
         let Some(fan_out) = outbound.fan_out() else {
             return Err(refused(Refusal::Unavailable, command));
         };
-        let Some(slot) = Slot::acquire(&self.shared.rooms, self.shared.limits.max_rooms.get())
-        else {
+        let CommandKind::Join { real, .. } = &command.kind else {
+            return Err(refused(Refusal::Absent, command));
+        };
+        let creator = creator_key(real, outbound);
+        let max_rooms = self.shared.limits.max_rooms.get();
+        let quota = (max_rooms / ROOMS_PER_CREATOR_DIVISOR).max(1);
+        let Some(slot) = Rooms::acquire(&self.shared.rooms, creator, max_rooms, quota) else {
             return Err(refused(Refusal::Exhausted, command));
         };
-        let (sender, mailbox) = async_channel::bounded(ROOM_MAILBOX);
+        let (sender, mailbox) = async_channel::bounded(ROOM_MAILBOX + RELIABLE_HEADROOM);
         let actor = Actor {
             domain: Arc::clone(&self.shared.domain),
             mailbox,
@@ -148,6 +163,7 @@ impl<A: ChunkAllocator> Registry<A> {
                 room: room.into(),
                 slot,
             },
+            buffer: Vec::new(),
         };
         if outbound.detach(Box::pin(actor::run(actor))).is_err() {
             return Err(refused(Refusal::Unavailable, command));
@@ -193,22 +209,58 @@ fn refused<A: ChunkAllocator>(refusal: Refusal, command: Command<A>) -> Refused<
     }
 }
 
-/// One room counted against `max_rooms`, released at most once.
-struct Slot(Option<Arc<AtomicUsize>>);
+/// Rooms in use, in total and per creator.
+#[derive(Default)]
+struct Rooms {
+    held: AtomicUsize,
+    per_creator: PlMutex<HashMap<Box<str>, usize>>,
+}
 
-impl Slot {
-    fn acquire(rooms: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+impl Rooms {
+    fn acquire(rooms: &Arc<Self>, creator: Box<str>, max: usize, quota: usize) -> Option<Slot> {
+        let mut creators = rooms.per_creator.lock();
+        let held = creators.get(&creator).copied().unwrap_or(0);
+        if held >= quota {
+            return None;
+        }
         rooms
+            .held
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
                 (held < max).then_some(held + 1)
             })
-            .ok()
-            .map(|_| Self(Some(Arc::clone(rooms))))
+            .ok()?;
+        creators.insert(creator.clone(), held + 1);
+        Some(Slot(Some((Arc::clone(rooms), creator))))
     }
+}
 
+/// Keys a creating join by the sender's bare JID for a local host, and by its domain otherwise,
+/// so one remote server cannot hold a service's rooms through throwaway accounts.
+fn creator_key<A: ChunkAllocator>(real: &str, outbound: &dyn ServiceOutbound<A>) -> Box<str> {
+    let bare = bare_jid(real);
+    let domain = bare.split_once('@').map_or(bare, |(_, domain)| domain);
+    if outbound.is_local_host(domain) {
+        bare.into()
+    } else {
+        domain.into()
+    }
+}
+
+/// One room counted against the service and its creator, released at most once.
+struct Slot(Option<(Arc<Rooms>, Box<str>)>);
+
+impl Slot {
     fn release(&mut self) {
-        if let Some(rooms) = self.0.take() {
-            rooms.fetch_sub(1, Ordering::Relaxed);
+        let Some((rooms, creator)) = self.0.take() else {
+            return;
+        };
+        let mut creators = rooms.per_creator.lock();
+        rooms.held.fetch_sub(1, Ordering::Relaxed);
+        if let Some(held) = creators.get_mut(&creator) {
+            *held -= 1;
+            if *held == 0 {
+                creators.remove(&creator);
+            }
         }
     }
 }
@@ -227,6 +279,10 @@ pub(super) struct Retirement<A: ChunkAllocator> {
 }
 
 impl<A: ChunkAllocator> Retirement<A> {
+    pub(super) fn room(&self) -> &str {
+        &self.room
+    }
+
     /// Removes the entry and releases the room slot under the shard lock that senders use,
     /// but only while the mailbox is empty. Returns whether the actor must end.
     pub(super) fn retire(&mut self, mailbox: &Receiver<Command<A>>) -> bool {

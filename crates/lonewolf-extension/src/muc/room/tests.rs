@@ -12,11 +12,12 @@ use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::stanza::{MessageType, RoutedStanza, Stanza, StanzaNamespace, StanzaType};
 use parking_lot::Mutex as PlMutex;
 
+use super::actor::YIELD_EVERY;
 use super::registry::{Refusal, Refused, Registry};
 use super::{
     Affiliation, Change, Command, CommandKind, Event, InfoTarget, OWNER_HEADROOM, Occupant,
-    Outcome, Output, OwnerRequest, Phase, ROOM_MAILBOX, Render, Reply, Role, Room, Sourced, Target,
-    VisitNumbers, bare_jid,
+    Outcome, Output, OwnerRequest, Phase, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Reply, Role,
+    Room, Sourced, Target, VisitNumbers, bare_jid,
 };
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
@@ -118,6 +119,7 @@ impl StanzaSource<A> for Held {
 #[derive(Default)]
 struct RecordingRender {
     captured: PlMutex<Vec<Arc<Output<A>>>>,
+    hook: PlMutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl RecordingRender {
@@ -141,7 +143,7 @@ fn per_lane(targets: &super::Targets, weight: bool) -> Vec<(LaneId, Option<u32>)
 }
 
 impl Render<A> for RecordingRender {
-    fn sources(&self, output: Output<A>) -> Vec<Sourced<A>> {
+    fn sources(&self, output: Output<A>, into: &mut Vec<Sourced<A>>) {
         let mut plan: Vec<(LaneId, Option<u32>)> = Vec::new();
         if output.reply.is_some() {
             plan.push((output.origin, Some(1)));
@@ -176,13 +178,15 @@ impl Render<A> for RecordingRender {
         }
         let output = Arc::new(output);
         self.captured.lock().push(Arc::clone(&output));
-        plan.into_iter()
-            .map(|(lane, weight)| Sourced {
-                lane,
-                weight,
-                source: Box::new(Held(Arc::clone(&output))),
-            })
-            .collect()
+        into.extend(plan.into_iter().map(|(lane, weight)| Sourced {
+            lane,
+            weight,
+            source: Box::new(Held(Arc::clone(&output))),
+        }));
+        let hook = self.hook.lock().take();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }
 
@@ -220,8 +224,8 @@ impl TestOutbound {
 }
 
 impl HostLookup for TestOutbound {
-    fn is_local_host(&self, _domain: &str) -> bool {
-        true
+    fn is_local_host(&self, domain: &str) -> bool {
+        domain == "localhost"
     }
 }
 
@@ -254,18 +258,18 @@ struct World {
     fan_out: Arc<RecordingFanOut>,
     render: Arc<RecordingRender>,
     outbound: TestOutbound,
-    registry: Registry<A>,
+    registry: Arc<Registry<A>>,
 }
 
 impl World {
     fn new(max_rooms: usize, max_occupants: usize) -> Self {
         let fan_out = Arc::new(RecordingFanOut::new(2, 1_000_000));
         let render = Arc::new(RecordingRender::default());
-        let registry = Registry::new(
+        let registry = Arc::new(Registry::new(
             "conference.localhost".into(),
             limits(max_rooms, max_occupants),
             Arc::clone(&render) as Arc<dyn Render<A>>,
-        );
+        ));
         Self {
             outbound: TestOutbound::new(Some(Arc::clone(&fan_out))),
             fan_out,
@@ -293,7 +297,9 @@ impl World {
     }
 
     fn step(&self) {
-        self.outbound.poll();
+        for _ in 0..16 {
+            self.outbound.poll();
+        }
     }
 
     fn outputs(&self) -> Vec<Arc<Output<A>>> {
@@ -464,67 +470,105 @@ fn racing_creates_yield_one_owner() {
     assert_eq!(rig.room.affiliations.len(), 1);
 }
 
-#[test]
-fn racing_creates_yield_one_owner_across_threads() {
-    struct ThreadedOutbound {
-        fan_out: Arc<RecordingFanOut>,
-        detached: AtomicUsize,
+thread_local! {
+    static THREAD_TASKS: RefCell<Vec<Task>> = const { RefCell::new(Vec::new()) };
+}
+
+struct ThreadedOutbound {
+    fan_out: Arc<RecordingFanOut>,
+    detached: AtomicUsize,
+}
+
+impl HostLookup for ThreadedOutbound {
+    fn is_local_host(&self, _domain: &str) -> bool {
+        true
     }
-    impl HostLookup for ThreadedOutbound {
-        fn is_local_host(&self, _domain: &str) -> bool {
-            true
-        }
-    }
-    impl ServiceOutbound<A> for ThreadedOutbound {
-        fn arena(&self) -> Result<Arena<A>, DeliveryError> {
-            Err(DeliveryError)
-        }
-        fn route<'a>(&'a self, _stanza: RoutedStanza<A>) -> DeliveryFuture<'a> {
-            Box::pin(async { Err(DeliveryError) })
-        }
-        fn fan_out(&self) -> Option<Arc<dyn FanOut<A>>> {
-            Some(Arc::clone(&self.fan_out) as Arc<dyn FanOut<A>>)
-        }
-        fn detach(&self, task: Task) -> Result<(), Task> {
-            self.detached.fetch_add(1, Ordering::SeqCst);
-            // The registry must see a live mailbox, and this task cannot move to another thread.
-            std::mem::forget(task);
-            Ok(())
-        }
+}
+
+impl ServiceOutbound<A> for ThreadedOutbound {
+    fn arena(&self) -> Result<Arena<A>, DeliveryError> {
+        Err(DeliveryError)
     }
 
+    fn route<'a>(&'a self, _stanza: RoutedStanza<A>) -> DeliveryFuture<'a> {
+        Box::pin(async { Err(DeliveryError) })
+    }
+
+    fn fan_out(&self) -> Option<Arc<dyn FanOut<A>>> {
+        Some(Arc::clone(&self.fan_out) as Arc<dyn FanOut<A>>)
+    }
+
+    fn detach(&self, task: Task) -> Result<(), Task> {
+        self.detached.fetch_add(1, Ordering::SeqCst);
+        THREAD_TASKS.with(|tasks| tasks.borrow_mut().push(task));
+        Ok(())
+    }
+}
+
+fn poll_thread_tasks() {
+    let mut context = Context::from_waker(Waker::noop());
+    THREAD_TASKS.with(|tasks| {
+        tasks
+            .borrow_mut()
+            .retain_mut(|task| task.as_mut().poll(&mut context).is_pending());
+    });
+}
+
+#[test]
+fn racing_creates_yield_one_owner_across_threads() {
     for round in 0..64 {
         let fan_out = Arc::new(RecordingFanOut::new(2, 1_000_000));
         let outbound = ThreadedOutbound {
             fan_out: Arc::clone(&fan_out),
             detached: AtomicUsize::new(0),
         };
+        let render = Arc::new(RecordingRender::default());
         let registry: Registry<A> = Registry::new(
             "conference.localhost".into(),
             limits(8, 8),
-            Arc::new(RecordingRender::default()),
+            Arc::clone(&render) as Arc<dyn Render<A>>,
         );
-        let barrier = Barrier::new(2);
+        let (started, queued, checked) = (Barrier::new(2), Barrier::new(3), Barrier::new(3));
         let room = format!("room{round}");
         std::thread::scope(|scope| {
             for (real, nick) in [(ALICE, "alice"), (BOB, "bob")] {
-                let (registry, outbound, barrier, room, fan_out) =
-                    (&registry, &outbound, &barrier, &room, &fan_out);
+                let (registry, outbound, room, fan_out) = (&registry, &outbound, &room, &fan_out);
+                let (started, queued, checked) = (&started, &queued, &checked);
                 scope.spawn(move || {
                     let command = Command {
                         origin: lane(0),
                         reply: fan_out.reserve(&[(lane(0), 1)]).unwrap(),
                         kind: join(real, nick),
                     };
-                    barrier.wait();
+                    started.wait();
                     assert!(registry.enqueue(room, command, outbound).is_ok());
+                    queued.wait();
+                    checked.wait();
+                    poll_thread_tasks();
                 });
             }
+            queued.wait();
+            assert_eq!(registry.entries(), 1);
+            assert_eq!(registry.rooms(), 1);
+            assert_eq!(registry.queued(&room), Some(2));
+            assert_eq!(outbound.detached.load(Ordering::SeqCst), 1);
+            checked.wait();
         });
-        assert_eq!(registry.entries(), 1);
-        assert_eq!(registry.rooms(), 1);
-        assert_eq!(registry.queued(&room), Some(2));
-        assert_eq!(outbound.detached.load(Ordering::SeqCst), 1);
+
+        let outputs = render.take();
+        let created = outputs
+            .iter()
+            .filter(|output| matches!(output.event, Some(Event::Joined { created: true, .. })))
+            .count();
+        let refused = outputs
+            .iter()
+            .filter(|output| output.reply == Some(Reply::ItemNotFound))
+            .count();
+        assert_eq!(
+            (outputs.len(), created, refused),
+            (2, 1, 1),
+            "one creation and one locked-room refusal"
+        );
     }
 }
 
@@ -702,7 +746,7 @@ fn cancel_and_join_in_either_order() {
 
 #[test]
 fn room_is_destroyed_after_last_leave() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     world.send(0, join(ALICE, "alice")).unwrap();
     world.step();
     assert_eq!((world.registry.entries(), world.registry.rooms()), (1, 1));
@@ -716,7 +760,7 @@ fn room_is_destroyed_after_last_leave() {
 
 #[test]
 fn creator_leaving_before_unlock_resets_the_room_and_next_join_creates_anew() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     world.send(0, join(ALICE, "alice")).unwrap();
     world.send(0, leave(ALICE)).unwrap();
     world.send(1, join(BOB, "bob")).unwrap();
@@ -739,7 +783,7 @@ fn creator_leaving_before_unlock_resets_the_room_and_next_join_creates_anew() {
 
 #[test]
 fn actor_exits_only_with_no_visits_and_an_empty_mailbox() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     world.send(0, join(ALICE, "alice")).unwrap();
     world.step();
     assert_eq!(world.outbound.live(), 1, "a visit keeps the actor");
@@ -759,7 +803,7 @@ fn actor_exits_only_with_no_visits_and_an_empty_mailbox() {
 
 #[test]
 fn join_queued_behind_the_last_leave_recreates_the_room() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     world.send(0, join(ALICE, "alice")).unwrap();
     world.send(0, unlock(ALICE)).unwrap();
     world.send(0, leave(ALICE)).unwrap();
@@ -777,7 +821,7 @@ fn join_queued_behind_the_last_leave_recreates_the_room() {
 
 #[test]
 fn join_after_actor_exit_starts_a_new_actor() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     world.send(0, join(ALICE, "alice")).unwrap();
     world.step();
     world.send(0, leave(ALICE)).unwrap();
@@ -796,7 +840,7 @@ fn join_after_actor_exit_starts_a_new_actor() {
 
 #[test]
 fn dead_actor_entry_is_replaced() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     world.send(0, join(ALICE, "alice")).unwrap();
     world.step();
     world.outbound.kill();
@@ -836,7 +880,7 @@ fn fill_mailbox(world: &World) {
 
 #[test]
 fn full_mailbox_refuses_and_changes_nothing() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     fill_mailbox(&world);
 
     let Err(refused) = world.send(0, join(BOB, "bob")) else {
@@ -856,13 +900,20 @@ fn full_mailbox_refuses_and_changes_nothing() {
 
 #[test]
 fn leave_waits_for_mailbox_space() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     fill_mailbox(&world);
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..RELIABLE_HEADROOM {
+        let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(0, leave(BOB))));
+        assert!(deliver.as_mut().poll(&mut context).is_ready());
+    }
 
     let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(0, leave(ALICE))));
-    let mut context = Context::from_waker(Waker::noop());
     assert!(deliver.as_mut().poll(&mut context).is_pending());
-    assert_eq!(world.registry.queued(ROOM), Some(ROOM_MAILBOX));
+    assert_eq!(
+        world.registry.queued(ROOM),
+        Some(ROOM_MAILBOX + RELIABLE_HEADROOM)
+    );
     assert!(
         world.registry.is_unlocked(ROOM),
         "no registry lock is held while waiting"
@@ -881,8 +932,40 @@ fn leave_waits_for_mailbox_space() {
 }
 
 #[test]
+fn reliable_send_completes_while_refusable_commands_are_refused() {
+    let world = World::new(64, 8);
+    fill_mailbox(&world);
+    let mut context = Context::from_waker(Waker::noop());
+
+    for kind in [join(BOB, "bob"), presence(ALICE, "alice"), chat(ALICE)] {
+        let Err(refused) = world.send(0, kind) else {
+            panic!("a full mailbox accepted a refusable command");
+        };
+        assert_eq!(refused.refusal, Refusal::Full);
+    }
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(0, leave(ALICE))));
+    assert!(
+        deliver.as_mut().poll(&mut context).is_ready(),
+        "the leave used the headroom"
+    );
+    assert_eq!(world.registry.queued(ROOM), Some(ROOM_MAILBOX + 1));
+    let Err(refused) = world.send(0, join(BOB, "bob")) else {
+        panic!("a refusable command took the headroom");
+    };
+    assert_eq!(refused.refusal, Refusal::Full);
+
+    world.step();
+    let outputs = world.outputs();
+    assert!(matches!(
+        outputs.last().and_then(|output| output.event.as_ref()),
+        Some(Event::Departed { .. })
+    ));
+    assert_eq!(world.registry.entries(), 0);
+}
+
+#[test]
 fn leave_for_an_absent_room_needs_nothing() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(0, leave(ALICE))));
     let mut context = Context::from_waker(Waker::noop());
     assert!(deliver.as_mut().poll(&mut context).is_ready());
@@ -972,10 +1055,7 @@ fn room_and_occupant_limits_reject() {
     );
     assert_eq!(rig.reply(join(CAROL, "carol")), Some(Reply::RoomFull));
     assert_invariants(&rig.room);
-}
 
-#[test]
-fn room_limit_rejects_creation_and_exit_releases_the_slot() {
     let world = World::new(1, 8);
     world.send_to("one", 0, join(ALICE, "alice")).unwrap();
     let Err(refused) = world.send_to("two", 0, join(BOB, "bob")) else {
@@ -1067,7 +1147,7 @@ fn refused_creation_in_the_actor_releases_the_room_slot() {
 
 #[test]
 fn event_recipient_sets_match_membership_at_that_event() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     world.send(0, join(ALICE, "alice")).unwrap();
     world.send(0, unlock(ALICE)).unwrap();
     world.send(1, join(BOB, "bob")).unwrap();
@@ -1135,7 +1215,7 @@ fn event_recipient_sets_match_membership_at_that_event() {
 
 #[test]
 fn submissions_use_the_reserved_weight_and_unmetered_leaves() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     world.send(0, join(ALICE, "alice")).unwrap();
     world.send(0, unlock(ALICE)).unwrap();
     world.send(1, join(BOB, "bob")).unwrap();
@@ -1208,31 +1288,41 @@ fn undeliverable_visit_is_removed_and_stale_number_is_ignored() {
 
 #[test]
 fn absent_phase_answers_like_a_missing_entry() {
-    let kinds = || {
+    let cases = || -> Vec<(CommandKind<A>, Option<Reply>)> {
         vec![
-            presence(ALICE, "alice"),
-            leave(ALICE),
-            owner(ALICE, OwnerRequest::Get),
-            owner(ALICE, OwnerRequest::SubmitEmpty),
-            owner(ALICE, OwnerRequest::SubmitFields),
-            owner(ALICE, OwnerRequest::Cancel),
-            chat(ALICE),
-            info(ALICE, InfoTarget::Room),
-            info(ALICE, InfoTarget::Occupant),
-            undeliverable(ALICE, 0),
+            (presence(ALICE, "alice"), Some(Reply::NotJoined)),
+            (leave(ALICE), None),
+            (owner(ALICE, OwnerRequest::Get), Some(Reply::ItemNotFound)),
+            (
+                owner(ALICE, OwnerRequest::SubmitEmpty),
+                Some(Reply::ItemNotFound),
+            ),
+            (
+                owner(ALICE, OwnerRequest::SubmitFields),
+                Some(Reply::ItemNotFound),
+            ),
+            (
+                owner(ALICE, OwnerRequest::Cancel),
+                Some(Reply::ItemNotFound),
+            ),
+            (chat(ALICE), Some(Reply::ItemNotFound)),
+            (info(ALICE, InfoTarget::Room), Some(Reply::ItemNotFound)),
+            (info(ALICE, InfoTarget::Occupant), Some(Reply::ItemNotFound)),
+            (undeliverable(ALICE, 0), None),
         ]
     };
-    let world = World::new(4, 8);
-    for (kind, expected) in kinds().into_iter().zip(kinds()) {
+    let world = World::new(64, 8);
+    for ((kind, expected), (missing, _)) in cases().into_iter().zip(cases()) {
+        assert_eq!(missing.missing_reply(), expected);
         let mut rig = Rig::new();
         let before = rig.snapshot();
         let outcome = rig.apply(kind);
-        assert_eq!(outcome.output.reply, expected.missing_reply());
+        assert_eq!(outcome.output.reply, expected);
         assert!(outcome.output.event.is_none());
         assert_eq!(rig.snapshot(), before);
         assert_eq!(rig.room.phase, Phase::Absent);
 
-        let Err(refused) = world.send(0, expected) else {
+        let Err(refused) = world.send(0, missing) else {
             panic!("a missing room accepted a non-creating command");
         };
         assert_eq!(refused.refusal, Refusal::Absent);
@@ -1305,7 +1395,7 @@ fn leave_without_a_visit_is_ignored_and_status_is_passed_on() {
 
 #[test]
 fn visit_numbers_are_never_reused_across_actors() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     let mut numbers = Vec::new();
     for room in ["one", "two", "one", "two"] {
         world.send_to(room, 0, join(ALICE, "alice")).unwrap();
@@ -1324,7 +1414,7 @@ fn visit_numbers_are_never_reused_across_actors() {
 
 #[test]
 fn i1_one_entry_and_one_actor_per_room_id() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
     for (real, nick) in [(ALICE, "alice"), (BOB, "bob"), (CAROL, "carol")] {
         world.send(0, join(real, nick)).unwrap();
     }
@@ -1403,33 +1493,92 @@ fn i5_nicks_and_visits_are_in_bijection() {
 
 #[test]
 fn i6_apply_and_submission_share_one_actor_step() {
-    let world = World::new(4, 8);
-    world.send(0, join(ALICE, "alice")).unwrap();
-    world.send(0, unlock(ALICE)).unwrap();
-    world.send(0, join(BOB, "bob")).unwrap();
-    world.step();
-
-    assert_eq!(
-        world.registry.queued(ROOM),
-        Some(0),
-        "one poll drained the mailbox"
-    );
-    let submitted: usize = (0..2)
-        .map(|index| world.fan_out.take_submissions(lane(index)).len())
-        .sum();
-    assert_eq!(
-        submitted, 4,
-        "every command's sources were submitted in that poll"
-    );
+    let world = World::new(64, 8);
+    let submissions = || -> usize {
+        (0..2)
+            .map(|index| world.fan_out.take_submissions(lane(index)).len())
+            .sum()
+    };
+    for (kind, expected) in [
+        (join(ALICE, "alice"), 1),
+        (unlock(ALICE), 1),
+        (join(BOB, "bob"), 2),
+    ] {
+        world.send(0, kind).unwrap();
+        world.outbound.poll();
+        assert_eq!(world.registry.queued(ROOM), Some(0));
+        assert_eq!(
+            submissions(),
+            expected,
+            "the command's sources were submitted in the poll that applied it"
+        );
+    }
     assert_eq!(world.outbound.live(), 1);
 }
 
 #[test]
+fn actor_yields_to_the_runtime_after_a_batch_of_commands() {
+    let world = World::new(64, 8);
+    world.send(0, join(ALICE, "alice")).unwrap();
+    world.send(0, unlock(ALICE)).unwrap();
+    for _ in 2..=YIELD_EVERY {
+        world.send(0, chat(ALICE)).unwrap();
+    }
+
+    world.outbound.poll();
+    assert_eq!(world.registry.queued(ROOM), Some(1));
+    assert_eq!(
+        world.fan_out.take_submissions(lane(0)).len(),
+        YIELD_EVERY,
+        "every command applied before the yield was submitted"
+    );
+    world.outbound.poll();
+    assert_eq!(world.registry.queued(ROOM), Some(0));
+    assert_eq!(world.fan_out.take_submissions(lane(0)).len(), 1);
+}
+
+#[test]
 fn i7_no_lock_is_held_while_waiting_and_exit_follows_an_empty_mailbox() {
-    let world = World::new(4, 8);
+    let world = World::new(64, 8);
+    fill_mailbox(&world);
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..RELIABLE_HEADROOM {
+        let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(0, leave(BOB))));
+        assert!(deliver.as_mut().poll(&mut context).is_ready());
+    }
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(0, leave(ALICE))));
+    assert!(deliver.as_mut().poll(&mut context).is_pending());
+    assert!(world.registry.is_unlocked(ROOM));
+    world.step();
+    assert!(deliver.as_mut().poll(&mut context).is_ready());
+    world.step();
+    assert_eq!(world.registry.entries(), 0);
+    world.outputs();
+
+    let world = World::new(64, 8);
+    world.send(0, join(ALICE, "alice")).unwrap();
+    world.step();
+    let registry = Arc::clone(&world.registry);
+    let late_join = world.command(1, join(BOB, "bob"));
+    *world.render.hook.lock() = Some(Box::new(move || {
+        let outbound = TestOutbound::new(None);
+        assert!(registry.enqueue(ROOM, late_join, &outbound).is_ok());
+    }));
+    world.send(0, leave(ALICE)).unwrap();
+    world.step();
+    assert_eq!(
+        world.outbound.live(),
+        1,
+        "a join queued after the last leave was applied keeps the actor"
+    );
+    assert_eq!(world.outbound.detached.get(), 1);
+    let outputs = world.outputs();
+    assert_eq!(outputs.len(), 3);
+    assert!(joined(&outputs[2]).1);
+
+    let world = World::new(64, 8);
     world.send(0, join(ALICE, "alice")).unwrap();
     world.send(0, leave(ALICE)).unwrap();
-
     let barrier = Barrier::new(2);
     let late_join = world.command(1, join(BOB, "bob"));
     std::thread::scope(|scope| {
@@ -1443,15 +1592,62 @@ fn i7_no_lock_is_held_while_waiting_and_exit_follows_an_empty_mailbox() {
         barrier.wait();
         world.step();
     });
-
     assert_eq!(
         world.outbound.live(),
         1,
-        "the actor saw the join that was queued under the lock and stayed"
+        "the actor waited for the lock and saw the join queued under it"
     );
     assert_eq!(world.registry.entries(), 1);
     world.step();
     assert_eq!(world.outputs().len(), 3);
+    assert_eq!(world.registry.rooms(), 1);
+}
+
+#[test]
+fn creator_quota_refuses_one_creator_and_admits_another() {
+    let world = World::new(16, 8);
+    world.send_to("one", 0, join(ALICE, "alice")).unwrap();
+    let Err(refused) = world.send_to("two", 0, join(ALICE_PHONE, "phone")) else {
+        panic!("a creator exceeded its room quota");
+    };
+    assert_eq!(refused.refusal, Refusal::Exhausted);
+    assert_eq!((world.registry.entries(), world.registry.rooms()), (1, 1));
+    assert_eq!(world.outbound.detached.get(), 1);
+    world.send_to("two", 0, join(BOB, "bob")).unwrap();
+
+    let first = "x@remote.example/a";
+    let second = "y@remote.example/b";
+    world.send_to("three", 0, join(first, "x")).unwrap();
+    let Err(refused) = world.send_to("four", 0, join(second, "y")) else {
+        panic!("a remote domain exceeded its room quota through another account");
+    };
+    assert_eq!(refused.refusal, Refusal::Exhausted);
+    world
+        .send_to("five", 0, join("z@other.example/c", "z"))
+        .unwrap();
+    assert_eq!(world.registry.rooms(), 4);
+}
+
+#[test]
+fn creator_quota_is_released_on_room_exit() {
+    let world = World::new(16, 8);
+    world.send_to("one", 0, join(ALICE, "alice")).unwrap();
+    world.step();
+    assert!(world.send_to("two", 0, join(ALICE, "alice")).is_err());
+    world.send_to("one", 0, leave(ALICE)).unwrap();
+    world.step();
+    world.send_to("two", 0, join(ALICE, "alice")).unwrap();
+    assert_eq!(world.registry.rooms(), 1);
+}
+
+#[test]
+fn creator_quota_is_released_on_actor_death() {
+    let world = World::new(16, 8);
+    world.send_to("one", 0, join(ALICE, "alice")).unwrap();
+    world.step();
+    assert!(world.send_to("two", 0, join(ALICE, "alice")).is_err());
+    world.outbound.kill();
+    world.send_to("two", 0, join(ALICE, "alice")).unwrap();
     assert_eq!(world.registry.rooms(), 1);
 }
 

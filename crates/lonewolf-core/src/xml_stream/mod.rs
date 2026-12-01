@@ -16,6 +16,7 @@ pub(crate) const STREAM_FOOTER: &str = "</stream:stream>";
 /// Counts the bytes a stream in `namespace` writes and stops once the count passes `limit`.
 ///
 /// Returns `limit + 1` for a longer stanza.
+#[cfg(test)]
 pub(crate) fn serialized_len<A: ChunkAllocator>(
     stanza: &RoutedStanza<A>,
     namespace: StanzaNamespace,
@@ -69,6 +70,7 @@ pub(crate) fn compact<A: ChunkAllocator + Clone>(stanza: RoutedStanza<A>) -> Rou
 ///
 /// The retained-storage charge never exceeds `limit`, so an empty queue accepts every stanza
 /// whose written length fits. A longer stanza reports `limit + 1`.
+#[cfg(test)]
 pub(crate) fn charged_len<A: ChunkAllocator>(
     stanza: &RoutedStanza<A>,
     namespace: StanzaNamespace,

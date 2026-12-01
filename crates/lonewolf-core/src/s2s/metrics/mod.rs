@@ -318,15 +318,17 @@ pub(crate) enum AdmissionReason {
     LinkLimit,
     Backoff,
     Unsupported,
+    NamespaceLimit,
     Stopped,
 }
 
 impl AdmissionReason {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::QueueFull,
         Self::LinkLimit,
         Self::Backoff,
         Self::Unsupported,
+        Self::NamespaceLimit,
         Self::Stopped,
     ];
 
@@ -336,6 +338,7 @@ impl AdmissionReason {
             Self::LinkLimit => "link_limit",
             Self::Backoff => "backoff",
             Self::Unsupported => "unsupported",
+            Self::NamespaceLimit => "namespace_limit",
             Self::Stopped => "stopped",
         }
     }

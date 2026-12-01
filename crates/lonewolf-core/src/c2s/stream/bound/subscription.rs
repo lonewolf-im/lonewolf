@@ -546,7 +546,9 @@ fn route_remote<A: ChunkAllocator + Clone>(
     }
     let condition = match router.route_remote(stanza) {
         Ok(()) => return Ok(Preparation::Done),
-        Err(RouterError::Busy) => StanzaErrorCondition::ResourceConstraint,
+        Err(RouterError::Busy | RouterError::ResourceLimit | RouterError::NamespaceLimit) => {
+            StanzaErrorCondition::ResourceConstraint
+        }
         Err(RouterError::RemoteNotFound | RouterError::RemoteUnsupported) => {
             StanzaErrorCondition::RemoteServerNotFound
         }

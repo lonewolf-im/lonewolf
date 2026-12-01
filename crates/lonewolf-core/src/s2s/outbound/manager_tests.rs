@@ -291,7 +291,7 @@ fn relaying_a_stanza_that_the_next_hop_would_reject_for_its_declarations_is_refu
         assert!(manager.inner.state.lock().entries.is_empty());
         assert!(
             render(&manager.inner.metrics)?
-                .contains("s2s_admission_rejections_total{reason=\"unsupported\"} 1")
+                .contains("s2s_admission_rejections_total{reason=\"namespace_limit\"} 1")
         );
         let accepted = peer_stanza(60).await?;
         assert!(

@@ -571,7 +571,7 @@ fn relaying_a_stanza_with_too_many_declarations_to_a_peer_is_refused_before_the_
                 assert!(result.is_ok(), "{count}");
                 assert!(remote.receive()?.is_some(), "{count}");
             } else {
-                assert_eq!(result, Err(RouterError::ResourceLimit), "{count}");
+                assert_eq!(result, Err(RouterError::NamespaceLimit), "{count}");
                 assert!(remote.receive()?.is_none(), "{count}");
             }
         }

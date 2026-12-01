@@ -416,7 +416,10 @@ fn resource_disposition<A: ChunkAllocator>(
             Err(RouterError::Unavailable | RouterError::Stopped) => Err(StageFailure),
             Err(error) => Ok(IqDisposition::Unavailable {
                 input,
-                condition: if matches!(error, RouterError::Busy | RouterError::ResourceLimit) {
+                condition: if matches!(
+                    error,
+                    RouterError::Busy | RouterError::ResourceLimit | RouterError::NamespaceLimit
+                ) {
                     StanzaErrorCondition::ResourceConstraint
                 } else {
                     StanzaErrorCondition::ServiceUnavailable
@@ -493,9 +496,10 @@ fn dispose_unhandled<A: ChunkAllocator + Clone>(
 
 fn remote_route_condition(error: RouterError) -> StanzaErrorCondition {
     match error {
-        RouterError::Busy | RouterError::ResourceLimit | RouterError::DirectedPresenceLimit => {
-            StanzaErrorCondition::ResourceConstraint
-        }
+        RouterError::Busy
+        | RouterError::ResourceLimit
+        | RouterError::NamespaceLimit
+        | RouterError::DirectedPresenceLimit => StanzaErrorCondition::ResourceConstraint,
         RouterError::RemoteUnsupported | RouterError::RemoteNotFound => {
             StanzaErrorCondition::RemoteServerNotFound
         }

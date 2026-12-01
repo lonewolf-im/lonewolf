@@ -19,7 +19,6 @@ use super::{
 use crate::router::RoutedStanza;
 use crate::router::metrics::ServiceMetrics;
 use crate::stages::service::Admitted;
-use crate::xml_stream::serialized_len;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
@@ -144,7 +143,7 @@ pub(super) fn measure<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> usize {
     stanza
         .resolve()
         .ok()
-        .and_then(|view| serialized_len(stanza, view.namespace(), usize::MAX))
+        .and_then(|view| view.written_len_as(view.namespace(), usize::MAX).ok())
         .unwrap_or(PARKED_BYTES)
         .max(stanza.reserved_bytes())
 }

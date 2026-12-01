@@ -893,3 +893,102 @@ fn closed_full_queues_report_not_connected_and_release_failed_reservations() -> 
     assert_eq!(registry.inner.snapshot().bytes, 0);
     Ok(())
 }
+
+async fn peer_stanza(own_declarations: usize) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
+    use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
+
+    let declarations: String = (0..own_declarations)
+        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+        .collect();
+    let xml = format!(
+        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@remote.test/desk' to='room@muc.localhost' type='chat' id='m'{declarations}><body>hi</body></message>"
+    );
+    let mut parser = XmppParser::new(
+        xml.as_bytes(),
+        ParserConfig {
+            max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("size")?,
+            arena: ArenaConfig::default(),
+        },
+        GlobalChunkAllocator,
+    );
+    assert!(matches!(
+        parser.next_event().await?,
+        Some(StreamEvent::StreamStart { .. })
+    ));
+    let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
+        return Err("expected stanza".into());
+    };
+    let (stanza, mut arena) = parsed.into_parts();
+    let stanza = stanza.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
+    Ok(RoutedStanza::from_parts(stanza, arena))
+}
+
+#[test]
+fn a_stanza_that_a_component_could_not_echo_is_refused_before_the_queue() -> TestResult {
+    use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
+
+    run(async {
+        let registry = registry(ComponentBalancing::Source, 1, 4, 262_144)?;
+        let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
+        assert_eq!(
+            registry.enqueue("muc.localhost", peer_stanza(61).await?),
+            Err(EnqueueError::NamespaceLimit)
+        );
+        assert_eq!(registry.inner.snapshot().stanzas, 0);
+        assert!(link.try_next().is_none());
+        sample(
+            &registry,
+            "lonewolf_component_admission_rejections_total{reason=\"namespace_limit\"} 1",
+        )?;
+        registry
+            .enqueue("muc.localhost", peer_stanza(60).await?)
+            .map_err(|error| format!("{error:?}"))?;
+        let delivered = link.next().await.ok_or("stanza")?;
+        let mut echo = Vec::new();
+        delivered
+            .resolve()?
+            .write_xml_async_as(StanzaNamespace::ComponentAccept, &mut echo)
+            .await?;
+        let input = format!(
+            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:component:accept'>{}",
+            String::from_utf8(echo)?
+        );
+        let mut parser = XmppParser::new(
+            input.as_bytes(),
+            ParserConfig {
+                max_stanza_bytes: NonZeroUsize::new(input.len()).ok_or("size")?,
+                arena: ArenaConfig::default(),
+            },
+            GlobalChunkAllocator,
+        );
+        assert!(matches!(
+            parser.next_event().await?,
+            Some(StreamEvent::StreamStart { .. })
+        ));
+        assert!(matches!(
+            parser.next_event().await,
+            Ok(Some(StreamEvent::Stanza(_)))
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn the_header_declaration_count_matches_the_peer_and_component_stream_headers() -> TestResult {
+    use lonewolf_xmpp::parser::STREAM_HEADER_NAMESPACE_BINDINGS;
+
+    let declarations = |header: &str| header.matches(" xmlns").count();
+    let (component, _) = crate::component::stream::response_header_xml(Some("muc.localhost"))
+        .map_err(|error| format!("{error:?}"))?;
+    let peer = crate::s2s::stream::response_header_xml("localhost", Some("remote.test"))
+        .map_err(|error| format!("{error:?}"))?;
+    let opening = crate::s2s::stream::initial_header_xml("localhost", "remote.test");
+    for header in [component, peer, opening] {
+        assert_eq!(
+            declarations(&header),
+            STREAM_HEADER_NAMESPACE_BINDINGS,
+            "{header}"
+        );
+    }
+    Ok(())
+}

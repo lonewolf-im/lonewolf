@@ -48,7 +48,7 @@ impl<A: ChunkAllocator + Clone> ServiceHandler<A, RedbStorage> for ComponentServ
             .registry
             .enqueue(&self.domain, stanza)
             .map_err(|error| match error {
-                EnqueueError::Busy => {
+                EnqueueError::Busy | EnqueueError::NamespaceLimit => {
                     HandlerError::Stanza(StanzaErrorCondition::ResourceConstraint)
                 }
                 EnqueueError::NotConnected | EnqueueError::Stopped => HandlerError::described(

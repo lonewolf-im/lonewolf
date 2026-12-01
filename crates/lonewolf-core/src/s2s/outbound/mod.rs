@@ -449,7 +449,7 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
         }) {
             self.inner
                 .metrics
-                .admission_rejected(AdmissionReason::Unsupported);
+                .admission_rejected(AdmissionReason::NamespaceLimit);
             return Err(RemoteError::TooManyNamespaces);
         }
         let mut state = self.inner.state.lock();

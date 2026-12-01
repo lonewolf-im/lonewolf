@@ -949,9 +949,12 @@ fn a_stanza_that_a_component_could_not_echo_is_refused_before_the_queue() -> Tes
             .resolve()?
             .write_xml_async_as(StanzaNamespace::ComponentAccept, &mut echo)
             .await?;
+        let echo = String::from_utf8(echo)?.replace(
+            "</message>",
+            "<x xmlns='http://jabber.org/protocol/muc#user'/></message>",
+        );
         let input = format!(
-            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:component:accept'>{}",
-            String::from_utf8(echo)?
+            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:component:accept'>{echo}"
         );
         let mut parser = XmppParser::new(
             input.as_bytes(),
@@ -960,7 +963,8 @@ fn a_stanza_that_a_component_could_not_echo_is_refused_before_the_queue() -> Tes
                 arena: ArenaConfig::default(),
             },
             GlobalChunkAllocator,
-        );
+        )
+        .with_namespace_limit(lonewolf_xmpp::parser::STORED_NAMESPACE_BINDINGS);
         assert!(matches!(
             parser.next_event().await?,
             Some(StreamEvent::StreamStart { .. })

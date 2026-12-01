@@ -545,7 +545,9 @@ impl<A: ChunkAllocator + Clone> PresenceContext<A> {
             let stanza = RoutedStanza::from_parts(stanza, arena);
             if component {
                 match self.router.route_to_component(stanza) {
-                    Ok(()) | Err(RouterError::Offline | RouterError::Busy) => {}
+                    Ok(())
+                    | Err(RouterError::Offline | RouterError::Busy | RouterError::NamespaceLimit) =>
+                        {}
                     Err(_) => return Err(CloseOutcome::InternalError),
                 }
             } else if let Err(RouterError::Stopped) = self.router.route_remote_or_bounce(stanza) {

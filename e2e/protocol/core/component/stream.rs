@@ -660,7 +660,7 @@ fn component_stanzas_over_the_namespace_limit_close_with_a_policy_violation() ->
     let mut component = ComponentClient::authenticated(&suite, DOMAIN, SECRET)?;
     component.send(&format!(
         "<message from='room@muc.localhost' to='alice@localhost/desk'{}/>",
-        declarations(63)
+        declarations(71)
     ))?;
     close_error(&mut component, "policy-violation")
 }
@@ -671,6 +671,20 @@ fn component_stanzas_at_the_namespace_limit_are_accepted() -> TestResult {
     let mut component = ComponentClient::authenticated(&suite, DOMAIN, SECRET)?;
     component.send(&format!(
         "<message type='error' from='room@muc.localhost' to='alice@localhost/desk'{}/>",
+        declarations(70)
+    ))?;
+    query(&mut component, "barrier")?;
+    assert_reply(&component.receive()?, "barrier")?;
+    component.close()?;
+    suite.stop()
+}
+
+#[test]
+fn a_component_may_add_a_namespaced_element_to_the_echo_of_our_largest_output() -> TestResult {
+    let mut suite = C2sSuite::with_components(CONFIG)?;
+    let mut component = ComponentClient::authenticated(&suite, DOMAIN, SECRET)?;
+    component.send(&format!(
+        "<message type='error' from='room@muc.localhost' to='alice@localhost/desk' xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:component:accept'{}><x xmlns='http://jabber.org/protocol/muc#user'/></message>",
         declarations(62)
     ))?;
     query(&mut component, "barrier")?;

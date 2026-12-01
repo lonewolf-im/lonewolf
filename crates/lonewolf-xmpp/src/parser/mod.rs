@@ -33,7 +33,7 @@ pub const MAX_STREAM_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_ATTRIBUTES_PER_ELEMENT: usize = 256;
 /// Counts the namespace declarations in scope at once, including those on the stream header.
 ///
-/// Peer and component streams parse at this limit.
+/// Peer streams parse at this limit.
 pub const MAX_NAMESPACE_BINDINGS: usize = 64;
 /// Counts the declarations of a stream header, which a stanza's declarations come on top of.
 pub const STREAM_HEADER_NAMESPACE_BINDINGS: usize = 2;
@@ -44,8 +44,10 @@ pub const STREAM_HEADER_NAMESPACE_BINDINGS: usize = 2;
 pub const NAMESPACE_BINDING_MARGIN: usize = 8;
 /// The limit for stanzas that clients send, so that their serialized form parses again.
 pub const INGRESS_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS - NAMESPACE_BINDING_MARGIN;
-/// The limit for stored records, which hold a stanza that a peer sent at [`MAX_NAMESPACE_BINDINGS`]
-/// together with what the writer added.
+/// The limit for component streams and stored records.
+///
+/// A component adds elements to what it echoes, and a stored record holds a stanza that a peer sent at
+/// [`MAX_NAMESPACE_BINDINGS`] together with what the writer added.
 pub const STORED_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS + NAMESPACE_BINDING_MARGIN;
 
 const MAX_RETAINED_BUFFER_BYTES: usize = 65_536;

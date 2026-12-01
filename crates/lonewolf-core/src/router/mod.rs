@@ -1367,7 +1367,10 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         }
         if component {
             match self.route_to_component(stanza) {
-                Ok(()) | Err(RouterError::Offline | RouterError::Busy) => Ok(()),
+                Ok(())
+                | Err(RouterError::Offline | RouterError::Busy | RouterError::NamespaceLimit) => {
+                    Ok(())
+                }
                 Err(error) => Err(error),
             }
         } else {

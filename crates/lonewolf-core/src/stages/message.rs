@@ -379,11 +379,6 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
             Refusal::Router(RouterError::Offline),
         ));
     };
-    let bytes = if tracing::enabled!(tracing::Level::INFO) {
-        stanza_bytes(&routed)?
-    } else {
-        0
-    };
     let prepare = async {
         let mut transaction = stage.storage.begin_write().await.map_err(|error| {
             report_failure(
@@ -480,7 +475,6 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
                     recipient,
                     sequence,
                     stanza: routed,
-                    bytes,
                     policy: snapshot.map(|snapshot| (stage.allocator.clone(), snapshot)),
                 },
             )),
@@ -525,22 +519,6 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
             }))
         }
     }
-}
-
-fn stanza_bytes<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> Result<usize, StageFailure> {
-    struct Counter(usize);
-    impl std::fmt::Write for Counter {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
-    stanza
-        .resolve()?
-        .write_xml(&mut counter)
-        .map_err(|_| StageFailure)?;
-    Ok(counter.0)
 }
 
 #[cfg(test)]

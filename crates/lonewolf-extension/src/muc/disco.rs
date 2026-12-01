@@ -13,6 +13,15 @@ const IDENTITY: Identity = Identity {
     name: None,
 };
 const FEATURES: [&str; 3] = [INFO_NAMESPACE, ITEMS_NAMESPACE, NAMESPACE];
+const ROOM_FEATURES: [&str; 7] = [
+    NAMESPACE,
+    "muc_temporary",
+    "muc_open",
+    "muc_semianonymous",
+    "muc_unmoderated",
+    "muc_unsecured",
+    "muc_hidden",
+];
 
 /// Builds the result from the request's ID and addresses only, so the reply retains none of the request.
 pub(super) fn service_reply<A: ChunkAllocator, R: ArenaRead>(
@@ -40,6 +49,17 @@ fn service_answer<A: ChunkAllocator>(
 ) -> Result<Element, BuildError> {
     match kind {
         QueryKind::Info => info_in(None, &[IDENTITY], &FEATURES, arena),
+        QueryKind::Items => items_in(None, &[], arena),
+    }
+}
+
+/// Rooms are temporary, open, unmoderated, semi-anonymous, hidden and unsecured, and never list items.
+pub(super) fn room_answer<A: ChunkAllocator>(
+    kind: QueryKind,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    match kind {
+        QueryKind::Info => info_in(None, &[IDENTITY], &ROOM_FEATURES, arena),
         QueryKind::Items => items_in(None, &[], arena),
     }
 }

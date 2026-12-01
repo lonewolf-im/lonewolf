@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Arc;
+
+use lonewolf_xmpp::stanza::{MessageType, StanzaType};
+
+use super::*;
+use crate::muc::Limits;
+use crate::muc::room::{Command, CommandKind, InfoTarget, OwnerRequest, Room, VisitNumbers};
+use crate::muc::tests::support::{Out, drain, el, stanza};
+use crate::service::tests::RecordingFanOut;
+
+type G = lonewolf_util::arena::GlobalChunkAllocator;
+
+const ALICE: &str = "alice@localhost/desk";
+const ALICE_PHONE: &str = "alice@localhost/phone";
+const BOB: &str = "bob@localhost/phone";
+const CAROL: &str = "carol@localhost/tablet";
+const ROOM: &str = "room@conference.localhost";
+const RETAINED: &str = "<retained xmlns=\"urn:lonewolf:muc:retained\" xml:lang=\"\" xml:space=\"default\"><show xmlns=\"jabber:client\">away</show></retained>";
+
+struct Rig {
+    room: Room,
+    fan_out: Arc<RecordingFanOut>,
+    limits: Limits,
+    jid: Arc<str>,
+}
+
+impl Rig {
+    fn new() -> Self {
+        Self {
+            room: Room::new(2, Arc::new(VisitNumbers::default())),
+            fan_out: Arc::new(RecordingFanOut::new(2, 1_000)),
+            limits: Limits {
+                max_rooms: 16.try_into().unwrap(),
+                max_occupants_per_room: 16.try_into().unwrap(),
+            },
+            jid: ROOM.into(),
+        }
+    }
+
+    fn run(&mut self, lane: u16, request: Option<Request>, kind: CommandKind<G>) -> Vec<Out> {
+        let origin = LaneId::new(lane);
+        let command = Command {
+            origin,
+            reply: self.fan_out.reserve(&[(origin, 1)]).unwrap(),
+            request,
+            kind,
+        };
+        let outcome = self
+            .room
+            .apply(command, self.fan_out.as_ref(), &self.limits);
+        let fan_out: Arc<dyn FanOut<G>> = Arc::clone(&self.fan_out) as Arc<dyn FanOut<G>>;
+        let mut sources = Vec::new();
+        Renderer.sources(&self.jid, &fan_out, outcome.output, &mut sources);
+        let out = drain(sources);
+        drop(outcome.hold);
+        out
+    }
+
+    fn join_with(&mut self, lane: u16, real: &str, nick: &str, presence: &str) -> Vec<Out> {
+        let request = request(real, Some(nick), RequestKind::Presence { echo_muc: true });
+        self.run(
+            lane,
+            Some(request),
+            CommandKind::Join {
+                real: real.into(),
+                nick: nick.into(),
+                presence: presence.into(),
+            },
+        )
+    }
+
+    fn join(&mut self, lane: u16, real: &str, nick: &str) -> Vec<Out> {
+        self.join_with(lane, real, nick, "")
+    }
+
+    fn owner(&mut self, real: &str, request: OwnerRequest) -> Vec<Out> {
+        let kind = CommandKind::Owner {
+            real: real.into(),
+            request,
+        };
+        self.run(0, Some(self::request(real, None, RequestKind::Iq)), kind)
+    }
+
+    fn unlock(&mut self, real: &str) -> Vec<Out> {
+        self.owner(real, OwnerRequest::SubmitEmpty)
+    }
+
+    fn leave(&mut self, real: &str, status: Option<&str>) -> Vec<Out> {
+        let kind = CommandKind::Leave {
+            real: real.into(),
+            status: status.map(Into::into),
+        };
+        self.run(
+            0,
+            Some(request(
+                real,
+                None,
+                RequestKind::Presence { echo_muc: false },
+            )),
+            kind,
+        )
+    }
+}
+
+fn request(real: &str, nick: Option<&str>, kind: RequestKind) -> Request {
+    Request {
+        id: Some("id1".into()),
+        kind,
+        nick: nick.map(Into::into),
+        real: real.into(),
+    }
+}
+
+fn to<'a>(out: &'a [Out], jid: &str) -> Vec<&'a str> {
+    out.iter()
+        .filter(|out| out.to == jid)
+        .map(|out| out.xml.as_str())
+        .collect()
+}
+
+fn presence(from: &str, to: &str, kind: &str, item: &str, extra: &str) -> String {
+    format!(
+        "<presence xmlns=\"jabber:client\" from=\"{from}\" to=\"{to}\"{kind}><x xmlns=\"http://jabber.org/protocol/muc#user\">{item}{extra}</x></presence>"
+    )
+}
+
+fn item(affiliation: &str, role: &str, jid: Option<&str>) -> String {
+    match jid {
+        Some(jid) => format!("<item affiliation=\"{affiliation}\" role=\"{role}\" jid=\"{jid}\"/>"),
+        None => format!("<item affiliation=\"{affiliation}\" role=\"{role}\"/>"),
+    }
+}
+
+fn subject(to: &str) -> String {
+    format!(
+        "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" type=\"groupchat\"><subject/></message>"
+    )
+}
+
+fn occupant(nick: &str) -> String {
+    format!("{ROOM}/{nick}")
+}
+
+#[test]
+fn render_includes_jid_only_for_moderators() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    let out = rig.join(0, BOB, "bob");
+
+    assert_eq!(
+        to(&out, BOB),
+        [
+            presence(
+                &occupant("alice"),
+                BOB,
+                "",
+                &item("owner", "moderator", None),
+                ""
+            ),
+            presence(
+                &occupant("bob"),
+                BOB,
+                "",
+                &item("none", "participant", None),
+                "<status code=\"110\"/>"
+            ),
+            subject(BOB),
+        ]
+    );
+    assert_eq!(
+        to(&out, ALICE),
+        [presence(
+            &occupant("bob"),
+            ALICE,
+            "",
+            &item("none", "participant", Some(BOB)),
+            ""
+        )]
+    );
+
+    let out = rig.join(0, CAROL, "carol");
+    assert_eq!(
+        to(&out, ALICE),
+        [presence(
+            &occupant("carol"),
+            ALICE,
+            "",
+            &item("none", "participant", Some(CAROL)),
+            ""
+        )]
+    );
+    assert_eq!(
+        to(&out, BOB),
+        [presence(
+            &occupant("carol"),
+            BOB,
+            "",
+            &item("none", "participant", None),
+            ""
+        )]
+    );
+    assert!(
+        to(&out, CAROL).iter().all(|xml| !xml.contains("jid=")),
+        "a participant never sees a real JID, including in its own presence"
+    );
+}
+
+#[test]
+fn self_presence_carries_110_and_201_only_for_the_creator() {
+    let mut rig = Rig::new();
+    let created = rig.join(0, ALICE, "alice");
+    assert_eq!(
+        to(&created, ALICE)[0],
+        presence(
+            &occupant("alice"),
+            ALICE,
+            "",
+            &item("owner", "moderator", Some(ALICE)),
+            "<status code=\"110\"/><status code=\"201\"/>"
+        )
+    );
+
+    rig.unlock(ALICE);
+    let joined = rig.join(0, ALICE_PHONE, "phone");
+    assert_eq!(
+        to(&joined, ALICE_PHONE)[1],
+        presence(
+            &occupant("phone"),
+            ALICE_PHONE,
+            "",
+            &item("owner", "moderator", Some(ALICE_PHONE)),
+            "<status code=\"110\"/>"
+        ),
+        "a second visit of the owner is not a creation"
+    );
+
+    let resynced = rig.join(0, ALICE_PHONE, "phone");
+    assert!(
+        resynced.iter().all(|out| !out.xml.contains("code=\"201\"")),
+        "a resync never reports a creation"
+    );
+}
+
+#[test]
+fn unavailable_keeps_item_with_role_none_and_status_text() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(0, BOB, "bob");
+    rig.join(0, CAROL, "carol");
+
+    let out = rig.leave(BOB, Some("Exit, pursued by a bear."));
+    let status = "<status>Exit, pursued by a bear.</status>";
+    let unavailable = |to: &str, jid: Option<&str>, extra: &str| {
+        format!(
+            "<presence xmlns=\"jabber:client\" from=\"{}\" to=\"{to}\" type=\"unavailable\">{status}<x xmlns=\"http://jabber.org/protocol/muc#user\">{}{extra}</x></presence>",
+            occupant("bob"),
+            item("none", "none", jid),
+        )
+    };
+    assert_eq!(
+        to(&out, BOB),
+        [unavailable(BOB, None, "<status code=\"110\"/>")]
+    );
+    assert_eq!(to(&out, ALICE), [unavailable(ALICE, Some(BOB), "")]);
+    assert_eq!(to(&out, CAROL), [unavailable(CAROL, None, "")]);
+
+    let out = rig.leave(ALICE, None);
+    assert_eq!(
+        to(&out, ALICE),
+        [presence(
+            &occupant("alice"),
+            ALICE,
+            " type=\"unavailable\"",
+            &item("owner", "none", Some(ALICE)),
+            "<status code=\"110\"/>"
+        )]
+    );
+}
+
+#[test]
+fn retained_children_are_rendered_before_the_item() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    let out = rig.join_with(0, BOB, "bob", RETAINED);
+
+    let expected = |to: &str, jid: Option<&str>, extra: &str| {
+        format!(
+            "<presence xmlns=\"jabber:client\" from=\"{}\" to=\"{to}\"><show xmlns=\"jabber:client\">away</show><x xmlns=\"http://jabber.org/protocol/muc#user\">{}{extra}</x></presence>",
+            occupant("bob"),
+            item("none", "participant", jid),
+        )
+    };
+    assert_eq!(to(&out, ALICE), [expected(ALICE, Some(BOB), "")]);
+    assert_eq!(
+        to(&out, BOB)[1],
+        expected(BOB, None, "<status code=\"110\"/>")
+    );
+}
+
+#[test]
+fn cancel_sends_each_visit_only_its_own_destroy_presence() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.join(1, ALICE_PHONE, "phone");
+
+    let out = rig.owner(ALICE, OwnerRequest::Cancel);
+    let destroy = |nick: &str, real: &str| {
+        presence(
+            &occupant(nick),
+            real,
+            " type=\"unavailable\"",
+            &item("none", "none", Some(real)),
+            "",
+        )
+        .replace("</x>", "<destroy/><status code=\"110\"/></x>")
+    };
+    assert_eq!(to(&out, ALICE)[0], destroy("alice", ALICE));
+    assert_eq!(to(&out, ALICE_PHONE), [destroy("phone", ALICE_PHONE)]);
+    assert_eq!(
+        to(&out, ALICE).len(),
+        2,
+        "the sender gets its presence, then the result"
+    );
+    assert_eq!(
+        to(&out, ALICE)[1],
+        format!(
+            "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"/>"
+        )
+    );
+    assert!(rig.room.is_vacant());
+}
+
+#[test]
+fn owner_leaving_a_locked_room_gets_the_destroy_presence() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+
+    let out = rig.leave(ALICE, Some("goodbye"));
+    assert_eq!(
+        to(&out, ALICE),
+        [presence(
+            &occupant("alice"),
+            ALICE,
+            " type=\"unavailable\"",
+            &item("none", "none", Some(ALICE)),
+            "",
+        )
+        .replace("</x>", "<destroy/><status code=\"110\"/></x>")],
+        "the destroy form carries no status text and no other children"
+    );
+    assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn joiner_source_is_declared_single_recipient_and_broadcasts_are_not() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+
+    let joined = rig.join(0, BOB, "bob");
+    let flags = |out: &[Out], to: &str| {
+        out.iter()
+            .filter(|out| out.to == to)
+            .map(|out| out.declared)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(flags(&joined, BOB), [true, true, true]);
+    assert_eq!(flags(&joined, ALICE), [false]);
+
+    let resynced = rig.join(0, BOB, "bob");
+    assert_eq!(flags(&resynced, BOB), [true, true, true]);
+
+    let left = rig.leave(BOB, None);
+    assert!(left.iter().all(|out| !out.declared));
+
+    let replied = rig.run(
+        0,
+        Some(request(ALICE, None, RequestKind::Iq)),
+        CommandKind::Info {
+            real: ALICE.into(),
+            target: InfoTarget::Room,
+        },
+    );
+    assert_eq!(flags(&replied, ALICE), [true], "a reply has one recipient");
+}
+
+#[test]
+fn joiner_source_comes_first_on_its_lane() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    let out = rig.join(0, BOB, "bob");
+
+    let order: Vec<(&str, bool)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.declared))
+        .collect();
+    assert_eq!(
+        order,
+        [(BOB, true), (BOB, true), (BOB, true), (ALICE, false)]
+    );
+    assert_eq!(out[0].weight, Some(3));
+    assert_eq!(out[3].weight, Some(1));
+}
+
+#[test]
+fn stanzas_are_tagged_with_the_recipients_visit_number() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    let joined = rig.join(0, BOB, "bob");
+    let bob_visit = joined[0].recipient;
+    assert!(joined[..3].iter().all(|out| out.recipient == bob_visit));
+    let alice_visit = joined[3].recipient;
+    assert_ne!(alice_visit, bob_visit);
+
+    let message = stanza(
+        StanzaType::Message(MessageType::Groupchat),
+        ALICE,
+        ROOM,
+        Some("m1"),
+        &[el("body", "jabber:client").text("Harpier cries")],
+    );
+    let out = rig.run(
+        0,
+        Some(request(ALICE, None, RequestKind::Message)),
+        CommandKind::Groupchat {
+            real: ALICE.into(),
+            message,
+        },
+    );
+    let recipients: Vec<(&str, u64)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.recipient))
+        .collect();
+    assert_eq!(recipients, [(ALICE, alice_visit), (BOB, bob_visit)]);
+    assert_eq!(
+        out[0].xml,
+        format!(
+            "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{ALICE}\" id=\"m1\" type=\"groupchat\"><body>Harpier cries</body></message>",
+            occupant("alice")
+        )
+    );
+}
+
+#[test]
+fn reply_echoes_the_request_id_kind_and_addresses() {
+    let mut rig = Rig::new();
+    let alice_visit = rig.join(0, ALICE, "alice")[0].recipient;
+    rig.unlock(ALICE);
+
+    let conflict = rig.join(0, BOB, "alice");
+    assert_eq!(conflict.len(), 1, "{conflict:?}");
+    assert_eq!(
+        conflict[0].xml,
+        format!(
+            "<presence xmlns=\"jabber:client\" from=\"{}\" to=\"{BOB}\" id=\"id1\" type=\"error\"><x xmlns=\"http://jabber.org/protocol/muc\"/><error type=\"cancel\"><conflict xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The request conflicts with the current state. Choose another value or refresh the state.</text></error></presence>",
+            occupant("alice")
+        )
+    );
+    assert_eq!(conflict[0].recipient, NO_VISIT);
+    assert!(conflict[0].declared);
+
+    let occupant_iq = rig.run(
+        0,
+        Some(request(ALICE, Some("alice"), RequestKind::Iq)),
+        CommandKind::Info {
+            real: ALICE.into(),
+            target: InfoTarget::Occupant,
+        },
+    );
+    assert_eq!(occupant_iq[0].from, occupant("alice"));
+    assert_eq!(occupant_iq[0].to, ALICE);
+    assert!(
+        occupant_iq[0].xml.starts_with("<iq ")
+            && occupant_iq[0].xml.contains("id=\"id1\" type=\"error\""),
+        "{}",
+        occupant_iq[0].xml
+    );
+    assert_eq!(occupant_iq[0].recipient, alice_visit);
+
+    let message = rig.run(
+        0,
+        Some(request(BOB, None, RequestKind::Message)),
+        CommandKind::Groupchat {
+            real: BOB.into(),
+            message: stanza(
+                StanzaType::Message(MessageType::Groupchat),
+                BOB,
+                ROOM,
+                None,
+                &[el("body", "jabber:client").text("x")],
+            ),
+        },
+    );
+    assert_eq!(message[0].from, ROOM);
+    assert_eq!(message[0].to, BOB);
+    assert!(
+        message[0].xml.starts_with("<message ")
+            && message[0].xml.contains("id=\"id1\" type=\"error\""),
+        "{}",
+        message[0].xml
+    );
+    assert_eq!(message[0].recipient, NO_VISIT);
+}
+
+#[test]
+fn rendered_stanzas_never_carry_a_real_jid_to_a_participant() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(0, BOB, "bob");
+
+    let mut seen: Vec<Out> = Vec::new();
+    seen.extend(rig.join_with(1, CAROL, "carol", RETAINED));
+    seen.extend(rig.join(1, CAROL, "carol"));
+    seen.extend(rig.run(
+        0,
+        Some(request(BOB, None, RequestKind::Message)),
+        CommandKind::Groupchat {
+            real: BOB.into(),
+            message: stanza(
+                StanzaType::Message(MessageType::Groupchat),
+                BOB,
+                ROOM,
+                Some("m1"),
+                &[el("body", "jabber:client").text("Harpier cries")],
+            ),
+        },
+    ));
+    seen.extend(rig.run(
+        0,
+        Some(request(
+            BOB,
+            Some("bob"),
+            RequestKind::Presence { echo_muc: false },
+        )),
+        CommandKind::Presence {
+            real: CAROL.into(),
+            nick: "bob".into(),
+        },
+    ));
+    seen.extend(rig.run(
+        0,
+        Some(request(BOB, None, RequestKind::Iq)),
+        CommandKind::Info {
+            real: BOB.into(),
+            target: InfoTarget::Room,
+        },
+    ));
+    seen.extend(rig.leave(CAROL, Some("brb")));
+    seen.extend(rig.leave(BOB, None));
+
+    let participants = [BOB, CAROL];
+    let to_participants: Vec<&Out> = seen
+        .iter()
+        .filter(|out| participants.contains(&out.to.as_str()))
+        .collect();
+    assert!(to_participants.len() >= 8, "{}", to_participants.len());
+    for out in to_participants {
+        assert!(!out.xml.contains("jid="), "{}", out.xml);
+        let others = [ALICE, ALICE_PHONE, BOB, CAROL]
+            .into_iter()
+            .filter(|jid| *jid != out.to);
+        for other in others {
+            assert!(!out.xml.contains(other), "{} leaks {other}", out.xml);
+        }
+    }
+}
+
+#[test]
+fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
+    let fan_out = Arc::new(RecordingFanOut::new(1, 100));
+    let dynamic: Arc<dyn FanOut<G>> = Arc::clone(&fan_out) as Arc<dyn FanOut<G>>;
+    let member = |nick: &str, real: &str| Member {
+        nick: nick.into(),
+        real: real.into(),
+        affiliation: None,
+        role: Role::Participant,
+        presence: "".into(),
+    };
+    let bob = member("bob", BOB);
+    let carol = member("carol", CAROL);
+    let targets = |rows: &[(&str, u64)]| -> Targets {
+        let list = rows
+            .iter()
+            .map(|(real, visit)| Target {
+                real: (*real).into(),
+                visit: *visit,
+                sees_jids: false,
+            })
+            .collect();
+        Box::new([Arc::new(list)])
+    };
+    let occupant_of = |member: &Member, visit| Occupant {
+        member: member.clone(),
+        visit,
+        lane: LaneId::new(0),
+    };
+    let events = [
+        Event::Cancelled {
+            members: Arc::new(vec![bob.clone(), carol.clone()]),
+            targets: targets(&[(BOB, 1), (CAROL, 2)]),
+        },
+        Event::Departed {
+            leaver: occupant_of(&bob, 1),
+            status: Some("brb".into()),
+            notify_leaver: true,
+            destroyed: true,
+            targets: targets(&[(CAROL, 2)]),
+        },
+        Event::Departed {
+            leaver: occupant_of(&bob, 1),
+            status: None,
+            notify_leaver: true,
+            destroyed: false,
+            targets: targets(&[(CAROL, 2)]),
+        },
+        Event::Resynced {
+            joiner: occupant_of(&carol, 2),
+            members: Arc::new(vec![bob.clone(), carol.clone()]),
+        },
+        Event::Joined {
+            joiner: occupant_of(&carol, 2),
+            created: false,
+            members: Arc::new(vec![bob.clone()]),
+            targets: targets(&[(BOB, 1)]),
+        },
+    ];
+    for event in events {
+        let mut sources = Vec::new();
+        Renderer.sources(
+            &ROOM.into(),
+            &dynamic,
+            Output {
+                origin: LaneId::new(0),
+                reply: None,
+                request: None,
+                visit: None,
+                event: Some(event),
+            },
+            &mut sources,
+        );
+        let out = drain(sources);
+        assert!(!out.is_empty());
+        for out in out {
+            assert!(!out.xml.contains("jid="), "{}", out.xml);
+        }
+    }
+}
+
+#[test]
+fn owner_replies_are_results_from_the_room() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    let get = rig.owner(ALICE, OwnerRequest::Get);
+    assert_eq!(
+        get[0].xml,
+        format!(
+            "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"/></iq>"
+        )
+    );
+}

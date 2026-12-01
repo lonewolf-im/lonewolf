@@ -16,6 +16,7 @@ pub(super) const YIELD_EVERY: usize = 32;
 
 pub(super) struct Actor<A: ChunkAllocator> {
     pub(super) domain: Arc<str>,
+    pub(super) room_jid: Arc<str>,
     pub(super) mailbox: Receiver<Command<A>>,
     pub(super) room: Room,
     pub(super) fan_out: Arc<dyn FanOut<A>>,
@@ -67,7 +68,7 @@ impl<A: ChunkAllocator> Actor<A> {
             .apply(command, self.fan_out.as_ref(), &self.limits);
         tracing::debug!(
             service_domain = &*self.domain,
-            room_jid = %format_args!("{}@{}", self.retirement.room(), self.domain),
+            room_jid = &*self.room_jid,
             outcome = ?change,
             occupants,
             "room command applied"
@@ -75,7 +76,8 @@ impl<A: ChunkAllocator> Actor<A> {
         if output.reply.is_none() && output.event.is_none() {
             return;
         }
-        self.render.sources(output, &mut self.buffer);
+        self.render
+            .sources(&self.room_jid, &self.fan_out, output, &mut self.buffer);
         for Sourced {
             lane,
             weight,
@@ -90,7 +92,7 @@ impl<A: ChunkAllocator> Actor<A> {
                 Some(mut part) => self.fan_out.submit(&mut part, lane, weight, source),
                 None => tracing::error!(
                     service_domain = &*self.domain,
-                    room_jid = %format_args!("{}@{}", self.retirement.room(), self.domain),
+                    room_jid = &*self.room_jid,
                     lane = lane.get(),
                     weight,
                     "room source exceeds its reservation and was dropped"

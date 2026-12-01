@@ -1,18 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Only tests start rooms until a handler enqueues commands."
-    )
-)]
 
 mod actor;
 mod registry;
 #[cfg(test)]
 mod tests;
 
+pub(super) use registry::{Refusal, Refused, Registry};
+
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -25,6 +21,9 @@ use crate::service::{FanOut, LaneId, Reservation, StanzaSource};
 pub(super) const ROOM_MAILBOX: usize = 256;
 pub(super) const RELIABLE_HEADROOM: usize = 32;
 pub(super) const OWNER_HEADROOM: usize = 4;
+pub(super) const MAX_REQUEST_ID_BYTES: usize = 1_024;
+/// Never issued as a visit number.
+pub(super) const NO_VISIT: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
@@ -98,10 +97,36 @@ pub(super) struct Room {
     scratch: Vec<(LaneId, u32)>,
 }
 
+/// What the renderer needs to answer the stanza behind a command. Holds no stanza and no arena.
+pub(super) struct Request {
+    pub(super) id: Option<Box<str>>,
+    pub(super) kind: RequestKind,
+    /// The addressed nick when `to` is an occupant JID.
+    pub(super) nick: Option<Arc<str>>,
+    pub(super) real: Arc<str>,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Request")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum RequestKind {
+    Presence { echo_muc: bool },
+    Iq,
+    Message,
+}
+
 pub(super) struct Command<A: ChunkAllocator> {
     pub(super) origin: LaneId,
     /// One stanza on the origin lane, so the actor can always answer without waiting.
     pub(super) reply: Reservation,
+    /// None only for an undeliverable report.
+    pub(super) request: Option<Request>,
     pub(super) kind: CommandKind<A>,
 }
 
@@ -151,10 +176,24 @@ pub(super) enum OwnerRequest {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum InfoTarget {
     Room,
+    RoomItems,
     Occupant,
 }
 
 impl<A: ChunkAllocator> CommandKind<A> {
+    /// The sender's normalized full JID.
+    pub(super) fn real(&self) -> &str {
+        match self {
+            Self::Join { real, .. }
+            | Self::Presence { real, .. }
+            | Self::Leave { real, .. }
+            | Self::Owner { real, .. }
+            | Self::Groupchat { real, .. }
+            | Self::Info { real, .. }
+            | Self::Undeliverable { real, .. } => real,
+        }
+    }
+
     /// The answer for a room that has no registry entry or is in phase `Absent`.
     /// None when the command needs no answer or creates the room.
     pub(super) fn missing_reply(&self) -> Option<Reply> {
@@ -188,8 +227,10 @@ pub(super) enum Reply {
     Done,
     /// An IQ result with an empty configuration query.
     Configuration,
-    /// A discovery result for the room.
+    /// A `disco#info` result for the room.
     RoomInfo,
+    /// An empty `disco#items` result for the room.
+    RoomItems,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -228,10 +269,12 @@ pub(super) enum Event<A: ChunkAllocator> {
         members: Arc<Vec<Member>>,
     },
     /// To the leaver when `notify_leaver`, and to each of `targets`, which no longer holds the leaver.
+    /// `destroyed` is set when this leave emptied a locked room, which the leaver is told with the destroy form.
     Departed {
         leaver: Occupant,
         status: Option<Arc<str>>,
         notify_leaver: bool,
+        destroyed: bool,
         targets: Targets,
     },
     /// To every visit in `targets`, from its own row in `members`.
@@ -251,6 +294,10 @@ pub(super) enum Event<A: ChunkAllocator> {
 pub(super) struct Output<A: ChunkAllocator> {
     pub(super) origin: LaneId,
     pub(super) reply: Option<Reply>,
+    /// Moved from the command unchanged.
+    pub(super) request: Option<Request>,
+    /// The sender's visit number before the command ran.
+    pub(super) visit: Option<u64>,
     pub(super) event: Option<Event<A>>,
 }
 
@@ -273,7 +320,14 @@ pub(super) trait Render<A: ChunkAllocator>: Send + Sync {
     /// Turns one output into sources: at most one undeclared source per lane, plus, on the joiner's lane,
     /// the joiner's source, which declares `StanzaSource::single_recipient`.
     /// A metered source weighs the stanzas it yields and draws on the outcome's hold.
-    fn sources(&self, output: Output<A>, into: &mut Vec<Sourced<A>>);
+    /// `room` is the room's bare JID.
+    fn sources(
+        &self,
+        room: &Arc<str>,
+        fan_out: &Arc<dyn FanOut<A>>,
+        output: Output<A>,
+        into: &mut Vec<Sourced<A>>,
+    );
 }
 
 struct Ctx<'a, A: ChunkAllocator> {
@@ -292,6 +346,8 @@ impl<A: ChunkAllocator> Ctx<'_, A> {
             output: Output {
                 origin: self.origin,
                 reply: Some(reply),
+                request: None,
+                visit: None,
                 event: None,
             },
         }
@@ -305,6 +361,8 @@ impl<A: ChunkAllocator> Ctx<'_, A> {
             output: Output {
                 origin: self.origin,
                 reply: None,
+                request: None,
+                visit: None,
                 event: None,
             },
         }
@@ -325,6 +383,8 @@ impl<A: ChunkAllocator> Ctx<'_, A> {
             output: Output {
                 origin: self.origin,
                 reply: None,
+                request: None,
+                visit: None,
                 event: Some(event),
             },
         }
@@ -342,11 +402,11 @@ fn bare_jid(full: &str) -> &str {
     full.split_once('/').map_or(full, |(bare, _)| bare)
 }
 
-fn weight(count: usize) -> u32 {
+pub(super) fn weight(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
 
-fn lane_at(index: usize) -> LaneId {
+pub(super) fn lane_at(index: usize) -> LaneId {
     LaneId::new(u16::try_from(index).unwrap_or(u16::MAX))
 }
 
@@ -380,8 +440,10 @@ impl Room {
         let Command {
             origin,
             reply,
+            request,
             kind,
         } = command;
+        let visit = self.visits.get(kind.real()).map(|visit| visit.number);
         let ctx = Ctx {
             origin,
             slot: reply,
@@ -411,6 +473,8 @@ impl Room {
             }
         };
         outcome.occupants = self.visits.len();
+        outcome.output.request = request;
+        outcome.output.visit = visit;
         outcome
     }
 
@@ -614,9 +678,10 @@ impl Room {
         real: &str,
         status: Option<Arc<str>>,
     ) -> Outcome<A> {
+        let destroyed = self.phase == Phase::Locked && self.visits.len() == 1;
         match self.remove_visit(real) {
             Some(leaver) => {
-                let event = self.departed(leaver, status, true);
+                let event = self.departed(leaver, status, true, destroyed);
                 ctx.unmetered(Change::Left, event)
             }
             None => ctx.quiet(),
@@ -636,9 +701,10 @@ impl Room {
         {
             return ctx.quiet();
         }
+        let destroyed = self.phase == Phase::Locked && self.visits.len() == 1;
         match self.remove_visit(real) {
             Some(leaver) => {
-                let event = self.departed(leaver, None, false);
+                let event = self.departed(leaver, None, false, destroyed);
                 ctx.unmetered(Change::Removed, event)
             }
             None => ctx.quiet(),
@@ -650,11 +716,13 @@ impl Room {
         leaver: Occupant,
         status: Option<Arc<str>>,
         notify_leaver: bool,
+        destroyed: bool,
     ) -> Event<A> {
         Event::Departed {
             leaver,
             status,
             notify_leaver,
+            destroyed,
             targets: self.targets.clone(),
         }
     }
@@ -745,6 +813,7 @@ impl Room {
         }
         ctx.answer(match target {
             InfoTarget::Room => Reply::RoomInfo,
+            InfoTarget::RoomItems => Reply::RoomItems,
             InfoTarget::Occupant if self.visits.contains_key(real) => Reply::Unsupported,
             InfoTarget::Occupant => Reply::BadRequest,
         })

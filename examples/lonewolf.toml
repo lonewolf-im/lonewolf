@@ -92,6 +92,7 @@
 # Hosts that are IP literals must set it.
 # domain = "conference.example.com"
 # Limit how many rooms this domain keeps at once. Use a positive integer.
+# Each account, or each remote domain, may create at most a sixteenth of this number, and at least one.
 # max_rooms = 1_024
 # Limit how many people one room holds at once. Use a positive integer.
 # max_occupants_per_room = 256

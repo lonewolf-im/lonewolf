@@ -6,7 +6,9 @@ use futures_util::io::{AsyncWrite, AsyncWriteExt};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, Handle, HandleError};
 use smallvec::SmallVec;
 
-use super::namespace::{ContextView, NamespaceContext, NamespaceCopies, Prefix, Rescope};
+use super::namespace::{
+    ContextView, Mark, NamespaceContext, NamespaceCopies, Prefix, Rescope, Scope,
+};
 use super::storage::{SliceBuilder, StoredSlice};
 use super::{AsyncWriteError, BuildError, MAX_ELEMENT_DEPTH, MAX_ELEMENT_NODES, WriteError, xml};
 
@@ -126,7 +128,7 @@ pub struct ElementRef<'a, R: ArenaRead> {
 struct WriteFrame<'a> {
     element: Element,
     namespace: Option<&'a str>,
-    namespaces: NamespaceContext,
+    mark: Mark<'a>,
     rescope: Option<Rescope<'a>>,
     next_child: usize,
 }
@@ -377,6 +379,16 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         self.handle
     }
 
+    #[cfg(test)]
+    pub(super) fn namespaces(&self) -> NamespaceContext {
+        self.data.namespaces
+    }
+
+    #[cfg(test)]
+    pub(super) fn arena(&self) -> &'a R {
+        self.arena
+    }
+
     pub fn name(&self) -> &'a str {
         self.name
     }
@@ -573,7 +585,7 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
     /// [`WriteError::Output`] if the destination rejects a write. Either error
     /// can leave partial XML in `output`.
     pub fn write_xml(&self, output: &mut impl fmt::Write) -> Result<(), WriteError> {
-        self.write_in(output, None, None, None)
+        self.write_in(output, None, &mut Scope::default(), None)
     }
 
     /// Writes XML without flushing the destination.
@@ -585,7 +597,8 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         &self,
         output: &mut W,
     ) -> Result<(), AsyncWriteError> {
-        self.write_in_async(output, None, None, None).await
+        self.write_in_async(output, None, &mut Scope::default(), None)
+            .await
     }
 
     pub(super) fn size(&self) -> (usize, usize) {
@@ -618,45 +631,44 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         Ok(true)
     }
 
-    pub(super) fn write_in(
+    pub(super) fn write_in<'s>(
         &self,
         output: &mut impl fmt::Write,
-        parent_namespace: Option<&str>,
-        parent_context: Option<ContextView<'_>>,
-        rescope: Option<Rescope<'_>>,
-    ) -> Result<(), WriteError> {
-        let namespaces = ContextView {
-            context: self.data.namespaces,
-            rescope,
-        };
+        parent_namespace: Option<&'s str>,
+        scope: &mut Scope<'s>,
+        rescope: Option<Rescope<'s>>,
+    ) -> Result<(), WriteError>
+    where
+        'a: 's,
+    {
+        let mark = scope.open(
+            ContextView {
+                context: self.data.namespaces,
+                rescope,
+            },
+            self.arena,
+        )?;
         let effective_namespace = rescope.map_or(self.namespace, |rescope| rescope.to);
-        let prefix = namespaces.element_prefix(effective_namespace, self.arena)?;
+        let prefix = scope.element_prefix(effective_namespace);
         output.write_char('<')?;
         prefix.write(output)?;
         output.write_str(self.name)?;
-        namespaces.write(
-            self.arena,
-            output,
-            prefix,
-            effective_namespace,
-            parent_namespace,
-            parent_context,
-        )?;
-        write_attributes(self.data.attributes, namespaces, prefix, self.arena, output)?;
+        scope.write(output, prefix, effective_namespace, parent_namespace)?;
+        write_attributes(self.data.attributes, scope, prefix, self.arena, output)?;
         let children = self.data.children.get(self.arena)?;
         if children.is_empty() {
             output.write_str("/>")?;
+            scope.close(mark);
             return Ok(());
         }
         output.write_char('>')?;
-        let namespace =
-            namespaces.child_default(prefix, effective_namespace, parent_namespace, self.arena)?;
+        let namespace = scope.child_default(prefix, effective_namespace, parent_namespace);
         for child in self.children()? {
             match child? {
                 NodeRef::Element(element) => {
                     let child_rescope =
                         rescope.filter(|rescope| element.namespace() == rescope.from);
-                    element.write_in(output, namespace, Some(namespaces), child_rescope)?
+                    element.write_in(output, namespace, scope, child_rescope)?
                 }
                 NodeRef::Text(text) => xml::escape(output, text, false)?,
             }
@@ -665,6 +677,7 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         prefix.write(output)?;
         output.write_str(self.name)?;
         output.write_char('>')?;
+        scope.close(mark);
         Ok(())
     }
 
@@ -672,18 +685,21 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         &self,
         output: &mut W,
         parent_namespace: Option<&'n str>,
-        parent_context: Option<ContextView<'n>>,
+        scope: &mut Scope<'n>,
         rescope: Option<Rescope<'n>>,
-    ) -> Result<(), AsyncWriteError> {
-        let mut frames = SmallVec::<[WriteFrame<'_>; 8]>::new();
+    ) -> Result<(), AsyncWriteError>
+    where
+        'a: 'n,
+    {
+        let mut frames = SmallVec::<[WriteFrame<'n>; 8]>::new();
         let root = self.handle.resolve(self.arena)?;
-        let (has_children, namespace) =
-            write_start_async(&root, output, parent_namespace, parent_context, rescope).await?;
-        if has_children {
+        if let Some((namespace, mark)) =
+            write_start_async(&root, output, parent_namespace, scope, rescope).await?
+        {
             frames.push(WriteFrame {
                 element: self.handle,
                 namespace,
-                namespaces: root.data.namespaces,
+                mark,
                 rescope,
                 next_child: 0,
             });
@@ -700,22 +716,14 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
                         let child_rescope = frame
                             .rescope
                             .filter(|rescope| view.namespace() == rescope.from);
-                        let (has_children, child_namespace) = write_start_async(
-                            &view,
-                            output,
-                            namespace,
-                            Some(ContextView {
-                                context: frame.namespaces,
-                                rescope: frame.rescope,
-                            }),
-                            child_rescope,
-                        )
-                        .await?;
-                        if has_children {
+                        if let Some((child_namespace, mark)) =
+                            write_start_async(&view, output, namespace, scope, child_rescope)
+                                .await?
+                        {
                             frames.push(WriteFrame {
                                 element: *child,
                                 namespace: child_namespace,
-                                namespaces: view.data.namespaces,
+                                mark,
                                 rescope: child_rescope,
                                 next_child: 0,
                             });
@@ -726,43 +734,42 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
                     }
                 }
             } else {
-                write_end_async(&element, output, frame.rescope).await?;
-                frames.pop();
+                write_end_async(&element, output, frame.rescope, scope).await?;
+                if let Some(frame) = frames.pop() {
+                    scope.close(frame.mark);
+                }
             }
         }
         Ok(())
     }
 }
 
-async fn write_start_async<'a, R: ArenaRead, W: AsyncWrite + Unpin>(
-    element: &ElementRef<'a, R>,
+/// Writes the start tag and returns the open scope, or `None` after closing an empty element.
+async fn write_start_async<'n, R: ArenaRead, W: AsyncWrite + Unpin>(
+    element: &ElementRef<'n, R>,
     output: &mut W,
-    parent_namespace: Option<&'a str>,
-    parent_context: Option<ContextView<'a>>,
-    rescope: Option<Rescope<'a>>,
-) -> Result<(bool, Option<&'a str>), AsyncWriteError> {
-    let namespaces = ContextView {
-        context: element.data.namespaces,
-        rescope,
-    };
+    parent_namespace: Option<&'n str>,
+    scope: &mut Scope<'n>,
+    rescope: Option<Rescope<'n>>,
+) -> Result<Option<(Option<&'n str>, Mark<'n>)>, AsyncWriteError> {
+    let mark = scope.open(
+        ContextView {
+            context: element.data.namespaces,
+            rescope,
+        },
+        element.arena,
+    )?;
     let effective_namespace = rescope.map_or(element.namespace, |rescope| rescope.to);
-    let prefix = namespaces.element_prefix(effective_namespace, element.arena)?;
+    let prefix = scope.element_prefix(effective_namespace);
     output.write_all(b"<").await?;
     prefix.write_async(output).await?;
     output.write_all(element.name.as_bytes()).await?;
-    namespaces
-        .write_async(
-            element.arena,
-            output,
-            prefix,
-            effective_namespace,
-            parent_namespace,
-            parent_context,
-        )
+    scope
+        .write_async(output, prefix, effective_namespace, parent_namespace)
         .await?;
     write_attributes_async(
         element.data.attributes,
-        namespaces,
+        scope,
         prefix,
         element.arena,
         output,
@@ -770,30 +777,25 @@ async fn write_start_async<'a, R: ArenaRead, W: AsyncWrite + Unpin>(
     .await?;
     if element.data.children.get(element.arena)?.is_empty() {
         output.write_all(b"/>").await?;
-        return Ok((false, None));
+        scope.close(mark);
+        return Ok(None);
     }
     output.write_all(b">").await?;
-    let namespace =
-        namespaces.child_default(prefix, effective_namespace, parent_namespace, element.arena)?;
-    Ok((true, namespace))
+    let namespace = scope.child_default(prefix, effective_namespace, parent_namespace);
+    Ok(Some((namespace, mark)))
 }
 
 async fn write_end_async<R: ArenaRead, W: AsyncWrite + Unpin>(
     element: &ElementRef<'_, R>,
     output: &mut W,
     rescope: Option<Rescope<'_>>,
+    scope: &mut Scope<'_>,
 ) -> Result<(), AsyncWriteError> {
     output.write_all(b"</").await?;
-    ContextView {
-        context: element.data.namespaces,
-        rescope,
-    }
-    .element_prefix(
-        rescope.map_or(element.namespace, |rescope| rescope.to),
-        element.arena,
-    )?
-    .write_async(output)
-    .await?;
+    scope
+        .element_prefix(rescope.map_or(element.namespace, |rescope| rescope.to))
+        .write_async(output)
+        .await?;
     output.write_all(element.name.as_bytes()).await?;
     output.write_all(b">").await?;
     Ok(())
@@ -1048,7 +1050,7 @@ pub(super) fn attributes<'a>(
 
 pub(super) fn write_attributes(
     values: StoredSlice<Attribute>,
-    namespaces: ContextView<'_>,
+    scope: &mut Scope<'_>,
     element_prefix: Prefix<'_>,
     arena: &impl ArenaRead,
     output: &mut impl fmt::Write,
@@ -1060,7 +1062,7 @@ pub(super) fn write_attributes(
     for (index, value) in attributes(values, arena)?.enumerate() {
         let value = value?;
         generated = generated.max(index);
-        let prefix = namespaces.attribute_prefix(value.namespace, &mut generated, arena)?;
+        let prefix = scope.attribute_prefix(value.namespace, &mut generated);
         if let Prefix::Generated(index) = prefix {
             write!(output, " xmlns:ns{index}=\"")?;
             xml::escape(output, value.namespace, true)?;
@@ -1078,7 +1080,7 @@ pub(super) fn write_attributes(
 
 pub(super) async fn write_attributes_async<W: AsyncWrite + Unpin>(
     values: StoredSlice<Attribute>,
-    namespaces: ContextView<'_>,
+    scope: &mut Scope<'_>,
     element_prefix: Prefix<'_>,
     arena: &impl ArenaRead,
     output: &mut W,
@@ -1090,7 +1092,7 @@ pub(super) async fn write_attributes_async<W: AsyncWrite + Unpin>(
     for (index, value) in attributes(values, arena)?.enumerate() {
         let value = value?;
         generated = generated.max(index);
-        let prefix = namespaces.attribute_prefix(value.namespace, &mut generated, arena)?;
+        let prefix = scope.attribute_prefix(value.namespace, &mut generated);
         if let Prefix::Generated(index) = prefix {
             output.write_all(b" xmlns:ns").await?;
             xml::number_async(output, index).await?;

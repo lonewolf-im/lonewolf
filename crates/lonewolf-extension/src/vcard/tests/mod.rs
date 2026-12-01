@@ -616,10 +616,10 @@ fn detached_root_attribute_growth_is_rejected_before_mutation() -> TestResult {
                 .await?,
         )?;
         let previous = test.stored("alice@example.com").await?;
-        let declarations = (0..120)
+        let declarations = (0..60)
             .map(|index| format!(" xmlns:p{index}='urn:{index}'"))
             .collect::<String>();
-        let attributes = (0..134)
+        let attributes = (0..194)
             .map(|index| format!(" a{index}='value'"))
             .collect::<String>();
         let parsed = payload(&format!(
@@ -815,10 +815,10 @@ fn rejected_set_errors_carry_no_card_content() -> TestResult {
             StanzaErrorCondition::ResourceConstraint,
         )?);
         test.extension = VCard::default();
-        let declarations = (0..120)
+        let declarations = (0..60)
             .map(|index| format!(" xmlns:p{index}='urn:{index}'"))
             .collect::<String>();
-        let attributes = (0..134)
+        let attributes = (0..194)
             .map(|index| format!(" a{index}='{MARKER}'"))
             .collect::<String>();
         let parsed = payload(&format!(

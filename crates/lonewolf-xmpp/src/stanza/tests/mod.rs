@@ -468,7 +468,7 @@ fn rescope_shared_namespace_bindings_fit_the_source_arena_limit() -> TestResult 
         "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'>",
         "<message from='example.org' to='example.net'"
     ));
-    for index in 0..120 {
+    for index in 0..60 {
         write!(input, " xmlns:n{index}='urn:test:{index}'")?;
     }
     input.push('>');

@@ -31,6 +31,8 @@ use input::{InputLimit, LimitedReader};
 pub const MAX_STREAM_HEADER_BYTES: usize = 16 * 1024;
 /// Includes namespace declarations in the per-element count.
 pub const MAX_ATTRIBUTES_PER_ELEMENT: usize = 256;
+/// Counts the namespace declarations in scope at once, including those on the stream header.
+pub const MAX_NAMESPACE_BINDINGS: usize = 64;
 
 const MAX_RETAINED_BUFFER_BYTES: usize = 65_536;
 const RETAINED_BUFFER_RESERVE_BYTES: usize = 4_096;
@@ -132,6 +134,12 @@ impl ParseError {
     }
 }
 
+fn namespace_resolver() -> NamespaceResolver {
+    let mut resolver = NamespaceResolver::default();
+    resolver.set_max_namespace_bindings(MAX_NAMESPACE_BINDINGS);
+    resolver
+}
+
 pub struct XmppParser<R, A: ChunkAllocator> {
     reader: Reader<LimitedReader<R>>,
     namespaces: NamespaceResolver,
@@ -199,7 +207,7 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
     pub fn new(reader: R, config: ParserConfig, allocator: A) -> Self {
         Self {
             reader: Reader::from_reader(LimitedReader::new(reader, MAX_STREAM_HEADER_BYTES)),
-            namespaces: NamespaceResolver::default(),
+            namespaces: namespace_resolver(),
             config,
             allocator,
             scratch: Vec::new(),
@@ -247,7 +255,7 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
         let mut input = self.reader.into_inner();
         input.reset(MAX_STREAM_HEADER_BYTES);
         self.reader = Reader::from_reader(input);
-        self.namespaces = NamespaceResolver::default();
+        self.namespaces = namespace_resolver();
         self.stream_lang.clear();
         self.stream_space = None;
         self.root_explicit_attributes = false;

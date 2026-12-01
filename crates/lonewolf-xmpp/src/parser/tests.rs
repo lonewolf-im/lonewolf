@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use crate::parser::{
-    MAX_ATTRIBUTES_PER_ELEMENT, MAX_STREAM_HEADER_BYTES, ParseError, Parsed, ParserConfig,
-    StreamEvent, XmppParser, compio_reader, parse_element,
+    MAX_ATTRIBUTES_PER_ELEMENT, MAX_NAMESPACE_BINDINGS, MAX_STREAM_HEADER_BYTES, ParseError,
+    Parsed, ParserConfig, StreamEvent, XmppParser, compio_reader, parse_element,
 };
 use crate::stanza::{
     BuildError, CLIENT_NAMESPACE, COMPONENT_ACCEPT_NAMESPACE, Element, ElementRef,
@@ -1241,6 +1241,52 @@ fn invalid_namespace_declarations_are_not_well_formed_errors() -> TestResult {
             parser.next_event().await?,
             Some(StreamEvent::Stanza(_))
         ));
+        Ok(())
+    })
+}
+
+#[test]
+fn namespace_declarations_in_scope_are_limited_and_fail_like_other_namespace_errors() -> TestResult
+{
+    block_on(async {
+        let header_declarations = 2;
+        let allowed = MAX_NAMESPACE_BINDINGS - header_declarations;
+        let flat = |count: usize| {
+            let declarations: String = (0..count)
+                .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+                .collect();
+            format!("<message{declarations}/>")
+        };
+        let nested = |count: usize| {
+            let opening: String = (0..count)
+                .map(|index| format!("<x xmlns:p{index}='urn:test:{index}'>"))
+                .collect();
+            format!("<message>{opening}{}</message>", "</x>".repeat(count))
+        };
+        for (count, accepted) in [(allowed, true), (allowed + 1, false)] {
+            for xml in [flat(count), nested(count)] {
+                let input = format!("{OPEN}{xml}");
+                let mut parser =
+                    XmppParser::new(input.as_bytes(), config(input.len())?, GlobalChunkAllocator);
+                open(&mut parser).await?;
+                let result = parser.next_event().await;
+                if accepted {
+                    assert!(matches!(result, Ok(Some(StreamEvent::Stanza(_)))));
+                } else {
+                    assert!(
+                        matches!(
+                            result,
+                            Err(ParseError::Xml(quick_xml::Error::Namespace(
+                                quick_xml::name::NamespaceError::TooManyBindings(
+                                    MAX_NAMESPACE_BINDINGS
+                                )
+                            )))
+                        ),
+                        "{count}"
+                    );
+                }
+            }
+        }
         Ok(())
     })
 }
@@ -3933,7 +3979,7 @@ fn copies_of_routed_stanzas_stay_within_their_storage_budget() -> TestResult {
 #[test]
 fn copies_of_rescoped_stanzas_do_not_repeat_stanza_level_declarations_per_child() -> TestResult {
     block_on(async {
-        let declarations: String = (0..100)
+        let declarations: String = (0..60)
             .map(|index| format!(" xmlns:p{index}='urn:test:declaration:{index}'"))
             .collect();
         let mut retained = Vec::new();

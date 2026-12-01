@@ -1411,10 +1411,10 @@ fn vcard_detached_root_attribute_growth_rejects_before_replacement() -> TestResu
         "desk",
         "<vCard xmlns='vcard-temp'><FN>retained</FN></vCard>",
     )?;
-    let declarations = (0..120)
+    let declarations = (0..60)
         .map(|n| format!(" xmlns:p{n}='urn:{n}'"))
         .collect::<String>();
-    let attributes = (0..134)
+    let attributes = (0..194)
         .map(|n| format!(" a{n}='{MARKER}'"))
         .collect::<String>();
     alice.send(&format!("<iq type='set' id='attribute-limit'{declarations}><vCard xmlns='vcard-temp'{attributes}/></iq>"))?;
@@ -1437,10 +1437,10 @@ fn vcard_structural_rejection_has_english_text_without_profile_or_quota_claim() 
         "<vCard xmlns='vcard-temp'><FN>old</FN></vCard>",
     )?;
     let before = own_card(&mut alice, "desk")?;
-    let declarations = (0..120)
+    let declarations = (0..60)
         .map(|index| format!(" xmlns:p{index}='urn:{index}'"))
         .collect::<String>();
-    let attributes = (0..134)
+    let attributes = (0..194)
         .map(|index| format!(" a{index}='{MARKER}'"))
         .collect::<String>();
     alice.send(&format!("<iq type='set' id='structure' xml:lang='es'{declarations}><vCard xmlns='vcard-temp'{attributes}/></iq>"))?;

@@ -1141,7 +1141,7 @@ fn derive_in_place_fits_the_source_arena_limit() -> TestResult {
         "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'>",
         "<message from='example.org' to='example.net'"
     ));
-    for index in 0..120 {
+    for index in 0..50 {
         write!(input, " xmlns:n{index}='urn:test:{index}'")?;
     }
     input.push('>');

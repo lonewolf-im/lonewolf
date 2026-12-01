@@ -25,7 +25,7 @@ pub use incoming::{RejectedStanza, StanzaRejection};
 pub use routed::{CopyError, RoutedStanza};
 
 use element::{Attribute, AttributesBuilder, ElementFrame};
-use namespace::{ContextView, NamespaceContext, NamespaceCopies, Rescope};
+use namespace::{ContextView, NamespaceContext, NamespaceCopies, Rescope, Scope};
 use storage::{SliceBuilder, StoredSlice};
 
 pub const CLIENT_NAMESPACE: &str = "jabber:client";
@@ -1043,28 +1043,32 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         output: &mut impl fmt::Write,
     ) -> Result<(), WriteError> {
         let rescope = self.rescope(namespace);
-        let namespaces = ContextView {
-            context: self.data.namespaces,
-            rescope,
-        };
+        let mut scope = Scope::default();
+        scope.open(
+            ContextView {
+                context: self.data.namespaces,
+                rescope,
+            },
+            self.arena,
+        )?;
         let name = self.kind().as_str();
-        let prefix = namespaces.element_prefix(namespace.as_str(), self.arena)?;
+        let prefix = scope.element_prefix(namespace.as_str());
         output.write_char('<')?;
         prefix.write(output)?;
         output.write_str(name)?;
-        namespaces.write(self.arena, output, prefix, namespace.as_str(), None, None)?;
+        scope.write(output, prefix, namespace.as_str(), None)?;
         self.write_header_attributes(output)?;
-        element::write_attributes(self.data.attributes, namespaces, prefix, self.arena, output)?;
+        element::write_attributes(self.data.attributes, &mut scope, prefix, self.arena, output)?;
         if self.data.children.get(self.arena)?.is_empty() {
             output.write_str("/>")?;
             return Ok(());
         }
         output.write_char('>')?;
-        let namespace = namespaces.child_default(prefix, namespace.as_str(), None, self.arena)?;
+        let namespace = scope.child_default(prefix, namespace.as_str(), None);
         for child in self.children()? {
             let child = child?;
             let child_rescope = rescope.filter(|rescope| child.namespace() == rescope.from);
-            child.write_in(output, namespace, Some(namespaces), child_rescope)?;
+            child.write_in(output, namespace, &mut scope, child_rescope)?;
         }
         output.write_str("</")?;
         prefix.write(output)?;
@@ -1095,22 +1099,26 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         output: &mut W,
     ) -> Result<(), AsyncWriteError> {
         let rescope = self.rescope(namespace);
-        let namespaces = ContextView {
-            context: self.data.namespaces,
-            rescope,
-        };
+        let mut scope = Scope::default();
+        scope.open(
+            ContextView {
+                context: self.data.namespaces,
+                rescope,
+            },
+            self.arena,
+        )?;
         let name = self.kind().as_str();
-        let prefix = namespaces.element_prefix(namespace.as_str(), self.arena)?;
+        let prefix = scope.element_prefix(namespace.as_str());
         output.write_all(b"<").await?;
         prefix.write_async(output).await?;
         output.write_all(name.as_bytes()).await?;
-        namespaces
-            .write_async(self.arena, output, prefix, namespace.as_str(), None, None)
+        scope
+            .write_async(output, prefix, namespace.as_str(), None)
             .await?;
         self.write_header_attributes_async(output).await?;
         element::write_attributes_async(
             self.data.attributes,
-            namespaces,
+            &mut scope,
             prefix,
             self.arena,
             output,
@@ -1121,12 +1129,12 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
             return Ok(());
         }
         output.write_all(b">").await?;
-        let namespace = namespaces.child_default(prefix, namespace.as_str(), None, self.arena)?;
+        let namespace = scope.child_default(prefix, namespace.as_str(), None);
         for child in self.children()? {
             let child = child?;
             let child_rescope = rescope.filter(|rescope| child.namespace() == rescope.from);
             child
-                .write_in_async(output, namespace, Some(namespaces), child_rescope)
+                .write_in_async(output, namespace, &mut scope, child_rescope)
                 .await?;
         }
         output.write_all(b"</").await?;

@@ -19,7 +19,7 @@ use crate::stanza::{
 };
 
 const NONE: usize = usize::MAX;
-const INLINE_ENTRIES: usize = 8;
+const INLINE_ENTRIES: usize = 6;
 const INLINE_DECLARATIONS: usize = 8;
 const INDEX_ENTRIES: usize = 16;
 const LONG_URI_BYTES: usize = 64;
@@ -409,6 +409,15 @@ impl<'a> Core<'a> {
         }
     }
 
+    /// Returns the prefix and URI that a declaration writes.
+    fn declaration(&self, index: usize) -> (&'a str, &'a str) {
+        let entry = &self.entries[index];
+        (
+            entry.prefix,
+            substitute(self.rescope, entry.prefix, entry.uri),
+        )
+    }
+
     fn default_uri(&self) -> Option<&'a str> {
         let index = self.find("");
         (index != NONE).then(|| substitute(self.rescope, "", self.entries[index].uri))
@@ -501,14 +510,11 @@ fn generated_name(index: usize, buffer: &mut [u8; 24]) -> &str {
     std::str::from_utf8(&buffer[..2 + count]).unwrap_or("")
 }
 
-fn default_declaration<'a>(
-    parent: &Core<'a>,
-    core: &Core<'a>,
-    index: usize,
-) -> Option<(&'a str, &'a str)> {
+fn declares_default(parent: &Core<'_>, core: &Core<'_>, index: usize) -> bool {
     let value = substitute(core.rescope, "", core.entries[index].uri);
-    let inherited = parent.default_uri();
-    (!inherited.is_some_and(|inherited| same_uri(inherited, value))).then_some(("", value))
+    !parent
+        .default_uri()
+        .is_some_and(|inherited| same_uri(inherited, value))
 }
 
 /// Holds the first two cores inline, so common stanzas build no vector.
@@ -598,9 +604,9 @@ pub(in crate::stanza) struct Mark<'a> {
     cores: Slot,
     alternate: Slot,
     empty: bool,
-    written: usize,
     head: Option<usize>,
     rescope: Option<Rescope<'a>>,
+    written: u32,
 }
 
 enum Relation {
@@ -618,7 +624,7 @@ pub(in crate::stanza) struct Scope<'a> {
     cores: Cores<'a>,
     current: usize,
     pending: SmallVec<[&'a Binding; INLINE_DECLARATIONS]>,
-    declared: SmallVec<[(&'a str, &'a str); INLINE_DECLARATIONS]>,
+    declared: SmallVec<[Slot; INLINE_DECLARATIONS]>,
     measuring: bool,
     written: usize,
     widest: usize,
@@ -692,7 +698,7 @@ impl<'a> Scope<'a> {
             cores: slot(self.cores.len()),
             alternate: core.alternate,
             empty: core.empty,
-            written: self.written,
+            written: u32::try_from(self.written).unwrap_or(u32::MAX),
             head: core.head,
             rescope: core.rescope,
         };
@@ -729,7 +735,7 @@ impl<'a> Scope<'a> {
         }
         self.cores.truncate(index_of(mark.cores));
         self.current = from;
-        self.written = mark.written;
+        self.written = mark.written as usize;
     }
 
     /// Collects the bindings that the chain adds below a node that an existing core holds, nearest first.
@@ -861,7 +867,7 @@ impl<'a> Scope<'a> {
                     value,
                 )
             }) {
-                self.declared.push((prefix, value));
+                self.declared.push(slot(index));
             }
         }
         if mark.head.is_some() && core.rescope != mark.rescope {
@@ -870,7 +876,7 @@ impl<'a> Scope<'a> {
                 let uri = core.entries[index].uri;
                 let value = substitute(core.rescope, "", uri);
                 if !same_uri(substitute(mark.rescope, "", uri), value) {
-                    self.declared.push(("", value));
+                    self.declared.push(slot(index));
                 }
             }
         }
@@ -885,17 +891,16 @@ impl<'a> Scope<'a> {
             operation();
             if default_pending && default > index {
                 self.declared
-                    .extend(default_declaration(parent, core, default));
+                    .extend(declares_default(parent, core, default).then(|| slot(default)));
                 default_pending = false;
             }
-            let entry = &core.entries[index];
-            if core.find(entry.prefix) == index {
-                self.declared.push((entry.prefix, entry.uri));
+            if core.find(core.entries[index].prefix) == index {
+                self.declared.push(slot(index));
             }
         }
         if default_pending {
             self.declared
-                .extend(default_declaration(parent, core, default));
+                .extend(declares_default(parent, core, default).then(|| slot(default)));
         }
     }
 
@@ -972,7 +977,9 @@ impl<'a> Scope<'a> {
         if self.measuring {
             self.count(self.declared.len());
         }
-        for (prefix, namespace) in &self.declared {
+        let core = &self.cores[self.current];
+        for declared in &self.declared {
+            let (prefix, namespace) = core.declaration(index_of(*declared));
             write_binding(output, prefix, namespace)?;
         }
         if declares_extra(element_prefix, empty, namespace, parent_namespace) {
@@ -1006,7 +1013,7 @@ impl<'a> Scope<'a> {
         if self.measuring {
             self.count(self.declared.len());
         }
-        write_declared_async(output, &self.declared).await?;
+        write_declared_async(output, &self.cores[self.current], &self.declared).await?;
         if declares_extra(element_prefix, empty, namespace, parent_namespace) {
             self.count_declaration();
         }
@@ -1047,9 +1054,11 @@ fn declares_extra(
 
 async fn write_declared_async<W: AsyncWrite + Unpin>(
     output: &mut W,
-    declared: &[(&str, &str)],
+    core: &Core<'_>,
+    declared: &[Slot],
 ) -> Result<(), AsyncWriteError> {
-    for (prefix, namespace) in declared {
+    for declared in declared {
+        let (prefix, namespace) = core.declaration(index_of(*declared));
         output.write_all(b" xmlns").await?;
         if !prefix.is_empty() {
             output.write_all(b":").await?;

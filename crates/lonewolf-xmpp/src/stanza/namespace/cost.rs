@@ -514,9 +514,9 @@ fn writing_small_stanzas_allocates_nothing() -> TestResult {
             },
         ),
         (
-            "eight bindings in scope",
+            "six bindings in scope",
             Small {
-                root_own: 4,
+                root_own: 2,
                 child_declarations: 2,
                 ..plain
             },

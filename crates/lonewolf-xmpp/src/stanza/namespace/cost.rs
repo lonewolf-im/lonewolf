@@ -4,7 +4,7 @@ use std::fmt;
 
 use lonewolf_util::arena::{Arena, ArenaConfig};
 
-use super::scope::{COMPARED_BYTES, OPERATIONS};
+use super::scope::{COMPARED_BYTES, HEAP_STRUCTURES, OPERATIONS};
 use super::*;
 use crate::jid::Jid;
 use crate::stanza::element::ElementFrame;
@@ -38,6 +38,7 @@ struct Work {
     operations: usize,
     compared: usize,
     output: usize,
+    structures: usize,
 }
 
 fn chain(
@@ -249,8 +250,10 @@ fn measure(shape: &Shape) -> TestResult<Work> {
     let view = shape.stanza.resolve(&shape.arena)?;
     OPERATIONS.with(|operations| operations.set(0));
     COMPARED_BYTES.with(|bytes| bytes.set(0));
+    HEAP_STRUCTURES.with(|total| total.set(0));
     let mut counter = Counter(0);
     view.write_xml_as(shape.target, &mut counter)?;
+    let structures = HEAP_STRUCTURES.with(std::cell::Cell::get);
     let mut asynchronous = Vec::new();
     futures_executor::block_on(view.write_xml_async_as(shape.target, &mut asynchronous))?;
     assert_eq!(asynchronous.len(), counter.0);
@@ -258,6 +261,7 @@ fn measure(shape: &Shape) -> TestResult<Work> {
         operations: OPERATIONS.with(std::cell::Cell::get),
         compared: COMPARED_BYTES.with(std::cell::Cell::get),
         output: counter.0,
+        structures,
     })
 }
 
@@ -270,6 +274,7 @@ fn assert_linear(
     for bindings in LIMITS {
         let small = measure(&build(bindings, SMALL)?)?;
         let large = measure(&build(bindings, LARGE)?)?;
+        assert!(small.operations >= SMALL, "{shape}: {small:?}");
         let extra = large.operations - small.operations;
         assert!(
             extra <= (LARGE - SMALL) * per_element,
@@ -343,6 +348,117 @@ fn writing_a_long_uri_does_not_compare_or_hash_it_per_element() -> TestResult {
     }
     for (_, length, bytes) in &compared {
         assert!(*bytes <= 4 * length, "{compared:?}");
+    }
+    Ok(())
+}
+
+fn small_stanza(foreign: bool, empty_context: bool, derive: bool) -> TestResult<Shape> {
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    let source = if derive {
+        StanzaNamespace::Server
+    } else {
+        StanzaNamespace::Client
+    };
+    let mut context = NamespaceContext::default();
+    context.bind("", source.as_str(), &mut arena)?;
+    context.bind("stream", crate::stanza::STREAM_NAMESPACE, &mut arena)?;
+    let mut children = vec![element(
+        &mut arena,
+        "body",
+        source.as_str(),
+        context,
+        &[],
+        Vec::new(),
+    )?];
+    if foreign {
+        let mut inner = context;
+        inner.bind("", "urn:test:foreign", &mut arena)?;
+        children.push(element(
+            &mut arena,
+            "x",
+            "urn:test:foreign",
+            inner,
+            &[],
+            Vec::new(),
+        )?);
+    }
+    if empty_context {
+        children.push(element(
+            &mut arena,
+            "stanza-id",
+            "urn:xmpp:sid:0",
+            NamespaceContext::default(),
+            &[],
+            Vec::new(),
+        )?);
+    }
+    let target = StanzaNamespace::Client;
+    let mut shape = stanza(arena, source, context, children, target)?;
+    if derive {
+        shape.stanza = shape.stanza.rescope_derive_in(target, &mut shape.arena)?;
+    }
+    Ok(shape)
+}
+
+#[test]
+fn writing_small_stanzas_builds_no_heap_backed_scope_structures() -> TestResult {
+    for (foreign, empty_context, derive) in [
+        (false, false, false),
+        (true, false, true),
+        (false, true, false),
+        (true, true, true),
+        (true, true, false),
+    ] {
+        let work = measure(&small_stanza(foreign, empty_context, derive)?)?;
+        assert_eq!(
+            work.structures, 0,
+            "foreign {foreign}, empty {empty_context}, derived {derive}"
+        );
+    }
+    Ok(())
+}
+
+fn same_length_uris(elements: usize, length: usize) -> TestResult<Shape> {
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    let default = format!("urn:long:{}a", "n".repeat(length));
+    let other = format!("urn:long:{}b", "n".repeat(length));
+    let mut context = NamespaceContext::default();
+    context.bind("", CLIENT_NAMESPACE, &mut arena)?;
+    let mut inner = context;
+    inner.bind("", &default, &mut arena)?;
+    inner.bind("p", &other, &mut arena)?;
+    let stored = inner.namespace_of("p", &arena)?.ok_or("missing binding")?;
+    let mut leaves = Vec::new();
+    for _ in 0..elements {
+        let mut frame = ElementFrame::with_namespace("y", stored, &mut arena)?;
+        frame.set_namespaces(inner);
+        leaves.push(frame.finish(&mut arena)?);
+    }
+    let wrapper = element(&mut arena, "x", &default, inner, &[], leaves)?;
+    stanza(
+        arena,
+        StanzaNamespace::Client,
+        context,
+        vec![wrapper],
+        StanzaNamespace::Client,
+    )
+}
+
+#[test]
+fn writing_equal_length_uris_does_not_compare_them_per_element() -> TestResult {
+    let mut compared = Vec::new();
+    for elements in [SMALL, LARGE] {
+        for length in [1000, 100_000] {
+            let shape = same_length_uris(elements, length)?;
+            let work = measure(&shape)?;
+            let mut text = String::new();
+            shape.stanza.resolve(&shape.arena)?.write_xml(&mut text)?;
+            assert_eq!(text.matches("<p:y/>").count(), elements);
+            compared.push((elements, length, work.compared));
+        }
+    }
+    for (_, length, bytes) in &compared {
+        assert!(*bytes <= 16 * length, "{compared:?}");
     }
     Ok(())
 }

@@ -19,16 +19,42 @@ use crate::stanza::{
 };
 
 const NONE: usize = usize::MAX;
-const INLINE_ENTRIES: usize = 8;
+const INLINE_ENTRIES: usize = 5;
+const INLINE_DECLARATIONS: usize = 3;
 const LONG_URI_BYTES: usize = 64;
-const GENERATED_WORDS: usize = 8;
+const GENERATED_WORDS: usize = 2;
 const GENERATED_LIMIT: usize = GENERATED_WORDS * u64::BITS as usize;
+
+type Slot = u32;
+const NO_SLOT: Slot = Slot::MAX;
+
+fn slot(index: usize) -> Slot {
+    if index == NONE {
+        NO_SLOT
+    } else {
+        Slot::try_from(index).unwrap_or(NO_SLOT)
+    }
+}
+
+fn index_of(slot: Slot) -> usize {
+    if slot == NO_SLOT { NONE } else { slot as usize }
+}
 
 #[cfg(test)]
 thread_local! {
     pub(in crate::stanza) static OPERATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(in crate::stanza) static COMPARED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(in crate::stanza) static HEAP_STRUCTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+fn heap_structure() {
+    HEAP_STRUCTURES.with(|total| total.set(total.get() + 1));
+}
+
+#[cfg(not(test))]
+#[inline(always)]
+fn heap_structure() {}
 
 #[cfg(test)]
 fn operation() {
@@ -76,97 +102,118 @@ fn generated_index(prefix: &str) -> Option<usize> {
 struct Entry<'a> {
     prefix: &'a str,
     uri: &'a str,
+    /// The address of the chain node that this entry copies.
+    node: usize,
     /// The previous entry for the same prefix, which this one shadows.
-    shadowed: usize,
-    class: usize,
+    shadowed: Slot,
+    class: Slot,
     /// Neighbours in the list of visible entries with a named prefix and the same URI, newest first.
-    newer: usize,
-    older: usize,
+    newer: Slot,
+    older: Slot,
 }
 
 /// Looks entries up by prefix and by URI once a core outgrows a linear scan.
-#[derive(Default)]
 struct Index<'a> {
-    prefixes: HashMap<&'a str, usize>,
-    classes: HashMap<&'a str, usize>,
+    prefixes: HashMap<&'a str, Slot>,
+    classes: HashMap<&'a str, Slot>,
     /// Remembers the class of each long URI by address, so a lookup does not hash it again.
-    addresses: HashMap<(usize, usize), usize>,
-    newest: Vec<usize>,
+    addresses: HashMap<(usize, usize), Slot>,
+    newest: Vec<Slot>,
 }
 
 impl<'a> Index<'a> {
-    fn class(&mut self, uri: &str, create: Option<&'a str>) -> Option<usize> {
+    fn new() -> Self {
+        heap_structure();
+        Self {
+            prefixes: HashMap::with_capacity(16),
+            classes: HashMap::with_capacity(16),
+            addresses: HashMap::new(),
+            newest: Vec::with_capacity(16),
+        }
+    }
+
+    /// Identifies a URI by content. The key of a lookup must outlive the scope, so a temporary
+    /// string can never be remembered by its address.
+    fn class(&mut self, uri: &'a str, create: bool) -> Option<usize> {
         let long = uri.len() > LONG_URI_BYTES;
         let address = (uri.as_ptr().addr(), uri.len());
         if long && let Some(class) = self.addresses.get(&address) {
-            return Some(*class);
+            return Some(index_of(*class));
         }
         compared(uri.len());
-        let class = match (self.classes.get(uri), create) {
-            (Some(class), _) => Some(*class),
-            (None, Some(stored)) => {
+        let class = match self.classes.get(uri) {
+            Some(class) => Some(index_of(*class)),
+            None if create => {
                 let class = self.newest.len();
-                self.newest.push(NONE);
-                self.classes.insert(stored, class);
+                self.newest.push(NO_SLOT);
+                self.classes.insert(uri, slot(class));
                 Some(class)
             }
-            (None, None) => None,
+            None => None,
         };
         if long && let Some(class) = class {
-            self.addresses.insert(address, class);
+            self.addresses.insert(address, slot(class));
         }
         class
     }
 
     fn link(&mut self, entries: &mut [Entry<'a>], index: usize) {
         let prefix = entries[index].prefix;
-        let shadowed = entries[index].shadowed;
-        self.prefixes.insert(prefix, index);
+        let shadowed = index_of(entries[index].shadowed);
+        let uri = entries[index].uri;
+        self.prefixes.insert(prefix, slot(index));
+        let class = self.class(uri, true).unwrap_or(NONE);
+        entries[index].class = slot(class);
         if prefix.is_empty() {
             return;
         }
         if shadowed != NONE {
             self.unlink(entries, shadowed);
         }
-        let uri = entries[index].uri;
-        let class = self.class(uri, Some(uri)).unwrap_or(NONE);
-        let older = self.newest[class];
-        entries[index].class = class;
-        entries[index].older = older;
-        entries[index].newer = NONE;
+        let older = index_of(self.newest[class]);
+        entries[index].older = slot(older);
+        entries[index].newer = NO_SLOT;
         if older != NONE {
-            entries[older].newer = index;
+            entries[older].newer = slot(index);
         }
-        self.newest[class] = index;
+        self.newest[class] = slot(index);
     }
 
     fn unlink(&mut self, entries: &mut [Entry<'a>], index: usize) {
         let (class, newer, older) = {
             let entry = &entries[index];
-            (entry.class, entry.newer, entry.older)
+            (
+                index_of(entry.class),
+                index_of(entry.newer),
+                index_of(entry.older),
+            )
         };
         if newer == NONE {
-            self.newest[class] = older;
+            self.newest[class] = slot(older);
         } else {
-            entries[newer].older = older;
+            entries[newer].older = slot(older);
         }
         if older != NONE {
-            entries[older].newer = newer;
+            entries[older].newer = slot(newer);
         }
     }
 
     fn relink(&mut self, entries: &mut [Entry<'a>], index: usize) {
         let (class, newer, older) = {
             let entry = &entries[index];
-            (entry.class, entry.newer, entry.older)
+            (
+                index_of(entry.class),
+                index_of(entry.newer),
+                index_of(entry.older),
+            )
         };
         if newer == NONE {
-            self.newest[class] = index;
+            self.newest[class] = slot(index);
         } else {
-            entries[newer].older = index;
+            entries[newer].older = slot(index);
         }
         if older != NONE {
-            entries[older].newer = index;
+            entries[older].newer = slot(index);
         }
     }
 
@@ -174,12 +221,17 @@ impl<'a> Index<'a> {
     fn unlink_newest(&mut self, entries: &mut [Entry<'a>], index: usize) {
         let (prefix, shadowed, class, older) = {
             let entry = &entries[index];
-            (entry.prefix, entry.shadowed, entry.class, entry.older)
+            (
+                entry.prefix,
+                index_of(entry.shadowed),
+                index_of(entry.class),
+                index_of(entry.older),
+            )
         };
         if !prefix.is_empty() {
-            self.newest[class] = older;
+            self.newest[class] = slot(older);
             if older != NONE {
-                entries[older].newer = NONE;
+                entries[older].newer = NO_SLOT;
             }
             if shadowed != NONE {
                 self.relink(entries, shadowed);
@@ -188,48 +240,56 @@ impl<'a> Index<'a> {
         if shadowed == NONE {
             self.prefixes.remove(prefix);
         } else {
-            self.prefixes.insert(prefix, shadowed);
+            self.prefixes.insert(prefix, slot(shadowed));
         }
     }
 }
 
-/// Lets a core that holds the chain of an unrelated context serve later siblings with the same tail.
-#[derive(Default)]
-struct Joins {
-    /// Maps the address of each chain node to its entry.
-    nodes: HashMap<usize, usize>,
-    addresses: Vec<usize>,
-    /// Lists the entries with a named prefix that differ from the enclosing element.
-    differing: Vec<usize>,
-}
+struct Nodes(HashMap<usize, Slot>);
 
 /// The bindings of one chain, pushed oldest first.
-#[derive(Default)]
 struct Core<'a> {
     entries: SmallVec<[Entry<'a>; INLINE_ENTRIES]>,
     index: Option<Box<Index<'a>>>,
     head: Option<usize>,
     rescope: Option<Rescope<'a>>,
     empty: bool,
+    default: Slot,
     generated: [u64; GENERATED_WORDS],
-    /// The core that holds the chain of the latest child that does not extend this one.
-    alternate: Option<usize>,
-    joins: Option<Box<Joins>>,
+    /// The core that held the chain of the latest child that did not extend this one.
+    /// It can point at a core that was dropped since, so every entry into a core resets it.
+    alternate: Slot,
+    /// Records the chain nodes and the entries that differ from the enclosing element, so that a
+    /// later sibling with the same tail can reuse this core.
+    track: bool,
+    nodes: Option<Box<Nodes>>,
+    differing: SmallVec<[Slot; 4]>,
 }
 
 impl<'a> Core<'a> {
-    fn empty() -> Self {
+    fn new(track: bool) -> Self {
         Self {
+            entries: SmallVec::new(),
+            index: None,
+            head: None,
+            rescope: None,
             empty: true,
-            ..Self::default()
+            default: NO_SLOT,
+            generated: [0; GENERATED_WORDS],
+            alternate: NO_SLOT,
+            track,
+            nodes: None,
+            differing: SmallVec::new(),
         }
     }
 
-    fn alternate() -> Self {
-        Self {
-            joins: Some(Box::default()),
-            ..Self::empty()
-        }
+    fn reset(&mut self) {
+        self.truncate(0);
+        self.head = None;
+        self.rescope = None;
+        self.empty = true;
+        self.default = NO_SLOT;
+        self.alternate = NO_SLOT;
     }
 
     fn push(&mut self, prefix: &'a str, uri: &'a str, node: usize, differs: bool) {
@@ -238,31 +298,49 @@ impl<'a> Core<'a> {
         self.entries.push(Entry {
             prefix,
             uri,
-            shadowed,
-            class: NONE,
-            newer: NONE,
-            older: NONE,
+            node,
+            shadowed: slot(shadowed),
+            class: NO_SLOT,
+            newer: NO_SLOT,
+            older: NO_SLOT,
         });
         if let Some(lookup) = &mut self.index {
             lookup.link(&mut self.entries, index);
         } else if self.entries.len() > INLINE_ENTRIES || uri.len() > LONG_URI_BYTES {
-            let mut lookup = Box::<Index<'a>>::default();
+            let mut lookup = Box::new(Index::new());
             for index in 0..self.entries.len() {
                 lookup.link(&mut self.entries, index);
             }
             self.index = Some(lookup);
+        }
+        if prefix.is_empty() {
+            self.default = slot(index);
         }
         if let Some(number) = generated_index(prefix)
             && number < GENERATED_LIMIT
         {
             self.generated[number / 64] |= 1 << (number % 64);
         }
-        if let Some(joins) = &mut self.joins {
-            joins.nodes.insert(node, index);
-            joins.addresses.push(node);
-            if differs && !prefix.is_empty() {
-                joins.differing.push(index);
-            }
+        if self.track {
+            self.track_entry(index, node, differs && !prefix.is_empty());
+        }
+    }
+
+    fn track_entry(&mut self, index: usize, node: usize, differs: bool) {
+        if let Some(nodes) = &mut self.nodes {
+            nodes.0.insert(node, slot(index));
+        } else if self.entries.len() > INLINE_ENTRIES {
+            heap_structure();
+            let nodes = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (entry.node, slot(index)))
+                .collect();
+            self.nodes = Some(Box::new(Nodes(nodes)));
+        }
+        if differs {
+            self.differing.push(slot(index));
         }
     }
 
@@ -271,20 +349,23 @@ impl<'a> Core<'a> {
         if let Some(lookup) = &mut self.index {
             lookup.unlink_newest(&mut self.entries, index);
         }
-        if let Some(joins) = &mut self.joins {
-            if let Some(node) = joins.addresses.pop() {
-                joins.nodes.remove(&node);
+        if self.track {
+            if let Some(nodes) = &mut self.nodes {
+                nodes.0.remove(&self.entries[index].node);
             }
-            if joins.differing.last() == Some(&index) {
-                joins.differing.pop();
+            if self.differing.last() == Some(&slot(index)) {
+                self.differing.pop();
             }
         }
         let Some(entry) = self.entries.pop() else {
             return;
         };
+        if entry.prefix.is_empty() {
+            self.default = entry.shadowed;
+        }
         if let Some(number) = generated_index(entry.prefix)
             && number < GENERATED_LIMIT
-            && entry.shadowed == NONE
+            && entry.shadowed == NO_SLOT
         {
             self.generated[number / 64] &= !(1 << (number % 64));
         }
@@ -297,18 +378,36 @@ impl<'a> Core<'a> {
     }
 
     fn restore(&mut self, mark: &Mark<'a>) {
-        self.truncate(mark.entries);
+        self.truncate(mark.entries as usize);
         self.head = mark.head;
         self.rescope = mark.rescope;
         self.empty = mark.empty;
         self.alternate = mark.alternate;
     }
 
+    /// Finds the entry that holds a chain node.
+    fn find_node(&self, node: usize) -> Option<usize> {
+        operation();
+        match &self.nodes {
+            Some(nodes) => nodes.0.get(&node).map(|entry| index_of(*entry)),
+            None => self.entries.iter().rposition(|entry| {
+                operation();
+                entry.node == node
+            }),
+        }
+    }
+
     fn find(&self, prefix: &str) -> usize {
+        if prefix.is_empty() {
+            return index_of(self.default);
+        }
         match &self.index {
             Some(index) => {
                 operation();
-                index.prefixes.get(prefix).copied().unwrap_or(NONE)
+                index
+                    .prefixes
+                    .get(prefix)
+                    .map_or(NONE, |entry| index_of(*entry))
             }
             None => self
                 .entries
@@ -326,11 +425,32 @@ impl<'a> Core<'a> {
         (index != NONE).then(|| substitute(self.rescope, "", self.entries[index].uri))
     }
 
-    fn named_prefix(&mut self, uri: &str) -> Option<&'a str> {
+    /// Reports whether the default namespace is `namespace`, comparing long URIs by class.
+    fn default_is(&mut self, namespace: &'a str) -> bool {
+        let index = self.find("");
+        if index == NONE {
+            return namespace.is_empty();
+        }
+        let uri = self.entries[index].uri;
+        let value = substitute(self.rescope, "", uri);
+        if !std::ptr::eq(value, uri) || uri.len() <= LONG_URI_BYTES || namespace.len() != uri.len()
+        {
+            return same_uri(value, namespace);
+        }
+        let class = index_of(self.entries[index].class);
+        match &mut self.index {
+            Some(lookup) => {
+                std::ptr::eq(uri, namespace) || lookup.class(namespace, false) == Some(class)
+            }
+            None => same_uri(uri, namespace),
+        }
+    }
+
+    fn named_prefix(&mut self, uri: &'a str) -> Option<&'a str> {
         operation();
         let index = if let Some(lookup) = &mut self.index {
-            let class = lookup.class(uri, None)?;
-            lookup.newest[class]
+            let class = lookup.class(uri, false)?;
+            index_of(lookup.newest[class])
         } else {
             (0..self.entries.len()).rev().find(|index| {
                 operation();
@@ -355,7 +475,8 @@ impl<'a> Core<'a> {
             }
             index = (word + 1) * 64;
         }
-        while self.find(&format!("ns{index}")) != NONE {
+        let mut name = [0; 24];
+        while self.find(generated_name(index, &mut name)) != NONE {
             index += 1;
         }
         index
@@ -363,13 +484,32 @@ impl<'a> Core<'a> {
 
     /// Finds the entry that the enclosing element resolves for the prefix of `index`.
     fn inherited(&self, index: usize, enclosing: usize) -> Option<usize> {
-        let mut parent = self.entries[index].shadowed;
+        let mut parent = index_of(self.entries[index].shadowed);
         while parent != NONE && parent >= enclosing {
             operation();
-            parent = self.entries[parent].shadowed;
+            parent = index_of(self.entries[parent].shadowed);
         }
         (parent != NONE).then_some(parent)
     }
+}
+
+fn generated_name(index: usize, buffer: &mut [u8; 24]) -> &str {
+    let mut digits = [0; 20];
+    let mut count = 0;
+    let mut rest = index;
+    loop {
+        digits[count] = b'0' + (rest % 10) as u8;
+        count += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    buffer[..2].copy_from_slice(b"ns");
+    for position in 0..count {
+        buffer[2 + position] = digits[count - 1 - position];
+    }
+    std::str::from_utf8(&buffer[..2 + count]).unwrap_or("")
 }
 
 fn default_declaration<'a>(
@@ -382,46 +522,63 @@ fn default_declaration<'a>(
     (!inherited.is_some_and(|inherited| same_uri(inherited, value))).then_some(("", value))
 }
 
-/// Holds the first core inline, so the common case builds no vector.
+/// Holds the first two cores inline, so common stanzas build no vector.
 struct Cores<'a> {
-    first: Core<'a>,
+    inline: [Core<'a>; 2],
     rest: Vec<Core<'a>>,
+    len: usize,
 }
 
 impl<'a> Cores<'a> {
     fn new() -> Self {
         Self {
-            first: Core::empty(),
+            inline: [Core::new(false), Core::new(true)],
             rest: Vec::new(),
+            len: 1,
         }
     }
 
     fn len(&self) -> usize {
-        1 + self.rest.len()
+        self.len
     }
 
     fn get(&self, index: usize) -> Option<&Core<'a>> {
-        match index {
-            0 => Some(&self.first),
-            _ => self.rest.get(index - 1),
-        }
+        (index < self.len).then(|| &self[index])
     }
 
-    fn push(&mut self, core: Core<'a>) {
-        self.rest.push(core);
+    /// Prepares a core that holds the chain of a context that does not extend its parent's.
+    fn push_alternate(&mut self) -> usize {
+        let index = self.len;
+        if index == 1 {
+            self.inline[1].reset();
+        } else {
+            if self.rest.capacity() == 0 {
+                heap_structure();
+            }
+            if let Some(core) = self.rest.get_mut(index - 2) {
+                core.reset();
+            } else {
+                self.rest.push(Core::new(true));
+            }
+        }
+        self.len += 1;
+        index
     }
 
     fn truncate(&mut self, length: usize) {
-        self.rest.truncate(length.saturating_sub(1));
+        self.len = self.len.min(length);
     }
 
     /// Borrows a core and a later one together.
     fn pair(&mut self, lower: usize, upper: usize) -> (&Core<'a>, &mut Core<'a>) {
-        if lower == 0 {
-            (&self.first, &mut self.rest[upper - 1])
+        if upper == 1 {
+            let [first, second] = &mut self.inline;
+            (&*first, second)
+        } else if lower < 2 {
+            (&self.inline[lower], &mut self.rest[upper - 2])
         } else {
-            let (before, after) = self.rest.split_at_mut(upper - 1);
-            (&before[lower - 1], &mut after[0])
+            let (before, after) = self.rest.split_at_mut(upper - 2);
+            (&before[lower - 2], &mut after[0])
         }
     }
 }
@@ -430,36 +587,38 @@ impl<'a> std::ops::Index<usize> for Cores<'a> {
     type Output = Core<'a>;
 
     fn index(&self, index: usize) -> &Core<'a> {
-        match index {
-            0 => &self.first,
-            _ => &self.rest[index - 1],
+        if index < 2 {
+            &self.inline[index]
+        } else {
+            &self.rest[index - 2]
         }
     }
 }
 
 impl std::ops::IndexMut<usize> for Cores<'_> {
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
-        match index {
-            0 => &mut self.first,
-            _ => &mut self.rest[index - 1],
+        if index < 2 {
+            &mut self.inline[index]
+        } else {
+            &mut self.rest[index - 2]
         }
     }
 }
 
 pub(in crate::stanza) struct Mark<'a> {
-    from: usize,
-    target: usize,
-    entries: usize,
+    from: Slot,
+    target: Slot,
+    entries: Slot,
+    cores: Slot,
+    alternate: Slot,
+    empty: bool,
     head: Option<usize>,
     rescope: Option<Rescope<'a>>,
-    empty: bool,
-    alternate: Option<usize>,
-    cores: usize,
 }
 
 enum Relation {
     Extends,
-    Alternate(usize),
+    Alternate { target: usize, position: usize },
     Unrelated,
 }
 
@@ -471,8 +630,8 @@ enum Relation {
 pub(in crate::stanza) struct Scope<'a> {
     cores: Cores<'a>,
     current: usize,
-    pending: SmallVec<[&'a Binding; INLINE_ENTRIES]>,
-    declared: SmallVec<[(&'a str, &'a str); INLINE_ENTRIES]>,
+    pending: SmallVec<[&'a Binding; INLINE_DECLARATIONS]>,
+    declared: SmallVec<[(&'a str, &'a str); INLINE_DECLARATIONS]>,
 }
 
 impl Default for Scope<'_> {
@@ -500,14 +659,14 @@ impl<'a> Scope<'a> {
         let from = self.current;
         let core = &self.cores[from];
         let mut mark = Mark {
-            from,
-            target: from,
-            entries: core.entries.len(),
+            from: slot(from),
+            target: slot(from),
+            entries: slot(core.entries.len()),
+            cores: slot(self.cores.len()),
+            alternate: core.alternate,
+            empty: core.empty,
             head: core.head,
             rescope: core.rescope,
-            empty: core.empty,
-            alternate: core.alternate,
-            cores: self.cores.len(),
         };
         self.declared.clear();
         let head = view
@@ -525,8 +684,9 @@ impl<'a> Scope<'a> {
         }
         match self.collect_added(view, arena)? {
             Relation::Extends => self.extend(&mark, head, view.rescope, arena)?,
-            Relation::Alternate(position) => {
-                self.reuse_alternate(&mut mark, position, head, view, arena)?;
+            Relation::Alternate { target, position } => {
+                self.cores[target].truncate(position + 1);
+                self.enter(&mut mark, target, head, view, arena)?;
             }
             Relation::Unrelated => self.start_alternate(&mut mark, head, view, arena)?,
         }
@@ -535,11 +695,12 @@ impl<'a> Scope<'a> {
 
     /// Restores the scope that was current before the matching `open`.
     pub(in crate::stanza) fn close(&mut self, mark: Mark<'a>) {
+        let from = index_of(mark.from);
         if mark.target == mark.from {
-            self.cores[mark.from].restore(&mark);
+            self.cores[from].restore(&mark);
         }
-        self.cores.truncate(mark.cores);
-        self.current = mark.from;
+        self.cores.truncate(index_of(mark.cores));
+        self.current = from;
     }
 
     /// Collects the bindings that the chain adds below a node that an existing core holds, nearest first.
@@ -550,10 +711,8 @@ impl<'a> Scope<'a> {
     ) -> Result<Relation, HandleError> {
         self.pending.clear();
         let core = &self.cores[self.current];
-        let joins = core
-            .alternate
-            .and_then(|index| self.cores.get(index))
-            .and_then(|alternate| alternate.joins.as_deref());
+        let alternate = index_of(core.alternate);
+        let alternate = self.cores.get(alternate).filter(|core| core.track);
         let mut relation = if core.head.is_none() {
             Relation::Extends
         } else {
@@ -568,8 +727,11 @@ impl<'a> Scope<'a> {
                 relation = Relation::Extends;
                 break;
             }
-            if let Some(position) = joins.and_then(|joins| joins.nodes.get(&node)) {
-                relation = Relation::Alternate(*position);
+            if let Some(position) = alternate.and_then(|core| core.find_node(node)) {
+                relation = Relation::Alternate {
+                    target: index_of(core.alternate),
+                    position,
+                };
                 break;
             }
             self.pending.push(binding);
@@ -585,11 +747,11 @@ impl<'a> Scope<'a> {
         rescope: Option<Rescope<'a>>,
         arena: &'a impl ArenaRead,
     ) -> Result<(), HandleError> {
-        let core = &mut self.cores[mark.from];
+        let core = &mut self.cores[index_of(mark.from)];
         core.rescope = rescope;
         core.head = head;
         core.empty = head.is_none();
-        core.alternate = None;
+        core.alternate = NO_SLOT;
         for binding in self.pending.iter().rev() {
             let node = std::ptr::from_ref(*binding).addr();
             core.push(
@@ -603,21 +765,6 @@ impl<'a> Scope<'a> {
         Ok(())
     }
 
-    fn reuse_alternate(
-        &mut self,
-        mark: &mut Mark<'a>,
-        position: usize,
-        head: Option<usize>,
-        view: ContextView<'a>,
-        arena: &'a impl ArenaRead,
-    ) -> Result<(), HandleError> {
-        let Some(target) = self.cores[mark.from].alternate else {
-            return Ok(());
-        };
-        self.cores[target].truncate(position + 1);
-        self.enter(mark, target, head, view, arena)
-    }
-
     fn start_alternate(
         &mut self,
         mark: &mut Mark<'a>,
@@ -625,17 +772,15 @@ impl<'a> Scope<'a> {
         view: ContextView<'a>,
         arena: &'a impl ArenaRead,
     ) -> Result<(), HandleError> {
-        let kept = self.cores[mark.from].alternate.filter(|_| head.is_some());
-        let target = if let Some(target) = kept {
-            self.cores[target].truncate(0);
-            target
+        let from = index_of(mark.from);
+        let kept = index_of(self.cores[from].alternate);
+        let target = if self.cores.get(kept).is_some_and(|core| core.track) {
+            self.cores[kept].truncate(0);
+            kept
         } else {
-            self.cores.push(Core::alternate());
-            let target = self.cores.len() - 1;
-            if head.is_some() {
-                self.cores[mark.from].alternate = Some(target);
-                mark.cores = self.cores.len();
-            }
+            let target = self.cores.push_alternate();
+            self.cores[from].alternate = slot(target);
+            mark.cores = slot(self.cores.len());
             target
         };
         self.enter(mark, target, head, view, arena)
@@ -649,8 +794,8 @@ impl<'a> Scope<'a> {
         view: ContextView<'a>,
         arena: &'a impl ArenaRead,
     ) -> Result<(), HandleError> {
-        let (parent, core) = self.cores.pair(mark.from, target);
-        core.alternate = None;
+        let (parent, core) = self.cores.pair(index_of(mark.from), target);
+        core.alternate = NO_SLOT;
         core.rescope = view.rescope;
         core.head = head;
         core.empty = head.is_none();
@@ -662,24 +807,25 @@ impl<'a> Scope<'a> {
             let differs = inherited == NONE || !same_uri(parent.entries[inherited].uri, uri);
             core.push(prefix, uri, node, differs);
         }
-        mark.target = target;
+        mark.target = slot(target);
         self.current = target;
         self.declare_unrelated(mark);
         Ok(())
     }
 
     fn declare_added(&mut self, mark: &Mark<'a>) {
-        let core = &self.cores[mark.from];
+        let core = &self.cores[index_of(mark.from)];
+        let enclosing = mark.entries as usize;
         let added = self.pending.len();
         for position in 0..added {
-            let index = mark.entries + added - 1 - position;
+            let index = enclosing + added - 1 - position;
             let (prefix, uri) = (core.entries[index].prefix, core.entries[index].uri);
             operation();
             if core.find(prefix) != index {
                 continue;
             }
             let value = substitute(core.rescope, prefix, uri);
-            let inherited = core.inherited(index, mark.entries);
+            let inherited = core.inherited(index, enclosing);
             if !inherited.is_some_and(|parent| {
                 same_uri(
                     substitute(mark.rescope, prefix, core.entries[parent].uri),
@@ -691,7 +837,7 @@ impl<'a> Scope<'a> {
         }
         if mark.head.is_some() && core.rescope != mark.rescope {
             let index = core.find("");
-            if index != NONE && index < mark.entries {
+            if index != NONE && index < enclosing {
                 let uri = core.entries[index].uri;
                 let value = substitute(core.rescope, "", uri);
                 if !same_uri(substitute(mark.rescope, "", uri), value) {
@@ -702,23 +848,19 @@ impl<'a> Scope<'a> {
     }
 
     fn declare_unrelated(&mut self, mark: &Mark<'a>) {
-        let parent = &self.cores[mark.from];
-        let core = &self.cores[mark.target];
+        let parent = &self.cores[index_of(mark.from)];
+        let core = &self.cores[index_of(mark.target)];
         let default = core.find("");
         let mut default_pending = default != NONE;
-        let differing = core
-            .joins
-            .as_deref()
-            .map_or(&[][..], |joins| &joins.differing);
-        for index in differing.iter().rev() {
+        for index in core.differing.iter().rev().map(|index| index_of(*index)) {
             operation();
-            if default_pending && default > *index {
+            if default_pending && default > index {
                 self.declared
                     .extend(default_declaration(parent, core, default));
                 default_pending = false;
             }
-            let entry = &core.entries[*index];
-            if core.find(entry.prefix) == *index {
+            let entry = &core.entries[index];
+            if core.find(entry.prefix) == index {
                 self.declared.push((entry.prefix, entry.uri));
             }
         }
@@ -728,7 +870,11 @@ impl<'a> Scope<'a> {
         }
     }
 
-    pub(in crate::stanza) fn element_prefix(&mut self, namespace: &str) -> Prefix<'a> {
+    pub(in crate::stanza) fn rescope(&self) -> Option<Rescope<'a>> {
+        self.cores[self.current].rescope
+    }
+
+    pub(in crate::stanza) fn element_prefix(&mut self, namespace: &'a str) -> Prefix<'a> {
         let core = &mut self.cores[self.current];
         if namespace == XML_NAMESPACE {
             return Prefix::Named("xml");
@@ -740,7 +886,7 @@ impl<'a> Scope<'a> {
                 Prefix::Default
             };
         }
-        if same_uri(core.default_uri().unwrap_or(""), namespace) {
+        if core.default_is(namespace) {
             return Prefix::Default;
         }
         match core.named_prefix(namespace) {
@@ -751,7 +897,7 @@ impl<'a> Scope<'a> {
 
     pub(in crate::stanza) fn attribute_prefix(
         &mut self,
-        namespace: &str,
+        namespace: &'a str,
         index: &mut usize,
     ) -> Prefix<'a> {
         let core = &mut self.cores[self.current];

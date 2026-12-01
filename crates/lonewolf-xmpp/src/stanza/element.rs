@@ -128,8 +128,8 @@ pub struct ElementRef<'a, R: ArenaRead> {
 struct WriteFrame<'a> {
     element: Element,
     namespace: Option<&'a str>,
+    prefix: Prefix<'a>,
     mark: Mark<'a>,
-    rescope: Option<Rescope<'a>>,
     next_child: usize,
 }
 
@@ -691,16 +691,16 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
     where
         'a: 'n,
     {
-        let mut frames = SmallVec::<[WriteFrame<'n>; 8]>::new();
+        let mut frames = SmallVec::<[WriteFrame<'n>; 5]>::new();
         let root = self.handle.resolve(self.arena)?;
-        if let Some((namespace, mark)) =
+        if let Some((namespace, prefix, mark)) =
             write_start_async(&root, output, parent_namespace, scope, rescope).await?
         {
             frames.push(WriteFrame {
                 element: self.handle,
                 namespace,
+                prefix,
                 mark,
-                rescope,
                 next_child: 0,
             });
         }
@@ -713,18 +713,18 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
                 match child {
                     Node::Element(child) => {
                         let view = child.resolve(self.arena)?;
-                        let child_rescope = frame
-                            .rescope
+                        let child_rescope = scope
+                            .rescope()
                             .filter(|rescope| view.namespace() == rescope.from);
-                        if let Some((child_namespace, mark)) =
+                        if let Some((child_namespace, prefix, mark)) =
                             write_start_async(&view, output, namespace, scope, child_rescope)
                                 .await?
                         {
                             frames.push(WriteFrame {
                                 element: *child,
                                 namespace: child_namespace,
+                                prefix,
                                 mark,
-                                rescope: child_rescope,
                                 next_child: 0,
                             });
                         }
@@ -734,7 +734,7 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
                     }
                 }
             } else {
-                write_end_async(&element, output, frame.rescope, scope).await?;
+                write_end_async(&element, output, frame.prefix).await?;
                 if let Some(frame) = frames.pop() {
                     scope.close(frame.mark);
                 }
@@ -751,7 +751,7 @@ async fn write_start_async<'n, R: ArenaRead, W: AsyncWrite + Unpin>(
     parent_namespace: Option<&'n str>,
     scope: &mut Scope<'n>,
     rescope: Option<Rescope<'n>>,
-) -> Result<Option<(Option<&'n str>, Mark<'n>)>, AsyncWriteError> {
+) -> Result<Option<(Option<&'n str>, Prefix<'n>, Mark<'n>)>, AsyncWriteError> {
     let mark = scope.open(
         ContextView {
             context: element.data.namespaces,
@@ -782,20 +782,16 @@ async fn write_start_async<'n, R: ArenaRead, W: AsyncWrite + Unpin>(
     }
     output.write_all(b">").await?;
     let namespace = scope.child_default(prefix, effective_namespace, parent_namespace);
-    Ok(Some((namespace, mark)))
+    Ok(Some((namespace, prefix, mark)))
 }
 
 async fn write_end_async<R: ArenaRead, W: AsyncWrite + Unpin>(
     element: &ElementRef<'_, R>,
     output: &mut W,
-    rescope: Option<Rescope<'_>>,
-    scope: &mut Scope<'_>,
+    prefix: Prefix<'_>,
 ) -> Result<(), AsyncWriteError> {
     output.write_all(b"</").await?;
-    scope
-        .element_prefix(rescope.map_or(element.namespace, |rescope| rescope.to))
-        .write_async(output)
-        .await?;
+    prefix.write_async(output).await?;
     output.write_all(element.name.as_bytes()).await?;
     output.write_all(b">").await?;
     Ok(())
@@ -1048,11 +1044,11 @@ pub(super) fn attributes<'a>(
         .map(move |attribute| attribute.resolve(arena)))
 }
 
-pub(super) fn write_attributes(
+pub(super) fn write_attributes<'a>(
     values: StoredSlice<Attribute>,
-    scope: &mut Scope<'_>,
+    scope: &mut Scope<'a>,
     element_prefix: Prefix<'_>,
-    arena: &impl ArenaRead,
+    arena: &'a impl ArenaRead,
     output: &mut impl fmt::Write,
 ) -> Result<(), WriteError> {
     let mut generated = match element_prefix {
@@ -1078,11 +1074,11 @@ pub(super) fn write_attributes(
     Ok(())
 }
 
-pub(super) async fn write_attributes_async<W: AsyncWrite + Unpin>(
+pub(super) async fn write_attributes_async<'a, W: AsyncWrite + Unpin>(
     values: StoredSlice<Attribute>,
-    scope: &mut Scope<'_>,
+    scope: &mut Scope<'a>,
     element_prefix: Prefix<'_>,
-    arena: &impl ArenaRead,
+    arena: &'a impl ArenaRead,
     output: &mut W,
 ) -> Result<(), AsyncWriteError> {
     let mut generated = match element_prefix {

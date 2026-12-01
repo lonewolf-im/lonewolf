@@ -214,3 +214,43 @@ fn scoped_declarations_match_the_reference_for_random_context_trees() -> TestRes
     assert!(visited > 2000, "{visited}");
     Ok(())
 }
+
+#[test]
+fn generated_prefixes_match_the_reference_across_occupancy_word_boundaries() -> TestResult {
+    let namespaces: Vec<String> = (0..300)
+        .map(|index| format!("urn:unbound:{index}"))
+        .collect();
+    for occupied in [
+        (0..64).collect::<Vec<_>>(),
+        (0..65).collect(),
+        (0..128).collect(),
+        (0..300).collect(),
+        (60..70).chain(126..131).chain(250..260).collect(),
+        (0..520).step_by(3).collect(),
+    ] {
+        let mut arena = Arena::try_new(ArenaConfig::default())?;
+        let mut context = NamespaceContext::default();
+        context.bind("", CLIENT_NAMESPACE, &mut arena)?;
+        for number in &occupied {
+            context.bind(&format!("ns{number}"), "urn:occupied", &mut arena)?;
+        }
+        let view = ContextView {
+            context,
+            rescope: None,
+        };
+        let mut scope = Scope::default();
+        scope.open(view, &arena)?;
+        assert_eq!(
+            describe(scope.element_prefix("urn:unbound")),
+            describe(view.element_prefix("urn:unbound", &arena)?)
+        );
+        let (mut old, mut new) = (0, 0);
+        for namespace in &namespaces {
+            let expected = view.attribute_prefix(namespace, &mut old, &arena)?;
+            let actual = scope.attribute_prefix(namespace, &mut new);
+            assert_eq!(describe(actual), describe(expected), "{occupied:?}");
+            assert_eq!(new, old);
+        }
+    }
+    Ok(())
+}

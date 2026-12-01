@@ -2731,7 +2731,7 @@ async fn sized(room: &str, to: &str, recipient: u64, ids: &[&str]) -> TestResult
 
 async fn unit(room: &str) -> TestResult<usize> {
     let stanza = sized_message(room, ALICE, "h00").await?;
-    crate::xml_stream::serialized_len(&stanza).ok_or("unmeasurable".into())
+    Ok(measure(&stanza))
 }
 
 fn bytes_sample(bytes: usize) -> String {
@@ -2813,8 +2813,8 @@ fn lane_byte_cap_refuses_a_newcomer_and_evicts_an_over_quota_owner() -> TestResu
             let clock = FrozenClock::start();
             let limits = if evict {
                 Limits {
-                    per_owner: 1,
                     lane_bytes: unit * 7 / 2,
+                    owner_bytes: unit * 3 / 2,
                     ..Limits::PRODUCTION
                 }
             } else {
@@ -3047,6 +3047,248 @@ fn eviction_prefers_the_entry_that_made_no_progress() -> TestResult {
         assert_eq!(fixture.reports(), [overflow_report(ALICE, 2)]);
         assert_eq!(fixture.froms(), ["room@r2.localhost/nick"]);
         fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+async fn big_message(room: &str, to: &str, id: &str) -> TestResult<RoutedStanza<A>> {
+    parsed(&format!(
+        "<message type='groupchat' id='{id}' from='room@{room}/nick' to='{to}'><body>{}</body></message>",
+        "x".repeat(3800)
+    ))
+    .await
+}
+
+async fn park_sized(fixture: &Fixture, room: usize, user: &str) -> TestResult {
+    let to = format!("{user}@localhost/desk");
+    let source = sized(ROOMS[room], &to, 1, &["p00"]).await?;
+    submit(&fixture.fan_out_for(ROOMS[room])?, source);
+    Ok(())
+}
+
+#[test]
+fn a_stalled_owner_loses_entries_before_another_owner_is_given_up() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let unit = unit(ROOMS[0]).await?;
+        let limits = Limits {
+            lane_bytes: unit * 9 / 2,
+            owner_bytes: unit * 2,
+            ..Limits::PRODUCTION
+        };
+        let mut fixture = Fixture::assemble(Setup::new(1).rooms(&ROOMS).limits(limits))?;
+        let fan_out = fixture.fan_out_for(ROOMS[0])?;
+        let alice = full_recipient(&fixture, &fan_out, "alice").await?;
+        let bobby = full_recipient(&fixture, &fan_out, "bobby").await?;
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        park_sized(&fixture, 0, "alice").await?;
+        for room in 0..3 {
+            park_sized(&fixture, room, "bobby").await?;
+        }
+        settle(&mut consumers).await;
+        fixture.sample(&bytes_sample(4 * unit))?;
+        assert!(fixture.reports().is_empty());
+        let more = sized(ROOMS[0], "alice@localhost/desk", 1, &["q00"]).await?;
+        submit(&fan_out, more);
+        settle(&mut consumers).await;
+        assert_eq!(
+            fixture.reports(),
+            [overflow_report("bobby@localhost/desk", 1)]
+        );
+        assert_eq!(fixture.froms(), ["room@r1.localhost/nick"]);
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"quota\"} 1")?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 0")?;
+        fixture.sample(&bytes_sample(4 * unit))?;
+        let _ = (alice.take_queued(), bobby.take_queued());
+        step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+        assert_eq!(delivered(&alice)?, ["p00", "q00"]);
+        assert_eq!(delivered(&bobby)?, ["p00", "p00"]);
+        fixture.sample(&bytes_sample(0))?;
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn an_entry_given_up_at_the_lane_byte_cap_reports_once() -> TestResult {
+    run(async {
+        for held in [false, true] {
+            let clock = FrozenClock::start();
+            let unit = unit(ROOMS[0]).await?;
+            let limits = Limits {
+                lane_bytes: unit * 7 / 2,
+                owner_bytes: unit * 2,
+                ..Limits::PRODUCTION
+            };
+            let mut fixture = Fixture::assemble(Setup::new(1).rooms(&ROOMS).limits(limits))?;
+            let fan_out = fixture.fan_out_for(ROOMS[0])?;
+            let mut sessions = Vec::new();
+            for user in ["alice", "bobby", "carol"] {
+                sessions.push(full_recipient(&fixture, &fan_out, user).await?);
+            }
+            let mut consumers = fixture.consumers();
+            settle(&mut consumers).await;
+            for user in ["alice", "bobby", "carol"] {
+                park_sized(&fixture, 0, user).await?;
+            }
+            settle(&mut consumers).await;
+            fixture.sample(&bytes_sample(3 * unit))?;
+            let to = "alice@localhost/desk";
+            let source = sized(ROOMS[0], to, 1, &["q00", "q01"]).await?;
+            if held {
+                let watch = declared(&fan_out, source).await;
+                settle(&mut consumers).await;
+                assert!(watch.dropped());
+            } else {
+                submit(&fan_out, source);
+                settle(&mut consumers).await;
+            }
+            assert_eq!(fixture.reports(), [overflow_report(to, 1)]);
+            fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 1")?;
+            fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 2")?;
+            fixture.sample(&bytes_sample(2 * unit))?;
+            submit(&fan_out, sized(ROOMS[0], to, 1, &["late"]).await?);
+            settle(&mut consumers).await;
+            assert!(fixture.reports().is_empty());
+            for session in &sessions {
+                let _ = session.take_queued();
+            }
+            step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+            assert!(delivered(&sessions[0])?.is_empty());
+            assert_eq!(delivered(&sessions[1])?, ["p00"]);
+            fixture.sample(&bytes_sample(0))?;
+            fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 0")?;
+            fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+            assert!(fixture.reports().is_empty());
+            fixture.router.shutdown().await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_newcomer_is_refused_without_evicting_when_evicting_cannot_make_room() -> TestResult {
+    run(async {
+        let _clock = FrozenClock::start();
+        let unit = unit(ROOMS[0]).await?;
+        let big = measure(&big_message(ROOMS[0], ALICE, "b00").await?);
+        assert!(big > unit && big <= unit * 5 / 2);
+        let limits = Limits {
+            lane_bytes: 4 * unit + (big - unit) / 2,
+            owner_bytes: unit * 5 / 2,
+            ..Limits::PRODUCTION
+        };
+        let mut fixture = Fixture::assemble(Setup::new(1).rooms(&ROOMS).limits(limits))?;
+        let fan_out = fixture.fan_out_for(ROOMS[0])?;
+        let mut sessions = Vec::new();
+        for user in ["alice", "bobby", "dave"] {
+            sessions.push(full_recipient(&fixture, &fan_out, user).await?);
+        }
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        park_sized(&fixture, 0, "alice").await?;
+        for room in 0..3 {
+            park_sized(&fixture, room, "bobby").await?;
+        }
+        settle(&mut consumers).await;
+        fixture.sample(&bytes_sample(4 * unit))?;
+        let stanza = big_message(ROOMS[0], "dave@localhost/desk", "d00").await?;
+        submit(&fan_out, items(vec![(stanza, 1)]).await);
+        settle(&mut consumers).await;
+        assert_eq!(
+            fixture.reports(),
+            [overflow_report("dave@localhost/desk", 1)]
+        );
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 1")?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"quota\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 4")?;
+        fixture.sample(&bytes_sample(4 * unit))?;
+        drop(sessions);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_shared_arena_stanza_is_charged_for_the_arena() -> TestResult {
+    use lonewolf_xmpp::stanza::{Element, MessageType, Stanza, StanzaNamespace, StanzaType};
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    let mut stanzas = Vec::new();
+    for index in 0..40 {
+        let note = Element::builder_in("note", "urn:lonewolf:test:notes", &mut arena)?
+            .attribute("text", "", &"x".repeat(200 + index))?
+            .build()?;
+        stanzas.push(
+            Stanza::builder_in(
+                StanzaType::Message(MessageType::Normal),
+                StanzaNamespace::Client,
+                &mut arena,
+            )
+            .child(note)?
+            .build()?,
+        );
+    }
+    let routed = RoutedStanza::from_parts_shared(stanzas, arena);
+    let first = routed.first().ok_or("stanza")?;
+    let written = crate::xml_stream::serialized_len(first).ok_or("unmeasurable")?;
+    assert!(first.reserved_bytes() > 4 * written);
+    assert_eq!(measure(first), first.reserved_bytes());
+    Ok(())
+}
+
+#[test]
+fn a_busy_stanza_pulled_from_a_held_source_is_checked_against_the_limits() -> TestResult {
+    run(async {
+        for lane in [false, true] {
+            let clock = FrozenClock::start();
+            let unit = unit(ROOMS[0]).await?;
+            let limits = if lane {
+                Limits {
+                    lane_bytes: unit * 7 / 2,
+                    owner_bytes: unit * 3,
+                    ..Limits::PRODUCTION
+                }
+            } else {
+                Limits {
+                    entry_bytes: unit * 3,
+                    ..Limits::PRODUCTION
+                }
+            };
+            let mut fixture = Fixture::assemble(Setup::new(1).rooms(&ROOMS).limits(limits))?;
+            let fan_out = fixture.fan_out_for(ROOMS[0])?;
+            let alice = full_recipient(&fixture, &fan_out, "alice").await?;
+            let carol = full_recipient(&fixture, &fan_out, "carol").await?;
+            let mut consumers = fixture.consumers();
+            settle(&mut consumers).await;
+            let to = "alice@localhost/desk";
+            if lane {
+                park_sized(&fixture, 0, "carol").await?;
+            }
+            let stanzas = vec![
+                (sized_message(ROOMS[0], to, "c00").await?, 1),
+                (big_message(ROOMS[0], to, "c01").await?, 1),
+            ];
+            let watch = declared(&fan_out, items(stanzas).await).await;
+            submit(&fan_out, sized(ROOMS[0], to, 1, &["b01"]).await?);
+            if !lane {
+                submit(&fan_out, sized(ROOMS[0], to, 1, &["b02"]).await?);
+            }
+            settle(&mut consumers).await;
+            assert_eq!(watch.pulled(), 1);
+            assert!(fixture.reports().is_empty());
+            assert!(take_one(&alice).await?.is_some());
+            step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+            assert_eq!(fixture.reports(), [overflow_report(to, 1)]);
+            let trigger = if lane { "cap" } else { "buffer" };
+            fixture.sample(&format!(
+                "lonewolf_router_service_parked_overflows_total{{trigger=\"{trigger}\"}} 1"
+            ))?;
+            assert!(watch.dropped());
+            let _ = carol.take_queued();
+            fixture.router.shutdown().await?;
+        }
         Ok(())
     })
 }

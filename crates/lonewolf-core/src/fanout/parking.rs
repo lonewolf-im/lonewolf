@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Borrow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -13,8 +13,8 @@ use lonewolf_extension::service::Outgoing;
 use lonewolf_util::arena::ChunkAllocator;
 
 use super::{
-    LANE_PARKED_BYTES, MAX_PARKED_RECIPIENTS, MAX_TOMBSTONES, PARK_RETRY_MIN, PARKED_BYTES,
-    PARKED_PER_OWNER, Run,
+    LANE_PARKED_BYTES, MAX_PARKED_RECIPIENTS, MAX_TOMBSTONES, OWNER_PARKED_BYTES, PARK_RETRY_MIN,
+    PARKED_BYTES, PARKED_PER_OWNER, Run,
 };
 use crate::router::RoutedStanza;
 use crate::router::metrics::ServiceMetrics;
@@ -28,6 +28,7 @@ pub(crate) struct Limits {
     pub(super) tombstones: usize,
     pub(super) entry_bytes: usize,
     pub(super) lane_bytes: usize,
+    pub(super) owner_bytes: usize,
 }
 
 impl Limits {
@@ -37,6 +38,7 @@ impl Limits {
         tombstones: MAX_TOMBSTONES,
         entry_bytes: PARKED_BYTES,
         lane_bytes: LANE_PARKED_BYTES,
+        owner_bytes: OWNER_PARKED_BYTES,
     };
 }
 
@@ -136,12 +138,21 @@ pub(super) enum Front {
     Source,
 }
 
+/// The larger of the written length and the arena the stanza keeps alive, which other stanzas may share.
 /// A stanza that cannot be measured is charged the entry limit, so it cannot slip past the byte bounds.
 pub(super) fn measure<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> usize {
-    serialized_len(stanza).unwrap_or(PARKED_BYTES)
+    serialized_len(stanza)
+        .unwrap_or(PARKED_BYTES)
+        .max(stanza.reserved_bytes())
 }
 
-type Owners = Rc<RefCell<HashMap<Rc<str>, usize>>>;
+#[derive(Default)]
+struct OwnerUse {
+    entries: Cell<usize>,
+    bytes: Cell<usize>,
+}
+
+type Owners = Rc<RefCell<HashMap<Rc<str>, Rc<OwnerUse>>>>;
 
 pub(super) struct Entry<A: ChunkAllocator> {
     key: KeyRef,
@@ -149,6 +160,7 @@ pub(super) struct Entry<A: ChunkAllocator> {
     pub(super) recipient: u64,
     from: Box<str>,
     owner: Rc<str>,
+    usage: Rc<OwnerUse>,
     owners: Owners,
     head: Option<(Admitted<A>, usize)>,
     backlog: VecDeque<Item<A>>,
@@ -168,6 +180,9 @@ impl<A: ChunkAllocator> Entry<A> {
     fn counted(&mut self, stanzas: isize, bytes: isize) {
         self.stanzas = self.stanzas.saturating_add_signed(stanzas);
         self.bytes = self.bytes.saturating_add_signed(bytes);
+        self.usage
+            .bytes
+            .set(self.usage.bytes.get().saturating_add_signed(bytes));
         self.gauges(stanzas, bytes);
     }
 
@@ -198,7 +213,7 @@ impl<A: ChunkAllocator> Entry<A> {
         std::mem::take(&mut self.from)
     }
 
-    fn owner(&self) -> &str {
+    pub(super) fn owner(&self) -> &str {
         &self.owner
     }
 
@@ -268,27 +283,25 @@ impl<A: ChunkAllocator> Entry<A> {
     }
 
     /// The carried stanza first, then one stanza per pull; the source leaves the backlog when it ends or strays.
-    pub(super) fn source_next(&mut self, metrics: &ServiceMetrics) -> Option<(Outgoing<A>, usize)> {
+    /// A pulled stanza has no recorded size yet.
+    pub(super) fn source_next(
+        &mut self,
+        metrics: &ServiceMetrics,
+    ) -> Option<(Outgoing<A>, Option<usize>)> {
         let Some(Item::Source(held, carried_bytes)) = self.backlog.front_mut() else {
             return None;
         };
         if let Some(out) = held.carried.take() {
             let bytes = std::mem::take(carried_bytes);
             self.counted(-1, -isize::try_from(bytes).unwrap_or(isize::MAX));
-            return Some((out, bytes));
+            return Some((out, Some(bytes)));
         }
         let next = held.run.next_declared(metrics);
-        match next {
-            Some(out) => {
-                let bytes = measure(&out.stanza);
-                Some((out, bytes))
-            }
-            None => {
-                self.backlog.pop_front();
-                self.holds_source = false;
-                None
-            }
+        if next.is_none() {
+            self.backlog.pop_front();
+            self.holds_source = false;
         }
+        next.map(|out| (out, None))
     }
 }
 
@@ -300,12 +313,9 @@ impl<A: ChunkAllocator> Drop for Entry<A> {
         let stanzas = isize::try_from(self.stanzas).unwrap_or(isize::MAX);
         let bytes = isize::try_from(self.bytes).unwrap_or(isize::MAX);
         self.gauges(-stanzas, -bytes);
-        let mut owners = self.owners.borrow_mut();
-        if let Some(count) = owners.get_mut(&*self.owner) {
-            *count -= 1;
-            if *count == 0 {
-                owners.remove(&*self.owner);
-            }
+        self.usage.entries.set(self.usage.entries.get() - 1);
+        if self.usage.entries.get() == 0 {
+            self.owners.borrow_mut().remove(&*self.owner);
         }
     }
 }
@@ -314,12 +324,6 @@ pub(super) enum Seen {
     Free,
     Entry,
     Tombstone,
-}
-
-pub(super) enum Room {
-    Free,
-    GiveUpNewcomer(Cause),
-    Evict(KeyRef),
 }
 
 pub(super) enum Cause {
@@ -454,31 +458,26 @@ impl<A: ChunkAllocator> Parking<A> {
         if let Some(slot) = self.metrics.parked_lane(self.lane) {
             slot.fetch_add(1, Ordering::Relaxed);
         }
-        let owner = {
+        let (owner, usage) = {
             let mut owners = self.owners.borrow_mut();
             let known = owners
                 .get_key_value(owner)
-                .map(|(known, _)| Rc::clone(known));
-            match known {
-                Some(shared) => {
-                    if let Some(count) = owners.get_mut(owner) {
-                        *count += 1;
-                    }
-                    shared
-                }
-                None => {
-                    let shared: Rc<str> = Rc::from(owner);
-                    owners.insert(Rc::clone(&shared), 1);
-                    shared
-                }
-            }
+                .map(|(name, usage)| (Rc::clone(name), Rc::clone(usage)));
+            known.unwrap_or_else(|| {
+                let name: Rc<str> = Rc::from(owner);
+                let usage = Rc::new(OwnerUse::default());
+                owners.insert(Rc::clone(&name), Rc::clone(&usage));
+                (name, usage)
+            })
         };
+        usage.entries.set(usage.entries.get() + 1);
         let mut entry = Entry {
             key,
             id: self.next_id,
             recipient,
             from,
             owner,
+            usage,
             owners: Rc::clone(&self.owners),
             head: None,
             backlog: VecDeque::new(),
@@ -562,33 +561,94 @@ impl<A: ChunkAllocator> Parking<A> {
         }
     }
 
-    /// Past `per_owner` entries an owner loses its stalest one to a newcomer, but only when the lane is full.
-    pub(super) fn room(&self, owner: &str, bytes: usize) -> Room {
-        let fits = self.entries.len() < self.limits.entries
-            && self.lane_bytes().saturating_add(bytes) <= self.limits.lane_bytes;
-        if fits {
-            return Room::Free;
-        }
+    pub(super) fn slots_full(&self) -> bool {
+        self.entries.len() >= self.limits.entries
+    }
+
+    pub(super) fn entry_owner(&self, key: &KeyRef) -> Option<Rc<str>> {
+        self.entries.get(key).map(|entry| Rc::clone(&entry.owner))
+    }
+
+    /// Chooses the entries to evict so that `owner` can add `bytes` and, if `slot` is set, one entry.
+    /// Nothing is evicted unless the whole plan makes room.
+    /// Only owners above their byte share, or above the entry quota, lose entries, and never `owner` itself.
+    pub(super) fn plan(&self, owner: &str, bytes: usize, slot: bool) -> Result<Vec<KeyRef>, Cause> {
         let owners = RefCell::borrow(&self.owners);
-        if owners.get(owner).copied().unwrap_or(0) >= self.limits.per_owner {
-            return Room::GiveUpNewcomer(Cause::Quota);
+        let own = owners.get(owner);
+        if slot && own.is_some_and(|usage| usage.entries.get() >= self.limits.per_owner) {
+            return Err(Cause::Quota);
         }
-        let heaviest = owners
-            .iter()
-            .filter(|(_, count)| **count > self.limits.per_owner)
-            .max_by(|(left, left_count), (right, right_count)| {
-                left_count.cmp(right_count).then_with(|| right.cmp(left))
+        let over = self
+            .lane_bytes()
+            .saturating_add(bytes)
+            .saturating_sub(self.limits.lane_bytes);
+        let mut victims: Vec<KeyRef> = Vec::new();
+        if over > 0 {
+            let own_bytes = own.map_or(0, |usage| usage.bytes.get());
+            if own_bytes.saturating_add(bytes) > self.limits.owner_bytes {
+                return Err(Cause::Quota);
+            }
+            let mut remaining: HashMap<&str, usize> = owners
+                .iter()
+                .filter(|(name, usage)| {
+                    &***name != owner && usage.bytes.get() > self.limits.owner_bytes
+                })
+                .map(|(name, usage)| (&**name, usage.bytes.get()))
+                .collect();
+            let mut chosen: Vec<u64> = Vec::new();
+            let mut freed = 0_usize;
+            while freed < over {
+                let heaviest = remaining
+                    .iter()
+                    .filter(|(_, held)| **held > self.limits.owner_bytes)
+                    .max_by(|(left, left_held), (right, right_held)| {
+                        left_held.cmp(right_held).then_with(|| right.cmp(left))
+                    })
+                    .map(|(name, _)| *name);
+                let Some(heaviest) = heaviest else {
+                    return Err(Cause::Cap);
+                };
+                let stalest = self
+                    .entries
+                    .values()
+                    .filter(|entry| entry.owner() == heaviest && !chosen.contains(&entry.id))
+                    .min_by_key(|entry| (entry.progress_at, entry.parked_at, entry.id));
+                let Some(stalest) = stalest else {
+                    remaining.remove(heaviest);
+                    continue;
+                };
+                chosen.push(stalest.id);
+                victims.push(stalest.key.clone());
+                freed = freed.saturating_add(stalest.bytes());
+                if let Some(held) = remaining.get_mut(heaviest) {
+                    *held = held.saturating_sub(stalest.bytes());
+                }
+            }
+        }
+        if slot && victims.is_empty() {
+            let heaviest = owners
+                .iter()
+                .filter(|(_, usage)| usage.entries.get() > self.limits.per_owner)
+                .max_by(|(left, left_usage), (right, right_usage)| {
+                    left_usage
+                        .entries
+                        .get()
+                        .cmp(&right_usage.entries.get())
+                        .then_with(|| right.cmp(left))
+                })
+                .map(|(name, _)| name);
+            let stalest = heaviest.and_then(|heaviest| {
+                self.entries
+                    .values()
+                    .filter(|entry| entry.owner() == &**heaviest)
+                    .min_by_key(|entry| (entry.progress_at, entry.parked_at, entry.id))
             });
-        let Some((heaviest, _)) = heaviest else {
-            return Room::GiveUpNewcomer(Cause::Cap);
-        };
-        self.entries
-            .values()
-            .filter(|entry| entry.owner() == &**heaviest)
-            .min_by_key(|entry| (entry.progress_at, entry.parked_at, entry.id))
-            .map_or(Room::GiveUpNewcomer(Cause::Cap), |entry| {
-                Room::Evict(entry.key.clone())
-            })
+            let Some(stalest) = stalest else {
+                return Err(Cause::Cap);
+            };
+            victims.push(stalest.key.clone());
+        }
+        Ok(victims)
     }
 }
 

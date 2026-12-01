@@ -34,7 +34,7 @@ impl LaneId {
 pub struct Outgoing<A: ChunkAllocator> {
     pub stanza: RoutedStanza<A>,
     /// Echoed in an undeliverable report. It must not repeat for the same service domain and recipient JID,
-    /// because the lane treats a repeat within 15 seconds as the same visit.
+    /// because the lane may treat a repeated number as the same visit.
     pub recipient: u64,
 }
 

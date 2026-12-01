@@ -61,6 +61,11 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
     pub fn resolve(&self) -> Result<StanzaRef<'_, SharedArena<A>>, HandleError> {
         self.stanza.resolve(&self.arena)
     }
+
+    /// Bytes the arena reserves, which other stanzas may share.
+    pub fn reserved_bytes(&self) -> usize {
+        self.arena.stats().reserved_bytes
+    }
 }
 
 impl<A: ChunkAllocator> Clone for RoutedStanza<A> {

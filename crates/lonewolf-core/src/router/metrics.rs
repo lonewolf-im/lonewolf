@@ -14,7 +14,9 @@ use prometheus_client::metrics::{MetricType, counter::ConstCounter, gauge::Const
 use prometheus_client::registry::Unit;
 
 use super::{DetachedWork, MAX_DETACHED};
-use crate::fanout::{LANE_BUDGET_STANZAS, UNMETERED_SOURCES_PER_LANE};
+use crate::fanout::{
+    LANE_BUDGET_STANZAS, LANE_PARKED_BYTES, MAX_PARKED_RECIPIENTS, UNMETERED_SOURCES_PER_LANE,
+};
 use crate::order::Order;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -111,15 +113,19 @@ pub(crate) enum DropReason {
     OverYield,
     Panic,
     UnknownLane,
+    Mismatch,
+    Lost,
 }
 
 impl DropReason {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 7] = [
         Self::UnmeteredLimit,
         Self::Weight,
         Self::OverYield,
         Self::Panic,
         Self::UnknownLane,
+        Self::Mismatch,
+        Self::Lost,
     ];
 
     fn label(self) -> &'static str {
@@ -129,6 +135,37 @@ impl DropReason {
             Self::OverYield => "over_yield",
             Self::Panic => "panic",
             Self::UnknownLane => "unknown_lane",
+            Self::Mismatch => "mismatch",
+            Self::Lost => "lost",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ParkTrigger {
+    Timeout,
+    Ceiling,
+    Buffer,
+    Quota,
+    Cap,
+}
+
+impl ParkTrigger {
+    const ALL: [Self; 5] = [
+        Self::Timeout,
+        Self::Ceiling,
+        Self::Buffer,
+        Self::Quota,
+        Self::Cap,
+    ];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Timeout => "timeout",
+            Self::Ceiling => "ceiling",
+            Self::Buffer => "buffer",
+            Self::Quota => "quota",
+            Self::Cap => "cap",
         }
     }
 }
@@ -137,6 +174,10 @@ impl DropReason {
 pub(crate) struct ServiceMetrics {
     queued: Box<[CachePadded<AtomicU32>]>,
     unmetered: Box<[CachePadded<AtomicU32>]>,
+    parked: Box<[CachePadded<AtomicU32>]>,
+    parked_stanzas: Box<[CachePadded<AtomicU32>]>,
+    parked_bytes: Box<[CachePadded<AtomicU64>]>,
+    parked_overflows: PerWorker<[AtomicU64; ParkTrigger::ALL.len()]>,
     dropped: PerWorker<[AtomicU64; DropReason::ALL.len()]>,
     refused: PerWorker<AtomicU64>,
     undeliverable: PerWorker<[AtomicU64; UNDELIVERABLE_CAUSES.len()]>,
@@ -152,6 +193,16 @@ impl ServiceMetrics {
             unmetered: (0..workers.get())
                 .map(|_| CachePadded::new(AtomicU32::new(0)))
                 .collect(),
+            parked: (0..workers.get())
+                .map(|_| CachePadded::new(AtomicU32::new(0)))
+                .collect(),
+            parked_stanzas: (0..workers.get())
+                .map(|_| CachePadded::new(AtomicU32::new(0)))
+                .collect(),
+            parked_bytes: (0..workers.get())
+                .map(|_| CachePadded::new(AtomicU64::new(0)))
+                .collect(),
+            parked_overflows: PerWorker::new(workers),
             dropped: PerWorker::new(workers),
             refused: PerWorker::new(workers),
             undeliverable: PerWorker::new(workers),
@@ -165,6 +216,27 @@ impl ServiceMetrics {
 
     pub(crate) fn unmetered_lane(&self, lane: usize) -> Option<&AtomicU32> {
         self.unmetered.get(lane).map(|slot| &**slot)
+    }
+
+    pub(crate) fn parked_lane(&self, lane: usize) -> Option<&AtomicU32> {
+        self.parked.get(lane).map(|slot| &**slot)
+    }
+
+    pub(crate) fn parked_stanzas_lane(&self, lane: usize) -> Option<&AtomicU32> {
+        self.parked_stanzas.get(lane).map(|slot| &**slot)
+    }
+
+    pub(crate) fn parked_bytes_lane(&self, lane: usize) -> Option<&AtomicU64> {
+        self.parked_bytes.get(lane).map(|slot| &**slot)
+    }
+
+    pub(crate) fn parked_overflow(&self, trigger: ParkTrigger) {
+        self.parked_overflows.current()[trigger as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn parked_overflows(&self, trigger: ParkTrigger) -> u64 {
+        self.parked_overflows
+            .sum(|slot| slot[trigger as usize].load(Ordering::Relaxed))
     }
 
     pub(crate) fn dropped(&self, reason: DropReason) {
@@ -256,6 +328,11 @@ struct CauseLabels {
     cause: &'static str,
 }
 
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct TriggerLabels {
+    trigger: &'static str,
+}
+
 impl RouterCollector {
     fn encode_service(&self, encoder: &mut DescriptorEncoder) -> Result<(), fmt::Error> {
         let service = self.service.as_deref();
@@ -287,6 +364,77 @@ impl RouterCollector {
             {
                 ConstGauge::new(u64::from(slot.load(Ordering::Relaxed)))
                     .encode(family.encode_family(&LaneLabels { lane })?)?;
+            }
+        }
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_service_lane_parked_recipients",
+                "Recipients parked on a service delivery lane because their queue is full, by worker index.",
+                None,
+                MetricType::Gauge,
+            )?;
+            for (lane, slot) in service
+                .iter()
+                .flat_map(|service| service.parked.iter().enumerate())
+            {
+                ConstGauge::new(u64::from(slot.load(Ordering::Relaxed)))
+                    .encode(family.encode_family(&LaneLabels { lane })?)?;
+            }
+        }
+        ConstGauge::new(MAX_PARKED_RECIPIENTS as u64).encode(encoder.encode_descriptor(
+            "router_service_lane_parked_recipients_limit",
+            "Recipients one service delivery lane parks before giving up on new ones.",
+            None,
+            MetricType::Gauge,
+        )?)?;
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_service_lane_parked_stanzas",
+                "Built stanzas held for parked recipients on a service delivery lane, by worker index.",
+                None,
+                MetricType::Gauge,
+            )?;
+            for (lane, slot) in service
+                .iter()
+                .flat_map(|service| service.parked_stanzas.iter().enumerate())
+            {
+                ConstGauge::new(u64::from(slot.load(Ordering::Relaxed)))
+                    .encode(family.encode_family(&LaneLabels { lane })?)?;
+            }
+        }
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_service_lane_parked_bytes",
+                "Serialized bytes of the built stanzas held for parked recipients on a service delivery lane, by worker index.",
+                None,
+                MetricType::Gauge,
+            )?;
+            for (lane, slot) in service
+                .iter()
+                .flat_map(|service| service.parked_bytes.iter().enumerate())
+            {
+                ConstGauge::new(slot.load(Ordering::Relaxed))
+                    .encode(family.encode_family(&LaneLabels { lane })?)?;
+            }
+        }
+        ConstGauge::new(LANE_PARKED_BYTES as u64).encode(encoder.encode_descriptor(
+            "router_service_lane_parked_bytes_limit",
+            "Serialized bytes one service delivery lane holds for parked recipients before refusing new ones.",
+            None,
+            MetricType::Gauge,
+        )?)?;
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_service_parked_overflows",
+                "Parked recipients given up on with an overflow, by trigger. Each also counts once as an overflow in undeliverable.",
+                None,
+                MetricType::Counter,
+            )?;
+            for trigger in ParkTrigger::ALL {
+                let count = service.map_or(0, |service| service.parked_overflows(trigger));
+                ConstCounter::new(count).encode(family.encode_family(&TriggerLabels {
+                    trigger: trigger.label(),
+                })?)?;
             }
         }
         ConstGauge::new(u64::from(UNMETERED_SOURCES_PER_LANE)).encode(
@@ -452,6 +600,29 @@ mod tests {
         service.undeliverable(Undeliverable::Overflow);
         service.undeliverable(Undeliverable::Gone);
         service.failed();
+        service
+            .parked_lane(1)
+            .ok_or("lane 1")?
+            .fetch_add(2, Ordering::Relaxed);
+        service
+            .parked_stanzas_lane(1)
+            .ok_or("lane 1")?
+            .fetch_add(9, Ordering::Relaxed);
+        service.parked_overflow(ParkTrigger::Timeout);
+        service.parked_overflow(ParkTrigger::Buffer);
+        service.parked_overflow(ParkTrigger::Buffer);
+        service.parked_overflow(ParkTrigger::Ceiling);
+        service.parked_overflow(ParkTrigger::Quota);
+        service.parked_overflow(ParkTrigger::Quota);
+        service.parked_overflow(ParkTrigger::Quota);
+        service.parked_overflow(ParkTrigger::Cap);
+        service.dropped(DropReason::Mismatch);
+        service.dropped(DropReason::Lost);
+        service.dropped(DropReason::Lost);
+        service
+            .parked_bytes_lane(1)
+            .ok_or("lane 1")?
+            .fetch_add(4096, Ordering::Relaxed);
         service.dropped(DropReason::Panic);
         service.dropped(DropReason::OverYield);
         service.dropped(DropReason::OverYield);
@@ -491,6 +662,21 @@ mod tests {
             "lonewolf_router_service_undeliverable_total{cause=\"gone\"} 1",
             "lonewolf_router_service_undeliverable_total{cause=\"unroutable\"} 0",
             "lonewolf_router_service_stanzas_failed_total 1",
+            "lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0",
+            "lonewolf_router_service_lane_parked_recipients{lane=\"1\"} 2",
+            "lonewolf_router_service_lane_parked_recipients_limit 256",
+            "lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 0",
+            "lonewolf_router_service_lane_parked_stanzas{lane=\"1\"} 9",
+            "lonewolf_router_service_lane_parked_bytes{lane=\"0\"} 0",
+            "lonewolf_router_service_lane_parked_bytes{lane=\"1\"} 4096",
+            "lonewolf_router_service_lane_parked_bytes_limit 67108864",
+            "lonewolf_router_service_sources_dropped_total{reason=\"lost\"} 2",
+            "lonewolf_router_service_parked_overflows_total{trigger=\"timeout\"} 1",
+            "lonewolf_router_service_parked_overflows_total{trigger=\"ceiling\"} 1",
+            "lonewolf_router_service_parked_overflows_total{trigger=\"buffer\"} 2",
+            "lonewolf_router_service_parked_overflows_total{trigger=\"quota\"} 3",
+            "lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 1",
+            "lonewolf_router_service_sources_dropped_total{reason=\"mismatch\"} 1",
             "lonewolf_router_service_lane_queued_unmetered_sources{lane=\"0\"} 0",
             "lonewolf_router_service_lane_queued_unmetered_sources{lane=\"1\"} 3",
             "lonewolf_router_service_lane_queued_unmetered_sources_limit 65536",
@@ -545,6 +731,18 @@ mod tests {
             "lonewolf_router_service_undeliverable_total{cause=\"gone\"} 0",
             "lonewolf_router_service_undeliverable_total{cause=\"unroutable\"} 0",
             "lonewolf_router_service_stanzas_failed_total 0",
+            "# TYPE lonewolf_router_service_lane_parked_recipients gauge",
+            "lonewolf_router_service_lane_parked_recipients_limit 256",
+            "# TYPE lonewolf_router_service_lane_parked_stanzas gauge",
+            "# TYPE lonewolf_router_service_lane_parked_bytes gauge",
+            "lonewolf_router_service_lane_parked_bytes_limit 67108864",
+            "lonewolf_router_service_sources_dropped_total{reason=\"lost\"} 0",
+            "lonewolf_router_service_parked_overflows_total{trigger=\"timeout\"} 0",
+            "lonewolf_router_service_parked_overflows_total{trigger=\"ceiling\"} 0",
+            "lonewolf_router_service_parked_overflows_total{trigger=\"buffer\"} 0",
+            "lonewolf_router_service_parked_overflows_total{trigger=\"quota\"} 0",
+            "lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 0",
+            "lonewolf_router_service_sources_dropped_total{reason=\"mismatch\"} 0",
             "# TYPE lonewolf_router_service_lane_queued_unmetered_sources gauge",
             "lonewolf_router_service_lane_queued_unmetered_sources_limit 65536",
             "lonewolf_router_service_sources_dropped_total{reason=\"unmetered_limit\"} 0",

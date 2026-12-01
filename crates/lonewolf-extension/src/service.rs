@@ -33,13 +33,21 @@ impl LaneId {
 
 pub struct Outgoing<A: ChunkAllocator> {
     pub stanza: RoutedStanza<A>,
-    /// Opaque to the lane; echoed in an undeliverable report.
+    /// Echoed in an undeliverable report. It must not repeat for the same service domain and recipient JID,
+    /// because the lane may treat a repeated number as the same visit.
     pub recipient: u64,
 }
 
 pub trait StanzaSource<A: ChunkAllocator>: Send {
     /// Yields stanzas in delivery order, each from the service domain to one full JID.
     fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>>;
+
+    /// Declares that every stanza has the same `to`, bare `from` and `recipient` as the first.
+    /// While that recipient is parked the lane may then hold the source without building its stanzas.
+    /// The lane stops a declared source at the first stanza that differs.
+    fn single_recipient(&self) -> bool {
+        false
+    }
 }
 
 /// Bound to one service domain.
@@ -49,6 +57,7 @@ pub trait FanOut<A: ChunkAllocator>: Send + Sync {
     /// The lane of the worker running the caller.
     fn current(&self) -> LaneId;
 
+    /// Build each lane stanza in its own arena: parking charges a stanza for the whole arena it keeps alive.
     fn arena(&self) -> Result<Arena<A>, DeliveryError>;
 
     /// Reserves `weight` stanzas on every listed lane, or none. Never waits.

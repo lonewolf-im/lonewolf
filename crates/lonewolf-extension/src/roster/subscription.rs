@@ -278,6 +278,16 @@ async fn check_parties(
     account_exists(transaction, &parties.target, "roster_write").await
 }
 
+fn written<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> Result<Box<[u8]>, HandlerError> {
+    let mut xml = String::new();
+    stanza
+        .resolve()
+        .map_err(|_| StanzaErrorCondition::InternalServerError)?
+        .write_xml(&mut xml)
+        .map_err(|_| StanzaErrorCondition::InternalServerError)?;
+    Ok(xml.into_bytes().into_boxed_slice())
+}
+
 pub(super) async fn receive_remote<A: ChunkAllocator, W: WriteTransaction>(
     roster: &super::Roster,
     request: PresenceRequest<'_, A>,
@@ -334,19 +344,16 @@ pub(super) async fn receive_remote<A: ChunkAllocator, W: WriteTransaction>(
                 .get(owner.domain())
                 .copied()
                 .unwrap_or_default();
-            let mut stored = String::new();
-            request
-                .stanza
-                .resolve()
-                .map_err(|_| StanzaErrorCondition::InternalServerError)?
-                .write_xml(&mut stored)
-                .map_err(|_| StanzaErrorCondition::InternalServerError)?;
+            let stored = match request.record {
+                Some(record) => record.as_bytes().into(),
+                None => written(request.stanza)?,
+            };
             deliver = state::store_first_request(
                 transaction,
                 &owner,
                 PendingSubscription {
                     sender: contact.clone(),
-                    stanza: stored.into_bytes().into_boxed_slice(),
+                    stanza: stored,
                 },
                 limits.max_pending_subscription_requests,
             )
@@ -460,17 +467,16 @@ pub(super) async fn request_subscription<A: ChunkAllocator, W: WriteTransaction>
     transaction: &mut W,
     parties: Parties,
     stanza: &RoutedStanza<A>,
+    record: Option<&str>,
     max_pending_subscription_requests: NonZeroUsize,
 ) -> Result<Effects<A>, HandlerError> {
     if !check_parties(transaction, &parties).await? {
         return Err(StanzaErrorCondition::ServiceUnavailable.into());
     }
-    let mut request = String::new();
-    stanza
-        .resolve()
-        .map_err(|_| StanzaErrorCondition::InternalServerError)?
-        .write_xml(&mut request)
-        .map_err(|_| StanzaErrorCondition::InternalServerError)?;
+    let request = match record {
+        Some(record) => record.as_bytes().into(),
+        None => written(stanza)?,
+    };
     let accounts = parties.accounts();
     let Parties {
         sender,
@@ -485,7 +491,7 @@ pub(super) async fn request_subscription<A: ChunkAllocator, W: WriteTransaction>
         sender_jid,
         &target,
         &target_jid,
-        request.into_bytes().into_boxed_slice(),
+        request,
         max_pending_subscription_requests,
     )
     .await

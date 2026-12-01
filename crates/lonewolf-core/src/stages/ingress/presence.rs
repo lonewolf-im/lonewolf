@@ -222,6 +222,16 @@ pub(crate) async fn receive_subscription<A: ChunkAllocator + Clone + 'static>(
     let Some(handler) = handler else {
         return Ok(SubscriptionReceipt::NoHandler { stanza: routed });
     };
+    let record = if matches!(kind, PresenceRequestType::Subscribe) {
+        let mut xml = String::new();
+        routed
+            .resolve()?
+            .write_xml(&mut xml)
+            .map_err(|_| StageFailure)?;
+        Some(xml)
+    } else {
+        None
+    };
     let mut transaction = match stage.storage.begin_write().await {
         Ok(transaction) => transaction,
         Err(error) => {
@@ -277,6 +287,7 @@ pub(crate) async fn receive_subscription<A: ChunkAllocator + Clone + 'static>(
                 sender,
                 target,
                 stanza: &routed,
+                record: record.as_deref(),
             },
             &mut transaction,
             &delivery,

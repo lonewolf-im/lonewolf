@@ -212,7 +212,7 @@ impl<A: ChunkAllocator + Clone> Subscription<'_, A> {
         if let Err(error) = outbox
             .drain_until(
                 self.registration,
-                pin!(self.authorize(handler, request(self.source, self.kind)?)),
+                pin!(self.authorize(handler, request(self.source, self.kind, None)?)),
             )
             .await?
         {
@@ -312,7 +312,17 @@ impl<A: ChunkAllocator + Clone> Subscription<'_, A> {
         delivery: RouterDelivery<A>,
         work: &WorkGroup,
     ) -> Result<Preparation<A>, CloseOutcome> {
-        let bare = request(&self.routed, self.kind)?;
+        let record = (self.kind == PresenceRequestType::Subscribe)
+            .then(|| {
+                let mut xml = String::new();
+                self.routed
+                    .resolve()?
+                    .write_xml(&mut xml)
+                    .map_err(|_| CloseOutcome::InternalError)?;
+                Ok::<_, CloseOutcome>(xml)
+            })
+            .transpose()?;
+        let bare = request(&self.routed, self.kind, record.as_deref())?;
         let transaction = self.storage.begin_write().await.map_err(|error| {
             close_storage_failure(
                 error,
@@ -341,7 +351,7 @@ impl<A: ChunkAllocator + Clone> Subscription<'_, A> {
         };
         let sent = handler
             .send(
-                request(self.source, self.kind)?,
+                request(self.source, self.kind, None)?,
                 &mut write.transaction,
                 &write.delivery,
             )
@@ -509,16 +519,18 @@ impl<A: ChunkAllocator + Clone> Subscription<'_, A> {
     }
 }
 
-fn request<A: ChunkAllocator>(
-    stanza: &RoutedStanza<A>,
+fn request<'a, A: ChunkAllocator>(
+    stanza: &'a RoutedStanza<A>,
     kind: PresenceRequestType,
-) -> Result<PresenceRequest<'_, A>, CloseOutcome> {
+    record: Option<&'a str>,
+) -> Result<PresenceRequest<'a, A>, CloseOutcome> {
     let (sender, target) = presence_addresses(stanza)?;
     Ok(PresenceRequest {
         kind,
         sender,
         target,
         stanza,
+        record,
     })
 }
 

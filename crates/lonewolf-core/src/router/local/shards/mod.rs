@@ -395,6 +395,17 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         .await
     }
 
+    pub(in crate::router) async fn take_live_directed(
+        &self,
+        owner: &AccountKey,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(Box<str>, DirectedRecipient)>, RouterError> {
+        self.with_shard(self.shard_index(owner.as_str()), |shard| {
+            shard.take_live_directed(owner, matches)
+        })
+        .await
+    }
+
     pub(in crate::router) async fn deliver_blocking_presence(
         &self,
         stanza: RoutedStanza<A>,

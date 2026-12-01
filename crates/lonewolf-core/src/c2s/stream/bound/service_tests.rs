@@ -270,7 +270,7 @@ fn service_withdrawal_releases_account_ticket_before_offline_reply() -> TestResu
 }
 
 #[test]
-fn service_withdrawal_checks_the_directed_recipient_policy() -> TestResult {
+fn session_end_reaches_a_blocked_service() -> TestResult {
     Runtime::new()?.block_on(async {
         for terminal in [false, true] {
             let service = Arc::new(TestService::default());
@@ -306,13 +306,16 @@ fn service_withdrawal_checks_the_directed_recipient_policy() -> TestResult {
                 [
                     PresenceType::Available,
                     PresenceType::Available,
+                    PresenceType::Unavailable,
                     PresenceType::Unavailable
                 ],
             );
             {
                 let recipients = service.withdrawn.lock();
-                assert_eq!(recipients.len(), 1);
-                assert_eq!(recipients[0].as_str(), "room@echo.localhost/allowed");
+                assert_eq!(
+                    recipients.iter().map(RosterJid::as_str).collect::<Vec<_>>(),
+                    ["room@echo.localhost/blocked", "room@echo.localhost/allowed"],
+                );
             }
             drop(client);
             fixture.work.drain().await;

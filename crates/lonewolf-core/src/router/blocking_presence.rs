@@ -17,6 +17,7 @@ use super::local::{DirectedRecipient, SessionLiveness};
 use super::{DeliveryScope, Destination, RoutedStanza, RouterError, RouterHandle};
 use crate::order::PendingDirectedGrant;
 use crate::stages::policy::{self, Check};
+use crate::stages::{Stage, service};
 
 pub(super) struct BlockingPresenceSource<A: ChunkAllocator> {
     pub(super) resource: Box<str>,
@@ -41,6 +42,11 @@ impl<A: ChunkAllocator> BlockingPresenceSource<A> {
             .as_ref()
             .filter(|_| kind == PresenceType::Available)
     }
+}
+
+pub(crate) struct BlockedServices {
+    owner: AccountKey,
+    grants: Vec<(Box<str>, DirectedRecipient)>,
 }
 
 struct Rules<'a> {
@@ -218,6 +224,71 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
             accounts.push(AccountKey::try_from(peer).map_err(|_| RouterError::InvalidTarget)?);
         }
         Ok(())
+    }
+
+    pub(crate) async fn take_blocked_services(
+        &self,
+        change: &BlockingPresenceChange,
+    ) -> Result<Option<BlockedServices>, RouterError> {
+        if change.delta().inserted.is_empty() || self.services.is_empty() {
+            return Ok(None);
+        }
+        let rules = Rules::new(change.delta());
+        let grants = self
+            .local
+            .take_live_directed(change.owner(), |address| {
+                let bare = bare_address(address);
+                let domain = bare.split_once('@').map_or(bare, |(_, domain)| domain);
+                self.service(domain)
+                    .is_some_and(|route| route.component.is_none())
+                    && rules.transition_at(address, bare, domain) == Some(PresenceType::Unavailable)
+            })
+            .await?;
+        Ok((!grants.is_empty()).then(|| BlockedServices {
+            owner: change.owner().clone(),
+            grants,
+        }))
+    }
+
+    /// Reports the first failure after attempting every grant.
+    pub(crate) async fn withdraw_from_blocked_services(
+        &self,
+        stage: &Stage<'_, A>,
+        blocked: &BlockedServices,
+    ) -> Result<(), RouterError> {
+        let mut first_failure = Ok(());
+        for (resource, recipient) in &blocked.grants {
+            if let Err(error) = self
+                .withdraw_from_service(stage, &blocked.owner, resource, recipient.as_str())
+                .await
+                && first_failure.is_ok()
+            {
+                first_failure = Err(error);
+            }
+        }
+        first_failure
+    }
+
+    async fn withdraw_from_service(
+        &self,
+        stage: &Stage<'_, A>,
+        owner: &AccountKey,
+        resource: &str,
+        recipient: &str,
+    ) -> Result<(), RouterError> {
+        let bare = bare_address(recipient);
+        let route = self
+            .service(bare.split_once('@').map_or(bare, |(_, domain)| domain))
+            .ok_or(RouterError::InvalidTarget)?;
+        let stanza = unavailable_stanza(
+            self.local.allocator(),
+            (Some(owner.username()), owner.domain(), Some(resource)),
+            recipient,
+        )?;
+        service::dispatch(stage, route, stanza)
+            .await
+            .map(|_| ())
+            .map_err(|_| RouterError::Unavailable)
     }
 
     pub(crate) async fn route_blocking_presence(
@@ -482,24 +553,36 @@ impl<A: ChunkAllocator + Clone> Transition<'_, A> {
             let current = source.current.as_ref().ok_or(RouterError::InvalidTarget)?;
             return self.router.readdress(current, to.as_str());
         }
-        let mut arena = Arena::try_new_in(Default::default(), self.router.local.allocator())
-            .map_err(|_| RouterError::Unavailable)?;
-        let from =
-            Jid::parse_in(from.as_str(), &mut arena).map_err(|_| RouterError::InvalidTarget)?;
-        let to = Jid::parse_in(to.as_str(), &mut arena).map_err(|_| RouterError::InvalidTarget)?;
-        let stanza = Stanza::builder_in(
-            StanzaType::Presence(PresenceType::Unavailable),
-            StanzaNamespace::Client,
-            &mut arena,
+        unavailable_stanza(
+            self.router.local.allocator(),
+            (from.localpart(), from.domainpart(), from.resourcepart()),
+            to.as_str(),
         )
-        .from(Some(from))
-        .map_err(|_| RouterError::Unavailable)?
-        .to(Some(to))
-        .map_err(|_| RouterError::Unavailable)?
-        .build()
-        .map_err(|_| RouterError::Unavailable)?;
-        Ok(RoutedStanza::from_parts(stanza, arena))
     }
+}
+
+fn unavailable_stanza<A: ChunkAllocator>(
+    allocator: A,
+    (localpart, domain, resource): (Option<&str>, &str, Option<&str>),
+    to: &str,
+) -> Result<RoutedStanza<A>, RouterError> {
+    let mut arena =
+        Arena::try_new_in(Default::default(), allocator).map_err(|_| RouterError::Unavailable)?;
+    let from = Jid::from_trusted_parts_in(localpart, domain, resource, &mut arena)
+        .map_err(|_| RouterError::InvalidTarget)?;
+    let to = Jid::parse_in(to, &mut arena).map_err(|_| RouterError::InvalidTarget)?;
+    let stanza = Stanza::builder_in(
+        StanzaType::Presence(PresenceType::Unavailable),
+        StanzaNamespace::Client,
+        &mut arena,
+    )
+    .from(Some(from))
+    .map_err(|_| RouterError::Unavailable)?
+    .to(Some(to))
+    .map_err(|_| RouterError::Unavailable)?
+    .build()
+    .map_err(|_| RouterError::Unavailable)?;
+    Ok(RoutedStanza::from_parts(stanza, arena))
 }
 
 fn bare_address(text: &str) -> &str {

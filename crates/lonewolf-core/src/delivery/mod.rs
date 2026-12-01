@@ -29,13 +29,15 @@ use lonewolf_storage::{RedbRead, RedbStorage, RedbWrite, StorageError, WriteTran
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{IqType, StanzaKind, StanzaType};
+use parking_lot::Mutex as PlMutex;
 
 use crate::order::{Order, PendingDirectedGrant, Ticket};
 use crate::router::iq_requests::{ID_PREFIX, MAX_TIMEOUT};
 use crate::router::{
-    Admitted, DeliveryScope, Destination, Mailbox, MailboxEntry, Registration, RoutedStanza,
-    RouterError, RouterHandle, SessionHandle, StoredRelease,
+    Admitted, BlockedServices, DeliveryScope, Destination, Mailbox, MailboxEntry, Registration,
+    RoutedStanza, RouterError, RouterHandle, SessionHandle, StoredRelease,
 };
+use crate::stages::Stage;
 use crate::stages::message::{MessageRecipients, concrete_recipients};
 
 pub(crate) struct WorkGroup {
@@ -132,6 +134,13 @@ pub(crate) struct RouterDelivery<A: ChunkAllocator> {
     received_copies: Option<(AccountKey, Vec<SessionId>)>,
     presence_snapshot: Option<Arc<RedbRead>>,
     local_block: Option<LocalBlock>,
+    service_dispatch: Option<ServiceDispatch>,
+    blocked_services: PlMutex<Vec<BlockedServices>>,
+}
+
+struct ServiceDispatch {
+    storage: RedbStorage,
+    work: WorkHandle,
 }
 
 struct LocalBlock {
@@ -166,7 +175,22 @@ impl<A: ChunkAllocator + Clone> RouterDelivery<A> {
             received_copies: None,
             presence_snapshot: None,
             local_block: None,
+            service_dispatch: None,
+            blocked_services: PlMutex::new(Vec::new()),
         }
+    }
+
+    /// Lets a committed block withdraw the blocker from extension services.
+    pub(crate) fn with_service_dispatch(
+        mut self,
+        storage: &RedbStorage,
+        work: &WorkHandle,
+    ) -> Self {
+        self.service_dispatch = Some(ServiceDispatch {
+            storage: storage.clone(),
+            work: work.clone(),
+        });
+        self
     }
 
     pub(crate) fn with_scope(mut self, scope: DeliveryScope) -> Self {
@@ -457,6 +481,11 @@ pub(crate) trait OrderedEffectsDelivery<A: ChunkAllocator>: DeliveryHandle<A> {
     ) -> impl Future<Output = ()> {
         std::future::ready(())
     }
+
+    /// Runs after the ticket is released, so handlers can route without waiting for it.
+    fn finish_local_block(&mut self) -> impl Future<Output = Result<(), DeliveryError>> {
+        std::future::ready(Ok(()))
+    }
 }
 
 impl<A: ChunkAllocator + Clone + 'static> OrderedEffectsDelivery<A> for RouterDelivery<A> {
@@ -501,6 +530,29 @@ impl<A: ChunkAllocator + Clone + 'static> OrderedEffectsDelivery<A> for RouterDe
             accounts.truncate(block.base_accounts);
             block.subscribers = Err(DeliveryError);
         }
+    }
+
+    async fn finish_local_block(&mut self) -> Result<(), DeliveryError> {
+        let blocked = std::mem::take(self.blocked_services.get_mut());
+        let Some(dispatch) = &self.service_dispatch else {
+            return Ok(());
+        };
+        let stage = Stage {
+            router: &self.router,
+            storage: &dispatch.storage,
+            allocator: &self.allocator,
+            work: &dispatch.work,
+        };
+        let mut result = Ok(());
+        for services in &blocked {
+            let withdrawn = self
+                .router
+                .withdraw_from_blocked_services(&stage, services)
+                .await
+                .map_err(|_| DeliveryError);
+            result = result.and(withdrawn);
+        }
+        result
     }
 }
 
@@ -559,7 +611,11 @@ where
             let queued = mailbox.map_or_else(Vec::new, |mailbox| mailbox.take_queued());
             let delivered = (effects.deliver)(&delivery).await;
             drop(ticket);
-            delivered.map(|()| queued).map_err(delivery_error)
+            let finished = delivery.finish_local_block().await;
+            delivered
+                .and(finished)
+                .map(|()| queued)
+                .map_err(delivery_error)
         }
         .await;
         if let Err(error) = &result {
@@ -670,6 +726,8 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
             received_copies: None,
             presence_snapshot: None,
             local_block: None,
+            service_dispatch: None,
+            blocked_services: PlMutex::new(Vec::new()),
         };
         compio::runtime::spawn(async move {
             if work(&delivery).await.is_err() {
@@ -816,6 +874,14 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
 
     fn blocking_presence<'a>(&'a self, change: &'a BlockingPresenceChange) -> DeliveryFuture<'a> {
         Box::pin(async move {
+            if self.service_dispatch.is_some() {
+                let taken = self
+                    .router
+                    .take_blocked_services(change)
+                    .await
+                    .map_err(|_| DeliveryError)?;
+                self.blocked_services.lock().extend(taken);
+            }
             let before = self.block_snapshot(change)?;
             let subscribers = match &self.local_block {
                 Some(block) if std::ptr::eq(block.change.as_ref(), change) => {

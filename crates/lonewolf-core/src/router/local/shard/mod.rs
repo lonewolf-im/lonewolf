@@ -1312,6 +1312,29 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             .collect()
     }
 
+    pub(super) fn take_live_directed(
+        &mut self,
+        owner: &AccountKey,
+        matches: impl Fn(&str) -> bool,
+    ) -> Vec<(Box<str>, DirectedRecipient)> {
+        let mut taken = Vec::new();
+        for (resource, session) in self
+            .accounts
+            .get_mut(owner.as_str())
+            .into_iter()
+            .flat_map(HashMap::iter_mut)
+            .filter(|(_, session)| session.alive.load(Ordering::Acquire))
+        {
+            taken.extend(
+                session
+                    .directed
+                    .extract_if(.., |recipient| matches(recipient.as_str()))
+                    .map(|recipient| (resource.clone(), recipient)),
+            );
+        }
+        taken
+    }
+
     pub(super) fn deliver_blocking_presence(
         &mut self,
         stanza: RoutedStanza<A>,

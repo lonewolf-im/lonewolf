@@ -1207,7 +1207,9 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
                 Arc::clone(stage.router.order()),
                 transaction,
                 effects,
-                delivery.with_presence_snapshot(presence_snapshot.map(Arc::new)),
+                delivery
+                    .with_service_dispatch(stage.storage, stage.work)
+                    .with_presence_snapshot(presence_snapshot.map(Arc::new)),
                 origin.session().map(|session| session.mailbox()),
                 EffectsDiagnostics {
                     identity,

@@ -5,11 +5,12 @@ mod addressed;
 use std::collections::BTreeMap;
 
 use lonewolf_extension::blocking::{Blocking, NAME, NAMESPACE};
-use lonewolf_extension::delivery::SessionTag;
+use lonewolf_extension::delivery::{DeliveryError, SessionTag};
 use lonewolf_extension::iq::IqErrorPayload;
 use lonewolf_extension::policy::{PolicyFuture, PolicyHandler, PolicyRequest};
 use lonewolf_extension::roster::{Roster, RosterLimits};
-use lonewolf_extension::{Extension, Extensions, RegistrationError, Slots};
+use lonewolf_extension::service::{ServiceContext, ServiceHandler};
+use lonewolf_extension::{Extension, ExtensionFuture, Extensions, RegistrationError, Slots};
 use lonewolf_storage::blocking::{BlockChange, BlockingReads, BlockingWrites};
 use lonewolf_storage::roster::{
     RosterItem, RosterJid, RosterSubscription, RosterWrites, SubscriptionState,
@@ -720,6 +721,87 @@ fn domain_block_orders_queued_grants_and_finishes_with_an_undrained_component() 
         assert_successful_change(domain_resource).await?;
         assert!(observer.take_queued().is_empty());
         drop((independent, link, source, editor, observer));
+        router.shutdown().await?;
+        fixture.finish().await
+    }))?
+}
+
+#[derive(Default)]
+struct UnavailableRecorder(PlMutex<Vec<(String, String)>>);
+
+impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for UnavailableRecorder {
+    fn route<'a>(
+        &'a self,
+        stanza: RoutedStanza<GlobalChunkAllocator>,
+        _: ServiceContext<'a, GlobalChunkAllocator, RedbStorage>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
+            let record = || -> Result<(), DeliveryError> {
+                let view = stanza.resolve()?;
+                if view.stanza_type() == StanzaType::Presence(PresenceType::Unavailable) {
+                    let from = view.from()?.ok_or(DeliveryError)?.as_str().to_owned();
+                    let to = view.to()?.ok_or(DeliveryError)?.as_str().to_owned();
+                    self.0.lock().push((from, to));
+                }
+                Ok(())
+            };
+            record().map_err(|_| StanzaErrorCondition::InternalServerError.into())
+        })
+    }
+}
+
+#[test]
+fn blocking_a_service_address_sends_unavailable_once() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+        let fixture = Fixture::new(&[]).await?;
+        let service = Arc::new(UnavailableRecorder::default());
+        let router = blocking_router(None)?.with_services(BTreeMap::from([(
+            "echo.localhost".into(),
+            ServiceRoute::extension(Arc::from("echo.localhost"), service.clone()),
+        )]));
+        let handle = router.handle();
+        let owner = fixture.registration.account();
+        let limit = NonZeroUsize::new(2).ok_or("resource limit")?;
+        let source = handle.register(owner, Some("phone"), limit).await?;
+        let mut arena = Arena::try_new(ArenaConfig::default())?;
+        for address in ["echo.localhost", "room@echo.localhost/nick"] {
+            let address = Jid::parse_in(address, &mut arena)?.resolve(&arena)?;
+            source
+                .handle()
+                .record_service_presence(address, true)
+                .await?;
+        }
+        let stage = Stage {
+            router: &handle,
+            storage: &fixture.storage,
+            allocator: &GlobalChunkAllocator,
+            work: &fixture.work.handle(),
+        };
+
+        let unrelated = pending_change(&stage, &source, "block", &["elsewhere.example"]).await?;
+        assert_successful_change(unrelated).await?;
+        assert!(service.0.lock().is_empty());
+
+        let block = pending_change(&stage, &source, "block", &["echo.localhost"]).await?;
+        assert_successful_change(block).await?;
+        let mut sent = service.0.lock().clone();
+        sent.sort();
+        let from = source.full_jid();
+        assert_eq!(
+            sent,
+            [
+                (from.clone(), "echo.localhost".to_owned()),
+                (from, "room@echo.localhost/nick".to_owned()),
+            ]
+        );
+
+        let repeated = pending_change(&stage, &source, "block", &["echo.localhost"]).await?;
+        assert_successful_change(repeated).await?;
+        assert_eq!(service.0.lock().len(), 2);
+        let withdrawal = source.end_presence().await?;
+        assert!(withdrawal.directed.recipients.is_empty());
+
+        drop(source);
         router.shutdown().await?;
         fixture.finish().await
     }))?

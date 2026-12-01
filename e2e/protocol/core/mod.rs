@@ -14,7 +14,7 @@ mod presence;
 mod routing;
 mod s2s;
 mod s2s_services;
-mod services;
+pub(crate) mod services;
 mod sessions;
 mod stanza_rate;
 mod stream;

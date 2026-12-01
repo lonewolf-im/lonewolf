@@ -110,6 +110,7 @@ fn request(real: &str, nick: Option<&str>, kind: RequestKind) -> Request {
         kind,
         nick: nick.map(Into::into),
         real: real.into(),
+        lang: None,
     }
 }
 
@@ -464,7 +465,10 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
         )
     );
     assert_eq!(conflict[0].recipient, NO_VISIT);
-    assert!(conflict[0].declared);
+    assert!(
+        !conflict[0].declared,
+        "replies without a visit share one recipient number"
+    );
 
     let occupant_iq = rig.run(
         0,
@@ -483,6 +487,7 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
         occupant_iq[0].xml
     );
     assert_eq!(occupant_iq[0].recipient, alice_visit);
+    assert!(occupant_iq[0].declared);
 
     let message = rig.run(
         0,
@@ -665,4 +670,94 @@ fn owner_replies_are_results_from_the_room() {
             "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"/></iq>"
         )
     );
+}
+
+#[test]
+fn reflection_strips_room_impersonating_children() {
+    let delay = |from: &str| {
+        el("delay", "urn:xmpp:delay")
+            .attr("from", from)
+            .attr("stamp", "2002-09-10T23:08:25Z")
+    };
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(0, BOB, "bob");
+    let message = stanza(
+        StanzaType::Message(MessageType::Groupchat),
+        ALICE,
+        ROOM,
+        Some("m1"),
+        &[
+            el("body", "jabber:client").text("Harpier cries"),
+            el("x", "http://jabber.org/protocol/muc#user")
+                .child(el("status", "http://jabber.org/protocol/muc#user").attr("code", "110")),
+            delay(ROOM),
+            delay("conference.localhost"),
+            delay("conference.localhost/service"),
+            delay("other.example"),
+            el("active", "http://jabber.org/protocol/chatstates"),
+        ],
+    );
+    let out = rig.run(
+        0,
+        Some(request(ALICE, None, RequestKind::Message)),
+        CommandKind::Groupchat {
+            real: ALICE.into(),
+            message,
+        },
+    );
+    assert_eq!(out.len(), 2);
+    for out in out {
+        assert_eq!(
+            out.xml,
+            format!(
+                "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{}\" id=\"m1\" type=\"groupchat\"><body>Harpier cries</body><delay xmlns=\"urn:xmpp:delay\" from=\"other.example\" stamp=\"2002-09-10T23:08:25Z\"/><active xmlns=\"http://jabber.org/protocol/chatstates\"/></message>",
+                occupant("alice"),
+                out.to
+            )
+        );
+    }
+}
+
+#[test]
+fn retained_and_leave_languages_are_kept() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    let retained = RETAINED.replace("xml:lang=\"\"", "xml:lang=\"fr\"");
+    let out = rig.join_with(0, BOB, "bob", &retained);
+    assert!(
+        to(&out, ALICE)[0].starts_with(&format!(
+            "<presence xmlns=\"jabber:client\" from=\"{}\" to=\"{ALICE}\" xml:lang=\"fr\"><show",
+            occupant("bob")
+        )),
+        "{}",
+        to(&out, ALICE)[0]
+    );
+    assert!(to(&out, BOB)[1].contains("xml:lang=\"fr\""));
+    assert!(
+        !to(&out, BOB)[0].contains("xml:lang"),
+        "a member without retained children has no language"
+    );
+
+    let mut with_lang = request(BOB, None, RequestKind::Presence { echo_muc: false });
+    with_lang.lang = Some("fr".into());
+    let out = rig.run(
+        0,
+        Some(with_lang),
+        CommandKind::Leave {
+            real: BOB.into(),
+            status: Some("Au revoir".into()),
+        },
+    );
+    for out in &out {
+        assert!(
+            out.xml
+                .contains("xml:lang=\"fr\"><status>Au revoir</status>"),
+            "{}",
+            out.xml
+        );
+    }
+    assert_eq!(out.len(), 2);
 }

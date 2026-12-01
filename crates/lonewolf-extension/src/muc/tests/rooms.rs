@@ -4,7 +4,7 @@ use lonewolf_util::arena::{Arena, ArenaConfig};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{IqType, MessageType, PresenceType, RoutedStanza, StanzaType};
 
-use super::support::{El, G, Harness, Out, el, stanza};
+use super::support::{El, G, Harness, Out, el, stanza, stanza_in};
 use crate::delivery::HandlerError;
 use crate::service::{Undeliverable, UndeliverableReport};
 
@@ -499,4 +499,68 @@ fn leave_is_never_refused_for_its_request_id() {
     assert_eq!(delivered.len(), 1, "{delivered:?}");
     assert!(delivered[0].xml.contains("type=\"unavailable\""));
     assert!(!delivered[0].xml.contains(" id="));
+}
+
+#[test]
+fn room_discovery_answers_senders_without_a_resource() {
+    let h = harness();
+    open_room(&h);
+    for sender in ["bob@localhost", "remote.example"] {
+        for (namespace, expected) in [
+            (INFO, "<identity"),
+            ("http://jabber.org/protocol/disco#items", "disco#items\"/>"),
+        ] {
+            h.send(0, iq(IqType::Get, sender, ROOM, el("query", namespace)))
+                .unwrap();
+            let delivered = h.delivered();
+            assert_eq!(delivered.len(), 1, "{delivered:?}");
+            assert_eq!(delivered[0].to, sender);
+            assert!(
+                delivered[0].xml.contains("type=\"result\""),
+                "{}",
+                delivered[0].xml
+            );
+            assert!(delivered[0].xml.contains(expected), "{}", delivered[0].xml);
+        }
+    }
+}
+
+#[test]
+fn groupchat_and_owner_requests_without_a_resource_are_bad_requests() {
+    let h = harness();
+    open_room(&h);
+    let result = h.send(0, groupchat("alice@localhost", ROOM));
+    assert_refused(&h, result, ALICE, ("modify", "bad-request"));
+    let result = h.send(
+        0,
+        iq(IqType::Get, "alice@localhost", ROOM, el("query", OWNER)),
+    );
+    assert_refused(&h, result, ALICE, ("modify", "bad-request"));
+}
+
+#[test]
+fn leave_language_reaches_the_other_occupants() {
+    let h = harness();
+    open_room(&h);
+    h.send(0, join(BOB, THIRDWITCH)).unwrap();
+    h.delivered();
+    let leave = stanza_in(
+        StanzaType::Presence(PresenceType::Unavailable),
+        BOB,
+        THIRDWITCH,
+        None,
+        Some("fr"),
+        &[el("status", CLIENT).text("Au revoir")],
+    );
+    h.send(0, leave).unwrap();
+    let delivered = h.delivered();
+    assert_eq!(delivered.len(), 2, "{delivered:?}");
+    for out in delivered {
+        assert!(
+            out.xml
+                .contains("xml:lang=\"fr\"><status>Au revoir</status>"),
+            "{}",
+            out.xml
+        );
+    }
 }

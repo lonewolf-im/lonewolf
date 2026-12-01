@@ -104,6 +104,8 @@ pub(super) struct Request {
     /// The addressed nick when `to` is an occupant JID.
     pub(super) nick: Option<Arc<str>>,
     pub(super) real: Arc<str>,
+    /// The language of a leave, which its status text is written in.
+    pub(super) lang: Option<Box<str>>,
 }
 
 impl fmt::Debug for Request {
@@ -319,6 +321,7 @@ pub(super) struct Sourced<A: ChunkAllocator> {
 pub(super) trait Render<A: ChunkAllocator>: Send + Sync {
     /// Turns one output into sources: at most one undeclared source per lane, plus, on the joiner's lane,
     /// the joiner's source, which declares `StanzaSource::single_recipient`.
+    /// A reply declares it too, unless the sender holds no visit.
     /// A metered source weighs the stanzas it yields and draws on the outcome's hold.
     /// `room` is the room's bare JID.
     fn sources(

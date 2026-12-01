@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::{Jid, JidError};
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{
     BuildError, Element, ElementRef, IqType, MessageType, NodeRef, PresenceType, RoutedStanza,
-    Stanza, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaType,
+    Stanza, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaType, XML_NAMESPACE,
 };
 
 use super::room::{
@@ -20,6 +20,8 @@ use crate::discovery::QueryKind;
 use crate::service::{FanOut, LaneId, Outgoing, StanzaSource};
 
 const CLIENT: StanzaNamespace = StanzaNamespace::Client;
+const DELAY: &str = "delay";
+const DELAY_NAMESPACE: &str = "urn:xmpp:delay";
 
 type Retained = Result<Option<Parsed<Element, GlobalChunkAllocator>>, DeliveryError>;
 
@@ -115,6 +117,16 @@ impl<'a> Seen<'a> {
     }
 }
 
+fn retained_lang<'a>(
+    root: Option<&ElementRef<'a, Arena<GlobalChunkAllocator>>>,
+) -> Option<&'a str> {
+    root?
+        .attribute("lang", XML_NAMESPACE)
+        .ok()
+        .flatten()
+        .filter(|lang| !lang.is_empty())
+}
+
 fn user_payload<A: ChunkAllocator>(
     seen: &Seen<'_>,
     destroy: bool,
@@ -153,6 +165,7 @@ fn user_payload<A: ChunkAllocator>(
 
 struct PresenceSpec<'a, 'r> {
     unavailable: bool,
+    lang: Option<&'a str>,
     retained: Option<&'a ElementRef<'r, Arena<GlobalChunkAllocator>>>,
     status: Option<&'a str>,
     seen: Seen<'a>,
@@ -189,7 +202,8 @@ fn presence_stanza<A: ChunkAllocator>(
     };
     let mut builder = Stanza::builder_in(StanzaType::Presence(kind), CLIENT, arena)
         .from(Some(from))?
-        .to(Some(to))?;
+        .to(Some(to))?
+        .lang(spec.lang)?;
     for child in children {
         builder = builder.child(child)?;
     }
@@ -209,17 +223,40 @@ fn subject_stanza<A: ChunkAllocator>(
         .build()
 }
 
+/// Whether a sender could use the child to pass as the room: `muc#user` content, or a delay stamped by the room or its service.
+fn impersonates_room<R: ArenaRead>(
+    child: &ElementRef<'_, R>,
+    room: &str,
+) -> Result<bool, HandleError> {
+    if child.namespace() == USER_NAMESPACE {
+        return Ok(true);
+    }
+    if child.name() != DELAY || child.namespace() != DELAY_NAMESPACE {
+        return Ok(false);
+    }
+    let domain = room.split_once('@').map_or(room, |(_, domain)| domain);
+    Ok(child.attribute("from", "")?.is_some_and(|from| {
+        let from = from.split_once('/').map_or(from, |(bare, _)| bare);
+        from == room || from == domain
+    }))
+}
+
 fn reflect<A: ChunkAllocator>(
     message: &RoutedStanza<A>,
+    room: &str,
     from: Jid,
     to: Jid,
     arena: &mut Arena<A>,
 ) -> Result<Stanza, DeliveryError> {
     let view = message.resolve()?;
     let builder = if view.namespace() == CLIENT {
-        view.to_builder_in(arena)?
+        view.to_builder_in_filtered(arena, |child| {
+            impersonates_room(child, room).map(|drop| !drop)
+        })?
     } else {
-        view.rescope_in(CLIENT, arena)?.derive_in(arena)?
+        view.rescope_in(CLIENT, arena)?
+            .derive_in(arena)?
+            .retain_children(|child| impersonates_room(child, room).map(|drop| !drop))?
     };
     Ok(builder.from(Some(from))?.to(Some(to))?.build()?)
 }
@@ -328,6 +365,7 @@ fn reply_stanza<A: ChunkAllocator>(
         };
         let spec = PresenceSpec {
             unavailable: true,
+            lang: None,
             retained: None,
             status: None,
             seen,
@@ -378,8 +416,9 @@ impl<A: ChunkAllocator> StanzaSource<A> for ReplySource<A> {
         Some(self.emit())
     }
 
+    /// Replies without a visit all share one recipient number, so a lost one must not park the others.
     fn single_recipient(&self) -> bool {
-        true
+        self.visit != NO_VISIT
     }
 }
 
@@ -422,6 +461,7 @@ impl<A: ChunkAllocator> Welcome<A> {
         };
         let spec = PresenceSpec {
             unavailable: false,
+            lang: retained_lang(root.as_ref()),
             retained: root.as_ref(),
             status: None,
             seen: Seen::of(member, sees_jids),
@@ -488,6 +528,7 @@ enum Cast<A: ChunkAllocator> {
     Departed {
         leaver: Occupant,
         status: Option<Arc<str>>,
+        lang: Option<Arc<str>>,
         destroyed: bool,
     },
     Cancelled {
@@ -515,6 +556,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
         let Cast::Departed {
             leaver,
             status,
+            lang,
             destroyed,
         } = &self.cast
         else {
@@ -526,6 +568,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
         let spec = if *destroyed {
             PresenceSpec {
                 unavailable: true,
+                lang: None,
                 retained: None,
                 status: None,
                 seen: Seen::destroyed(&leaver.member, sees_jids),
@@ -535,6 +578,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
         } else {
             PresenceSpec {
                 unavailable: true,
+                lang: lang.as_deref(),
                 retained: None,
                 status: status.as_deref(),
                 seen: Seen::left(&leaver.member, sees_jids),
@@ -573,6 +617,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 let from = self.env.occupant(&member.nick, arena)?;
                 let spec = PresenceSpec {
                     unavailable: false,
+                    lang: retained_lang(root.as_ref()),
                     retained: root.as_ref(),
                     status: None,
                     seen: Seen::of(member, target.sees_jids),
@@ -581,10 +626,16 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 };
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
-            Cast::Departed { leaver, status, .. } => {
+            Cast::Departed {
+                leaver,
+                status,
+                lang,
+                ..
+            } => {
                 let from = self.env.occupant(&leaver.member.nick, arena)?;
                 let spec = PresenceSpec {
                     unavailable: true,
+                    lang: lang.as_deref(),
                     retained: None,
                     status: status.as_deref(),
                     seen: Seen::left(&leaver.member, target.sees_jids),
@@ -606,6 +657,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 let from = self.env.occupant(&member.nick, arena)?;
                 let spec = PresenceSpec {
                     unavailable: true,
+                    lang: None,
                     retained: None,
                     status: None,
                     seen: Seen::destroyed(member, target.sees_jids),
@@ -616,7 +668,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
             }
             Cast::Message { nick, message } => {
                 let from = self.env.occupant(nick, arena)?;
-                reflect(message, from, to, arena)
+                reflect(message, &self.env.room, from, to, arena)
             }
         }
     }
@@ -699,10 +751,16 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 targets,
             }) => {
                 let leaver_lane = notify_leaver.then_some(leaver.lane);
+                let lang: Option<Arc<str>> = status
+                    .as_ref()
+                    .and(request.as_ref())
+                    .and_then(|request| request.lang.as_deref())
+                    .map(Arc::from);
                 broadcast(&env, &targets, false, leaver_lane, into, || {
                     Cast::Departed {
                         leaver: leaver.clone(),
                         status: status.clone(),
+                        lang: lang.clone(),
                         destroyed,
                     }
                 });

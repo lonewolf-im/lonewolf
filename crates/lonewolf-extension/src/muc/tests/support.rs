@@ -138,6 +138,17 @@ pub(crate) fn stanza(
     id: Option<&str>,
     children: &[El],
 ) -> RoutedStanza<G> {
+    stanza_in(stanza_type, from, to, id, None, children)
+}
+
+pub(crate) fn stanza_in(
+    stanza_type: StanzaType,
+    from: &str,
+    to: &str,
+    id: Option<&str>,
+    lang: Option<&str>,
+    children: &[El],
+) -> RoutedStanza<G> {
     let mut arena: Arena<G> = Arena::try_new(ArenaConfig::default()).unwrap();
     let from = Jid::parse_in(from, &mut arena).unwrap();
     let to = Jid::parse_in(to, &mut arena).unwrap();
@@ -147,6 +158,8 @@ pub(crate) fn stanza(
         .collect::<Vec<_>>();
     let mut builder = Stanza::builder_in(stanza_type, StanzaNamespace::Client, &mut arena)
         .id(id)
+        .unwrap()
+        .lang(lang)
         .unwrap()
         .from(Some(from))
         .unwrap()

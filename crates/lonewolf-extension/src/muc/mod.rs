@@ -40,6 +40,7 @@ use room::{
 pub const NAME: &str = "muc";
 pub const NAMESPACE: &str = "http://jabber.org/protocol/muc";
 const USER_NAMESPACE: &str = "http://jabber.org/protocol/muc#user";
+const MAX_LANG_BYTES: usize = 64;
 const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
 
 const INTERNAL: HandlerError = HandlerError::Stanza(StanzaErrorCondition::InternalServerError);
@@ -208,9 +209,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let from = view.from().map_err(|_| INTERNAL)?;
         let component_sender =
             from.is_some_and(|from| self.context.outbound.is_component_domain(from.domainpart()));
-        let real = from
-            .filter(|from| from.is_full())
-            .map(|from| Arc::<str>::from(from.as_str()));
+        let sender = from.map(|from| (Arc::<str>::from(from.as_str()), from.is_full()));
+        let real = sender
+            .clone()
+            .and_then(|(sender, full)| full.then_some(sender));
         let refusal = match view.stanza_type() {
             StanzaType::Presence(PresenceType::Available | PresenceType::Unavailable) => {
                 return self.presence(&view, address, component_sender, real).await;
@@ -237,7 +239,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             StanzaType::Message(_) => StanzaErrorCondition::ItemNotFound,
             StanzaType::Iq(_) if address == Address::Invalid => StanzaErrorCondition::ItemNotFound,
             StanzaType::Iq(kind) if address.is_room_scoped() => {
-                match self.room_iq(&view, kind, address, real) {
+                match self.room_iq(&view, kind, address, sender) {
                     Ok(()) => return Ok(()),
                     Err(condition) => condition,
                 }
@@ -342,6 +344,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 kind: RequestKind::Presence { echo_muc: has_muc },
                 nick: Some(nick),
                 real: Arc::clone(&real),
+                lang: view
+                    .lang()
+                    .map_err(internal)?
+                    .filter(|lang| lang.len() <= MAX_LANG_BYTES)
+                    .map(Box::from),
             };
             let command = Command {
                 origin: fan_out.current(),
@@ -359,6 +366,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             kind: RequestKind::Presence { echo_muc: has_muc },
             nick: Some(Arc::clone(&nick)),
             real: Arc::clone(&real),
+            lang: None,
         };
         let kind = if has_muc {
             if !presence::is_visible(&nick) {
@@ -383,9 +391,9 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         view: &StanzaRef<'_, R>,
         kind: IqType,
         address: Address<'_>,
-        real: Option<Arc<str>>,
+        sender: Option<(Arc<str>, bool)>,
     ) -> Result<(), StanzaErrorCondition> {
-        let real = real.ok_or(StanzaErrorCondition::BadRequest)?;
+        let (real, full) = sender.ok_or(StanzaErrorCondition::BadRequest)?;
         let id = request_id(view)?;
         let (room, nick) = match address {
             Address::Room(room) => (room, None),
@@ -403,6 +411,9 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let command = if child.namespace() == OWNER_NAMESPACE {
             if nick.is_some() {
                 return Err(StanzaErrorCondition::ServiceUnavailable);
+            }
+            if !full {
+                return Err(StanzaErrorCondition::BadRequest);
             }
             CommandKind::Owner {
                 real: Arc::clone(&real),
@@ -432,6 +443,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             kind: RequestKind::Iq,
             nick: nick.map(Arc::from),
             real,
+            lang: None,
         };
         let fan_out = self
             .context
@@ -464,6 +476,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             kind: RequestKind::Message,
             nick: None,
             real: Arc::clone(&real),
+            lang: None,
         };
         let fan_out = self
             .context

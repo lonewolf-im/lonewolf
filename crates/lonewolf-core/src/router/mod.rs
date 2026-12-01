@@ -216,8 +216,7 @@ pub(crate) use local::Registration;
 use local::SessionLiveness;
 use local::{LocalRouter, LocalRouterHandle};
 pub(crate) use local::{
-    Mailbox, MailboxCharge, MailboxEntry, RESOURCE_QUEUE_BYTES, SessionHandle, StoredRelease,
-    release_deferred,
+    Mailbox, MailboxCharge, MailboxEntry, SessionHandle, StoredRelease, release_deferred,
 };
 pub(crate) use lonewolf_xmpp::stanza::RoutedStanza;
 

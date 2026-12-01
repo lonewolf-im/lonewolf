@@ -17,7 +17,7 @@ use super::{
     StoredRecordError, acknowledge_backlog, acknowledge_messages, close_storage_failure,
 };
 use crate::delivery::report_handler_failure;
-use crate::router::{Destination, MailboxCharge, RESOURCE_QUEUE_BYTES, RoutedStanza, RouterHandle};
+use crate::router::{Destination, MailboxCharge, RoutedStanza, RouterHandle};
 use crate::stages::policy::{self, ReplayDisposition, Selection};
 use crate::xml_stream::retained_charge;
 
@@ -26,7 +26,10 @@ pub(super) struct ReplayPolicy<A: ChunkAllocator> {
     pub(super) resource: Box<str>,
 }
 
-/// Bounds the storage that replayed records keep alive while they wait to be written.
+/// Bounds the charged bytes of replayed records that wait to be written.
+pub(super) const REPLAY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Tracks the charged bytes of replayed records that wait to be written.
 #[derive(Default)]
 pub(super) struct ReplayBudget(Arc<AtomicUsize>);
 
@@ -46,7 +49,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
         let bytes = retained_charge(&stanza);
         loop {
             let used = budget.0.load(Ordering::Relaxed);
-            if used == 0 || used.saturating_add(bytes) <= RESOURCE_QUEUE_BYTES {
+            if used == 0 || used.saturating_add(bytes) <= REPLAY_BYTES {
                 break;
             }
             self.writer.flush(self.written).await?;

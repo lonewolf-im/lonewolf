@@ -208,13 +208,14 @@ pub(crate) struct StoredRelease<A: ChunkAllocator> {
     pub(crate) sequence: OfflineSequence,
 }
 
-/// Bounds the storage that one resource's queued stanzas keep alive.
+/// Bounds the bytes charged for the stanzas queued for one resource.
 ///
-/// Queued entries charge a share of their stanza's retained storage, and a refused
-/// stanza leaves the queue unchanged. An empty mailbox always admits one entry, so
-/// the retained storage is at most the budget in charged bytes plus that entry's
-/// charge, times the retention ratio.
-pub(crate) const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+/// A queued stanza is charged a quarter of the storage it keeps, so a resource keeps at
+/// most about four times this in memory. An empty mailbox always takes one entry.
+const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The bound for state-bearing entries, which may exceed the usual one.
+const RESOURCE_HARD_BYTES: usize = 2 * RESOURCE_QUEUE_BYTES;
 
 #[derive(Default)]
 pub(crate) struct MailboxCharge(Option<(Arc<AtomicUsize>, usize)>);
@@ -290,7 +291,7 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         &self,
         entry: MailboxEntry<A>,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
-        match self.charged(entry) {
+        match self.charged(entry, RESOURCE_QUEUE_BYTES) {
             Ok(entry) => self.channel.try_send(entry),
             Err(entry) => {
                 self.metrics.mailbox_rejection(MailboxOutcome::Refused);
@@ -299,14 +300,43 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         }
     }
 
-    /// Drops a stanza that the storage budget refuses, so the caller keeps the resource.
+    /// Admits state-bearing entries above the normal budget, up to a hard cap.
     ///
-    /// A full queue still reports an error.
-    pub(super) fn try_send_or_drop(
+    /// A stanza beyond the cap reports a full mailbox.
+    pub(super) fn try_send_stateful(
         &self,
         entry: MailboxEntry<A>,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
-        match self.charged(entry) {
+        match self.charged(entry, RESOURCE_HARD_BYTES) {
+            Ok(entry) => {
+                if self.used.load(Ordering::Relaxed) > RESOURCE_QUEUE_BYTES {
+                    self.metrics.mailbox_rejection(MailboxOutcome::OverBudget);
+                }
+                self.channel.try_send(entry)
+            }
+            Err(entry) => {
+                self.metrics.mailbox_rejection(MailboxOutcome::Refused);
+                Err(TrySendError::Full(entry))
+            }
+        }
+    }
+
+    /// Delivers presence that carries state like [`Self::try_send_stateful`] and drops available presence
+    /// that the budget refuses, so the caller keeps the resource.
+    ///
+    /// A full queue still reports an error.
+    pub(super) fn try_send_presence(
+        &self,
+        entry: MailboxEntry<A>,
+    ) -> Result<(), TrySendError<MailboxEntry<A>>> {
+        let available = entry
+            .stanza
+            .resolve()
+            .is_ok_and(|view| view.stanza_type() == StanzaType::Presence(PresenceType::Available));
+        if !available {
+            return self.try_send_stateful(entry);
+        }
+        match self.charged(entry, RESOURCE_QUEUE_BYTES) {
             Ok(entry) => self.channel.try_send(entry),
             Err(_) => {
                 self.metrics.mailbox_rejection(MailboxOutcome::Dropped);
@@ -315,12 +345,16 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         }
     }
 
-    fn charged(&self, mut entry: MailboxEntry<A>) -> Result<MailboxEntry<A>, MailboxEntry<A>> {
+    fn charged(
+        &self,
+        mut entry: MailboxEntry<A>,
+        cap: usize,
+    ) -> Result<MailboxEntry<A>, MailboxEntry<A>> {
         let bytes = retained_charge(&entry.stanza);
         let reserved = self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                (used == 0 || used.saturating_add(bytes) <= RESOURCE_QUEUE_BYTES)
+                (used == 0 || used.saturating_add(bytes) <= cap)
                     .then_some(used.saturating_add(bytes))
             });
         if reserved.is_err() {

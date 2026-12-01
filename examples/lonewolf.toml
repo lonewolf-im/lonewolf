@@ -300,7 +300,7 @@
 
 # Limit queued bytes per link; a full queue rejects new stanzas with resource-constraint.
 # Each queued stanza counts the larger of its written length and a quarter of the memory it keeps,
-# about 1 KiB for a small stanza.
+# about 1 KiB for a small stanza. An empty queue accepts any stanza that fits the limit.
 # max_queued_bytes_per_link = 4_194_304
 
 # Close idle links after this many seconds without traffic and announce the interval to peers.
@@ -342,7 +342,7 @@
 
 # Increase the byte allowance per connection when queued stanzas reach it.
 # Each queued stanza counts the larger of its written length and a quarter of the memory it keeps,
-# about 1 KiB for a small stanza.
+# about 1 KiB for a small stanza. An empty queue accepts any stanza that fits the limit.
 # max_queued_bytes = 16_777_216
 
 # Allow more seconds without write progress for components on slower networks.

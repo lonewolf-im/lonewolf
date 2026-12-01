@@ -107,6 +107,34 @@ fn stanzas_in_one_pair_arena_each_answer_for_the_whole_arena() -> TestResult {
 }
 
 #[test]
+fn compaction_examines_a_stanza_once() -> TestResult {
+    use crate::retention_fixtures;
+    use crate::test_allocator::ReservedBytes;
+    Runtime::new()?.block_on(async {
+        let allocator = std::sync::Arc::new(ReservedBytes::default());
+        for source in [
+            retention_fixtures::dense_elements(allocator.clone()).await?,
+            retention_fixtures::redundant_declarations(allocator.clone()).await?,
+        ] {
+            assert!(!source.is_settled());
+            let first = compact(source);
+            assert!(first.is_settled());
+            let before = allocator.allocations();
+            let second = compact(first.clone());
+            assert_eq!(allocator.allocations(), before);
+            assert_eq!(second.retained_bytes(), first.retained_bytes());
+            assert!(second.is_settled());
+        }
+        let estimate = retention_fixtures::dense_elements(allocator)
+            .await?
+            .resolve()?
+            .compact_estimate(100)?;
+        assert_eq!(estimate, 101);
+        Ok(())
+    })
+}
+
+#[test]
 fn attributes_escape_reserved_characters_and_preserve_whitespace() {
     let mut output = String::new();
     escape_attribute(&mut output, "a&<'\"\n\r\t>");

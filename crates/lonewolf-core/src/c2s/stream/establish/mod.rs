@@ -10,7 +10,7 @@ use compio::io::compat::{AsyncReadStream, AsyncStream};
 use compio::net::TcpStream;
 use futures_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use futures_util::io::AsyncReadExt as _;
-use lonewolf_util::arena::{ArenaConfig, ChunkAllocator};
+use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::rate_limited_reader::{RateLimitState, RateLimitedReader};
 use lonewolf_xmpp::parser::{Parsed, ParserConfig, StreamEvent, XmppParser};
 use lonewolf_xmpp::stanza::{CLIENT_NAMESPACE, Element};
@@ -88,10 +88,7 @@ pub(super) async fn establish<A: ChunkAllocator + Clone>(
             ),
             Rc::clone(&closing),
         ),
-        ParserConfig {
-            max_stanza_bytes: settings.max_stanza_bytes,
-            arena: ArenaConfig::default(),
-        },
+        ParserConfig::for_stanza_limit(settings.max_stanza_bytes),
         settings.allocator.clone(),
     );
     let mut reader = Reader::with_mode(
@@ -337,10 +334,7 @@ async fn complete_tls<A: ChunkAllocator + Clone>(
     };
     let parser = XmppParser::new(
         ClosingInput::new(input, Rc::clone(&closing)),
-        ParserConfig {
-            max_stanza_bytes: settings.max_stanza_bytes,
-            arena: ArenaConfig::default(),
-        },
+        ParserConfig::for_stanza_limit(settings.max_stanza_bytes),
         settings.allocator.clone(),
     );
     let mut session = Session::new(

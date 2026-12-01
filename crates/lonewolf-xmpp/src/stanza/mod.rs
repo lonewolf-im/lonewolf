@@ -718,24 +718,27 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         })
     }
 
-    /// Counts the elements below the stanza.
+    /// Reports whether the stanza has at most `limit` elements below it, without visiting more than needed.
     ///
     /// # Errors
     ///
     /// Returns [`HandleError::WrongArena`] for an unresolved handle.
-    pub fn descendant_elements(&self) -> Result<usize, HandleError> {
-        let mut elements: usize = 0;
+    pub fn has_at_most_descendant_elements(&self, limit: usize) -> Result<bool, HandleError> {
+        let mut remaining = limit;
         for child in self.children()? {
-            elements = elements.saturating_add(child?.counts()?.0);
+            if !child?.spend(&mut remaining, 1, 0)? {
+                return Ok(false);
+            }
         }
-        Ok(elements)
+        Ok(true)
     }
 
     /// Estimates the arena bytes that [`Self::compact_in`] needs, stopping once the estimate passes `limit`.
     ///
     /// The estimate is the written length plus a typical fixed cost per element and
     /// attribute. It is a heuristic for choosing whether a copy is worth trying and
-    /// is not a bound. Returns `limit + 1` for a larger estimate.
+    /// is not a bound. The walk stops as soon as the structure alone passes `limit`.
+    /// Returns `limit + 1` for a larger estimate.
     ///
     /// # Errors
     ///
@@ -743,19 +746,19 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
     pub fn compact_estimate(&self, limit: usize) -> Result<usize, HandleError> {
         const ELEMENT_BYTES: usize = 256;
         const ATTRIBUTE_BYTES: usize = 320;
-        let mut elements: usize = 1;
-        let mut attributes = self.data.attributes.get(self.arena)?.len();
-        for child in self.children()? {
-            let (child_elements, child_attributes) = child?.counts()?;
-            elements = elements.saturating_add(child_elements);
-            attributes = attributes.saturating_add(child_attributes);
-        }
-        let structure = elements
-            .saturating_mul(ELEMENT_BYTES)
-            .saturating_add(attributes.saturating_mul(ATTRIBUTE_BYTES));
-        let Some(remaining) = limit.checked_sub(structure) else {
+        let mut remaining = limit;
+        let attributes = self.data.attributes.get(self.arena)?.len();
+        let root = ELEMENT_BYTES.saturating_add(ATTRIBUTE_BYTES.saturating_mul(attributes));
+        if remaining < root {
             return Ok(limit.saturating_add(1));
-        };
+        }
+        remaining -= root;
+        for child in self.children()? {
+            if !child?.spend(&mut remaining, ELEMENT_BYTES, ATTRIBUTE_BYTES)? {
+                return Ok(limit.saturating_add(1));
+            }
+        }
+        let structure = limit - remaining;
         match self.written_len_as(self.namespace(), remaining) {
             Ok(written) => Ok(structure.saturating_add(written)),
             Err(WriteError::Access(error)) => Err(error),

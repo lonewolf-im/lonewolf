@@ -4,8 +4,8 @@ use lonewolf_extension::presence::PresenceHandler;
 use lonewolf_storage::roster::{PendingPage, RosterJid};
 use lonewolf_xmpp::jid::Jid;
 
+use super::super::replay::REPLAY_BYTES;
 use super::*;
-use crate::router::RESOURCE_QUEUE_BYTES;
 use crate::xml_stream::retained_charge;
 
 #[derive(Default)]
@@ -94,7 +94,7 @@ fn offline_replay_waits_for_written_records_instead_of_holding_them_all() -> Tes
             ["stored0", "stored1", "stored2", "stored3"]
         );
         assert!(outbox.writer.flushes >= 1);
-        assert!(outbox.writer.peak <= RESOURCE_QUEUE_BYTES + outbox.writer.largest);
+        assert!(outbox.writer.peak <= REPLAY_BYTES + outbox.writer.largest);
         drop(outbox);
         fixture.finish().await?;
         Ok(())
@@ -135,7 +135,7 @@ fn pending_subscription_replay_waits_for_written_records_instead_of_holding_them
             ["pending0", "pending1", "pending2", "pending3"]
         );
         assert!(outbox.writer.flushes >= 1);
-        assert!(outbox.writer.peak <= RESOURCE_QUEUE_BYTES + outbox.writer.largest);
+        assert!(outbox.writer.peak <= REPLAY_BYTES + outbox.writer.largest);
         drop(outbox);
         fixture.finish().await?;
         Ok(())

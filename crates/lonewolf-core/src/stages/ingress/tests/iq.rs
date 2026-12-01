@@ -1429,25 +1429,20 @@ fn padded_request(
     allocator: Arc<ReservedBytes>,
     padding: usize,
 ) -> TestResult<RoutedStanza<Arc<ReservedBytes>>> {
-    let mut arena = Arena::try_new_in(Default::default(), allocator)?;
-    let sender = Jid::parse_in("alice@remote.test/desk", &mut arena)?;
-    let target = Jid::parse_in("bob@localhost", &mut arena)?;
-    let payload = Element::builder_in("query", "urn:test:shared-iq", &mut arena)?
-        .text("payload")?
-        .build()?;
-    let mut builder = Stanza::builder_in(
-        StanzaType::Iq(IqType::Get),
-        StanzaNamespace::Client,
-        &mut arena,
-    )
-    .id(Some("request"))?
-    .from(Some(sender))?
-    .to(Some(target))?
-    .child(payload)?;
-    if padding > 0 {
-        builder = builder.attribute("padding", "urn:test:padding", &"x".repeat(padding))?;
-    }
-    let stanza = builder.build()?;
+    let attribute = if padding > 0 {
+        format!(
+            " xmlns:p='urn:test:padding' p:padding='{}'",
+            "x".repeat(padding)
+        )
+    } else {
+        String::new()
+    };
+    let (stanza, arena) = Runtime::new()?.block_on(crate::retention_fixtures::parse(
+        &format!(
+            "<iq type='get' id='request' from='alice@remote.test/desk' to='bob@localhost'{attribute}><query xmlns='urn:test:shared-iq'>payload</query></iq>"
+        ),
+        allocator,
+    ))?;
     Ok(RoutedStanza::from_parts(stanza, arena))
 }
 
@@ -1460,7 +1455,7 @@ fn retained_by_reply<T>(
         let source = padded_request(allocator.clone(), padding)?;
         let before = allocator.live();
         let (xml, reply) = build(&allocator, &source)?;
-        assert!(!xml.contains("padding"));
+        assert!(!xml.contains("xxxx"));
         assert!(xml.contains("payload"));
         retained.push(allocator.live() - before);
         drop(reply);

@@ -31,15 +31,15 @@ use crate::stages::{Stage, ingress, observe, policy};
 use crate::xml_stream::compact;
 
 const MAX_PRESENCE_BYTES: usize = 64 * 1024;
-const MAX_PRESENCE_ELEMENTS: usize = 512;
-const PRESENCE_TOO_LARGE: &str = "Presence exceeds the 64 KiB memory or 512-element limit.";
+const MAX_PRESENCE_ELEMENTS: usize = 128;
+const PRESENCE_TOO_LARGE: &str = "Presence exceeds the 128-element or 64 KiB size limit.";
 
 fn within_presence_bounds<A: ChunkAllocator>(presence: &RoutedStanza<A>) -> bool {
     presence.retained_bytes() <= MAX_PRESENCE_BYTES
         && presence
             .resolve()
-            .and_then(|view| view.descendant_elements())
-            .is_ok_and(|elements| elements <= MAX_PRESENCE_ELEMENTS)
+            .and_then(|view| view.has_at_most_descendant_elements(MAX_PRESENCE_ELEMENTS))
+            .unwrap_or(false)
 }
 
 impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {

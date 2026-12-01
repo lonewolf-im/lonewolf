@@ -1362,7 +1362,11 @@ impl<A: ChunkAllocator + Clone> GetWork<A> {
 }
 
 pub(crate) enum AnswerStanzas<A: ChunkAllocator> {
-    One { stanza: Stanza, arena: Arena<A> },
+    One {
+        stanza: Stanza,
+        arena: Arena<A>,
+    },
+    /// Every stanza goes to the requester's one queue, so they split the arena's retained-storage charge.
     Shared(Vec<RoutedStanza<A>>),
 }
 

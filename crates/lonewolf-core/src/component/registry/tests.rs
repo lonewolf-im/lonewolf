@@ -248,7 +248,7 @@ fn tight_stanzas_are_queued_without_copying() -> TestResult {
 }
 
 #[test]
-fn dense_stanzas_charge_their_storage() -> TestResult {
+fn dense_stanzas_charge_their_storage_and_an_empty_queue_takes_a_stanza_that_fits() -> TestResult {
     run(async {
         let dense = retention_fixtures::dense_elements(GlobalChunkAllocator).await?;
         let mut written = Vec::new();
@@ -258,6 +258,10 @@ fn dense_stanzas_charge_their_storage() -> TestResult {
             .await?;
         let registry = registry(ComponentBalancing::Source, 1, 4, written.len())?;
         let _link = registry.attach("muc.localhost").map_err(|_| "attach")?;
+        registry
+            .enqueue("muc.localhost", dense.clone())
+            .map_err(|_| "empty queue")?;
+        assert_eq!(registry.inner.snapshot().bytes, written.len() as u64);
         assert_eq!(
             registry.enqueue("muc.localhost", dense),
             Err(EnqueueError::Busy)

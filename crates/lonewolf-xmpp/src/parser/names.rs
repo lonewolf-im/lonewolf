@@ -256,7 +256,9 @@ fn shared_namespace<A: ChunkAllocator>(
         return None;
     }
     let handle = namespaces.namespace_of(prefix, arena).ok().flatten()?;
-    (arena.get(handle).ok()?.len() == expected.len()).then_some(handle)
+    let stored = arena.get(handle).ok()?;
+    debug_assert_eq!(stored, expected);
+    (stored.len() == expected.len()).then_some(handle)
 }
 
 /// Returns the URI that the resolver holds for a prefix declared on the current element.

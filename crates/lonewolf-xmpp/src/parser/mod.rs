@@ -44,6 +44,33 @@ pub struct ParserConfig {
     pub arena: ArenaConfig,
 }
 
+impl ParserConfig {
+    /// Derives the arena budget from the stanza size limit.
+    ///
+    /// A stanza gets [`ARENA_BYTES_PER_STANZA_BYTE`] arena bytes per wire byte of the limit,
+    /// between [`MIN_ARENA_BYTES`] and the default arena budget. Ordinary stanzas of
+    /// element-heavy content use up to 17 arena bytes per wire byte.
+    pub fn for_stanza_limit(max_stanza_bytes: NonZeroUsize) -> Self {
+        let default = ArenaConfig::default();
+        let budget = max_stanza_bytes
+            .get()
+            .saturating_mul(ARENA_BYTES_PER_STANZA_BYTE)
+            .clamp(MIN_ARENA_BYTES, default.max_reserved_bytes.get());
+        Self {
+            max_stanza_bytes,
+            arena: ArenaConfig {
+                max_reserved_bytes: NonZeroUsize::new(budget).unwrap_or(default.max_reserved_bytes),
+                ..default
+            },
+        }
+    }
+}
+
+/// Arena bytes allowed per byte of the stanza size limit.
+pub const ARENA_BYTES_PER_STANZA_BYTE: usize = 32;
+/// The smallest arena budget, so tiny stanza limits still parse ordinary stanzas.
+pub const MIN_ARENA_BYTES: usize = 256 * 1024;
+
 pub struct Parsed<T, A: ChunkAllocator> {
     value: T,
     arena: Arena<A>,

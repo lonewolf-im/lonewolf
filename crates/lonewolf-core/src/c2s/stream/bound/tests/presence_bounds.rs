@@ -68,7 +68,7 @@ async fn assert_refused(presence: String) -> TestResult {
     assert_eq!(sender.outbox.writer.written.len(), 1);
     let reply = &sender.outbox.writer.written[0];
     assert!(reply.contains("not-acceptable"));
-    assert!(reply.contains("Presence exceeds the 64 KiB memory or 512-element limit."));
+    assert!(reply.contains("Presence exceeds the 128-element or 64 KiB size limit."));
     assert!(reply.contains(r#"type="error""#));
     assert!(!reply.contains("<a/>") && !reply.contains("urn:test:x"));
     assert!(reply.len() < 1024);
@@ -98,19 +98,48 @@ async fn assert_refused(presence: String) -> TestResult {
 }
 
 #[test]
-fn presence_with_too_many_elements_is_refused_and_not_stored_or_broadcast() -> TestResult {
+fn presence_with_too_many_elements_but_little_content_is_refused_and_not_stored_or_broadcast()
+-> TestResult {
     Runtime::new()?.block_on(assert_refused(format!(
         "<presence id='many'><x xmlns='urn:test:x'>{}</x></presence>",
-        "<a/>".repeat(600)
+        "<a/>".repeat(129)
     )))
 }
 
 #[test]
-fn presence_that_keeps_too_much_storage_is_refused_and_not_stored_or_broadcast() -> TestResult {
+fn presence_with_few_elements_but_too_much_content_is_refused_and_not_stored_or_broadcast()
+-> TestResult {
     Runtime::new()?.block_on(assert_refused(format!(
-        "<presence id='dense'><x xmlns='urn:test:x'>{}</x></presence>",
-        "<a/>".repeat(25_000)
+        "<presence id='large'><status>{}</status></presence>",
+        "s".repeat(80_000)
     )))
+}
+
+#[test]
+fn presence_at_the_element_limit_is_accepted() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[]).await?;
+        let mut session = bind(&fixture, "desk").await?;
+        session
+            .handle_availability(
+                parsed_large(&format!(
+                    "<presence id='edge'><x xmlns='urn:test:x'>{}</x></presence>",
+                    "<a/>".repeat(127)
+                ))
+                .await?,
+                true,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        session
+            .outbox
+            .flush()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(session.presence.priority.is_some());
+        drop(session);
+        fixture.finish().await
+    })
 }
 
 #[test]

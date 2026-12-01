@@ -416,6 +416,27 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
         remote: &str,
         stanza: RoutedStanza<A>,
     ) -> Result<Option<Launch<A>>, RemoteError> {
+        {
+            let state = self.inner.state.lock();
+            let refusal = if state.stopped {
+                Some((RemoteError::Stopped, AdmissionReason::Stopped))
+            } else if let Some(Entry::Backoff {
+                started_at,
+                delay,
+                condition,
+                ..
+            }) = state.find(local, remote)
+                && crate::clock::now().saturating_duration_since(*started_at) < *delay
+            {
+                Some((RemoteError::Backoff(*condition), AdmissionReason::Backoff))
+            } else {
+                None
+            };
+            if let Some((error, reason)) = refusal {
+                self.inner.metrics.admission_rejected(reason);
+                return Err(error);
+            }
+        }
         let stanza = compact(stanza);
         let bytes = charged_len(
             &stanza,

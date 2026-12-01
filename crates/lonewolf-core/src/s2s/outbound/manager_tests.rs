@@ -171,7 +171,7 @@ fn tight_stanzas_are_queued_without_copying() -> TestResult {
 }
 
 #[test]
-fn dense_stanzas_are_not_copied_and_charge_their_storage() -> TestResult {
+fn dense_stanzas_are_not_copied_and_an_empty_queue_takes_a_stanza_that_fits() -> TestResult {
     run(async {
         let allocator = Arc::new(ReservedBytes::default());
         let dense = retention_fixtures::dense_elements(allocator.clone()).await?;
@@ -191,6 +191,11 @@ fn dense_stanzas_are_not_copied_and_charge_their_storage() -> TestResult {
             ..Default::default()
         };
         let manager = manager_with_allocator(limits, allocator)?;
+        let task = manager
+            .admit("localhost", "remote.test", dense.clone())
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("launch")?;
+        assert_eq!(task.queue.counters.bytes.load(Ordering::Relaxed), written);
         assert!(matches!(
             manager.admit("localhost", "remote.test", dense),
             Err(RemoteError::Busy)

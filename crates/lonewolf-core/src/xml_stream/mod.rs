@@ -44,9 +44,10 @@ pub(crate) fn retained_charge<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> us
 /// Stanzas in arenas up to `COMPACTION_FLOOR` and stanzas whose structure
 /// dominates their storage are returned unchanged, without allocating. A copy that
 /// does not need at most three quarters of the original storage is discarded.
+/// A stanza that was examined once is returned later without a further walk.
 pub(crate) fn compact<A: ChunkAllocator + Clone>(stanza: RoutedStanza<A>) -> RoutedStanza<A> {
     let reserved = stanza.retained_bytes();
-    if reserved <= COMPACTION_FLOOR {
+    if stanza.is_settled() || reserved <= COMPACTION_FLOOR {
         return stanza;
     }
     let limit = reserved / RETENTION_RATIO;
@@ -55,21 +56,30 @@ pub(crate) fn compact<A: ChunkAllocator + Clone>(stanza: RoutedStanza<A>) -> Rou
         .and_then(|view| view.compact_estimate(limit))
         .is_ok_and(|estimate| estimate <= limit);
     if !worthwhile {
-        return stanza;
+        return stanza.settled();
     }
     match stanza.copied_within(reserved / 4 * 3) {
         Some(copy) => copy,
-        None => stanza,
+        None => stanza.settled(),
     }
 }
 
 /// Returns the bytes a queue charges: the written length or, if larger, the retained-storage charge.
+///
+/// The retained-storage charge never exceeds `limit`, so an empty queue accepts every stanza
+/// whose written length fits. A longer stanza reports `limit + 1`.
 pub(crate) fn charged_len<A: ChunkAllocator>(
     stanza: &RoutedStanza<A>,
     namespace: StanzaNamespace,
     limit: usize,
 ) -> Option<usize> {
-    serialized_len(stanza, namespace, limit).map(|len| len.max(retained_charge(stanza)))
+    serialized_len(stanza, namespace, limit).map(|len| {
+        if len > limit {
+            len
+        } else {
+            len.max(retained_charge(stanza).min(limit))
+        }
+    })
 }
 
 pub(crate) fn version_components(version: &str) -> Option<(&str, &str)> {

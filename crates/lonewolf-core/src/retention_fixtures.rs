@@ -121,3 +121,18 @@ pub(crate) async fn redundant_declarations_presence<A: ChunkAllocator + Clone>(
     .await?;
     Ok(RoutedStanza::from_parts(stanza, arena))
 }
+
+/// A dense subscription request from a remote contact to `alice@localhost`.
+pub(crate) async fn dense_subscription<A: ChunkAllocator + Clone>(
+    allocator: A,
+) -> TestResult<RoutedStanza<A>> {
+    let (stanza, arena) = parse(
+        &format!(
+            "<presence from='carol@remote.test' to='alice@localhost' type='subscribe'><x xmlns='urn:test:x'>{}</x></presence>",
+            "<a/>".repeat(25_000)
+        ),
+        allocator,
+    )
+    .await?;
+    Ok(RoutedStanza::from_parts(stanza, arena))
+}

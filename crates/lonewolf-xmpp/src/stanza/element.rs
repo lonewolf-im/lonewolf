@@ -592,18 +592,30 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         (self.data.depth, self.data.nodes)
     }
 
-    /// Counts this element and its descendants, and their attributes.
-    pub(super) fn counts(&self) -> Result<(usize, usize), HandleError> {
-        let mut elements: usize = 1;
-        let mut attributes = self.data.attributes.get(self.arena)?.len();
+    /// Subtracts the cost of this element and its descendants, stopping when `remaining` runs out.
+    ///
+    /// Returns `false` once the cost passes `remaining`, without visiting the rest.
+    pub(super) fn spend(
+        &self,
+        remaining: &mut usize,
+        element: usize,
+        attribute: usize,
+    ) -> Result<bool, HandleError> {
+        let attributes = self.data.attributes.get(self.arena)?.len();
+        let cost = element.saturating_add(attribute.saturating_mul(attributes));
+        if *remaining < cost {
+            *remaining = 0;
+            return Ok(false);
+        }
+        *remaining -= cost;
         for node in self.children()? {
-            if let NodeRef::Element(child) = node? {
-                let (child_elements, child_attributes) = child.counts()?;
-                elements = elements.saturating_add(child_elements);
-                attributes = attributes.saturating_add(child_attributes);
+            if let NodeRef::Element(child) = node?
+                && !child.spend(remaining, element, attribute)?
+            {
+                return Ok(false);
             }
         }
-        Ok((elements, attributes))
+        Ok(true)
     }
 
     pub(super) fn write_in(

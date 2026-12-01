@@ -12,6 +12,7 @@ pub struct RoutedStanza<A: ChunkAllocator> {
     stanza: Stanza,
     arena: SharedArena<A>,
     sharers: NonZeroUsize,
+    settled: bool,
 }
 
 impl<A: ChunkAllocator> RoutedStanza<A> {
@@ -25,6 +26,7 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
             stanza,
             arena: arena.freeze(),
             sharers: NonZeroUsize::MIN,
+            settled: false,
         }
     }
 
@@ -38,11 +40,13 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
                 stanza: first,
                 arena: arena.clone(),
                 sharers: NonZeroUsize::MIN,
+                settled: false,
             },
             Self {
                 stanza: second,
                 arena,
                 sharers: NonZeroUsize::MIN,
+                settled: false,
             },
         )
     }
@@ -77,11 +81,13 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
             stanza,
             arena: arena.clone(),
             sharers,
+            settled: false,
         }));
         routed.push(Self {
             stanza: last,
             arena,
             sharers,
+            settled: false,
         });
         routed
     }
@@ -97,6 +103,17 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
 }
 
 impl<A: ChunkAllocator> RoutedStanza<A> {
+    /// Marks the stanza as already examined for compaction.
+    pub fn settled(mut self) -> Self {
+        self.settled = true;
+        self
+    }
+
+    /// Reports whether the stanza was already examined for compaction.
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
     /// Returns the storage that this stanza's arena reserves.
     pub fn retained_bytes(&self) -> usize {
         self.arena.stats().reserved_bytes
@@ -119,7 +136,7 @@ impl<A: ChunkAllocator + Clone> RoutedStanza<A> {
         config.max_reserved_bytes = NonZeroUsize::new(max_reserved_bytes)?;
         let mut arena = Arena::try_new_in(config, self.arena.allocator().clone()).ok()?;
         let stanza = self.resolve().ok()?.compact_in(&mut arena).ok()?;
-        Some(Self::from_parts(stanza, arena))
+        Some(Self::from_parts(stanza, arena).settled())
     }
 }
 
@@ -129,6 +146,7 @@ impl<A: ChunkAllocator> Clone for RoutedStanza<A> {
             stanza: self.stanza,
             arena: self.arena.clone(),
             sharers: self.sharers,
+            settled: self.settled,
         }
     }
 }

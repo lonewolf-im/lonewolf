@@ -3978,3 +3978,324 @@ fn verifying_shared_namespaces_costs_each_declaration_once() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+fn arena_budget_follows_the_stanza_limit() -> TestResult {
+    let budget = |limit: usize| -> TestResult<usize> {
+        Ok(
+            ParserConfig::for_stanza_limit(NonZeroUsize::new(limit).ok_or("limit")?)
+                .arena
+                .max_reserved_bytes
+                .get(),
+        )
+    };
+    assert_eq!(budget(1024)?, 256 * 1024);
+    assert_eq!(budget(65_536)?, 32 * 65_536);
+    assert_eq!(
+        budget(10_000_000)?,
+        ArenaConfig::default().max_reserved_bytes.get()
+    );
+    Ok(())
+}
+
+#[test]
+fn ordinary_element_heavy_stanzas_parse_within_the_derived_budget_and_dense_ones_do_not()
+-> TestResult {
+    block_on(async {
+        let roster = format!(
+            "<iq type='result' id='r'><query xmlns='jabber:iq:roster'>{}</query></iq>",
+            "<item jid='user1@example.com' name='User Number 1' subscription='both'><group>Friends</group></item>"
+                .repeat(600)
+        );
+        let disco = format!(
+            "<iq type='result' id='d'><query xmlns='http://jabber.org/protocol/disco#info'>{}</query></iq>",
+            "<feature var='urn:xmpp:feature:1'/>".repeat(1500)
+        );
+        let namespace_heavy = format!(
+            "<message><x xmlns='urn:very:long:namespace:{}'>{}</x></message>",
+            "n".repeat(300),
+            "<e a='1' b='2'/>".repeat(500)
+        );
+        let dense = format!(
+            "<message><x xmlns='urn:x'>{}</x></message>",
+            "<a/>".repeat(7000)
+        );
+        let mut outcomes = Vec::new();
+        for xml in [roster, disco, namespace_heavy, dense] {
+            let input = format!("{OPEN}{xml}");
+            let mut parser = XmppParser::new(
+                input.as_bytes(),
+                ParserConfig::for_stanza_limit(NonZeroUsize::new(xml.len()).ok_or("limit")?),
+                GlobalChunkAllocator,
+            );
+            open(&mut parser).await?;
+            outcomes.push(parser.next_event().await.map(|event| event.is_some()));
+        }
+        for outcome in &outcomes[..3] {
+            assert!(matches!(outcome, Ok(true)), "{outcomes:?}");
+        }
+        assert!(matches!(
+            outcomes[3],
+            Err(ParseError::Build(BuildError::Allocation(
+                ArenaError::ArenaLimitExceeded
+            )))
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn compacting_built_wrappers_keeps_every_written_form() -> TestResult {
+    block_on(async {
+        let input = format!(
+            "{OPEN}<message type='chat' id='m' from='a@b/c' to='d@e' xmlns:z='urn:test:z' z:flag='1' xmlns:y='urn:test:y' y:other='2'><body>hi</body><z:extra xmlns:q='urn:test:q' q:a='1'/></message>"
+        );
+        let mut parser = XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator);
+        open(&mut parser).await?;
+        let (original, source) = stanza(&mut parser).await?.into_parts();
+        let mut built = Arena::try_new(Default::default())?;
+        let inner = original
+            .resolve(&source)?
+            .to_element_builder_in_filtered(&mut built, |_| Ok(true))?
+            .build()?;
+        let forwarded = Element::builder_in("forwarded", "urn:xmpp:forward:0", &mut built)?
+            .child(inner)?
+            .build()?;
+        let received = Element::builder_in("received", "urn:xmpp:carbons:2", &mut built)?
+            .child(forwarded)?
+            .build()?;
+        let wrapper = Stanza::builder_in(
+            StanzaType::Message(MessageType::Chat),
+            StanzaNamespace::Client,
+            &mut built,
+        )
+        .child(received)?
+        .build()?;
+        let mut copy = Arena::try_new(Default::default())?;
+        let copied = wrapper.resolve(&built)?.compact_in(&mut copy)?;
+        for namespace in [StanzaNamespace::Client, StanzaNamespace::Server] {
+            let (mut before, mut after) = (String::new(), String::new());
+            wrapper
+                .resolve(&built)?
+                .write_xml_as(namespace, &mut before)?;
+            copied.resolve(&copy)?.write_xml_as(namespace, &mut after)?;
+            assert_eq!(after, before);
+        }
+        Ok(())
+    })
+}
+
+type ElementShape = (String, String, Vec<(String, String)>);
+
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (self.0 >> 33) % limit
+    }
+}
+
+const POOL: [&str; 4] = [
+    "urn:test:1",
+    "urn:test:2",
+    "urn:test:3",
+    "urn:test:long:namespace",
+];
+
+fn random_element(
+    random: &mut Lcg,
+    scope: &mut Vec<(&'static str, &'static str)>,
+    depth: usize,
+    counter: &mut usize,
+    xml: &mut String,
+    expected: &mut Vec<ElementShape>,
+) {
+    let mark = scope.len();
+    let mut declarations = String::new();
+    for prefix in ["", "a", "b", "c"] {
+        if random.below(3) == 0 {
+            let namespace = POOL[random.below(POOL.len() as u64) as usize];
+            declarations.push_str(&if prefix.is_empty() {
+                format!(" xmlns='{namespace}'")
+            } else {
+                format!(" xmlns:{prefix}='{namespace}'")
+            });
+            scope.push((prefix, namespace));
+        }
+    }
+    let lookup = |scope: &[(&'static str, &'static str)], prefix: &str| {
+        scope
+            .iter()
+            .rev()
+            .find(|(bound, _)| *bound == prefix)
+            .map(|(_, namespace)| *namespace)
+    };
+    let candidates: Vec<&str> = ["", "a", "b", "c"]
+        .into_iter()
+        .filter(|prefix| lookup(scope, prefix).is_some())
+        .collect();
+    let (prefix, namespace) = if candidates.is_empty() {
+        ("", "")
+    } else {
+        let prefix = candidates[random.below(candidates.len() as u64) as usize];
+        (prefix, lookup(scope, prefix).unwrap_or(""))
+    };
+    *counter += 1;
+    let name = format!("e{counter}");
+    let qualified = if prefix.is_empty() {
+        name.clone()
+    } else {
+        format!("{prefix}:{name}")
+    };
+    let mut attributes = String::new();
+    let mut attribute_namespaces = Vec::new();
+    for prefix in ["a", "b", "c"] {
+        if let Some(namespace) = lookup(scope, prefix)
+            && random.below(2) == 0
+        {
+            attributes.push_str(&format!(" {prefix}:k{prefix}='v'"));
+            attribute_namespaces.push((format!("k{prefix}"), namespace.to_owned()));
+        }
+    }
+    xml.push_str(&format!("<{qualified}{declarations}{attributes}>"));
+    expected.push((name, namespace.to_owned(), attribute_namespaces));
+    if depth < 3 {
+        for _ in 0..random.below(3) {
+            random_element(random, scope, depth + 1, counter, xml, expected);
+        }
+    }
+    xml.push_str(&format!("</{qualified}>"));
+    scope.truncate(mark);
+}
+
+fn collect_elements<R: ArenaRead>(
+    element: &ElementRef<'_, R>,
+    found: &mut Vec<ElementShape>,
+) -> TestResult {
+    let mut attributes = Vec::new();
+    for attribute in element.attributes()? {
+        let attribute = attribute?;
+        if !attribute.namespace.is_empty() {
+            attributes.push((attribute.name.to_owned(), attribute.namespace.to_owned()));
+        }
+    }
+    found.push((
+        element.name().to_owned(),
+        element.namespace().to_owned(),
+        attributes,
+    ));
+    for child in element.children()? {
+        if let NodeRef::Element(child) = child? {
+            collect_elements(&child, found)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn parsed_namespaces_agree_with_an_independent_resolution() -> TestResult {
+    block_on(async {
+        let mut random = Lcg(7);
+        for _ in 0..500 {
+            let mut xml = String::new();
+            let mut expected = Vec::new();
+            let mut counter = 0;
+            let mut scope = Vec::new();
+            xml.push_str("<message xmlns:a='urn:test:1' type='chat'>");
+            scope.push(("a", "urn:test:1"));
+            random_element(
+                &mut random,
+                &mut scope,
+                0,
+                &mut counter,
+                &mut xml,
+                &mut expected,
+            );
+            xml.push_str("</message>");
+            let input = format!("{OPEN}{xml}");
+            let mut parser =
+                XmppParser::new(input.as_bytes(), config(1 << 16)?, GlobalChunkAllocator);
+            open(&mut parser).await?;
+            let (stanza, arena) = stanza(&mut parser).await?.into_parts();
+            let mut found = Vec::new();
+            for child in stanza.resolve(&arena)?.children()? {
+                collect_elements(&child?, &mut found)?;
+            }
+            let mut want = expected.clone();
+            for entry in &mut want {
+                entry.2.sort();
+            }
+            for entry in &mut found {
+                entry.2.sort();
+            }
+            assert_eq!(found, want, "{xml}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn compacted_rescoped_stanzas_serialize_like_their_sources() -> TestResult {
+    block_on(async {
+        let mut random = Lcg(12345);
+        let namespaces = ["jabber:server", "jabber:client", "urn:test:1", "urn:test:2"];
+        let declarations = |random: &mut Lcg| {
+            let mut found: Vec<String> = Vec::new();
+            for prefix in ["", "a", "b", "c"] {
+                if random.below(3) == 0 {
+                    let namespace = namespaces[random.below(4) as usize];
+                    found.push(if prefix.is_empty() {
+                        format!(" xmlns='{namespace}'")
+                    } else {
+                        format!(" xmlns:{prefix}='{namespace}'")
+                    });
+                }
+            }
+            for index in (1..found.len()).rev() {
+                let other = random.below(index as u64 + 1) as usize;
+                found.swap(index, other);
+            }
+            found.concat()
+        };
+        for _ in 0..1000 {
+            let stanza_level = declarations(&mut random)
+                .replace(" xmlns='urn:test:1'", "")
+                .replace(" xmlns='urn:test:2'", "")
+                .replace(" xmlns='jabber:client'", "");
+            let (first, second, third) = (
+                declarations(&mut random),
+                declarations(&mut random),
+                declarations(&mut random),
+            );
+            let input = format!(
+                "{}<message from='a@b/c' to='d@e' type='chat'{stanza_level}><x{first}><y{second}><z{third}/></y></x></message>",
+                OPEN.replace("jabber:client", "jabber:server")
+            );
+            let mut parser = XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator);
+            open(&mut parser).await?;
+            let Ok(Some(StreamEvent::Stanza(parsed))) = parser.next_event().await else {
+                continue;
+            };
+            let (original, mut source) = parsed.into_parts();
+            let Ok(rescoped) = original.rescope_derive_in(StanzaNamespace::Client, &mut source)
+            else {
+                continue;
+            };
+            let mut copy = Arena::try_new(Default::default())?;
+            let copied = rescoped.resolve(&source)?.compact_in(&mut copy)?;
+            for namespace in [StanzaNamespace::Client, StanzaNamespace::Server] {
+                let (mut before, mut after) = (String::new(), String::new());
+                rescoped
+                    .resolve(&source)?
+                    .write_xml_as(namespace, &mut before)?;
+                copied.resolve(&copy)?.write_xml_as(namespace, &mut after)?;
+                assert_eq!(after, before, "{input}");
+            }
+        }
+        Ok(())
+    })
+}

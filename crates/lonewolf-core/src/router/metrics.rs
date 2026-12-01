@@ -48,22 +48,25 @@ impl MessageOutcome {
     }
 }
 
-/// What happened to a stanza that a resource's storage budget refused.
+/// What happened to a stanza that a resource's storage budget would not take as usual.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MailboxOutcome {
     /// The delivery reported a full mailbox to its caller.
     Refused,
-    /// A presence delivery discarded the stanza and kept the resource.
+    /// An available presence was discarded and the resource kept.
     Dropped,
+    /// A state-bearing stanza was queued above the normal budget.
+    OverBudget,
 }
 
 impl MailboxOutcome {
-    const ALL: [Self; 2] = [Self::Refused, Self::Dropped];
+    const ALL: [Self; 3] = [Self::Refused, Self::Dropped, Self::OverBudget];
 
     fn as_str(self) -> &'static str {
         match self {
             Self::Refused => "refused",
             Self::Dropped => "dropped",
+            Self::OverBudget => "over_budget",
         }
     }
 }
@@ -73,6 +76,7 @@ pub(crate) struct RouterMetrics {
     messages: PerWorker<[AtomicU64; MessageOutcome::ALL.len()]>,
     mailbox_refused: AtomicU64,
     mailbox_dropped: AtomicU64,
+    mailbox_over_budget: AtomicU64,
 }
 
 impl RouterMetrics {
@@ -84,6 +88,7 @@ impl RouterMetrics {
             messages: PerWorker::new(workers),
             mailbox_refused: AtomicU64::new(0),
             mailbox_dropped: AtomicU64::new(0),
+            mailbox_over_budget: AtomicU64::new(0),
         }
     }
 
@@ -108,6 +113,7 @@ impl RouterMetrics {
         match outcome {
             MailboxOutcome::Refused => &self.mailbox_refused,
             MailboxOutcome::Dropped => &self.mailbox_dropped,
+            MailboxOutcome::OverBudget => &self.mailbox_over_budget,
         }
     }
 
@@ -581,7 +587,7 @@ impl Collector for RouterCollector {
         {
             let mut family = encoder.encode_descriptor(
                 "router_mailbox_rejections",
-                "Stanzas rejected by a resource's mailbox, by reason and outcome.",
+                "Stanzas that a resource's mailbox did not take as usual, by reason and outcome: refused (reported as full), dropped (available presence discarded), over_budget (state-bearing stanza queued above the usual budget).",
                 None,
                 MetricType::Counter,
             )?;
@@ -642,6 +648,7 @@ mod tests {
         metrics.mailbox_rejection(MailboxOutcome::Refused);
         metrics.mailbox_rejection(MailboxOutcome::Dropped);
         metrics.mailbox_rejection(MailboxOutcome::Dropped);
+        metrics.mailbox_rejection(MailboxOutcome::OverBudget);
         metrics.publish_sessions(0, 3);
         metrics.publish_sessions(3, 1);
         let detached = DetachedWork::default();
@@ -718,6 +725,7 @@ mod tests {
             "lonewolf_router_messages_total{outcome=\"failed\"} 1",
             "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"refused\"} 1",
             "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"dropped\"} 2",
+            "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"over_budget\"} 1",
             "lonewolf_router_detached_tasks 1",
             "lonewolf_router_detached_tasks_limit 4096",
             "lonewolf_router_service_lane_queued_stanzas{lane=\"0\"} 5",

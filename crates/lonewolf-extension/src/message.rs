@@ -18,6 +18,15 @@ pub struct UndeliverableMessage<'a, A: ChunkAllocator> {
     pub stanza: &'a RoutedStanza<A>,
     /// The server receive time determines the delay stamp.
     pub received_at: SystemTime,
+    /// The record that [`MessageHandler::prepare`] returned for this message.
+    pub prepared: Option<&'a PreparedMessage>,
+}
+
+/// The stored form of a message, built before the storage write lock is taken.
+pub struct PreparedMessage {
+    /// Seconds since the Unix epoch.
+    pub stored_at: u64,
+    pub xml: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -40,6 +49,21 @@ pub type StoreFuture<'a> = ExtensionFuture<'a, Result<StoreOutcome, HandlerError
 
 /// Futures run on the connection worker and can be cancelled on shutdown.
 pub trait MessageHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
+    /// Builds the stored form of a message before the stage takes the storage write lock.
+    ///
+    /// Returning `None` leaves all work to [`Self::store`].
+    ///
+    /// # Errors
+    ///
+    /// The stage answers the sender as it does for a failed [`Self::store`].
+    fn prepare(
+        &self,
+        _message: &UndeliverableMessage<'_, A>,
+        _scratch: &mut Arena<A>,
+    ) -> Result<Option<PreparedMessage>, HandlerError> {
+        Ok(None)
+    }
+
     /// Stores a message when the recipient has no resource with non-negative priority.
     fn store<'a>(
         &'a self,

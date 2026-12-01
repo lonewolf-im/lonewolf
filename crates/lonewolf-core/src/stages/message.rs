@@ -380,6 +380,27 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
         ));
     };
     let prepare = async {
+        let received_at = crate::clock::wall_now();
+        let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
+        let prepared = match handler.prepare(
+            &UndeliverableMessage {
+                recipient: &recipient,
+                stanza: &routed,
+                received_at,
+                prepared: None,
+            },
+            &mut scratch,
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                report_handler_failure(&error, &recipient);
+                return Ok(StorePreparation::Rejected {
+                    stanza: routed,
+                    error,
+                    refusal: Refusal::Declined,
+                });
+            }
+        };
         let mut transaction = stage.storage.begin_write().await.map_err(|error| {
             report_failure(
                 storage_failure(error, "offline_store_begin_write"),
@@ -424,13 +445,13 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
         if liveness.is_some_and(|session| !session.is_alive()) {
             return Ok(StorePreparation::Retired);
         }
-        let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
         let outcome = handler
             .store(
                 UndeliverableMessage {
                     recipient: &recipient,
                     stanza: &routed,
-                    received_at: crate::clock::wall_now(),
+                    received_at,
+                    prepared: prepared.as_ref(),
                 },
                 &mut transaction,
                 &mut scratch,

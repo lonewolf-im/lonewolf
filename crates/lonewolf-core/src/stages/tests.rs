@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use compio::runtime::Runtime;
 use lonewolf_extension::ExtensionFuture;
 use lonewolf_extension::delivery::HandlerError;
 use lonewolf_extension::message::{
-    MessageHandler, StoreFuture, StoreOutcome, UndeliverableMessage,
+    MessageHandler, PreparedMessage, StoreFuture, StoreOutcome, UndeliverableMessage,
 };
 use lonewolf_extension::service::{ServiceContext, ServiceHandler};
 use lonewolf_extension::{Extension, Extensions, RegistrationError, Slots};
@@ -785,6 +786,84 @@ impl MessageHandler<GlobalChunkAllocator, RedbStorage> for DiscardingOffline {
     ) -> StoreFuture<'a> {
         Box::pin(async { Ok(StoreOutcome::Discarded) })
     }
+}
+
+#[derive(Default)]
+struct PreparingOffline {
+    prepared: AtomicBool,
+    stored_with_prepared: AtomicBool,
+}
+
+impl Extension<GlobalChunkAllocator, RedbStorage> for PreparingOffline {
+    fn name(&self) -> &'static str {
+        "preparing-offline"
+    }
+
+    fn register(
+        self: Arc<Self>,
+        _: &str,
+        slots: &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        slots.offline(self)
+    }
+}
+
+impl MessageHandler<GlobalChunkAllocator, RedbStorage> for PreparingOffline {
+    fn prepare(
+        &self,
+        _: &UndeliverableMessage<'_, GlobalChunkAllocator>,
+        _: &mut Arena<GlobalChunkAllocator>,
+    ) -> Result<Option<PreparedMessage>, HandlerError> {
+        self.prepared.store(true, Ordering::SeqCst);
+        Ok(Some(PreparedMessage {
+            stored_at: 1,
+            xml: "<message/>".to_owned(),
+        }))
+    }
+
+    fn store<'a>(
+        &'a self,
+        message: UndeliverableMessage<'a, GlobalChunkAllocator>,
+        _: &'a mut RedbWrite,
+        _: &'a mut Arena<GlobalChunkAllocator>,
+    ) -> StoreFuture<'a> {
+        let seen = self.prepared.load(Ordering::SeqCst) && message.prepared.is_some();
+        self.stored_with_prepared.store(seen, Ordering::SeqCst);
+        Box::pin(async { Ok(StoreOutcome::Discarded) })
+    }
+}
+
+#[test]
+fn offline_records_are_prepared_before_the_handler_stores_them() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+        let mut fixture = Fixture::new()?;
+        let handler = Arc::new(PreparingOffline::default());
+        let mut extensions = Extensions::default();
+        extensions.register(handler.clone())?;
+        fixture.router = fixture.router.with_extensions(BTreeMap::from([(
+            "localhost".into(),
+            extensions.enable_host("localhost", ["preparing-offline"])?,
+        )]));
+        fixture.handle = fixture.router.handle();
+        let stanza = parsed(
+            "<message from='alice@localhost/laptop' to='bob@localhost' type='chat'><body>Hello</body></message>",
+        )
+        .await?;
+        assert!(matches!(
+            deliver(
+                &fixture.stage(),
+                stanza,
+                MessageType::Chat,
+                MissingRecipientPolicy::Discard
+            )
+            .await,
+            Ok(DeliveryOutcome::Discarded)
+        ));
+        assert!(handler.prepared.load(Ordering::SeqCst));
+        assert!(handler.stored_with_prepared.load(Ordering::SeqCst));
+        fixture.router.shutdown().await?;
+        Ok(())
+    }))?
 }
 
 #[test]

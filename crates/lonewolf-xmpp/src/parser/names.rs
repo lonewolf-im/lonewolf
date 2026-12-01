@@ -3,10 +3,12 @@
 use lonewolf_util::arena::{Arena, ChunkAllocator, Handle};
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, attributes::Attribute};
-use quick_xml::name::{Namespace, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
+use quick_xml::name::{
+    Namespace, NamespaceError, NamespaceResolver, PrefixDeclaration, QName, ResolveResult,
+};
 use smallvec::SmallVec;
 
-use super::{MAX_ATTRIBUTES_PER_ELEMENT, ParseError};
+use super::{MAX_ATTRIBUTES_PER_ELEMENT, MAX_NAMESPACE_BINDINGS, ParseError};
 use crate::stanza::incoming::Frame;
 use crate::stanza::namespace::NamespaceContext;
 use crate::stanza::{
@@ -166,6 +168,14 @@ pub(super) fn frame<A: ChunkAllocator>(
                     Some(declared) if declared != value => declared,
                     _ => &value,
                 };
+                if prefix == "xml"
+                    && namespaces.len(arena).map_err(BuildError::from)? >= MAX_NAMESPACE_BINDINGS
+                {
+                    return Err(quick_xml::Error::from(NamespaceError::TooManyBindings(
+                        MAX_NAMESPACE_BINDINGS,
+                    ))
+                    .into());
+                }
                 namespaces.bind(prefix, stored, arena)?;
             }
         }

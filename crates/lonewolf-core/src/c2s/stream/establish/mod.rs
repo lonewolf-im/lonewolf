@@ -12,7 +12,9 @@ use futures_rustls::{LazyConfigAcceptor, TlsAcceptor};
 use futures_util::io::AsyncReadExt as _;
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::rate_limited_reader::{RateLimitState, RateLimitedReader};
-use lonewolf_xmpp::parser::{Parsed, ParserConfig, StreamEvent, XmppParser};
+use lonewolf_xmpp::parser::{
+    INGRESS_NAMESPACE_BINDINGS, Parsed, ParserConfig, StreamEvent, XmppParser,
+};
 use lonewolf_xmpp::stanza::{CLIENT_NAMESPACE, Element};
 use tokio::io::BufReader;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -90,7 +92,8 @@ pub(super) async fn establish<A: ChunkAllocator + Clone>(
         ),
         ParserConfig::for_stanza_limit(settings.max_stanza_bytes),
         settings.allocator.clone(),
-    );
+    )
+    .with_namespace_limit(INGRESS_NAMESPACE_BINDINGS);
     let mut reader = Reader::with_mode(
         parser,
         StanzaLimiter::new(settings.stanzas_per_second, settings.stanza_burst),
@@ -336,7 +339,8 @@ async fn complete_tls<A: ChunkAllocator + Clone>(
         ClosingInput::new(input, Rc::clone(&closing)),
         ParserConfig::for_stanza_limit(settings.max_stanza_bytes),
         settings.allocator.clone(),
-    );
+    )
+    .with_namespace_limit(INGRESS_NAMESPACE_BINDINGS);
     let mut session = Session::new(
         parser,
         write,

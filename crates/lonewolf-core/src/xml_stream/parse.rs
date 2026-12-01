@@ -41,6 +41,7 @@ pub(crate) fn classify_parse_error(error: &ParseError) -> ParseFailure<'_> {
         | ParseError::Build(BuildError::Allocation(ArenaError::ArenaLimitExceeded)) => {
             ParseFailure::ParserLimit
         }
+        error if error.exceeds_namespace_limit() => ParseFailure::ParserLimit,
         ParseError::Build(BuildError::Allocation(_)) => ParseFailure::Allocation,
         ParseError::InvalidNamespace => ParseFailure::InvalidNamespace,
         ParseError::BadNamespacePrefix => ParseFailure::BadNamespacePrefix,

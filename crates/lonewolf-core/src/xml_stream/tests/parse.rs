@@ -47,6 +47,18 @@ fn classification_preserves_parser_limits_and_distinct_xml_failures() {
             ParseError::UnsupportedEncoding,
             ParseFailure::UnsupportedEncoding,
         ),
+        (
+            ParseError::from(quick_xml::Error::Namespace(
+                quick_xml::name::NamespaceError::TooManyBindings(1),
+            )),
+            ParseFailure::ParserLimit,
+        ),
+        (
+            ParseError::from(quick_xml::Error::Namespace(
+                quick_xml::name::NamespaceError::TooDeeplyNested(1),
+            )),
+            ParseFailure::ParserLimit,
+        ),
         (ParseError::UnexpectedEvent, ParseFailure::Other),
         (ParseError::UnexpectedEof, ParseFailure::Other),
         (ParseError::ParserFailed, ParseFailure::Other),

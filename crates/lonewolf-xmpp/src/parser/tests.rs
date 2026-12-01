@@ -12,8 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use crate::parser::{
-    MAX_ATTRIBUTES_PER_ELEMENT, MAX_NAMESPACE_BINDINGS, MAX_STREAM_HEADER_BYTES, ParseError,
-    Parsed, ParserConfig, StreamEvent, XmppParser, compio_reader, parse_element,
+    INGRESS_NAMESPACE_BINDINGS, MAX_ATTRIBUTES_PER_ELEMENT, MAX_NAMESPACE_BINDINGS,
+    MAX_STREAM_HEADER_BYTES, ParseError, Parsed, ParserConfig, StreamEvent, XmppParser,
+    compio_reader, parse_element,
 };
 use crate::stanza::{
     BuildError, CLIENT_NAMESPACE, COMPONENT_ACCEPT_NAMESPACE, Element, ElementRef,
@@ -1246,8 +1247,7 @@ fn invalid_namespace_declarations_are_not_well_formed_errors() -> TestResult {
 }
 
 #[test]
-fn namespace_declarations_in_scope_are_limited_and_fail_like_other_namespace_errors() -> TestResult
-{
+fn namespace_declarations_in_scope_are_limited_by_the_parser() -> TestResult {
     block_on(async {
         let header_declarations = 2;
         let allowed = MAX_NAMESPACE_BINDINGS - header_declarations;
@@ -1286,6 +1286,110 @@ fn namespace_declarations_in_scope_are_limited_and_fail_like_other_namespace_err
                     );
                 }
             }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn nested_xml_prefix_declarations_count_against_the_stored_chain() -> TestResult {
+    block_on(async {
+        let nested = |count: usize| {
+            let opening = "<x xmlns:xml='http://www.w3.org/XML/1998/namespace'>".repeat(count);
+            format!("<message>{opening}{}</message>", "</x>".repeat(count))
+        };
+        for (count, accepted) in [
+            (MAX_NAMESPACE_BINDINGS - 3, true),
+            (MAX_NAMESPACE_BINDINGS + 1, false),
+        ] {
+            let input = format!("{OPEN}{}", nested(count));
+            let mut parser =
+                XmppParser::new(input.as_bytes(), config(input.len())?, GlobalChunkAllocator);
+            open(&mut parser).await?;
+            let result = parser.next_event().await;
+            if accepted {
+                assert!(
+                    matches!(result, Ok(Some(StreamEvent::Stanza(_)))),
+                    "{count}"
+                );
+            } else {
+                assert!(
+                    matches!(
+                        result,
+                        Err(ParseError::Xml(quick_xml::Error::Namespace(
+                            quick_xml::name::NamespaceError::TooManyBindings(
+                                MAX_NAMESPACE_BINDINGS
+                            )
+                        )))
+                    ),
+                    "{count}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn stanzas_at_the_ingress_limit_serialize_parse_again_and_replay() -> TestResult {
+    block_on(async {
+        let flat = |count: usize| {
+            let declarations: String = (0..count)
+                .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+                .collect();
+            format!(
+                "<message from='a@example.test/r' to='b@example.test' type='chat'{declarations}><body>hi</body></message>"
+            )
+        };
+        let nested = |count: usize| {
+            let mut text = String::from("<message from='a@example.test/r' to='b@example.test'>");
+            for index in 0..count {
+                text.push_str(&format!("<x xmlns:p{index}='urn:test:{index}'>"));
+            }
+            text.push_str(&"</x>".repeat(count));
+            text.push_str("</message>");
+            text
+        };
+        let header_declarations = 2;
+        let allowed = INGRESS_NAMESPACE_BINDINGS - header_declarations;
+        for xml in [flat(allowed), nested(allowed)] {
+            let input = format!("{OPEN}{xml}");
+            let mut parser =
+                XmppParser::new(input.as_bytes(), config(input.len())?, GlobalChunkAllocator)
+                    .with_namespace_limit(INGRESS_NAMESPACE_BINDINGS);
+            open(&mut parser).await?;
+            let (stanza, arena) = stanza(&mut parser).await?.into_parts();
+            let mut written = String::new();
+            stanza.resolve(&arena)?.write_xml(&mut written)?;
+            let delay =
+                "<delay xmlns='urn:xmpp:delay' from='example.test' stamp='2023-11-14T22:13:20Z'/>";
+            let written = written.replace("</message>", &format!("{delay}</message>"));
+            let wrapped = format!(
+                "<message><sent xmlns='urn:xmpp:carbons:2'><forwarded xmlns='urn:xmpp:forward:0'>{written}</forwarded></sent></message>"
+            );
+            for text in [written, wrapped] {
+                let input = format!("{OPEN}{text}");
+                let mut parser =
+                    XmppParser::new(input.as_bytes(), config(input.len())?, GlobalChunkAllocator);
+                open(&mut parser).await?;
+                assert!(matches!(
+                    parser.next_event().await,
+                    Ok(Some(StreamEvent::Stanza(_)))
+                ));
+            }
+        }
+        for xml in [flat(allowed + 1), nested(allowed + 1)] {
+            let input = format!("{OPEN}{xml}");
+            let mut parser =
+                XmppParser::new(input.as_bytes(), config(input.len())?, GlobalChunkAllocator)
+                    .with_namespace_limit(INGRESS_NAMESPACE_BINDINGS);
+            open(&mut parser).await?;
+            assert!(matches!(
+                parser.next_event().await,
+                Err(ParseError::Xml(quick_xml::Error::Namespace(
+                    quick_xml::name::NamespaceError::TooManyBindings(INGRESS_NAMESPACE_BINDINGS)
+                )))
+            ));
         }
         Ok(())
     })

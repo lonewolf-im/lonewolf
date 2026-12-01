@@ -33,6 +33,13 @@ pub const MAX_STREAM_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_ATTRIBUTES_PER_ELEMENT: usize = 256;
 /// Counts the namespace declarations in scope at once, including those on the stream header.
 pub const MAX_NAMESPACE_BINDINGS: usize = 64;
+/// Leaves room for what the writer adds to an accepted stanza.
+///
+/// A stanza root repeats the stream header declarations, and the server adds nested elements such as
+/// a delay or stanza ID and the wrappers of a forwarded copy.
+pub const NAMESPACE_BINDING_MARGIN: usize = 8;
+/// The limit for stanzas that clients send, so that their serialized form parses again.
+pub const INGRESS_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS - NAMESPACE_BINDING_MARGIN;
 
 const MAX_RETAINED_BUFFER_BYTES: usize = 65_536;
 const RETAINED_BUFFER_RESERVE_BYTES: usize = 4_096;
@@ -129,20 +136,32 @@ pub enum ParseError {
 }
 
 impl ParseError {
+    /// Reports input that declares too many namespaces or nests them too deeply.
+    pub fn exceeds_namespace_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::Xml(quick_xml::Error::Namespace(
+                quick_xml::name::NamespaceError::TooManyBindings(_)
+                    | quick_xml::name::NamespaceError::TooDeeplyNested(_)
+            ))
+        )
+    }
+
     pub fn is_transport_error(&self) -> bool {
         matches!(self, Self::Xml(quick_xml::Error::Io(_)))
     }
 }
 
-fn namespace_resolver() -> NamespaceResolver {
+fn namespace_resolver(limit: usize) -> NamespaceResolver {
     let mut resolver = NamespaceResolver::default();
-    resolver.set_max_namespace_bindings(MAX_NAMESPACE_BINDINGS);
+    resolver.set_max_namespace_bindings(limit);
     resolver
 }
 
 pub struct XmppParser<R, A: ChunkAllocator> {
     reader: Reader<LimitedReader<R>>,
     namespaces: NamespaceResolver,
+    max_namespace_bindings: usize,
     config: ParserConfig,
     allocator: A,
     scratch: Vec<u8>,
@@ -207,7 +226,8 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
     pub fn new(reader: R, config: ParserConfig, allocator: A) -> Self {
         Self {
             reader: Reader::from_reader(LimitedReader::new(reader, MAX_STREAM_HEADER_BYTES)),
-            namespaces: namespace_resolver(),
+            namespaces: namespace_resolver(MAX_NAMESPACE_BINDINGS),
+            max_namespace_bindings: MAX_NAMESPACE_BINDINGS,
             config,
             allocator,
             scratch: Vec::new(),
@@ -219,6 +239,14 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
             phase: Phase::Initial,
             failed: false,
         }
+    }
+
+    /// Limits the namespace declarations in scope to `limit`, which cannot exceed [`MAX_NAMESPACE_BINDINGS`].
+    #[must_use]
+    pub fn with_namespace_limit(mut self, limit: usize) -> Self {
+        self.max_namespace_bindings = limit.min(MAX_NAMESPACE_BINDINGS);
+        self.namespaces = namespace_resolver(self.max_namespace_bindings);
+        self
     }
 
     fn single_element(reader: R, config: ParserConfig, allocator: A) -> Self {
@@ -255,7 +283,7 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
         let mut input = self.reader.into_inner();
         input.reset(MAX_STREAM_HEADER_BYTES);
         self.reader = Reader::from_reader(input);
-        self.namespaces = namespace_resolver();
+        self.namespaces = namespace_resolver(self.max_namespace_bindings);
         self.stream_lang.clear();
         self.stream_space = None;
         self.root_explicit_attributes = false;

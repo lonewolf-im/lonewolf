@@ -809,3 +809,17 @@ fn ignored_pre_bind_responses_do_not_extend_the_shaped_binding_deadline() -> Tes
     let mut replacement = suite.connect("alice", ALTERNATE_PASSWORD, "desk")?;
     replacement.close()
 }
+
+#[test]
+fn stanzas_with_too_many_namespace_declarations_close_with_a_policy_violation() -> TestResult {
+    let suite = C2sSuite::start()?;
+    suite.create_account("alice", ALTERNATE_PASSWORD)?;
+    let mut client = suite.authenticated_client("alice", ALTERNATE_PASSWORD)?;
+    let declarations = (0..55)
+        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+        .collect::<String>();
+    client.send(&format!(
+        "<iq type='set' id='crowded'{declarations}><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><resource>desk</resource></bind></iq>"
+    ))?;
+    client.expect_stream_error("policy-violation")
+}

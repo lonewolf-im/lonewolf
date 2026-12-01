@@ -810,30 +810,66 @@ fn submission_with_fields_is_not_acceptable_and_keeps_the_room_locked() -> TestR
 fn cancelled_creation_destroys_the_locked_room() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let mut alice = alice(&suite)?;
+    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
     let mut bob = user(&suite, "bob", "phone")?;
     create(&mut alice, ALICE, FIRSTWITCH)?;
+    join(&mut phone, SECONDWITCH)?;
+    phone.expect_xml(&presence(
+        FIRSTWITCH,
+        ALICE_PHONE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[],
+    ))?;
+    phone.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE_PHONE,
+        &item("owner", "moderator", Some(ALICE_PHONE)),
+        &[110],
+    ))?;
+    phone.expect_xml(&subject(ROOM, ALICE_PHONE))?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE_PHONE)),
+        &[],
+    ))?;
 
     alice.send(&format!(
         "<iq type='set' to='{ROOM}' id='create2'><query xmlns='{MUC_OWNER}'><x xmlns='jabber:x:data' type='cancel'/></query></iq>"
     ))?;
-    let removal = alice.receive()?;
-    assert_departure(&removal, FIRSTWITCH);
-    assert_eq!(removal.attribute("to"), Some(ALICE), "{removal:?}");
-    let x = removal.child(MUC_USER, "x")?;
-    assert_eq!(
-        x.child(MUC_USER, "item")?.attribute("role"),
-        Some("none"),
-        "{removal:?}"
-    );
-    assert!(
-        x.children
-            .iter()
-            .any(|child| child.name == "status" && child.attribute("code") == Some("110")),
-        "{removal:?}"
-    );
+    alice.expect_xml(&format!("<presence xmlns='jabber:client' type='unavailable' from='{FIRSTWITCH}' to='{ALICE}'><x xmlns='{MUC_USER}'><item affiliation='none' role='none' jid='{ALICE}'/><destroy/><status code='110'/></x></presence>"))?;
     alice.expect_xml(&format!(
         "<iq xmlns='jabber:client' type='result' id='create2' from='{ROOM}' to='{ALICE}'/>"
     ))?;
+    phone.expect_xml(&format!("<presence xmlns='jabber:client' type='unavailable' from='{SECONDWITCH}' to='{ALICE_PHONE}'><x xmlns='{MUC_USER}'><item affiliation='none' role='none' jid='{ALICE_PHONE}'/><destroy/><status code='110'/></x></presence>"))?;
+
+    create(&mut bob, BOB, THIRDWITCH)?;
+    refused_join(&mut phone, "n13mt3l", SECONDWITCH)?;
+    expect_refusal(
+        &mut phone,
+        &presence_refusal(
+            "n13mt3l",
+            SECONDWITCH,
+            ALICE_PHONE,
+            &stanza_error("cancel", "item-not-found"),
+        ),
+    )?;
+
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    bob.close()?;
+    phone.close()?;
+    alice.close()
+}
+
+#[test]
+fn owner_leaving_before_unlock_destroys_the_room() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+
+    alice.send(&format!("<presence type='unavailable' to='{FIRSTWITCH}'/>"))?;
+    alice.expect_xml(&format!("<presence xmlns='jabber:client' type='unavailable' from='{FIRSTWITCH}' to='{ALICE}'><x xmlns='{MUC_USER}'><item affiliation='none' role='none' jid='{ALICE}'/><destroy/><status code='110'/></x></presence>"))?;
 
     create(&mut bob, BOB, THIRDWITCH)?;
 

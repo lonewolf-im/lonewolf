@@ -2,9 +2,9 @@
 
 use std::num::NonZeroUsize;
 
-use lonewolf_util::arena::{Arena, ChunkAllocator, HandleError, SharedArena};
+use lonewolf_util::arena::{Arena, ArenaError, ChunkAllocator, HandleError, SharedArena};
 
-use super::{Stanza, StanzaRef};
+use super::{BuildError, Stanza, StanzaRef};
 use crate::parser::Parsed;
 
 /// Retains a parsed stanza and its immutable arena across workers.
@@ -127,16 +127,46 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
     }
 }
 
+/// Why a copy of a stanza was not made.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyError {
+    DoesNotFit,
+    OutOfMemory,
+}
+
+impl CopyError {
+    fn from_arena(error: ArenaError) -> Self {
+        match error {
+            ArenaError::ArenaLimitExceeded | ArenaError::InvalidConfiguration => Self::DoesNotFit,
+            _ => Self::OutOfMemory,
+        }
+    }
+}
+
 impl<A: ChunkAllocator + Clone> RoutedStanza<A> {
     /// Copies the stanza with [`StanzaRef::compact_in`] into an arena that reserves at most `max_reserved_bytes`.
     ///
-    /// Returns `None` when the copy does not fit, so a caller keeps this stanza.
-    pub fn copied_within(&self, max_reserved_bytes: usize) -> Option<Self> {
+    /// A caller keeps this stanza when the copy does not fit or cannot be allocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CopyError::DoesNotFit`] when the copy needs more than `max_reserved_bytes`, or
+    /// [`CopyError::OutOfMemory`] when an allocation fails.
+    pub fn copied_within(&self, max_reserved_bytes: usize) -> Result<Self, CopyError> {
         let mut config = self.arena.config();
-        config.max_reserved_bytes = NonZeroUsize::new(max_reserved_bytes)?;
-        let mut arena = Arena::try_new_in(config, self.arena.allocator().clone()).ok()?;
-        let stanza = self.resolve().ok()?.compact_in(&mut arena).ok()?;
-        Some(Self::from_parts(stanza, arena).settled())
+        config.max_reserved_bytes =
+            NonZeroUsize::new(max_reserved_bytes).ok_or(CopyError::DoesNotFit)?;
+        let mut arena = Arena::try_new_in(config, self.arena.allocator().clone())
+            .map_err(CopyError::from_arena)?;
+        let stanza = self
+            .resolve()
+            .map_err(|_| CopyError::DoesNotFit)?
+            .compact_in(&mut arena)
+            .map_err(|error| match error {
+                BuildError::Allocation(error) => CopyError::from_arena(error),
+                _ => CopyError::DoesNotFit,
+            })?;
+        Ok(Self::from_parts(stanza, arena).settled())
     }
 }
 

@@ -156,11 +156,12 @@ impl ReplayOutcome {
     }
 }
 
-const REPLAY_RECORDS: [(ReplayKind, ReplayOutcome); 5] = [
+const REPLAY_RECORDS: [(ReplayKind, ReplayOutcome); 6] = [
     (ReplayKind::OfflineMessage, ReplayOutcome::Delivered),
     (ReplayKind::OfflineMessage, ReplayOutcome::Invalid),
     (ReplayKind::OfflineMessage, ReplayOutcome::Blocked),
     (ReplayKind::SubscriptionRequest, ReplayOutcome::Delivered),
+    (ReplayKind::SubscriptionRequest, ReplayOutcome::Invalid),
     (ReplayKind::SubscriptionRequest, ReplayOutcome::Blocked),
 ];
 

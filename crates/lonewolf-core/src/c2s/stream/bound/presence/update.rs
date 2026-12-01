@@ -32,7 +32,7 @@ use crate::xml_stream::compact;
 
 const MAX_PRESENCE_BYTES: usize = 64 * 1024;
 const MAX_PRESENCE_ELEMENTS: usize = 128;
-const PRESENCE_TOO_LARGE: &str = "Presence exceeds the 128-element or 64 KiB size limit.";
+const PRESENCE_TOO_LARGE: &str = "Presence exceeds the 128-element or 64 KiB server memory limit.";
 
 fn within_presence_bounds<A: ChunkAllocator>(presence: &RoutedStanza<A>) -> bool {
     presence.retained_bytes() <= MAX_PRESENCE_BYTES

@@ -48,8 +48,8 @@ impl ParserConfig {
     /// Derives the arena budget from the stanza size limit.
     ///
     /// A stanza gets [`ARENA_BYTES_PER_STANZA_BYTE`] arena bytes per wire byte of the limit,
-    /// between [`MIN_ARENA_BYTES`] and the default arena budget. Ordinary stanzas of
-    /// element-heavy content use up to 17 arena bytes per wire byte.
+    /// between [`MIN_ARENA_BYTES`] and the default arena budget. Ordinary element-heavy
+    /// stanzas use up to about 27 arena bytes per wire byte, such as a block list of short JIDs.
     pub fn for_stanza_limit(max_stanza_bytes: NonZeroUsize) -> Self {
         let default = ArenaConfig::default();
         let budget = max_stanza_bytes

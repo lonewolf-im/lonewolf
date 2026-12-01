@@ -437,7 +437,10 @@ impl<A: ChunkAllocator + Clone, R: AsyncBufRead + Unpin + 'static> S2sReader<A, 
     pub(crate) fn from_state(input: R, state: S2sReaderState, allocator: A) -> Self {
         let parser = XmppParser::new(
             RateLimitedReader::from_state(input, state.xml),
-            ParserConfig::for_stanza_limit(state.max_stanza_bytes),
+            ParserConfig {
+                max_stanza_bytes: state.max_stanza_bytes,
+                arena: ArenaConfig::default(),
+            },
             allocator,
         );
         Self {

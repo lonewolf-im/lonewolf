@@ -2,7 +2,7 @@
 
 use lonewolf_util::arena::{ChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::StreamEvent;
-use lonewolf_xmpp::stanza::{NodeRef, RoutedStanza, STREAM_NAMESPACE, StanzaNamespace};
+use lonewolf_xmpp::stanza::{CopyError, NodeRef, RoutedStanza, STREAM_NAMESPACE, StanzaNamespace};
 use lonewolf_xmpp::stream::{STREAM_ERROR_NAMESPACE, StreamError, StreamErrorCondition};
 
 pub(crate) mod limiter;
@@ -59,8 +59,9 @@ pub(crate) fn compact<A: ChunkAllocator + Clone>(stanza: RoutedStanza<A>) -> Rou
         return stanza.settled();
     }
     match stanza.copied_within(reserved / 4 * 3) {
-        Some(copy) => copy,
-        None => stanza.settled(),
+        Ok(copy) => copy,
+        Err(CopyError::DoesNotFit) => stanza.settled(),
+        Err(CopyError::OutOfMemory) => stanza,
     }
 }
 

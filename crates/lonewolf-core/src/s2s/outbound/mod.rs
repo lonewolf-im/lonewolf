@@ -280,6 +280,18 @@ impl<A: ChunkAllocator> State<A> {
             .map(|(_, entry)| entry)
     }
 
+    fn active_backoff(&self, local: &str, remote: &str, now: Instant) -> Option<RemoteFailure> {
+        match self.find(local, remote) {
+            Some(Entry::Backoff {
+                started_at,
+                delay,
+                condition,
+                ..
+            }) if now.saturating_duration_since(*started_at) < *delay => Some(*condition),
+            _ => None,
+        }
+    }
+
     fn retry_count(
         &mut self,
         local: &str,
@@ -287,18 +299,11 @@ impl<A: ChunkAllocator> State<A> {
         now: Instant,
         capacity: usize,
     ) -> Result<u32, RemoteError> {
+        if let Some(condition) = self.active_backoff(local, remote, now) {
+            return Err(RemoteError::Backoff(condition));
+        }
         match self.find(local, remote) {
-            Some(Entry::Backoff {
-                started_at,
-                delay,
-                condition,
-                failures,
-            }) => {
-                if now.saturating_duration_since(*started_at) < *delay {
-                    return Err(RemoteError::Backoff(*condition));
-                }
-                return Ok(*failures);
-            }
+            Some(Entry::Backoff { failures, .. }) => return Ok(*failures),
             Some(Entry::Link(_)) => return Ok(0),
             None => {}
         }
@@ -420,17 +425,10 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
             let state = self.inner.state.lock();
             let refusal = if state.stopped {
                 Some((RemoteError::Stopped, AdmissionReason::Stopped))
-            } else if let Some(Entry::Backoff {
-                started_at,
-                delay,
-                condition,
-                ..
-            }) = state.find(local, remote)
-                && crate::clock::now().saturating_duration_since(*started_at) < *delay
-            {
-                Some((RemoteError::Backoff(*condition), AdmissionReason::Backoff))
             } else {
-                None
+                state
+                    .active_backoff(local, remote, crate::clock::now())
+                    .map(|condition| (RemoteError::Backoff(condition), AdmissionReason::Backoff))
             };
             if let Some((error, reason)) = refusal {
                 self.inner.metrics.admission_rejected(reason);

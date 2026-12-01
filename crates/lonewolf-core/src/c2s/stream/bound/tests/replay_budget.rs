@@ -141,3 +141,85 @@ fn pending_subscription_replay_waits_for_written_records_instead_of_holding_them
         Ok(())
     })
 }
+
+fn oversized(prefix: &str, suffix: &str) -> Vec<u8> {
+    format!(
+        "{prefix}<x xmlns='urn:test:x'>{}</x>{suffix}",
+        "<a/>".repeat(50_000)
+    )
+    .into_bytes()
+}
+
+#[test]
+fn offline_records_beyond_the_replay_budget_are_skipped_and_later_ones_replay() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let record = |id: &str| {
+            format!("<message xmlns='jabber:client' to='bob@localhost/old' type='chat' id='{id}'/>")
+                .into_bytes()
+        };
+        let records = [
+            record("first"),
+            oversized(
+                "<message xmlns='jabber:client' to='bob@localhost/old' type='chat' id='huge'>",
+                "</message>",
+            ),
+            record("last"),
+        ];
+        let slices: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let fixture = Fixture::new(&slices).await?;
+        let mut outbox = fixture.outbox(GlobalChunkAllocator, HoldingWriter::default());
+        let counts = outbox
+            .write_offline(
+                fixture.backlog().await?,
+                Arc::new(Offline::new(Default::default())),
+                None,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!((counts.written, counts.skipped), (2, 1));
+        assert_eq!(outbox.writer.ids, ["first", "last"]);
+        drop(outbox);
+        fixture.finish().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn pending_records_beyond_the_replay_budget_are_skipped_and_later_ones_replay() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[]).await?;
+        let mut arena = Arena::try_new(Default::default())?;
+        let sender =
+            RosterJid::from(Jid::parse_in("alice@remote.example", &mut arena)?.resolve(&arena)?);
+        let head = |id: &str| {
+            format!("<presence xmlns='jabber:client' from='alice@remote.example' to='bob@localhost' type='subscribe' id='{id}'>")
+        };
+        let mut page = PendingPage::new();
+        page.start_read();
+        page.push(
+            sender.clone(),
+            format!("{}</presence>", head("first")).as_bytes(),
+        );
+        page.push(sender.clone(), &oversized(&head("huge"), "</presence>"));
+        page.push(
+            sender.clone(),
+            format!("{}</presence>", head("last")).as_bytes(),
+        );
+        page.finish_read(true);
+        let mut outbox = fixture.outbox(GlobalChunkAllocator, HoldingWriter::default());
+        let written = outbox
+            .write_pending_requests(
+                page,
+                "desk".into(),
+                Arc::new(NoPending),
+                fixture.router.handle(),
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(written, 2);
+        assert_eq!(outbox.writer.ids, ["first", "last"]);
+        drop(outbox);
+        fixture.finish().await?;
+        Ok(())
+    })
+}

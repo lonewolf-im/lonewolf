@@ -8,7 +8,10 @@ use futures_util::io::{AsyncWrite, AsyncWriteExt};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, Handle, HandleError};
 use smallvec::SmallVec;
 
-use super::{AsyncWriteError, BuildError, STREAM_NAMESPACE, WriteError, XML_NAMESPACE, xml};
+use super::{
+    AsyncWriteError, BuildError, CLIENT_NAMESPACE, COMPONENT_ACCEPT_NAMESPACE, SERVER_NAMESPACE,
+    STREAM_NAMESPACE, WriteError, XML_NAMESPACE, xml,
+};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct NamespaceContext(Option<Handle<Binding>>);
@@ -33,6 +36,15 @@ struct Binding {
 }
 
 type StringKey = (usize, usize);
+
+/// A default declaration of a stanza namespace is written differently when a stream re-scopes it,
+/// so dropping a redundant one could change the order of the declarations that are written.
+fn is_stanza_namespace(namespace: &str) -> bool {
+    matches!(
+        namespace,
+        CLIENT_NAMESPACE | SERVER_NAMESPACE | COMPONENT_ACCEPT_NAMESPACE
+    )
+}
 
 /// Remembers copies of source storage; it cannot outlive the borrow of the source it copies.
 #[derive(Default)]
@@ -308,7 +320,10 @@ impl NamespaceContext {
                 Some(inherited) => arena.get(inherited.namespace)? == namespace,
                 None => false,
             };
-            if !inherited || Self::has_alias(*handle, source, base, arena, &own)? {
+            if !inherited
+                || (prefix.is_empty() && is_stanza_namespace(namespace))
+                || Self::has_alias(*handle, source, base, arena, &own)?
+            {
                 kept.push(*handle);
             }
         }

@@ -2217,6 +2217,12 @@ fn state_bearing_copies_queue_above_the_budget_and_retire_past_the_hard_cap() ->
             RetireCause::MailboxOverflow
         );
         assert_eq!(desk.take_queued().len(), delivered);
+        assert_eq!(
+            handle
+                .metrics()
+                .mailbox_rejections(MailboxOutcome::OverBudget) as usize,
+            delivered - 3
+        );
         drop(desk);
         router.shutdown().await?;
         Ok(())

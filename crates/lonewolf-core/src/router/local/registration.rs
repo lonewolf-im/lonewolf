@@ -208,10 +208,10 @@ pub(crate) struct StoredRelease<A: ChunkAllocator> {
     pub(crate) sequence: OfflineSequence,
 }
 
-/// Bounds the bytes charged for the stanzas queued for one resource.
+/// Bounds the charged bytes of stanzas queued for one resource; state-bearing entries may use twice this.
 ///
-/// A queued stanza is charged a quarter of the storage it keeps, so a resource keeps at
-/// most about four times this in memory. An empty mailbox always takes one entry.
+/// A charge is a quarter of the memory kept, so a resource holds at most about 32 MiB of queued
+/// stanzas, plus 16 MiB for a replay in progress.
 const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The bound for state-bearing entries, which may exceed the usual one.
@@ -309,10 +309,12 @@ impl<A: ChunkAllocator> MailboxSender<A> {
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
         match self.charged(entry, RESOURCE_HARD_BYTES) {
             Ok(entry) => {
-                if self.used.load(Ordering::Relaxed) > RESOURCE_QUEUE_BYTES {
+                let over = self.used.load(Ordering::Relaxed) > RESOURCE_QUEUE_BYTES;
+                let sent = self.channel.try_send(entry);
+                if over && sent.is_ok() {
                     self.metrics.mailbox_rejection(MailboxOutcome::OverBudget);
                 }
-                self.channel.try_send(entry)
+                sent
             }
             Err(entry) => {
                 self.metrics.mailbox_rejection(MailboxOutcome::Refused);
@@ -484,6 +486,7 @@ impl<A: ChunkAllocator + Clone> SessionHandle<A> {
             {
                 unavailable = Some(stanza.clone());
             }
+            // A probe snapshot is rebuilt at the next login, so it may be dropped when the mailbox is full.
             match sender.try_send(MailboxEntry::new(stanza)) {
                 Ok(()) | Err(TrySendError::Full(_)) => {}
                 Err(TrySendError::Closed(_)) => return None,

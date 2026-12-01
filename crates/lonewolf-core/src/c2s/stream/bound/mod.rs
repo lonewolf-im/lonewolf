@@ -43,7 +43,10 @@ use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
 use lonewolf_storage::offline::OfflineSequence;
 use lonewolf_storage::roster::{PendingPage, RosterJid};
 use lonewolf_storage::{RedbRead, RedbStorage, RedbWrite, Storage, StorageError, WriteTransaction};
-use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator, HandleError};
+use lonewolf_util::arena::{
+    Arena, ArenaConfig, ArenaError, ArenaRead, ChunkAllocator, DEFAULT_MAX_RESERVED_BYTES,
+    HandleError,
+};
 use lonewolf_xmpp::jid::{Jid, JidError, JidRef};
 use lonewolf_xmpp::parser::{ParseError, Parsed, ParserConfig, StreamEvent, XmppParser};
 use lonewolf_xmpp::stanza::{
@@ -172,6 +175,9 @@ enum ServiceAdmission<A: ChunkAllocator> {
     Dispatched(Pending<Result<Option<Reply<A>>, crate::stages::StageFailure>>),
 }
 
+/// A stored record gains a copy and a delay notation, so it may need more arena than it did at ingress.
+const REPLAY_ARENA_HEADROOM: usize = 1024 * 1024;
+
 enum StoredKind<'a> {
     Subscription(&'a RosterJid),
     Message,
@@ -188,6 +194,10 @@ impl From<ParseError> for StoredRecordError {
             return Self::ReplayFailure;
         }
         match error {
+            ParseError::Build(
+                BuildError::TreeLimitExceeded
+                | BuildError::Allocation(ArenaError::ArenaLimitExceeded),
+            ) => Self::InvalidContent,
             ParseError::Build(BuildError::Allocation(_) | BuildError::Access(_))
             | ParseError::Build(BuildError::Jid(
                 JidError::AllocationFailed(_) | JidError::AccessFailed(_),
@@ -1943,9 +1953,17 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                 if !self.liveness.is_alive() {
                     break 'pages;
                 }
-                let stanza = self
+                let stanza = match self
                     .parse_stored(bytes, StoredKind::Subscription(sender))
-                    .await?;
+                    .await
+                {
+                    Ok(stanza) => stanza,
+                    Err(StoredRecordError::InvalidContent) => {
+                        self.metrics.replay_records(kind, ReplayOutcome::Invalid, 1);
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 self.write_replayed(stanza, &budget).await?;
                 written += 1;
                 self.metrics
@@ -2107,7 +2125,13 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
             input,
             ParserConfig {
                 max_stanza_bytes,
-                arena: ArenaConfig::default(),
+                arena: ArenaConfig {
+                    max_reserved_bytes: NonZeroUsize::new(
+                        DEFAULT_MAX_RESERVED_BYTES + REPLAY_ARENA_HEADROOM,
+                    )
+                    .unwrap_or(ArenaConfig::default().max_reserved_bytes),
+                    ..ArenaConfig::default()
+                },
             },
             self.allocator.clone(),
         );

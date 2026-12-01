@@ -68,7 +68,7 @@ async fn assert_refused(presence: String) -> TestResult {
     assert_eq!(sender.outbox.writer.written.len(), 1);
     let reply = &sender.outbox.writer.written[0];
     assert!(reply.contains("not-acceptable"));
-    assert!(reply.contains("Presence exceeds the 128-element or 64 KiB size limit."));
+    assert!(reply.contains("Presence exceeds the 128-element or 64 KiB server memory limit."));
     assert!(reply.contains(r#"type="error""#));
     assert!(!reply.contains("<a/>") && !reply.contains("urn:test:x"));
     assert!(reply.len() < 1024);

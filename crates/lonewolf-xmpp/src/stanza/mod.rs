@@ -22,7 +22,7 @@ pub(crate) mod xml;
 pub use element::{AttributeRef, Element, ElementBuilder, ElementRef, NodeRef};
 pub use error::{StanzaErrorClass, StanzaErrorText, error_element_in};
 pub use incoming::{RejectedStanza, StanzaRejection};
-pub use routed::RoutedStanza;
+pub use routed::{CopyError, RoutedStanza};
 
 use element::{Attribute, AttributesBuilder, ElementFrame};
 use namespace::{ContextView, NamespaceContext, NamespaceCopies, Rescope};

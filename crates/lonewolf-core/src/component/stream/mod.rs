@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::io::AsyncWrite;
-use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
+use lonewolf_util::arena::{ArenaConfig, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_util::rate_limited_reader::RateLimitedReader;
 use lonewolf_xmpp::parser::{ParseError, ParserConfig, StreamEvent, XmppParser};
 use lonewolf_xmpp::stanza::{AsyncWriteError, StanzaNamespace, StanzaRef};
@@ -80,7 +80,10 @@ impl<A: ChunkAllocator + Clone, R: AsyncBufRead + Unpin + 'static> ComponentRead
                 as Arc<dyn lonewolf_util::rate_limited_reader::RateLimitObserver>);
         let parser = XmppParser::new(
             input,
-            ParserConfig::for_stanza_limit(limits.max_stanza_bytes),
+            ParserConfig {
+                max_stanza_bytes: limits.max_stanza_bytes,
+                arena: ArenaConfig::default(),
+            },
             allocator,
         );
         let stanzas = &limits.incoming_stanzas_per_connection;

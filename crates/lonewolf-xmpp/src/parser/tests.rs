@@ -3789,6 +3789,8 @@ fn inherited_space_obeys_wire_attribute_and_arena_limits() -> TestResult {
 fn compacted_stanzas_serialize_like_their_sources() -> TestResult {
     block_on(async {
         for input in [
+            "<message to='a@b' id='m'><a:x xmlns:a='urn:a' xmlns='jabber:client'/></message>",
+            "<message to='a@b' id='m'><ns0:e0 xmlns:ns0='jabber:server' xmlns='jabber:client' u0='v' u1='v'/></message>",
             "<message type='chat' id='m3'><p:x xmlns:p='urn:X'><p:y xmlns:q='urn:X' xmlns:p='urn:X' p:k='v'/></p:x></message>",
             "<message type='chat' id='m1' xml:lang='es' xmlns:x='urn:attr' x:flag='yes'><body>hello</body><x:extra a='1'/></message>",
             "<message id='m2' type='future-type' from='a@b/c' to='d@e'><query xmlns='urn:q' xmlns:a='urn:a'><x/><y xmlns:a='urn:a'/><w xmlns:a='urn:b'/></query><p xmlns='urn:p'/></message>",
@@ -3807,6 +3809,13 @@ fn compacted_stanzas_serialize_like_their_sources() -> TestResult {
             let mut actual = String::new();
             copy.resolve(&destination)?.write_xml(&mut actual)?;
             assert_eq!(actual, expected);
+            let (mut before, mut after) = (String::new(), String::new());
+            original
+                .resolve(&source)?
+                .write_xml_as(StanzaNamespace::Server, &mut before)?;
+            copy.resolve(&destination)?
+                .write_xml_as(StanzaNamespace::Server, &mut after)?;
+            assert_eq!(after, before);
             let view = copy.resolve(&destination)?;
             let original_view = original.resolve(&source)?;
             assert_eq!(view.lang()?, original_view.lang()?);
@@ -3903,7 +3912,7 @@ fn copies_of_routed_stanzas_stay_within_their_storage_budget() -> TestResult {
             let routed = RoutedStanza::from_parts(stanza, arena);
             let reserved = routed.retained_bytes();
             let estimate = routed.resolve()?.compact_estimate(usize::MAX - 1)?;
-            let copy = routed.copied_within(reserved / 4 * 3);
+            let copy = routed.copied_within(reserved / 4 * 3).ok();
             if let Some(copy) = &copy {
                 let (mut original, mut copied) = (String::new(), String::new());
                 routed.resolve()?.write_xml(&mut original)?;
@@ -4016,12 +4025,16 @@ fn ordinary_element_heavy_stanzas_parse_within_the_derived_budget_and_dense_ones
             "n".repeat(300),
             "<e a='1' b='2'/>".repeat(500)
         );
+        let block_list = format!(
+            "<iq type='result' id='b'><blocklist xmlns='urn:xmpp:blocking'>{}</blocklist></iq>",
+            "<item jid='a@b.c'/>".repeat(5000)
+        );
         let dense = format!(
             "<message><x xmlns='urn:x'>{}</x></message>",
             "<a/>".repeat(7000)
         );
         let mut outcomes = Vec::new();
-        for xml in [roster, disco, namespace_heavy, dense] {
+        for xml in [roster, disco, namespace_heavy, block_list, dense] {
             let input = format!("{OPEN}{xml}");
             let mut parser = XmppParser::new(
                 input.as_bytes(),
@@ -4031,11 +4044,11 @@ fn ordinary_element_heavy_stanzas_parse_within_the_derived_budget_and_dense_ones
             open(&mut parser).await?;
             outcomes.push(parser.next_event().await.map(|event| event.is_some()));
         }
-        for outcome in &outcomes[..3] {
+        for outcome in &outcomes[..4] {
             assert!(matches!(outcome, Ok(true)), "{outcomes:?}");
         }
         assert!(matches!(
-            outcomes[3],
+            outcomes[4],
             Err(ParseError::Build(BuildError::Allocation(
                 ArenaError::ArenaLimitExceeded
             )))
@@ -4245,8 +4258,12 @@ fn compacted_rescoped_stanzas_serialize_like_their_sources() -> TestResult {
         let namespaces = ["jabber:server", "jabber:client", "urn:test:1", "urn:test:2"];
         let declarations = |random: &mut Lcg| {
             let mut found: Vec<String> = Vec::new();
+            let mut prefixes: Vec<&str> = Vec::new();
             for prefix in ["", "a", "b", "c"] {
                 if random.below(3) == 0 {
+                    if !prefix.is_empty() {
+                        prefixes.push(prefix);
+                    }
                     let namespace = namespaces[random.below(4) as usize];
                     found.push(if prefix.is_empty() {
                         format!(" xmlns='{namespace}'")
@@ -4259,22 +4276,38 @@ fn compacted_rescoped_stanzas_serialize_like_their_sources() -> TestResult {
                 let other = random.below(index as u64 + 1) as usize;
                 found.swap(index, other);
             }
-            found.concat()
+            let name = match prefixes.len() {
+                0 => String::new(),
+                count => format!("{}:", prefixes[random.below(count as u64) as usize]),
+            };
+            (found.concat(), name)
         };
+        let explicit = [
+            "<message to='a@b' id='m'><a:x xmlns:a='urn:a' xmlns='jabber:client'/></message>",
+            "<message to='a@b' id='m'><ns0:e0 xmlns:ns0='jabber:server' xmlns='jabber:client' u0='v' u1='v'/></message>",
+        ];
+        let mut inputs: Vec<String> = explicit
+            .into_iter()
+            .map(|xml| format!("{}{xml}", OPEN.replace("jabber:client", "jabber:server")))
+            .collect();
         for _ in 0..1000 {
             let stanza_level = declarations(&mut random)
+                .0
                 .replace(" xmlns='urn:test:1'", "")
                 .replace(" xmlns='urn:test:2'", "")
                 .replace(" xmlns='jabber:client'", "");
-            let (first, second, third) = (
+            let ((first, px), (second, py), (third, pz)) = (
                 declarations(&mut random),
                 declarations(&mut random),
                 declarations(&mut random),
             );
             let input = format!(
-                "{}<message from='a@b/c' to='d@e' type='chat'{stanza_level}><x{first}><y{second}><z{third}/></y></x></message>",
+                "{}<message from='a@b/c' to='d@e' type='chat'{stanza_level}><{px}x{first}><{py}y{second}><{pz}z{third}/></{py}y></{px}x></message>",
                 OPEN.replace("jabber:client", "jabber:server")
             );
+            inputs.push(input);
+        }
+        for input in inputs {
             let mut parser = XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator);
             open(&mut parser).await?;
             let Ok(Some(StreamEvent::Stanza(parsed))) = parser.next_event().await else {

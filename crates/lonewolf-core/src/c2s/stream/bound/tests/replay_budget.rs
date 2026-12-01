@@ -295,3 +295,35 @@ fn only_invalid_stored_senders_are_skipped_and_storage_failures_are_not() {
         lonewolf_util::arena::HandleError::WrongArena
     )));
 }
+
+#[test]
+fn offline_records_replay_up_to_the_stored_namespace_limit() -> TestResult {
+    use lonewolf_xmpp::parser::{STORED_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
+
+    Runtime::new()?.block_on(async {
+        let record = |id: &str, extra: usize| {
+            let declarations: String = (0..STORED_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS - 1 + extra)
+                .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+                .collect();
+            format!("<message xmlns='jabber:client' to='bob@localhost/old' type='chat' id='{id}'{declarations}/>")
+                .into_bytes()
+        };
+        let records = [record("fits", 0), record("over", 2), record("also-fits", 0)];
+        let slices: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let fixture = Fixture::new(&slices).await?;
+        let mut outbox = fixture.outbox(GlobalChunkAllocator, HoldingWriter::default());
+        let counts = outbox
+            .write_offline(
+                fixture.backlog().await?,
+                Arc::new(Offline::new(Default::default())),
+                None,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!((counts.written, counts.skipped), (2, 1));
+        assert_eq!(outbox.writer.ids, ["fits", "also-fits"]);
+        drop(outbox);
+        fixture.finish().await?;
+        Ok(())
+    })
+}

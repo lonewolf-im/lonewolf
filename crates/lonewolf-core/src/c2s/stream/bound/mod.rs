@@ -48,7 +48,9 @@ use lonewolf_util::arena::{
     HandleError,
 };
 use lonewolf_xmpp::jid::{Jid, JidError, JidRef};
-use lonewolf_xmpp::parser::{ParseError, Parsed, ParserConfig, StreamEvent, XmppParser};
+use lonewolf_xmpp::parser::{
+    ParseError, Parsed, ParserConfig, STORED_NAMESPACE_BINDINGS, StreamEvent, XmppParser,
+};
 use lonewolf_xmpp::stanza::{
     ApplicationCondition, BuildError, Element, IqType, MessageType, PresenceType, RejectedStanza,
     Stanza, StanzaErrorCondition, StanzaNamespace, StanzaRef, StanzaType, XML_NAMESPACE,
@@ -2173,7 +2175,8 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                 },
             },
             self.allocator.clone(),
-        );
+        )
+        .with_namespace_limit(STORED_NAMESPACE_BINDINGS);
         if !matches!(
             parser.next_event().await?,
             Some(StreamEvent::StreamStart { .. })

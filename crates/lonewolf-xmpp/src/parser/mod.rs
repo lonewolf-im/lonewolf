@@ -33,13 +33,18 @@ pub const MAX_STREAM_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_ATTRIBUTES_PER_ELEMENT: usize = 256;
 /// Counts the namespace declarations in scope at once, including those on the stream header.
 pub const MAX_NAMESPACE_BINDINGS: usize = 64;
+/// Counts the declarations of a stream header, which a stanza's declarations come on top of.
+pub const STREAM_HEADER_NAMESPACE_BINDINGS: usize = 2;
 /// Leaves room for what the writer adds to an accepted stanza.
 ///
 /// A stanza root repeats the stream header declarations, and the server adds nested elements such as
 /// a delay or stanza ID and the wrappers of a forwarded copy.
 pub const NAMESPACE_BINDING_MARGIN: usize = 8;
-/// The limit for stanzas that clients send, so that their serialized form parses again.
+/// The limit for stanzas that clients and components send, so that their serialized form parses again.
 pub const INGRESS_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS - NAMESPACE_BINDING_MARGIN;
+/// The limit for stored records, which hold a stanza that a peer sent at [`MAX_NAMESPACE_BINDINGS`]
+/// together with what the writer added.
+pub const STORED_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS + NAMESPACE_BINDING_MARGIN;
 
 const MAX_RETAINED_BUFFER_BYTES: usize = 65_536;
 const RETAINED_BUFFER_RESERVE_BYTES: usize = 4_096;
@@ -167,6 +172,7 @@ pub struct XmppParser<R, A: ChunkAllocator> {
     scratch: Vec<u8>,
     text: String,
     frames: Vec<Frame>,
+    chain_lengths: Vec<usize>,
     stream_lang: String,
     stream_space: Option<String>,
     root_explicit_attributes: bool,
@@ -233,6 +239,7 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
             scratch: Vec::new(),
             text: String::new(),
             frames: Vec::new(),
+            chain_lengths: Vec::new(),
             stream_lang: String::new(),
             stream_space: None,
             root_explicit_attributes: false,
@@ -241,10 +248,10 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
         }
     }
 
-    /// Limits the namespace declarations in scope to `limit`, which cannot exceed [`MAX_NAMESPACE_BINDINGS`].
+    /// Limits the namespace declarations in scope to `limit`, which cannot exceed [`STORED_NAMESPACE_BINDINGS`].
     #[must_use]
     pub fn with_namespace_limit(mut self, limit: usize) -> Self {
-        self.max_namespace_bindings = limit.min(MAX_NAMESPACE_BINDINGS);
+        self.max_namespace_bindings = limit.min(STORED_NAMESPACE_BINDINGS);
         self.namespaces = namespace_resolver(self.max_namespace_bindings);
         self
     }
@@ -326,6 +333,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
         self.scratch = scratch;
         self.text.clear();
         self.frames.clear();
+        self.chain_lengths.clear();
         if result.is_ok() {
             if self.scratch.capacity() > MAX_RETAINED_BUFFER_BYTES {
                 self.scratch = Vec::with_capacity(RETAINED_BUFFER_RESERVE_BYTES);
@@ -379,16 +387,19 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                         let mut header_arena =
                             Arena::try_new_in(self.config.arena, self.allocator.clone())
                                 .map_err(BuildError::from)?;
-                        let header = names::frame(
+                        let (header, _) = names::frame(
                             &self.namespaces,
                             start,
                             &mut header_arena,
-                            false,
-                            "",
-                            None,
-                            None,
-                        )?
-                        .finish(&mut header_arena, &mut self.text)?;
+                            names::FrameContext {
+                                root: false,
+                                stream_lang: "",
+                                stream_space: None,
+                                parent: None,
+                                limit: self.max_namespace_bindings,
+                            },
+                        )?;
+                        let header = header.finish(&mut header_arena, &mut self.text)?;
                         let Completed::Element(value) = header else {
                             return Err(ParseError::UnexpectedEvent);
                         };
@@ -444,14 +455,22 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                         );
                     }
                     let current = arena.as_mut().ok_or(ParseError::UnexpectedEvent)?;
-                    let frame = names::frame(
+                    let parent = self
+                        .frames
+                        .last()
+                        .zip(self.chain_lengths.last())
+                        .map(|(frame, length)| (frame.namespaces(), *length));
+                    let (frame, length) = names::frame(
                         &self.namespaces,
                         start,
                         current,
-                        self.frames.is_empty(),
-                        &self.stream_lang,
-                        self.stream_space.as_deref(),
-                        self.frames.last().map(Frame::namespaces),
+                        names::FrameContext {
+                            root: self.frames.is_empty(),
+                            stream_lang: &self.stream_lang,
+                            stream_space: self.stream_space.as_deref(),
+                            parent,
+                            limit: self.max_namespace_bindings,
+                        },
                     )?;
                     if empty {
                         self.namespaces.pop();
@@ -460,11 +479,13 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                         }
                     } else {
                         self.frames.push(frame);
+                        self.chain_lengths.push(length);
                     }
                 }
                 Event::End(_) => {
                     self.flush_text(arena.as_mut(), &mut nodes)?;
                     self.namespaces.pop();
+                    self.chain_lengths.pop();
                     if let Some(frame) = self.frames.pop() {
                         if let Some(event) = self.finish_frame(frame, &mut arena)? {
                             return Ok(event);

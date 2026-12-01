@@ -647,3 +647,16 @@ fn shutdown_during_delivery_keeps_whole_stanzas_before_shutdown_error() -> TestR
         Ok(())
     })
 }
+
+#[test]
+fn component_stanzas_over_the_namespace_limit_close_with_a_policy_violation() -> TestResult {
+    let suite = C2sSuite::with_components(CONFIG)?;
+    let mut component = ComponentClient::authenticated(&suite, DOMAIN, SECRET)?;
+    let declarations = (0..55)
+        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+        .collect::<String>();
+    component.send(&format!(
+        "<message from='room@muc.localhost' to='alice@localhost/desk'{declarations}/>"
+    ))?;
+    close_error(&mut component, "policy-violation")
+}

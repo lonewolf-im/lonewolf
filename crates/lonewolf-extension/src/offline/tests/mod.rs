@@ -335,6 +335,85 @@ fn prepared_records_are_stored_like_unprepared_messages() -> TestResult {
     })
 }
 
+async fn replayed(record: &str, limit: Option<usize>) -> TestResult<bool> {
+    let input = format!(
+        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'>{record}"
+    );
+    let mut parser = XmppParser::new(
+        input.as_bytes(),
+        ParserConfig {
+            max_stanza_bytes: NonZeroUsize::new(input.len()).ok_or("invalid stanza limit")?,
+            arena: ArenaConfig::default(),
+        },
+        GlobalChunkAllocator,
+    );
+    if let Some(limit) = limit {
+        parser = parser.with_namespace_limit(limit);
+    }
+    assert!(matches!(
+        parser.next_event().await?,
+        Some(StreamEvent::StreamStart { .. })
+    ));
+    Ok(matches!(
+        parser.next_event().await,
+        Ok(Some(StreamEvent::Stanza(_)))
+    ))
+}
+
+#[test]
+fn a_peer_stanza_at_the_parser_limit_is_stored_and_replays_within_the_stored_limit() -> TestResult {
+    use lonewolf_xmpp::parser::{MAX_NAMESPACE_BINDINGS, STORED_NAMESPACE_BINDINGS};
+    use lonewolf_xmpp::stanza::StanzaNamespace;
+
+    block_on(async {
+        let own = MAX_NAMESPACE_BINDINGS - 2;
+        let declarations: String = (0..own)
+            .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+            .collect();
+        let input = format!(
+            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@example.org/desk' to='bob@example.com' type='chat'{declarations}><body>hello</body></message>"
+        );
+        let mut parser = XmppParser::new(
+            input.as_bytes(),
+            ParserConfig {
+                max_stanza_bytes: NonZeroUsize::new(input.len()).ok_or("invalid stanza limit")?,
+                arena: ArenaConfig::default(),
+            },
+            GlobalChunkAllocator,
+        );
+        assert!(matches!(
+            parser.next_event().await?,
+            Some(StreamEvent::StreamStart { .. })
+        ));
+        let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
+            return Err("expected stanza".into());
+        };
+        let (peer, mut arena) = parsed.into_parts();
+        let derived = peer.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
+        let message = RoutedStanza::from_parts(derived, arena);
+        let test = TestOffline::new(BTreeMap::new(), &["bob@example.com"]).await?;
+        let handler: &TestHandler = &test.offline;
+        let owner = key("bob@example.com")?;
+        let mut scratch = Arena::try_new(ArenaConfig::default())?;
+        let record = handler
+            .prepare(
+                &UndeliverableMessage {
+                    recipient: &owner,
+                    stanza: &message,
+                    received_at: received_at(),
+                    prepared: None,
+                },
+                &mut scratch,
+            )
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("missing prepared record")?;
+        assert!(record.xml.contains("<delay"));
+        assert!(replayed(&record.xml, Some(STORED_NAMESPACE_BINDINGS)).await?);
+        assert!(!replayed(&record.xml, None).await?);
+        Ok(())
+    })
+}
+
 #[test]
 fn messages_that_store_will_not_keep_prepare_no_record() -> TestResult {
     block_on(async {

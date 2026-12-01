@@ -1294,15 +1294,27 @@ fn namespace_declarations_in_scope_are_limited_by_the_parser() -> TestResult {
 #[test]
 fn nested_xml_prefix_declarations_count_against_the_stored_chain() -> TestResult {
     block_on(async {
-        let nested = |count: usize| {
-            let opening = "<x xmlns:xml='http://www.w3.org/XML/1998/namespace'>".repeat(count);
-            format!("<message>{opening}{}</message>", "</x>".repeat(count))
+        let xml_binding = "xmlns:xml='http://www.w3.org/XML/1998/namespace'";
+        let nested = |xml: usize, counted: usize| {
+            let opening = format!("<x {xml_binding}>").repeat(xml);
+            let declarations: String = (0..counted)
+                .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+                .collect();
+            format!(
+                "<message>{opening}<y{declarations}/>{}</message>",
+                "</x>".repeat(xml)
+            )
         };
-        for (count, accepted) in [
-            (MAX_NAMESPACE_BINDINGS - 3, true),
-            (MAX_NAMESPACE_BINDINGS + 1, false),
+        let room = MAX_NAMESPACE_BINDINGS - 2;
+        for (xml, counted, accepted) in [
+            (room - 1, 0, true),
+            (room, 0, true),
+            (room + 1, 0, false),
+            (room - 1, 1, true),
+            (room - 1, 2, false),
+            (room - 1, 5, false),
         ] {
-            let input = format!("{OPEN}{}", nested(count));
+            let input = format!("{OPEN}{}", nested(xml, counted));
             let mut parser =
                 XmppParser::new(input.as_bytes(), config(input.len())?, GlobalChunkAllocator);
             open(&mut parser).await?;
@@ -1310,7 +1322,7 @@ fn nested_xml_prefix_declarations_count_against_the_stored_chain() -> TestResult
             if accepted {
                 assert!(
                     matches!(result, Ok(Some(StreamEvent::Stanza(_)))),
-                    "{count}"
+                    "{xml} {counted}"
                 );
             } else {
                 assert!(
@@ -1322,7 +1334,7 @@ fn nested_xml_prefix_declarations_count_against_the_stored_chain() -> TestResult
                             )
                         )))
                     ),
-                    "{count}"
+                    "{xml} {counted}"
                 );
             }
         }

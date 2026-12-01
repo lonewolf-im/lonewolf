@@ -8,7 +8,7 @@ use quick_xml::name::{
 };
 use smallvec::SmallVec;
 
-use super::{MAX_ATTRIBUTES_PER_ELEMENT, MAX_NAMESPACE_BINDINGS, ParseError};
+use super::{MAX_ATTRIBUTES_PER_ELEMENT, ParseError};
 use crate::stanza::incoming::Frame;
 use crate::stanza::namespace::NamespaceContext;
 use crate::stanza::{
@@ -133,15 +133,28 @@ pub(super) fn has_extra_header_namespaces(resolver: &NamespaceResolver) -> bool 
     false
 }
 
+pub(super) struct FrameContext<'a> {
+    pub(super) root: bool,
+    pub(super) stream_lang: &'a str,
+    pub(super) stream_space: Option<&'a str>,
+    /// The enclosing element's bindings and how many they hold.
+    pub(super) parent: Option<(NamespaceContext, usize)>,
+    pub(super) limit: usize,
+}
+
 pub(super) fn frame<A: ChunkAllocator>(
     resolver: &NamespaceResolver,
     start: &BytesStart<'_>,
     arena: &mut Arena<A>,
-    root: bool,
-    stream_lang: &str,
-    stream_space: Option<&str>,
-    parent_namespaces: Option<NamespaceContext>,
-) -> Result<Frame, ParseError> {
+    context: FrameContext<'_>,
+) -> Result<(Frame, usize), ParseError> {
+    let FrameContext {
+        root,
+        stream_lang,
+        stream_space,
+        parent,
+        limit,
+    } = context;
     let (name, namespace) = element(resolver, start)?;
     let stanza_namespace = match namespace {
         CLIENT_NAMESPACE => Some(StanzaNamespace::Client),
@@ -154,8 +167,8 @@ pub(super) fn frame<A: ChunkAllocator>(
     if stanza_namespace.is_some() && start.name().prefix().is_some() {
         return Err(ParseError::BadNamespacePrefix);
     }
-    let mut namespaces = parent_namespaces.unwrap_or_default();
-    if parent_namespaces.is_some() {
+    let (mut namespaces, mut stored) = parent.unwrap_or_default();
+    if parent.is_some() {
         for attribute in start.attributes() {
             let attribute = attribute.map_err(quick_xml::Error::from)?;
             if let Some(prefix) = attribute.key.as_namespace_binding() {
@@ -164,25 +177,24 @@ pub(super) fn frame<A: ChunkAllocator>(
                     PrefixDeclaration::Named(prefix) => prefix,
                 };
                 let value = normalized(&attribute)?;
-                let stored = match declared_namespace(resolver, prefix) {
+                let declared = match declared_namespace(resolver, prefix) {
                     Some(declared) if declared != value => declared,
                     _ => &value,
                 };
-                if prefix == "xml"
-                    && namespaces.len(arena).map_err(BuildError::from)? >= MAX_NAMESPACE_BINDINGS
-                {
-                    return Err(quick_xml::Error::from(NamespaceError::TooManyBindings(
-                        MAX_NAMESPACE_BINDINGS,
-                    ))
-                    .into());
+                if stored >= limit {
+                    return Err(
+                        quick_xml::Error::from(NamespaceError::TooManyBindings(limit)).into(),
+                    );
                 }
-                namespaces.bind(prefix, stored, arena)?;
+                namespaces.bind(prefix, declared, arena)?;
+                stored += 1;
             }
         }
     } else {
         let content = content_namespace(resolver)?;
         xml::validate_text(content).map_err(|_| ParseError::NotWellFormed)?;
         namespaces.bind("", content, arena)?;
+        stored += 1;
         for (prefix, namespace) in resolver.bindings() {
             if let PrefixDeclaration::Named(prefix) = prefix
                 && !matches!(prefix, "xml" | "xmlns")
@@ -190,6 +202,7 @@ pub(super) fn frame<A: ChunkAllocator>(
                 let namespace = namespace.into_inner();
                 xml::validate_text(namespace).map_err(|_| ParseError::NotWellFormed)?;
                 namespaces.bind(prefix, namespace, arena)?;
+                stored += 1;
             }
         }
     }
@@ -249,7 +262,7 @@ pub(super) fn frame<A: ChunkAllocator>(
     {
         frame.attribute("space", XML_NAMESPACE, space, arena)?;
     }
-    Ok(frame)
+    Ok((frame, stored))
 }
 
 /// Finds the URI that the context stores for `prefix`.

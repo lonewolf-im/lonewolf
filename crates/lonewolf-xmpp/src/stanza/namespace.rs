@@ -191,17 +191,6 @@ impl NamespaceContext {
         Ok(())
     }
 
-    /// Counts the bindings in the chain, including shadowed ones.
-    pub(crate) fn len(self, arena: &impl ArenaRead) -> Result<usize, HandleError> {
-        let mut count = 0;
-        let mut current = self;
-        while let Some(handle) = current.0 {
-            count += 1;
-            current = arena.get(handle)?.parent;
-        }
-        Ok(count)
-    }
-
     /// Returns the stored URI that this context binds to `prefix`.
     pub(crate) fn namespace_of(
         self,

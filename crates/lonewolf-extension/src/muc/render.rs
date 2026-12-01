@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator, HandleError};
+use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::{Jid, JidError};
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{
@@ -20,8 +20,6 @@ use crate::discovery::QueryKind;
 use crate::service::{FanOut, LaneId, Outgoing, StanzaSource};
 
 const CLIENT: StanzaNamespace = StanzaNamespace::Client;
-const DELAY: &str = "delay";
-const DELAY_NAMESPACE: &str = "urn:xmpp:delay";
 
 type Retained = Result<Option<Parsed<Element, GlobalChunkAllocator>>, DeliveryError>;
 
@@ -223,40 +221,81 @@ fn subject_stanza<A: ChunkAllocator>(
         .build()
 }
 
-/// Whether a sender could use the child to pass as the room: `muc#user` content, or a delay stamped by the room or its service.
-fn impersonates_room<R: ArenaRead>(
-    child: &ElementRef<'_, R>,
-    room: &str,
-) -> Result<bool, HandleError> {
-    if child.namespace() == USER_NAMESPACE {
-        return Ok(true);
+/// Top-level children that claim the room or its service vouched for a message, with the attribute that names the claimant.
+const CLAIMS: [(&str, &str, &str); 3] = [
+    ("delay", "urn:xmpp:delay", "from"),
+    ("x", "jabber:x:delay", "from"),
+    ("stanza-id", "urn:xmpp:sid:0", "by"),
+];
+
+/// Compares after normalization, because clients normalize an address back to the room whatever its spelling.
+fn names_room<A: ChunkAllocator>(value: &str, room: &str, scratch: &mut Arena<A>) -> bool {
+    let Ok(jid) = Jid::parse_in(value, scratch) else {
+        return false;
+    };
+    let Ok(jid) = jid.resolve(scratch) else {
+        return false;
+    };
+    let (local, domain) = room
+        .split_once('@')
+        .map_or((None, room), |(local, domain)| (Some(local), domain));
+    jid.domainpart() == domain && (jid.localpart().is_none() || jid.localpart() == local)
+}
+
+/// The positions of the top-level children that a reflected message must not carry:
+/// `muc#user` content and claims that the room or its service stamped the message.
+fn room_claims<A: ChunkAllocator>(
+    message: &RoutedStanza<A>,
+    env: &Env<A>,
+) -> Result<Vec<usize>, DeliveryError> {
+    let view = message.resolve()?;
+    let mut claims = Vec::new();
+    let mut scratch = None;
+    for (index, child) in view.children()?.enumerate() {
+        let child = child?;
+        if child.namespace() == USER_NAMESPACE {
+            claims.push(index);
+            continue;
+        }
+        let Some((_, _, attribute)) = CLAIMS
+            .iter()
+            .find(|(name, namespace, _)| child.name() == *name && child.namespace() == *namespace)
+        else {
+            continue;
+        };
+        let Some(value) = child.attribute(attribute, "")? else {
+            continue;
+        };
+        let scratch = match &mut scratch {
+            Some(scratch) => scratch,
+            None => scratch.insert(env.fan_out.arena()?),
+        };
+        if names_room(value, &env.room, scratch) {
+            claims.push(index);
+        }
     }
-    if child.name() != DELAY || child.namespace() != DELAY_NAMESPACE {
-        return Ok(false);
-    }
-    let domain = room.split_once('@').map_or(room, |(_, domain)| domain);
-    Ok(child.attribute("from", "")?.is_some_and(|from| {
-        let from = from.split_once('/').map_or(from, |(bare, _)| bare);
-        from == room || from == domain
-    }))
+    Ok(claims)
 }
 
 fn reflect<A: ChunkAllocator>(
     message: &RoutedStanza<A>,
-    room: &str,
+    claims: &[usize],
     from: Jid,
     to: Jid,
     arena: &mut Arena<A>,
 ) -> Result<Stanza, DeliveryError> {
     let view = message.resolve()?;
+    let mut position = 0;
+    let mut keep = || {
+        position += 1;
+        !claims.contains(&(position - 1))
+    };
     let builder = if view.namespace() == CLIENT {
-        view.to_builder_in_filtered(arena, |child| {
-            impersonates_room(child, room).map(|drop| !drop)
-        })?
+        view.to_builder_in_filtered(arena, |_| Ok(keep()))?
     } else {
         view.rescope_in(CLIENT, arena)?
             .derive_in(arena)?
-            .retain_children(|child| impersonates_room(child, room).map(|drop| !drop))?
+            .retain_children(|_| Ok(keep()))?
     };
     Ok(builder.from(Some(from))?.to(Some(to))?.build()?)
 }
@@ -416,7 +455,7 @@ impl<A: ChunkAllocator> StanzaSource<A> for ReplySource<A> {
         Some(self.emit())
     }
 
-    /// Replies without a visit all share one recipient number, so a lost one must not park the others.
+    /// Replies without a visit share one recipient number, so one lost reply must not make the lane drop the others for a while.
     fn single_recipient(&self) -> bool {
         self.visit != NO_VISIT
     }
@@ -549,6 +588,7 @@ struct Broadcast<A: ChunkAllocator> {
     member: usize,
     leaver_pending: bool,
     retained: Option<Retained>,
+    claims: Option<Vec<usize>>,
 }
 
 impl<A: ChunkAllocator> Broadcast<A> {
@@ -667,8 +707,12 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
             Cast::Message { nick, message } => {
+                if self.claims.is_none() {
+                    self.claims = Some(room_claims(message, &self.env)?);
+                }
+                let claims = self.claims.as_deref().unwrap_or_default();
                 let from = self.env.occupant(nick, arena)?;
-                reflect(message, &self.env.room, from, to, arena)
+                reflect(message, claims, from, to, arena)
             }
         }
     }
@@ -823,6 +867,7 @@ fn broadcast<A: ChunkAllocator>(
                 member: 0,
                 leaver_pending,
                 retained: None,
+                claims: None,
             }),
         });
     }

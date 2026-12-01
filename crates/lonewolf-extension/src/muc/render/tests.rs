@@ -674,11 +674,44 @@ fn owner_replies_are_results_from_the_room() {
 
 #[test]
 fn reflection_strips_room_impersonating_children() {
-    let delay = |from: &str| {
-        el("delay", "urn:xmpp:delay")
-            .attr("from", from)
+    let stamp = |name: &'static str, namespace: &'static str, attribute: &'static str, by: &str| {
+        el(name, namespace)
+            .attr(attribute, by)
             .attr("stamp", "2002-09-10T23:08:25Z")
     };
+    let delay = |by: &str| stamp("delay", "urn:xmpp:delay", "from", by);
+    let legacy = |by: &str| stamp("x", "jabber:x:delay", "from", by);
+    let stanza_id = |by: &str| stamp("stanza-id", "urn:xmpp:sid:0", "by", by);
+    let own = [
+        delay("other.example"),
+        legacy("other.example"),
+        stanza_id("other.example"),
+        delay("not a jid@@"),
+        legacy("room@conference.localhost@"),
+        stanza_id(""),
+        el("delay", "urn:xmpp:delay").attr("stamp", "x"),
+        el("active", "http://jabber.org/protocol/chatstates"),
+    ];
+    let claims = [
+        delay(ROOM),
+        delay("conference.localhost"),
+        delay("conference.localhost/service"),
+        delay("ROOM@conference.localhost"),
+        delay("room@Conference.Localhost"),
+        delay("conference.localhost."),
+        delay("Conference.LOCALHOST/x"),
+        delay(&format!("{ROOM}/firstwitch")),
+        legacy(ROOM),
+        legacy("CONFERENCE.localhost"),
+        stanza_id(ROOM),
+        stanza_id("room@conference.LOCALHOST/resource"),
+        stanza_id("conference.localhost."),
+        el("x", "http://jabber.org/protocol/muc#user")
+            .child(el("status", "http://jabber.org/protocol/muc#user").attr("code", "110")),
+    ];
+    let mut children = vec![el("body", "jabber:client").text("Harpier cries")];
+    children.extend(claims);
+    children.extend(own);
     let mut rig = Rig::new();
     rig.join(0, ALICE, "alice");
     rig.unlock(ALICE);
@@ -688,16 +721,7 @@ fn reflection_strips_room_impersonating_children() {
         ALICE,
         ROOM,
         Some("m1"),
-        &[
-            el("body", "jabber:client").text("Harpier cries"),
-            el("x", "http://jabber.org/protocol/muc#user")
-                .child(el("status", "http://jabber.org/protocol/muc#user").attr("code", "110")),
-            delay(ROOM),
-            delay("conference.localhost"),
-            delay("conference.localhost/service"),
-            delay("other.example"),
-            el("active", "http://jabber.org/protocol/chatstates"),
-        ],
+        &children,
     );
     let out = rig.run(
         0,
@@ -708,11 +732,12 @@ fn reflection_strips_room_impersonating_children() {
         },
     );
     assert_eq!(out.len(), 2);
+    let stamp = "stamp=\"2002-09-10T23:08:25Z\"";
     for out in out {
         assert_eq!(
             out.xml,
             format!(
-                "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{}\" id=\"m1\" type=\"groupchat\"><body>Harpier cries</body><delay xmlns=\"urn:xmpp:delay\" from=\"other.example\" stamp=\"2002-09-10T23:08:25Z\"/><active xmlns=\"http://jabber.org/protocol/chatstates\"/></message>",
+                "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{}\" id=\"m1\" type=\"groupchat\"><body>Harpier cries</body><delay xmlns=\"urn:xmpp:delay\" from=\"other.example\" {stamp}/><x xmlns=\"jabber:x:delay\" from=\"other.example\" {stamp}/><stanza-id xmlns=\"urn:xmpp:sid:0\" by=\"other.example\" {stamp}/><delay xmlns=\"urn:xmpp:delay\" from=\"not a jid@@\" {stamp}/><x xmlns=\"jabber:x:delay\" from=\"room@conference.localhost@\" {stamp}/><stanza-id xmlns=\"urn:xmpp:sid:0\" by=\"\" {stamp}/><delay xmlns=\"urn:xmpp:delay\" stamp=\"x\"/><active xmlns=\"http://jabber.org/protocol/chatstates\"/></message>",
                 occupant("alice"),
                 out.to
             )

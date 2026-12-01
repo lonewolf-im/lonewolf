@@ -229,17 +229,24 @@ const CLAIMS: [(&str, &str, &str); 3] = [
 ];
 
 /// Compares after normalization, because clients normalize an address back to the room whatever its spelling.
-fn names_room<A: ChunkAllocator>(value: &str, room: &str, scratch: &mut Arena<A>) -> bool {
-    let Ok(jid) = Jid::parse_in(value, scratch) else {
-        return false;
+/// A claim that is not an address carries nothing legitimate, so it counts as naming the room.
+fn names_room<A: ChunkAllocator>(
+    value: &str,
+    room: &str,
+    scratch: &mut Arena<A>,
+) -> Result<bool, DeliveryError> {
+    let jid = match Jid::parse_in(value, scratch) {
+        Ok(jid) => jid,
+        Err(JidError::AllocationFailed(_) | JidError::AccessFailed(_)) => {
+            return Err(DeliveryError);
+        }
+        Err(_) => return Ok(true),
     };
-    let Ok(jid) = jid.resolve(scratch) else {
-        return false;
-    };
+    let jid = jid.resolve(scratch)?;
     let (local, domain) = room
         .split_once('@')
         .map_or((None, room), |(local, domain)| (Some(local), domain));
-    jid.domainpart() == domain && (jid.localpart().is_none() || jid.localpart() == local)
+    Ok(jid.domainpart() == domain && (jid.localpart().is_none() || jid.localpart() == local))
 }
 
 /// The positions of the top-level children that a reflected message must not carry:
@@ -263,18 +270,46 @@ fn room_claims<A: ChunkAllocator>(
         else {
             continue;
         };
-        let Some(value) = child.attribute(attribute, "")? else {
+        let Some(value) = child
+            .attribute(attribute, "")?
+            .filter(|value| !value.is_empty())
+        else {
             continue;
         };
         let scratch = match &mut scratch {
             Some(scratch) => scratch,
             None => scratch.insert(env.fan_out.arena()?),
         };
-        if names_room(value, &env.room, scratch) {
+        if names_room(value, &env.room, scratch)? {
             claims.push(index);
         }
     }
     Ok(claims)
+}
+
+/// Walks the ascending positions of the dropped children while the children are visited in order,
+/// so each child costs one comparison however many children a message carries.
+struct Skip<'a> {
+    claims: &'a [usize],
+    position: usize,
+}
+
+impl<'a> Skip<'a> {
+    fn new(claims: &'a [usize]) -> Self {
+        Self {
+            claims,
+            position: 0,
+        }
+    }
+
+    fn keeps_next(&mut self) -> bool {
+        let dropped = self.claims.first() == Some(&self.position);
+        if dropped {
+            self.claims = &self.claims[1..];
+        }
+        self.position += 1;
+        !dropped
+    }
 }
 
 fn reflect<A: ChunkAllocator>(
@@ -285,17 +320,13 @@ fn reflect<A: ChunkAllocator>(
     arena: &mut Arena<A>,
 ) -> Result<Stanza, DeliveryError> {
     let view = message.resolve()?;
-    let mut position = 0;
-    let mut keep = || {
-        position += 1;
-        !claims.contains(&(position - 1))
-    };
+    let mut skip = Skip::new(claims);
     let builder = if view.namespace() == CLIENT {
-        view.to_builder_in_filtered(arena, |_| Ok(keep()))?
+        view.to_builder_in_filtered(arena, |_| Ok(skip.keeps_next()))?
     } else {
         view.rescope_in(CLIENT, arena)?
             .derive_in(arena)?
-            .retain_children(|_| Ok(keep()))?
+            .retain_children(|_| Ok(skip.keeps_next()))?
     };
     Ok(builder.from(Some(from))?.to(Some(to))?.build()?)
 }

@@ -686,8 +686,7 @@ fn reflection_strips_room_impersonating_children() {
         delay("other.example"),
         legacy("other.example"),
         stanza_id("other.example"),
-        delay("not a jid@@"),
-        legacy("room@conference.localhost@"),
+        legacy(""),
         stanza_id(""),
         el("delay", "urn:xmpp:delay").attr("stamp", "x"),
         el("active", "http://jabber.org/protocol/chatstates"),
@@ -706,6 +705,9 @@ fn reflection_strips_room_impersonating_children() {
         stanza_id(ROOM),
         stanza_id("room@conference.LOCALHOST/resource"),
         stanza_id("conference.localhost."),
+        delay("not a jid@@"),
+        legacy("room@conference.localhost@"),
+        stanza_id("@@"),
         el("x", "http://jabber.org/protocol/muc#user")
             .child(el("status", "http://jabber.org/protocol/muc#user").attr("code", "110")),
     ];
@@ -737,7 +739,7 @@ fn reflection_strips_room_impersonating_children() {
         assert_eq!(
             out.xml,
             format!(
-                "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{}\" id=\"m1\" type=\"groupchat\"><body>Harpier cries</body><delay xmlns=\"urn:xmpp:delay\" from=\"other.example\" {stamp}/><x xmlns=\"jabber:x:delay\" from=\"other.example\" {stamp}/><stanza-id xmlns=\"urn:xmpp:sid:0\" by=\"other.example\" {stamp}/><delay xmlns=\"urn:xmpp:delay\" from=\"not a jid@@\" {stamp}/><x xmlns=\"jabber:x:delay\" from=\"room@conference.localhost@\" {stamp}/><stanza-id xmlns=\"urn:xmpp:sid:0\" by=\"\" {stamp}/><delay xmlns=\"urn:xmpp:delay\" stamp=\"x\"/><active xmlns=\"http://jabber.org/protocol/chatstates\"/></message>",
+                "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{}\" id=\"m1\" type=\"groupchat\"><body>Harpier cries</body><delay xmlns=\"urn:xmpp:delay\" from=\"other.example\" {stamp}/><x xmlns=\"jabber:x:delay\" from=\"other.example\" {stamp}/><stanza-id xmlns=\"urn:xmpp:sid:0\" by=\"other.example\" {stamp}/><x xmlns=\"jabber:x:delay\" from=\"\" {stamp}/><stanza-id xmlns=\"urn:xmpp:sid:0\" by=\"\" {stamp}/><delay xmlns=\"urn:xmpp:delay\" stamp=\"x\"/><active xmlns=\"http://jabber.org/protocol/chatstates\"/></message>",
                 occupant("alice"),
                 out.to
             )
@@ -785,4 +787,62 @@ fn retained_and_leave_languages_are_kept() {
         );
     }
     assert_eq!(out.len(), 2);
+}
+
+#[test]
+fn skipping_claimed_children_is_linear() {
+    let claims = [0, 3, 4, 99_999];
+    let mut skip = Skip::new(&claims);
+    let kept: Vec<usize> = (0..100_000).filter(|_| skip.keeps_next()).collect();
+    assert_eq!(kept.len(), 100_000 - claims.len());
+    assert!(kept.iter().all(|position| !claims.contains(position)));
+    assert!(skip.claims.is_empty(), "every claim was consumed once");
+}
+
+#[test]
+fn a_message_with_tens_of_thousands_of_children_reflects_correctly_to_every_recipient() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    for (lane, real, nick) in [
+        (1, BOB, "bob"),
+        (0, CAROL, "carol"),
+        (1, ALICE_PHONE, "phone"),
+    ] {
+        rig.join(lane, real, nick);
+    }
+    let mut children = vec![el("body", "jabber:client").text("Harpier cries")];
+    for position in 0..40_000 {
+        children.push(el("x", "http://jabber.org/protocol/muc#user"));
+        if position % 10_000 == 0 {
+            children.push(el("delay", "urn:xmpp:delay").attr("from", ROOM));
+        }
+    }
+    children.push(el("active", "http://jabber.org/protocol/chatstates"));
+    let message = stanza(
+        StanzaType::Message(MessageType::Groupchat),
+        ALICE,
+        ROOM,
+        Some("m1"),
+        &children,
+    );
+    let out = rig.run(
+        0,
+        Some(request(ALICE, None, RequestKind::Message)),
+        CommandKind::Groupchat {
+            real: ALICE.into(),
+            message,
+        },
+    );
+    assert_eq!(out.len(), 4);
+    for out in out {
+        assert_eq!(
+            out.xml,
+            format!(
+                "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{}\" id=\"m1\" type=\"groupchat\"><body>Harpier cries</body><active xmlns=\"http://jabber.org/protocol/chatstates\"/></message>",
+                occupant("alice"),
+                out.to
+            )
+        );
+    }
 }

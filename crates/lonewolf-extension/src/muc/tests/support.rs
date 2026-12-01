@@ -149,7 +149,11 @@ pub(crate) fn stanza_in(
     lang: Option<&str>,
     children: &[El],
 ) -> RoutedStanza<G> {
-    let mut arena: Arena<G> = Arena::try_new(ArenaConfig::default()).unwrap();
+    let mut arena: Arena<G> = Arena::try_new(ArenaConfig {
+        max_reserved_bytes: (64 << 20).try_into().unwrap(),
+        ..ArenaConfig::default()
+    })
+    .unwrap();
     let from = Jid::parse_in(from, &mut arena).unwrap();
     let to = Jid::parse_in(to, &mut arena).unwrap();
     let children = children

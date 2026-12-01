@@ -1063,6 +1063,17 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         self.write_xml_as(self.namespace(), output)
     }
 
+    /// Writes like [`Self::write_xml`] and returns the most declarations that any element has in scope.
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Self::write_xml`].
+    pub fn write_xml_counting(&self, output: &mut impl fmt::Write) -> Result<usize, WriteError> {
+        let mut scope = Scope::measuring();
+        self.write_scoped(self.namespace(), output, &mut scope)?;
+        Ok(scope.widest())
+    }
+
     /// Writes the bytes of [`Self::rescope_in`] without copying; call [`Self::validate_rescope`] first.
     ///
     /// # Errors

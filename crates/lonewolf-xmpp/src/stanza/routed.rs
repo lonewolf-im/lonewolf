@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fmt;
 use std::num::NonZeroUsize;
 
 use lonewolf_util::arena::{Arena, ArenaError, ChunkAllocator, HandleError, SharedArena};
@@ -130,9 +131,22 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
 /// Why a copy of a stanza was not made.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopyError {
+    /// The copy needs more storage than the caller allowed.
     DoesNotFit,
+    /// An allocation for the copy failed.
     OutOfMemory,
 }
+
+impl fmt::Display for CopyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::DoesNotFit => "copy does not fit the allowed storage",
+            Self::OutOfMemory => "copy could not be allocated",
+        })
+    }
+}
+
+impl std::error::Error for CopyError {}
 
 impl CopyError {
     fn from_arena(error: ArenaError) -> Self {

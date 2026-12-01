@@ -196,7 +196,8 @@ impl From<ParseError> for StoredRecordError {
         match error {
             ParseError::Build(
                 BuildError::TreeLimitExceeded
-                | BuildError::Allocation(ArenaError::ArenaLimitExceeded),
+                | BuildError::Allocation(ArenaError::ArenaLimitExceeded)
+                | BuildError::Jid(JidError::AllocationFailed(ArenaError::ArenaLimitExceeded)),
             ) => Self::InvalidContent,
             ParseError::Build(BuildError::Allocation(_) | BuildError::Access(_))
             | ParseError::Build(BuildError::Jid(
@@ -1960,7 +1961,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                     Ok(stanza) => stanza,
                     Err(StoredRecordError::InvalidContent) => {
                         self.metrics.replay_records(kind, ReplayOutcome::Invalid, 1);
-                        continue;
+                        self.payload_free_request(sender)?
                     }
                     Err(error) => return Err(error.into()),
                 };
@@ -2010,6 +2011,22 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                 .replay_records(kind, ReplayOutcome::Blocked, page.read_len() - page.len());
         }
         Ok(written)
+    }
+
+    /// Rebuilds a stored subscription request without its payload, so the owner can still act on it.
+    fn payload_free_request(&self, sender: &RosterJid) -> Result<RoutedStanza<A>, CloseOutcome> {
+        let mut arena = Arena::try_new_in(Default::default(), self.allocator.clone())?;
+        let from = Jid::parse_in(sender.as_str(), &mut arena)?;
+        let to = Jid::parse_in(self.account.as_str(), &mut arena)?;
+        let stanza = Stanza::builder_in(
+            StanzaType::Presence(PresenceType::Subscribe),
+            StanzaNamespace::Client,
+            &mut arena,
+        )
+        .from(Some(from))?
+        .to(Some(to))?
+        .build()?;
+        Ok(RoutedStanza::from_parts(stanza, arena))
     }
 
     fn release_through(&mut self, flushed: OutputSequence) {

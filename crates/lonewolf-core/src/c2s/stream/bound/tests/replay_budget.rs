@@ -185,7 +185,8 @@ fn offline_records_beyond_the_replay_budget_are_skipped_and_later_ones_replay() 
 }
 
 #[test]
-fn pending_records_beyond_the_replay_budget_are_skipped_and_later_ones_replay() -> TestResult {
+fn pending_records_beyond_the_replay_budget_replay_without_payload_and_later_ones_follow()
+-> TestResult {
     Runtime::new()?.block_on(async {
         let fixture = Fixture::new(&[]).await?;
         let mut arena = Arena::try_new(Default::default())?;
@@ -216,10 +217,48 @@ fn pending_records_beyond_the_replay_budget_are_skipped_and_later_ones_replay() 
             )
             .await
             .map_err(|error| format!("{error:?}"))?;
-        assert_eq!(written, 2);
-        assert_eq!(outbox.writer.ids, ["first", "last"]);
+        assert_eq!(written, 3);
+        assert_eq!(outbox.writer.ids, ["first", "", "last"]);
+        let Outgoing::Delivered { stanza, .. } = &outbox.writer.held[1] else {
+            return Err("missing replayed request".into());
+        };
+        let mut xml = String::new();
+        stanza.resolve()?.write_xml(&mut xml)?;
+        assert!(xml.contains(r#"type="subscribe""#), "{xml}");
+        assert!(xml.contains(r#"from="alice@remote.example""#), "{xml}");
+        assert!(xml.contains(r#"to="bob@localhost""#), "{xml}");
+        assert!(!xml.contains("urn:test:x") && !xml.contains("<a/>"), "{xml}");
         drop(outbox);
         fixture.finish().await?;
         Ok(())
     })
+}
+
+#[test]
+fn parser_limits_while_replaying_are_invalid_content_and_other_failures_are_not() {
+    use lonewolf_util::arena::{AllocationError, ArenaError};
+    use lonewolf_xmpp::jid::JidError;
+    use lonewolf_xmpp::parser::ParseError;
+    use lonewolf_xmpp::stanza::BuildError;
+    for limit in [
+        BuildError::TreeLimitExceeded,
+        BuildError::Allocation(ArenaError::ArenaLimitExceeded),
+        BuildError::Jid(JidError::AllocationFailed(ArenaError::ArenaLimitExceeded)),
+    ] {
+        assert!(matches!(
+            StoredRecordError::from(ParseError::Build(limit)),
+            StoredRecordError::InvalidContent
+        ));
+    }
+    for failure in [
+        BuildError::Allocation(ArenaError::Allocation(AllocationError::Exhausted)),
+        BuildError::Jid(JidError::AllocationFailed(ArenaError::Allocation(
+            AllocationError::Exhausted,
+        ))),
+    ] {
+        assert!(matches!(
+            StoredRecordError::from(ParseError::Build(failure)),
+            StoredRecordError::ReplayFailure
+        ));
+    }
 }

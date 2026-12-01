@@ -3,6 +3,7 @@
 mod address;
 mod disco;
 mod options;
+mod room;
 
 #[cfg(test)]
 mod tests;

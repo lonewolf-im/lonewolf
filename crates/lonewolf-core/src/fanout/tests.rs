@@ -3292,3 +3292,102 @@ fn a_busy_stanza_pulled_from_a_held_source_is_checked_against_the_limits() -> Te
         Ok(())
     })
 }
+
+#[test]
+fn a_given_up_entry_releases_its_bytes_from_its_owner() -> TestResult {
+    run(async {
+        let _clock = FrozenClock::start();
+        let unit = unit(DOMAIN).await?;
+        let fixture = Fixture::new(1)?;
+        let limit = NonZeroUsize::new(2).ok_or("limit")?;
+        let alice = account("alice@localhost")?;
+        let desk = fixture.handle.register(&alice, Some("desk"), limit).await?;
+        let phone = fixture
+            .handle
+            .register(&alice, Some("phone"), limit)
+            .await?;
+        let metrics = fixture.metrics();
+        let work = crate::delivery::WorkGroup::new().handle();
+        let allocator = GlobalChunkAllocator;
+        let stage = Stage {
+            router: &fixture.handle,
+            storage: &fixture.storage,
+            allocator: &allocator,
+            work: &work,
+        };
+        let ctx = Ctx {
+            stage: &stage,
+            metrics: &metrics,
+            lane: 0,
+        };
+        let limits = Limits {
+            entry_bytes: unit,
+            ..Limits::PRODUCTION
+        };
+        let mut parking = Parking::new(Arc::clone(&metrics), 0, limits);
+        let phone_to = "alice@localhost/phone";
+        for to in [ALICE, phone_to] {
+            let fill = sequence(to, 0, "fill", 64).await?;
+            drive(&ctx, &mut parking, run_of_items(&metrics, fill)?).await;
+            let parked = sized(DOMAIN, to, 1, &["p00"]).await?;
+            drive(&ctx, &mut parking, run_of_items(&metrics, parked)?).await;
+        }
+        assert_eq!(parking.owner_usage("alice@localhost"), Some((2, 2 * unit)));
+        let more = sized(DOMAIN, ALICE, 1, &["q00"]).await?;
+        drive(&ctx, &mut parking, run_of_items(&metrics, more)?).await;
+        assert_eq!(fixture.reports(), [overflow_report(ALICE, 1)]);
+        assert_eq!(parking.owner_usage("alice@localhost"), Some((1, unit)));
+        fixture.sample(&bytes_sample(unit))?;
+        drop(parking);
+        drop((desk, phone));
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn an_owner_is_not_charged_for_entries_that_were_given_up() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let unit = unit(ROOMS[0]).await?;
+        let limits = Limits {
+            lane_bytes: unit * 13 / 2,
+            owner_bytes: unit * 3,
+            ..Limits::PRODUCTION
+        };
+        let mut fixture = Fixture::assemble(Setup::new(1).rooms(&ROOMS).limits(limits))?;
+        let fan_out = fixture.fan_out_for(ROOMS[0])?;
+        let alice = full_recipient(&fixture, &fan_out, "alice").await?;
+        let bobby = full_recipient(&fixture, &fan_out, "bobby").await?;
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        for room in 0..2 {
+            park_sized(&fixture, room, "alice").await?;
+        }
+        for room in 0..4 {
+            park_sized(&fixture, room, "bobby").await?;
+        }
+        settle(&mut consumers).await;
+        fixture.sample(&bytes_sample(6 * unit))?;
+        let renewed = sized(ROOMS[0], "alice@localhost/desk", 2, &["p01"]).await?;
+        submit(&fan_out, renewed);
+        settle(&mut consumers).await;
+        assert!(fixture.reports().is_empty());
+        fixture.sample(&bytes_sample(6 * unit))?;
+        let more = sized(ROOMS[1], "alice@localhost/desk", 1, &["q00"]).await?;
+        submit(&fixture.fan_out_for(ROOMS[1])?, more);
+        settle(&mut consumers).await;
+        assert_eq!(
+            fixture.reports(),
+            [overflow_report("bobby@localhost/desk", 1)]
+        );
+        assert_eq!(fixture.froms(), ["room@r1.localhost/nick"]);
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"quota\"} 1")?;
+        fixture.sample(&bytes_sample(6 * unit))?;
+        let _ = (alice.take_queued(), bobby.take_queued());
+        step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+        fixture.sample(&bytes_sample(0))?;
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}

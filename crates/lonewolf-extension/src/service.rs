@@ -57,6 +57,7 @@ pub trait FanOut<A: ChunkAllocator>: Send + Sync {
     /// The lane of the worker running the caller.
     fn current(&self) -> LaneId;
 
+    /// Build each lane stanza in its own arena: parking charges a stanza for the whole arena it keeps alive.
     fn arena(&self) -> Result<Arena<A>, DeliveryError>;
 
     /// Reserves `weight` stanzas on every listed lane, or none. Never waits.

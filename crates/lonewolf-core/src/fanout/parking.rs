@@ -2,7 +2,7 @@
 
 use std::borrow::Borrow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -312,9 +312,10 @@ impl<A: ChunkAllocator> Drop for Entry<A> {
         }
         let stanzas = isize::try_from(self.stanzas).unwrap_or(isize::MAX);
         let bytes = isize::try_from(self.bytes).unwrap_or(isize::MAX);
-        self.gauges(-stanzas, -bytes);
+        self.counted(-stanzas, -bytes);
         self.usage.entries.set(self.usage.entries.get() - 1);
         if self.usage.entries.get() == 0 {
+            debug_assert_eq!(self.usage.bytes.get(), 0);
             self.owners.borrow_mut().remove(&*self.owner);
         }
     }
@@ -561,6 +562,13 @@ impl<A: ChunkAllocator> Parking<A> {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn owner_usage(&self, owner: &str) -> Option<(usize, usize)> {
+        RefCell::borrow(&self.owners)
+            .get(owner)
+            .map(|usage| (usage.entries.get(), usage.bytes.get()))
+    }
+
     pub(super) fn slots_full(&self) -> bool {
         self.entries.len() >= self.limits.entries
     }
@@ -595,7 +603,7 @@ impl<A: ChunkAllocator> Parking<A> {
                 })
                 .map(|(name, usage)| (&**name, usage.bytes.get()))
                 .collect();
-            let mut chosen: Vec<u64> = Vec::new();
+            let mut chosen: HashSet<u64> = HashSet::new();
             let mut freed = 0_usize;
             while freed < over {
                 let heaviest = remaining
@@ -617,7 +625,7 @@ impl<A: ChunkAllocator> Parking<A> {
                     remaining.remove(heaviest);
                     continue;
                 };
-                chosen.push(stalest.id);
+                chosen.insert(stalest.id);
                 victims.push(stalest.key.clone());
                 freed = freed.saturating_add(stalest.bytes());
                 if let Some(held) = remaining.get_mut(heaviest) {

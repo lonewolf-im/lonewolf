@@ -381,16 +381,19 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
     };
     let prepare = async {
         let received_at = crate::clock::wall_now();
-        let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
-        let prepared = match handler.prepare(
-            &UndeliverableMessage {
-                recipient: &recipient,
-                stanza: &routed,
-                received_at,
-                prepared: None,
-            },
-            &mut scratch,
-        ) {
+        let prepared = {
+            let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
+            handler.prepare(
+                &UndeliverableMessage {
+                    recipient: &recipient,
+                    stanza: &routed,
+                    received_at,
+                    prepared: None,
+                },
+                &mut scratch,
+            )
+        };
+        let prepared = match prepared {
             Ok(prepared) => prepared,
             Err(error) => {
                 report_handler_failure(&error, &recipient);
@@ -445,6 +448,7 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
         if liveness.is_some_and(|session| !session.is_alive()) {
             return Ok(StorePreparation::Retired);
         }
+        let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
         let outcome = handler
             .store(
                 UndeliverableMessage {

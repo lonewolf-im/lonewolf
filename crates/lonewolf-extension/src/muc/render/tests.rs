@@ -12,6 +12,7 @@ use crate::muc::Limits;
 use crate::muc::room::{Command, CommandKind, InfoTarget, OwnerRequest, Room, VisitNumbers};
 use crate::muc::tests::support::{El, Out, drain, el, stanza, stanza_scoped};
 use crate::service::tests::RecordingFanOut;
+use crate::tests::declarations;
 
 type G = lonewolf_util::arena::GlobalChunkAllocator;
 
@@ -991,11 +992,9 @@ fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
     rig.unlock(ALICE);
     let remote = "heath@remote.example/laptop";
     let own = MAX_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS;
-    let declarations: String = (0..own)
-        .map(|index| format!(" xmlns:p{index}=\"urn:t:{index}\""))
-        .collect();
     let retained = format!(
-        "<retained xmlns=\"urn:lonewolf:muc:retained\" xml:lang=\"\" xml:space=\"default\"><crowd xmlns=\"urn:lonewolf:test:crowd\"{declarations}/></retained>"
+        "<retained xmlns=\"urn:lonewolf:muc:retained\" xml:lang=\"\" xml:space=\"default\"><crowd xmlns=\"urn:lonewolf:test:crowd\"{}/></retained>",
+        declarations(own)
     );
     let rendered = rig.run_stanzas(
         0,
@@ -1012,6 +1011,7 @@ fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
     );
     assert_eq!(rendered.len(), 4);
 }
+
 #[test]
 fn each_rendered_stanza_answers_in_full_for_its_own_arena() {
     let mut rig = Rig::new();

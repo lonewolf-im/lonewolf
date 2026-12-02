@@ -790,7 +790,9 @@ impl MessageHandler<GlobalChunkAllocator, RedbStorage> for DiscardingOffline {
 
 #[derive(Default)]
 struct PreparingOffline {
+    fail: bool,
     prepared: AtomicBool,
+    stored: AtomicBool,
     stored_with_prepared: AtomicBool,
 }
 
@@ -814,6 +816,9 @@ impl MessageHandler<GlobalChunkAllocator, RedbStorage> for PreparingOffline {
         _: &UndeliverableMessage<'_, GlobalChunkAllocator>,
         _: &mut Arena<GlobalChunkAllocator>,
     ) -> Result<Option<PreparedMessage>, HandlerError> {
+        if self.fail {
+            return Err(StanzaErrorCondition::ResourceConstraint.into());
+        }
         self.prepared.store(true, Ordering::SeqCst);
         Ok(Some(PreparedMessage {
             stored_at: 1,
@@ -828,27 +833,42 @@ impl MessageHandler<GlobalChunkAllocator, RedbStorage> for PreparingOffline {
         _: &'a mut Arena<GlobalChunkAllocator>,
     ) -> StoreFuture<'a> {
         let seen = self.prepared.load(Ordering::SeqCst) && message.prepared.is_some();
+        self.stored.store(true, Ordering::SeqCst);
         self.stored_with_prepared.store(seen, Ordering::SeqCst);
         Box::pin(async { Ok(StoreOutcome::Discarded) })
     }
 }
 
+async fn offline_chat(
+    fail: bool,
+) -> TestResult<(
+    Fixture,
+    Arc<PreparingOffline>,
+    RoutedStanza<GlobalChunkAllocator>,
+)> {
+    let mut fixture = Fixture::new()?;
+    let handler = Arc::new(PreparingOffline {
+        fail,
+        ..PreparingOffline::default()
+    });
+    let mut extensions = Extensions::default();
+    extensions.register(handler.clone())?;
+    fixture.router = fixture.router.with_extensions(BTreeMap::from([(
+        "localhost".into(),
+        extensions.enable_host("localhost", ["preparing-offline"])?,
+    )]));
+    fixture.handle = fixture.router.handle();
+    let stanza = parsed(
+        "<message from='alice@localhost/laptop' to='bob@localhost' type='chat'><body>Hello</body></message>",
+    )
+    .await?;
+    Ok((fixture, handler, stanza))
+}
+
 #[test]
 fn offline_records_are_prepared_before_the_handler_stores_them() -> TestResult {
     Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
-        let mut fixture = Fixture::new()?;
-        let handler = Arc::new(PreparingOffline::default());
-        let mut extensions = Extensions::default();
-        extensions.register(handler.clone())?;
-        fixture.router = fixture.router.with_extensions(BTreeMap::from([(
-            "localhost".into(),
-            extensions.enable_host("localhost", ["preparing-offline"])?,
-        )]));
-        fixture.handle = fixture.router.handle();
-        let stanza = parsed(
-            "<message from='alice@localhost/laptop' to='bob@localhost' type='chat'><body>Hello</body></message>",
-        )
-        .await?;
+        let (fixture, handler, stanza) = offline_chat(false).await?;
         assert!(matches!(
             deliver(
                 &fixture.stage(),
@@ -866,62 +886,10 @@ fn offline_records_are_prepared_before_the_handler_stores_them() -> TestResult {
     }))?
 }
 
-struct FailingPreparation {
-    stored: AtomicBool,
-}
-
-impl Extension<GlobalChunkAllocator, RedbStorage> for FailingPreparation {
-    fn name(&self) -> &'static str {
-        "failing-preparation"
-    }
-
-    fn register(
-        self: Arc<Self>,
-        _: &str,
-        slots: &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
-    ) -> Result<(), RegistrationError> {
-        slots.offline(self)
-    }
-}
-
-impl MessageHandler<GlobalChunkAllocator, RedbStorage> for FailingPreparation {
-    fn prepare(
-        &self,
-        _: &UndeliverableMessage<'_, GlobalChunkAllocator>,
-        _: &mut Arena<GlobalChunkAllocator>,
-    ) -> Result<Option<PreparedMessage>, HandlerError> {
-        Err(StanzaErrorCondition::ResourceConstraint.into())
-    }
-
-    fn store<'a>(
-        &'a self,
-        _: UndeliverableMessage<'a, GlobalChunkAllocator>,
-        _: &'a mut RedbWrite,
-        _: &'a mut Arena<GlobalChunkAllocator>,
-    ) -> StoreFuture<'a> {
-        self.stored.store(true, Ordering::SeqCst);
-        Box::pin(async { Ok(StoreOutcome::Discarded) })
-    }
-}
-
 #[test]
 fn failed_preparation_answers_the_sender_without_beginning_a_write_transaction() -> TestResult {
     Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
-        let mut fixture = Fixture::new()?;
-        let handler = Arc::new(FailingPreparation {
-            stored: AtomicBool::new(false),
-        });
-        let mut extensions = Extensions::default();
-        extensions.register(handler.clone())?;
-        fixture.router = fixture.router.with_extensions(BTreeMap::from([(
-            "localhost".into(),
-            extensions.enable_host("localhost", ["failing-preparation"])?,
-        )]));
-        fixture.handle = fixture.router.handle();
-        let stanza = parsed(
-            "<message from='alice@localhost/laptop' to='bob@localhost' type='chat'><body>Hello</body></message>",
-        )
-        .await?;
+        let (fixture, handler, stanza) = offline_chat(true).await?;
         let held = fixture.storage.begin_write().await?;
         let outcome = deliver(
             &fixture.stage(),

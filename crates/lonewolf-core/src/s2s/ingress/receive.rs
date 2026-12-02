@@ -193,14 +193,12 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::alloc::Layout;
     use std::io::Cursor;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use compio::runtime::Runtime;
     use lonewolf_storage::RedbStorage;
-    use lonewolf_util::arena::{AllocationError, Chunk, GlobalChunkAllocator};
+    use lonewolf_util::arena::GlobalChunkAllocator;
     use lonewolf_xmpp::stanza::CLIENT_NAMESPACE;
     use prometheus_client::registry::Registry;
 
@@ -210,26 +208,11 @@ mod tests {
     use crate::hosts::Hosts;
     use crate::router::{Router, local::LocalRouter};
     use crate::s2s::stream::{S2sReader, S2sReaderLimits};
+    use crate::test_allocator::ReservedBytes;
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
     const HEADER: &str = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server' version='1.0'>";
     const RECEIVED_MESSAGE: &str = "lonewolf_s2s_stanzas_received_total{kind=\"message\"} 1";
-
-    #[derive(Default)]
-    struct CountingAllocator(AtomicUsize);
-
-    // The wrapper preserves the delegated chunk ownership and layout contracts.
-    unsafe impl ChunkAllocator for CountingAllocator {
-        fn allocate(&self, layout: Layout) -> Result<Chunk, AllocationError> {
-            let chunk = GlobalChunkAllocator.allocate(layout)?;
-            self.0.fetch_add(1, Ordering::Relaxed);
-            Ok(chunk)
-        }
-
-        unsafe fn deallocate(&self, chunk: Chunk) {
-            unsafe { GlobalChunkAllocator.deallocate(chunk) };
-        }
-    }
 
     struct Fixture<A: ChunkAllocator = GlobalChunkAllocator> {
         context: IngressContext<A>,
@@ -312,10 +295,10 @@ mod tests {
     #[test]
     fn inbound_stanza_reaches_delivery_without_another_arena() -> TestResult {
         Runtime::new()?.block_on(async {
-            let allocator = Arc::new(CountingAllocator::default());
+            let allocator = Arc::new(ReservedBytes::default());
             let fixture = Fixture::with_allocator(allocator.clone())?;
             let event = fixture.event(CHAT).await?;
-            let after_parse = allocator.0.load(Ordering::Relaxed);
+            let after_parse = allocator.allocations();
             assert!(after_parse > 0);
             let mut at_delivery = None;
             let result = process(
@@ -325,7 +308,7 @@ mod tests {
                 &fixture.context,
                 false,
                 async |_| {
-                    at_delivery = Some(allocator.0.load(Ordering::Relaxed));
+                    at_delivery = Some(allocator.allocations());
                     Ok(())
                 },
             )

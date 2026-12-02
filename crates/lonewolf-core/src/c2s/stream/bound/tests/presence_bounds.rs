@@ -1,30 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_xmpp::parser::Parsed;
-
 use super::*;
-
-async fn parsed_large(xml: &str) -> TestResult<Parsed<Stanza, GlobalChunkAllocator>> {
-    let xml = format!(
-        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'>{xml}"
-    );
-    let mut parser = XmppParser::new(
-        xml.as_bytes(),
-        ParserConfig {
-            max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("limit")?,
-            arena: ArenaConfig::default(),
-        },
-        GlobalChunkAllocator,
-    );
-    assert!(matches!(
-        parser.next_event().await?,
-        Some(StreamEvent::StreamStart { .. })
-    ));
-    match parser.next_event().await? {
-        Some(StreamEvent::Stanza(stanza)) => Ok(stanza),
-        _ => Err("missing stanza".into()),
-    }
-}
+use crate::retention_fixtures::parse;
 
 async fn bind<'a>(
     fixture: &'a Fixture,
@@ -42,29 +19,29 @@ async fn bind<'a>(
     fixture.bound_session(GlobalChunkAllocator, registration, router, incoming)
 }
 
+async fn announce(
+    session: &mut BoundSession<'_, GlobalChunkAllocator, ControlledWriter>,
+    presence: &str,
+) -> TestResult {
+    session
+        .handle_availability(parse(presence, GlobalChunkAllocator).await?, true)
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    session
+        .outbox
+        .flush()
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+    Ok(())
+}
+
 async fn assert_refused(presence: String) -> TestResult {
     let fixture = Fixture::new(&[]).await?;
     let mut sender = bind(&fixture, "desk").await?;
     let mut sibling = bind(&fixture, "phone").await?;
-    sibling
-        .handle_availability(parsed("<presence/>").await?, true)
-        .await
-        .map_err(|error| format!("{error:?}"))?;
-    sibling
-        .outbox
-        .flush()
-        .await
-        .map_err(|error| format!("{error:?}"))?;
+    announce(&mut sibling, "<presence/>").await?;
     drop(sibling.registration.take_queued());
-    sender
-        .handle_availability(parsed_large(&presence).await?, true)
-        .await
-        .map_err(|error| format!("{error:?}"))?;
-    sender
-        .outbox
-        .flush()
-        .await
-        .map_err(|error| format!("{error:?}"))?;
+    announce(&mut sender, &presence).await?;
     assert_eq!(sender.outbox.writer.written.len(), 1);
     let reply = &sender.outbox.writer.written[0];
     assert!(reply.contains("not-acceptable"));
@@ -74,15 +51,7 @@ async fn assert_refused(presence: String) -> TestResult {
     assert!(reply.len() < 1024);
     assert!(sender.presence.priority.is_none());
     assert!(sibling.registration.take_queued().is_empty());
-    sender
-        .handle_availability(parsed("<presence id='ok'/>").await?, true)
-        .await
-        .map_err(|error| format!("{error:?}"))?;
-    sender
-        .outbox
-        .flush()
-        .await
-        .map_err(|error| format!("{error:?}"))?;
+    announce(&mut sender, "<presence id='ok'/>").await?;
     assert!(
         sender
             .outbox
@@ -116,57 +85,30 @@ fn presence_with_few_elements_but_too_much_content_is_refused_and_not_stored_or_
 }
 
 #[test]
-fn presence_at_the_element_limit_is_accepted() -> TestResult {
+fn presence_at_the_element_limit_or_with_an_ordinary_payload_is_accepted() -> TestResult {
     Runtime::new()?.block_on(async {
-        let fixture = Fixture::new(&[]).await?;
-        let mut session = bind(&fixture, "desk").await?;
-        session
-            .handle_availability(
-                parsed_large(&format!(
-                    "<presence id='edge'><x xmlns='urn:test:x'>{}</x></presence>",
-                    "<a/>".repeat(127)
-                ))
-                .await?,
-                true,
-            )
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        session
-            .outbox
-            .flush()
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        assert!(session.presence.priority.is_some());
-        drop(session);
-        fixture.finish().await
-    })
-}
-
-#[test]
-fn ordinary_presence_with_a_status_and_payload_is_accepted() -> TestResult {
-    Runtime::new()?.block_on(async {
-        let fixture = Fixture::new(&[]).await?;
-        let mut session = bind(&fixture, "desk").await?;
-        session
-            .handle_availability(
-                parsed_large(&format!(
-                    "<presence id='plain'><show>away</show><status>{}</status><c xmlns='http://jabber.org/protocol/caps' hash='sha-1' node='urn:test' ver='abc'/><x xmlns='vcard-temp:x:update'><photo>abc</photo></x></presence>",
-                    "s".repeat(2000)
-                ))
-                .await?,
-                true,
-            )
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        session
-            .outbox
-            .flush()
-            .await
-            .map_err(|error| format!("{error:?}"))?;
-        assert!(session.presence.priority.is_some());
-        assert!(!session.outbox.writer.written[0].contains("not-acceptable"));
-        drop(session);
-        fixture.finish().await
+        for presence in [
+            format!(
+                "<presence id='edge'><x xmlns='urn:test:x'>{}</x></presence>",
+                "<a/>".repeat(127)
+            ),
+            format!(
+                "<presence id='plain'><show>away</show><status>{}</status><c xmlns='http://jabber.org/protocol/caps' hash='sha-1' node='urn:test' ver='abc'/><x xmlns='vcard-temp:x:update'><photo>abc</photo></x></presence>",
+                "s".repeat(2000)
+            ),
+        ] {
+            let fixture = Fixture::new(&[]).await?;
+            let mut session = bind(&fixture, "desk").await?;
+            announce(&mut session, &presence).await?;
+            assert!(session.presence.priority.is_some(), "{presence}");
+            assert!(
+                !session.outbox.writer.written[0].contains("not-acceptable"),
+                "{presence}"
+            );
+            drop(session);
+            fixture.finish().await?;
+        }
+        Ok(())
     })
 }
 
@@ -178,23 +120,18 @@ fn dense_unavailable_presence_still_goes_offline_and_is_broadcast_without_its_pa
         let mut sender = bind(&fixture, "desk").await?;
         let mut sibling = bind(&fixture, "phone").await?;
         for session in [&mut sender, &mut sibling] {
-            session
-                .handle_availability(parsed("<presence/>").await?, true)
-                .await
-                .map_err(|error| format!("{error:?}"))?;
-            session
-                .outbox
-                .flush()
-                .await
-                .map_err(|error| format!("{error:?}"))?;
+            announce(session, "<presence/>").await?;
         }
         drop(sibling.registration.take_queued());
         sender
             .handle_availability(
-                parsed_large(&format!(
-                    "<presence type='unavailable' id='away'><x xmlns='urn:test:x'>{}</x></presence>",
-                    "<a/>".repeat(25_000)
-                ))
+                parse(
+                    &format!(
+                        "<presence type='unavailable' id='away'><x xmlns='urn:test:x'>{}</x></presence>",
+                        "<a/>".repeat(25_000)
+                    ),
+                    GlobalChunkAllocator,
+                )
                 .await?,
                 false,
             )
@@ -206,7 +143,7 @@ fn dense_unavailable_presence_still_goes_offline_and_is_broadcast_without_its_pa
         let mut xml = String::new();
         queued[0].stanza.resolve()?.write_xml(&mut xml)?;
         assert!(xml.contains(r#"type="unavailable""#), "{xml}");
-        assert!(xml.contains("alice@localhost/desk") || xml.contains("bob@localhost/desk"), "{xml}");
+        assert!(xml.contains("bob@localhost/desk"), "{xml}");
         assert!(!xml.contains("urn:test:x") && !xml.contains("<a/>"), "{xml}");
         drop((sender, sibling, queued));
         fixture.finish().await

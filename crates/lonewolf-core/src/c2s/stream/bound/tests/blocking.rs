@@ -976,9 +976,7 @@ fn block_wake_is_handled_while_deliveries_keep_arriving() -> TestResult {
 
 #[test]
 fn a_block_that_lands_before_a_budgeted_replay_still_wakes_the_session_after_it() -> TestResult {
-    use lonewolf_storage::roster::PendingPage;
-
-    use super::replay_budget::{NoPending, dense};
+    use super::replay_budget::{DENSE, NoPending, pending_page, subscription};
 
     Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
         let mut blocked = BlockedServiceFixture::new(false).await?;
@@ -988,19 +986,8 @@ fn a_block_that_lands_before_a_budgeted_replay_still_wakes_the_session_after_it(
         let from = session.registration.full_jid();
         blocked.block(&session, "echo.localhost").await?;
 
-        let mut arena = Arena::try_new(ArenaConfig::default())?;
-        let sender =
-            RosterJid::from(Jid::parse_in("alice@remote.example", &mut arena)?.resolve(&arena)?);
-        let mut page = PendingPage::new();
-        page.start_read();
-        for index in 0..4 {
-            let mut record = dense(&format!(
-                "<presence xmlns='jabber:client' from='alice@remote.example' to='bob@localhost' type='subscribe' id='pending{index}'>"
-            ));
-            record.extend_from_slice(b"</presence>");
-            page.push(sender.clone(), &record);
-        }
-        page.finish_read(true);
+        let page =
+            pending_page((0..4).map(|index| subscription(&format!("pending{index}"), DENSE)))?;
         let handle = blocked.router.handle();
         let written = session
             .outbox

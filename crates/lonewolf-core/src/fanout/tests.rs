@@ -3405,7 +3405,7 @@ async fn dense_from_room(
         "unavailable" => ("presence", " type='unavailable'"),
         _ => ("presence", ""),
     };
-    let (stanza, arena) = crate::retention_fixtures::parse(
+    let parsed = crate::retention_fixtures::parse(
         &format!(
             "<{element} id='{id}' from='room@{DOMAIN}/nick' to='{to}'{type_attribute}><x xmlns='urn:test:x'>{}</x></{element}>",
             "<a/>".repeat(elements)
@@ -3413,14 +3413,14 @@ async fn dense_from_room(
         GlobalChunkAllocator,
     )
     .await?;
-    Ok(RoutedStanza::from_parts(stanza, arena))
+    Ok(RoutedStanza::from_parsed(parsed))
 }
 
-async fn dense_items(kind: &str, to: &str, count: usize) -> TestResult<Items> {
+async fn dense_items(kind: &str, count: usize) -> TestResult<Items> {
     let mut stanzas = Vec::with_capacity(count);
     for index in 0..count {
         stanzas.push((
-            dense_from_room(kind, to, &format!("d{index}"), 4000).await?,
+            dense_from_room(kind, ALICE, &format!("d{index}"), 4000).await?,
             0,
         ));
     }
@@ -3429,23 +3429,17 @@ async fn dense_items(kind: &str, to: &str, count: usize) -> TestResult<Items> {
 
 #[test]
 fn a_storage_refusal_parks_the_lane_stanza_and_the_recipient_keeps_its_session() -> TestResult {
+    const ADMITTED: usize = 20;
     run(async {
-        for (kind, to, admitted) in [
-            ("message", ALICE, 20),
-            ("presence", ALICE, 20),
-            ("unavailable", ALICE, 20),
-        ] {
+        for kind in ["message", "presence", "unavailable"] {
             let clock = FrozenClock::start();
             let mut fixture = Fixture::new(1)?;
             let alice = fixture.register("alice@localhost", "desk").await?;
-            submit(
-                &fixture.fan_out()?,
-                dense_items(kind, to, admitted + 1).await?,
-            );
+            submit(&fixture.fan_out()?, dense_items(kind, ADMITTED + 1).await?);
             let mut consumers = fixture.consumers();
             settle(&mut consumers).await;
             let first = delivered(&alice)?;
-            assert_eq!(first, ids("d", admitted), "{kind}");
+            assert_eq!(first, ids("d", ADMITTED), "{kind}");
             assert!(alice.liveness().is_alive(), "{kind}");
             fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
             assert!(fixture.reports().is_empty(), "{kind}");
@@ -3460,7 +3454,7 @@ fn a_storage_refusal_parks_the_lane_stanza_and_the_recipient_keeps_its_session()
                 "{kind}"
             );
             step(&clock, &mut consumers, PARK_RETRY_MIN).await;
-            assert_eq!(delivered(&alice)?, [format!("d{admitted}")], "{kind}");
+            assert_eq!(delivered(&alice)?, [format!("d{ADMITTED}")], "{kind}");
             fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
             assert!(fixture.reports().is_empty(), "{kind}");
             fixture.router.shutdown().await?;
@@ -3474,29 +3468,17 @@ async fn crowded_remote_message(
     id: &str,
     declarations: usize,
 ) -> TestResult<RoutedStanza<A>> {
-    let attributes: String = (0..declarations)
-        .map(|index| format!(" xmlns:n{index}='urn:test:{index}'"))
-        .collect();
-    let input = format!(
-        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'><message type='groupchat' id='{id}' from='{from}' to='alice@remote.test/desk'{attributes}/>"
-    );
-    let mut parser = XmppParser::new(
-        input.as_bytes(),
-        ParserConfig {
-            max_stanza_bytes: NonZeroUsize::new(8192).ok_or("zero stanza limit")?,
-            arena: ArenaConfig::default(),
-        },
+    let parsed = crate::retention_fixtures::parse_from(
+        lonewolf_xmpp::stanza::StanzaNamespace::Client,
+        COMPONENT_NAMESPACE_BINDINGS,
+        &format!(
+            "<message type='groupchat' id='{id}' from='{from}' to='alice@remote.test/desk'{}/>",
+            crate::retention_fixtures::declarations(declarations)
+        ),
         GlobalChunkAllocator,
     )
-    .with_namespace_limit(COMPONENT_NAMESPACE_BINDINGS);
-    assert!(matches!(
-        parser.next_event().await?,
-        Some(StreamEvent::StreamStart { .. })
-    ));
-    match parser.next_event().await? {
-        Some(StreamEvent::Stanza(stanza)) => Ok(RoutedStanza::from_parsed(stanza)),
-        _ => Err("expected stanza".into()),
-    }
+    .await?;
+    Ok(RoutedStanza::from_parsed(parsed))
 }
 
 #[test]

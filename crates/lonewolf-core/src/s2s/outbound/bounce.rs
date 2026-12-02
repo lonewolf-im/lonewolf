@@ -91,11 +91,8 @@ pub(crate) async fn bounce<A: ChunkAllocator + Clone>(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use super::super::manager_tests::{stanza, stanza_in};
+    use super::super::manager_tests::stanza;
     use super::*;
-    use crate::test_allocator::ReservedBytes;
 
     #[test]
     fn bounce_eligibility_excludes_errors_results_and_ordinary_presence() {
@@ -165,32 +162,15 @@ mod tests {
 
     #[test]
     fn replies_copy_only_serialized_parts() -> Result<(), Box<dyn std::error::Error>> {
-        compio::runtime::Runtime::new()?.block_on(async {
-            let mut retained = Vec::new();
-            for padding in [0, 1024, 32 * 1024] {
-                let allocator = Arc::new(ReservedBytes::default());
-                let attribute = format!(" xmlns:x='urn:test:padding' x:padding='{}'", "p".repeat(padding));
-                let source = stanza_in(
-                    &format!("<iq from='alice@localhost/desk' to='bob@remote.test' type='get' id='request'{attribute}><query xmlns='urn:test'/></iq>"),
-                    allocator.clone(),
-                )
-                .await?;
-                let before = allocator.live();
-                let reply = reply(
-                    &source,
-                    StanzaErrorCondition::RemoteServerTimeout,
-                    allocator.clone(),
-                )
-                .ok_or("reply")?;
-                retained.push(allocator.live() - before);
-                let mut output = String::new();
-                reply.resolve()?.write_xml(&mut output)?;
-                assert!(output.contains("urn:test"), "{output}");
-                assert!(!output.contains("pppp"), "{output}");
-            }
-            assert_eq!(retained[0], retained[1]);
-            assert_eq!(retained[0], retained[2]);
-            Ok(())
-        })
+        compio::runtime::Runtime::new()?.block_on(
+            crate::retention_fixtures::assert_copies_only_serialized_parts(
+                |padding| format!("<iq from='alice@localhost/desk' to='bob@remote.test' type='get' id='request'{padding}><query xmlns='urn:test'/></iq>"),
+                "urn:test",
+                |allocator, source| {
+                    Ok(reply(source, StanzaErrorCondition::RemoteServerTimeout, allocator.clone())
+                        .ok_or("reply")?)
+                },
+            ),
+        )
     }
 }

@@ -11,11 +11,13 @@ use std::time::Duration;
 use compio::runtime::Runtime;
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
+use lonewolf_xmpp::parser::COMPONENT_NAMESPACE_BINDINGS;
 use lonewolf_xmpp::stanza::{MessageType, Stanza, StanzaNamespace, StanzaType};
 
 use super::*;
-use crate::retention_fixtures;
-use crate::retention_fixtures::charged_len;
+use crate::retention_fixtures::{
+    self, REMOTE_CHAT, charged_len, declarations, parse_from, rescoped, serialized_len,
+};
 use crate::xml_stream::retained_charge;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -202,67 +204,27 @@ fn producers_preserve_their_order_through_next() -> TestResult {
 }
 
 #[test]
-fn queued_sparse_stanzas_are_copied_and_charge_the_larger_of_written_length_and_retained_charge()
--> TestResult {
+fn queued_stanzas_are_compacted_and_charged_at_most_the_byte_limit() -> TestResult {
     run(async {
-        for sparse in [
-            retention_fixtures::redundant_declarations(GlobalChunkAllocator).await?,
-            retention_fixtures::removed_delay(GlobalChunkAllocator).await?,
-        ] {
-            let mut written = Vec::new();
-            sparse
-                .resolve()?
-                .write_xml_async_as(StanzaNamespace::ComponentAccept, &mut written)
-                .await?;
-            assert!(sparse.reserved_bytes() > 16 * written.len());
-            let registry = registry(ComponentBalancing::Source, 1, 4, 65536)?;
-            let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
-            registry
-                .enqueue("muc.localhost", sparse.clone())
-                .map_err(|_| "enqueue")?;
-            let charged = registry.inner.snapshot().bytes;
-            let queued = link.next().await.ok_or("stanza")?;
-            assert!(queued.reserved_bytes() <= sparse.reserved_bytes() / 4);
-            assert_eq!(charged, written.len().max(retained_charge(&queued)) as u64);
-            let (mut before, mut after) = (String::new(), String::new());
-            sparse.resolve()?.write_xml(&mut before)?;
-            queued.resolve()?.write_xml(&mut after)?;
-            assert_eq!(after, before);
-        }
-        Ok(())
-    })
-}
-
-#[test]
-fn tight_stanzas_are_queued_without_copying() -> TestResult {
-    run(async {
-        let registry = registry(ComponentBalancing::Source, 1, 4, 65536)?;
+        let sparse = retention_fixtures::redundant(REMOTE_CHAT, GlobalChunkAllocator).await?;
+        let dense = retention_fixtures::dense(REMOTE_CHAT, GlobalChunkAllocator).await?;
+        let limit =
+            serialized_len(&dense, StanzaNamespace::ComponentAccept, usize::MAX).ok_or("length")?;
+        let registry = registry(ComponentBalancing::Source, 1, 4, limit)?;
         let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
-        let tight = stanza(Some("alice@source.test/r"), "muc.localhost", "0")?;
         registry
-            .enqueue("muc.localhost", tight.clone())
+            .enqueue("muc.localhost", sparse.clone())
             .map_err(|_| "enqueue")?;
+        let charged = registry.inner.snapshot().bytes;
         let queued = link.next().await.ok_or("stanza")?;
-        assert_eq!(queued.reserved_bytes(), tight.reserved_bytes());
-        Ok(())
-    })
-}
-
-#[test]
-fn dense_stanzas_charge_their_storage_and_an_empty_queue_takes_a_stanza_that_fits() -> TestResult {
-    run(async {
-        let dense = retention_fixtures::dense_elements(GlobalChunkAllocator).await?;
-        let mut written = Vec::new();
-        dense
-            .resolve()?
-            .write_xml_async_as(StanzaNamespace::ComponentAccept, &mut written)
-            .await?;
-        let registry = registry(ComponentBalancing::Source, 1, 4, written.len())?;
-        let _link = registry.attach("muc.localhost").map_err(|_| "attach")?;
+        assert!(queued.reserved_bytes() <= sparse.reserved_bytes() / 4);
+        let written = serialized_len(&sparse, StanzaNamespace::ComponentAccept, usize::MAX)
+            .ok_or("length")?;
+        assert_eq!(charged, written.max(retained_charge(&queued)) as u64);
         registry
             .enqueue("muc.localhost", dense.clone())
             .map_err(|_| "empty queue")?;
-        assert_eq!(registry.inner.snapshot().bytes, written.len() as u64);
+        assert_eq!(registry.inner.snapshot().bytes, limit as u64);
         assert_eq!(
             registry.enqueue("muc.localhost", dense),
             Err(EnqueueError::Busy)
@@ -896,46 +858,14 @@ fn closed_full_queues_report_not_connected_and_release_failed_reservations() -> 
 }
 
 async fn peer_stanza(own_declarations: usize) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
-    let declarations: String = (0..own_declarations)
-        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
-        .collect();
-    rescoped_peer_stanza(&format!(
-        "<message from='alice@remote.test/desk' to='room@muc.localhost' type='chat' id='m'{declarations}><body>hi</body></message>"
-    ))
+    rescoped(
+        StanzaNamespace::Server,
+        &format!(
+            "<message from='alice@remote.test/desk' to='room@muc.localhost' type='chat' id='m'{}><body>hi</body></message>",
+            declarations(own_declarations)
+        ),
+    )
     .await
-}
-
-async fn rescoped_peer_stanza(xml: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
-    rescoped_stanza_from("jabber:server", xml).await
-}
-
-async fn rescoped_stanza_from(
-    stream: &str,
-    xml: &str,
-) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
-    use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
-
-    let xml = format!(
-        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='{stream}'>{xml}"
-    );
-    let mut parser = XmppParser::new(
-        xml.as_bytes(),
-        ParserConfig {
-            max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("size")?,
-            arena: ArenaConfig::default(),
-        },
-        GlobalChunkAllocator,
-    );
-    assert!(matches!(
-        parser.next_event().await?,
-        Some(StreamEvent::StreamStart { .. })
-    ));
-    let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
-        return Err("expected stanza".into());
-    };
-    let (stanza, mut arena) = parsed.into_parts();
-    let stanza = stanza.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
-    Ok(RoutedStanza::from_parts(stanza, arena))
 }
 
 #[test]
@@ -944,14 +874,12 @@ fn an_iq_answer_that_a_component_could_not_echo_is_replaced_by_a_payload_free_er
     run(async {
         let registry = registry(ComponentBalancing::Source, 1, 8, 262_144)?;
         let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
-        let declarations: String = (0..61)
-            .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
-            .collect();
-        for stream in ["jabber:server", "jabber:component:accept"] {
+        let crowded = declarations(61);
+        for stream in [StanzaNamespace::Server, StanzaNamespace::ComponentAccept] {
             for reply in [false, true] {
-                let answer = rescoped_stanza_from(
+                let answer = rescoped(
                     stream,
-                    &format!("<iq type='result' from='alice@remote.test/desk' to='room@muc.localhost/nick' id='a'{declarations}><query xmlns='urn:q'/></iq>"),
+                    &format!("<iq type='result' from='alice@remote.test/desk' to='room@muc.localhost/nick' id='a'{crowded}><query xmlns='urn:q'/></iq>"),
                 )
                 .await?;
                 let result = if reply {
@@ -959,7 +887,7 @@ fn an_iq_answer_that_a_component_could_not_echo_is_replaced_by_a_payload_free_er
                 } else {
                     registry.enqueue("muc.localhost", answer)
                 };
-                assert_eq!(result, Err(EnqueueError::NamespaceLimit), "{stream}");
+                assert_eq!(result, Err(EnqueueError::NamespaceLimit), "{stream:?}");
                 let refusal = link.try_next().ok_or("missing refusal")?;
                 let view = refusal.resolve()?;
                 assert!(view.stanza_type().is_error());
@@ -979,28 +907,22 @@ fn an_iq_answer_that_a_component_could_not_echo_is_replaced_by_a_payload_free_er
                 assert!(link.try_next().is_none());
             }
         }
-        for xml in [
-            format!(
-                "<message from='alice@remote.test/desk' to='room@muc.localhost' type='chat' id='a'{declarations}><body>hi</body></message>"
-            ),
-            format!(
-                "<iq type='get' from='alice@remote.test/desk' to='room@muc.localhost/nick' id='a'{declarations}><query xmlns='urn:q'/></iq>"
-            ),
-        ] {
-            assert_eq!(
-                registry.enqueue("muc.localhost", rescoped_peer_stanza(&xml).await?),
-                Err(EnqueueError::NamespaceLimit)
-            );
-            assert!(link.try_next().is_none());
-        }
+        let request = rescoped(
+            StanzaNamespace::Server,
+            &format!("<iq type='get' from='alice@remote.test/desk' to='room@muc.localhost/nick' id='a'{crowded}><query xmlns='urn:q'/></iq>"),
+        )
+        .await?;
+        assert_eq!(
+            registry.enqueue("muc.localhost", request),
+            Err(EnqueueError::NamespaceLimit)
+        );
+        assert!(link.try_next().is_none());
         Ok(())
     })
 }
 
 #[test]
 fn a_stanza_that_a_component_could_not_echo_is_refused_before_the_queue() -> TestResult {
-    use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
-
     run(async {
         let registry = registry(ComponentBalancing::Source, 1, 4, 262_144)?;
         let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
@@ -1027,26 +949,13 @@ fn a_stanza_that_a_component_could_not_echo_is_refused_before_the_queue() -> Tes
             "</message>",
             "<x xmlns='http://jabber.org/protocol/muc#user'/></message>",
         );
-        let input = format!(
-            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:component:accept'>{echo}"
-        );
-        let mut parser = XmppParser::new(
-            input.as_bytes(),
-            ParserConfig {
-                max_stanza_bytes: NonZeroUsize::new(input.len()).ok_or("size")?,
-                arena: ArenaConfig::default(),
-            },
+        parse_from(
+            StanzaNamespace::ComponentAccept,
+            COMPONENT_NAMESPACE_BINDINGS,
+            &echo,
             GlobalChunkAllocator,
         )
-        .with_namespace_limit(lonewolf_xmpp::parser::COMPONENT_NAMESPACE_BINDINGS);
-        assert!(matches!(
-            parser.next_event().await?,
-            Some(StreamEvent::StreamStart { .. })
-        ));
-        assert!(matches!(
-            parser.next_event().await,
-            Ok(Some(StreamEvent::Stanza(_)))
-        ));
+        .await?;
         Ok(())
     })
 }

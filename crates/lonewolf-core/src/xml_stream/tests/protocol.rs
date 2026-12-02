@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::Arc;
+
 use compio::runtime::Runtime;
 use lonewolf_util::arena::{ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::{ParserConfig, XmppParser};
 
 use super::super::*;
-use crate::retention_fixtures::serialized_len;
+use crate::retention_fixtures::{self, REMOTE_CHAT, charged_len, serialized_len};
+use crate::test_allocator::ReservedBytes;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const HEADER: &str = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client' version='1.0'>";
@@ -108,29 +111,90 @@ fn stanzas_in_one_pair_arena_each_answer_for_the_whole_arena() -> TestResult {
 }
 
 #[test]
-fn compaction_examines_a_stanza_once() -> TestResult {
-    use crate::retention_fixtures;
-    use crate::test_allocator::ReservedBytes;
+fn compaction_copies_sparse_stanzas_settles_dense_ones_and_examines_each_once() -> TestResult {
     Runtime::new()?.block_on(async {
-        let allocator = std::sync::Arc::new(ReservedBytes::default());
-        for source in [
-            retention_fixtures::dense_elements(allocator.clone()).await?,
-            retention_fixtures::redundant_declarations(allocator.clone()).await?,
+        let allocator = Arc::new(ReservedBytes::default());
+        for (source, copied) in [
+            (
+                retention_fixtures::dense(REMOTE_CHAT, allocator.clone()).await?,
+                false,
+            ),
+            (
+                retention_fixtures::redundant(REMOTE_CHAT, allocator.clone()).await?,
+                true,
+            ),
+            (
+                retention_fixtures::removed_delay(allocator.clone()).await?,
+                true,
+            ),
         ] {
             assert!(!source.is_settled());
-            let first = compact(source);
+            let before = allocator.allocations();
+            let first = compact(source.clone());
             assert!(first.is_settled());
+            assert_eq!(allocator.allocations() > before, copied);
+            if copied {
+                let written =
+                    serialized_len(&source, StanzaNamespace::Client, usize::MAX).ok_or("length")?;
+                assert!(source.reserved_bytes() > 16 * written);
+                assert!(first.reserved_bytes() <= source.reserved_bytes() / 4);
+            } else {
+                assert_eq!(first.reserved_bytes(), source.reserved_bytes());
+            }
+            let (mut original, mut compacted) = (String::new(), String::new());
+            source.resolve()?.write_xml(&mut original)?;
+            first.resolve()?.write_xml(&mut compacted)?;
+            assert_eq!(compacted, original);
             let before = allocator.allocations();
             let second = compact(first.clone());
             assert_eq!(allocator.allocations(), before);
             assert_eq!(second.reserved_bytes(), first.reserved_bytes());
             assert!(second.is_settled());
         }
-        let estimate = retention_fixtures::dense_elements(allocator)
+        let estimate = retention_fixtures::dense(REMOTE_CHAT, allocator)
             .await?
             .resolve()?
             .compact_estimate(100)?;
         assert_eq!(estimate, 101);
+        Ok(())
+    })
+}
+
+#[test]
+fn compaction_leaves_a_stanza_within_the_floor_unexamined() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let allocator = Arc::new(ReservedBytes::default());
+        let tight = retention_fixtures::parse(
+            &format!("{REMOTE_CHAT}<body>hi</body></message>"),
+            allocator.clone(),
+        )
+        .await?;
+        let tight = RoutedStanza::from_parsed(tight);
+        let before = allocator.allocations();
+        let compacted = compact(tight.clone());
+        assert_eq!(allocator.allocations(), before);
+        assert_eq!(compacted.reserved_bytes(), tight.reserved_bytes());
+        assert!(!compacted.is_settled());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_dense_stanza_is_charged_its_retained_storage_up_to_the_limit() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let dense = retention_fixtures::dense(REMOTE_CHAT, GlobalChunkAllocator).await?;
+        let written =
+            serialized_len(&dense, StanzaNamespace::Client, usize::MAX).ok_or("length")?;
+        let charge = retained_charge(&dense);
+        assert!(charge > written);
+        assert_eq!(
+            charged_len(&dense, StanzaNamespace::Client, usize::MAX),
+            Some(charge)
+        );
+        assert_eq!(
+            charged_len(&dense, StanzaNamespace::Client, written),
+            Some(written)
+        );
         Ok(())
     })
 }

@@ -39,9 +39,10 @@ pub enum StoreOutcome {
 }
 
 pub struct Backlog {
-    /// Messages are in sequence order.
+    /// The first messages of the snapshot, in sequence order. Later ones come from
+    /// [`MessageHandler::backlog_after`].
     pub messages: Vec<StoredMessage>,
-    /// The highest sequence in `messages`.
+    /// The highest sequence in the snapshot.
     pub through: OfflineSequence,
 }
 
@@ -81,6 +82,21 @@ pub trait MessageHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         _transaction: &'a S::Read,
     ) -> PresenceFuture<'a, Option<Backlog>> {
         Box::pin(async { Ok(None) })
+    }
+
+    /// Reads the next messages of a snapshot after the sequence `after` and up to `through`.
+    ///
+    /// A handler whose [`Self::backlog`] returns less than `through` must override this, because
+    /// the default returns nothing. An override returns nothing once the account is no longer the
+    /// one that the snapshot was read from.
+    fn backlog_after<'a>(
+        &'a self,
+        _account: &'a AccountKey,
+        _after: OfflineSequence,
+        _through: OfflineSequence,
+        _transaction: &'a S::Read,
+    ) -> PresenceFuture<'a, Vec<StoredMessage>> {
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     /// Removes messages through `through` after a session delivers the replayed copies.

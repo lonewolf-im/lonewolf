@@ -122,6 +122,18 @@ macro_rules! roster_reads {
                 })
             }
 
+            fn pending_requests_within(
+                &self,
+                owner: &AccountKey,
+                max_bytes: usize,
+            ) -> impl Future<Output = Result<Vec<PendingSubscription>, RosterError>> + Send {
+                let owner = Box::<str>::from(owner.as_str());
+                self.run(move |transaction| {
+                    let table = transaction.open_table(PENDING).map_err(storage_error)?;
+                    read_pending_requests_within(&table, &owner, max_bytes)
+                })
+            }
+
             fn pending_request(
                 &self,
                 owner: &AccountKey,
@@ -369,16 +381,30 @@ fn read_pending_requests<T: ReadableTable<&'static str, &'static [u8]>>(
     table: &T,
     owner: &str,
 ) -> Result<Vec<PendingSubscription>, RosterError> {
+    read_pending_requests_within(table, owner, usize::MAX)
+}
+
+fn read_pending_requests_within<T: ReadableTable<&'static str, &'static [u8]>>(
+    table: &T,
+    owner: &str,
+    max_bytes: usize,
+) -> Result<Vec<PendingSubscription>, RosterError> {
     let (start, end) = owner_range(owner);
     let mut pending = Vec::new();
+    let mut budget = super::PayloadBudget::new(max_bytes);
     for entry in table
         .range(start.as_ref()..end.as_ref())
         .map_err(storage_error)?
     {
         let (key, stanza) = entry.map_err(storage_error)?;
+        let stanza = if budget.admit(stanza.value().len()) {
+            Box::from(stanza.value())
+        } else {
+            Box::default()
+        };
         pending.push(PendingSubscription {
             sender: decode_key(owner, key.value())?,
-            stanza: Box::from(stanza.value()),
+            stanza,
         });
     }
     Ok(pending)

@@ -13,6 +13,11 @@ use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::ChunkAllocator;
 
+/// The most record bytes that one replay read loads; records beyond it replay later.
+pub const REPLAY_READ_BYTES: usize = 4 * 1024 * 1024;
+/// The longest serialized offline message or pending subscription request that is stored.
+pub const MAX_STORED_RECORD_BYTES: usize = 1024 * 1024;
+
 pub mod account;
 pub mod archive;
 pub mod carbons;

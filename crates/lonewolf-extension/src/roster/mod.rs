@@ -32,7 +32,7 @@ use crate::presence::{
 };
 use crate::{
     Effects, Extension, ExtensionFactory, ExtensionFuture, HostOptions, OptionsError,
-    RegistrationError, Slots,
+    REPLAY_READ_BYTES, RegistrationError, Slots,
 };
 use subscription::Parties;
 
@@ -420,7 +420,7 @@ where
             let (subscribers, watched) = split_subscriptions(snapshot, &owner);
             let (pending, contacts, probes) = if update.transition == PresenceTransition::Initial {
                 let pending = transaction
-                    .pending_requests(&owner)
+                    .pending_requests_within(&owner, REPLAY_READ_BYTES)
                     .await
                     .map_err(|error| roster_error(error, "roster_read"))?;
                 let contacts =

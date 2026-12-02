@@ -12,7 +12,7 @@ use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
 };
 use lonewolf_storage::account::{AccountKey, AccountWrites, NewAccount};
-use lonewolf_storage::offline::{OfflineReads, OfflineSequence};
+use lonewolf_storage::offline::{OfflineReads, OfflineSequence, OfflineWrites};
 use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
@@ -674,6 +674,75 @@ fn invalid_receive_times_fail_without_storing_or_allocating_a_sequence() -> Test
 }
 
 #[test]
+fn messages_whose_stored_form_is_too_long_are_refused_before_storage() -> TestResult {
+    block_on(async {
+        let test = TestOffline::new(BTreeMap::new(), &["bob@example.com"]).await?;
+        let owner = key("bob@example.com")?;
+        let quotes = "\"".repeat(200_000);
+        let xml = format!(
+            "<message from='alice@example.org/desk' to='bob@example.com' type='chat'><body note='{quotes}'>hi</body></message>"
+        );
+        let refused = test.store_at(&owner, &xml, received_at()).await?;
+        assert_eq!(
+            refused.err(),
+            Some(HandlerError::Stanza(
+                StanzaErrorCondition::ResourceConstraint
+            ))
+        );
+        assert!(test.backlog(&owner).await?.is_none());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_backlog_read_loads_a_bounded_number_of_bytes_and_later_reads_continue_after_it() -> TestResult
+{
+    block_on(async {
+        let test = TestOffline::new(BTreeMap::new(), &["bob@example.com"]).await?;
+        let owner = key("bob@example.com")?;
+        let mut transaction = test.storage.begin_write().await?;
+        let mut sequences = Vec::new();
+        for _ in 0..3 {
+            sequences.push(
+                transaction
+                    .push_offline_message(&owner, 0, &vec![b'x'; 1_500_000])
+                    .await?,
+            );
+        }
+        transaction.commit().await?;
+        let backlog = test.backlog(&owner).await?.ok_or("missing backlog")?;
+        assert_eq!(backlog.messages.len(), 2);
+        assert_eq!(backlog.through, sequences[2]);
+        let later = test.store(&owner, MESSAGE).await?;
+        let handler: &TestHandler = &test.offline;
+        let read = test.storage.begin_read().await?;
+        let next = handler
+            .backlog_after(&owner, sequences[1], backlog.through, &read)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].sequence, sequences[2]);
+        assert!(
+            handler
+                .backlog_after(&owner, sequences[2], backlog.through, &read)
+                .await
+                .map_err(|error| format!("{error:?}"))?
+                .is_empty()
+        );
+        let mut transaction = test.storage.begin_write().await?;
+        handler
+            .acknowledge(&owner, backlog.through, &mut transaction)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        transaction.commit().await?;
+        let remaining = test.backlog(&owner).await?.ok_or("missing later message")?;
+        assert_eq!(remaining.messages.len(), 1);
+        assert_eq!(remaining.through, later);
+        Ok(())
+    })
+}
+
+#[test]
 fn acknowledging_backlog_preserves_messages_added_after_the_snapshot() -> TestResult {
     block_on(async {
         let test = TestOffline::new(BTreeMap::new(), &["bob@example.com"]).await?;
@@ -766,6 +835,61 @@ fn forgetting_account_clears_messages_and_the_sequence_in_the_deletion_transacti
             .await?;
         transaction.commit().await?;
         assert_eq!(test.store(&owner, MESSAGE).await?.get(), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn reads_and_acknowledgements_of_an_old_snapshot_do_nothing_after_the_account_is_created_again()
+-> TestResult {
+    block_on(async {
+        let test = TestOffline::new(BTreeMap::new(), &["bob@example.com"]).await?;
+        let owner = key("bob@example.com")?;
+        for _ in 0..3 {
+            test.store(&owner, MESSAGE).await?;
+        }
+        let backlog = test.backlog(&owner).await?.ok_or("missing backlog")?;
+        assert_eq!(backlog.through.get(), 3);
+        let mut transaction = test.storage.begin_write().await?;
+        transaction.delete_account(&owner).await?;
+        transaction.clear_offline_messages(&owner).await?;
+        transaction
+            .create_account(NewAccount {
+                key: owner.clone(),
+                credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
+                    [11; 16],
+                    SCRAM_POLICY_ITERATIONS,
+                    [12; 20],
+                    [13; 20],
+                ))),
+            })
+            .await?;
+        transaction.commit().await?;
+        test.store(&owner, MESSAGE).await?;
+        test.store(&owner, MESSAGE).await?;
+        let handler: &TestHandler = &test.offline;
+        let read = test.storage.begin_read().await?;
+        assert!(
+            handler
+                .backlog_after(&owner, OfflineSequence::new(1), backlog.through, &read)
+                .await
+                .map_err(|error| format!("{error:?}"))?
+                .is_empty()
+        );
+        let mut transaction = test.storage.begin_write().await?;
+        handler
+            .acknowledge(&owner, backlog.through, &mut transaction)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        transaction.commit().await?;
+        assert_eq!(
+            test.storage
+                .begin_read()
+                .await?
+                .offline_count(&owner)
+                .await?,
+            2
+        );
         Ok(())
     })
 }

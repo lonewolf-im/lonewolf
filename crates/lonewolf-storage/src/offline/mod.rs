@@ -49,12 +49,80 @@ pub enum OfflineError {
     Storage(StorageError),
 }
 
+fn window(
+    messages: Vec<StoredMessage>,
+    after: Option<OfflineSequence>,
+    through: OfflineSequence,
+    max_bytes: usize,
+) -> Vec<StoredMessage> {
+    let mut total = 0usize;
+    let mut kept = Vec::new();
+    for message in messages {
+        if after.is_some_and(|after| message.sequence <= after) {
+            continue;
+        }
+        if message.sequence > through {
+            break;
+        }
+        total = total.saturating_add(message.stanza.len());
+        if !kept.is_empty() && total > max_bytes {
+            break;
+        }
+        kept.push(message);
+    }
+    kept
+}
+
 pub trait OfflineReads {
     /// Returns all stored messages in sequence order.
     fn offline_messages(
         &self,
         owner: &AccountKey,
     ) -> impl Future<Output = Result<Vec<StoredMessage>, OfflineError>> + Send;
+
+    /// Returns the messages after `after` and up to `through`, in sequence order. It stops before
+    /// the first message that would take the total past `max_bytes`, except that the first
+    /// message is always returned.
+    fn offline_messages_within(
+        &self,
+        owner: &AccountKey,
+        after: Option<OfflineSequence>,
+        through: OfflineSequence,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<StoredMessage>, OfflineError>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            let messages = self.offline_messages(owner).await?;
+            Ok(window(messages, after, through, max_bytes))
+        }
+    }
+
+    /// Returns the highest sequence assigned to the owner, which only falls when the account's
+    /// messages are cleared. A reader that tracks sequences across reads uses it to notice that
+    /// the account was deleted and created again. The default returns the largest sequence, so
+    /// that a backend without a counter never reports a new account.
+    fn offline_sequence(
+        &self,
+        _owner: &AccountKey,
+    ) -> impl Future<Output = Result<Option<OfflineSequence>, OfflineError>> + Send {
+        async { Ok(Some(OfflineSequence::new(u64::MAX))) }
+    }
+
+    /// Returns the highest stored sequence.
+    fn offline_last_sequence(
+        &self,
+        owner: &AccountKey,
+    ) -> impl Future<Output = Result<Option<OfflineSequence>, OfflineError>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            let messages = self.offline_messages(owner).await?;
+            Ok(messages.last().map(|message| message.sequence))
+        }
+    }
 
     fn offline_count(
         &self,

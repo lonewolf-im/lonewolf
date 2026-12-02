@@ -662,6 +662,66 @@ pub(crate) fn roster_removals_and_clearing_succeed_for_a_deleted_owner<S: Storag
     })
 }
 
+pub(crate) fn bounded_pending_reads_list_every_sender_and_drop_payloads_past_the_limit<
+    S: Storage,
+>(
+    storage: S,
+) -> TestResult {
+    let owner = key("alice@example.com")?;
+    block_on(async {
+        create_owners(&storage, &["alice@example.com"]).await?;
+        let mut writer = storage.begin_write().await?;
+        for (sender, size) in [("a", 100), ("b", 100), ("c", 300), ("d", 100)] {
+            writer
+                .put_pending_request(
+                    &owner,
+                    pending(&format!("{sender}@example.com"), &vec![b'x'; size])?,
+                    std::num::NonZeroUsize::MAX,
+                )
+                .await?;
+        }
+        writer.commit().await?;
+        let reader = storage.begin_read().await?;
+        for (limit, kept) in [
+            (usize::MAX, [100, 100, 300, 100]),
+            (600, [100, 100, 300, 100]),
+            (400, [100, 100, 0, 100]),
+            (250, [100, 100, 0, 0]),
+            (100, [100, 0, 0, 0]),
+            (0, [100, 0, 0, 0]),
+        ] {
+            let requests = reader.pending_requests_within(&owner, limit).await?;
+            let senders: Vec<&str> = requests
+                .iter()
+                .map(|request| request.sender.as_str())
+                .collect();
+            assert_eq!(
+                senders,
+                [
+                    "a@example.com",
+                    "b@example.com",
+                    "c@example.com",
+                    "d@example.com"
+                ],
+                "{limit}"
+            );
+            let sizes: Vec<usize> = requests
+                .iter()
+                .map(|request| request.stanza.len())
+                .collect();
+            assert_eq!(sizes, kept, "{limit}");
+        }
+        let absent = key("bob@example.com")?;
+        assert!(
+            reader
+                .pending_requests_within(&absent, 10)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    })
+}
+
 pub(crate) fn pending_limit_is_atomic_and_isolated_by_recipient<S: Storage>(
     storage: S,
 ) -> TestResult {

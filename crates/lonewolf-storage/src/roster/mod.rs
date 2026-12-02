@@ -88,6 +88,32 @@ pub struct RosterMutation<T> {
     pub value: T,
 }
 
+/// Admits payloads in order while their total stays within a limit; the first is always admitted.
+pub(crate) struct PayloadBudget {
+    used: usize,
+    max: usize,
+    first: bool,
+}
+
+impl PayloadBudget {
+    pub(crate) fn new(max: usize) -> Self {
+        Self {
+            used: 0,
+            max,
+            first: true,
+        }
+    }
+
+    pub(crate) fn admit(&mut self, len: usize) -> bool {
+        let fits = self.first || self.used.saturating_add(len) <= self.max;
+        self.first = false;
+        if fits {
+            self.used = self.used.saturating_add(len);
+        }
+        fits
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct PendingSubscription {
     pub sender: RosterJid,
@@ -163,6 +189,29 @@ pub trait RosterReads {
         &self,
         owner: &AccountKey,
     ) -> impl Future<Output = Result<Vec<PendingSubscription>, RosterError>> + Send;
+
+    /// Returns every pending request in sender order. Requests whose stanzas would take the total
+    /// past `max_bytes` come back with an empty stanza, so one that does not fit never hides a
+    /// later one that does. The first request always keeps its stanza.
+    fn pending_requests_within(
+        &self,
+        owner: &AccountKey,
+        max_bytes: usize,
+    ) -> impl Future<Output = Result<Vec<PendingSubscription>, RosterError>> + Send
+    where
+        Self: Sync,
+    {
+        async move {
+            let mut budget = PayloadBudget::new(max_bytes);
+            let mut requests = self.pending_requests(owner).await?;
+            for request in &mut requests {
+                if !budget.admit(request.stanza.len()) {
+                    request.stanza = Box::default();
+                }
+            }
+            Ok(requests)
+        }
+    }
 
     fn pending_request(
         &self,

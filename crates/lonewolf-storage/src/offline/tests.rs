@@ -206,3 +206,99 @@ fn truncated_timestamps_fail_reads_without_changing_records() -> TestResult {
     }
     Ok(())
 }
+
+struct Listing(Vec<StoredMessage>);
+
+impl OfflineReads for Listing {
+    async fn offline_messages(
+        &self,
+        _: &crate::account::AccountKey,
+    ) -> Result<Vec<StoredMessage>, OfflineError> {
+        Ok(self.0.clone())
+    }
+
+    async fn offline_count(&self, _: &crate::account::AccountKey) -> Result<usize, OfflineError> {
+        Ok(self.0.len())
+    }
+}
+
+#[test]
+fn default_bounded_reads_match_the_redb_windows() -> TestResult {
+    let owner = key("alice@example.com")?;
+    let listing = Listing(
+        (1..=4)
+            .map(|sequence| StoredMessage {
+                sequence: OfflineSequence::new(sequence),
+                stored_at: 1,
+                stanza: Box::from(&[b'x'; 100][..]),
+            })
+            .collect(),
+    );
+    block_on(async {
+        assert_eq!(
+            listing.offline_last_sequence(&owner).await?,
+            Some(OfflineSequence::new(4))
+        );
+        let top = OfflineSequence::new(4);
+        for (after, through, limit, expected) in [
+            (None, top, 250, vec![1, 2]),
+            (None, top, 0, vec![1]),
+            (Some(OfflineSequence::new(2)), top, usize::MAX, vec![3, 4]),
+            (
+                Some(OfflineSequence::new(1)),
+                OfflineSequence::new(3),
+                100,
+                vec![2],
+            ),
+        ] {
+            let messages = listing
+                .offline_messages_within(&owner, after, through, limit)
+                .await?;
+            let sequences: Vec<u64> = messages
+                .iter()
+                .map(|message| message.sequence.get())
+                .collect();
+            assert_eq!(sequences, expected);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn the_sequence_counter_survives_removals_and_clears_with_the_account_messages() -> TestResult {
+    let storage = storage()?;
+    let owner = key("alice@example.com")?;
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        writer
+            .create_account(new_account("alice@example.com", 10)?)
+            .await?;
+        writer.commit().await?;
+        assert_eq!(
+            storage.begin_read().await?.offline_sequence(&owner).await?,
+            None
+        );
+        let mut writer = storage.begin_write().await?;
+        for _ in 0..3 {
+            writer.push_offline_message(&owner, 1, b"x").await?;
+        }
+        writer
+            .remove_offline_messages_through(&owner, OfflineSequence::new(3))
+            .await?;
+        writer.commit().await?;
+        let reader = storage.begin_read().await?;
+        assert_eq!(reader.offline_last_sequence(&owner).await?, None);
+        assert_eq!(
+            reader.offline_sequence(&owner).await?,
+            Some(OfflineSequence::new(3))
+        );
+        let mut writer = storage.begin_write().await?;
+        writer.clear_offline_messages(&owner).await?;
+        writer.commit().await?;
+        assert_eq!(
+            storage.begin_read().await?.offline_sequence(&owner).await?,
+            None
+        );
+        Ok(())
+    })
+}

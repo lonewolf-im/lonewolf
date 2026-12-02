@@ -682,6 +682,92 @@ fn a_prepared_record_is_stored_as_the_pending_request() {
 }
 
 #[test]
+fn a_record_longer_than_the_storage_limit_is_refused_and_not_stored() {
+    let (_directory, roster) = roster();
+    let alice = account("alice@example.com");
+    let bob = account("bob@example.com");
+    create_account(&roster, &alice);
+    create_account(&roster, &bob);
+    let delivery = RecordingDelivery::default();
+    let call = SubscribeCall::new("bob@example.com", "alice@example.com");
+    let record = "x".repeat(crate::MAX_STORED_RECORD_BYTES + 1);
+    let refused = block_on(call.receive_recorded(&roster, &delivery, Some(&record)));
+    assert!(matches!(
+        refused,
+        Err(HandlerError::Stanza(
+            StanzaErrorCondition::ResourceConstraint
+        ))
+    ));
+    assert!(pending(&roster, &alice).is_empty());
+    let record = "x".repeat(crate::MAX_STORED_RECORD_BYTES);
+    block_on(call.receive_recorded(&roster, &delivery, Some(&record)))
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    assert_eq!(pending(&roster, &alice).len(), 1);
+}
+
+#[test]
+fn initial_presence_lists_every_pending_request_and_drops_payloads_past_the_replay_read_limit() {
+    let (_directory, roster) = roster();
+    let alice = account("alice@example.com");
+    create_account(&roster, &alice);
+    block_on(async {
+        let mut transaction = roster
+            .storage
+            .begin_write()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let requests = [
+            ("!a", 1_500_000),
+            ("!b", 1_500_000),
+            ("!c", 1_500_000),
+            ("!d", 1_500_000),
+            ("z", 100),
+        ];
+        for (sender, size) in requests {
+            let sender = account(&format!("{sender}@example.org"));
+            transaction
+                .put_pending_request(
+                    &alice,
+                    PendingSubscription {
+                        sender: RosterJid::from(&sender),
+                        stanza: vec![b'x'; size].into(),
+                    },
+                    std::num::NonZeroUsize::MAX,
+                )
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| format!("{error:?}"))
+    })
+    .unwrap_or_else(|error: String| panic!("{error}"));
+    assert_eq!(pending(&roster, &alice).len(), 5);
+    let initial = audience(
+        &roster,
+        "alice@example.com/desk",
+        PresenceTransition::Initial,
+    );
+    let shown: Vec<(&str, usize)> = initial
+        .pending
+        .iter()
+        .map(|request| (request.sender.as_str(), request.stanza.len()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("!a@example.org", 1_500_000),
+            ("!b@example.org", 1_500_000),
+            ("!c@example.org", 0),
+            ("!d@example.org", 0),
+            ("z@example.org", 100),
+        ]
+    );
+    assert_eq!(pending(&roster, &alice).len(), 5);
+}
+
+#[test]
 fn subscription_request_from_a_deleted_account_is_forbidden() {
     let (_directory, roster) = roster();
     let bob = account("bob@example.com");
@@ -2600,6 +2686,17 @@ async fn receive_remote_request(
     stanza: &RoutedStanza<GlobalChunkAllocator>,
     delivery: &RecordingDelivery,
 ) -> Result<Effects<GlobalChunkAllocator>, HandlerError> {
+    receive_remote_recorded(roster, fixture, kind, stanza, delivery, None).await
+}
+
+async fn receive_remote_recorded(
+    roster: &Roster,
+    fixture: &TestRoster,
+    kind: PresenceRequestType,
+    stanza: &RoutedStanza<GlobalChunkAllocator>,
+    delivery: &RecordingDelivery,
+    record: Option<&str>,
+) -> Result<Effects<GlobalChunkAllocator>, HandlerError> {
     let mut transaction = fixture
         .storage
         .begin_write()
@@ -2619,7 +2716,7 @@ async fn receive_remote_request(
                 .unwrap_or_else(|error| panic!("{error}"))
                 .unwrap_or_else(|| panic!("target")),
             stanza,
-            record: None,
+            record,
         },
         &mut transaction,
         delivery,
@@ -2630,6 +2727,35 @@ async fn receive_remote_request(
         .await
         .unwrap_or_else(|error| panic!("{error}"));
     Ok(effects)
+}
+
+#[test]
+fn a_remote_request_longer_than_the_storage_limit_is_refused_for_present_and_missing_accounts()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (_directory, roster) = roster();
+    let present = account("alice@example.com");
+    create_account(&roster, &present);
+    let delivery = RecordingDelivery {
+        federated: true,
+        ..Default::default()
+    };
+    let record = "x".repeat(crate::MAX_STORED_RECORD_BYTES + 1);
+    for target in ["alice@example.com", "missing@example.com"] {
+        let stanza = remote_request(PresenceRequestType::Subscribe, "carol@remote.test", target)?;
+        let error = block_on(receive_remote_recorded(
+            &Roster::default(),
+            &roster,
+            PresenceRequestType::Subscribe,
+            &stanza,
+            &delivery,
+            Some(&record),
+        ))
+        .err()
+        .ok_or("expected a refusal")?;
+        assert_eq!(error.condition(), StanzaErrorCondition::ResourceConstraint);
+    }
+    assert!(pending(&roster, &present).is_empty());
+    Ok(())
 }
 
 #[test]

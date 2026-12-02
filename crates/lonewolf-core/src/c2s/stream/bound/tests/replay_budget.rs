@@ -16,10 +16,15 @@ struct HoldingWriter {
     written: usize,
     ids: Vec<String>,
     xml: Vec<String>,
+    fail_after: Option<usize>,
+    recreate_on_flush: Option<(RedbStorage, AccountKey)>,
 }
 
 impl OutboxWriter<GlobalChunkAllocator> for HoldingWriter {
     async fn write(&mut self, output: Outgoing<GlobalChunkAllocator>) -> Result<(), CloseOutcome> {
+        if self.fail_after.is_some_and(|limit| self.written >= limit) {
+            return Err(CloseOutcome::TransportError);
+        }
         let charge = match &output {
             Outgoing::Routed(stanza) | Outgoing::Delivered { stanza, .. } => {
                 retained_charge(stanza)
@@ -52,6 +57,37 @@ impl OutboxWriter<GlobalChunkAllocator> for HoldingWriter {
     }
 
     async fn flush(&mut self, _: OutputSequence) -> Result<(), CloseOutcome> {
+        if let Some((storage, account)) = self.recreate_on_flush.take() {
+            let mut transaction = storage
+                .begin_write()
+                .await
+                .map_err(|_| CloseOutcome::InternalError)?;
+            transaction
+                .delete_account(&account)
+                .await
+                .map_err(|_| CloseOutcome::InternalError)?;
+            transaction
+                .clear_offline_messages(&account)
+                .await
+                .map_err(|_| CloseOutcome::InternalError)?;
+            transaction
+                .create_account(NewAccount {
+                    key: account.clone(),
+                    credentials: credentials(),
+                })
+                .await
+                .map_err(|_| CloseOutcome::InternalError)?;
+            for _ in 0..2 {
+                transaction
+                    .push_offline_message(&account, 0, MESSAGE)
+                    .await
+                    .map_err(|_| CloseOutcome::InternalError)?;
+            }
+            transaction
+                .commit()
+                .await
+                .map_err(|_| CloseOutcome::InternalError)?;
+        }
         self.held.clear();
         self.flushes += 1;
         Ok(())
@@ -282,6 +318,188 @@ fn offline_records_replay_up_to_the_stored_namespace_limit() -> TestResult {
         outbox.flush().await.map_err(|error| format!("{error:?}"))?;
         assert_eq!(outbox.writer.written, 2);
         assert_eq!(outbox.writer.ids, ["fits", "also-fits"]);
+        drop(outbox);
+        fixture.finish().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_backlog_larger_than_one_read_replays_in_the_same_session() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let records: Vec<Vec<u8>> = (0..3)
+            .map(|index| {
+                format!(
+                    "<message xmlns='jabber:client' to='bob@localhost/old' type='chat' id='big{index}'><body>{}</body></message>",
+                    "x".repeat(1_500_000)
+                )
+                .into_bytes()
+            })
+            .collect();
+        let slices: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let fixture = Fixture::new(&slices).await?;
+        let handler: Arc<dyn MessageHandler<GlobalChunkAllocator, RedbStorage>> =
+            Arc::new(Offline::new(Default::default()));
+        let read = fixture.storage.begin_read().await?;
+        let backlog = handler
+            .backlog(fixture.registration.account(), &read)
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("missing backlog")?;
+        drop(read);
+        assert_eq!(backlog.messages.len(), 2);
+        let mut outbox = fixture.outbox(GlobalChunkAllocator, HoldingWriter::default());
+        outbox.push(Output::Offline { backlog, handler });
+        outbox.flush().await.map_err(|error| format!("{error:?}"))?;
+        assert_eq!(outbox.writer.ids, ["big0", "big1", "big2"]);
+        drop(outbox);
+        fixture.finish().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_pending_request_listed_without_its_payload_replays_as_a_request_from_its_sender() -> TestResult
+{
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[]).await?;
+        let mut arena = Arena::try_new(Default::default())?;
+        let sender =
+            RosterJid::from(Jid::parse_in("alice@remote.example", &mut arena)?.resolve(&arena)?);
+        let mut outbox = fixture.outbox(GlobalChunkAllocator, HoldingWriter::default());
+        outbox.push(Output::Requests(vec![pending(&sender, b"")]));
+        outbox.flush().await.map_err(|error| format!("{error:?}"))?;
+        assert_eq!(outbox.writer.xml.len(), 1);
+        let xml = &outbox.writer.xml[0];
+        assert!(xml.contains(r#"type="subscribe""#), "{xml}");
+        assert!(xml.contains(r#"from="alice@remote.example""#), "{xml}");
+        drop(outbox);
+        fixture.finish().await?;
+        Ok(())
+    })
+}
+
+fn big_records(count: usize, size: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|index| {
+            format!(
+                "<message xmlns='jabber:client' to='bob@localhost/old' type='chat' id='big{index}'><body>{}</body></message>",
+                "x".repeat(size)
+            )
+            .into_bytes()
+        })
+        .collect()
+}
+
+async fn handler_backlog(
+    fixture: &Fixture,
+    handler: &Arc<dyn MessageHandler<GlobalChunkAllocator, RedbStorage>>,
+) -> TestResult<Option<Backlog>> {
+    let read = fixture.storage.begin_read().await?;
+    Ok(handler
+        .backlog(fixture.registration.account(), &read)
+        .await
+        .map_err(|error| format!("{error:?}"))?)
+}
+
+#[test]
+fn an_interrupted_replay_does_not_resend_pages_that_were_flushed() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let records = big_records(3, 1_500_000);
+        let slices: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let fixture = Fixture::new(&slices).await?;
+        let handler: Arc<dyn MessageHandler<GlobalChunkAllocator, RedbStorage>> =
+            Arc::new(Offline::new(Default::default()));
+        let backlog = handler_backlog(&fixture, &handler)
+            .await?
+            .ok_or("backlog")?;
+        let mut outbox = fixture.outbox(
+            GlobalChunkAllocator,
+            HoldingWriter {
+                fail_after: Some(2),
+                ..Default::default()
+            },
+        );
+        outbox.push(Output::Offline {
+            backlog,
+            handler: handler.clone(),
+        });
+        assert!(outbox.flush().await.is_err());
+        assert_eq!(outbox.writer.ids, ["big0", "big1"]);
+        let pending = outbox.acknowledgement.take().ok_or("acknowledgement")?;
+        let _ = pending.task.await;
+        let next = handler_backlog(&fixture, &handler).await?.ok_or("rest")?;
+        assert_eq!(next.messages.len(), 1);
+        assert_eq!(next.messages[0].sequence.get(), 3);
+        drop(outbox);
+        fixture.finish().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_replay_stops_when_the_account_is_created_again_between_pages() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let records = big_records(3, 2_500_000);
+        let slices: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let fixture = Fixture::new(&slices).await?;
+        let handler: Arc<dyn MessageHandler<GlobalChunkAllocator, RedbStorage>> =
+            Arc::new(Offline::new(Default::default()));
+        let backlog = handler_backlog(&fixture, &handler)
+            .await?
+            .ok_or("backlog")?;
+        let mut outbox = fixture.outbox(
+            GlobalChunkAllocator,
+            HoldingWriter {
+                recreate_on_flush: Some((
+                    fixture.storage.clone(),
+                    fixture.registration.account().clone(),
+                )),
+                ..Default::default()
+            },
+        );
+        outbox.push(Output::Offline { backlog, handler });
+        outbox.flush().await.map_err(|error| format!("{error:?}"))?;
+        assert_eq!(outbox.writer.ids, ["big0"]);
+        if let Some(pending) = outbox.acknowledgement.take() {
+            let _ = pending.task.await;
+        }
+        let read = fixture.storage.begin_read().await?;
+        let remaining = read
+            .offline_messages(fixture.registration.account())
+            .await?;
+        let sequences: Vec<u64> = remaining
+            .iter()
+            .map(|message| message.sequence.get())
+            .collect();
+        assert_eq!(sequences, [2]);
+        drop(outbox);
+        fixture.finish().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn acknowledgement_covers_only_what_was_loaded_when_a_handler_does_not_page() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let records = big_records(3, 1_500_000);
+        let slices: Vec<&[u8]> = records.iter().map(Vec::as_slice).collect();
+        let fixture = Fixture::new(&slices).await?;
+        let paging: Arc<dyn MessageHandler<GlobalChunkAllocator, RedbStorage>> =
+            Arc::new(Offline::new(Default::default()));
+        let backlog = handler_backlog(&fixture, &paging).await?.ok_or("backlog")?;
+        assert_eq!((backlog.messages.len(), backlog.through.get()), (2, 3));
+        let (done, acknowledged) = oneshot::channel();
+        let mut outbox = fixture.outbox(GlobalChunkAllocator, HoldingWriter::default());
+        outbox.push(Output::Offline {
+            backlog,
+            handler: Arc::new(AckNotice(PlMutex::new(Some(done)))),
+        });
+        outbox.flush().await.map_err(|error| format!("{error:?}"))?;
+        acknowledged.await?;
+        drop(fixture.storage.begin_write().await?);
+        assert_eq!(outbox.writer.ids, ["big0", "big1"]);
+        assert_eq!(fixture.count().await?, 1);
         drop(outbox);
         fixture.finish().await?;
         Ok(())

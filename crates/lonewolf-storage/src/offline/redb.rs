@@ -35,6 +35,53 @@ macro_rules! offline_reads {
                 })
             }
 
+            fn offline_messages_within(
+                &self,
+                owner: &AccountKey,
+                after: Option<OfflineSequence>,
+                through: OfflineSequence,
+                max_bytes: usize,
+            ) -> impl Future<Output = Result<Vec<StoredMessage>, OfflineError>> + Send {
+                let owner = Box::<str>::from(owner.as_str());
+                self.run(move |transaction| {
+                    let table = transaction.open_table(MESSAGES).map_err(storage_error)?;
+                    read_messages_within(&table, &owner, after, through, max_bytes)
+                })
+            }
+
+            fn offline_sequence(
+                &self,
+                owner: &AccountKey,
+            ) -> impl Future<Output = Result<Option<OfflineSequence>, OfflineError>> + Send {
+                let owner = Box::<str>::from(owner.as_str());
+                self.run(move |transaction| {
+                    let table = transaction.open_table(SEQUENCES).map_err(storage_error)?;
+                    let current = table.get(owner.as_ref()).map_err(storage_error)?;
+                    Ok(current.map(|sequence| OfflineSequence::new(sequence.value())))
+                })
+            }
+
+            fn offline_last_sequence(
+                &self,
+                owner: &AccountKey,
+            ) -> impl Future<Output = Result<Option<OfflineSequence>, OfflineError>> + Send {
+                let owner = Box::<str>::from(owner.as_str());
+                self.run(move |transaction| {
+                    let table = transaction.open_table(MESSAGES).map_err(storage_error)?;
+                    let last = table
+                        .range((owner.as_ref(), 0)..=(owner.as_ref(), u64::MAX))
+                        .map_err(storage_error)?
+                        .next_back();
+                    match last {
+                        Some(entry) => {
+                            let (key, _) = entry.map_err(storage_error)?;
+                            Ok(Some(OfflineSequence::new(key.value().1)))
+                        }
+                        None => Ok(None),
+                    }
+                })
+            }
+
             fn offline_count(
                 &self,
                 owner: &AccountKey,
@@ -165,9 +212,27 @@ fn read_messages<T: ReadableTable<(&'static str, u64), &'static [u8]>>(
     table: &T,
     owner: &str,
 ) -> Result<Vec<StoredMessage>, OfflineError> {
+    read_messages_within(
+        table,
+        owner,
+        None,
+        OfflineSequence::new(u64::MAX),
+        usize::MAX,
+    )
+}
+
+fn read_messages_within<T: ReadableTable<(&'static str, u64), &'static [u8]>>(
+    table: &T,
+    owner: &str,
+    after: Option<OfflineSequence>,
+    through: OfflineSequence,
+    max_bytes: usize,
+) -> Result<Vec<StoredMessage>, OfflineError> {
     let mut messages = Vec::new();
+    let mut total = 0usize;
+    let start = after.map_or(0, |after| after.get().saturating_add(1));
     for entry in table
-        .range((owner, 0)..=(owner, u64::MAX))
+        .range((owner, start)..=(owner, through.get()))
         .map_err(storage_error)?
     {
         let (key, record) = entry.map_err(storage_error)?;
@@ -175,6 +240,10 @@ fn read_messages<T: ReadableTable<(&'static str, u64), &'static [u8]>>(
             .value()
             .split_first_chunk::<{ size_of::<u64>() }>()
             .ok_or_else(|| StorageError::new(StorageErrorKind::CorruptData))?;
+        total = total.saturating_add(stanza.len());
+        if !messages.is_empty() && total > max_bytes {
+            break;
+        }
         messages.push(StoredMessage {
             sequence: OfflineSequence::new(key.value().1),
             stored_at: u64::from_be_bytes(*stored_at),

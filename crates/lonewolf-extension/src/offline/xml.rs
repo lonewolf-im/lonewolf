@@ -8,6 +8,7 @@ use lonewolf_xmpp::stanza::{CLIENT_NAMESPACE, Element, StanzaErrorCondition, Sta
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use crate::MAX_STORED_RECORD_BYTES;
 use crate::message::UndeliverableMessage;
 
 const CHAT_STATES_NAMESPACE: &str = "http://jabber.org/protocol/chatstates";
@@ -71,7 +72,9 @@ pub(super) fn stamped<A: ChunkAllocator>(
         .map_err(|_| condition)?
         .write_xml_counting(&mut xml)
         .map_err(|_| condition)?;
-    if declarations + STREAM_HEADER_NAMESPACE_BINDINGS > STORED_NAMESPACE_BINDINGS {
+    if declarations + STREAM_HEADER_NAMESPACE_BINDINGS > STORED_NAMESPACE_BINDINGS
+        || xml.len() > MAX_STORED_RECORD_BYTES
+    {
         return Err(StanzaErrorCondition::ResourceConstraint);
     }
     Ok((stored_at, xml))

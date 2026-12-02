@@ -16,9 +16,9 @@ use super::state::{self, Cancellation, Removal, RequestOutcome, grants};
 use super::{
     account_exists, push_change, push_removal, push_roster, require_account, roster_error, xml,
 };
-use crate::Effects;
 use crate::delivery::{Delivery, DeliveryError, HandlerError, HostLookup, SessionTag};
 use crate::presence::{PresenceRequest, PresenceRequestType, PresenceSend};
+use crate::{Effects, MAX_STORED_RECORD_BYTES};
 
 #[derive(Default)]
 struct Retirements {
@@ -294,6 +294,18 @@ pub(super) async fn receive_remote<A: ChunkAllocator, W: WriteTransaction>(
     }
     let owner = AccountKey::try_from(request.target)
         .map_err(|_| StanzaErrorCondition::ServiceUnavailable)?;
+    let record: Option<Box<[u8]>> = if request.kind == PresenceRequestType::Subscribe {
+        let record = match request.record {
+            Some(record) => record.as_bytes().into(),
+            None => written(request.stanza)?,
+        };
+        if record.len() > MAX_STORED_RECORD_BYTES {
+            return Err(StanzaErrorCondition::ResourceConstraint.into());
+        }
+        Some(record)
+    } else {
+        None
+    };
     if !account_exists(transaction, &owner, "roster_write").await? {
         return Ok(Effects::none());
     }
@@ -342,10 +354,7 @@ pub(super) async fn receive_remote<A: ChunkAllocator, W: WriteTransaction>(
                     .get(owner.domain())
                     .copied()
                     .unwrap_or_default();
-                let stored = match request.record {
-                    Some(record) => record.as_bytes().into(),
-                    None => written(request.stanza)?,
-                };
+                let stored = record.ok_or(StanzaErrorCondition::InternalServerError)?;
                 transaction
                     .put_pending_request(
                         &owner,
@@ -476,6 +485,9 @@ pub(super) async fn request_subscription<A: ChunkAllocator, W: WriteTransaction>
         Some(record) => record.as_bytes().into(),
         None => written(stanza)?,
     };
+    if request.len() > MAX_STORED_RECORD_BYTES {
+        return Err(StanzaErrorCondition::ResourceConstraint.into());
+    }
     let accounts = parties.accounts();
     let Parties {
         sender,

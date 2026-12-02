@@ -9,7 +9,9 @@ use std::sync::Arc;
 
 use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
-use lonewolf_storage::offline::{OfflineError, OfflineReads, OfflineSequence, OfflineWrites};
+use lonewolf_storage::offline::{
+    OfflineError, OfflineReads, OfflineSequence, OfflineWrites, StoredMessage,
+};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::stanza::{MessageType, StanzaErrorCondition, StanzaType};
 use serde::Deserialize;
@@ -22,7 +24,7 @@ use crate::message::{
 use crate::presence::PresenceFuture;
 use crate::{
     Effects, Extension, ExtensionFactory, ExtensionFuture, HostOptions, OptionsError,
-    RegistrationError, Slots,
+    REPLAY_READ_BYTES, RegistrationError, Slots,
 };
 
 pub const NAME: &str = "offline";
@@ -238,10 +240,17 @@ impl<A: ChunkAllocator, S: Storage> MessageHandler<A, S> for Offline {
         transaction: &'a S::Read,
     ) -> PresenceFuture<'a, Option<Backlog>> {
         Box::pin(async move {
-            let messages = transaction
-                .offline_messages(account)
+            let top = transaction
+                .offline_last_sequence(account)
                 .await
                 .map_err(|error| offline_error(error, "offline_backlog"))?;
+            let messages = match top {
+                Some(top) => transaction
+                    .offline_messages_within(account, None, top, REPLAY_READ_BYTES)
+                    .await
+                    .map_err(|error| offline_error(error, "offline_backlog"))?,
+                None => Vec::new(),
+            };
             tracing::info!(
                 operation = "backlog",
                 outcome = if messages.is_empty() {
@@ -253,11 +262,32 @@ impl<A: ChunkAllocator, S: Storage> MessageHandler<A, S> for Offline {
                 owner_jid = ?account.as_str(),
                 "offline backlog snapshot read"
             );
-            let Some(last) = messages.last() else {
+            let Some(through) = top.filter(|_| !messages.is_empty()) else {
                 return Ok(None);
             };
-            let through = last.sequence;
             Ok(Some(Backlog { messages, through }))
+        })
+    }
+
+    fn backlog_after<'a>(
+        &'a self,
+        account: &'a AccountKey,
+        after: OfflineSequence,
+        through: OfflineSequence,
+        transaction: &'a S::Read,
+    ) -> PresenceFuture<'a, Vec<StoredMessage>> {
+        Box::pin(async move {
+            let current = transaction
+                .offline_sequence(account)
+                .await
+                .map_err(|error| offline_error(error, "offline_backlog"))?;
+            if current.is_none_or(|current| current < through) {
+                return Ok(Vec::new());
+            }
+            transaction
+                .offline_messages_within(account, Some(after), through, REPLAY_READ_BYTES)
+                .await
+                .map_err(|error| offline_error(error, "offline_backlog"))
         })
     }
 
@@ -268,6 +298,13 @@ impl<A: ChunkAllocator, S: Storage> MessageHandler<A, S> for Offline {
         transaction: &'a mut S::Write,
     ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
         Box::pin(async move {
+            let current = transaction
+                .offline_sequence(account)
+                .await
+                .map_err(|error| offline_error(error, "offline_acknowledge"))?;
+            if current.is_none_or(|current| current < through) {
+                return Ok(());
+            }
             transaction
                 .remove_offline_messages_through(account, through)
                 .await

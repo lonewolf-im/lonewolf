@@ -32,6 +32,63 @@ pub(crate) fn offline_reads_of_an_empty_or_absent_account_return_no_messages<S: 
     })
 }
 
+pub(crate) fn bounded_offline_reads_page_by_sequence_and_stop_before_the_record_that_passes_the_limit<
+    S: Storage,
+>(
+    storage: S,
+) -> TestResult {
+    let owner = key("alice@example.com")?;
+    let top = OfflineSequence::new(4);
+    block_on(async {
+        create_owners(&storage, &["alice@example.com"]).await?;
+        let reader = storage.begin_read().await?;
+        assert_eq!(reader.offline_last_sequence(&owner).await?, None);
+        let mut writer = storage.begin_write().await?;
+        for _ in 0..4 {
+            writer.push_offline_message(&owner, 1, &[b'x'; 100]).await?;
+        }
+        writer.commit().await?;
+        let reader = storage.begin_read().await?;
+        assert_eq!(reader.offline_last_sequence(&owner).await?, Some(top));
+        for (limit, count) in [
+            (usize::MAX, 4),
+            (400, 4),
+            (399, 3),
+            (250, 2),
+            (100, 1),
+            (1, 1),
+            (0, 1),
+        ] {
+            let messages = reader
+                .offline_messages_within(&owner, None, top, limit)
+                .await?;
+            let sequences: Vec<u64> = messages
+                .iter()
+                .map(|message| message.sequence.get())
+                .collect();
+            assert_eq!(sequences, (1..=count as u64).collect::<Vec<_>>(), "{limit}");
+        }
+        let after = Some(OfflineSequence::new(1));
+        let paged = reader
+            .offline_messages_within(&owner, after, OfflineSequence::new(3), 100)
+            .await?;
+        assert_eq!(paged.len(), 1);
+        assert_eq!(paged[0].sequence.get(), 2);
+        let rest = reader
+            .offline_messages_within(&owner, after, OfflineSequence::new(3), usize::MAX)
+            .await?;
+        assert_eq!(rest.len(), 2);
+        let absent = key("bob@example.com")?;
+        assert!(
+            reader
+                .offline_messages_within(&absent, None, top, 10)
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    })
+}
+
 pub(crate) fn offline_messages_keep_every_field_in_sequence_order<S: Storage>(
     storage: S,
 ) -> TestResult {

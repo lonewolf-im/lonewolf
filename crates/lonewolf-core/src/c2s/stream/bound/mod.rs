@@ -2217,6 +2217,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
         let mut pending_count = 0usize;
         let mut pending_skipped = 0usize;
         let budget = replay::ReplayBudget::default();
+        let mut flushed = None;
         while let Some(output) = self.queue.pop_front() {
             match output {
                 Output::Delivered(entry) => {
@@ -2272,38 +2273,63 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                 }
                 Output::Offline { backlog, handler } => {
                     offline_replay = true;
-                    for message in backlog.messages {
-                        match self
-                            .parse_stored(&message.stanza, StoredKind::Message)
-                            .await
-                        {
-                            Ok(stanza) => {
-                                self.write_replayed(stanza, &budget).await?;
-                                messages_written += 1;
-                            }
-                            Err(StoredRecordError::InvalidContent) => {
-                                messages_skipped += 1;
-                                tracing::error!(
-                                    sequence = message.sequence.get(),
-                                    "stored offline message rejected"
-                                );
-                            }
-                            Err(StoredRecordError::ReplayFailure) => {
-                                return Err(CloseOutcome::InternalError);
+                    let through = backlog.through;
+                    let mut messages = backlog.messages;
+                    while let Some(last) = messages.last().map(|message| message.sequence) {
+                        for message in messages {
+                            match self
+                                .parse_stored(&message.stanza, StoredKind::Message)
+                                .await
+                            {
+                                Ok(stanza) => {
+                                    self.write_replayed(stanza, &budget).await?;
+                                    messages_written += 1;
+                                }
+                                Err(StoredRecordError::InvalidContent) => {
+                                    messages_skipped += 1;
+                                    tracing::error!(
+                                        sequence = message.sequence.get(),
+                                        "stored offline message rejected"
+                                    );
+                                }
+                                Err(StoredRecordError::ReplayFailure) => {
+                                    return Err(CloseOutcome::InternalError);
+                                }
                             }
                         }
+                        self.writer.flush(self.written).await?;
+                        flushed = Some(self.written);
+                        self.releases.push_back((
+                            self.written,
+                            Release::Backlog {
+                                handler: Arc::clone(&handler),
+                                through: last,
+                            },
+                        ));
+                        self.release_through(self.written);
+                        if last >= through || !self.liveness.is_alive() {
+                            break;
+                        }
+                        let read = self.storage.begin_read().await.map_err(|error| {
+                            close_storage_failure(error, "offline_replay_begin_read", &self.account)
+                        })?;
+                        messages = match handler
+                            .backlog_after(&self.account, last, through, &read)
+                            .await
+                        {
+                            Ok(messages) => messages,
+                            Err(error) => {
+                                report_handler_failure(&error, &self.account);
+                                return Err(CloseOutcome::InternalError);
+                            }
+                        };
                     }
-                    self.releases.push_back((
-                        self.written,
-                        Release::Backlog {
-                            handler,
-                            through: backlog.through,
-                        },
-                    ));
                 }
             }
         }
-        self.writer.flush(self.written).await?;
+        if flushed != Some(self.written) {
+            self.writer.flush(self.written).await?;
+        }
         if pending_count != 0 || pending_skipped != 0 {
             tracing::info!(
                 operation = "replay",

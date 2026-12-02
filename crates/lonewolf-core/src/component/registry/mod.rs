@@ -14,7 +14,7 @@ use parking_lot::Mutex as PlMutex;
 
 use super::metrics::{AdmissionReason, ComponentMetrics, DropReason, QueueSnapshot, QueueStats};
 use crate::config::{ComponentBalancing, ComponentLimits, ComponentsConfig};
-use crate::xml_stream::{charged_extent, compact};
+use crate::xml_stream::{charged_extent, compact, refusal_of_answer};
 
 pub(crate) const NOT_CONNECTED_TEXT: &str =
     "The service at this domain is not connected. Try again later.";
@@ -210,7 +210,24 @@ impl<A: ChunkAllocator + Clone> ComponentRegistry<A> {
 }
 
 impl<A: ChunkAllocator + Clone> Inner<A> {
+    /// Admits `stanza`, and an IQ answer that is refused for its namespaces is replaced by an error to the same peer.
     fn admit(
+        &self,
+        domain: &str,
+        preferred: Option<u64>,
+        stanza: RoutedStanza<A>,
+    ) -> Result<(), EnqueueError> {
+        let source = stanza.clone();
+        let result = self.admit_stanza(domain, preferred, stanza);
+        if matches!(result, Err(EnqueueError::NamespaceLimit))
+            && let Some(refusal) = refusal_of_answer(&source)
+        {
+            let _ = self.admit_stanza(domain, preferred, refusal);
+        }
+        result
+    }
+
+    fn admit_stanza(
         &self,
         domain: &str,
         preferred: Option<u64>,

@@ -90,7 +90,7 @@ fn remote_vcard_set_is_forbidden() -> TestResult {
 }
 
 #[test]
-fn vcard_stored_with_many_declarations_is_refused_at_the_relay_without_closing_the_link()
+fn vcard_stored_with_many_declarations_gets_a_resource_constraint_error_at_the_relay_and_keeps_the_link()
 -> TestResult {
     let (ad, an, bd, bn) = ACCOUNTS;
     let mut pair = FederatedPair::start(ad, bd, workflow_options())?;
@@ -107,21 +107,28 @@ fn vcard_stored_with_many_declarations_is_refused_at_the_relay_without_closing_t
     a.send(&format!(
         "<iq type='get' id='legacy-card' to='{bj}'><vCard xmlns='vcard-temp'/></iq>"
     ))?;
+    let reply = iq_reply(
+        &mut a,
+        "legacy-card",
+        "error",
+        &bj,
+        &format!("{an}@{ad}/desk"),
+    )?;
+    stanza_error(&reply, "resource-constraint")?;
+    assert_eq!(reply.children.len(), 1);
+    assert_eq!(
+        reply.child("jabber:client", "error")?.attribute("type"),
+        Some("cancel")
+    );
     pair.b.wait_for_metric(
         r#"lonewolf_s2s_admission_rejections_total{reason="namespace_limit"} 1"#,
     )?;
     a.send(&format!(
         "<iq type='get' id='after' to='{bd}'><ping xmlns='urn:xmpp:ping'/></iq>"
     ))?;
-    loop {
-        let reply = a.receive()?;
-        if reply.attribute("id") == Some("after") {
-            assert_eq!(reply.attribute("type"), Some("result"));
-            break;
-        }
-        assert_eq!(reply.attribute("id"), Some("legacy-card"));
-        assert_eq!(reply.attribute("type"), Some("error"));
-    }
+    let reply = a.receive()?;
+    assert_eq!(reply.attribute("id"), Some("after"));
+    assert_eq!(reply.attribute("type"), Some("result"));
     a.close()?;
     pair.stop()?;
     Ok(())

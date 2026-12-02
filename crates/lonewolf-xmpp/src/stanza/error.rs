@@ -97,7 +97,7 @@ pub fn error_element_in<A: ChunkAllocator>(
     )
 }
 
-pub(super) fn error_element_with_class_in<A: ChunkAllocator>(
+pub fn error_element_with_class_in<A: ChunkAllocator>(
     namespace: StanzaNamespace,
     condition: StanzaErrorCondition,
     class: StanzaErrorClass,

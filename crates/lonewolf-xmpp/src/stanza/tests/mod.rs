@@ -2306,3 +2306,37 @@ fn error_reply_writes_the_application_condition_after_the_defined_condition() ->
     );
     Ok(())
 }
+
+#[test]
+fn stanza_error_condition_names_round_trip_and_unknown_names_are_not_conditions() {
+    for condition in [
+        StanzaErrorCondition::BadRequest,
+        StanzaErrorCondition::Conflict,
+        StanzaErrorCondition::Forbidden,
+        StanzaErrorCondition::InternalServerError,
+        StanzaErrorCondition::ItemNotFound,
+        StanzaErrorCondition::JidMalformed,
+        StanzaErrorCondition::NotAcceptable,
+        StanzaErrorCondition::NotAllowed,
+        StanzaErrorCondition::PolicyViolation,
+        StanzaErrorCondition::RemoteServerNotFound,
+        StanzaErrorCondition::RemoteServerTimeout,
+        StanzaErrorCondition::ResourceConstraint,
+        StanzaErrorCondition::ServiceUnavailable,
+    ] {
+        assert_eq!(
+            StanzaErrorCondition::from_name(condition.as_str()),
+            Some(condition)
+        );
+    }
+    for name in [
+        "",
+        "future-condition",
+        "text",
+        "recipient-unavailable",
+        "Bad-Request",
+        " bad-request",
+    ] {
+        assert_eq!(StanzaErrorCondition::from_name(name), None);
+    }
+}

@@ -39,7 +39,7 @@ use crate::delivery::{WorkGroup, WorkGuard, WorkHandle};
 use crate::hosts::{Hosts, peer_identity::PeerTrust};
 use crate::router::RouterHandle;
 use crate::xml_stream::traffic::ObservedIo;
-use crate::xml_stream::{charged_extent, compact};
+use crate::xml_stream::{charged_extent, compact, refusal_of_answer};
 
 mod bidi;
 pub(crate) mod connect;
@@ -394,6 +394,7 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
         self.inner.bidi.is_some()
     }
 
+    /// Admits `stanza`, and an IQ answer that is refused for its namespaces is replaced by an error to the same peer.
     pub(crate) fn route(
         &self,
         router: &RouterHandle<A>,
@@ -401,9 +402,32 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
         remote: &str,
         stanza: RoutedStanza<A>,
     ) -> Result<(), RemoteError> {
-        let Some(task) = self.admit(local, remote, stanza)? else {
-            return Ok(());
-        };
+        let (task, result) = self.admit_or_refuse(local, remote, stanza);
+        if let Some(task) = task {
+            self.launch(router, task);
+        }
+        result
+    }
+
+    fn admit_or_refuse(
+        &self,
+        local: &str,
+        remote: &str,
+        stanza: RoutedStanza<A>,
+    ) -> (Option<Launch<A>>, Result<(), RemoteError>) {
+        let source = stanza.clone();
+        match self.admit(local, remote, stanza) {
+            Ok(task) => (task, Ok(())),
+            Err(RemoteError::TooManyNamespaces) => {
+                let task = refusal_of_answer(&source)
+                    .and_then(|refusal| self.admit(local, remote, refusal).ok().flatten());
+                (task, Err(RemoteError::TooManyNamespaces))
+            }
+            Err(error) => (None, Err(error)),
+        }
+    }
+
+    fn launch(&self, router: &RouterHandle<A>, task: Launch<A>) {
         let inner = Arc::clone(&self.inner);
         let router = router.clone();
         compio::runtime::spawn(link::task(
@@ -414,7 +438,6 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
             task.failures,
         ))
         .detach();
-        Ok(())
     }
 
     fn admit(

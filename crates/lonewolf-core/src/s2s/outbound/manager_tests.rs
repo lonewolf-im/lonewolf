@@ -255,8 +255,15 @@ async fn peer_stanza(own_declarations: usize) -> TestResult<RoutedStanza<GlobalC
     let declarations: String = (0..own_declarations)
         .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
         .collect();
+    peer_xml(&format!(
+        "<message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='m'{declarations}><body>hi</body></message>"
+    ))
+    .await
+}
+
+async fn peer_xml(xml: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
     let xml = format!(
-        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='m'{declarations}><body>hi</body></message>"
+        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'>{xml}"
     );
     let mut parser = XmppParser::new(
         xml.as_bytes(),
@@ -298,6 +305,42 @@ fn relaying_a_stanza_that_the_next_hop_would_reject_for_its_declarations_is_refu
             manager
                 .admit("localhost", "remote.test", accepted)
                 .map_err(|error| format!("{error:?}"))?
+                .is_some()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn an_iq_answer_refused_for_its_declarations_starts_a_link_that_carries_the_refusal() -> TestResult
+{
+    run(async {
+        let manager = manager(S2sLimits::default())?;
+        let declarations: String = (0..61)
+            .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+            .collect();
+        let answer = peer_xml(&format!(
+            "<iq type='result' from='bob@localhost/phone' to='alice@remote.test/desk' id='answer'{declarations}><query xmlns='urn:q'/></iq>"
+        ))
+        .await?;
+        let (task, result) = manager.admit_or_refuse("localhost", "remote.test", answer);
+        assert!(matches!(result, Err(RemoteError::TooManyNamespaces)));
+        let task = task.ok_or("launch")?;
+        assert_eq!(task.queue.counters.count.load(Ordering::Relaxed), 1);
+        assert_eq!(manager.inner.state.lock().entries.len(), 1);
+        let refusal = task.queue.receiver.recv().await?.into_stanza();
+        assert!(task.queue.receiver.try_recv().is_err());
+        let view = refusal.resolve()?;
+        assert!(view.stanza_type().is_error());
+        assert_eq!(view.id()?, Some("answer"));
+        assert_eq!(view.from()?.ok_or("from")?.as_str(), "bob@localhost/phone");
+        assert_eq!(view.to()?.ok_or("to")?.as_str(), "alice@remote.test/desk");
+        assert!(view.child("query", "urn:q")?.is_none());
+        let error = view.child("error", "jabber:client")?.ok_or("error")?;
+        assert_eq!(error.attribute("type", "")?, Some("cancel"));
+        assert!(
+            error
+                .child("resource-constraint", "urn:ietf:params:xml:ns:xmpp-stanzas")?
                 .is_some()
         );
         Ok(())

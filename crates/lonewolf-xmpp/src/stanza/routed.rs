@@ -101,6 +101,10 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
     pub fn reserved_bytes(&self) -> usize {
         self.arena.stats().reserved_bytes
     }
+
+    pub fn allocator(&self) -> &A {
+        self.arena.allocator()
+    }
 }
 
 impl<A: ChunkAllocator> RoutedStanza<A> {
@@ -117,7 +121,7 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
 
     /// Returns the storage that this stanza's arena reserves.
     pub fn retained_bytes(&self) -> usize {
-        self.arena.stats().reserved_bytes
+        self.reserved_bytes()
     }
 
     /// Returns the part of [`Self::retained_bytes`] that this stanza answers for.

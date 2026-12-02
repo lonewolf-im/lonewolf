@@ -28,8 +28,12 @@ use lonewolf_xmpp::stanza::{
 use parking_lot::Mutex as PlMutex;
 
 use super::*;
+use crate::component::credentials;
+use crate::component::metrics::ComponentMetrics;
+use crate::component::registry::ComponentRegistry;
+use crate::config::Config;
 use crate::delivery::WorkGroup;
-use crate::router::{Router, local::LocalRouter};
+use crate::router::{Router, ServiceRoute, local::LocalRouter};
 use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -55,10 +59,20 @@ impl Fixture {
         names: &[&str],
         remote: RemoteFixture,
     ) -> TestResult<Self> {
+        Self::with_services(extensions, names, remote, BTreeMap::new())
+    }
+
+    fn with_services(
+        extensions: Extensions<GlobalChunkAllocator, RedbStorage>,
+        names: &[&str],
+        remote: RemoteFixture,
+        services: BTreeMap<String, ServiceRoute<GlobalChunkAllocator>>,
+    ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
         let router = Router::new(remote.hosts(), LocalRouter::new(GlobalChunkAllocator))
             .with_remote(remote.remote())
+            .with_services(services)
             .with_extensions(BTreeMap::from([(
                 "example.com".into(),
                 extensions.enable_host("example.com", names.iter().copied())?,
@@ -231,6 +245,142 @@ fn reply_admission_failures_do_not_fail_completed_ingress() -> TestResult {
             reply.reject(&fixture.context.allocator, &stanza, condition, None, condition.default_text()).map_err(|_| "reply failed after stop")?;
         }
         assert_eq!(fixture.remote.occupancy(), (0, 0));
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn iq_answers_refused_for_their_declarations_are_replaced_by_a_payload_free_error() -> TestResult {
+    compio::runtime::Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(Extensions::default(), &[])?;
+        let reply = PeerReply::Federation(&fixture.context.router);
+        let declarations: String = (0..61)
+            .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
+            .collect();
+        let defined = |condition: &str| {
+            format!(
+                "<error type='modify'><{condition} xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'>detail</text><app xmlns='urn:test:app'/></error>"
+            )
+        };
+        for (kind, tail, expected, class) in [
+            ("result", String::new(), "resource-constraint", "cancel"),
+            ("error", defined("bad-request"), "bad-request", "modify"),
+            ("error", defined("service-unavailable"), "service-unavailable", "cancel"),
+            ("error", defined("recipient-unavailable"), "resource-constraint", "cancel"),
+            ("error", "<error type='cancel'/>".to_owned(), "resource-constraint", "cancel"),
+        ] {
+            let answer = parsed(&format!(
+                "<iq type='{kind}' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{declarations}><query xmlns='urn:test'/>{tail}</iq>"
+            ))
+            .await?;
+            reply.send(answer);
+            let condition = StanzaErrorCondition::from_name(expected).ok_or("condition")?;
+            let refusal = error_reply(
+                &fixture,
+                "bob@example.com/phone",
+                "answer",
+                expected,
+                default_text(condition),
+            )?;
+            let view = refusal.resolve()?;
+            assert!(view.child("query", "urn:test")?.is_none());
+            let error = view.child("error", "jabber:client")?.ok_or("error")?;
+            assert_eq!(error.attribute("type", "")?, Some(class), "{expected}");
+            assert!(error.child("app", "urn:test:app")?.is_none());
+            assert_eq!(error.children()?.count(), 2);
+        }
+        for xml in [
+            format!("<message type='chat' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{declarations}><body>text</body></message>"),
+            format!("<presence from='bob@example.com/phone' to='alice@remote.test/desk'{declarations}/>"),
+            format!("<iq type='get' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{declarations}><query xmlns='urn:test'/></iq>"),
+        ] {
+            reply.send(parsed(&xml).await?);
+            assert_eq!(fixture.remote.occupancy(), (0, 0));
+        }
+        let accepted: String = (0..40)
+            .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
+            .collect();
+        reply.send(
+            parsed(&format!(
+                "<iq type='result' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{accepted}><query xmlns='urn:test'/></iq>"
+            ))
+            .await?,
+        );
+        let delivered = fixture.remote.receive()?.ok_or("missing answer")?;
+        assert!(delivered.resolve()?.child("query", "urn:test")?.is_some());
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn iq_answers_from_local_sessions_that_the_next_hop_refuses_are_replaced_by_an_error() -> TestResult
+{
+    compio::runtime::Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(Extensions::default(), &[])?;
+        let declarations: String = (0..61)
+            .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
+            .collect();
+        let answer = parsed(&format!(
+            "<iq type='result' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{declarations}><query xmlns='urn:test'/></iq>"
+        ))
+        .await?;
+        fixture
+            .context
+            .router
+            .route_remote_or_bounce(answer)
+            .map_err(|error| format!("{error:?}"))?;
+        error_reply(
+            &fixture,
+            "bob@example.com/phone",
+            "answer",
+            "resource-constraint",
+            default_text(StanzaErrorCondition::ResourceConstraint),
+        )?;
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn an_iq_answer_from_a_peer_that_a_component_could_not_echo_is_replaced_by_an_error() -> TestResult
+{
+    compio::runtime::Runtime::new()?.block_on(async {
+        let config = Config::default();
+        let components = toml::from_str(
+            "[domains.'bots.example.com']\nsecret='component-test-secret-0001'",
+        )?;
+        let registry = ComponentRegistry::new(
+            &components,
+            credentials::load(&components)?,
+            &config.limits.components,
+            ComponentMetrics::new(1, 1),
+        );
+        let mut link = registry.attach("bots.example.com").map_err(|_| "attach")?;
+        let fixture = Fixture::with_services(
+            Extensions::default(),
+            &[],
+            RemoteFixture::new(AdmissionState::Link)?,
+            BTreeMap::from([(
+                "bots.example.com".into(),
+                ServiceRoute::component(Arc::from("bots.example.com"), registry.clone()),
+            )]),
+        )?;
+        let declarations: String = (0..61)
+            .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
+            .collect();
+        fixture
+            .dispatch(&format!(
+                "<iq type='result' from='alice@remote.test/desk' to='bot@bots.example.com/x' id='answer'{declarations}><query xmlns='urn:test'/></iq>"
+            ))
+            .await?;
+        let refusal = link.try_next().ok_or("missing refusal")?;
+        let view = refusal.resolve()?;
+        assert!(view.stanza_type().is_error());
+        assert_eq!(view.id()?, Some("answer"));
+        assert_eq!(view.from()?.ok_or("from")?.as_str(), "alice@remote.test/desk");
+        assert_eq!(view.to()?.ok_or("to")?.as_str(), "bot@bots.example.com/x");
+        assert!(view.child("query", "urn:test")?.is_none());
+        assert!(link.try_next().is_none());
+        drop(link);
         fixture.finish().await
     })
 }

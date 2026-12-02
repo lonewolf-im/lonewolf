@@ -895,13 +895,27 @@ fn closed_full_queues_report_not_connected_and_release_failed_reservations() -> 
 }
 
 async fn peer_stanza(own_declarations: usize) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
-    use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
-
     let declarations: String = (0..own_declarations)
         .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
         .collect();
+    rescoped_peer_stanza(&format!(
+        "<message from='alice@remote.test/desk' to='room@muc.localhost' type='chat' id='m'{declarations}><body>hi</body></message>"
+    ))
+    .await
+}
+
+async fn rescoped_peer_stanza(xml: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
+    rescoped_stanza_from("jabber:server", xml).await
+}
+
+async fn rescoped_stanza_from(
+    stream: &str,
+    xml: &str,
+) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
+    use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
+
     let xml = format!(
-        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@remote.test/desk' to='room@muc.localhost' type='chat' id='m'{declarations}><body>hi</body></message>"
+        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='{stream}'>{xml}"
     );
     let mut parser = XmppParser::new(
         xml.as_bytes(),
@@ -921,6 +935,65 @@ async fn peer_stanza(own_declarations: usize) -> TestResult<RoutedStanza<GlobalC
     let (stanza, mut arena) = parsed.into_parts();
     let stanza = stanza.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
     Ok(RoutedStanza::from_parts(stanza, arena))
+}
+
+#[test]
+fn an_iq_answer_that_a_component_could_not_echo_is_replaced_by_a_payload_free_error() -> TestResult
+{
+    run(async {
+        let registry = registry(ComponentBalancing::Source, 1, 8, 262_144)?;
+        let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
+        let declarations: String = (0..61)
+            .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+            .collect();
+        for stream in ["jabber:server", "jabber:component:accept"] {
+            for reply in [false, true] {
+                let answer = rescoped_stanza_from(
+                    stream,
+                    &format!("<iq type='result' from='alice@remote.test/desk' to='room@muc.localhost/nick' id='a'{declarations}><query xmlns='urn:q'/></iq>"),
+                )
+                .await?;
+                let result = if reply {
+                    registry.reply("muc.localhost", link.id(), answer)
+                } else {
+                    registry.enqueue("muc.localhost", answer)
+                };
+                assert_eq!(result, Err(EnqueueError::NamespaceLimit), "{stream}");
+                let refusal = link.try_next().ok_or("missing refusal")?;
+                let view = refusal.resolve()?;
+                assert!(view.stanza_type().is_error());
+                assert_eq!(view.id()?, Some("a"));
+                assert_eq!(
+                    view.from()?.ok_or("from")?.as_str(),
+                    "alice@remote.test/desk"
+                );
+                assert_eq!(view.to()?.ok_or("to")?.as_str(), "room@muc.localhost/nick");
+                assert!(view.child("query", "urn:q")?.is_none());
+                assert!(
+                    view.child("error", "jabber:client")?
+                        .ok_or("error")?
+                        .child("resource-constraint", "urn:ietf:params:xml:ns:xmpp-stanzas")?
+                        .is_some()
+                );
+                assert!(link.try_next().is_none());
+            }
+        }
+        for xml in [
+            format!(
+                "<message from='alice@remote.test/desk' to='room@muc.localhost' type='chat' id='a'{declarations}><body>hi</body></message>"
+            ),
+            format!(
+                "<iq type='get' from='alice@remote.test/desk' to='room@muc.localhost/nick' id='a'{declarations}><query xmlns='urn:q'/></iq>"
+            ),
+        ] {
+            assert_eq!(
+                registry.enqueue("muc.localhost", rescoped_peer_stanza(&xml).await?),
+                Err(EnqueueError::NamespaceLimit)
+            );
+            assert!(link.try_next().is_none());
+        }
+        Ok(())
+    })
 }
 
 #[test]

@@ -34,22 +34,19 @@ const MAX_PRESENCE_BYTES: usize = 64 * 1024;
 const MAX_PRESENCE_ELEMENTS: usize = 128;
 const PRESENCE_TOO_LARGE: &str = "Presence exceeds the 128-element or 64 KiB server memory limit.";
 
-fn within_presence_bounds<A: ChunkAllocator>(presence: &RoutedStanza<A>) -> bool {
-    presence.retained_bytes() <= MAX_PRESENCE_BYTES
-        && presence
-            .resolve()
-            .and_then(|view| view.has_at_most_descendant_elements(MAX_PRESENCE_ELEMENTS))
-            .unwrap_or(false)
-}
-
 impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
     pub(in super::super) async fn handle_availability(
         &mut self,
         parsed: Parsed<Stanza, A>,
         available: bool,
     ) -> Result<(), CloseOutcome> {
+        let stanza = parsed.value().resolve(parsed.arena())?;
+        let over_element_limit = !stanza.has_at_most_descendant_elements(MAX_PRESENCE_ELEMENTS)?;
         let priority = if available {
-            let stanza = parsed.value().resolve(parsed.arena())?;
+            if over_element_limit {
+                let routed = self.stamp(parsed)?;
+                return self.reply_too_large(&routed);
+            }
             match presence_priority(&stanza) {
                 Ok(priority) => Some(priority),
                 Err(condition) => {
@@ -113,6 +110,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
             arena,
             unavailable,
             change,
+            over_element_limit,
         };
         let metrics = self.outbox.metrics.clone();
         let registration = &self.registration;
@@ -123,16 +121,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
             .await??;
         let mut pending = match preparation {
             Preparation::Admitted(pending) => pending,
-            Preparation::TooLarge(routed) => {
-                let reply = ingress::rejection_reply_without_payload(
-                    &self.allocator,
-                    &routed,
-                    StanzaErrorCondition::NotAcceptable,
-                    StanzaErrorText::Static(PRESENCE_TOO_LARGE),
-                )?;
-                self.outbox.push(Output::Routed(reply));
-                return Ok(());
-            }
+            Preparation::TooLarge(routed) => return self.reply_too_large(&routed),
             Preparation::Rejected(routed, error) => {
                 return self.reply_rejection_with_text(
                     &routed,
@@ -198,6 +187,17 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
         }
         Ok(())
     }
+
+    fn reply_too_large(&mut self, routed: &RoutedStanza<A>) -> Result<(), CloseOutcome> {
+        let reply = ingress::rejection_reply_without_payload(
+            &self.allocator,
+            routed,
+            StanzaErrorCondition::NotAcceptable,
+            StanzaErrorText::Static(PRESENCE_TOO_LARGE),
+        )?;
+        self.outbox.push(Output::Routed(reply));
+        Ok(())
+    }
 }
 
 struct AvailabilityRequest<A: ChunkAllocator> {
@@ -206,6 +206,7 @@ struct AvailabilityRequest<A: ChunkAllocator> {
     arena: Arena<A>,
     unavailable: Option<Stanza>,
     change: AvailabilityChange,
+    over_element_limit: bool,
 }
 
 enum Preparation<A: ChunkAllocator> {
@@ -229,6 +230,7 @@ impl<A: ChunkAllocator + Clone> AvailabilityRequest<A> {
             mut arena,
             unavailable,
             change,
+            over_element_limit,
         } = self;
         let priority = change.current;
         let available = priority.is_some();
@@ -379,7 +381,7 @@ impl<A: ChunkAllocator + Clone> AvailabilityRequest<A> {
             None => (RoutedStanza::from_parts(stamped, arena), None),
         };
         let mut routed = compact(routed);
-        if !within_presence_bounds(&routed) {
+        if over_element_limit || routed.retained_bytes() > MAX_PRESENCE_BYTES {
             if available {
                 drop(ticket);
                 return Ok(Preparation::TooLarge(routed));

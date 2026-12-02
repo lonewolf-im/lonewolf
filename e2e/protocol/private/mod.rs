@@ -801,6 +801,49 @@ fn private_xml_deletion_while_enabled_or_disabled_clears_every_row() -> TestResu
     Ok(())
 }
 
+fn declarations(count: usize) -> String {
+    (0..count)
+        .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
+        .collect()
+}
+
+#[test]
+fn private_xml_stored_with_many_declarations_is_served_to_its_owner_and_new_writes_with_that_many_are_refused()
+-> TestResult {
+    let bytes = format!(
+        "<n xmlns='urn:n'{} xml:lang='' xml:space='default'>stored</n>",
+        declarations(100)
+    )
+    .into_bytes();
+    let suite = C2sSuite::with_extensions_and_setup("'private'", |path| {
+        fixtures::seed(path, "alice@localhost", &[("urn:n", "n", &bytes)])
+    })?;
+    let read = |client: &mut Client, id: &str| -> TestResult<String> {
+        client.send(&format!(
+            "<iq type='get' id='{id}'>{}</iq>",
+            query("<n xmlns='urn:n'/>")
+        ))?;
+        let reply = client.receive()?;
+        assert_eq!(reply.attribute("type"), Some("result"));
+        assert_eq!(reply.attribute("id"), Some(id));
+        Ok(reply
+            .child("jabber:iq:private", "query")?
+            .child("urn:n", "n")?
+            .text
+            .clone())
+    };
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    assert_eq!(read(&mut alice, "stored")?, "stored");
+    alice.send(&format!(
+        "<iq type='set' id='crowded'>{}</iq>",
+        query(&format!("<n xmlns='urn:n'{}>new</n>", declarations(100)))
+    ))?;
+    alice.expect_stream_error("policy-violation")?;
+    let mut alice = suite.connect("alice", PASSWORD, "again")?;
+    assert_eq!(read(&mut alice, "again")?, "stored");
+    alice.close()
+}
+
 #[test]
 fn private_xml_corrupt_rows_answer_payload_free_internal_errors_until_replaced() -> TestResult {
     for bytes in [

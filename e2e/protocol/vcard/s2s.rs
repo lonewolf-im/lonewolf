@@ -88,3 +88,41 @@ fn remote_vcard_set_is_forbidden() -> TestResult {
     pair.stop()?;
     Ok(())
 }
+
+#[test]
+fn vcard_stored_with_many_declarations_is_refused_at_the_relay_without_closing_the_link()
+-> TestResult {
+    let (ad, an, bd, bn) = ACCOUNTS;
+    let mut pair = FederatedPair::start(ad, bd, workflow_options())?;
+    pair.a.create_account(an, PASSWORD)?;
+    let bj = format!("{bn}@{bd}");
+    let declarations: String = (0..100)
+        .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
+        .collect();
+    let stored = format!(
+        "<vCard xmlns='vcard-temp'{declarations} xml:lang='' xml:space='default'><FN>Stored name</FN></vCard>"
+    );
+    pair.reseed_b(|path| super::fixtures::seed(path, &[(&bj, stored.as_bytes())]))?;
+    let mut a = pair.a.connect(an, PASSWORD, "desk")?;
+    a.send(&format!(
+        "<iq type='get' id='legacy-card' to='{bj}'><vCard xmlns='vcard-temp'/></iq>"
+    ))?;
+    pair.b.wait_for_metric(
+        r#"lonewolf_s2s_admission_rejections_total{reason="namespace_limit"} 1"#,
+    )?;
+    a.send(&format!(
+        "<iq type='get' id='after' to='{bd}'><ping xmlns='urn:xmpp:ping'/></iq>"
+    ))?;
+    loop {
+        let reply = a.receive()?;
+        if reply.attribute("id") == Some("after") {
+            assert_eq!(reply.attribute("type"), Some("result"));
+            break;
+        }
+        assert_eq!(reply.attribute("id"), Some("legacy-card"));
+        assert_eq!(reply.attribute("type"), Some("error"));
+    }
+    a.close()?;
+    pair.stop()?;
+    Ok(())
+}

@@ -49,6 +49,8 @@ pub const INGRESS_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS - NAMESPACE
 /// A component adds elements to what it echoes, and a stored record holds a stanza that a peer sent at
 /// [`MAX_NAMESPACE_BINDINGS`] together with what the writer added.
 pub const STORED_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS + NAMESPACE_BINDING_MARGIN;
+/// Documents already stored may hold up to 128 declarations in scope.
+pub const LEGACY_DOCUMENT_NAMESPACE_BINDINGS: usize = 128;
 
 const MAX_RETAINED_BUFFER_BYTES: usize = 65_536;
 const RETAINED_BUFFER_RESERVE_BYTES: usize = 4_096;
@@ -205,12 +207,34 @@ pub async fn parse_element<A: ChunkAllocator + Clone>(
     config: ParserConfig,
     allocator: A,
 ) -> Result<Parsed<Element, A>, ParseError> {
+    parse_single_element(xml, config, allocator, MAX_NAMESPACE_BINDINGS).await
+}
+
+/// Parses a standalone element like [`parse_element`] with [`LEGACY_DOCUMENT_NAMESPACE_BINDINGS`] declarations in scope.
+///
+/// # Errors
+///
+/// Returns the same errors as [`parse_element`].
+pub async fn parse_legacy_document<A: ChunkAllocator + Clone>(
+    xml: &[u8],
+    config: ParserConfig,
+    allocator: A,
+) -> Result<Parsed<Element, A>, ParseError> {
+    parse_single_element(xml, config, allocator, LEGACY_DOCUMENT_NAMESPACE_BINDINGS).await
+}
+
+async fn parse_single_element<A: ChunkAllocator + Clone>(
+    xml: &[u8],
+    config: ParserConfig,
+    allocator: A,
+    namespace_limit: usize,
+) -> Result<Parsed<Element, A>, ParseError> {
     if xml.len() > config.max_stanza_bytes.get() {
         return Err(ParseError::SizeLimitExceeded {
             limit: config.max_stanza_bytes.get(),
         });
     }
-    let mut parser = XmppParser::single_element(xml, config, allocator);
+    let mut parser = XmppParser::single_element(xml, config, allocator, namespace_limit);
     let Some(StreamEvent::Element(element)) = parser.next_event().await? else {
         return Err(ParseError::UnexpectedEvent);
     };
@@ -254,14 +278,23 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
 
     /// Limits the namespace declarations in scope to `limit`, which cannot exceed [`STORED_NAMESPACE_BINDINGS`].
     #[must_use]
-    pub fn with_namespace_limit(mut self, limit: usize) -> Self {
-        self.max_namespace_bindings = limit.min(STORED_NAMESPACE_BINDINGS);
-        self.namespaces = namespace_resolver(self.max_namespace_bindings);
+    pub fn with_namespace_limit(self, limit: usize) -> Self {
+        self.with_binding_limit(limit.min(STORED_NAMESPACE_BINDINGS))
+    }
+
+    fn with_binding_limit(mut self, limit: usize) -> Self {
+        self.max_namespace_bindings = limit;
+        self.namespaces.set_max_namespace_bindings(limit);
         self
     }
 
-    fn single_element(reader: R, config: ParserConfig, allocator: A) -> Self {
-        let mut parser = Self::new(reader, config, allocator);
+    fn single_element(
+        reader: R,
+        config: ParserConfig,
+        allocator: A,
+        namespace_limit: usize,
+    ) -> Self {
+        let mut parser = Self::new(reader, config, allocator).with_binding_limit(namespace_limit);
         parser.phase = Phase::Open;
         parser.reader.get_mut().reset(config.max_stanza_bytes.get());
         parser

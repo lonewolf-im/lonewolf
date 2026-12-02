@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use crate::parser::{
-    INGRESS_NAMESPACE_BINDINGS, MAX_ATTRIBUTES_PER_ELEMENT, MAX_NAMESPACE_BINDINGS,
-    MAX_STREAM_HEADER_BYTES, ParseError, Parsed, ParserConfig, StreamEvent, XmppParser,
-    compio_reader, parse_element,
+    INGRESS_NAMESPACE_BINDINGS, LEGACY_DOCUMENT_NAMESPACE_BINDINGS, MAX_ATTRIBUTES_PER_ELEMENT,
+    MAX_NAMESPACE_BINDINGS, MAX_STREAM_HEADER_BYTES, ParseError, Parsed, ParserConfig, StreamEvent,
+    XmppParser, compio_reader, parse_element, parse_legacy_document,
 };
 use crate::stanza::{
     BuildError, CLIENT_NAMESPACE, COMPONENT_ACCEPT_NAMESPACE, Element, ElementRef,
@@ -4145,6 +4145,42 @@ fn verifying_shared_namespaces_costs_each_declaration_once() -> TestResult {
         }
         for (uri_length, _, compared) in &measured {
             assert_eq!(*compared, 2 * uri_length, "{measured:?}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn legacy_documents_parse_up_to_their_declaration_limit_and_new_ones_only_up_to_the_stream_limit()
+-> TestResult {
+    block_on(async {
+        let document = |count: usize| -> String {
+            let declarations: String = (0..count)
+                .map(|index| format!(" xmlns:p{index}='urn:test:declaration:{index}'"))
+                .collect();
+            format!("<vCard xmlns='vcard-temp'{declarations}><FN>name</FN></vCard>")
+        };
+        for (count, strict, stored) in [
+            (MAX_NAMESPACE_BINDINGS, true, true),
+            (MAX_NAMESPACE_BINDINGS + 1, false, true),
+            (100, false, true),
+            (LEGACY_DOCUMENT_NAMESPACE_BINDINGS, false, true),
+            (LEGACY_DOCUMENT_NAMESPACE_BINDINGS + 1, false, false),
+        ] {
+            let xml = document(count - 1);
+            let results = [
+                parse_element(xml.as_bytes(), config(xml.len())?, GlobalChunkAllocator).await,
+                parse_legacy_document(xml.as_bytes(), config(xml.len())?, GlobalChunkAllocator)
+                    .await,
+            ];
+            for (result, accepted) in results.into_iter().zip([strict, stored]) {
+                match result {
+                    Ok(_) => assert!(accepted, "{count}"),
+                    Err(error) => {
+                        assert!(!accepted && error.exceeds_namespace_limit(), "{count}");
+                    }
+                }
+            }
         }
         Ok(())
     })

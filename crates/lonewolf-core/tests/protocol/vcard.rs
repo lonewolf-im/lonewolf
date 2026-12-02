@@ -792,6 +792,39 @@ fn vcard_whole_stanza_and_parse_budget_close_the_stream_and_repeated_long_namesp
     alice.close()
 }
 
+fn declarations(count: usize) -> String {
+    (0..count)
+        .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
+        .collect()
+}
+
+#[test]
+fn vcard_stored_with_many_declarations_is_served_to_its_owner_and_new_writes_with_that_many_are_refused()
+-> TestResult {
+    let bytes = format!(
+        "<vCard xmlns='vcard-temp'{} xml:lang='' xml:space='default'><FN>Stored name</FN></vCard>",
+        declarations(100)
+    )
+    .into_bytes();
+    let suite = C2sSuite::with_extensions_and_setup("'disco','vcard'", |path| {
+        fixtures::seed(path, &[("alice@localhost", &bytes)])
+    })?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    let card = own_card(&mut alice, "desk")?;
+    assert_eq!(card.child(VCARD, "FN")?.text, "Stored name");
+    alice.send(&format!(
+        "<iq type='set' id='crowded'><vCard xmlns='vcard-temp'{}><FN>New name</FN></vCard></iq>",
+        declarations(100)
+    ))?;
+    alice.expect_stream_error("policy-violation")?;
+    let mut alice = suite.connect("alice", PASSWORD, "again")?;
+    assert_eq!(
+        own_card(&mut alice, "again")?.child(VCARD, "FN")?.text,
+        "Stored name"
+    );
+    alice.close()
+}
+
 #[test]
 fn vcard_corrupt_retained_records_produce_sanitized_payload_free_internal_errors() -> TestResult {
     let oversized = vec![b'x'; lonewolf_storage::vcard::MAX_VCARD_BYTES + 1];

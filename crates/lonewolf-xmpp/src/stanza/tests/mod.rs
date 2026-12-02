@@ -19,6 +19,7 @@ use crate::stanza::{
     STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza, StanzaErrorCondition, StanzaKind,
     StanzaNamespace, StanzaType, WriteError, XML_NAMESPACE,
 };
+use crate::test_support::declarations;
 use futures_util::io::AsyncWrite;
 use lonewolf_util::arena::{
     AllocationError, Arena, ArenaConfig, ArenaError, ArenaRead, Chunk, ChunkAllocator,
@@ -461,16 +462,12 @@ fn rescope_changes_content_namespaces_and_preserves_foreign_subtrees() -> TestRe
 
 #[test]
 fn rescope_shared_namespace_bindings_fit_the_source_arena_limit() -> TestResult {
-    use std::fmt::Write as _;
-
     let mut input = String::with_capacity(100_000);
     input.push_str(concat!(
         "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'>",
         "<message from='example.org' to='example.net'"
     ));
-    for index in 0..60 {
-        write!(input, " xmlns:n{index}='urn:test:{index}'")?;
-    }
+    input.push_str(&declarations(60));
     input.push('>');
     for _ in 0..1024 {
         input.push_str(concat!(

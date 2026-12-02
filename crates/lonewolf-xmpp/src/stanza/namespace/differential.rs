@@ -8,9 +8,10 @@ use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, GlobalChunkAllocator};
 
 use super::oracle;
 use crate::parser::{ParserConfig, StreamEvent, XmppParser};
-use crate::stanza::{ElementRef, NodeRef, Stanza, StanzaNamespace};
+use crate::stanza::{ElementRef, NodeRef, Stanza, StanzaErrorCondition, StanzaNamespace};
+use crate::test_support::Random;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 struct Profile {
     prefixes: Vec<String>,
@@ -64,25 +65,6 @@ const STANZA_NAMESPACES: [StanzaNamespace; 3] = [
     StanzaNamespace::Server,
     StanzaNamespace::ComponentAccept,
 ];
-
-struct Random(u64);
-
-impl Random {
-    fn next(&mut self) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0
-    }
-
-    fn below(&mut self, limit: usize) -> usize {
-        (self.next() % limit as u64) as usize
-    }
-
-    fn pick<'a, T: AsRef<str>>(&mut self, values: &'a [T]) -> &'a str {
-        values[self.below(values.len())].as_ref()
-    }
-}
 
 struct Scope(Vec<(String, String)>);
 
@@ -285,6 +267,40 @@ fn compare_elements(stanza: &Stanza, arena: &Arena, source: &str) -> TestResult 
     Ok(())
 }
 
+fn written(stanza: &Stanza, arena: &Arena, namespace: StanzaNamespace) -> TestResult<String> {
+    let mut xml = String::new();
+    stanza.resolve(arena)?.write_xml_as(namespace, &mut xml)?;
+    Ok(xml)
+}
+
+fn compare_copies(stanza: &Stanza, arena: &mut Arena, source: &str) -> TestResult {
+    let mut compacted = Arena::try_new(ArenaConfig::default())?;
+    let compact = stanza.resolve(arena)?.compact_in(&mut compacted)?;
+    let condition = StanzaErrorCondition::ServiceUnavailable;
+    let mut copied = Arena::try_new(ArenaConfig::default())?;
+    let copied_reply = stanza
+        .resolve(arena)?
+        .error_reply_copied_in(&mut copied, condition, None, condition.default_text())?
+        .build()?;
+    let in_place_reply = stanza
+        .error_reply_described_in(arena, condition, None, condition.default_text())?
+        .build()?;
+    for namespace in STANZA_NAMESPACES {
+        let expected = written(stanza, arena, namespace)?;
+        assert_eq!(
+            written(&compact, &compacted, namespace)?,
+            expected,
+            "{source}"
+        );
+        assert_eq!(
+            written(&copied_reply, &copied, namespace)?,
+            written(&in_place_reply, arena, namespace)?,
+            "{source}"
+        );
+    }
+    Ok(())
+}
+
 fn compare_random_trees(profile: &Profile, seed: u64, rounds: usize, minimum: usize) -> TestResult {
     let mut random = Random(seed);
     let mut parsed = 0;
@@ -305,12 +321,14 @@ fn compare_random_trees(profile: &Profile, seed: u64, rounds: usize, minimum: us
         };
         parsed += 1;
         compare_elements(&stanza, &arena, &xml)?;
+        compare_copies(&stanza, &mut arena, &xml)?;
         for namespace in STANZA_NAMESPACES {
             compare_stanza(&stanza, &arena, namespace, &xml)?;
             if let Ok(derived) = stanza.rescope_derive_in(namespace, &mut arena) {
                 rescoped += 1;
                 compare_stanza(&derived, &arena, namespace, &xml)?;
                 compare_elements(&derived, &arena, &xml)?;
+                compare_copies(&derived, &mut arena, &xml)?;
             }
         }
     }

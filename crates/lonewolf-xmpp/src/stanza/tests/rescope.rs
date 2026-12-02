@@ -1134,16 +1134,12 @@ fn derive_in_place_needs_no_new_chunk() -> TestResult {
 
 #[test]
 fn derive_in_place_fits_the_source_arena_limit() -> TestResult {
-    use std::fmt::Write as _;
-
     let mut input = String::with_capacity(100_000);
     input.push_str(concat!(
         "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'>",
         "<message from='example.org' to='example.net'"
     ));
-    for index in 0..50 {
-        write!(input, " xmlns:n{index}='urn:test:{index}'")?;
-    }
+    input.push_str(&declarations(50));
     input.push('>');
     for _ in 0..1024 {
         input.push_str(concat!(

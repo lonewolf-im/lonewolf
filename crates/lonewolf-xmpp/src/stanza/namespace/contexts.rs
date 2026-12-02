@@ -4,6 +4,7 @@ use lonewolf_util::arena::{Arena, ArenaConfig};
 
 use super::*;
 use crate::stanza::{CLIENT_NAMESPACE, COMPONENT_ACCEPT_NAMESPACE, SERVER_NAMESPACE};
+use crate::test_support::Random;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -18,17 +19,6 @@ const URIS: [&str; 8] = [
     "",
     "urn:long:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 ];
-
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, limit: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % limit as u64) as usize
-    }
-}
 
 struct Node {
     context: NamespaceContext,

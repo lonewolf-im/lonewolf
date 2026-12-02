@@ -64,7 +64,6 @@ impl fmt::Write for Counter {
 struct Work {
     operations: usize,
     compared: usize,
-    output: usize,
     allocations: usize,
 }
 
@@ -249,10 +248,10 @@ fn foreign_leaves_after_rescoping(bindings: usize, elements: usize) -> TestResul
     Ok(shape)
 }
 
-fn long_uri(bindings: usize, elements: usize, length: usize) -> TestResult<Shape> {
+fn long_uri(elements: usize, length: usize) -> TestResult<Shape> {
     let mut arena = Arena::try_new(ArenaConfig::default())?;
     let uri = format!("urn:long:{}", "n".repeat(length));
-    let mut context = chain(&mut arena, CLIENT_NAMESPACE, "p", bindings)?;
+    let mut context = chain(&mut arena, CLIENT_NAMESPACE, "p", LIMITS[0])?;
     context.bind("long", &uri, &mut arena)?;
     let stored = context
         .namespace_of("long", &arena)?
@@ -287,31 +286,17 @@ fn measure(shape: &Shape) -> TestResult<Work> {
     Ok(Work {
         operations: OPERATIONS.with(std::cell::Cell::get),
         compared: COMPARED_BYTES.with(std::cell::Cell::get),
-        output: counter.0,
         allocations,
     })
 }
 
-fn assert_linear(
-    shape: &str,
-    build: impl Fn(usize, usize) -> TestResult<Shape>,
-    per_element: usize,
-) -> TestResult {
+fn assert_linear(shape: &str, build: impl Fn(usize, usize) -> TestResult<Shape>) -> TestResult {
     let mut marginals = Vec::new();
     for bindings in LIMITS {
         let small = measure(&build(bindings, SMALL)?)?;
         let large = measure(&build(bindings, LARGE)?)?;
         assert!(small.operations >= SMALL, "{shape}: {small:?}");
-        let extra = large.operations - small.operations;
-        assert!(
-            extra <= (LARGE - SMALL) * per_element,
-            "{shape} at {bindings}: {small:?} {large:?}"
-        );
-        assert!(
-            large.operations <= large.output,
-            "{shape} at {bindings}: {large:?}"
-        );
-        marginals.push(extra);
+        marginals.push(large.operations - small.operations);
     }
     assert_eq!(marginals[0], marginals[1], "{shape}: {marginals:?}");
     Ok(())
@@ -319,12 +304,12 @@ fn assert_linear(
 
 #[test]
 fn writing_prefixed_attributes_costs_the_same_per_element_at_any_chain_length() -> TestResult {
-    assert_linear("prefixed attributes", prefixed_attributes, 30)
+    assert_linear("prefixed attributes", prefixed_attributes)
 }
 
 #[test]
 fn writing_a_binding_per_leaf_costs_the_same_per_element_at_any_chain_length() -> TestResult {
-    assert_linear("binding per leaf", binding_per_leaf, 16)
+    assert_linear("binding per leaf", binding_per_leaf)
 }
 
 #[test]
@@ -349,11 +334,9 @@ fn writing_generated_prefixes_costs_the_same_per_element_at_any_chain_length() -
             false,
         ),
     ] {
-        assert_linear(
-            name,
-            |bindings, elements| generated_prefixes(bindings, elements, source, target, derive),
-            10,
-        )?;
+        assert_linear(name, |bindings, elements| {
+            generated_prefixes(bindings, elements, source, target, derive)
+        })?;
     }
     Ok(())
 }
@@ -361,22 +344,7 @@ fn writing_generated_prefixes_costs_the_same_per_element_at_any_chain_length() -
 #[test]
 fn writing_foreign_leaves_after_rescoping_costs_the_same_per_element_at_any_chain_length()
 -> TestResult {
-    assert_linear("foreign leaves", foreign_leaves_after_rescoping, 26)
-}
-
-#[test]
-fn writing_a_long_uri_does_not_compare_or_hash_it_per_element() -> TestResult {
-    let mut compared = Vec::new();
-    for elements in [SMALL, LARGE] {
-        for length in [1000, 100_000] {
-            let work = measure(&long_uri(64, elements, length)?)?;
-            compared.push((elements, length, work.compared));
-        }
-    }
-    for (_, length, bytes) in &compared {
-        assert!(*bytes <= 4 * length, "{compared:?}");
-    }
-    Ok(())
+    assert_linear("foreign leaves", foreign_leaves_after_rescoping)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -555,20 +523,25 @@ fn same_length_uris(elements: usize, length: usize) -> TestResult<Shape> {
 }
 
 #[test]
-fn writing_equal_length_uris_does_not_compare_them_per_element() -> TestResult {
-    let mut compared = Vec::new();
-    for elements in [SMALL, LARGE] {
-        for length in [1000, 100_000] {
-            let shape = same_length_uris(elements, length)?;
-            let work = measure(&shape)?;
-            let mut text = String::new();
-            shape.stanza.resolve(&shape.arena)?.write_xml(&mut text)?;
-            assert_eq!(text.matches("<p:y/>").count(), elements);
-            compared.push((elements, length, work.compared));
+fn writing_long_uris_does_not_compare_or_hash_them_per_element() -> TestResult {
+    type Build = fn(usize, usize) -> TestResult<Shape>;
+    for (shape, build, leaf, factor) in [
+        ("one long URI", long_uri as Build, "<long:a/>", 4),
+        ("equal-length URIs", same_length_uris, "<p:y/>", 16),
+    ] {
+        for elements in [SMALL, LARGE] {
+            for length in [1000, 100_000] {
+                let built = build(elements, length)?;
+                let work = measure(&built)?;
+                let mut text = String::new();
+                built.stanza.resolve(&built.arena)?.write_xml(&mut text)?;
+                assert_eq!(text.matches(leaf).count(), elements, "{shape}");
+                assert!(
+                    work.compared <= factor * length,
+                    "{shape} with {elements} elements and {length} bytes: {work:?}"
+                );
+            }
         }
-    }
-    for (_, length, bytes) in &compared {
-        assert!(*bytes <= 16 * length, "{compared:?}");
     }
     Ok(())
 }

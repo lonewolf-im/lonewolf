@@ -9,3 +9,5 @@ pub mod jid;
 pub mod parser;
 pub mod stanza;
 pub mod stream;
+#[cfg(test)]
+mod test_support;

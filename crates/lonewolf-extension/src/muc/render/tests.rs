@@ -1036,6 +1036,6 @@ fn each_rendered_stanza_answers_in_full_for_its_own_arena() {
     );
     assert_eq!(reflected.len(), 3);
     for stanza in &reflected {
-        assert_eq!(stanza.retained_share(), stanza.retained_bytes());
+        assert_eq!(stanza.retained_share(), stanza.reserved_bytes());
     }
 }

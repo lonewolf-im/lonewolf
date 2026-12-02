@@ -5,6 +5,7 @@ use lonewolf_util::arena::{ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::{ParserConfig, XmppParser};
 
 use super::super::*;
+use crate::retention_fixtures::serialized_len;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const HEADER: &str = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client' version='1.0'>";
@@ -100,7 +101,7 @@ fn stanzas_in_one_pair_arena_each_answer_for_the_whole_arena() -> TestResult {
     }
     let second = stanzas.remove(1);
     let (first, second) = RoutedStanza::from_parts_pair(stanzas.remove(0), second, arena);
-    let reserved = first.retained_bytes();
+    let reserved = first.reserved_bytes();
     assert_eq!(retained_charge(&first), reserved / 4);
     assert_eq!(retained_charge(&second), reserved / 4);
     Ok(())
@@ -122,7 +123,7 @@ fn compaction_examines_a_stanza_once() -> TestResult {
             let before = allocator.allocations();
             let second = compact(first.clone());
             assert_eq!(allocator.allocations(), before);
-            assert_eq!(second.retained_bytes(), first.retained_bytes());
+            assert_eq!(second.reserved_bytes(), first.reserved_bytes());
             assert!(second.is_settled());
         }
         let estimate = retention_fixtures::dense_elements(allocator)

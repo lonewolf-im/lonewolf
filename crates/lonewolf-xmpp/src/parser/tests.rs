@@ -4072,7 +4072,7 @@ fn copies_of_routed_stanzas_stay_within_their_storage_budget() -> TestResult {
             open(&mut parser).await?;
             let (stanza, arena) = stanza(&mut parser).await?.into_parts();
             let routed = RoutedStanza::from_parts(stanza, arena);
-            let reserved = routed.retained_bytes();
+            let reserved = routed.reserved_bytes();
             let estimate = routed.resolve()?.compact_estimate(usize::MAX - 1)?;
             let copy = routed.copied_within(reserved / 4 * 3).ok();
             if let Some(copy) = &copy {
@@ -4080,9 +4080,9 @@ fn copies_of_routed_stanzas_stay_within_their_storage_budget() -> TestResult {
                 routed.resolve()?.write_xml(&mut original)?;
                 copy.resolve()?.write_xml(&mut copied)?;
                 assert_eq!(copied, original);
-                assert!(copy.retained_bytes() <= reserved / 4 * 3);
+                assert!(copy.reserved_bytes() <= reserved / 4 * 3);
             }
-            outcomes.push((reserved, estimate, copy.map(|copy| copy.retained_bytes())));
+            outcomes.push((reserved, estimate, copy.map(|copy| copy.reserved_bytes())));
         }
         assert!(outcomes[0].2.is_some(), "{outcomes:?}");
         assert!(outcomes[0].1 <= outcomes[0].0 / 4, "{outcomes:?}");

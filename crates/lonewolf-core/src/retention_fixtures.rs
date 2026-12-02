@@ -5,11 +5,28 @@ use std::num::NonZeroUsize;
 
 use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator};
 use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
-use lonewolf_xmpp::stanza::{RoutedStanza, Stanza};
+use lonewolf_xmpp::stanza::{RoutedStanza, Stanza, StanzaNamespace};
 
 use crate::stages::ingress::delay::discard_forged;
 
 type TestResult<T> = Result<T, Box<dyn Error>>;
+
+/// Counts the bytes a stream in `namespace` writes, reporting `limit + 1` for a longer stanza.
+pub(crate) fn serialized_len<A: ChunkAllocator>(
+    stanza: &RoutedStanza<A>,
+    namespace: StanzaNamespace,
+    limit: usize,
+) -> Option<usize> {
+    stanza.resolve().ok()?.written_len_as(namespace, limit).ok()
+}
+
+pub(crate) fn charged_len<A: ChunkAllocator>(
+    stanza: &RoutedStanza<A>,
+    namespace: StanzaNamespace,
+    limit: usize,
+) -> Option<usize> {
+    crate::xml_stream::charged_extent(stanza, namespace, limit).map(|(len, _)| len)
+}
 
 pub(crate) async fn parse<A: ChunkAllocator + Clone>(
     xml: &str,

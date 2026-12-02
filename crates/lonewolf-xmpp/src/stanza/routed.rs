@@ -119,16 +119,11 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
         self.settled
     }
 
-    /// Returns the storage that this stanza's arena reserves.
-    pub fn retained_bytes(&self) -> usize {
-        self.reserved_bytes()
-    }
-
-    /// Returns the part of [`Self::retained_bytes`] that this stanza answers for.
+    /// Returns the part of [`Self::reserved_bytes`] that this stanza answers for.
     ///
     /// Stanzas built together in one arena split its storage evenly.
     pub fn retained_share(&self) -> usize {
-        self.retained_bytes() / self.sharers
+        self.reserved_bytes() / self.sharers
     }
 }
 
@@ -272,20 +267,20 @@ mod tests {
         }
         let (mut single, arena) = stanzas(1)?;
         let single = RoutedStanza::from_parts(single.remove(0), arena);
-        assert_eq!(single.retained_share(), single.retained_bytes());
+        assert_eq!(single.retained_share(), single.reserved_bytes());
         let (mut pair, arena) = stanzas(2)?;
         let second = pair.remove(1);
         let (first, second) = RoutedStanza::from_parts_pair(pair.remove(0), second, arena);
-        assert_eq!(first.retained_share(), first.retained_bytes());
+        assert_eq!(first.retained_share(), first.reserved_bytes());
         assert_eq!(first.retained_share(), second.retained_share());
         let (batch, arena) = stanzas(3)?;
         let batch = RoutedStanza::from_parts_shared(batch, arena);
         for stanza in &batch {
-            assert_eq!(stanza.retained_share(), stanza.retained_bytes() / 3);
+            assert_eq!(stanza.retained_share(), stanza.reserved_bytes() / 3);
         }
         let (copies, arena) = stanzas(3)?;
         for stanza in RoutedStanza::from_parts_independent(copies, arena) {
-            assert_eq!(stanza.retained_share(), stanza.retained_bytes());
+            assert_eq!(stanza.retained_share(), stanza.reserved_bytes());
         }
         Ok(())
     }

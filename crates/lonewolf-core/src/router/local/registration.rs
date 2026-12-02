@@ -208,13 +208,10 @@ pub(crate) struct StoredRelease<A: ChunkAllocator> {
     pub(crate) sequence: OfflineSequence,
 }
 
-/// Bounds the charged bytes of stanzas queued for one resource; state-bearing entries may use twice this.
-///
-/// A charge is a quarter of the memory kept, so a resource holds at most about 32 MiB of queued
-/// stanzas, plus 16 MiB for a replay in progress.
+/// Bounds the charged bytes of stanzas queued for one resource.
 const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The bound for state-bearing entries, which may exceed the usual one.
+/// Bounds state-bearing entries, which may exceed the usual bound because refusing one retires the resource.
 const RESOURCE_HARD_BYTES: usize = 2 * RESOURCE_QUEUE_BYTES;
 
 #[derive(Default)]

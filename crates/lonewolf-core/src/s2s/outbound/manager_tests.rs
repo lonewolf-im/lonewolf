@@ -21,10 +21,11 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use super::*;
 use crate::config::{Config, S2sRouteEndpoint};
 use crate::retention_fixtures;
+use crate::retention_fixtures::{charged_len, serialized_len};
 use crate::router::{Router, RouterError, local::LocalRouter};
 use crate::s2s::stream::response_header_xml;
 use crate::test_allocator::ReservedBytes;
-use crate::xml_stream::{charged_len, retained_charge, serialized_len};
+use crate::xml_stream::retained_charge;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Manager = RemoteRouter<GlobalChunkAllocator>;
@@ -129,7 +130,7 @@ fn queued_sparse_stanzas_are_copied_and_charge_the_larger_of_written_length_and_
         ] {
             let written =
                 serialized_len(&sparse, StanzaNamespace::Server, usize::MAX).ok_or("length")?;
-            assert!(sparse.retained_bytes() > 16 * written);
+            assert!(sparse.reserved_bytes() > 16 * written);
             let manager = manager(S2sLimits::default())?;
             let task = manager
                 .admit("localhost", "remote.test", sparse.clone())
@@ -137,7 +138,7 @@ fn queued_sparse_stanzas_are_copied_and_charge_the_larger_of_written_length_and_
                 .ok_or("launch")?;
             let charged = task.queue.counters.bytes.load(Ordering::Relaxed);
             let queued = task.queue.receiver.recv().await?.into_stanza();
-            assert!(queued.retained_bytes() <= sparse.retained_bytes() / 4);
+            assert!(queued.reserved_bytes() <= sparse.reserved_bytes() / 4);
             assert_eq!(charged, written.max(retained_charge(&queued)));
             let (mut before, mut after) = (String::new(), String::new());
             sparse.resolve()?.write_xml(&mut before)?;
@@ -165,7 +166,7 @@ fn tight_stanzas_are_queued_without_copying() -> TestResult {
             .ok_or("launch")?;
         assert_eq!(allocator.allocations(), before);
         let queued = task.queue.receiver.recv().await?.into_stanza();
-        assert_eq!(queued.retained_bytes(), tight.retained_bytes());
+        assert_eq!(queued.reserved_bytes(), tight.reserved_bytes());
         Ok(())
     })
 }
@@ -177,7 +178,7 @@ fn dense_stanzas_are_not_copied_and_an_empty_queue_takes_a_stanza_that_fits() ->
         let dense = retention_fixtures::dense_elements(allocator.clone()).await?;
         let written =
             serialized_len(&dense, StanzaNamespace::Server, usize::MAX).ok_or("length")?;
-        assert!(dense.retained_bytes() > 8 * written);
+        assert!(dense.reserved_bytes() > 8 * written);
         let manager = manager_with_allocator(S2sLimits::default(), allocator.clone())?;
         let before = allocator.allocations();
         let task = manager

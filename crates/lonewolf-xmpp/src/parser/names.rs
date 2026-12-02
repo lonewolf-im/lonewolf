@@ -177,10 +177,7 @@ pub(super) fn frame<A: ChunkAllocator>(
                     PrefixDeclaration::Named(prefix) => prefix,
                 };
                 let value = normalized(&attribute)?;
-                let declared = match declared_namespace(resolver, prefix) {
-                    Some(declared) if declared != value => declared,
-                    _ => &value,
-                };
+                let declared = declared_namespace(resolver, prefix).unwrap_or(&value);
                 if stored >= limit {
                     return Err(
                         quick_xml::Error::from(NamespaceError::TooManyBindings(limit)).into(),

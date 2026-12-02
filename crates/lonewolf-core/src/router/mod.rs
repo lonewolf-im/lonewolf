@@ -490,7 +490,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         stanza: RoutedStanza<A>,
     ) -> Result<(), RouterError> {
         let condition = match self.route_remote(stanza.clone()) {
-            Err(RouterError::Busy | RouterError::ResourceLimit | RouterError::NamespaceLimit) => {
+            Err(RouterError::Busy | RouterError::NamespaceLimit) => {
                 StanzaErrorCondition::ResourceConstraint
             }
             Err(RouterError::RemoteNotFound) => StanzaErrorCondition::RemoteServerNotFound,

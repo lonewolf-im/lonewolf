@@ -257,7 +257,6 @@
 # incoming_xml_per_connection = { bytes_per_second = 262_144, burst_bytes = 1_048_576 }
 
 # [limits.c2s.profiles.internal]
-# Internal clients follow the same stanza memory rule as the default profile.
 # max_stanza_bytes = 1_048_576
 
 # [limits.s2s]
@@ -302,8 +301,7 @@
 # max_queued_stanzas_per_link = 512
 
 # Limit queued bytes per link; a full queue rejects new stanzas with resource-constraint.
-# Each queued stanza counts the larger of its written length and a quarter of the memory it keeps,
-# about 1 KiB for a small stanza. An empty queue accepts any stanza that fits the limit.
+# Queued stanzas count the memory they keep as well as their length, about 1 KiB for a small stanza.
 # max_queued_bytes_per_link = 4_194_304
 
 # Close idle links after this many seconds without traffic and announce the interval to peers.
@@ -344,8 +342,7 @@
 # max_queued_stanzas = 4_096
 
 # Increase the byte allowance per connection when queued stanzas reach it.
-# Each queued stanza counts the larger of its written length and a quarter of the memory it keeps,
-# about 1 KiB for a small stanza. An empty queue accepts any stanza that fits the limit.
+# Queued stanzas count the memory they keep as well as their length, about 1 KiB for a small stanza.
 # max_queued_bytes = 16_777_216
 
 # Allow more seconds without write progress for components on slower networks.

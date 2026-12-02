@@ -27,11 +27,11 @@ use super::{DeliveryOutcome, MissingRecipientPolicy, deliver};
 use crate::config::Config;
 use crate::delivery::{WorkGroup, WorkHandle};
 use crate::hosts::Hosts;
+use crate::retention_fixtures::charged_len;
 use crate::router::local::LocalRouter;
 use crate::router::metrics::MessageOutcome as MetricOutcome;
 use crate::router::{RoutedStanza, Router, RouterHandle, ServiceRoute};
 use crate::stages::Stage;
-use crate::xml_stream::charged_len;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 

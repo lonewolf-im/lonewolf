@@ -381,7 +381,7 @@ impl<A: ChunkAllocator + Clone> AvailabilityRequest<A> {
             None => (RoutedStanza::from_parts(stamped, arena), None),
         };
         let mut routed = compact(routed);
-        if over_element_limit || routed.retained_bytes() > MAX_PRESENCE_BYTES {
+        if over_element_limit || routed.reserved_bytes() > MAX_PRESENCE_BYTES {
             if available {
                 drop(ticket);
                 return Ok(Preparation::TooLarge(routed));

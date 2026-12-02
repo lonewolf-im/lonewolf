@@ -771,7 +771,7 @@ fn sparse_stanzas_are_copied_before_mailbox_delivery() -> TestResult {
         ] {
             handle.route_full(sparse.clone()).await?;
             let queued = receive_routed(&desk).await?;
-            assert!(queued.retained_bytes() <= sparse.retained_bytes() / 4);
+            assert!(queued.reserved_bytes() <= sparse.reserved_bytes() / 4);
             let (mut before, mut after) = (String::new(), String::new());
             sparse.resolve()?.write_xml(&mut before)?;
             queued.resolve()?.write_xml(&mut after)?;
@@ -804,7 +804,7 @@ fn tight_stanzas_are_delivered_to_mailboxes_without_copying() -> TestResult {
         handle.route_full(tight.clone()).await?;
         assert_eq!(allocator.allocations(), before);
         let queued = receive_routed(&desk).await?;
-        assert_eq!(queued.retained_bytes(), tight.retained_bytes());
+        assert_eq!(queued.reserved_bytes(), tight.reserved_bytes());
         drop(desk);
         router.shutdown().await?;
         Ok(())
@@ -864,7 +864,7 @@ fn stored_session_presence_is_copied_into_a_right_sized_arena() -> TestResult {
             .await?;
         let stored = handle.local.withdrawal_snapshot(&owner).await?;
         assert_eq!(stored.len(), 1);
-        assert!(stored[0].retained_bytes() <= sparse.retained_bytes() / 4);
+        assert!(stored[0].reserved_bytes() <= sparse.reserved_bytes() / 4);
         let (mut before, mut after) = (String::new(), String::new());
         sparse.resolve()?.write_xml(&mut before)?;
         stored[0].resolve()?.write_xml(&mut after)?;

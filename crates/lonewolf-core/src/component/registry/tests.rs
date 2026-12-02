@@ -15,7 +15,8 @@ use lonewolf_xmpp::stanza::{MessageType, Stanza, StanzaNamespace, StanzaType};
 
 use super::*;
 use crate::retention_fixtures;
-use crate::xml_stream::{charged_len, retained_charge};
+use crate::retention_fixtures::charged_len;
+use crate::xml_stream::retained_charge;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Registry = ComponentRegistry<GlobalChunkAllocator>;
@@ -213,7 +214,7 @@ fn queued_sparse_stanzas_are_copied_and_charge_the_larger_of_written_length_and_
                 .resolve()?
                 .write_xml_async_as(StanzaNamespace::ComponentAccept, &mut written)
                 .await?;
-            assert!(sparse.retained_bytes() > 16 * written.len());
+            assert!(sparse.reserved_bytes() > 16 * written.len());
             let registry = registry(ComponentBalancing::Source, 1, 4, 65536)?;
             let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
             registry
@@ -221,7 +222,7 @@ fn queued_sparse_stanzas_are_copied_and_charge_the_larger_of_written_length_and_
                 .map_err(|_| "enqueue")?;
             let charged = registry.inner.snapshot().bytes;
             let queued = link.next().await.ok_or("stanza")?;
-            assert!(queued.retained_bytes() <= sparse.retained_bytes() / 4);
+            assert!(queued.reserved_bytes() <= sparse.reserved_bytes() / 4);
             assert_eq!(charged, written.len().max(retained_charge(&queued)) as u64);
             let (mut before, mut after) = (String::new(), String::new());
             sparse.resolve()?.write_xml(&mut before)?;
@@ -242,7 +243,7 @@ fn tight_stanzas_are_queued_without_copying() -> TestResult {
             .enqueue("muc.localhost", tight.clone())
             .map_err(|_| "enqueue")?;
         let queued = link.next().await.ok_or("stanza")?;
-        assert_eq!(queued.retained_bytes(), tight.retained_bytes());
+        assert_eq!(queued.reserved_bytes(), tight.reserved_bytes());
         Ok(())
     })
 }

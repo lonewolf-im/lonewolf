@@ -53,7 +53,7 @@ fn assert_copies(copies: &[Message], inner: &str, role: MessageRole, kind: &str)
     assert_eq!(copies.len(), 2);
     for (copy, resource) in copies.iter().zip(["phone", "tablet"]) {
         assert_eq!(serialize(copy)?, expected(inner, role, resource, kind));
-        assert_eq!(copy.retained_share(), copy.retained_bytes());
+        assert_eq!(copy.retained_share(), copy.reserved_bytes());
     }
     let first = copies[0]
         .resolve()?

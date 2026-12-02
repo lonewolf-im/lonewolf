@@ -149,6 +149,26 @@ pub(crate) fn stanza_in(
     lang: Option<&str>,
     children: &[El],
 ) -> RoutedStanza<G> {
+    stanza_scoped(
+        stanza_type,
+        StanzaNamespace::Client,
+        from,
+        to,
+        id,
+        lang,
+        children,
+    )
+}
+
+pub(crate) fn stanza_scoped(
+    stanza_type: StanzaType,
+    namespace: StanzaNamespace,
+    from: &str,
+    to: &str,
+    id: Option<&str>,
+    lang: Option<&str>,
+    children: &[El],
+) -> RoutedStanza<G> {
     let mut arena: Arena<G> = Arena::try_new(ArenaConfig {
         max_reserved_bytes: (64 << 20).try_into().unwrap(),
         ..ArenaConfig::default()
@@ -160,7 +180,7 @@ pub(crate) fn stanza_in(
         .iter()
         .map(|child| child.build(&mut arena))
         .collect::<Vec<_>>();
-    let mut builder = Stanza::builder_in(stanza_type, StanzaNamespace::Client, &mut arena)
+    let mut builder = Stanza::builder_in(stanza_type, namespace, &mut arena)
         .id(id)
         .unwrap()
         .lang(lang)

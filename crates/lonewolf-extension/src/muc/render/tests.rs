@@ -2,12 +2,12 @@
 
 use std::sync::Arc;
 
-use lonewolf_xmpp::stanza::{MessageType, StanzaType};
+use lonewolf_xmpp::stanza::{MessageType, StanzaNamespace, StanzaType};
 
 use super::*;
 use crate::muc::Limits;
 use crate::muc::room::{Command, CommandKind, InfoTarget, OwnerRequest, Room, VisitNumbers};
-use crate::muc::tests::support::{Out, drain, el, stanza};
+use crate::muc::tests::support::{Out, drain, el, stanza, stanza_scoped};
 use crate::service::tests::RecordingFanOut;
 
 type G = lonewolf_util::arena::GlobalChunkAllocator;
@@ -841,6 +841,50 @@ fn a_message_with_tens_of_thousands_of_children_reflects_correctly_to_every_reci
             format!(
                 "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{}\" id=\"m1\" type=\"groupchat\"><body>Harpier cries</body><active xmlns=\"http://jabber.org/protocol/chatstates\"/></message>",
                 occupant("alice"),
+                out.to
+            )
+        );
+    }
+}
+
+#[test]
+fn claims_are_stripped_from_a_server_namespace_message_too() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(0, BOB, "bob");
+    let remote = "heath@remote.example/laptop";
+    rig.join(0, remote, "heath");
+    let message = stanza_scoped(
+        StanzaType::Message(MessageType::Groupchat),
+        StanzaNamespace::Server,
+        remote,
+        ROOM,
+        Some("m1"),
+        None,
+        &[
+            el("body", "jabber:server").text("Harpier cries"),
+            el("x", "http://jabber.org/protocol/muc#user"),
+            el("delay", "urn:xmpp:delay").attr("from", ROOM),
+            el("stanza-id", "urn:xmpp:sid:0").attr("by", "Conference.LOCALHOST"),
+            el("delay", "urn:xmpp:delay").attr("from", "other.example"),
+            el("active", "http://jabber.org/protocol/chatstates"),
+        ],
+    );
+    let out = rig.run(
+        0,
+        Some(request(remote, None, RequestKind::Message)),
+        CommandKind::Groupchat {
+            real: remote.into(),
+            message,
+        },
+    );
+    assert_eq!(out.len(), 3);
+    for out in out {
+        assert_eq!(
+            out.xml,
+            format!(
+                "<message xmlns=\"jabber:client\" from=\"{ROOM}/heath\" to=\"{}\" id=\"m1\" type=\"groupchat\"><body>Harpier cries</body><delay xmlns=\"urn:xmpp:delay\" from=\"other.example\"/><active xmlns=\"http://jabber.org/protocol/chatstates\"/></message>",
                 out.to
             )
         );

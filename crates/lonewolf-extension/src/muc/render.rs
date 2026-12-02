@@ -619,7 +619,7 @@ struct Broadcast<A: ChunkAllocator> {
     member: usize,
     leaver_pending: bool,
     retained: Option<Retained>,
-    claims: Option<Vec<usize>>,
+    claims: Option<Result<Vec<usize>, DeliveryError>>,
 }
 
 impl<A: ChunkAllocator> Broadcast<A> {
@@ -738,10 +738,11 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
             Cast::Message { nick, message } => {
-                if self.claims.is_none() {
-                    self.claims = Some(room_claims(message, &self.env)?);
-                }
-                let claims = self.claims.as_deref().unwrap_or_default();
+                let claims = self
+                    .claims
+                    .get_or_insert_with(|| room_claims(message, &self.env))
+                    .as_deref()
+                    .map_err(|_| DeliveryError)?;
                 let from = self.env.occupant(nick, arena)?;
                 reflect(message, claims, from, to, arena)
             }

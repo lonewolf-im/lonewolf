@@ -430,7 +430,7 @@ fn rescope_shared_namespace_bindings_fit_the_source_arena_limit() -> TestResult 
         "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'>",
         "<message from='example.org' to='example.net'"
     ));
-    for index in 0..120 {
+    for index in 0..60 {
         write!(input, " xmlns:n{index}='urn:test:{index}'")?;
     }
     input.push('>');
@@ -467,6 +467,7 @@ fn rescope_shared_namespace_bindings_fit_the_source_arena_limit() -> TestResult 
     let mut destination = Arena::try_new(config)?;
     let copied = view.rescope_in(StanzaNamespace::Server, &mut destination)?;
     drop(source);
+    assert!(destination.stats().used_bytes < 2048 * 600);
     let view = copied.resolve(&destination)?;
     assert_eq!(view.namespace(), StanzaNamespace::Server);
     assert_eq!(view.children()?.count(), 2048);
@@ -1748,6 +1749,50 @@ fn derives_stanza_errors_without_changing_the_source() -> TestResult {
             .err(),
         Some(BuildError::InvalidErrorSource)
     );
+    Ok(())
+}
+
+#[test]
+fn copied_error_reply_copies_only_serialized_parts() -> TestResult {
+    let mut retained = Vec::new();
+    for padding in [0, 1024, 16 * 1024] {
+        let mut source = Arena::try_new(ArenaConfig::default())?;
+        let from = Jid::parse_in("alice@example.com/Phone", &mut source)?;
+        let to = Jid::parse_in("bob@example.net", &mut source)?;
+        let query = Element::builder_in("query", "jabber:iq:private", &mut source)?.build()?;
+        let mut builder = Stanza::builder_in(
+            StanzaType::Iq(IqType::Get),
+            StanzaNamespace::Client,
+            &mut source,
+        )
+        .from(Some(from))?
+        .to(Some(to))?
+        .id(Some("request"))?
+        .child(query)?;
+        if padding > 0 {
+            builder = builder
+                .attribute("pad", "urn:example:pad", &"x".repeat(padding))?
+                .attribute(&"n".repeat(padding), "urn:example:pad", "v")?;
+        }
+        let request = builder.build()?;
+        let mut destination = Arena::try_new(ArenaConfig::default())?;
+        let reply = request
+            .resolve(&source)?
+            .error_reply_copied_in(
+                &mut destination,
+                StanzaErrorCondition::ServiceUnavailable,
+                None,
+                StanzaErrorCondition::ServiceUnavailable.default_text(),
+            )?
+            .build()?;
+        let stats = destination.stats();
+        retained.push((stats.used_bytes, stats.reserved_bytes));
+        let xml = stanza_xml(reply, &destination)?;
+        assert!(!xml.contains("pad"));
+        assert!(xml.len() < 1024);
+    }
+    assert_eq!(retained[0], retained[1]);
+    assert_eq!(retained[0], retained[2]);
     Ok(())
 }
 

@@ -1,14 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::{Arena, ChunkAllocator, HandleError, SharedArena};
+use std::fmt;
+use std::num::NonZeroUsize;
 
-use super::{Stanza, StanzaRef};
+use lonewolf_util::arena::{Arena, ArenaError, ChunkAllocator, HandleError, SharedArena};
+
+use super::{BuildError, Stanza, StanzaRef};
 use crate::parser::Parsed;
 
 /// Retains a parsed stanza and its immutable arena across workers.
 pub struct RoutedStanza<A: ChunkAllocator> {
     stanza: Stanza,
     arena: SharedArena<A>,
+    sharers: NonZeroUsize,
+    settled: bool,
 }
 
 impl<A: ChunkAllocator> RoutedStanza<A> {
@@ -21,39 +26,69 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
         Self {
             stanza,
             arena: arena.freeze(),
+            sharers: NonZeroUsize::MIN,
+            settled: false,
         }
     }
 
-    /// Freezes one arena shared by both stanzas.
+    /// Freezes one arena shared by both stanzas, which may go to different queues.
+    ///
+    /// Each stanza answers for the whole arena.
     pub fn from_parts_pair(first: Stanza, second: Stanza, arena: Arena<A>) -> (Self, Self) {
         let arena = arena.freeze();
         (
             Self {
                 stanza: first,
                 arena: arena.clone(),
+                sharers: NonZeroUsize::MIN,
+                settled: false,
             },
             Self {
                 stanza: second,
                 arena,
+                sharers: NonZeroUsize::MIN,
+                settled: false,
             },
         )
     }
 
-    /// Freezes one arena shared by every stanza.
+    /// Freezes one arena shared by stanzas that all go to one queue.
+    ///
+    /// Each stanza answers for an equal part of the arena.
     pub fn from_parts_shared(stanzas: Vec<Stanza>, arena: Arena<A>) -> Vec<Self> {
+        Self::freeze_shared(stanzas, arena, true)
+    }
+
+    /// Freezes one arena shared by stanzas that go to different queues.
+    ///
+    /// Each stanza answers for the whole arena.
+    pub fn from_parts_independent(stanzas: Vec<Stanza>, arena: Arena<A>) -> Vec<Self> {
+        Self::freeze_shared(stanzas, arena, false)
+    }
+
+    fn freeze_shared(stanzas: Vec<Stanza>, arena: Arena<A>, split: bool) -> Vec<Self> {
         let mut stanzas = stanzas.into_iter();
         let Some(last) = stanzas.next_back() else {
             return Vec::new();
         };
         let arena = arena.freeze();
+        let sharers = if split {
+            NonZeroUsize::MIN.saturating_add(stanzas.len())
+        } else {
+            NonZeroUsize::MIN
+        };
         let mut routed = Vec::with_capacity(stanzas.len() + 1);
         routed.extend(stanzas.map(|stanza| Self {
             stanza,
             arena: arena.clone(),
+            sharers,
+            settled: false,
         }));
         routed.push(Self {
             stanza: last,
             arena,
+            sharers,
+            settled: false,
         });
         routed
     }
@@ -63,11 +98,94 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
     }
 }
 
+impl<A: ChunkAllocator> RoutedStanza<A> {
+    /// Marks the stanza as already examined for compaction.
+    pub fn settled(mut self) -> Self {
+        self.settled = true;
+        self
+    }
+
+    /// Reports whether the stanza was already examined for compaction.
+    pub fn is_settled(&self) -> bool {
+        self.settled
+    }
+
+    /// Returns the storage that this stanza's arena reserves.
+    pub fn retained_bytes(&self) -> usize {
+        self.arena.stats().reserved_bytes
+    }
+
+    /// Returns the part of [`Self::retained_bytes`] that this stanza answers for.
+    ///
+    /// Stanzas built together in one arena split its storage evenly.
+    pub fn retained_share(&self) -> usize {
+        self.retained_bytes() / self.sharers
+    }
+}
+
+/// Why a copy of a stanza was not made.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyError {
+    /// The copy needs more storage than the caller allowed.
+    DoesNotFit,
+    /// An allocation for the copy failed.
+    OutOfMemory,
+}
+
+impl fmt::Display for CopyError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::DoesNotFit => "copy does not fit the allowed storage",
+            Self::OutOfMemory => "copy could not be allocated",
+        })
+    }
+}
+
+impl std::error::Error for CopyError {}
+
+impl CopyError {
+    fn from_arena(error: ArenaError) -> Self {
+        match error {
+            ArenaError::ArenaLimitExceeded | ArenaError::InvalidConfiguration => Self::DoesNotFit,
+            _ => Self::OutOfMemory,
+        }
+    }
+}
+
+impl<A: ChunkAllocator + Clone> RoutedStanza<A> {
+    /// Copies the stanza with [`StanzaRef::compact_in`] into an arena that reserves at most `max_reserved_bytes`.
+    ///
+    /// A caller keeps this stanza when the copy does not fit or cannot be allocated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CopyError::DoesNotFit`] when the copy needs more than `max_reserved_bytes`, or
+    /// [`CopyError::OutOfMemory`] when an allocation fails.
+    pub fn copied_within(&self, max_reserved_bytes: usize) -> Result<Self, CopyError> {
+        let mut config = self.arena.config();
+        config.max_reserved_bytes =
+            NonZeroUsize::new(max_reserved_bytes).ok_or(CopyError::DoesNotFit)?;
+        let mut arena = Arena::try_new_in(config, self.arena.allocator().clone())
+            .map_err(CopyError::from_arena)?;
+        let stanza = self
+            .resolve()
+            .map_err(|_| CopyError::DoesNotFit)?
+            .compact_in(&mut arena)
+            .map_err(|error| match error {
+                BuildError::Allocation(error) => CopyError::from_arena(error),
+                _ => CopyError::DoesNotFit,
+            })?;
+        Ok(Self::from_parts(stanza, arena).settled())
+    }
+}
+
 impl<A: ChunkAllocator> Clone for RoutedStanza<A> {
     fn clone(&self) -> Self {
         Self {
             stanza: self.stanza,
             arena: self.arena.clone(),
+            sharers: self.sharers,
+            settled: self.settled,
         }
     }
 }
@@ -109,6 +227,56 @@ mod tests {
             assert_eq!(result.namespace(), "urn:lonewolf:test:results");
             assert_eq!(result.name(), "result");
             assert_eq!(result.attribute("index", "")?, Some(index));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stanzas_built_in_one_arena_split_its_retained_storage()
+    -> Result<(), Box<dyn std::error::Error>> {
+        fn stanzas(
+            count: usize,
+        ) -> Result<
+            (
+                Vec<Stanza>,
+                Arena<lonewolf_util::arena::GlobalChunkAllocator>,
+            ),
+            Box<dyn std::error::Error>,
+        > {
+            let mut arena = Arena::try_new(Default::default())?;
+            let body = Element::builder_in("body", "urn:lonewolf:test", &mut arena)?
+                .text(&"x".repeat(40_000))?
+                .build()?;
+            let mut stanzas = Vec::new();
+            for _ in 0..count {
+                stanzas.push(
+                    Stanza::builder_in(
+                        StanzaType::Message(MessageType::Normal),
+                        StanzaNamespace::Client,
+                        &mut arena,
+                    )
+                    .child(body)?
+                    .build()?,
+                );
+            }
+            Ok((stanzas, arena))
+        }
+        let (mut single, arena) = stanzas(1)?;
+        let single = RoutedStanza::from_parts(single.remove(0), arena);
+        assert_eq!(single.retained_share(), single.retained_bytes());
+        let (mut pair, arena) = stanzas(2)?;
+        let second = pair.remove(1);
+        let (first, second) = RoutedStanza::from_parts_pair(pair.remove(0), second, arena);
+        assert_eq!(first.retained_share(), first.retained_bytes());
+        assert_eq!(first.retained_share(), second.retained_share());
+        let (batch, arena) = stanzas(3)?;
+        let batch = RoutedStanza::from_parts_shared(batch, arena);
+        for stanza in &batch {
+            assert_eq!(stanza.retained_share(), stanza.retained_bytes() / 3);
+        }
+        let (copies, arena) = stanzas(3)?;
+        for stanza in RoutedStanza::from_parts_independent(copies, arena) {
+            assert_eq!(stanza.retained_share(), stanza.retained_bytes());
         }
         Ok(())
     }

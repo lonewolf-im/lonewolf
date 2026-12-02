@@ -11,15 +11,20 @@ use super::{AsyncWriteError, BuildError};
 pub(super) const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
 const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
+pub(crate) fn validate_local(name: &str) -> Result<(), BuildError> {
+    let mut chars = name.chars();
+    if !chars.next().is_some_and(name_start) || !chars.all(name_char) {
+        return Err(BuildError::InvalidName);
+    }
+    Ok(())
+}
+
 pub(crate) fn validate_name(
     name: &str,
     namespace: &str,
     attribute: bool,
 ) -> Result<(), BuildError> {
-    let mut chars = name.chars();
-    if !chars.next().is_some_and(name_start) || !chars.all(name_char) {
-        return Err(BuildError::InvalidName);
-    }
+    validate_local(name)?;
     if namespace == XMLNS_NAMESPACE || (attribute && namespace.is_empty() && name == "xmlns") {
         return Err(BuildError::InvalidNamespace);
     }

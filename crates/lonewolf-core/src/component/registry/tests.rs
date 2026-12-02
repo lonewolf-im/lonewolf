@@ -1037,7 +1037,7 @@ fn a_stanza_that_a_component_could_not_echo_is_refused_before_the_queue() -> Tes
             },
             GlobalChunkAllocator,
         )
-        .with_namespace_limit(lonewolf_xmpp::parser::STORED_NAMESPACE_BINDINGS);
+        .with_namespace_limit(lonewolf_xmpp::parser::COMPONENT_NAMESPACE_BINDINGS);
         assert!(matches!(
             parser.next_event().await?,
             Some(StreamEvent::StreamStart { .. })

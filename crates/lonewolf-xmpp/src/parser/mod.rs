@@ -44,13 +44,16 @@ pub const STREAM_HEADER_NAMESPACE_BINDINGS: usize = 2;
 pub const NAMESPACE_BINDING_MARGIN: usize = 8;
 /// The limit for stanzas that clients send, so that their serialized form parses again.
 pub const INGRESS_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS - NAMESPACE_BINDING_MARGIN;
-/// The limit for component streams and stored records.
-///
-/// A component adds elements to what it echoes, and a stored record holds a stanza that a peer sent at
-/// [`MAX_NAMESPACE_BINDINGS`] together with what the writer added.
-pub const STORED_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS + NAMESPACE_BINDING_MARGIN;
-/// Documents already stored may hold up to 128 declarations in scope.
-pub const LEGACY_DOCUMENT_NAMESPACE_BINDINGS: usize = 128;
+/// The limit for component streams, since a component adds elements to what it echoes.
+pub const COMPONENT_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS + NAMESPACE_BINDING_MARGIN;
+/// The limit for records and documents read from storage, which earlier versions wrote with up to
+/// 128 declarations in scope.
+pub const STORED_NAMESPACE_BINDINGS: usize = 128;
+
+const _: () = assert!(
+    COMPONENT_NAMESPACE_BINDINGS + NAMESPACE_BINDING_MARGIN <= STORED_NAMESPACE_BINDINGS,
+    "every accepted stanza must read back from storage with what the server adds to it"
+);
 
 const MAX_RETAINED_BUFFER_BYTES: usize = 65_536;
 const RETAINED_BUFFER_RESERVE_BYTES: usize = 4_096;
@@ -210,17 +213,17 @@ pub async fn parse_element<A: ChunkAllocator + Clone>(
     parse_single_element(xml, config, allocator, MAX_NAMESPACE_BINDINGS).await
 }
 
-/// Parses a standalone element like [`parse_element`] with [`LEGACY_DOCUMENT_NAMESPACE_BINDINGS`] declarations in scope.
+/// Parses a standalone element like [`parse_element`] with [`STORED_NAMESPACE_BINDINGS`] declarations in scope.
 ///
 /// # Errors
 ///
 /// Returns the same errors as [`parse_element`].
-pub async fn parse_legacy_document<A: ChunkAllocator + Clone>(
+pub async fn parse_stored_document<A: ChunkAllocator + Clone>(
     xml: &[u8],
     config: ParserConfig,
     allocator: A,
 ) -> Result<Parsed<Element, A>, ParseError> {
-    parse_single_element(xml, config, allocator, LEGACY_DOCUMENT_NAMESPACE_BINDINGS).await
+    parse_single_element(xml, config, allocator, STORED_NAMESPACE_BINDINGS).await
 }
 
 async fn parse_single_element<A: ChunkAllocator + Clone>(

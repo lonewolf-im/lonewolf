@@ -12,9 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use crate::parser::{
-    INGRESS_NAMESPACE_BINDINGS, LEGACY_DOCUMENT_NAMESPACE_BINDINGS, MAX_ATTRIBUTES_PER_ELEMENT,
-    MAX_NAMESPACE_BINDINGS, MAX_STREAM_HEADER_BYTES, ParseError, Parsed, ParserConfig, StreamEvent,
-    XmppParser, compio_reader, parse_element, parse_legacy_document,
+    INGRESS_NAMESPACE_BINDINGS, MAX_ATTRIBUTES_PER_ELEMENT, MAX_NAMESPACE_BINDINGS,
+    MAX_STREAM_HEADER_BYTES, ParseError, Parsed, ParserConfig, STORED_NAMESPACE_BINDINGS,
+    StreamEvent, XmppParser, compio_reader, parse_element, parse_stored_document,
 };
 use crate::stanza::{
     BuildError, CLIENT_NAMESPACE, COMPONENT_ACCEPT_NAMESPACE, Element, ElementRef,
@@ -4151,7 +4151,7 @@ fn verifying_shared_namespaces_costs_each_declaration_once() -> TestResult {
 }
 
 #[test]
-fn legacy_documents_parse_up_to_their_declaration_limit_and_new_ones_only_up_to_the_stream_limit()
+fn stored_documents_parse_up_to_the_stored_limit_and_new_ones_only_up_to_the_stream_limit()
 -> TestResult {
     block_on(async {
         let document = |count: usize| -> String {
@@ -4164,13 +4164,13 @@ fn legacy_documents_parse_up_to_their_declaration_limit_and_new_ones_only_up_to_
             (MAX_NAMESPACE_BINDINGS, true, true),
             (MAX_NAMESPACE_BINDINGS + 1, false, true),
             (100, false, true),
-            (LEGACY_DOCUMENT_NAMESPACE_BINDINGS, false, true),
-            (LEGACY_DOCUMENT_NAMESPACE_BINDINGS + 1, false, false),
+            (STORED_NAMESPACE_BINDINGS, false, true),
+            (STORED_NAMESPACE_BINDINGS + 1, false, false),
         ] {
             let xml = document(count - 1);
             let results = [
                 parse_element(xml.as_bytes(), config(xml.len())?, GlobalChunkAllocator).await,
-                parse_legacy_document(xml.as_bytes(), config(xml.len())?, GlobalChunkAllocator)
+                parse_stored_document(xml.as_bytes(), config(xml.len())?, GlobalChunkAllocator)
                     .await,
             ];
             for (result, accepted) in results.into_iter().zip([strict, stored]) {

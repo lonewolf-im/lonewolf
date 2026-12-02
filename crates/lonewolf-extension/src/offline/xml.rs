@@ -3,7 +3,6 @@
 use std::time::UNIX_EPOCH;
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
-use lonewolf_xmpp::parser::{STORED_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
 use lonewolf_xmpp::stanza::{CLIENT_NAMESPACE, Element, StanzaErrorCondition, StanzaRef};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -66,13 +65,10 @@ pub(super) fn stamped<A: ChunkAllocator>(
         .and_then(|builder| builder.build())
         .map_err(|_| condition)?;
     let mut xml = String::new();
-    let declarations = stanza
+    stanza
         .resolve(scratch)
         .map_err(|_| condition)?
-        .write_xml_counting(&mut xml)
+        .write_xml(&mut xml)
         .map_err(|_| condition)?;
-    if declarations + STREAM_HEADER_NAMESPACE_BINDINGS > STORED_NAMESPACE_BINDINGS {
-        return Err(StanzaErrorCondition::ResourceConstraint);
-    }
     Ok((stored_at, xml))
 }

@@ -33,7 +33,7 @@ use lonewolf_storage::{Storage, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_util::core_dispatcher::CoreDispatcher;
 use lonewolf_xmpp::jid::Jid;
-use lonewolf_xmpp::parser::{ParserConfig, STORED_NAMESPACE_BINDINGS, StreamEvent, XmppParser};
+use lonewolf_xmpp::parser::{COMPONENT_NAMESPACE_BINDINGS, ParserConfig, StreamEvent, XmppParser};
 use lonewolf_xmpp::stanza::StanzaErrorCondition;
 use parking_lot::Mutex as PlMutex;
 use prometheus_client::registry::Registry;
@@ -3487,7 +3487,7 @@ async fn crowded_remote_message(
         },
         GlobalChunkAllocator,
     )
-    .with_namespace_limit(STORED_NAMESPACE_BINDINGS);
+    .with_namespace_limit(COMPONENT_NAMESPACE_BINDINGS);
     assert!(matches!(
         parser.next_event().await?,
         Some(StreamEvent::StreamStart { .. })

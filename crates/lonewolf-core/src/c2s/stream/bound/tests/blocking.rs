@@ -948,7 +948,7 @@ fn block_wake_is_handled_while_deliveries_keep_arriving() -> TestResult {
                 .await?;
         }
         let wakes = session.registration.block_wakes();
-        let mut wake = pin!(wakes.recv());
+        let mut wake = pin!(wakes.recv().fuse());
         let event = next_event(
             &session.registration,
             &session.incoming,
@@ -957,7 +957,7 @@ fn block_wake_is_handled_while_deliveries_keep_arriving() -> TestResult {
         )
         .await;
         assert!(matches!(event, Event::Blocked(Ok(()))));
-        wake.set(wakes.recv());
+        wake.set(wakes.recv().fuse());
         let event = next_event(
             &session.registration,
             &session.incoming,
@@ -972,6 +972,90 @@ fn block_wake_is_handled_while_deliveries_keep_arriving() -> TestResult {
         blocked.router.shutdown().await?;
         blocked.fixture.finish().await
     }))?
+}
+
+#[test]
+fn a_retired_session_reports_its_retirement_cause_not_an_internal_error() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+        let mut blocked = BlockedServiceFixture::new(false).await?;
+        let session = blocked.session("desk", &[]).await?;
+        let handle = blocked.router.handle();
+        let wakes = session.registration.block_wakes();
+        let mut wake = pin!(wakes.recv().fuse());
+        let mut retired = pin!(
+            session
+                .registration
+                .wait_retired()
+                .map(|retired| retired.map(|retired| retired.cause))
+        );
+        handle
+            .retire_account(session.registration.account())
+            .await?;
+
+        let event = next_event(
+            &session.registration,
+            &session.incoming,
+            wake.as_mut(),
+            true,
+        )
+        .await;
+        assert!(matches!(event, Event::Blocked(Err(_))));
+        let event = next_event(
+            &session.registration,
+            &session.incoming,
+            wake.as_mut(),
+            true,
+        )
+        .await;
+        assert!(matches!(event, Event::Delivery(None)));
+
+        let settled = prefer_retirement(
+            CloseOutcome::InternalError,
+            retired.as_mut(),
+            pin!(std::future::pending::<()>()),
+        );
+        assert!(matches!(
+            settled,
+            Either::Left(Ok(RetireCause::AccountDeleted))
+        ));
+        let settled = prefer_retirement(
+            CloseOutcome::TransportError,
+            retired.as_mut(),
+            pin!(std::future::pending::<()>()),
+        );
+        assert!(matches!(
+            settled,
+            Either::Right(CloseOutcome::TransportError)
+        ));
+
+        drop(session);
+        blocked.fixture.work.drain().await;
+        blocked.router.shutdown().await?;
+        blocked.fixture.finish().await
+    }))?
+}
+
+#[test]
+fn an_internal_error_yields_to_shutdown_and_otherwise_stands() {
+    let mut retired = pin!(std::future::pending::<Result<(), RouterError>>());
+    let settled = prefer_retirement(
+        CloseOutcome::InternalError,
+        retired.as_mut(),
+        pin!(std::future::ready(())),
+    );
+    assert!(matches!(
+        settled,
+        Either::Right(CloseOutcome::SystemShutdown)
+    ));
+    let settled = prefer_retirement(
+        CloseOutcome::InternalError,
+        retired.as_mut(),
+        pin!(std::future::pending::<()>()),
+    );
+    assert!(matches!(
+        settled,
+        Either::Right(CloseOutcome::InternalError)
+    ));
 }
 
 #[test]

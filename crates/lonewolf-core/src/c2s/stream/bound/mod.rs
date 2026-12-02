@@ -13,7 +13,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use futures_channel::oneshot;
-use futures_util::future::{Either, join, select};
+use futures_util::FutureExt;
+use futures_util::future::{Either, Fuse, join, select};
 #[cfg(test)]
 use lonewolf_extension::Effects;
 use lonewolf_extension::delivery::HandlerError;
@@ -308,25 +309,28 @@ pub(super) async fn bound_stream<A: ChunkAllocator + Clone>(
             };
             let stopped = {
                 // Retirement takes precedence over shutdown, link failure, and session completion.
-                let retired = pin!(session.registration.wait_retired());
-                let shutdown = pin!(shutdown);
+                let mut retired = pin!(
+                    session
+                        .registration
+                        .wait_retired()
+                        .map(|retired| retired.map(|retired| retired.cause))
+                );
+                let mut shutdown = pin!(shutdown);
                 let failed = pin!(watch.failed());
                 let running = pin!(session.run());
                 match select(
-                    retired,
-                    pin!(select(shutdown, pin!(select(failed, running)))),
+                    retired.as_mut(),
+                    pin!(select(shutdown.as_mut(), pin!(select(failed, running)))),
                 )
                 .await
                 {
-                    Either::Left((retired, _)) => {
-                        Either::Left(retired.map(|retired| retired.cause))
-                    }
+                    Either::Left((retired, _)) => Either::Left(retired),
                     Either::Right((Either::Left(_), _)) => {
                         Either::Right(CloseOutcome::SystemShutdown)
                     }
                     Either::Right((Either::Right((Either::Left((outcome, _)), _)), _))
                     | Either::Right((Either::Right((Either::Right((outcome, _)), _)), _)) => {
-                        Either::Right(outcome)
+                        prefer_retirement(outcome, retired, shutdown)
                     }
                 }
             };
@@ -367,7 +371,7 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
         }
         let mut prefer_outbound = true;
         let block_wakes = self.registration.block_wakes();
-        let mut block_wake = pin!(block_wakes.recv());
+        let mut block_wake = pin!(block_wakes.recv().fuse());
         loop {
             let selected = next_event(
                 &self.registration,
@@ -388,12 +392,14 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
                     }
                 }
                 Event::Blocked(Ok(())) => {
-                    block_wake.set(block_wakes.recv());
+                    block_wake.set(block_wakes.recv().fuse());
                     if let Err(outcome) = self.withdraw_blocked_services().await {
                         break outcome;
                     }
                 }
-                Event::Delivery(None) | Event::Blocked(Err(_)) | Event::Incoming(Err(_)) => {
+                // The mailbox and the retirement report why the session was removed.
+                Event::Blocked(Err(_)) => {}
+                Event::Delivery(None) | Event::Incoming(Err(_)) => {
                     break CloseOutcome::InternalError;
                 }
                 Event::Incoming(Ok(Incoming::Stanza(parsed))) => {
@@ -418,6 +424,25 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
     }
 }
 
+/// A removed session closes its channels before its retirement cause is polled,
+/// so an internal error can race a cause that is already available.
+fn prefer_retirement<C, R: Future<Output = Result<C, RouterError>>, S: Future>(
+    outcome: CloseOutcome,
+    retired: Pin<&mut R>,
+    shutdown: Pin<&mut S>,
+) -> Either<Result<C, RouterError>, CloseOutcome> {
+    if !matches!(outcome, CloseOutcome::InternalError) {
+        return Either::Right(outcome);
+    }
+    if let Some(retired) = retired.now_or_never() {
+        return Either::Left(retired);
+    }
+    if shutdown.now_or_never().is_some() {
+        return Either::Right(CloseOutcome::SystemShutdown);
+    }
+    Either::Right(outcome)
+}
+
 enum Event<A: ChunkAllocator> {
     Blocked(Result<(), async_channel::RecvError>),
     Delivery(Option<MailboxEntry<A>>),
@@ -429,7 +454,7 @@ enum Event<A: ChunkAllocator> {
 async fn next_event<A: ChunkAllocator>(
     registration: &Registration<A>,
     incoming: &async_channel::Receiver<Incoming<A>>,
-    blocked: Pin<&mut async_channel::Recv<'_, ()>>,
+    blocked: Pin<&mut Fuse<async_channel::Recv<'_, ()>>>,
     prefer_outbound: bool,
 ) -> Event<A> {
     let receive = pin!(registration.recv());

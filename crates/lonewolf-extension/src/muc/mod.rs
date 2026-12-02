@@ -2,7 +2,11 @@
 
 mod address;
 mod disco;
+mod message;
 mod options;
+mod owner;
+mod presence;
+mod render;
 mod room;
 
 #[cfg(test)]
@@ -12,21 +16,32 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lonewolf_storage::Storage;
-use lonewolf_util::arena::ChunkAllocator;
-use lonewolf_xmpp::stanza::{IqType, MessageType, RoutedStanza, StanzaErrorCondition, StanzaType};
+use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
+use lonewolf_xmpp::stanza::{
+    IqType, MessageType, PresenceType, RoutedStanza, Stanza, StanzaErrorCondition, StanzaRef,
+    StanzaType,
+};
 
 use crate::delivery::{Failure, FailureKind, HandlerError};
-use crate::discovery::Query;
-use crate::service::{ServiceContext, ServiceHandler};
+use crate::discovery::{Query, QueryKind};
+use crate::service::{FanOut, ServiceContext, ServiceHandler, UndeliverableReport};
 use crate::{
     Extension, ExtensionFactory, ExtensionFuture, HostOptions, OptionsError, RegistrationError,
     Slots,
 };
 use address::{Address, classify};
 use options::MucOptions;
+use render::{Refusal as ErrorSpec, Renderer, error_stanza};
+use room::{
+    Command, CommandKind, InfoTarget, MAX_REQUEST_ID_BYTES, Output, Refusal, Refused, Registry,
+    Render, Request, RequestKind,
+};
 
 pub const NAME: &str = "muc";
 pub const NAMESPACE: &str = "http://jabber.org/protocol/muc";
+const USER_NAMESPACE: &str = "http://jabber.org/protocol/muc#user";
+const MAX_LANG_BYTES: usize = 64;
+const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
 
 const INTERNAL: HandlerError = HandlerError::Stanza(StanzaErrorCondition::InternalServerError);
 const REPLY_FAILURE: HandlerError = HandlerError::Internal {
@@ -68,8 +83,9 @@ impl Service {
 }
 
 /// Serves every conference domain of the hosts that enable it.
-pub struct Muc {
+pub struct Muc<A: ChunkAllocator> {
     services: Box<[Service]>,
+    registries: Box<[Registry<A>]>,
 }
 
 impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for MucFactory {
@@ -78,11 +94,11 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for MucFactory {
     }
 
     fn build(&self, hosts: &[HostOptions<'_>]) -> Result<Arc<dyn Extension<A, S>>, OptionsError> {
-        Ok(Arc::new(Muc::from_hosts(hosts)?))
+        Ok(Arc::new(Muc::<A>::from_hosts(hosts)?))
     }
 }
 
-impl Muc {
+impl<A: ChunkAllocator> Muc<A> {
     fn from_hosts(hosts: &[HostOptions<'_>]) -> Result<Self, OptionsError> {
         let mut services: Vec<Service> = Vec::with_capacity(hosts.len());
         for host in hosts {
@@ -111,8 +127,20 @@ impl Muc {
                 },
             });
         }
+        let renderer: Arc<dyn Render<A>> = Arc::new(Renderer);
+        let registries = services
+            .iter()
+            .map(|service| {
+                Registry::new(
+                    Arc::from(&*service.domain),
+                    service.limits,
+                    Arc::clone(&renderer),
+                )
+            })
+            .collect();
         Ok(Self {
             services: services.into(),
+            registries,
         })
     }
 
@@ -120,14 +148,15 @@ impl Muc {
         &self.services
     }
 
-    fn service(&self, domain: &str) -> Option<&Service> {
+    fn service(&self, domain: &str) -> Option<(&Service, &Registry<A>)> {
         self.services
             .iter()
-            .find(|service| &*service.domain == domain)
+            .zip(&self.registries)
+            .find(|(service, _)| &*service.domain == domain)
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Muc {
+impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Muc<A> {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -150,81 +179,463 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Muc {
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc {
+pub(super) fn internal<E>(_: E) -> StanzaErrorCondition {
+    StanzaErrorCondition::InternalServerError
+}
+
+/// Refuses an `id` that a full mailbox would have to hold in every queued command.
+fn request_id<R: ArenaRead>(
+    view: &StanzaRef<'_, R>,
+) -> Result<Option<Box<str>>, StanzaErrorCondition> {
+    match view.id().map_err(internal)? {
+        Some(id) if id.len() > MAX_REQUEST_ID_BYTES => Err(StanzaErrorCondition::NotAcceptable),
+        id => Ok(id.map(Box::from)),
+    }
+}
+
+struct Call<'a, A: ChunkAllocator, S: Storage> {
+    service: &'a Service,
+    registry: &'a Registry<A>,
+    context: &'a ServiceContext<'a, A, S>,
+}
+
+impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
+    async fn handle(&self, stanza: &RoutedStanza<A>) -> Result<(), HandlerError> {
+        let view = stanza.resolve().map_err(|_| INTERNAL)?;
+        let Some(to) = view.to().map_err(|_| INTERNAL)? else {
+            return Ok(());
+        };
+        let address = classify(to);
+        let from = view.from().map_err(|_| INTERNAL)?;
+        let component_sender =
+            from.is_some_and(|from| self.context.outbound.is_component_domain(from.domainpart()));
+        let sender = from.map(|from| (Arc::<str>::from(from.as_str()), from.is_full()));
+        let real = sender
+            .clone()
+            .and_then(|(sender, full)| full.then_some(sender));
+        let refusal = match view.stanza_type() {
+            StanzaType::Presence(PresenceType::Available | PresenceType::Unavailable) => {
+                return self.presence(&view, address, component_sender, real).await;
+            }
+            StanzaType::Presence(_)
+            | StanzaType::Iq(IqType::Result | IqType::Error)
+            | StanzaType::Message(MessageType::Error) => {
+                tracing::debug!(
+                    service_domain = self.service.domain(),
+                    outcome = "ignored",
+                    "conference stanza dropped"
+                );
+                return Ok(());
+            }
+            _ if component_sender && address.is_room_scoped() => {
+                StanzaErrorCondition::ServiceUnavailable
+            }
+            StanzaType::Message(kind) if address.is_room_scoped() => {
+                match self.room_message(&view, stanza, kind, address, real) {
+                    Ok(()) => return Ok(()),
+                    Err(condition) => condition,
+                }
+            }
+            StanzaType::Message(_) => StanzaErrorCondition::ItemNotFound,
+            StanzaType::Iq(_) if address == Address::Invalid => StanzaErrorCondition::ItemNotFound,
+            StanzaType::Iq(kind) if address.is_room_scoped() => {
+                match self.room_iq(&view, kind, address, sender) {
+                    Ok(()) => return Ok(()),
+                    Err(condition) => condition,
+                }
+            }
+            StanzaType::Iq(kind) => return self.service_discovery(&view, kind).await,
+        };
+        tracing::debug!(
+            service_domain = self.service.domain(),
+            outcome = "refused",
+            "conference request refused"
+        );
+        Err(refusal.into())
+    }
+
+    async fn service_discovery<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        kind: IqType,
+    ) -> Result<(), HandlerError> {
+        let query = match (kind, view.children().map_err(|_| INTERNAL)?.next()) {
+            (IqType::Get, Some(child)) => {
+                Query::parse(child.map_err(|_| INTERNAL)?).map_err(|_| INTERNAL)?
+            }
+            _ => None,
+        };
+        let Some(query) = query else {
+            return Err(StanzaErrorCondition::ServiceUnavailable.into());
+        };
+        if query.node.is_some() {
+            return Err(StanzaErrorCondition::ItemNotFound.into());
+        }
+        let outbound = self.context.outbound;
+        let mut arena = outbound.arena().map_err(|_| REPLY_FAILURE)?;
+        let reply =
+            disco::service_reply(view, query.kind, &mut arena).map_err(|_| REPLY_FAILURE)?;
+        let delivered = outbound.route(RoutedStanza::from_parts(reply, arena)).await;
+        tracing::debug!(
+            service_domain = self.service.domain(),
+            outcome = if delivered.is_ok() {
+                "answered"
+            } else {
+                "undeliverable"
+            },
+            "conference discovery answered"
+        );
+        delivered.map_err(|_| INTERNAL)
+    }
+
+    async fn presence<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        address: Address<'_>,
+        component_sender: bool,
+        real: Option<Arc<str>>,
+    ) -> Result<(), HandlerError> {
+        let has_muc = presence::has_muc_element(view).map_err(|_| INTERNAL)?;
+        let unavailable = view.stanza_type() == StanzaType::Presence(PresenceType::Unavailable);
+        let refusal = match (address, real) {
+            _ if component_sender => None,
+            (Address::Room(_), _) if has_muc && !unavailable => {
+                Some(StanzaErrorCondition::JidMalformed)
+            }
+            (Address::Occupant { room, nick }, Some(real)) => self
+                .occupant_presence(view, room, nick, real, unavailable)
+                .await
+                .err(),
+            _ => None,
+        };
+        let Some(condition) = refusal else {
+            return Ok(());
+        };
+        tracing::debug!(
+            service_domain = self.service.domain(),
+            outcome = "refused",
+            "conference presence refused"
+        );
+        self.refuse_presence(view, has_muc, condition).await
+    }
+
+    async fn occupant_presence<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        room: &str,
+        nick: &str,
+        real: Arc<str>,
+        unavailable: bool,
+    ) -> Result<(), StanzaErrorCondition> {
+        let has_muc = presence::has_muc_element(view).map_err(internal)?;
+        let outbound = self.context.outbound;
+        let Some(fan_out) = outbound.fan_out() else {
+            return if unavailable {
+                Ok(())
+            } else {
+                Err(StanzaErrorCondition::InternalServerError)
+            };
+        };
+        let nick: Arc<str> = Arc::from(nick);
+        if unavailable {
+            let status = presence::status_text(view).map_err(internal)?;
+            let request = Request {
+                id: None,
+                kind: RequestKind::Presence { echo_muc: has_muc },
+                nick: Some(nick),
+                real: Arc::clone(&real),
+                lang: view
+                    .lang()
+                    .map_err(internal)?
+                    .filter(|lang| lang.len() <= MAX_LANG_BYTES)
+                    .map(Box::from),
+            };
+            let command = Command {
+                origin: fan_out.current(),
+                reply: fan_out
+                    .reserve(&[])
+                    .ok_or(StanzaErrorCondition::InternalServerError)?,
+                request: Some(request),
+                kind: CommandKind::Leave { real, status },
+            };
+            self.registry.deliver(room, command).await;
+            return Ok(());
+        }
+        let request = Request {
+            id: request_id(view)?,
+            kind: RequestKind::Presence { echo_muc: has_muc },
+            nick: Some(Arc::clone(&nick)),
+            real: Arc::clone(&real),
+            lang: None,
+        };
+        let kind = if has_muc {
+            if !presence::is_visible(&nick) {
+                return Err(StanzaErrorCondition::JidMalformed);
+            }
+            let mut build = outbound.arena().map_err(internal)?;
+            let mut scratch = outbound.arena().map_err(internal)?;
+            let retained = presence::retain(view, &mut build, &mut scratch).await?;
+            CommandKind::Join {
+                real,
+                nick,
+                presence: retained,
+            }
+        } else {
+            CommandKind::Presence { real, nick }
+        };
+        self.enqueue(room, &fan_out, request, kind)
+    }
+
+    fn room_iq<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        kind: IqType,
+        address: Address<'_>,
+        sender: Option<(Arc<str>, bool)>,
+    ) -> Result<(), StanzaErrorCondition> {
+        let (real, full) = sender.ok_or(StanzaErrorCondition::BadRequest)?;
+        let id = request_id(view)?;
+        let (room, nick) = match address {
+            Address::Room(room) => (room, None),
+            Address::Occupant { room, nick } => (room, Some(nick)),
+            Address::Service | Address::Invalid => {
+                return Err(StanzaErrorCondition::ItemNotFound);
+            }
+        };
+        let child = view
+            .children()
+            .map_err(internal)?
+            .next()
+            .ok_or(StanzaErrorCondition::BadRequest)?
+            .map_err(internal)?;
+        let command = if child.namespace() == OWNER_NAMESPACE {
+            if nick.is_some() {
+                return Err(StanzaErrorCondition::ServiceUnavailable);
+            }
+            if !full {
+                return Err(StanzaErrorCondition::BadRequest);
+            }
+            CommandKind::Owner {
+                real: Arc::clone(&real),
+                request: owner::parse(kind, &child)?,
+            }
+        } else if let Some(query) = Query::parse(child)
+            .map_err(internal)?
+            .filter(|_| kind == IqType::Get)
+        {
+            if query.node.is_some() {
+                return Err(StanzaErrorCondition::ItemNotFound);
+            }
+            let target = match (nick, query.kind) {
+                (Some(_), _) => InfoTarget::Occupant,
+                (None, QueryKind::Info) => InfoTarget::Room,
+                (None, QueryKind::Items) => InfoTarget::RoomItems,
+            };
+            CommandKind::Info {
+                real: Arc::clone(&real),
+                target,
+            }
+        } else {
+            return Err(StanzaErrorCondition::ServiceUnavailable);
+        };
+        let request = Request {
+            id,
+            kind: RequestKind::Iq,
+            nick: nick.map(Arc::from),
+            real,
+            lang: None,
+        };
+        let fan_out = self
+            .context
+            .outbound
+            .fan_out()
+            .ok_or(StanzaErrorCondition::InternalServerError)?;
+        self.enqueue(room, &fan_out, request, command)
+    }
+
+    fn room_message<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        stanza: &RoutedStanza<A>,
+        kind: MessageType,
+        address: Address<'_>,
+        real: Option<Arc<str>>,
+    ) -> Result<(), StanzaErrorCondition> {
+        let real = real.ok_or(StanzaErrorCondition::BadRequest)?;
+        let id = request_id(view)?;
+        let room = match (kind, address) {
+            (MessageType::Groupchat, Address::Room(room)) => room,
+            (MessageType::Groupchat, _) => return Err(StanzaErrorCondition::BadRequest),
+            _ => return Err(StanzaErrorCondition::ServiceUnavailable),
+        };
+        if message::is_subject_change(view).map_err(internal)? {
+            return Err(StanzaErrorCondition::Forbidden);
+        }
+        let request = Request {
+            id,
+            kind: RequestKind::Message,
+            nick: None,
+            real: Arc::clone(&real),
+            lang: None,
+        };
+        let fan_out = self
+            .context
+            .outbound
+            .fan_out()
+            .ok_or(StanzaErrorCondition::InternalServerError)?;
+        let command = CommandKind::Groupchat {
+            real,
+            message: stanza.clone(),
+        };
+        self.enqueue(room, &fan_out, request, command)
+    }
+
+    /// Takes the reply slot and enqueues without waiting, then answers here a room that does not exist.
+    fn enqueue(
+        &self,
+        room: &str,
+        fan_out: &Arc<dyn FanOut<A>>,
+        request: Request,
+        kind: CommandKind<A>,
+    ) -> Result<(), StanzaErrorCondition> {
+        let origin = fan_out.current();
+        let reply = fan_out
+            .reserve(&[(origin, 1)])
+            .ok_or(StanzaErrorCondition::ResourceConstraint)?;
+        let command = Command {
+            origin,
+            reply,
+            request: Some(request),
+            kind,
+        };
+        match self.registry.enqueue(room, command, self.context.outbound) {
+            Ok(()) => Ok(()),
+            Err(Refused {
+                refusal: Refusal::Absent,
+                command,
+            }) => {
+                self.answer_absent(room, fan_out, *command);
+                Ok(())
+            }
+            Err(Refused { .. }) => Err(StanzaErrorCondition::ResourceConstraint),
+        }
+    }
+
+    fn answer_absent(&self, room: &str, fan_out: &Arc<dyn FanOut<A>>, command: Command<A>) {
+        let Command {
+            origin,
+            mut reply,
+            request,
+            kind,
+        } = command;
+        let output = Output {
+            origin,
+            reply: kind.missing_reply(),
+            request,
+            visit: None,
+            event: None,
+        };
+        let room_jid: Arc<str> = format!("{room}@{}", self.service.domain).into();
+        let mut sources = Vec::with_capacity(1);
+        Renderer.sources(&room_jid, fan_out, output, &mut sources);
+        for source in sources {
+            if let Some(weight) = source.weight {
+                fan_out.submit(&mut reply, source.lane, weight, source.source);
+            }
+        }
+    }
+
+    async fn refuse_presence<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        echo_muc: bool,
+        condition: StanzaErrorCondition,
+    ) -> Result<(), HandlerError> {
+        let outbound = self.context.outbound;
+        let mut arena = outbound.arena().map_err(|_| INTERNAL)?;
+        let (Some(addressed), Some(sender)) = (
+            view.to().map_err(|_| INTERNAL)?,
+            view.from().map_err(|_| INTERNAL)?,
+        ) else {
+            return Ok(());
+        };
+        let addressed = addressed.clone_in(&mut arena).map_err(|_| INTERNAL)?;
+        let sender = sender.clone_in(&mut arena).map_err(|_| INTERNAL)?;
+        let spec = ErrorSpec {
+            kind: RequestKind::Presence { echo_muc },
+            id: view.id().map_err(|_| INTERNAL)?,
+            condition,
+            class: None,
+        };
+        let stanza: Stanza =
+            error_stanza(&spec, addressed, sender, &mut arena).map_err(|_| INTERNAL)?;
+        let delivered = outbound
+            .route(RoutedStanza::from_parts(stanza, arena))
+            .await;
+        tracing::debug!(
+            service_domain = self.service.domain(),
+            outcome = if delivered.is_ok() {
+                "answered"
+            } else {
+                "undeliverable"
+            },
+            "conference presence error sent"
+        );
+        Ok(())
+    }
+}
+
+impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
     fn route<'a>(
         &'a self,
         stanza: RoutedStanza<A>,
         context: ServiceContext<'a, A, S>,
     ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
         Box::pin(async move {
-            let Some(service) = self.service(context.domain) else {
+            let Some((service, registry)) = self.service(context.domain) else {
                 return Err(StanzaErrorCondition::ServiceUnavailable.into());
             };
-            let view = stanza.resolve().map_err(|_| INTERNAL)?;
-            let Some(to) = view.to().map_err(|_| INTERNAL)? else {
-                return Ok(());
+            Call {
+                service,
+                registry,
+                context: &context,
+            }
+            .handle(&stanza)
+            .await
+        })
+    }
+
+    fn undeliverable<'a>(
+        &'a self,
+        context: ServiceContext<'a, A, S>,
+        report: UndeliverableReport<'a>,
+    ) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            let Some((service, registry)) = self.service(context.domain) else {
+                return;
             };
-            let address = classify(to);
-            let component_sender = view
-                .from()
-                .map_err(|_| INTERNAL)?
-                .is_some_and(|from| context.outbound.is_component_domain(from.domainpart()));
-            let refusal = match view.stanza_type() {
-                StanzaType::Presence(_)
-                | StanzaType::Iq(IqType::Result | IqType::Error)
-                | StanzaType::Message(MessageType::Error) => {
-                    tracing::debug!(
-                        service_domain = service.domain(),
-                        outcome = "ignored",
-                        "conference stanza dropped"
-                    );
-                    return Ok(());
-                }
-                _ if component_sender && address.is_room_scoped() => {
-                    StanzaErrorCondition::ServiceUnavailable
-                }
-                StanzaType::Message(_) => StanzaErrorCondition::ItemNotFound,
-                StanzaType::Iq(_) if address != Address::Service => {
-                    StanzaErrorCondition::ItemNotFound
-                }
-                StanzaType::Iq(kind) => {
-                    let query = match (kind, view.children().map_err(|_| INTERNAL)?.next()) {
-                        (IqType::Get, Some(child)) => {
-                            Query::parse(child.map_err(|_| INTERNAL)?).map_err(|_| INTERNAL)?
-                        }
-                        _ => None,
-                    };
-                    let Some(query) = query else {
-                        return Err(StanzaErrorCondition::ServiceUnavailable.into());
-                    };
-                    if query.node.is_some() {
-                        return Err(StanzaErrorCondition::ItemNotFound.into());
-                    }
-                    let mut arena = context.outbound.arena().map_err(|_| REPLY_FAILURE)?;
-                    let reply = disco::service_reply(&view, query.kind, &mut arena)
-                        .map_err(|_| REPLY_FAILURE)?;
-                    let delivered = context
-                        .outbound
-                        .route(RoutedStanza::from_parts(reply, arena))
-                        .await;
-                    tracing::debug!(
-                        service_domain = service.domain(),
-                        outcome = if delivered.is_ok() {
-                            "answered"
-                        } else {
-                            "undeliverable"
-                        },
-                        "conference discovery answered"
-                    );
-                    return delivered.map_err(|_| INTERNAL);
-                }
+            let (Some(room), Some(fan_out)) = (report.from.localpart(), context.outbound.fan_out())
+            else {
+                return;
+            };
+            let Some(reply) = fan_out.reserve(&[]) else {
+                return;
             };
             tracing::debug!(
                 service_domain = service.domain(),
-                outcome = "refused",
-                "conference request refused"
+                cause = ?report.cause,
+                "undeliverable occupant reported"
             );
-            Err(refusal.into())
+            let command = Command {
+                origin: fan_out.current(),
+                reply,
+                request: None,
+                kind: CommandKind::Undeliverable {
+                    real: Arc::from(report.to.as_str()),
+                    visit: report.recipient,
+                },
+            };
+            registry.deliver(room, command).await;
         })
     }
 }

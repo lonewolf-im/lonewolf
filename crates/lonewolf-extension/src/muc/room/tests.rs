@@ -143,7 +143,13 @@ fn per_lane(targets: &super::Targets, weight: bool) -> Vec<(LaneId, Option<u32>)
 }
 
 impl Render<A> for RecordingRender {
-    fn sources(&self, output: Output<A>, into: &mut Vec<Sourced<A>>) {
+    fn sources(
+        &self,
+        _room: &Arc<str>,
+        _fan_out: &Arc<dyn FanOut<A>>,
+        output: Output<A>,
+        into: &mut Vec<Sourced<A>>,
+    ) {
         let mut plan: Vec<(LaneId, Option<u32>)> = Vec::new();
         if output.reply.is_some() {
             plan.push((output.origin, Some(1)));
@@ -283,6 +289,7 @@ impl World {
         Command {
             origin,
             reply: self.fan_out.reserve(&[(origin, 1)]).unwrap(),
+            request: None,
             kind,
         }
     }
@@ -335,6 +342,7 @@ impl Rig {
         let command = Command {
             origin,
             reply,
+            request: None,
             kind,
         };
         self.room
@@ -538,6 +546,7 @@ fn racing_creates_yield_one_owner_across_threads() {
                     let command = Command {
                         origin: lane(0),
                         reply: fan_out.reserve(&[(lane(0), 1)]).unwrap(),
+                        request: None,
                         kind: join(real, nick),
                     };
                     started.wait();
@@ -1707,4 +1716,42 @@ fn walk(check: impl Fn(&Room, &Outcome<A>)) {
         last_issued = issued;
     }
     assert!(last_issued > 50, "the walk must exercise many joins");
+}
+
+#[test]
+fn reply_carries_the_senders_visit_number_from_before_the_command() {
+    let mut rig = Rig::new();
+    let alice = rig.apply(join(ALICE, "alice"));
+    assert_eq!(alice.output.visit, None, "a join starts the visit");
+    let alice_visit = rig.room.visits[ALICE].number;
+
+    let refused = rig.apply(presence(ALICE, "other"));
+    assert_eq!(refused.output.reply, Some(Reply::NotAcceptable));
+    assert_eq!(refused.output.visit, Some(alice_visit));
+
+    let stranger = rig.apply(presence(BOB, "bob"));
+    assert_eq!(stranger.output.reply, Some(Reply::NotJoined));
+    assert_eq!(stranger.output.visit, None);
+
+    let cancelled = rig.apply(owner(ALICE, OwnerRequest::Cancel));
+    assert_eq!(cancelled.output.reply, Some(Reply::Done));
+    assert_eq!(cancelled.output.visit, Some(alice_visit));
+    assert!(rig.room.visits.is_empty());
+}
+
+#[test]
+fn only_the_last_leave_from_a_locked_room_flags_destruction() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(join(ALICE_PHONE, "phone"));
+    let destroyed = |outcome: &Outcome<A>| match &outcome.output.event {
+        Some(Event::Departed { destroyed, .. }) => *destroyed,
+        _ => panic!("expected a departure"),
+    };
+    assert!(!destroyed(&rig.apply(leave(ALICE_PHONE))));
+    assert!(destroyed(&rig.apply(leave(ALICE))));
+
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(owner(ALICE, OwnerRequest::SubmitEmpty));
+    assert!(!destroyed(&rig.apply(leave(ALICE))));
 }

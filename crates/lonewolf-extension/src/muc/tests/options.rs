@@ -113,7 +113,7 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
             options: None,
         },
     ];
-    let muc = Muc::from_hosts(&hosts).map_err(|error| error.reason)?;
+    let muc = Muc::<GlobalChunkAllocator>::from_hosts(&hosts).map_err(|error| error.reason)?;
     let limits = muc
         .services()
         .iter()

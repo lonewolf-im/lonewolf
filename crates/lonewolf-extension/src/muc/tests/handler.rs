@@ -34,7 +34,7 @@ impl ServiceOutbound<GlobalChunkAllocator> for RefusingOutbound {
 #[test]
 fn undeliverable_discovery_reply_is_an_unlogged_internal_server_error() -> Result<(), Box<dyn Error>>
 {
-    let muc = Muc::from_hosts(&[HostOptions {
+    let muc = Muc::<GlobalChunkAllocator>::from_hosts(&[HostOptions {
         domain: "localhost",
         options: None,
     }])
@@ -43,17 +43,18 @@ fn undeliverable_discovery_reply_is_an_unlogged_internal_server_error() -> Resul
     let stanza = request(0, &mut arena)?;
     let directory = tempfile::tempdir()?;
     let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
-    let error = block_on(
-        <Muc as ServiceHandler<GlobalChunkAllocator, RedbStorage>>::route(
-            &muc,
-            RoutedStanza::from_parts(stanza, arena),
-            ServiceContext {
-                domain: "conference.localhost",
-                storage: &storage,
-                outbound: &RefusingOutbound,
-            },
-        ),
-    )
+    let error = block_on(<Muc<GlobalChunkAllocator> as ServiceHandler<
+        GlobalChunkAllocator,
+        RedbStorage,
+    >>::route(
+        &muc,
+        RoutedStanza::from_parts(stanza, arena),
+        ServiceContext {
+            domain: "conference.localhost",
+            storage: &storage,
+            outbound: &RefusingOutbound,
+        },
+    ))
     .err()
     .ok_or("undeliverable reply was reported as handled")?;
     assert_eq!(error.condition(), StanzaErrorCondition::InternalServerError);

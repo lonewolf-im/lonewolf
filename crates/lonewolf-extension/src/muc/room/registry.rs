@@ -20,10 +20,10 @@ use crate::service::ServiceOutbound;
 const SHARDS: usize = 16;
 const ROOMS_PER_CREATOR_DIVISOR: usize = 16;
 
-pub(super) type Shard<A> = HashMap<Box<str>, Sender<Command<A>>>;
+pub(in crate::muc) type Shard<A> = HashMap<Box<str>, Sender<Command<A>>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Refusal {
+pub(in crate::muc) enum Refusal {
     /// No room has this ID and the command does not create one.
     Absent,
     /// The room mailbox is full.
@@ -34,9 +34,9 @@ pub(super) enum Refusal {
     Unavailable,
 }
 
-pub(super) struct Refused<A: ChunkAllocator> {
-    pub(super) refusal: Refusal,
-    pub(super) command: Box<Command<A>>,
+pub(in crate::muc) struct Refused<A: ChunkAllocator> {
+    pub(in crate::muc) refusal: Refusal,
+    pub(in crate::muc) command: Box<Command<A>>,
 }
 
 impl<A: ChunkAllocator> fmt::Debug for Refused<A> {
@@ -68,12 +68,16 @@ impl<A: ChunkAllocator> Shared<A> {
 }
 
 /// Finds or creates the actor of each room on one conference domain.
-pub(super) struct Registry<A: ChunkAllocator> {
+pub(in crate::muc) struct Registry<A: ChunkAllocator> {
     shared: Arc<Shared<A>>,
 }
 
 impl<A: ChunkAllocator> Registry<A> {
-    pub(super) fn new(domain: Arc<str>, limits: Limits, render: Arc<dyn Render<A>>) -> Self {
+    pub(in crate::muc) fn new(
+        domain: Arc<str>,
+        limits: Limits,
+        render: Arc<dyn Render<A>>,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 domain,
@@ -87,12 +91,13 @@ impl<A: ChunkAllocator> Registry<A> {
         }
     }
 
-    pub(super) fn rooms(&self) -> usize {
+    #[cfg(test)]
+    pub(in crate::muc) fn rooms(&self) -> usize {
         self.shared.rooms.held.load(Ordering::Relaxed)
     }
 
     /// Enqueues a refusable command without waiting. Only a join creates the room.
-    pub(super) fn enqueue(
+    pub(in crate::muc) fn enqueue(
         &self,
         room: &str,
         command: Command<A>,
@@ -124,7 +129,7 @@ impl<A: ChunkAllocator> Registry<A> {
     }
 
     /// Waits for mailbox space outside the shard lock. An absent or closed room needs nothing.
-    pub(super) async fn deliver(&self, room: &str, command: Command<A>) {
+    pub(in crate::muc) async fn deliver(&self, room: &str, command: Command<A>) {
         let sender = self.shared.shard(room).get(room).cloned();
         if let Some(sender) = sender {
             sender.send(command).await.ok();
@@ -153,6 +158,7 @@ impl<A: ChunkAllocator> Registry<A> {
         let (sender, mailbox) = async_channel::bounded(ROOM_MAILBOX + RELIABLE_HEADROOM);
         let actor = Actor {
             domain: Arc::clone(&self.shared.domain),
+            room_jid: format!("{room}@{}", self.shared.domain).into(),
             mailbox,
             room: Room::new(fan_out.lanes(), Arc::clone(&self.shared.numbers)),
             fan_out,
@@ -178,7 +184,7 @@ impl<A: ChunkAllocator> Registry<A> {
     }
 
     #[cfg(test)]
-    pub(super) fn entries(&self) -> usize {
+    pub(in crate::muc) fn entries(&self) -> usize {
         self.shared
             .shards
             .iter()
@@ -187,17 +193,17 @@ impl<A: ChunkAllocator> Registry<A> {
     }
 
     #[cfg(test)]
-    pub(super) fn queued(&self, room: &str) -> Option<usize> {
+    pub(in crate::muc) fn queued(&self, room: &str) -> Option<usize> {
         self.shared.shard(room).get(room).map(Sender::len)
     }
 
     #[cfg(test)]
-    pub(super) fn lock(&self, room: &str) -> PlMutexGuard<'_, Shard<A>> {
+    pub(in crate::muc) fn lock(&self, room: &str) -> PlMutexGuard<'_, Shard<A>> {
         self.shared.shard(room)
     }
 
     #[cfg(test)]
-    pub(super) fn is_unlocked(&self, room: &str) -> bool {
+    pub(in crate::muc) fn is_unlocked(&self, room: &str) -> bool {
         self.shared.slot(room).try_lock().is_some()
     }
 }
@@ -272,20 +278,16 @@ impl Drop for Slot {
 }
 
 /// How an actor leaves the registry.
-pub(super) struct Retirement<A: ChunkAllocator> {
+pub(in crate::muc) struct Retirement<A: ChunkAllocator> {
     shared: Weak<Shared<A>>,
     room: Box<str>,
     slot: Slot,
 }
 
 impl<A: ChunkAllocator> Retirement<A> {
-    pub(super) fn room(&self) -> &str {
-        &self.room
-    }
-
     /// Removes the entry and releases the room slot under the shard lock that senders use,
     /// but only while the mailbox is empty. Returns whether the actor must end.
-    pub(super) fn retire(&mut self, mailbox: &Receiver<Command<A>>) -> bool {
+    pub(in crate::muc) fn retire(&mut self, mailbox: &Receiver<Command<A>>) -> bool {
         let Some(shared) = self.shared.upgrade() else {
             return true;
         };

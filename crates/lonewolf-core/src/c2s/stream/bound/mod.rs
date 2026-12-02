@@ -1793,6 +1793,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                             sender,
                             target,
                             stanza: &source,
+                            record: None,
                         })
                         .await;
                     if let Err(error) = &result {
@@ -1823,6 +1824,16 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
             }
             return self.reply_error(&source, StanzaErrorCondition::RemoteServerNotFound);
         }
+        let record = if kind == PresenceRequestType::Subscribe {
+            let mut xml = String::new();
+            routed
+                .resolve()?
+                .write_xml(&mut xml)
+                .map_err(|_| CloseOutcome::InternalError)?;
+            Some(xml)
+        } else {
+            None
+        };
         let registration = &self.registration;
         let storage = &self.storage;
         let router = &self.router;
@@ -1847,6 +1858,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                                 sender,
                                 target,
                                 stanza: &source,
+                                record: None,
                             },
                             &mut transaction,
                             &delivery,
@@ -1914,6 +1926,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                                         sender,
                                         target,
                                         stanza: &routed,
+                                        record: record.as_deref(),
                                     },
                                     &mut transaction,
                                     &delivery,

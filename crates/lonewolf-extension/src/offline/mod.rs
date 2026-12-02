@@ -2,6 +2,7 @@
 
 mod xml;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -15,7 +16,9 @@ use serde::Deserialize;
 
 use crate::account::AccountHandler;
 use crate::delivery::{Failure, FailureKind, HandlerError, HostLookup};
-use crate::message::{Backlog, MessageHandler, StoreFuture, StoreOutcome, UndeliverableMessage};
+use crate::message::{
+    Backlog, MessageHandler, PreparedMessage, StoreFuture, StoreOutcome, UndeliverableMessage,
+};
 use crate::presence::PresenceFuture;
 use crate::{
     Effects, Extension, ExtensionFactory, ExtensionFuture, HostOptions, OptionsError,
@@ -129,6 +132,26 @@ impl<A: ChunkAllocator, S: Storage> AccountHandler<A, S> for Offline {
 }
 
 impl<A: ChunkAllocator, S: Storage> MessageHandler<A, S> for Offline {
+    fn prepare(
+        &self,
+        message: &UndeliverableMessage<'_, A>,
+        scratch: &mut Arena<A>,
+    ) -> Result<Option<PreparedMessage>, HandlerError> {
+        let view = message
+            .stanza
+            .resolve()
+            .map_err(|_| StanzaErrorCondition::InternalServerError)?;
+        if !matches!(
+            view.stanza_type(),
+            StanzaType::Message(MessageType::Normal | MessageType::Chat)
+        ) || xml::chat_state_only(&view)?
+        {
+            return Ok(None);
+        }
+        let (stored_at, xml) = xml::stamped(message, scratch)?;
+        Ok(Some(PreparedMessage { stored_at, xml }))
+    }
+
     fn store<'a>(
         &'a self,
         message: UndeliverableMessage<'a, A>,
@@ -191,7 +214,13 @@ impl<A: ChunkAllocator, S: Storage> MessageHandler<A, S> for Offline {
                     },
                 ));
             }
-            let (stored_at, stanza) = xml::stamped(&message, scratch)?;
+            let (stored_at, stanza) = match message.prepared {
+                Some(prepared) => (prepared.stored_at, Cow::Borrowed(prepared.xml.as_str())),
+                None => {
+                    let (stored_at, xml) = xml::stamped(&message, scratch)?;
+                    (stored_at, Cow::Owned(xml))
+                }
+            };
             let sequence = match transaction
                 .push_offline_message(message.recipient, stored_at, stanza.as_bytes())
                 .await

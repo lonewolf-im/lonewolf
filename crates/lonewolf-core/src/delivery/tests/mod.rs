@@ -204,7 +204,6 @@ fn stored_messages_report_the_rerouted_session() -> TestResult {
                     sequence,
                     stanza: parsed("<message to='bob@localhost' type='chat' id='reported'/>")
                         .await?,
-                    bytes: 0,
                 },
             );
             let committed = storage.begin_write().await?;
@@ -303,7 +302,6 @@ fn stored_message_commits_and_reroutes_after_its_requester_drops_before_the_tick
                 recipient: owner.clone(),
                 sequence,
                 stanza,
-                bytes: 0,
             },
         );
         drop(pending);

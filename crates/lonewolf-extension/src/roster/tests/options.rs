@@ -99,6 +99,7 @@ fn factory_applies_defaults_and_host_specific_pending_limits() -> Result<(), Box
                             sender: view.from()?.ok_or("missing sender")?,
                             target: view.to()?.ok_or("missing target")?,
                             stanza: &call.stanza,
+                            record: None,
                         },
                         &mut transaction,
                         &hosts,

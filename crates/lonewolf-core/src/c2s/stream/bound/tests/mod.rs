@@ -1933,6 +1933,7 @@ async fn subscription_effects(
             sender,
             target,
             stanza,
+            record: None,
         },
         transaction,
         delivery,

@@ -260,7 +260,6 @@ pub(crate) struct StoredDelivery<A: ChunkAllocator> {
     pub(crate) recipient: AccountKey,
     pub(crate) sequence: OfflineSequence,
     pub(crate) stanza: RoutedStanza<A>,
-    pub(crate) bytes: usize,
 }
 
 /// A preceding availability snapshot misses this commit, so retry routing after its ticket turns.
@@ -286,7 +285,6 @@ pub(crate) fn commit_and_store<A: ChunkAllocator + Clone + 'static>(
             tracing::info!(
                 operation = "store",
                 outcome = "stored",
-                bytes = stored.bytes,
                 recipient_jid = ?stored.recipient.as_str(),
                 "offline message handled"
             );

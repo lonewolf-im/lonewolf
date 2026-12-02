@@ -469,6 +469,15 @@ impl SubscribeCall {
         roster: &TestRoster,
         delivery: &RecordingDelivery,
     ) -> Result<Effects<GlobalChunkAllocator>, HandlerError> {
+        self.receive_recorded(roster, delivery, None).await
+    }
+
+    async fn receive_recorded(
+        &self,
+        roster: &TestRoster,
+        delivery: &RecordingDelivery,
+        record: Option<&str>,
+    ) -> Result<Effects<GlobalChunkAllocator>, HandlerError> {
         let view = self
             .stanza
             .resolve()
@@ -493,6 +502,7 @@ impl SubscribeCall {
                 sender,
                 target,
                 stanza: &self.stanza,
+                record,
             },
             &mut transaction,
             delivery,
@@ -652,6 +662,23 @@ fn roster_set_from_a_deleted_account_is_forbidden() {
     assert!(delivery.pushes.borrow().is_empty());
     handle_iq(&roster, IqRequestType::Get, "", &delivery)
         .unwrap_or_else(|error| panic!("{error:?}"));
+}
+
+#[test]
+fn a_prepared_record_is_stored_as_the_pending_request() {
+    let (_directory, roster) = roster();
+    let alice = account("alice@example.com");
+    let bob = account("bob@example.com");
+    create_account(&roster, &alice);
+    create_account(&roster, &bob);
+    let delivery = RecordingDelivery::default();
+    let call = SubscribeCall::new("bob@example.com", "alice@example.com");
+    let record = "<presence type='subscribe' id='prepared'/>";
+    block_on(call.receive_recorded(&roster, &delivery, Some(record)))
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let requests = pending(&roster, &alice);
+    assert_eq!(requests.len(), 1);
+    assert_eq!(&*requests[0].stanza, record.as_bytes());
 }
 
 #[test]
@@ -1063,6 +1090,7 @@ fn withdrawal_effects_notify_pending_contacts_only_after_commit()
                         sender: view.from()?.ok_or("missing sender")?,
                         target: view.to()?.ok_or("missing target")?,
                         stanza: &stanza,
+                        record: None,
                     },
                     &mut tx,
                     &delivery,
@@ -1109,6 +1137,7 @@ fn withdrawal_effects_notify_pending_contacts_only_after_commit()
                     sender: view.from()?.ok_or("missing sender")?,
                     target: view.to()?.ok_or("missing target")?,
                     stanza: &stanza,
+                    record: None,
                 },
                 &mut tx,
                 &delivery,
@@ -1310,6 +1339,7 @@ async fn sender_hook(
             sender: view.from().expect("sender address").expect("sender"),
             target: view.to().expect("target address").expect("target"),
             stanza: &call.stanza,
+            record: None,
         },
         transaction,
         delivery,
@@ -1950,6 +1980,7 @@ fn legacy_transition_retirements_follow_notifications_and_survive_delivery_failu
                         sender: view.from()?.ok_or("missing")?,
                         target: view.to()?.ok_or("missing")?,
                         stanza: &call.stanza,
+                        record: None,
                     },
                     &mut tx,
                     &delivery,
@@ -2031,6 +2062,7 @@ fn legacy_self_preapproval_transitions_twice_and_retires_once()
                 sender: view.from()?.ok_or("missing")?,
                 target: view.to()?.ok_or("missing")?,
                 stanza: &call.stanza,
+                record: None,
             },
             &mut tx,
             &delivery,
@@ -2587,6 +2619,7 @@ async fn receive_remote_request(
                 .unwrap_or_else(|error| panic!("{error}"))
                 .unwrap_or_else(|| panic!("target")),
             stanza,
+            record: None,
         },
         &mut transaction,
         delivery,

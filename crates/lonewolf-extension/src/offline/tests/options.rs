@@ -73,6 +73,7 @@ fn factory_applies_defaults_and_host_specific_message_limits() -> TestResult {
                             recipient: &recipient,
                             stanza: &stanza,
                             received_at: received_at(),
+                            prepared: None,
                         },
                         &mut transaction,
                         &mut scratch,
@@ -89,7 +90,8 @@ fn factory_applies_defaults_and_host_specific_message_limits() -> TestResult {
                         UndeliverableMessage {
                             recipient: &recipient,
                             stanza: &stanza,
-                            received_at: received_at()
+                            received_at: received_at(),
+                            prepared: None,
                         },
                         &mut transaction,
                         &mut scratch

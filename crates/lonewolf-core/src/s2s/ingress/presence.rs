@@ -173,6 +173,13 @@ async fn subscription<A: ChunkAllocator + Clone + 'static>(
         let condition = StanzaErrorCondition::ServiceUnavailable;
         return reply_error(context, &routed, condition, None, condition.default_text());
     };
+    let record = if matches!(kind, PresenceRequestType::Subscribe) {
+        let mut xml = String::new();
+        view.write_xml(&mut xml).map_err(|_| IngressFailure)?;
+        Some(xml)
+    } else {
+        None
+    };
     let delivery = RouterDelivery::new(&context.router, &context.allocator, None);
     let mut transaction = context.storage.begin_write().await.map_err(|error| {
         report_failure(
@@ -188,6 +195,7 @@ async fn subscription<A: ChunkAllocator + Clone + 'static>(
                 sender,
                 target,
                 stanza: &routed,
+                record: record.as_deref(),
             },
             &mut transaction,
             &delivery,

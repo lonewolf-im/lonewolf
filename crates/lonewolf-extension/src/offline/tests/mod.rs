@@ -123,6 +123,7 @@ impl TestOffline {
                     recipient,
                     stanza: &stanza,
                     received_at,
+                    prepared: None,
                 },
                 &mut transaction,
                 &mut scratch,
@@ -275,6 +276,241 @@ fn delay_stamp_uses_recipient_domain_and_utc_receive_time_without_fractions() ->
             view.from()?.ok_or("missing sender")?.domainpart(),
             "example.org"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn prepared_records_are_stored_like_unprepared_messages() -> TestResult {
+    block_on(async {
+        let test =
+            TestOffline::new(BTreeMap::new(), &["bob@example.com", "carol@example.com"]).await?;
+        let handler: &TestHandler = &test.offline;
+        let prepared_owner = key("bob@example.com")?;
+        let plain_owner = key("carol@example.com")?;
+        let message = stanza(MESSAGE).await?;
+        let mut scratch = Arena::try_new(ArenaConfig::default())?;
+        let prepared = handler
+            .prepare(
+                &UndeliverableMessage {
+                    recipient: &prepared_owner,
+                    stanza: &message,
+                    received_at: received_at(),
+                    prepared: None,
+                },
+                &mut scratch,
+            )
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("missing prepared record")?;
+        let mut transaction = test.storage.begin_write().await?;
+        let mut unused = Arena::try_new(ArenaConfig::default())?;
+        let outcome = handler
+            .store(
+                UndeliverableMessage {
+                    recipient: &prepared_owner,
+                    stanza: &message,
+                    received_at: received_at(),
+                    prepared: Some(&prepared),
+                },
+                &mut transaction,
+                &mut unused,
+            )
+            .await;
+        assert!(
+            matches!(outcome, Ok(StoreOutcome::Stored(_))),
+            "{outcome:?}"
+        );
+        transaction.commit().await?;
+        assert_eq!(unused.stats().used_bytes, 0);
+        test.store(&plain_owner, MESSAGE).await?;
+        let mut stored = Vec::new();
+        for owner in [&prepared_owner, &plain_owner] {
+            let backlog = test.backlog(owner).await?.ok_or("missing backlog")?;
+            let record = backlog.messages.first().ok_or("missing message")?;
+            stored.push((record.stored_at, record.stanza.to_vec()));
+        }
+        assert_eq!(stored[0], stored[1]);
+        Ok(())
+    })
+}
+
+async fn replayed(record: &str, limit: Option<usize>) -> TestResult<bool> {
+    let input = format!(
+        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'>{record}"
+    );
+    let mut parser = XmppParser::new(
+        input.as_bytes(),
+        ParserConfig {
+            max_stanza_bytes: NonZeroUsize::new(input.len()).ok_or("invalid stanza limit")?,
+            arena: ArenaConfig::default(),
+        },
+        GlobalChunkAllocator,
+    );
+    if let Some(limit) = limit {
+        parser = parser.with_namespace_limit(limit);
+    }
+    assert!(matches!(
+        parser.next_event().await?,
+        Some(StreamEvent::StreamStart { .. })
+    ));
+    Ok(matches!(
+        parser.next_event().await,
+        Ok(Some(StreamEvent::Stanza(_)))
+    ))
+}
+
+#[test]
+fn a_peer_stanza_at_the_parser_limit_is_stored_and_replays_within_the_stored_limit() -> TestResult {
+    use lonewolf_xmpp::parser::{MAX_NAMESPACE_BINDINGS, STORED_NAMESPACE_BINDINGS};
+    use lonewolf_xmpp::stanza::StanzaNamespace;
+
+    block_on(async {
+        let own = MAX_NAMESPACE_BINDINGS - 2;
+        let declarations: String = (0..own)
+            .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+            .collect();
+        let input = format!(
+            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@example.org/desk' to='bob@example.com' type='chat'{declarations}><body>hello</body></message>"
+        );
+        let mut parser = XmppParser::new(
+            input.as_bytes(),
+            ParserConfig {
+                max_stanza_bytes: NonZeroUsize::new(input.len()).ok_or("invalid stanza limit")?,
+                arena: ArenaConfig::default(),
+            },
+            GlobalChunkAllocator,
+        );
+        assert!(matches!(
+            parser.next_event().await?,
+            Some(StreamEvent::StreamStart { .. })
+        ));
+        let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
+            return Err("expected stanza".into());
+        };
+        let (peer, mut arena) = parsed.into_parts();
+        let derived = peer.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
+        let message = RoutedStanza::from_parts(derived, arena);
+        let test = TestOffline::new(BTreeMap::new(), &["bob@example.com"]).await?;
+        let handler: &TestHandler = &test.offline;
+        let owner = key("bob@example.com")?;
+        let mut scratch = Arena::try_new(ArenaConfig::default())?;
+        let record = handler
+            .prepare(
+                &UndeliverableMessage {
+                    recipient: &owner,
+                    stanza: &message,
+                    received_at: received_at(),
+                    prepared: None,
+                },
+                &mut scratch,
+            )
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("missing prepared record")?;
+        assert!(record.xml.contains("<delay"));
+        assert!(replayed(&record.xml, Some(STORED_NAMESPACE_BINDINGS)).await?);
+        assert!(!replayed(&record.xml, None).await?);
+        Ok(())
+    })
+}
+
+#[test]
+fn messages_are_stored_only_when_their_record_replays() -> TestResult {
+    use lonewolf_xmpp::parser::STORED_NAMESPACE_BINDINGS;
+    use lonewolf_xmpp::stanza::StanzaNamespace;
+
+    block_on(async {
+        let test = TestOffline::new(BTreeMap::new(), &["bob@example.com"]).await?;
+        let handler: &TestHandler = &test.offline;
+        let owner = key("bob@example.com")?;
+        for (own, stored) in [(67, true), (68, false)] {
+            let declarations: String = (0..own)
+                .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+                .collect();
+            let input = format!(
+                "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@example.org/desk' to='bob@example.com' type='chat'{declarations}><body>hello</body></message>"
+            );
+            let mut parser = XmppParser::new(
+                input.as_bytes(),
+                ParserConfig {
+                    max_stanza_bytes: NonZeroUsize::new(input.len())
+                        .ok_or("invalid stanza limit")?,
+                    arena: ArenaConfig::default(),
+                },
+                GlobalChunkAllocator,
+            )
+            .with_namespace_limit(STORED_NAMESPACE_BINDINGS);
+            assert!(matches!(
+                parser.next_event().await?,
+                Some(StreamEvent::StreamStart { .. })
+            ));
+            let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
+                return Err("expected stanza".into());
+            };
+            let (peer, mut arena) = parsed.into_parts();
+            let derived = peer.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
+            let message = RoutedStanza::from_parts(derived, arena);
+            let mut scratch = Arena::try_new(ArenaConfig::default())?;
+            let undeliverable = UndeliverableMessage {
+                recipient: &owner,
+                stanza: &message,
+                received_at: received_at(),
+                prepared: None,
+            };
+            let prepared = handler.prepare(&undeliverable, &mut scratch);
+            if stored {
+                let record = prepared
+                    .map_err(|error| format!("{error:?}"))?
+                    .ok_or("missing prepared record")?;
+                assert!(replayed(&record.xml, Some(STORED_NAMESPACE_BINDINGS)).await?);
+            } else {
+                assert_eq!(
+                    prepared.err(),
+                    Some(HandlerError::Stanza(
+                        StanzaErrorCondition::ResourceConstraint
+                    ))
+                );
+                let mut transaction = test.storage.begin_write().await?;
+                let outcome = handler
+                    .store(undeliverable, &mut transaction, &mut scratch)
+                    .await;
+                assert_eq!(
+                    outcome,
+                    Err(HandlerError::Stanza(
+                        StanzaErrorCondition::ResourceConstraint
+                    ))
+                );
+                drop(transaction);
+                assert!(test.backlog(&owner).await?.is_none());
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn messages_that_store_will_not_keep_prepare_no_record() -> TestResult {
+    block_on(async {
+        let test = TestOffline::new(BTreeMap::new(), &["bob@example.com"]).await?;
+        let handler: &TestHandler = &test.offline;
+        let owner = key("bob@example.com")?;
+        for xml in [
+            "<message type='headline'><body>hello</body></message>",
+            "<message type='groupchat'><body>hello</body></message>",
+            "<message><active xmlns='http://jabber.org/protocol/chatstates'/></message>",
+        ] {
+            let message = stanza(xml).await?;
+            let mut scratch = Arena::try_new(ArenaConfig::default())?;
+            let prepared = handler.prepare(
+                &UndeliverableMessage {
+                    recipient: &owner,
+                    stanza: &message,
+                    received_at: received_at(),
+                    prepared: None,
+                },
+                &mut scratch,
+            );
+            assert!(matches!(prepared, Ok(None)), "{xml}");
+        }
         Ok(())
     })
 }

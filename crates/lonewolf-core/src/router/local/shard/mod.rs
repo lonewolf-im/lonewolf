@@ -530,9 +530,6 @@ impl<A: ChunkAllocator> Shard<A> {
         if recipient.bare() == account.as_str() {
             return Ok(());
         }
-        if available {
-            source.blocked.grants.retain(|grant| *grant != recipient);
-        }
         let known = source.directed.iter().position(|grant| *grant == recipient);
         match (available, known) {
             (true, None) => {
@@ -540,7 +537,11 @@ impl<A: ChunkAllocator> Shard<A> {
                 {
                     return Err(RouterError::DirectedPresenceLimit);
                 }
+                source.blocked.grants.retain(|grant| *grant != recipient);
                 source.directed.push(recipient);
+            }
+            (true, Some(_)) => {
+                source.blocked.grants.retain(|grant| *grant != recipient);
             }
             (false, Some(index)) => {
                 source.directed.swap_remove(index);

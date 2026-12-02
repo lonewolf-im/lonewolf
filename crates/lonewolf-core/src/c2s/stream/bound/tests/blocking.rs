@@ -928,6 +928,53 @@ fn a_service_that_routes_back_to_the_blocker_completes_the_withdrawal() -> TestR
 }
 
 #[test]
+fn block_wake_is_handled_while_deliveries_keep_arriving() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+        let mut blocked = BlockedServiceFixture::new(false).await?;
+        let session = blocked
+            .session("desk", &["room@echo.localhost/nick"])
+            .await?;
+        let handle = blocked.router.handle();
+        let full = session.registration.full_jid();
+        blocked.block(&session, "echo.localhost").await?;
+
+        for _ in 0..3 {
+            handle
+                .route_full(routed_presence(
+                    "carol@localhost/x",
+                    Some(&full),
+                    PresenceType::Available,
+                )?)
+                .await?;
+        }
+        let wakes = session.registration.block_wakes();
+        let mut wake = pin!(wakes.recv());
+        let event = next_event(
+            &session.registration,
+            &session.incoming,
+            wake.as_mut(),
+            true,
+        )
+        .await;
+        assert!(matches!(event, Event::Blocked(Ok(()))));
+        wake.set(wakes.recv());
+        let event = next_event(
+            &session.registration,
+            &session.incoming,
+            wake.as_mut(),
+            true,
+        )
+        .await;
+        assert!(matches!(event, Event::Delivery(Some(_))));
+
+        drop(session);
+        blocked.fixture.work.drain().await;
+        blocked.router.shutdown().await?;
+        blocked.fixture.finish().await
+    }))?
+}
+
+#[test]
 fn every_live_session_of_the_blocker_withdraws_its_own_grants() -> TestResult {
     Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
         let mut blocked = BlockedServiceFixture::new(false).await?;

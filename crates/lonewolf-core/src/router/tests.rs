@@ -3347,7 +3347,7 @@ fn block_withdrawals_move_matching_grants_to_the_session_and_survive_until_ackno
             .await?;
         assert!(desk.has_blocked_withdrawals());
         assert!(phone.has_blocked_withdrawals());
-        assert!(matches!(desk.wake().await, super::Wake::Blocked));
+        assert!(desk.block_wakes().recv().await.is_ok());
         desk.clear_blocked_wake();
         assert!(!desk.has_blocked_withdrawals());
         assert_eq!(blocked_grants(&desk).await?, ["room@echo.localhost/a"]);

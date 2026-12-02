@@ -71,7 +71,7 @@ use crate::order::Ticket;
 use crate::router::local::{DirectedRecipient, SessionLiveness};
 use crate::router::{
     Destination, MailboxEntry, Registration, ResourceMatch, RoutedStanza, RouterError,
-    RouterHandle, ServiceRoute, SessionHandle, Wake, unavailable_stanza,
+    RouterHandle, ServiceRoute, SessionHandle, unavailable_stanza,
 };
 
 use crate::stages::ingress::Origin;
@@ -366,25 +366,19 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
             return outcome;
         }
         let mut prefer_outbound = true;
+        let block_wakes = self.registration.block_wakes();
+        let mut block_wake = pin!(block_wakes.recv());
         loop {
-            let selected = {
-                let receive = pin!(self.registration.wake());
-                let incoming = pin!(self.incoming.recv());
-                if prefer_outbound {
-                    match select(receive, incoming).await {
-                        Either::Left((delivery, _)) => Either::Right(delivery),
-                        Either::Right((incoming, _)) => Either::Left(incoming),
-                    }
-                } else {
-                    match select(incoming, receive).await {
-                        Either::Left((incoming, _)) => Either::Left(incoming),
-                        Either::Right((delivery, _)) => Either::Right(delivery),
-                    }
-                }
-            };
+            let selected = next_event(
+                &self.registration,
+                &self.incoming,
+                block_wake.as_mut(),
+                prefer_outbound,
+            )
+            .await;
             prefer_outbound = !prefer_outbound;
             match selected {
-                Either::Right(Wake::Delivery(Some(delivery))) => {
+                Event::Delivery(Some(delivery)) => {
                     if let Err(outcome) = self
                         .outbox
                         .drain_mailbox(&self.registration, delivery)
@@ -393,15 +387,16 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
                         break outcome;
                     }
                 }
-                Either::Right(Wake::Blocked) => {
+                Event::Blocked(Ok(())) => {
+                    block_wake.set(block_wakes.recv());
                     if let Err(outcome) = self.withdraw_blocked_services().await {
                         break outcome;
                     }
                 }
-                Either::Right(Wake::Delivery(None)) | Either::Left(Err(_)) => {
+                Event::Delivery(None) | Event::Blocked(Err(_)) | Event::Incoming(Err(_)) => {
                     break CloseOutcome::InternalError;
                 }
-                Either::Left(Ok(Incoming::Stanza(parsed))) => {
+                Event::Incoming(Ok(Incoming::Stanza(parsed))) => {
                     let handled = self.handle_stanza(parsed).await;
                     let flushed = self.outbox.flush().await;
                     if let Err(outcome) = handled.and(flushed) {
@@ -409,7 +404,7 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
                     }
                     self.outbox.writer.accept();
                 }
-                Either::Left(Ok(Incoming::Rejected(parsed))) => {
+                Event::Incoming(Ok(Incoming::Rejected(parsed))) => {
                     let handled = self.handle_rejected(parsed);
                     let flushed = self.outbox.flush().await;
                     if let Err(outcome) = handled.and(flushed) {
@@ -417,9 +412,44 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
                     }
                     self.outbox.writer.accept();
                 }
-                Either::Left(Ok(Incoming::Ended(outcome))) => break outcome,
+                Event::Incoming(Ok(Incoming::Ended(outcome))) => break outcome,
             }
         }
+    }
+}
+
+enum Event<A: ChunkAllocator> {
+    Blocked(Result<(), async_channel::RecvError>),
+    Delivery(Option<MailboxEntry<A>>),
+    Incoming(Result<Incoming<A>, async_channel::RecvError>),
+}
+
+/// Polls the block wake first so steady traffic cannot starve it.
+/// The caller keeps `blocked` across calls so a wait allocates nothing.
+async fn next_event<A: ChunkAllocator>(
+    registration: &Registration<A>,
+    incoming: &async_channel::Receiver<Incoming<A>>,
+    blocked: Pin<&mut async_channel::Recv<'_, ()>>,
+    prefer_outbound: bool,
+) -> Event<A> {
+    let receive = pin!(registration.recv());
+    let incoming = pin!(incoming.recv());
+    let traffic = pin!(async {
+        if prefer_outbound {
+            match select(receive, incoming).await {
+                Either::Left((delivery, _)) => Event::Delivery(delivery),
+                Either::Right((incoming, _)) => Event::Incoming(incoming),
+            }
+        } else {
+            match select(incoming, receive).await {
+                Either::Left((incoming, _)) => Event::Incoming(incoming),
+                Either::Right((delivery, _)) => Event::Delivery(delivery),
+            }
+        }
+    });
+    match select(blocked, traffic).await {
+        Either::Left((blocked, _)) => Event::Blocked(blocked),
+        Either::Right((event, _)) => event,
     }
 }
 

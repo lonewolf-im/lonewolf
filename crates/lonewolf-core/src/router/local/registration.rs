@@ -4,14 +4,12 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
 use std::mem;
-use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_channel::{Receiver, TrySendError, WeakSender};
 use futures_channel::oneshot;
 use futures_util::future::Shared;
-use futures_util::future::{Either, select};
 use lonewolf_extension::delivery::{SessionId, SessionTag, TagChange};
 use lonewolf_extension::message::MessageHandler;
 use lonewolf_storage::RedbStorage;
@@ -130,18 +128,9 @@ impl<A: ChunkAllocator> Registration<A> {
         self.links.inbound.recv().await.ok()
     }
 
-    /// Resolves when a delivery arrives or a block hands this session grants to withdraw.
-    pub(crate) async fn wake(&self) -> Wake<A> {
-        let delivery = pin!(self.recv());
-        let blocked = pin!(async {
-            if self.links.blocked.recv().await.is_err() {
-                std::future::pending::<()>().await;
-            }
-        });
-        match select(delivery, blocked).await {
-            Either::Left((delivery, _)) => Wake::Delivery(delivery),
-            Either::Right(_) => Wake::Blocked,
-        }
+    /// Receives one message whenever a block hands this session grants to withdraw.
+    pub(crate) fn block_wakes(&self) -> Receiver<()> {
+        self.links.blocked.clone()
     }
 
     pub(crate) fn has_blocked_withdrawals(&self) -> bool {
@@ -229,11 +218,6 @@ impl<A: ChunkAllocator> MailboxEntry<A> {
             release: None,
         }
     }
-}
-
-pub(crate) enum Wake<A: ChunkAllocator> {
-    Delivery(Option<MailboxEntry<A>>),
-    Blocked,
 }
 
 pub(crate) struct Mailbox<A: ChunkAllocator>(Receiver<MailboxEntry<A>>);

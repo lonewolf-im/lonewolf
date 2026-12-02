@@ -1183,6 +1183,34 @@ fn directed_presence_limit_resets_on_withdrawal_and_retirement_without_touching_
 }
 
 #[test]
+fn a_pending_block_withdrawal_survives_a_join_refused_by_the_directed_limit()
+-> Result<(), Box<dyn Error>> {
+    let alice = account()?;
+    let mut shard = Shard::with_directed_presence_limit(NonZeroUsize::MIN);
+    let router = test_router();
+    let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+    let token = desk.token;
+    let room = directed_recipient("room@echo.localhost/a")?;
+    let bob = directed_recipient("bob@localhost")?;
+    let record = |shard: &mut Shard<GlobalChunkAllocator>, to: &DirectedRecipient| {
+        shard.record_directed_presence(&alice, "desk", token, to.clone(), true)
+    };
+    record(&mut shard, &room)?;
+    shard.withdraw_directed_by_block(&alice, |address| address.starts_with("room@"));
+    record(&mut shard, &bob)?;
+    assert_eq!(
+        record(&mut shard, &room),
+        Err(RouterError::DirectedPresenceLimit)
+    );
+    assert_eq!(
+        shard.blocked_withdrawals(&alice, "desk", token)?[0].as_str(),
+        "room@echo.localhost/a"
+    );
+    drop(desk);
+    Ok(())
+}
+
+#[test]
 fn blocking_presence_admission_checks_the_full_target_and_retires_a_full_mailbox()
 -> Result<(), Box<dyn Error>> {
     Runtime::new()?.block_on(async {

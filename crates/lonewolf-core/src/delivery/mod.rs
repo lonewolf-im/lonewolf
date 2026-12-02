@@ -816,6 +816,10 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
 
     fn blocking_presence<'a>(&'a self, change: &'a BlockingPresenceChange) -> DeliveryFuture<'a> {
         Box::pin(async move {
+            self.router
+                .withdraw_blocked_services(change)
+                .await
+                .map_err(|_| DeliveryError)?;
             let before = self.block_snapshot(change)?;
             let subscribers = match &self.local_block {
                 Some(block) if std::ptr::eq(block.change.as_ref(), change) => {

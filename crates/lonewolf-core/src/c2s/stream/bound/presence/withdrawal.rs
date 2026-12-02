@@ -14,7 +14,7 @@ use super::{PresenceContext, ResourcePresence};
 use crate::delivery::report_handler_failure;
 use crate::order::Ticket;
 use crate::router::local::DirectedWithdrawal;
-use crate::router::{RoutedStanza, SessionHandle};
+use crate::router::{RoutedStanza, ServiceRoute, SessionHandle, unavailable_stanza};
 use crate::stages::{Stage, policy, service};
 
 impl<A: ChunkAllocator + Clone> PresenceContext<A> {
@@ -203,11 +203,7 @@ impl<A: ChunkAllocator + Clone> WithdrawalDelivery<'_, A> {
         } else {
             Ok(())
         };
-        let services = if directed_allowed {
-            self.send_services(stage, &covered).await
-        } else {
-            Ok(())
-        };
+        let services = self.send_services(stage, &covered, directed_allowed).await;
         broadcast
             .and(local)
             .and(finished)
@@ -247,28 +243,60 @@ impl<A: ChunkAllocator + Clone> WithdrawalDelivery<'_, A> {
         &self,
         stage: &Stage<'_, A>,
         covered: &[RosterJid],
+        policy_readable: bool,
     ) -> Result<(), CloseOutcome> {
+        let mut first_failure = Ok(());
         for recipient in self.recipients(covered) {
-            if let Some(route) = stage.router.service(domain_of(recipient)) {
-                let mut arena = Arena::try_new_in(Default::default(), stage.allocator.clone())?;
-                let target = Jid::parse_in(recipient, &mut arena)?;
-                let stanza = self
-                    .notice
-                    .resolve()?
-                    .to_builder_in(&mut arena)?
-                    .to(Some(target))?
-                    .build()?;
-                let stanza = RoutedStanza::from_parts(stanza, arena);
-                if stage
-                    .router
-                    .presence_allowed(self.snapshot, &stanza)
+            if let Some(route) = stage.router.service(domain_of(recipient))
+                && let Err(error) = self
+                    .send_service(stage, route, recipient, policy_readable)
                     .await
-                    .map_err(|_| CloseOutcome::InternalError)?
-                {
-                    service::dispatch(stage, route, stanza).await?;
-                }
+                && first_failure.is_ok()
+            {
+                first_failure = Err(error);
             }
         }
+        first_failure
+    }
+
+    /// Extension services always learn of the withdrawal, but only through a bare
+    /// `unavailable` when the policy refuses the sender's own stanza. Components follow the policy.
+    async fn send_service(
+        &self,
+        stage: &Stage<'_, A>,
+        route: &ServiceRoute<A>,
+        recipient: &str,
+        policy_readable: bool,
+    ) -> Result<(), CloseOutcome> {
+        let component = route.component.is_some();
+        let mut arena = Arena::try_new_in(Default::default(), stage.allocator.clone())?;
+        let target = Jid::parse_in(recipient, &mut arena)?;
+        let view = self.notice.resolve()?;
+        let stanza = view.to_builder_in(&mut arena)?.to(Some(target))?.build()?;
+        let stanza = RoutedStanza::from_parts(stanza, arena);
+        let allowed = if policy_readable {
+            match stage.router.presence_allowed(self.snapshot, &stanza).await {
+                Ok(allowed) => allowed,
+                Err(_) if component => return Err(CloseOutcome::InternalError),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        let stanza = if allowed {
+            stanza
+        } else if component {
+            return Ok(());
+        } else {
+            let from = view.from()?.ok_or(CloseOutcome::InternalError)?;
+            unavailable_stanza(
+                stage.allocator.clone(),
+                (from.localpart(), from.domainpart(), from.resourcepart()),
+                recipient,
+            )
+            .map_err(|_| CloseOutcome::InternalError)?
+        };
+        service::dispatch(stage, route, stanza).await?;
         Ok(())
     }
 }
@@ -280,7 +308,187 @@ fn domain_of(jid: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::domain_of;
+    use std::collections::BTreeMap;
+    use std::error::Error;
+    use std::sync::Arc;
+
+    use lonewolf_extension::ExtensionFuture;
+    use lonewolf_extension::delivery::{DeliveryError, HandlerError};
+    use lonewolf_extension::service::{ServiceContext, ServiceHandler};
+    use lonewolf_storage::RedbStorage;
+    use lonewolf_util::arena::{Arena, GlobalChunkAllocator};
+    use lonewolf_xmpp::jid::Jid;
+    use lonewolf_xmpp::stanza::{
+        CLIENT_NAMESPACE, Element, PresenceType, Stanza, StanzaErrorCondition, StanzaNamespace,
+        StanzaType,
+    };
+    use parking_lot::Mutex as PlMutex;
+
+    use super::super::super::CloseOutcome;
+    use super::super::super::tests::Fixture;
+    use super::{SessionEnd, WithdrawalDelivery, domain_of};
+    use crate::router::{RoutedStanza, ServiceRoute};
+    use crate::stages::Stage;
+
+    type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+    #[derive(Default)]
+    struct Recorder(PlMutex<Vec<(String, usize)>>);
+
+    impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for Recorder {
+        fn route<'a>(
+            &'a self,
+            stanza: RoutedStanza<GlobalChunkAllocator>,
+            _: ServiceContext<'a, GlobalChunkAllocator, RedbStorage>,
+        ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+            Box::pin(async move {
+                let record = || -> Result<(), DeliveryError> {
+                    let view = stanza.resolve()?;
+                    if view.stanza_type() == StanzaType::Presence(PresenceType::Unavailable) {
+                        let to = view.to()?.ok_or(DeliveryError)?;
+                        self.0
+                            .lock()
+                            .push((to.as_str().to_owned(), view.children()?.count()));
+                    }
+                    Ok(())
+                };
+                record().map_err(|_| StanzaErrorCondition::InternalServerError.into())
+            })
+        }
+    }
+
+    struct Services {
+        fixture: Fixture,
+        echo: Arc<Recorder>,
+        other: Arc<Recorder>,
+    }
+
+    async fn services() -> TestResult<Services> {
+        let mut fixture = Fixture::new(&[]).await?;
+        let echo = Arc::new(Recorder::default());
+        let other = Arc::new(Recorder::default());
+        fixture.router = fixture.router.with_services(BTreeMap::from([
+            (
+                "echo.localhost".to_owned(),
+                ServiceRoute::extension(Arc::from("echo.localhost"), echo.clone()),
+            ),
+            (
+                "other.localhost".to_owned(),
+                ServiceRoute::extension(Arc::from("other.localhost"), other.clone()),
+            ),
+        ]));
+        Ok(Services {
+            fixture,
+            echo,
+            other,
+        })
+    }
+
+    async fn end_with_recipients(
+        services: &Services,
+        recipients: &[(&str, &str, &str)],
+        directed_allowed: bool,
+    ) -> TestResult<Result<(), CloseOutcome>> {
+        let fixture = &services.fixture;
+        let handle = fixture.registration.handle();
+        let mut arena = Arena::try_new(Default::default())?;
+        for (localpart, domain, resource) in recipients {
+            let address =
+                Jid::from_trusted_parts_in(Some(localpart), domain, Some(resource), &mut arena)?
+                    .resolve(&arena)?;
+            handle.record_service_presence(address, true).await?;
+        }
+        let withdrawal = handle.end_presence().await?;
+        let mut notice_arena = Arena::try_new(Default::default())?;
+        let from = Jid::parse_in(&fixture.registration.full_jid(), &mut notice_arena)?;
+        let status = Element::builder_in("status", CLIENT_NAMESPACE, &mut notice_arena)?.build()?;
+        let notice = Stanza::builder_in(
+            StanzaType::Presence(PresenceType::Unavailable),
+            StanzaNamespace::Client,
+            &mut notice_arena,
+        )
+        .from(Some(from))?
+        .child(status)?
+        .build()?;
+        let notice = RoutedStanza::from_parts(notice, notice_arena);
+        let router = fixture.router.handle();
+        let work = fixture.work.handle();
+        let stage = Stage {
+            router: &router,
+            storage: &fixture.storage,
+            allocator: &GlobalChunkAllocator,
+            work: &work,
+        };
+        Ok(WithdrawalDelivery {
+            notice: &notice,
+            directed: &withdrawal.directed,
+            snapshot: None,
+        }
+        .deliver(
+            &stage,
+            None,
+            None,
+            Some(SessionEnd {
+                session: &handle,
+                pending: None,
+                directed_allowed,
+            }),
+        )
+        .await)
+    }
+
+    #[test]
+    fn service_failure_does_not_stop_later_services() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let services = services().await?;
+            let result = end_with_recipients(
+                &services,
+                &[
+                    ("ro om", "echo.localhost", "a"),
+                    ("room", "echo.localhost", "b"),
+                    ("room", "other.localhost", "c"),
+                ],
+                true,
+            )
+            .await?;
+            assert!(result.is_err());
+            assert_eq!(
+                *services.echo.0.lock(),
+                [("room@echo.localhost/b".to_owned(), 1)]
+            );
+            assert_eq!(
+                *services.other.0.lock(),
+                [("room@other.localhost/c".to_owned(), 1)]
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn services_are_attempted_when_the_policy_snapshot_is_unavailable() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let services = services().await?;
+            let result = end_with_recipients(
+                &services,
+                &[
+                    ("room", "echo.localhost", "a"),
+                    ("room", "other.localhost", "b"),
+                ],
+                false,
+            )
+            .await?;
+            assert!(result.is_ok());
+            assert_eq!(
+                *services.echo.0.lock(),
+                [("room@echo.localhost/a".to_owned(), 0)]
+            );
+            assert_eq!(
+                *services.other.0.lock(),
+                [("room@other.localhost/b".to_owned(), 0)]
+            );
+            Ok(())
+        })
+    }
 
     #[test]
     fn domain_lookup_ignores_at_signs_in_resourceparts() {

@@ -10,6 +10,7 @@ mod offline;
 mod policy;
 mod presence;
 mod s2s;
+mod services;
 mod transitions;
 
 use compio::runtime::Runtime;

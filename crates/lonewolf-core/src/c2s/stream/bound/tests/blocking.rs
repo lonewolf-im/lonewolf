@@ -5,11 +5,12 @@ mod addressed;
 use std::collections::BTreeMap;
 
 use lonewolf_extension::blocking::{Blocking, NAME, NAMESPACE};
-use lonewolf_extension::delivery::SessionTag;
+use lonewolf_extension::delivery::{DeliveryError, SessionTag};
 use lonewolf_extension::iq::IqErrorPayload;
 use lonewolf_extension::policy::{PolicyFuture, PolicyHandler, PolicyRequest};
 use lonewolf_extension::roster::{Roster, RosterLimits};
-use lonewolf_extension::{Extension, Extensions, RegistrationError, Slots};
+use lonewolf_extension::service::{ServiceContext, ServiceHandler};
+use lonewolf_extension::{Extension, ExtensionFuture, Extensions, RegistrationError, Slots};
 use lonewolf_storage::blocking::{BlockChange, BlockingReads, BlockingWrites};
 use lonewolf_storage::roster::{
     RosterItem, RosterJid, RosterSubscription, RosterWrites, SubscriptionState,
@@ -722,6 +723,392 @@ fn domain_block_orders_queued_grants_and_finishes_with_an_undrained_component() 
         drop((independent, link, source, editor, observer));
         router.shutdown().await?;
         fixture.finish().await
+    }))?
+}
+
+#[derive(Default)]
+struct UnavailableRecorder {
+    seen: PlMutex<Vec<(String, String)>>,
+    reply: bool,
+}
+
+impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for UnavailableRecorder {
+    fn route<'a>(
+        &'a self,
+        stanza: RoutedStanza<GlobalChunkAllocator>,
+        context: ServiceContext<'a, GlobalChunkAllocator, RedbStorage>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
+            let record = async {
+                let view = stanza.resolve()?;
+                if view.stanza_type() != StanzaType::Presence(PresenceType::Unavailable) {
+                    return Ok(());
+                }
+                let from = view.from()?.ok_or(DeliveryError)?;
+                let to = view.to()?.ok_or(DeliveryError)?;
+                self.seen
+                    .lock()
+                    .push((from.as_str().to_owned(), to.as_str().to_owned()));
+                if self.reply {
+                    let mut arena = context.outbound.arena()?;
+                    let sender = Jid::parse_in(to.as_str(), &mut arena)?;
+                    let recipient = Jid::parse_in(from.as_str(), &mut arena)?;
+                    let reply = Stanza::builder_in(
+                        StanzaType::Message(MessageType::Chat),
+                        StanzaNamespace::Client,
+                        &mut arena,
+                    )
+                    .from(Some(sender))?
+                    .to(Some(recipient))?
+                    .build()?;
+                    context
+                        .outbound
+                        .route(RoutedStanza::from_parts(reply, arena))
+                        .await?;
+                }
+                Ok(())
+            };
+            record
+                .await
+                .map_err(|_: DeliveryError| StanzaErrorCondition::InternalServerError.into())
+        })
+    }
+}
+
+struct BlockedServiceFixture {
+    fixture: Fixture,
+    router: Router<GlobalChunkAllocator>,
+    service: Arc<UnavailableRecorder>,
+}
+
+impl BlockedServiceFixture {
+    async fn new(reply: bool) -> TestResult<Self> {
+        let fixture = Fixture::new(&[]).await?;
+        let service = Arc::new(UnavailableRecorder {
+            reply,
+            ..UnavailableRecorder::default()
+        });
+        let router = blocking_router(None)?.with_services(BTreeMap::from([(
+            "echo.localhost".into(),
+            ServiceRoute::extension(Arc::from("echo.localhost"), service.clone()),
+        )]));
+        Ok(Self {
+            fixture,
+            router,
+            service,
+        })
+    }
+
+    async fn session(
+        &self,
+        resource: &str,
+        rooms: &[&str],
+    ) -> TestResult<BoundSession<'_, GlobalChunkAllocator, ControlledWriter>> {
+        let limit = NonZeroUsize::new(4).ok_or("resource limit")?;
+        let handle = self.router.handle();
+        let registration = handle
+            .register(self.fixture.registration.account(), Some(resource), limit)
+            .await?;
+        let mut arena = Arena::try_new(ArenaConfig::default())?;
+        for room in rooms {
+            let address = Jid::parse_in(room, &mut arena)?.resolve(&arena)?;
+            registration
+                .handle()
+                .record_service_presence(address, true)
+                .await?;
+        }
+        self.fixture.bound_session(
+            GlobalChunkAllocator,
+            registration,
+            handle,
+            async_channel::bounded(1).1,
+        )
+    }
+
+    async fn block(
+        &self,
+        session: &BoundSession<'_, GlobalChunkAllocator, ControlledWriter>,
+        rule: &str,
+    ) -> TestResult {
+        let handle = self.router.handle();
+        let stage = Stage {
+            router: &handle,
+            storage: &self.fixture.storage,
+            allocator: &GlobalChunkAllocator,
+            work: &self.fixture.work.handle(),
+        };
+        let change = pending_change(&stage, &session.registration, "block", &[rule]).await?;
+        assert_successful_change(change).await
+    }
+
+    fn seen(&self) -> Vec<(String, String)> {
+        let mut seen = self.service.seen.lock().clone();
+        seen.sort();
+        seen
+    }
+}
+
+#[test]
+fn blocking_a_service_address_sends_unavailable_once() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+        let mut blocked = BlockedServiceFixture::new(false).await?;
+        let mut session = blocked
+            .session("desk", &["echo.localhost", "room@echo.localhost/nick"])
+            .await?;
+        let from = session.registration.full_jid();
+
+        blocked.block(&session, "elsewhere.example").await?;
+        session
+            .withdraw_blocked_services()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(blocked.seen().is_empty());
+
+        blocked.block(&session, "echo.localhost").await?;
+        assert!(
+            blocked.seen().is_empty(),
+            "the block must not wait for handlers"
+        );
+        session
+            .withdraw_blocked_services()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            blocked.seen(),
+            [
+                (from.clone(), "echo.localhost".to_owned()),
+                (from, "room@echo.localhost/nick".to_owned()),
+            ]
+        );
+
+        blocked.block(&session, "echo.localhost").await?;
+        session
+            .withdraw_blocked_services()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(blocked.seen().len(), 2);
+        let withdrawal = session.registration.end_presence().await?;
+        assert!(withdrawal.directed.recipients.is_empty());
+
+        drop(session);
+        blocked.fixture.work.drain().await;
+        blocked.router.shutdown().await?;
+        blocked.fixture.finish().await
+    }))?
+}
+
+#[test]
+fn a_service_that_routes_back_to_the_blocker_completes_the_withdrawal() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+        let mut blocked = BlockedServiceFixture::new(true).await?;
+        let mut session = blocked
+            .session("desk", &["room@echo.localhost/nick"])
+            .await?;
+        blocked.block(&session, "echo.localhost").await?;
+        session
+            .withdraw_blocked_services()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(blocked.seen().len(), 1);
+        assert!(
+            session
+                .registration
+                .end_presence()
+                .await?
+                .directed
+                .recipients
+                .is_empty()
+        );
+
+        drop(session);
+        blocked.fixture.work.drain().await;
+        blocked.router.shutdown().await?;
+        blocked.fixture.finish().await
+    }))?
+}
+
+#[test]
+fn block_wake_is_handled_while_deliveries_keep_arriving() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+        let mut blocked = BlockedServiceFixture::new(false).await?;
+        let session = blocked
+            .session("desk", &["room@echo.localhost/nick"])
+            .await?;
+        let handle = blocked.router.handle();
+        let full = session.registration.full_jid();
+        blocked.block(&session, "echo.localhost").await?;
+
+        for _ in 0..3 {
+            handle
+                .route_full(routed_presence(
+                    "carol@localhost/x",
+                    Some(&full),
+                    PresenceType::Available,
+                )?)
+                .await?;
+        }
+        let wakes = session.registration.block_wakes();
+        let mut wake = pin!(wakes.recv().fuse());
+        let event = next_event(
+            &session.registration,
+            &session.incoming,
+            wake.as_mut(),
+            true,
+        )
+        .await;
+        assert!(matches!(event, Event::Blocked(Ok(()))));
+        wake.set(wakes.recv().fuse());
+        let event = next_event(
+            &session.registration,
+            &session.incoming,
+            wake.as_mut(),
+            true,
+        )
+        .await;
+        assert!(matches!(event, Event::Delivery(Some(_))));
+
+        drop(session);
+        blocked.fixture.work.drain().await;
+        blocked.router.shutdown().await?;
+        blocked.fixture.finish().await
+    }))?
+}
+
+#[test]
+fn a_retired_session_reports_its_retirement_cause_not_an_internal_error() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+        let mut blocked = BlockedServiceFixture::new(false).await?;
+        let session = blocked.session("desk", &[]).await?;
+        let handle = blocked.router.handle();
+        let wakes = session.registration.block_wakes();
+        let mut wake = pin!(wakes.recv().fuse());
+        let mut retired = pin!(
+            session
+                .registration
+                .wait_retired()
+                .map(|retired| retired.map(|retired| retired.cause))
+        );
+        handle
+            .retire_account(session.registration.account())
+            .await?;
+
+        let event = next_event(
+            &session.registration,
+            &session.incoming,
+            wake.as_mut(),
+            true,
+        )
+        .await;
+        assert!(matches!(event, Event::Blocked(Err(_))));
+        let event = next_event(
+            &session.registration,
+            &session.incoming,
+            wake.as_mut(),
+            true,
+        )
+        .await;
+        assert!(matches!(event, Event::Delivery(None)));
+
+        let settled = prefer_retirement(
+            CloseOutcome::InternalError,
+            retired.as_mut(),
+            pin!(std::future::pending::<()>()),
+        );
+        assert!(matches!(
+            settled,
+            Either::Left(Ok(RetireCause::AccountDeleted))
+        ));
+        let settled = prefer_retirement(
+            CloseOutcome::TransportError,
+            retired.as_mut(),
+            pin!(std::future::pending::<()>()),
+        );
+        assert!(matches!(
+            settled,
+            Either::Right(CloseOutcome::TransportError)
+        ));
+
+        drop(session);
+        blocked.fixture.work.drain().await;
+        blocked.router.shutdown().await?;
+        blocked.fixture.finish().await
+    }))?
+}
+
+#[test]
+fn an_internal_error_yields_to_shutdown_and_otherwise_stands() {
+    let mut retired = pin!(std::future::pending::<Result<(), RouterError>>());
+    let settled = prefer_retirement(
+        CloseOutcome::InternalError,
+        retired.as_mut(),
+        pin!(std::future::ready(())),
+    );
+    assert!(matches!(
+        settled,
+        Either::Right(CloseOutcome::SystemShutdown)
+    ));
+    let settled = prefer_retirement(
+        CloseOutcome::InternalError,
+        retired.as_mut(),
+        pin!(std::future::pending::<()>()),
+    );
+    assert!(matches!(
+        settled,
+        Either::Right(CloseOutcome::InternalError)
+    ));
+}
+
+#[test]
+fn every_live_session_of_the_blocker_withdraws_its_own_grants() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+        let mut blocked = BlockedServiceFixture::new(false).await?;
+        let mut desk = blocked.session("desk", &["room@echo.localhost/a"]).await?;
+        let mut tablet = blocked
+            .session(
+                "tablet",
+                &["room@echo.localhost/b", "elsewhere@echo.localhost/c"],
+            )
+            .await?;
+        blocked.block(&desk, "room@echo.localhost").await?;
+        desk.withdraw_blocked_services()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            blocked.seen(),
+            [(
+                desk.registration.full_jid(),
+                "room@echo.localhost/a".to_owned()
+            )]
+        );
+        tablet
+            .withdraw_blocked_services()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let mut expected = vec![
+            (
+                desk.registration.full_jid(),
+                "room@echo.localhost/a".to_owned(),
+            ),
+            (
+                tablet.registration.full_jid(),
+                "room@echo.localhost/b".to_owned(),
+            ),
+        ];
+        expected.sort();
+        assert_eq!(blocked.seen(), expected);
+        let remaining = tablet.registration.end_presence().await?;
+        let remaining: Vec<_> = remaining
+            .directed
+            .recipients
+            .iter()
+            .map(|grant| grant.as_str())
+            .collect();
+        assert_eq!(remaining, ["elsewhere@echo.localhost/c"]);
+
+        drop((desk, tablet));
+        blocked.fixture.work.drain().await;
+        blocked.router.shutdown().await?;
+        blocked.fixture.finish().await
     }))?
 }
 

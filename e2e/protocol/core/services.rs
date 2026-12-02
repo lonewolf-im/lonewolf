@@ -237,7 +237,7 @@ fn release(client: &mut Client) -> TestResult {
     client.expect_xml("<iq xmlns='jabber:client' type='result' id='release' from='echo.localhost' to='bob@localhost/phone'/>")
 }
 
-fn joined(client: &mut Client) -> TestResult<usize> {
+pub(crate) fn joined(client: &mut Client) -> TestResult<usize> {
     client.send("<iq type='get' to='echo.localhost' id='count'><query xmlns='urn:lonewolf:test:service'/></iq>")?;
     let reply = client.receive()?;
     reply.assert_name("jabber:client", "iq");
@@ -250,7 +250,7 @@ fn joined(client: &mut Client) -> TestResult<usize> {
         .parse()?)
 }
 
-fn wait_for_count(client: &mut Client, expected: usize) -> TestResult {
+pub(crate) fn wait_for_count(client: &mut Client, expected: usize) -> TestResult {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let actual = joined(client)?;

@@ -13,7 +13,8 @@ use std::time::Duration;
 use std::time::Instant;
 
 use futures_channel::oneshot;
-use futures_util::future::{Either, join, select};
+use futures_util::FutureExt;
+use futures_util::future::{Either, Fuse, join, select};
 #[cfg(test)]
 use lonewolf_extension::Effects;
 use lonewolf_extension::delivery::HandlerError;
@@ -68,10 +69,10 @@ use crate::delivery::{
     storage_failure,
 };
 use crate::order::Ticket;
-use crate::router::local::SessionLiveness;
+use crate::router::local::{DirectedRecipient, SessionLiveness};
 use crate::router::{
     Destination, MailboxEntry, Registration, ResourceMatch, RoutedStanza, RouterError,
-    RouterHandle, ServiceRoute, SessionHandle,
+    RouterHandle, ServiceRoute, SessionHandle, unavailable_stanza,
 };
 
 use crate::stages::ingress::Origin;
@@ -308,25 +309,28 @@ pub(super) async fn bound_stream<A: ChunkAllocator + Clone>(
             };
             let stopped = {
                 // Retirement takes precedence over shutdown, link failure, and session completion.
-                let retired = pin!(session.registration.wait_retired());
-                let shutdown = pin!(shutdown);
+                let mut retired = pin!(
+                    session
+                        .registration
+                        .wait_retired()
+                        .map(|retired| retired.map(|retired| retired.cause))
+                );
+                let mut shutdown = pin!(shutdown);
                 let failed = pin!(watch.failed());
                 let running = pin!(session.run());
                 match select(
-                    retired,
-                    pin!(select(shutdown, pin!(select(failed, running)))),
+                    retired.as_mut(),
+                    pin!(select(shutdown.as_mut(), pin!(select(failed, running)))),
                 )
                 .await
                 {
-                    Either::Left((retired, _)) => {
-                        Either::Left(retired.map(|retired| retired.cause))
-                    }
+                    Either::Left((retired, _)) => Either::Left(retired),
                     Either::Right((Either::Left(_), _)) => {
                         Either::Right(CloseOutcome::SystemShutdown)
                     }
                     Either::Right((Either::Right((Either::Left((outcome, _)), _)), _))
                     | Either::Right((Either::Right((Either::Right((outcome, _)), _)), _)) => {
-                        Either::Right(outcome)
+                        prefer_retirement(outcome, retired, shutdown)
                     }
                 }
             };
@@ -366,25 +370,19 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
             return outcome;
         }
         let mut prefer_outbound = true;
+        let block_wakes = self.registration.block_wakes();
+        let mut block_wake = pin!(block_wakes.recv().fuse());
         loop {
-            let selected = {
-                let receive = pin!(self.registration.recv());
-                let incoming = pin!(self.incoming.recv());
-                if prefer_outbound {
-                    match select(receive, incoming).await {
-                        Either::Left((delivery, _)) => Either::Right(delivery),
-                        Either::Right((incoming, _)) => Either::Left(incoming),
-                    }
-                } else {
-                    match select(incoming, receive).await {
-                        Either::Left((incoming, _)) => Either::Left(incoming),
-                        Either::Right((delivery, _)) => Either::Right(delivery),
-                    }
-                }
-            };
+            let selected = next_event(
+                &self.registration,
+                &self.incoming,
+                block_wake.as_mut(),
+                prefer_outbound,
+            )
+            .await;
             prefer_outbound = !prefer_outbound;
             match selected {
-                Either::Right(Some(delivery)) => {
+                Event::Delivery(Some(delivery)) => {
                     if let Err(outcome) = self
                         .outbox
                         .drain_mailbox(&self.registration, delivery)
@@ -393,8 +391,18 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
                         break outcome;
                     }
                 }
-                Either::Right(None) | Either::Left(Err(_)) => break CloseOutcome::InternalError,
-                Either::Left(Ok(Incoming::Stanza(parsed))) => {
+                Event::Blocked(Ok(())) => {
+                    block_wake.set(block_wakes.recv().fuse());
+                    if let Err(outcome) = self.withdraw_blocked_services().await {
+                        break outcome;
+                    }
+                }
+                // The mailbox and the retirement report why the session was removed.
+                Event::Blocked(Err(_)) => {}
+                Event::Delivery(None) | Event::Incoming(Err(_)) => {
+                    break CloseOutcome::InternalError;
+                }
+                Event::Incoming(Ok(Incoming::Stanza(parsed))) => {
                     let handled = self.handle_stanza(parsed).await;
                     let flushed = self.outbox.flush().await;
                     if let Err(outcome) = handled.and(flushed) {
@@ -402,7 +410,7 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
                     }
                     self.outbox.writer.accept();
                 }
-                Either::Left(Ok(Incoming::Rejected(parsed))) => {
+                Event::Incoming(Ok(Incoming::Rejected(parsed))) => {
                     let handled = self.handle_rejected(parsed);
                     let flushed = self.outbox.flush().await;
                     if let Err(outcome) = handled.and(flushed) {
@@ -410,9 +418,63 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
                     }
                     self.outbox.writer.accept();
                 }
-                Either::Left(Ok(Incoming::Ended(outcome))) => break outcome,
+                Event::Incoming(Ok(Incoming::Ended(outcome))) => break outcome,
             }
         }
+    }
+}
+
+/// A removed session closes its channels before its retirement cause is polled,
+/// so an internal error can race a cause that is already available.
+fn prefer_retirement<C, R: Future<Output = Result<C, RouterError>>, S: Future>(
+    outcome: CloseOutcome,
+    retired: Pin<&mut R>,
+    shutdown: Pin<&mut S>,
+) -> Either<Result<C, RouterError>, CloseOutcome> {
+    if !matches!(outcome, CloseOutcome::InternalError) {
+        return Either::Right(outcome);
+    }
+    if let Some(retired) = retired.now_or_never() {
+        return Either::Left(retired);
+    }
+    if shutdown.now_or_never().is_some() {
+        return Either::Right(CloseOutcome::SystemShutdown);
+    }
+    Either::Right(outcome)
+}
+
+enum Event<A: ChunkAllocator> {
+    Blocked(Result<(), async_channel::RecvError>),
+    Delivery(Option<MailboxEntry<A>>),
+    Incoming(Result<Incoming<A>, async_channel::RecvError>),
+}
+
+/// Polls the block wake first so steady traffic cannot starve it.
+/// The caller keeps `blocked` across calls so a wait allocates nothing.
+async fn next_event<A: ChunkAllocator>(
+    registration: &Registration<A>,
+    incoming: &async_channel::Receiver<Incoming<A>>,
+    blocked: Pin<&mut Fuse<async_channel::Recv<'_, ()>>>,
+    prefer_outbound: bool,
+) -> Event<A> {
+    let receive = pin!(registration.recv());
+    let incoming = pin!(incoming.recv());
+    let traffic = pin!(async {
+        if prefer_outbound {
+            match select(receive, incoming).await {
+                Either::Left((delivery, _)) => Event::Delivery(delivery),
+                Either::Right((incoming, _)) => Event::Incoming(incoming),
+            }
+        } else {
+            match select(incoming, receive).await {
+                Either::Left((incoming, _)) => Event::Incoming(incoming),
+                Either::Right((delivery, _)) => Event::Delivery(delivery),
+            }
+        }
+    });
+    match select(blocked, traffic).await {
+        Either::Left((blocked, _)) => Event::Blocked(blocked),
+        Either::Right((event, _)) => event,
     }
 }
 
@@ -711,6 +773,9 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
         route: ServiceRoute<A>,
         liveness: SessionLiveness,
     ) -> Result<(), CloseOutcome> {
+        if self.registration.has_blocked_withdrawals() {
+            self.withdraw_blocked_services().await?;
+        }
         let account = self.registration.account();
         let policy_account = policy::Selection::Explicit
             .configured(&self.router, account.domain())
@@ -770,6 +835,46 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
             } => self.reply_rejection_with_text(&stanza, condition, None, text),
             ServiceOutcome::Handled => Ok(()),
         }
+    }
+
+    async fn withdraw_blocked_services(&mut self) -> Result<(), CloseOutcome> {
+        self.registration.clear_blocked_wake();
+        let session = self.registration.handle();
+        let grants = session
+            .blocked_withdrawals()
+            .await
+            .map_err(|_| CloseOutcome::InternalError)?;
+        if grants.is_empty() {
+            return Ok(());
+        }
+        let Some((lease, completion)) = self
+            .presence
+            .start_service(
+                &self.registration.full_jid(),
+                &self.router,
+                &self.registration,
+                &mut self.outbox,
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        let work = BlockedServiceWork {
+            session,
+            resource: self.registration.resource().into(),
+            router: self.router.clone(),
+            storage: self.storage.clone(),
+            allocator: self.allocator.clone(),
+            work: self.work.clone(),
+            lease,
+            completion,
+        };
+        let pending = Pending::spawn(self.work.start(), work.run(grants));
+        self.outbox
+            .drain_until(&self.registration, pin!(pending.finished()))
+            .await?
+            .ok_or(CloseOutcome::InternalError)?
+            .map_err(|_| CloseOutcome::InternalError)
     }
 
     fn admit_iq(
@@ -2312,6 +2417,68 @@ impl<A: ChunkAllocator + Clone> DirectedServiceWork<A> {
         drop(self.lease);
         let _ = self.completion.send(());
         result
+    }
+}
+
+struct BlockedServiceWork<A: ChunkAllocator> {
+    session: SessionHandle<A>,
+    resource: Box<str>,
+    router: RouterHandle<A>,
+    storage: RedbStorage,
+    allocator: A,
+    work: WorkHandle,
+    lease: Arc<ServicePresenceLease>,
+    completion: oneshot::Sender<()>,
+}
+
+impl<A: ChunkAllocator + Clone + 'static> BlockedServiceWork<A> {
+    /// Leaves a grant in place when its withdrawal fails, so the session end retries it.
+    async fn run(self, grants: Vec<DirectedRecipient>) -> Result<(), RouterError> {
+        let stage = Stage {
+            router: &self.router,
+            storage: &self.storage,
+            allocator: &self.allocator,
+            work: &self.work,
+        };
+        let account = self.session.account();
+        let mut first_failure = Ok(());
+        for grant in &grants {
+            if !self.session.liveness().is_alive() {
+                break;
+            }
+            let withdrawn = async {
+                let bare = grant
+                    .as_str()
+                    .split_once('/')
+                    .map_or(grant.as_str(), |(bare, _)| bare);
+                let domain = bare.split_once('@').map_or(bare, |(_, domain)| domain);
+                let Some(route) = self.router.service(domain) else {
+                    return Ok(());
+                };
+                let stanza = unavailable_stanza(
+                    self.allocator.clone(),
+                    (
+                        Some(account.username()),
+                        account.domain(),
+                        Some(&self.resource),
+                    ),
+                    grant.as_str(),
+                )?;
+                service::dispatch(&stage, route, stanza)
+                    .await
+                    .map_err(|_| RouterError::Unavailable)?;
+                self.session.acknowledge_blocked_withdrawal(grant).await
+            }
+            .await;
+            if let Err(error) = withdrawn
+                && first_failure.is_ok()
+            {
+                first_failure = Err(error);
+            }
+        }
+        drop(self.lease);
+        let _ = self.completion.send(());
+        first_failure
     }
 }
 

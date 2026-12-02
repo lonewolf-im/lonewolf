@@ -395,6 +395,17 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         .await
     }
 
+    pub(in crate::router) async fn withdraw_directed_by_block(
+        &self,
+        owner: &AccountKey,
+        matches: impl Fn(&str) -> bool,
+    ) -> Result<(), RouterError> {
+        self.with_shard(self.shard_index(owner.as_str()), |shard| {
+            shard.withdraw_directed_by_block(owner, matches)
+        })
+        .await
+    }
+
     pub(in crate::router) async fn deliver_blocking_presence(
         &self,
         stanza: RoutedStanza<A>,

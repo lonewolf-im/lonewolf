@@ -43,6 +43,7 @@ use crate::stages::service::{ServicePresenceGate, ServicePresenceGates};
 pub(crate) use local::ResourceMatch;
 
 mod blocking_presence;
+pub(crate) use blocking_presence::unavailable_stanza;
 pub(crate) mod iq_requests;
 pub(crate) mod local;
 pub(crate) mod metrics;

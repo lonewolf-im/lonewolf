@@ -10,7 +10,7 @@ use lonewolf_xmpp::stanza::Stanza;
 
 use super::presence::{AvailabilityHandlers, PresenceOutcome};
 use super::{Outbox, OutboxWriter, Output, ReplayPolicy};
-use crate::router::{RoutedStanza, RouterHandle};
+use crate::router::{MailboxCharge, RoutedStanza, RouterHandle};
 
 /// Counts stanzas the session hands to its writer, starting at one.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -29,7 +29,15 @@ impl OutputSequence {
 
 pub(super) enum Outgoing<A: ChunkAllocator> {
     Routed(RoutedStanza<A>),
-    Owned { stanza: Stanza, arena: Arena<A> },
+    /// Keeps the mailbox charge until the writer has written the stanza.
+    Delivered {
+        stanza: RoutedStanza<A>,
+        charge: MailboxCharge,
+    },
+    Owned {
+        stanza: Stanza,
+        arena: Arena<A>,
+    },
 }
 
 /// The writer must flush the corresponding output sequence before storage can release the copy.

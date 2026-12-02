@@ -512,6 +512,7 @@ where
                         transaction,
                         parties,
                         request.stanza,
+                        request.record,
                         limits.max_pending_subscription_requests,
                     )
                     .await

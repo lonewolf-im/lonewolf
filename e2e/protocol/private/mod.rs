@@ -4,7 +4,7 @@ mod s2s;
 
 use std::fs;
 
-use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier};
+use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier, declarations};
 
 #[path = "../../support/private.rs"]
 mod fixtures;
@@ -799,6 +799,34 @@ fn private_xml_deletion_while_enabled_or_disabled_clears_every_row() -> TestResu
         }
     }
     Ok(())
+}
+
+#[test]
+fn private_xml_stored_with_many_declarations_is_served_to_its_owner() -> TestResult {
+    let bytes = format!(
+        "<n xmlns='urn:n'{} xml:lang='' xml:space='default'>stored</n>",
+        declarations(100)
+    )
+    .into_bytes();
+    let suite = C2sSuite::with_extensions_and_setup("'private'", |path| {
+        fixtures::seed(path, "alice@localhost", &[("urn:n", "n", &bytes)])
+    })?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    alice.send(&format!(
+        "<iq type='get' id='stored'>{}</iq>",
+        query("<n xmlns='urn:n'/>")
+    ))?;
+    let reply = alice.receive()?;
+    assert_eq!(reply.attribute("type"), Some("result"));
+    assert_eq!(reply.attribute("id"), Some("stored"));
+    assert_eq!(
+        reply
+            .child("jabber:iq:private", "query")?
+            .child("urn:n", "n")?
+            .text,
+        "stored"
+    );
+    alice.close()
 }
 
 #[test]

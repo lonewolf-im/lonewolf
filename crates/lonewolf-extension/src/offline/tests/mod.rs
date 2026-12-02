@@ -124,6 +124,7 @@ impl TestOffline {
                     recipient,
                     stanza: &stanza,
                     received_at,
+                    prepared: None,
                 },
                 &mut transaction,
                 &mut scratch,
@@ -276,6 +277,88 @@ fn delay_stamp_uses_recipient_domain_and_utc_receive_time_without_fractions() ->
             view.from()?.ok_or("missing sender")?.domainpart(),
             "example.org"
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn prepared_records_are_stored_like_unprepared_messages() -> TestResult {
+    block_on(async {
+        let test =
+            TestOffline::new(BTreeMap::new(), &["bob@example.com", "carol@example.com"]).await?;
+        let handler: &TestHandler = &test.offline;
+        let prepared_owner = key("bob@example.com")?;
+        let plain_owner = key("carol@example.com")?;
+        let message = stanza(MESSAGE).await?;
+        let mut scratch = Arena::try_new(ArenaConfig::default())?;
+        let prepared = handler
+            .prepare(
+                &UndeliverableMessage {
+                    recipient: &prepared_owner,
+                    stanza: &message,
+                    received_at: received_at(),
+                    prepared: None,
+                },
+                &mut scratch,
+            )
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("missing prepared record")?;
+        let mut transaction = test.storage.begin_write().await?;
+        let mut unused = Arena::try_new(ArenaConfig::default())?;
+        let outcome = handler
+            .store(
+                UndeliverableMessage {
+                    recipient: &prepared_owner,
+                    stanza: &message,
+                    received_at: received_at(),
+                    prepared: Some(&prepared),
+                },
+                &mut transaction,
+                &mut unused,
+            )
+            .await;
+        assert!(
+            matches!(outcome, Ok(StoreOutcome::Stored(_))),
+            "{outcome:?}"
+        );
+        transaction.commit().await?;
+        assert_eq!(unused.stats().used_bytes, 0);
+        test.store(&plain_owner, MESSAGE).await?;
+        let mut stored = Vec::new();
+        for owner in [&prepared_owner, &plain_owner] {
+            let backlog = test.backlog(owner).await?.ok_or("missing backlog")?;
+            let (record, bytes) = backlog.page.iter().next().ok_or("missing message")?;
+            stored.push((record.stored_at, bytes.to_vec()));
+        }
+        assert_eq!(stored[0], stored[1]);
+        Ok(())
+    })
+}
+
+#[test]
+fn messages_that_store_will_not_keep_prepare_no_record() -> TestResult {
+    block_on(async {
+        let test = TestOffline::new(BTreeMap::new(), &["bob@example.com"]).await?;
+        let handler: &TestHandler = &test.offline;
+        let owner = key("bob@example.com")?;
+        for xml in [
+            "<message type='headline'><body>hello</body></message>",
+            "<message type='groupchat'><body>hello</body></message>",
+            "<message><active xmlns='http://jabber.org/protocol/chatstates'/></message>",
+        ] {
+            let message = stanza(xml).await?;
+            let mut scratch = Arena::try_new(ArenaConfig::default())?;
+            let prepared = handler.prepare(
+                &UndeliverableMessage {
+                    recipient: &owner,
+                    stanza: &message,
+                    received_at: received_at(),
+                    prepared: None,
+                },
+                &mut scratch,
+            );
+            assert!(matches!(prepared, Ok(None)), "{xml}");
+        }
         Ok(())
     })
 }

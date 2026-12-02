@@ -75,9 +75,23 @@ pub(crate) fn rejection_reply<A: ChunkAllocator + Clone>(
     text: StanzaErrorText,
 ) -> Result<RoutedStanza<A>, StageFailure> {
     let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
-    let source = source.resolve()?.clone_in(&mut arena)?;
     let reply = source
-        .error_reply_described_in(&mut arena, condition, application, text)?
+        .resolve()?
+        .error_reply_copied_in(&mut arena, condition, application, text)?
+        .build()?;
+    Ok(RoutedStanza::from_parts(reply, arena))
+}
+
+pub(crate) fn rejection_reply_without_payload<A: ChunkAllocator + Clone>(
+    allocator: &A,
+    source: &RoutedStanza<A>,
+    condition: StanzaErrorCondition,
+    text: StanzaErrorText,
+) -> Result<RoutedStanza<A>, StageFailure> {
+    let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
+    let reply = source
+        .resolve()?
+        .error_reply_without_payload_in(&mut arena, condition, text)?
         .build()?;
     Ok(RoutedStanza::from_parts(reply, arena))
 }
@@ -101,19 +115,25 @@ pub(crate) fn peer_rejection_reply<A: ChunkAllocator + Clone>(
     }
 }
 
+const OUTBOUND_BLOCKED_CONDITION: StanzaErrorCondition = StanzaErrorCondition::NotAcceptable;
+const OUTBOUND_BLOCKED_CLASS: StanzaErrorClass = StanzaErrorClass::Cancel;
+const OUTBOUND_BLOCKED_APPLICATION: ApplicationCondition = ApplicationCondition {
+    name: "blocked",
+    namespace: "urn:xmpp:blocking:errors",
+};
+const OUTBOUND_BLOCKED_TEXT: StanzaErrorText =
+    StanzaErrorText::Static("You have blocked communication with this address.");
+
 pub(crate) fn outbound_blocked_reply_in<'a, A: ChunkAllocator>(
     source: &Stanza,
     arena: &'a mut Arena<A>,
 ) -> Result<StanzaBuilder<'a, A>, BuildError> {
     source.error_reply_with_class_in(
         arena,
-        StanzaErrorCondition::NotAcceptable,
-        StanzaErrorClass::Cancel,
-        Some(ApplicationCondition {
-            name: "blocked",
-            namespace: "urn:xmpp:blocking:errors",
-        }),
-        StanzaErrorText::Static("You have blocked communication with this address."),
+        OUTBOUND_BLOCKED_CONDITION,
+        OUTBOUND_BLOCKED_CLASS,
+        Some(OUTBOUND_BLOCKED_APPLICATION),
+        OUTBOUND_BLOCKED_TEXT,
     )
 }
 
@@ -122,8 +142,16 @@ pub(crate) fn outbound_blocked_reply<A: ChunkAllocator + Clone>(
     source: &RoutedStanza<A>,
 ) -> Result<RoutedStanza<A>, StageFailure> {
     let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
-    let source = source.resolve()?.clone_in(&mut arena)?;
-    let reply = outbound_blocked_reply_in(&source, &mut arena)?.build()?;
+    let reply = source
+        .resolve()?
+        .error_reply_with_class_copied_in(
+            &mut arena,
+            OUTBOUND_BLOCKED_CONDITION,
+            OUTBOUND_BLOCKED_CLASS,
+            Some(OUTBOUND_BLOCKED_APPLICATION),
+            OUTBOUND_BLOCKED_TEXT,
+        )?
+        .build()?;
     Ok(RoutedStanza::from_parts(reply, arena))
 }
 

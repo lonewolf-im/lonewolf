@@ -4,7 +4,7 @@ use crate::support::clock::{Clock, with_clock};
 
 use crate::support::{ALTERNATE_PASSWORD, context};
 
-use crate::support::{BIND_NAMESPACE, C2sSuite, OPEN, TestResult};
+use crate::support::{BIND_NAMESPACE, C2sSuite, OPEN, TestResult, declarations};
 
 #[test]
 fn requested_resource_preserves_xml_special_characters() -> TestResult {
@@ -808,4 +808,16 @@ fn ignored_pre_bind_responses_do_not_extend_the_shaped_binding_deadline() -> Tes
     suite.wait_for_closed("binding_timeout", 1)?;
     let mut replacement = suite.connect("alice", ALTERNATE_PASSWORD, "desk")?;
     replacement.close()
+}
+
+#[test]
+fn stanzas_with_too_many_namespace_declarations_close_with_a_policy_violation() -> TestResult {
+    let suite = C2sSuite::start()?;
+    suite.create_account("alice", ALTERNATE_PASSWORD)?;
+    let mut client = suite.authenticated_client("alice", ALTERNATE_PASSWORD)?;
+    client.send(&format!(
+        "<iq type='set' id='crowded'{}><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><resource>desk</resource></bind></iq>",
+        declarations(55)
+    ))?;
+    client.expect_stream_error("policy-violation")
 }

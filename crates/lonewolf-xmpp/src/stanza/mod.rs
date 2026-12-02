@@ -20,12 +20,12 @@ mod storage;
 pub(crate) mod xml;
 
 pub use element::{AttributeRef, Element, ElementBuilder, ElementRef, NodeRef};
-pub use error::{StanzaErrorClass, StanzaErrorText, error_element_in};
+pub use error::{StanzaErrorClass, StanzaErrorText, error_element_in, error_element_with_class_in};
 pub use incoming::{RejectedStanza, StanzaRejection};
-pub use routed::RoutedStanza;
+pub use routed::{CopyError, RoutedStanza};
 
 use element::{Attribute, AttributesBuilder, ElementFrame};
-use namespace::{ContextView, NamespaceContext, NamespaceCopies, Rescope};
+use namespace::{ContextView, NamespaceContext, NamespaceCopies, Rescope, Scope};
 use storage::{SliceBuilder, StoredSlice};
 
 pub const CLIENT_NAMESPACE: &str = "jabber:client";
@@ -147,6 +147,25 @@ impl StanzaErrorCondition {
         }
     }
 
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "bad-request" => Self::BadRequest,
+            "conflict" => Self::Conflict,
+            "forbidden" => Self::Forbidden,
+            "internal-server-error" => Self::InternalServerError,
+            "item-not-found" => Self::ItemNotFound,
+            "jid-malformed" => Self::JidMalformed,
+            "not-acceptable" => Self::NotAcceptable,
+            "not-allowed" => Self::NotAllowed,
+            "policy-violation" => Self::PolicyViolation,
+            "remote-server-not-found" => Self::RemoteServerNotFound,
+            "remote-server-timeout" => Self::RemoteServerTimeout,
+            "resource-constraint" => Self::ResourceConstraint,
+            "service-unavailable" => Self::ServiceUnavailable,
+            _ => return None,
+        })
+    }
+
     pub const fn error_type(self) -> &'static str {
         self.error_class().as_str()
     }
@@ -233,6 +252,13 @@ pub enum BuildError {
     NotIqRequest,
     InvalidErrorSource,
     TreeLimitExceeded,
+}
+
+/// The size of a serialized stanza.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WrittenExtent {
+    pub len: usize,
+    pub declarations: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -474,18 +500,13 @@ impl Stanza {
         text: StanzaErrorText,
     ) -> Result<StanzaBuilder<'a, A>, BuildError> {
         let mut header = arena.get(self.data)?.header;
-        header.stanza_type = match header.stanza_type {
-            StanzaType::Iq(IqType::Get | IqType::Set) => StanzaType::Iq(IqType::Error),
-            StanzaType::Message(_) if !header.stanza_type.is_error() => {
-                StanzaType::Message(MessageType::Error)
-            }
-            StanzaType::Presence(_) if !header.stanza_type.is_error() => {
-                StanzaType::Presence(PresenceType::Error)
-            }
-            _ => return Err(BuildError::InvalidErrorSource),
-        };
+        header.stanza_type = error_reply_type(header.stanza_type)?;
         header.original_message_type = None;
-        let children = arena.get(self.data)?.children;
+        let StanzaData {
+            children,
+            namespaces,
+            ..
+        } = *arena.get(self.data)?;
         let error = error::error_element_with_class_in(
             header.namespace,
             condition,
@@ -498,11 +519,24 @@ impl Stanza {
         StanzaBuilder {
             arena,
             header,
-            namespaces: NamespaceContext::default(),
+            namespaces,
             attributes: AttributesBuilder::new(),
             children: SliceBuilder::from_slice(children),
         }
         .child(error)
+    }
+}
+
+fn error_reply_type(stanza_type: StanzaType) -> Result<StanzaType, BuildError> {
+    match stanza_type {
+        StanzaType::Iq(IqType::Get | IqType::Set) => Ok(StanzaType::Iq(IqType::Error)),
+        StanzaType::Message(_) if !stanza_type.is_error() => {
+            Ok(StanzaType::Message(MessageType::Error))
+        }
+        StanzaType::Presence(_) if !stanza_type.is_error() => {
+            Ok(StanzaType::Presence(PresenceType::Error))
+        }
+        _ => Err(BuildError::InvalidErrorSource),
     }
 }
 
@@ -624,7 +658,8 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
             arena,
             &mut rescoped,
         )?;
-        let attributes = AttributesBuilder::copy_from(self.data.attributes, self.arena, arena)?;
+        let attributes =
+            AttributesBuilder::copy_from(self.data.attributes, self.arena, &mut copies, arena)?;
         let mut children = SliceBuilder::new();
         for child in self.children()? {
             let child = child?.rescope_with_namespaces(
@@ -666,7 +701,8 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
             .data
             .namespaces
             .clone_in(self.arena, arena, &mut copies)?;
-        let attributes = AttributesBuilder::copy_from(self.data.attributes, self.arena, arena)?;
+        let attributes =
+            AttributesBuilder::copy_from(self.data.attributes, self.arena, &mut copies, arena)?;
         let mut children = SliceBuilder::new();
         for child in self.children()? {
             let child = child?;
@@ -708,6 +744,249 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         })
     }
 
+    /// Reports whether the stanza has at most `limit` elements below it, without visiting more than needed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HandleError::WrongArena`] for an unresolved handle.
+    pub fn has_at_most_descendant_elements(&self, limit: usize) -> Result<bool, HandleError> {
+        let mut remaining = limit;
+        for child in self.children()? {
+            if !child?.spend(&mut remaining, 1, 0)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Estimates the arena bytes that [`Self::compact_in`] needs, stopping once the estimate passes `limit`.
+    ///
+    /// The estimate is the written length plus a typical fixed cost per element and
+    /// attribute. It is a heuristic for choosing whether a copy is worth trying and
+    /// is not a bound. The walk stops as soon as the structure alone passes `limit`.
+    /// Returns `limit + 1` for a larger estimate.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HandleError::WrongArena`] for an unresolved handle.
+    pub fn compact_estimate(&self, limit: usize) -> Result<usize, HandleError> {
+        const ELEMENT_BYTES: usize = 256;
+        const ATTRIBUTE_BYTES: usize = 320;
+        let mut remaining = limit;
+        let attributes = self.data.attributes.get(self.arena)?.len();
+        let root = ELEMENT_BYTES.saturating_add(ATTRIBUTE_BYTES.saturating_mul(attributes));
+        if remaining < root {
+            return Ok(limit.saturating_add(1));
+        }
+        remaining -= root;
+        for child in self.children()? {
+            if !child?.spend(&mut remaining, ELEMENT_BYTES, ATTRIBUTE_BYTES)? {
+                return Ok(limit.saturating_add(1));
+            }
+        }
+        let structure = limit - remaining;
+        match self.written_len_as(self.namespace(), remaining) {
+            Ok(written) => Ok(structure.saturating_add(written)),
+            Err(WriteError::Access(error)) => Err(error),
+            Err(WriteError::Output(_)) => Ok(limit.saturating_add(1)),
+        }
+    }
+
+    fn copy_content_in<A: ChunkAllocator>(
+        &self,
+        arena: &mut Arena<A>,
+        copies: &mut NamespaceCopies<'a>,
+    ) -> Result<(NamespaceContext, SliceBuilder<Element>), BuildError> {
+        let namespaces = self.data.namespaces.copy_within_in(
+            self.arena,
+            NamespaceContext::default(),
+            arena,
+            copies,
+            NamespaceContext::default(),
+        )?;
+        let mut children = SliceBuilder::new();
+        for child in self.children()? {
+            let child = child?.clone_within_in(arena, copies, self.data.namespaces, namespaces)?;
+            children.push(child, arena)?;
+        }
+        Ok((namespaces, children))
+    }
+
+    /// Copies the stanza into `arena` and leaves out storage that the source arena holds for removed content.
+    ///
+    /// Shadowed namespace declarations and redundant ones are left out, unless another prefix maps the same URI,
+    /// and each namespace URI is stored once. The copy
+    /// keeps the per-element and per-attribute storage of the source, so it is not
+    /// smaller than the stanza's own structure.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Access`] for an unresolved handle or
+    /// [`BuildError::Allocation`] if allocation fails.
+    pub fn compact_in<A: ChunkAllocator>(
+        &self,
+        arena: &mut Arena<A>,
+    ) -> Result<Stanza, BuildError> {
+        let header = self.copy_header_in(arena)?;
+        let mut copies = NamespaceCopies::default();
+        let attributes =
+            AttributesBuilder::copy_from(self.data.attributes, self.arena, &mut copies, arena)?;
+        let (namespaces, children) = self.copy_content_in(arena, &mut copies)?;
+        StanzaBuilder {
+            arena,
+            header,
+            namespaces,
+            attributes,
+            children,
+        }
+        .build_validated()
+    }
+
+    /// Counts the bytes of [`Self::write_xml_as`] and stops once the count passes `limit`.
+    ///
+    /// Returns `limit + 1` for a longer stanza.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::Access`] for an unresolved handle.
+    pub fn written_len_as(
+        &self,
+        namespace: StanzaNamespace,
+        limit: usize,
+    ) -> Result<usize, WriteError> {
+        self.written_extent_as(namespace, limit)
+            .map(|extent| extent.len)
+    }
+
+    /// Measures the bytes of [`Self::write_xml_as`] and the declarations it keeps in scope.
+    ///
+    /// The length stops at `limit` and reports `limit + 1` for a longer stanza.
+    /// The declarations are the most that any element has in scope at once, not counting the stream header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WriteError::Access`] for an unresolved handle.
+    pub fn written_extent_as(
+        &self,
+        namespace: StanzaNamespace,
+        limit: usize,
+    ) -> Result<WrittenExtent, WriteError> {
+        struct Counter {
+            len: usize,
+            limit: usize,
+        }
+        impl fmt::Write for Counter {
+            fn write_str(&mut self, value: &str) -> fmt::Result {
+                self.len = self
+                    .len
+                    .checked_add(value.len())
+                    .filter(|len| *len <= self.limit)
+                    .ok_or(fmt::Error)?;
+                Ok(())
+            }
+        }
+        let mut counter = Counter { len: 0, limit };
+        let mut scope = Scope::measuring();
+        match self.write_scoped(namespace, &mut counter, &mut scope) {
+            Ok(()) => Ok(WrittenExtent {
+                len: counter.len,
+                declarations: scope.widest(),
+            }),
+            Err(WriteError::Output(_)) => Ok(WrittenExtent {
+                len: limit.saturating_add(1),
+                declarations: scope.widest(),
+            }),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Builds the reply of [`Stanza::error_reply_described_in`] in `arena`.
+    ///
+    /// Copies only the addresses, ID, language, payload and the namespace
+    /// declarations that the reply writes, so the source attributes are not retained.
+    pub fn error_reply_copied_in<'b, A: ChunkAllocator>(
+        &self,
+        arena: &'b mut Arena<A>,
+        condition: StanzaErrorCondition,
+        application: Option<ApplicationCondition>,
+        text: StanzaErrorText,
+    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
+        self.error_reply_with_class_copied_in(
+            arena,
+            condition,
+            condition.error_class(),
+            application,
+            text,
+        )
+    }
+
+    /// Like [`Self::error_reply_copied_in`] with an explicit error class.
+    pub fn error_reply_with_class_copied_in<'b, A: ChunkAllocator>(
+        &self,
+        arena: &'b mut Arena<A>,
+        condition: StanzaErrorCondition,
+        class: StanzaErrorClass,
+        application: Option<ApplicationCondition>,
+        text: StanzaErrorText,
+    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
+        self.error_reply_parts_in(arena, condition, class, application, text, true)
+    }
+
+    /// Copies only the addresses, ID and language into an error reply, with the condition's class.
+    pub fn error_reply_without_payload_in<'b, A: ChunkAllocator>(
+        &self,
+        arena: &'b mut Arena<A>,
+        condition: StanzaErrorCondition,
+        text: StanzaErrorText,
+    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
+        self.error_reply_parts_in(arena, condition, condition.error_class(), None, text, false)
+    }
+
+    fn error_reply_parts_in<'b, A: ChunkAllocator>(
+        &self,
+        arena: &'b mut Arena<A>,
+        condition: StanzaErrorCondition,
+        class: StanzaErrorClass,
+        application: Option<ApplicationCondition>,
+        text: StanzaErrorText,
+        keep_payload: bool,
+    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
+        let stanza_type = error_reply_type(self.stanza_type())?;
+        let header = Header {
+            stanza_type,
+            original_message_type: None,
+            namespace: self.namespace(),
+            from: self.to()?.map(|jid| jid.clone_in(arena)).transpose()?,
+            to: self.from()?.map(|jid| jid.clone_in(arena)).transpose()?,
+            id: self.id()?.map(|id| arena.try_alloc_str(id)).transpose()?,
+            lang: self
+                .lang()?
+                .map(|lang| arena.try_alloc_str(lang))
+                .transpose()?,
+        };
+        let (namespaces, children) = if keep_payload {
+            self.copy_content_in(arena, &mut NamespaceCopies::default())?
+        } else {
+            (NamespaceContext::default(), SliceBuilder::new())
+        };
+        let error = error::error_element_with_class_in(
+            header.namespace,
+            condition,
+            class,
+            application,
+            text,
+            arena,
+        )?;
+        StanzaBuilder {
+            arena,
+            header,
+            namespaces,
+            attributes: AttributesBuilder::new(),
+            children,
+        }
+        .child(error)
+    }
+
     /// Copies the stanza into an element with its header written as attributes.
     pub fn to_element_builder_in_filtered<'b, A: ChunkAllocator>(
         &self,
@@ -730,8 +1009,8 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         if let Some(lang) = self.lang()? {
             frame.attribute("lang", XML_NAMESPACE, lang, arena)?;
         }
-        frame.append_attributes_from(self.data.attributes, self.arena, arena)?;
         let mut copies = NamespaceCopies::default();
+        frame.append_attributes_from(self.data.attributes, self.arena, &mut copies, arena)?;
         frame.namespaces = self
             .data
             .namespaces
@@ -813,29 +1092,44 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         namespace: StanzaNamespace,
         output: &mut impl fmt::Write,
     ) -> Result<(), WriteError> {
+        self.write_scoped(namespace, output, &mut Scope::default())
+    }
+
+    fn write_scoped<'s>(
+        &self,
+        namespace: StanzaNamespace,
+        output: &mut impl fmt::Write,
+        scope: &mut Scope<'s>,
+    ) -> Result<(), WriteError>
+    where
+        'a: 's,
+    {
         let rescope = self.rescope(namespace);
-        let namespaces = ContextView {
-            context: self.data.namespaces,
-            rescope,
-        };
+        scope.open(
+            ContextView {
+                context: self.data.namespaces,
+                rescope,
+            },
+            self.arena,
+        )?;
         let name = self.kind().as_str();
-        let prefix = namespaces.element_prefix(namespace.as_str(), self.arena)?;
+        let prefix = scope.element_prefix(namespace.as_str());
         output.write_char('<')?;
         prefix.write(output)?;
         output.write_str(name)?;
-        namespaces.write(self.arena, output, prefix, namespace.as_str(), None, None)?;
+        scope.write(output, prefix, namespace.as_str(), None)?;
         self.write_header_attributes(output)?;
-        element::write_attributes(self.data.attributes, namespaces, prefix, self.arena, output)?;
+        element::write_attributes(self.data.attributes, scope, prefix, self.arena, output)?;
         if self.data.children.get(self.arena)?.is_empty() {
             output.write_str("/>")?;
             return Ok(());
         }
         output.write_char('>')?;
-        let namespace = namespaces.child_default(prefix, namespace.as_str(), None, self.arena)?;
+        let namespace = scope.child_default(prefix, namespace.as_str(), None);
         for child in self.children()? {
             let child = child?;
             let child_rescope = rescope.filter(|rescope| child.namespace() == rescope.from);
-            child.write_in(output, namespace, Some(namespaces), child_rescope)?;
+            child.write_in(output, namespace, scope, child_rescope)?;
         }
         output.write_str("</")?;
         prefix.write(output)?;
@@ -866,22 +1160,26 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         output: &mut W,
     ) -> Result<(), AsyncWriteError> {
         let rescope = self.rescope(namespace);
-        let namespaces = ContextView {
-            context: self.data.namespaces,
-            rescope,
-        };
+        let mut scope = Scope::default();
+        scope.open(
+            ContextView {
+                context: self.data.namespaces,
+                rescope,
+            },
+            self.arena,
+        )?;
         let name = self.kind().as_str();
-        let prefix = namespaces.element_prefix(namespace.as_str(), self.arena)?;
+        let prefix = scope.element_prefix(namespace.as_str());
         output.write_all(b"<").await?;
         prefix.write_async(output).await?;
         output.write_all(name.as_bytes()).await?;
-        namespaces
-            .write_async(self.arena, output, prefix, namespace.as_str(), None, None)
+        scope
+            .write_async(output, prefix, namespace.as_str(), None)
             .await?;
         self.write_header_attributes_async(output).await?;
         element::write_attributes_async(
             self.data.attributes,
-            namespaces,
+            &mut scope,
             prefix,
             self.arena,
             output,
@@ -892,12 +1190,12 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
             return Ok(());
         }
         output.write_all(b">").await?;
-        let namespace = namespaces.child_default(prefix, namespace.as_str(), None, self.arena)?;
+        let namespace = scope.child_default(prefix, namespace.as_str(), None);
         for child in self.children()? {
             let child = child?;
             let child_rescope = rescope.filter(|rescope| child.namespace() == rescope.from);
             child
-                .write_in_async(output, namespace, Some(namespaces), child_rescope)
+                .write_in_async(output, namespace, &mut scope, child_rescope)
                 .await?;
         }
         output.write_all(b"</").await?;

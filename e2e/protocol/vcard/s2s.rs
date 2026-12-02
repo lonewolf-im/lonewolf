@@ -4,7 +4,7 @@ use crate::support::federation::FederatedPair;
 use crate::support::federation::workflow::{
     ACCOUNTS, iq_reply, stanza_error, traffic, workflow_options,
 };
-use crate::support::{PASSWORD, TestResult};
+use crate::support::{PASSWORD, TestResult, declarations};
 
 #[test]
 fn vcard_of_remote_account_is_public() -> TestResult {
@@ -85,6 +85,49 @@ fn remote_vcard_set_is_forbidden() -> TestResult {
     traffic(&pair, "remote_vcard_set_is_forbidden", [0, 1, 0], [0, 1, 0])?;
     a.close()?;
     b.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn vcard_stored_with_many_declarations_gets_a_resource_constraint_error_at_the_relay_and_keeps_the_link()
+-> TestResult {
+    let (ad, an, bd, bn) = ACCOUNTS;
+    let mut pair = FederatedPair::start(ad, bd, workflow_options())?;
+    pair.a.create_account(an, PASSWORD)?;
+    let bj = format!("{bn}@{bd}");
+    let stored = format!(
+        "<vCard xmlns='vcard-temp'{} xml:lang='' xml:space='default'><FN>Stored name</FN></vCard>",
+        declarations(100)
+    );
+    pair.reseed_b(|path| super::fixtures::seed(path, &[(&bj, stored.as_bytes())]))?;
+    let mut a = pair.a.connect(an, PASSWORD, "desk")?;
+    a.send(&format!(
+        "<iq type='get' id='legacy-card' to='{bj}'><vCard xmlns='vcard-temp'/></iq>"
+    ))?;
+    let reply = iq_reply(
+        &mut a,
+        "legacy-card",
+        "error",
+        &bj,
+        &format!("{an}@{ad}/desk"),
+    )?;
+    stanza_error(&reply, "resource-constraint")?;
+    assert_eq!(reply.children.len(), 1);
+    assert_eq!(
+        reply.child("jabber:client", "error")?.attribute("type"),
+        Some("cancel")
+    );
+    pair.b.wait_for_metric(
+        r#"lonewolf_s2s_admission_rejections_total{reason="namespace_limit"} 1"#,
+    )?;
+    a.send(&format!(
+        "<iq type='get' id='after' to='{bd}'><ping xmlns='urn:xmpp:ping'/></iq>"
+    ))?;
+    let reply = a.receive()?;
+    assert_eq!(reply.attribute("id"), Some("after"));
+    assert_eq!(reply.attribute("type"), Some("result"));
+    a.close()?;
     pair.stop()?;
     Ok(())
 }

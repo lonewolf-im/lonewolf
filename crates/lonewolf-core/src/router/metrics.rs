@@ -48,9 +48,35 @@ impl MessageOutcome {
     }
 }
 
+/// What happened to a stanza that a resource's storage budget would not take as usual.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum MailboxOutcome {
+    /// The delivery reported a full mailbox to its caller.
+    Refused,
+    /// An available presence was discarded and the resource kept.
+    Dropped,
+    /// A state-bearing stanza was queued above the normal budget.
+    OverBudget,
+}
+
+impl MailboxOutcome {
+    const ALL: [Self; 3] = [Self::Refused, Self::Dropped, Self::OverBudget];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Dropped => "dropped",
+            Self::OverBudget => "over_budget",
+        }
+    }
+}
+
 pub(crate) struct RouterMetrics {
     sessions: Box<[CachePadded<AtomicU64>]>,
     messages: PerWorker<[AtomicU64; MessageOutcome::ALL.len()]>,
+    mailbox_refused: AtomicU64,
+    mailbox_dropped: AtomicU64,
+    mailbox_over_budget: AtomicU64,
 }
 
 impl RouterMetrics {
@@ -60,6 +86,9 @@ impl RouterMetrics {
                 .map(|_| CachePadded::new(AtomicU64::new(0)))
                 .collect(),
             messages: PerWorker::new(workers),
+            mailbox_refused: AtomicU64::new(0),
+            mailbox_dropped: AtomicU64::new(0),
+            mailbox_over_budget: AtomicU64::new(0),
         }
     }
 
@@ -70,6 +99,22 @@ impl RouterMetrics {
 
     pub(crate) fn message(&self, outcome: MessageOutcome) {
         self.messages.current()[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mailbox_rejection(&self, outcome: MailboxOutcome) {
+        self.mailbox_slot(outcome).fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn mailbox_rejections(&self, outcome: MailboxOutcome) -> u64 {
+        self.mailbox_slot(outcome).load(Ordering::Relaxed)
+    }
+
+    fn mailbox_slot(&self, outcome: MailboxOutcome) -> &AtomicU64 {
+        match outcome {
+            MailboxOutcome::Refused => &self.mailbox_refused,
+            MailboxOutcome::Dropped => &self.mailbox_dropped,
+            MailboxOutcome::OverBudget => &self.mailbox_over_budget,
+        }
     }
 
     pub(crate) fn sessions(&self) -> u64 {
@@ -309,6 +354,12 @@ impl fmt::Debug for RouterCollector {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
+struct MailboxLabels {
+    reason: &'static str,
+    outcome: &'static str,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct MessageLabels {
     outcome: &'static str,
 }
@@ -533,6 +584,22 @@ impl Collector for RouterCollector {
                 )?)?;
             }
         }
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_mailbox_rejections",
+                "Stanzas that a resource's mailbox did not take as usual, by reason and outcome: refused (reported as full), dropped (available presence discarded), over_budget (state-bearing stanza queued above the usual budget).",
+                None,
+                MetricType::Counter,
+            )?;
+            for outcome in MailboxOutcome::ALL {
+                ConstCounter::new(self.metrics.mailbox_rejections(outcome)).encode(
+                    family.encode_family(&MailboxLabels {
+                        reason: "storage",
+                        outcome: outcome.as_str(),
+                    })?,
+                )?;
+            }
+        }
         ConstGauge::new(self.detached.active() as u64).encode(encoder.encode_descriptor(
             "router_detached_tasks",
             "Detached delivery tasks currently running.",
@@ -578,6 +645,10 @@ mod tests {
         metrics.message(MessageOutcome::Routed);
         metrics.message(MessageOutcome::Routed);
         metrics.message(MessageOutcome::Failed);
+        metrics.mailbox_rejection(MailboxOutcome::Refused);
+        metrics.mailbox_rejection(MailboxOutcome::Dropped);
+        metrics.mailbox_rejection(MailboxOutcome::Dropped);
+        metrics.mailbox_rejection(MailboxOutcome::OverBudget);
         metrics.publish_sessions(0, 3);
         metrics.publish_sessions(3, 1);
         let detached = DetachedWork::default();
@@ -652,6 +723,9 @@ mod tests {
             "lonewolf_router_messages_total{outcome=\"discarded\"} 0",
             "lonewolf_router_messages_total{outcome=\"rejected\"} 0",
             "lonewolf_router_messages_total{outcome=\"failed\"} 1",
+            "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"refused\"} 1",
+            "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"dropped\"} 2",
+            "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"over_budget\"} 1",
             "lonewolf_router_detached_tasks 1",
             "lonewolf_router_detached_tasks_limit 4096",
             "lonewolf_router_service_lane_queued_stanzas{lane=\"0\"} 5",

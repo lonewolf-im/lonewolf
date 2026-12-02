@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::arena::{Arena, ChunkAllocator, Handle};
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, attributes::Attribute};
-use quick_xml::name::{Namespace, NamespaceResolver, PrefixDeclaration, QName, ResolveResult};
+use quick_xml::name::{
+    Namespace, NamespaceError, NamespaceResolver, PrefixDeclaration, QName, ResolveResult,
+};
+use smallvec::SmallVec;
 
 use super::{MAX_ATTRIBUTES_PER_ELEMENT, ParseError};
 use crate::stanza::incoming::Frame;
@@ -130,15 +133,28 @@ pub(super) fn has_extra_header_namespaces(resolver: &NamespaceResolver) -> bool 
     false
 }
 
+pub(super) struct FrameContext<'a> {
+    pub(super) root: bool,
+    pub(super) stream_lang: &'a str,
+    pub(super) stream_space: Option<&'a str>,
+    /// The enclosing element's bindings and how many they hold.
+    pub(super) parent: Option<(NamespaceContext, usize)>,
+    pub(super) limit: usize,
+}
+
 pub(super) fn frame<A: ChunkAllocator>(
     resolver: &NamespaceResolver,
     start: &BytesStart<'_>,
     arena: &mut Arena<A>,
-    root: bool,
-    stream_lang: &str,
-    stream_space: Option<&str>,
-    parent_namespaces: Option<NamespaceContext>,
-) -> Result<Frame, ParseError> {
+    context: FrameContext<'_>,
+) -> Result<(Frame, usize), ParseError> {
+    let FrameContext {
+        root,
+        stream_lang,
+        stream_space,
+        parent,
+        limit,
+    } = context;
     let (name, namespace) = element(resolver, start)?;
     let stanza_namespace = match namespace {
         CLIENT_NAMESPACE => Some(StanzaNamespace::Client),
@@ -146,24 +162,13 @@ pub(super) fn frame<A: ChunkAllocator>(
         COMPONENT_ACCEPT_NAMESPACE => Some(StanzaNamespace::ComponentAccept),
         _ => None,
     };
-    let mut frame = if root
-        && matches!(name, "message" | "presence" | "iq")
-        && let Some(namespace) = stanza_namespace
-    {
-        if start.name().prefix().is_some() {
-            return Err(ParseError::BadNamespacePrefix);
-        }
-        let kind = match name {
-            "message" => StanzaKind::Message,
-            "presence" => StanzaKind::Presence,
-            _ => StanzaKind::Iq,
-        };
-        Frame::stanza(kind, namespace)
-    } else {
-        Frame::element(name, namespace, arena)?
-    };
-    let mut namespaces = parent_namespaces.unwrap_or_default();
-    if parent_namespaces.is_some() {
+    let stanza_namespace =
+        stanza_namespace.filter(|_| root && matches!(name, "message" | "presence" | "iq"));
+    if stanza_namespace.is_some() && start.name().prefix().is_some() {
+        return Err(ParseError::BadNamespacePrefix);
+    }
+    let (mut namespaces, mut stored) = parent.unwrap_or_default();
+    if parent.is_some() {
         for attribute in start.attributes() {
             let attribute = attribute.map_err(quick_xml::Error::from)?;
             if let Some(prefix) = attribute.key.as_namespace_binding() {
@@ -171,19 +176,50 @@ pub(super) fn frame<A: ChunkAllocator>(
                     PrefixDeclaration::Default => "",
                     PrefixDeclaration::Named(prefix) => prefix,
                 };
-                namespaces.bind(prefix, &normalized(&attribute)?, arena)?;
+                let value = normalized(&attribute)?;
+                let declared = declared_namespace(resolver, prefix).unwrap_or(&value);
+                if stored >= limit {
+                    return Err(
+                        quick_xml::Error::from(NamespaceError::TooManyBindings(limit)).into(),
+                    );
+                }
+                namespaces.bind(prefix, declared, arena)?;
+                stored += 1;
             }
         }
     } else {
-        namespaces.bind("", content_namespace(resolver)?, arena)?;
+        let content = content_namespace(resolver)?;
+        xml::validate_text(content).map_err(|_| ParseError::NotWellFormed)?;
+        namespaces.bind("", content, arena)?;
+        stored += 1;
         for (prefix, namespace) in resolver.bindings() {
             if let PrefixDeclaration::Named(prefix) = prefix
                 && !matches!(prefix, "xml" | "xmlns")
             {
-                namespaces.bind(prefix, namespace.into_inner(), arena)?;
+                let namespace = namespace.into_inner();
+                xml::validate_text(namespace).map_err(|_| ParseError::NotWellFormed)?;
+                namespaces.bind(prefix, namespace, arena)?;
+                stored += 1;
             }
         }
     }
+    let mut frame = if let Some(namespace) = stanza_namespace {
+        let kind = match name {
+            "message" => StanzaKind::Message,
+            "presence" => StanzaKind::Presence,
+            _ => StanzaKind::Iq,
+        };
+        Frame::stanza(kind, namespace)
+    } else {
+        let prefix = start
+            .name()
+            .prefix()
+            .map_or("", |prefix| prefix.into_inner());
+        match shared_namespace(&namespaces, prefix, namespace, arena) {
+            Some(handle) => Frame::element_with_namespace(name, handle, arena)?,
+            None => Frame::element(name, namespace, arena)?,
+        }
+    };
     frame.set_namespaces(namespaces);
     let mut has_lang = false;
     let mut has_space = false;
@@ -198,15 +234,21 @@ pub(super) fn frame<A: ChunkAllocator>(
         let value = normalized(&attribute)?;
         has_lang |= name == "lang" && namespace == XML_NAMESPACE;
         has_space |= name == "space" && namespace == XML_NAMESPACE;
-        frame
-            .attribute(name, namespace, &value, arena)
-            .map_err(|error| {
-                if matches!(error, BuildError::DuplicateAttribute) {
-                    ParseError::NotWellFormed
-                } else {
-                    error.into()
-                }
-            })?;
+        let shared = match attribute.key.prefix() {
+            Some(prefix) => shared_namespace(&namespaces, prefix.into_inner(), namespace, arena),
+            None => None,
+        };
+        match shared {
+            Some(handle) => frame.attribute_with_namespace(name, handle, &value, arena),
+            None => frame.attribute(name, namespace, &value, arena),
+        }
+        .map_err(|error| {
+            if matches!(error, BuildError::DuplicateAttribute) {
+                ParseError::NotWellFormed
+            } else {
+                error.into()
+            }
+        })?;
     }
     if root && !has_lang && !stream_lang.is_empty() {
         frame.attribute("lang", XML_NAMESPACE, stream_lang, arena)?;
@@ -217,7 +259,49 @@ pub(super) fn frame<A: ChunkAllocator>(
     {
         frame.attribute("space", XML_NAMESPACE, space, arena)?;
     }
-    Ok(frame)
+    Ok((frame, stored))
+}
+
+/// Finds the URI that the context stores for `prefix`.
+///
+/// Each binding is checked against the resolver when it is bound, so a bound prefix
+/// needs no further comparison.
+fn shared_namespace<A: ChunkAllocator>(
+    namespaces: &NamespaceContext,
+    prefix: &str,
+    expected: &str,
+    arena: &Arena<A>,
+) -> Option<Handle<str>> {
+    if expected.is_empty() {
+        return None;
+    }
+    let handle = namespaces.namespace_of(prefix, arena).ok().flatten()?;
+    let stored = arena.get(handle).ok()?;
+    debug_assert_eq!(stored, expected);
+    (stored.len() == expected.len()).then_some(handle)
+}
+
+/// Returns the URI that the resolver holds for a prefix declared on the current element.
+fn declared_namespace<'r>(resolver: &'r NamespaceResolver, prefix: &str) -> Option<&'r str> {
+    let mut name = SmallVec::<[u8; 64]>::new();
+    if !prefix.is_empty() {
+        name.extend_from_slice(prefix.as_bytes());
+        name.push(b':');
+    }
+    name.push(b'x');
+    let (namespace, _) = resolver.resolve_element(QName(std::str::from_utf8(&name).ok()?));
+    let ResolveResult::Bound(namespace) = namespace else {
+        return None;
+    };
+    let namespace = namespace.into_inner();
+    #[cfg(test)]
+    COMPARED_BYTES.with(|bytes| bytes.set(bytes.get() + namespace.len()));
+    Some(namespace)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static COMPARED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn normalized<'a>(attribute: &Attribute<'a>) -> Result<std::borrow::Cow<'a, str>, ParseError> {

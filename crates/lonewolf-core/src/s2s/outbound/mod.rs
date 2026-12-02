@@ -18,7 +18,8 @@ use futures_util::io::{ReadHalf, WriteHalf};
 use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::race::race;
-use lonewolf_xmpp::stanza::RoutedStanza;
+use lonewolf_xmpp::parser::{MAX_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
+use lonewolf_xmpp::stanza::{RoutedStanza, StanzaNamespace};
 use parking_lot::Mutex as PlMutex;
 use rustls::pki_types::CertificateDer;
 use tokio::io::BufReader;
@@ -37,8 +38,8 @@ use crate::config::{TlsMode, limits::S2sLimits};
 use crate::delivery::{WorkGroup, WorkGuard, WorkHandle};
 use crate::hosts::{Hosts, peer_identity::PeerTrust};
 use crate::router::RouterHandle;
-use crate::xml_stream::serialized_len;
 use crate::xml_stream::traffic::ObservedIo;
+use crate::xml_stream::{charged_extent, compact, refusal_of_answer};
 
 mod bidi;
 pub(crate) mod connect;
@@ -93,6 +94,7 @@ pub(crate) enum RemoteFailure {
 pub(crate) enum RemoteError {
     Busy,
     Stopped,
+    TooManyNamespaces,
     Backoff(RemoteFailure),
 }
 
@@ -280,6 +282,18 @@ impl<A: ChunkAllocator> State<A> {
             .map(|(_, entry)| entry)
     }
 
+    fn active_backoff(&self, local: &str, remote: &str, now: Instant) -> Option<RemoteFailure> {
+        match self.find(local, remote) {
+            Some(Entry::Backoff {
+                started_at,
+                delay,
+                condition,
+                ..
+            }) if now.saturating_duration_since(*started_at) < *delay => Some(*condition),
+            _ => None,
+        }
+    }
+
     fn retry_count(
         &mut self,
         local: &str,
@@ -287,18 +301,11 @@ impl<A: ChunkAllocator> State<A> {
         now: Instant,
         capacity: usize,
     ) -> Result<u32, RemoteError> {
+        if let Some(condition) = self.active_backoff(local, remote, now) {
+            return Err(RemoteError::Backoff(condition));
+        }
         match self.find(local, remote) {
-            Some(Entry::Backoff {
-                started_at,
-                delay,
-                condition,
-                failures,
-            }) => {
-                if now.saturating_duration_since(*started_at) < *delay {
-                    return Err(RemoteError::Backoff(*condition));
-                }
-                return Ok(*failures);
-            }
+            Some(Entry::Backoff { failures, .. }) => return Ok(*failures),
             Some(Entry::Link(_)) => return Ok(0),
             None => {}
         }
@@ -387,6 +394,7 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
         self.inner.bidi.is_some()
     }
 
+    /// Admits `stanza`, and an IQ answer that is refused for its namespaces is replaced by an error to the same peer.
     pub(crate) fn route(
         &self,
         router: &RouterHandle<A>,
@@ -394,9 +402,32 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
         remote: &str,
         stanza: RoutedStanza<A>,
     ) -> Result<(), RemoteError> {
-        let Some(task) = self.admit(local, remote, stanza)? else {
-            return Ok(());
-        };
+        let (task, result) = self.admit_or_refuse(local, remote, stanza);
+        if let Some(task) = task {
+            self.launch(router, task);
+        }
+        result
+    }
+
+    fn admit_or_refuse(
+        &self,
+        local: &str,
+        remote: &str,
+        stanza: RoutedStanza<A>,
+    ) -> (Option<Launch<A>>, Result<(), RemoteError>) {
+        let source = stanza.clone();
+        match self.admit(local, remote, stanza) {
+            Ok(task) => (task, Ok(())),
+            Err(RemoteError::TooManyNamespaces) => {
+                let task = refusal_of_answer(&source)
+                    .and_then(|refusal| self.admit(local, remote, refusal).ok().flatten());
+                (task, Err(RemoteError::TooManyNamespaces))
+            }
+            Err(error) => (None, Err(error)),
+        }
+    }
+
+    fn launch(&self, router: &RouterHandle<A>, task: Launch<A>) {
         let inner = Arc::clone(&self.inner);
         let router = router.clone();
         compio::runtime::spawn(link::task(
@@ -407,7 +438,6 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
             task.failures,
         ))
         .detach();
-        Ok(())
     }
 
     fn admit(
@@ -416,7 +446,35 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
         remote: &str,
         stanza: RoutedStanza<A>,
     ) -> Result<Option<Launch<A>>, RemoteError> {
-        let bytes = serialized_len(&stanza);
+        {
+            let state = self.inner.state.lock();
+            let refusal = if state.stopped {
+                Some((RemoteError::Stopped, AdmissionReason::Stopped))
+            } else {
+                state
+                    .active_backoff(local, remote, crate::clock::now())
+                    .map(|condition| (RemoteError::Backoff(condition), AdmissionReason::Backoff))
+            };
+            if let Some((error, reason)) = refusal {
+                self.inner.metrics.admission_rejected(reason);
+                return Err(error);
+            }
+        }
+        let stanza = compact(stanza);
+        let extent = charged_extent(
+            &stanza,
+            StanzaNamespace::Server,
+            self.inner.limits.max_queued_bytes_per_link.get(),
+        );
+        let bytes = extent.map(|(bytes, _)| bytes);
+        if extent.is_some_and(|(_, declarations)| {
+            declarations + STREAM_HEADER_NAMESPACE_BINDINGS > MAX_NAMESPACE_BINDINGS
+        }) {
+            self.inner
+                .metrics
+                .admission_rejected(AdmissionReason::NamespaceLimit);
+            return Err(RemoteError::TooManyNamespaces);
+        }
         let mut state = self.inner.state.lock();
         if state.stopped {
             self.inner

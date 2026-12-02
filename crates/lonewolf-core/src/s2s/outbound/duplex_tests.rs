@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use super::*;
 use crate::config::Config;
+use crate::retention_fixtures::charged_len;
 use crate::router::{Router, local::LocalRouter};
 use crate::s2s::outbound::manager_tests::{run as test, stanza_in};
 use crate::s2s::revocation::{RevocationSource, RevocationStatus, RevocationVerdict};
@@ -269,7 +270,8 @@ impl<A: ChunkAllocator + Clone + 'static> Fixture<A> {
                     Err(lonewolf_xmpp::stanza::BuildError::MissingServerAddresses)
                 ));
             }
-            let bytes = serialized_len(&source).ok_or("stanza size")?;
+            let bytes =
+                charged_len(&source, StanzaNamespace::Server, usize::MAX).ok_or("stanza size")?;
             handle
                 .enqueue(source, bytes, &self.remote.inner.limits)
                 .map_err(|error| format!("{error:?}"))?;

@@ -81,6 +81,7 @@ pub(crate) struct El {
     name: &'static str,
     namespace: &'static str,
     attributes: Vec<(&'static str, String)>,
+    namespaced: Vec<(&'static str, String, String)>,
     text: Option<String>,
     children: Vec<El>,
 }
@@ -90,6 +91,7 @@ pub(crate) fn el(name: &'static str, namespace: &'static str) -> El {
         name,
         namespace,
         attributes: Vec::new(),
+        namespaced: Vec::new(),
         text: None,
         children: Vec::new(),
     }
@@ -98,6 +100,12 @@ pub(crate) fn el(name: &'static str, namespace: &'static str) -> El {
 impl El {
     pub(crate) fn attr(mut self, name: &'static str, value: &str) -> Self {
         self.attributes.push((name, value.to_owned()));
+        self
+    }
+
+    pub(crate) fn attr_in(mut self, name: &'static str, namespace: &str, value: &str) -> Self {
+        self.namespaced
+            .push((name, namespace.to_owned(), value.to_owned()));
         self
     }
 
@@ -120,6 +128,9 @@ impl El {
         let mut builder = Element::builder_in(self.name, self.namespace, arena).unwrap();
         for (name, value) in &self.attributes {
             builder = builder.attribute(name, "", value).unwrap();
+        }
+        for (name, namespace, value) in &self.namespaced {
+            builder = builder.attribute(name, namespace, value).unwrap();
         }
         if let Some(text) = &self.text {
             builder = builder.text(text).unwrap();

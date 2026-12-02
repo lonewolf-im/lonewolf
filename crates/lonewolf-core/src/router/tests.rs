@@ -15,7 +15,10 @@ use crate::component::registry::{ComponentRegistry, NOT_CONNECTED_TEXT};
 use crate::config::{ComponentLimits, ComponentsConfig, Config};
 use crate::delivery::RouterDelivery;
 use crate::hosts::Hosts;
+use crate::retention_fixtures::{self, REMOTE_CHAT};
 use crate::router::local::{LocalRouter, RetireCause};
+use crate::router::metrics::MailboxOutcome;
+use crate::router::presence_error_reply;
 use crate::router::{
     Admitted, DeliveryScope, Destination, Registration, RoutedStanza, Router, RouterError,
     ServiceRoute, StoredRelease,
@@ -36,6 +39,7 @@ use lonewolf_util::core_dispatcher::CoreDispatcher;
 use lonewolf_util::pool::{PoolConfig, PooledChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
+use lonewolf_xmpp::stanza::StanzaErrorCondition;
 use lonewolf_xmpp::stanza::{
     Element, IqType, PresenceType, Stanza, StanzaKind, StanzaNamespace, StanzaType,
 };
@@ -44,6 +48,8 @@ type TestResult = Result<(), Box<dyn Error>>;
 type TestRosterPush = Result<RoutedStanza<GlobalChunkAllocator>, RouterError>;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const STANZA_BYTES: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
+const CHAT_TO_ALICE: &str =
+    "<message from='alice@remote.test/desk' to='alice@localhost/desk' type='chat' id='m'>";
 
 fn run_test(test: impl Future<Output = TestResult>) -> TestResult {
     Runtime::new()?.block_on(timeout(TIMEOUT, test))?
@@ -267,6 +273,27 @@ fn component_bounce_answers_each_subscription_type_when_not_connected() -> TestR
         fixture.router.shutdown().await?;
         Ok(())
     })
+}
+
+#[test]
+fn presence_error_reply_copies_only_serialized_parts() -> TestResult {
+    run_test(retention_fixtures::assert_copies_only_serialized_parts(
+        |padding| {
+            format!(
+                "<presence from='alice@localhost/desk' to='room@muc.localhost' type='subscribe' id='s'{padding}><status>hello</status></presence>"
+            )
+        },
+        "hello",
+        |allocator, source| {
+            let condition = StanzaErrorCondition::RemoteServerTimeout;
+            Ok(presence_error_reply(
+                &source.resolve()?,
+                allocator.clone(),
+                condition,
+                condition.default_text(),
+            )?)
+        },
+    ))
 }
 
 #[test]
@@ -513,6 +540,37 @@ fn broadcast_presence_skips_component_subscribers() -> TestResult {
 }
 
 #[test]
+fn relaying_a_stanza_with_too_many_declarations_to_a_peer_is_refused_before_the_link() -> TestResult
+{
+    use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
+
+    run_test(async {
+        let mut remote = RemoteFixture::new(AdmissionState::Link)?;
+        let router = Router::new(remote.hosts(), LocalRouter::new(GlobalChunkAllocator))
+            .with_remote(remote.remote());
+        let handle = router.handle();
+        for (count, admitted) in [(62, false), (60, true)] {
+            let declarations = retention_fixtures::declarations(count);
+            let stanza = parse_stanza(&format!(
+                "<message from='alice@example.com/desk' to='bob@remote.test/phone' type='chat'{declarations}><body>x</body></message>"
+            ))
+            .await?;
+            let result = handle.route_remote(stanza);
+            if admitted {
+                assert!(result.is_ok(), "{count}");
+                assert!(remote.receive()?.is_some(), "{count}");
+            } else {
+                assert_eq!(result, Err(RouterError::NamespaceLimit), "{count}");
+                assert!(remote.receive()?.is_none(), "{count}");
+            }
+        }
+        remote.finish(Instant::now() + TIMEOUT).await?;
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
 fn component_domain_lookup_distinguishes_components_from_services_and_hosts() -> TestResult {
     run_test(async {
         let fixture = ComponentRouting::new(NonZeroUsize::MIN)?;
@@ -683,6 +741,125 @@ fn full_jid_messages_report_the_addressed_session() -> TestResult {
         assert_eq!(receive_routed(&phone).await?.resolve()?.id()?, Some("full"));
         assert!(desk.take_queued().is_empty());
         drop((desk, phone));
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn sparse_stanzas_are_copied_before_mailbox_delivery() -> TestResult {
+    run_test(async {
+        let router = setup()?;
+        let handle = router.handle();
+        let desk = handle
+            .register(&account("bob@localhost")?, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        let sparse = retention_fixtures::redundant(REMOTE_CHAT, GlobalChunkAllocator).await?;
+        handle.route_full(sparse.clone()).await?;
+        let queued = receive_routed(&desk).await?;
+        assert!(queued.reserved_bytes() <= sparse.reserved_bytes() / 4);
+        drop(desk);
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn mailboxes_bound_the_storage_their_dense_stanzas_retain() -> TestResult {
+    run_test(async {
+        let router = setup()?;
+        let handle = router.handle();
+        let desk = handle
+            .register(&account("bob@localhost")?, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        let dense = retention_fixtures::dense(REMOTE_CHAT, GlobalChunkAllocator).await?;
+        let mut accepted = 0;
+        let outcome = loop {
+            match handle.route_full(dense.clone()).await {
+                Ok(()) => accepted += 1,
+                Err(error) => break error,
+            }
+            assert!(accepted < 64);
+        };
+        assert_eq!(outcome, RouterError::Busy);
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Refused),
+            1
+        );
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            0
+        );
+        assert!(accepted >= 1);
+        let charge = crate::xml_stream::retained_charge(&dense);
+        assert!(accepted * charge <= 4 * 1024 * 1024 + charge);
+        drop(desk.take_queued());
+        handle.route_full(dense).await?;
+        drop(desk);
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn stored_session_presence_is_copied_into_a_right_sized_arena() -> TestResult {
+    run_test(async {
+        let router = setup()?;
+        let handle = router.handle();
+        let owner = account("alice@localhost")?;
+        let desk = handle
+            .register(&owner, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        let sparse = retention_fixtures::redundant(
+            "<presence from='alice@localhost/desk'>",
+            GlobalChunkAllocator,
+        )
+        .await?;
+        desk.handle()
+            .set_presence(Some(0), sparse.clone(), None)
+            .await?;
+        let stored = handle.local.withdrawal_snapshot(&owner).await?;
+        assert_eq!(stored.len(), 1);
+        assert!(stored[0].reserved_bytes() <= sparse.reserved_bytes() / 4);
+        let (mut before, mut after) = (String::new(), String::new());
+        sparse.resolve()?.write_xml(&mut before)?;
+        stored[0].resolve()?.write_xml(&mut after)?;
+        assert_eq!(after, before);
+        drop((stored, desk));
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn storage_refusals_drop_presence_without_retiring_the_recipient() -> TestResult {
+    run_test(async {
+        let router = setup()?;
+        let handle = router.handle();
+        let owner = account("alice@localhost")?;
+        let desk = handle
+            .register(&owner, Some("desk"), NonZeroUsize::new(2).ok_or("limit")?)
+            .await?;
+        desk.handle()
+            .set_presence(Some(0), presence("desk").await?, None)
+            .await?;
+        let dense = retention_fixtures::dense(
+            "<presence from='alice@localhost/phone' to='alice@localhost'>",
+            GlobalChunkAllocator,
+        )
+        .await?;
+        for _ in 0..4 {
+            handle.route_presence(dense.clone()).await?;
+        }
+        assert!(desk.liveness().is_alive());
+        let queued = desk.take_queued();
+        assert!(!queued.is_empty() && queued.len() < 4, "{}", queued.len());
+        assert!(handle.metrics().mailbox_rejections(MailboxOutcome::Dropped) > 0);
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Refused),
+            0
+        );
+        drop((queued, desk));
         router.shutdown().await?;
         Ok(())
     })
@@ -1978,6 +2155,114 @@ fn full_mailboxes_retire_the_copy_target() -> TestResult {
         );
         assert!(phone.liveness().is_alive());
         drop((desk, phone));
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn state_bearing_deliveries_queue_above_the_budget_and_retire_past_the_hard_cap() -> TestResult {
+    run_test(async {
+        for tag in [SessionTag::Carbons, SessionTag::Interested] {
+            let router = setup()?;
+            let handle = router.handle();
+            let owner = account("alice@localhost")?;
+            let desk = handle
+                .register(&owner, Some("desk"), NonZeroUsize::MIN)
+                .await?;
+            desk.handle().tag(tag).await?;
+            let dense = retention_fixtures::dense(CHAT_TO_ALICE, GlobalChunkAllocator).await?;
+            let mut delivered = 0;
+            for _ in 0..8 {
+                let stanza = dense.clone();
+                if tag == SessionTag::Carbons {
+                    handle
+                        .copy_to_tagged(&owner, tag, &[], Box::new(move |_| Ok(vec![stanza])))
+                        .await?;
+                } else {
+                    handle
+                        .route_to_tagged(&owner, tag, move |_| Ok(stanza.clone()))
+                        .await?;
+                }
+                if !desk.liveness().is_alive() {
+                    break;
+                }
+                delivered += 1;
+                if delivered == 4 {
+                    assert!(
+                        handle
+                            .metrics()
+                            .mailbox_rejections(MailboxOutcome::OverBudget)
+                            > 0,
+                        "{tag:?}"
+                    );
+                }
+            }
+            assert!(delivered >= 4, "{tag:?} {delivered}");
+            assert_eq!(
+                desk.wait_retired().await?.cause,
+                RetireCause::MailboxOverflow
+            );
+            assert_eq!(desk.take_queued().len(), delivered);
+            assert_eq!(
+                handle
+                    .metrics()
+                    .mailbox_rejections(MailboxOutcome::OverBudget) as usize,
+                delivered - 3,
+                "{tag:?}"
+            );
+            drop(desk);
+            router.shutdown().await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn subscription_presence_over_the_budget_is_delivered_not_dropped() -> TestResult {
+    run_test(async {
+        let router = setup()?;
+        let handle = router.handle();
+        let owner = account("alice@localhost")?;
+        let desk = handle
+            .register(&owner, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        desk.handle()
+            .set_presence(Some(0), presence("desk").await?, None)
+            .await?;
+        let dense = retention_fixtures::dense(CHAT_TO_ALICE, GlobalChunkAllocator).await?;
+        for _ in 0..3 {
+            handle.route_full(dense.clone()).await?;
+        }
+        assert_eq!(handle.route_full(dense).await, Err(RouterError::Busy));
+        handle
+            .route_subscription_presence(
+                retention_fixtures::dense(
+                    "<presence from='carol@remote.test' to='alice@localhost' type='subscribe'>",
+                    GlobalChunkAllocator,
+                )
+                .await?,
+            )
+            .await?;
+        assert!(desk.liveness().is_alive());
+        let queued = desk.take_queued();
+        assert_eq!(queued.len(), 4);
+        assert!(queued.iter().any(|entry| {
+            entry.stanza.resolve().is_ok_and(|view| {
+                view.stanza_type() == StanzaType::Presence(PresenceType::Subscribe)
+            })
+        }));
+        assert_eq!(
+            handle
+                .metrics()
+                .mailbox_rejections(MailboxOutcome::OverBudget),
+            1
+        );
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            0
+        );
+        drop((queued, desk));
         router.shutdown().await?;
         Ok(())
     })

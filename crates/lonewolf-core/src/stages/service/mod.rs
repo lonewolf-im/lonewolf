@@ -288,6 +288,7 @@ fn delivery_for(error: RouterError) -> ServiceDelivery {
         RouterError::InvalidTarget
         | RouterError::InvalidResource
         | RouterError::ResourceLimit
+        | RouterError::NamespaceLimit
         | RouterError::DirectedPresenceLimit
         | RouterError::Unavailable
         | RouterError::Stopped => ServiceDelivery::Failed,

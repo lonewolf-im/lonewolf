@@ -98,11 +98,12 @@ const DNS_OUTCOME_LABELS: [&str; 8] = [
 
 const LINK_STATE_LABELS: [&str; 3] = ["connecting", "ready", "backoff"];
 
-const ADMISSION_REASON_LABELS: [&str; 5] = [
+const ADMISSION_REASON_LABELS: [&str; 6] = [
     "queue_full",
     "link_limit",
     "backoff",
     "unsupported",
+    "namespace_limit",
     "stopped",
 ];
 

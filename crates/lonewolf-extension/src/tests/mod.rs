@@ -24,6 +24,12 @@ use super::{Effects, Extension, ExtensionFuture, Extensions, RegistrationError, 
 
 type TestExtensions = Extensions<GlobalChunkAllocator, RedbStorage>;
 
+pub(crate) fn declarations(count: usize) -> String {
+    (0..count)
+        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+        .collect()
+}
+
 const ROUTE: IqRoute = IqRoute {
     scope: IqScope::Account,
     kind: IqRequestType::Get,

@@ -52,6 +52,7 @@ async fn check_sequence(
             sender: view.from()?.ok_or("missing sender")?,
             target: view.to()?.ok_or("missing recipient")?,
             stanza: &stanza,
+            record: None,
         };
         TestPresenceHandler::receive(&roster, request, &mut tx, &hosts)
             .await

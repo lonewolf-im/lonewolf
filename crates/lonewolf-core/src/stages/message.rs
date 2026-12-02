@@ -308,6 +308,7 @@ async fn deliver_unrecorded<A: ChunkAllocator + Clone + 'static>(
             let condition = match error {
                 RouterError::Busy
                 | RouterError::ResourceLimit
+                | RouterError::NamespaceLimit
                 | RouterError::DirectedPresenceLimit => StanzaErrorCondition::ResourceConstraint,
                 RouterError::InvalidTarget | RouterError::InvalidResource => {
                     StanzaErrorCondition::BadRequest
@@ -379,12 +380,31 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
             Refusal::Router(RouterError::Offline),
         ));
     };
-    let bytes = if tracing::enabled!(tracing::Level::INFO) {
-        stanza_bytes(&routed)?
-    } else {
-        0
-    };
     let prepare = async {
+        let received_at = crate::clock::wall_now();
+        let prepared = {
+            let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
+            handler.prepare(
+                &UndeliverableMessage {
+                    recipient: &recipient,
+                    stanza: &routed,
+                    received_at,
+                    prepared: None,
+                },
+                &mut scratch,
+            )
+        };
+        let prepared = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                report_handler_failure(&error, &recipient);
+                return Ok(StorePreparation::Rejected {
+                    stanza: routed,
+                    error,
+                    refusal: Refusal::Declined,
+                });
+            }
+        };
         let mut transaction = stage.storage.begin_write().await.map_err(|error| {
             report_failure(
                 storage_failure(error, "offline_store_begin_write"),
@@ -435,7 +455,8 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
                 UndeliverableMessage {
                     recipient: &recipient,
                     stanza: &routed,
-                    received_at: crate::clock::wall_now(),
+                    received_at,
+                    prepared: prepared.as_ref(),
                 },
                 &mut transaction,
                 &mut scratch,
@@ -480,7 +501,6 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
                     recipient,
                     sequence,
                     stanza: routed,
-                    bytes,
                     policy: snapshot.map(|snapshot| (stage.allocator.clone(), snapshot)),
                 },
             )),
@@ -525,22 +545,6 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
             }))
         }
     }
-}
-
-fn stanza_bytes<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> Result<usize, StageFailure> {
-    struct Counter(usize);
-    impl std::fmt::Write for Counter {
-        fn write_str(&mut self, text: &str) -> std::fmt::Result {
-            self.0 = self.0.checked_add(text.len()).ok_or(std::fmt::Error)?;
-            Ok(())
-        }
-    }
-    let mut counter = Counter(0);
-    stanza
-        .resolve()?
-        .write_xml(&mut counter)
-        .map_err(|_| StageFailure)?;
-    Ok(counter.0)
 }
 
 #[cfg(test)]

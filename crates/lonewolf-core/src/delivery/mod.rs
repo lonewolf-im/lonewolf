@@ -315,7 +315,6 @@ pub(crate) struct StoredDelivery<A: ChunkAllocator> {
     pub(crate) recipient: AccountKey,
     pub(crate) sequence: OfflineSequence,
     pub(crate) stanza: RoutedStanza<A>,
-    pub(crate) bytes: usize,
     pub(crate) policy: Option<(A, RedbRead)>,
 }
 
@@ -356,7 +355,6 @@ pub(crate) fn commit_and_store<A: ChunkAllocator + Clone + 'static>(
             tracing::info!(
                 operation = "store",
                 outcome = "stored",
-                bytes = stored.bytes,
                 recipient_jid = ?stored.recipient.as_str(),
                 "offline message handled"
             );
@@ -412,6 +410,7 @@ pub(crate) fn commit_and_store<A: ChunkAllocator + Clone + 'static>(
                         RouterError::RemoteTimeout => "remote_timeout",
                         RouterError::InvalidResource => "invalid_resource",
                         RouterError::ResourceLimit => "resource_limit",
+                        RouterError::NamespaceLimit => "namespace_limit",
                         RouterError::DirectedPresenceLimit => "directed_presence_limit",
                         RouterError::NotFound => "not_found",
                         RouterError::Offline => "offline",

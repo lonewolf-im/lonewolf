@@ -8,12 +8,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use async_channel::{Receiver, Sender, TrySendError};
 use lonewolf_auth::component::ComponentSecret;
 use lonewolf_util::arena::ChunkAllocator;
-use lonewolf_xmpp::stanza::RoutedStanza;
+use lonewolf_xmpp::parser::{MAX_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
+use lonewolf_xmpp::stanza::{RoutedStanza, StanzaNamespace};
 use parking_lot::Mutex as PlMutex;
 
 use super::metrics::{AdmissionReason, ComponentMetrics, DropReason, QueueSnapshot, QueueStats};
 use crate::config::{ComponentBalancing, ComponentLimits, ComponentsConfig};
-use crate::xml_stream::serialized_len;
+use crate::xml_stream::{charged_extent, compact, refusal_of_answer};
 
 pub(crate) const NOT_CONNECTED_TEXT: &str =
     "The service at this domain is not connected. Try again later.";
@@ -111,6 +112,7 @@ pub(crate) enum AttachError {
 pub(crate) enum EnqueueError {
     NotConnected,
     Busy,
+    NamespaceLimit,
     Stopped,
 }
 
@@ -207,8 +209,25 @@ impl<A: ChunkAllocator + Clone> ComponentRegistry<A> {
     }
 }
 
-impl<A: ChunkAllocator> Inner<A> {
+impl<A: ChunkAllocator + Clone> Inner<A> {
+    /// Admits `stanza`, and an IQ answer that is refused for its namespaces is replaced by an error to the same peer.
     fn admit(
+        &self,
+        domain: &str,
+        preferred: Option<u64>,
+        stanza: RoutedStanza<A>,
+    ) -> Result<(), EnqueueError> {
+        let source = stanza.clone();
+        let result = self.admit_stanza(domain, preferred, stanza);
+        if matches!(result, Err(EnqueueError::NamespaceLimit))
+            && let Some(refusal) = refusal_of_answer(&source)
+        {
+            let _ = self.admit_stanza(domain, preferred, refusal);
+        }
+        result
+    }
+
+    fn admit_stanza(
         &self,
         domain: &str,
         preferred: Option<u64>,
@@ -219,7 +238,13 @@ impl<A: ChunkAllocator> Inner<A> {
                 return Err(EnqueueError::Stopped);
             }
             let slot = self.slots.get(domain).ok_or(EnqueueError::NotConnected)?;
-            let bytes = serialized_len(&stanza).ok_or(EnqueueError::Busy)?;
+            let stanza = compact(stanza);
+            let (bytes, declarations) =
+                charged_extent(&stanza, StanzaNamespace::ComponentAccept, self.limits.bytes)
+                    .ok_or(EnqueueError::Busy)?;
+            if declarations + STREAM_HEADER_NAMESPACE_BINDINGS > MAX_NAMESPACE_BINDINGS {
+                return Err(EnqueueError::NamespaceLimit);
+            }
             let key = balancing_key(slot.balancing, domain, &stanza).ok_or(EnqueueError::Busy)?;
             let attachments = slot.attachments.lock();
             if self.stopped.load(Ordering::Acquire) {
@@ -237,12 +262,15 @@ impl<A: ChunkAllocator> Inner<A> {
             self.metrics.admission_rejected(match error {
                 EnqueueError::NotConnected => AdmissionReason::NotConnected,
                 EnqueueError::Busy => AdmissionReason::QueueFull,
+                EnqueueError::NamespaceLimit => AdmissionReason::NamespaceLimit,
                 EnqueueError::Stopped => AdmissionReason::Stopped,
             });
         }
         result
     }
+}
 
+impl<A: ChunkAllocator> Inner<A> {
     fn select<'a>(
         &self,
         attachments: &'a [Attachment<A>],

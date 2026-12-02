@@ -94,8 +94,7 @@ pub(crate) async fn complete_iq<A: ChunkAllocator + Clone + 'static>(
             error.handler_error().text(),
         )
         .map_err(|_| StageFailure)?;
-        reply.send(rendered.stanza);
-        drop(rendered.retained_source);
+        reply.send(rendered);
         return Ok(());
     }
     let disposition = iq::handle(stage, origin, IqInput::Routed(routed), destination, kind).await?;

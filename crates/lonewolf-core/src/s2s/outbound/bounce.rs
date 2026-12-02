@@ -29,9 +29,10 @@ fn reply<A: ChunkAllocator + Clone>(
     allocator: A,
 ) -> Option<RoutedStanza<A>> {
     let mut arena = Arena::try_new_in(Default::default(), allocator).ok()?;
-    let source = stanza.resolve().ok()?.clone_in(&mut arena).ok()?;
-    let reply = source
-        .error_reply_described_in(&mut arena, condition, None, condition.default_text())
+    let reply = stanza
+        .resolve()
+        .ok()?
+        .error_reply_copied_in(&mut arena, condition, None, condition.default_text())
         .ok()?
         .build()
         .ok()?;
@@ -157,5 +158,19 @@ mod tests {
             }
             Ok(())
         })
+    }
+
+    #[test]
+    fn replies_copy_only_serialized_parts() -> Result<(), Box<dyn std::error::Error>> {
+        compio::runtime::Runtime::new()?.block_on(
+            crate::retention_fixtures::assert_copies_only_serialized_parts(
+                |padding| format!("<iq from='alice@localhost/desk' to='bob@remote.test' type='get' id='request'{padding}><query xmlns='urn:test'/></iq>"),
+                "urn:test",
+                |allocator, source| {
+                    Ok(reply(source, StanzaErrorCondition::RemoteServerTimeout, allocator.clone())
+                        .ok_or("reply")?)
+                },
+            ),
+        )
     }
 }

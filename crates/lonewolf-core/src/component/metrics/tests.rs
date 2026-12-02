@@ -112,7 +112,7 @@ fn enum_labels_match_the_fixed_catalog() {
     );
     assert_eq!(
         AdmissionReason::ALL.map(AdmissionReason::as_str),
-        ["not_connected", "queue_full", "stopped",]
+        ["not_connected", "queue_full", "namespace_limit", "stopped"]
     );
     assert_eq!(
         DropReason::ALL.map(DropReason::as_str),
@@ -223,7 +223,7 @@ fn recording_methods_encode_the_exact_samples_and_histogram() -> Result<(), fmt:
             &format!("lonewolf_component_rate_limited_total{{limit=\"{limit}\"}} 1"),
         );
     }
-    for reason in ["not_connected", "queue_full", "stopped"] {
+    for reason in ["not_connected", "queue_full", "namespace_limit", "stopped"] {
         assert_sample(
             &output,
             &format!("lonewolf_component_admission_rejections_total{{reason=\"{reason}\"}} 1"),

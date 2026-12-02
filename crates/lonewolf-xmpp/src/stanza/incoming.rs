@@ -177,6 +177,15 @@ impl Frame {
         ElementFrame::new(name, namespace, arena).map(Self::Element)
     }
 
+    /// `namespace` must be a stored URI that was validated when it was declared.
+    pub(crate) fn element_with_namespace<A: ChunkAllocator>(
+        name: &str,
+        namespace: Handle<str>,
+        arena: &mut Arena<A>,
+    ) -> Result<Self, BuildError> {
+        ElementFrame::with_namespace(name, namespace, arena).map(Self::Element)
+    }
+
     pub(crate) fn stanza(kind: StanzaKind, namespace: StanzaNamespace) -> Self {
         Self::Stanza(StanzaFrame {
             kind,
@@ -204,6 +213,31 @@ impl Frame {
         match self {
             Self::Element(frame) => frame.set_namespaces(namespaces),
             Self::Stanza(frame) => frame.namespaces = namespaces,
+        }
+    }
+
+    /// `namespace` must be a stored, non-empty URI that was validated when it was declared.
+    pub(crate) fn attribute_with_namespace<A: ChunkAllocator>(
+        &mut self,
+        name: &str,
+        namespace: Handle<str>,
+        value: &str,
+        arena: &mut Arena<A>,
+    ) -> Result<(), BuildError> {
+        match self {
+            Self::Element(frame) => frame.attribute_with_namespace(name, namespace, value, arena),
+            Self::Stanza(frame) => {
+                if frame
+                    .attributes
+                    .find_stored(name, namespace, arena)?
+                    .is_some()
+                {
+                    return Err(BuildError::DuplicateAttribute);
+                }
+                frame
+                    .attributes
+                    .push_with_namespace(name, namespace, value, arena)
+            }
         }
     }
 

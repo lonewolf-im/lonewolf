@@ -20,8 +20,12 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use super::*;
 use crate::config::{Config, S2sRouteEndpoint};
+use crate::retention_fixtures::{
+    self, REMOTE_CHAT, charged_len, declarations, rescoped, serialized_len,
+};
 use crate::router::{Router, RouterError, local::LocalRouter};
 use crate::s2s::stream::response_header_xml;
+use crate::xml_stream::retained_charge;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Manager = RemoteRouter<GlobalChunkAllocator>;
@@ -117,6 +121,144 @@ pub(super) fn render(metrics: &Arc<S2sMetrics>) -> TestResult<String> {
 }
 
 #[test]
+fn queued_stanzas_are_compacted_and_charged_at_most_the_link_limit() -> TestResult {
+    run(async {
+        let sparse = retention_fixtures::redundant(REMOTE_CHAT, GlobalChunkAllocator).await?;
+        let dense = retention_fixtures::dense(REMOTE_CHAT, GlobalChunkAllocator).await?;
+        let limit = serialized_len(&dense, StanzaNamespace::Server, usize::MAX).ok_or("length")?;
+        let manager = manager(S2sLimits {
+            max_queued_bytes_per_link: NonZeroUsize::new(limit).ok_or("bytes")?,
+            ..Default::default()
+        })?;
+        let task = manager
+            .admit("localhost", "remote.test", sparse.clone())
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("launch")?;
+        let charged = task.queue.counters.bytes.load(Ordering::Relaxed);
+        let queued = task.queue.receiver.recv().await?.into_stanza();
+        assert!(queued.reserved_bytes() <= sparse.reserved_bytes() / 4);
+        let written =
+            serialized_len(&sparse, StanzaNamespace::Server, usize::MAX).ok_or("length")?;
+        assert_eq!(charged, written.max(retained_charge(&queued)));
+        drop(queued);
+        manager
+            .admit("localhost", "remote.test", dense.clone())
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(task.queue.counters.bytes.load(Ordering::Relaxed), limit);
+        assert!(matches!(
+            manager.admit("localhost", "remote.test", dense),
+            Err(RemoteError::Busy)
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn admission_charges_the_server_form_the_link_writes_for_rescoped_stanzas() -> TestResult {
+    run(async {
+        let text = "t".repeat(40_000);
+        let foreign = "<q:z xmlns:q='urn:q'><body xmlns='jabber:server'/></q:z>".repeat(50);
+        let routed = rescoped(
+            StanzaNamespace::Server,
+            &format!("<message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='m'><body>{text}</body>{foreign}</message>"),
+        )
+        .await?;
+        let mut written = Vec::new();
+        routed
+            .resolve()?
+            .write_xml_async_as(StanzaNamespace::Server, &mut written)
+            .await?;
+        let client =
+            serialized_len(&routed, StanzaNamespace::Client, usize::MAX).ok_or("client")?;
+        assert_ne!(client, written.len());
+        let manager = manager(S2sLimits::default())?;
+        let task = manager
+            .admit("localhost", "remote.test", routed)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("launch")?;
+        assert_eq!(
+            task.queue.counters.bytes.load(Ordering::Relaxed),
+            written.len()
+        );
+        Ok(())
+    })
+}
+
+async fn peer_stanza(own_declarations: usize) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
+    rescoped(
+        StanzaNamespace::Server,
+        &format!(
+            "<message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='m'{}><body>hi</body></message>",
+            declarations(own_declarations)
+        ),
+    )
+    .await
+}
+
+#[test]
+fn relaying_a_stanza_that_the_next_hop_would_reject_for_its_declarations_is_refused() -> TestResult
+{
+    run(async {
+        let manager = manager(S2sLimits::default())?;
+        let refused = peer_stanza(61).await?;
+        assert!(matches!(
+            manager.admit("localhost", "remote.test", refused),
+            Err(RemoteError::TooManyNamespaces)
+        ));
+        assert!(manager.inner.state.lock().entries.is_empty());
+        assert!(
+            render(&manager.inner.metrics)?
+                .contains("s2s_admission_rejections_total{reason=\"namespace_limit\"} 1")
+        );
+        let accepted = peer_stanza(60).await?;
+        assert!(
+            manager
+                .admit("localhost", "remote.test", accepted)
+                .map_err(|error| format!("{error:?}"))?
+                .is_some()
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn an_iq_answer_refused_for_its_declarations_starts_a_link_that_carries_the_refusal() -> TestResult
+{
+    run(async {
+        let manager = manager(S2sLimits::default())?;
+        let answer = rescoped(
+            StanzaNamespace::Server,
+            &format!(
+                "<iq type='result' from='bob@localhost/phone' to='alice@remote.test/desk' id='answer'{}><query xmlns='urn:q'/></iq>",
+                declarations(61)
+            ),
+        )
+        .await?;
+        let (task, result) = manager.admit_or_refuse("localhost", "remote.test", answer);
+        assert!(matches!(result, Err(RemoteError::TooManyNamespaces)));
+        let task = task.ok_or("launch")?;
+        assert_eq!(task.queue.counters.count.load(Ordering::Relaxed), 1);
+        assert_eq!(manager.inner.state.lock().entries.len(), 1);
+        let refusal = task.queue.receiver.recv().await?.into_stanza();
+        assert!(task.queue.receiver.try_recv().is_err());
+        let view = refusal.resolve()?;
+        assert!(view.stanza_type().is_error());
+        assert_eq!(view.id()?, Some("answer"));
+        assert_eq!(view.from()?.ok_or("from")?.as_str(), "bob@localhost/phone");
+        assert_eq!(view.to()?.ok_or("to")?.as_str(), "alice@remote.test/desk");
+        assert!(view.child("query", "urn:q")?.is_none());
+        let error = view.child("error", "jabber:client")?.ok_or("error")?;
+        assert_eq!(error.attribute("type", "")?, Some("cancel"));
+        assert!(
+            error
+                .child("resource-constraint", "urn:ietf:params:xml:ns:xmpp-stanzas")?
+                .is_some()
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn count_and_byte_refusals_release_only_their_own_reservations() -> TestResult {
     run(async {
         let mut limits = S2sLimits {
@@ -125,7 +267,7 @@ fn count_and_byte_refusals_release_only_their_own_reservations() -> TestResult {
         };
         let manager = manager(limits.clone())?;
         let message = message().await?;
-        let bytes = serialized_len(&message).ok_or("size")?;
+        let bytes = charged_len(&message, StanzaNamespace::Server, usize::MAX).ok_or("size")?;
         let task = manager
             .admit("localhost", "remote.test", message.clone())
             .map_err(|error| format!("{error:?}"))?

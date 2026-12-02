@@ -217,7 +217,6 @@ fn stored_messages_report_the_rerouted_session() -> TestResult {
                     sequence,
                     stanza: parsed("<message to='bob@localhost' type='chat' id='reported'/>")
                         .await?,
-                    bytes: 0,
                     policy: None,
                 },
             );
@@ -337,7 +336,6 @@ fn a_stored_message_reroutes_to_an_allowed_concrete_resource() -> TestResult {
                     "<message from='alice@localhost/desk' to='bob@localhost' type='chat'/>",
                 )
                 .await?,
-                bytes: 0,
                 policy: Some((GlobalChunkAllocator, snapshot)),
             },
         );
@@ -438,7 +436,6 @@ fn stored_message_commits_and_reroutes_after_its_requester_drops_before_the_tick
                 recipient: owner.clone(),
                 sequence,
                 stanza,
-                bytes: 0,
                 policy: None,
             },
         );

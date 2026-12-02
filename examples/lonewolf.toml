@@ -210,6 +210,8 @@
 
 # Set the largest incoming stanza to suit client payloads, including XML markup.
 # Choose at least 10,000 bytes and no more than the platform allocation range.
+# Each stanza may also use up to 32 times this limit in server memory, at most 8 MiB,
+# so very element-dense stanzas can be refused below the limit.
 # max_stanza_bytes = 262_144
 
 # Limit the time from TCP accept through the TLS-protected stream opening.
@@ -299,6 +301,7 @@
 # max_queued_stanzas_per_link = 512
 
 # Limit queued bytes per link; a full queue rejects new stanzas with resource-constraint.
+# Queued stanzas count the memory they keep as well as their length, about 1 KiB for a small stanza.
 # max_queued_bytes_per_link = 4_194_304
 
 # Close idle links after this many seconds without traffic and announce the interval to peers.
@@ -338,7 +341,8 @@
 # Increase the stanza allowance per connection when short traffic bursts fill its queue.
 # max_queued_stanzas = 4_096
 
-# Increase the byte allowance per connection when larger stanzas fill its queue.
+# Increase the byte allowance per connection when queued stanzas reach it.
+# Queued stanzas count the memory they keep as well as their length, about 1 KiB for a small stanza.
 # max_queued_bytes = 16_777_216
 
 # Allow more seconds without write progress for components on slower networks.

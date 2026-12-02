@@ -6,7 +6,9 @@ use std::fmt;
 use std::num::NonZeroUsize;
 
 use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator, GlobalChunkAllocator};
-use lonewolf_xmpp::parser::{ParseError, Parsed, ParserConfig, parse_element};
+use lonewolf_xmpp::parser::{
+    ParseError, Parsed, ParserConfig, parse_element, parse_stored_document,
+};
 use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef, NodeRef, WriteError, XML_NAMESPACE};
 
 use crate::iq::XmlSpace;
@@ -175,7 +177,16 @@ pub(crate) async fn parse(
     xml: &str,
     ceiling: NonZeroUsize,
 ) -> Result<Parsed<Element, GlobalChunkAllocator>, Corrupt> {
-    let parsed = parse_document(xml, ceiling).await.map_err(|_| Corrupt)?;
+    let parsed = parse_stored_document(
+        xml.as_bytes(),
+        ParserConfig {
+            max_stanza_bytes: ceiling,
+            arena: ArenaConfig::default(),
+        },
+        GlobalChunkAllocator,
+    )
+    .await
+    .map_err(|_| Corrupt)?;
     let root = parsed
         .value()
         .resolve(parsed.arena())

@@ -2,7 +2,6 @@
 
 use std::alloc::Layout;
 use std::cell::{Cell, RefCell};
-use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,13 +10,13 @@ use std::time::Duration;
 
 use futures_util::poll;
 use lonewolf_util::arena::{AllocationError, ArenaConfig, Chunk, GlobalChunkAllocator};
-use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
 use lonewolf_xmpp::stanza::{Stanza, StanzaNamespace};
 
 use super::*;
 use crate::component::registry::ComponentRegistry;
 use crate::config::ComponentsConfig;
 use crate::delivery::WorkGroup;
+use crate::retention_fixtures;
 use crate::router::{Router, local::LocalRouter};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -86,25 +85,27 @@ async fn stanza<A: ChunkAllocator + Clone>(
     } else {
         format!(" type='{kind}'")
     };
-    let xml = format!(
-        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'><{name}{kind} id='{id}' from='alice@localhost/desk' to='room@muc.localhost/member'>{payload}{error}</{name}>"
-    );
-    let mut parser = XmppParser::new(
-        xml.as_bytes(),
-        ParserConfig {
-            max_stanza_bytes: NonZeroUsize::new(65_536).ok_or("stanza limit")?,
-            arena: ArenaConfig::default(),
-        },
+    let parsed = retention_fixtures::parse(
+        &format!(
+            "<{name}{kind} id='{id}' from='alice@localhost/desk' to='room@muc.localhost/member'>{payload}{error}</{name}>"
+        ),
         allocator,
-    );
-    assert!(matches!(
-        parser.next_event().await?,
-        Some(StreamEvent::StreamStart { .. })
-    ));
-    match parser.next_event().await? {
-        Some(StreamEvent::Stanza(stanza)) => Ok(RoutedStanza::from_parsed(stanza)),
-        _ => Err("missing stanza".into()),
-    }
+    )
+    .await?;
+    Ok(RoutedStanza::from_parsed(parsed))
+}
+
+#[test]
+fn replies_copy_only_serialized_parts() -> TestResult {
+    run(retention_fixtures::assert_copies_only_serialized_parts(
+        |padding| {
+            format!(
+                "<message type='chat' id='m' from='alice@localhost/desk' to='room@muc.localhost'{padding}><body>keep payload</body></message>"
+            )
+        },
+        "keep payload",
+        |allocator, source| Ok(reply(source, allocator.clone()).ok_or("reply")?.1),
+    ))
 }
 
 async fn chat(id: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {

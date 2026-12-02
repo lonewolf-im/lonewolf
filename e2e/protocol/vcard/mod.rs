@@ -6,7 +6,7 @@ use std::fs;
 use std::net::Shutdown;
 
 use crate::support::xml::Element;
-use crate::support::{C2sSuite, Client, OPEN, PASSWORD, TestResult, barrier};
+use crate::support::{C2sSuite, Client, OPEN, PASSWORD, TestResult, barrier, declarations};
 
 #[path = "../../support/vcard.rs"]
 mod fixtures;
@@ -747,7 +747,8 @@ fn vcard_exact_encoded_quota_counts_context_namespaces_unicode_escaping_and_attr
 }
 
 #[test]
-fn vcard_whole_stanza_and_namespace_amplification_keep_ingress_stream_outcomes() -> TestResult {
+fn vcard_whole_stanza_and_parse_budget_close_the_stream_and_repeated_long_namespaces_are_stored()
+-> TestResult {
     let suite = C2sSuite::with_limits("max_stanza_bytes=32768")?;
     suite.create_account("alice", PASSWORD)?;
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
@@ -773,12 +774,35 @@ fn vcard_whole_stanza_and_namespace_amplification_keep_ingress_stream_outcomes()
     );
     assert!(xml.len() < 32768);
     alice.send(&xml)?;
+    assert!(
+        result(&mut alice, "amplification", None, "alice@localhost/again")?
+            .children
+            .is_empty()
+    );
+    assert_eq!(own_card(&mut alice, "again")?.children.len(), 1000);
+    alice.send(&format!(
+        "<iq type='set' id='dense'><vCard xmlns='vcard-temp'>{}</vCard></iq>",
+        "<a/>".repeat(7000)
+    ))?;
     alice.expect_stream_error("policy-violation")?;
     let mut alice = suite.connect("alice", PASSWORD, "final")?;
-    assert_eq!(
-        own_card(&mut alice, "final")?.child(VCARD, "FN")?.text,
-        "old"
-    );
+    assert_eq!(own_card(&mut alice, "final")?.children.len(), 1000);
+    alice.close()
+}
+
+#[test]
+fn vcard_stored_with_many_declarations_is_served_to_its_owner() -> TestResult {
+    let bytes = format!(
+        "<vCard xmlns='vcard-temp'{} xml:lang='' xml:space='default'><FN>Stored name</FN></vCard>",
+        declarations(100)
+    )
+    .into_bytes();
+    let suite = C2sSuite::with_extensions_and_setup("'disco','vcard'", |path| {
+        fixtures::seed(path, &[("alice@localhost", &bytes)])
+    })?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    let card = own_card(&mut alice, "desk")?;
+    assert_eq!(card.child(VCARD, "FN")?.text, "Stored name");
     alice.close()
 }
 
@@ -1403,13 +1427,13 @@ fn vcard_detached_root_attribute_growth_rejects_before_replacement() -> TestResu
         "desk",
         "<vCard xmlns='vcard-temp'><FN>retained</FN></vCard>",
     )?;
-    let declarations = (0..120)
-        .map(|n| format!(" xmlns:p{n}='urn:{n}'"))
-        .collect::<String>();
-    let attributes = (0..134)
+    let attributes = (0..204)
         .map(|n| format!(" a{n}='{MARKER}'"))
         .collect::<String>();
-    alice.send(&format!("<iq type='set' id='attribute-limit'{declarations}><vCard xmlns='vcard-temp'{attributes}/></iq>"))?;
+    alice.send(&format!(
+        "<iq type='set' id='attribute-limit'{}><vCard xmlns='vcard-temp'{attributes}/></iq>",
+        declarations(50)
+    ))?;
     omitted_error(&mut alice, "attribute-limit", "resource-constraint", "wait")?;
     assert_eq!(
         own_card(&mut alice, "desk")?.child(VCARD, "FN")?.text,
@@ -1429,13 +1453,13 @@ fn vcard_structural_rejection_has_english_text_without_profile_or_quota_claim() 
         "<vCard xmlns='vcard-temp'><FN>old</FN></vCard>",
     )?;
     let before = own_card(&mut alice, "desk")?;
-    let declarations = (0..120)
-        .map(|index| format!(" xmlns:p{index}='urn:{index}'"))
-        .collect::<String>();
-    let attributes = (0..134)
+    let attributes = (0..204)
         .map(|index| format!(" a{index}='{MARKER}'"))
         .collect::<String>();
-    alice.send(&format!("<iq type='set' id='structure' xml:lang='es'{declarations}><vCard xmlns='vcard-temp'{attributes}/></iq>"))?;
+    alice.send(&format!(
+        "<iq type='set' id='structure' xml:lang='es'{}><vCard xmlns='vcard-temp'{attributes}/></iq>",
+        declarations(50)
+    ))?;
     let reply = omitted_error(&mut alice, "structure", "resource-constraint", "wait")?;
     assert_eq!(reply.attribute_in("lang", XML)?, Some("es"));
     let text = &reply

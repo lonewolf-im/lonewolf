@@ -19,6 +19,7 @@ use crate::stanza::{
     STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza, StanzaErrorCondition, StanzaKind,
     StanzaNamespace, StanzaType, WriteError, XML_NAMESPACE,
 };
+use crate::test_support::declarations;
 use futures_util::io::AsyncWrite;
 use lonewolf_util::arena::{
     AllocationError, Arena, ArenaConfig, ArenaError, ArenaRead, Chunk, ChunkAllocator,
@@ -461,16 +462,12 @@ fn rescope_changes_content_namespaces_and_preserves_foreign_subtrees() -> TestRe
 
 #[test]
 fn rescope_shared_namespace_bindings_fit_the_source_arena_limit() -> TestResult {
-    use std::fmt::Write as _;
-
     let mut input = String::with_capacity(100_000);
     input.push_str(concat!(
         "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'>",
         "<message from='example.org' to='example.net'"
     ));
-    for index in 0..120 {
-        write!(input, " xmlns:n{index}='urn:test:{index}'")?;
-    }
+    input.push_str(&declarations(60));
     input.push('>');
     for _ in 0..1024 {
         input.push_str(concat!(
@@ -1791,6 +1788,50 @@ fn derives_stanza_errors_without_changing_the_source() -> TestResult {
 }
 
 #[test]
+fn copied_error_reply_copies_only_serialized_parts() -> TestResult {
+    let mut retained = Vec::new();
+    for padding in [0, 1024, 16 * 1024] {
+        let mut source = Arena::try_new(ArenaConfig::default())?;
+        let from = Jid::parse_in("alice@example.com/Phone", &mut source)?;
+        let to = Jid::parse_in("bob@example.net", &mut source)?;
+        let query = Element::builder_in("query", "jabber:iq:private", &mut source)?.build()?;
+        let mut builder = Stanza::builder_in(
+            StanzaType::Iq(IqType::Get),
+            StanzaNamespace::Client,
+            &mut source,
+        )
+        .from(Some(from))?
+        .to(Some(to))?
+        .id(Some("request"))?
+        .child(query)?;
+        if padding > 0 {
+            builder = builder
+                .attribute("pad", "urn:example:pad", &"x".repeat(padding))?
+                .attribute(&"n".repeat(padding), "urn:example:pad", "v")?;
+        }
+        let request = builder.build()?;
+        let mut destination = Arena::try_new(ArenaConfig::default())?;
+        let reply = request
+            .resolve(&source)?
+            .error_reply_copied_in(
+                &mut destination,
+                StanzaErrorCondition::ServiceUnavailable,
+                None,
+                StanzaErrorCondition::ServiceUnavailable.default_text(),
+            )?
+            .build()?;
+        let stats = destination.stats();
+        retained.push((stats.used_bytes, stats.reserved_bytes));
+        let xml = stanza_xml(reply, &destination)?;
+        assert!(!xml.contains("pad"));
+        assert!(xml.len() < 1024);
+    }
+    assert_eq!(retained[0], retained[1]);
+    assert_eq!(retained[0], retained[2]);
+    Ok(())
+}
+
+#[test]
 fn derives_message_and_presence_errors() -> TestResult {
     let mut arena = Arena::try_new(ArenaConfig::default())?;
     for (source_type, error_type) in [
@@ -2261,4 +2302,38 @@ fn error_reply_writes_the_application_condition_after_the_defined_condition() ->
         )
     );
     Ok(())
+}
+
+#[test]
+fn stanza_error_condition_names_round_trip_and_unknown_names_are_not_conditions() {
+    for condition in [
+        StanzaErrorCondition::BadRequest,
+        StanzaErrorCondition::Conflict,
+        StanzaErrorCondition::Forbidden,
+        StanzaErrorCondition::InternalServerError,
+        StanzaErrorCondition::ItemNotFound,
+        StanzaErrorCondition::JidMalformed,
+        StanzaErrorCondition::NotAcceptable,
+        StanzaErrorCondition::NotAllowed,
+        StanzaErrorCondition::PolicyViolation,
+        StanzaErrorCondition::RemoteServerNotFound,
+        StanzaErrorCondition::RemoteServerTimeout,
+        StanzaErrorCondition::ResourceConstraint,
+        StanzaErrorCondition::ServiceUnavailable,
+    ] {
+        assert_eq!(
+            StanzaErrorCondition::from_name(condition.as_str()),
+            Some(condition)
+        );
+    }
+    for name in [
+        "",
+        "future-condition",
+        "text",
+        "recipient-unavailable",
+        "Bad-Request",
+        " bad-request",
+    ] {
+        assert_eq!(StanzaErrorCondition::from_name(name), None);
+    }
 }

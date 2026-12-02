@@ -44,6 +44,7 @@ use crate::stages::ingress::iq::{
     AnswerStanzas, IqAnswer, IqDisposition, IqInput, handle, handle_request, render_answer,
 };
 use crate::stages::iq::{error_reply_omitting_payload, result_reply};
+use crate::test_allocator::ReservedBytes;
 
 const FIRST_CARD: &str = "<vCard xmlns='vcard-temp'><FN>First</FN></vCard>";
 const SECOND_CARD: &str = "<vCard xmlns='vcard-temp'><FN>Second</FN></vCard>";
@@ -543,23 +544,9 @@ fn missing_account_requester_is_other_for_remote_senders() -> TestResult {
     })
 }
 
-#[derive(Default)]
-struct CountingAllocator(AtomicUsize);
-
-// Each block keeps the global allocator's layout and ownership contract.
-unsafe impl ChunkAllocator for CountingAllocator {
-    fn allocate(&self, layout: Layout) -> Result<Chunk, AllocationError> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        GlobalChunkAllocator.allocate(layout)
-    }
-    unsafe fn deallocate(&self, chunk: Chunk) {
-        unsafe { GlobalChunkAllocator.deallocate(chunk) };
-    }
-}
-
 #[test]
 fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy() -> TestResult {
-    let allocator = Arc::new(CountingAllocator::default());
+    let allocator = Arc::new(ReservedBytes::default());
     let from = format!("{}@remote.test/desk", "a".repeat(700));
     let text = "x".repeat(2300);
     let (source, arena, _) = request(allocator.clone(), &from, "bob@localhost", &text)?;
@@ -575,11 +562,11 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
         Some(IqErrorPayload::Include),
         Some(IqErrorPayload::Omit),
     ] {
-        let before = allocator.0.load(Ordering::SeqCst);
+        let before = allocator.allocations();
         let (request, arena, sender) = IqInput::Routed(routed.clone())
             .into_owned(&allocator)
             .map_err(|_| "conversion failed")?;
-        assert_eq!(allocator.0.load(Ordering::SeqCst) - before, 1);
+        assert_eq!(allocator.allocations() - before, 1);
         assert!(sender.is_none());
         assert_eq!(arena.stats(), stats);
         let mut expected = String::new();
@@ -594,7 +581,7 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
             Some(IqErrorPayload::Include) => Err(IqError::from(HandlerError::from(condition))),
             Some(IqErrorPayload::Omit) => Err(IqError::without_payload(condition.into())),
         };
-        let origin: Origin<'_, Arc<CountingAllocator>> = Origin::Remote {
+        let origin: Origin<'_, Arc<ReservedBytes>> = Origin::Remote {
             local: "localhost",
             remote: "remote.test",
         };
@@ -606,13 +593,13 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
             reply,
             results: Vec::new(),
         };
-        let before = allocator.0.load(Ordering::SeqCst);
+        let before = allocator.allocations();
         let AnswerStanzas::One { stanza, arena } =
             render_answer(&origin, &allocator, answer).map_err(|_| "render failed")?
         else {
             return Err("unexpected results".into());
         };
-        let shared_allocations = allocator.0.load(Ordering::SeqCst) - before;
+        let shared_allocations = allocator.allocations() - before;
         if error_payload.is_none() {
             assert_eq!(shared_allocations, 0);
         }
@@ -643,8 +630,16 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
         let mut actual = String::new();
         view.write_xml(&mut actual)?;
 
+        let before = allocator.allocations();
+        let mut fresh = Arena::try_new_in(Default::default(), allocator.clone())?;
+        routed
+            .resolve()?
+            .error_reply_copied_in(&mut fresh, condition, None, condition.default_text())?
+            .build()?;
+        let oracle_allocations = allocator.allocations() - before;
+
         let mut response = Arena::try_new_in(Default::default(), allocator.clone())?;
-        let before = allocator.0.load(Ordering::SeqCst);
+        let before = allocator.allocations();
         let mut original = Arena::try_new_in(Default::default(), allocator.clone())?;
         let request = routed.resolve()?.clone_in(&mut original)?;
         let (legacy, legacy_arena) = match error_payload {
@@ -683,8 +678,12 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
                 (legacy, envelope)
             }
         };
-        let legacy_allocations = allocator.0.load(Ordering::SeqCst) - before;
-        assert_eq!(legacy_allocations, shared_allocations + 1);
+        let legacy_allocations = allocator.allocations() - before;
+        if error_payload == Some(IqErrorPayload::Include) {
+            assert_eq!(shared_allocations, oracle_allocations);
+        } else {
+            assert_eq!(legacy_allocations, shared_allocations + 1);
+        }
         let mut expected = String::new();
         legacy.resolve(&legacy_arena)?.write_xml(&mut expected)?;
         assert_eq!(actual, expected);
@@ -695,7 +694,7 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
 #[test]
 fn owned_conversion_reuses_the_authenticated_sender_for_rendering() -> TestResult {
     Runtime::new()?.block_on(async {
-        let allocator = Arc::new(CountingAllocator::default());
+        let allocator = Arc::new(ReservedBytes::default());
         let bare = format!("{}@localhost", "a".repeat(700));
         let authenticated = format!("{bare}/desk");
         let router = Router::new(
@@ -717,7 +716,7 @@ fn owned_conversion_reuses_the_authenticated_sender_for_rendering() -> TestResul
         assert_eq!(stats.chunk_count, 1);
         assert!(stats.used_bytes > 3000);
         assert!(stats.reserved_bytes - stats.used_bytes < authenticated.len());
-        let before = allocator.0.load(Ordering::SeqCst);
+        let before = allocator.allocations();
         let (request, arena, sender) = IqInput::Owned {
             request,
             arena,
@@ -725,7 +724,7 @@ fn owned_conversion_reuses_the_authenticated_sender_for_rendering() -> TestResul
         }
         .into_owned(&allocator)
         .map_err(|_| "conversion failed")?;
-        assert_eq!(allocator.0.load(Ordering::SeqCst), before);
+        assert_eq!(allocator.allocations(), before);
         assert_eq!(arena.stats(), stats);
         assert!(sender.is_some());
         let response = Arena::try_new_in(Default::default(), allocator.clone())?;
@@ -738,13 +737,13 @@ fn owned_conversion_reuses_the_authenticated_sender_for_rendering() -> TestResul
             reply: Ok(None),
             results: Vec::new(),
         };
-        let before = allocator.0.load(Ordering::SeqCst);
+        let before = allocator.allocations();
         let AnswerStanzas::One { stanza, arena } =
             render_answer(&origin, &allocator, answer).map_err(|_| "render failed")?
         else {
             return Err("unexpected results".into());
         };
-        assert_eq!(allocator.0.load(Ordering::SeqCst), before);
+        assert_eq!(allocator.allocations(), before);
         assert_eq!(
             stanza.resolve(&arena)?.to()?.ok_or("to")?.as_str(),
             authenticated
@@ -823,7 +822,7 @@ fn missing_remote_handler_keeps_routed_request_without_an_arena_allocation() -> 
     Runtime::new()?.block_on(async {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
-        let allocator = Arc::new(CountingAllocator::default());
+        let allocator = Arc::new(ReservedBytes::default());
         let router = Router::new(
             Hosts::new(&Config::default().hosts, None)?,
             LocalRouter::new(allocator.clone()),
@@ -849,7 +848,7 @@ fn missing_remote_handler_keeps_routed_request_without_an_arena_allocation() -> 
         )?;
         let input = IqInput::Routed(RoutedStanza::from_parts(request, arena));
         let target = account("bob@localhost")?;
-        let before = allocator.0.load(Ordering::SeqCst);
+        let before = allocator.allocations();
         let disposition = handle_request(
             &stage,
             &origin,
@@ -860,7 +859,7 @@ fn missing_remote_handler_keeps_routed_request_without_an_arena_allocation() -> 
         )
         .await
         .map_err(|_| "lookup failed")?;
-        assert_eq!(allocator.0.load(Ordering::SeqCst), before);
+        assert_eq!(allocator.allocations(), before);
         let IqDisposition::Unavailable {
             input: IqInput::Routed(stanza),
             response,
@@ -913,8 +912,8 @@ unsafe impl ChunkAllocator for EarlyErrorAllocator {
 }
 
 #[test]
-fn early_routed_rejection_keeps_both_arenas_and_exact_xml() -> TestResult {
-    use crate::stages::ingress::iq::{RoutedIqError, render_routed_omitted_error};
+fn early_routed_rejection_uses_one_reply_arena_and_exact_xml() -> TestResult {
+    use crate::stages::ingress::iq::render_routed_omitted_error;
     let allocator = Arc::new(EarlyErrorAllocator::default());
     let (request, arena, _) = request(
         allocator.clone(),
@@ -924,13 +923,12 @@ fn early_routed_rejection_keeps_both_arenas_and_exact_xml() -> TestResult {
     )?;
     let source = RoutedStanza::from_parts(request, arena);
     let before = allocator.calls.load(Ordering::SeqCst);
-    let RoutedIqError { stanza, retained_source } = render_routed_omitted_error(
+    let stanza = render_routed_omitted_error(
         &allocator, &source, lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden,
         lonewolf_xmpp::stanza::StanzaErrorText::Static("This operation requires an omitted destination or your authenticated bare JID without a resource."),
     ).map_err(|_| "early reply failed")?;
-    assert_eq!(allocator.calls.load(Ordering::SeqCst) - before, 2);
-    assert_eq!(allocator.live.load(Ordering::SeqCst), 3);
-    assert_eq!(retained_source.stats().chunk_count, 1);
+    assert_eq!(allocator.calls.load(Ordering::SeqCst) - before, 1);
+    assert_eq!(allocator.live.load(Ordering::SeqCst), 2);
     let mut xml = String::new();
     stanza.resolve()?.write_xml(&mut xml)?;
     assert_eq!(
@@ -941,8 +939,6 @@ fn early_routed_rejection_keeps_both_arenas_and_exact_xml() -> TestResult {
         source.resolve()?.to()?.ok_or("source to")?.as_str(),
         "bob@localhost"
     );
-    drop(retained_source);
-    assert_eq!(allocator.live.load(Ordering::SeqCst), 2);
     drop(stanza);
     assert_eq!(allocator.live.load(Ordering::SeqCst), 1);
     drop(source);
@@ -951,37 +947,36 @@ fn early_routed_rejection_keeps_both_arenas_and_exact_xml() -> TestResult {
 }
 
 #[test]
-fn early_routed_rejection_allocation_failures_release_only_temporary_arenas() -> TestResult {
+fn early_routed_rejection_allocation_failure_releases_only_the_reply_arena() -> TestResult {
     use crate::stages::ingress::iq::render_routed_omitted_error;
-    for failed_allocation in [1, 2] {
-        let allocator = Arc::new(EarlyErrorAllocator::default());
-        let (request, arena, _) = request(
-            allocator.clone(),
-            "alice@remote.test/desk",
-            "bob@localhost",
-            "private-payload",
-        )?;
-        let source = RoutedStanza::from_parts(request, arena);
-        let before = allocator.calls.load(Ordering::SeqCst);
-        allocator
-            .fail_at
-            .store(before + failed_allocation, Ordering::SeqCst);
-        let result = render_routed_omitted_error(
-            &allocator,
-            &source,
-            lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden,
-            lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden.default_text(),
-        );
-        assert!(result.is_err());
-        assert_eq!(
-            allocator.calls.load(Ordering::SeqCst) - before,
-            failed_allocation
-        );
-        assert_eq!(allocator.live.load(Ordering::SeqCst), 1);
-        assert_eq!(source.resolve()?.id()?, Some("request"));
-        drop(source);
-        assert_eq!(allocator.live.load(Ordering::SeqCst), 0);
-    }
+    let failed_allocation = 1;
+    let allocator = Arc::new(EarlyErrorAllocator::default());
+    let (request, arena, _) = request(
+        allocator.clone(),
+        "alice@remote.test/desk",
+        "bob@localhost",
+        "private-payload",
+    )?;
+    let source = RoutedStanza::from_parts(request, arena);
+    let before = allocator.calls.load(Ordering::SeqCst);
+    allocator
+        .fail_at
+        .store(before + failed_allocation, Ordering::SeqCst);
+    let result = render_routed_omitted_error(
+        &allocator,
+        &source,
+        lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden,
+        lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden.default_text(),
+    );
+    assert!(result.is_err());
+    assert_eq!(
+        allocator.calls.load(Ordering::SeqCst) - before,
+        failed_allocation
+    );
+    assert_eq!(allocator.live.load(Ordering::SeqCst), 1);
+    assert_eq!(source.resolve()?.id()?, Some("request"));
+    drop(source);
+    assert_eq!(allocator.live.load(Ordering::SeqCst), 0);
     Ok(())
 }
 
@@ -1058,7 +1053,7 @@ fn remote_origin_forwards_full_jid_iq_without_an_extra_arena() -> TestResult {
     Runtime::new()?.block_on(async {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
-        let allocator = Arc::new(CountingAllocator::default());
+        let allocator = Arc::new(ReservedBytes::default());
         let policy = Arc::new(ForwardingPolicy {
             verdict: lonewolf_extension::policy::Verdict::Allow,
             calls: PlMutex::default(),
@@ -1094,7 +1089,7 @@ fn remote_origin_forwards_full_jid_iq_without_an_extra_arena() -> TestResult {
         let routed = RoutedStanza::from_parts(stanza, arena);
         let mut expected = String::new();
         routed.resolve()?.write_xml(&mut expected)?;
-        let before = allocator.0.load(Ordering::SeqCst);
+        let before = allocator.allocations();
         let disposition = super::super::iq::handle(
             &stage,
             &Origin::Remote {
@@ -1108,7 +1103,7 @@ fn remote_origin_forwards_full_jid_iq_without_an_extra_arena() -> TestResult {
         .await
         .map_err(|_| "forward failed")?;
         assert!(matches!(disposition, IqDisposition::Done));
-        assert_eq!(allocator.0.load(Ordering::SeqCst), before);
+        assert_eq!(allocator.allocations(), before);
         let delivered = phone.recv().await.ok_or("forwarded request")?;
         let mut actual = String::new();
         delivered.stanza.resolve()?.write_xml(&mut actual)?;
@@ -1127,7 +1122,7 @@ fn owned_policy_rejection_borrows_authenticated_sender_and_preserves_request_are
         use lonewolf_xmpp::stanza::StanzaErrorCondition;
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
-        let allocator = Arc::new(CountingAllocator::default());
+        let allocator = Arc::new(ReservedBytes::default());
         let policy = Arc::new(ForwardingPolicy {
             verdict: Verdict::Reject {
                 condition: StanzaErrorCondition::ServiceUnavailable,
@@ -1176,7 +1171,7 @@ fn owned_policy_rejection_borrows_authenticated_sender_and_preserves_request_are
                     .transpose()?;
                 let stanza = stanza.derive_in(&mut arena)?.from(raw)?.build()?;
                 let used = arena.stats().used_bytes;
-                let before = allocator.0.load(Ordering::SeqCst);
+                let before = allocator.allocations();
                 let disposition = super::super::iq::handle(
                     &stage,
                     &Origin::Session(&session),
@@ -1197,7 +1192,7 @@ fn owned_policy_rejection_borrows_authenticated_sender_and_preserves_request_are
                 else {
                     return Err("owned rejection lost".into());
                 };
-                assert_eq!(allocator.0.load(Ordering::SeqCst), before);
+                assert_eq!(allocator.allocations(), before);
                 assert_eq!(arena.stats().used_bytes, used);
                 assert_eq!(
                     request.resolve(&arena)?.from()?.map(|from| from.as_str()),
@@ -1413,5 +1408,93 @@ fn remote_iq_destinations_reject_remote_origins_but_service_origins_get_federati
         }
         fixture.router.shutdown().await?;
         Ok(())
+    })
+}
+
+fn assert_reply_copies_only_serialized_parts(
+    reply: impl Fn(
+        &Arc<ReservedBytes>,
+        &RoutedStanza<Arc<ReservedBytes>>,
+    ) -> TestResult<RoutedStanza<Arc<ReservedBytes>>>,
+) -> TestResult {
+    Runtime::new()?.block_on(
+        crate::retention_fixtures::assert_copies_only_serialized_parts(
+            |padding| format!("<iq type='get' id='request' from='alice@remote.test/desk' to='bob@localhost'{padding}><query xmlns='urn:test:shared-iq'>payload</query></iq>"),
+            "payload",
+            reply,
+        ),
+    )
+}
+
+#[test]
+fn rejection_reply_copies_only_serialized_parts() -> TestResult {
+    assert_reply_copies_only_serialized_parts(|allocator, source| {
+        crate::stages::ingress::rejection_reply(
+            allocator,
+            source,
+            StanzaErrorCondition::Forbidden,
+            None,
+            StanzaErrorCondition::Forbidden.default_text(),
+        )
+        .map_err(|_| "rejection failed".into())
+    })
+}
+
+#[test]
+fn outbound_blocked_reply_copies_only_serialized_parts() -> TestResult {
+    assert_reply_copies_only_serialized_parts(|allocator, source| {
+        crate::stages::ingress::outbound_blocked_reply(allocator, source)
+            .map_err(|_| "blocked reply failed".into())
+    })
+}
+
+#[test]
+fn outbound_blocked_replies_have_equal_wire_output_in_place_and_copied() -> TestResult {
+    let (request, arena, _) = request(
+        GlobalChunkAllocator,
+        "alice@localhost/desk",
+        "bob@remote.test",
+        "payload",
+    )?;
+    let routed = RoutedStanza::from_parts(request, arena);
+    let mut scratch = Arena::try_new(ArenaConfig::default())?;
+    let clone = routed.resolve()?.clone_in(&mut scratch)?;
+    let in_place =
+        crate::stages::ingress::outbound_blocked_reply_in(&clone, &mut scratch)?.build()?;
+    let mut expected = String::new();
+    in_place.resolve(&scratch)?.write_xml(&mut expected)?;
+    let copied = crate::stages::ingress::outbound_blocked_reply(&GlobalChunkAllocator, &routed)
+        .map_err(|_| "blocked reply failed")?;
+    let mut actual = String::new();
+    copied.resolve()?.write_xml(&mut actual)?;
+    assert_eq!(actual, expected);
+    Ok(())
+}
+
+#[test]
+fn routed_handler_error_reply_copies_only_serialized_parts() -> TestResult {
+    assert_reply_copies_only_serialized_parts(|allocator, source| {
+        let (request, arena, sender) = IqInput::Routed(source.clone())
+            .into_owned(allocator)
+            .map_err(|_| "conversion failed")?;
+        let condition = StanzaErrorCondition::Forbidden;
+        let answer = IqAnswer {
+            request,
+            arena,
+            sender,
+            response: Arena::try_new_in(Default::default(), allocator.clone())?,
+            reply: Err(IqError::from(HandlerError::from(condition))),
+            results: Vec::new(),
+        };
+        let origin: Origin<'_, Arc<ReservedBytes>> = Origin::Remote {
+            local: "localhost",
+            remote: "remote.test",
+        };
+        let AnswerStanzas::One { stanza, arena } =
+            render_answer(&origin, allocator, answer).map_err(|_| "render failed")?
+        else {
+            return Err("unexpected results".into());
+        };
+        Ok(RoutedStanza::from_parts(stanza, arena))
     })
 }

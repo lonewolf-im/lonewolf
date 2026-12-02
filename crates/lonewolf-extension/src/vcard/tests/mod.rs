@@ -24,6 +24,7 @@ use crate::ExtensionFuture;
 use crate::delivery::{BoundResource, DeliveryError, HostLookup, SessionLookup};
 use crate::discovery::Discovery;
 use crate::iq::{IqError, IqErrorPayload, IqHandler, IqRequest, Requester, XmlSpace};
+use crate::tests::declarations;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type TestHandler = dyn IqHandler<GlobalChunkAllocator, RedbStorage>;
@@ -573,33 +574,26 @@ fn corrupt_persisted_profiles_are_sanitized_without_changing_the_row() -> TestRe
 }
 
 #[test]
-fn namespace_amplification_exhausts_the_fixed_decoder_before_storage_mutation() -> TestResult {
+fn repeated_long_namespaces_use_decoder_storage_in_proportion_to_the_document() -> TestResult {
     block_on(async {
         let test = TestVCard::new().await?;
         accepted(
             test.set("alice@example.com/desk", "alice@example.com", FIRST, true)
                 .await?,
         )?;
-        let previous = test.stored("alice@example.com").await?;
         let uri = format!("urn:{}", "n".repeat(10_000));
         let document = format!(
             "<vCard xmlns='vcard-temp' xmlns:q='{uri}' xml:lang='' xml:space='default'>{}</vCard>",
             "<q:X/>".repeat(1000)
         );
         assert!(document.len() < 20_000);
-        let large = ArenaConfig {
-            max_reserved_bytes: NonZeroUsize::new(64 * 1024 * 1024).ok_or("zero budget")?,
-            ..ArenaConfig::default()
-        };
-        let parsed = parse_payload(&document, large).await?;
-        assert!(
-            parsed.arena().stats().reserved_bytes > ArenaConfig::default().max_reserved_bytes.get()
-        );
+        let parsed = parse_payload(&document, ArenaConfig::default()).await?;
+        assert!(parsed.arena().stats().reserved_bytes < 512 * 1024);
         let call = Call::with_payload("alice@example.com/desk", "alice@example.com", parsed)?;
-        let mut response = Arena::try_new(large)?;
+        let mut response = Arena::try_new(ArenaConfig::default())?;
         let mut transaction = test.storage.begin_write().await?;
         let handler: &TestHandler = &test.extension;
-        let error = condition(
+        accepted(
             handler
                 .set(
                     call.request(None, None, None)?,
@@ -607,29 +601,9 @@ fn namespace_amplification_exhausts_the_fixed_decoder_before_storage_mutation() 
                     &NoLookups,
                     &mut response,
                 )
-                .await,
-            StanzaErrorCondition::ResourceConstraint,
+                .await
+                .map(|_| ()),
         )?;
-        assert!(error.failure().is_none());
-        assert_eq!(
-            transaction
-                .vcard(&key("alice@example.com")?)
-                .await?
-                .map(|card| String::from(card.xml)),
-            previous
-        );
-        transaction.commit().await?;
-        assert_eq!(
-            test.get(
-                "bob@example.com/desk",
-                "alice@example.com",
-                EMPTY,
-                Some(Requester::Other)
-            )
-            .await?
-            .map_err(|error| format!("{error:?}"))?,
-            previous.ok_or("missing previous")?
-        );
         Ok(())
     })
 }
@@ -643,14 +617,12 @@ fn detached_root_attribute_growth_is_rejected_before_mutation() -> TestResult {
                 .await?,
         )?;
         let previous = test.stored("alice@example.com").await?;
-        let declarations = (0..120)
-            .map(|index| format!(" xmlns:p{index}='urn:{index}'"))
-            .collect::<String>();
-        let attributes = (0..134)
+        let attributes = (0..194)
             .map(|index| format!(" a{index}='value'"))
             .collect::<String>();
         let parsed = payload(&format!(
-            "<wrapper{declarations}><vCard xmlns='vcard-temp'{attributes}/></wrapper>"
+            "<wrapper{}><vCard xmlns='vcard-temp'{attributes}/></wrapper>",
+            declarations(60)
         ))
         .await?;
         let element = parsed
@@ -842,14 +814,12 @@ fn rejected_set_errors_carry_no_card_content() -> TestResult {
             StanzaErrorCondition::ResourceConstraint,
         )?);
         test.extension = VCard::default();
-        let declarations = (0..120)
-            .map(|index| format!(" xmlns:p{index}='urn:{index}'"))
-            .collect::<String>();
-        let attributes = (0..134)
+        let attributes = (0..194)
             .map(|index| format!(" a{index}='{MARKER}'"))
             .collect::<String>();
         let parsed = payload(&format!(
-            "<wrapper{declarations}><vCard xmlns='vcard-temp'{attributes}/></wrapper>"
+            "<wrapper{}><vCard xmlns='vcard-temp'{attributes}/></wrapper>",
+            declarations(60)
         ))
         .await?;
         let element = parsed

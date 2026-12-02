@@ -31,6 +31,29 @@ use input::{InputLimit, LimitedReader};
 pub const MAX_STREAM_HEADER_BYTES: usize = 16 * 1024;
 /// Includes namespace declarations in the per-element count.
 pub const MAX_ATTRIBUTES_PER_ELEMENT: usize = 256;
+/// Counts the namespace declarations in scope at once, including those on the stream header.
+///
+/// Peer streams parse at this limit.
+pub const MAX_NAMESPACE_BINDINGS: usize = 64;
+/// Counts the declarations of a stream header, which a stanza's declarations come on top of.
+pub const STREAM_HEADER_NAMESPACE_BINDINGS: usize = 2;
+/// Leaves room for what the writer adds to an accepted stanza.
+///
+/// A stanza root repeats the stream header declarations, and the server adds nested elements such as
+/// a delay or stanza ID and the wrappers of a forwarded copy.
+pub const NAMESPACE_BINDING_MARGIN: usize = 8;
+/// The limit for stanzas that clients send, so that their serialized form parses again.
+pub const INGRESS_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS - NAMESPACE_BINDING_MARGIN;
+/// The limit for component streams, since a component adds elements to what it echoes.
+pub const COMPONENT_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS + NAMESPACE_BINDING_MARGIN;
+/// The limit for records and documents read from storage, which earlier versions wrote with up to
+/// 128 declarations in scope.
+pub const STORED_NAMESPACE_BINDINGS: usize = 128;
+
+const _: () = assert!(
+    COMPONENT_NAMESPACE_BINDINGS + NAMESPACE_BINDING_MARGIN <= STORED_NAMESPACE_BINDINGS,
+    "every accepted stanza must read back from storage with what the server adds to it"
+);
 
 const MAX_RETAINED_BUFFER_BYTES: usize = 65_536;
 const RETAINED_BUFFER_RESERVE_BYTES: usize = 4_096;
@@ -43,6 +66,33 @@ pub struct ParserConfig {
     /// Applies per parsed value, excluding parser scratch buffers.
     pub arena: ArenaConfig,
 }
+
+impl ParserConfig {
+    /// Derives the arena budget from the stanza size limit.
+    ///
+    /// A stanza gets [`ARENA_BYTES_PER_STANZA_BYTE`] arena bytes per wire byte of the limit,
+    /// between [`MIN_ARENA_BYTES`] and the default arena budget. Ordinary element-heavy
+    /// stanzas use up to about 27 arena bytes per wire byte, such as a block list of short JIDs.
+    pub fn for_stanza_limit(max_stanza_bytes: NonZeroUsize) -> Self {
+        let default = ArenaConfig::default();
+        let budget = max_stanza_bytes
+            .get()
+            .saturating_mul(ARENA_BYTES_PER_STANZA_BYTE)
+            .clamp(MIN_ARENA_BYTES, default.max_reserved_bytes.get());
+        Self {
+            max_stanza_bytes,
+            arena: ArenaConfig {
+                max_reserved_bytes: NonZeroUsize::new(budget).unwrap_or(default.max_reserved_bytes),
+                ..default
+            },
+        }
+    }
+}
+
+/// Arena bytes allowed per byte of the stanza size limit.
+pub const ARENA_BYTES_PER_STANZA_BYTE: usize = 32;
+/// The smallest arena budget, so tiny stanza limits still parse ordinary stanzas.
+pub const MIN_ARENA_BYTES: usize = 256 * 1024;
 
 pub struct Parsed<T, A: ChunkAllocator> {
     value: T,
@@ -100,19 +150,38 @@ pub enum ParseError {
 }
 
 impl ParseError {
+    /// Reports input that declares too many namespaces or nests them too deeply.
+    pub fn exceeds_namespace_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::Xml(quick_xml::Error::Namespace(
+                quick_xml::name::NamespaceError::TooManyBindings(_)
+                    | quick_xml::name::NamespaceError::TooDeeplyNested(_)
+            ))
+        )
+    }
+
     pub fn is_transport_error(&self) -> bool {
         matches!(self, Self::Xml(quick_xml::Error::Io(_)))
     }
 }
 
+fn namespace_resolver(limit: usize) -> NamespaceResolver {
+    let mut resolver = NamespaceResolver::default();
+    resolver.set_max_namespace_bindings(limit);
+    resolver
+}
+
 pub struct XmppParser<R, A: ChunkAllocator> {
     reader: Reader<LimitedReader<R>>,
     namespaces: NamespaceResolver,
+    max_namespace_bindings: usize,
     config: ParserConfig,
     allocator: A,
     scratch: Vec<u8>,
     text: String,
     frames: Vec<Frame>,
+    chain_lengths: Vec<usize>,
     stream_lang: String,
     stream_space: Option<String>,
     root_explicit_attributes: bool,
@@ -141,12 +210,34 @@ pub async fn parse_element<A: ChunkAllocator + Clone>(
     config: ParserConfig,
     allocator: A,
 ) -> Result<Parsed<Element, A>, ParseError> {
+    parse_single_element(xml, config, allocator, MAX_NAMESPACE_BINDINGS).await
+}
+
+/// Parses a standalone element like [`parse_element`] with [`STORED_NAMESPACE_BINDINGS`] declarations in scope.
+///
+/// # Errors
+///
+/// Returns the same errors as [`parse_element`].
+pub async fn parse_stored_document<A: ChunkAllocator + Clone>(
+    xml: &[u8],
+    config: ParserConfig,
+    allocator: A,
+) -> Result<Parsed<Element, A>, ParseError> {
+    parse_single_element(xml, config, allocator, STORED_NAMESPACE_BINDINGS).await
+}
+
+async fn parse_single_element<A: ChunkAllocator + Clone>(
+    xml: &[u8],
+    config: ParserConfig,
+    allocator: A,
+    namespace_limit: usize,
+) -> Result<Parsed<Element, A>, ParseError> {
     if xml.len() > config.max_stanza_bytes.get() {
         return Err(ParseError::SizeLimitExceeded {
             limit: config.max_stanza_bytes.get(),
         });
     }
-    let mut parser = XmppParser::single_element(xml, config, allocator);
+    let mut parser = XmppParser::single_element(xml, config, allocator, namespace_limit);
     let Some(StreamEvent::Element(element)) = parser.next_event().await? else {
         return Err(ParseError::UnexpectedEvent);
     };
@@ -172,12 +263,14 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
     pub fn new(reader: R, config: ParserConfig, allocator: A) -> Self {
         Self {
             reader: Reader::from_reader(LimitedReader::new(reader, MAX_STREAM_HEADER_BYTES)),
-            namespaces: NamespaceResolver::default(),
+            namespaces: namespace_resolver(MAX_NAMESPACE_BINDINGS),
+            max_namespace_bindings: MAX_NAMESPACE_BINDINGS,
             config,
             allocator,
             scratch: Vec::new(),
             text: String::new(),
             frames: Vec::new(),
+            chain_lengths: Vec::new(),
             stream_lang: String::new(),
             stream_space: None,
             root_explicit_attributes: false,
@@ -186,8 +279,25 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
         }
     }
 
-    fn single_element(reader: R, config: ParserConfig, allocator: A) -> Self {
-        let mut parser = Self::new(reader, config, allocator);
+    /// Limits the namespace declarations in scope to `limit`, which cannot exceed [`STORED_NAMESPACE_BINDINGS`].
+    #[must_use]
+    pub fn with_namespace_limit(self, limit: usize) -> Self {
+        self.with_binding_limit(limit.min(STORED_NAMESPACE_BINDINGS))
+    }
+
+    fn with_binding_limit(mut self, limit: usize) -> Self {
+        self.max_namespace_bindings = limit;
+        self.namespaces.set_max_namespace_bindings(limit);
+        self
+    }
+
+    fn single_element(
+        reader: R,
+        config: ParserConfig,
+        allocator: A,
+        namespace_limit: usize,
+    ) -> Self {
+        let mut parser = Self::new(reader, config, allocator).with_binding_limit(namespace_limit);
         parser.phase = Phase::Open;
         parser.reader.get_mut().reset(config.max_stanza_bytes.get());
         parser
@@ -220,7 +330,7 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
         let mut input = self.reader.into_inner();
         input.reset(MAX_STREAM_HEADER_BYTES);
         self.reader = Reader::from_reader(input);
-        self.namespaces = NamespaceResolver::default();
+        self.namespaces = namespace_resolver(self.max_namespace_bindings);
         self.stream_lang.clear();
         self.stream_space = None;
         self.root_explicit_attributes = false;
@@ -263,6 +373,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
         self.scratch = scratch;
         self.text.clear();
         self.frames.clear();
+        self.chain_lengths.clear();
         if result.is_ok() {
             if self.scratch.capacity() > MAX_RETAINED_BUFFER_BYTES {
                 self.scratch = Vec::with_capacity(RETAINED_BUFFER_RESERVE_BYTES);
@@ -316,16 +427,19 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                         let mut header_arena =
                             Arena::try_new_in(self.config.arena, self.allocator.clone())
                                 .map_err(BuildError::from)?;
-                        let header = names::frame(
+                        let (header, _) = names::frame(
                             &self.namespaces,
                             start,
                             &mut header_arena,
-                            false,
-                            "",
-                            None,
-                            None,
-                        )?
-                        .finish(&mut header_arena, &mut self.text)?;
+                            names::FrameContext {
+                                root: false,
+                                stream_lang: "",
+                                stream_space: None,
+                                parent: None,
+                                limit: self.max_namespace_bindings,
+                            },
+                        )?;
+                        let header = header.finish(&mut header_arena, &mut self.text)?;
                         let Completed::Element(value) = header else {
                             return Err(ParseError::UnexpectedEvent);
                         };
@@ -381,14 +495,22 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                         );
                     }
                     let current = arena.as_mut().ok_or(ParseError::UnexpectedEvent)?;
-                    let frame = names::frame(
+                    let parent = self
+                        .frames
+                        .last()
+                        .zip(self.chain_lengths.last())
+                        .map(|(frame, length)| (frame.namespaces(), *length));
+                    let (frame, length) = names::frame(
                         &self.namespaces,
                         start,
                         current,
-                        self.frames.is_empty(),
-                        &self.stream_lang,
-                        self.stream_space.as_deref(),
-                        self.frames.last().map(Frame::namespaces),
+                        names::FrameContext {
+                            root: self.frames.is_empty(),
+                            stream_lang: &self.stream_lang,
+                            stream_space: self.stream_space.as_deref(),
+                            parent,
+                            limit: self.max_namespace_bindings,
+                        },
                     )?;
                     if empty {
                         self.namespaces.pop();
@@ -397,11 +519,13 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                         }
                     } else {
                         self.frames.push(frame);
+                        self.chain_lengths.push(length);
                     }
                 }
                 Event::End(_) => {
                     self.flush_text(arena.as_mut(), &mut nodes)?;
                     self.namespaces.pop();
+                    self.chain_lengths.pop();
                     if let Some(frame) = self.frames.pop() {
                         if let Some(event) = self.finish_frame(frame, &mut arena)? {
                             return Ok(event);

@@ -29,6 +29,7 @@ use parking_lot::Mutex as PlMutex;
 
 use super::*;
 use crate::delivery::WorkGroup;
+use crate::retention_fixtures::declarations;
 use crate::router::{Router, local::LocalRouter};
 use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
 
@@ -231,6 +232,91 @@ fn reply_admission_failures_do_not_fail_completed_ingress() -> TestResult {
             reply.reject(&fixture.context.allocator, &stanza, condition, None, condition.default_text()).map_err(|_| "reply failed after stop")?;
         }
         assert_eq!(fixture.remote.occupancy(), (0, 0));
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn iq_answers_refused_for_their_declarations_are_replaced_by_a_payload_free_error() -> TestResult {
+    compio::runtime::Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(Extensions::default(), &[])?;
+        let reply = PeerReply::Federation(&fixture.context.router);
+        let crowded = declarations(61);
+        let defined = |condition: &str| {
+            format!(
+                "<error type='modify'><{condition} xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'>detail</text><app xmlns='urn:test:app'/></error>"
+            )
+        };
+        for (kind, tail, expected, class) in [
+            ("result", String::new(), "resource-constraint", "cancel"),
+            ("error", defined("bad-request"), "bad-request", "modify"),
+            ("error", defined("service-unavailable"), "service-unavailable", "cancel"),
+            ("error", defined("recipient-unavailable"), "resource-constraint", "cancel"),
+            ("error", "<error type='cancel'/>".to_owned(), "resource-constraint", "cancel"),
+        ] {
+            let answer = parsed(&format!(
+                "<iq type='{kind}' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{crowded}><query xmlns='urn:test'/>{tail}</iq>"
+            ))
+            .await?;
+            reply.send(answer);
+            let condition = StanzaErrorCondition::from_name(expected).ok_or("condition")?;
+            let refusal = error_reply(
+                &fixture,
+                "bob@example.com/phone",
+                "answer",
+                expected,
+                default_text(condition),
+            )?;
+            let view = refusal.resolve()?;
+            assert!(view.child("query", "urn:test")?.is_none());
+            let error = view.child("error", "jabber:client")?.ok_or("error")?;
+            assert_eq!(error.attribute("type", "")?, Some(class), "{expected}");
+            assert!(error.child("app", "urn:test:app")?.is_none());
+            assert_eq!(error.children()?.count(), 2);
+        }
+        for xml in [
+            format!("<message type='chat' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{crowded}><body>text</body></message>"),
+            format!("<presence from='bob@example.com/phone' to='alice@remote.test/desk'{crowded}/>"),
+            format!("<iq type='get' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{crowded}><query xmlns='urn:test'/></iq>"),
+        ] {
+            reply.send(parsed(&xml).await?);
+            assert_eq!(fixture.remote.occupancy(), (0, 0));
+        }
+        let accepted = declarations(40);
+        reply.send(
+            parsed(&format!(
+                "<iq type='result' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{accepted}><query xmlns='urn:test'/></iq>"
+            ))
+            .await?,
+        );
+        let delivered = fixture.remote.receive()?.ok_or("missing answer")?;
+        assert!(delivered.resolve()?.child("query", "urn:test")?.is_some());
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn iq_answers_from_local_sessions_that_the_next_hop_refuses_are_replaced_by_an_error() -> TestResult
+{
+    compio::runtime::Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(Extensions::default(), &[])?;
+        let crowded = declarations(61);
+        let answer = parsed(&format!(
+            "<iq type='result' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{crowded}><query xmlns='urn:test'/></iq>"
+        ))
+        .await?;
+        fixture
+            .context
+            .router
+            .route_remote_or_bounce(answer)
+            .map_err(|error| format!("{error:?}"))?;
+        error_reply(
+            &fixture,
+            "bob@example.com/phone",
+            "answer",
+            "resource-constraint",
+            default_text(StanzaErrorCondition::ResourceConstraint),
+        )?;
         fixture.finish().await
     })
 }

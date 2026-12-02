@@ -175,16 +175,23 @@ impl InboundLimit {
 pub(crate) enum AdmissionReason {
     NotConnected,
     QueueFull,
+    NamespaceLimit,
     Stopped,
 }
 
 impl AdmissionReason {
-    const ALL: [Self; 3] = [Self::NotConnected, Self::QueueFull, Self::Stopped];
+    const ALL: [Self; 4] = [
+        Self::NotConnected,
+        Self::QueueFull,
+        Self::NamespaceLimit,
+        Self::Stopped,
+    ];
 
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::NotConnected => "not_connected",
             Self::QueueFull => "queue_full",
+            Self::NamespaceLimit => "namespace_limit",
             Self::Stopped => "stopped",
         }
     }
@@ -503,7 +510,7 @@ impl Collector for ComponentCollector {
             ),
             (
                 "component_queued_bytes",
-                "XML bytes queued across all component connections.",
+                "Bytes charged to stanzas queued across all component connections.",
                 snapshot.bytes,
             ),
         ] {

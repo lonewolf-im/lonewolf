@@ -43,9 +43,14 @@ use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
 use lonewolf_storage::offline::OfflineSequence;
 use lonewolf_storage::roster::{PendingPage, RosterJid};
 use lonewolf_storage::{RedbRead, RedbStorage, RedbWrite, Storage, StorageError, WriteTransaction};
-use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator, HandleError};
+use lonewolf_util::arena::{
+    Arena, ArenaConfig, ArenaError, ArenaRead, ChunkAllocator, DEFAULT_MAX_RESERVED_BYTES,
+    HandleError,
+};
 use lonewolf_xmpp::jid::{Jid, JidError, JidRef};
-use lonewolf_xmpp::parser::{ParseError, Parsed, ParserConfig, StreamEvent, XmppParser};
+use lonewolf_xmpp::parser::{
+    ParseError, Parsed, ParserConfig, STORED_NAMESPACE_BINDINGS, StreamEvent, XmppParser,
+};
 use lonewolf_xmpp::stanza::{
     ApplicationCondition, BuildError, Element, IqType, MessageType, PresenceType, RejectedStanza,
     Stanza, StanzaErrorCondition, StanzaNamespace, StanzaRef, StanzaType, XML_NAMESPACE,
@@ -172,6 +177,9 @@ enum ServiceAdmission<A: ChunkAllocator> {
     Dispatched(Pending<Result<Option<Reply<A>>, crate::stages::StageFailure>>),
 }
 
+/// A stored record gains a copy and a delay notation, so it may need more arena than it did at ingress.
+const REPLAY_ARENA_HEADROOM: usize = 1024 * 1024;
+
 enum StoredKind<'a> {
     Subscription(&'a RosterJid),
     Message,
@@ -188,6 +196,11 @@ impl From<ParseError> for StoredRecordError {
             return Self::ReplayFailure;
         }
         match error {
+            ParseError::Build(
+                BuildError::TreeLimitExceeded
+                | BuildError::Allocation(ArenaError::ArenaLimitExceeded)
+                | BuildError::Jid(JidError::AllocationFailed(ArenaError::ArenaLimitExceeded)),
+            ) => Self::InvalidContent,
             ParseError::Build(BuildError::Allocation(_) | BuildError::Access(_))
             | ParseError::Build(BuildError::Jid(
                 JidError::AllocationFailed(_) | JidError::AccessFailed(_),
@@ -196,6 +209,14 @@ impl From<ParseError> for StoredRecordError {
             _ => Self::InvalidContent,
         }
     }
+}
+
+/// Separates an address that cannot be valid from a failure to store it.
+fn is_invalid_address(error: &JidError) -> bool {
+    matches!(
+        error,
+        JidError::EmptyPart(_) | JidError::PartTooLong(_) | JidError::InvalidPart(_)
+    )
 }
 
 impl From<HandleError> for StoredRecordError {
@@ -231,6 +252,10 @@ impl<A: ChunkAllocator> OutboxWriter<A> for Writer {
     async fn write(&mut self, output: Outgoing<A>) -> Result<(), CloseOutcome> {
         match output {
             Outgoing::Routed(stanza) => Writer::write_routed(self, &stanza).await,
+            Outgoing::Delivered {
+                stanza,
+                charge: _charge,
+            } => Writer::write_routed(self, &stanza).await,
             Outgoing::Owned { stanza, arena } => {
                 let stanza = stanza.resolve(&arena)?;
                 Writer::write_stanza(self, &stanza).await
@@ -1002,8 +1027,11 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                 ..
             } => {
                 let mut arena = Arena::try_new_in(Default::default(), self.allocator.clone())?;
-                let request = stanza.resolve()?.clone_in(&mut arena)?;
-                let reply = iq::error_reply(&request, &mut arena, condition, None)?;
+                let reply = stanza
+                    .resolve()?
+                    .error_reply_copied_in(&mut arena, condition, None, condition.default_text())?
+                    .to(None)?
+                    .build()?;
                 self.outbox.push(Output::Owned {
                     stanza: reply,
                     arena,
@@ -1845,7 +1873,12 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
             match output {
                 Output::Delivered(entry) => {
                     self.written = self.written.next();
-                    self.writer.write(Outgoing::Routed(entry.stanza)).await?;
+                    self.writer
+                        .write(Outgoing::Delivered {
+                            stanza: entry.stanza,
+                            charge: entry.charge,
+                        })
+                        .await?;
                     if let Some(release) = entry.release {
                         self.releases.push_back((
                             self.written,
@@ -1924,17 +1957,30 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
         router: RouterHandle<A>,
     ) -> Result<usize, CloseOutcome> {
         let mut written = 0;
+        let budget = replay::ReplayBudget::default();
         let kind = ReplayKind::SubscriptionRequest;
         'pages: loop {
             for (sender, bytes) in page.iter() {
                 if !self.liveness.is_alive() {
                     break 'pages;
                 }
-                let stanza = self
+                let stanza = match self
                     .parse_stored(bytes, StoredKind::Subscription(sender))
-                    .await?;
-                self.written = self.written.next();
-                self.writer.write(Outgoing::Routed(stanza)).await?;
+                    .await
+                {
+                    Ok(stanza) => stanza,
+                    Err(StoredRecordError::InvalidContent) => {
+                        match self.payload_free_request(sender)? {
+                            Some(stanza) => stanza,
+                            None => {
+                                self.metrics.replay_records(kind, ReplayOutcome::Invalid, 1);
+                                continue;
+                            }
+                        }
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                self.write_replayed(stanza, &budget).await?;
                 written += 1;
                 self.metrics
                     .replay_records(kind, ReplayOutcome::Delivered, 1);
@@ -1980,6 +2026,31 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                 .replay_records(kind, ReplayOutcome::Blocked, page.read_len() - page.len());
         }
         Ok(written)
+    }
+
+    /// Rebuilds a stored subscription request without its payload, so the owner can still act on it.
+    /// The stored sender key is authoritative for these rebuilt requests.
+    /// Returns `None` when the stored sender is not a valid address.
+    fn payload_free_request(
+        &self,
+        sender: &RosterJid,
+    ) -> Result<Option<RoutedStanza<A>>, CloseOutcome> {
+        let mut arena = Arena::try_new_in(Default::default(), self.allocator.clone())?;
+        let from = match Jid::parse_in(sender.as_str(), &mut arena) {
+            Ok(from) => from,
+            Err(error) if is_invalid_address(&error) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let to = Jid::parse_in(self.account.as_str(), &mut arena)?;
+        let stanza = Stanza::builder_in(
+            StanzaType::Presence(PresenceType::Subscribe),
+            StanzaNamespace::Client,
+            &mut arena,
+        )
+        .from(Some(from))?
+        .to(Some(to))?
+        .build()?;
+        Ok(Some(RoutedStanza::from_parts(stanza, arena)))
     }
 
     fn release_through(&mut self, flushed: OutputSequence) {
@@ -2095,10 +2166,17 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
             input,
             ParserConfig {
                 max_stanza_bytes,
-                arena: ArenaConfig::default(),
+                arena: ArenaConfig {
+                    max_reserved_bytes: NonZeroUsize::new(
+                        DEFAULT_MAX_RESERVED_BYTES + REPLAY_ARENA_HEADROOM,
+                    )
+                    .unwrap_or(ArenaConfig::default().max_reserved_bytes),
+                    ..ArenaConfig::default()
+                },
             },
             self.allocator.clone(),
-        );
+        )
+        .with_namespace_limit(STORED_NAMESPACE_BINDINGS);
         if !matches!(
             parser.next_event().await?,
             Some(StreamEvent::StreamStart { .. })

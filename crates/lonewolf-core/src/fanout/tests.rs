@@ -33,7 +33,7 @@ use lonewolf_storage::{Storage, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_util::core_dispatcher::CoreDispatcher;
 use lonewolf_xmpp::jid::Jid;
-use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
+use lonewolf_xmpp::parser::{COMPONENT_NAMESPACE_BINDINGS, ParserConfig, StreamEvent, XmppParser};
 use lonewolf_xmpp::stanza::StanzaErrorCondition;
 use parking_lot::Mutex as PlMutex;
 use prometheus_client::registry::Registry;
@@ -47,7 +47,7 @@ use crate::config::limits::default_max_directed_presence_recipients_per_resource
 use crate::config::{ComponentLimits, ComponentsConfig, Config};
 use crate::hosts::Hosts;
 use crate::router::local::LocalRouter;
-use crate::router::metrics::{DropReason, MessageOutcome};
+use crate::router::metrics::{DropReason, MailboxOutcome, MessageOutcome};
 use crate::router::{Registration, Router, ServiceRoute};
 use crate::s2s::outbound::RemoteFailure;
 use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
@@ -3232,7 +3232,9 @@ fn a_shared_arena_stanza_is_charged_for_the_arena() -> TestResult {
     }
     let routed = RoutedStanza::from_parts_shared(stanzas, arena);
     let first = routed.first().ok_or("stanza")?;
-    let written = crate::xml_stream::serialized_len(first).ok_or("unmeasurable")?;
+    let written =
+        crate::retention_fixtures::serialized_len(first, StanzaNamespace::Client, usize::MAX)
+            .ok_or("unmeasurable")?;
     assert!(first.reserved_bytes() > 4 * written);
     assert_eq!(measure(first), first.reserved_bytes());
     Ok(())
@@ -3388,6 +3390,187 @@ fn an_owner_is_not_charged_for_entries_that_were_given_up() -> TestResult {
         step(&clock, &mut consumers, PARK_RETRY_MIN).await;
         fixture.sample(&bytes_sample(0))?;
         fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+async fn dense_from_room(
+    kind: &str,
+    to: &str,
+    id: &str,
+    elements: usize,
+) -> TestResult<RoutedStanza<A>> {
+    let (element, type_attribute) = match kind {
+        "message" => ("message", " type='groupchat'"),
+        "unavailable" => ("presence", " type='unavailable'"),
+        _ => ("presence", ""),
+    };
+    let parsed = crate::retention_fixtures::parse(
+        &format!(
+            "<{element} id='{id}' from='room@{DOMAIN}/nick' to='{to}'{type_attribute}><x xmlns='urn:test:x'>{}</x></{element}>",
+            "<a/>".repeat(elements)
+        ),
+        GlobalChunkAllocator,
+    )
+    .await?;
+    Ok(RoutedStanza::from_parsed(parsed))
+}
+
+async fn dense_items(kind: &str, count: usize) -> TestResult<Items> {
+    let mut stanzas = Vec::with_capacity(count);
+    for index in 0..count {
+        stanzas.push((
+            dense_from_room(kind, ALICE, &format!("d{index}"), 4000).await?,
+            0,
+        ));
+    }
+    Ok(items(stanzas).await)
+}
+
+#[test]
+fn a_storage_refusal_parks_the_lane_stanza_and_the_recipient_keeps_its_session() -> TestResult {
+    const ADMITTED: usize = 20;
+    run(async {
+        for kind in ["message", "presence", "unavailable"] {
+            let clock = FrozenClock::start();
+            let mut fixture = Fixture::new(1)?;
+            let alice = fixture.register("alice@localhost", "desk").await?;
+            submit(&fixture.fan_out()?, dense_items(kind, ADMITTED + 1).await?);
+            let mut consumers = fixture.consumers();
+            settle(&mut consumers).await;
+            let first = delivered(&alice)?;
+            assert_eq!(first, ids("d", ADMITTED), "{kind}");
+            assert!(alice.liveness().is_alive(), "{kind}");
+            fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
+            assert!(fixture.reports().is_empty(), "{kind}");
+            let metrics = fixture.handle.metrics();
+            assert_eq!(
+                metrics.mailbox_rejections(MailboxOutcome::Dropped),
+                0,
+                "{kind}"
+            );
+            assert!(
+                metrics.mailbox_rejections(MailboxOutcome::Refused) > 0,
+                "{kind}"
+            );
+            step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+            assert_eq!(delivered(&alice)?, [format!("d{ADMITTED}")], "{kind}");
+            fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+            assert!(fixture.reports().is_empty(), "{kind}");
+            fixture.router.shutdown().await?;
+        }
+        Ok(())
+    })
+}
+
+async fn crowded_remote_message(
+    from: &str,
+    id: &str,
+    declarations: usize,
+) -> TestResult<RoutedStanza<A>> {
+    let parsed = crate::retention_fixtures::parse_from(
+        lonewolf_xmpp::stanza::StanzaNamespace::Client,
+        COMPONENT_NAMESPACE_BINDINGS,
+        &format!(
+            "<message type='groupchat' id='{id}' from='{from}' to='alice@remote.test/desk'{}/>",
+            crate::retention_fixtures::declarations(declarations)
+        ),
+        GlobalChunkAllocator,
+    )
+    .await?;
+    Ok(RoutedStanza::from_parsed(parsed))
+}
+
+#[test]
+fn a_relay_the_peer_would_reject_for_its_declarations_is_neither_parked_nor_reported() -> TestResult
+{
+    run(async {
+        let directory = tempfile::tempdir()?;
+        let hosts = federating_hosts(directory.path())?;
+        let remote = RemoteFixture::with_hosts_and_pair(
+            AdmissionState::Link,
+            NonZeroUsize::MIN,
+            hosts.clone(),
+            ("room.example.com".into(), "remote.test".into()),
+        )?;
+        let mut setup = Setup::new(1);
+        setup.hosts = Some(hosts);
+        setup.remote = Some(remote.remote());
+        setup.services = vec![("room.example.com".into(), None)];
+        let mut fixture = Fixture::assemble(setup)?;
+        let stanzas = vec![
+            (
+                crowded_remote_message("room@room.example.com/nick", "crowded", 70).await?,
+                1,
+            ),
+            (
+                remote_message("room@room.example.com/nick", "plain").await?,
+                2,
+            ),
+        ];
+        fixture
+            .handle
+            .fan_out("room.example.com")
+            .ok_or("fan out")?
+            .submit_unmetered(LANE_0, Box::new(items(stanzas).await));
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        let received = remote
+            .receive()?
+            .map(|stanza| Ok::<_, Box<dyn Error>>(stanza.resolve()?.id()?.ok_or("id")?.to_owned()))
+            .transpose()?;
+        assert_eq!(received.as_deref(), Some("plain"));
+        assert!(remote.receive()?.is_none());
+        assert!(fixture.reports().is_empty());
+        fixture.sample("lonewolf_router_service_stanzas_failed_total 1")?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"unroutable\"} 0")?;
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_parked_stanza_is_charged_at_least_what_a_mailbox_or_a_link_charges() -> TestResult {
+    use lonewolf_xmpp::stanza::{Element, MessageType, Stanza, StanzaNamespace, StanzaType};
+    run(async {
+        let mut stanzas = vec![dense_from_room("message", ALICE, "dense", 4000).await?];
+        for split in [true, false] {
+            let mut arena = Arena::try_new(ArenaConfig::default())?;
+            let mut built = Vec::new();
+            for index in 0..8 {
+                let note = Element::builder_in("note", "urn:lonewolf:test:notes", &mut arena)?
+                    .attribute("text", "", &"x".repeat(300 + index))?
+                    .build()?;
+                built.push(
+                    Stanza::builder_in(
+                        StanzaType::Message(MessageType::Normal),
+                        StanzaNamespace::Client,
+                        &mut arena,
+                    )
+                    .child(note)?
+                    .build()?,
+                );
+            }
+            stanzas.extend(if split {
+                RoutedStanza::from_parts_shared(built, arena)
+            } else {
+                RoutedStanza::from_parts_independent(built, arena)
+            });
+        }
+        for stanza in &stanzas {
+            let charge = crate::xml_stream::retained_charge(stanza);
+            let written = {
+                let view = stanza.resolve()?;
+                view.written_len_as(view.namespace(), usize::MAX)?
+            };
+            assert!(measure(stanza) >= charge, "{} < {charge}", measure(stanza));
+            assert!(
+                measure(stanza) >= written,
+                "{} < {written}",
+                measure(stanza)
+            );
+        }
         Ok(())
     })
 }

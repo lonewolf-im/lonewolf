@@ -19,7 +19,6 @@ use super::{
 use crate::router::RoutedStanza;
 use crate::router::metrics::ServiceMetrics;
 use crate::stages::service::Admitted;
-use crate::xml_stream::serialized_len;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
@@ -141,7 +140,10 @@ pub(super) enum Front {
 /// The larger of the written length and the arena the stanza keeps alive, which other stanzas may share.
 /// A stanza that cannot be measured is charged the entry limit, so it cannot slip past the byte bounds.
 pub(super) fn measure<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> usize {
-    serialized_len(stanza)
+    stanza
+        .resolve()
+        .ok()
+        .and_then(|view| view.written_len_as(view.namespace(), usize::MAX).ok())
         .unwrap_or(PARKED_BYTES)
         .max(stanza.reserved_bytes())
 }

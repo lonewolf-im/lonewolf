@@ -68,6 +68,8 @@ pub struct PresenceRequest<'a, A: ChunkAllocator> {
     /// The original target for `authorize` and `send`, and the bare target for `receive`.
     pub target: JidRef<'a>,
     pub stanza: &'a RoutedStanza<A>,
+    /// The stanza as XML, when the caller wrote it before taking the storage write lock.
+    pub record: Option<&'a str>,
 }
 
 pub struct PresenceAudience {

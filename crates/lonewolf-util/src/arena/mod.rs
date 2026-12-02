@@ -550,6 +550,14 @@ impl<A: ChunkAllocator> SharedArena<A> {
     pub fn stats(&self) -> ArenaStats {
         unsafe { self.inner.as_ref() }.stats
     }
+
+    pub fn config(&self) -> ArenaConfig {
+        unsafe { self.inner.as_ref() }.config
+    }
+
+    pub fn allocator(&self) -> &A {
+        &unsafe { self.inner.as_ref() }.allocator
+    }
 }
 
 impl<A: ChunkAllocator> sealed::ArenaRead for SharedArena<A> {}

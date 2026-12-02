@@ -215,7 +215,9 @@ mod detached_tests {
 pub(crate) use local::Registration;
 use local::SessionLiveness;
 use local::{LocalRouter, LocalRouterHandle};
-pub(crate) use local::{Mailbox, MailboxEntry, SessionHandle, StoredRelease, release_deferred};
+pub(crate) use local::{
+    Mailbox, MailboxCharge, MailboxEntry, SessionHandle, StoredRelease, release_deferred,
+};
 pub(crate) use lonewolf_xmpp::stanza::RoutedStanza;
 
 pub(crate) struct Router<A: ChunkAllocator> {
@@ -327,6 +329,7 @@ pub(crate) enum RouterError {
     RemoteTimeout,
     InvalidResource,
     ResourceLimit,
+    NamespaceLimit,
     DirectedPresenceLimit,
     NotFound,
     Offline,
@@ -476,6 +479,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
             .map_err(|error| match error {
                 RemoteError::Busy => RouterError::Busy,
                 RemoteError::Stopped => RouterError::Stopped,
+                RemoteError::TooManyNamespaces => RouterError::NamespaceLimit,
                 RemoteError::Backoff(RemoteFailure::NotFound) => RouterError::RemoteNotFound,
                 RemoteError::Backoff(RemoteFailure::Timeout) => RouterError::RemoteTimeout,
             })
@@ -486,7 +490,9 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         stanza: RoutedStanza<A>,
     ) -> Result<(), RouterError> {
         let condition = match self.route_remote(stanza.clone()) {
-            Err(RouterError::Busy) => StanzaErrorCondition::ResourceConstraint,
+            Err(RouterError::Busy | RouterError::NamespaceLimit) => {
+                StanzaErrorCondition::ResourceConstraint
+            }
             Err(RouterError::RemoteNotFound) => StanzaErrorCondition::RemoteServerNotFound,
             Err(RouterError::RemoteTimeout) => StanzaErrorCondition::RemoteServerTimeout,
             result => return result,
@@ -522,6 +528,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
             .map_err(|error| match error {
                 EnqueueError::NotConnected | EnqueueError::Stopped => RouterError::Offline,
                 EnqueueError::Busy => RouterError::Busy,
+                EnqueueError::NamespaceLimit => RouterError::NamespaceLimit,
             })
     }
 
@@ -534,7 +541,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
                 StanzaErrorCondition::RemoteServerTimeout,
                 StanzaErrorText::Static(NOT_CONNECTED_TEXT),
             ),
-            Err(RouterError::Busy) => (
+            Err(RouterError::Busy | RouterError::NamespaceLimit) => (
                 StanzaErrorCondition::ResourceConstraint,
                 StanzaErrorCondition::ResourceConstraint.default_text(),
             ),
@@ -553,20 +560,8 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         ) {
             return Ok(());
         }
-        let mut arena = Arena::try_new_in(Default::default(), self.local.allocator())
-            .map_err(|_| RouterError::Unavailable)?;
-        let reply = view
-            .clone_in(&mut arena)
-            .map_err(|_| RouterError::Unavailable)?
-            .error_reply_described_in(&mut arena, condition, None, text)
-            .map_err(|_| RouterError::Unavailable)?
-            .bare_to()
-            .build()
-            .map_err(|_| RouterError::Unavailable)?;
-        match self
-            .route_presence_error(RoutedStanza::from_parts(reply, arena))
-            .await
-        {
+        let reply = presence_error_reply(&view, self.local.allocator(), condition, text)?;
+        match self.route_presence_error(reply).await {
             Err(error @ (RouterError::Stopped | RouterError::Unavailable)) => Err(error),
             _ => Ok(()),
         }
@@ -1265,6 +1260,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         Ok(stanzas)
     }
 
+    /// Copies into a private arena so that each queue charges and releases its stanza independently.
     fn readdress(
         &self,
         stanza: &RoutedStanza<A>,
@@ -1371,7 +1367,10 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         }
         if component {
             match self.route_to_component(stanza) {
-                Ok(()) | Err(RouterError::Offline | RouterError::Busy) => Ok(()),
+                Ok(())
+                | Err(RouterError::Offline | RouterError::Busy | RouterError::NamespaceLimit) => {
+                    Ok(())
+                }
                 Err(error) => Err(error),
             }
         } else {
@@ -1698,6 +1697,7 @@ impl fmt::Display for RouterError {
             Self::RemoteTimeout => "remote server timed out",
             Self::InvalidResource => "resource identifier is invalid",
             Self::ResourceLimit => "account resource limit reached",
+            Self::NamespaceLimit => "stanza declares more namespaces than the next hop accepts",
             Self::DirectedPresenceLimit => "resource directed-presence recipient limit reached",
             Self::NotFound => "destination resource is not connected",
             Self::Offline => "destination account has no eligible resource",
@@ -1726,6 +1726,23 @@ fn presence_peers<'a>(
 
 fn bare_jid_domain(jid: &str) -> &str {
     jid.split_once('@').map_or(jid, |(_, domain)| domain)
+}
+
+fn presence_error_reply<A: ChunkAllocator + Clone>(
+    source: &StanzaRef<'_, impl ArenaRead>,
+    allocator: A,
+    condition: StanzaErrorCondition,
+    text: StanzaErrorText,
+) -> Result<RoutedStanza<A>, RouterError> {
+    let mut arena =
+        Arena::try_new_in(Default::default(), allocator).map_err(|_| RouterError::Unavailable)?;
+    let reply = source
+        .error_reply_copied_in(&mut arena, condition, None, text)
+        .map_err(|_| RouterError::Unavailable)?
+        .bare_to()
+        .build()
+        .map_err(|_| RouterError::Unavailable)?;
+    Ok(RoutedStanza::from_parts(reply, arena))
 }
 
 #[cfg(test)]

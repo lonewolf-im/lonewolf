@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::{ChunkAllocator, HandleError};
+use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::StreamEvent;
-use lonewolf_xmpp::stanza::{NodeRef, RoutedStanza, STREAM_NAMESPACE};
+use lonewolf_xmpp::stanza::{
+    CopyError, IqType, NodeRef, RoutedStanza, STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza,
+    StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaRef, StanzaType,
+    error_element_in, error_element_with_class_in,
+};
 use lonewolf_xmpp::stream::{STREAM_ERROR_NAMESPACE, StreamError, StreamErrorCondition};
 
 pub(crate) mod limiter;
@@ -13,17 +17,132 @@ pub(crate) mod writer;
 
 pub(crate) const STREAM_FOOTER: &str = "</stream:stream>";
 
-pub(crate) fn serialized_len<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> Option<usize> {
-    struct Counter(usize);
-    impl std::fmt::Write for Counter {
-        fn write_str(&mut self, value: &str) -> std::fmt::Result {
-            self.0 = self.0.checked_add(value.len()).ok_or(std::fmt::Error)?;
-            Ok(())
+/// Arenas that reserve no more than this are never copied before queueing.
+const COMPACTION_FLOOR: usize = 16 * 1024;
+/// A queue charges one part in this many of a stanza's retained storage.
+const RETENTION_RATIO: usize = 4;
+
+/// Returns the bytes a queue charges for the storage a stanza keeps alive.
+///
+/// Stanzas built together in one arena each answer for an equal part of it.
+///
+/// A queue that charges at least this much per entry keeps its retained storage within
+/// `RETENTION_RATIO` times its byte budget, plus the entry it always admits when empty.
+pub(crate) fn retained_charge<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> usize {
+    stanza.retained_share() / RETENTION_RATIO
+}
+
+/// Copies a stanza into a smaller arena when its arena reserves far more than a copy needs.
+///
+/// A copy is kept only when it needs at most three quarters of the original storage, and each stanza
+/// is examined once.
+pub(crate) fn compact<A: ChunkAllocator + Clone>(stanza: RoutedStanza<A>) -> RoutedStanza<A> {
+    let reserved = stanza.reserved_bytes();
+    if stanza.is_settled() || reserved <= COMPACTION_FLOOR {
+        return stanza;
+    }
+    let limit = reserved / RETENTION_RATIO;
+    let worthwhile = stanza
+        .resolve()
+        .and_then(|view| view.compact_estimate(limit))
+        .is_ok_and(|estimate| estimate <= limit);
+    if !worthwhile {
+        return stanza.settled();
+    }
+    match stanza.copied_within(reserved / 4 * 3) {
+        Ok(copy) => copy,
+        Err(CopyError::DoesNotFit) => stanza.settled(),
+        Err(CopyError::OutOfMemory) => stanza,
+    }
+}
+
+/// Returns the bytes a queue charges and the most declarations that the written stanza keeps in scope.
+///
+/// The charge is the written length or, if larger, the retained-storage charge capped at `limit`, so an
+/// empty queue accepts every stanza whose written length fits. A longer stanza reports `limit + 1`.
+pub(crate) fn charged_extent<A: ChunkAllocator>(
+    stanza: &RoutedStanza<A>,
+    namespace: StanzaNamespace,
+    limit: usize,
+) -> Option<(usize, usize)> {
+    let extent = stanza
+        .resolve()
+        .ok()?
+        .written_extent_as(namespace, limit)
+        .ok()?;
+    let len = if extent.len > limit {
+        extent.len
+    } else {
+        extent.len.max(retained_charge(stanza).min(limit))
+    };
+    Some((len, extent.declarations))
+}
+
+fn defined_condition(answer: &StanzaRef<'_, impl ArenaRead>) -> Option<StanzaErrorCondition> {
+    let error = answer.child("error", answer.namespace().as_str()).ok()??;
+    error.children().ok()?.find_map(|child| {
+        let NodeRef::Element(child) = child.ok()? else {
+            return None;
+        };
+        (child.namespace() == STANZA_ERROR_NAMESPACE)
+            .then(|| StanzaErrorCondition::from_name(child.name()))
+            .flatten()
+    })
+}
+
+/// Builds the payload-free error that takes the place of an IQ answer that cannot be sent.
+///
+/// An error answer keeps its defined condition and that condition's usual type. Any other answer
+/// gets `resource-constraint` with type `cancel`, since the same answer would be refused again.
+/// Returns nothing for any other stanza or when the answer lacks an ID or addresses.
+pub(crate) fn refusal_of_answer<A: ChunkAllocator + Clone>(
+    answer: &RoutedStanza<A>,
+) -> Option<RoutedStanza<A>> {
+    let view = answer.resolve().ok()?;
+    let kept = match view.stanza_type() {
+        StanzaType::Iq(IqType::Result) => None,
+        StanzaType::Iq(IqType::Error) => defined_condition(&view),
+        _ => return None,
+    };
+    let id = view.id().ok()??;
+    let mut arena = Arena::try_new_in(Default::default(), answer.allocator().clone()).ok()?;
+    let from = view.from().ok()??.clone_in(&mut arena).ok()?;
+    let to = view.to().ok()??.clone_in(&mut arena).ok()?;
+    let error = match kept {
+        Some(condition) => error_element_in(
+            view.namespace(),
+            condition,
+            None,
+            condition.default_text(),
+            &mut arena,
+        ),
+        None => {
+            let condition = StanzaErrorCondition::ResourceConstraint;
+            error_element_with_class_in(
+                view.namespace(),
+                condition,
+                StanzaErrorClass::Cancel,
+                None,
+                condition.default_text(),
+                &mut arena,
+            )
         }
     }
-    let mut counter = Counter(0);
-    stanza.resolve().ok()?.write_xml(&mut counter).ok()?;
-    Some(counter.0)
+    .ok()?;
+    let refusal = Stanza::builder_in(StanzaType::Iq(IqType::Error), view.namespace(), &mut arena)
+        .id(Some(id))
+        .ok()?
+        .lang(view.lang().ok()?)
+        .ok()?
+        .from(Some(from))
+        .ok()?
+        .to(Some(to))
+        .ok()?
+        .child(error)
+        .ok()?
+        .build()
+        .ok()?;
+    Some(RoutedStanza::from_parts(refusal, arena))
 }
 
 pub(crate) fn version_components(version: &str) -> Option<(&str, &str)> {

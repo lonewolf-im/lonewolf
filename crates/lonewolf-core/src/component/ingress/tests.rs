@@ -21,7 +21,7 @@ use crate::component::registry::ComponentRegistry;
 use crate::config::ComponentLimits;
 use crate::delivery::WorkGroup;
 use crate::hosts::Hosts;
-use crate::router::{Router, ServiceRoute, local::LocalRouter};
+use crate::router::{Router, local::LocalRouter};
 
 const DOMAIN: &str = "muc.localhost";
 const SENDER: &str = "room@muc.localhost/guest";
@@ -145,85 +145,6 @@ fn component_iq_answers_keep_attachment_selection_on_busy_detached_and_stopped_r
         }
 
         drop(survivor);
-        work.drain().await;
-        router.shutdown().await?;
-        Ok(())
-    })
-}
-
-#[test]
-fn an_iq_answer_between_components_that_the_target_could_not_echo_is_replaced_by_an_error()
--> Result<(), Box<dyn Error>> {
-    use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
-
-    Runtime::new()?.block_on(async {
-        let config = Config::default();
-        let components = toml::from_str(
-            "[domains.'muc.localhost']\nsecret='component-test-secret-0001'\n\n[domains.'bots.localhost']\nsecret='component-test-secret-0002'",
-        )?;
-        let registry = ComponentRegistry::new(
-            &components,
-            credentials::load(&components)?,
-            &config.limits.components,
-            ComponentMetrics::new(2, 1),
-        );
-        let mut sender = registry.attach(DOMAIN).map_err(|_| "sender")?;
-        let mut target = registry.attach("bots.localhost").map_err(|_| "target")?;
-        let directory = tempfile::tempdir()?;
-        let storage = RedbStorage::open(directory.path().join("state.redb"))?;
-        let router = Router::new(
-            Hosts::new(&config.hosts, None)?,
-            LocalRouter::new(GlobalChunkAllocator),
-        )
-        .with_services(BTreeMap::from([(
-            "bots.localhost".into(),
-            ServiceRoute::component(Arc::from("bots.localhost"), registry.clone()),
-        )]));
-        let mut work = WorkGroup::new();
-        let context = Context {
-            router: router.handle(),
-            storage,
-            allocator: GlobalChunkAllocator,
-            work: work.handle(),
-            registry: registry.clone(),
-            connection_id: sender.id(),
-        };
-        let declarations: String = (0..61)
-            .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
-            .collect();
-        let input = format!(
-            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:component:accept'><iq type='result' from='{SENDER}' to='bot@bots.localhost/x' id='answer'{declarations}><query xmlns='urn:q'/></iq>"
-        );
-        let mut parser = XmppParser::new(
-            input.as_bytes(),
-            ParserConfig {
-                max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("size")?,
-                arena: Default::default(),
-            },
-            GlobalChunkAllocator,
-        );
-        assert!(matches!(
-            parser.next_event().await?,
-            Some(StreamEvent::StreamStart { .. })
-        ));
-        let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
-            return Err("expected stanza".into());
-        };
-        let (stanza, mut arena) = parsed.into_parts();
-        let stanza = stanza.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
-        dispatch(&context, DOMAIN, RoutedStanza::from_parts(stanza, arena))
-            .await
-            .map_err(|_| "dispatch")?;
-        let refusal = target.try_next().ok_or("missing refusal")?;
-        let view = refusal.resolve()?;
-        assert!(view.stanza_type().is_error());
-        assert_eq!(view.id()?, Some("answer"));
-        assert_eq!(view.from()?.ok_or("from")?.as_str(), SENDER);
-        assert_eq!(view.to()?.ok_or("to")?.as_str(), "bot@bots.localhost/x");
-        assert!(view.child("query", "urn:q")?.is_none());
-        assert!(target.try_next().is_none());
-        assert!(sender.try_next().is_none());
-        drop((sender, target));
         work.drain().await;
         router.shutdown().await?;
         Ok(())

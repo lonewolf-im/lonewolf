@@ -4,7 +4,7 @@ use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::MessageType;
 
 use super::{InboundPeer, IngressContext, IngressFailure, reply_error};
-use crate::router::{Destination, RoutedStanza};
+use crate::router::{Destination, RoutedStanza, RouterError};
 use crate::stages::Stage;
 use crate::stages::ingress::Origin;
 use crate::stages::ingress::message::{self, MessageDisposition, Reply};
@@ -44,9 +44,11 @@ pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
             application,
             text,
         }) => reply_error(context, &stanza, condition, application, text),
-        MessageDisposition::Reply(Reply::Built(reply)) => context
-            .router
-            .route_remote(reply)
-            .map_err(|_| IngressFailure),
+        MessageDisposition::Reply(Reply::Built(reply)) => {
+            match context.router.route_remote(reply) {
+                Ok(()) | Err(RouterError::NamespaceLimit) => Ok(()),
+                Err(_) => Err(IngressFailure),
+            }
+        }
     }
 }

@@ -20,6 +20,7 @@ use crate::s2s::outbound::manager_tests::{run as test, stanza_in};
 use crate::s2s::revocation::{RevocationSource, RevocationStatus, RevocationVerdict};
 use crate::s2s::stream::S2sReaderLimits;
 use crate::s2s::validity::ValidityMonitor;
+use crate::xml_stream::charged_len;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 const HEADER: &str = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server' version='1.0'>";
@@ -268,7 +269,8 @@ impl<A: ChunkAllocator + Clone + 'static> Fixture<A> {
                     Err(lonewolf_xmpp::stanza::BuildError::MissingServerAddresses)
                 ));
             }
-            let bytes = stanza_bytes(&source).ok_or("stanza size")?;
+            let bytes =
+                charged_len(&source, StanzaNamespace::Server, usize::MAX).ok_or("stanza size")?;
             handle
                 .enqueue(source, bytes, &self.remote.inner.limits)
                 .map_err(|error| format!("{error:?}"))?;

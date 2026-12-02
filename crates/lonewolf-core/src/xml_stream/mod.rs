@@ -2,7 +2,7 @@
 
 use lonewolf_util::arena::{ChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::StreamEvent;
-use lonewolf_xmpp::stanza::{NodeRef, STREAM_NAMESPACE};
+use lonewolf_xmpp::stanza::{CopyError, NodeRef, RoutedStanza, STREAM_NAMESPACE, StanzaNamespace};
 use lonewolf_xmpp::stream::{STREAM_ERROR_NAMESPACE, StreamError, StreamErrorCondition};
 
 pub(crate) mod limiter;
@@ -11,6 +11,97 @@ pub(crate) mod reader;
 pub(crate) mod traffic;
 
 pub(crate) const STREAM_FOOTER: &str = "</stream:stream>";
+
+/// Counts the bytes a stream in `namespace` writes and stops once the count passes `limit`.
+///
+/// Returns `limit + 1` for a longer stanza.
+#[cfg(test)]
+pub(crate) fn serialized_len<A: ChunkAllocator>(
+    stanza: &RoutedStanza<A>,
+    namespace: StanzaNamespace,
+    limit: usize,
+) -> Option<usize> {
+    stanza.resolve().ok()?.written_len_as(namespace, limit).ok()
+}
+
+/// Arenas that reserve no more than this are never copied before queueing.
+const COMPACTION_FLOOR: usize = 16 * 1024;
+/// A queue charges one part in this many of a stanza's retained storage.
+const RETENTION_RATIO: usize = 4;
+
+/// Returns the bytes a queue charges for the storage a stanza keeps alive.
+///
+/// Stanzas built together in one arena each answer for an equal part of it.
+///
+/// A queue that charges at least this much per entry keeps its retained storage within
+/// `RETENTION_RATIO` times its byte budget, plus the entry it always admits when empty.
+pub(crate) fn retained_charge<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> usize {
+    stanza.retained_share() / RETENTION_RATIO
+}
+
+/// Copies a stanza into a smaller arena when its arena reserves far more than a copy needs.
+///
+/// Stanzas in arenas up to `COMPACTION_FLOOR` and stanzas whose structure
+/// dominates their storage are returned unchanged, without allocating. A copy that
+/// does not need at most three quarters of the original storage is discarded.
+/// A stanza that was examined once is returned later without a further walk.
+pub(crate) fn compact<A: ChunkAllocator + Clone>(stanza: RoutedStanza<A>) -> RoutedStanza<A> {
+    let reserved = stanza.retained_bytes();
+    if stanza.is_settled() || reserved <= COMPACTION_FLOOR {
+        return stanza;
+    }
+    let limit = reserved / RETENTION_RATIO;
+    let worthwhile = stanza
+        .resolve()
+        .and_then(|view| view.compact_estimate(limit))
+        .is_ok_and(|estimate| estimate <= limit);
+    if !worthwhile {
+        return stanza.settled();
+    }
+    match stanza.copied_within(reserved / 4 * 3) {
+        Ok(copy) => copy,
+        Err(CopyError::DoesNotFit) => stanza.settled(),
+        Err(CopyError::OutOfMemory) => stanza,
+    }
+}
+
+/// Returns the bytes a queue charges: the written length or, if larger, the retained-storage charge.
+///
+/// The retained-storage charge never exceeds `limit`, so an empty queue accepts every stanza
+/// whose written length fits. A longer stanza reports `limit + 1`.
+#[cfg(test)]
+pub(crate) fn charged_len<A: ChunkAllocator>(
+    stanza: &RoutedStanza<A>,
+    namespace: StanzaNamespace,
+    limit: usize,
+) -> Option<usize> {
+    serialized_len(stanza, namespace, limit).map(|len| {
+        if len > limit {
+            len
+        } else {
+            len.max(retained_charge(stanza).min(limit))
+        }
+    })
+}
+
+/// Like [`charged_len`], and also returns the most declarations that the written stanza keeps in scope.
+pub(crate) fn charged_extent<A: ChunkAllocator>(
+    stanza: &RoutedStanza<A>,
+    namespace: StanzaNamespace,
+    limit: usize,
+) -> Option<(usize, usize)> {
+    let extent = stanza
+        .resolve()
+        .ok()?
+        .written_extent_as(namespace, limit)
+        .ok()?;
+    let len = if extent.len > limit {
+        extent.len
+    } else {
+        extent.len.max(retained_charge(stanza).min(limit))
+    };
+    Some((len, extent.declarations))
+}
 
 pub(crate) fn version_components(version: &str) -> Option<(&str, &str)> {
     let (major, minor) = version.split_once('.')?;

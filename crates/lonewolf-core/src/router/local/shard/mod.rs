@@ -18,9 +18,9 @@ use lonewolf_xmpp::stanza::{IqType, MessageType, PresenceType, StanzaType};
 use parking_lot::Mutex as PlMutex;
 
 use super::registration::{
-    DirectedWithdrawal, Links, MailboxEntry, PresenceChange, Registration, ResourceMatch,
-    RetireCause, Retired, SessionHandle, SessionLiveness, SharedDirectedWithdrawal, StoredRelease,
-    Withdrawal, take_queued,
+    DirectedWithdrawal, Links, MailboxEntry, MailboxSender, PresenceChange, Registration,
+    ResourceMatch, RetireCause, Retired, SessionHandle, SessionLiveness, SharedDirectedWithdrawal,
+    StoredRelease, Withdrawal, take_queued,
 };
 use super::shards::LocalRouterHandle;
 #[cfg(test)]
@@ -86,7 +86,7 @@ struct RetiredPresence<A: ChunkAllocator> {
 pub(super) struct Session<A: ChunkAllocator> {
     token: u64,
     alive: Arc<AtomicBool>,
-    outbound: Sender<MailboxEntry<A>>,
+    outbound: MailboxSender<A>,
     inbound: Receiver<MailboxEntry<A>>,
     pub(super) priority: Option<i8>,
     tags: SessionTags,
@@ -218,7 +218,7 @@ impl<A: ChunkAllocator> Shard<A> {
                         && recipient.priority.is_some()
                         && let Err(error) = recipient
                             .outbound
-                            .try_send(MailboxEntry::new(unavailable.clone()))
+                            .try_send_presence(MailboxEntry::new(unavailable.clone()))
                     {
                         let cause = targets
                             .iter()
@@ -394,7 +394,9 @@ impl<A: ChunkAllocator> Shard<A> {
                 if session.token != token
                     && session.alive.load(Ordering::Acquire)
                     && session.priority.is_some()
-                    && let Err(error) = session.outbound.try_send(MailboxEntry::new(stanza.clone()))
+                    && let Err(error) = session
+                        .outbound
+                        .try_send_presence(MailboxEntry::new(stanza.clone()))
                 {
                     failed.push((
                         recipient_resource.clone(),
@@ -454,7 +456,7 @@ impl<A: ChunkAllocator> Shard<A> {
                     && recipient.priority.is_some()
                     && let Err(error) = recipient
                         .outbound
-                        .try_send(MailboxEntry::new(stanza.clone()))
+                        .try_send_presence(MailboxEntry::new(stanza.clone()))
                 {
                     failed.push((
                         recipient_resource.clone(),
@@ -686,6 +688,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         };
         let (retired, retired_reply) = oneshot::channel();
         let alive = Arc::new(AtomicBool::new(true));
+        let outbound = MailboxSender::new(outbound, Arc::clone(router.metrics()));
         let mailbox = outbound.downgrade();
         sessions.insert(
             resource.clone(),
@@ -976,10 +979,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             } else if session.alive.load(Ordering::Acquire) {
                 session
                     .outbound
-                    .try_send(MailboxEntry {
-                        stanza: stanza.clone(),
-                        release: release.take(),
-                    })
+                    .try_send(MailboxEntry::with_release(stanza.clone(), release.take()))
                     .map(|()| Admitted::One(SessionId::new(session.token)))
                     .map_err(|error| {
                         let closed = error.is_closed();
@@ -1211,7 +1211,10 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             if !valid() {
                 continue;
             }
-            match session.outbound.try_send(MailboxEntry::new(stanza.clone())) {
+            match session
+                .outbound
+                .try_send_presence(MailboxEntry::new(stanza.clone()))
+            {
                 Ok(()) => delivered = true,
                 Err(TrySendError::Full(_)) => {
                     busy = true;
@@ -1321,7 +1324,10 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             }
             if !session.alive.load(Ordering::Acquire) || session.outbound.is_closed() {
                 failed.push((resource, token, RetireCause::Evicted));
-            } else if let Err(error) = session.outbound.try_send(MailboxEntry::new(stanza)) {
+            } else if let Err(error) = session
+                .outbound
+                .try_send_stateful(MailboxEntry::new(stanza))
+            {
                 failed.push((resource, token, mailbox_retire_cause(error)));
             }
         }
@@ -1387,7 +1393,10 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                 }
                 if !session.alive.load(Ordering::Acquire) {
                     failed.push((resource, token, RetireCause::Evicted));
-                } else if let Err(error) = session.outbound.try_send(MailboxEntry::new(stanza)) {
+                } else if let Err(error) = session
+                    .outbound
+                    .try_send_stateful(MailboxEntry::new(stanza))
+                {
                     failed.push((resource, token, mailbox_retire_cause(error)));
                 }
             }
@@ -1427,7 +1436,7 @@ fn enqueue_bare_message<A: ChunkAllocator>(
 ) -> Result<Admitted, RouterError> {
     match recipient
         .outbound
-        .try_send(MailboxEntry { stanza, release })
+        .try_send(MailboxEntry::with_release(stanza, release))
     {
         Err(TrySendError::Closed(_)) if !sessions.values().any(Session::accepts_bare_message) => {
             Err(RouterError::Offline)

@@ -100,6 +100,7 @@ async fn deliver_unrecorded<A: ChunkAllocator + Clone + 'static>(
             let condition = match error {
                 RouterError::Busy
                 | RouterError::ResourceLimit
+                | RouterError::NamespaceLimit
                 | RouterError::DirectedPresenceLimit => StanzaErrorCondition::ResourceConstraint,
                 RouterError::InvalidTarget | RouterError::InvalidResource => {
                     StanzaErrorCondition::BadRequest

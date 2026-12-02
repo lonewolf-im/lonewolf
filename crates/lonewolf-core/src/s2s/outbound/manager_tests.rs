@@ -13,7 +13,10 @@ use prometheus_client::registry::Registry;
 
 use super::*;
 use crate::config::Config;
+use crate::retention_fixtures;
 use crate::router::{Router, RouterError, local::LocalRouter};
+use crate::test_allocator::ReservedBytes;
+use crate::xml_stream::{charged_len, retained_charge, serialized_len};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Manager = RemoteRouter<GlobalChunkAllocator>;
@@ -108,6 +111,191 @@ pub(super) fn render(metrics: &Arc<S2sMetrics>) -> TestResult<String> {
 }
 
 #[test]
+fn queued_sparse_stanzas_are_copied_and_charge_the_larger_of_written_length_and_retained_charge()
+-> TestResult {
+    run(async {
+        for sparse in [
+            retention_fixtures::redundant_declarations(GlobalChunkAllocator).await?,
+            retention_fixtures::removed_delay(GlobalChunkAllocator).await?,
+        ] {
+            let written =
+                serialized_len(&sparse, StanzaNamespace::Server, usize::MAX).ok_or("length")?;
+            assert!(sparse.retained_bytes() > 16 * written);
+            let manager = manager(S2sLimits::default())?;
+            let task = manager
+                .admit("localhost", "remote.test", sparse.clone())
+                .map_err(|error| format!("{error:?}"))?
+                .ok_or("launch")?;
+            let charged = task.queue.counters.bytes.load(Ordering::Relaxed);
+            let queued = task.queue.receiver.recv().await?.into_stanza();
+            assert!(queued.retained_bytes() <= sparse.retained_bytes() / 4);
+            assert_eq!(charged, written.max(retained_charge(&queued)));
+            let (mut before, mut after) = (String::new(), String::new());
+            sparse.resolve()?.write_xml(&mut before)?;
+            queued.resolve()?.write_xml(&mut after)?;
+            assert_eq!(after, before);
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn tight_stanzas_are_queued_without_copying() -> TestResult {
+    run(async {
+        let allocator = Arc::new(ReservedBytes::default());
+        let manager = manager_with_allocator(S2sLimits::default(), allocator.clone())?;
+        let tight = stanza_in(
+            "<message from='alice@localhost/desk' to='bob@remote.test/phone'><body>payload</body></message>",
+            allocator.clone(),
+        )
+        .await?;
+        let before = allocator.allocations();
+        let task = manager
+            .admit("localhost", "remote.test", tight.clone())
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("launch")?;
+        assert_eq!(allocator.allocations(), before);
+        let queued = task.queue.receiver.recv().await?.into_stanza();
+        assert_eq!(queued.retained_bytes(), tight.retained_bytes());
+        Ok(())
+    })
+}
+
+#[test]
+fn dense_stanzas_are_not_copied_and_an_empty_queue_takes_a_stanza_that_fits() -> TestResult {
+    run(async {
+        let allocator = Arc::new(ReservedBytes::default());
+        let dense = retention_fixtures::dense_elements(allocator.clone()).await?;
+        let written =
+            serialized_len(&dense, StanzaNamespace::Server, usize::MAX).ok_or("length")?;
+        assert!(dense.retained_bytes() > 8 * written);
+        let manager = manager_with_allocator(S2sLimits::default(), allocator.clone())?;
+        let before = allocator.allocations();
+        let task = manager
+            .admit("localhost", "remote.test", dense.clone())
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("launch")?;
+        assert_eq!(allocator.allocations(), before);
+        assert!(task.queue.counters.bytes.load(Ordering::Relaxed) > written);
+        let limits = S2sLimits {
+            max_queued_bytes_per_link: NonZeroUsize::new(written).ok_or("bytes")?,
+            ..Default::default()
+        };
+        let manager = manager_with_allocator(limits, allocator)?;
+        let task = manager
+            .admit("localhost", "remote.test", dense.clone())
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("launch")?;
+        assert_eq!(task.queue.counters.bytes.load(Ordering::Relaxed), written);
+        assert!(matches!(
+            manager.admit("localhost", "remote.test", dense),
+            Err(RemoteError::Busy)
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn admission_charges_the_server_form_the_link_writes_for_rescoped_stanzas() -> TestResult {
+    run(async {
+        let text = "t".repeat(40_000);
+        let foreign = "<q:z xmlns:q='urn:q'><body xmlns='jabber:server'/></q:z>".repeat(50);
+        let xml = format!(
+            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='m'><body>{text}</body>{foreign}</message>"
+        );
+        let mut parser = XmppParser::new(
+            xml.as_bytes(),
+            ParserConfig {
+                max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("size")?,
+                arena: ArenaConfig::default(),
+            },
+            GlobalChunkAllocator,
+        );
+        assert!(matches!(
+            parser.next_event().await?,
+            Some(StreamEvent::StreamStart { .. })
+        ));
+        let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
+            return Err("expected stanza".into());
+        };
+        let (stanza, mut arena) = parsed.into_parts();
+        let stanza = stanza.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
+        let routed = RoutedStanza::from_parts(stanza, arena);
+        let mut written = Vec::new();
+        routed
+            .resolve()?
+            .write_xml_async_as(StanzaNamespace::Server, &mut written)
+            .await?;
+        let client =
+            serialized_len(&routed, StanzaNamespace::Client, usize::MAX).ok_or("client")?;
+        assert_ne!(client, written.len());
+        let manager = manager(S2sLimits::default())?;
+        let task = manager
+            .admit("localhost", "remote.test", routed)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("launch")?;
+        assert_eq!(
+            task.queue.counters.bytes.load(Ordering::Relaxed),
+            written.len()
+        );
+        Ok(())
+    })
+}
+
+async fn peer_stanza(own_declarations: usize) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
+    let declarations: String = (0..own_declarations)
+        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
+        .collect();
+    let xml = format!(
+        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server'><message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='m'{declarations}><body>hi</body></message>"
+    );
+    let mut parser = XmppParser::new(
+        xml.as_bytes(),
+        ParserConfig {
+            max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("size")?,
+            arena: ArenaConfig::default(),
+        },
+        GlobalChunkAllocator,
+    );
+    assert!(matches!(
+        parser.next_event().await?,
+        Some(StreamEvent::StreamStart { .. })
+    ));
+    let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
+        return Err("expected stanza".into());
+    };
+    let (stanza, mut arena) = parsed.into_parts();
+    let stanza = stanza.rescope_derive_in(StanzaNamespace::Client, &mut arena)?;
+    Ok(RoutedStanza::from_parts(stanza, arena))
+}
+
+#[test]
+fn relaying_a_stanza_that_the_next_hop_would_reject_for_its_declarations_is_refused() -> TestResult
+{
+    run(async {
+        let manager = manager(S2sLimits::default())?;
+        let refused = peer_stanza(61).await?;
+        assert!(matches!(
+            manager.admit("localhost", "remote.test", refused),
+            Err(RemoteError::TooManyNamespaces)
+        ));
+        assert!(manager.inner.state.lock().entries.is_empty());
+        assert!(
+            render(&manager.inner.metrics)?
+                .contains("s2s_admission_rejections_total{reason=\"namespace_limit\"} 1")
+        );
+        let accepted = peer_stanza(60).await?;
+        assert!(
+            manager
+                .admit("localhost", "remote.test", accepted)
+                .map_err(|error| format!("{error:?}"))?
+                .is_some()
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn count_and_byte_refusals_release_only_their_own_reservations() -> TestResult {
     run(async {
         let mut limits = S2sLimits {
@@ -116,7 +304,7 @@ fn count_and_byte_refusals_release_only_their_own_reservations() -> TestResult {
         };
         let manager = manager(limits.clone())?;
         let message = message().await?;
-        let bytes = stanza_bytes(&message).ok_or("size")?;
+        let bytes = charged_len(&message, StanzaNamespace::Server, usize::MAX).ok_or("size")?;
         let task = manager
             .admit("localhost", "remote.test", message.clone())
             .map_err(|error| format!("{error:?}"))?

@@ -8,7 +8,7 @@ use lonewolf_storage::offline::OfflineSequence;
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::stanza::Stanza;
 
-use crate::router::RoutedStanza;
+use crate::router::{MailboxCharge, RoutedStanza};
 
 /// Counts stanzas the session hands to its writer, starting at one.
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -27,7 +27,15 @@ impl OutputSequence {
 
 pub(super) enum Outgoing<A: ChunkAllocator> {
     Routed(RoutedStanza<A>),
-    Owned { stanza: Stanza, arena: Arena<A> },
+    /// Keeps the mailbox charge until the writer has written the stanza.
+    Delivered {
+        stanza: RoutedStanza<A>,
+        charge: MailboxCharge,
+    },
+    Owned {
+        stanza: Stanza,
+        arena: Arena<A>,
+    },
 }
 
 /// A stored copy that output releases once its last stanza reaches the release stage.

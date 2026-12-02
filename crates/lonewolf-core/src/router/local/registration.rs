@@ -5,9 +5,9 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::mem;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use async_channel::{Receiver, WeakSender};
+use async_channel::{Receiver, Sender, TrySendError, WeakSender};
 use futures_channel::oneshot;
 use futures_util::future::Shared;
 use lonewolf_extension::delivery::{SessionId, SessionTag, TagChange};
@@ -17,11 +17,14 @@ use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::offline::OfflineSequence;
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::{JidError, JidRef};
+use lonewolf_xmpp::stanza::{PresenceType, StanzaType};
 use parking_lot::Mutex as PlMutex;
 
 use super::shard::DirectedRecipient;
 use super::shards::{LocalRouterHandle, PendingCleanup};
+use crate::router::metrics::{MailboxOutcome, RouterMetrics};
 use crate::router::{RoutedStanza, RouterError};
+use crate::xml_stream::{compact, retained_charge};
 
 type Retirement<A> = Shared<oneshot::Receiver<Retired<A>>>;
 
@@ -62,7 +65,7 @@ pub(crate) struct Registration<A: ChunkAllocator> {
 pub(super) struct Links<A: ChunkAllocator> {
     pub(super) retired: Retirement<A>,
     pub(super) inbound: Receiver<MailboxEntry<A>>,
-    pub(super) mailbox: WeakSender<MailboxEntry<A>>,
+    pub(super) mailbox: WeakMailboxSender<A>,
     pub(super) shard: usize,
     pub(super) router: LocalRouterHandle<A>,
 }
@@ -190,16 +193,190 @@ pub(crate) struct StoredRelease<A: ChunkAllocator> {
     pub(crate) sequence: OfflineSequence,
 }
 
+/// Bounds the charged bytes of stanzas queued for one resource; state-bearing entries may use twice this.
+///
+/// A charge is a quarter of the memory kept, so a resource holds at most about 32 MiB of queued
+/// stanzas, plus 16 MiB for a replay in progress.
+const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The bound for state-bearing entries, which may exceed the usual one.
+const RESOURCE_HARD_BYTES: usize = 2 * RESOURCE_QUEUE_BYTES;
+
+#[derive(Default)]
+pub(crate) struct MailboxCharge(Option<(Arc<AtomicUsize>, usize)>);
+
+impl Drop for MailboxCharge {
+    fn drop(&mut self) {
+        if let Some((used, bytes)) = self.0.take() {
+            used.fetch_sub(bytes, Ordering::Relaxed);
+        }
+    }
+}
+
 pub(crate) struct MailboxEntry<A: ChunkAllocator> {
     pub(crate) stanza: RoutedStanza<A>,
     pub(crate) release: Option<StoredRelease<A>>,
+    pub(crate) charge: MailboxCharge,
 }
 
 impl<A: ChunkAllocator> MailboxEntry<A> {
     pub(crate) fn new(stanza: RoutedStanza<A>) -> Self {
+        Self::with_release(stanza, None)
+    }
+
+    pub(crate) fn with_release(stanza: RoutedStanza<A>, release: Option<StoredRelease<A>>) -> Self {
         Self {
             stanza,
-            release: None,
+            release,
+            charge: MailboxCharge::default(),
+        }
+    }
+}
+
+/// Charges each entry's retained storage against the resource's budget.
+pub(super) struct MailboxSender<A: ChunkAllocator> {
+    channel: Sender<MailboxEntry<A>>,
+    used: Arc<AtomicUsize>,
+    metrics: Arc<RouterMetrics>,
+}
+
+pub(super) struct WeakMailboxSender<A: ChunkAllocator> {
+    channel: WeakSender<MailboxEntry<A>>,
+    used: Arc<AtomicUsize>,
+    metrics: Arc<RouterMetrics>,
+}
+
+impl<A: ChunkAllocator> MailboxSender<A> {
+    pub(super) fn new(channel: Sender<MailboxEntry<A>>, metrics: Arc<RouterMetrics>) -> Self {
+        Self {
+            channel,
+            used: Arc::new(AtomicUsize::new(0)),
+            metrics,
+        }
+    }
+
+    /// Counts refusals in metrics that nothing reads.
+    #[cfg(test)]
+    pub(super) fn with_private_metrics(channel: Sender<MailboxEntry<A>>) -> Self {
+        Self::new(
+            channel,
+            Arc::new(RouterMetrics::new(1, std::num::NonZeroUsize::MIN)),
+        )
+    }
+
+    /// Reports a stanza that the storage budget refuses as a full mailbox.
+    pub(super) fn try_send(
+        &self,
+        entry: MailboxEntry<A>,
+    ) -> Result<(), TrySendError<MailboxEntry<A>>> {
+        match self.charged(entry, RESOURCE_QUEUE_BYTES) {
+            Ok(entry) => self.channel.try_send(entry),
+            Err(entry) => {
+                self.metrics.mailbox_rejection(MailboxOutcome::Refused);
+                Err(TrySendError::Full(entry))
+            }
+        }
+    }
+
+    /// Admits state-bearing entries above the normal budget, up to a hard cap.
+    ///
+    /// A stanza beyond the cap reports a full mailbox.
+    pub(super) fn try_send_stateful(
+        &self,
+        entry: MailboxEntry<A>,
+    ) -> Result<(), TrySendError<MailboxEntry<A>>> {
+        match self.charged(entry, RESOURCE_HARD_BYTES) {
+            Ok(entry) => {
+                let over = self.used.load(Ordering::Relaxed) > RESOURCE_QUEUE_BYTES;
+                let sent = self.channel.try_send(entry);
+                if over && sent.is_ok() {
+                    self.metrics.mailbox_rejection(MailboxOutcome::OverBudget);
+                }
+                sent
+            }
+            Err(entry) => {
+                self.metrics.mailbox_rejection(MailboxOutcome::Refused);
+                Err(TrySendError::Full(entry))
+            }
+        }
+    }
+
+    /// Delivers presence that carries state like [`Self::try_send_stateful`] and drops available presence
+    /// that the budget refuses, so the caller keeps the resource.
+    ///
+    /// A full queue still reports an error.
+    pub(super) fn try_send_presence(
+        &self,
+        entry: MailboxEntry<A>,
+    ) -> Result<(), TrySendError<MailboxEntry<A>>> {
+        let available = entry
+            .stanza
+            .resolve()
+            .is_ok_and(|view| view.stanza_type() == StanzaType::Presence(PresenceType::Available));
+        if !available {
+            return self.try_send_stateful(entry);
+        }
+        match self.charged(entry, RESOURCE_QUEUE_BYTES) {
+            Ok(entry) => self.channel.try_send(entry),
+            Err(_) => {
+                self.metrics.mailbox_rejection(MailboxOutcome::Dropped);
+                Ok(())
+            }
+        }
+    }
+
+    fn charged(
+        &self,
+        mut entry: MailboxEntry<A>,
+        cap: usize,
+    ) -> Result<MailboxEntry<A>, MailboxEntry<A>> {
+        let bytes = retained_charge(&entry.stanza);
+        let reserved = self
+            .used
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used == 0 || used.saturating_add(bytes) <= cap)
+                    .then_some(used.saturating_add(bytes))
+            });
+        if reserved.is_err() {
+            return Err(entry);
+        }
+        entry.charge = MailboxCharge(Some((Arc::clone(&self.used), bytes)));
+        Ok(entry)
+    }
+
+    pub(super) fn close(&self) -> bool {
+        self.channel.close()
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.channel.is_closed()
+    }
+
+    pub(super) fn downgrade(&self) -> WeakMailboxSender<A> {
+        WeakMailboxSender {
+            channel: self.channel.downgrade(),
+            used: Arc::clone(&self.used),
+            metrics: Arc::clone(&self.metrics),
+        }
+    }
+}
+
+impl<A: ChunkAllocator> WeakMailboxSender<A> {
+    pub(super) fn upgrade(&self) -> Option<MailboxSender<A>> {
+        Some(MailboxSender {
+            channel: self.channel.upgrade()?,
+            used: Arc::clone(&self.used),
+            metrics: Arc::clone(&self.metrics),
+        })
+    }
+}
+
+impl<A: ChunkAllocator> Clone for WeakMailboxSender<A> {
+    fn clone(&self) -> Self {
+        Self {
+            channel: self.channel.clone(),
+            used: Arc::clone(&self.used),
+            metrics: Arc::clone(&self.metrics),
         }
     }
 }
@@ -230,7 +407,7 @@ pub(crate) struct SessionHandle<A: ChunkAllocator> {
     retired: Retirement<A>,
     pub(super) router: LocalRouterHandle<A>,
     pub(super) liveness: SessionLiveness,
-    pub(super) mailbox: WeakSender<MailboxEntry<A>>,
+    pub(super) mailbox: WeakMailboxSender<A>,
 }
 
 impl<A: ChunkAllocator + Clone> Clone for SessionHandle<A> {
@@ -248,7 +425,7 @@ impl<A: ChunkAllocator + Clone> Clone for SessionHandle<A> {
     }
 }
 
-impl<A: ChunkAllocator> SessionHandle<A> {
+impl<A: ChunkAllocator + Clone> SessionHandle<A> {
     pub(crate) fn matches(&self, jid: JidRef<'_>) -> bool {
         jid.bare().as_str() == self.account.as_str()
             && jid.resourcepart() == Some(self.resource.as_ref())
@@ -351,6 +528,8 @@ impl<A: ChunkAllocator> SessionHandle<A> {
         stanza: RoutedStanza<A>,
         unavailable: Option<RoutedStanza<A>>,
     ) -> Result<PresenceChange<A>, RouterError> {
+        let stanza = compact(stanza);
+        let unavailable = unavailable.map(compact);
         self.router
             .with_shard(self.shard, |shard| {
                 shard.presence(

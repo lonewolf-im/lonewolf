@@ -119,7 +119,9 @@ mod detached_tests {
 pub(crate) use local::Registration;
 use local::SessionLiveness;
 use local::{LocalRouter, LocalRouterHandle};
-pub(crate) use local::{Mailbox, MailboxEntry, SessionHandle, StoredRelease, release_deferred};
+pub(crate) use local::{
+    Mailbox, MailboxCharge, MailboxEntry, SessionHandle, StoredRelease, release_deferred,
+};
 pub(crate) use lonewolf_xmpp::stanza::RoutedStanza;
 
 pub(crate) struct Router<A: ChunkAllocator> {
@@ -192,6 +194,7 @@ pub(crate) enum RouterError {
     RemoteTimeout,
     InvalidResource,
     ResourceLimit,
+    NamespaceLimit,
     DirectedPresenceLimit,
     NotFound,
     Offline,
@@ -320,6 +323,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
             .map_err(|error| match error {
                 RemoteError::Busy => RouterError::Busy,
                 RemoteError::Stopped => RouterError::Stopped,
+                RemoteError::TooManyNamespaces => RouterError::NamespaceLimit,
                 RemoteError::Backoff(RemoteFailure::NotFound) => RouterError::RemoteNotFound,
                 RemoteError::Backoff(RemoteFailure::Timeout) => RouterError::RemoteTimeout,
             })
@@ -330,7 +334,9 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         stanza: RoutedStanza<A>,
     ) -> Result<(), RouterError> {
         let condition = match self.route_remote(stanza.clone()) {
-            Err(RouterError::Busy) => StanzaErrorCondition::ResourceConstraint,
+            Err(RouterError::Busy | RouterError::ResourceLimit | RouterError::NamespaceLimit) => {
+                StanzaErrorCondition::ResourceConstraint
+            }
             Err(RouterError::RemoteNotFound) => StanzaErrorCondition::RemoteServerNotFound,
             Err(RouterError::RemoteTimeout) => StanzaErrorCondition::RemoteServerTimeout,
             result => return result,
@@ -771,6 +777,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         Ok(stanzas)
     }
 
+    /// Copies into a private arena so that each queue charges and releases its stanza independently.
     fn readdress(
         &self,
         stanza: &RoutedStanza<A>,
@@ -1127,6 +1134,7 @@ impl fmt::Display for RouterError {
             Self::RemoteTimeout => "remote server timed out",
             Self::InvalidResource => "resource identifier is invalid",
             Self::ResourceLimit => "account resource limit reached",
+            Self::NamespaceLimit => "stanza declares more namespaces than the next hop accepts",
             Self::DirectedPresenceLimit => "resource directed-presence recipient limit reached",
             Self::NotFound => "destination resource is not connected",
             Self::Offline => "destination account has no eligible resource",

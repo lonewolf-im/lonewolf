@@ -15,7 +15,7 @@ use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
-use lonewolf_xmpp::stanza::{MessageType, StanzaErrorCondition};
+use lonewolf_xmpp::stanza::{MessageType, StanzaErrorCondition, StanzaNamespace};
 use parking_lot::Mutex as PlMutex;
 
 use super::{DeliveryOutcome, deliver};
@@ -25,6 +25,7 @@ use crate::hosts::Hosts;
 use crate::router::local::LocalRouter;
 use crate::router::{RoutedStanza, Router, RouterHandle, ServiceRoute};
 use crate::stages::Stage;
+use crate::xml_stream::charged_len;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -923,12 +924,12 @@ fn remote_message_admission_preserves_error_and_headline_rules() -> TestResult {
                     let stanza = parsed(&xml).await?;
                     let mut expected = String::new();
                     stanza.resolve()?.write_xml(&mut expected)?;
+                    let charged = charged_len(&stanza, StanzaNamespace::Server, usize::MAX).ok_or("charge")?;
                     let filler = parsed("<message from='alice@example.com/laptop' to='bob@remote.test' id='filler'/>").await?;
-                    let mut filler_xml = String::new();
-                    filler.resolve()?.write_xml(&mut filler_xml)?;
+                    let filler_charge = charged_len(&filler, StanzaNamespace::Server, usize::MAX).ok_or("charge")?;
                     if mode == "busy" {
                         handle.route_remote(filler)?;
-                        assert_eq!(remote.occupancy(), (1, filler_xml.len()));
+                        assert_eq!(remote.occupancy(), (1, filler_charge));
                     } else if mode == "stopped" {
                         remote.remote().stop();
                     }
@@ -944,9 +945,9 @@ fn remote_message_admission_preserves_error_and_headline_rules() -> TestResult {
                     let outcome = deliver(&stage, stanza, kind).await;
                     if mode == "success" {
                         assert!(matches!(outcome, Ok(DeliveryOutcome::Routed { admitted: Admitted::None })), "{target} {kind:?} {mode}");
-                        assert_eq!(remote.occupancy(), (1, expected.len()));
+                        assert_eq!(remote.occupancy(), (1, charged));
                         let snapshot = remote.snapshot();
-                        assert_eq!((snapshot.connecting, snapshot.ready, snapshot.queued_stanzas, snapshot.queued_bytes), (1, 0, 1, expected.len() as u64));
+                        assert_eq!((snapshot.connecting, snapshot.ready, snapshot.queued_stanzas, snapshot.queued_bytes), (1, 0, 1, charged as u64));
                         let delivered = remote.receive()?.ok_or("missing remote message")?;
                         let mut actual = String::new();
                         delivered.resolve()?.write_xml(&mut actual)?;

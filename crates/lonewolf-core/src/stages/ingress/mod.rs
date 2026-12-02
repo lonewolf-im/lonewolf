@@ -68,9 +68,9 @@ pub(crate) fn rejection_reply<A: ChunkAllocator + Clone>(
     text: StanzaErrorText,
 ) -> Result<RoutedStanza<A>, StageFailure> {
     let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
-    let source = source.resolve()?.clone_in(&mut arena)?;
     let reply = source
-        .error_reply_described_in(&mut arena, condition, application, text)?
+        .resolve()?
+        .error_reply_copied_in(&mut arena, condition, application, text)?
         .build()?;
     Ok(RoutedStanza::from_parts(reply, arena))
 }

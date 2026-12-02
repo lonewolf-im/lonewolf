@@ -286,7 +286,12 @@ pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
                 Err(RouterError::Unavailable | RouterError::Stopped) => Err(StageFailure),
                 Err(error) => Ok(IqDisposition::Unavailable {
                     input,
-                    condition: if matches!(error, RouterError::Busy | RouterError::ResourceLimit) {
+                    condition: if matches!(
+                        error,
+                        RouterError::Busy
+                            | RouterError::ResourceLimit
+                            | RouterError::NamespaceLimit
+                    ) {
                         StanzaErrorCondition::ResourceConstraint
                     } else {
                         StanzaErrorCondition::ServiceUnavailable
@@ -332,7 +337,10 @@ pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
             Ok(()) => return Ok(IqDisposition::Done),
             Err(_) if request_type.is_none() => return Ok(IqDisposition::Done),
             Err(
-                RouterError::Busy | RouterError::ResourceLimit | RouterError::DirectedPresenceLimit,
+                RouterError::Busy
+                | RouterError::ResourceLimit
+                | RouterError::NamespaceLimit
+                | RouterError::DirectedPresenceLimit,
             ) => StanzaErrorCondition::ResourceConstraint,
             Err(RouterError::RemoteUnsupported | RouterError::RemoteNotFound) => {
                 StanzaErrorCondition::RemoteServerNotFound
@@ -1119,7 +1127,11 @@ impl<A: ChunkAllocator + Clone> GetWork<A> {
 }
 
 pub(crate) enum AnswerStanzas<A: ChunkAllocator> {
-    One { stanza: Stanza, arena: Arena<A> },
+    One {
+        stanza: Stanza,
+        arena: Arena<A>,
+    },
+    /// Every stanza goes to the requester's one queue, so they split the arena's retained-storage charge.
     Shared(Vec<RoutedStanza<A>>),
 }
 
@@ -1130,7 +1142,7 @@ pub(crate) fn render_answer<A: ChunkAllocator + Clone>(
 ) -> Result<AnswerStanzas<A>, ReplyError> {
     let IqAnswer {
         request,
-        mut arena,
+        arena,
         sender,
         mut response,
         reply,
@@ -1138,19 +1150,14 @@ pub(crate) fn render_answer<A: ChunkAllocator + Clone>(
     } = answer;
     match reply {
         Err(error) => match error.payload() {
-            IqErrorPayload::Include => {
-                let builder = request.error_reply_described_in(
-                    &mut arena,
-                    error.condition(),
-                    None,
-                    error.handler_error().text(),
-                )?;
-                let stanza = match sender {
-                    Some(sender) => builder.to(Some(sender))?.build()?,
-                    None => builder.build()?,
-                };
-                Ok(AnswerStanzas::One { stanza, arena })
-            }
+            IqErrorPayload::Include => include_error_reply(
+                allocator,
+                &request,
+                arena,
+                sender,
+                error.condition(),
+                error.handler_error().text(),
+            ),
             IqErrorPayload::Omit => {
                 let mut response = Arena::try_new_in(Default::default(), allocator.clone())?;
                 let view = request.resolve(&arena)?;
@@ -1205,16 +1212,14 @@ pub(crate) fn render_answer<A: ChunkAllocator + Clone>(
                             }
                         }
                     }
-                    let builder = request.error_reply_with_in(
-                        &mut arena,
+                    return include_error_reply(
+                        allocator,
+                        &request,
+                        arena,
+                        sender,
                         StanzaErrorCondition::InternalServerError,
-                        None,
-                    )?;
-                    let stanza = match sender {
-                        Some(sender) => builder.to(Some(sender))?.build()?,
-                        None => builder.build()?,
-                    };
-                    return Ok(AnswerStanzas::One { stanza, arena });
+                        StanzaErrorCondition::InternalServerError.default_text(),
+                    );
                 }
             }
             let stanza = result_reply(&view, sender_ref, payload, &mut response)?;
@@ -1233,9 +1238,35 @@ pub(crate) fn render_answer<A: ChunkAllocator + Clone>(
     }
 }
 
-pub(crate) struct RoutedIqError<A: ChunkAllocator> {
-    pub(crate) stanza: RoutedStanza<A>,
-    pub(crate) retained_source: Arena<A>,
+fn include_error_reply<A: ChunkAllocator + Clone>(
+    allocator: &A,
+    request: &Stanza,
+    mut arena: Arena<A>,
+    sender: Option<Jid>,
+    condition: StanzaErrorCondition,
+    text: StanzaErrorText,
+) -> Result<AnswerStanzas<A>, ReplyError> {
+    match sender {
+        // The session's own parse arena is reused because its reply is written before the session reads another stanza.
+        Some(sender) => {
+            let stanza = request
+                .error_reply_described_in(&mut arena, condition, None, text)?
+                .to(Some(sender))?
+                .build()?;
+            Ok(AnswerStanzas::One { stanza, arena })
+        }
+        None => {
+            let mut response = Arena::try_new_in(Default::default(), allocator.clone())?;
+            let stanza = request
+                .resolve(&arena)?
+                .error_reply_copied_in(&mut response, condition, None, text)?
+                .build()?;
+            Ok(AnswerStanzas::One {
+                stanza,
+                arena: response,
+            })
+        }
+    }
 }
 
 pub(crate) fn render_routed_omitted_error<A: ChunkAllocator + Clone>(
@@ -1243,10 +1274,8 @@ pub(crate) fn render_routed_omitted_error<A: ChunkAllocator + Clone>(
     source: &RoutedStanza<A>,
     condition: StanzaErrorCondition,
     text: StanzaErrorText,
-) -> Result<RoutedIqError<A>, ReplyError> {
-    let mut original = Arena::try_new_in(Default::default(), allocator.clone())?;
-    let request = source.resolve()?.clone_in(&mut original)?;
-    let view = request.resolve(&original)?;
+) -> Result<RoutedStanza<A>, ReplyError> {
+    let view = source.resolve()?;
     let mut response = Arena::try_new_in(Default::default(), allocator.clone())?;
     let stanza = error_reply_omitting_payload(
         &view,
@@ -1255,8 +1284,5 @@ pub(crate) fn render_routed_omitted_error<A: ChunkAllocator + Clone>(
         text,
         &mut response,
     )?;
-    Ok(RoutedIqError {
-        stanza: RoutedStanza::from_parts(stanza, response),
-        retained_source: original,
-    })
+    Ok(RoutedStanza::from_parts(stanza, response))
 }

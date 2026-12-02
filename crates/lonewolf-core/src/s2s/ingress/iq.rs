@@ -48,8 +48,7 @@ pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
             error.condition(),
             error.handler_error().text(),
         )?;
-        let _ = context.router.route_remote(rendered.stanza);
-        drop(rendered.retained_source);
+        let _ = context.router.route_remote(rendered);
         return Ok(());
     }
     let disposition =

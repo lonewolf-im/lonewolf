@@ -319,6 +319,7 @@ pub(crate) fn commit_and_store<A: ChunkAllocator + Clone + 'static>(
                         RouterError::RemoteTimeout => "remote_timeout",
                         RouterError::InvalidResource => "invalid_resource",
                         RouterError::ResourceLimit => "resource_limit",
+                        RouterError::NamespaceLimit => "namespace_limit",
                         RouterError::DirectedPresenceLimit => "directed_presence_limit",
                         RouterError::NotFound => "not_found",
                         RouterError::Offline => "offline",

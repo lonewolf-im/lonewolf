@@ -72,9 +72,8 @@ pub(crate) fn reply_error<A: ChunkAllocator + Clone + 'static>(
     }
     let mut arena = Arena::try_new_in(Default::default(), context.allocator.clone())
         .map_err(|_| IngressFailure)?;
-    let source = source.clone_in(&mut arena).map_err(|_| IngressFailure)?;
     let reply = source
-        .error_reply_described_in(&mut arena, condition, application, text)
+        .error_reply_copied_in(&mut arena, condition, application, text)
         .map_err(|_| IngressFailure)?
         .build()
         .map_err(|_| IngressFailure)?;

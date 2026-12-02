@@ -113,7 +113,7 @@ pub fn build<A: ChunkAllocator>(
         Ok(stanzas)
     })();
     match stanzas {
-        Ok(stanzas) => Ok(RoutedStanza::from_parts_shared(stanzas, arena)),
+        Ok(stanzas) => Ok(RoutedStanza::from_parts_independent(stanzas, arena)),
         Err(BuildError::TreeLimitExceeded) => {
             tracing::debug!(outcome = "tree_limit_exceeded", "carbons copies skipped");
             Ok(Vec::new())

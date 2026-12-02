@@ -4,6 +4,7 @@ use std::error::Error;
 use std::num::NonZeroUsize;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Command as Process;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Wake, Waker};
 
@@ -18,6 +19,7 @@ use lonewolf_xmpp::stanza::PresenceType;
 
 use super::super::tests::{ControlledWriter, routed_presence};
 use super::*;
+use crate::router::MailboxCharge;
 use crate::xml_stream::limiter::StanzaLimiter;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -137,6 +139,34 @@ fn write_returns_the_close_outcome_and_drops_writes_after_stop() -> TestResult {
             assert_eq!(progress.flushed, OutputSequence::default());
             assert_eq!(progress.completed_flush, 0);
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn queued_deliveries_keep_their_mailbox_charge_until_the_transport_writes_them() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let used = Arc::new(AtomicUsize::new(0));
+        let (mut link, _incoming, transport) = link();
+        let stanza = routed_presence(
+            "alice@localhost/desk",
+            Some("bob@localhost/phone"),
+            PresenceType::Available,
+        )?;
+        let charge = MailboxCharge::attached(used.clone(), 100);
+        assert_eq!(
+            link.write(Outgoing::Delivered { stanza, charge }).await,
+            Ok(())
+        );
+        assert_eq!(used.load(Ordering::Relaxed), 100);
+        link.close(CloseOutcome::StreamEnd).await;
+        let mut controlled = ControlledWriter::default();
+        assert_eq!(
+            transport.write(&mut controlled, None).await,
+            CloseOutcome::StreamEnd
+        );
+        assert_eq!(controlled.written.len(), 1);
+        assert_eq!(used.load(Ordering::Relaxed), 0);
         Ok(())
     })
 }

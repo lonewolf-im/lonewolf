@@ -205,6 +205,13 @@ const RESOURCE_HARD_BYTES: usize = 2 * RESOURCE_QUEUE_BYTES;
 #[derive(Default)]
 pub(crate) struct MailboxCharge(Option<(Arc<AtomicUsize>, usize)>);
 
+impl MailboxCharge {
+    pub(crate) fn attached(used: Arc<AtomicUsize>, bytes: usize) -> Self {
+        used.fetch_add(bytes, Ordering::Relaxed);
+        Self(Some((used, bytes)))
+    }
+}
+
 impl Drop for MailboxCharge {
     fn drop(&mut self) {
         if let Some((used, bytes)) = self.0.take() {

@@ -192,6 +192,8 @@
 
 # Set the largest incoming stanza to suit client payloads, including XML markup.
 # Choose at least 10,000 bytes and no more than the platform allocation range.
+# Each stanza may also use up to 32 times this limit in server memory, at most 8 MiB,
+# so very element-dense stanzas can be refused below the limit.
 # max_stanza_bytes = 262_144
 
 # Limit the time from TCP accept through the TLS-protected stream opening.
@@ -233,6 +235,7 @@
 # incoming_xml_per_connection = { bytes_per_second = 262_144, burst_bytes = 1_048_576 }
 
 # [limits.c2s.profiles.internal]
+# Internal clients follow the same stanza memory rule as the default profile.
 # max_stanza_bytes = 1_048_576
 
 # [limits.s2s]

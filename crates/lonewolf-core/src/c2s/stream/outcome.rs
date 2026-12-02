@@ -465,7 +465,13 @@ mod tests {
                 ParseError::from(quick_xml::Error::Namespace(
                     quick_xml::name::NamespaceError::TooManyBindings(1),
                 )),
-                CloseOutcome::ParserError,
+                CloseOutcome::ParserLimitExceeded,
+            ),
+            (
+                ParseError::from(quick_xml::Error::Namespace(
+                    quick_xml::name::NamespaceError::TooDeeplyNested(1),
+                )),
+                CloseOutcome::ParserLimitExceeded,
             ),
             (ParseError::ParserFailed, CloseOutcome::ParserError),
         ] {

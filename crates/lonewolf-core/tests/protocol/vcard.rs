@@ -749,7 +749,8 @@ fn vcard_exact_encoded_quota_counts_context_namespaces_unicode_escaping_and_attr
 }
 
 #[test]
-fn vcard_whole_stanza_and_namespace_amplification_keep_ingress_stream_outcomes() -> TestResult {
+fn vcard_whole_stanza_and_parse_budget_close_the_stream_and_repeated_long_namespaces_are_stored()
+-> TestResult {
     let suite = C2sSuite::with_limits("max_stanza_bytes=32768")?;
     suite.create_account("alice", PASSWORD)?;
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
@@ -770,17 +771,24 @@ fn vcard_whole_stanza_and_namespace_amplification_keep_ingress_stream_outcomes()
     );
     let uri = format!("urn:{}", "n".repeat(10000));
     let xml = format!(
-        "<iq type='set' id='amplification'><vCard xmlns='vcard-temp' xmlns:q='{uri}'>{}</vCard></iq>",
+        "<iq type='set' id='repeated'><vCard xmlns='vcard-temp' xmlns:q='{uri}'>{}</vCard></iq>",
         "<q:X/>".repeat(1000)
     );
     assert!(xml.len() < 32768);
     alice.send(&xml)?;
+    assert!(
+        result(&mut alice, "repeated", None, "alice@localhost/again")?
+            .children
+            .is_empty()
+    );
+    assert_eq!(own_card(&mut alice, "again")?.children.len(), 1000);
+    alice.send(&format!(
+        "<iq type='set' id='dense'><vCard xmlns='vcard-temp'>{}</vCard></iq>",
+        "<a/>".repeat(7000)
+    ))?;
     alice.expect_stream_error("policy-violation")?;
     let mut alice = suite.connect("alice", PASSWORD, "final")?;
-    assert_eq!(
-        own_card(&mut alice, "final")?.child(VCARD, "FN")?.text,
-        "old"
-    );
+    assert_eq!(own_card(&mut alice, "final")?.children.len(), 1000);
     alice.close()
 }
 
@@ -1407,10 +1415,10 @@ fn vcard_detached_root_attribute_growth_rejects_before_replacement() -> TestResu
         "desk",
         "<vCard xmlns='vcard-temp'><FN>retained</FN></vCard>",
     )?;
-    let declarations = (0..120)
+    let declarations = (0..50)
         .map(|n| format!(" xmlns:p{n}='urn:{n}'"))
         .collect::<String>();
-    let attributes = (0..134)
+    let attributes = (0..204)
         .map(|n| format!(" a{n}='{MARKER}'"))
         .collect::<String>();
     alice.send(&format!("<iq type='set' id='attribute-limit'{declarations}><vCard xmlns='vcard-temp'{attributes}/></iq>"))?;
@@ -1435,10 +1443,10 @@ fn vcard_structural_rejection_has_english_text_without_profile_or_quota_claim() 
         "<vCard xmlns='vcard-temp'><FN>old</FN></vCard>",
     )?;
     let before = own_card(&mut alice, "desk")?;
-    let declarations = (0..120)
+    let declarations = (0..50)
         .map(|index| format!(" xmlns:p{index}='urn:{index}'"))
         .collect::<String>();
-    let attributes = (0..134)
+    let attributes = (0..204)
         .map(|index| format!(" a{index}='{MARKER}'"))
         .collect::<String>();
     alice.send(&format!("<iq type='set' id='structure' xml:lang='es'{declarations}><vCard xmlns='vcard-temp'{attributes}/></iq>"))?;

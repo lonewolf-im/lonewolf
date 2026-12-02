@@ -42,6 +42,99 @@ fn peer_error_classifier_ignores_text_and_requires_exact_root_namespace() -> Tes
 }
 
 #[test]
+fn serialized_len_stops_counting_past_the_limit() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let body = "x".repeat(500);
+        let xml = format!("{HEADER}<message type='chat' id='m'><body>{body}</body></message>");
+        let mut input = parser(xml.as_bytes());
+        input
+            .next_event()
+            .await
+            .map_err(|outcome| format!("{outcome:?}"))?;
+        let Some(lonewolf_xmpp::parser::StreamEvent::Stanza(parsed)) = input
+            .next_event()
+            .await
+            .map_err(|outcome| format!("{outcome:?}"))?
+        else {
+            return Err("missing stanza".into());
+        };
+        let stanza = RoutedStanza::from_parsed(parsed);
+        let full = serialized_len(&stanza, StanzaNamespace::Client, usize::MAX).ok_or("length")?;
+        assert!(full > 500);
+        assert_eq!(
+            serialized_len(&stanza, StanzaNamespace::Client, full),
+            Some(full)
+        );
+        assert_eq!(
+            serialized_len(&stanza, StanzaNamespace::Client, full - 1),
+            Some(full)
+        );
+        assert_eq!(
+            serialized_len(&stanza, StanzaNamespace::Client, 10),
+            Some(11)
+        );
+        assert_eq!(serialized_len(&stanza, StanzaNamespace::Client, 0), Some(1));
+        Ok(())
+    })
+}
+
+#[test]
+fn stanzas_in_one_pair_arena_each_answer_for_the_whole_arena() -> TestResult {
+    use lonewolf_util::arena::Arena;
+    use lonewolf_xmpp::stanza::{Element, MessageType, Stanza, StanzaType};
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    let body = Element::builder_in("body", "urn:test", &mut arena)?
+        .text(&"x".repeat(40_000))?
+        .build()?;
+    let mut stanzas = Vec::new();
+    for _ in 0..2 {
+        stanzas.push(
+            Stanza::builder_in(
+                StanzaType::Message(MessageType::Chat),
+                StanzaNamespace::Client,
+                &mut arena,
+            )
+            .child(body)?
+            .build()?,
+        );
+    }
+    let second = stanzas.remove(1);
+    let (first, second) = RoutedStanza::from_parts_pair(stanzas.remove(0), second, arena);
+    let reserved = first.retained_bytes();
+    assert_eq!(retained_charge(&first), reserved / 4);
+    assert_eq!(retained_charge(&second), reserved / 4);
+    Ok(())
+}
+
+#[test]
+fn compaction_examines_a_stanza_once() -> TestResult {
+    use crate::retention_fixtures;
+    use crate::test_allocator::ReservedBytes;
+    Runtime::new()?.block_on(async {
+        let allocator = std::sync::Arc::new(ReservedBytes::default());
+        for source in [
+            retention_fixtures::dense_elements(allocator.clone()).await?,
+            retention_fixtures::redundant_declarations(allocator.clone()).await?,
+        ] {
+            assert!(!source.is_settled());
+            let first = compact(source);
+            assert!(first.is_settled());
+            let before = allocator.allocations();
+            let second = compact(first.clone());
+            assert_eq!(allocator.allocations(), before);
+            assert_eq!(second.retained_bytes(), first.retained_bytes());
+            assert!(second.is_settled());
+        }
+        let estimate = retention_fixtures::dense_elements(allocator)
+            .await?
+            .resolve()?
+            .compact_estimate(100)?;
+        assert_eq!(estimate, 101);
+        Ok(())
+    })
+}
+
+#[test]
 fn attributes_escape_reserved_characters_and_preserve_whitespace() {
     let mut output = String::new();
     escape_attribute(&mut output, "a&<'\"\n\r\t>");

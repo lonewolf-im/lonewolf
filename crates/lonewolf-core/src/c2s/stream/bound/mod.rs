@@ -47,8 +47,8 @@ use lonewolf_xmpp::jid::{Jid, JidError, JidRef};
 use lonewolf_xmpp::parser::{ParseError, Parsed, ParserConfig, StreamEvent, XmppParser};
 use lonewolf_xmpp::stanza::{
     ApplicationCondition, BuildError, CLIENT_NAMESPACE, Element, IqType, MessageType, PresenceType,
-    RejectedStanza, Stanza, StanzaErrorCondition, StanzaNamespace, StanzaRef, StanzaType,
-    XML_NAMESPACE,
+    RejectedStanza, Stanza, StanzaErrorCondition, StanzaErrorText, StanzaNamespace, StanzaRef,
+    StanzaType, XML_NAMESPACE,
 };
 
 use super::bind::Bound;
@@ -76,9 +76,11 @@ use crate::stages::ingress::message::{MessageDisposition, Reply};
 use crate::stages::iq::require_iq_account;
 use crate::stages::service::{self, ServiceOutcome, ServicePresenceLease};
 use crate::stages::{Stage, archive, ingress, observe, policy};
+use crate::xml_stream::compact;
 
 mod link;
 mod output;
+mod presence;
 mod transport;
 
 use link::{Incoming, LinkWriter};
@@ -142,6 +144,11 @@ enum Output<A: ChunkAllocator> {
         backlog: Backlog,
         handler: Arc<dyn MessageHandler<A, RedbStorage>>,
     },
+}
+
+enum AvailabilityRefusal<A: ChunkAllocator> {
+    Handler(RoutedStanza<A>, HandlerError),
+    TooLarge(RoutedStanza<A>),
 }
 
 enum StoredKind<'a> {
@@ -470,22 +477,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
     }
 
     fn unavailable_notice(&self) -> Result<RoutedStanza<A>, CloseOutcome> {
-        let mut arena = Arena::try_new_in(Default::default(), self.allocator.clone())?;
-        let account = self.registration.account();
-        let from = Jid::from_trusted_parts_in(
-            Some(account.username()),
-            account.domain(),
-            Some(self.registration.resource()),
-            &mut arena,
-        )?;
-        let stanza = Stanza::builder_in(
-            StanzaType::Presence(PresenceType::Unavailable),
-            StanzaNamespace::Client,
-            &mut arena,
-        )
-        .from(Some(from))?
-        .build()?;
-        Ok(RoutedStanza::from_parts(stanza, arena))
+        presence::minimal_unavailable(&self.registration, &self.allocator)
     }
 
     fn handle_rejected(&mut self, parsed: Parsed<RejectedStanza, A>) -> Result<(), CloseOutcome> {
@@ -1556,7 +1548,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                 Err(error) => {
                     drop(ticket);
                     report_handler_failure(&error, registration.account());
-                    return Ok::<_, CloseOutcome>(Err((
+                    return Ok::<_, CloseOutcome>(Err(AvailabilityRefusal::Handler(
                         RoutedStanza::from_parts(stamped, arena),
                         error,
                     )));
@@ -1570,6 +1562,14 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                 }
                 None => (RoutedStanza::from_parts(stamped, arena), None),
             };
+            let mut routed = compact(routed);
+            if !presence::within_presence_bounds(&routed) {
+                if available {
+                    drop(ticket);
+                    return Ok(Err(AvailabilityRefusal::TooLarge(routed)));
+                }
+                routed = presence::minimal_unavailable(registration, &self.allocator)?;
+            }
             let work = PresenceWork {
                 session: registration.handle(),
                 router: router.clone(),
@@ -1595,7 +1595,17 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
         };
         let mut pending = match self.outbox.drain_until(registration, prepare).await?? {
             Ok(pending) => pending,
-            Err((routed, error)) => {
+            Err(AvailabilityRefusal::TooLarge(routed)) => {
+                let reply = ingress::rejection_reply_without_payload(
+                    &self.allocator,
+                    &routed,
+                    StanzaErrorCondition::NotAcceptable,
+                    StanzaErrorText::Static(presence::PRESENCE_TOO_LARGE),
+                )?;
+                self.outbox.push(Output::Routed(reply));
+                return Ok(());
+            }
+            Err(AvailabilityRefusal::Handler(routed, error)) => {
                 return self.reply_rejection_with_text(
                     &routed,
                     error.condition(),

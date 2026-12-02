@@ -2,12 +2,15 @@
 
 use std::sync::Arc;
 
+use lonewolf_xmpp::parser::{
+    INGRESS_NAMESPACE_BINDINGS, MAX_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS,
+};
 use lonewolf_xmpp::stanza::{MessageType, StanzaNamespace, StanzaType};
 
 use super::*;
 use crate::muc::Limits;
 use crate::muc::room::{Command, CommandKind, InfoTarget, OwnerRequest, Room, VisitNumbers};
-use crate::muc::tests::support::{Out, drain, el, stanza, stanza_scoped};
+use crate::muc::tests::support::{El, Out, drain, el, stanza, stanza_scoped};
 use crate::service::tests::RecordingFanOut;
 
 type G = lonewolf_util::arena::GlobalChunkAllocator;
@@ -56,6 +59,35 @@ impl Rig {
         let out = drain(sources);
         drop(outcome.hold);
         out
+    }
+
+    fn run_stanzas(
+        &mut self,
+        lane: u16,
+        request: Option<Request>,
+        kind: CommandKind<G>,
+    ) -> Vec<RoutedStanza<G>> {
+        let origin = LaneId::new(lane);
+        let command = Command {
+            origin,
+            reply: self.fan_out.reserve(&[(origin, 1)]).unwrap(),
+            request,
+            kind,
+        };
+        let outcome = self
+            .room
+            .apply(command, self.fan_out.as_ref(), &self.limits);
+        let fan_out: Arc<dyn FanOut<G>> = Arc::clone(&self.fan_out) as Arc<dyn FanOut<G>>;
+        let mut sources = Vec::new();
+        Renderer.sources(&self.jid, &fan_out, outcome.output, &mut sources);
+        let mut stanzas = Vec::new();
+        for Sourced { mut source, .. } in sources {
+            while let Some(item) = source.next() {
+                stanzas.push(item.unwrap().stanza);
+            }
+        }
+        drop(outcome.hold);
+        stanzas
     }
 
     fn join_with(&mut self, lane: u16, real: &str, nick: &str, presence: &str) -> Vec<Out> {
@@ -888,5 +920,122 @@ fn claims_are_stripped_from_a_server_namespace_message_too() {
                 out.to
             )
         );
+    }
+}
+
+fn crowded(declarations: usize) -> El {
+    (0..declarations).fold(el("crowd", "urn:lonewolf:test:crowd"), |element, index| {
+        element.attr_in("a", &format!("urn:lonewolf:test:{index}"), "v")
+    })
+}
+
+fn relayed_declarations(stanza: &RoutedStanza<G>) -> usize {
+    let extent = stanza
+        .resolve()
+        .unwrap()
+        .written_extent_as(StanzaNamespace::Server, usize::MAX)
+        .unwrap();
+    extent.declarations + STREAM_HEADER_NAMESPACE_BINDINGS
+}
+
+fn reflect_crowded(
+    namespace: StanzaNamespace,
+    from: &str,
+    declarations: usize,
+) -> Vec<RoutedStanza<G>> {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(0, "heath@remote.example/laptop", "heath");
+    rig.join(0, BOB, "bob");
+    let message = stanza_scoped(
+        StanzaType::Message(MessageType::Groupchat),
+        namespace,
+        from,
+        ROOM,
+        Some("m1"),
+        None,
+        &[crowded(declarations)],
+    );
+    rig.run_stanzas(
+        0,
+        Some(request(from, None, RequestKind::Message)),
+        CommandKind::Groupchat {
+            real: from.into(),
+            message,
+        },
+    )
+}
+
+#[test]
+fn a_client_message_at_the_ingress_limit_reflects_within_the_limit_of_the_next_hop() {
+    let own = INGRESS_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS;
+    let reflected = reflect_crowded(StanzaNamespace::Client, ALICE, own);
+    assert_eq!(reflected.len(), 3);
+    for stanza in &reflected {
+        assert!(relayed_declarations(stanza) <= MAX_NAMESPACE_BINDINGS);
+    }
+}
+
+#[test]
+fn a_peer_message_at_the_peer_limit_still_reflects_to_every_occupant() {
+    let own = MAX_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS;
+    let reflected = reflect_crowded(StanzaNamespace::Server, "heath@remote.example/laptop", own);
+    assert_eq!(reflected.len(), 3);
+}
+
+#[test]
+fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    let remote = "heath@remote.example/laptop";
+    let own = MAX_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS;
+    let declarations: String = (0..own)
+        .map(|index| format!(" xmlns:p{index}=\"urn:t:{index}\""))
+        .collect();
+    let retained = format!(
+        "<retained xmlns=\"urn:lonewolf:muc:retained\" xml:lang=\"\" xml:space=\"default\"><crowd xmlns=\"urn:lonewolf:test:crowd\"{declarations}/></retained>"
+    );
+    let rendered = rig.run_stanzas(
+        0,
+        Some(request(
+            remote,
+            Some("heath"),
+            RequestKind::Presence { echo_muc: true },
+        )),
+        CommandKind::Join {
+            real: remote.into(),
+            nick: "heath".into(),
+            presence: retained.as_str().into(),
+        },
+    );
+    assert_eq!(rendered.len(), 4);
+}
+#[test]
+fn each_rendered_stanza_answers_in_full_for_its_own_arena() {
+    let mut rig = Rig::new();
+    rig.join(0, ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(0, BOB, "bob");
+    rig.join(0, CAROL, "carol");
+    let message = stanza(
+        StanzaType::Message(MessageType::Groupchat),
+        ALICE,
+        ROOM,
+        Some("m1"),
+        &[el("body", "jabber:client").text(&"x".repeat(5000))],
+    );
+    let reflected = rig.run_stanzas(
+        0,
+        Some(request(ALICE, None, RequestKind::Message)),
+        CommandKind::Groupchat {
+            real: ALICE.into(),
+            message,
+        },
+    );
+    assert_eq!(reflected.len(), 3);
+    for stanza in &reflected {
+        assert_eq!(stanza.retained_share(), stanza.retained_bytes());
     }
 }

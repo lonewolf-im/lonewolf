@@ -975,6 +975,68 @@ fn block_wake_is_handled_while_deliveries_keep_arriving() -> TestResult {
 }
 
 #[test]
+fn a_block_that_lands_before_a_budgeted_replay_still_wakes_the_session_after_it() -> TestResult {
+    use lonewolf_storage::roster::PendingPage;
+
+    use super::replay_budget::{NoPending, dense};
+
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let mut blocked = BlockedServiceFixture::new(false).await?;
+        let mut session = blocked
+            .session("desk", &["room@echo.localhost/nick"])
+            .await?;
+        let from = session.registration.full_jid();
+        blocked.block(&session, "echo.localhost").await?;
+
+        let mut arena = Arena::try_new(ArenaConfig::default())?;
+        let sender =
+            RosterJid::from(Jid::parse_in("alice@remote.example", &mut arena)?.resolve(&arena)?);
+        let mut page = PendingPage::new();
+        page.start_read();
+        for index in 0..4 {
+            let mut record = dense(&format!(
+                "<presence xmlns='jabber:client' from='alice@remote.example' to='bob@localhost' type='subscribe' id='pending{index}'>"
+            ));
+            record.extend_from_slice(b"</presence>");
+            page.push(sender.clone(), &record);
+        }
+        page.finish_read(true);
+        let handle = blocked.router.handle();
+        let written = session
+            .outbox
+            .write_pending_requests(page, "desk".into(), Arc::new(NoPending), handle)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(written, 4);
+        assert!(blocked.seen().is_empty());
+
+        let wakes = session.registration.block_wakes();
+        let mut wake = pin!(wakes.recv().fuse());
+        let event = next_event(
+            &session.registration,
+            &session.incoming,
+            wake.as_mut(),
+            true,
+        )
+        .await;
+        assert!(matches!(event, Event::Blocked(Ok(()))));
+        session
+            .withdraw_blocked_services()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            blocked.seen(),
+            [(from, "room@echo.localhost/nick".to_owned())]
+        );
+
+        drop(session);
+        blocked.fixture.work.drain().await;
+        blocked.router.shutdown().await?;
+        blocked.fixture.finish().await
+    }))?
+}
+
+#[test]
 fn a_retired_session_reports_its_retirement_cause_not_an_internal_error() -> TestResult {
     Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
         let mut blocked = BlockedServiceFixture::new(false).await?;

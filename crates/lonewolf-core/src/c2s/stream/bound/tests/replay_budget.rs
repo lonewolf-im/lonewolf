@@ -52,11 +52,11 @@ impl OutboxWriter<GlobalChunkAllocator> for HoldingWriter {
     }
 }
 
-struct NoPending;
+pub(super) struct NoPending;
 
 impl PresenceHandler<GlobalChunkAllocator, RedbStorage> for NoPending {}
 
-fn dense(prefix: &str) -> Vec<u8> {
+pub(super) fn dense(prefix: &str) -> Vec<u8> {
     format!(
         "{prefix}<x xmlns='urn:test:x'>{}</x>",
         "<a/>".repeat(25_000)

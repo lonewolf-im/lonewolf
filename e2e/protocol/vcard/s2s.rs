@@ -4,7 +4,7 @@ use crate::support::federation::FederatedPair;
 use crate::support::federation::workflow::{
     ACCOUNTS, iq_reply, stanza_error, traffic, workflow_options,
 };
-use crate::support::{PASSWORD, TestResult};
+use crate::support::{PASSWORD, TestResult, declarations};
 
 #[test]
 fn vcard_of_remote_account_is_public() -> TestResult {
@@ -96,11 +96,9 @@ fn vcard_stored_with_many_declarations_gets_a_resource_constraint_error_at_the_r
     let mut pair = FederatedPair::start(ad, bd, workflow_options())?;
     pair.a.create_account(an, PASSWORD)?;
     let bj = format!("{bn}@{bd}");
-    let declarations: String = (0..100)
-        .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
-        .collect();
     let stored = format!(
-        "<vCard xmlns='vcard-temp'{declarations} xml:lang='' xml:space='default'><FN>Stored name</FN></vCard>"
+        "<vCard xmlns='vcard-temp'{} xml:lang='' xml:space='default'><FN>Stored name</FN></vCard>",
+        declarations(100)
     );
     pair.reseed_b(|path| super::fixtures::seed(path, &[(&bj, stored.as_bytes())]))?;
     let mut a = pair.a.connect(an, PASSWORD, "desk")?;

@@ -4,7 +4,7 @@ use crate::support::clock::{Clock, with_clock};
 
 use crate::support::{ALTERNATE_PASSWORD, context};
 
-use crate::support::{BIND_NAMESPACE, C2sSuite, OPEN, TestResult};
+use crate::support::{BIND_NAMESPACE, C2sSuite, OPEN, TestResult, declarations};
 
 #[test]
 fn requested_resource_preserves_xml_special_characters() -> TestResult {
@@ -815,11 +815,9 @@ fn stanzas_with_too_many_namespace_declarations_close_with_a_policy_violation() 
     let suite = C2sSuite::start()?;
     suite.create_account("alice", ALTERNATE_PASSWORD)?;
     let mut client = suite.authenticated_client("alice", ALTERNATE_PASSWORD)?;
-    let declarations = (0..55)
-        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
-        .collect::<String>();
     client.send(&format!(
-        "<iq type='set' id='crowded'{declarations}><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><resource>desk</resource></bind></iq>"
+        "<iq type='set' id='crowded'{}><bind xmlns='urn:ietf:params:xml:ns:xmpp-bind'><resource>desk</resource></bind></iq>",
+        declarations(55)
     ))?;
     client.expect_stream_error("policy-violation")
 }

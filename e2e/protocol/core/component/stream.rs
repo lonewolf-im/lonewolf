@@ -4,7 +4,7 @@ use std::io::Cursor;
 
 use crate::support::component::{ComponentClient, NAMESPACE, completed_stanzas};
 use crate::support::xml::{Element, STREAM_NAMESPACE, XmlStream};
-use crate::support::{ALTERNATE_PASSWORD, C2sSuite, PASSWORD, TestResult, barrier};
+use crate::support::{ALTERNATE_PASSWORD, C2sSuite, PASSWORD, TestResult, barrier, declarations};
 
 const DOMAIN: &str = "muc.localhost";
 const SECRET: &str = "component-test-secret-0001";
@@ -648,10 +648,27 @@ fn shutdown_during_delivery_keeps_whole_stanzas_before_shutdown_error() -> TestR
     })
 }
 
-fn declarations(count: usize) -> String {
-    (0..count)
-        .map(|index| format!(" xmlns:p{index}='urn:test:{index}'"))
-        .collect()
+#[test]
+fn component_stanzas_at_the_namespace_limit_and_echoes_of_our_largest_output_are_accepted()
+-> TestResult {
+    let mut suite = C2sSuite::with_components(CONFIG)?;
+    let mut component = ComponentClient::authenticated(&suite, DOMAIN, SECRET)?;
+    for message in [
+        format!(
+            "<message type='error' from='room@muc.localhost' to='alice@localhost/desk'{}/>",
+            declarations(70)
+        ),
+        format!(
+            "<message type='error' from='room@muc.localhost' to='alice@localhost/desk' xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:component:accept'{}><x xmlns='http://jabber.org/protocol/muc#user'/></message>",
+            declarations(62)
+        ),
+    ] {
+        component.send(&message)?;
+        query(&mut component, "barrier")?;
+        assert_reply(&component.receive()?, "barrier")?;
+    }
+    component.close()?;
+    suite.stop()
 }
 
 #[test]
@@ -663,32 +680,4 @@ fn component_stanzas_over_the_namespace_limit_close_with_a_policy_violation() ->
         declarations(71)
     ))?;
     close_error(&mut component, "policy-violation")
-}
-
-#[test]
-fn component_stanzas_at_the_namespace_limit_are_accepted() -> TestResult {
-    let mut suite = C2sSuite::with_components(CONFIG)?;
-    let mut component = ComponentClient::authenticated(&suite, DOMAIN, SECRET)?;
-    component.send(&format!(
-        "<message type='error' from='room@muc.localhost' to='alice@localhost/desk'{}/>",
-        declarations(70)
-    ))?;
-    query(&mut component, "barrier")?;
-    assert_reply(&component.receive()?, "barrier")?;
-    component.close()?;
-    suite.stop()
-}
-
-#[test]
-fn a_component_may_add_a_namespaced_element_to_the_echo_of_our_largest_output() -> TestResult {
-    let mut suite = C2sSuite::with_components(CONFIG)?;
-    let mut component = ComponentClient::authenticated(&suite, DOMAIN, SECRET)?;
-    component.send(&format!(
-        "<message type='error' from='room@muc.localhost' to='alice@localhost/desk' xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:component:accept'{}><x xmlns='http://jabber.org/protocol/muc#user'/></message>",
-        declarations(62)
-    ))?;
-    query(&mut component, "barrier")?;
-    assert_reply(&component.receive()?, "barrier")?;
-    component.close()?;
-    suite.stop()
 }

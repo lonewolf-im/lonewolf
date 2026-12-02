@@ -22,7 +22,7 @@ mod storage;
 pub(crate) mod xml;
 
 pub use element::{AttributeRef, Element, ElementBuilder, ElementRef, NodeRef};
-pub use error::{StanzaErrorText, error_element_in};
+pub use error::{StanzaErrorText, error_element_in, error_element_with_type_in};
 pub use incoming::{RejectedStanza, StanzaRejection};
 pub use routed::{CopyError, RoutedStanza};
 
@@ -144,6 +144,25 @@ impl StanzaErrorCondition {
             Self::ResourceConstraint => "resource-constraint",
             Self::ServiceUnavailable => "service-unavailable",
         }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "bad-request" => Self::BadRequest,
+            "conflict" => Self::Conflict,
+            "forbidden" => Self::Forbidden,
+            "internal-server-error" => Self::InternalServerError,
+            "item-not-found" => Self::ItemNotFound,
+            "jid-malformed" => Self::JidMalformed,
+            "not-acceptable" => Self::NotAcceptable,
+            "not-allowed" => Self::NotAllowed,
+            "policy-violation" => Self::PolicyViolation,
+            "remote-server-not-found" => Self::RemoteServerNotFound,
+            "remote-server-timeout" => Self::RemoteServerTimeout,
+            "resource-constraint" => Self::ResourceConstraint,
+            "service-unavailable" => Self::ServiceUnavailable,
+            _ => return None,
+        })
     }
 
     pub const fn error_type(self) -> &'static str {

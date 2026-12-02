@@ -221,6 +221,97 @@ fn reply_admission_failures_do_not_fail_completed_ingress() -> TestResult {
     })
 }
 
+#[test]
+fn iq_answers_refused_for_their_declarations_are_replaced_by_a_payload_free_error() -> TestResult {
+    compio::runtime::Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(Extensions::default(), &[])?;
+        let router = &fixture.context.router;
+        let declarations: String = (0..61)
+            .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
+            .collect();
+        let defined = |condition: &str| {
+            format!(
+                "<error type='modify'><{condition} xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'>detail</text><app xmlns='urn:test:app'/></error>"
+            )
+        };
+        for (kind, tail, expected, class) in [
+            ("result", String::new(), "resource-constraint", "cancel"),
+            ("error", defined("bad-request"), "bad-request", "modify"),
+            ("error", defined("service-unavailable"), "service-unavailable", "cancel"),
+            ("error", defined("recipient-unavailable"), "resource-constraint", "cancel"),
+            ("error", "<error type='cancel'/>".to_owned(), "resource-constraint", "cancel"),
+        ] {
+            let answer = parsed(&format!(
+                "<iq type='{kind}' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{declarations}><query xmlns='urn:test'/>{tail}</iq>"
+            ))
+            .await?;
+            let _ = router.route_remote(answer);
+            let condition = StanzaErrorCondition::from_name(expected).ok_or("condition")?;
+            let refusal = error_reply(
+                &fixture,
+                "bob@example.com/phone",
+                "answer",
+                expected,
+                default_text(condition),
+            )?;
+            let view = refusal.resolve()?;
+            assert!(view.child("query", "urn:test")?.is_none());
+            let error = view.child("error", "jabber:client")?.ok_or("error")?;
+            assert_eq!(error.attribute("type", "")?, Some(class), "{expected}");
+            assert!(error.child("app", "urn:test:app")?.is_none());
+            assert_eq!(error.children()?.count(), 2);
+        }
+        for xml in [
+            format!("<message type='chat' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{declarations}><body>text</body></message>"),
+            format!("<presence from='bob@example.com/phone' to='alice@remote.test/desk'{declarations}/>"),
+            format!("<iq type='get' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{declarations}><query xmlns='urn:test'/></iq>"),
+        ] {
+            let _ = router.route_remote(parsed(&xml).await?);
+            assert_eq!(fixture.remote.occupancy(), (0, 0));
+        }
+        let accepted: String = (0..40)
+            .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
+            .collect();
+        let _ = router.route_remote(
+            parsed(&format!(
+                "<iq type='result' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{accepted}><query xmlns='urn:test'/></iq>"
+            ))
+            .await?,
+        );
+        let delivered = fixture.remote.receive()?.ok_or("missing answer")?;
+        assert!(delivered.resolve()?.child("query", "urn:test")?.is_some());
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn iq_answers_from_local_sessions_that_the_next_hop_refuses_are_replaced_by_an_error() -> TestResult
+{
+    compio::runtime::Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(Extensions::default(), &[])?;
+        let declarations: String = (0..61)
+            .map(|index| format!(" xmlns:p{index}='urn:p:{index}'"))
+            .collect();
+        let answer = parsed(&format!(
+            "<iq type='result' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{declarations}><query xmlns='urn:test'/></iq>"
+        ))
+        .await?;
+        fixture
+            .context
+            .router
+            .route_remote_or_bounce(answer)
+            .map_err(|error| format!("{error:?}"))?;
+        error_reply(
+            &fixture,
+            "bob@example.com/phone",
+            "answer",
+            "resource-constraint",
+            default_text(StanzaErrorCondition::ResourceConstraint),
+        )?;
+        fixture.finish().await
+    })
+}
+
 #[derive(Debug, PartialEq)]
 enum Step {
     Policy,

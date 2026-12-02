@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::{ChunkAllocator, HandleError};
+use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::StreamEvent;
-use lonewolf_xmpp::stanza::{CopyError, NodeRef, RoutedStanza, STREAM_NAMESPACE, StanzaNamespace};
+use lonewolf_xmpp::stanza::{
+    CopyError, IqType, NodeRef, RoutedStanza, STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza,
+    StanzaErrorCondition, StanzaNamespace, StanzaRef, StanzaType, error_element_in,
+    error_element_with_type_in,
+};
 use lonewolf_xmpp::stream::{STREAM_ERROR_NAMESPACE, StreamError, StreamErrorCondition};
 
 pub(crate) mod limiter;
@@ -101,6 +105,73 @@ pub(crate) fn charged_extent<A: ChunkAllocator>(
         extent.len.max(retained_charge(stanza).min(limit))
     };
     Some((len, extent.declarations))
+}
+
+fn defined_condition(answer: &StanzaRef<'_, impl ArenaRead>) -> Option<StanzaErrorCondition> {
+    let error = answer.child("error", answer.namespace().as_str()).ok()??;
+    error.children().ok()?.find_map(|child| {
+        let NodeRef::Element(child) = child.ok()? else {
+            return None;
+        };
+        (child.namespace() == STANZA_ERROR_NAMESPACE)
+            .then(|| StanzaErrorCondition::from_name(child.name()))
+            .flatten()
+    })
+}
+
+/// Builds the payload-free error that takes the place of an IQ answer that cannot be sent.
+///
+/// An error answer keeps its defined condition and that condition's usual type. Any other answer
+/// gets `resource-constraint` with type `cancel`, since the same answer would be refused again.
+/// Returns nothing for any other stanza or when the answer lacks an ID or addresses.
+pub(crate) fn refusal_of_answer<A: ChunkAllocator + Clone>(
+    answer: &RoutedStanza<A>,
+) -> Option<RoutedStanza<A>> {
+    let view = answer.resolve().ok()?;
+    let kept = match view.stanza_type() {
+        StanzaType::Iq(IqType::Result) => None,
+        StanzaType::Iq(IqType::Error) => defined_condition(&view),
+        _ => return None,
+    };
+    let id = view.id().ok()??;
+    let mut arena = Arena::try_new_in(Default::default(), answer.allocator().clone()).ok()?;
+    let from = view.from().ok()??.clone_in(&mut arena).ok()?;
+    let to = view.to().ok()??.clone_in(&mut arena).ok()?;
+    let error = match kept {
+        Some(condition) => error_element_in(
+            view.namespace(),
+            condition,
+            None,
+            condition.default_text(),
+            &mut arena,
+        ),
+        None => {
+            let condition = StanzaErrorCondition::ResourceConstraint;
+            error_element_with_type_in(
+                view.namespace(),
+                condition,
+                "cancel",
+                None,
+                condition.default_text(),
+                &mut arena,
+            )
+        }
+    }
+    .ok()?;
+    let refusal = Stanza::builder_in(StanzaType::Iq(IqType::Error), view.namespace(), &mut arena)
+        .id(Some(id))
+        .ok()?
+        .lang(view.lang().ok()?)
+        .ok()?
+        .from(Some(from))
+        .ok()?
+        .to(Some(to))
+        .ok()?
+        .child(error)
+        .ok()?
+        .build()
+        .ok()?;
+    Some(RoutedStanza::from_parts(refusal, arena))
 }
 
 pub(crate) fn version_components(version: &str) -> Option<(&str, &str)> {

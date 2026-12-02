@@ -7,7 +7,7 @@ use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, OPEN, PASSWORD, TestResult, barrier};
 
 #[path = "../support/vcard.rs"]
-mod fixtures;
+pub(crate) mod fixtures;
 
 const VCARD: &str = "vcard-temp";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";

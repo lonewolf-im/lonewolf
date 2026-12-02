@@ -96,6 +96,10 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
     pub fn resolve(&self) -> Result<StanzaRef<'_, SharedArena<A>>, HandleError> {
         self.stanza.resolve(&self.arena)
     }
+
+    pub fn allocator(&self) -> &A {
+        self.arena.allocator()
+    }
 }
 
 impl<A: ChunkAllocator> RoutedStanza<A> {

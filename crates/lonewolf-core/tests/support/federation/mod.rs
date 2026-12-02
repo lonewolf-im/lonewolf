@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, atomic::AtomicBool};
 use std::thread;
@@ -197,6 +197,18 @@ impl FederatedPair {
             pair.dns.a(&target, Ipv4Addr::LOCALHOST);
         }
         Ok(pair)
+    }
+
+    pub fn reseed_b(&mut self, setup: impl FnOnce(&Path) -> TestResult) -> TestResult {
+        self.b.stop()?;
+        setup(self.b.fixture_path())?;
+        self.b.restart()?;
+        let target = format!("b.{}", self.b.domain);
+        self.dns.srv(
+            &self.b.domain,
+            &[(0, 0, self.b.s2s_addresses()?[0].port(), &target)],
+        );
+        Ok(())
     }
 
     pub fn direct_tls(&mut self) -> TestResult {

@@ -66,6 +66,25 @@ pub fn error_element_in<A: ChunkAllocator>(
     text: StanzaErrorText,
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
+    error_element_with_type_in(
+        namespace,
+        condition,
+        condition.error_type(),
+        application,
+        text,
+        arena,
+    )
+}
+
+/// Builds the error element like [`error_element_in`] with an explicit error `type` attribute.
+pub fn error_element_with_type_in<A: ChunkAllocator>(
+    namespace: StanzaNamespace,
+    condition: StanzaErrorCondition,
+    error_type: &str,
+    application: Option<ApplicationCondition>,
+    text: StanzaErrorText,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
     let defined =
         Element::builder_in(condition.as_str(), STANZA_ERROR_NAMESPACE, arena)?.build()?;
     let mut buffer = std::io::Cursor::new([0u8; 512]);
@@ -100,7 +119,7 @@ pub fn error_element_in<A: ChunkAllocator>(
         })
         .transpose()?;
     let mut error = Element::builder_in("error", namespace.as_str(), arena)?
-        .attribute("type", "", condition.error_type())?
+        .attribute("type", "", error_type)?
         .child(defined)?
         .child(text)?;
     if let Some(application) = application {

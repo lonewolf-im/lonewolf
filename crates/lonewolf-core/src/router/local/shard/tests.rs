@@ -529,6 +529,7 @@ fn closing_selected_bare_recipient_rechecks_eligibility_without_retrying_a_sibli
                             presence: None,
                             unavailable: None,
                             directed: Vec::new(),
+                            blocked: Default::default(),
                             retired,
                         },
                     );
@@ -576,6 +577,7 @@ fn headline_prefers_success_then_busy_and_keeps_closed_sessions() -> Result<(), 
                     presence: None,
                     unavailable: None,
                     directed: Vec::new(),
+                    blocked: Default::default(),
                     retired,
                 },
             );
@@ -2032,6 +2034,7 @@ fn retirement_session(
                 presence: unavailable.clone(),
                 unavailable,
                 directed: Vec::new(),
+                blocked: Default::default(),
                 retired,
             },
         );

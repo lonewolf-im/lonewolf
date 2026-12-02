@@ -43,7 +43,7 @@ use crate::stages::service::{ServicePresenceGate, ServicePresenceGates};
 pub(crate) use local::ResourceMatch;
 
 mod blocking_presence;
-pub(crate) use blocking_presence::BlockedServices;
+pub(crate) use blocking_presence::unavailable_stanza;
 pub(crate) mod iq_requests;
 pub(crate) mod local;
 pub(crate) mod metrics;
@@ -215,7 +215,9 @@ mod detached_tests {
 pub(crate) use local::Registration;
 use local::SessionLiveness;
 use local::{LocalRouter, LocalRouterHandle};
-pub(crate) use local::{Mailbox, MailboxEntry, SessionHandle, StoredRelease, release_deferred};
+pub(crate) use local::{
+    Mailbox, MailboxEntry, SessionHandle, StoredRelease, Wake, release_deferred,
+};
 pub(crate) use lonewolf_xmpp::stanza::RoutedStanza;
 
 pub(crate) struct Router<A: ChunkAllocator> {

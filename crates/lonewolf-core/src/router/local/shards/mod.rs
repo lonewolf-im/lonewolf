@@ -395,13 +395,13 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         .await
     }
 
-    pub(in crate::router) async fn take_live_directed(
+    pub(in crate::router) async fn withdraw_directed_by_block(
         &self,
         owner: &AccountKey,
         matches: impl Fn(&str) -> bool,
-    ) -> Result<Vec<(Box<str>, DirectedRecipient)>, RouterError> {
+    ) -> Result<(), RouterError> {
         self.with_shard(self.shard_index(owner.as_str()), |shard| {
-            shard.take_live_directed(owner, matches)
+            shard.withdraw_directed_by_block(owner, matches)
         })
         .await
     }

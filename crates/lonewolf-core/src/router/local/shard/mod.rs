@@ -78,11 +78,20 @@ pub(crate) struct PresenceSource<'a, A: ChunkAllocator> {
     pub(crate) access: PresenceAccess,
 }
 
-fn take_directed(grants: &mut Vec<DirectedRecipient>, token: u64) -> DirectedWithdrawal {
+fn take_directed<A: ChunkAllocator>(session: &mut Session<A>, token: u64) -> DirectedWithdrawal {
+    let mut recipients = mem::take(&mut session.directed);
+    recipients.append(&mut session.blocked.grants);
     DirectedWithdrawal {
         source_token: token,
-        recipients: mem::take(grants),
+        recipients,
     }
+}
+
+/// Grants a block removed from a session before the session withdrew them from their services.
+#[derive(Default)]
+pub(super) struct BlockWithdrawals {
+    grants: Vec<DirectedRecipient>,
+    pub(super) wake: Option<Sender<()>>,
 }
 
 struct RetiredPresence<A: ChunkAllocator> {
@@ -115,6 +124,7 @@ pub(super) struct Session<A: ChunkAllocator> {
     presence: Option<RoutedStanza<A>>,
     unavailable: Option<RoutedStanza<A>>,
     directed: Vec<DirectedRecipient>,
+    blocked: BlockWithdrawals,
     retired: oneshot::Sender<Retired<A>>,
 }
 
@@ -252,7 +262,7 @@ impl<A: ChunkAllocator> Shard<A> {
                     }
                 }
             }
-            let directed = take_directed(&mut session.directed, token);
+            let directed = take_directed(&mut session, token);
             let current = session.unavailable.as_ref().and(session.presence);
             if let Some(pending) = RetiredPresence::pending(resource, current, &directed) {
                 retiring.push((token, pending));
@@ -385,7 +395,7 @@ impl<A: ChunkAllocator> Shard<A> {
                 .ok_or(RouterError::NotFound)?;
             let source = sessions.get_mut(resource).ok_or(RouterError::NotFound)?;
             directed = if priority.is_none() {
-                take_directed(&mut source.directed, token)
+                take_directed(source, token)
             } else {
                 DirectedWithdrawal {
                     source_token: token,
@@ -446,7 +456,7 @@ impl<A: ChunkAllocator> Shard<A> {
         source.priority = None;
         let presence = source.presence.take();
         let unavailable = source.unavailable.take();
-        let directed = take_directed(&mut source.directed, token);
+        let directed = take_directed(source, token);
         if let Some(stanza) = unavailable.as_ref() {
             let mut failed = Vec::new();
             for (recipient_resource, recipient) in sessions.iter() {
@@ -519,6 +529,9 @@ impl<A: ChunkAllocator> Shard<A> {
         }
         if recipient.bare() == account.as_str() {
             return Ok(());
+        }
+        if available {
+            source.blocked.grants.retain(|grant| *grant != recipient);
         }
         let known = source.directed.iter().position(|grant| *grant == recipient);
         match (available, known) {
@@ -681,6 +694,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             },
         };
         let (retired, retired_reply) = oneshot::channel();
+        let (wake, blocked) = async_channel::bounded(1);
         let alive = Arc::new(AtomicBool::new(true));
         let mailbox = outbound.downgrade();
         sessions.insert(
@@ -695,6 +709,10 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                 presence: None,
                 unavailable: None,
                 directed: Vec::new(),
+                blocked: BlockWithdrawals {
+                    wake: Some(wake),
+                    ..BlockWithdrawals::default()
+                },
                 retired,
             },
         );
@@ -707,6 +725,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             links: mem::ManuallyDrop::new(Links {
                 retired: retired_reply.shared(),
                 inbound,
+                blocked,
                 mailbox,
                 shard,
                 router,
@@ -1312,27 +1331,70 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             .collect()
     }
 
-    pub(super) fn take_live_directed(
+    pub(super) fn withdraw_directed_by_block(
         &mut self,
         owner: &AccountKey,
         matches: impl Fn(&str) -> bool,
-    ) -> Vec<(Box<str>, DirectedRecipient)> {
-        let mut taken = Vec::new();
-        for (resource, session) in self
+    ) {
+        for session in self
             .accounts
             .get_mut(owner.as_str())
             .into_iter()
-            .flat_map(HashMap::iter_mut)
-            .filter(|(_, session)| session.alive.load(Ordering::Acquire))
+            .flat_map(HashMap::values_mut)
+            .filter(|session| session.alive.load(Ordering::Acquire))
         {
-            taken.extend(
+            let before = session.blocked.grants.len();
+            session.blocked.grants.extend(
                 session
                     .directed
-                    .extract_if(.., |recipient| matches(recipient.as_str()))
-                    .map(|recipient| (resource.clone(), recipient)),
+                    .extract_if(.., |grant| matches(grant.as_str())),
             );
+            if session.blocked.grants.len() > before
+                && let Some(wake) = &session.blocked.wake
+            {
+                let _ = wake.try_send(());
+            }
         }
-        taken
+    }
+
+    pub(super) fn blocked_withdrawals(
+        &self,
+        account: &AccountKey,
+        resource: &str,
+        token: u64,
+    ) -> Result<Vec<DirectedRecipient>, RouterError> {
+        let session = self.live_session(account, resource, token)?;
+        Ok(session.blocked.grants.clone())
+    }
+
+    pub(super) fn acknowledge_blocked_withdrawal(
+        &mut self,
+        account: &AccountKey,
+        resource: &str,
+        token: u64,
+        recipient: &DirectedRecipient,
+    ) {
+        if let Some(session) = self
+            .accounts
+            .get_mut(account.as_str())
+            .and_then(|sessions| sessions.get_mut(resource))
+            .filter(|session| session.token == token)
+        {
+            session.blocked.grants.retain(|grant| grant != recipient);
+        }
+    }
+
+    fn live_session(
+        &self,
+        account: &AccountKey,
+        resource: &str,
+        token: u64,
+    ) -> Result<&Session<A>, RouterError> {
+        self.accounts
+            .get(account.as_str())
+            .and_then(|sessions| sessions.get(resource))
+            .filter(|session| session.token == token && session.alive.load(Ordering::Acquire))
+            .ok_or(RouterError::NotFound)
     }
 
     pub(super) fn deliver_blocking_presence(

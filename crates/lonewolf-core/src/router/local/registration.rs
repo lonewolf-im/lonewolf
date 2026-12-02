@@ -4,12 +4,14 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::future::Future;
 use std::mem;
+use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_channel::{Receiver, TrySendError, WeakSender};
 use futures_channel::oneshot;
 use futures_util::future::Shared;
+use futures_util::future::{Either, select};
 use lonewolf_extension::delivery::{SessionId, SessionTag, TagChange};
 use lonewolf_extension::message::MessageHandler;
 use lonewolf_storage::RedbStorage;
@@ -64,6 +66,7 @@ pub(crate) struct Registration<A: ChunkAllocator> {
 pub(super) struct Links<A: ChunkAllocator> {
     pub(super) retired: Retirement<A>,
     pub(super) inbound: Receiver<MailboxEntry<A>>,
+    pub(super) blocked: Receiver<()>,
     pub(super) mailbox: WeakSender<MailboxEntry<A>>,
     pub(super) shard: usize,
     pub(super) router: LocalRouterHandle<A>,
@@ -125,6 +128,29 @@ impl<A: ChunkAllocator> Registration<A> {
 
     pub(crate) async fn recv(&self) -> Option<MailboxEntry<A>> {
         self.links.inbound.recv().await.ok()
+    }
+
+    /// Resolves when a delivery arrives or a block hands this session grants to withdraw.
+    pub(crate) async fn wake(&self) -> Wake<A> {
+        let delivery = pin!(self.recv());
+        let blocked = pin!(async {
+            if self.links.blocked.recv().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        });
+        match select(delivery, blocked).await {
+            Either::Left((delivery, _)) => Wake::Delivery(delivery),
+            Either::Right(_) => Wake::Blocked,
+        }
+    }
+
+    pub(crate) fn has_blocked_withdrawals(&self) -> bool {
+        !self.links.blocked.is_empty()
+    }
+
+    /// Call before reading the grants, so a block that lands afterwards wakes the session again.
+    pub(crate) fn clear_blocked_wake(&self) {
+        let _ = self.links.blocked.try_recv();
     }
 
     pub(crate) fn mailbox(&self) -> Mailbox<A> {
@@ -203,6 +229,11 @@ impl<A: ChunkAllocator> MailboxEntry<A> {
             release: None,
         }
     }
+}
+
+pub(crate) enum Wake<A: ChunkAllocator> {
+    Delivery(Option<MailboxEntry<A>>),
+    Blocked,
 }
 
 pub(crate) struct Mailbox<A: ChunkAllocator>(Receiver<MailboxEntry<A>>);
@@ -365,6 +396,36 @@ impl<A: ChunkAllocator> SessionHandle<A> {
         available: bool,
     ) -> Result<(), RouterError> {
         self.record_directed_presence(DirectedRecipient::new(to), available)
+            .await
+    }
+
+    pub(crate) async fn blocked_withdrawals(&self) -> Result<Vec<DirectedRecipient>, RouterError>
+    where
+        A: Clone,
+    {
+        self.router
+            .with_shard(self.shard, |shard| {
+                shard.blocked_withdrawals(&self.account, &self.resource, self.token)
+            })
+            .await?
+    }
+
+    pub(crate) async fn acknowledge_blocked_withdrawal(
+        &self,
+        recipient: &DirectedRecipient,
+    ) -> Result<(), RouterError>
+    where
+        A: Clone,
+    {
+        self.router
+            .with_shard(self.shard, |shard| {
+                shard.acknowledge_blocked_withdrawal(
+                    &self.account,
+                    &self.resource,
+                    self.token,
+                    recipient,
+                );
+            })
             .await
     }
 

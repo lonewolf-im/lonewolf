@@ -68,10 +68,10 @@ use crate::delivery::{
     storage_failure,
 };
 use crate::order::Ticket;
-use crate::router::local::SessionLiveness;
+use crate::router::local::{DirectedRecipient, SessionLiveness};
 use crate::router::{
     Destination, MailboxEntry, Registration, ResourceMatch, RoutedStanza, RouterError,
-    RouterHandle, ServiceRoute, SessionHandle,
+    RouterHandle, ServiceRoute, SessionHandle, Wake, unavailable_stanza,
 };
 
 use crate::stages::ingress::Origin;
@@ -368,7 +368,7 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
         let mut prefer_outbound = true;
         loop {
             let selected = {
-                let receive = pin!(self.registration.recv());
+                let receive = pin!(self.registration.wake());
                 let incoming = pin!(self.incoming.recv());
                 if prefer_outbound {
                     match select(receive, incoming).await {
@@ -384,7 +384,7 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
             };
             prefer_outbound = !prefer_outbound;
             match selected {
-                Either::Right(Some(delivery)) => {
+                Either::Right(Wake::Delivery(Some(delivery))) => {
                     if let Err(outcome) = self
                         .outbox
                         .drain_mailbox(&self.registration, delivery)
@@ -393,7 +393,14 @@ impl<A: ChunkAllocator + Clone> BoundSession<'_, A, LinkWriter<A>> {
                         break outcome;
                     }
                 }
-                Either::Right(None) | Either::Left(Err(_)) => break CloseOutcome::InternalError,
+                Either::Right(Wake::Blocked) => {
+                    if let Err(outcome) = self.withdraw_blocked_services().await {
+                        break outcome;
+                    }
+                }
+                Either::Right(Wake::Delivery(None)) | Either::Left(Err(_)) => {
+                    break CloseOutcome::InternalError;
+                }
                 Either::Left(Ok(Incoming::Stanza(parsed))) => {
                     let handled = self.handle_stanza(parsed).await;
                     let flushed = self.outbox.flush().await;
@@ -711,6 +718,9 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
         route: ServiceRoute<A>,
         liveness: SessionLiveness,
     ) -> Result<(), CloseOutcome> {
+        if self.registration.has_blocked_withdrawals() {
+            self.withdraw_blocked_services().await?;
+        }
         let account = self.registration.account();
         let policy_account = policy::Selection::Explicit
             .configured(&self.router, account.domain())
@@ -770,6 +780,46 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
             } => self.reply_rejection_with_text(&stanza, condition, None, text),
             ServiceOutcome::Handled => Ok(()),
         }
+    }
+
+    async fn withdraw_blocked_services(&mut self) -> Result<(), CloseOutcome> {
+        self.registration.clear_blocked_wake();
+        let session = self.registration.handle();
+        let grants = session
+            .blocked_withdrawals()
+            .await
+            .map_err(|_| CloseOutcome::InternalError)?;
+        if grants.is_empty() {
+            return Ok(());
+        }
+        let Some((lease, completion)) = self
+            .presence
+            .start_service(
+                &self.registration.full_jid(),
+                &self.router,
+                &self.registration,
+                &mut self.outbox,
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        let work = BlockedServiceWork {
+            session,
+            resource: self.registration.resource().into(),
+            router: self.router.clone(),
+            storage: self.storage.clone(),
+            allocator: self.allocator.clone(),
+            work: self.work.clone(),
+            lease,
+            completion,
+        };
+        let pending = Pending::spawn(self.work.start(), work.run(grants));
+        self.outbox
+            .drain_until(&self.registration, pin!(pending.finished()))
+            .await?
+            .ok_or(CloseOutcome::InternalError)?
+            .map_err(|_| CloseOutcome::InternalError)
     }
 
     fn admit_iq(
@@ -2312,6 +2362,68 @@ impl<A: ChunkAllocator + Clone> DirectedServiceWork<A> {
         drop(self.lease);
         let _ = self.completion.send(());
         result
+    }
+}
+
+struct BlockedServiceWork<A: ChunkAllocator> {
+    session: SessionHandle<A>,
+    resource: Box<str>,
+    router: RouterHandle<A>,
+    storage: RedbStorage,
+    allocator: A,
+    work: WorkHandle,
+    lease: Arc<ServicePresenceLease>,
+    completion: oneshot::Sender<()>,
+}
+
+impl<A: ChunkAllocator + Clone + 'static> BlockedServiceWork<A> {
+    /// Leaves a grant in place when its withdrawal fails, so the session end retries it.
+    async fn run(self, grants: Vec<DirectedRecipient>) -> Result<(), RouterError> {
+        let stage = Stage {
+            router: &self.router,
+            storage: &self.storage,
+            allocator: &self.allocator,
+            work: &self.work,
+        };
+        let account = self.session.account();
+        let mut first_failure = Ok(());
+        for grant in &grants {
+            if !self.session.liveness().is_alive() {
+                break;
+            }
+            let withdrawn = async {
+                let bare = grant
+                    .as_str()
+                    .split_once('/')
+                    .map_or(grant.as_str(), |(bare, _)| bare);
+                let domain = bare.split_once('@').map_or(bare, |(_, domain)| domain);
+                let Some(route) = self.router.service(domain) else {
+                    return Ok(());
+                };
+                let stanza = unavailable_stanza(
+                    self.allocator.clone(),
+                    (
+                        Some(account.username()),
+                        account.domain(),
+                        Some(&self.resource),
+                    ),
+                    grant.as_str(),
+                )?;
+                service::dispatch(&stage, route, stanza)
+                    .await
+                    .map_err(|_| RouterError::Unavailable)?;
+                self.session.acknowledge_blocked_withdrawal(grant).await
+            }
+            .await;
+            if let Err(error) = withdrawn
+                && first_failure.is_ok()
+            {
+                first_failure = Err(error);
+            }
+        }
+        drop(self.lease);
+        let _ = self.completion.send(());
+        first_failure
     }
 }
 

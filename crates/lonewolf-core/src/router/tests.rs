@@ -3295,3 +3295,106 @@ fn account_resources_reports_live_resources_and_rejects_remote_accounts() -> Tes
         Ok(())
     })
 }
+
+async fn service_grant(
+    source: &Registration<GlobalChunkAllocator>,
+    to: &str,
+    available: bool,
+) -> TestResult {
+    let mut arena = Arena::try_new(Default::default())?;
+    let to = Jid::parse_in(to, &mut arena)?.resolve(&arena)?;
+    source
+        .handle()
+        .record_service_presence(to, available)
+        .await?;
+    Ok(())
+}
+
+async fn blocked_grants(
+    source: &Registration<GlobalChunkAllocator>,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(source
+        .handle()
+        .blocked_withdrawals()
+        .await?
+        .iter()
+        .map(|grant| grant.as_str().to_owned())
+        .collect())
+}
+
+#[test]
+fn block_withdrawals_move_matching_grants_to_the_session_and_survive_until_acknowledged()
+-> TestResult {
+    run_test(async {
+        let router = setup()?.with_services(BTreeMap::from([(
+            "echo.localhost".into(),
+            ServiceRoute::extension(Arc::from("echo.localhost"), Arc::new(TestService)),
+        )]));
+        let handle = router.handle();
+        let alice = account("alice@localhost")?;
+        let limit = NonZeroUsize::new(2).ok_or("zero limit")?;
+        let desk = handle.register(&alice, Some("desk"), limit).await?;
+        let phone = handle.register(&alice, Some("phone"), limit).await?;
+        service_grant(&desk, "room@echo.localhost/a", true).await?;
+        service_grant(&desk, "other@echo.localhost/b", true).await?;
+        service_grant(&phone, "room@echo.localhost/c", true).await?;
+        directed_grant(&desk, "bob@localhost/desk", true).await?;
+        assert!(!desk.has_blocked_withdrawals());
+
+        handle
+            .local
+            .withdraw_directed_by_block(&alice, |address| address.starts_with("room@"))
+            .await?;
+        assert!(desk.has_blocked_withdrawals());
+        assert!(phone.has_blocked_withdrawals());
+        assert!(matches!(desk.wake().await, super::Wake::Blocked));
+        desk.clear_blocked_wake();
+        assert!(!desk.has_blocked_withdrawals());
+        assert_eq!(blocked_grants(&desk).await?, ["room@echo.localhost/a"]);
+        assert_eq!(blocked_grants(&phone).await?, ["room@echo.localhost/c"]);
+        assert!(!has_grant(&handle, &alice, "desk", "room@echo.localhost/a").await?);
+        assert!(has_grant(&handle, &alice, "desk", "other@echo.localhost/b").await?);
+        assert!(has_grant(&handle, &alice, "desk", "bob@localhost/desk").await?);
+
+        service_grant(&desk, "room@echo.localhost/a", true).await?;
+        assert!(blocked_grants(&desk).await?.is_empty());
+
+        handle
+            .local
+            .withdraw_directed_by_block(&alice, |address| address.starts_with("room@"))
+            .await?;
+        let pending = desk.handle().blocked_withdrawals().await?;
+        assert_eq!(pending.len(), 1);
+        desk.handle()
+            .acknowledge_blocked_withdrawal(&pending[0])
+            .await?;
+        assert!(blocked_grants(&desk).await?.is_empty());
+
+        service_grant(&desk, "room@echo.localhost/d", true).await?;
+        handle
+            .local
+            .withdraw_directed_by_block(&alice, |address| address.starts_with("room@"))
+            .await?;
+        let mut owed: Vec<_> = desk
+            .handle()
+            .end_presence()
+            .await?
+            .directed
+            .recipients
+            .iter()
+            .map(|grant| grant.as_str().to_owned())
+            .collect();
+        owed.sort();
+        assert_eq!(
+            owed,
+            [
+                "bob@localhost/desk",
+                "other@echo.localhost/b",
+                "room@echo.localhost/d"
+            ]
+        );
+        drop((desk, phone));
+        router.shutdown().await?;
+        Ok(())
+    })
+}

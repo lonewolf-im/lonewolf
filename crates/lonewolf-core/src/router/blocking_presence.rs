@@ -17,7 +17,6 @@ use super::local::{DirectedRecipient, SessionLiveness};
 use super::{DeliveryScope, Destination, RoutedStanza, RouterError, RouterHandle};
 use crate::order::PendingDirectedGrant;
 use crate::stages::policy::{self, Check};
-use crate::stages::{Stage, service};
 
 pub(super) struct BlockingPresenceSource<A: ChunkAllocator> {
     pub(super) resource: Box<str>,
@@ -42,11 +41,6 @@ impl<A: ChunkAllocator> BlockingPresenceSource<A> {
             .as_ref()
             .filter(|_| kind == PresenceType::Available)
     }
-}
-
-pub(crate) struct BlockedServices {
-    owner: AccountKey,
-    grants: Vec<(Box<str>, DirectedRecipient)>,
 }
 
 struct Rules<'a> {
@@ -226,69 +220,25 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         Ok(())
     }
 
-    pub(crate) async fn take_blocked_services(
+    /// Hands each live session of the owner the extension-service grants the block covers.
+    /// The session withdraws them in its own order, so this never waits for a handler.
+    pub(crate) async fn withdraw_blocked_services(
         &self,
         change: &BlockingPresenceChange,
-    ) -> Result<Option<BlockedServices>, RouterError> {
+    ) -> Result<(), RouterError> {
         if change.delta().inserted.is_empty() || self.services.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let rules = Rules::new(change.delta());
-        let grants = self
-            .local
-            .take_live_directed(change.owner(), |address| {
+        self.local
+            .withdraw_directed_by_block(change.owner(), |address| {
                 let bare = bare_address(address);
                 let domain = bare.split_once('@').map_or(bare, |(_, domain)| domain);
                 self.service(domain)
                     .is_some_and(|route| route.component.is_none())
                     && rules.transition_at(address, bare, domain) == Some(PresenceType::Unavailable)
             })
-            .await?;
-        Ok((!grants.is_empty()).then(|| BlockedServices {
-            owner: change.owner().clone(),
-            grants,
-        }))
-    }
-
-    /// Reports the first failure after attempting every grant.
-    pub(crate) async fn withdraw_from_blocked_services(
-        &self,
-        stage: &Stage<'_, A>,
-        blocked: &BlockedServices,
-    ) -> Result<(), RouterError> {
-        let mut first_failure = Ok(());
-        for (resource, recipient) in &blocked.grants {
-            if let Err(error) = self
-                .withdraw_from_service(stage, &blocked.owner, resource, recipient.as_str())
-                .await
-                && first_failure.is_ok()
-            {
-                first_failure = Err(error);
-            }
-        }
-        first_failure
-    }
-
-    async fn withdraw_from_service(
-        &self,
-        stage: &Stage<'_, A>,
-        owner: &AccountKey,
-        resource: &str,
-        recipient: &str,
-    ) -> Result<(), RouterError> {
-        let bare = bare_address(recipient);
-        let route = self
-            .service(bare.split_once('@').map_or(bare, |(_, domain)| domain))
-            .ok_or(RouterError::InvalidTarget)?;
-        let stanza = unavailable_stanza(
-            self.local.allocator(),
-            (Some(owner.username()), owner.domain(), Some(resource)),
-            recipient,
-        )?;
-        service::dispatch(stage, route, stanza)
             .await
-            .map(|_| ())
-            .map_err(|_| RouterError::Unavailable)
     }
 
     pub(crate) async fn route_blocking_presence(
@@ -561,7 +511,7 @@ impl<A: ChunkAllocator + Clone> Transition<'_, A> {
     }
 }
 
-fn unavailable_stanza<A: ChunkAllocator>(
+pub(crate) fn unavailable_stanza<A: ChunkAllocator>(
     allocator: A,
     (localpart, domain, resource): (Option<&str>, &str, Option<&str>),
     to: &str,

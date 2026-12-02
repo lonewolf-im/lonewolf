@@ -39,6 +39,7 @@ struct TestService {
     events: PlMutex<Vec<PresenceType>>,
     subscriptions: PlMutex<Vec<RoutedStanza<GlobalChunkAllocator>>>,
     withdrawn: PlMutex<Vec<RosterJid>>,
+    unavailable: PlMutex<Vec<RoutedStanza<GlobalChunkAllocator>>>,
     joined: AtomicBool,
     offline: bool,
 }
@@ -105,6 +106,7 @@ impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for TestService {
                     && let Some(target) = view.to()?
                 {
                     self.withdrawn.lock().push(RosterJid::from(target));
+                    self.unavailable.lock().push(stanza.clone());
                 }
                 self.events.lock().push(kind);
                 self.joined
@@ -322,6 +324,93 @@ fn session_end_reaches_a_blocked_service() -> TestResult {
             fixture.finish().await?;
         }
         Ok(())
+    })
+}
+
+fn with_blocking(mut fixture: Fixture) -> TestResult<Fixture> {
+    let mut catalog = Extensions::default();
+    catalog.register(Arc::new(Roster::default()))?;
+    catalog.register(Arc::new(Blocking))?;
+    fixture.router = fixture.router.with_extensions(BTreeMap::from([(
+        "localhost".into(),
+        catalog.enable_host("localhost", ["roster", "blocking"])?,
+    )]));
+    Ok(fixture)
+}
+
+async fn block_in_storage(fixture: &Fixture, session: &TestSession<'_>, rule: &str) -> TestResult {
+    let mut arena = Arena::try_new(Default::default())?;
+    let target = Jid::parse_in(rule, &mut arena)?;
+    let mut write = fixture.storage.begin_write().await?;
+    write
+        .change_blocklist(
+            session.registration.account(),
+            BlockChange::Block(&[RosterJid::from(target.resolve(&arena)?)]),
+        )
+        .await?;
+    write.commit().await?;
+    Ok(())
+}
+
+#[test]
+fn policy_refused_extension_service_gets_a_bare_unavailable() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let service = Arc::new(TestService::default());
+        let mut fixture = with_blocking(fixture(service.clone()).await?)?;
+        let mut client = session(&fixture).await?;
+        handle(&mut client, "<presence to='room@echo.localhost/blocked'/>").await?;
+        handle(&mut client, "<presence to='room@echo.localhost/allowed'/>").await?;
+        block_in_storage(&fixture, &client, "room@echo.localhost/blocked").await?;
+        handle(
+            &mut client,
+            "<presence type='unavailable'><status>bye</status></presence>",
+        )
+        .await?;
+        client.end().await.map_err(|error| format!("{error:?}"))?;
+
+        let mut children = BTreeMap::new();
+        for stanza in service.unavailable.lock().iter() {
+            let view = stanza.resolve()?;
+            assert_eq!(view.from()?.ok_or("sender")?.as_str(), "bob@localhost/desk");
+            let to = view.to()?.ok_or("recipient")?.as_str().to_owned();
+            children.insert(to, view.children()?.count());
+        }
+        assert_eq!(
+            children,
+            BTreeMap::from([
+                ("room@echo.localhost/allowed".to_owned(), 1),
+                ("room@echo.localhost/blocked".to_owned(), 0),
+            ])
+        );
+        drop(client);
+        fixture.work.drain().await;
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn blocked_component_never_receives_the_clients_unavailable() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let service = Arc::new(TestService::default());
+        let (fixture, mut link) = component_fixture(service.clone()).await?;
+        let mut fixture = with_blocking(fixture)?;
+        let mut client = session(&fixture).await?;
+        handle(&mut client, "<presence/>").await?;
+        assert_component_presence(&mut link, PresenceType::Available)?;
+        handle(&mut client, "<presence to='bot@echo.localhost'/>").await?;
+        block_in_storage(&fixture, &client, COMPONENT_CONTACT).await?;
+        handle(
+            &mut client,
+            "<presence type='unavailable'><status>bye</status></presence>",
+        )
+        .await?;
+        client.end().await.map_err(|error| format!("{error:?}"))?;
+        assert_eq!(*service.events.lock(), [PresenceType::Available]);
+        assert!(service.unavailable.lock().is_empty());
+        assert!(link.try_next().is_none());
+        drop((client, link));
+        fixture.work.drain().await;
+        fixture.finish().await
     })
 }
 

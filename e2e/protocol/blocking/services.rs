@@ -3,7 +3,7 @@
 use super::addressed::checked_error;
 use super::mutations::{assert_result, send_change};
 use crate::core::services::{joined, wait_for_count};
-use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
+use crate::support::{C2sSuite, Client, PASSWORD, Signal, TestResult};
 
 const BLOCK_SERVICE: &str = "<item jid='echo.localhost'/>";
 
@@ -83,6 +83,27 @@ fn blocked_service_still_refuses_available_presence_messages_and_iqs() -> TestRe
     }
     assert_eq!(joined(&mut bob)?, 0);
     alice.close()?;
+    bob.close()?;
+    suite.stop()
+}
+
+#[test]
+fn block_withdraws_a_join_that_was_still_in_flight() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'blocking', 'test-service-delayed-available'")?;
+    suite.create_account("alice", PASSWORD)?;
+    suite.create_account("bob", PASSWORD)?;
+    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
+    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    desk.send("<presence to='room@echo.localhost/a'/>")?;
+    suite.wait_for_signal(Signal::ServicePresenceWaiting, 1)?;
+    change(&mut phone, "block", BLOCK_SERVICE)?;
+    bob.send("<iq type='get' to='echo.localhost' id='release'><release xmlns='urn:lonewolf:test:service'/></iq>")?;
+    bob.expect_xml("<iq xmlns='jabber:client' type='result' id='release' from='echo.localhost' to='bob@localhost/phone'/>")?;
+    wait_for_count(&mut bob, 0)?;
+    desk.close()?;
+    assert_eq!(joined(&mut bob)?, 0);
+    phone.close()?;
     bob.close()?;
     suite.stop()
 }

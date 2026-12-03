@@ -195,3 +195,39 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
     )?;
     Ok(())
 }
+
+#[test]
+fn max_message_bytes_outside_its_range_fails_startup_naming_the_host() -> TestResult {
+    let valid: toml::Table = toml::from_str("")?;
+    for setting in ["max_message_bytes = 1023", "max_message_bytes = 65537"] {
+        let table: toml::Table = toml::from_str(setting)?;
+        let hosts = [
+            HostOptions {
+                domain: "valid.example",
+                options: Some(&valid),
+            },
+            HostOptions {
+                domain: "invalid.example",
+                options: Some(&table),
+            },
+        ];
+        let error = Muc::<GlobalChunkAllocator>::from_hosts(&hosts)
+            .err()
+            .ok_or("out-of-range max_message_bytes accepted")?;
+        assert_eq!(error.domain, "invalid.example", "{setting}");
+        assert_eq!(
+            error.reason, "max_message_bytes must be between 1024 and 65536",
+            "{setting}"
+        );
+    }
+    for setting in ["max_message_bytes = 1024", "max_message_bytes = 65536"] {
+        let table: toml::Table = toml::from_str(setting)?;
+        let hosts = [HostOptions {
+            domain: "limits.example",
+            options: Some(&table),
+        }];
+        Muc::<GlobalChunkAllocator>::from_hosts(&hosts)
+            .map_err(|error| format!("{setting}: {}", error.reason))?;
+    }
+    Ok(())
+}

@@ -10,7 +10,7 @@ use lonewolf_xmpp::stanza::{MessageType, StanzaNamespace, StanzaType};
 use super::*;
 use crate::muc::Limits;
 use crate::muc::room::{Command, CommandKind, InfoTarget, OwnerRequest, Room, VisitNumbers};
-use crate::muc::tests::support::{El, Out, drain, el, stanza, stanza_scoped};
+use crate::muc::tests::support::{Out, crowded, drain, el, stanza, stanza_scoped};
 use crate::service::tests::RecordingFanOut;
 use crate::tests::declarations;
 
@@ -970,12 +970,6 @@ fn claims_are_stripped_from_a_server_namespace_message_too() {
             )
         );
     }
-}
-
-fn crowded(declarations: usize) -> El {
-    (0..declarations).fold(el("crowd", "urn:lonewolf:test:crowd"), |element, index| {
-        element.attr_in("a", &format!("urn:lonewolf:test:{index}"), "v")
-    })
 }
 
 fn relayed_declarations(stanza: &RoutedStanza<G>) -> usize {

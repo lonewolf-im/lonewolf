@@ -601,7 +601,7 @@ fn live_release_waiting_for_a_writer_cannot_delete_a_recreated_accounts_message(
             })
             .await?;
         let fresh = lifecycle.push_offline_message(owner, 1, MESSAGE).await?;
-        assert_eq!(fresh.get(), 1);
+        assert_eq!(fresh.get(), 2);
         lifecycle.commit().await?;
         (&mut outbox
             .messages
@@ -940,8 +940,7 @@ fn valid_message_allocation_failure_keeps_the_stored_copy() -> TestResult {
 }
 
 #[test]
-fn acknowledgement_waiting_for_a_writer_cannot_delete_a_recreated_accounts_sequence_one()
--> TestResult {
+fn acknowledgement_waiting_for_a_writer_cannot_delete_a_recreated_accounts_message() -> TestResult {
     Runtime::new()?.block_on(async {
         let fixture = Fixture::new(&[MESSAGE]).await?;
         let owner = fixture.registration.account();
@@ -968,10 +967,80 @@ fn acknowledgement_waiting_for_a_writer_cannot_delete_a_recreated_accounts_seque
             })
             .await?;
         let fresh = lifecycle.push_offline_message(owner, 1, MESSAGE).await?;
-        assert_eq!(fresh.get(), 1);
+        assert_eq!(fresh.get(), 2);
         lifecycle.commit().await?;
         pending.await.map_err(|error| format!("{error:?}"))?;
         assert_eq!(fixture.count().await?, 1);
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn unretired_session_neither_removes_nor_replays_a_recreated_accounts_messages() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[MESSAGE, MESSAGE]).await?;
+        let owner = fixture.registration.account();
+        let through = fixture.backlog().await?.through;
+        let mut lifecycle = fixture.storage.begin_write().await?;
+        lifecycle.delete_account(owner).await?;
+        lifecycle.clear_offline_messages(owner).await?;
+        lifecycle.commit().await?;
+        let mut lifecycle = fixture.storage.begin_write().await?;
+        lifecycle
+            .create_account(NewAccount {
+                key: owner.clone(),
+                credentials: credentials(),
+            })
+            .await?;
+        let fresh = lifecycle.push_offline_message(owner, 1, MESSAGE).await?;
+        lifecycle.commit().await?;
+        assert!(fresh > through);
+        let liveness = fixture.registration.liveness();
+        assert!(liveness.is_alive());
+
+        let handler = Offline::new(Default::default());
+        let stale: Vec<_> = (1..=through.get()).map(OfflineSequence::new).collect();
+        let snapshot = fixture.storage.begin_read().await?;
+        let page = <Offline as MessageHandler<GlobalChunkAllocator, RedbStorage>>::backlog_page(
+            &handler,
+            owner,
+            &snapshot,
+            OfflineSequence::new(0),
+            through,
+            OfflinePage::new(),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        assert!(page.is_empty());
+        for sequence in &stale {
+            assert!(
+                !<Offline as MessageHandler<GlobalChunkAllocator, RedbStorage>>::replay_contains(
+                    &handler, owner, *sequence, &snapshot,
+                )
+                .await
+                .map_err(|error| format!("{error:?}"))?
+            );
+        }
+        drop(snapshot);
+        acknowledge_messages::<GlobalChunkAllocator>(
+            &fixture.storage,
+            owner,
+            &liveness,
+            &handler,
+            &RefCell::new(stale),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        acknowledge_backlog::<GlobalChunkAllocator>(
+            &fixture.storage,
+            owner,
+            &liveness,
+            &handler,
+            &Cell::new(through),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(stored_sequences(&fixture).await?, [fresh.get()]);
         fixture.finish().await
     })
 }
@@ -3265,7 +3334,7 @@ fn retired_session_stops_offline_replay_before_the_next_page() -> TestResult {
                     credentials: credentials(),
                 })
                 .await?;
-            for expected in 1..=3 {
+            for expected in 6..=8 {
                 let sequence = transaction
                     .push_offline_message(
                         account,
@@ -3284,7 +3353,7 @@ fn retired_session_stops_offline_replay_before_the_next_page() -> TestResult {
         replay.map_err(|error| format!("{error:?}"))?;
         assert_written_pages(&outbox.writer, &[0, 1]);
         drop(outbox);
-        assert_eq!(stored_sequences(&fixture).await?, [1, 2, 3]);
+        assert_eq!(stored_sequences(&fixture).await?, [6, 7, 8]);
         fixture.finish().await
     })
 }

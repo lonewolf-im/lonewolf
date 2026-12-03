@@ -212,7 +212,7 @@ macro_rules! storage_contract_tests {
             offline::offline_pages_read_their_transaction_snapshot,
             offline::removing_offline_messages_through_preserves_later_messages_and_the_counter,
             offline::removing_one_offline_message_preserves_other_messages_and_the_counter,
-            offline::clearing_offline_messages_during_deletion_resets_a_recreated_accounts_counter,
+            offline::clearing_offline_messages_during_deletion_continues_a_recreated_accounts_sequence,
             offline::offline_operations_isolate_accounts_with_shared_prefixes,
             offline::offline_push_for_an_absent_or_deleted_account_writes_nothing,
             offline::offline_removals_and_clear_succeed_without_messages,

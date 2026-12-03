@@ -3,7 +3,7 @@
 use ::redb::{ReadableDatabase, ReadableTable};
 use futures_executor::block_on;
 
-use super::redb::{MESSAGES, SEQUENCES};
+use super::redb::{DELETED_SEQUENCE_FLOOR, MESSAGES, SEQUENCES};
 use super::{OfflineError, OfflineReads, OfflineSequence, OfflineWrites, StoredMessage};
 use crate::account::AccountWrites;
 use crate::redb::tests::storage;
@@ -142,6 +142,65 @@ fn offline_messages_and_empty_queue_counters_survive_reopening() -> TestResult {
         );
         Ok::<_, Box<dyn std::error::Error>>(())
     })
+}
+
+#[test]
+fn deletion_removes_the_owner_counter_and_raises_only_the_shared_floor() -> TestResult {
+    let storage = storage()?;
+    let alice = key("alice@example.com")?;
+    let bob = key("bob@example.com")?;
+    let carol = key("carol@example.com")?;
+    let dave = key("dave@example.com")?;
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        for owner in ["alice@example.com", "bob@example.com", "dave@example.com"] {
+            writer.create_account(new_account(owner, 10)?).await?;
+        }
+        for _ in 0..3 {
+            writer
+                .push_offline_message(&alice, 100, b"<message/>")
+                .await?;
+        }
+        for owner in [&bob, &dave] {
+            writer
+                .push_offline_message(owner, 100, b"<message/>")
+                .await?;
+        }
+        writer.commit().await?;
+        for owner in [&alice, &bob] {
+            let mut writer = storage.begin_write().await?;
+            writer.delete_account(owner).await?;
+            writer.clear_offline_messages(owner).await?;
+            writer.commit().await?;
+        }
+        Ok::<_, Box<dyn std::error::Error>>(())
+    })?;
+    {
+        let reader = storage.as_ref().begin_read()?;
+        let sequences = reader.open_table(SEQUENCES)?;
+        assert!(sequences.get(alice.as_str())?.is_none());
+        assert!(sequences.get(bob.as_str())?.is_none());
+        assert_eq!(
+            reader
+                .open_table(DELETED_SEQUENCE_FLOOR)?
+                .get(())?
+                .ok_or("missing floor")?
+                .value(),
+            3
+        );
+    }
+    let account = new_account("carol@example.com", 10)?;
+    block_on(write(&storage, async |tx| tx.create_account(account).await))?;
+    for (owner, expected) in [(&carol, 4), (&dave, 2)] {
+        assert_eq!(
+            block_on(write(&storage, async |tx| tx
+                .push_offline_message(owner, 100, b"<message/>")
+                .await))?
+            .get(),
+            expected
+        );
+    }
+    Ok(())
 }
 
 #[test]

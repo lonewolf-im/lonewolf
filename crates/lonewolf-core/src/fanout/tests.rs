@@ -4366,3 +4366,76 @@ fn a_lane_stanza_buffered_behind_a_parked_head_keeps_only_its_compacted_copy() -
         Ok(())
     })
 }
+
+#[test]
+fn a_lane_iq_reply_to_a_bare_or_domain_jid_is_routed() -> TestResult {
+    run(async {
+        let directory = tempfile::tempdir()?;
+        let hosts = federating_hosts(directory.path())?;
+        let remote = RemoteFixture::with_hosts_and_pair(
+            AdmissionState::Link,
+            NonZeroUsize::new(4).ok_or("zero capacity")?,
+            hosts.clone(),
+            ("room.example.com".into(), "remote.test".into()),
+        )?;
+        let mut setup = Setup::new(1);
+        setup.hosts = Some(hosts);
+        setup.remote = Some(remote.remote());
+        setup.services = vec![("room.example.com".into(), None)];
+        let mut fixture = Fixture::assemble(setup)?;
+        let bob = fixture.register("bob@example.com", "desk").await?;
+        let from = "room@room.example.com";
+        let stanzas = vec![
+            (
+                parsed(&format!(
+                    "<iq type='result' id='bare' from='{from}' to='alice@remote.test'/>"
+                ))
+                .await?,
+                1,
+            ),
+            (
+                parsed(&format!(
+                    "<iq type='error' id='domain' from='{from}' to='remote.test'><error type='cancel'><item-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>"
+                ))
+                .await?,
+                2,
+            ),
+            (
+                parsed(&format!(
+                    "<iq type='get' id='request' from='{from}' to='alice@remote.test'><ping xmlns='urn:xmpp:ping'/></iq>"
+                ))
+                .await?,
+                3,
+            ),
+            (
+                parsed(&format!(
+                    "<presence id='presence' from='{from}' to='bob@example.com'/>"
+                ))
+                .await?,
+                4,
+            ),
+        ];
+        fixture
+            .handle
+            .fan_out("room.example.com")
+            .ok_or("fan out")?
+            .submit_unmetered(LANE_0, Box::new(items(stanzas).await));
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        let mut received = Vec::new();
+        while let Some(stanza) = remote.receive()? {
+            received.push(stanza.resolve()?.id()?.ok_or("missing id")?.to_owned());
+        }
+        assert_eq!(received, ["bare", "domain"]);
+        assert_eq!(delivered(&bob)?, Vec::<String>::new());
+        assert_eq!(fixture.reports(), []);
+        fixture.sample("lonewolf_router_service_stanzas_failed_total 2")?;
+        for cause in ["overflow", "gone", "unroutable"] {
+            fixture.sample(&format!(
+                "lonewolf_router_service_undeliverable_total{{cause=\"{cause}\"}} 0"
+            ))?;
+        }
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}

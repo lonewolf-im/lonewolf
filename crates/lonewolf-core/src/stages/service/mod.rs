@@ -309,18 +309,22 @@ pub(crate) async fn route_from_service<A: ChunkAllocator + Clone + 'static>(
     domain: &str,
     stanza: RoutedStanza<A>,
 ) -> LaneDelivery<A> {
-    let in_domain = stanza
-        .resolve()
-        .and_then(|view| view.from())
-        .is_ok_and(|from| sender_in_domain(from, domain));
-    if !in_domain {
+    let Ok(view) = stanza.resolve() else {
+        return LaneDelivery::Done(ServiceDelivery::Failed);
+    };
+    if !view.from().is_ok_and(|from| sender_in_domain(from, domain)) {
         return LaneDelivery::Done(ServiceDelivery::Failed);
     }
-    let full_recipient = stanza
-        .resolve()
-        .and_then(|view| view.to())
-        .is_ok_and(|to| to.is_some_and(|to| to.is_full()));
-    if !full_recipient {
+    let reply = matches!(
+        view.stanza_type(),
+        StanzaType::Iq(IqType::Result | IqType::Error)
+    );
+    let addressed = view
+        .to()
+        .ok()
+        .flatten()
+        .is_some_and(|to| reply || to.is_full());
+    if !addressed {
         tracing::debug!(service_domain = %domain, outcome = "bare_recipient", "service stanza rejected");
         return LaneDelivery::Done(ServiceDelivery::Failed);
     }

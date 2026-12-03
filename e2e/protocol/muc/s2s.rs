@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
+use crate::support::federation::peer::{self, RawS2sListener, RawS2sPeer};
 use crate::support::federation::single::{self, SingleServer};
 use crate::support::federation::workflow::{ACCOUNTS, iq_reply, stanza_error, workflow_options};
 use crate::support::federation::{FederatedPair, PairOptions};
@@ -476,4 +479,101 @@ fn authenticated_stream_cannot_carry_stanzas_to_an_uncovered_conference_domain()
 
     alice.close()?;
     fixture.stop()
+}
+
+#[test]
+fn room_discovery_from_a_remote_domain_or_bare_jid_is_answered() -> TestResult {
+    const SERVER: &str = "jabber:server";
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let room = "room@conference.a.test";
+    let absent = "none@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='create1'>{INSTANT}</iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='create1' from='{room}' to='{ALICE}'/>"
+    ))?;
+
+    let directory = tempfile::tempdir()?;
+    let identity = pair.ca.server(directory.path(), "charlie", &["c.test"])?;
+    let listener = RawS2sListener::bind()?;
+    pair.dns
+        .srv("c.test", &[(0, 0, listener.address()?.port(), "c.c.test")]);
+    pair.dns.a("c.c.test", Ipv4Addr::LOCALHOST);
+    let mut peer = RawS2sPeer::connect(pair.a.s2s_addresses()?[0], "c.test", SERVICE)?;
+    peer.expect_starttls_features()?;
+    let mut peer = peer.start_tls(peer::client_config(&pair.ca, Arc::clone(&identity))?)?;
+    peer.expect_external_offered()?;
+    peer.auth_external(Some("c.test"))?;
+    peer.expect_sasl_success()?;
+    let mut peer = peer.restart("c.test", SERVICE)?;
+    for (id, from, to) in [
+        ("domain", "c.test", room),
+        ("bare", "charlie@c.test", room),
+        ("absent", "c.test", absent),
+    ] {
+        peer.send(&format!(
+            "<iq xmlns='{SERVER}' type='get' id='{id}' from='{from}' to='{to}'><query xmlns='{DISCO_INFO}'/></iq>"
+        ))?;
+    }
+    let mut replies = listener.accept(
+        "c.test",
+        SERVICE,
+        peer::server_config(&pair.ca, identity, SERVICE)?,
+        true,
+    )?;
+    let mut answered = BTreeMap::new();
+    for _ in 0..3 {
+        let reply = replies.receive()?;
+        reply.assert_name(SERVER, "iq");
+        let id = reply
+            .attribute("id")
+            .ok_or("reply without an id")?
+            .to_owned();
+        answered.insert(id, reply);
+    }
+    assert_eq!(
+        answered.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["absent", "bare", "domain"]
+    );
+    for (id, queried, requester) in [
+        ("domain", room, "c.test"),
+        ("bare", room, "charlie@c.test"),
+        ("absent", absent, "c.test"),
+    ] {
+        let reply = &answered[id];
+        assert_eq!(reply.attribute("from"), Some(queried), "{reply:?}");
+        assert_eq!(reply.attribute("to"), Some(requester), "{reply:?}");
+        if id == "absent" {
+            assert_eq!(reply.attribute("type"), Some("error"), "{reply:?}");
+            reply
+                .child(SERVER, "error")?
+                .child(STANZAS, "item-not-found")?;
+        } else {
+            assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
+            reply
+                .child(DISCO_INFO, "query")?
+                .child(DISCO_INFO, "identity")?;
+        }
+    }
+    pair.a
+        .wait_for_metric("lonewolf_router_service_stanzas_failed_total 0")?;
+
+    peer.close()?;
+    replies.close()?;
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
 }

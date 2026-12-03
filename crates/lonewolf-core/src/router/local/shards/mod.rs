@@ -19,8 +19,8 @@ use lonewolf_xmpp::stanza::{PresenceType, StanzaRef, StanzaType};
 use parking_lot::Mutex as PlMutex;
 
 use super::registration::{
-    MailboxEntry, Registration, ResourceMatch, SessionHandle, SessionLiveness, StoredRelease,
-    release_deferred, validate_resource,
+    Delivery, MailboxEntry, Registration, ResourceMatch, SessionHandle, SessionLiveness,
+    StoredRelease, release_deferred, validate_resource,
 };
 #[cfg(test)]
 use super::shard::DirectedRecipient;
@@ -319,28 +319,34 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
     pub(crate) async fn deliver_presence(
         &self,
         stanza: RoutedStanza<A>,
+        delivery: Delivery,
     ) -> Result<(), RouterError> {
         let shard = {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.bare_target_shard(&view)?
         };
         let stanza = compact(stanza);
-        self.with_shard(shard, |shard| shard.deliver_presence(stanza, None))
-            .await?
+        self.with_shard(shard, |shard| {
+            shard.deliver_presence(stanza, None, delivery)
+        })
+        .await?
     }
 
     pub(crate) async fn deliver_presence_guarded(
         &self,
         stanza: RoutedStanza<A>,
         source: SessionLiveness,
+        delivery: Delivery,
     ) -> Result<(), RouterError> {
         let shard = {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.bare_target_shard(&view)?
         };
         let stanza = compact(stanza);
-        self.with_shard(shard, |shard| shard.deliver_presence(stanza, Some(&source)))
-            .await?
+        self.with_shard(shard, |shard| {
+            shard.deliver_presence(stanza, Some(&source), delivery)
+        })
+        .await?
     }
 
     pub(crate) async fn deliver_presence_error(
@@ -356,7 +362,9 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         };
         let stanza = compact(stanza);
         self.with_shard(shard, |shard| {
-            shard.deliver_presence_where(stanza, |session| session.priority.is_some())
+            shard.deliver_presence_where(stanza, Delivery::BestEffort, |session| {
+                session.priority.is_some()
+            })
         })
         .await?
     }

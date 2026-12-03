@@ -515,7 +515,11 @@ impl<A: ChunkAllocator + Clone + 'static> Delivery<A> for RouterDelivery<A> {
 
     fn to_available<'a>(&'a self, stanza: RoutedStanza<A>) -> DeliveryFuture<'a> {
         Box::pin(async move {
-            match self.router.route_presence(stanza).await {
+            match self
+                .router
+                .route_presence(stanza, crate::router::Delivery::BestEffort)
+                .await
+            {
                 Ok(()) | Err(RouterError::NotFound | RouterError::Busy) => Ok(()),
                 Err(_) => Err(DeliveryError),
             }

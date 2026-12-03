@@ -11,6 +11,7 @@ use super::ingress::{
     Origin,
     checks::{self, Snapshot},
     message::{self, MessageDisposition},
+    presence::classify_peer_presence,
 };
 use super::{Stage, StageFailure};
 use crate::delivery::WorkHandle;
@@ -165,7 +166,15 @@ impl<A: ChunkAllocator + Clone + 'static> ServiceOutbound<A> for Outbound<'_, A>
                         } else if destination == Destination::Resource {
                             self.router.route_full(stanza).await
                         } else {
-                            self.router.route_presence(stanza).await
+                            let delivery = classify_peer_presence(
+                                self.router,
+                                self.storage,
+                                &view,
+                                kind,
+                                destination,
+                            )
+                            .await;
+                            self.router.route_presence(stanza, delivery).await
                         };
                         match delivered {
                             Ok(()) | Err(RouterError::NotFound | RouterError::Busy) => Ok(()),

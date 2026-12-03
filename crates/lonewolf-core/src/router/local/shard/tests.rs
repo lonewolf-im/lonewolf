@@ -418,7 +418,9 @@ fn invalid_target_forms_fail_without_touching_a_shard() -> Result<(), Box<dyn Er
                 Some(Err(RouterError::InvalidTarget))
             );
             assert_eq!(
-                router.deliver_presence(routed(&xml).await?).now_or_never(),
+                router
+                    .deliver_presence(routed(&xml).await?, Delivery::Required)
+                    .now_or_never(),
                 Some(Err(RouterError::InvalidTarget))
             );
             assert_eq!(
@@ -1900,7 +1902,7 @@ fn retiring_push_families_distinguish_full_and_closed_mailboxes() -> Result<(), 
                     retirement_session(&mut shard, &account, "root", 1, Some(unavailable.clone()));
                 let (inbound, retirement) =
                     retirement_session(&mut shard, &account, "recipient", 2, None);
-                let stanza = routed("<presence to='alice@localhost'/>").await?;
+                let stanza = routed("<presence to='alice@localhost' type='unavailable'/>").await?;
                 if full {
                     shard.accounts[account.as_str()]["recipient"]
                         .outbound
@@ -1917,7 +1919,7 @@ fn retiring_push_families_distinguish_full_and_closed_mailboxes() -> Result<(), 
                     }
                     "cascade" => shard.cleanup(&account, "root", 1),
                     "selected" => assert_eq!(
-                        shard.deliver_presence_where(stanza, |session| session.token == 2),
+                        shard.deliver_presence_where(stanza, Delivery::Required, |session| session.token == 2),
                         Err(if full {
                             RouterError::Busy
                         } else {
@@ -1960,14 +1962,16 @@ fn cascade_mailbox_failures_keep_independent_causes() -> Result<(), Box<dyn Erro
                 retirement_session(&mut shard, &account, "root", 1, Some(unavailable));
             let (sibling_inbound, sibling_retirement) =
                 retirement_session(&mut shard, &account, "sibling", 2, None);
-            let stanza = routed("<presence to='alice@localhost'/>").await?;
+            let stanza = routed("<presence to='alice@localhost' type='unavailable'/>").await?;
             if overflow_root {
                 shard.accounts[account.as_str()]["root"]
                     .outbound
                     .try_send(MailboxEntry::new(stanza.clone()))?;
                 sibling_inbound.close();
                 assert_eq!(
-                    shard.deliver_presence_where(stanza, |session| session.token == 1),
+                    shard.deliver_presence_where(stanza, Delivery::Required, |session| session
+                        .token
+                        == 1),
                     Err(RouterError::Busy)
                 );
             } else {
@@ -2087,12 +2091,12 @@ fn last_mailbox_overflow_records_unavailable_until_account_deletion() -> Result<
             routed("<presence from='alice@localhost/desk' type='unavailable'/>").await?;
         let (_inbound, retirement) =
             retirement_session(&mut shard, &account, "desk", 1, Some(unavailable));
-        let stanza = routed("<presence to='alice@localhost'/>").await?;
+        let stanza = routed("<presence to='alice@localhost' type='unavailable'/>").await?;
         shard.accounts[account.as_str()]["desk"]
             .outbound
             .try_send(MailboxEntry::new(stanza.clone()))?;
         assert_eq!(
-            shard.deliver_presence_where(stanza, |_| true),
+            shard.deliver_presence_where(stanza, Delivery::Required, |_| true),
             Err(RouterError::Busy)
         );
         assert_eq!(retirement.await?.cause, RetireCause::MailboxOverflow);

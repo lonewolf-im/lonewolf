@@ -17,7 +17,7 @@ use crate::delivery::{
 use crate::router::{Destination, RoutedStanza, RouterError};
 use crate::stages::ingress::{
     checks::{Snapshot, check_from},
-    presence::authorize_probe,
+    presence::{authorize_probe, classify_peer_presence},
 };
 
 pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
@@ -93,7 +93,10 @@ pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
     let result = if destination == Destination::Resource {
         context.router.route_full(routed).await
     } else {
-        context.router.route_presence(routed).await
+        let delivery =
+            classify_peer_presence(&context.router, &context.storage, &view, kind, destination)
+                .await;
+        context.router.route_presence(routed, delivery).await
     };
     match result {
         Ok(()) | Err(RouterError::NotFound | RouterError::Busy) => Ok(()),

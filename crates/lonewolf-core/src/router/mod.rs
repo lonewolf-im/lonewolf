@@ -118,10 +118,10 @@ mod detached_tests {
 
 pub(crate) use local::Registration;
 use local::SessionLiveness;
-use local::{LocalRouter, LocalRouterHandle};
 pub(crate) use local::{
-    Mailbox, MailboxCharge, MailboxEntry, SessionHandle, StoredRelease, release_deferred,
+    Delivery, Mailbox, MailboxCharge, MailboxEntry, SessionHandle, StoredRelease, release_deferred,
 };
+use local::{LocalRouter, LocalRouterHandle};
 pub(crate) use lonewolf_xmpp::stanza::RoutedStanza;
 
 pub(crate) struct Router<A: ChunkAllocator> {
@@ -645,7 +645,11 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         }
     }
 
-    pub(crate) async fn route_presence(&self, stanza: RoutedStanza<A>) -> Result<(), RouterError> {
+    pub(crate) async fn route_presence(
+        &self,
+        stanza: RoutedStanza<A>,
+        delivery: Delivery,
+    ) -> Result<(), RouterError> {
         let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
         if !matches!(view.stanza_type(), StanzaType::Presence(_)) {
             return Err(RouterError::InvalidTarget);
@@ -660,7 +664,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         if to.localpart().is_none() || to.resourcepart().is_some() {
             return Err(RouterError::InvalidTarget);
         }
-        self.local.deliver_presence(stanza).await
+        self.local.deliver_presence(stanza, delivery).await
     }
 
     pub(crate) async fn route_presence_error(
@@ -727,7 +731,11 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
                     return Err(RouterError::Stopped);
                 }
             } else {
-                match self.local.deliver_presence(stanza).await {
+                match self
+                    .local
+                    .deliver_presence(stanza, Delivery::Required)
+                    .await
+                {
                     Ok(()) | Err(RouterError::NotFound | RouterError::Busy) => {}
                     Err(error) => return Err(error),
                 }
@@ -841,7 +849,11 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
                 }
                 continue;
             }
-            match self.local.deliver_presence(stanza).await {
+            match self
+                .local
+                .deliver_presence(stanza, Delivery::Required)
+                .await
+            {
                 Ok(()) | Err(RouterError::NotFound | RouterError::Busy) => {}
                 Err(error) => return Err(error),
             }
@@ -889,7 +901,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
                 }
                 continue;
             }
-            match self.route_presence(stanza).await {
+            match self.route_presence(stanza, Delivery::Required).await {
                 Ok(()) | Err(RouterError::NotFound | RouterError::Busy) => {}
                 Err(error) => return Err(error),
             }
@@ -902,7 +914,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         &self,
         stanza: RoutedStanza<A>,
     ) -> Result<(), RouterError> {
-        let full = {
+        let (full, delivery) = {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             if !matches!(view.stanza_type(), StanzaType::Presence(_)) {
                 return Err(RouterError::InvalidTarget);
@@ -911,9 +923,18 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
                 .to()
                 .map_err(|_| RouterError::InvalidTarget)?
                 .ok_or(RouterError::InvalidTarget)?;
+            let own = view
+                .from()
+                .map_err(|_| RouterError::InvalidTarget)?
+                .is_some_and(|from| from.bare() == to.bare());
+            let delivery = if own {
+                Delivery::Required
+            } else {
+                Delivery::BestEffort
+            };
             match self.destination(to) {
-                Destination::Resource => true,
-                Destination::Account => false,
+                Destination::Resource => (true, delivery),
+                Destination::Account => (false, delivery),
                 Destination::Remote if self.federation_enabled() => {
                     return match self.route_remote_or_bounce(stanza) {
                         Err(RouterError::Stopped) => Err(RouterError::Stopped),
@@ -931,7 +952,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         let delivered = if full {
             self.local.deliver_full(stanza).await
         } else {
-            self.local.deliver_presence(stanza).await
+            self.local.deliver_presence(stanza, delivery).await
         };
         match delivered {
             Ok(()) | Err(RouterError::NotFound | RouterError::Busy) => Ok(()),

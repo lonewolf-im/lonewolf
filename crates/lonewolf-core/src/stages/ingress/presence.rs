@@ -4,13 +4,59 @@ use lonewolf_extension::policy::Verdict;
 use lonewolf_extension::presence::PresenceRequestType;
 use lonewolf_storage::account::{AccountKey, AccountReads};
 use lonewolf_storage::{RedbStorage, Storage};
-use lonewolf_util::arena::ChunkAllocator;
+use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
+use lonewolf_xmpp::stanza::{PresenceType, StanzaRef};
 
 use super::checks::{Snapshot, check_from};
 use crate::delivery::{report_failure, report_handler_failure, storage_failure};
 use crate::order::Ticket;
-use crate::router::{RoutedStanza, RouterHandle};
+use crate::router::{Delivery, Destination, RoutedStanza, RouterHandle};
 use crate::stages::StageFailure;
+
+/// Unavailable presence from a peer to a bare JID is required only from a contact that the recipient subscribes to.
+///
+/// A failed roster read counts as best-effort, so a storage fault cannot let unrelated senders retire a resource.
+pub(crate) async fn classify_peer_presence<A: ChunkAllocator + Clone + 'static>(
+    router: &RouterHandle<A>,
+    storage: &RedbStorage,
+    view: &StanzaRef<'_, impl ArenaRead>,
+    kind: PresenceType,
+    destination: Destination,
+) -> Delivery {
+    if kind != PresenceType::Unavailable || destination != Destination::Account {
+        return Delivery::BestEffort;
+    }
+    let (Ok(Some(to)), Ok(Some(sender))) = (view.to(), view.from()) else {
+        return Delivery::BestEffort;
+    };
+    let Ok(account) = AccountKey::try_from(to.bare()) else {
+        return Delivery::BestEffort;
+    };
+    let Some(handler) = router
+        .presence_handlers(account.domain())
+        .and_then(|handlers| handlers.find(PresenceRequestType::Unavailable))
+    else {
+        return Delivery::BestEffort;
+    };
+    let read = match storage.begin_read().await {
+        Ok(read) => read,
+        Err(error) => {
+            report_failure(
+                storage_failure(error, "presence_classification_begin_read"),
+                &account,
+            );
+            return Delivery::BestEffort;
+        }
+    };
+    match handler.subscribes_to(&account, sender, &read).await {
+        Ok(true) => Delivery::Required,
+        Ok(false) => Delivery::BestEffort,
+        Err(error) => {
+            report_handler_failure(&error, &account);
+            Delivery::BestEffort
+        }
+    }
+}
 
 pub(crate) struct ProbeGrant {
     pub(crate) subscribed: bool,

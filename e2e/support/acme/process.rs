@@ -63,6 +63,12 @@ impl StartBudget {
 
 pub const BIND_FAILURE: &str = "ACME HTTP bind failed: ACME listener operation failed";
 
+/// Clients left mid-negotiation must outlive certificate issuance, which these tests run in real time.
+const NEGOTIATION_DEADLINES: &str = "[limits.c2s.profiles.default]
+connection_establishment_timeout_secs = 600
+authentication_timeout_secs = 600
+resource_binding_timeout_secs = 600";
+
 fn retryable_bind_failure(
     owned: bool,
     reaped: bool,
@@ -88,6 +94,7 @@ default_host = "xmpp.example.test"
 enabled = false
 [[c2s.listeners]]
 address = "{address}"
+{NEGOTIATION_DEADLINES}
 [letsencrypt]
 listen = ["{challenge}"]
 state_path = "acme/state.redb"

@@ -623,10 +623,15 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 outcome,
                 "conference message error sent"
             ),
-            _ => tracing::debug!(
+            RequestKind::Presence { .. } => tracing::debug!(
                 service_domain = self.service.domain(),
                 outcome,
                 "conference presence error sent"
+            ),
+            RequestKind::Iq => tracing::debug!(
+                service_domain = self.service.domain(),
+                outcome,
+                "conference iq error sent"
             ),
         }
         Ok(())

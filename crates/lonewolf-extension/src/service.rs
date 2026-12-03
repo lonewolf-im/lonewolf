@@ -39,7 +39,7 @@ pub struct Outgoing<A: ChunkAllocator> {
 }
 
 pub trait StanzaSource<A: ChunkAllocator>: Send {
-    /// Yields stanzas in delivery order, each from the service domain to one full JID.
+    /// Yields stanzas in delivery order, each from the service domain to one recipient.
     /// The lane drops a presence, message or IQ request that is not addressed to a full JID and counts it as failed.
     /// An IQ result or error may be addressed to the requester's bare or domain JID.
     fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>>;

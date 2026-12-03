@@ -4187,3 +4187,300 @@ fn shedding_for_bytes_drops_only_as_many_best_effort_stanzas_as_it_takes() -> Te
         Ok(())
     })
 }
+
+async fn addressed(from: &str, to: &str, id: &str) -> TestResult<RoutedStanza<A>> {
+    parsed(&format!(
+        "<message type='chat' id='{id}' from='{from}' to='{to}'/>"
+    ))
+    .await
+}
+
+#[test]
+fn a_lane_stanza_to_a_bare_jid_fails_without_a_report() -> TestResult {
+    run(async {
+        let directory = tempfile::tempdir()?;
+        let hosts = federating_hosts(directory.path())?;
+        let remote = RemoteFixture::with_hosts_and_pair(
+            AdmissionState::Backoff(RemoteFailure::NotFound),
+            NonZeroUsize::MIN,
+            hosts.clone(),
+            ("room.example.com".into(), "remote.test".into()),
+        )?;
+        let mut setup = Setup::new(1);
+        setup.hosts = Some(hosts);
+        setup.remote = Some(remote.remote());
+        setup.services = vec![("room.example.com".into(), None)];
+        let mut fixture = Fixture::assemble(setup)?;
+        let bob = fixture.register("bob@example.com", "desk").await?;
+        let from = "room@room.example.com/nick";
+        let stanzas = vec![
+            (addressed(from, "bob@example.com", "local-bare").await?, 1),
+            (
+                addressed(from, "alice@remote.test", "remote-bare").await?,
+                2,
+            ),
+            (addressed(from, "bob@example.com/desk", "full").await?, 3),
+        ];
+        fixture
+            .handle
+            .fan_out("room.example.com")
+            .ok_or("fan out")?
+            .submit_unmetered(LANE_0, Box::new(items(stanzas).await));
+        let mut consumers = fixture.consumers();
+        let mut seen = Vec::new();
+        pump(&mut consumers, || {
+            seen.extend(delivered(&bob).unwrap_or_default());
+            seen.iter().any(|id| id == "full")
+        })
+        .await;
+        settle(&mut consumers).await;
+        seen.extend(delivered(&bob)?);
+        assert_eq!(seen, ["full"]);
+        assert_eq!(fixture.reports(), []);
+        assert_eq!(fixture.metrics().failures(), 2);
+        fixture.sample("lonewolf_router_service_stanzas_failed_total 2")?;
+        for cause in ["overflow", "gone", "unroutable"] {
+            fixture.sample(&format!(
+                "lonewolf_router_service_undeliverable_total{{cause=\"{cause}\"}} 0"
+            ))?;
+        }
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+fn padded_message(to: &str, id: &str) -> TestResult<RoutedStanza<A>> {
+    use lonewolf_xmpp::stanza::{Element, MessageType, Stanza, StanzaNamespace, StanzaType};
+    let mut arena = Arena::try_new(ArenaConfig {
+        max_reserved_bytes: NonZeroUsize::new(4 << 20).ok_or("zero arena limit")?,
+        ..ArenaConfig::default()
+    })?;
+    let _ = Element::builder_in("padding", "urn:lonewolf:test:padding", &mut arena)?
+        .attribute("fill", "", &"p".repeat(1 << 20))?
+        .build()?;
+    let from = Jid::parse_in(&format!("room@{DOMAIN}/nick"), &mut arena)?;
+    let to = Jid::parse_in(to, &mut arena)?;
+    let body = Element::builder_in("body", "jabber:client", &mut arena)?
+        .text(&"x".repeat(200))?
+        .build()?;
+    let stanza = Stanza::builder_in(
+        StanzaType::Message(MessageType::Groupchat),
+        StanzaNamespace::Client,
+        &mut arena,
+    )
+    .id(Some(id))?
+    .from(Some(from))?
+    .to(Some(to))?
+    .child(body)?
+    .build()?;
+    Ok(RoutedStanza::from_parts(stanza, arena))
+}
+
+fn written(stanza: &RoutedStanza<A>) -> TestResult<String> {
+    let mut xml = String::new();
+    stanza.resolve()?.write_xml(&mut xml)?;
+    Ok(xml)
+}
+
+#[test]
+fn a_parked_lane_stanza_keeps_only_its_compacted_copy() -> TestResult {
+    const BOB: &str = "bob@localhost/desk";
+    run(async {
+        let clock = FrozenClock::start();
+        let mut fixture = Fixture::new(1)?;
+        let bob = fixture.register("bob@localhost", "desk").await?;
+        let padded = padded_message(BOB, "padded")?;
+        assert!(
+            padded.reserved_bytes() >= 1 << 20,
+            "the arena is mostly unused"
+        );
+        let expected = written(&padded)?;
+        assert!(expected.len() < 1024, "{expected}");
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(BOB, 0, "fill", 48).await?);
+        submit(&fan_out, items(vec![(padded, 0)]).await);
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
+        let parked_bytes = fixture
+            .metrics()
+            .parked_bytes_lane(0)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed));
+        assert!(
+            parked_bytes > 0 && parked_bytes <= 16 * 1024,
+            "parked bytes {parked_bytes}"
+        );
+        assert_eq!(delivered(&bob)?, ids("fill", 48));
+        step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+        let drained = bob.take_queued();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(written(&drained[0].stanza)?, expected);
+        assert!(fixture.reports().is_empty());
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_lane_stanza_buffered_behind_a_parked_head_keeps_only_its_compacted_copy() -> TestResult {
+    const BOB: &str = "bob@localhost/desk";
+    run(async {
+        let clock = FrozenClock::start();
+        let mut fixture = Fixture::new(1)?;
+        let bob = fixture.register("bob@localhost", "desk").await?;
+        let first = padded_message(BOB, "first")?;
+        let second = padded_message(BOB, "second")?;
+        for stanza in [&first, &second] {
+            assert!(
+                stanza.reserved_bytes() >= 1 << 20,
+                "the arena is mostly unused"
+            );
+        }
+        let expected = [written(&first)?, written(&second)?];
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(BOB, 0, "fill", 48).await?);
+        submit(&fan_out, items(vec![(first, 0), (second, 0)]).await);
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
+        let parked_bytes = fixture
+            .metrics()
+            .parked_bytes_lane(0)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed));
+        assert!(
+            parked_bytes > 0 && parked_bytes <= 2 * 16 * 1024,
+            "parked bytes {parked_bytes}"
+        );
+        assert_eq!(delivered(&bob)?, ids("fill", 48));
+        step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+        let drained: Vec<String> = bob
+            .take_queued()
+            .iter()
+            .map(|entry| written(&entry.stanza))
+            .collect::<TestResult<_>>()?;
+        assert_eq!(drained, expected);
+        assert!(fixture.reports().is_empty());
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_lane_iq_reply_to_a_bare_or_domain_jid_is_routed() -> TestResult {
+    run(async {
+        let directory = tempfile::tempdir()?;
+        let hosts = federating_hosts(directory.path())?;
+        let remote = RemoteFixture::with_hosts_and_pair(
+            AdmissionState::Link,
+            NonZeroUsize::new(4).ok_or("zero capacity")?,
+            hosts.clone(),
+            ("room.example.com".into(), "remote.test".into()),
+        )?;
+        let mut setup = Setup::new(1);
+        setup.hosts = Some(hosts);
+        setup.remote = Some(remote.remote());
+        setup.services = vec![("room.example.com".into(), None)];
+        let mut fixture = Fixture::assemble(setup)?;
+        let bob = fixture.register("bob@example.com", "desk").await?;
+        let from = "room@room.example.com";
+        let stanzas = vec![
+            (
+                parsed(&format!(
+                    "<iq type='result' id='bare' from='{from}' to='alice@remote.test'/>"
+                ))
+                .await?,
+                1,
+            ),
+            (
+                parsed(&format!(
+                    "<iq type='error' id='domain' from='{from}' to='remote.test'><error type='cancel'><item-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>"
+                ))
+                .await?,
+                2,
+            ),
+            (
+                parsed(&format!(
+                    "<iq type='get' id='request' from='{from}' to='alice@remote.test'><ping xmlns='urn:xmpp:ping'/></iq>"
+                ))
+                .await?,
+                3,
+            ),
+            (
+                parsed(&format!(
+                    "<presence id='presence' from='{from}' to='bob@example.com'/>"
+                ))
+                .await?,
+                4,
+            ),
+        ];
+        fixture
+            .handle
+            .fan_out("room.example.com")
+            .ok_or("fan out")?
+            .submit_unmetered(LANE_0, Box::new(items(stanzas).await));
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        let mut received = Vec::new();
+        while let Some(stanza) = remote.receive()? {
+            received.push(stanza.resolve()?.id()?.ok_or("missing id")?.to_owned());
+        }
+        assert_eq!(received, ["bare", "domain"]);
+        assert_eq!(delivered(&bob)?, Vec::<String>::new());
+        assert_eq!(fixture.reports(), []);
+        fixture.sample("lonewolf_router_service_stanzas_failed_total 2")?;
+        for cause in ["overflow", "gone", "unroutable"] {
+            fixture.sample(&format!(
+                "lonewolf_router_service_undeliverable_total{{cause=\"{cause}\"}} 0"
+            ))?;
+        }
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_resumed_declared_source_stanza_keeps_only_its_compacted_copy() -> TestResult {
+    const BOB: &str = "bob@localhost/desk";
+    run(async {
+        let clock = FrozenClock::start();
+        let mut fixture = Fixture::new(1)?;
+        let bob = fixture.register("bob@localhost", "desk").await?;
+        let first = padded_message(BOB, "first")?;
+        let second = padded_message(BOB, "second")?;
+        for stanza in [&first, &second] {
+            assert!(
+                stanza.reserved_bytes() >= 1 << 20,
+                "the arena is mostly unused"
+            );
+        }
+        let expected = [written(&first)?, written(&second)?];
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(BOB, 0, "fill", 48).await?);
+        let _watch = declared(&fan_out, items(vec![(first, 0), (second, 0)]).await).await;
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
+        assert_eq!(take_one(&bob).await?.as_deref(), Some("fill0"));
+        step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+        let parked_bytes = fixture
+            .metrics()
+            .parked_bytes_lane(0)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed));
+        assert!(
+            parked_bytes > 0 && parked_bytes <= 16 * 1024,
+            "parked bytes {parked_bytes}"
+        );
+        let mut expected_ids: Vec<String> = ids("fill", 48).into_iter().skip(1).collect();
+        expected_ids.push("first".into());
+        assert_eq!(delivered(&bob)?, expected_ids);
+        step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+        let drained = bob.take_queued();
+        assert_eq!(drained.len(), 1);
+        assert_eq!(written(&drained[0].stanza)?, expected[1]);
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}

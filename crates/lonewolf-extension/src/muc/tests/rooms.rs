@@ -2,9 +2,14 @@
 
 use lonewolf_util::arena::{Arena, ArenaConfig};
 use lonewolf_xmpp::jid::Jid;
-use lonewolf_xmpp::stanza::{IqType, MessageType, PresenceType, RoutedStanza, StanzaType};
+use lonewolf_xmpp::parser::{INGRESS_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
+use lonewolf_xmpp::stanza::{
+    IqType, MessageType, PresenceType, RoutedStanza, StanzaNamespace, StanzaType,
+};
 
-use super::support::{El, G, Harness, Out, el, stanza, stanza_in};
+use super::support::{
+    El, G, Harness, Out, crowded, describe, el, stanza, stanza_in, stanza_scoped,
+};
 use crate::delivery::HandlerError;
 use crate::service::{Undeliverable, UndeliverableReport};
 
@@ -643,4 +648,239 @@ fn leave_language_reaches_the_other_occupants() {
             out.xml
         );
     }
+}
+
+const HEATH: &str = "heath@remote.example/laptop";
+const SMALL_LIMIT: &str = "max_message_bytes = 1024";
+
+fn written_extent(stanza: &RoutedStanza<G>) -> (usize, usize) {
+    let view = stanza.resolve().unwrap();
+    let extent = view
+        .written_extent_as(view.namespace(), usize::MAX)
+        .unwrap();
+    (extent.len, extent.declarations)
+}
+
+fn groupchat_with(from: &str, id: &str, children: &[El]) -> RoutedStanza<G> {
+    stanza(
+        StanzaType::Message(MessageType::Groupchat),
+        from,
+        ROOM,
+        Some(id),
+        children,
+    )
+}
+
+fn groupchat_of_body(from: &str, id: &str, body: usize) -> RoutedStanza<G> {
+    groupchat_with(from, id, &[el("body", CLIENT).text(&"x".repeat(body))])
+}
+
+fn groupchat_written_as(from: &str, id: &str, len: usize) -> RoutedStanza<G> {
+    let (base, _) = written_extent(&groupchat_of_body(from, id, 1));
+    let message = groupchat_of_body(from, id, 1 + len - base);
+    assert_eq!(written_extent(&message).0, len);
+    message
+}
+
+fn groupchat_of_elements(from: &str, id: &str, count: usize) -> RoutedStanza<G> {
+    let children: Vec<El> = (0..count).map(|_| el("e", CLIENT)).collect();
+    groupchat_with(from, id, &children)
+}
+
+fn crowded_groupchat(namespace: StanzaNamespace, from: &str, in_scope: usize) -> RoutedStanza<G> {
+    (0..in_scope)
+        .map(|declarations| {
+            stanza_scoped(
+                StanzaType::Message(MessageType::Groupchat),
+                namespace,
+                from,
+                ROOM,
+                Some("crowded"),
+                None,
+                &[crowded(declarations)],
+            )
+        })
+        .find(|message| written_extent(message).1 + STREAM_HEADER_NAMESPACE_BINDINGS == in_scope)
+        .expect("a message with that many declarations in scope")
+}
+
+fn room_with_bob(h: &Harness) {
+    open_room(h);
+    h.send(0, join(BOB, THIRDWITCH)).unwrap();
+    h.delivered();
+}
+
+fn assert_reflected_to(h: &Harness, id: &str, occupants: &[&str]) {
+    let routed = h.routed();
+    assert!(routed.is_empty(), "{routed:?}");
+    let delivered = h.delivered();
+    let mut reflected: Vec<&str> = delivered
+        .iter()
+        .filter(|out| {
+            out.xml.starts_with("<message")
+                && out.xml.contains("type=\"groupchat\"")
+                && out.xml.contains(&format!("id=\"{id}\""))
+        })
+        .map(|out| out.to.as_str())
+        .collect();
+    reflected.sort_unstable();
+    let mut expected = occupants.to_vec();
+    expected.sort_unstable();
+    assert_eq!(reflected, expected, "{delivered:?}");
+}
+
+fn assert_policy_violation(h: &Harness, result: Result<(), HandlerError>, sender: &str, id: &str) {
+    assert!(
+        result.is_ok(),
+        "the room answers with its own error stanza: {:?}",
+        result.err().map(|error| error.condition().as_str())
+    );
+    let routed: Vec<(String, String, String)> = h
+        .outbound
+        .routed
+        .borrow_mut()
+        .drain(..)
+        .map(|stanza| describe(&stanza))
+        .collect();
+    assert_eq!(routed.len(), 1, "{routed:?}");
+    let (to, from, xml) = &routed[0];
+    assert_eq!((to.as_str(), from.as_str()), (sender, ROOM), "{xml}");
+    assert!(xml.starts_with("<message"), "{xml}");
+    assert!(xml.contains(" type=\"error\""), "{xml}");
+    assert!(xml.contains(&format!(" id=\"{id}\"")), "{xml}");
+    assert!(
+        xml.contains(
+            "<error type=\"modify\"><policy-violation xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/>"
+        ),
+        "{xml}"
+    );
+    let delivered = h.delivered();
+    assert!(delivered.is_empty(), "nothing is reflected: {delivered:?}");
+}
+
+#[test]
+fn groupchat_over_the_message_limit_is_refused_with_policy_violation() {
+    let h = Harness::new(2, 10_000, Some(SMALL_LIMIT));
+    room_with_bob(&h);
+    let result = h.send(0, groupchat_of_body(ALICE, "big", 2_000));
+    assert_policy_violation(&h, result, ALICE, "big");
+    h.send(0, groupchat_of_body(ALICE, "small", 200)).unwrap();
+    assert_reflected_to(&h, "small", &[ALICE, BOB]);
+}
+
+#[test]
+fn groupchat_at_the_message_limit_is_reflected_and_one_byte_more_is_refused() {
+    let h = Harness::new(2, 10_000, Some(SMALL_LIMIT));
+    room_with_bob(&h);
+    h.send(0, groupchat_written_as(ALICE, "limit", 1_024))
+        .unwrap();
+    assert_reflected_to(&h, "limit", &[ALICE, BOB]);
+    let result = h.send(0, groupchat_written_as(ALICE, "over", 1_025));
+    assert_policy_violation(&h, result, ALICE, "over");
+}
+
+#[test]
+fn groupchat_with_too_many_elements_is_refused() {
+    let h = Harness::new(2, 10_000, Some(SMALL_LIMIT));
+    room_with_bob(&h);
+    let result = h.send(0, groupchat_of_elements(ALICE, "many", 33));
+    assert_policy_violation(&h, result, ALICE, "many");
+    h.send(0, groupchat_of_elements(ALICE, "enough", 32))
+        .unwrap();
+    assert_reflected_to(&h, "enough", &[ALICE, BOB]);
+}
+
+#[test]
+fn default_message_limit_is_8192_bytes_with_one_element_per_32_bytes() {
+    let h = harness();
+    room_with_bob(&h);
+    h.send(0, groupchat_written_as(ALICE, "limit", 8_192))
+        .unwrap();
+    assert_reflected_to(&h, "limit", &[ALICE, BOB]);
+    let result = h.send(0, groupchat_written_as(ALICE, "over", 8_193));
+    assert_policy_violation(&h, result, ALICE, "over");
+    h.send(0, groupchat_of_elements(ALICE, "enough", 256))
+        .unwrap();
+    assert_reflected_to(&h, "enough", &[ALICE, BOB]);
+    let result = h.send(0, groupchat_of_elements(ALICE, "many", 257));
+    assert_policy_violation(&h, result, ALICE, "many");
+}
+
+#[test]
+fn peer_groupchat_beyond_the_client_namespace_limit_is_refused() {
+    let h = harness();
+    open_room(&h);
+    h.send(0, join(HEATH, "room@conference.localhost/heath"))
+        .unwrap();
+    h.delivered();
+
+    for (namespace, sender) in [
+        (StanzaNamespace::Server, HEATH),
+        (StanzaNamespace::Client, ALICE),
+    ] {
+        let at_limit = crowded_groupchat(namespace, sender, INGRESS_NAMESPACE_BINDINGS);
+        h.send(0, at_limit).unwrap();
+        assert_reflected_to(&h, "crowded", &[ALICE, HEATH]);
+
+        let beyond = crowded_groupchat(namespace, sender, INGRESS_NAMESPACE_BINDINGS + 1);
+        let result = h.send(0, beyond);
+        assert_policy_violation(&h, result, sender, "crowded");
+    }
+}
+
+#[test]
+fn oversized_groupchat_from_a_non_occupant_is_refused_with_policy_violation() {
+    let h = harness();
+    open_room(&h);
+    let result = h.send(0, groupchat_of_body(BOB, "big", 9_000));
+    assert_policy_violation(&h, result, BOB, "big");
+}
+
+#[test]
+fn earlier_groupchat_checks_take_precedence_over_the_message_limit() {
+    let h = harness();
+    open_room(&h);
+    let body = || el("body", CLIENT).text(&"x".repeat(9_000));
+
+    let result = h.send(0, groupchat_with("alice@localhost", "bare", &[body()]));
+    assert_refused(&h, result, ALICE, ("modify", "bad-request"));
+
+    let result = h.send(0, groupchat_with(ALICE, &"a".repeat(1_025), &[body()]));
+    assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
+
+    let result = h.send(
+        0,
+        message(MessageType::Groupchat, ALICE, FIRSTWITCH, &[body()]),
+    );
+    assert_refused(&h, result, ALICE, ("modify", "bad-request"));
+
+    let result = h.send(0, message(MessageType::Chat, ALICE, ROOM, &[body()]));
+    assert_refused(&h, result, ALICE, ("cancel", "service-unavailable"));
+
+    let subject = el("subject", CLIENT).text(&"x".repeat(9_000));
+    let result = h.send(0, groupchat_with(ALICE, "subject", &[subject]));
+    assert_refused(&h, result, ALICE, ("auth", "forbidden"));
+}
+
+#[test]
+fn attribute_dense_groupchat_is_refused_with_policy_violation() {
+    let h = harness();
+    room_with_bob(&h);
+    let children: Vec<El> = (0..256)
+        .map(|_| {
+            ["a", "b", "c", "d", "e"]
+                .into_iter()
+                .fold(el("e", CLIENT), |element, name| element.attr(name, ""))
+        })
+        .collect();
+    let message = groupchat_with(ALICE, "dense", &children);
+    let view = message.resolve().unwrap();
+    let extent = view
+        .written_extent_as(view.namespace(), usize::MAX)
+        .unwrap();
+    assert!(extent.len <= 8_192, "{} written bytes", extent.len);
+    assert!(view.has_at_most_descendant_elements(256).unwrap());
+    assert!(!view.has_at_most_descendant_elements(255).unwrap());
+    let result = h.send(0, message);
+    assert_policy_violation(&h, result, ALICE, "dense");
 }

@@ -726,7 +726,9 @@ async fn drive<A: ChunkAllocator + Clone + 'static>(
     parking: &mut Parking<A>,
     mut run: Run<A>,
 ) {
-    while let Some(out) = run.pull(ctx.metrics) {
+    while let Some(mut out) = run.pull(ctx.metrics) {
+        // Buffering charges a stanza for the whole arena it keeps alive, so a stanza must be compact before it is placed.
+        out.stanza = crate::xml_stream::compact(out.stanza);
         let verdict = if run.declared || !parking.is_idle() {
             let now = crate::clock::now();
             parts(&out.stanza, |from, to| {

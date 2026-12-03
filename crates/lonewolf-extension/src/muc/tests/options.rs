@@ -6,7 +6,9 @@ use std::error::Error;
 use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::GlobalChunkAllocator;
 
-use crate::muc::options::{DEFAULT_MAX_OCCUPANTS_PER_ROOM, DEFAULT_MAX_ROOMS, MucOptions};
+use crate::muc::options::{
+    DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_MAX_OCCUPANTS_PER_ROOM, DEFAULT_MAX_ROOMS, MucOptions,
+};
 use crate::muc::{Limits, Muc};
 use crate::{EnableError, Extensions, HostOptions, HostSelection, RegistrationError, builtin};
 
@@ -90,6 +92,8 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
         DEFAULT_MAX_OCCUPANTS_PER_ROOM
     );
     assert_eq!(defaults.max_occupants_per_room.get(), 256);
+    assert_eq!(defaults.max_message_bytes, DEFAULT_MAX_MESSAGE_BYTES);
+    assert_eq!(defaults.max_message_bytes, 8_192);
 
     let enabled = enable(&[
         ("default.example", None),
@@ -128,6 +132,7 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
                 Limits {
                     max_rooms: 3.try_into()?,
                     max_occupants_per_room: 5.try_into()?,
+                    max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES.try_into()?,
                 },
             ),
             (
@@ -136,6 +141,7 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
                 Limits {
                     max_rooms: DEFAULT_MAX_ROOMS,
                     max_occupants_per_room: DEFAULT_MAX_OCCUPANTS_PER_ROOM,
+                    max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES.try_into()?,
                 },
             ),
         ]
@@ -193,5 +199,41 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
         ],
         "b.example",
     )?;
+    Ok(())
+}
+
+#[test]
+fn max_message_bytes_outside_its_range_fails_startup_naming_the_host() -> TestResult {
+    let valid: toml::Table = toml::from_str("")?;
+    for setting in ["max_message_bytes = 1023", "max_message_bytes = 65537"] {
+        let table: toml::Table = toml::from_str(setting)?;
+        let hosts = [
+            HostOptions {
+                domain: "valid.example",
+                options: Some(&valid),
+            },
+            HostOptions {
+                domain: "invalid.example",
+                options: Some(&table),
+            },
+        ];
+        let error = Muc::<GlobalChunkAllocator>::from_hosts(&hosts)
+            .err()
+            .ok_or("out-of-range max_message_bytes accepted")?;
+        assert_eq!(error.domain, "invalid.example", "{setting}");
+        assert_eq!(
+            error.reason, "max_message_bytes must be between 1024 and 65536",
+            "{setting}"
+        );
+    }
+    for setting in ["max_message_bytes = 1024", "max_message_bytes = 65536"] {
+        let table: toml::Table = toml::from_str(setting)?;
+        let hosts = [HostOptions {
+            domain: "limits.example",
+            options: Some(&table),
+        }];
+        Muc::<GlobalChunkAllocator>::from_hosts(&hosts)
+            .map_err(|error| format!("{setting}: {}", error.reason))?;
+    }
     Ok(())
 }

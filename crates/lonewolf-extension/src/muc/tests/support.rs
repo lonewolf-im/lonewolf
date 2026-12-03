@@ -145,6 +145,13 @@ impl El {
     }
 }
 
+/// Puts `declarations + 1` namespace declarations in scope: one per attribute and the element's own.
+pub(crate) fn crowded(declarations: usize) -> El {
+    (0..declarations).fold(el("crowd", "urn:lonewolf:test:crowd"), |element, index| {
+        element.attr_in("a", &format!("urn:lonewolf:test:{index}"), "v")
+    })
+}
+
 pub(crate) fn stanza(
     stanza_type: StanzaType,
     from: &str,

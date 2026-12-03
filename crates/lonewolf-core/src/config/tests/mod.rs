@@ -887,6 +887,7 @@ fn reference_configuration_settings_match_documented_defaults() -> TestResult {
                         ),
                         ("max_rooms".into(), toml::Value::Integer(1_024)),
                         ("max_occupants_per_room".into(), toml::Value::Integer(256)),
+                        ("max_message_bytes".into(), toml::Value::Integer(8_192)),
                     ]),
                 ),
                 (

@@ -18,8 +18,8 @@ use std::sync::Arc;
 use lonewolf_storage::Storage;
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::stanza::{
-    IqType, MessageType, PresenceType, RoutedStanza, Stanza, StanzaErrorCondition, StanzaRef,
-    StanzaType,
+    IqType, MessageType, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
+    StanzaErrorCondition, StanzaRef, StanzaType,
 };
 
 use crate::delivery::{Failure, FailureKind, HandlerError};
@@ -30,6 +30,7 @@ use crate::{
     Slots,
 };
 use address::{Address, classify};
+use message::{CopyRefusal, groupchat_copy};
 use options::MucOptions;
 use render::{Refusal as ErrorSpec, Renderer, error_stanza};
 use room::{
@@ -58,6 +59,7 @@ pub struct MucFactory;
 pub struct Limits {
     pub max_rooms: NonZeroUsize,
     pub max_occupants_per_room: NonZeroUsize,
+    pub max_message_bytes: NonZeroUsize,
 }
 
 /// One conference domain served for one host.
@@ -108,6 +110,7 @@ impl<A: ChunkAllocator> Muc<A> {
                 reason,
             };
             let domain = options.conference_domain(host.domain).map_err(fail)?;
+            let max_message_bytes = options.message_bytes_limit().map_err(fail)?;
             if hosts.iter().any(|enabling| enabling.domain == &*domain) {
                 return Err(fail(format!(
                     "domain {domain:?} is a host that enables muc"
@@ -124,6 +127,7 @@ impl<A: ChunkAllocator> Muc<A> {
                 limits: Limits {
                     max_rooms: options.max_rooms,
                     max_occupants_per_room: options.max_occupants_per_room,
+                    max_message_bytes,
                 },
             });
         }
@@ -193,6 +197,28 @@ fn request_id<R: ArenaRead>(
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum MessageRefusal {
+    TooLarge,
+    Condition(StanzaErrorCondition),
+}
+
+impl From<StanzaErrorCondition> for MessageRefusal {
+    fn from(condition: StanzaErrorCondition) -> Self {
+        Self::Condition(condition)
+    }
+}
+
+impl From<CopyRefusal> for MessageRefusal {
+    fn from(refusal: CopyRefusal) -> Self {
+        match refusal {
+            CopyRefusal::TooLarge => Self::TooLarge,
+            CopyRefusal::Unavailable => StanzaErrorCondition::ResourceConstraint.into(),
+            CopyRefusal::Internal => StanzaErrorCondition::InternalServerError.into(),
+        }
+    }
+}
+
 struct Call<'a, A: ChunkAllocator, S: Storage> {
     service: &'a Service,
     registry: &'a Registry<A>,
@@ -231,9 +257,19 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 StanzaErrorCondition::ServiceUnavailable
             }
             StanzaType::Message(kind) if address.is_room_scoped() => {
-                match self.room_message(&view, stanza, kind, address, real) {
+                match self.room_message(&view, kind, address, real) {
                     Ok(()) => return Ok(()),
-                    Err(condition) => condition,
+                    Err(MessageRefusal::TooLarge) => {
+                        return self
+                            .refuse(
+                                &view,
+                                RequestKind::Message,
+                                StanzaErrorCondition::PolicyViolation,
+                                Some(StanzaErrorClass::Modify),
+                            )
+                            .await;
+                    }
+                    Err(MessageRefusal::Condition(condition)) => condition,
                 }
             }
             StanzaType::Message(_) => StanzaErrorCondition::ItemNotFound,
@@ -316,7 +352,13 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             outcome = "refused",
             "conference presence refused"
         );
-        self.refuse_presence(view, has_muc, condition).await
+        self.refuse(
+            view,
+            RequestKind::Presence { echo_muc: has_muc },
+            condition,
+            None,
+        )
+        .await
     }
 
     async fn occupant_presence<R: ArenaRead>(
@@ -456,21 +498,23 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
     fn room_message<R: ArenaRead>(
         &self,
         view: &StanzaRef<'_, R>,
-        stanza: &RoutedStanza<A>,
         kind: MessageType,
         address: Address<'_>,
         real: Option<Arc<str>>,
-    ) -> Result<(), StanzaErrorCondition> {
+    ) -> Result<(), MessageRefusal> {
         let real = real.ok_or(StanzaErrorCondition::BadRequest)?;
         let id = request_id(view)?;
         let room = match (kind, address) {
             (MessageType::Groupchat, Address::Room(room)) => room,
-            (MessageType::Groupchat, _) => return Err(StanzaErrorCondition::BadRequest),
-            _ => return Err(StanzaErrorCondition::ServiceUnavailable),
+            (MessageType::Groupchat, _) => return Err(StanzaErrorCondition::BadRequest.into()),
+            _ => return Err(StanzaErrorCondition::ServiceUnavailable.into()),
         };
         if message::is_subject_change(view).map_err(internal)? {
-            return Err(StanzaErrorCondition::Forbidden);
+            return Err(StanzaErrorCondition::Forbidden.into());
         }
+        let outbound = self.context.outbound;
+        let arena = outbound.arena().map_err(|_| CopyRefusal::Unavailable)?;
+        let message = groupchat_copy(view, self.service.limits.max_message_bytes.get(), arena)?;
         let request = Request {
             id,
             kind: RequestKind::Message,
@@ -478,16 +522,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             real: Arc::clone(&real),
             lang: None,
         };
-        let fan_out = self
-            .context
-            .outbound
+        let fan_out = outbound
             .fan_out()
             .ok_or(StanzaErrorCondition::InternalServerError)?;
-        let command = CommandKind::Groupchat {
-            real,
-            message: stanza.clone(),
-        };
-        self.enqueue(room, &fan_out, request, command)
+        let command = CommandKind::Groupchat { real, message };
+        Ok(self.enqueue(room, &fan_out, request, command)?)
     }
 
     /// Takes the reply slot and enqueues without waiting, then answers here a room that does not exist.
@@ -545,11 +584,12 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         }
     }
 
-    async fn refuse_presence<R: ArenaRead>(
+    async fn refuse<R: ArenaRead>(
         &self,
         view: &StanzaRef<'_, R>,
-        echo_muc: bool,
+        kind: RequestKind,
         condition: StanzaErrorCondition,
+        class: Option<StanzaErrorClass>,
     ) -> Result<(), HandlerError> {
         let outbound = self.context.outbound;
         let mut arena = outbound.arena().map_err(|_| INTERNAL)?;
@@ -562,25 +602,38 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let addressed = addressed.clone_in(&mut arena).map_err(|_| INTERNAL)?;
         let sender = sender.clone_in(&mut arena).map_err(|_| INTERNAL)?;
         let spec = ErrorSpec {
-            kind: RequestKind::Presence { echo_muc },
+            kind,
             id: view.id().map_err(|_| INTERNAL)?,
             condition,
-            class: None,
+            class,
         };
         let stanza: Stanza =
             error_stanza(&spec, addressed, sender, &mut arena).map_err(|_| INTERNAL)?;
         let delivered = outbound
             .route(RoutedStanza::from_parts(stanza, arena))
             .await;
-        tracing::debug!(
-            service_domain = self.service.domain(),
-            outcome = if delivered.is_ok() {
-                "answered"
-            } else {
-                "undeliverable"
-            },
-            "conference presence error sent"
-        );
+        let outcome = if delivered.is_ok() {
+            "answered"
+        } else {
+            "undeliverable"
+        };
+        match kind {
+            RequestKind::Message => tracing::debug!(
+                service_domain = self.service.domain(),
+                outcome,
+                "conference message error sent"
+            ),
+            RequestKind::Presence { .. } => tracing::debug!(
+                service_domain = self.service.domain(),
+                outcome,
+                "conference presence error sent"
+            ),
+            RequestKind::Iq => tracing::debug!(
+                service_domain = self.service.domain(),
+                outcome,
+                "conference iq error sent"
+            ),
+        }
         Ok(())
     }
 }

@@ -214,6 +214,13 @@ const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
 /// Bounds state-bearing entries, which may exceed the usual bound because refusing one retires the resource.
 const RESOURCE_HARD_BYTES: usize = 2 * RESOURCE_QUEUE_BYTES;
 
+/// Whether a queue that cannot take a stanza retires its resource or drops the stanza.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Delivery {
+    Required,
+    BestEffort,
+}
+
 #[derive(Default)]
 pub(crate) struct MailboxCharge(Option<(Arc<AtomicUsize>, usize)>);
 
@@ -320,28 +327,68 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         }
     }
 
-    /// Delivers presence that carries state like [`Self::try_send_stateful`] and drops available presence
-    /// that the budget refuses, so the caller keeps the resource.
+    /// Admits an entry only while the queue keeps headroom for state-bearing entries, and drops it otherwise.
     ///
-    /// A full queue still reports an error.
-    pub(super) fn try_send_presence(
+    /// A drop is not an error, so the caller keeps the resource.
+    pub(super) fn try_send_best_effort(
         &self,
         entry: MailboxEntry<A>,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
-        let available = entry
-            .stanza
-            .resolve()
-            .is_ok_and(|view| view.stanza_type() == StanzaType::Presence(PresenceType::Available));
-        if !available {
-            return self.try_send_stateful(entry);
+        if self.channel.len() >= self.best_effort_entries() {
+            self.metrics.mailbox_rejection(MailboxOutcome::Dropped);
+            return Ok(());
         }
         match self.charged(entry, RESOURCE_QUEUE_BYTES) {
-            Ok(entry) => self.channel.try_send(entry),
+            Ok(entry) => match self.channel.try_send(entry) {
+                Err(TrySendError::Full(_)) => {
+                    self.metrics.mailbox_rejection(MailboxOutcome::Dropped);
+                    Ok(())
+                }
+                sent => sent,
+            },
             Err(_) => {
                 self.metrics.mailbox_rejection(MailboxOutcome::Dropped);
                 Ok(())
             }
         }
+    }
+
+    /// Delivers presence by its kind and the caller's `delivery` class.
+    ///
+    /// Available presence, presence errors and subscription requests never retire the resource,
+    /// because their sender needs no relationship with the recipient. Other kinds follow `delivery`.
+    pub(super) fn try_send_presence(
+        &self,
+        entry: MailboxEntry<A>,
+        delivery: Delivery,
+    ) -> Result<(), TrySendError<MailboxEntry<A>>> {
+        let best_effort = entry
+            .stanza
+            .resolve()
+            .map_or(delivery == Delivery::BestEffort, |view| {
+                match view.stanza_type() {
+                    StanzaType::Presence(
+                        PresenceType::Available
+                        | PresenceType::Error
+                        | PresenceType::Subscribe
+                        | PresenceType::Subscribed
+                        | PresenceType::Unsubscribe
+                        | PresenceType::Unsubscribed,
+                    ) => true,
+                    _ => delivery == Delivery::BestEffort,
+                }
+            });
+        if best_effort {
+            self.try_send_best_effort(entry)
+        } else {
+            self.try_send_stateful(entry)
+        }
+    }
+
+    fn best_effort_entries(&self) -> usize {
+        self.channel
+            .capacity()
+            .map_or(usize::MAX, |capacity| (capacity * 3 / 4).max(1))
     }
 
     fn charged(
@@ -654,7 +701,7 @@ impl<A: ChunkAllocator + Clone> SessionHandle<A> {
         available: bool,
         allowed: Option<&[SessionId]>,
     ) -> Result<(), RouterError> {
-        let (recipient, full) = {
+        let (recipient, full, delivery) = {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             let sender = view
                 .from()
@@ -669,7 +716,16 @@ impl<A: ChunkAllocator + Clone> SessionHandle<A> {
                 .to()
                 .map_err(|_| RouterError::InvalidTarget)?
                 .ok_or(RouterError::InvalidTarget)?;
-            (DirectedRecipient::new(to), to.resourcepart().is_some())
+            let delivery = if to.bare().as_str() == self.account.as_str() {
+                Delivery::Required
+            } else {
+                Delivery::BestEffort
+            };
+            (
+                DirectedRecipient::new(to),
+                to.resourcepart().is_some(),
+                delivery,
+            )
         };
         self.record_directed_presence(recipient, available).await?;
         let delivered = match (full, available) {
@@ -685,6 +741,7 @@ impl<A: ChunkAllocator + Clone> SessionHandle<A> {
                         stanza,
                         None,
                         allowed,
+                        delivery,
                         available.then_some(&self.liveness),
                     )
                     .await
@@ -783,3 +840,6 @@ pub(super) fn validate_resource<A: ChunkAllocator>(
         .ok_or(RouterError::InvalidResource)
         .map(Into::into)
 }
+
+#[cfg(test)]
+mod tests;

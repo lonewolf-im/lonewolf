@@ -48,10 +48,12 @@ pub(super) async fn handle<A: ChunkAllocator + Clone + 'static>(
     let Some(admission) = peer_presence::admit(stage, &account, &view, kind).await? else {
         return Ok(());
     };
+    let delivery =
+        peer_presence::classify(stage, &view, kind, destination, admission.read()).await?;
     admission
         .deliver(
             kind,
-            peer_presence::route(stage.router, routed, destination, kind),
+            peer_presence::route(stage.router, routed, destination, kind, delivery),
         )
         .await
         .map_err(Into::into)

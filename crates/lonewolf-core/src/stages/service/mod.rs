@@ -18,6 +18,7 @@ use super::ingress::{
     Origin,
     checks::{self, Snapshot},
     message::{self, Handled, MessageDisposition, Reply},
+    peer::presence as peer_presence,
 };
 use super::message::Refusal;
 use super::{Stage, StageFailure};
@@ -26,7 +27,7 @@ use crate::delivery::WorkHandle;
 use crate::order::Ticket;
 use crate::router::metrics::MessageOutcome;
 use crate::router::{
-    Destination, RoutedStanza, RouterError, RouterHandle, ServiceRoute, ServiceTask,
+    Delivery, Destination, RoutedStanza, RouterError, RouterHandle, ServiceRoute, ServiceTask,
 };
 
 mod presence;
@@ -365,7 +366,8 @@ async fn write<A: ChunkAllocator + Clone + 'static>(
             .await
             .map_or_else(delivery_for, |_| ServiceDelivery::Delivered);
     }
-    deliver_local(router, stanza, kind, destination, false)
+    // Only a stanza that was refused as required is offered again.
+    deliver_local(router, stanza, kind, destination, false, Delivery::Required)
         .await
         .delivery
 }
@@ -444,7 +446,23 @@ async fn try_route<A: ChunkAllocator + Clone + 'static>(
         },
         None => None,
     };
-    let routed = deliver_local(router, stanza, kind, destination, caller == Caller::Lane).await;
+    let delivery = match kind {
+        StanzaType::Presence(presence) => {
+            peer_presence::classify(stage, &view, presence, destination, None)
+                .await
+                .map_err(|_| DeliveryError)?
+        }
+        _ => Delivery::Required,
+    };
+    let routed = deliver_local(
+        router,
+        stanza,
+        kind,
+        destination,
+        caller == Caller::Lane,
+        delivery,
+    )
+    .await;
     drop(admission);
     Ok(routed)
 }
@@ -535,9 +553,10 @@ async fn deliver_local<A: ChunkAllocator + Clone>(
     kind: StanzaType,
     destination: Destination,
     retain: bool,
+    delivery: Delivery,
 ) -> Routed<A> {
     let offered = retain.then(|| stanza.clone());
-    let routed = deliver_local_once(router, stanza, kind, destination).await;
+    let routed = deliver_local_once(router, stanza, kind, destination, delivery).await;
     if routed.delivery == ServiceDelivery::Busy {
         routed.offered(offered)
     } else {
@@ -550,6 +569,7 @@ async fn deliver_local_once<A: ChunkAllocator + Clone>(
     stanza: RoutedStanza<A>,
     kind: StanzaType,
     destination: Destination,
+    delivery: Delivery,
 ) -> Routed<A> {
     match kind {
         StanzaType::Presence(presence) => {
@@ -558,7 +578,7 @@ async fn deliver_local_once<A: ChunkAllocator + Clone>(
             } else if destination == Destination::Resource {
                 router.route_full(stanza).await
             } else {
-                router.route_presence(stanza).await
+                router.route_presence(stanza, delivery).await
             };
             match delivered {
                 Ok(()) => Routed::new(ServiceDelivery::Delivered, true),

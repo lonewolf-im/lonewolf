@@ -126,12 +126,14 @@ pub(super) async fn handle<A: ChunkAllocator + Clone + 'static>(
             }
         }
     }
+    let delivery =
+        peer_presence::classify(stage, &view, kind, destination, admission.read()).await?;
     admission
         .deliver(kind, async {
             if subscription.is_some() {
                 context.router.route_subscription_presence(routed).await
             } else {
-                peer_presence::route(&context.router, routed, destination, kind).await
+                peer_presence::route(&context.router, routed, destination, kind, delivery).await
             }
         })
         .await

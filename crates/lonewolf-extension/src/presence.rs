@@ -103,6 +103,16 @@ pub trait PresenceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         Box::pin(async { Ok(true) })
     }
 
+    /// Checks whether the owner subscribes to the contact's bare JID, so the contact's unavailable presence is state the owner must receive.
+    fn subscribes_to<'a>(
+        &'a self,
+        _owner: &'a AccountKey,
+        _contact: JidRef<'a>,
+        _transaction: &'a S::Read,
+    ) -> PresenceFuture<'a, bool> {
+        Box::pin(async { Ok(false) })
+    }
+
     fn visibility<'a>(
         &'a self,
         _owner: &'a AccountKey,

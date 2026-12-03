@@ -33,8 +33,8 @@ use lonewolf_xmpp::stanza::{IqType, StanzaKind, StanzaType};
 use crate::order::{Order, PendingDirectedGrant, Ticket};
 use crate::router::iq_requests::{ID_PREFIX, MAX_TIMEOUT};
 use crate::router::{
-    Admitted, DeliveryScope, Destination, Mailbox, MailboxEntry, Registration, RoutedStanza,
-    RouterError, RouterHandle, SessionHandle, StoredRelease,
+    Admitted, Delivery, DeliveryScope, Destination, Mailbox, MailboxEntry, Registration,
+    RoutedStanza, RouterError, RouterHandle, SessionHandle, StoredRelease,
 };
 use crate::stages::message::{MessageRecipients, concrete_recipients};
 
@@ -696,7 +696,13 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
     fn to_available<'a>(&'a self, stanza: RoutedStanza<A>) -> DeliveryFuture<'a> {
         Box::pin(async move {
             self.router
-                .route_generated_presence(self.presence_snapshot.as_deref(), stanza, None, None)
+                .route_generated_presence(
+                    self.presence_snapshot.as_deref(),
+                    stanza,
+                    None,
+                    Delivery::BestEffort,
+                    None,
+                )
                 .await
                 .map_err(|_| DeliveryError)
         })
@@ -737,7 +743,13 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
         Box::pin(async move {
             if let Some(snapshot) = self.presence_snapshot.as_deref() {
                 self.router
-                    .route_generated_presence(Some(snapshot), stanza, Some(tag), None)
+                    .route_generated_presence(
+                        Some(snapshot),
+                        stanza,
+                        Some(tag),
+                        Delivery::BestEffort,
+                        None,
+                    )
                     .await
             } else {
                 self.router.route_presence_to_tagged(tag, stanza).await

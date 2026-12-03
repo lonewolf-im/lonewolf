@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 
 use futures_executor::block_on;
 use lonewolf_storage::RedbStorage;
@@ -302,6 +302,18 @@ impl Harness {
             self.context(),
             report,
         ));
+    }
+
+    /// Polls the handler's report future once, so a test can tell whether it waits.
+    pub(crate) fn try_report(&self, lane: u16, report: UndeliverableReport<'_>) -> Poll<()> {
+        self.outbound.fan_out.set_current(LaneId::new(lane));
+        let mut context = Context::from_waker(Waker::noop());
+        let mut future = <Muc<G> as ServiceHandler<G, RedbStorage>>::undeliverable(
+            &self.muc,
+            self.context(),
+            report,
+        );
+        future.as_mut().poll(&mut context)
     }
 
     /// Lets every room actor handle the commands queued so far.

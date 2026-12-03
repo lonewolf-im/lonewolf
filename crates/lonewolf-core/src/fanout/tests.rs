@@ -3573,3 +3573,53 @@ fn a_parked_stanza_is_charged_at_least_what_a_mailbox_or_a_link_charges() -> Tes
         Ok(())
     })
 }
+
+#[test]
+fn a_required_stanza_with_only_required_buffered_still_gives_up() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let mut fixture = Fixture::new(1)?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
+        for index in 0..=PARKED_STANZAS {
+            let id = format!("x{index}");
+            submit(&fan_out, items(vec![(message(ALICE, &id).await?, 5)]).await);
+        }
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 65")?;
+        assert!(fixture.reports().is_empty());
+
+        submit(
+            &fan_out,
+            items(vec![(presence(ALICE, "required").await?, 5)]).await,
+        );
+        settle(&mut consumers).await;
+        assert_eq!(fixture.reports(), [overflow_report(ALICE, 5)]);
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"buffer\"} 1")?;
+        fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 1")?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 0")?;
+        for reason in ["buffer", "displaced", "quota"] {
+            fixture.sample(&format!(
+                "lonewolf_router_service_best_effort_dropped_total{{reason=\"{reason}\"}} 0"
+            ))?;
+        }
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
+
+        submit(
+            &fan_out,
+            items(vec![(message(ALICE, "late").await?, 5)]).await,
+        );
+        settle(&mut consumers).await;
+        step(&clock, &mut consumers, PARK_RETRY_MAX).await;
+        assert!(
+            delivered(&alice)?.is_empty(),
+            "the tombstone drops later stanzas for the same visit"
+        );
+        assert!(fixture.reports().is_empty(), "the give-up reports once");
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}

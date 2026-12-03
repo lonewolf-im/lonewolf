@@ -2,6 +2,8 @@
 
 mod s2s;
 
+use std::time::{Duration, Instant};
+
 use lonewolf_core::RunError;
 use lonewolf_extension::RegistrationError;
 
@@ -21,6 +23,7 @@ const ALICE: &str = "alice@localhost/desk";
 const ALICE_PHONE: &str = "alice@localhost/phone";
 const BOB: &str = "bob@localhost/phone";
 const CAROL: &str = "carol@localhost/tablet";
+const BLOCKING: &str = "urn:xmpp:blocking";
 const MUC_USER: &str = "http://jabber.org/protocol/muc#user";
 const MUC_OWNER: &str = "http://jabber.org/protocol/muc#owner";
 const FIRSTWITCH: &str = "room@conference.localhost/firstwitch";
@@ -157,10 +160,13 @@ fn depart(leaver: &mut Client, occupant: &str, remaining: &mut [&mut Client]) ->
     Ok(())
 }
 
+fn expect_refusal(client: &mut Client, expected: &str) -> TestResult {
+    assert_refusal(client.receive()?, expected)
+}
+
 /// Compares a refusal without the optional error text, `by` attribute and echoed payload.
 /// A presence refusal must still echo the `muc` element.
-fn expect_refusal(client: &mut Client, expected: &str) -> TestResult {
-    let mut stanza = client.receive()?;
+fn assert_refusal(mut stanza: Element, expected: &str) -> TestResult {
     let presence = stanza.name == "presence";
     stanza.children.retain(|child| {
         child.name == "error" || (presence && child.namespace == MUC && child.name == "x")
@@ -1819,4 +1825,626 @@ fn other_room_requests_get_service_unavailable() -> TestResult {
 
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     alice.close()
+}
+
+fn block(client: &mut Client, real: &str, command: &str, jid: &str) -> TestResult {
+    client.send(&format!(
+        "<iq type='set' id='change'><{command} xmlns='{BLOCKING}'><item jid='{jid}'/></{command}></iq>"
+    ))?;
+    client.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='change' to='{real}'/>"
+    ))
+}
+
+#[test]
+fn simultaneous_creators_get_one_201() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+
+    refused_join(&mut alice, "n13mt3l", FIRSTWITCH)?;
+    refused_join(&mut bob, "n13mt3l", THIRDWITCH)?;
+    let replies = [alice.receive()?, bob.receive()?];
+
+    let identities = [(ALICE, FIRSTWITCH), (BOB, THIRDWITCH)];
+    let mut creators = Vec::new();
+    for (index, reply) in replies.into_iter().enumerate() {
+        let (real, occupant) = identities[index];
+        if reply.attribute("type") == Some("error") {
+            assert_refusal(
+                reply,
+                &presence_refusal(
+                    "n13mt3l",
+                    occupant,
+                    real,
+                    &stanza_error("cancel", "item-not-found"),
+                ),
+            )?;
+        } else {
+            reply.assert_xml(&presence(
+                occupant,
+                real,
+                &item("owner", "moderator", Some(real)),
+                &[110, 201],
+            ))?;
+            creators.push(index);
+        }
+    }
+    assert_eq!(
+        creators.len(),
+        1,
+        "exactly one creator must receive status 201"
+    );
+
+    let (mut owner, mut guest) = if creators[0] == 0 {
+        (alice, bob)
+    } else {
+        (bob, alice)
+    };
+    let (owner_real, owner_nick) = identities[creators[0]];
+    let (guest_real, guest_nick) = identities[1 - creators[0]];
+    owner.expect_xml(&subject(ROOM, owner_real))?;
+    unlock(&mut owner, owner_real)?;
+    enter_as_participant(
+        &mut guest,
+        guest_real,
+        guest_nick,
+        &[presence(
+            owner_nick,
+            guest_real,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    owner.expect_xml(&presence(
+        guest_nick,
+        owner_real,
+        &item("none", "participant", Some(guest_real)),
+        &[],
+    ))?;
+
+    depart(&mut guest, guest_nick, &mut [&mut owner])?;
+    depart(&mut owner, owner_nick, &mut [])?;
+    guest.close()?;
+    owner.close()
+}
+
+#[test]
+fn creator_departure_before_unlock_destroys_the_room() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut desk = alice(&suite)?;
+    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    create(&mut desk, ALICE, FIRSTWITCH)?;
+    join(&mut phone, SECONDWITCH)?;
+    phone.expect_xml(&presence(
+        FIRSTWITCH,
+        ALICE_PHONE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[],
+    ))?;
+    phone.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE_PHONE,
+        &item("owner", "moderator", Some(ALICE_PHONE)),
+        &[110],
+    ))?;
+    phone.expect_xml(&subject(ROOM, ALICE_PHONE))?;
+    desk.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE_PHONE)),
+        &[],
+    ))?;
+
+    desk.send(&format!("<presence type='unavailable' to='{FIRSTWITCH}'/>"))?;
+    desk.expect_xml(&unavailable(
+        FIRSTWITCH,
+        ALICE,
+        &item("owner", "none", Some(ALICE)),
+        &[110],
+    ))?;
+    phone.expect_xml(&unavailable(
+        FIRSTWITCH,
+        ALICE_PHONE,
+        &item("owner", "none", Some(ALICE)),
+        &[],
+    ))?;
+    refused_join(&mut bob, "n13mt3l", THIRDWITCH)?;
+    expect_refusal(
+        &mut bob,
+        &presence_refusal(
+            "n13mt3l",
+            THIRDWITCH,
+            BOB,
+            &stanza_error("cancel", "item-not-found"),
+        ),
+    )?;
+
+    phone.send(&format!(
+        "<presence type='unavailable' to='{SECONDWITCH}'/>"
+    ))?;
+    phone.expect_xml(&format!("<presence xmlns='jabber:client' type='unavailable' from='{SECONDWITCH}' to='{ALICE_PHONE}'><x xmlns='{MUC_USER}'><item affiliation='none' role='none' jid='{ALICE_PHONE}'/><destroy/><status code='110'/></x></presence>"))?;
+
+    create(&mut bob, BOB, THIRDWITCH)?;
+    refused_join(&mut desk, "n13mt3l", FIRSTWITCH)?;
+    expect_refusal(
+        &mut desk,
+        &presence_refusal(
+            "n13mt3l",
+            FIRSTWITCH,
+            ALICE,
+            &stanza_error("cancel", "item-not-found"),
+        ),
+    )?;
+
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    bob.close()?;
+    phone.close()?;
+    desk.close()
+}
+
+#[test]
+fn rejoin_after_cleanup_creates_a_new_room() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        THIRDWITCH,
+        &[presence(
+            FIRSTWITCH,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+
+    create(&mut bob, BOB, THIRDWITCH)?;
+    refused_join(&mut alice, "n13mt3l", FIRSTWITCH)?;
+    expect_refusal(
+        &mut alice,
+        &presence_refusal(
+            "n13mt3l",
+            FIRSTWITCH,
+            ALICE,
+            &stanza_error("cancel", "item-not-found"),
+        ),
+    )?;
+    unlock(&mut bob, BOB)?;
+    enter_as_participant(
+        &mut alice,
+        ALICE,
+        FIRSTWITCH,
+        &[presence(
+            THIRDWITCH,
+            ALICE,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("none", "participant", Some(ALICE)),
+        &[],
+    ))?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [&mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    alice.close()?;
+    bob.close()
+}
+
+#[test]
+fn disconnect_without_leave_removes_the_occupant() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        THIRDWITCH,
+        &[presence(
+            FIRSTWITCH,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    bob.reset()?;
+    alice.expect_xml(&unavailable(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        THIRDWITCH,
+        &[presence(
+            FIRSTWITCH,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn replaced_session_does_not_remove_the_new_visit() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut old = user(&suite, "alice", "desk")?;
+    open(&mut bob, BOB, THIRDWITCH)?;
+    enter_as_participant(
+        &mut old,
+        ALICE,
+        FIRSTWITCH,
+        &[presence(
+            THIRDWITCH,
+            ALICE,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("none", "participant", Some(ALICE)),
+        &[],
+    ))?;
+
+    old.close()?;
+    // A bind made before the old session ends can be granted another resource.
+    suite.wait_for_closed("stream_end", 1)?;
+    let mut new = suite.connect("alice", PASSWORD, "desk")?;
+    join(&mut new, FIRSTWITCH)?;
+    bob.expect_xml(&unavailable(
+        FIRSTWITCH,
+        BOB,
+        &item("none", "none", Some(ALICE)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("none", "participant", Some(ALICE)),
+        &[],
+    ))?;
+    new.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    new.expect_xml(&presence(
+        FIRSTWITCH,
+        ALICE,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    new.expect_xml(&subject(ROOM, ALICE))?;
+
+    new.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='after-replacement'><body>{BODY}</body></message>"
+    ))?;
+    new.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-replacement"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "after-replacement"))?;
+
+    depart(&mut new, FIRSTWITCH, &mut [&mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    new.close()?;
+    bob.close()
+}
+
+#[test]
+fn occupant_who_blocks_the_room_is_removed() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'blocking', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        THIRDWITCH,
+        &[presence(
+            FIRSTWITCH,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    block(&mut bob, BOB, "block", ROOM)?;
+    alice.expect_xml(&unavailable(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+    block(&mut bob, BOB, "unblock", ROOM)?;
+    bob.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='after-block'><body>{BODY}</body></message>"
+    ))?;
+    expect_refusal(
+        &mut bob,
+        &format!(
+            "<message xmlns='jabber:client' type='error' id='after-block' from='{ROOM}' to='{BOB}'>{}</message>",
+            stanza_error("modify", "not-acceptable")
+        ),
+    )?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+    block(&mut alice, ALICE, "block", SERVICE)?;
+    // The block withdraws the occupant on the session's own schedule and the blocked occupant
+    // receives nothing, so the removal is only visible once the room can be created again.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        refused_join(&mut bob, "n13mt3l", THIRDWITCH)?;
+        let reply = bob.receive()?;
+        if reply.attribute("type") != Some("error") {
+            reply.assert_xml(&presence(
+                THIRDWITCH,
+                BOB,
+                &item("owner", "moderator", Some(BOB)),
+                &[110, 201],
+            ))?;
+            break;
+        }
+        assert_refusal(
+            reply,
+            &presence_refusal(
+                "n13mt3l",
+                THIRDWITCH,
+                BOB,
+                &stanza_error("cancel", "item-not-found"),
+            ),
+        )?;
+        assert!(
+            Instant::now() < deadline,
+            "the blocked sole occupant was never removed"
+        );
+    }
+    bob.expect_xml(&subject(ROOM, BOB))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn occupant_who_blocks_another_occupant_stays_joined() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'blocking', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        THIRDWITCH,
+        &[presence(
+            FIRSTWITCH,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    join(&mut carol, SECONDWITCH)?;
+    let mut occupants = [carol.receive()?, carol.receive()?];
+    occupants.sort_by(|left, right| left.attribute("from").cmp(&right.attribute("from")));
+    occupants[0].assert_xml(&presence(
+        FIRSTWITCH,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    occupants[1].assert_xml(&presence(
+        THIRDWITCH,
+        CAROL,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        SECONDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+
+    block(&mut bob, BOB, "block", SECONDWITCH)?;
+    carol.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='from-blocked'><body>{BODY}</body></message>"
+    ))?;
+    carol.expect_xml(&groupchat(SECONDWITCH, CAROL, "from-blocked"))?;
+    alice.expect_xml(&groupchat(SECONDWITCH, ALICE, "from-blocked"))?;
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='from-owner'><body>{BODY}</body></message>"
+    ))?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "from-owner"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "from-owner"))?;
+    carol.expect_xml(&groupchat(FIRSTWITCH, CAROL, "from-owner"))?;
+
+    bob.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='from-blocker'><body>{BODY}</body></message>"
+    ))?;
+    bob.expect_xml(&groupchat(THIRDWITCH, BOB, "from-blocker"))?;
+    alice.expect_xml(&groupchat(THIRDWITCH, ALICE, "from-blocker"))?;
+    carol.expect_xml(&groupchat(THIRDWITCH, CAROL, "from-blocker"))?;
+
+    bob.send(&format!("<presence type='unavailable' to='{THIRDWITCH}'/>"))?;
+    bob.expect_xml(&unavailable(
+        THIRDWITCH,
+        BOB,
+        &item("none", "none", None),
+        &[110],
+    ))?;
+    alice.expect_xml(&unavailable(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+    carol.expect_xml(&unavailable(
+        THIRDWITCH,
+        CAROL,
+        &item("none", "none", None),
+        &[],
+    ))?;
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    carol.close()?;
+    alice.close()
+}
+
+#[test]
+fn large_room_join_delivers_every_occupant() -> TestResult {
+    const SESSION_QUEUE_ENTRIES: usize = 64;
+    // The late joiner's occupant list must not fit in one session queue.
+    const EXISTING: usize = SESSION_QUEUE_ENTRIES + 8;
+    const REFUSED: &str =
+        "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"refused\"}";
+    let suite = C2sSuite::with_extensions_limits_and_setup(
+        "'disco', 'muc'",
+        "connection_attempts_per_ip = { per_second = 1000, burst = 1000 }",
+        |_| Ok(()),
+    )?;
+    let real = |index: usize| format!("occupant{index}@localhost/desk");
+    let nick = |index: usize| format!("room@conference.localhost/nick{index}");
+    let mut occupants = Vec::with_capacity(EXISTING);
+    for index in 0..EXISTING {
+        occupants.push(user(&suite, &format!("occupant{index}"), "desk")?);
+    }
+    let mut late = user(&suite, "late", "desk")?;
+    let late_real = "late@localhost/desk";
+    let late_nick = "room@conference.localhost/latecomer";
+
+    open(&mut occupants[0], &real(0), &nick(0))?;
+    for (index, client) in occupants.iter_mut().enumerate().skip(1) {
+        join(client, &nick(index))?;
+        for _ in 0..index {
+            client.receive()?;
+        }
+        client.expect_xml(&presence(
+            &nick(index),
+            &real(index),
+            &item("none", "participant", None),
+            &[110],
+        ))?;
+        client.expect_xml(&subject(ROOM, &real(index)))?;
+    }
+
+    let refused_before = suite.metric_value(REFUSED)?;
+    join(&mut late, late_nick)?;
+    let mut expected = (0..EXISTING)
+        .map(|index| {
+            let role = if index == 0 {
+                item("owner", "moderator", None)
+            } else {
+                item("none", "participant", None)
+            };
+            (nick(index), presence(&nick(index), late_real, &role, &[]))
+        })
+        .collect::<Vec<_>>();
+    expected.sort();
+    let mut delivered = (0..EXISTING)
+        .map(|_| late.receive())
+        .collect::<TestResult<Vec<_>>>()?;
+    delivered.sort_by(|left, right| left.attribute("from").cmp(&right.attribute("from")));
+    for (stanza, (_, expected)) in delivered.iter().zip(&expected) {
+        stanza.assert_xml(expected)?;
+    }
+    late.expect_xml(&presence(
+        late_nick,
+        late_real,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    late.expect_xml(&subject(ROOM, late_real))?;
+    assert!(
+        suite.metric_value(REFUSED)? > refused_before,
+        "the join never reached the mailbox parking point"
+    );
+
+    for (index, client) in occupants.iter_mut().enumerate() {
+        let sees_jids = index == 0;
+        for later in index + 1..EXISTING {
+            let jid = sees_jids.then(|| real(later));
+            client.expect_xml(&presence(
+                &nick(later),
+                &real(index),
+                &item("none", "participant", jid.as_deref()),
+                &[],
+            ))?;
+        }
+        let jid = sees_jids.then_some(late_real);
+        client.expect_xml(&presence(
+            late_nick,
+            &real(index),
+            &item("none", "participant", jid),
+            &[],
+        ))?;
+    }
+    Ok(())
 }

@@ -253,3 +253,143 @@ fn component_presence_errors_follow_the_recipient_host_policy() -> Result<(), Bo
         Ok(())
     })
 }
+
+#[test]
+fn component_unavailable_presence_is_required_only_from_a_contact_the_recipient_subscribes_to()
+-> Result<(), Box<dyn Error>> {
+    use crate::router::local::RetireCause;
+    use crate::router::metrics::MailboxOutcome;
+    use lonewolf_extension::roster::Roster;
+    use lonewolf_storage::roster::{
+        RosterItem, RosterSubscription, RosterWrites, SubscriptionState,
+    };
+
+    Runtime::new()?.block_on(async {
+        const DOMAIN: &str = "muc.localhost";
+        for (sender, required) in [
+            ("lobby@muc.localhost/guest", false),
+            ("room@muc.localhost/guest", true),
+        ] {
+            let directory = tempfile::tempdir()?;
+            let storage = RedbStorage::open(directory.path().join("state.redb"))?;
+            let config = Config::default();
+            let registry = ComponentRegistry::new(
+                &config.components,
+                crate::component::credentials::load(&config.components)?,
+                &config.limits.components,
+                ComponentMetrics::new(1, 1),
+            );
+            let mut arena = Arena::try_new(Default::default())?;
+            let target = Jid::parse_in("bob@localhost", &mut arena)?;
+            let peer = Jid::parse_in(sender, &mut arena)?;
+            let contact = Jid::parse_in("room@muc.localhost", &mut arena)?;
+            let owner = AccountKey::try_from(target.resolve(&arena)?)?;
+            let mut write = storage.begin_write().await?;
+            write
+                .create_account(NewAccount {
+                    key: owner.clone(),
+                    credentials: ScramCredentials::new(ScramVerifier::Sha1(
+                        ScramSha1Verifier::new([1; 16], SCRAM_POLICY_ITERATIONS, [2; 20], [3; 20]),
+                    )),
+                })
+                .await?;
+            write
+                .put_roster_item(
+                    &owner,
+                    &RosterItem {
+                        jid: RosterJid::from(contact.resolve(&arena)?),
+                        name: None,
+                        groups: Vec::new(),
+                        subscription: RosterSubscription {
+                            state: SubscriptionState::To,
+                            pending_out: false,
+                            approved: false,
+                        },
+                    },
+                    Default::default(),
+                )
+                .await?;
+            write.commit().await?;
+            let stanza = Stanza::builder_in(
+                StanzaType::Presence(PresenceType::Unavailable),
+                StanzaNamespace::ComponentAccept,
+                &mut arena,
+            )
+            .from(Some(peer))?
+            .to(Some(target))?
+            .build()?;
+            let stanza = RoutedStanza::from_parts(stanza, arena);
+            let roster = Arc::new(Roster::default());
+            let mut extensions = Extensions::default();
+            extensions.register(roster.clone())?;
+            let router = Router::new(
+                Hosts::new(&config.hosts, None)?,
+                LocalRouter::new(GlobalChunkAllocator),
+            )
+            .with_extensions(BTreeMap::from([(
+                "localhost".into(),
+                extensions.enable_host("localhost", ["roster"])?,
+            )]));
+            let mut work = WorkGroup::new();
+            let context = Context {
+                router: router.handle(),
+                storage,
+                allocator: GlobalChunkAllocator,
+                work: work.handle(),
+                registry,
+                connection_id: 1,
+            };
+            let desk = context
+                .router
+                .register(&owner, Some("desk"), NonZeroUsize::MIN)
+                .await?;
+            desk.handle()
+                .set_presence(
+                    Some(0),
+                    parsed("<presence from='bob@localhost/desk'/>").await?,
+                    None,
+                )
+                .await?;
+            for _ in 0..48 {
+                context
+                    .router
+                    .route_full(parsed("<message to='bob@localhost/desk'/>").await?)
+                    .await?;
+            }
+            for _ in 48..64 {
+                context
+                    .router
+                    .route_presence(
+                        parsed("<presence type='unavailable' from='filler@elsewhere.test/x' to='bob@localhost'/>").await?,
+                        crate::router::Delivery::Required,
+                    )
+                    .await?;
+            }
+            dispatch(&context, DOMAIN, stanza)
+                .await
+                .map_err(|_| "component dispatch")?;
+            let metrics = context.router.metrics();
+            if required {
+                assert_eq!(
+                    desk.wait_retired().await?.cause,
+                    RetireCause::MailboxOverflow
+                );
+                assert_eq!(metrics.mailbox_rejections(MailboxOutcome::Dropped), 0);
+            } else {
+                assert!(desk.liveness().is_alive());
+                assert_eq!(desk.take_queued().len(), 64);
+                assert_eq!(metrics.mailbox_rejections(MailboxOutcome::Dropped), 1);
+            }
+            drop(desk);
+            work.drain().await;
+            router.shutdown().await?;
+        }
+        Ok(())
+    })
+}
+
+async fn parsed(xml: &str) -> Result<RoutedStanza<GlobalChunkAllocator>, Box<dyn Error>> {
+    Ok(RoutedStanza::from_parsed(
+        crate::retention_fixtures::parse(xml, GlobalChunkAllocator).await?,
+    ))
+}

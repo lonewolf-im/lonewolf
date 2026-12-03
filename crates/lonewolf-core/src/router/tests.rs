@@ -20,8 +20,8 @@ use crate::router::local::{LocalRouter, RetireCause};
 use crate::router::metrics::MailboxOutcome;
 use crate::router::presence_error_reply;
 use crate::router::{
-    Admitted, DeliveryScope, Destination, Registration, RoutedStanza, Router, RouterError,
-    ServiceRoute, StoredRelease,
+    Admitted, Delivery, DeliveryScope, Destination, Registration, RoutedStanza, Router,
+    RouterError, RouterHandle, ServiceRoute, StoredRelease,
 };
 use compio::runtime::Runtime;
 use compio::time::timeout;
@@ -46,6 +46,8 @@ use lonewolf_xmpp::stanza::{
 
 type TestResult = Result<(), Box<dyn Error>>;
 type TestRosterPush = Result<RoutedStanza<GlobalChunkAllocator>, RouterError>;
+const PLAIN_ENTRIES: usize = 48;
+const QUEUE_ENTRIES: usize = 64;
 const TIMEOUT: Duration = Duration::from_secs(5);
 const STANZA_BYTES: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 const CHAT_TO_ALICE: &str =
@@ -849,7 +851,9 @@ fn storage_refusals_drop_presence_without_retiring_the_recipient() -> TestResult
         )
         .await?;
         for _ in 0..4 {
-            handle.route_presence(dense.clone()).await?;
+            handle
+                .route_presence(dense.clone(), Delivery::BestEffort)
+                .await?;
         }
         assert!(desk.liveness().is_alive());
         let queued = desk.take_queued();
@@ -994,7 +998,9 @@ fn presence_errors_keep_exact_and_available_audiences_and_presence_state() -> Te
         assert!(tablet.take_queued().is_empty());
         let bare = parse_stanza("<presence from='bob@localhost/desk' to='alice@localhost' type='error' id='bare'><priority>127</priority><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></presence>").await?;
         assert_eq!(
-            handle.route_presence(bare.clone()).await,
+            handle
+                .route_presence(bare.clone(), Delivery::BestEffort)
+                .await,
             Err(RouterError::InvalidTarget)
         );
         handle.route_presence_error(bare).await?;
@@ -1088,7 +1094,7 @@ fn addressed_presence_error_admits_the_selected_available_sessions() -> TestResu
 }
 
 #[test]
-fn presence_errors_use_bounded_mailboxes_and_keep_replacement_registrations() -> TestResult {
+fn presence_errors_use_bounded_mailboxes_and_never_retire_the_recipient() -> TestResult {
     run_test(async {
         let router = setup()?;
         let handle = router.handle();
@@ -1102,7 +1108,7 @@ fn presence_errors_use_bounded_mailboxes_and_keep_replacement_registrations() ->
         let bob = handle
             .register(&account("bob@localhost")?, Some("desk"), NonZeroUsize::MIN)
             .await?;
-        for _ in 0..64 {
+        for _ in 0..PLAIN_ENTRIES {
             handle
                 .route_full(stanza("alice@localhost/desk").await?)
                 .await?;
@@ -1119,30 +1125,23 @@ fn presence_errors_use_bounded_mailboxes_and_keep_replacement_registrations() ->
         let bare =
             parse_stanza("<presence from='bob@localhost/desk' to='alice@localhost' type='error'><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></presence>")
                 .await?;
+        for _ in 0..4 {
+            handle.route_presence_error(bare.clone()).await?;
+        }
+        assert!(desk.liveness().is_alive());
+        assert_eq!(desk.take_queued().len(), PLAIN_ENTRIES);
         assert_eq!(
-            handle.route_presence_error(bare).await,
-            Err(RouterError::Busy)
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            4
         );
-        assert!(!desk.liveness().is_alive());
-        assert_eq!(desk.take_queued().len(), 64);
-        assert!(desk.recv().await.is_none());
-        assert!(bob.take_queued().is_empty());
-        assert_eq!(
-            handle.route_presence_error(full.clone()).await,
-            Err(RouterError::NotFound)
-        );
-        let replacement = handle
-            .register(&alice, Some("desk"), NonZeroUsize::MIN)
-            .await?;
-        drop(desk);
         handle.route_presence_error(full).await?;
-        let delivered = receive_routed(&replacement).await?;
+        let delivered = receive_routed(&desk).await?;
         assert_eq!(
             delivered.resolve()?.stanza_type(),
             StanzaType::Presence(lonewolf_xmpp::stanza::PresenceType::Error)
         );
         assert!(bob.take_queued().is_empty());
-        drop((replacement, bob));
+        drop((desk, bob));
         router.shutdown().await?;
         Ok(())
     })
@@ -1190,7 +1189,9 @@ fn subscription_presence_preserves_addresses_order_and_the_available_account_aud
                     let stanza = parse_stanza(&format!("<presence type='{kind}' from='room@muc.localhost/member' to='{target}' id='{kind}-{n}'><x xmlns='urn:test:subscription'>{n}</x></presence>")).await?;
                     if target.contains('/') {
                         assert_eq!(
-                            handle.route_presence(stanza.clone()).await,
+                            handle
+                                .route_presence(stanza.clone(), Delivery::BestEffort)
+                                .await,
                             Err(RouterError::InvalidTarget)
                         );
                     }
@@ -1294,7 +1295,7 @@ fn subscription_presence_validates_kinds_and_targets_without_relaxing_ordinary_p
 }
 
 #[test]
-fn subscription_presence_keeps_bounded_queues_partial_success_and_replacement_registrations()
+fn subscription_presence_for_a_full_queue_is_dropped_and_still_reaches_healthy_siblings()
 -> TestResult {
     run_test(async {
         let router = setup()?;
@@ -1323,7 +1324,7 @@ fn subscription_presence_keeps_bounded_queues_partial_success_and_replacement_re
             "alice@localhost/healthy"
         );
         assert!(healthy.take_queued().is_empty());
-        for n in 0..64 {
+        for n in 0..PLAIN_ENTRIES {
             handle
                 .route_full(
                     parse_stanza(&format!(
@@ -1339,112 +1340,30 @@ fn subscription_presence_keeps_bounded_queues_partial_success_and_replacement_re
         handle
             .route_subscription_presence(subscription.clone())
             .await?;
+        assert!(full.liveness().is_alive());
         assert_eq!(
-            full.wait_retired().await?.cause,
-            RetireCause::MailboxOverflow
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            1
         );
         let queued = full.take_queued();
-        assert_eq!(queued.len(), 64);
+        assert_eq!(queued.len(), PLAIN_ENTRIES);
         for (n, entry) in queued.into_iter().enumerate() {
             assert_eq!(
                 entry.stanza.resolve()?.id()?,
                 Some(format!("queued-{n}").as_str())
             );
         }
-        assert!(full.recv().await.is_none());
         let mut actual = String::new();
         receive_routed(&healthy)
             .await?
             .resolve()?
             .write_xml(&mut actual)?;
         assert_eq!(actual, expected);
-        assert_eq!(handle.metrics().sessions(), 1);
-        let replacement = handle.register(&owner, Some("full"), limit).await?;
-        replacement
-            .handle()
-            .set_presence(Some(0), presence("full").await?, None)
-            .await?;
-        let update = receive_routed(&healthy).await?;
-        assert_eq!(
-            update.resolve()?.stanza_type(),
-            StanzaType::Presence(lonewolf_xmpp::stanza::PresenceType::Available)
-        );
-        assert_eq!(
-            update
-                .resolve()?
-                .from()?
-                .ok_or("missing presence sender")?
-                .as_str(),
-            "alice@localhost/full"
-        );
-        drop(full);
-        handle
-            .route_subscription_presence(subscription.clone())
-            .await?;
-        for resource in [&replacement, &healthy] {
-            let mut actual = String::new();
-            receive_routed(resource)
-                .await?
-                .resolve()?
-                .write_xml(&mut actual)?;
-            assert_eq!(actual, expected);
-        }
         assert_eq!(handle.metrics().sessions(), 2);
-        healthy
-            .handle()
-            .set_presence(None, unavailable_presence("healthy").await?, None)
-            .await?;
-        let update = receive_routed(&replacement).await?;
-        assert_eq!(
-            update.resolve()?.stanza_type(),
-            StanzaType::Presence(lonewolf_xmpp::stanza::PresenceType::Unavailable)
-        );
-        assert_eq!(
-            update
-                .resolve()?
-                .from()?
-                .ok_or("missing presence sender")?
-                .as_str(),
-            "alice@localhost/healthy"
-        );
-        for n in 0..64 {
-            handle
-                .route_full(
-                    parse_stanza(&format!(
-                        "<message to='alice@localhost/full' id='replacement-{n}'/>"
-                    ))
-                    .await?,
-                )
-                .await?;
-        }
-        assert_eq!(
-            handle
-                .route_subscription_presence(subscription.clone())
-                .await,
-            Err(RouterError::Busy)
-        );
-        assert_eq!(
-            replacement.wait_retired().await?.cause,
-            RetireCause::MailboxOverflow
-        );
-        let queued = replacement.take_queued();
-        assert_eq!(queued.len(), 64);
-        for (n, entry) in queued.into_iter().enumerate() {
-            assert_eq!(
-                entry.stanza.resolve()?.id()?,
-                Some(format!("replacement-{n}").as_str())
-            );
-        }
-        assert_eq!(handle.metrics().sessions(), 1);
-        assert_eq!(
-            handle.route_subscription_presence(subscription).await,
-            Err(RouterError::NotFound)
-        );
-        assert!(healthy.take_queued().is_empty());
         for outcome in crate::router::metrics::MessageOutcome::ALL {
             assert_eq!(handle.metrics().messages(outcome), 0);
         }
-        drop((replacement, healthy));
+        drop((full, healthy));
         router.shutdown().await?;
         Ok(())
     })
@@ -1680,7 +1599,7 @@ fn full_eligible_mailboxes_remain_busy_instead_of_offline() -> TestResult {
                 Some(unavailable_presence("desk").await?),
             )
             .await?;
-        for _ in 0..64 {
+        for _ in 0..PLAIN_ENTRIES {
             handle
                 .route_full(stanza("alice@localhost/desk").await?)
                 .await?;
@@ -1712,6 +1631,26 @@ fn account(value: &str) -> Result<AccountKey, Box<dyn Error>> {
     let mut arena = Arena::try_new(ArenaConfig::default())?;
     let jid = Jid::parse_in(value, &mut arena)?;
     Ok(AccountKey::try_from(jid.resolve(&arena)?)?)
+}
+
+async fn fill_queue(
+    handle: &RouterHandle<GlobalChunkAllocator>,
+    target: &Registration<GlobalChunkAllocator>,
+) -> TestResult {
+    for _ in 0..PLAIN_ENTRIES {
+        handle.route_full(stanza(&target.full_jid()).await?).await?;
+    }
+    target.handle().tag(SessionTag::Interested).await?;
+    let account = target.account().clone();
+    for n in PLAIN_ENTRIES..QUEUE_ENTRIES {
+        let id = format!("fill-{n}");
+        handle
+            .route_to_tagged(&account, SessionTag::Interested, move |to| {
+                roster_push(to, &id)
+            })
+            .await?;
+    }
+    Ok(())
 }
 
 async fn parse_stanza(xml: &str) -> Result<RoutedStanza<GlobalChunkAllocator>, Box<dyn Error>> {
@@ -2021,7 +1960,7 @@ fn exact_delivery_respects_mailbox_capacity_and_lease() -> TestResult {
         let registration = handle
             .register(&alice, Some("desk"), NonZeroUsize::MIN)
             .await?;
-        for _ in 0..64 {
+        for _ in 0..PLAIN_ENTRIES {
             handle
                 .route_full(stanza("alice@localhost/desk").await?)
                 .await?;
@@ -2121,7 +2060,7 @@ fn copies_reach_tagged_sessions_except_holders() -> TestResult {
 }
 
 #[test]
-fn full_mailboxes_retire_the_copy_target() -> TestResult {
+fn full_mailboxes_drop_copies_without_retiring_the_target() -> TestResult {
     run_test(async {
         let router = setup()?;
         let handle = router.handle();
@@ -2133,20 +2072,19 @@ fn full_mailboxes_retire_the_copy_target() -> TestResult {
             registration.handle().tag(SessionTag::Carbons).await?;
         }
         let fill = stanza("alice@localhost/desk").await?;
-        for _ in 0..64 {
+        for _ in 0..PLAIN_ENTRIES {
             handle.route_full(fill.clone()).await?;
         }
         handle
             .copy_to_tagged(&owner, SessionTag::Carbons, &[], Box::new(copy_stanzas))
             .await?;
+        assert!(desk.liveness().is_alive());
         assert_eq!(
-            desk.wait_retired().await?.cause,
-            RetireCause::MailboxOverflow
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            1
         );
-        assert!(!desk.liveness().is_alive());
-        assert_eq!(desk.take_queued().len(), 64);
-        assert!(desk.recv().await.is_none());
-        assert_eq!(handle.resource_match(&owner, "desk").await?, None);
+        assert_eq!(desk.take_queued().len(), PLAIN_ENTRIES);
+        assert!(handle.resource_match(&owner, "desk").await?.is_some());
         let queued = phone.take_queued();
         assert_eq!(queued.len(), 1);
         assert_eq!(
@@ -2160,10 +2098,321 @@ fn full_mailboxes_retire_the_copy_target() -> TestResult {
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+enum BestEffortKind {
+    CarbonsCopy,
+    PresenceError,
+    Subscribe,
+    Subscribed,
+    Unsubscribe,
+    Unsubscribed,
+    TaggedSubscribe,
+    Available,
+    StrangerUnavailable,
+    DirectedUnavailable,
+    DirectedWithdrawal,
+    GeneratedUnavailable,
+}
+
+impl BestEffortKind {
+    const ALL: [Self; 12] = [
+        Self::CarbonsCopy,
+        Self::PresenceError,
+        Self::Subscribe,
+        Self::Subscribed,
+        Self::Unsubscribe,
+        Self::Unsubscribed,
+        Self::TaggedSubscribe,
+        Self::Available,
+        Self::StrangerUnavailable,
+        Self::DirectedUnavailable,
+        Self::DirectedWithdrawal,
+        Self::GeneratedUnavailable,
+    ];
+
+    async fn send(
+        self,
+        handle: &RouterHandle<GlobalChunkAllocator>,
+        owner: &AccountKey,
+        sender: &Registration<GlobalChunkAllocator>,
+    ) -> Result<(), Box<dyn Error>> {
+        let notice = async |kind: &str| {
+            parse_stanza(&format!(
+                "<presence type='{kind}' from='carol@remote.test' to='alice@localhost'/>"
+            ))
+            .await
+        };
+        match self {
+            Self::CarbonsCopy => {
+                handle
+                    .copy_to_tagged(owner, SessionTag::Carbons, &[], Box::new(copy_stanzas))
+                    .await?;
+            }
+            Self::PresenceError => {
+                let error = parse_stanza("<presence from='carol@remote.test/x' to='alice@localhost' type='error'><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></presence>").await?;
+                handle.route_presence_error(error).await?;
+            }
+            Self::Subscribe => {
+                handle
+                    .route_subscription_presence(notice("subscribe").await?)
+                    .await?
+            }
+            Self::Subscribed => {
+                handle
+                    .route_subscription_presence(notice("subscribed").await?)
+                    .await?
+            }
+            Self::Unsubscribe => {
+                handle
+                    .route_subscription_presence(notice("unsubscribe").await?)
+                    .await?
+            }
+            Self::Unsubscribed => {
+                handle
+                    .route_subscription_presence(notice("unsubscribed").await?)
+                    .await?
+            }
+            Self::TaggedSubscribe => {
+                handle
+                    .route_presence_to_tagged(SessionTag::Interested, notice("subscribe").await?)
+                    .await?;
+            }
+            Self::Available => {
+                let available =
+                    parse_stanza("<presence from='carol@remote.test/x' to='alice@localhost'/>")
+                        .await?;
+                handle
+                    .route_presence(available, Delivery::BestEffort)
+                    .await?;
+            }
+            Self::StrangerUnavailable => {
+                let unavailable = parse_stanza("<presence from='carol@remote.test/x' to='alice@localhost' type='unavailable'/>").await?;
+                handle
+                    .route_presence(unavailable, Delivery::BestEffort)
+                    .await?;
+            }
+            Self::DirectedUnavailable => {
+                let unavailable = parse_stanza(
+                    "<presence from='bob@localhost/desk' to='alice@localhost' type='unavailable'/>",
+                )
+                .await?;
+                sender
+                    .handle()
+                    .directed_presence(unavailable, false)
+                    .await?;
+            }
+            Self::DirectedWithdrawal => {
+                let source =
+                    parse_stanza("<presence from='bob@localhost/desk' type='unavailable'/>")
+                        .await?;
+                handle
+                    .send_directed(&source, ["alice@localhost"], None)
+                    .await?;
+            }
+            Self::GeneratedUnavailable => {
+                let unavailable = parse_stanza(
+                    "<presence from='bob@localhost/desk' to='alice@localhost' type='unavailable'/>",
+                )
+                .await?;
+                handle
+                    .route_generated_presence(None, unavailable, None, Delivery::BestEffort, None)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn best_effort_kinds_never_retire_a_resource_and_leave_headroom_for_required_ones() -> TestResult {
+    run_test(async {
+        for kind in BestEffortKind::ALL {
+            for queued_before in [2, PLAIN_ENTRIES] {
+                let router = setup()?;
+                let handle = router.handle();
+                let owner = account("alice@localhost")?;
+                let limit = NonZeroUsize::new(2).ok_or("limit")?;
+                let desk = handle.register(&owner, Some("desk"), limit).await?;
+                desk.handle().tag(SessionTag::Carbons).await?;
+                desk.handle().tag(SessionTag::Interested).await?;
+                desk.handle()
+                    .set_presence(Some(0), presence("desk").await?, None)
+                    .await?;
+                let sender = handle
+                    .register(&account("bob@localhost")?, Some("desk"), limit)
+                    .await?;
+                for n in 0..queued_before {
+                    handle
+                        .route_full(
+                            parse_stanza(&format!(
+                                "<message to='alice@localhost/desk' id='legit-{n}'/>"
+                            ))
+                            .await?,
+                        )
+                        .await?;
+                }
+                for _ in 0..200 {
+                    kind.send(&handle, &owner, &sender).await?;
+                }
+                assert!(desk.liveness().is_alive(), "{kind:?} {queued_before}");
+                assert_eq!(handle.metrics().sessions(), 2, "{kind:?}");
+                assert!(
+                    handle.metrics().mailbox_rejections(MailboxOutcome::Dropped) > 0,
+                    "{kind:?} {queued_before}"
+                );
+                assert_eq!(
+                    handle.metrics().mailbox_rejections(MailboxOutcome::Refused),
+                    0,
+                    "{kind:?} {queued_before}"
+                );
+                let unavailable = parse_stanza("<presence from='carol@remote.test/x' to='alice@localhost' type='unavailable'/>").await?;
+                let required = handle.route_presence(unavailable, Delivery::Required).await;
+                let queued = desk.take_queued();
+                for (n, entry) in queued.iter().take(queued_before).enumerate() {
+                    assert_eq!(
+                        entry.stanza.resolve()?.id()?,
+                        Some(format!("legit-{n}").as_str()),
+                        "{kind:?} {queued_before}"
+                    );
+                }
+                required?;
+                assert_eq!(queued.len(), PLAIN_ENTRIES + 1, "{kind:?}");
+                assert!(desk.liveness().is_alive());
+                drop((desk, sender));
+                router.shutdown().await?;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn plain_messages_stop_at_the_entry_headroom_without_retiring_and_leave_room_for_required_ones()
+-> TestResult {
+    run_test(async {
+        let router = setup()?;
+        let handle = router.handle();
+        let alice = account("alice@localhost")?;
+        let desk = handle
+            .register(&alice, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        desk.handle()
+            .set_presence(Some(0), presence("desk").await?, None)
+            .await?;
+        for _ in 0..PLAIN_ENTRIES {
+            handle
+                .route_full(stanza("alice@localhost/desk").await?)
+                .await?;
+        }
+        assert_eq!(
+            handle
+                .route_full(stanza("alice@localhost/desk").await?)
+                .await,
+            Err(RouterError::Busy)
+        );
+        let chat = parse_stanza("<message type='chat' to='alice@localhost'/>").await?;
+        assert_eq!(handle.route_message(chat).await, Err(RouterError::Busy));
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Refused),
+            2
+        );
+        assert!(desk.liveness().is_alive());
+        let unavailable = parse_stanza(
+            "<presence from='carol@remote.test/x' to='alice@localhost' type='unavailable'/>",
+        )
+        .await?;
+        handle
+            .route_presence(unavailable, Delivery::Required)
+            .await?;
+        assert!(desk.liveness().is_alive());
+        assert_eq!(desk.take_queued().len(), PLAIN_ENTRIES + 1);
+        drop(desk);
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn required_presence_retires_a_resource_whose_queue_is_full() -> TestResult {
+    run_test(async {
+        for route in ["revocation", "own_directed", "own_withdrawal", "broadcast"] {
+            let router = setup()?;
+            let handle = router.handle();
+            let alice = account("alice@localhost")?;
+            let bob = account("bob@localhost")?;
+            let limit = NonZeroUsize::new(2).ok_or("limit")?;
+            let desk = handle.register(&alice, Some("desk"), limit).await?;
+            let phone = handle.register(&alice, Some("phone"), limit).await?;
+            let contact = handle.register(&bob, Some("desk"), limit).await?;
+            for resource in [&desk, &phone] {
+                resource
+                    .handle()
+                    .set_presence(Some(0), presence(resource.resource()).await?, None)
+                    .await?;
+            }
+            contact
+                .handle()
+                .set_presence(
+                    Some(0),
+                    parse_stanza("<presence from='bob@localhost/desk'/>").await?,
+                    None,
+                )
+                .await?;
+            fill_queue(&handle, &phone).await?;
+            match route {
+                "revocation" => {
+                    handle
+                        .route_unavailable_presence(
+                            &bob,
+                            "alice@localhost",
+                            DeliveryScope::ComponentAware,
+                            None,
+                        )
+                        .await?;
+                }
+                "own_withdrawal" => {
+                    let source =
+                        parse_stanza("<presence from='alice@localhost/desk' type='unavailable'/>")
+                            .await?;
+                    handle
+                        .send_directed(&source, ["alice@localhost"], None)
+                        .await?;
+                }
+                "own_directed" => {
+                    let unavailable = parse_stanza("<presence from='alice@localhost/desk' to='alice@localhost' type='unavailable'/>").await?;
+                    desk.handle().directed_presence(unavailable, false).await?;
+                }
+                _ => {
+                    let source =
+                        parse_stanza("<presence from='alice@localhost/desk' type='unavailable'/>")
+                            .await?;
+                    handle
+                        .broadcast_presence(
+                            &source,
+                            &[lonewolf_storage::roster::RosterJid::from(&alice)],
+                            None,
+                            None,
+                        )
+                        .await?;
+                }
+            }
+            assert_eq!(
+                phone.wait_retired().await?.cause,
+                RetireCause::MailboxOverflow,
+                "{route}"
+            );
+            assert!(desk.liveness().is_alive(), "{route}");
+            drop((desk, phone, contact));
+            router.shutdown().await?;
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn state_bearing_deliveries_queue_above_the_budget_and_retire_past_the_hard_cap() -> TestResult {
     run_test(async {
-        for tag in [SessionTag::Carbons, SessionTag::Interested] {
+        for tag in [SessionTag::Interested] {
             let router = setup()?;
             let handle = router.handle();
             let owner = account("alice@localhost")?;
@@ -2175,15 +2424,9 @@ fn state_bearing_deliveries_queue_above_the_budget_and_retire_past_the_hard_cap(
             let mut delivered = 0;
             for _ in 0..8 {
                 let stanza = dense.clone();
-                if tag == SessionTag::Carbons {
-                    handle
-                        .copy_to_tagged(&owner, tag, &[], Box::new(move |_| Ok(vec![stanza])))
-                        .await?;
-                } else {
-                    handle
-                        .route_to_tagged(&owner, tag, move |_| Ok(stanza.clone()))
-                        .await?;
-                }
+                handle
+                    .route_to_tagged(&owner, tag, move |_| Ok(stanza.clone()))
+                    .await?;
                 if !desk.liveness().is_alive() {
                     break;
                 }
@@ -2219,7 +2462,7 @@ fn state_bearing_deliveries_queue_above_the_budget_and_retire_past_the_hard_cap(
 }
 
 #[test]
-fn subscription_presence_over_the_budget_is_delivered_not_dropped() -> TestResult {
+fn subscription_presence_over_the_budget_is_dropped_without_retiring() -> TestResult {
     run_test(async {
         let router = setup()?;
         let handle = router.handle();
@@ -2246,21 +2489,21 @@ fn subscription_presence_over_the_budget_is_delivered_not_dropped() -> TestResul
             .await?;
         assert!(desk.liveness().is_alive());
         let queued = desk.take_queued();
-        assert_eq!(queued.len(), 4);
-        assert!(queued.iter().any(|entry| {
+        assert_eq!(queued.len(), 3);
+        assert!(queued.iter().all(|entry| {
             entry.stanza.resolve().is_ok_and(|view| {
-                view.stanza_type() == StanzaType::Presence(PresenceType::Subscribe)
+                view.stanza_type() != StanzaType::Presence(PresenceType::Subscribe)
             })
         }));
         assert_eq!(
             handle
                 .metrics()
                 .mailbox_rejections(MailboxOutcome::OverBudget),
-            1
+            0
         );
         assert_eq!(
             handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
-            0
+            1
         );
         drop((queued, desk));
         router.shutdown().await?;
@@ -2530,11 +2773,7 @@ fn roster_push_retires_an_interested_resource_with_a_full_mailbox() -> TestResul
         let phone = handle.register(&alice, Some("phone"), limit).await?;
         desk.handle().tag(SessionTag::Interested).await?;
         phone.handle().tag(SessionTag::Interested).await?;
-        for _ in 0..64 {
-            handle
-                .route_full(stanza("alice@localhost/phone").await?)
-                .await?;
-        }
+        fill_queue(&handle, &phone).await?;
 
         handle
             .route_to_tagged(&alice, SessionTag::Interested, roster_pushes())
@@ -2550,10 +2789,14 @@ fn roster_push_retires_an_interested_resource_with_a_full_mailbox() -> TestResul
                 .await,
             Err(RouterError::NotFound)
         ));
-        for _ in 0..64 {
+        for index in 0..QUEUE_ENTRIES {
             assert_eq!(
                 receive_routed(&phone).await?.resolve()?.kind(),
-                StanzaKind::Message
+                if index < PLAIN_ENTRIES {
+                    StanzaKind::Message
+                } else {
+                    StanzaKind::Iq
+                }
             );
         }
         assert_eq!(
@@ -2755,11 +2998,7 @@ fn full_presence_mailbox_retires_recipient_and_notifies_peers() -> TestResult {
         assert_eq!(became_available.siblings.len(), 1);
         receive_routed(&desk).await?;
 
-        for _ in 0..64 {
-            handle
-                .route_full(stanza("alice@localhost/phone").await?)
-                .await?;
-        }
+        fill_queue(&handle, &phone).await?;
         let updated = desk
             .handle()
             .set_presence(
@@ -2770,6 +3009,14 @@ fn full_presence_mailbox_retires_recipient_and_notifies_peers() -> TestResult {
             .await?;
         assert!(!updated.availability.became_available());
         assert!(updated.siblings.is_empty());
+        assert!(phone.liveness().is_alive());
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            1
+        );
+        handle
+            .route_to_tagged(&alice, SessionTag::Interested, roster_pushes())
+            .await?;
         let unavailable = receive_routed(&desk).await?;
         assert_eq!(
             unavailable
@@ -2785,7 +3032,7 @@ fn full_presence_mailbox_retires_recipient_and_notifies_peers() -> TestResult {
                 .await,
             Err(RouterError::NotFound)
         ));
-        for _ in 0..64 {
+        for _ in 0..QUEUE_ENTRIES {
             receive_routed(&phone).await?;
         }
         assert!(phone.recv().await.is_none());
@@ -2972,11 +3219,7 @@ fn full_unavailable_mailbox_retires_recipient() -> TestResult {
         assert!(became_available.availability.became_available());
         assert_eq!(became_available.siblings.len(), 1);
         receive_routed(&desk).await?;
-        for _ in 0..64 {
-            handle
-                .route_full(stanza("alice@localhost/phone").await?)
-                .await?;
-        }
+        fill_queue(&handle, &phone).await?;
 
         drop(desk);
         assert!(matches!(
@@ -2985,7 +3228,7 @@ fn full_unavailable_mailbox_retires_recipient() -> TestResult {
                 .await,
             Err(RouterError::NotFound)
         ));
-        for _ in 0..64 {
+        for _ in 0..QUEUE_ENTRIES {
             receive_routed(&phone).await?;
         }
         assert!(phone.recv().await.is_none());
@@ -3062,17 +3305,9 @@ fn dropping_an_evicted_registration_clears_its_retained_presence() -> TestResult
             )
             .await?;
         receive_routed(&desk).await?;
-        for _ in 0..64 {
-            handle
-                .route_full(stanza("alice@localhost/phone").await?)
-                .await?;
-        }
-        desk.handle()
-            .set_presence(
-                Some(1),
-                presence("desk").await?,
-                Some(unavailable_presence("desk").await?),
-            )
+        fill_queue(&handle, &phone).await?;
+        handle
+            .route_to_tagged(&alice, SessionTag::Interested, roster_pushes())
             .await?;
         assert!(phone.wait_retired().await?.unavailable.is_some());
         assert_eq!(handle.local.withdrawal_snapshot(&alice).await?.len(), 2);
@@ -3445,7 +3680,7 @@ fn iq_requests_do_not_fall_back_on_backpressure_or_reuse_replaced_grants() -> Te
             .await?;
         directed_grant(&desk, "bob@localhost/desk", true).await?;
         let request = iq_request("bob@localhost/desk", "alice@localhost/desk").await?;
-        for _ in 0..64 {
+        for _ in 0..PLAIN_ENTRIES {
             handle.route_iq_request(request.clone(), false).await?;
         }
         assert_eq!(
@@ -3453,7 +3688,7 @@ fn iq_requests_do_not_fall_back_on_backpressure_or_reuse_replaced_grants() -> Te
             Err(RouterError::Busy)
         );
         assert!(phone.take_queued().is_empty());
-        assert_eq!(desk.take_queued().len(), 64);
+        assert_eq!(desk.take_queued().len(), PLAIN_ENTRIES);
         drop(desk);
         let replacement = handle
             .register(&alice, Some("desk"), NonZeroUsize::MIN.saturating_add(1))
@@ -3499,7 +3734,7 @@ fn resource_match_observes_connected_tokens_without_availability_or_capacity_fil
             .await?
             .ok_or("missing resource")?;
         assert_eq!(handle.resource_match(&alice, "Desk").await?, None);
-        for _ in 0..64 {
+        for _ in 0..PLAIN_ENTRIES {
             handle
                 .route_full(stanza("alice@localhost/desk").await?)
                 .await?;

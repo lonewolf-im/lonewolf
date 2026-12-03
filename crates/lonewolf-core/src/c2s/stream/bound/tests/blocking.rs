@@ -600,6 +600,88 @@ fn reciprocal_exact_blocks_reserve_authorized_accounts_in_either_commit_order() 
 }
 
 #[test]
+fn blocking_a_directed_only_observer_never_retires_a_resource_whose_queue_is_at_the_plain_limit()
+-> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let fixture = Fixture::new(&[]).await?;
+        let router = blocking_router(Some(Arc::new(Roster::default())))?;
+        let handle = router.handle();
+        let victim_account = test_account("alice@localhost")?;
+        let mut write = fixture.storage.begin_write().await?;
+        write
+            .create_account(NewAccount {
+                key: victim_account.clone(),
+                credentials: credentials(),
+            })
+            .await?;
+        write.commit().await?;
+        let blocker = handle
+            .register(
+                fixture.registration.account(),
+                Some("phone"),
+                NonZeroUsize::MIN,
+            )
+            .await?;
+        let victim = handle
+            .register(&victim_account, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        for source in [&blocker, &victim] {
+            source
+                .handle()
+                .set_presence(
+                    Some(0),
+                    routed_presence(&source.full_jid(), None, PresenceType::Available)?,
+                    None,
+                )
+                .await?;
+        }
+        for _ in 0..48 {
+            let mut arena = Arena::try_new(ArenaConfig::default())?;
+            let to = Jid::parse_in(&victim.full_jid(), &mut arena)?;
+            let message = Stanza::builder_in(
+                StanzaType::Message(MessageType::Normal),
+                StanzaNamespace::Client,
+                &mut arena,
+            )
+            .to(Some(to))?
+            .build()?;
+            handle
+                .route_full(RoutedStanza::from_parts(message, arena))
+                .await?;
+        }
+        let stage = Stage {
+            router: &handle,
+            storage: &fixture.storage,
+            allocator: &GlobalChunkAllocator,
+            work: &fixture.work.handle(),
+        };
+        for _ in 0..20 {
+            blocker
+                .handle()
+                .directed_presence(
+                    routed_presence(
+                        &blocker.full_jid(),
+                        Some("alice@localhost"),
+                        PresenceType::Available,
+                    )?,
+                    true,
+                )
+                .await?;
+            for command in ["block", "unblock"] {
+                let change =
+                    pending_change(&stage, &blocker, command, &["alice@localhost"]).await?;
+                assert_successful_change(change).await?;
+            }
+        }
+        assert!(victim.liveness().is_alive());
+        assert_eq!(victim.take_queued().len(), 48);
+        drop((blocker, victim));
+        router.shutdown().await?;
+        fixture.finish().await
+    }))?
+}
+
+#[test]
 fn domain_block_orders_queued_grants_and_finishes_with_an_undrained_component() -> TestResult {
     Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;

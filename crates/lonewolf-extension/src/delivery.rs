@@ -269,7 +269,7 @@ pub trait DeliveryHandle<A: ChunkAllocator>: HostLookup {
     ) -> DeliveryFuture<'a>;
 
     /// Delivers copies to tagged sessions except `holders`, with `build` outside router locks.
-    /// Changed sessions are skipped; full mailboxes retire their session.
+    /// Changed sessions are skipped; full mailboxes drop the copy and keep their session.
     fn copy_to_tagged<'a>(
         &'a self,
         account: &'a AccountKey,

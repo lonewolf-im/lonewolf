@@ -21,7 +21,7 @@ use super::AvailabilityChange;
 #[cfg(test)]
 use super::registration::SessionHandle;
 use super::registration::{
-    DirectedWithdrawal, Links, MailboxEntry, MailboxSender, PresenceChange, Registration,
+    Delivery, DirectedWithdrawal, Links, MailboxEntry, MailboxSender, PresenceChange, Registration,
     ResourceMatch, RetireCause, Retired, SessionLiveness, SharedDirectedWithdrawal, StoredRelease,
     Withdrawal, take_queued,
 };
@@ -248,9 +248,10 @@ impl<A: ChunkAllocator> Shard<A> {
                 for (recipient_resource, recipient) in sessions.iter() {
                     if recipient.alive.load(Ordering::Acquire)
                         && recipient.priority.is_some()
-                        && let Err(error) = recipient
-                            .outbound
-                            .try_send_presence(MailboxEntry::new(unavailable.clone()))
+                        && let Err(error) = recipient.outbound.try_send_presence(
+                            MailboxEntry::new(unavailable.clone()),
+                            Delivery::Required,
+                        )
                     {
                         let cause = targets
                             .iter()
@@ -410,7 +411,7 @@ impl<A: ChunkAllocator> Shard<A> {
                     && session.priority.is_some()
                     && let Err(error) = session
                         .outbound
-                        .try_send_presence(MailboxEntry::new(stanza.clone()))
+                        .try_send_presence(MailboxEntry::new(stanza.clone()), Delivery::Required)
                 {
                     failed.push((
                         recipient_resource.clone(),
@@ -467,7 +468,7 @@ impl<A: ChunkAllocator> Shard<A> {
                     && recipient.priority.is_some()
                     && let Err(error) = recipient
                         .outbound
-                        .try_send_presence(MailboxEntry::new(stanza.clone()))
+                        .try_send_presence(MailboxEntry::new(stanza.clone()), Delivery::Required)
                 {
                     failed.push((
                         recipient_resource.clone(),
@@ -1403,6 +1404,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         stanza: RoutedStanza<A>,
         target: SessionId,
         require_available: bool,
+        delivery: Delivery,
         source: Option<&SessionLiveness>,
     ) -> Result<(), RouterError> {
         let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
@@ -1426,7 +1428,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         let cause = if session.alive.load(Ordering::Acquire) {
             match session
                 .outbound
-                .try_send_presence(MailboxEntry::new(stanza.clone()))
+                .try_send_presence(MailboxEntry::new(stanza.clone()), delivery)
             {
                 Ok(()) => return Ok(()),
                 Err(error) => mailbox_retire_cause(error),
@@ -1446,6 +1448,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         stanza: RoutedStanza<A>,
         tag: Option<SessionTag>,
         allowed: Option<&[SessionId]>,
+        delivery: Delivery,
         valid: impl Fn() -> bool,
     ) -> Result<(), RouterError> {
         self.deliver_presence_where_with_guard(
@@ -1458,6 +1461,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             },
             valid,
             allowed,
+            delivery,
         )
     }
 
@@ -1465,6 +1469,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         &mut self,
         stanza: RoutedStanza<A>,
         source: Option<&SessionLiveness>,
+        delivery: Delivery,
     ) -> Result<(), RouterError> {
         let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
         let to = view
@@ -1491,6 +1496,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             |session| session.priority.is_some(),
             || source.is_none_or(SessionLiveness::is_alive),
             None,
+            delivery,
         )
     }
 
@@ -1516,7 +1522,9 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         {
             return Err(RouterError::InvalidTarget);
         }
-        self.deliver_presence_where(stanza, |session| session.priority.is_some())
+        self.deliver_presence_where(stanza, Delivery::BestEffort, |session| {
+            session.priority.is_some()
+        })
     }
 
     pub(super) fn deliver_presence_to_tagged(
@@ -1532,7 +1540,9 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         if to.resourcepart().is_some() || !matches!(view.stanza_type(), StanzaType::Presence(_)) {
             return Err(RouterError::InvalidTarget);
         }
-        match self.deliver_presence_where(stanza, |session| session.tags.contains(tag)) {
+        match self.deliver_presence_where(stanza, Delivery::BestEffort, |session| {
+            session.tags.contains(tag)
+        }) {
             Ok(()) | Err(RouterError::NotFound | RouterError::Busy) => Ok(()),
             Err(error) => Err(error),
         }
@@ -1541,9 +1551,10 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
     pub(super) fn deliver_presence_where(
         &mut self,
         stanza: RoutedStanza<A>,
+        delivery: Delivery,
         select: impl Fn(&Session<A>) -> bool,
     ) -> Result<(), RouterError> {
-        self.deliver_presence_where_with_guard(stanza, select, || true, None)
+        self.deliver_presence_where_with_guard(stanza, select, || true, None, delivery)
     }
 
     fn deliver_presence_where_with_guard(
@@ -1552,6 +1563,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         select: impl Fn(&Session<A>) -> bool,
         valid: impl Fn() -> bool,
         allowed: Option<&[SessionId]>,
+        delivery: Delivery,
     ) -> Result<(), RouterError> {
         if !valid() {
             return Err(RouterError::NotFound);
@@ -1585,7 +1597,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             }
             match session
                 .outbound
-                .try_send_presence(MailboxEntry::new(stanza.clone()))
+                .try_send_presence(MailboxEntry::new(stanza.clone()), delivery)
             {
                 Ok(()) => delivered = true,
                 Err(TrySendError::Full(_)) => {
@@ -1711,7 +1723,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                 failed.push((resource, token, RetireCause::Evicted));
             } else if let Err(error) = session
                 .outbound
-                .try_send_stateful(MailboxEntry::new(stanza))
+                .try_send_best_effort(MailboxEntry::new(stanza))
             {
                 failed.push((resource, token, mailbox_retire_cause(error)));
             }

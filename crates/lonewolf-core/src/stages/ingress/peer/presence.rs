@@ -1,13 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lonewolf_extension::policy::Verdict;
-use lonewolf_storage::RedbRead;
+use lonewolf_extension::presence::PresenceRequestType;
 use lonewolf_storage::account::AccountKey;
+use lonewolf_storage::{RedbRead, Storage};
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::stanza::{PresenceType, StanzaRef};
 
+use crate::delivery::{report_failure, report_handler_failure, storage_failure};
 use crate::order::Ticket;
-use crate::router::{Destination, PresenceDelivery, RoutedStanza, RouterError, RouterHandle};
+use crate::router::{
+    Delivery, Destination, PresenceDelivery, RoutedStanza, RouterError, RouterHandle,
+};
 use crate::stages::ingress::checks::{Snapshot, check_selected, fix_explicit_snapshot};
 use crate::stages::ingress::presence::{ProbeAuthorization, ProbeGrant, authorize_probe};
 use crate::stages::policy::Selection;
@@ -108,17 +112,68 @@ pub(crate) async fn admit<A: ChunkAllocator + Clone>(
     Ok((verdict == Verdict::Allow).then_some(admission))
 }
 
+/// Unavailable presence to a bare JID is required only from a contact that the recipient subscribes to.
+///
+/// Reads the roster once, from `snapshot` when it is given. A failed read counts as best-effort, so a storage fault cannot let unrelated senders retire a resource.
+pub(crate) async fn classify<A: ChunkAllocator + Clone>(
+    stage: &Stage<'_, A>,
+    view: &StanzaRef<'_, impl ArenaRead>,
+    kind: PresenceType,
+    destination: Destination,
+    snapshot: Option<&RedbRead>,
+) -> Result<Delivery, StageFailure> {
+    if kind != PresenceType::Unavailable || destination != Destination::Account {
+        return Ok(Delivery::BestEffort);
+    }
+    let to = view.to().map_err(|_| StageFailure)?.ok_or(StageFailure)?;
+    let account = AccountKey::try_from(to.bare()).map_err(|_| StageFailure)?;
+    let Some(handler) = stage
+        .router
+        .presence_handlers(account.domain())
+        .and_then(|handlers| handlers.find(PresenceRequestType::Unavailable))
+    else {
+        return Ok(Delivery::BestEffort);
+    };
+    let sender = view.from().map_err(|_| StageFailure)?.ok_or(StageFailure)?;
+    let fresh;
+    let read = match snapshot {
+        Some(read) => read,
+        None => match stage.storage.begin_read().await {
+            Ok(read) => {
+                fresh = read;
+                &fresh
+            }
+            Err(error) => {
+                report_failure(
+                    storage_failure(error, "presence_classification_begin_read"),
+                    &account,
+                );
+                return Ok(Delivery::BestEffort);
+            }
+        },
+    };
+    Ok(match handler.subscribes_to(&account, sender, read).await {
+        Ok(true) => Delivery::Required,
+        Ok(false) => Delivery::BestEffort,
+        Err(error) => {
+            report_handler_failure(&error, &account);
+            Delivery::BestEffort
+        }
+    })
+}
+
 pub(crate) async fn route<A: ChunkAllocator + Clone + 'static>(
     router: &RouterHandle<A>,
     routed: RoutedStanza<A>,
     destination: Destination,
     kind: PresenceType,
+    delivery: Delivery,
 ) -> Result<(), RouterError> {
     if kind == PresenceType::Error {
         router.route_presence_error(routed).await
     } else if destination == Destination::Resource {
         router.route_full(routed).await
     } else {
-        router.route_presence(routed).await
+        router.route_presence(routed, delivery).await
     }
 }

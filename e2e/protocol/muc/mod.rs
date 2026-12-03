@@ -1827,22 +1827,6 @@ fn other_room_requests_get_service_unavailable() -> TestResult {
     alice.close()
 }
 
-fn rebind(suite: &C2sSuite, name: &str, resource: &str) -> TestResult<Client> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let mut client = suite.authenticated_client(name, PASSWORD)?;
-        if client.bind(Some(resource))? == format!("{name}@localhost/{resource}") {
-            return Ok(client);
-        }
-        // Another resource is granted while the old session still holds this one.
-        client.close()?;
-        assert!(
-            Instant::now() < deadline,
-            "the resource was never released for binding"
-        );
-    }
-}
-
 fn block(client: &mut Client, real: &str, command: &str, jid: &str) -> TestResult {
     client.send(&format!(
         "<iq type='set' id='change'><{command} xmlns='{BLOCKING}'><item jid='{jid}'/></{command}></iq>"
@@ -2144,7 +2128,9 @@ fn replaced_session_does_not_remove_the_new_visit() -> TestResult {
     ))?;
 
     old.close()?;
-    let mut new = rebind(&suite, "alice", "desk")?;
+    // A bind made before the old session ends can be granted another resource.
+    suite.wait_for_closed("stream_end", 1)?;
+    let mut new = suite.connect("alice", PASSWORD, "desk")?;
     join(&mut new, FIRSTWITCH)?;
     bob.expect_xml(&unavailable(
         FIRSTWITCH,

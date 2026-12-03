@@ -870,9 +870,17 @@ fn attribute_dense_groupchat_is_refused_with_policy_violation() {
         .map(|_| {
             ["a", "b", "c", "d", "e"]
                 .into_iter()
-                .fold(el("e", CLIENT), |element, name| element.attr(name, "v"))
+                .fold(el("e", CLIENT), |element, name| element.attr(name, ""))
         })
         .collect();
-    let result = h.send(0, groupchat_with(ALICE, "dense", &children));
+    let message = groupchat_with(ALICE, "dense", &children);
+    let view = message.resolve().unwrap();
+    let extent = view
+        .written_extent_as(view.namespace(), usize::MAX)
+        .unwrap();
+    assert!(extent.len <= 8_192, "{} written bytes", extent.len);
+    assert!(view.has_at_most_descendant_elements(256).unwrap());
+    assert!(!view.has_at_most_descendant_elements(255).unwrap());
+    let result = h.send(0, message);
     assert_policy_violation(&h, result, ALICE, "dense");
 }

@@ -4321,3 +4321,48 @@ fn a_parked_lane_stanza_keeps_only_its_compacted_copy() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+fn a_lane_stanza_buffered_behind_a_parked_head_keeps_only_its_compacted_copy() -> TestResult {
+    const BOB: &str = "bob@localhost/desk";
+    run(async {
+        let clock = FrozenClock::start();
+        let mut fixture = Fixture::new(1)?;
+        let bob = fixture.register("bob@localhost", "desk").await?;
+        let first = padded_message(BOB, "first")?;
+        let second = padded_message(BOB, "second")?;
+        for stanza in [&first, &second] {
+            assert!(
+                stanza.reserved_bytes() >= 1 << 20,
+                "the arena is mostly unused"
+            );
+        }
+        let expected = [written(&first)?, written(&second)?];
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(BOB, 0, "fill", 48).await?);
+        submit(&fan_out, items(vec![(first, 0), (second, 0)]).await);
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
+        let parked_bytes = fixture
+            .metrics()
+            .parked_bytes_lane(0)
+            .map_or(0, |slot| slot.load(Ordering::Relaxed));
+        assert!(
+            parked_bytes > 0 && parked_bytes <= 2 * 16 * 1024,
+            "parked bytes {parked_bytes}"
+        );
+        assert_eq!(delivered(&bob)?, ids("fill", 48));
+        step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+        let drained: Vec<String> = bob
+            .take_queued()
+            .iter()
+            .map(|entry| written(&entry.stanza))
+            .collect::<TestResult<_>>()?;
+        assert_eq!(drained, expected);
+        assert!(fixture.reports().is_empty());
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}

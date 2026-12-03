@@ -67,6 +67,13 @@ fn a_queued_groupchat_keeps_a_right_sized_copy() -> TestResult {
 }
 
 #[test]
+fn the_copy_cap_is_sixteen_kibibytes_plus_384_bytes_per_allowed_element() {
+    assert_eq!(copy_cap(1_024), 28 * 1024);
+    assert_eq!(copy_cap(8_192), 112 * 1024);
+    assert_eq!(copy_cap(65_536), 784 * 1024);
+}
+
+#[test]
 fn a_copy_over_the_copy_cap_is_refused() -> TestResult {
     for max in [1_024, 8_192] {
         let cap = copy_cap(max);

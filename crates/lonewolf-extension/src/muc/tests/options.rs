@@ -6,7 +6,9 @@ use std::error::Error;
 use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::GlobalChunkAllocator;
 
-use crate::muc::options::{DEFAULT_MAX_OCCUPANTS_PER_ROOM, DEFAULT_MAX_ROOMS, MucOptions};
+use crate::muc::options::{
+    DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_MAX_OCCUPANTS_PER_ROOM, DEFAULT_MAX_ROOMS, MucOptions,
+};
 use crate::muc::{Limits, Muc};
 use crate::{EnableError, Extensions, HostOptions, HostSelection, RegistrationError, builtin};
 
@@ -90,6 +92,8 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
         DEFAULT_MAX_OCCUPANTS_PER_ROOM
     );
     assert_eq!(defaults.max_occupants_per_room.get(), 256);
+    assert_eq!(defaults.max_message_bytes, DEFAULT_MAX_MESSAGE_BYTES);
+    assert_eq!(defaults.max_message_bytes, 8_192);
 
     let enabled = enable(&[
         ("default.example", None),
@@ -128,6 +132,7 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
                 Limits {
                     max_rooms: 3.try_into()?,
                     max_occupants_per_room: 5.try_into()?,
+                    max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES.try_into()?,
                 },
             ),
             (
@@ -136,6 +141,7 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
                 Limits {
                     max_rooms: DEFAULT_MAX_ROOMS,
                     max_occupants_per_room: DEFAULT_MAX_OCCUPANTS_PER_ROOM,
+                    max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES.try_into()?,
                 },
             ),
         ]

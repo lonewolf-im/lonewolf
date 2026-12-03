@@ -316,6 +316,15 @@ pub(crate) async fn route_from_service<A: ChunkAllocator + Clone + 'static>(
     if !in_domain {
         return LaneDelivery::Done(ServiceDelivery::Failed);
     }
+    let full_recipient = stanza
+        .resolve()
+        .and_then(|view| view.to())
+        .is_ok_and(|to| to.is_some_and(|to| to.is_full()));
+    if !full_recipient {
+        tracing::debug!(service_domain = %domain, outcome = "bare_recipient", "service stanza rejected");
+        return LaneDelivery::Done(ServiceDelivery::Failed);
+    }
+    let stanza = crate::xml_stream::compact(stanza);
     let routed = route_checked(stage, domain, stanza, Caller::Lane).await;
     match (routed.delivery, routed.offered) {
         (ServiceDelivery::Busy, Some(stanza)) => LaneDelivery::Busy(Admitted { stanza }),

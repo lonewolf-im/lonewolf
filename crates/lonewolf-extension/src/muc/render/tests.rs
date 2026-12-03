@@ -38,6 +38,7 @@ impl Rig {
             limits: Limits {
                 max_rooms: 16.try_into().unwrap(),
                 max_occupants_per_room: 16.try_into().unwrap(),
+                max_message_bytes: 8_192.try_into().unwrap(),
             },
             jid: ROOM.into(),
         }
@@ -1021,7 +1022,7 @@ fn a_client_message_at_the_ingress_limit_reflects_within_the_limit_of_the_next_h
 }
 
 #[test]
-fn a_peer_message_at_the_peer_limit_still_reflects_to_every_occupant() {
+fn a_peer_message_at_the_peer_limit_renders_one_copy_per_occupant() {
     let own = MAX_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS;
     let reflected = reflect_crowded(StanzaNamespace::Server, "heath@remote.example/laptop", own);
     assert_eq!(reflected.len(), 3);

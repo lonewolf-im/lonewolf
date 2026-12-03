@@ -37,6 +37,7 @@ fn limits(max_rooms: usize, max_occupants: usize) -> Limits {
     Limits {
         max_rooms: NonZeroUsize::new(max_rooms).unwrap(),
         max_occupants_per_room: NonZeroUsize::new(max_occupants).unwrap(),
+        max_message_bytes: NonZeroUsize::new(8_192).unwrap(),
     }
 }
 

@@ -861,3 +861,18 @@ fn earlier_groupchat_checks_take_precedence_over_the_message_limit() {
     let result = h.send(0, groupchat_with(ALICE, "subject", &[subject]));
     assert_refused(&h, result, ALICE, ("auth", "forbidden"));
 }
+
+#[test]
+fn attribute_dense_groupchat_is_refused_with_policy_violation() {
+    let h = harness();
+    room_with_bob(&h);
+    let children: Vec<El> = (0..256)
+        .map(|_| {
+            ["a", "b", "c", "d", "e"]
+                .into_iter()
+                .fold(el("e", CLIENT), |element, name| element.attr(name, "v"))
+        })
+        .collect();
+    let result = h.send(0, groupchat_with(ALICE, "dense", &children));
+    assert_policy_violation(&h, result, ALICE, "dense");
+}

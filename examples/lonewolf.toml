@@ -96,6 +96,8 @@
 # max_rooms = 1_024
 # Limit how many people one room holds at once. Use a positive integer.
 # max_occupants_per_room = 256
+# Limit the size of one room message in bytes. The room refuses larger messages. Use a value from 1_024 to 65_536.
+# max_message_bytes = 8_192
 
 # Choose certificate files or automatic certificates for each host except localhost.
 # Localhost uses a new self-signed certificate on each start if you omit its TLS section.

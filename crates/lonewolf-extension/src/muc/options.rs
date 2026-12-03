@@ -9,6 +9,9 @@ use serde::Deserialize;
 
 pub(super) const DEFAULT_MAX_ROOMS: NonZeroUsize = NonZeroUsize::new(1_024).unwrap();
 pub(super) const DEFAULT_MAX_OCCUPANTS_PER_ROOM: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+pub(super) const DEFAULT_MAX_MESSAGE_BYTES: usize = 8_192;
+pub(super) const MIN_MESSAGE_BYTES: usize = 1_024;
+pub(super) const MAX_MESSAGE_BYTES: usize = 65_536;
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -16,6 +19,7 @@ pub(super) struct MucOptions {
     pub(super) domain: Option<String>,
     pub(super) max_rooms: NonZeroUsize,
     pub(super) max_occupants_per_room: NonZeroUsize,
+    pub(super) max_message_bytes: usize,
 }
 
 impl Default for MucOptions {
@@ -24,11 +28,22 @@ impl Default for MucOptions {
             domain: None,
             max_rooms: DEFAULT_MAX_ROOMS,
             max_occupants_per_room: DEFAULT_MAX_OCCUPANTS_PER_ROOM,
+            max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
         }
     }
 }
 
 impl MucOptions {
+    pub(super) fn message_bytes_limit(&self) -> Result<NonZeroUsize, String> {
+        NonZeroUsize::new(self.max_message_bytes)
+            .filter(|max| (MIN_MESSAGE_BYTES..=MAX_MESSAGE_BYTES).contains(&max.get()))
+            .ok_or_else(|| {
+                format!(
+                    "max_message_bytes must be between {MIN_MESSAGE_BYTES} and {MAX_MESSAGE_BYTES}"
+                )
+            })
+    }
+
     /// Returns the configured domain, or `conference.<host>` when none is configured.
     pub(super) fn conference_domain(&self, host: &str) -> Result<Box<str>, String> {
         let domain = match &self.domain {

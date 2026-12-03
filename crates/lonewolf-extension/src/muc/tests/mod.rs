@@ -2,6 +2,7 @@
 
 mod address;
 mod handler;
+mod message;
 mod options;
 mod reply;
 mod rooms;

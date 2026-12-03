@@ -73,7 +73,7 @@ fn router_sessions_and_message_outcomes_are_reported() -> TestResult {
     suite.stop()
 }
 
-const SERVICE_FAMILIES: [&str; 28] = [
+const SERVICE_FAMILIES: [&str; 31] = [
     "# TYPE lonewolf_router_service_lane_queued_stanzas gauge",
     "lonewolf_router_service_lane_queued_stanzas_limit 16384",
     "lonewolf_router_service_lane_reservations_refused_total 0",
@@ -102,6 +102,9 @@ const SERVICE_FAMILIES: [&str; 28] = [
     "lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 0",
     "lonewolf_router_service_sources_dropped_total{reason=\"mismatch\"} 0",
     "lonewolf_router_service_sources_dropped_total{reason=\"lost\"} 0",
+    "lonewolf_router_service_best_effort_dropped_total{reason=\"buffer\"} 0",
+    "lonewolf_router_service_best_effort_dropped_total{reason=\"displaced\"} 0",
+    "lonewolf_router_service_best_effort_dropped_total{reason=\"quota\"} 0",
 ];
 
 #[test]

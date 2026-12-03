@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Waker};
+use std::task::{Context, Poll, Waker};
 
 use futures_executor::block_on;
 use lonewolf_storage::RedbStorage;
@@ -33,6 +33,7 @@ pub(crate) const SERVICE: &str = "conference.localhost";
 pub(crate) struct Out {
     pub(crate) weight: Option<u32>,
     pub(crate) declared: bool,
+    pub(crate) best_effort: bool,
     pub(crate) recipient: u64,
     pub(crate) to: String,
     pub(crate) from: String,
@@ -61,12 +62,14 @@ pub(crate) fn drain(sources: Vec<Sourced<G>>) -> Vec<Out> {
     } in sources
     {
         let declared = source.single_recipient();
+        let best_effort = source.best_effort();
         while let Some(item) = source.next() {
             let Outgoing { stanza, recipient } = item.unwrap();
             let (to, from, xml) = describe(&stanza);
             out.push(Out {
                 weight,
                 declared,
+                best_effort,
                 recipient,
                 to,
                 from,
@@ -304,6 +307,18 @@ impl Harness {
         ));
     }
 
+    /// Polls the handler's report future once, so a test can tell whether it waits.
+    pub(crate) fn try_report(&self, lane: u16, report: UndeliverableReport<'_>) -> Poll<()> {
+        self.outbound.fan_out.set_current(LaneId::new(lane));
+        let mut context = Context::from_waker(Waker::noop());
+        let mut future = <Muc<G> as ServiceHandler<G, RedbStorage>>::undeliverable(
+            &self.muc,
+            self.context(),
+            report,
+        );
+        future.as_mut().poll(&mut context)
+    }
+
     /// Lets every room actor handle the commands queued so far.
     pub(crate) fn poll(&self) {
         let mut context = Context::from_waker(Waker::noop());
@@ -327,6 +342,7 @@ impl Harness {
             let lane = LaneId::new(u16::try_from(lane).unwrap());
             for submission in self.outbound.fan_out.take_submissions(lane) {
                 let declared = submission.source.single_recipient();
+                let best_effort = submission.source.best_effort();
                 let weight = submission.weight;
                 let mut source = submission.source;
                 while let Some(item) = StanzaSource::next(&mut *source) {
@@ -335,6 +351,7 @@ impl Harness {
                     out.push(Out {
                         weight,
                         declared,
+                        best_effort,
                         recipient,
                         to,
                         from,

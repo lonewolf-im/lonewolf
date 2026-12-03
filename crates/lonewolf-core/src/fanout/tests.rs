@@ -1572,6 +1572,7 @@ impl Watch {
 struct Scripted {
     items: Items,
     declared: bool,
+    best_effort: bool,
     panic_at: Option<usize>,
     calls: usize,
     watch: Watch,
@@ -1583,11 +1584,17 @@ impl Scripted {
         let source = Self {
             items,
             declared,
+            best_effort: false,
             panic_at: None,
             calls: 0,
             watch: watch.clone(),
         };
         (source, watch)
+    }
+
+    fn flagged_best_effort(mut self) -> Self {
+        self.best_effort = true;
+        self
     }
 
     fn panicking_at(mut self, call: usize) -> Self {
@@ -1609,6 +1616,10 @@ impl StanzaSource<A> for Scripted {
 
     fn single_recipient(&self) -> bool {
         self.declared
+    }
+
+    fn best_effort(&self) -> bool {
+        self.best_effort
     }
 }
 
@@ -3570,6 +3581,609 @@ fn a_parked_stanza_is_charged_at_least_what_a_mailbox_or_a_link_charges() -> Tes
                 measure(stanza)
             );
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_required_stanza_with_only_required_buffered_still_gives_up() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let mut fixture = Fixture::new(1)?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
+        for index in 0..=PARKED_STANZAS {
+            let id = format!("x{index}");
+            submit(&fan_out, items(vec![(message(ALICE, &id).await?, 5)]).await);
+        }
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 65")?;
+        assert!(fixture.reports().is_empty());
+
+        submit(
+            &fan_out,
+            items(vec![(presence(ALICE, "required").await?, 5)]).await,
+        );
+        settle(&mut consumers).await;
+        assert_eq!(fixture.reports(), [overflow_report(ALICE, 5)]);
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"buffer\"} 1")?;
+        fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 1")?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 0")?;
+        for reason in ["buffer", "displaced", "quota"] {
+            fixture.sample(&format!(
+                "lonewolf_router_service_best_effort_dropped_total{{reason=\"{reason}\"}} 0"
+            ))?;
+        }
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
+
+        submit(
+            &fan_out,
+            items(vec![(message(ALICE, "late").await?, 5)]).await,
+        );
+        settle(&mut consumers).await;
+        step(&clock, &mut consumers, PARK_RETRY_MAX).await;
+        assert!(
+            delivered(&alice)?.is_empty(),
+            "the tombstone drops later stanzas for the same visit"
+        );
+        assert!(fixture.reports().is_empty(), "the give-up reports once");
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+fn best_effort_source(items: Items) -> Scripted {
+    Scripted::new(items, false).0.flagged_best_effort()
+}
+
+fn dropped_sample(reason: &str, count: u32) -> String {
+    format!("lonewolf_router_service_best_effort_dropped_total{{reason=\"{reason}\"}} {count}")
+}
+
+async fn drain_parked(
+    clock: &FrozenClock,
+    consumers: &mut [Pin<Box<dyn Future<Output = ()>>>],
+    registration: &Registration<A>,
+) -> TestResult<Vec<String>> {
+    let mut all = Vec::new();
+    for _ in 0..4 {
+        step(clock, consumers, PARK_RETRY_MAX).await;
+        all.extend(delivered(registration)?);
+    }
+    Ok(all)
+}
+
+#[test]
+fn a_best_effort_stanza_that_does_not_fit_is_dropped_and_the_entry_kept() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let unit = unit(DOMAIN).await?;
+        let mut fixture = Fixture::new(1)?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
+        submit(&fan_out, sized(DOMAIN, ALICE, 5, &["h00"]).await?);
+        let burst: Vec<String> = (0..=PARKED_STANZAS)
+            .map(|index| format!("x{index:02}"))
+            .collect();
+        let refs: Vec<&str> = burst.iter().map(String::as_str).collect();
+        submit(
+            &fan_out,
+            best_effort_source(sized(DOMAIN, ALICE, 5, &refs).await?),
+        );
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 65")?;
+        fixture.sample(&bytes_sample(65 * unit))?;
+        fixture.sample(&dropped_sample("buffer", 1))?;
+        fixture.sample(&dropped_sample("displaced", 0))?;
+        fixture.sample(&dropped_sample("quota", 0))?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"buffer\"} 0")?;
+        fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 0")?;
+        assert!(fixture.reports().is_empty());
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
+
+        let mut expected = vec!["h00".to_owned()];
+        expected.extend(burst.iter().take(PARKED_STANZAS).cloned());
+        assert_eq!(
+            drain_parked(&clock, &mut consumers, &alice).await?,
+            expected
+        );
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 0")?;
+        fixture.sample(&bytes_sample(0))?;
+        fixture.sample(&dropped_sample("buffer", 1))?;
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_required_stanza_displaces_buffered_best_effort_stanzas_oldest_first() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let unit = unit(DOMAIN).await?;
+        let mut fixture = Fixture::new(1)?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
+        let burst: Vec<String> = (0..=PARKED_STANZAS)
+            .map(|index| format!("x{index:02}"))
+            .collect();
+        let refs: Vec<&str> = burst.iter().map(String::as_str).collect();
+        submit(
+            &fan_out,
+            best_effort_source(sized(DOMAIN, ALICE, 5, &refs).await?),
+        );
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 65")?;
+        fixture.sample(&bytes_sample(65 * unit))?;
+        fixture.sample(&dropped_sample("displaced", 0))?;
+
+        submit(&fan_out, sized(DOMAIN, ALICE, 5, &["r00"]).await?);
+        settle(&mut consumers).await;
+        fixture.sample(&dropped_sample("displaced", 1))?;
+        fixture.sample(&dropped_sample("buffer", 0))?;
+        fixture.sample(&dropped_sample("quota", 0))?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 65")?;
+        fixture.sample(&bytes_sample(65 * unit))?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"buffer\"} 0")?;
+        assert!(fixture.reports().is_empty());
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
+
+        let mut expected = vec![burst[0].clone()];
+        expected.extend(burst[2..].iter().cloned());
+        expected.push("r00".to_owned());
+        assert_eq!(
+            drain_parked(&clock, &mut consumers, &alice).await?,
+            expected
+        );
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 0")?;
+        fixture.sample(&bytes_sample(0))?;
+        fixture.sample(&dropped_sample("displaced", 1))?;
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_best_effort_stanza_never_evicts_another_owner() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let limits = Limits {
+            entries: 4,
+            per_owner: 2,
+            tombstones: 64,
+            ..Limits::PRODUCTION
+        };
+        let mut fixture = Fixture::assemble(Setup::new(1).rooms(&ROOMS).limits(limits))?;
+        let fan_out = fixture.fan_out_for(ROOMS[0])?;
+        let mut sessions = Vec::new();
+        for user in ["alice", "bob", "carol"] {
+            sessions.push(full_recipient(&fixture, &fan_out, user).await?);
+        }
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        for user in ["alice", "bob"] {
+            for room in &ROOMS[..2] {
+                park_from(&fixture, room, user, 1).await?;
+            }
+        }
+        settle(&mut consumers).await;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 4")?;
+
+        let source = room_items(ROOMS[0], "carol@localhost/desk", 1, &["late"]).await?;
+        submit(&fan_out, best_effort_source(source));
+        settle(&mut consumers).await;
+        fixture.sample(&dropped_sample("quota", 1))?;
+        fixture.sample(&dropped_sample("buffer", 0))?;
+        fixture.sample(&dropped_sample("displaced", 0))?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 4")?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 0")?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"quota\"} 0")?;
+        fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 0")?;
+        assert!(fixture.reports().is_empty());
+
+        for session in &sessions {
+            let _ = session.take_queued();
+        }
+        step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+        for session in &sessions[..2] {
+            assert_eq!(delivered(session)?, ["parked", "parked"]);
+        }
+        assert!(delivered(&sessions[2])?.is_empty());
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_best_effort_stanza_over_the_lane_byte_cap_is_dropped_in_place() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let unit = unit(DOMAIN).await?;
+        let limits = Limits {
+            lane_bytes: unit * 5 / 2,
+            ..Limits::PRODUCTION
+        };
+        let mut fixture = Fixture::assemble(Setup::new(1).limits(limits))?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
+        submit(&fan_out, sized(DOMAIN, ALICE, 5, &["h00"]).await?);
+        submit(
+            &fan_out,
+            best_effort_source(sized(DOMAIN, ALICE, 5, &["b00", "b01"]).await?),
+        );
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        fixture.sample(&dropped_sample("quota", 1))?;
+        fixture.sample(&dropped_sample("buffer", 0))?;
+        fixture.sample(&bytes_sample(2 * unit))?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 0")?;
+        assert!(fixture.reports().is_empty());
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
+        assert_eq!(
+            drain_parked(&clock, &mut consumers, &alice).await?,
+            ["h00", "b00"]
+        );
+        fixture.sample(&bytes_sample(0))?;
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_declared_source_is_never_best_effort() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let mut fixture = Fixture::new(1)?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
+        submit(&fan_out, sequence(ALICE, 5, "h", 1).await?);
+        let (source, watch) = Scripted::new(sequence(ALICE, 5, "c", 3).await?, true);
+        submit(&fan_out, source.flagged_best_effort());
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        assert_eq!(watch.pulled(), 1, "the source is held, not drained");
+        assert!(!watch.dropped());
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
+        assert_eq!(
+            drain_parked(&clock, &mut consumers, &alice).await?,
+            ["h0", "c0", "c1", "c2"]
+        );
+        for reason in ["buffer", "displaced", "quota"] {
+            fixture.sample(&dropped_sample(reason, 0))?;
+        }
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
+
+        let limits = Limits {
+            entries: 4,
+            per_owner: 2,
+            tombstones: 64,
+            ..Limits::PRODUCTION
+        };
+        let mut fixture = Fixture::assemble(Setup::new(1).rooms(&ROOMS).limits(limits))?;
+        let fan_out = fixture.fan_out_for(ROOMS[0])?;
+        let mut sessions = Vec::new();
+        for user in ["alice", "bob", "carol"] {
+            sessions.push(full_recipient(&fixture, &fan_out, user).await?);
+        }
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        for user in ["alice", "bob"] {
+            for room in &ROOMS[..2] {
+                park_from(&fixture, room, user, 1).await?;
+            }
+        }
+        settle(&mut consumers).await;
+        let source = room_items(ROOMS[0], "carol@localhost/desk", 1, &["late"]).await?;
+        let (source, _) = Scripted::new(source, true);
+        submit(&fan_out, source.flagged_best_effort());
+        settle(&mut consumers).await;
+        assert_eq!(
+            fixture.reports(),
+            [overflow_report("carol@localhost/desk", 1)]
+        );
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 1")?;
+        for reason in ["buffer", "displaced", "quota"] {
+            fixture.sample(&dropped_sample(reason, 0))?;
+        }
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+struct PanickingBestEffort {
+    items: Items,
+    declared: bool,
+}
+
+impl StanzaSource<A> for PanickingBestEffort {
+    fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        self.items.next()
+    }
+
+    fn single_recipient(&self) -> bool {
+        self.declared
+    }
+
+    fn best_effort(&self) -> bool {
+        panic!("best-effort failure")
+    }
+}
+
+#[test]
+fn the_best_effort_flag_is_not_read_from_a_declared_source() -> TestResult {
+    run(async {
+        let mut fixture = Fixture::new(1)?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        submit(
+            &fan_out,
+            PanickingBestEffort {
+                items: messages(ALICE, &["declared"]).await?,
+                declared: true,
+            },
+        );
+        submit(
+            &fan_out,
+            PanickingBestEffort {
+                items: messages(ALICE, &["undeclared"]).await?,
+                declared: false,
+            },
+        );
+        submit(&fan_out, messages(ALICE, &["after"]).await?);
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        assert_eq!(delivered(&alice)?, ["declared", "after"]);
+        assert_eq!(fixture.metrics().drops(DropReason::Panic), 1);
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_best_effort_stanza_never_evicts_an_over_quota_entry_when_the_lane_is_full() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let limits = Limits {
+            entries: 8,
+            per_owner: 2,
+            tombstones: 64,
+            ..Limits::PRODUCTION
+        };
+        let mut fixture = Fixture::assemble(Setup::new(1).rooms(&ROOMS).limits(limits))?;
+        let fan_out = fixture.fan_out_for(ROOMS[0])?;
+        let mut sessions = Vec::new();
+        for user in ["alice", "b1", "b2", "b3", "b4", "carol"] {
+            sessions.push(full_recipient(&fixture, &fan_out, user).await?);
+        }
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        for (index, room) in ROOMS[..4].iter().enumerate() {
+            park_from(&fixture, room, "alice", index as u64 + 1).await?;
+        }
+        for user in ["b1", "b2", "b3", "b4"] {
+            park_from(&fixture, ROOMS[0], user, 9).await?;
+        }
+        settle(&mut consumers).await;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 8")?;
+
+        let source = room_items(ROOMS[0], "carol@localhost/desk", 9, &["late"]).await?;
+        submit(&fan_out, best_effort_source(source));
+        settle(&mut consumers).await;
+        fixture.sample(&dropped_sample("quota", 1))?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"quota\"} 0")?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 0")?;
+        fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 8")?;
+        assert!(fixture.reports().is_empty());
+
+        for session in &sessions {
+            let _ = session.take_queued();
+        }
+        step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+        assert_eq!(delivered(&sessions[0])?, ["parked"; 4]);
+        for session in &sessions[1..5] {
+            assert_eq!(delivered(session)?, ["parked"]);
+        }
+        assert!(delivered(&sessions[5])?.is_empty());
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_best_effort_stanza_never_evicts_an_over_quota_owner_for_lane_bytes() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let unit = unit(ROOMS[0]).await?;
+        let limits = Limits {
+            lane_bytes: unit * 9 / 2,
+            owner_bytes: unit * 2,
+            ..Limits::PRODUCTION
+        };
+        let mut fixture = Fixture::assemble(Setup::new(1).rooms(&ROOMS).limits(limits))?;
+        let fan_out = fixture.fan_out_for(ROOMS[0])?;
+        let mut sessions = Vec::new();
+        for user in ["alice", "bobby"] {
+            sessions.push(full_recipient(&fixture, &fan_out, user).await?);
+        }
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        for (user, room) in [("alice", 0), ("alice", 1), ("alice", 2), ("bobby", 0)] {
+            let to = format!("{user}@localhost/desk");
+            let source = sized(ROOMS[room], &to, 1, &["p00"]).await?;
+            submit(&fixture.fan_out_for(ROOMS[room])?, source);
+        }
+        settle(&mut consumers).await;
+        fixture.sample(&bytes_sample(4 * unit))?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 4")?;
+
+        let source = sized(ROOMS[0], "bobby@localhost/desk", 1, &["b00"]).await?;
+        submit(&fan_out, best_effort_source(source));
+        settle(&mut consumers).await;
+        fixture.sample(&dropped_sample("quota", 1))?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"quota\"} 0")?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 4")?;
+        fixture.sample(&bytes_sample(4 * unit))?;
+        assert!(fixture.reports().is_empty());
+
+        for session in &sessions {
+            let _ = session.take_queued();
+        }
+        step(&clock, &mut consumers, PARK_RETRY_MIN).await;
+        assert_eq!(delivered(&sessions[0])?, ["p00"; 3]);
+        assert_eq!(delivered(&sessions[1])?, ["p00"]);
+        fixture.sample(&bytes_sample(0))?;
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+fn counted_ids(prefix: &str, range: std::ops::Range<usize>) -> Vec<String> {
+    range.map(|index| format!("{prefix}{index:02}")).collect()
+}
+
+async fn sized_ids(ids: &[String]) -> TestResult<Items> {
+    let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+    sized(DOMAIN, ALICE, 5, &refs).await
+}
+
+#[test]
+fn shedding_skips_required_stanzas_and_a_held_source_and_stops_when_one_stanza_fits() -> TestResult
+{
+    run(async {
+        let clock = FrozenClock::start();
+        let unit = unit(DOMAIN).await?;
+        let mut fixture = Fixture::new(1)?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
+        submit(&fan_out, sized(DOMAIN, ALICE, 5, &["h00"]).await?);
+        submit(&fan_out, sized(DOMAIN, ALICE, 5, &["r00"]).await?);
+        let (held, watch) =
+            Scripted::new(sized(DOMAIN, ALICE, 5, &["c00", "c01", "c02"]).await?, true);
+        submit(&fan_out, held);
+        let shed = counted_ids("a", 0..60);
+        submit(&fan_out, best_effort_source(sized_ids(&shed).await?));
+        submit(
+            &fan_out,
+            sized(DOMAIN, ALICE, 5, &["r01", "r02", "r03"]).await?,
+        );
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        assert_eq!(watch.pulled(), 1);
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 66")?;
+        fixture.sample(&bytes_sample(66 * unit))?;
+        fixture.sample(&dropped_sample("displaced", 0))?;
+        fixture.sample(&dropped_sample("buffer", 0))?;
+
+        submit(&fan_out, sized(DOMAIN, ALICE, 5, &["r04"]).await?);
+        settle(&mut consumers).await;
+        fixture.sample(&dropped_sample("displaced", 1))?;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 66")?;
+        fixture.sample(&bytes_sample(66 * unit))?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
+        assert!(fixture.reports().is_empty());
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
+
+        let mut expected = vec!["h00".to_owned(), "r00".to_owned()];
+        expected.extend(["c00", "c01", "c02"].map(str::to_owned));
+        expected.extend(shed[1..].iter().cloned());
+        expected.extend(["r01", "r02", "r03", "r04"].map(str::to_owned));
+        assert_eq!(
+            drain_parked(&clock, &mut consumers, &alice).await?,
+            expected
+        );
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 0")?;
+        fixture.sample(&bytes_sample(0))?;
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn shedding_for_bytes_drops_only_as_many_best_effort_stanzas_as_it_takes() -> TestResult {
+    run(async {
+        let clock = FrozenClock::start();
+        let unit = unit(DOMAIN).await?;
+        let big = dense_from_room("message", ALICE, "big00", 200).await?;
+        let big_bytes = measure(&big);
+        assert!(big_bytes > 8 * unit);
+        let limits = Limits {
+            entry_bytes: 5 * unit + big_bytes,
+            ..Limits::PRODUCTION
+        };
+        let mut fixture = Fixture::assemble(Setup::new(1).limits(limits))?;
+        let alice = fixture.register("alice@localhost", "desk").await?;
+        let fan_out = fixture.fan_out()?;
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
+        submit(&fan_out, sized(DOMAIN, ALICE, 5, &["h00"]).await?);
+        submit(
+            &fan_out,
+            best_effort_source(sized(DOMAIN, ALICE, 5, &["a00"]).await?),
+        );
+        submit(&fan_out, sized(DOMAIN, ALICE, 5, &["r00"]).await?);
+        submit(
+            &fan_out,
+            best_effort_source(sized(DOMAIN, ALICE, 5, &["a01"]).await?),
+        );
+        let (held, watch) =
+            Scripted::new(sized(DOMAIN, ALICE, 5, &["c00", "c01", "c02"]).await?, true);
+        submit(&fan_out, held);
+        submit(
+            &fan_out,
+            best_effort_source(sized(DOMAIN, ALICE, 5, &["a02", "a03"]).await?),
+        );
+        submit(&fan_out, sized(DOMAIN, ALICE, 5, &["r01"]).await?);
+        let mut consumers = fixture.consumers();
+        settle(&mut consumers).await;
+        assert_eq!(watch.pulled(), 1);
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 8")?;
+        fixture.sample(&bytes_sample(8 * unit))?;
+        fixture.sample(&dropped_sample("displaced", 0))?;
+
+        submit(&fan_out, items(vec![(big, 5)]).await);
+        settle(&mut consumers).await;
+        fixture.sample(&dropped_sample("displaced", 3))?;
+        fixture.sample(&dropped_sample("buffer", 0))?;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 6")?;
+        fixture.sample(&bytes_sample(5 * unit + big_bytes))?;
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
+        fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"buffer\"} 0")?;
+        assert!(fixture.reports().is_empty());
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
+
+        assert_eq!(
+            drain_parked(&clock, &mut consumers, &alice).await?,
+            ["h00", "r00", "c00", "c01", "c02", "a03", "r01", "big00"]
+        );
+        fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
+        fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 0")?;
+        fixture.sample(&bytes_sample(0))?;
+        assert!(fixture.reports().is_empty());
+        fixture.router.shutdown().await?;
         Ok(())
     })
 }

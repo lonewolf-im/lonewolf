@@ -760,6 +760,10 @@ impl<A: ChunkAllocator> StanzaSource<A> for Broadcast<A> {
         self.cursor += 1;
         Some(self.emit(target))
     }
+
+    fn best_effort(&self) -> bool {
+        matches!(self.cast, Cast::Message { .. })
+    }
 }
 
 impl<A: ChunkAllocator> Render<A> for Renderer {

@@ -421,31 +421,45 @@ fn join_order_is_occupants_self_subject_then_live() {
     assert_eq!(to_alice, ["join", "live"]);
 }
 
-#[test]
-fn undeliverable_report_reaches_the_room_named_by_from() {
+fn visit_of(delivered: &[Out], real: &str) -> u64 {
+    delivered
+        .iter()
+        .find(|out| out.to == real)
+        .expect(real)
+        .recipient
+}
+
+fn with_report<T>(
+    real: &str,
+    visit: u64,
+    cause: Undeliverable,
+    send: impl FnOnce(UndeliverableReport<'_>) -> T,
+) -> T {
+    let mut arena: Arena<G> = Arena::try_new(ArenaConfig::default()).unwrap();
+    let from = Jid::parse_in(ROOM, &mut arena).unwrap();
+    let to = Jid::parse_in(real, &mut arena).unwrap();
+    send(UndeliverableReport {
+        from: from.resolve(&arena).unwrap(),
+        to: to.resolve(&arena).unwrap(),
+        recipient: visit,
+        cause,
+    })
+}
+
+fn report(h: &Harness, real: &str, visit: u64, cause: Undeliverable) {
+    with_report(real, visit, cause, |report| h.report(0, report));
+}
+
+fn assert_removed_by_report(cause: Undeliverable) {
     let h = harness();
     open_room(&h);
     h.send(0, join(BOB, THIRDWITCH)).unwrap();
-    let delivered = h.delivered();
-    let visit = delivered
-        .iter()
-        .find(|out| out.to == BOB)
-        .unwrap()
-        .recipient;
+    let visit = visit_of(&h.delivered(), BOB);
 
-    let mut arena: Arena<G> = Arena::try_new(ArenaConfig::default()).unwrap();
-    let from = Jid::parse_in(ROOM, &mut arena).unwrap();
-    let to = Jid::parse_in(BOB, &mut arena).unwrap();
-    let report = |recipient| UndeliverableReport {
-        from: from.resolve(&arena).unwrap(),
-        to: to.resolve(&arena).unwrap(),
-        recipient,
-        cause: Undeliverable::Overflow,
-    };
-    h.report(0, report(visit + 1_000));
+    report(&h, BOB, visit + 1_000, cause);
     assert!(h.delivered().is_empty(), "a stale number is ignored");
 
-    h.report(0, report(visit));
+    report(&h, BOB, visit, cause);
     let delivered = h.delivered();
     assert_eq!(delivered.len(), 1, "{delivered:?}");
     assert_eq!(delivered[0].to, ALICE);
@@ -456,6 +470,72 @@ fn undeliverable_report_reaches_the_room_named_by_from() {
     let after = h.delivered();
     assert_eq!(after.len(), 1, "the removed visit is not an occupant");
     assert!(after[0].xml.contains("not-acceptable"));
+}
+
+#[test]
+fn undeliverable_report_reaches_the_room_named_by_from() {
+    assert_removed_by_report(Undeliverable::Gone);
+}
+
+#[test]
+fn an_unroutable_report_removes_the_occupant() {
+    assert_removed_by_report(Undeliverable::Unroutable);
+}
+
+#[test]
+fn an_overflow_report_keeps_the_occupant() {
+    let h = harness();
+    open_room(&h);
+    h.send(0, join(BOB, THIRDWITCH)).unwrap();
+    let visit = visit_of(&h.delivered(), BOB);
+
+    report(&h, BOB, visit, Undeliverable::Overflow);
+    h.poll();
+    let delivered = h.delivered();
+    assert!(
+        delivered.is_empty(),
+        "no unavailable presence: {delivered:?}"
+    );
+
+    h.send(0, groupchat(BOB, ROOM)).unwrap();
+    let mut after = h.delivered();
+    after.sort_by(|left, right| left.to.cmp(&right.to));
+    let recipients: Vec<&str> = after.iter().map(|out| out.to.as_str()).collect();
+    assert_eq!(recipients, [ALICE, BOB], "{after:?}");
+    for out in &after {
+        assert!(out.xml.contains("type=\"groupchat\""), "{}", out.xml);
+        assert!(out.xml.contains(BODY), "{}", out.xml);
+        assert_eq!(out.from, THIRDWITCH);
+    }
+}
+
+#[test]
+fn an_overflow_report_never_waits_for_room_mailbox_space() {
+    let h = harness();
+    open_room(&h);
+    h.send(0, join(BOB, THIRDWITCH)).unwrap();
+    let visit = visit_of(&h.delivered(), BOB);
+    for _ in 0..super::super::room::ROOM_MAILBOX {
+        h.send(0, groupchat(ALICE, ROOM)).unwrap();
+    }
+    for _ in 0..super::super::room::RELIABLE_HEADROOM {
+        report(&h, BOB, visit + 1_000, Undeliverable::Gone);
+    }
+    assert!(
+        with_report(BOB, visit + 1_000, Undeliverable::Gone, |report| {
+            h.try_report(0, report)
+        })
+        .is_pending(),
+        "the room mailbox is full"
+    );
+
+    assert!(
+        with_report(BOB, visit, Undeliverable::Overflow, |report| {
+            h.try_report(0, report)
+        })
+        .is_ready(),
+        "an overflow report does not wait for the room"
+    );
 }
 
 #[test]

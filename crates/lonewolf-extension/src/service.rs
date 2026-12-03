@@ -48,6 +48,12 @@ pub trait StanzaSource<A: ChunkAllocator>: Send {
     fn single_recipient(&self) -> bool {
         false
     }
+
+    /// Allows the lane to drop this source's stanzas for a recipient that cannot keep up,
+    /// instead of giving the recipient up. It is ignored for a source that declares `single_recipient`.
+    fn best_effort(&self) -> bool {
+        false
+    }
 }
 
 /// Bound to one service domain.
@@ -141,6 +147,8 @@ impl Drop for Reservation {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Undeliverable {
+    /// Stanzas to the recipient were dropped because its queue was full.
+    /// Other senders' traffic can cause this, so it says nothing about the recipient's membership.
     Overflow,
     Gone,
     Unroutable,
@@ -183,6 +191,9 @@ pub trait ServiceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         context: ServiceContext<'a, A, S>,
     ) -> ExtensionFuture<'a, Result<(), HandlerError>>;
 
+    /// Reports that stanzas to a recipient were not delivered.
+    /// A handler must not end the recipient's membership on `Overflow`, which other senders' traffic can cause.
+    /// `Gone` and `Unroutable` describe the recipient itself.
     fn undeliverable<'a>(
         &'a self,
         context: ServiceContext<'a, A, S>,

@@ -71,7 +71,7 @@ a C compiler such as GCC or Clang, and an [XMPP client](https://xmpp.org/softwar
 ### 1. Build it
 
 ```sh
-git clone --branch v0.3.1 https://github.com/lonewolf-im/lonewolf.git
+git clone --branch v0.3.2 https://github.com/lonewolf-im/lonewolf.git
 cd lonewolf
 cargo build --release --locked -p lonewolf -p lonewolfctl
 ```

@@ -114,7 +114,7 @@ pub(crate) async fn admit<A: ChunkAllocator + Clone>(
 
 /// Unavailable presence to a bare JID is required only from a contact that the recipient subscribes to.
 ///
-/// Reads the roster once, from `snapshot` when it is given. A failed read counts as required, as before.
+/// Reads the roster once, from `snapshot` when it is given. A failed read counts as best-effort, so a storage fault cannot let unrelated senders retire a resource.
 pub(crate) async fn classify<A: ChunkAllocator + Clone>(
     stage: &Stage<'_, A>,
     view: &StanzaRef<'_, impl ArenaRead>,
@@ -148,7 +148,7 @@ pub(crate) async fn classify<A: ChunkAllocator + Clone>(
                     storage_failure(error, "presence_classification_begin_read"),
                     &account,
                 );
-                return Ok(Delivery::Required);
+                return Ok(Delivery::BestEffort);
             }
         },
     };
@@ -157,7 +157,7 @@ pub(crate) async fn classify<A: ChunkAllocator + Clone>(
         Ok(false) => Delivery::BestEffort,
         Err(error) => {
             report_handler_failure(&error, &account);
-            Delivery::Required
+            Delivery::BestEffort
         }
     })
 }

@@ -1315,6 +1315,14 @@ fn subscription_presence_for_a_full_queue_is_dropped_and_still_reaches_healthy_s
             update.resolve()?.stanza_type(),
             StanzaType::Presence(lonewolf_xmpp::stanza::PresenceType::Available)
         );
+        assert_eq!(
+            update
+                .resolve()?
+                .from()?
+                .ok_or("missing presence sender")?
+                .as_str(),
+            "alice@localhost/healthy"
+        );
         assert!(healthy.take_queued().is_empty());
         for n in 0..PLAIN_ENTRIES {
             handle

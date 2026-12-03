@@ -2994,9 +2994,9 @@ impl PresenceHandler<GlobalChunkAllocator, RedbStorage> for FailingSubscriptionL
 }
 
 #[test]
-fn inbound_unavailable_presence_stays_required_and_the_stream_stays_open_when_the_roster_lookup_fails()
+fn inbound_unavailable_presence_is_best_effort_and_the_stream_stays_open_when_the_roster_lookup_fails()
 -> TestResult {
-    use crate::router::local::RetireCause;
+    use crate::router::metrics::MailboxOutcome;
 
     compio::runtime::Runtime::new()?.block_on(async {
         let mut extensions = Extensions::default();
@@ -3037,7 +3037,16 @@ fn inbound_unavailable_presence_stays_required_and_the_stream_stays_open_when_th
             .dispatch("<presence type='unavailable' from='alice@remote.test/desk' to='bob@example.com'/>")
             .await?;
         fixture.work.drain().await;
-        assert_eq!(phone.wait_retired().await?.cause, RetireCause::MailboxOverflow);
+        assert!(phone.liveness().is_alive());
+        assert_eq!(phone.take_queued().len(), 64);
+        assert_eq!(
+            fixture
+                .context
+                .router
+                .metrics()
+                .mailbox_rejections(MailboxOutcome::Dropped),
+            1
+        );
         drop(phone);
         fixture.finish().await
     })

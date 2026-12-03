@@ -361,8 +361,9 @@ impl<A: ChunkAllocator> MailboxSender<A> {
 
     /// Delivers presence by its kind and the caller's `delivery` class.
     ///
-    /// Available presence, presence errors and subscription requests never retire the resource,
-    /// because their sender needs no relationship with the recipient. Other kinds follow `delivery`.
+    /// Available presence, presence errors and subscription requests never retire the resource.
+    /// The sender's next update replaces available presence, so dropping it is preferred over retiring the resource.
+    /// Errors and subscription requests can come from any sender. Other kinds follow `delivery`.
     pub(super) fn try_send_presence(
         &self,
         entry: MailboxEntry<A>,
@@ -391,6 +392,8 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         }
     }
 
+    /// The entry check and the send are not atomic, so at most one non-required entry can land past the limit.
+    /// Shard sends are serialized, and the only other producer queues the session's own probe replies one at a time.
     fn best_effort_entries(&self) -> usize {
         self.channel
             .capacity()

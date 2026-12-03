@@ -2523,6 +2523,7 @@ fn admitted_pending_withdrawal_keeps_healthy_effects_under_mailbox_pressure_and_
         drop(blocker);
         fixture.work.drain().await;
         assert!(target.liveness().is_alive());
+        assert_eq!(target.take_queued().len(), 48);
         assert_eq!(
             sibling
                 .recv()

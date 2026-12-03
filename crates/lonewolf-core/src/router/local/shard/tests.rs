@@ -1242,23 +1242,30 @@ fn blocking_presence_admission_checks_the_full_target_and_retires_a_full_mailbox
                 stanza.clone(),
                 SessionId::new(phone.token),
                 false,
+                Delivery::Required,
                 None
             ),
             Err(RouterError::NotFound)
         );
         assert_eq!(
-            shard.deliver_blocking_presence(stanza.clone(), target, true, None),
+            shard.deliver_blocking_presence(stanza.clone(), target, true, Delivery::Required, None),
             Err(RouterError::NotFound)
         );
         let retired = SessionLiveness(Arc::new(AtomicBool::new(false)));
         assert_eq!(
-            shard.deliver_blocking_presence(stanza.clone(), target, false, Some(&retired)),
+            shard.deliver_blocking_presence(
+                stanza.clone(),
+                target,
+                false,
+                Delivery::Required,
+                Some(&retired)
+            ),
             Err(RouterError::NotFound)
         );
         assert!(desk.take_queued().is_empty());
-        shard.deliver_blocking_presence(stanza.clone(), target, false, None)?;
+        shard.deliver_blocking_presence(stanza.clone(), target, false, Delivery::Required, None)?;
         assert_eq!(
-            shard.deliver_blocking_presence(stanza, target, false, None),
+            shard.deliver_blocking_presence(stanza, target, false, Delivery::Required, None),
             Err(RouterError::Busy)
         );
         assert_eq!(

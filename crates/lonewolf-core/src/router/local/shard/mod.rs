@@ -1404,6 +1404,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         stanza: RoutedStanza<A>,
         target: SessionId,
         require_available: bool,
+        delivery: Delivery,
         source: Option<&SessionLiveness>,
     ) -> Result<(), RouterError> {
         let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
@@ -1427,7 +1428,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         let cause = if session.alive.load(Ordering::Acquire) {
             match session
                 .outbound
-                .try_send_presence(MailboxEntry::new(stanza.clone()), Delivery::Required)
+                .try_send_presence(MailboxEntry::new(stanza.clone()), delivery)
             {
                 Ok(()) => return Ok(()),
                 Err(error) => mailbox_retire_cause(error),

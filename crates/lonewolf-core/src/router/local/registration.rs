@@ -298,6 +298,7 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         entry: MailboxEntry<A>,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
         if self.channel.len() >= self.best_effort_entries() {
+            self.metrics.mailbox_rejection(MailboxOutcome::Refused);
             return Err(TrySendError::Full(entry));
         }
         match self.charged(entry, RESOURCE_QUEUE_BYTES) {

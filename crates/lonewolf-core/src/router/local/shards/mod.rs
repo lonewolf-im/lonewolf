@@ -415,6 +415,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         stanza: RoutedStanza<A>,
         target: SessionId,
         require_available: bool,
+        delivery: Delivery,
         source: Option<&SessionLiveness>,
     ) -> Result<(), RouterError> {
         let shard = {
@@ -423,7 +424,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         };
         let stanza = compact(stanza);
         self.with_shard(shard, |shard| {
-            shard.deliver_blocking_presence(stanza, target, require_available, source)
+            shard.deliver_blocking_presence(stanza, target, require_available, delivery, source)
         })
         .await?
     }

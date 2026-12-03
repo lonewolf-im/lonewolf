@@ -1632,15 +1632,14 @@ async fn fill_queue(
     for _ in 0..PLAIN_ENTRIES {
         handle.route_full(stanza(&target.full_jid()).await?).await?;
     }
-    for _ in PLAIN_ENTRIES..QUEUE_ENTRIES {
-        let unavailable = parse_stanza(&format!(
-            "<presence from='bob@localhost/x' to='{}' type='unavailable'/>",
-            target.full_jid()
-        ))
-        .await?;
+    target.handle().tag(SessionTag::Interested).await?;
+    let account = target.account().clone();
+    for n in PLAIN_ENTRIES..QUEUE_ENTRIES {
+        let id = format!("fill-{n}");
         handle
-            .local
-            .deliver_blocking_presence(unavailable, target.session_id(), false, None)
+            .route_to_tagged(&account, SessionTag::Interested, move |to| {
+                roster_push(to, &id)
+            })
             .await?;
     }
     Ok(())
@@ -2305,6 +2304,10 @@ fn plain_messages_stop_at_the_entry_headroom_without_retiring_and_leave_room_for
         );
         let chat = parse_stanza("<message type='chat' to='alice@localhost'/>").await?;
         assert_eq!(handle.route_message(chat).await, Err(RouterError::Busy));
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Refused),
+            2
+        );
         assert!(desk.liveness().is_alive());
         let unavailable = parse_stanza(
             "<presence from='carol@remote.test/x' to='alice@localhost' type='unavailable'/>",
@@ -2324,7 +2327,7 @@ fn plain_messages_stop_at_the_entry_headroom_without_retiring_and_leave_room_for
 #[test]
 fn required_presence_retires_a_resource_whose_queue_is_full() -> TestResult {
     run_test(async {
-        for route in ["revocation", "own_directed", "broadcast"] {
+        for route in ["revocation", "own_directed", "own_withdrawal", "broadcast"] {
             let router = setup()?;
             let handle = router.handle();
             let alice = account("alice@localhost")?;
@@ -2357,6 +2360,14 @@ fn required_presence_retires_a_resource_whose_queue_is_full() -> TestResult {
                             DeliveryScope::ComponentAware,
                             None,
                         )
+                        .await?;
+                }
+                "own_withdrawal" => {
+                    let source =
+                        parse_stanza("<presence from='alice@localhost/desk' type='unavailable'/>")
+                            .await?;
+                    handle
+                        .send_directed(&source, ["alice@localhost"], None)
                         .await?;
                 }
                 "own_directed" => {
@@ -2776,7 +2787,7 @@ fn roster_push_retires_an_interested_resource_with_a_full_mailbox() -> TestResul
                 if index < PLAIN_ENTRIES {
                     StanzaKind::Message
                 } else {
-                    StanzaKind::Presence
+                    StanzaKind::Iq
                 }
             );
         }
@@ -2984,12 +2995,20 @@ fn full_presence_mailbox_retires_recipient_and_notifies_peers() -> TestResult {
             .handle()
             .set_presence(
                 Some(1),
-                unavailable_presence("desk").await?,
+                presence("desk").await?,
                 Some(unavailable_presence("desk").await?),
             )
             .await?;
         assert!(!updated.availability.became_available());
         assert!(updated.siblings.is_empty());
+        assert!(phone.liveness().is_alive());
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            1
+        );
+        handle
+            .route_to_tagged(&alice, SessionTag::Interested, roster_pushes())
+            .await?;
         let unavailable = receive_routed(&desk).await?;
         assert_eq!(
             unavailable
@@ -3279,12 +3298,8 @@ fn dropping_an_evicted_registration_clears_its_retained_presence() -> TestResult
             .await?;
         receive_routed(&desk).await?;
         fill_queue(&handle, &phone).await?;
-        desk.handle()
-            .set_presence(
-                Some(1),
-                unavailable_presence("desk").await?,
-                Some(unavailable_presence("desk").await?),
-            )
+        handle
+            .route_to_tagged(&alice, SessionTag::Interested, roster_pushes())
             .await?;
         assert!(phone.wait_retired().await?.unavailable.is_some());
         assert_eq!(handle.local.withdrawal_snapshot(&alice).await?.len(), 2);

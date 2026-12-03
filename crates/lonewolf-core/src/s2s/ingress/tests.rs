@@ -2965,3 +2965,80 @@ fn inbound_unavailable_presence_is_required_only_from_a_contact_the_recipient_su
         Ok(())
     })
 }
+
+struct FailingSubscriptionLookup;
+
+impl Extension<GlobalChunkAllocator, RedbStorage> for FailingSubscriptionLookup {
+    fn name(&self) -> &'static str {
+        "failing-subscription-lookup"
+    }
+
+    fn register(
+        self: Arc<Self>,
+        _: &str,
+        slots: &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        slots.presence(PresenceRequestType::Unavailable, self)
+    }
+}
+
+impl PresenceHandler<GlobalChunkAllocator, RedbStorage> for FailingSubscriptionLookup {
+    fn subscribes_to<'a>(
+        &'a self,
+        _: &'a AccountKey,
+        _: lonewolf_xmpp::jid::JidRef<'a>,
+        _: &'a RedbRead,
+    ) -> PresenceFuture<'a, bool> {
+        Box::pin(async { Err(StanzaErrorCondition::InternalServerError.into()) })
+    }
+}
+
+#[test]
+fn inbound_unavailable_presence_stays_required_and_the_stream_stays_open_when_the_roster_lookup_fails()
+-> TestResult {
+    use crate::router::local::RetireCause;
+
+    compio::runtime::Runtime::new()?.block_on(async {
+        let mut extensions = Extensions::default();
+        extensions.register(Arc::new(FailingSubscriptionLookup))?;
+        let mut fixture = Fixture::new(extensions, &["failing-subscription-lookup"])?;
+        let owner = account()?;
+        let phone = fixture
+            .context
+            .router
+            .register(&owner, Some("phone"), NonZeroUsize::MIN)
+            .await?;
+        phone
+            .handle()
+            .set_presence(
+                Some(0),
+                parsed("<presence from='bob@example.com/phone'/>").await?,
+                None,
+            )
+            .await?;
+        for _ in 0..48 {
+            fixture
+                .context
+                .router
+                .route_full(parsed("<message to='bob@example.com/phone'/>").await?)
+                .await?;
+        }
+        for _ in 48..64 {
+            fixture
+                .context
+                .router
+                .route_presence(
+                    parsed("<presence type='unavailable' from='filler@elsewhere.test/x' to='bob@example.com'/>").await?,
+                    crate::router::Delivery::Required,
+                )
+                .await?;
+        }
+        fixture
+            .dispatch("<presence type='unavailable' from='alice@remote.test/desk' to='bob@example.com'/>")
+            .await?;
+        fixture.work.drain().await;
+        assert_eq!(phone.wait_retired().await?.cause, RetireCause::MailboxOverflow);
+        drop(phone);
+        fixture.finish().await
+    })
+}

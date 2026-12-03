@@ -7,6 +7,7 @@ use lonewolf_storage::{RedbRead, Storage};
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::stanza::{PresenceType, StanzaRef};
 
+use crate::delivery::{report_failure, report_handler_failure, storage_failure};
 use crate::order::Ticket;
 use crate::router::{
     Delivery, Destination, PresenceDelivery, RoutedStanza, RouterError, RouterHandle,
@@ -113,7 +114,7 @@ pub(crate) async fn admit<A: ChunkAllocator + Clone>(
 
 /// Unavailable presence to a bare JID is required only from a contact that the recipient subscribes to.
 ///
-/// Reads the roster once, from `snapshot` when it is given.
+/// Reads the roster once, from `snapshot` when it is given. A failed read counts as required, as before.
 pub(crate) async fn classify<A: ChunkAllocator + Clone>(
     stage: &Stage<'_, A>,
     view: &StanzaRef<'_, impl ArenaRead>,
@@ -137,19 +138,27 @@ pub(crate) async fn classify<A: ChunkAllocator + Clone>(
     let fresh;
     let read = match snapshot {
         Some(read) => read,
-        None => {
-            fresh = stage.storage.begin_read().await.map_err(|_| StageFailure)?;
-            &fresh
-        }
+        None => match stage.storage.begin_read().await {
+            Ok(read) => {
+                fresh = read;
+                &fresh
+            }
+            Err(error) => {
+                report_failure(
+                    storage_failure(error, "presence_classification_begin_read"),
+                    &account,
+                );
+                return Ok(Delivery::Required);
+            }
+        },
     };
-    let subscribed = handler
-        .subscribes_to(&account, sender, read)
-        .await
-        .map_err(|_| StageFailure)?;
-    Ok(if subscribed {
-        Delivery::Required
-    } else {
-        Delivery::BestEffort
+    Ok(match handler.subscribes_to(&account, sender, read).await {
+        Ok(true) => Delivery::Required,
+        Ok(false) => Delivery::BestEffort,
+        Err(error) => {
+            report_handler_failure(&error, &account);
+            Delivery::Required
+        }
     })
 }
 

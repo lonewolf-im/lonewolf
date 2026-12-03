@@ -581,7 +581,7 @@ fn live_release_waiting_for_a_writer_cannot_delete_a_recreated_accounts_message(
             })
             .await?;
         let fresh = lifecycle.push_offline_message(owner, 1, MESSAGE).await?;
-        assert_eq!(fresh.get(), 1);
+        assert_eq!(fresh.get(), 2);
         lifecycle.commit().await?;
         (&mut outbox
             .messages
@@ -916,8 +916,7 @@ fn valid_message_allocation_failure_keeps_the_stored_copy() -> TestResult {
 }
 
 #[test]
-fn acknowledgement_waiting_for_a_writer_cannot_delete_a_recreated_accounts_sequence_one()
--> TestResult {
+fn acknowledgement_waiting_for_a_writer_cannot_delete_a_recreated_accounts_message() -> TestResult {
     Runtime::new()?.block_on(async {
         let fixture = Fixture::new(&[MESSAGE]).await?;
         let owner = fixture.registration.account();
@@ -944,7 +943,7 @@ fn acknowledgement_waiting_for_a_writer_cannot_delete_a_recreated_accounts_seque
             })
             .await?;
         let fresh = lifecycle.push_offline_message(owner, 1, MESSAGE).await?;
-        assert_eq!(fresh.get(), 1);
+        assert_eq!(fresh.get(), 2);
         lifecycle.commit().await?;
         pending.await.map_err(|error| format!("{error:?}"))?;
         assert_eq!(fixture.count().await?, 1);
@@ -952,6 +951,75 @@ fn acknowledgement_waiting_for_a_writer_cannot_delete_a_recreated_accounts_seque
     })
 }
 
+#[test]
+fn unretired_session_neither_removes_nor_replays_a_recreated_accounts_messages() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[MESSAGE, MESSAGE]).await?;
+        let owner = fixture.registration.account();
+        let through = fixture.backlog().await?.through;
+        let mut lifecycle = fixture.storage.begin_write().await?;
+        lifecycle.delete_account(owner).await?;
+        lifecycle.clear_offline_messages(owner).await?;
+        lifecycle.commit().await?;
+        let mut lifecycle = fixture.storage.begin_write().await?;
+        lifecycle
+            .create_account(NewAccount {
+                key: owner.clone(),
+                credentials: credentials(),
+            })
+            .await?;
+        let fresh = lifecycle.push_offline_message(owner, 1, MESSAGE).await?;
+        lifecycle.commit().await?;
+        assert!(fresh > through);
+        let liveness = fixture.registration.liveness();
+        assert!(liveness.is_alive());
+
+        let handler = Offline::new(Default::default());
+        let stale: Vec<_> = (1..=through.get()).map(OfflineSequence::new).collect();
+        let snapshot = fixture.storage.begin_read().await?;
+        let replayed =
+            <Offline as MessageHandler<GlobalChunkAllocator, RedbStorage>>::backlog_after(
+                &handler,
+                owner,
+                OfflineSequence::new(0),
+                through,
+                &snapshot,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(replayed.is_empty());
+        drop(snapshot);
+        acknowledge_messages::<GlobalChunkAllocator>(
+            &fixture.storage,
+            owner,
+            &liveness,
+            &handler,
+            &RefCell::new(stale),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        acknowledge_backlog::<GlobalChunkAllocator>(
+            &fixture.storage,
+            owner,
+            &liveness,
+            &handler,
+            &Cell::new(through),
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        let remaining: Vec<u64> = fixture
+            .storage
+            .begin_read()
+            .await?
+            .offline_messages(owner)
+            .await?
+            .iter()
+            .map(|message| message.sequence.get())
+            .collect();
+        assert_eq!(remaining, [fresh.get()]);
+        fixture.finish().await
+    })
+}
 #[test]
 fn repeated_successful_flushes_coalesce_into_one_worker_and_the_highest_watermark() -> TestResult {
     Runtime::new()?.block_on(async {

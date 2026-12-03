@@ -2577,7 +2577,7 @@ async fn acknowledge_messages<A: ChunkAllocator>(
                     condition: StanzaErrorCondition::InternalServerError,
                     failure: storage_failure(error, "offline_acknowledge_live_begin_write"),
                 })?;
-        // Check after writer admission so account recreation cannot reset these sequences.
+        // Check after writer admission so a session retired while it waited writes nothing.
         if !liveness.is_alive() {
             tracing::info!(
                 operation = "acknowledge_live",
@@ -2628,7 +2628,7 @@ async fn acknowledge_backlog<A: ChunkAllocator>(
                     condition: StanzaErrorCondition::InternalServerError,
                     failure: storage_failure(error, "offline_acknowledge_replay_begin_write"),
                 })?;
-        // Check after writer admission so account recreation cannot reset these sequences.
+        // Check after writer admission so a session retired while it waited writes nothing.
         if !liveness.is_alive() {
             tracing::info!(
                 operation = "acknowledge_replay",

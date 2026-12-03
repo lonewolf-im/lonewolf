@@ -99,10 +99,10 @@ pub trait OfflineReads {
         }
     }
 
-    /// Returns the highest sequence assigned to the owner, which only falls when the account's
-    /// messages are cleared. A reader that tracks sequences across reads uses it to notice that
-    /// the account was deleted and created again. The default returns the largest sequence, so
-    /// that a backend without a counter never reports a new account.
+    /// Returns the owner's counter, which is absent after the account's messages are cleared
+    /// until it stores another. A reader that tracks sequences across reads uses it to notice
+    /// that the account was deleted. The default returns the largest sequence, so that a backend
+    /// without a counter never reports a deleted account.
     fn offline_sequence(
         &self,
         _owner: &AccountKey,
@@ -152,7 +152,9 @@ pub trait OfflineWrites {
         sequence: OfflineSequence,
     ) -> impl Future<Output = Result<bool, OfflineError>> + Send;
 
-    /// Removes all messages and resets the sequence; use only for account deletion.
+    /// Removes all messages and the owner's counter; use only for account deletion. Sequences
+    /// still never repeat for an owner: a recreated account continues above every counter
+    /// removed this way.
     fn clear_offline_messages(
         &mut self,
         owner: &AccountKey,

@@ -14,10 +14,15 @@ pub(crate) const MESSAGES: TableDefinition<(&str, u64), &[u8]> =
     TableDefinition::new("lonewolf_offline_messages");
 pub(crate) const SEQUENCES: TableDefinition<&str, u64> =
     TableDefinition::new("lonewolf_offline_sequences");
+pub(crate) const DELETED_SEQUENCE_FLOOR: TableDefinition<(), u64> =
+    TableDefinition::new("lonewolf_offline_deleted_sequence_floor");
 
 pub(crate) fn initialize(transaction: &WriteTransaction) -> Result<(), StorageError> {
     transaction.open_table(MESSAGES).map_err(storage_error)?;
     transaction.open_table(SEQUENCES).map_err(storage_error)?;
+    transaction
+        .open_table(DELETED_SEQUENCE_FLOOR)
+        .map_err(storage_error)?;
     Ok(())
 }
 
@@ -121,10 +126,10 @@ impl OfflineWrites for RedbWrite {
                 return Err(OfflineError::NoAccount);
             }
             let mut sequences = transaction.open_table(SEQUENCES).map_err(storage_error)?;
-            let current = sequences
-                .get(owner.as_ref())
-                .map_err(storage_error)?
-                .map_or(0, |sequence| sequence.value());
+            let current = match sequences.get(owner.as_ref()).map_err(storage_error)? {
+                Some(sequence) => sequence.value(),
+                None => deleted_sequence_floor(transaction)?,
+            };
             let next = current.checked_add(1).ok_or(OfflineError::ValueTooLarge)?;
             let length = size_of::<u64>()
                 .checked_add(stanza.len())
@@ -198,14 +203,35 @@ impl OfflineWrites for RedbWrite {
                     false
                 })
                 .map_err(storage_error)?;
-            transaction
+            let removed = transaction
                 .open_table(SEQUENCES)
                 .map_err(storage_error)?
                 .remove(owner.as_ref())
-                .map_err(storage_error)?;
+                .map_err(storage_error)?
+                .map(|sequence| sequence.value());
+            // A recreated account starts above every deleted counter, so it never reuses a
+            // sequence that a session of the deleted account may still acknowledge or replay.
+            if let Some(removed) = removed
+                && removed > deleted_sequence_floor(transaction)?
+            {
+                transaction
+                    .open_table(DELETED_SEQUENCE_FLOOR)
+                    .map_err(storage_error)?
+                    .insert((), removed)
+                    .map_err(storage_error)?;
+            }
             Ok(())
         })
     }
+}
+
+fn deleted_sequence_floor(transaction: &WriteTransaction) -> Result<u64, OfflineError> {
+    Ok(transaction
+        .open_table(DELETED_SEQUENCE_FLOOR)
+        .map_err(storage_error)?
+        .get(())
+        .map_err(storage_error)?
+        .map_or(0, |floor| floor.value()))
 }
 
 fn read_messages<T: ReadableTable<(&'static str, u64), &'static [u8]>>(

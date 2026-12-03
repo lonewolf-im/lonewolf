@@ -789,7 +789,8 @@ fn acknowledging_one_message_keeps_the_other_sequences() -> TestResult {
 }
 
 #[test]
-fn forgetting_account_clears_messages_and_the_sequence_in_the_deletion_transaction() -> TestResult {
+fn forgetting_account_clears_messages_in_the_deletion_transaction_and_recreation_continues_the_sequence()
+-> TestResult {
     block_on(async {
         let test =
             TestOffline::new(BTreeMap::new(), &["bob@example.com", "carol@example.org"]).await?;
@@ -834,7 +835,7 @@ fn forgetting_account_clears_messages_and_the_sequence_in_the_deletion_transacti
             })
             .await?;
         transaction.commit().await?;
-        assert_eq!(test.store(&owner, MESSAGE).await?.get(), 1);
+        assert_eq!(test.store(&owner, MESSAGE).await?.get(), 2);
         Ok(())
     })
 }

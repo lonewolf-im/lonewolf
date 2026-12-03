@@ -472,7 +472,7 @@ fn a_replay_stops_when_the_account_is_created_again_between_pages() -> TestResul
             .iter()
             .map(|message| message.sequence.get())
             .collect();
-        assert_eq!(sequences, [2]);
+        assert_eq!(sequences, [4, 5]);
         drop(outbox);
         fixture.finish().await?;
         Ok(())

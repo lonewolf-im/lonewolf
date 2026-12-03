@@ -723,7 +723,7 @@ fn deleting_and_recreating_an_account_clears_backlog_when_offline_is_disabled() 
     let mut bob = suite.connect("bob", OTHER_PASSWORD, "phone")?;
     inspect(&mut bob, "bob@localhost/phone", 0, 0, None)?;
     bob.send("<iq type='set' id='push'><push xmlns='urn:lonewolf:test:offline'/></iq>")?;
-    bob.expect_xml("<iq xmlns='jabber:client' type='result' id='push' to='bob@localhost/phone'><pushed xmlns='urn:lonewolf:test:offline' sequence='1'/></iq>")?;
+    bob.expect_xml("<iq xmlns='jabber:client' type='result' id='push' to='bob@localhost/phone'><pushed xmlns='urn:lonewolf:test:offline' sequence='2'/></iq>")?;
     bob.close()
 }
 

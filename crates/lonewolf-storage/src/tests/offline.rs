@@ -253,7 +253,7 @@ pub(crate) fn removing_one_offline_message_preserves_other_messages_and_the_coun
     })
 }
 
-pub(crate) fn clearing_offline_messages_during_deletion_resets_a_recreated_accounts_counter<
+pub(crate) fn clearing_offline_messages_during_deletion_continues_a_recreated_accounts_sequence<
     S: Storage,
 >(
     storage: S,
@@ -268,20 +268,25 @@ pub(crate) fn clearing_offline_messages_during_deletion_resets_a_recreated_accou
                 .await?;
         }
         writer.commit().await?;
-        let mut writer = storage.begin_write().await?;
-        writer.delete_account(&owner).await?;
-        writer.clear_offline_messages(&owner).await?;
-        assert_eq!(writer.offline_count(&owner).await?, 0);
-        writer.commit().await?;
-        create_owners(&storage, &["alice@example.com"]).await?;
-        assert_eq!(
-            write(&storage, async |tx| tx
-                .push_offline_message(&owner, 100, b"<message/>")
-                .await)
-            .await?
-            .get(),
-            1
-        );
+        for expected in [3, 5] {
+            let mut writer = storage.begin_write().await?;
+            writer.delete_account(&owner).await?;
+            writer.clear_offline_messages(&owner).await?;
+            assert_eq!(writer.offline_count(&owner).await?, 0);
+            writer.commit().await?;
+            create_owners(&storage, &["alice@example.com"]).await?;
+            let mut writer = storage.begin_write().await?;
+            for sequence in [expected, expected + 1] {
+                assert_eq!(
+                    writer
+                        .push_offline_message(&owner, 100, b"<message/>")
+                        .await?
+                        .get(),
+                    sequence
+                );
+            }
+            writer.commit().await?;
+        }
         Ok(())
     })
 }

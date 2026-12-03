@@ -350,10 +350,19 @@ fn component_unavailable_presence_is_required_only_from_a_contact_the_recipient_
                     None,
                 )
                 .await?;
-            for _ in 0..64 {
+            for _ in 0..48 {
                 context
                     .router
                     .route_full(parsed("<message to='bob@localhost/desk'/>").await?)
+                    .await?;
+            }
+            for _ in 48..64 {
+                context
+                    .router
+                    .route_presence(
+                        parsed("<presence type='unavailable' from='filler@elsewhere.test/x' to='bob@localhost'/>").await?,
+                        crate::router::Delivery::Required,
+                    )
                     .await?;
             }
             dispatch(&context, DOMAIN, stanza)

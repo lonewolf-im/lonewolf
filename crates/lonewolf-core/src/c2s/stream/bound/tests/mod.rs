@@ -2462,7 +2462,7 @@ fn admitted_pending_withdrawal_keeps_healthy_effects_under_mailbox_pressure_and_
             .handle()
             .tag(lonewolf_extension::delivery::SessionTag::Interested)
             .await?;
-        for _ in 0..64 {
+        for _ in 0..48 {
             router
                 .route_full(routed_presence(
                     "bob@localhost",

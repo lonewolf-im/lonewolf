@@ -290,11 +290,16 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         )
     }
 
-    /// Reports a stanza that the storage budget refuses as a full mailbox.
+    /// Reports a stanza that the storage budget or the entry headroom refuses as a full mailbox.
+    ///
+    /// The last entries stay free for state-bearing stanzas.
     pub(super) fn try_send(
         &self,
         entry: MailboxEntry<A>,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
+        if self.channel.len() >= self.best_effort_entries() {
+            return Err(TrySendError::Full(entry));
+        }
         match self.charged(entry, RESOURCE_QUEUE_BYTES) {
             Ok(entry) => self.channel.try_send(entry),
             Err(entry) => {

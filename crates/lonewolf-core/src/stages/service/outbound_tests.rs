@@ -212,9 +212,17 @@ fn service_unavailable_presence_is_required_only_from_a_contact_the_recipient_su
                     None,
                 )
                 .await?;
-            for _ in 0..64 {
+            for _ in 0..48 {
                 handle
                     .route_full(parsed("<message to='alice@localhost/desk'/>").await?)
+                    .await?;
+            }
+            for _ in 48..64 {
+                handle
+                    .route_presence(
+                        parsed("<presence type='unavailable' from='filler@elsewhere.test/x' to='alice@localhost'/>").await?,
+                        Delivery::Required,
+                    )
                     .await?;
             }
             let work = WorkGroup::new().handle();

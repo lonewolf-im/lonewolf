@@ -186,6 +186,46 @@ fn required_entries_use_the_byte_headroom_after_best_effort_entries_filled_the_b
 }
 
 #[test]
+fn plain_entries_are_refused_as_full_at_the_entry_headroom() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new();
+        let stanza = presence("").await?;
+        for _ in 0..BEST_EFFORT_ENTRIES {
+            fixture
+                .sender
+                .try_send(MailboxEntry::new(stanza.clone()))
+                .map_err(|_| "refused")?;
+        }
+        assert!(matches!(
+            fixture.sender.try_send(MailboxEntry::new(stanza)),
+            Err(TrySendError::Full(_))
+        ));
+        assert_eq!(fixture.inbound.len(), BEST_EFFORT_ENTRIES);
+        Ok(())
+    })
+}
+
+#[test]
+fn required_entries_are_admitted_after_plain_entries_filled_the_queue() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new();
+        let stanza = presence("unavailable").await?;
+        for _ in 0..QUEUE_CAPACITY {
+            let _ = fixture.sender.try_send(MailboxEntry::new(stanza.clone()));
+        }
+        assert_eq!(fixture.inbound.len(), BEST_EFFORT_ENTRIES);
+        for _ in BEST_EFFORT_ENTRIES..QUEUE_CAPACITY {
+            fixture
+                .sender
+                .try_send_stateful(MailboxEntry::new(stanza.clone()))
+                .map_err(|_| "refused")?;
+        }
+        assert_eq!(fixture.inbound.len(), QUEUE_CAPACITY);
+        Ok(())
+    })
+}
+
+#[test]
 fn required_entries_still_report_a_full_queue() -> TestResult {
     Runtime::new()?.block_on(async {
         let fixture = Fixture::new();

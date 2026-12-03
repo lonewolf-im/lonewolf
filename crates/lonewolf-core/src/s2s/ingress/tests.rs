@@ -1113,7 +1113,7 @@ fn full_iq_requests_map_unknown_and_full_mailbox_and_responses_are_silent() -> T
                 "service-unavailable",
                 default_text(StanzaErrorCondition::ServiceUnavailable),
             )?;
-            for _ in 0..64 {
+            for _ in 0..48 {
                 fixture
                     .dispatch(&iq_xml(
                         "get",
@@ -1136,7 +1136,7 @@ fn full_iq_requests_map_unknown_and_full_mailbox_and_responses_are_silent() -> T
                 "resource-constraint",
                 default_text(StanzaErrorCondition::ResourceConstraint),
             )?;
-            assert_eq!(phone.mailbox().take_queued().len(), 64);
+            assert_eq!(phone.mailbox().take_queued().len(), 48);
             drop(phone);
             let phone = fixture
                 .context
@@ -1178,7 +1178,7 @@ fn full_iq_responses_without_policies_need_no_visibility_and_ignore_stopped_rout
         let phone = fixture.context.router.register(&account()?, Some("phone"), NonZeroUsize::MIN).await?;
         for _ in 0..65 { fixture.dispatch(&iq_xml("result", "bob@example.com/phone", "")).await?; }
         let delivered = phone.mailbox().take_queued();
-        assert_eq!(delivered.len(), 64);
+        assert_eq!(delivered.len(), 48);
         assert!(delivered.iter().all(|entry| entry.stanza.resolve().map(|view| view.stanza_type()) == Ok(StanzaType::Iq(IqType::Result))));
         drop(phone);
         let Fixture { _directory, context, router, mut remote, mut work } = fixture;
@@ -2925,11 +2925,21 @@ fn inbound_unavailable_presence_is_required_only_from_a_contact_the_recipient_su
                 .await?;
                 tx.commit().await?;
             }
-            for _ in 0..64 {
+            for _ in 0..48 {
                 fixture
                     .context
                     .router
                     .route_full(parsed("<message to='bob@example.com/phone'/>").await?)
+                    .await?;
+            }
+            for _ in 48..64 {
+                fixture
+                    .context
+                    .router
+                    .route_presence(
+                        parsed("<presence type='unavailable' from='filler@elsewhere.test/x' to='bob@example.com'/>").await?,
+                        crate::router::Delivery::Required,
+                    )
                     .await?;
             }
             fixture

@@ -784,7 +784,7 @@ fn full_mailbox_reports_overflow_with_the_recipient_number_and_spares_others() -
         let alice = fixture.register("alice@localhost", "desk").await?;
         let bob = fixture.register("bob@localhost", "desk").await?;
         let mut stanzas = Vec::new();
-        for index in 0..64 {
+        for index in 0..48 {
             stanzas.push((
                 message("alice@localhost/desk", &format!("m{index}")).await?,
                 index,
@@ -809,7 +809,7 @@ fn full_mailbox_reports_overflow_with_the_recipient_number_and_spares_others() -
                 cause: Undeliverable::Overflow,
             }]
         );
-        assert_eq!(alice.take_queued().len(), 64);
+        assert_eq!(alice.take_queued().len(), 48);
         fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 1")?;
         fixture.sample("lonewolf_router_service_undeliverable_total{cause=\"gone\"} 0")?;
         fixture.sample("lonewolf_router_service_stanzas_failed_total 0")?;
@@ -1666,7 +1666,7 @@ fn parked_recipient_receives_its_backlog_in_order_after_draining() -> TestResult
         let mut fixture = Fixture::new(1)?;
         let alice = fixture.register("alice@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 0, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 0, "fill", 48).await?);
         for ids in [&["h"][..], &["b1"], &["b2"], &["c1", "c2"], &["d1"]] {
             submit(&fan_out, messages(ALICE, ids).await?);
         }
@@ -1674,7 +1674,7 @@ fn parked_recipient_receives_its_backlog_in_order_after_draining() -> TestResult
         settle(&mut consumers).await;
         fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
         fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 6")?;
-        assert_eq!(delivered(&alice)?, ids("fill", 64));
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
         step(&clock, &mut consumers, PARK_RETRY_MIN).await;
         assert_eq!(delivered(&alice)?, ["h", "b1", "b2", "c1", "c2", "d1"]);
         fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
@@ -1699,7 +1699,7 @@ fn snapshot_larger_than_the_session_queue_is_delivered_completely() -> TestResul
         fan_out.submit(&mut reservation, LANE_0, 200, Box::new(source));
         let mut consumers = fixture.consumers();
         settle(&mut consumers).await;
-        assert_eq!(watch.pulled(), 65);
+        assert_eq!(watch.pulled(), 49);
         assert_eq!(queued(&fixture.metrics(), 0), 0);
         fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 1")?;
         let mut seen = delivered(&alice)?;
@@ -1729,7 +1729,7 @@ fn mixed_shape_source_serves_others_while_its_recipient_is_parked() -> TestResul
             let alice = fixture.register("alice@localhost", "desk").await?;
             let bob = fixture.register("bob@localhost", "desk").await?;
             let carol = fixture.register("carol@localhost", "desk").await?;
-            let first = if overflow { 130 } else { 70 };
+            let first = if overflow { 114 } else { 54 };
             let mut stanzas = Vec::new();
             for index in 1..=first {
                 stanzas.push((message(ALICE, &format!("j{index}")).await?, 1));
@@ -1744,7 +1744,7 @@ fn mixed_shape_source_serves_others_while_its_recipient_is_parked() -> TestResul
             settle(&mut consumers).await;
             assert_eq!(delivered(&bob)?, ["k"]);
             assert_eq!(delivered(&carol)?, ["l"]);
-            let head: Vec<String> = (1..=64).map(|index| format!("j{index}")).collect();
+            let head: Vec<String> = (1..=48).map(|index| format!("j{index}")).collect();
             assert_eq!(delivered(&alice)?, head);
             if overflow {
                 assert_eq!(fixture.reports(), [overflow_report(ALICE, 1)]);
@@ -1758,7 +1758,7 @@ fn mixed_shape_source_serves_others_while_its_recipient_is_parked() -> TestResul
                 assert!(fixture.reports().is_empty());
                 fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 8")?;
                 step(&clock, &mut consumers, PARK_RETRY_MIN).await;
-                let expected: Vec<String> = (65..=72).map(|index| format!("j{index}")).collect();
+                let expected: Vec<String> = (49..=56).map(|index| format!("j{index}")).collect();
                 assert_eq!(delivered(&alice)?, expected);
             }
             assert!(fixture.reports().is_empty());
@@ -1786,8 +1786,8 @@ fn declared_source_that_strays_is_stopped_and_counted() -> TestResult {
             let fan_out = fixture.fan_out()?;
             let mut expected = Vec::new();
             if parked {
-                submit(&fan_out, sequence(ALICE, 1, "fill", 64).await?);
-                expected = ids("fill", 64);
+                submit(&fan_out, sequence(ALICE, 1, "fill", 48).await?);
+                expected = ids("fill", 48);
             }
             let stray = match kind {
                 "to" => (message("bob@localhost/desk", "k").await?, 1),
@@ -1838,7 +1838,7 @@ fn only_one_source_is_held_per_parked_recipient() -> TestResult {
         let mut fixture = Fixture::new(1)?;
         let alice = fixture.register("alice@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 5, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
         let first = declared(&fan_out, sequence(ALICE, 5, "a", 3).await?).await;
         let second = declared(&fan_out, sequence(ALICE, 5, "b", 70).await?).await;
         let mut consumers = fixture.consumers();
@@ -1851,7 +1851,7 @@ fn only_one_source_is_held_per_parked_recipient() -> TestResult {
         fixture.sample("lonewolf_router_service_parked_overflows_total{trigger=\"buffer\"} 1")?;
         fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
         fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 0")?;
-        assert_eq!(delivered(&alice)?, ids("fill", 64));
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
         fixture.router.shutdown().await?;
         Ok(())
     })
@@ -1866,7 +1866,7 @@ fn parked_recipient_does_not_delay_others() -> TestResult {
         let bob = fixture.register("bob@localhost", "desk").await?;
         let carol = fixture.register("carol@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 1, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 1, "fill", 48).await?);
         let long = declared(&fan_out, sequence(ALICE, 1, "long", 100).await?).await;
         let mixed = items(vec![
             (message(ALICE, "a-mixed").await?, 1),
@@ -1887,7 +1887,7 @@ fn parked_recipient_does_not_delay_others() -> TestResult {
         settle(&mut consumers).await;
         assert_eq!(delivered(&bob)?, ["b-mixed", "b-later"]);
         assert_eq!(delivered(&carol)?, ["c-mixed", "c-later"]);
-        assert_eq!(delivered(&alice)?, ids("fill", 64));
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
         assert_eq!(long.pulled(), 1);
         assert!(fixture.reports().is_empty());
         fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
@@ -1904,7 +1904,7 @@ fn every_stanza_passes_the_policy_check_exactly_once() -> TestResult {
         let mut fixture = Fixture::assemble(Setup::new(1).counting(&counter))?;
         let alice = fixture.register("alice@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 0, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 0, "fill", 48).await?);
         for id in ["h", "b1", "b2"] {
             submit(&fan_out, messages(ALICE, &[id]).await?);
         }
@@ -1915,8 +1915,8 @@ fn every_stanza_passes_the_policy_check_exactly_once() -> TestResult {
             parked_stanzas(&metrics) == 4 && watch.pulled() == 1
         })
         .await;
-        assert_eq!(counter.load(Ordering::SeqCst), 65);
-        let total = 64 + 3 + 150;
+        assert_eq!(counter.load(Ordering::SeqCst), 49);
+        let total = 48 + 3 + 150;
         let mut seen = delivered(&alice)?;
         pump(&mut consumers, || {
             clock.advance(PARK_RETRY_MIN);
@@ -1944,7 +1944,7 @@ fn parking_takes_no_order_ticket() -> TestResult {
             .block("alice@localhost", "nobody@elsewhere.test")
             .await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 0, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 0, "fill", 48).await?);
         submit(&fan_out, messages(ALICE, &["head"]).await?);
         submit(&fan_out, messages(ALICE, &["next"]).await?);
         let mut consumers = fixture.consumers();
@@ -1957,7 +1957,7 @@ fn parking_takes_no_order_ticket() -> TestResult {
             .await
             .map_err(|()| "global ticket")?;
         assert!(poll!(std::pin::pin!(global.turn())).is_ready());
-        assert_eq!(delivered(&alice)?, ids("fill", 64));
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
         clock.advance(PARK_RETRY_MIN);
         let mut seen = Vec::new();
         pump(&mut consumers, || {
@@ -1993,7 +1993,7 @@ fn block_during_parking_filters_stanzas_not_yet_admitted() -> TestResult {
             .block("alice@localhost", "nobody@elsewhere.test")
             .await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 0, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 0, "fill", 48).await?);
         for (nick, id) in [("x", "h"), ("x", "b1"), ("x", "b2"), ("y", "c1")] {
             let stanza = message_in(DOMAIN, nick, ALICE, id).await?;
             submit(&fan_out, items(vec![(stanza, 0)]).await);
@@ -2004,7 +2004,7 @@ fn block_during_parking_filters_stanzas_not_yet_admitted() -> TestResult {
         fixture
             .block_more("alice@localhost", &format!("room@{DOMAIN}/x"))
             .await?;
-        assert_eq!(delivered(&alice)?, ids("fill", 64));
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
         clock.advance(PARK_RETRY_MIN);
         let mut seen = Vec::new();
         pump(&mut consumers, || {
@@ -2027,7 +2027,7 @@ fn new_recipient_number_discards_the_old_backlog_without_a_report() -> TestResul
         let mut fixture = Fixture::new(1)?;
         let alice = fixture.register("alice@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 1, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 1, "fill", 48).await?);
         let old = declared(&fan_out, sequence(ALICE, 1, "old", 5).await?).await;
         submit(
             &fan_out,
@@ -2044,7 +2044,7 @@ fn new_recipient_number_discards_the_old_backlog_without_a_report() -> TestResul
         assert!(old.dropped());
         fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 1")?;
         fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 1")?;
-        assert_eq!(delivered(&alice)?, ids("fill", 64));
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
         step(&clock, &mut consumers, PARK_RETRY_MIN).await;
         assert_eq!(delivered(&alice)?, ["new"]);
         for _ in 0..4 {
@@ -2074,7 +2074,7 @@ fn same_jid_in_two_rooms_is_parked_and_reported_per_room() -> TestResult {
             let alice = fixture.register("alice@localhost", "desk").await?;
             let one = fixture.fan_out_for("room1.localhost")?;
             let two = fixture.fan_out_for("room2.localhost")?;
-            let fill: Vec<String> = ids("fill", 64);
+            let fill: Vec<String> = ids("fill", 48);
             let fill_refs: Vec<&str> = fill.iter().map(String::as_str).collect();
             submit(
                 &one,
@@ -2152,7 +2152,7 @@ fn parked_recipient_overflow_reports_once_and_spares_others() -> TestResult {
             let alice = fixture.register("alice@localhost", "desk").await?;
             let bob = fixture.register("bob@localhost", "desk").await?;
             let fan_out = fixture.fan_out()?;
-            submit(&fan_out, sequence(ALICE, 5, "fill", 64).await?);
+            submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
             let held = match trigger {
                 "buffer" => {
                     for index in 0..PARKED_STANZAS + 2 {
@@ -2222,7 +2222,7 @@ fn progress_postpones_the_timeout_but_not_the_ceiling() -> TestResult {
         let mut fixture = Fixture::new(1)?;
         let alice = fixture.register("alice@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 0, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 0, "fill", 48).await?);
         let held = declared(&fan_out, sequence(ALICE, 0, "x", 400).await?).await;
         let mut consumers = fixture.consumers();
         settle(&mut consumers).await;
@@ -2288,7 +2288,7 @@ fn retry_backoff_doubles_to_250_ms_and_resets_on_progress() -> TestResult {
         drive(
             &ctx,
             &mut parking,
-            run_of_items(&metrics, sequence(ALICE, 0, "fill", 64).await?)?,
+            run_of_items(&metrics, sequence(ALICE, 0, "fill", 48).await?)?,
         )
         .await;
         for id in ["h", "b1", "b2"] {
@@ -2315,7 +2315,7 @@ fn retry_backoff_doubles_to_250_ms_and_resets_on_progress() -> TestResult {
         drive(
             &ctx,
             &mut parking,
-            run_of_items(&metrics, sequence(ALICE, 0, "fill", 64).await?)?,
+            run_of_items(&metrics, sequence(ALICE, 0, "fill", 48).await?)?,
         )
         .await;
         for id in ["h2", "b3", "b4"] {
@@ -2355,7 +2355,7 @@ async fn full_recipient(
         .register(&format!("{user}@localhost"), "desk")
         .await?;
     let to = format!("{user}@localhost/desk");
-    let fill = ids("fill", 64);
+    let fill = ids("fill", 48);
     let refs: Vec<&str> = fill.iter().map(String::as_str).collect();
     submit(fan_out, room_items(ROOMS[0], &to, 0, &refs).await?);
     Ok(session)
@@ -2496,7 +2496,7 @@ fn recipients_of_one_remote_domain_count_as_one_owner() -> TestResult {
             );
             let to = format!("{user}@example.com/desk");
             let mut stanzas = Vec::new();
-            for index in 0..64 {
+            for index in 0..48 {
                 let id = format!("fill{index}");
                 stanzas.push((message_in("room.example.com", "nick", &to, &id).await?, 0));
             }
@@ -2548,7 +2548,7 @@ fn tombstone_limit_forgets_the_oldest_not_the_newest() -> TestResult {
                     .await?,
             );
             let to = format!("{user}@localhost/desk");
-            submit(&fan_out, sequence(&to, index, "fill", 64).await?);
+            submit(&fan_out, sequence(&to, index, "fill", 48).await?);
             submit(
                 &fan_out,
                 items(vec![(message(&to, "parked").await?, index)]).await,
@@ -2586,7 +2586,7 @@ fn a_parked_recipient_that_disconnects_is_reported_gone_once() -> TestResult {
         let mut fixture = Fixture::new(1)?;
         let alice = fixture.register("alice@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 0, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 0, "fill", 48).await?);
         submit(&fan_out, sequence(ALICE, 8, "x", 3).await?);
         let mut consumers = fixture.consumers();
         settle(&mut consumers).await;
@@ -2619,20 +2619,19 @@ fn a_panicking_held_source_is_dropped_and_its_recipient_keeps_draining() -> Test
         let alice = fixture.register("alice@localhost", "desk").await?;
         let bob = fixture.register("bob@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 0, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 0, "fill", 48).await?);
         let (source, watch) = Scripted::new(sequence(ALICE, 0, "x", 100).await?, true);
         submit(&fan_out, source.panicking_at(70));
         submit(&fan_out, messages(ALICE, &["behind"]).await?);
         let mut consumers = fixture.consumers();
         settle(&mut consumers).await;
-        assert_eq!(delivered(&alice)?, ids("fill", 64));
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
         step(&clock, &mut consumers, PARK_RETRY_MIN).await;
-        assert_eq!(delivered(&alice)?, ids("x", 64));
+        assert_eq!(delivered(&alice)?, ids("x", 48));
         step(&clock, &mut consumers, PARK_RETRY_MIN).await;
-        assert_eq!(
-            delivered(&alice)?,
-            ["x64", "x65", "x66", "x67", "x68", "behind"]
-        );
+        let mut rest: Vec<String> = (48..69).map(|index| format!("x{index}")).collect();
+        rest.push("behind".into());
+        assert_eq!(delivered(&alice)?, rest);
         assert!(watch.dropped());
         assert_eq!(fixture.metrics().drops(DropReason::Panic), 1);
         assert!(fixture.reports().is_empty());
@@ -2652,7 +2651,7 @@ fn shutdown_clears_the_parked_recipients_and_releases_their_sources() -> TestRes
         let mut fixture = Fixture::new(1)?;
         let _alice = fixture.register("alice@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 0, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 0, "fill", 48).await?);
         let held = declared(&fan_out, sequence(ALICE, 0, "x", 10).await?).await;
         submit(&fan_out, messages(ALICE, &["buffered"]).await?);
         let mut consumers = fixture.consumers();
@@ -2689,7 +2688,7 @@ fn presence_and_error_messages_park_and_drain_like_other_stanzas() -> TestResult
             let mut fixture = Fixture::new(1)?;
             let alice = fixture.register("alice@localhost", "desk").await?;
             let fan_out = fixture.fan_out()?;
-            submit(&fan_out, sequence(ALICE, 0, "fill", 64).await?);
+            submit(&fan_out, sequence(ALICE, 0, "fill", 48).await?);
             let presence = (presence(ALICE, "presence").await?, 0);
             let error = (error_message(ALICE).await?, 0);
             let (head, buffered, expected) = if error_first {
@@ -2702,7 +2701,7 @@ fn presence_and_error_messages_park_and_drain_like_other_stanzas() -> TestResult
             let mut consumers = fixture.consumers();
             settle(&mut consumers).await;
             fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 2")?;
-            assert_eq!(delivered(&alice)?, ids("fill", 64));
+            assert_eq!(delivered(&alice)?, ids("fill", 48));
             step(&clock, &mut consumers, PARK_RETRY_MIN).await;
             assert_eq!(delivered(&alice)?, expected);
             fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
@@ -2746,7 +2745,7 @@ fn parked_bytes_count_the_head_buffered_and_carried_stanzas() -> TestResult {
         let mut fixture = Fixture::new(1)?;
         let alice = fixture.register("alice@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 0, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 0, "fill", 48).await?);
         submit(&fan_out, sized(DOMAIN, ALICE, 0, &["h00"]).await?);
         submit(&fan_out, sized(DOMAIN, ALICE, 0, &["b00"]).await?);
         let source = sized(DOMAIN, ALICE, 0, &["c00", "c01", "c02"]).await?;
@@ -2764,7 +2763,7 @@ fn parked_bytes_count_the_head_buffered_and_carried_stanzas() -> TestResult {
         };
         assert!(parked_bytes() > 0);
         fixture.sample("lonewolf_router_service_lane_parked_bytes_limit 67108864")?;
-        assert_eq!(delivered(&alice)?, ids("fill", 64));
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
         step(&clock, &mut consumers, PARK_RETRY_MIN).await;
         assert_eq!(delivered(&alice)?, ["h00", "b00", "c00", "c01", "c02"]);
         fixture.sample(&bytes_sample(0))?;
@@ -2787,7 +2786,7 @@ fn entry_over_parked_bytes_gives_up_once() -> TestResult {
         let mut fixture = Fixture::assemble(Setup::new(1).limits(limits))?;
         let alice = fixture.register("alice@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 5, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
         for id in ["h00", "b01", "b02", "b03"] {
             submit(&fan_out, sized(DOMAIN, ALICE, 5, &[id]).await?);
         }
@@ -2799,7 +2798,7 @@ fn entry_over_parked_bytes_gives_up_once() -> TestResult {
         fixture.sample("lonewolf_router_service_lane_parked_recipients{lane=\"0\"} 0")?;
         fixture.sample("lonewolf_router_service_lane_parked_stanzas{lane=\"0\"} 0")?;
         fixture.sample(&bytes_sample(0))?;
-        assert_eq!(delivered(&alice)?, ids("fill", 64));
+        assert_eq!(delivered(&alice)?, ids("fill", 48));
         fixture.router.shutdown().await?;
         Ok(())
     })
@@ -2886,7 +2885,7 @@ fn a_different_number_clears_the_tombstone() -> TestResult {
         let mut fixture = Fixture::new(1)?;
         let alice = fixture.register("alice@localhost", "desk").await?;
         let fan_out = fixture.fan_out()?;
-        submit(&fan_out, sequence(ALICE, 5, "fill", 64).await?);
+        submit(&fan_out, sequence(ALICE, 5, "fill", 48).await?);
         submit(
             &fan_out,
             items(vec![(message(ALICE, "parked").await?, 5)]).await,
@@ -2932,7 +2931,7 @@ fn expired_tombstones_are_pruned_and_the_idle_path_returns() -> TestResult {
         };
         let mut parking = Parking::new(Arc::clone(&metrics), 0, Limits::PRODUCTION);
         assert!(parking.is_idle());
-        let fill = sequence(ALICE, 0, "fill", 64).await?;
+        let fill = sequence(ALICE, 0, "fill", 48).await?;
         drive(&ctx, &mut parking, run_of_items(&metrics, fill)?).await;
         let parked = messages(ALICE, &["h"]).await?;
         drive(&ctx, &mut parking, run_of_items(&metrics, parked)?).await;
@@ -3329,7 +3328,7 @@ fn a_given_up_entry_releases_its_bytes_from_its_owner() -> TestResult {
         let mut parking = Parking::new(Arc::clone(&metrics), 0, limits);
         let phone_to = "alice@localhost/phone";
         for to in [ALICE, phone_to] {
-            let fill = sequence(to, 0, "fill", 64).await?;
+            let fill = sequence(to, 0, "fill", 48).await?;
             drive(&ctx, &mut parking, run_of_items(&metrics, fill)?).await;
             let parked = sized(DOMAIN, to, 1, &["p00"]).await?;
             drive(&ctx, &mut parking, run_of_items(&metrics, parked)?).await;

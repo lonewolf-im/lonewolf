@@ -538,7 +538,7 @@ impl<A: ChunkAllocator> Run<A> {
             Admission::Unmetered { .. } => u32::MAX,
         };
         let declared = caught_sync(metrics, || queued.source.single_recipient())?;
-        let best_effort = caught_sync(metrics, || queued.source.best_effort())? && !declared;
+        let best_effort = !declared && caught_sync(metrics, || queued.source.best_effort())?;
         Some(Self {
             source: queued.source,
             domain: queued.domain,

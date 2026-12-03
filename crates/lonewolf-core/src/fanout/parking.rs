@@ -127,7 +127,7 @@ pub(super) struct Held<A: ChunkAllocator> {
 }
 
 enum Item<A: ChunkAllocator> {
-    Stanza(Outgoing<A>, usize),
+    Stanza(Outgoing<A>, usize, bool),
     Source(Held<A>, usize),
 }
 
@@ -246,10 +246,42 @@ impl<A: ChunkAllocator> Entry<A> {
     }
 
     /// The caller checked the stanza and byte limits.
-    pub(super) fn buffer(&mut self, out: Outgoing<A>, bytes: usize) {
-        self.backlog.push_back(Item::Stanza(out, bytes));
+    pub(super) fn buffer(&mut self, out: Outgoing<A>, bytes: usize, best_effort: bool) {
+        self.backlog
+            .push_back(Item::Stanza(out, bytes, best_effort));
         self.buffered += 1;
         self.counted(1, isize::try_from(bytes).unwrap_or(isize::MAX));
+    }
+
+    /// Drops buffered best-effort stanzas from the front until one more stanza of `incoming` bytes fits
+    /// within `max_stanzas` and `max_bytes`, or none remain. Returns how many it dropped.
+    /// The head and a held source stay.
+    pub(super) fn shed_best_effort(
+        &mut self,
+        max_stanzas: usize,
+        max_bytes: usize,
+        incoming: usize,
+    ) -> usize {
+        let mut dropped = 0;
+        let mut from = 0;
+        while self.buffered >= max_stanzas || self.bytes.saturating_add(incoming) > max_bytes {
+            let next = self
+                .backlog
+                .iter()
+                .skip(from)
+                .position(|item| matches!(item, Item::Stanza(_, _, true)));
+            let Some(next) = next else {
+                break;
+            };
+            from += next;
+            let Some(Item::Stanza(_, bytes, _)) = self.backlog.remove(from) else {
+                break;
+            };
+            self.buffered -= 1;
+            self.counted(-1, -isize::try_from(bytes).unwrap_or(isize::MAX));
+            dropped += 1;
+        }
+        dropped
     }
 
     /// A held source gives its lane budget back. `bytes` is the size of its carried stanza.
@@ -272,7 +304,7 @@ impl<A: ChunkAllocator> Entry<A> {
 
     pub(super) fn pop_stanza(&mut self) -> Option<(Outgoing<A>, usize)> {
         match self.backlog.pop_front()? {
-            Item::Stanza(out, bytes) => {
+            Item::Stanza(out, bytes, _) => {
                 self.buffered -= 1;
                 self.counted(-1, -isize::try_from(bytes).unwrap_or(isize::MAX));
                 Some((out, bytes))

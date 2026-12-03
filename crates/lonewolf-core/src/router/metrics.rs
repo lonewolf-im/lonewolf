@@ -215,6 +215,25 @@ impl ParkTrigger {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BestEffortDrop {
+    Buffer,
+    Displaced,
+    Quota,
+}
+
+impl BestEffortDrop {
+    const ALL: [Self; 3] = [Self::Buffer, Self::Displaced, Self::Quota];
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Buffer => "buffer",
+            Self::Displaced => "displaced",
+            Self::Quota => "quota",
+        }
+    }
+}
+
 /// The per-lane slots count both the stanzas queued and those reserved for submission.
 pub(crate) struct ServiceMetrics {
     queued: Box<[CachePadded<AtomicU32>]>,
@@ -224,6 +243,7 @@ pub(crate) struct ServiceMetrics {
     parked_bytes: Box<[CachePadded<AtomicU64>]>,
     parked_overflows: PerWorker<[AtomicU64; ParkTrigger::ALL.len()]>,
     dropped: PerWorker<[AtomicU64; DropReason::ALL.len()]>,
+    best_effort_dropped: PerWorker<[AtomicU64; BestEffortDrop::ALL.len()]>,
     refused: PerWorker<AtomicU64>,
     undeliverable: PerWorker<[AtomicU64; UNDELIVERABLE_CAUSES.len()]>,
     failed: PerWorker<AtomicU64>,
@@ -249,6 +269,7 @@ impl ServiceMetrics {
                 .collect(),
             parked_overflows: PerWorker::new(workers),
             dropped: PerWorker::new(workers),
+            best_effort_dropped: PerWorker::new(workers),
             refused: PerWorker::new(workers),
             undeliverable: PerWorker::new(workers),
             failed: PerWorker::new(workers),
@@ -290,6 +311,15 @@ impl ServiceMetrics {
 
     pub(crate) fn drops(&self, reason: DropReason) -> u64 {
         self.dropped
+            .sum(|slot| slot[reason as usize].load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn best_effort_dropped(&self, reason: BestEffortDrop) {
+        self.best_effort_dropped.current()[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn best_effort_drops(&self, reason: BestEffortDrop) -> u64 {
+        self.best_effort_dropped
             .sum(|slot| slot[reason as usize].load(Ordering::Relaxed))
     }
 
@@ -533,6 +563,20 @@ impl RouterCollector {
             )?;
             for reason in DropReason::ALL {
                 let count = service.map_or(0, |service| service.drops(reason));
+                ConstCounter::new(count).encode(family.encode_family(&ReasonLabels {
+                    reason: reason.label(),
+                })?)?;
+            }
+        }
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_service_best_effort_dropped",
+                "Best-effort service stanzas dropped for a recipient that could not keep up, by reason.",
+                None,
+                MetricType::Counter,
+            )?;
+            for reason in BestEffortDrop::ALL {
+                let count = service.map_or(0, |service| service.best_effort_drops(reason));
                 ConstCounter::new(count).encode(family.encode_family(&ReasonLabels {
                     reason: reason.label(),
                 })?)?;
@@ -832,6 +876,38 @@ mod tests {
             "lonewolf_router_service_sources_dropped_total{reason=\"unknown_lane\"} 0",
             "lonewolf_router_service_tasks 0",
             "lonewolf_router_service_tasks_limit 4096",
+        ] {
+            assert!(output.lines().any(|line| line == sample), "{output}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn best_effort_drops_are_encoded_per_reason() -> Result<(), Box<dyn std::error::Error>> {
+        let metrics = Arc::new(RouterMetrics::new(1, NonZeroUsize::MIN));
+        let service = Arc::new(ServiceMetrics::new(NonZeroUsize::MIN));
+        service.best_effort_dropped(BestEffortDrop::Buffer);
+        service.best_effort_dropped(BestEffortDrop::Displaced);
+        service.best_effort_dropped(BestEffortDrop::Displaced);
+        for _ in 0..3 {
+            service.best_effort_dropped(BestEffortDrop::Quota);
+        }
+        let mut registry = Registry::default();
+        registry
+            .sub_registry_with_prefix("lonewolf")
+            .register_collector(Box::new(RouterCollector::new(
+                metrics,
+                DetachedWork::default(),
+                DetachedWork::with_limit(MAX_SERVICE_TASKS),
+                Some(service),
+                Order::new(),
+            )));
+        let mut output = String::new();
+        encode(&mut output, &registry)?;
+        for sample in [
+            "lonewolf_router_service_best_effort_dropped_total{reason=\"buffer\"} 1",
+            "lonewolf_router_service_best_effort_dropped_total{reason=\"displaced\"} 2",
+            "lonewolf_router_service_best_effort_dropped_total{reason=\"quota\"} 3",
         ] {
             assert!(output.lines().any(|line| line == sample), "{output}");
         }

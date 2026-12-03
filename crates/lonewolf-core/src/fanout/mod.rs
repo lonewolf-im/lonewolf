@@ -27,7 +27,7 @@ use lonewolf_util::race::race;
 use lonewolf_xmpp::jid::Jid;
 
 use crate::delivery::WorkGroup;
-use crate::router::metrics::{DropReason, ParkTrigger, ServiceMetrics};
+use crate::router::metrics::{BestEffortDrop, DropReason, ParkTrigger, ServiceMetrics};
 use crate::router::{Destination, RoutedStanza, RouterHandle};
 use crate::stages::Stage;
 use crate::stages::service::{
@@ -525,6 +525,7 @@ struct Run<A: ChunkAllocator> {
     remaining: u32,
     exhausted: bool,
     declared: bool,
+    best_effort: bool,
     pinned: Option<Pinned>,
     admission: Option<Admission>,
 }
@@ -537,12 +538,14 @@ impl<A: ChunkAllocator> Run<A> {
             Admission::Unmetered { .. } => u32::MAX,
         };
         let declared = caught_sync(metrics, || queued.source.single_recipient())?;
+        let best_effort = caught_sync(metrics, || queued.source.best_effort())? && !declared;
         Some(Self {
             source: queued.source,
             domain: queued.domain,
             remaining,
             exhausted: false,
             declared,
+            best_effort,
             pinned: None,
             admission: Some(queued.admission),
         })
@@ -787,6 +790,7 @@ async fn drive<A: ChunkAllocator + Clone + 'static>(
                             out.recipient,
                             &original,
                             admitted,
+                            run.best_effort,
                         )
                         .await;
                         if let (true, Some(key)) = (run.declared, parked) {
@@ -826,18 +830,47 @@ async fn place<A: ChunkAllocator + Clone + 'static>(
     };
     let bytes = measure(&out.stanza);
     let holding = run.declared && !holds;
-    let full = !holding && buffered >= PARKED_STANZAS;
-    let over = held_bytes.saturating_add(bytes) > parking.limits().entry_bytes;
-    let refused = if full || over {
-        Some(ParkTrigger::Buffer)
-    } else if let Some(owner) = parking.entry_owner(&key) {
-        evict(ctx, parking, &owner, bytes, false).await
-    } else {
-        None
+    let max_stanzas = if holding { usize::MAX } else { PARKED_STANZAS };
+    let max_bytes = parking.limits().entry_bytes;
+    let fits = |buffered: usize, held: usize| {
+        buffered < max_stanzas && held.saturating_add(bytes) <= max_bytes
     };
-    if let Some(trigger) = refused {
-        give_up_entry(ctx, parking, &key, trigger).await;
-        return Some(run);
+    if run.best_effort {
+        if !fits(buffered, held_bytes) {
+            ctx.metrics.best_effort_dropped(BestEffortDrop::Buffer);
+            return Some(run);
+        }
+        let Some(owner) = parking.entry_owner(&key) else {
+            return Some(run);
+        };
+        if !matches!(parking.plan(&owner, bytes, false), Ok(victims) if victims.is_empty()) {
+            ctx.metrics.best_effort_dropped(BestEffortDrop::Quota);
+            return Some(run);
+        }
+    } else {
+        let mut room = fits(buffered, held_bytes);
+        if !room {
+            let shed = parking.entry_mut(&key).map_or(0, |entry| {
+                entry.shed_best_effort(max_stanzas, max_bytes, bytes)
+            });
+            for _ in 0..shed {
+                ctx.metrics.best_effort_dropped(BestEffortDrop::Displaced);
+            }
+            room = parking
+                .entry_mut(&key)
+                .is_some_and(|entry| fits(entry.buffered(), entry.bytes()));
+        }
+        let refused = if !room {
+            Some(ParkTrigger::Buffer)
+        } else if let Some(owner) = parking.entry_owner(&key) {
+            evict(ctx, parking, &owner, bytes, false).await
+        } else {
+            None
+        };
+        if let Some(trigger) = refused {
+            give_up_entry(ctx, parking, &key, trigger).await;
+            return Some(run);
+        }
     }
     let Some(entry) = parking.entry_mut(&key) else {
         return Some(run);
@@ -852,7 +885,7 @@ async fn place<A: ChunkAllocator + Clone + 'static>(
         );
         return None;
     }
-    entry.buffer(out, bytes);
+    entry.buffer(out, bytes, run.best_effort);
     Some(run)
 }
 
@@ -904,6 +937,7 @@ async fn park<A: ChunkAllocator + Clone + 'static>(
     recipient: u64,
     original: &RoutedStanza<A>,
     admitted: Admitted<A>,
+    best_effort: bool,
 ) -> Option<KeyRef> {
     let key = parts(original, |from, to| KeyRef::new(domain, from, to));
     let from = full_from(original);
@@ -915,7 +949,12 @@ async fn park<A: ChunkAllocator + Clone + 'static>(
     let bytes = measure(admitted.stanza());
     let owner = owner_of(key.to(), remote);
     let slot = parking.slots_full();
-    if let Some(trigger) = evict(ctx, parking, owner, bytes, slot).await {
+    if best_effort {
+        if !matches!(parking.plan(owner, bytes, slot), Ok(victims) if victims.is_empty()) {
+            ctx.metrics.best_effort_dropped(BestEffortDrop::Quota);
+            return None;
+        }
+    } else if let Some(trigger) = evict(ctx, parking, owner, bytes, slot).await {
         let lost = Lost {
             key,
             recipient,

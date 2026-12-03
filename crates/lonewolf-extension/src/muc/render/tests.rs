@@ -424,6 +424,54 @@ fn joiner_source_is_declared_single_recipient_and_broadcasts_are_not() {
 }
 
 #[test]
+fn groupchat_broadcasts_are_best_effort_and_presence_is_not() {
+    let mut rig = Rig::new();
+    let created = rig.join(0, ALICE, "alice");
+    assert!(created.iter().all(|out| !out.best_effort));
+    rig.unlock(ALICE);
+
+    let joined = rig.join(0, BOB, "bob");
+    assert_eq!(joined.len(), 4);
+    assert!(
+        joined.iter().all(|out| !out.best_effort),
+        "welcome and join presence are required"
+    );
+
+    let message = stanza(
+        StanzaType::Message(MessageType::Groupchat),
+        ALICE,
+        ROOM,
+        Some("m1"),
+        &[el("body", "jabber:client").text("Harpier cries")],
+    );
+    let said = rig.run(
+        0,
+        Some(request(ALICE, None, RequestKind::Message)),
+        CommandKind::Groupchat {
+            real: ALICE.into(),
+            message,
+        },
+    );
+    assert_eq!(said.len(), 2);
+    assert!(said.iter().all(|out| out.best_effort && !out.declared));
+
+    let replied = rig.run(
+        0,
+        Some(request(ALICE, None, RequestKind::Iq)),
+        CommandKind::Info {
+            real: ALICE.into(),
+            target: InfoTarget::Room,
+        },
+    );
+    assert_eq!(replied.len(), 1);
+    assert!(!replied[0].best_effort);
+
+    let left = rig.leave(BOB, None);
+    assert!(!left.is_empty());
+    assert!(left.iter().all(|out| !out.best_effort));
+}
+
+#[test]
 fn joiner_source_comes_first_on_its_lane() {
     let mut rig = Rig::new();
     rig.join(0, ALICE, "alice");

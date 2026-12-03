@@ -24,7 +24,7 @@ use lonewolf_xmpp::stanza::{
 
 use crate::delivery::{Failure, FailureKind, HandlerError};
 use crate::discovery::{Query, QueryKind};
-use crate::service::{FanOut, ServiceContext, ServiceHandler, UndeliverableReport};
+use crate::service::{FanOut, ServiceContext, ServiceHandler, Undeliverable, UndeliverableReport};
 use crate::{
     Extension, ExtensionFactory, ExtensionFuture, HostOptions, OptionsError, RegistrationError,
     Slots,
@@ -614,6 +614,15 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
             let Some((service, registry)) = self.service(context.domain) else {
                 return;
             };
+            if matches!(report.cause, Undeliverable::Overflow) {
+                tracing::debug!(
+                    service_domain = service.domain(),
+                    cause = ?report.cause,
+                    outcome = "kept",
+                    "undeliverable occupant reported"
+                );
+                return;
+            }
             let (Some(room), Some(fan_out)) = (report.from.localpart(), context.outbound.fan_out())
             else {
                 return;

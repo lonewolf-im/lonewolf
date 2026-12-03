@@ -33,6 +33,7 @@ pub(crate) const SERVICE: &str = "conference.localhost";
 pub(crate) struct Out {
     pub(crate) weight: Option<u32>,
     pub(crate) declared: bool,
+    pub(crate) best_effort: bool,
     pub(crate) recipient: u64,
     pub(crate) to: String,
     pub(crate) from: String,
@@ -61,12 +62,14 @@ pub(crate) fn drain(sources: Vec<Sourced<G>>) -> Vec<Out> {
     } in sources
     {
         let declared = source.single_recipient();
+        let best_effort = source.best_effort();
         while let Some(item) = source.next() {
             let Outgoing { stanza, recipient } = item.unwrap();
             let (to, from, xml) = describe(&stanza);
             out.push(Out {
                 weight,
                 declared,
+                best_effort,
                 recipient,
                 to,
                 from,
@@ -339,6 +342,7 @@ impl Harness {
             let lane = LaneId::new(u16::try_from(lane).unwrap());
             for submission in self.outbound.fan_out.take_submissions(lane) {
                 let declared = submission.source.single_recipient();
+                let best_effort = submission.source.best_effort();
                 let weight = submission.weight;
                 let mut source = submission.source;
                 while let Some(item) = StanzaSource::next(&mut *source) {
@@ -347,6 +351,7 @@ impl Harness {
                     out.push(Out {
                         weight,
                         declared,
+                        best_effort,
                         recipient,
                         to,
                         from,

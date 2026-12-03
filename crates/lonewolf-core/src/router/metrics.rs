@@ -53,7 +53,7 @@ impl MessageOutcome {
 pub(crate) enum MailboxOutcome {
     /// The delivery reported a full mailbox to its caller.
     Refused,
-    /// An available presence was discarded and the resource kept.
+    /// A best-effort stanza was discarded and the resource kept.
     Dropped,
     /// A state-bearing stanza was queued above the normal budget.
     OverBudget,

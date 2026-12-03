@@ -130,7 +130,8 @@ pub trait OfflineWrites {
         sequence: OfflineSequence,
     ) -> impl Future<Output = Result<bool, OfflineError>> + Send;
 
-    /// Removes all messages and resets the sequence; use only for account deletion.
+    /// Removes all messages and the owner's counter for account deletion; a recreated owner's
+    /// sequences continue above every counter removed this way.
     fn clear_offline_messages(
         &mut self,
         owner: &AccountKey,

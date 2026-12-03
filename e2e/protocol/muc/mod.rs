@@ -1827,6 +1827,22 @@ fn other_room_requests_get_service_unavailable() -> TestResult {
     alice.close()
 }
 
+fn rebind(suite: &C2sSuite, name: &str, resource: &str) -> TestResult<Client> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut client = suite.authenticated_client(name, PASSWORD)?;
+        if client.bind(Some(resource))? == format!("{name}@localhost/{resource}") {
+            return Ok(client);
+        }
+        // Another resource is granted while the old session still holds this one.
+        client.close()?;
+        assert!(
+            Instant::now() < deadline,
+            "the resource was never released for binding"
+        );
+    }
+}
+
 fn block(client: &mut Client, real: &str, command: &str, jid: &str) -> TestResult {
     client.send(&format!(
         "<iq type='set' id='change'><{command} xmlns='{BLOCKING}'><item jid='{jid}'/></{command}></iq>"
@@ -2128,9 +2144,7 @@ fn replaced_session_does_not_remove_the_new_visit() -> TestResult {
     ))?;
 
     old.close()?;
-    // The resource is only free to bind again once the old connection has ended.
-    suite.wait_for_closed("stream_end", 1)?;
-    let mut new = suite.connect("alice", PASSWORD, "desk")?;
+    let mut new = rebind(&suite, "alice", "desk")?;
     join(&mut new, FIRSTWITCH)?;
     bob.expect_xml(&unavailable(
         FIRSTWITCH,
@@ -2365,7 +2379,11 @@ fn large_room_join_delivers_every_occupant() -> TestResult {
     const EXISTING: usize = SESSION_QUEUE_ENTRIES + 8;
     const REFUSED: &str =
         "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"refused\"}";
-    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let suite = C2sSuite::with_extensions_limits_and_setup(
+        "'disco', 'muc'",
+        "connection_attempts_per_ip = { per_second = 1000, burst = 1000 }",
+        |_| Ok(()),
+    )?;
     let real = |index: usize| format!("occupant{index}@localhost/desk");
     let nick = |index: usize| format!("room@conference.localhost/nick{index}");
     let mut occupants = Vec::with_capacity(EXISTING);

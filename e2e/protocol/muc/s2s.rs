@@ -2,6 +2,7 @@
 
 use std::net::Ipv4Addr;
 
+use crate::support::federation::single::{self, SingleServer};
 use crate::support::federation::workflow::{ACCOUNTS, iq_reply, stanza_error, workflow_options};
 use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{PASSWORD, TestResult};
@@ -433,18 +434,6 @@ fn uncovered_conference_domain_stays_local() -> TestResult {
     pair.a.wait_for_metric(
         "lonewolf_s2s_authentications_total{direction=\"inbound\",outcome=\"host_unknown\"} 1",
     )?;
-    for kind in ["presence", "message"] {
-        let received = format!("lonewolf_s2s_stanzas_received_total{{kind=\"{kind}\"}}");
-        assert_eq!(
-            pair.a
-                .scrape_metrics()?
-                .lines()
-                .find(|line| line.starts_with(&received)),
-            None,
-            "the host accepted a {kind} for the uncovered conference domain"
-        );
-    }
-
     alice.send(&format!(
         "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
     ))?;
@@ -460,4 +449,31 @@ fn uncovered_conference_domain_stays_local() -> TestResult {
     bob.close()?;
     pair.stop()?;
     Ok(())
+}
+
+#[test]
+fn authenticated_stream_cannot_carry_stanzas_to_an_uncovered_conference_domain() -> TestResult {
+    let mut fixture = SingleServer::start_bidirectional_with_extensions("", "'muc'")?;
+    fixture.suite.create_account("alice", PASSWORD)?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+    let mut peer = single::authenticated(&fixture)?;
+
+    peer.send(&format!(
+        "<presence from='{BOB}' to='room@conference.a.test/thirdwitch'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    peer.expect_stream_error("host-unknown")?;
+
+    alice.send(&format!(
+        "<presence to='room@conference.a.test/firstwitch'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        "room@conference.a.test/firstwitch",
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject("room@conference.a.test", ALICE))?;
+
+    alice.close()?;
+    fixture.stop()
 }

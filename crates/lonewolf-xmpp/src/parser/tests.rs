@@ -3420,10 +3420,11 @@ fn extension_payload_prefixes_and_unprefixed_stanzas_keep_their_namespace_contex
 const STANZA_NAMESPACE_URIS: [&str; 3] =
     ["jabber:client", "jabber:server", "jabber:component:accept"];
 
-const PREFIXED_RUN_STANZAS: [&str; 8] = [
+const PREFIXED_RUN_STANZAS: [&str; 9] = [
     "<message from='c@d' to='a@b' id='m'><s:body xmlns:s='jabber:server'>x</s:body></message>",
     "<message from='c@d' to='a@b' id='m'><a:body xmlns:a='jabber:component:accept'/></message>",
     "<message from='c@d' to='a@b' id='m'><body><c:span xmlns:c='jabber:client'>t</c:span></body></message>",
+    "<message from='c@d' to='a@b' id='m'><body><s:span xmlns:s='jabber:server'>t</s:span></body></message>",
     "<message from='c@d' to='a@b' id='m'><body xmlns='jabber:server'><a:em xmlns:a='jabber:component:accept'/></body></message>",
     "<message from='c@d' to='a@b' id='m'><x xmlns='urn:x'><y/></x><c:body xmlns:c='jabber:client'/></message>",
     "<message from='c@d' to='a@b' id='m'><x xmlns='urn:x'/><body><c:span xmlns:c='jabber:client'/></body></message>",

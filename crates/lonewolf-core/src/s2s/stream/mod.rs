@@ -442,7 +442,8 @@ impl<A: ChunkAllocator + Clone, R: AsyncBufRead + Unpin + 'static> S2sReader<A, 
                 arena: ArenaConfig::default(),
             },
             allocator,
-        );
+        )
+        .reject_prefixed_content_per_stanza();
         Self {
             inner: XmlReader::new(
                 parser,

@@ -163,6 +163,7 @@ pub(crate) struct StanzaFrame {
     id: Option<Handle<str>>,
     lang: Option<Handle<str>>,
     invalid_text: bool,
+    prefixed_content: bool,
     namespaces: NamespaceContext,
     attributes: AttributesBuilder,
     children: SliceBuilder<Element>,
@@ -196,6 +197,7 @@ impl Frame {
             id: None,
             lang: None,
             invalid_text: false,
+            prefixed_content: false,
             namespaces: NamespaceContext::default(),
             attributes: AttributesBuilder::new(),
             children: SliceBuilder::new(),
@@ -206,6 +208,12 @@ impl Frame {
         match self {
             Self::Element(frame) => frame.namespaces(),
             Self::Stanza(frame) => frame.namespaces,
+        }
+    }
+
+    pub(crate) fn reject_prefixed_content(&mut self) {
+        if let Self::Stanza(frame) = self {
+            frame.prefixed_content = true;
         }
     }
 
@@ -345,7 +353,7 @@ impl StanzaFrame {
             children: self.children,
         };
         let invalid_structure = match builder.validate() {
-            Ok(()) => self.invalid_text || stanza_type.is_none(),
+            Ok(()) => self.invalid_text || self.prefixed_content || stanza_type.is_none(),
             Err(
                 BuildError::MissingIqId
                 | BuildError::InvalidIqPayload

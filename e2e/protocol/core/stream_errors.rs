@@ -131,12 +131,14 @@ fn healthy_plaintext_close_waits_for_footer_then_holds_capacity_until_peer_eof()
     replacement.close()
 }
 
-const PREFIXED_CONTENT_STANZAS: [&str; 6] = [
+const PREFIXED_CONTENT_STANZAS: [&str; 8] = [
     "<c:message xmlns:c='jabber:client' to='bob@localhost/desk'/>",
     "<c:message xmlns:c='jabber:client' xmlns='urn:x' to='bob@localhost/desk'><c:body>forbidden</c:body></c:message>",
     "<c:presence xmlns:c='jabber:client' to='bob@localhost/desk'/>",
     "<c:iq xmlns:c='jabber:client' to='bob@localhost/desk' type='get' id='forbidden'><query xmlns='urn:x'/></c:iq>",
     "<message to='bob@localhost/desk'><c:body xmlns:c='jabber:client'>forbidden</c:body></message>",
+    "<message to='bob@localhost/desk'><s:body xmlns:s='jabber:server'>forbidden</s:body></message>",
+    "<message to='bob@localhost/desk'><body><c:span xmlns:c='jabber:client'>forbidden</c:span></body></message>",
     "<c:message xmlns:c='jabber:server' to='bob@localhost/desk'/>",
 ];
 

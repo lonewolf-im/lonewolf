@@ -18,8 +18,8 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
 use crate::stanza::incoming::{Completed, Frame};
 use crate::stanza::{
-    BuildError, CLIENT_NAMESPACE, Element, MAX_ELEMENT_DEPTH, MAX_ELEMENT_NODES, RejectedStanza,
-    STREAM_NAMESPACE, Stanza, XML_NAMESPACE, xml,
+    BuildError, Element, MAX_ELEMENT_DEPTH, MAX_ELEMENT_NODES, RejectedStanza, STREAM_NAMESPACE,
+    Stanza, XML_NAMESPACE, xml,
 };
 
 mod input;
@@ -182,6 +182,9 @@ pub struct XmppParser<R, A: ChunkAllocator> {
     text: String,
     frames: Vec<Frame>,
     chain_lengths: Vec<usize>,
+    /// Counts the open frames, from the root down, that form the stanza's run of stanza-namespace elements.
+    run_depth: usize,
+    reject_prefixed_content: bool,
     stream_lang: String,
     stream_space: Option<String>,
     root_explicit_attributes: bool,
@@ -271,6 +274,8 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
             text: String::new(),
             frames: Vec::new(),
             chain_lengths: Vec::new(),
+            run_depth: 0,
+            reject_prefixed_content: false,
             stream_lang: String::new(),
             stream_space: None,
             root_explicit_attributes: false,
@@ -283,6 +288,13 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
     #[must_use]
     pub fn with_namespace_limit(self, limit: usize) -> Self {
         self.with_binding_limit(limit.min(STORED_NAMESPACE_BINDINGS))
+    }
+
+    /// Rejects a stanza whose content uses a prefixed stanza namespace instead of failing the stream.
+    #[must_use]
+    pub fn reject_prefixed_content_per_stanza(mut self) -> Self {
+        self.reject_prefixed_content = true;
+        self
     }
 
     fn with_binding_limit(mut self, limit: usize) -> Self {
@@ -347,7 +359,8 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
 impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
     /// Returns `None` only after [`StreamEvent::StreamEnd`].
     ///
-    /// Completed stanza-envelope errors yield [`StreamEvent::RejectedStanza`].
+    /// Completed stanza-envelope errors yield [`StreamEvent::RejectedStanza`], and so does
+    /// prefixed stanza-namespace content when it is rejected per stanza.
     /// An error or cancellation after the first poll makes the parser unusable.
     /// The incomplete event's arena is dropped in either case.
     ///
@@ -374,6 +387,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
         self.text.clear();
         self.frames.clear();
         self.chain_lengths.clear();
+        self.run_depth = 0;
         if result.is_ok() {
             if self.scratch.capacity() > MAX_RETAINED_BUFFER_BYTES {
                 self.scratch = Vec::with_capacity(RETAINED_BUFFER_RESERVE_BYTES);
@@ -475,12 +489,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                             ),
                         });
                     }
-                    if matches!(self.frames.last(), Some(Frame::Stanza(_)))
-                        && start.name().prefix().is_some()
-                        && names::element(&self.namespaces, start)?.1 == CLIENT_NAMESPACE
-                    {
-                        return Err(ParseError::BadNamespacePrefix);
-                    }
+                    let continues_run = self.continues_run(start)?;
                     if self.frames.is_empty() {
                         let (name, namespace) = names::element(&self.namespaces, start)?;
                         if name == "stream" && namespace == STREAM_NAMESPACE {
@@ -518,6 +527,9 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                             return Ok(event);
                         }
                     } else {
+                        if continues_run || matches!(frame, Frame::Stanza(_)) {
+                            self.run_depth += 1;
+                        }
                         self.frames.push(frame);
                         self.chain_lengths.push(length);
                     }
@@ -527,6 +539,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                     self.namespaces.pop();
                     self.chain_lengths.pop();
                     if let Some(frame) = self.frames.pop() {
+                        self.run_depth = self.run_depth.min(self.frames.len());
                         if let Some(event) = self.finish_frame(frame, &mut arena)? {
                             return Ok(event);
                         }
@@ -607,6 +620,25 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
             })?;
         self.text.clear();
         Ok(())
+    }
+
+    /// Reports whether the element's parent is in the stanza's run and the element is in a stanza namespace.
+    ///
+    /// Such an element with a prefix fails the stream unless the parser rejects it per stanza.
+    fn continues_run(&mut self, start: &BytesStart<'_>) -> Result<bool, ParseError> {
+        if self.frames.is_empty()
+            || self.run_depth < self.frames.len()
+            || !names::is_stanza_namespace(names::element(&self.namespaces, start)?.1)
+        {
+            return Ok(false);
+        }
+        if start.name().prefix().is_some() {
+            match self.frames.first_mut() {
+                Some(root) if self.reject_prefixed_content => root.reject_prefixed_content(),
+                _ => return Err(ParseError::BadNamespacePrefix),
+            }
+        }
+        Ok(true)
     }
 
     fn finish_frame(

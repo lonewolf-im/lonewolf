@@ -10,6 +10,7 @@ mod lifecycle;
 mod metrics;
 mod observers;
 mod policy;
+mod prefixed_content;
 mod presence;
 mod routing;
 mod s2s;

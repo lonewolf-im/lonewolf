@@ -3417,6 +3417,171 @@ fn extension_payload_prefixes_and_unprefixed_stanzas_keep_their_namespace_contex
     })
 }
 
+const STANZA_NAMESPACE_URIS: [&str; 3] =
+    ["jabber:client", "jabber:server", "jabber:component:accept"];
+
+const PREFIXED_RUN_STANZAS: [&str; 8] = [
+    "<message from='c@d' to='a@b' id='m'><s:body xmlns:s='jabber:server'>x</s:body></message>",
+    "<message from='c@d' to='a@b' id='m'><a:body xmlns:a='jabber:component:accept'/></message>",
+    "<message from='c@d' to='a@b' id='m'><body><c:span xmlns:c='jabber:client'>t</c:span></body></message>",
+    "<message from='c@d' to='a@b' id='m'><body xmlns='jabber:server'><a:em xmlns:a='jabber:component:accept'/></body></message>",
+    "<message from='c@d' to='a@b' id='m'><x xmlns='urn:x'><y/></x><c:body xmlns:c='jabber:client'/></message>",
+    "<message from='c@d' to='a@b' id='m'><x xmlns='urn:x'/><body><c:span xmlns:c='jabber:client'/></body></message>",
+    "<presence from='c@d' to='a@b' id='p'><c:status xmlns:c='jabber:client'>away</c:status></presence>",
+    "<iq type='get' id='i' from='c@d' to='a@b'><query xmlns='jabber:client'><c:item xmlns:c='jabber:client'/></query></iq>",
+];
+
+fn stream_open(content: &str) -> String {
+    format!("<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='{content}'>")
+}
+
+#[test]
+fn prefixed_stanza_namespace_elements_in_the_run_fail_the_stream() -> TestResult {
+    block_on(async {
+        for chunk in [1, usize::MAX] {
+            for content in STANZA_NAMESPACE_URIS {
+                for prefixed in PREFIXED_RUN_STANZAS {
+                    let input = format!("{}{prefixed}{CLOSE}", stream_open(content));
+                    let mut parser = XmppParser::new(
+                        Fragmented::new(input.as_bytes(), chunk),
+                        config(4096)?,
+                        GlobalChunkAllocator,
+                    );
+                    open(&mut parser).await?;
+                    assert!(
+                        matches!(
+                            parser.next_event().await,
+                            Err(ParseError::BadNamespacePrefix)
+                        ),
+                        "input={input:?}, chunk={chunk}"
+                    );
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn prefixed_stanza_namespace_elements_in_the_run_reject_only_their_stanza_when_rejected_per_stanza()
+-> TestResult {
+    block_on(async {
+        for chunk in [1, usize::MAX] {
+            for content in STANZA_NAMESPACE_URIS {
+                for prefixed in PREFIXED_RUN_STANZAS {
+                    let input = format!(
+                        "{}{prefixed}<message from='c@d' to='a@b' id='after'/>{CLOSE}",
+                        stream_open(content)
+                    );
+                    let mut parser = XmppParser::new(
+                        Fragmented::new(input.as_bytes(), chunk),
+                        config(4096)?,
+                        GlobalChunkAllocator,
+                    )
+                    .reject_prefixed_content_per_stanza();
+                    open(&mut parser).await?;
+                    let Some(StreamEvent::RejectedStanza(parsed)) = parser.next_event().await?
+                    else {
+                        return Err(format!("expected rejection: {input:?}").into());
+                    };
+                    assert_eq!(
+                        parsed.value().reason(),
+                        StanzaRejection::BadRequest,
+                        "{input:?}"
+                    );
+                    assert!(parsed.value().can_reply(), "{input:?}");
+                    let after = stanza(&mut parser).await?;
+                    assert_eq!(
+                        after.value().resolve(after.arena())?.id()?,
+                        Some("after"),
+                        "{input:?}"
+                    );
+                    assert!(matches!(
+                        parser.next_event().await?,
+                        Some(StreamEvent::StreamEnd)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn per_stanza_rejection_of_prefixed_content_never_replies_to_results_or_errors() -> TestResult {
+    block_on(async {
+        for input in [
+            "<iq type='result' id='i'><c:x xmlns:c='jabber:client'/></iq>",
+            "<iq type='error' id='i'><c:x xmlns:c='jabber:client'/></iq>",
+            "<message type='error'><c:body xmlns:c='jabber:client'/></message>",
+            "<presence type='error'><c:status xmlns:c='jabber:client'/></presence>",
+        ] {
+            let input = format!("{OPEN}{input}{CLOSE}");
+            let mut parser = XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator)
+                .reject_prefixed_content_per_stanza();
+            open(&mut parser).await?;
+            let Some(StreamEvent::RejectedStanza(parsed)) = parser.next_event().await? else {
+                return Err(format!("expected rejection: {input:?}").into());
+            };
+            assert!(!parsed.value().can_reply(), "{input:?}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn per_stanza_rejection_keeps_prefixed_stanza_roots_fatal() -> TestResult {
+    block_on(async {
+        for namespace in STANZA_NAMESPACE_URIS {
+            for root in ["message", "presence", "iq"] {
+                let input =
+                    format!("{OPEN}<c:{root} xmlns:c='{namespace}' type='get' id='i'/>{CLOSE}");
+                let mut parser =
+                    XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator)
+                        .reject_prefixed_content_per_stanza();
+                open(&mut parser).await?;
+                assert!(
+                    matches!(
+                        parser.next_event().await,
+                        Err(ParseError::BadNamespacePrefix)
+                    ),
+                    "{input:?}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn prefixed_stanza_namespace_elements_outside_the_run_are_accepted() -> TestResult {
+    block_on(async {
+        for per_stanza in [false, true] {
+            for input in [
+                "<message><forwarded xmlns='urn:xmpp:forward:0'><c:message xmlns:c='jabber:client'><c:body>kept</c:body></c:message></forwarded></message>",
+                "<message><x xmlns=''><c:body xmlns:c='jabber:client'/></x></message>",
+                "<message><x xmlns='urn:x'><body xmlns='jabber:client'><c:span xmlns:c='jabber:client'/></body></x></message>",
+                "<message><body xmlns='jabber:server'><span xmlns='jabber:component:accept'/></body></message>",
+                "<message xmlns:c='jabber:client'><body c:flag='kept'/></message>",
+            ] {
+                let input = format!("{OPEN}{input}{CLOSE}");
+                let parser = XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator);
+                let mut parser = if per_stanza {
+                    parser.reject_prefixed_content_per_stanza()
+                } else {
+                    parser
+                };
+                open(&mut parser).await?;
+                assert!(
+                    matches!(parser.next_event().await?, Some(StreamEvent::Stanza(_))),
+                    "input={input:?}, per_stanza={per_stanza}"
+                );
+            }
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn truncated_tokens_report_precise_errors_release_the_pool_and_poison_the_parser() -> TestResult {
     block_on(async {
@@ -3907,7 +4072,7 @@ fn compacted_stanzas_serialize_like_their_sources() -> TestResult {
     block_on(async {
         for input in [
             "<message to='a@b' id='m'><a:x xmlns:a='urn:a' xmlns='jabber:client'/></message>",
-            "<message to='a@b' id='m'><ns0:e0 xmlns:ns0='jabber:server' xmlns='jabber:client' u0='v' u1='v'/></message>",
+            "<message to='a@b' id='m'><f xmlns='urn:f'><ns0:e0 xmlns:ns0='jabber:server' xmlns='jabber:client' u0='v' u1='v'/></f></message>",
             "<message type='chat' id='m3'><p:x xmlns:p='urn:X'><p:y xmlns:q='urn:X' xmlns:p='urn:X' p:k='v'/></p:x></message>",
             "<message type='chat' id='m1' xml:lang='es' xmlns:x='urn:attr' x:flag='yes'><body>hello</body><x:extra a='1'/></message>",
             "<message id='m2' type='future-type' from='a@b/c' to='d@e'><query xmlns='urn:q' xmlns:a='urn:a'><x/><y xmlns:a='urn:a'/><w xmlns:a='urn:b'/></query><p xmlns='urn:p'/></message>",

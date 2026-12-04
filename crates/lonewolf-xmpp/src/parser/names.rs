@@ -110,6 +110,13 @@ pub(super) fn element<'a, 'b>(
     Ok((name.into_inner(), resolved_namespace(namespace)?))
 }
 
+pub(super) fn is_stanza_namespace(namespace: &str) -> bool {
+    matches!(
+        namespace,
+        CLIENT_NAMESPACE | SERVER_NAMESPACE | COMPONENT_ACCEPT_NAMESPACE
+    )
+}
+
 pub(super) fn content_namespace(resolver: &NamespaceResolver) -> Result<&str, ParseError> {
     let (namespace, _) = resolver.resolve_element(QName("content"));
     resolved_namespace(namespace)

@@ -244,6 +244,7 @@ fn prefixed_stored_stanzas_are_skipped_and_allow_valid_replay() -> TestResult {
             seed_offline_records(directory, &[
                 b"<c:message xmlns:c='jabber:client' xmlns='urn:x' to='bob@localhost' type='chat'><c:body>private stored body</c:body></c:message>",
                 b"<message xmlns='jabber:client' to='bob@localhost'><c:body xmlns:c='jabber:client'>private stored body</c:body></message>",
+                b"<message xmlns='jabber:client' to='bob@localhost' type='chat'><body><c:span xmlns:c='jabber:client'>private stored body</c:span></body></message>",
                 b"<message xmlns='jabber:client' to='bob@localhost' type='chat' id='valid'/>",
             ])
         },
@@ -257,7 +258,7 @@ fn prefixed_stored_stanzas_are_skipped_and_allow_valid_replay() -> TestResult {
     await_empty(&mut bob, "bob@localhost/phone")?;
     bob.close()?;
     suite.wait_for_metric(r#"lonewolf_c2s_replay_records_total{listener="0",kind="offline_message",outcome="delivered"} 1"#)?;
-    suite.wait_for_metric(r#"lonewolf_c2s_replay_records_total{listener="0",kind="offline_message",outcome="invalid"} 2"#)?;
+    suite.wait_for_metric(r#"lonewolf_c2s_replay_records_total{listener="0",kind="offline_message",outcome="invalid"} 3"#)?;
     suite.stop()
 }
 

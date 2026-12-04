@@ -88,7 +88,8 @@ impl<A: ChunkAllocator + Clone, R: AsyncBufRead + Unpin + 'static> ComponentRead
             },
             allocator,
         )
-        .with_namespace_limit(COMPONENT_NAMESPACE_BINDINGS);
+        .with_namespace_limit(COMPONENT_NAMESPACE_BINDINGS)
+        .reject_prefixed_content_per_stanza();
         let stanzas = &limits.incoming_stanzas_per_connection;
         Self {
             inner: XmlReader::new(

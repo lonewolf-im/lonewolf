@@ -13,11 +13,13 @@ use lonewolf_xmpp::stanza::{MessageType, RoutedStanza, Stanza, StanzaNamespace, 
 use parking_lot::Mutex as PlMutex;
 
 use super::actor::YIELD_EVERY;
+use super::budget::{COMMAND_BYTES, Charge, QueueBytes};
 use super::registry::{Refusal, Refused, Registry};
+use super::visitors::Visitors;
 use super::{
     Affiliation, Change, Command, CommandKind, Event, InfoTarget, OWNER_HEADROOM, Occupant,
-    Outcome, Output, OwnerRequest, Phase, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Reply, Role,
-    Room, Sourced, Target, VisitNumbers, bare_jid,
+    Outcome, Output, OwnerRequest, Phase, QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, Render,
+    Reply, Request, RequestKind, Role, Room, Sourced, Target, VisitNumbers, bare_jid,
 };
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
@@ -50,6 +52,7 @@ fn join(real: &str, nick: &str) -> CommandKind<A> {
         real: real.into(),
         nick: nick.into(),
         presence: "<presence/>".into(),
+        remote: false,
     }
 }
 
@@ -270,12 +273,17 @@ struct World {
 
 impl World {
     fn new(max_rooms: usize, max_occupants: usize) -> Self {
+        Self::with_budgets(max_rooms, max_occupants, QueueBudgets::PRODUCTION)
+    }
+
+    fn with_budgets(max_rooms: usize, max_occupants: usize, budgets: QueueBudgets) -> Self {
         let fan_out = Arc::new(RecordingFanOut::new(2, 1_000_000));
         let render = Arc::new(RecordingRender::default());
         let registry = Arc::new(Registry::new(
             "conference.localhost".into(),
             limits(max_rooms, max_occupants),
             Arc::clone(&render) as Arc<dyn Render<A>>,
+            budgets,
         ));
         Self {
             outbound: TestOutbound::new(Some(Arc::clone(&fan_out))),
@@ -292,6 +300,7 @@ impl World {
             reply: self.fan_out.reserve(&[(origin, 1)]).unwrap(),
             request: None,
             kind,
+            charge: None,
         }
     }
 
@@ -313,6 +322,12 @@ impl World {
     fn outputs(&self) -> Vec<Arc<Output<A>>> {
         self.render.take()
     }
+
+    fn release_lanes(&self) {
+        for index in 0..2 {
+            drop(self.fan_out.take_submissions(lane(index)));
+        }
+    }
 }
 
 struct Rig {
@@ -320,6 +335,7 @@ struct Rig {
     room: Room,
     limits: Limits,
     numbers: Arc<VisitNumbers>,
+    visitors: Arc<Visitors>,
 }
 
 impl Rig {
@@ -328,12 +344,23 @@ impl Rig {
     }
 
     fn with(lanes: usize, budget: u32, max_occupants: usize) -> Self {
+        Self::with_visitors(
+            lanes,
+            budget,
+            max_occupants,
+            Visitors::new(usize::MAX, usize::MAX),
+        )
+    }
+
+    fn with_visitors(lanes: usize, budget: u32, max_occupants: usize, visitors: Visitors) -> Self {
         let numbers = Arc::new(VisitNumbers::default());
+        let visitors = Arc::new(visitors);
         Self {
             fan_out: Arc::new(RecordingFanOut::new(lanes, budget)),
-            room: Room::new(lanes, Arc::clone(&numbers)),
+            room: Room::new(lanes, Arc::clone(&numbers), Arc::clone(&visitors)),
             limits: limits(16, max_occupants),
             numbers,
+            visitors,
         }
     }
 
@@ -345,6 +372,7 @@ impl Rig {
             reply,
             request: None,
             kind,
+            charge: None,
         };
         self.room
             .apply(command, self.fan_out.as_ref(), &self.limits)
@@ -425,6 +453,11 @@ fn assert_invariants(room: &Room) {
         assert_eq!(listed, 1, "visit {real} must be one target on its lane");
     }
     assert_eq!(room.members.len(), room.visits.len());
+    let mut held: Vec<_> = room.holds.keys().collect();
+    let mut visiting: Vec<_> = room.visits.keys().collect();
+    held.sort();
+    visiting.sort();
+    assert_eq!(held, visiting, "every visit holds exactly one visitor slot");
     let targets: usize = room.targets.iter().map(|list| list.len()).sum();
     assert_eq!(targets, room.visits.len());
 }
@@ -536,6 +569,7 @@ fn racing_creates_yield_one_owner_across_threads() {
             "conference.localhost".into(),
             limits(8, 8),
             Arc::clone(&render) as Arc<dyn Render<A>>,
+            QueueBudgets::PRODUCTION,
         );
         let (started, queued, checked) = (Barrier::new(2), Barrier::new(3), Barrier::new(3));
         let room = format!("room{round}");
@@ -549,6 +583,7 @@ fn racing_creates_yield_one_owner_across_threads() {
                         reply: fan_out.reserve(&[(lane(0), 1)]).unwrap(),
                         request: None,
                         kind: join(real, nick),
+                        charge: None,
                     };
                     started.wait();
                     assert!(registry.enqueue(room, command, outbound).is_ok());
@@ -1192,7 +1227,7 @@ fn event_recipient_sets_match_membership_at_that_event() {
         panic!("expected a message event");
     };
     assert_eq!(
-        message.resolve().unwrap().stanza_type(),
+        message.message.resolve().unwrap().stanza_type(),
         StanzaType::Message(MessageType::Groupchat)
     );
     assert_eq!(&**nick, "alice");
@@ -1596,8 +1631,8 @@ fn i7_no_lock_is_held_while_waiting_and_exit_follows_an_empty_mailbox() {
         scope.spawn(move || {
             let shard = registry.lock(ROOM);
             barrier.wait();
-            let sender = shard.get(ROOM).unwrap();
-            assert!(sender.try_send(late_join).is_ok());
+            let mailbox = shard.get(ROOM).unwrap();
+            assert!(mailbox.sender.try_send(late_join).is_ok());
         });
         barrier.wait();
         world.step();
@@ -1755,4 +1790,476 @@ fn only_the_last_leave_from_a_locked_room_flags_destruction() {
     rig.apply(join(ALICE, "alice"));
     rig.apply(owner(ALICE, OwnerRequest::SubmitEmpty));
     assert!(!destroyed(&rig.apply(leave(ALICE))));
+}
+
+const WITCH: &str = "witch@remote.example/broom";
+const HAG: &str = "hag@remote.example/cauldron";
+const IMP: &str = "imp@remote.example/pit";
+const HECATE: &str = "hecate@other.example/torch";
+
+fn join_from(real: &str, nick: &str, remote: bool) -> CommandKind<A> {
+    CommandKind::Join {
+        real: real.into(),
+        nick: nick.into(),
+        presence: "<presence/>".into(),
+        remote,
+    }
+}
+
+fn was_admitted(outcome: &Outcome<A>) -> bool {
+    matches!(outcome.output.event, Some(Event::Joined { .. }))
+}
+
+fn account_of(real: &str) -> &str {
+    bare_jid(real)
+}
+
+fn domain_of(real: &str) -> &str {
+    account_of(real)
+        .split_once('@')
+        .map_or(account_of(real), |(_, domain)| domain)
+}
+
+fn held(rig: &Rig, real: &str) -> (usize, usize) {
+    rig.visitors.held(account_of(real), domain_of(real))
+}
+
+fn budgets(room: usize, service: usize) -> QueueBudgets {
+    QueueBudgets { room, service }
+}
+
+fn pair() -> (Arc<QueueBytes>, Arc<QueueBytes>) {
+    (Arc::default(), Arc::default())
+}
+
+#[test]
+fn charge_is_released_once_on_drop() {
+    let (room, service) = pair();
+    let charge = Charge::try_new(60, &room, &service, budgets(100, 100)).unwrap();
+    assert_eq!((room.get(), service.get()), (60, 60));
+    drop(charge);
+    assert_eq!((room.get(), service.get()), (0, 0));
+}
+
+#[test]
+fn a_charge_over_either_budget_is_refused_and_changes_nothing() {
+    let (room, service) = pair();
+    let first = Charge::try_new(60, &room, &service, budgets(100, 100)).unwrap();
+    let other_room = Arc::<QueueBytes>::default();
+
+    assert!(Charge::try_new(50, &other_room, &service, budgets(100, 100)).is_none());
+    assert_eq!(
+        (other_room.get(), service.get()),
+        (0, 60),
+        "a refused domain charge returns the room charge"
+    );
+    assert!(Charge::try_new(50, &room, &service, budgets(100, 1_000)).is_none());
+    assert_eq!((room.get(), service.get()), (60, 60));
+    assert!(Charge::try_new(40, &room, &service, budgets(100, 100)).is_some());
+    drop(first);
+    assert_eq!((room.get(), service.get()), (0, 0));
+}
+
+#[test]
+fn a_forced_charge_may_pass_its_budget_and_blocks_later_charges() {
+    let (room, service) = pair();
+    let forced = Charge::forced(150, &room, &service);
+    assert_eq!((room.get(), service.get()), (150, 150));
+    assert!(Charge::try_new(1, &room, &service, budgets(100, 1_000)).is_none());
+    drop(forced);
+    assert_eq!((room.get(), service.get()), (0, 0));
+    assert!(Charge::try_new(100, &room, &service, budgets(100, 100)).is_some());
+}
+
+#[test]
+fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
+    let origin = lane(0);
+    let reply = Reservation::new(&[(origin, 1)], Arc::new(|_, _| {}));
+    let request = Request {
+        id: Some("id1".into()),
+        kind: RequestKind::Presence { echo_muc: false },
+        nick: Some("nick".into()),
+        real: ALICE.into(),
+        lang: Some("en".into()),
+    };
+    let leave = Command {
+        origin,
+        reply,
+        request: Some(request),
+        kind: CommandKind::Leave {
+            real: ALICE.into(),
+            status: Some("bye".into()),
+        },
+        charge: None,
+    };
+    assert_eq!(
+        leave.queued_bytes(),
+        COMMAND_BYTES + 3 + 4 + ALICE.len() + 2 + ALICE.len() + 3
+    );
+
+    let report = Command {
+        request: None,
+        kind: undeliverable(ALICE, 7),
+        ..leave
+    };
+    assert_eq!(report.queued_bytes(), COMMAND_BYTES + ALICE.len());
+
+    let CommandKind::Groupchat { message, .. } = chat(ALICE) else {
+        unreachable!();
+    };
+    let reserved = message.reserved_bytes();
+    let groupchat = Command {
+        kind: CommandKind::Groupchat {
+            real: ALICE.into(),
+            message,
+        },
+        ..report
+    };
+    assert_eq!(
+        groupchat.queued_bytes(),
+        COMMAND_BYTES + ALICE.len() + reserved
+    );
+}
+
+#[test]
+fn a_refusal_after_the_room_charge_returns_it() {
+    let probe = World::new(8, 8);
+    let first = probe.command(0, join(ALICE, "alice")).queued_bytes();
+    let second = probe.command(0, join(BOB, "bob")).queued_bytes();
+    let world = World::with_budgets(8, 8, budgets(1 << 20, first + second));
+    world.send_to("one", 0, join(ALICE, "alice")).unwrap();
+    world.send_to("two", 0, join(BOB, "bob")).unwrap();
+    assert_eq!(world.registry.service_queued_bytes(), first + second);
+
+    let Err(refused) = world.send_to("one", 0, presence(ALICE, "alice")) else {
+        panic!("a full conference domain accepted a command");
+    };
+    assert_eq!(refused.refusal, Refusal::Full);
+    assert!(refused.command.charge.is_none());
+    assert_eq!(world.registry.queued_bytes("one"), Some(first));
+    assert_eq!(world.registry.queued_bytes("two"), Some(second));
+    assert_eq!(world.registry.service_queued_bytes(), first + second);
+    assert_eq!(world.registry.queued("one"), Some(1));
+}
+
+#[test]
+fn a_creating_join_over_the_domain_budget_creates_nothing() {
+    let world = World::with_budgets(8, 8, budgets(1 << 20, 1));
+    let Err(refused) = world.send(0, join(ALICE, "alice")) else {
+        panic!("a full conference domain created a room");
+    };
+    assert_eq!(refused.refusal, Refusal::Full);
+    assert_eq!((world.registry.entries(), world.registry.rooms()), (0, 0));
+    assert_eq!(world.outbound.detached.get(), 0);
+    assert_eq!(world.registry.service_queued_bytes(), 0);
+}
+
+#[test]
+fn the_creating_join_is_charged_to_its_room() {
+    let world = World::new(8, 8);
+    let cost = world.command(0, join(ALICE, "alice")).queued_bytes();
+    world.send(0, join(ALICE, "alice")).unwrap();
+    assert_eq!(world.registry.queued_bytes(ROOM), Some(cost));
+    assert_eq!(world.registry.service_queued_bytes(), cost);
+    world.step();
+    assert_eq!(world.registry.queued_bytes(ROOM), Some(0));
+    assert_eq!(world.registry.service_queued_bytes(), 0);
+}
+
+#[test]
+fn leaves_are_charged_when_the_room_budget_is_full() {
+    let probe = World::new(8, 8);
+    let cost = probe.command(0, join(ALICE, "alice")).queued_bytes();
+    let world = World::with_budgets(8, 8, budgets(cost, 1 << 20));
+    world.send(0, join(ALICE, "alice")).unwrap();
+    let Err(refused) = world.send(0, presence(ALICE, "alice")) else {
+        panic!("a full room accepted a refusable command");
+    };
+    assert_eq!(refused.refusal, Refusal::Full);
+
+    let mut context = Context::from_waker(Waker::noop());
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(0, leave(ALICE))));
+    assert!(deliver.as_mut().poll(&mut context).is_ready());
+    assert!(
+        world.registry.queued_bytes(ROOM).unwrap() > cost,
+        "a reliable command is charged beyond the budget"
+    );
+    world.step();
+    assert_eq!(world.registry.entries(), 0);
+    assert_eq!(world.registry.service_queued_bytes(), 0);
+}
+
+#[test]
+fn a_closed_mailbox_releases_a_delivered_command() {
+    let world = World::new(8, 8);
+    world.send(0, join(ALICE, "alice")).unwrap();
+    world.outbound.kill();
+
+    let mut context = Context::from_waker(Waker::noop());
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(0, leave(ALICE))));
+    assert!(deliver.as_mut().poll(&mut context).is_ready());
+    assert_eq!(world.registry.queued_bytes(ROOM), Some(0));
+    assert_eq!(world.registry.service_queued_bytes(), 0);
+}
+
+#[test]
+fn a_dead_actor_releases_what_its_mailbox_still_holds() {
+    let world = World::new(8, 8);
+    world.send(0, join(ALICE, "alice")).unwrap();
+    for _ in 0..3 {
+        world.send(0, presence(ALICE, "alice")).unwrap();
+    }
+    assert!(world.registry.service_queued_bytes() > 0);
+
+    world.outbound.kill();
+    assert_eq!(world.registry.queued_bytes(ROOM), Some(0));
+    assert_eq!(world.registry.service_queued_bytes(), 0);
+}
+
+#[test]
+fn a_groupchat_stays_charged_until_its_output_drops() {
+    let world = World::new(8, 8);
+    world.send(0, join(ALICE, "alice")).unwrap();
+    world.send(0, unlock(ALICE)).unwrap();
+    world.send(0, chat(ALICE)).unwrap();
+    world.step();
+    assert!(
+        world.registry.service_queued_bytes() > 0,
+        "the rendered output keeps the payload charged"
+    );
+    world.send(0, leave(ALICE)).unwrap();
+    world.step();
+    assert_eq!(world.registry.entries(), 0);
+    assert!(world.registry.service_queued_bytes() > 0);
+
+    world.outputs();
+    assert!(
+        world.registry.service_queued_bytes() > 0,
+        "the lanes still hold the payload"
+    );
+    world.release_lanes();
+    assert_eq!(world.registry.service_queued_bytes(), 0);
+}
+
+#[test]
+fn every_charge_returns_after_every_room_is_destroyed() {
+    let world = World::new(8, 8);
+    for (room, real, nick) in [
+        ("a", ALICE, "alice"),
+        ("b", BOB, "bob"),
+        ("c", CAROL, "carol"),
+    ] {
+        world.send_to(room, 0, join(real, nick)).unwrap();
+        world.send_to(room, 0, unlock(real)).unwrap();
+        world.send_to(room, 0, chat(real)).unwrap();
+        world.send_to(room, 0, presence(real, nick)).unwrap();
+        world
+            .send_to(room, 0, info(real, InfoTarget::Room))
+            .unwrap();
+    }
+    for room in ["a", "b"] {
+        let leaver = if room == "a" { ALICE } else { BOB };
+        let mut context = Context::from_waker(Waker::noop());
+        let mut deliver = Box::pin(
+            world
+                .registry
+                .deliver(room, world.command(0, leave(leaver))),
+        );
+        assert!(deliver.as_mut().poll(&mut context).is_ready());
+    }
+    world.send_to("c", 0, leave(CAROL)).unwrap();
+    world.step();
+    assert_eq!(world.registry.entries(), 0);
+    world.outputs();
+    world.release_lanes();
+    assert_eq!(world.registry.service_queued_bytes(), 0);
+}
+
+#[test]
+fn an_account_at_its_visit_cap_is_refused_and_keeps_its_visits() {
+    let mut rig = Rig::with_visitors(2, 1_000_000, 256, Visitors::new(2, 100));
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(join(ALICE_PHONE, "phone"));
+    let before = rig.snapshot();
+
+    let refused = rig.apply(join("alice@localhost/tablet", "tablet"));
+    assert_eq!(refused.output.reply, Some(Reply::ResourceConstraint));
+    assert_eq!(
+        rig.snapshot(),
+        before,
+        "visits and visit numbers are unchanged"
+    );
+    assert_eq!(held(&rig, ALICE), (2, 0));
+    assert_invariants(&rig.room);
+
+    let other = rig.apply(join("bob@localhost/desk", "bob"));
+    assert_eq!(
+        other.output.reply,
+        Some(Reply::ItemNotFound),
+        "a locked room"
+    );
+    assert_eq!(held(&rig, BOB), (0, 0));
+}
+
+#[test]
+fn a_remote_domain_at_its_visit_cap_is_refused() {
+    let mut rig = Rig::with_visitors(2, 1_000_000, 256, Visitors::new(100, 2));
+    rig.open_room();
+    assert!(was_admitted(&rig.apply(join_from(WITCH, "witch", true))));
+    assert!(was_admitted(&rig.apply(join_from(HAG, "hag", true))));
+    let before = rig.snapshot();
+
+    let refused = rig.apply(join_from(IMP, "imp", true));
+    assert_eq!(refused.output.reply, Some(Reply::ResourceConstraint));
+    assert_eq!(rig.snapshot(), before);
+    assert_eq!(held(&rig, IMP), (0, 2));
+
+    assert!(was_admitted(&rig.apply(join_from(HECATE, "hecate", true))));
+    assert_eq!(held(&rig, HECATE), (1, 1));
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn local_accounts_are_not_counted_per_domain() {
+    let mut rig = Rig::with_visitors(2, 1_000_000, 256, Visitors::new(100, 2));
+    rig.open_room();
+    for (real, nick) in [
+        (BOB, "bob"),
+        (CAROL, "carol"),
+        ("dave@localhost/desk", "dave"),
+    ] {
+        assert!(
+            was_admitted(&rig.apply(join_from(real, nick, false))),
+            "{real}"
+        );
+    }
+    assert_eq!(held(&rig, BOB), (1, 0));
+    assert_eq!(rig.visitors.held("localhost", "localhost"), (0, 0));
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_visit_cap_slot_returns_when_the_visit_ends() {
+    let mut rig = Rig::with_visitors(2, 1_000_000, 256, Visitors::new(1, 1));
+    rig.open_room();
+    let outcome = rig.apply(join_from(WITCH, "witch", true));
+    assert_eq!(held(&rig, WITCH), (1, 1));
+    rig.apply(leave(WITCH));
+    assert_eq!(held(&rig, WITCH), (0, 0));
+    assert_invariants(&rig.room);
+
+    let outcome_again = rig.apply(join_from(WITCH, "witch", true));
+    assert!(was_admitted(&outcome_again));
+    let visit = joined(&outcome_again.output).0.visit;
+    assert_ne!(visit, joined(&outcome.output).0.visit);
+    rig.apply(undeliverable(WITCH, visit));
+    assert_eq!(held(&rig, WITCH), (0, 0));
+    assert!(was_admitted(&rig.apply(join_from(WITCH, "witch", true))));
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn cancelling_a_locked_room_returns_its_visit_cap_slots() {
+    let mut rig = Rig::with_visitors(2, 1_000_000, 256, Visitors::new(4, 4));
+    rig.apply(join_from(WITCH, "witch", true));
+    rig.apply(join_from("witch@remote.example/second", "second", true));
+    assert_eq!(held(&rig, WITCH), (2, 2));
+
+    let cancelled = rig.apply(owner(WITCH, OwnerRequest::Cancel));
+    assert_eq!(cancelled.change, Change::Cancelled);
+    assert_eq!(held(&rig, WITCH), (0, 0));
+    assert!(rig.visitors.is_empty());
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn dropping_a_room_returns_its_visit_cap_slots() {
+    let mut rig = Rig::with_visitors(2, 1_000_000, 256, Visitors::new(4, 4));
+    rig.open_room();
+    rig.apply(join_from(WITCH, "witch", true));
+    rig.apply(join_from(BOB, "bob", false));
+    assert_eq!(held(&rig, WITCH), (1, 1));
+
+    let Rig { room, visitors, .. } = rig;
+    drop(room);
+    assert!(visitors.is_empty());
+}
+
+#[test]
+fn a_join_refused_for_lane_space_returns_its_visit_hold() {
+    let mut rig = Rig::with_visitors(1, 1, 256, Visitors::new(4, 4));
+    let refused = rig.apply(join_from(WITCH, "witch", true));
+    assert_eq!(refused.output.reply, Some(Reply::ResourceConstraint));
+    assert_eq!(held(&rig, WITCH), (0, 0));
+    assert!(rig.room.is_vacant());
+}
+
+#[test]
+fn a_resync_is_not_refused_at_the_cap() {
+    let mut rig = Rig::with_visitors(2, 1_000_000, 256, Visitors::new(1, 1));
+    rig.open_room();
+    assert!(was_admitted(&rig.apply(join_from(WITCH, "witch", true))));
+    assert_eq!(held(&rig, WITCH), (1, 1));
+
+    let resync = rig.apply(join_from(WITCH, "witch", true));
+    assert!(matches!(resync.output.event, Some(Event::Resynced { .. })));
+    assert_eq!(resync.output.reply, None);
+    assert_eq!(held(&rig, WITCH), (1, 1));
+
+    let refused = rig.apply(join_from(HAG, "hag", true));
+    assert_eq!(refused.output.reply, Some(Reply::ResourceConstraint));
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_killed_actor_returns_its_visit_cap_slots() {
+    let world = World::new(8, 8);
+    world.send(0, join_from(WITCH, "witch", true)).unwrap();
+    world.step();
+    let held = || {
+        world
+            .registry
+            .visits_held("witch@remote.example", "remote.example")
+    };
+    assert_eq!(held(), (1, 1));
+
+    world.outbound.kill();
+    assert_eq!(held(), (0, 0));
+}
+
+#[test]
+fn visitor_holds_are_all_or_nothing_and_leave_no_entry_at_zero() {
+    let visitors = Arc::new(Visitors::new(2, 1));
+    let witch = visitors.acquire(WITCH, true).unwrap();
+    assert!(visitors.acquire(HAG, true).is_none());
+    assert_eq!(
+        visitors.held("hag@remote.example", "remote.example"),
+        (0, 1)
+    );
+
+    let second = visitors
+        .acquire("witch@remote.example/second", false)
+        .unwrap();
+    assert!(
+        visitors
+            .acquire("witch@remote.example/third", false)
+            .is_none()
+    );
+    assert_eq!(
+        visitors.held("witch@remote.example", "remote.example"),
+        (2, 1),
+        "a refused account leaves the domain count alone"
+    );
+    drop(witch);
+    drop(second);
+    assert!(visitors.is_empty());
+}
+
+#[test]
+fn a_server_jid_counts_once_toward_its_domain() {
+    let visitors = Arc::new(Visitors::new(4, 4));
+    let hold = visitors.acquire("remote.example/relay", true).unwrap();
+    assert_eq!(visitors.held("remote.example", "remote.example"), (1, 1));
+    drop(hold);
+    assert!(visitors.is_empty());
 }

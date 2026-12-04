@@ -34,8 +34,8 @@ use message::{CopyRefusal, groupchat_copy};
 use options::MucOptions;
 use render::{Refusal as ErrorSpec, Renderer, error_stanza};
 use room::{
-    Command, CommandKind, InfoTarget, MAX_REQUEST_ID_BYTES, Output, Refusal, Refused, Registry,
-    Render, Request, RequestKind,
+    Command, CommandKind, InfoTarget, MAX_REQUEST_ID_BYTES, Output, QueueBudgets, Refusal, Refused,
+    Registry, Render, Request, RequestKind,
 };
 
 pub const NAME: &str = "muc";
@@ -102,6 +102,18 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for MucFactory {
 
 impl<A: ChunkAllocator> Muc<A> {
     fn from_hosts(hosts: &[HostOptions<'_>]) -> Result<Self, OptionsError> {
+        Self::build(hosts, QueueBudgets::PRODUCTION)
+    }
+
+    #[cfg(test)]
+    fn from_hosts_with_budgets(
+        hosts: &[HostOptions<'_>],
+        budgets: QueueBudgets,
+    ) -> Result<Self, OptionsError> {
+        Self::build(hosts, budgets)
+    }
+
+    fn build(hosts: &[HostOptions<'_>], budgets: QueueBudgets) -> Result<Self, OptionsError> {
         let mut services: Vec<Service> = Vec::with_capacity(hosts.len());
         for host in hosts {
             let options = host.parse::<MucOptions>()?.unwrap_or_default();
@@ -139,6 +151,7 @@ impl<A: ChunkAllocator> Muc<A> {
                     Arc::from(&*service.domain),
                     service.limits,
                     Arc::clone(&renderer),
+                    budgets,
                 )
             })
             .collect();
@@ -399,6 +412,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                     .ok_or(StanzaErrorCondition::InternalServerError)?,
                 request: Some(request),
                 kind: CommandKind::Leave { real, status },
+                charge: None,
             };
             self.registry.deliver(room, command).await;
             return Ok(());
@@ -417,10 +431,15 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             let mut build = outbound.arena().map_err(internal)?;
             let mut scratch = outbound.arena().map_err(internal)?;
             let retained = presence::retain(view, &mut build, &mut scratch).await?;
+            let remote = view
+                .from()
+                .map_err(internal)?
+                .is_none_or(|from| !outbound.is_local_host(from.domainpart()));
             CommandKind::Join {
                 real,
                 nick,
                 presence: retained,
+                remote,
             }
         } else {
             CommandKind::Presence { real, nick }
@@ -546,6 +565,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             reply,
             request: Some(request),
             kind,
+            charge: None,
         };
         match self.registry.enqueue(room, command, self.context.outbound) {
             Ok(()) => Ok(()),
@@ -566,6 +586,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             mut reply,
             request,
             kind,
+            charge: _,
         } = command;
         let output = Output {
             origin,
@@ -696,6 +717,7 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
                     real: Arc::from(report.to.as_str()),
                     visit: report.recipient,
                 },
+                charge: None,
             };
             registry.deliver(room, command).await;
         })

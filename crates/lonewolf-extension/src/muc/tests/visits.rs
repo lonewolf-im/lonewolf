@@ -280,3 +280,46 @@ fn a_resync_at_the_visit_cap_is_answered() {
     let reflected: Vec<String> = h.delivered().into_iter().map(|out| out.to).collect();
     assert_eq!(reflected, [ALICE, HEATH]);
 }
+
+#[test]
+fn a_join_counts_toward_its_remote_domain_and_a_local_join_does_not() {
+    let h = Harness::new(1, 10_000, Some(TWO_PER_DOMAIN));
+    open_room(&h);
+    assert_eq!(h.visits_held("alice@localhost", "localhost"), (1, 0));
+
+    admitted(&h, h.send(0, join(WITCH, &occupant(ROOM, "witch"))), WITCH);
+    assert_eq!(
+        h.visits_held("witch@remote.example", "remote.example"),
+        (1, 1)
+    );
+    assert_eq!(h.visits_held("alice@localhost", "localhost"), (1, 0));
+
+    h.send(
+        0,
+        presence(
+            WITCH,
+            &occupant(ROOM, "witch"),
+            "bye",
+            PresenceType::Unavailable,
+            &[],
+        ),
+    )
+    .unwrap();
+    h.send(
+        0,
+        presence(
+            ALICE,
+            "room@conference.localhost/firstwitch",
+            "bye",
+            PresenceType::Unavailable,
+            &[],
+        ),
+    )
+    .unwrap();
+    h.delivered();
+    assert_eq!(
+        h.visits_held("witch@remote.example", "remote.example"),
+        (0, 0)
+    );
+    assert_eq!(h.visits_held("alice@localhost", "localhost"), (0, 0));
+}

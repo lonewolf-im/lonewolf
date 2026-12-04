@@ -9,7 +9,9 @@ use lonewolf_xmpp::stanza::{MessageType, StanzaNamespace, StanzaType};
 
 use super::*;
 use crate::muc::Limits;
-use crate::muc::room::{Command, CommandKind, InfoTarget, OwnerRequest, Room, VisitNumbers};
+use crate::muc::room::{
+    Command, CommandKind, InfoTarget, OwnerRequest, Room, VisitNumbers, Visitors,
+};
 use crate::muc::tests::support::{Out, crowded, drain, el, stanza, stanza_scoped};
 use crate::service::tests::RecordingFanOut;
 use crate::tests::declarations;
@@ -33,7 +35,11 @@ struct Rig {
 impl Rig {
     fn new() -> Self {
         Self {
-            room: Room::new(2, Arc::new(VisitNumbers::default())),
+            room: Room::new(
+                2,
+                Arc::new(VisitNumbers::default()),
+                Arc::new(Visitors::new(usize::MAX, usize::MAX)),
+            ),
             fan_out: Arc::new(RecordingFanOut::new(2, 1_000)),
             limits: Limits {
                 max_rooms: 16.try_into().unwrap(),
@@ -51,6 +57,7 @@ impl Rig {
             reply: self.fan_out.reserve(&[(origin, 1)]).unwrap(),
             request,
             kind,
+            charge: None,
         };
         let outcome = self
             .room
@@ -75,6 +82,7 @@ impl Rig {
             reply: self.fan_out.reserve(&[(origin, 1)]).unwrap(),
             request,
             kind,
+            charge: None,
         };
         let outcome = self
             .room
@@ -101,6 +109,7 @@ impl Rig {
                 real: real.into(),
                 nick: nick.into(),
                 presence: presence.into(),
+                remote: false,
             },
         )
     }
@@ -1050,6 +1059,7 @@ fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
             real: remote.into(),
             nick: "heath".into(),
             presence: retained.as_str().into(),
+            remote: true,
         },
     );
     assert_eq!(rendered.len(), 4);

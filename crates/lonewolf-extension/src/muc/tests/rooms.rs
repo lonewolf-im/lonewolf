@@ -55,6 +55,10 @@ fn groupchat(from: &str, to: &str) -> RoutedStanza<G> {
     )
 }
 
+fn keepalive(from: &str, to: &str) -> RoutedStanza<G> {
+    presence(from, to, "keepalive", PresenceType::Available, &[])
+}
+
 fn unlock_request(from: &str) -> RoutedStanza<G> {
     iq(
         IqType::Set,
@@ -168,7 +172,7 @@ fn full_room_mailbox_is_resource_constraint_wait() {
     let h = harness();
     h.send(0, join(ALICE, FIRSTWITCH)).unwrap();
     for _ in 1..super::super::room::ROOM_MAILBOX {
-        h.send(0, groupchat(ALICE, ROOM)).unwrap();
+        h.send(0, keepalive(ALICE, FIRSTWITCH)).unwrap();
     }
     let result = h.send(0, groupchat(ALICE, ROOM));
     assert_refused(&h, result, ALICE, ("wait", "resource-constraint"));
@@ -526,7 +530,7 @@ fn an_overflow_report_never_waits_for_room_mailbox_space() {
     h.send(0, join(BOB, THIRDWITCH)).unwrap();
     let visit = visit_of(&h.delivered(), BOB);
     for _ in 0..super::super::room::ROOM_MAILBOX {
-        h.send(0, groupchat(ALICE, ROOM)).unwrap();
+        h.send(0, keepalive(ALICE, FIRSTWITCH)).unwrap();
     }
     for _ in 0..super::super::room::RELIABLE_HEADROOM {
         report(&h, BOB, visit + 1_000, Undeliverable::Gone);

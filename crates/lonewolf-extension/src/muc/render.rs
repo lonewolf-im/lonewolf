@@ -11,8 +11,8 @@ use lonewolf_xmpp::stanza::{
 };
 
 use super::room::{
-    Affiliation, Event, Member, NO_VISIT, Occupant, Output, Render, Reply, Request, RequestKind,
-    Role, Sourced, Target, Targets, lane_at, weight,
+    Affiliation, Event, Member, NO_VISIT, Occupant, Output, Payload, Render, Reply, Request,
+    RequestKind, Role, Sourced, Target, Targets, lane_at, weight,
 };
 use super::{NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, presence};
 use crate::delivery::DeliveryError;
@@ -606,7 +606,7 @@ enum Cast<A: ChunkAllocator> {
     },
     Message {
         nick: Arc<str>,
-        message: RoutedStanza<A>,
+        message: Arc<Payload<A>>,
     },
 }
 
@@ -740,11 +740,11 @@ impl<A: ChunkAllocator> Broadcast<A> {
             Cast::Message { nick, message } => {
                 let claims = self
                     .claims
-                    .get_or_insert_with(|| room_claims(message, &self.env))
+                    .get_or_insert_with(|| room_claims(&message.message, &self.env))
                     .as_deref()
                     .map_err(|_| DeliveryError)?;
                 let from = self.env.occupant(nick, arena)?;
-                reflect(message, claims, from, to, arena)
+                reflect(&message.message, claims, from, to, arena)
             }
         }
     }
@@ -857,7 +857,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             }) => {
                 broadcast(&env, &targets, true, None, into, || Cast::Message {
                     nick: Arc::clone(&nick),
-                    message: message.clone(),
+                    message: Arc::clone(&message),
                 });
             }
         }

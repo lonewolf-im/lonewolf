@@ -11,6 +11,8 @@ use lonewolf_util::arena::ChunkAllocator;
 use parking_lot::{Mutex as PlMutex, MutexGuard as PlMutexGuard};
 
 use super::actor::{self, Actor};
+use super::budget::{Charge, QueueBudgets, QueueBytes};
+use super::visitors::{MAX_VISITS_PER_ACCOUNT, VISITS_PER_DOMAIN_DIVISOR, Visitors};
 use super::{
     Command, CommandKind, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Room, VisitNumbers, bare_jid,
 };
@@ -20,7 +22,12 @@ use crate::service::ServiceOutbound;
 const SHARDS: usize = 16;
 const ROOMS_PER_CREATOR_DIVISOR: usize = 16;
 
-pub(in crate::muc) type Shard<A> = HashMap<Box<str>, Sender<Command<A>>>;
+pub(in crate::muc) struct Mailbox<A: ChunkAllocator> {
+    pub(super) sender: Sender<Command<A>>,
+    bytes: Arc<QueueBytes>,
+}
+
+pub(in crate::muc) type Shard<A> = HashMap<Box<str>, Mailbox<A>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::muc) enum Refusal {
@@ -54,6 +61,9 @@ struct Shared<A: ChunkAllocator> {
     shards: Box<[PlMutex<Shard<A>>]>,
     rooms: Arc<Rooms>,
     numbers: Arc<VisitNumbers>,
+    visitors: Arc<Visitors>,
+    budgets: QueueBudgets,
+    service_bytes: Arc<QueueBytes>,
     render: Arc<dyn Render<A>>,
 }
 
@@ -77,7 +87,14 @@ impl<A: ChunkAllocator> Registry<A> {
         domain: Arc<str>,
         limits: Limits,
         render: Arc<dyn Render<A>>,
+        budgets: QueueBudgets,
     ) -> Self {
+        let per_domain = (limits
+            .max_rooms
+            .get()
+            .saturating_mul(limits.max_occupants_per_room.get())
+            / VISITS_PER_DOMAIN_DIVISOR)
+            .max(1);
         Self {
             shared: Arc::new(Shared {
                 domain,
@@ -86,6 +103,9 @@ impl<A: ChunkAllocator> Registry<A> {
                 shards: (0..SHARDS).map(|_| PlMutex::default()).collect(),
                 rooms: Arc::default(),
                 numbers: Arc::default(),
+                visitors: Arc::new(Visitors::new(MAX_VISITS_PER_ACCOUNT, per_domain)),
+                budgets,
+                service_bytes: Arc::default(),
                 render,
             }),
         }
@@ -106,21 +126,37 @@ impl<A: ChunkAllocator> Registry<A> {
         let mut shard = self.shared.shard(room);
         let command = match shard.get(room) {
             None => command,
-            Some(sender) if sender.is_closed() => {
+            Some(mailbox) if mailbox.sender.is_closed() => {
                 shard.remove(room);
                 command
             }
-            Some(sender) if sender.len() >= ROOM_MAILBOX => {
+            Some(mailbox) if mailbox.sender.len() >= ROOM_MAILBOX => {
                 return Err(refused(Refusal::Full, command));
             }
-            Some(sender) => match sender.try_send(command) {
-                Ok(()) => return Ok(()),
-                Err(TrySendError::Full(command)) => return Err(refused(Refusal::Full, command)),
-                Err(TrySendError::Closed(command)) => {
-                    shard.remove(room);
-                    command
+            Some(mailbox) => {
+                let Some(charge) = Charge::try_new(
+                    command.queued_bytes(),
+                    &mailbox.bytes,
+                    &self.shared.service_bytes,
+                    self.shared.budgets,
+                ) else {
+                    return Err(refused(Refusal::Full, command));
+                };
+                let command = Command {
+                    charge: Some(charge),
+                    ..command
+                };
+                match mailbox.sender.try_send(command) {
+                    Ok(()) => return Ok(()),
+                    Err(TrySendError::Full(command)) => {
+                        return Err(refused(Refusal::Full, uncharged(command)));
+                    }
+                    Err(TrySendError::Closed(command)) => {
+                        shard.remove(room);
+                        uncharged(command)
+                    }
                 }
-            },
+            }
         };
         if !matches!(command.kind, CommandKind::Join { .. }) {
             return Err(refused(Refusal::Absent, command));
@@ -130,8 +166,17 @@ impl<A: ChunkAllocator> Registry<A> {
 
     /// Waits for mailbox space outside the shard lock. An absent or closed room needs nothing.
     pub(in crate::muc) async fn deliver(&self, room: &str, command: Command<A>) {
-        let sender = self.shared.shard(room).get(room).cloned();
-        if let Some(sender) = sender {
+        let target = self
+            .shared
+            .shard(room)
+            .get(room)
+            .map(|mailbox| (mailbox.sender.clone(), Arc::clone(&mailbox.bytes)));
+        if let Some((sender, bytes)) = target {
+            let charge = Charge::forced(command.queued_bytes(), &bytes, &self.shared.service_bytes);
+            let command = Command {
+                charge: Some(charge),
+                ..command
+            };
             sender.send(command).await.ok();
         }
     }
@@ -150,6 +195,15 @@ impl<A: ChunkAllocator> Registry<A> {
             return Err(refused(Refusal::Absent, command));
         };
         let creator = creator_key(real, outbound);
+        let bytes = Arc::<QueueBytes>::default();
+        let Some(charge) = Charge::try_new(
+            command.queued_bytes(),
+            &bytes,
+            &self.shared.service_bytes,
+            self.shared.budgets,
+        ) else {
+            return Err(refused(Refusal::Full, command));
+        };
         let max_rooms = self.shared.limits.max_rooms.get();
         let quota = (max_rooms / ROOMS_PER_CREATOR_DIVISOR).max(1);
         let Some(slot) = Rooms::acquire(&self.shared.rooms, creator, max_rooms, quota) else {
@@ -160,7 +214,11 @@ impl<A: ChunkAllocator> Registry<A> {
             domain: Arc::clone(&self.shared.domain),
             room_jid: format!("{room}@{}", self.shared.domain).into(),
             mailbox,
-            room: Room::new(fan_out.lanes(), Arc::clone(&self.shared.numbers)),
+            room: Room::new(
+                fan_out.lanes(),
+                Arc::clone(&self.shared.numbers),
+                Arc::clone(&self.shared.visitors),
+            ),
             fan_out,
             limits: self.shared.limits,
             render: Arc::clone(&self.shared.render),
@@ -174,12 +232,16 @@ impl<A: ChunkAllocator> Registry<A> {
         if outbound.detach(Box::pin(actor::run(actor))).is_err() {
             return Err(refused(Refusal::Unavailable, command));
         }
+        let command = Command {
+            charge: Some(charge),
+            ..command
+        };
         match sender.try_send(command) {
             Ok(()) => {
-                shard.insert(room.into(), sender);
+                shard.insert(room.into(), Mailbox { sender, bytes });
                 Ok(())
             }
-            Err(error) => Err(refused(Refusal::Full, error.into_inner())),
+            Err(error) => Err(refused(Refusal::Full, uncharged(error.into_inner()))),
         }
     }
 
@@ -194,7 +256,22 @@ impl<A: ChunkAllocator> Registry<A> {
 
     #[cfg(test)]
     pub(in crate::muc) fn queued(&self, room: &str) -> Option<usize> {
-        self.shared.shard(room).get(room).map(Sender::len)
+        self.shared.shard(room).get(room).map(|m| m.sender.len())
+    }
+
+    #[cfg(test)]
+    pub(in crate::muc) fn queued_bytes(&self, room: &str) -> Option<usize> {
+        self.shared.shard(room).get(room).map(|m| m.bytes.get())
+    }
+
+    #[cfg(test)]
+    pub(in crate::muc) fn visits_held(&self, account: &str, domain: &str) -> (usize, usize) {
+        self.shared.visitors.held(account, domain)
+    }
+
+    #[cfg(test)]
+    pub(in crate::muc) fn service_queued_bytes(&self) -> usize {
+        self.shared.service_bytes.get()
     }
 
     #[cfg(test)]
@@ -205,6 +282,14 @@ impl<A: ChunkAllocator> Registry<A> {
     #[cfg(test)]
     pub(in crate::muc) fn is_unlocked(&self, room: &str) -> bool {
         self.shared.slot(room).try_lock().is_some()
+    }
+}
+
+/// Releases the charge of a command that did not enter a mailbox.
+fn uncharged<A: ChunkAllocator>(command: Command<A>) -> Command<A> {
+    Command {
+        charge: None,
+        ..command
     }
 }
 

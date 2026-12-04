@@ -14,17 +14,17 @@ use crate::delivery::HandlerError;
 use crate::service::{Undeliverable, UndeliverableReport};
 
 const MUC: &str = "http://jabber.org/protocol/muc";
-const OWNER: &str = "http://jabber.org/protocol/muc#owner";
+pub(super) const OWNER: &str = "http://jabber.org/protocol/muc#owner";
 const INFO: &str = "http://jabber.org/protocol/disco#info";
-const CLIENT: &str = "jabber:client";
-const ROOM: &str = "room@conference.localhost";
+pub(super) const CLIENT: &str = "jabber:client";
+pub(super) const ROOM: &str = "room@conference.localhost";
 const FIRSTWITCH: &str = "room@conference.localhost/firstwitch";
-const THIRDWITCH: &str = "room@conference.localhost/thirdwitch";
-const ALICE: &str = "alice@localhost/desk";
-const BOB: &str = "bob@localhost/phone";
+pub(super) const THIRDWITCH: &str = "room@conference.localhost/thirdwitch";
+pub(super) const ALICE: &str = "alice@localhost/desk";
+pub(super) const BOB: &str = "bob@localhost/phone";
 const BODY: &str = "Harpier cries: 'tis time, 'tis time.";
 
-fn presence(
+pub(super) fn presence(
     from: &str,
     to: &str,
     id: &str,
@@ -34,11 +34,11 @@ fn presence(
     stanza(StanzaType::Presence(kind), from, to, Some(id), children)
 }
 
-fn join(from: &str, to: &str) -> RoutedStanza<G> {
+pub(super) fn join(from: &str, to: &str) -> RoutedStanza<G> {
     presence(from, to, "join1", PresenceType::Available, &[el("x", MUC)])
 }
 
-fn iq(kind: IqType, from: &str, to: &str, child: El) -> RoutedStanza<G> {
+pub(super) fn iq(kind: IqType, from: &str, to: &str, child: El) -> RoutedStanza<G> {
     stanza(StanzaType::Iq(kind), from, to, Some("iq1"), &[child])
 }
 
@@ -68,7 +68,7 @@ fn harness() -> Harness {
     Harness::new(2, 10_000, None)
 }
 
-fn open_room(h: &Harness) {
+pub(super) fn open_room(h: &Harness) {
     h.send(0, join(ALICE, FIRSTWITCH)).unwrap();
     h.send(0, unlock_request(ALICE)).unwrap();
     h.delivered();
@@ -104,7 +104,12 @@ fn refusal(h: &Harness, result: Result<(), HandlerError>, to: &str) -> (String, 
     error_of(&delivered[0].xml)
 }
 
-fn assert_refused(h: &Harness, result: Result<(), HandlerError>, to: &str, expected: (&str, &str)) {
+pub(super) fn assert_refused(
+    h: &Harness,
+    result: Result<(), HandlerError>,
+    to: &str,
+    expected: (&str, &str),
+) {
     let (error_type, condition) = refusal(h, result, to);
     assert_eq!((error_type.as_str(), condition.as_str()), expected);
 }
@@ -426,7 +431,7 @@ fn join_order_is_occupants_self_subject_then_live() {
     assert_eq!(to_alice, ["join", "live"]);
 }
 
-fn visit_of(delivered: &[Out], real: &str) -> u64 {
+pub(super) fn visit_of(delivered: &[Out], real: &str) -> u64 {
     delivered
         .iter()
         .find(|out| out.to == real)
@@ -451,7 +456,7 @@ fn with_report<T>(
     })
 }
 
-fn report(h: &Harness, real: &str, visit: u64, cause: Undeliverable) {
+pub(super) fn report(h: &Harness, real: &str, visit: u64, cause: Undeliverable) {
     with_report(real, visit, cause, |report| h.report(0, report));
 }
 
@@ -650,7 +655,7 @@ fn leave_language_reaches_the_other_occupants() {
     }
 }
 
-const HEATH: &str = "heath@remote.example/laptop";
+pub(super) const HEATH: &str = "heath@remote.example/laptop";
 const SMALL_LIMIT: &str = "max_message_bytes = 1024";
 
 fn written_extent(stanza: &RoutedStanza<G>) -> (usize, usize) {

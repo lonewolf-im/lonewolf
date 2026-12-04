@@ -2448,3 +2448,204 @@ fn large_room_join_delivers_every_occupant() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn oversized_groupchat_is_refused_with_policy_violation() -> TestResult {
+    let suite = C2sSuite::with_hosts(
+        "[hosts.localhost]\nextensions=['disco', 'muc']\n[hosts.localhost.muc]\nmax_message_bytes=1024",
+    )?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        THIRDWITCH,
+        &[presence(
+            FIRSTWITCH,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    let oversized = "x".repeat(2000);
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='big'><body>{oversized}</body></message>"
+    ))?;
+    expect_refusal(
+        &mut alice,
+        &format!(
+            "<message xmlns='{CLIENT}' type='error' id='big' from='{ROOM}' to='{ALICE}'>{}</message>",
+            stanza_error("modify", "policy-violation")
+        ),
+    )?;
+
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='small'><body>{BODY}</body></message>"
+    ))?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "small"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "small"))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
+    const DROPPED: &str = "lonewolf_router_service_best_effort_dropped_total{reason=\"buffer\"}";
+    const CHECK_EVERY: usize = 16;
+    const LIMIT: usize = 16_384;
+    const DAVE: &str = "dave@localhost/laptop";
+    const FOURTHWITCH: &str = "room@conference.localhost/fourthwitch";
+    let suite = C2sSuite::with_extensions_limits_and_setup(
+        "'disco', 'muc'",
+        "incoming_stanzas_per_connection = { per_second = 1_000_000, burst = 1_000_000 }\nincoming_xml_per_connection = { bytes_per_second = 1_073_741_824, burst_bytes = 1_073_741_824 }",
+        |_| Ok(()),
+    )?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    let mut dave = user(&suite, "dave", "laptop")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let owner = presence(FIRSTWITCH, BOB, &item("owner", "moderator", None), &[]);
+    enter_as_participant(&mut bob, BOB, THIRDWITCH, &[owner])?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    enter_as_participant(
+        &mut carol,
+        CAROL,
+        SECONDWITCH,
+        &[
+            presence(FIRSTWITCH, CAROL, &item("owner", "moderator", None), &[]),
+            presence(THIRDWITCH, CAROL, &item("none", "participant", None), &[]),
+        ],
+    )?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        SECONDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+
+    let padding = "x".repeat(4096);
+    let reflected = |index: usize, to: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='flood{index}' from='{FIRSTWITCH}' to='{to}'><body>{padding}</body></message>"
+        )
+    };
+    let mut sent = 0;
+    while sent < LIMIT && (sent % CHECK_EVERY != 0 || suite.metric_value(DROPPED)? == 0) {
+        alice.send(&format!(
+            "<message type='groupchat' to='{ROOM}' id='flood{sent}'><body>{padding}</body></message>"
+        ))?;
+        alice.expect_xml(&reflected(sent, ALICE))?;
+        bob.expect_xml(&reflected(sent, BOB))?;
+        sent += 1;
+    }
+    assert!(
+        suite.metric_value(DROPPED)? > 0,
+        "{sent} messages never made the slow occupant drop any"
+    );
+
+    // Presence is required, so the lane delivers it behind every message the slow occupant kept.
+    join(&mut dave, FOURTHWITCH)?;
+    let mut present = (0..3)
+        .map(|_| dave.receive())
+        .collect::<TestResult<Vec<_>>>()?;
+    present.sort_by(|left, right| left.attribute("from").cmp(&right.attribute("from")));
+    for (stanza, (from, role)) in present.iter().zip([
+        (FIRSTWITCH, item("owner", "moderator", None)),
+        (SECONDWITCH, item("none", "participant", None)),
+        (THIRDWITCH, item("none", "participant", None)),
+    ]) {
+        stanza.assert_xml(&presence(from, DAVE, &role, &[]))?;
+    }
+    dave.expect_xml(&presence(
+        FOURTHWITCH,
+        DAVE,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    dave.expect_xml(&subject(ROOM, DAVE))?;
+    alice.expect_xml(&presence(
+        FOURTHWITCH,
+        ALICE,
+        &item("none", "participant", Some(DAVE)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        FOURTHWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+
+    let joined = presence(FOURTHWITCH, CAROL, &item("none", "participant", None), &[]);
+    let mut next = 0;
+    let mut kept = 0;
+    loop {
+        let stanza = carol.receive()?;
+        if stanza.name == "presence" {
+            stanza.assert_xml(&joined)?;
+            break;
+        }
+        let index: usize = stanza
+            .attribute("id")
+            .and_then(|id| id.strip_prefix("flood"))
+            .ok_or("carol received a stanza that is not a flood message")?
+            .parse()?;
+        assert!(index >= next, "flood{index} arrived out of order");
+        stanza.assert_xml(&reflected(index, CAROL))?;
+        next = index + 1;
+        kept += 1;
+    }
+    assert!(kept > 0, "the slow occupant received no message at all");
+    assert!(
+        kept < sent,
+        "the slow occupant received all {sent} messages"
+    );
+
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='later'><body>{BODY}</body></message>"
+    ))?;
+    for (client, to) in [
+        (&mut alice, ALICE),
+        (&mut bob, BOB),
+        (&mut carol, CAROL),
+        (&mut dave, DAVE),
+    ] {
+        client.expect_xml(&groupchat(FIRSTWITCH, to, "later"))?;
+    }
+
+    depart(
+        &mut carol,
+        SECONDWITCH,
+        &mut [&mut alice, &mut bob, &mut dave],
+    )?;
+    depart(&mut dave, FOURTHWITCH, &mut [&mut alice, &mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    dave.close()?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}

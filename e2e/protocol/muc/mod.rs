@@ -2502,6 +2502,7 @@ fn oversized_groupchat_is_refused_with_policy_violation() -> TestResult {
 #[test]
 fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
     const DROPPED: &str = "lonewolf_router_service_best_effort_dropped_total{reason=\"buffer\"}";
+    const OVERFLOWED: &str = "lonewolf_router_service_undeliverable_total{cause=\"overflow\"}";
     const CHECK_EVERY: usize = 16;
     const LIMIT: usize = 16_384;
     const DAVE: &str = "dave@localhost/laptop";
@@ -2553,7 +2554,10 @@ fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
         )
     };
     let mut sent = 0;
-    while sent < LIMIT && (sent % CHECK_EVERY != 0 || suite.metric_value(DROPPED)? == 0) {
+    while sent < LIMIT
+        && (sent % CHECK_EVERY != 0
+            || (suite.metric_value(DROPPED)? == 0 && suite.metric_value(OVERFLOWED)? == 0))
+    {
         alice.send(&format!(
             "<message type='groupchat' to='{ROOM}' id='flood{sent}'><body>{padding}</body></message>"
         ))?;
@@ -2561,6 +2565,11 @@ fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
         bob.expect_xml(&reflected(sent, BOB))?;
         sent += 1;
     }
+    assert_eq!(
+        suite.metric_value(OVERFLOWED)?,
+        0,
+        "the slow occupant's parked entry was given up after {sent} messages"
+    );
     assert!(
         suite.metric_value(DROPPED)? > 0,
         "{sent} messages never made the slow occupant drop any"
@@ -2599,6 +2608,11 @@ fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
         &[],
     ))?;
 
+    assert_eq!(
+        suite.metric_value(OVERFLOWED)?,
+        0,
+        "the slow occupant's parked entry was given up before it started reading"
+    );
     let joined = presence(FOURTHWITCH, CAROL, &item("none", "participant", None), &[]);
     let mut next = 0;
     let mut kept = 0;

@@ -35,7 +35,7 @@ use options::MucOptions;
 use render::{Refusal as ErrorSpec, Renderer, error_stanza};
 use room::{
     Command, CommandKind, InfoTarget, MAX_REQUEST_ID_BYTES, Output, QueueBudgets, Refusal, Refused,
-    Registry, Render, Request, RequestKind,
+    Registry, Render, Request, RequestKind, domain_of,
 };
 
 pub const NAME: &str = "muc";
@@ -431,10 +431,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             let mut build = outbound.arena().map_err(internal)?;
             let mut scratch = outbound.arena().map_err(internal)?;
             let retained = presence::retain(view, &mut build, &mut scratch).await?;
-            let remote = view
-                .from()
-                .map_err(internal)?
-                .is_none_or(|from| !outbound.is_local_host(from.domainpart()));
+            let remote = !outbound.is_local_host(domain_of(&real));
             CommandKind::Join {
                 real,
                 nick,

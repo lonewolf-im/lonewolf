@@ -396,7 +396,7 @@ impl Rig {
             .room
             .visits
             .iter()
-            .map(|(real, visit)| (real.clone(), visit.clone()))
+            .map(|(real, visit)| (real.clone(), VisitRow::of(visit)))
             .collect();
         visits.sort_by_key(|(real, _)| real.clone());
         Snapshot {
@@ -411,10 +411,29 @@ impl Rig {
 }
 
 #[derive(Debug, PartialEq)]
+struct VisitRow {
+    number: u64,
+    nick: Arc<str>,
+    role: Role,
+    lane: LaneId,
+}
+
+impl VisitRow {
+    fn of(visit: &super::Visit) -> Self {
+        Self {
+            number: visit.number,
+            nick: Arc::clone(&visit.nick),
+            role: visit.role,
+            lane: visit.lane,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
 struct Snapshot {
     phase: Phase,
     affiliations: Vec<(Box<str>, Affiliation)>,
-    visits: Vec<(Box<str>, super::Visit)>,
+    visits: Vec<(Box<str>, VisitRow)>,
     members: Vec<super::Member>,
     targets: Vec<Vec<Target>>,
     issued: u64,
@@ -453,11 +472,6 @@ fn assert_invariants(room: &Room) {
         assert_eq!(listed, 1, "visit {real} must be one target on its lane");
     }
     assert_eq!(room.members.len(), room.visits.len());
-    let mut held: Vec<_> = room.holds.keys().collect();
-    let mut visiting: Vec<_> = room.visits.keys().collect();
-    held.sort();
-    visiting.sort();
-    assert_eq!(held, visiting, "every visit holds exactly one visitor slot");
     let targets: usize = room.targets.iter().map(|list| list.len()).sum();
     assert_eq!(targets, room.visits.len());
 }
@@ -2003,6 +2017,32 @@ fn a_closed_mailbox_releases_a_delivered_command() {
 }
 
 #[test]
+fn a_cancelled_deliver_returns_its_charge() {
+    let world = World::new(64, 8);
+    fill_mailbox(&world);
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..RELIABLE_HEADROOM {
+        let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(0, leave(BOB))));
+        assert!(deliver.as_mut().poll(&mut context).is_ready());
+    }
+    let (room, service) = (
+        world.registry.queued_bytes(ROOM).unwrap(),
+        world.registry.service_queued_bytes(),
+    );
+
+    let command = world.command(0, leave(ALICE));
+    let cost = command.queued_bytes();
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, command));
+    assert!(deliver.as_mut().poll(&mut context).is_pending());
+    assert_eq!(world.registry.queued_bytes(ROOM), Some(room + cost));
+    assert_eq!(world.registry.service_queued_bytes(), service + cost);
+
+    drop(deliver);
+    assert_eq!(world.registry.queued_bytes(ROOM), Some(room));
+    assert_eq!(world.registry.service_queued_bytes(), service);
+}
+
+#[test]
 fn a_dead_actor_releases_what_its_mailbox_still_holds() {
     let world = World::new(8, 8);
     world.send(0, join(ALICE, "alice")).unwrap();
@@ -2230,19 +2270,19 @@ fn a_killed_actor_returns_its_visit_cap_slots() {
 #[test]
 fn visitor_holds_are_all_or_nothing_and_leave_no_entry_at_zero() {
     let visitors = Arc::new(Visitors::new(2, 1));
-    let witch = visitors.acquire(WITCH, true).unwrap();
-    assert!(visitors.acquire(HAG, true).is_none());
+    let witch = visitors.acquire(&Arc::from(WITCH), true).unwrap();
+    assert!(visitors.acquire(&Arc::from(HAG), true).is_none());
     assert_eq!(
         visitors.held("hag@remote.example", "remote.example"),
         (0, 1)
     );
 
     let second = visitors
-        .acquire("witch@remote.example/second", false)
+        .acquire(&Arc::from("witch@remote.example/second"), false)
         .unwrap();
     assert!(
         visitors
-            .acquire("witch@remote.example/third", false)
+            .acquire(&Arc::from("witch@remote.example/third"), false)
             .is_none()
     );
     assert_eq!(
@@ -2258,7 +2298,9 @@ fn visitor_holds_are_all_or_nothing_and_leave_no_entry_at_zero() {
 #[test]
 fn a_server_jid_counts_once_toward_its_domain() {
     let visitors = Arc::new(Visitors::new(4, 4));
-    let hold = visitors.acquire("remote.example/relay", true).unwrap();
+    let hold = visitors
+        .acquire(&Arc::from("remote.example/relay"), true)
+        .unwrap();
     assert_eq!(visitors.held("remote.example", "remote.example"), (1, 1));
     drop(hold);
     assert!(visitors.is_empty());

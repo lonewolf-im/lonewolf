@@ -15,6 +15,7 @@ use super::budget::{Charge, QueueBudgets, QueueBytes};
 use super::visitors::{MAX_VISITS_PER_ACCOUNT, VISITS_PER_DOMAIN_DIVISOR, Visitors};
 use super::{
     Command, CommandKind, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Room, VisitNumbers, bare_jid,
+    domain_of,
 };
 use crate::muc::Limits;
 use crate::service::ServiceOutbound;
@@ -328,10 +329,9 @@ impl Rooms {
 /// Keys a creating join by the sender's bare JID for a local host, and by its domain otherwise,
 /// so one remote server cannot hold a service's rooms through throwaway accounts.
 fn creator_key<A: ChunkAllocator>(real: &str, outbound: &dyn ServiceOutbound<A>) -> Box<str> {
-    let bare = bare_jid(real);
-    let domain = bare.split_once('@').map_or(bare, |(_, domain)| domain);
+    let domain = domain_of(real);
     if outbound.is_local_host(domain) {
-        bare.into()
+        bare_jid(real).into()
     } else {
         domain.into()
     }

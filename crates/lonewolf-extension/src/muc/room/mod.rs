@@ -65,12 +65,14 @@ impl VisitNumbers {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
 struct Visit {
     number: u64,
     nick: Arc<str>,
+    #[cfg_attr(not(test), expect(dead_code, reason = "Only tests read it."))]
     role: Role,
     lane: LaneId,
+    /// Releases the visitor slot, so every path that removes a visit returns it.
+    _hold: VisitorHold,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -102,7 +104,6 @@ pub(super) struct Room {
     targets: Targets,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
-    holds: HashMap<Box<str>, VisitorHold>,
     scratch: Vec<(LaneId, u32)>,
 }
 
@@ -449,6 +450,12 @@ fn bare_jid(full: &str) -> &str {
     full.split_once('/').map_or(full, |(bare, _)| bare)
 }
 
+/// The domain of a full or bare JID.
+pub(super) fn domain_of(full: &str) -> &str {
+    let bare = bare_jid(full);
+    bare.split_once('@').map_or(bare, |(_, domain)| domain)
+}
+
 pub(super) fn weight(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -469,7 +476,6 @@ impl Room {
             targets: (0..lanes).map(|_| Arc::default()).collect(),
             numbers,
             visitors,
-            holds: HashMap::new(),
             scratch: Vec::new(),
         }
     }
@@ -671,10 +677,10 @@ impl Room {
                 nick: Arc::clone(&nick),
                 role,
                 lane,
+                _hold: hold,
             },
         );
         self.nicks.insert(Arc::clone(&nick), (&*real).into());
-        self.holds.insert((&*real).into(), hold);
         let member = Member {
             nick,
             real: Arc::clone(&real),
@@ -699,7 +705,6 @@ impl Room {
 
     fn remove_visit(&mut self, real: &str) -> Option<Occupant> {
         let visit = self.visits.remove(real)?;
-        self.holds.remove(real);
         self.nicks.remove(&*visit.nick);
         let members = Arc::make_mut(&mut self.members);
         let position = members.iter().position(|member| &*member.real == real)?;
@@ -824,7 +829,6 @@ impl Room {
         let empty = self.targets.iter().map(|_| Arc::default()).collect();
         let targets = std::mem::replace(&mut self.targets, empty);
         self.visits.clear();
-        self.holds.clear();
         self.nicks.clear();
         self.reset();
         let outcome = ctx.changed(Change::Cancelled, Reply::Done);

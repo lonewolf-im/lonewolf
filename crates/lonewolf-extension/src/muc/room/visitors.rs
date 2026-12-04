@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use parking_lot::Mutex as PlMutex;
 
-use super::bare_jid;
+use super::{bare_jid, domain_of};
 
 pub(in crate::muc) const MAX_VISITS_PER_ACCOUNT: usize = 1_024;
 pub(in crate::muc) const VISITS_PER_DOMAIN_DIVISOR: usize = 16;
@@ -34,11 +34,9 @@ impl Visitors {
     }
 
     /// Takes one visit from the account and, for a remote sender, from its domain, or from neither.
-    pub(super) fn acquire(self: &Arc<Self>, real: &str, remote: bool) -> Option<VisitorHold> {
+    pub(super) fn acquire(self: &Arc<Self>, real: &Arc<str>, remote: bool) -> Option<VisitorHold> {
         let account = bare_jid(real);
-        let domain = account
-            .split_once('@')
-            .map_or(account, |(_, domain)| domain);
+        let domain = domain_of(real);
         let mut counts = self.counts.lock();
         let held = counts.accounts.get(account).copied().unwrap_or(0);
         let domain_held = counts.domains.get(domain).copied().unwrap_or(0);
@@ -51,8 +49,8 @@ impl Visitors {
         }
         Some(VisitorHold {
             visitors: Arc::clone(self),
-            account: account.into(),
-            domain: remote.then(|| domain.into()),
+            real: Arc::clone(real),
+            remote,
         })
     }
 
@@ -73,18 +71,19 @@ impl Visitors {
 }
 
 /// One visit counted against its account and, for a remote sender, its domain.
+/// It shares the sender's full JID and derives both keys when it is released.
 pub(super) struct VisitorHold {
     visitors: Arc<Visitors>,
-    account: Box<str>,
-    domain: Option<Box<str>>,
+    real: Arc<str>,
+    remote: bool,
 }
 
 impl Drop for VisitorHold {
     fn drop(&mut self) {
         let mut counts = self.visitors.counts.lock();
-        decrement(&mut counts.accounts, &self.account);
-        if let Some(domain) = &self.domain {
-            decrement(&mut counts.domains, domain);
+        decrement(&mut counts.accounts, bare_jid(&self.real));
+        if self.remote {
+            decrement(&mut counts.domains, domain_of(&self.real));
         }
     }
 }

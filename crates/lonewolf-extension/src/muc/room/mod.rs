@@ -68,8 +68,6 @@ impl VisitNumbers {
 struct Visit {
     number: u64,
     nick: Arc<str>,
-    #[cfg_attr(not(test), expect(dead_code, reason = "Only tests read it."))]
-    role: Role,
     lane: LaneId,
     /// Releases the visitor slot, so every path that removes a visit returns it.
     _hold: VisitorHold,
@@ -450,7 +448,6 @@ fn bare_jid(full: &str) -> &str {
     full.split_once('/').map_or(full, |(bare, _)| bare)
 }
 
-/// The domain of a full or bare JID.
 pub(super) fn domain_of(full: &str) -> &str {
     let bare = bare_jid(full);
     bare.split_once('@').map_or(bare, |(_, domain)| domain)
@@ -675,7 +672,6 @@ impl Room {
             Visit {
                 number,
                 nick: Arc::clone(&nick),
-                role,
                 lane,
                 _hold: hold,
             },

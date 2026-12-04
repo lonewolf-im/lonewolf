@@ -414,7 +414,6 @@ impl Rig {
 struct VisitRow {
     number: u64,
     nick: Arc<str>,
-    role: Role,
     lane: LaneId,
 }
 
@@ -423,7 +422,6 @@ impl VisitRow {
         Self {
             number: visit.number,
             nick: Arc::clone(&visit.nick),
-            role: visit.role,
             lane: visit.lane,
         }
     }
@@ -1057,7 +1055,8 @@ fn owner_affiliation_survives_a_visit_and_role_does_not() {
     assert!(joiner.visit > first_visit, "the rejoin is a new visit");
     assert_eq!(joiner.member.affiliation, Some(Affiliation::Owner));
     assert_eq!(joiner.member.role, Role::Moderator);
-    assert_eq!(rig.room.visits[ALICE].role, Role::Moderator);
+    let member = rig.room.members.iter().find(|m| &*m.real == ALICE).unwrap();
+    assert_eq!(member.role, Role::Moderator);
     assert!(!rig.room.affiliations.contains_key("bob@localhost"));
 }
 

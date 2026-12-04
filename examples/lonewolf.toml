@@ -95,7 +95,7 @@
 # Each account, or each remote domain, may create at most a sixteenth of this number, and at least one.
 # max_rooms = 1_024
 # Limit how many people one room holds at once. Use a positive integer.
-# The users of one remote domain may hold at most a sixteenth of max_rooms times this number of places across all rooms, and one account at most 1,024.
+# The users of one remote domain may hold at most a sixteenth of max_rooms times this number of places across all rooms, and at least one. One account may hold at most 1,024.
 # max_occupants_per_room = 256
 # Limit the size of one room message in bytes. The room refuses larger messages. Use a value from 1_024 to 65_536.
 # max_message_bytes = 8_192

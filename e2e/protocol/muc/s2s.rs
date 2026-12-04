@@ -11,8 +11,8 @@ use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{PASSWORD, TestResult};
 
 use super::{
-    BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, STANZAS, assert_service_info, groupchat,
-    item, presence, subject, unavailable,
+    BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, STANZAS, assert_refusal,
+    assert_service_info, groupchat, item, presence, subject, unavailable,
 };
 
 const SERVICE: &str = "conference.a.test";
@@ -574,6 +574,91 @@ fn room_discovery_from_a_remote_domain_or_bare_jid_is_answered() -> TestResult {
     peer.close()?;
     replies.close()?;
     alice.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn oversized_remote_groupchat_is_refused() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='create1'>{INSTANT}</iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='create1' from='{room}' to='{ALICE}'/>"
+    ))?;
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    let oversized = "x".repeat(9000);
+    bob.send(&format!(
+        "<message type='groupchat' to='{room}' id='big'><body>{oversized}</body></message>"
+    ))?;
+    assert_refusal(
+        bob.receive()?,
+        &remote(format!(
+            "<message xmlns='{CLIENT}' type='error' id='big' from='{room}' to='{BOB}'><error type='modify'><policy-violation xmlns='{STANZAS}'/></error></message>"
+        )),
+    )?;
+
+    bob.send(&format!(
+        "<message type='groupchat' to='{room}' id='small'><body>{BODY}</body></message>"
+    ))?;
+    bob.expect_xml(&remote(groupchat(thirdwitch, BOB, "small")))?;
+    alice.expect_xml(&remote(groupchat(thirdwitch, ALICE, "small")))?;
+
+    bob.send(&format!("<presence type='unavailable' to='{thirdwitch}'/>"))?;
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &item("none", "none", None),
+        &[110],
+    )))?;
+    alice.expect_xml(&unavailable(
+        thirdwitch,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+
+    alice.close()?;
+    bob.close()?;
     pair.stop()?;
     Ok(())
 }

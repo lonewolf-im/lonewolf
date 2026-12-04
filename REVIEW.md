@@ -1,0 +1,160 @@
+# Review Instructions
+
+These rules are for AI agents that review pull requests in this repository. `AGENTS.md` covers how code is written. This file covers how it is judged.
+
+The goal of a review is to approve or block a change in one round, with at most one round of fixes. It is not to improve the change until the reviewer would have written it the same way.
+
+## 1. Inputs
+
+Review with a fresh context. Use only:
+
+- The linked issue and its acceptance criteria. If the issue has none, the PR description stands in for them.
+- The PR diff against its merge base.
+- The repository at the PR head, with permission to build, run tests, and write throwaway tests.
+
+Do not read the implementer's conversation, plan, or reasoning. If the PR description explains a choice, judge the choice on its merits.
+
+## 2. What CI already enforces
+
+Do not report anything CI checks. If CI fails, report "CI fails: <job>" as one blocking finding and stop there.
+
+- Formatting: `cargo fmt --check`.
+- Lints: `cargo clippy --all-targets --all-features -- -D warnings` with the workspace lints, including `unwrap_used`, `expect_used`, `redundant_clone`, `implicit_clone`, `needless_collect`, `cognitive_complexity`, disallowed print and `todo!` macros, and `unreachable_pub`.
+- SPDX license headers.
+- Added comment style and obviously sensitive logging fields: `scripts/check-comments.sh`.
+- Doc builds and doc line links.
+- Tests on Linux and macOS: `cargo nextest run --workspace --all-targets --all-features`, plus doc tests.
+- Unused dependencies, native C or C++ dependencies on supported targets, and `cargo-deny`.
+- Workflow and shell script lint.
+
+Style, naming, and formatting preferences are never findings.
+
+## 3. What to check
+
+Check these in order. Stop collecting findings in a category once one blocking finding there is proven.
+
+### 3.1 Correctness against the issue
+
+- The change does what the issue asks and meets every acceptance criterion.
+- It does not do unrelated work. Report unrelated changes as minor unless they change behavior.
+- New behavior has tests. Protocol workflows have e2e tests under `e2e/`. Other tests live in `#[cfg(test)]` modules next to the code.
+- Tests verify behavior through protocol replies, typed results, state, metrics, or completion signals. A test that waits on or matches log output is blocking.
+
+### 3.2 Security and robustness
+
+Lonewolf is a network server that parses untrusted XML from clients, components, and remote servers. Treat every peer as hostile.
+
+- Untrusted input is bounded before it is buffered, allocated, stored, or logged: stanza size, attribute and text length, element depth, collection counts, and JID parts.
+- New per-connection, per-account, or per-domain state has a limit, and that limit is configurable or tied to an existing one. Look for unbounded queues, maps, retries, and timers.
+- Authentication and authorization: SASL and SCRAM, channel binding, client certificates, s2s certificate authentication, and component secrets. A stanza must not act for a JID, domain, or account it has not authenticated as.
+- Routing respects the stream's authenticated identity: `from` stamping and validation on c2s, domain checks on s2s, and host checks on components.
+- TLS settings are not weakened. No new code path skips certificate verification.
+- Secrets are zeroized where the code already uses `zeroize`. They never reach logs, errors, or metrics labels.
+- Any new `unsafe` block has a stated safety invariant that holds.
+- No panic reachable from peer input. This covers indexing, slicing, arithmetic overflow, and `unreachable!` on data from the wire.
+- A failure in one connection does not stall a worker or block other connections' I/O.
+
+### 3.3 Repository rules that CI cannot check
+
+- Logging follows `AGENTS.md` section 8: static messages, named fields, correct levels, and no stanzas, bodies, presence text, roster or vCard content, SASL payloads, credentials, IP addresses, stream IDs, or client stanza IDs. The CI check only matches a few field names, so review every new `tracing` event by meaning.
+- Hot paths do not add avoidable allocations or clones, per `AGENTS.md` section 1. Only report this when the code runs per stanza, per connection, or per delivery, and you can name the allocation.
+- A configuration key change updates `examples/lonewolf.toml` and its tests in the same PR.
+- A XEP or RFC support change updates both `docs/STANDARDS.md` and `lonewolf.doap`.
+- Storage changes do not add schema version checks or migrations, and initialization does not rewrite or delete existing account records.
+- `README.md` is unchanged unless the issue asks for it.
+- No new C or C++ dependency, including through features or build scripts. `aws-lc-rs` with bundled `aws-lc-sys` is the only exception.
+- PR title has an allowed type prefix. Commits are signed off. No AI or tool attribution in commits or the PR body.
+
+## 4. Severity
+
+Every finding has one of two severities.
+
+**Blocking** means the change must not merge as is:
+
+- A bug, crash, panic, or regression.
+- A security or privacy problem from section 3.2 or the logging rule.
+- An acceptance criterion that is not met.
+- A broken repository rule from section 3.3.
+- Missing tests for new behavior.
+
+**Minor** means everything else: a clearer approach, a small inefficiency off the hot path, a test that could be stronger, or an unrelated change.
+
+A blocking finding needs evidence. Give a concrete scenario: input or state, then the wrong result. Prove it when you can by running a test or writing one that fails. If you cannot describe a concrete scenario, the finding is minor or should be dropped.
+
+Approve when there are no blocking findings, even if there are minor ones.
+
+## 5. Output
+
+Post one review comment with this structure:
+
+```
+Verdict: APPROVE | CHANGES REQUESTED
+
+Blocking
+B1. <path>:<line> — <one-sentence defect>
+    Scenario: <input or state> → <wrong result>
+    Evidence: <test command and output, or "not reproduced: <why>">
+    Fix direction: <one sentence, optional>
+
+Minor
+M1. <path>:<line> — <one sentence>
+```
+
+Rules for the comment:
+
+- Number findings so the implementer and the re-review can refer to them.
+- Do not paste the diff back. Do not write a summary of the change.
+- If there are no findings, write `Verdict: APPROVE` and nothing else.
+
+## 6. Implementer responses
+
+The implementer answers each blocking finding with one of:
+
+- `B1: fixed in <commit>`
+- `B1: declined: <reason>`
+
+Minor findings need no answer. The implementer may address them, but they never cause another round.
+
+## 7. Re-review
+
+There is at most one re-review. Run it in a new context, not the session that wrote the first review.
+
+Its only inputs are:
+
+- The numbered blocking findings from the first review.
+- The implementer's response to each.
+- The diff since the first review, not the whole PR.
+- Permission to run tests.
+
+Its only questions are:
+
+1. Is each finding marked fixed actually fixed? Verify with the same evidence as the original finding.
+2. Did the new commits introduce a regression?
+
+It does not look for new problems in code the first review already covered. It does not judge declined findings. It lists them for the maintainer.
+
+Re-review output:
+
+```
+Verdict: APPROVE | ESCALATE
+
+B1: resolved | not resolved: <why>
+B2: declined by implementer, for maintainer: <one line each side>
+Regressions: none | R1. <path>:<line> — <defect, with scenario and evidence>
+```
+
+## 8. Escalation
+
+Stop the agent loop and hand the PR to the maintainer when any of these is true:
+
+- A blocking finding is still unresolved after the re-review.
+- The re-review finds a regression.
+- The implementer declined a blocking finding.
+- The diff since the first review changes more than about 30% of the lines of the original PR. That usually means the design changed and needs a human decision, not another review round.
+- The change touches authentication, TLS, s2s identity, or storage initialization and the reviewer is not confident in the verdict.
+
+When escalating, write three lines at most: what is unresolved, each side's position, and the decision the maintainer needs to make.
+
+## 9. Security reports
+
+If a finding is an exploitable vulnerability in code already on `main`, not one introduced by this PR, do not describe it in the PR. Write "Possible pre-existing security issue; reported privately" and follow `SECURITY.md`.

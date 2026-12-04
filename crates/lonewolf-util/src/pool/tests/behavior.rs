@@ -168,7 +168,8 @@ fn all_larger_buckets_are_tried_before_heap_fallback() -> TestResult {
     for bucket in before.buckets {
         for _ in 0..bucket.total_chunks {
             let chunk = pool.allocate(layout)?;
-            assert_eq!(chunk.capacity(), bucket.chunk_bytes);
+            assert_eq!(chunk.capacity(), 4096);
+            assert_eq!(chunk.layout().align(), 4096);
             unsafe { chunk.as_ptr().cast::<usize>().write(chunks.len()) };
             chunks.push(chunk);
         }
@@ -187,6 +188,45 @@ fn all_larger_buckets_are_tried_before_heap_fallback() -> TestResult {
 
     for (index, chunk) in chunks.into_iter().enumerate() {
         assert_eq!(unsafe { chunk.as_ptr().cast::<usize>().read() }, index);
+        unsafe { pool.deallocate(chunk) };
+    }
+    for bucket in pool.stats().buckets {
+        assert_eq!(bucket.available_chunks, bucket.total_chunks);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_chunk_from_a_larger_bucket_reports_the_fitting_capacity() -> TestResult {
+    let pool = PooledChunkAllocator::try_new(small_config())?;
+    let full = Layout::from_size_align(8192, 8)?;
+    let held = (0..pool.stats().buckets[1].total_chunks)
+        .map(|_| pool.allocate(full))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let chunk = pool.allocate(Layout::from_size_align(5000, 8)?)?;
+    assert_eq!(chunk.capacity(), 8192);
+    assert_eq!(chunk.layout().align(), 8192);
+    assert_eq!(chunk.as_ptr().addr() % 8192, 0);
+    let served = pool.stats();
+    assert_eq!(
+        served.buckets[2].available_chunks,
+        served.buckets[2].total_chunks - 1
+    );
+    assert_eq!(served.heap_allocation_count, 0);
+    unsafe {
+        chunk.as_ptr().write_bytes(0x5a, chunk.capacity());
+        assert_eq!(chunk.as_ptr().add(chunk.capacity() - 1).read(), 0x5a);
+        pool.deallocate(chunk);
+    }
+    let returned = pool.stats();
+    assert_eq!(
+        returned.buckets[2].available_chunks,
+        returned.buckets[2].total_chunks
+    );
+    assert_eq!(returned.buckets[1].available_chunks, 0);
+
+    for chunk in held {
         unsafe { pool.deallocate(chunk) };
     }
     for bucket in pool.stats().buckets {

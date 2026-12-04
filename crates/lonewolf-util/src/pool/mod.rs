@@ -188,8 +188,9 @@ impl PooledChunkAllocator {
 unsafe impl ChunkAllocator for PooledChunkAllocator {
     /// Tries compatible buckets by increasing size before using the global heap.
     ///
-    /// Pooled chunks are aligned to their full capacity. Heap fallback uses
-    /// the exact requested layout.
+    /// A pooled chunk has the size and alignment of the smallest compatible bucket,
+    /// whichever bucket holds it, so its capacity does not depend on which buckets are empty.
+    /// Heap fallback uses the exact requested layout.
     ///
     /// # Errors
     ///
@@ -199,24 +200,28 @@ unsafe impl ChunkAllocator for PooledChunkAllocator {
         if layout.size() == 0 {
             return Err(AllocationError::UnsupportedLayout);
         }
-        let bucket_bytes = self.config.total_bytes.get() / BUCKET_SIZES.len();
-        let preferred_shard = SHARD_HINT.with(|hint| *hint);
-        for (index, chunk_bytes) in BUCKET_SIZES.into_iter().enumerate() {
-            if chunk_bytes < layout.size() || chunk_bytes < layout.align() {
-                continue;
-            }
-            let chunk_layout = Layout::from_size_align(chunk_bytes, chunk_bytes)
+        let fitting = BUCKET_SIZES
+            .into_iter()
+            .enumerate()
+            .find(|&(_, chunk_bytes)| {
+                chunk_bytes >= layout.size() && chunk_bytes >= layout.align()
+            });
+        if let Some((first, fitting_bytes)) = fitting {
+            let chunk_layout = Layout::from_size_align(fitting_bytes, fitting_bytes)
                 .map_err(|_| AllocationError::UnsupportedLayout)?;
-            let bucket = &self.buckets[index];
-            if let Some(slot) = bucket.pop(preferred_shard) {
-                let offset = index * bucket_bytes + slot * chunk_bytes;
-                // Bucket boundaries and slot strides preserve the chunk's alignment.
-                return Ok(unsafe {
-                    Chunk::from_raw_parts(
-                        NonNull::new_unchecked(self.storage.as_ptr().add(offset)),
-                        chunk_layout,
-                    )
-                });
+            let bucket_bytes = self.config.total_bytes.get() / BUCKET_SIZES.len();
+            let preferred_shard = SHARD_HINT.with(|hint| *hint);
+            for (index, chunk_bytes) in BUCKET_SIZES.into_iter().enumerate().skip(first) {
+                if let Some(slot) = self.buckets[index].pop(preferred_shard) {
+                    let offset = index * bucket_bytes + slot * chunk_bytes;
+                    // Bucket boundaries and slot strides preserve the chunk's alignment.
+                    return Ok(unsafe {
+                        Chunk::from_raw_parts(
+                            NonNull::new_unchecked(self.storage.as_ptr().add(offset)),
+                            chunk_layout,
+                        )
+                    });
+                }
             }
         }
         let chunk = GlobalChunkAllocator.allocate(layout)?;

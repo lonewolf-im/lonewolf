@@ -27,7 +27,7 @@ jobs:
   stress:
     name: Flake checks (${{ matrix.os }}, ${{ matrix.threads }} threads)
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 135
+    timeout-minutes: 170
     strategy:
       fail-fast: false
       matrix:
@@ -57,7 +57,7 @@ jobs:
             date -u
             git rev-parse HEAD
             uname -a
-            printf 'runner=%s\nthreads=%s\ncargo_repetitions=3\n' "$RUNNER_IMAGE" "$TEST_THREADS"
+            printf 'runner=%s\nthreads=%s\n' "$RUNNER_IMAGE" "$TEST_THREADS"
             rustc --version --verbose
             cargo --version
             cargo nextest --version
@@ -70,10 +70,12 @@ jobs:
             --profile nightly --no-run 2>&1 | tee target/nextest/nightly/build.log
       - name: Stress tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        timeout-minutes: 45
+        # Nextest finishes the iteration in progress when the duration ends.
+        timeout-minutes: 60
         run: |
           if [[ "$TEST_THREADS" == 1 ]]; then
-            stress=(--stress-count 2)
+            # A serial iteration is slow, so a longer window lets a second one start.
+            stress=(--stress-duration 25m)
           else
             stress=(--stress-duration 15m)
           fi
@@ -85,10 +87,21 @@ jobs:
             2>&1 | tee target/nextest/nightly/nextest.log
       - name: Repeat shared-process tests
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
-        timeout-minutes: 60
+        # The margin over the budget absorbs a last iteration slower than the ones measured.
+        timeout-minutes: 80
+        env:
+          MAX_ITERATIONS: 3
+          BUDGET_MINUTES: 70
         run: |
           result=0
-          for iteration in 1 2 3; do
+          slowest=0
+          for ((iteration = 1; iteration <= MAX_ITERATIONS; iteration++)); do
+            if ((SECONDS + slowest > BUDGET_MINUTES * 60)); then
+              printf '::warning::Only %s of %s cargo iterations fit in %s minutes\n' \
+                "$((iteration - 1))" "$MAX_ITERATIONS" "$BUDGET_MINUTES"
+              break
+            fi
+            started=$SECONDS
             if cargo test --workspace --all-features --locked --no-fail-fast \
               -- --test-threads="$TEST_THREADS" \
               2>&1 | tee "target/nextest/nightly/cargo-${iteration}.log"; then
@@ -97,7 +110,11 @@ jobs:
               result=1
               printf '::error::Cargo iteration %s failed\n' "$iteration"
             fi
+            if ((SECONDS - started > slowest)); then
+              slowest=$((SECONDS - started))
+            fi
           done
+          printf 'cargo_repetitions=%s\n' "$((iteration - 1))" >> target/nextest/nightly/environment.log
           exit "$result"
       - name: Upload test evidence
         if: ${{ always() }}

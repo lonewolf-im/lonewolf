@@ -26,6 +26,14 @@ pub(super) struct Actor<A: ChunkAllocator> {
     pub(super) buffer: Vec<Sourced<A>>,
 }
 
+impl<A: ChunkAllocator> Drop for Actor<A> {
+    /// Releases what is still queued, because a closed mailbox keeps its commands until every sender is gone.
+    fn drop(&mut self) {
+        self.mailbox.close();
+        while self.mailbox.try_recv().is_ok() {}
+    }
+}
+
 /// Awaits the mailbox and, after a batch of commands, the runtime. Each command is applied and its
 /// sources are submitted without yielding in between.
 pub(super) async fn run<A: ChunkAllocator>(mut actor: Actor<A>) {

@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod actor;
+mod budget;
 mod registry;
 #[cfg(test)]
 mod tests;
+mod visitors;
 
+pub(super) use budget::{Charge, Payload, QueueBudgets};
 pub(super) use registry::{Refusal, Refused, Registry};
+use visitors::VisitorHold;
+pub(super) use visitors::Visitors;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -14,6 +19,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::RoutedStanza;
+
+use budget::COMMAND_BYTES;
 
 use super::Limits;
 use crate::service::{FanOut, LaneId, Reservation, StanzaSource};
@@ -58,12 +65,12 @@ impl VisitNumbers {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
 struct Visit {
     number: u64,
     nick: Arc<str>,
-    role: Role,
     lane: LaneId,
+    /// Releases the visitor slot, so every path that removes a visit returns it.
+    _hold: VisitorHold,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -94,6 +101,7 @@ pub(super) struct Room {
     members: Arc<Vec<Member>>,
     targets: Targets,
     numbers: Arc<VisitNumbers>,
+    visitors: Arc<Visitors>,
     scratch: Vec<(LaneId, u32)>,
 }
 
@@ -130,6 +138,8 @@ pub(super) struct Command<A: ChunkAllocator> {
     /// None only for an undeliverable report.
     pub(super) request: Option<Request>,
     pub(super) kind: CommandKind<A>,
+    /// Set by the registry once the command is queued.
+    pub(super) charge: Option<Charge>,
 }
 
 /// `real` is the sender's normalized full JID.
@@ -139,6 +149,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         real: Arc<str>,
         nick: Arc<str>,
         presence: Arc<str>,
+        /// The sender's domain is not a host this server serves.
+        remote: bool,
     },
     /// An available presence without the `muc` element.
     Presence {
@@ -180,6 +192,37 @@ pub(super) enum InfoTarget {
     Room,
     RoomItems,
     Occupant,
+}
+
+impl<A: ChunkAllocator> Command<A> {
+    /// The bytes this command keeps queued: a fixed cost, its strings and any stanza it holds.
+    pub(super) fn queued_bytes(&self) -> usize {
+        let request = self.request.as_ref().map_or(0, |request| {
+            len(request.id.as_deref())
+                + len(request.nick.as_deref())
+                + request.real.len()
+                + len(request.lang.as_deref())
+        });
+        let kind = match &self.kind {
+            CommandKind::Join {
+                real,
+                nick,
+                presence,
+                ..
+            } => real.len() + nick.len() + presence.len(),
+            CommandKind::Presence { real, nick } => real.len() + nick.len(),
+            CommandKind::Leave { real, status } => real.len() + len(status.as_deref()),
+            CommandKind::Groupchat { real, message } => real.len() + message.reserved_bytes(),
+            CommandKind::Owner { real, .. }
+            | CommandKind::Info { real, .. }
+            | CommandKind::Undeliverable { real, .. } => real.len(),
+        };
+        COMMAND_BYTES + request + kind
+    }
+}
+
+fn len(text: Option<&str>) -> usize {
+    text.map_or(0, str::len)
 }
 
 impl<A: ChunkAllocator> CommandKind<A> {
@@ -287,7 +330,7 @@ pub(super) enum Event<A: ChunkAllocator> {
     /// To every visit in `targets`, the sender included.
     Message {
         nick: Arc<str>,
-        message: RoutedStanza<A>,
+        message: Arc<Payload<A>>,
         targets: Targets,
     },
 }
@@ -405,6 +448,11 @@ fn bare_jid(full: &str) -> &str {
     full.split_once('/').map_or(full, |(bare, _)| bare)
 }
 
+pub(super) fn domain_of(full: &str) -> &str {
+    let bare = bare_jid(full);
+    bare.split_once('@').map_or(bare, |(_, domain)| domain)
+}
+
 pub(super) fn weight(count: usize) -> u32 {
     u32::try_from(count).unwrap_or(u32::MAX)
 }
@@ -414,7 +462,7 @@ pub(super) fn lane_at(index: usize) -> LaneId {
 }
 
 impl Room {
-    pub(super) fn new(lanes: usize, numbers: Arc<VisitNumbers>) -> Self {
+    pub(super) fn new(lanes: usize, numbers: Arc<VisitNumbers>, visitors: Arc<Visitors>) -> Self {
         let lanes = lanes.min(usize::from(u16::MAX) + 1);
         Self {
             phase: Phase::Absent,
@@ -424,6 +472,7 @@ impl Room {
             members: Arc::default(),
             targets: (0..lanes).map(|_| Arc::default()).collect(),
             numbers,
+            visitors,
             scratch: Vec::new(),
         }
     }
@@ -445,6 +494,7 @@ impl Room {
             reply,
             request,
             kind,
+            charge,
         } = command;
         let visit = self.visits.get(kind.real()).map(|visit| visit.number);
         let ctx = Ctx {
@@ -466,11 +516,14 @@ impl Room {
                     real,
                     nick,
                     presence,
-                } => self.join(ctx, real, nick, presence),
+                    remote,
+                } => self.join(ctx, real, nick, presence, remote),
                 CommandKind::Presence { real, nick } => self.presence(ctx, &real, &nick),
                 CommandKind::Leave { real, status } => self.leave(ctx, &real, status),
                 CommandKind::Owner { real, request } => self.owner(ctx, &real, request),
-                CommandKind::Groupchat { real, message } => self.groupchat(ctx, &real, message),
+                CommandKind::Groupchat { real, message } => {
+                    self.groupchat(ctx, &real, message, charge)
+                }
                 CommandKind::Info { real, target } => self.info(ctx, &real, target),
                 CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
             }
@@ -491,9 +544,10 @@ impl Room {
         real: Arc<str>,
         nick: Arc<str>,
         presence: Arc<str>,
+        remote: bool,
     ) -> Outcome<A> {
         if self.phase == Phase::Absent {
-            return self.admit(ctx, real, nick, presence, true);
+            return self.admit(ctx, real, nick, presence, true, remote);
         }
         let owner = self.is_owner(bare_jid(&real));
         if self.phase == Phase::Locked && !owner {
@@ -513,7 +567,7 @@ impl Room {
         if self.visits.len() >= ctx.limits.max_occupants_per_room.get() + headroom {
             return ctx.answer(Reply::RoomFull);
         }
-        self.admit(ctx, real, nick, presence, false)
+        self.admit(ctx, real, nick, presence, false, remote)
     }
 
     fn admit<A: ChunkAllocator>(
@@ -523,7 +577,11 @@ impl Room {
         nick: Arc<str>,
         presence: Arc<str>,
         created: bool,
+        remote: bool,
     ) -> Outcome<A> {
+        let Some(visit_hold) = self.visitors.acquire(&real, remote) else {
+            return ctx.answer(Reply::ResourceConstraint);
+        };
         let welcome = (ctx.origin, weight(self.members.len() + 2));
         let Some(hold) = self.reserve(ctx.fan_out, welcome, true) else {
             return ctx.answer(Reply::ResourceConstraint);
@@ -535,7 +593,7 @@ impl Room {
             self.affiliations
                 .insert(bare_jid(&real).into(), Affiliation::Owner);
         }
-        let joiner = self.add_visit(ctx.origin, real, nick, presence);
+        let joiner = self.add_visit(ctx.origin, real, nick, presence, visit_hold);
         let change = if created {
             Change::Created
         } else {
@@ -600,6 +658,7 @@ impl Room {
         real: Arc<str>,
         nick: Arc<str>,
         presence: Arc<str>,
+        hold: VisitorHold,
     ) -> Occupant {
         let affiliation = self.affiliations.get(bare_jid(&real)).copied();
         let role = if affiliation.is_some() {
@@ -613,8 +672,8 @@ impl Room {
             Visit {
                 number,
                 nick: Arc::clone(&nick),
-                role,
                 lane,
+                _hold: hold,
             },
         );
         self.nicks.insert(Arc::clone(&nick), (&*real).into());
@@ -783,6 +842,7 @@ impl Room {
         ctx: Ctx<'_, A>,
         real: &str,
         message: RoutedStanza<A>,
+        charge: Option<Charge>,
     ) -> Outcome<A> {
         if self.phase != Phase::Open {
             return ctx.answer(Reply::ItemNotFound);
@@ -799,7 +859,7 @@ impl Room {
             hold,
             Event::Message {
                 nick,
-                message,
+                message: Arc::new(Payload::new(message, charge)),
                 targets,
             },
         )

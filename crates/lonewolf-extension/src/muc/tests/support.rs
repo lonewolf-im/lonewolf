@@ -15,7 +15,7 @@ use tempfile::TempDir;
 
 use crate::delivery::{DeliveryError, DeliveryFuture, HandlerError, HostLookup};
 use crate::muc::Muc;
-use crate::muc::room::Sourced;
+use crate::muc::room::{QueueBudgets, Registry, Sourced};
 use crate::service::tests::RecordingFanOut;
 use crate::service::{
     FanOut, LaneId, Outgoing, ServiceContext, ServiceHandler, ServiceOutbound, StanzaSource,
@@ -266,11 +266,23 @@ pub(crate) struct Harness {
 
 impl Harness {
     pub(crate) fn new(lanes: usize, budget: u32, options: Option<&str>) -> Self {
+        Self::with_budgets(lanes, budget, options, QueueBudgets::PRODUCTION)
+    }
+
+    pub(crate) fn with_budgets(
+        lanes: usize,
+        budget: u32,
+        options: Option<&str>,
+        budgets: QueueBudgets,
+    ) -> Self {
         let table = options.map(|options| toml::from_str::<toml::Table>(options).unwrap());
-        let muc = Muc::<G>::from_hosts(&[HostOptions {
-            domain: "localhost",
-            options: table.as_ref(),
-        }])
+        let muc = Muc::<G>::from_hosts_with_budgets(
+            &[HostOptions {
+                domain: "localhost",
+                options: table.as_ref(),
+            }],
+            budgets,
+        )
         .map_err(|error: OptionsError| error.reason)
         .unwrap();
         let directory = tempfile::tempdir().unwrap();
@@ -335,6 +347,22 @@ impl Harness {
                 .borrow_mut()
                 .retain_mut(|task| task.as_mut().poll(&mut context).is_pending());
         }
+    }
+
+    pub(crate) fn queued_bytes(&self, room: &str) -> Option<usize> {
+        self.registry().queued_bytes(room)
+    }
+
+    pub(crate) fn service_queued_bytes(&self) -> usize {
+        self.registry().service_queued_bytes()
+    }
+
+    pub(crate) fn visits_held(&self, account: &str, domain: &str) -> (usize, usize) {
+        self.registry().visits_held(account, domain)
+    }
+
+    fn registry(&self) -> &Registry<G> {
+        self.muc.service(SERVICE).unwrap().1
     }
 
     pub(crate) fn live_rooms(&self) -> usize {

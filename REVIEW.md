@@ -6,7 +6,7 @@ The goal of a review is to approve or block a change in one round, with at most 
 
 ## 1. Inputs
 
-Review with a fresh context. Use only:
+Run the first review with a fresh context. Use only:
 
 - The linked issue and its acceptance criteria. If the issue has none, the PR description stands in for them.
 - The PR diff against its merge base.
@@ -117,12 +117,11 @@ Minor findings need no answer. The implementer may address them, but they never 
 
 ## 7. Re-review
 
-There is at most one re-review. Run it in a new context, not the session that wrote the first review.
+There is at most one re-review. Run it in the session that wrote the first review. If that session is gone, the maintainer decides who re-reviews.
 
-Its only inputs are:
+Besides what the first review read, its only inputs are:
 
-- The numbered blocking findings from the first review.
-- The implementer's response to each.
+- The implementer's response to each numbered blocking finding.
 - The diff since the first review, not the whole PR.
 - Permission to run tests.
 

@@ -21,8 +21,8 @@ use crate::component::{credentials, metrics::ComponentMetrics};
 use crate::config::{ComponentLimits, ComponentsConfig, Config};
 use crate::delivery::WorkGroup;
 use crate::hosts::Hosts;
-use crate::router::Router;
 use crate::router::local::LocalRouter;
+use crate::router::{MailboxBudget, Registration, Router};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -59,11 +59,12 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> TestResult<Self> {
-        Self::with_services(BTreeMap::new())
+        Self::with_services(BTreeMap::new(), MailboxBudget::PRODUCTION)
     }
 
     fn with_services(
         mut services: BTreeMap<String, ServiceRoute<GlobalChunkAllocator>>,
+        budget: MailboxBudget,
     ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
@@ -72,8 +73,11 @@ impl Fixture {
         let route =
             ServiceRoute::extension(Arc::from("echo.localhost"), Arc::new(RejectingService));
         services.insert("echo.localhost".into(), route);
-        let router =
-            Router::new(hosts, LocalRouter::new(GlobalChunkAllocator)).with_services(services);
+        let router = Router::new(
+            hosts,
+            LocalRouter::new(GlobalChunkAllocator).with_mailbox_budget(budget),
+        )
+        .with_services(services);
         let handle = router.handle();
         Ok(Self {
             _directory: directory,
@@ -103,6 +107,38 @@ impl Fixture {
             component_reply: None,
         }
     }
+
+    fn sender(&self) -> TestResult<Arc<dyn ServiceSender<GlobalChunkAllocator>>> {
+        Ok(self
+            .outbound()
+            .sender()
+            .ok_or("outbound without a sender")?)
+    }
+
+    async fn register_alice(&self) -> TestResult<Registration<GlobalChunkAllocator>> {
+        let mut arena = Arena::try_new(ArenaConfig::default())?;
+        let alice =
+            AccountKey::try_from(Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?)?;
+        Ok(self
+            .handle
+            .register(&alice, Some("desk"), NonZeroUsize::MIN)
+            .await?)
+    }
+}
+
+async fn assert_sent(
+    router: &RouterHandle<GlobalChunkAllocator>,
+    sender: &dyn ServiceSender<GlobalChunkAllocator>,
+    xml: &str,
+    sent: Sent,
+    outcome: ServiceStanzaOutcome,
+) -> TestResult {
+    let counts = || ServiceStanzaOutcome::ALL.map(|each| router.metrics().service_stanzas(each));
+    let mut expected = counts();
+    expected[outcome as usize] += 1;
+    assert_eq!(sender.send(parsed(xml).await?).await, sent, "{xml}");
+    assert_eq!(counts(), expected, "{xml}");
+    Ok(())
 }
 
 async fn parsed(xml: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
@@ -178,7 +214,7 @@ secret = 'component-test-secret-0002'",
             })
             .collect();
         Ok(Self {
-            service: Fixture::with_services(services)?,
+            service: Fixture::with_services(services, MailboxBudget::PRODUCTION)?,
             registry,
             metrics,
         })
@@ -695,4 +731,222 @@ fn service_remote_outbound_uses_real_admission_and_maps_each_failure() -> TestRe
         }
         Ok(())
     }))?
+}
+
+const GROUPCHAT_TO_ALICE: &str = "<message type='groupchat' id='g' from='room@echo.localhost/nick' to='alice@localhost/desk'><body>hi</body></message>";
+
+#[test]
+fn a_sent_message_reaches_a_bound_resource() -> TestResult {
+    run(async {
+        let fixture = Fixture::new()?;
+        let registration = fixture.register_alice().await?;
+        let sender = fixture.sender()?;
+        assert_sent(
+            &fixture.handle,
+            &*sender,
+            GROUPCHAT_TO_ALICE,
+            Sent::Delivered,
+            ServiceStanzaOutcome::Delivered,
+        )
+        .await?;
+        let queued = registration.take_queued();
+        assert_eq!(queued.len(), 1);
+        let view = queued[0].stanza.resolve()?;
+        assert_eq!(view.id()?, Some("g"));
+        assert_eq!(
+            view.from()?.ok_or("missing sender")?.as_str(),
+            "room@echo.localhost/nick"
+        );
+        drop(registration);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_sent_presence_to_a_missing_resource_is_gone() -> TestResult {
+    run(async {
+        let fixture = Fixture::new()?;
+        let sender = fixture.sender()?;
+        assert_sent(
+            &fixture.handle,
+            &*sender,
+            "<presence from='room@echo.localhost/nick' to='alice@localhost/desk'/>",
+            Sent::Gone,
+            ServiceStanzaOutcome::Gone,
+        )
+        .await?;
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_send_to_a_full_queue_is_busy_and_keeps_the_session() -> TestResult {
+    run(async {
+        let fixture = Fixture::with_services(BTreeMap::new(), MailboxBudget::entries(1, 1))?;
+        let registration = fixture.register_alice().await?;
+        let sender = fixture.sender()?;
+        assert_sent(
+            &fixture.handle,
+            &*sender,
+            GROUPCHAT_TO_ALICE,
+            Sent::Delivered,
+            ServiceStanzaOutcome::Delivered,
+        )
+        .await?;
+        assert_sent(
+            &fixture.handle,
+            &*sender,
+            GROUPCHAT_TO_ALICE,
+            Sent::Busy,
+            ServiceStanzaOutcome::Busy,
+        )
+        .await?;
+        assert!(
+            fixture
+                .handle
+                .resource_match(registration.account(), "desk")
+                .await?
+                .is_some(),
+            "a full queue retired the resource"
+        );
+        assert_eq!(registration.take_queued().len(), 1);
+        drop(registration);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_send_from_another_domain_fails() -> TestResult {
+    run(async {
+        let fixture = Fixture::new()?;
+        let registration = fixture.register_alice().await?;
+        let sender = fixture.sender()?;
+        assert_sent(
+            &fixture.handle,
+            &*sender,
+            "<message type='groupchat' from='room@other.localhost/nick' to='alice@localhost/desk'/>",
+            Sent::Failed,
+            ServiceStanzaOutcome::Failed,
+        )
+        .await?;
+        assert!(registration.take_queued().is_empty());
+        drop(registration);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_send_to_a_bare_jid_fails() -> TestResult {
+    run(async {
+        let fixture = Fixture::new()?;
+        let registration = fixture.register_alice().await?;
+        let sender = fixture.sender()?;
+        assert_sent(
+            &fixture.handle,
+            &*sender,
+            "<message type='groupchat' from='room@echo.localhost/nick' to='alice@localhost'/>",
+            Sent::Failed,
+            ServiceStanzaOutcome::Failed,
+        )
+        .await?;
+        assert!(registration.take_queued().is_empty());
+        drop(registration);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_send_after_stop_fails() -> TestResult {
+    run(async {
+        let fixture = Fixture::new()?;
+        let registration = fixture.register_alice().await?;
+        let sender = fixture.sender()?;
+        fixture.router.stop();
+        assert_sent(
+            &fixture.handle,
+            &*sender,
+            GROUPCHAT_TO_ALICE,
+            Sent::Failed,
+            ServiceStanzaOutcome::Failed,
+        )
+        .await?;
+        assert!(registration.take_queued().is_empty());
+        drop(registration);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_send_to_an_unreachable_server_is_unroutable() -> TestResult {
+    use crate::s2s::outbound::{
+        RemoteFailure,
+        test_support::{AdmissionState, Fixture as RemoteFixture},
+    };
+    run(async {
+        let directory = tempfile::tempdir()?;
+        let hosts = federating_service_hosts(directory.path())?;
+        let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
+        let xml = "<message type='groupchat' from='room@echo.example.com/nick' to='alice@remote.test/desk'/>";
+        for (initial, outcomes) in [
+            (
+                AdmissionState::Backoff(RemoteFailure::NotFound),
+                &[(Sent::Unroutable, ServiceStanzaOutcome::Unroutable)][..],
+            ),
+            (
+                AdmissionState::Backoff(RemoteFailure::Timeout),
+                &[(Sent::Unroutable, ServiceStanzaOutcome::Unroutable)],
+            ),
+            (
+                AdmissionState::Link,
+                &[
+                    (Sent::Delivered, ServiceStanzaOutcome::Delivered),
+                    (Sent::Busy, ServiceStanzaOutcome::Busy),
+                ],
+            ),
+        ] {
+            let mut remote = RemoteFixture::with_hosts_and_pair(
+                initial,
+                NonZeroUsize::MIN,
+                hosts.clone(),
+                ("echo.example.com".into(), "remote.test".into()),
+            )?;
+            let router = Router::new(hosts.clone(), LocalRouter::new(GlobalChunkAllocator))
+                .with_remote(remote.remote())
+                .with_services(BTreeMap::from([(
+                    "echo.example.com".into(),
+                    ServiceRoute::extension(
+                        Arc::from("echo.example.com"),
+                        Arc::new(RejectingService),
+                    ),
+                )]));
+            let handle = router.handle();
+            let work = WorkGroup::new().handle();
+            let sender = Outbound {
+                router: &handle,
+                storage: &storage,
+                allocator: &GlobalChunkAllocator,
+                work: &work,
+                domain: "echo.example.com",
+                component_reply: None,
+            }
+            .sender()
+            .ok_or("outbound without a sender")?;
+            for &(sent, outcome) in outcomes {
+                assert_sent(&handle, &*sender, xml, sent, outcome).await?;
+            }
+            drop(sender);
+            remote.remote().stop();
+            remote
+                .finish(std::time::Instant::now() + Duration::from_secs(5))
+                .await?;
+            router.shutdown().await?;
+        }
+        Ok(())
+    })
 }

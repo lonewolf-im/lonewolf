@@ -97,6 +97,24 @@ fn destination_classifies_each_address_shape() -> TestResult {
     })
 }
 
+#[test]
+fn drain_services_waits_for_service_work() -> TestResult {
+    run_test(async {
+        let mut router = setup()?;
+        let guard = router.handle().service_work().start();
+        assert!(
+            timeout(Duration::from_millis(50), router.drain_services())
+                .await
+                .is_err(),
+            "the drain finished while service work was running"
+        );
+        drop(guard);
+        router.drain_services().await;
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
 const COMPONENT_DOMAIN: &str = "irc.example.test";
 const COMPONENT_CONTACTS: [&str; 2] =
     [COMPONENT_DOMAIN, "irc-server.example.test@irc.example.test"];

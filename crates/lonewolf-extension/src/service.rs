@@ -163,6 +163,36 @@ pub struct UndeliverableReport<'a> {
     pub cause: Undeliverable,
 }
 
+/// What happened to one stanza a service sent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Sent {
+    /// Queued for the recipient, or for the recipient's server.
+    Delivered,
+    /// The recipient's policy dropped it.
+    Filtered,
+    /// The recipient's queue, or the queue to its server, is full. The stanza is dropped.
+    /// Other senders' traffic can cause this, so it says nothing about the recipient's membership.
+    Busy,
+    /// The recipient's session does not exist.
+    Gone,
+    /// The recipient's server cannot be reached, or a service may not send to this address.
+    Unroutable,
+    /// The stanza was not valid for a service to send, or the server is stopping or failed internally.
+    Failed,
+}
+
+/// Sends stanzas from one service domain. It may outlive the handler call that returned it.
+///
+/// A handler must not keep a sender in state that lives as long as the handler, because the sender keeps the router alive.
+/// Move it into a task passed to [`ServiceOutbound::detach`].
+pub trait ServiceSender<A: ChunkAllocator>: Send + Sync {
+    fn arena(&self) -> Result<Arena<A>, DeliveryError>;
+
+    /// Sends one stanza from the service domain and never waits for the recipient.
+    /// A presence, message or IQ request must be addressed to a full JID. An IQ result or error may be addressed to a bare or domain JID.
+    fn send<'a>(&'a self, stanza: RoutedStanza<A>) -> ExtensionFuture<'a, Sent>;
+}
+
 pub trait ServiceOutbound<A: ChunkAllocator>: HostLookup {
     fn arena(&self) -> Result<Arena<A>, DeliveryError>;
 
@@ -172,6 +202,10 @@ pub trait ServiceOutbound<A: ChunkAllocator>: HostLookup {
     fn route<'a>(&'a self, stanza: RoutedStanza<A>) -> DeliveryFuture<'a>;
 
     fn fan_out(&self) -> Option<Arc<dyn FanOut<A>>> {
+        None
+    }
+
+    fn sender(&self) -> Option<Arc<dyn ServiceSender<A>>> {
         None
     }
 

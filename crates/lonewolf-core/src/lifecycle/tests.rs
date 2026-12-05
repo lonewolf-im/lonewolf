@@ -133,6 +133,27 @@ fn join_retains_acme_interleave_and_runs_every_cleanup_after_errors() -> TestRes
     })
 }
 
+#[test]
+fn join_reports_service_work_held_past_the_deadline_as_a_router_shutdown_timeout() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let config = crate::Config::default();
+        let hosts = crate::Hosts::new(&config.hosts, config.xmpp.default_host.as_deref())?;
+        let router = Router::new(hosts, LocalRouter::new(GlobalChunkAllocator));
+        let guard = router.handle().service_work().start();
+        let mut serving = Serving::<GlobalChunkAllocator>::new();
+        serving.router = Some(router);
+        let deadline = Instant::now() + Duration::from_millis(50);
+        serving.stop(deadline);
+        let result = compio::time::timeout(TIMEOUT, serving.join(deadline, async { Ok(()) })).await?;
+        assert!(serving.router.is_none());
+        assert!(
+            matches!(&result.router, Err(RunError::RouterShutdown(error)) if error.kind() == io::ErrorKind::TimedOut)
+        );
+        drop(guard);
+        Ok(())
+    })
+}
+
 fn stage(index: usize, first: usize) -> Result<(), RunError> {
     if index < first {
         return Ok(());

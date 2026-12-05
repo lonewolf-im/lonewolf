@@ -35,6 +35,7 @@ use prometheus_client::registry::Registry;
 
 use crate::component::registry::{ComponentRegistry, EnqueueError, NOT_CONNECTED_TEXT};
 use crate::component::service::ComponentService;
+use crate::delivery::{WorkGroup, WorkHandle};
 use crate::fanout::LaneHub;
 use crate::hosts::Hosts;
 use crate::order::Order;
@@ -170,6 +171,10 @@ impl ServiceTasks {
         self.stop.close();
     }
 
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.stop.is_closed()
+    }
+
     /// Returns the task when the limit is reached or the server is stopping.
     pub(crate) fn spawn(&self, task: ServiceTask) -> Result<(), ServiceTask> {
         if self.stop.is_closed() {
@@ -225,6 +230,7 @@ pub(crate) use lonewolf_xmpp::stanza::RoutedStanza;
 pub(crate) struct Router<A: ChunkAllocator> {
     local: LocalRouter<A>,
     handle: RouterHandle<A>,
+    service_work: WorkGroup,
 }
 
 pub(crate) struct RouterHandle<A: ChunkAllocator> {
@@ -239,6 +245,7 @@ pub(crate) struct RouterHandle<A: ChunkAllocator> {
     iq_requests: Arc<IqRequests<A>>,
     detached_work: DetachedWork,
     service_tasks: ServiceTasks,
+    service_work: WorkHandle,
     lanes: Option<Arc<LaneHub<A>>>,
 }
 
@@ -342,6 +349,7 @@ pub(crate) enum RouterError {
 
 impl<A: ChunkAllocator + Clone> Router<A> {
     pub(crate) fn new(hosts: Hosts, local: LocalRouter<A>) -> Self {
+        let service_work = WorkGroup::new();
         let handle = RouterHandle {
             hosts,
             remote: None,
@@ -354,9 +362,14 @@ impl<A: ChunkAllocator + Clone> Router<A> {
             iq_requests: IqRequests::new(),
             detached_work: DetachedWork::default(),
             service_tasks: ServiceTasks::new(),
+            service_work: service_work.handle(),
             lanes: None,
         };
-        Self { local, handle }
+        Self {
+            local,
+            handle,
+            service_work,
+        }
     }
 
     pub(crate) fn with_remote(mut self, remote: crate::s2s::outbound::RemoteRouter<A>) -> Self {
@@ -416,6 +429,10 @@ impl<A: ChunkAllocator + Clone> Router<A> {
         self.local.failure().await
     }
 
+    pub(crate) async fn drain_services(&mut self) {
+        self.service_work.drain().await;
+    }
+
     pub(crate) async fn shutdown(self) -> io::Result<()> {
         self.local.shutdown().await
     }
@@ -435,6 +452,7 @@ impl<A: ChunkAllocator + Clone> Clone for RouterHandle<A> {
             iq_requests: Arc::clone(&self.iq_requests),
             detached_work: self.detached_work.clone(),
             service_tasks: self.service_tasks.clone(),
+            service_work: self.service_work.clone(),
             lanes: self.lanes.clone(),
         }
     }
@@ -583,6 +601,10 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
 
     pub(crate) fn service_tasks(&self) -> &ServiceTasks {
         &self.service_tasks
+    }
+
+    pub(crate) fn service_work(&self) -> &WorkHandle {
+        &self.service_work
     }
 
     pub(crate) fn state(&self) -> RouterState {

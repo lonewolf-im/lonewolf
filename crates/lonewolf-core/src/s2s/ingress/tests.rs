@@ -2895,8 +2895,7 @@ fn registered_service_dispatch_bypasses_account_stages_for_all_kinds_and_replies
 }
 
 #[test]
-fn inbound_unavailable_presence_is_required_only_from_a_contact_the_recipient_subscribes_to()
--> TestResult {
+fn inbound_unavailable_presence_never_retires_a_resource() -> TestResult {
     use crate::router::metrics::MailboxOutcome;
     use lonewolf_extension::roster::Roster;
     use lonewolf_storage::roster::{
@@ -2904,133 +2903,10 @@ fn inbound_unavailable_presence_is_required_only_from_a_contact_the_recipient_su
     };
 
     compio::runtime::Runtime::new()?.block_on(async {
-        for (state, required) in [
-            (None, false),
-            (Some(SubscriptionState::None), false),
-            (Some(SubscriptionState::From), false),
-            (Some(SubscriptionState::To), true),
-            (Some(SubscriptionState::Both), true),
-        ] {
-            let mut extensions = Extensions::default();
-            extensions.register(Arc::new(Roster::default()))?;
-            let mut fixture = Fixture::with_mailbox(extensions, &["roster"], COUNTED_MAILBOX)?;
-            create_iq_account(&fixture).await?;
-            let owner = account()?;
-            let phone = fixture
-                .context
-                .router
-                .register(&owner, Some("phone"), NonZeroUsize::MIN)
-                .await?;
-            phone
-                .handle()
-                .set_presence(
-                    Some(0),
-                    parsed("<presence from='bob@example.com/phone'/>").await?,
-                    None,
-                )
-                .await?;
-            if let Some(state) = state {
-                let mut arena = Arena::try_new(Default::default())?;
-                let contact = Jid::parse_in("alice@remote.test", &mut arena)?;
-                let mut tx = fixture.context.storage.begin_write().await?;
-                tx.put_roster_item(
-                    &owner,
-                    &RosterItem {
-                        jid: RosterJid::from(contact.resolve(&arena)?),
-                        name: None,
-                        groups: Vec::new(),
-                        subscription: RosterSubscription {
-                            state,
-                            pending_out: false,
-                            approved: false,
-                        },
-                    },
-                    Default::default(),
-                )
-                .await?;
-                tx.commit().await?;
-            }
-            for _ in 0..48 {
-                fixture
-                    .context
-                    .router
-                    .route_full(parsed("<message to='bob@example.com/phone'/>").await?)
-                    .await?;
-            }
-            for _ in 48..64 {
-                fixture
-                    .context
-                    .router
-                    .route_presence(
-                        parsed("<presence type='unavailable' from='filler@elsewhere.test/x' to='bob@example.com'/>").await?,
-                        crate::router::Delivery::Required,
-                    )
-                    .await?;
-            }
-            fixture
-                .dispatch("<presence type='unavailable' from='alice@remote.test/desk' to='bob@example.com'/>")
-                .await?;
-            fixture.work.drain().await;
-            let metrics = fixture.context.router.metrics();
-            if required {
-                assert_eq!(
-                    phone.wait_retired().await?.cause,
-                    crate::router::local::RetireCause::MailboxOverflow,
-                    "{state:?}"
-                );
-                assert_eq!(metrics.mailbox_rejections(MailboxOutcome::Dropped), 0);
-            } else {
-                assert!(phone.liveness().is_alive(), "{state:?}");
-                assert_eq!(phone.take_queued().len(), 64, "{state:?}");
-                assert_eq!(metrics.mailbox_rejections(MailboxOutcome::Dropped), 1);
-            }
-            drop(phone);
-            fixture.finish().await?;
-        }
-        Ok(())
-    })
-}
-
-struct FailingSubscriptionLookup;
-
-impl Extension<GlobalChunkAllocator, RedbStorage> for FailingSubscriptionLookup {
-    fn name(&self) -> &'static str {
-        "failing-subscription-lookup"
-    }
-
-    fn register(
-        self: Arc<Self>,
-        _: &str,
-        slots: &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
-    ) -> Result<(), RegistrationError> {
-        slots.presence(PresenceRequestType::Unavailable, self)
-    }
-}
-
-impl PresenceHandler<GlobalChunkAllocator, RedbStorage> for FailingSubscriptionLookup {
-    fn subscribes_to<'a>(
-        &'a self,
-        _: &'a AccountKey,
-        _: lonewolf_xmpp::jid::JidRef<'a>,
-        _: &'a RedbRead,
-    ) -> PresenceFuture<'a, bool> {
-        Box::pin(async { Err(StanzaErrorCondition::InternalServerError.into()) })
-    }
-}
-
-#[test]
-fn inbound_unavailable_presence_is_best_effort_and_the_stream_stays_open_when_the_roster_lookup_fails()
--> TestResult {
-    use crate::router::metrics::MailboxOutcome;
-
-    compio::runtime::Runtime::new()?.block_on(async {
         let mut extensions = Extensions::default();
-        extensions.register(Arc::new(FailingSubscriptionLookup))?;
-        let mut fixture = Fixture::with_mailbox(
-            extensions,
-            &["failing-subscription-lookup"],
-            COUNTED_MAILBOX,
-        )?;
+        extensions.register(Arc::new(Roster::default()))?;
+        let mut fixture = Fixture::with_mailbox(extensions, &["roster"], COUNTED_MAILBOX)?;
+        create_iq_account(&fixture).await?;
         let owner = account()?;
         let phone = fixture
             .context
@@ -3045,6 +2921,25 @@ fn inbound_unavailable_presence_is_best_effort_and_the_stream_stays_open_when_th
                 None,
             )
             .await?;
+        let mut arena = Arena::try_new(Default::default())?;
+        let contact = Jid::parse_in("alice@remote.test", &mut arena)?;
+        let mut tx = fixture.context.storage.begin_write().await?;
+        tx.put_roster_item(
+            &owner,
+            &RosterItem {
+                jid: RosterJid::from(contact.resolve(&arena)?),
+                name: None,
+                groups: Vec::new(),
+                subscription: RosterSubscription {
+                    state: SubscriptionState::To,
+                    pending_out: false,
+                    approved: false,
+                },
+            },
+            Default::default(),
+        )
+        .await?;
+        tx.commit().await?;
         for _ in 0..48 {
             fixture
                 .context
@@ -3057,8 +2952,7 @@ fn inbound_unavailable_presence_is_best_effort_and_the_stream_stays_open_when_th
                 .context
                 .router
                 .route_presence(
-                    parsed("<presence type='unavailable' from='filler@elsewhere.test/x' to='bob@example.com'/>").await?,
-                    crate::router::Delivery::Required,
+                    parsed("<presence type='unavailable' from='bob@example.com/tablet' to='bob@example.com'/>").await?,
                 )
                 .await?;
         }

@@ -20,8 +20,8 @@ use crate::router::local::{LocalRouter, RetireCause};
 use crate::router::metrics::MailboxOutcome;
 use crate::router::presence_error_reply;
 use crate::router::{
-    Admitted, Delivery, DeliveryScope, Destination, MailboxBudget, Registration, RoutedStanza,
-    Router, RouterError, RouterHandle, ServiceRoute, StoredRelease,
+    Admitted, DeliveryScope, Destination, MailboxBudget, Registration, RoutedStanza, Router,
+    RouterError, RouterHandle, ServiceRoute, StoredRelease,
 };
 use compio::runtime::Runtime;
 use compio::time::timeout;
@@ -870,9 +870,7 @@ fn storage_refusals_drop_presence_without_retiring_the_recipient() -> TestResult
         )
         .await?;
         for _ in 0..4 {
-            handle
-                .route_presence(dense.clone(), Delivery::BestEffort)
-                .await?;
+            handle.route_presence(dense.clone()).await?;
         }
         assert!(desk.liveness().is_alive());
         let queued = desk.take_queued();
@@ -1017,9 +1015,7 @@ fn presence_errors_keep_exact_and_available_audiences_and_presence_state() -> Te
         assert!(tablet.take_queued().is_empty());
         let bare = parse_stanza("<presence from='bob@localhost/desk' to='alice@localhost' type='error' id='bare'><priority>127</priority><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></presence>").await?;
         assert_eq!(
-            handle
-                .route_presence(bare.clone(), Delivery::BestEffort)
-                .await,
+            handle.route_presence(bare.clone()).await,
             Err(RouterError::InvalidTarget)
         );
         handle.route_presence_error(bare).await?;
@@ -1208,9 +1204,7 @@ fn subscription_presence_preserves_addresses_order_and_the_available_account_aud
                     let stanza = parse_stanza(&format!("<presence type='{kind}' from='room@muc.localhost/member' to='{target}' id='{kind}-{n}'><x xmlns='urn:test:subscription'>{n}</x></presence>")).await?;
                     if target.contains('/') {
                         assert_eq!(
-                            handle
-                                .route_presence(stanza.clone(), Delivery::BestEffort)
-                                .await,
+                            handle.route_presence(stanza.clone()).await,
                             Err(RouterError::InvalidTarget)
                         );
                     }
@@ -2127,7 +2121,7 @@ fn full_mailboxes_drop_copies_without_retiring_the_target() -> TestResult {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum BestEffortKind {
+enum DroppableKind {
     CarbonsCopy,
     PresenceError,
     Subscribe,
@@ -2142,7 +2136,7 @@ enum BestEffortKind {
     GeneratedUnavailable,
 }
 
-impl BestEffortKind {
+impl DroppableKind {
     const ALL: [Self; 12] = [
         Self::CarbonsCopy,
         Self::PresenceError,
@@ -2209,15 +2203,11 @@ impl BestEffortKind {
                 let available =
                     parse_stanza("<presence from='carol@remote.test/x' to='alice@localhost'/>")
                         .await?;
-                handle
-                    .route_presence(available, Delivery::BestEffort)
-                    .await?;
+                handle.route_presence(available).await?;
             }
             Self::StrangerUnavailable => {
                 let unavailable = parse_stanza("<presence from='carol@remote.test/x' to='alice@localhost' type='unavailable'/>").await?;
-                handle
-                    .route_presence(unavailable, Delivery::BestEffort)
-                    .await?;
+                handle.route_presence(unavailable).await?;
             }
             Self::DirectedUnavailable => {
                 let unavailable = parse_stanza(
@@ -2243,7 +2233,7 @@ impl BestEffortKind {
                 )
                 .await?;
                 handle
-                    .route_generated_presence(None, unavailable, None, Delivery::BestEffort, None)
+                    .route_generated_presence(None, unavailable, None, None)
                     .await?;
             }
         }
@@ -2252,9 +2242,10 @@ impl BestEffortKind {
 }
 
 #[test]
-fn best_effort_kinds_never_retire_a_resource_and_leave_headroom_for_required_ones() -> TestResult {
+fn droppable_kinds_never_retire_a_resource_and_leave_headroom_for_own_unavailable_presence()
+-> TestResult {
     run_test(async {
-        for kind in BestEffortKind::ALL {
+        for kind in DroppableKind::ALL {
             for queued_before in [2, PLAIN_ENTRIES] {
                 let router = setup_with_mailbox(COUNTED_MAILBOX)?;
                 let handle = router.handle();
@@ -2293,8 +2284,8 @@ fn best_effort_kinds_never_retire_a_resource_and_leave_headroom_for_required_one
                     0,
                     "{kind:?} {queued_before}"
                 );
-                let unavailable = parse_stanza("<presence from='carol@remote.test/x' to='alice@localhost' type='unavailable'/>").await?;
-                let required = handle.route_presence(unavailable, Delivery::Required).await;
+                let unavailable = parse_stanza("<presence from='alice@localhost/phone' to='alice@localhost' type='unavailable'/>").await?;
+                let own = handle.route_presence(unavailable).await;
                 let queued = desk.take_queued();
                 for (n, entry) in queued.iter().take(queued_before).enumerate() {
                     assert_eq!(
@@ -2303,7 +2294,7 @@ fn best_effort_kinds_never_retire_a_resource_and_leave_headroom_for_required_one
                         "{kind:?} {queued_before}"
                     );
                 }
-                required?;
+                own?;
                 assert_eq!(queued.len(), PLAIN_ENTRIES + 1, "{kind:?}");
                 assert!(desk.liveness().is_alive());
                 drop((desk, sender));
@@ -2315,7 +2306,7 @@ fn best_effort_kinds_never_retire_a_resource_and_leave_headroom_for_required_one
 }
 
 #[test]
-fn plain_messages_stop_at_the_entry_headroom_without_retiring_and_leave_room_for_required_ones()
+fn plain_messages_stop_at_the_entry_headroom_without_retiring_and_leave_room_for_own_unavailable_presence()
 -> TestResult {
     run_test(async {
         let router = setup_with_mailbox(COUNTED_MAILBOX)?;
@@ -2346,12 +2337,10 @@ fn plain_messages_stop_at_the_entry_headroom_without_retiring_and_leave_room_for
         );
         assert!(desk.liveness().is_alive());
         let unavailable = parse_stanza(
-            "<presence from='carol@remote.test/x' to='alice@localhost' type='unavailable'/>",
+            "<presence from='alice@localhost/phone' to='alice@localhost' type='unavailable'/>",
         )
         .await?;
-        handle
-            .route_presence(unavailable, Delivery::Required)
-            .await?;
+        handle.route_presence(unavailable).await?;
         assert!(desk.liveness().is_alive());
         assert_eq!(desk.take_queued().len(), PLAIN_ENTRIES + 1);
         drop(desk);
@@ -2361,43 +2350,23 @@ fn plain_messages_stop_at_the_entry_headroom_without_retiring_and_leave_room_for
 }
 
 #[test]
-fn required_presence_retires_a_resource_whose_queue_is_full() -> TestResult {
+fn own_unavailable_presence_retires_a_resource_whose_queue_is_full() -> TestResult {
     run_test(async {
-        for route in ["revocation", "own_directed", "own_withdrawal", "broadcast"] {
+        for route in ["own_directed", "own_withdrawal", "broadcast"] {
             let router = setup_with_mailbox(COUNTED_MAILBOX)?;
             let handle = router.handle();
             let alice = account("alice@localhost")?;
-            let bob = account("bob@localhost")?;
             let limit = NonZeroUsize::new(2).ok_or("limit")?;
             let desk = handle.register(&alice, Some("desk"), limit).await?;
             let phone = handle.register(&alice, Some("phone"), limit).await?;
-            let contact = handle.register(&bob, Some("desk"), limit).await?;
             for resource in [&desk, &phone] {
                 resource
                     .handle()
                     .set_presence(Some(0), presence(resource.resource()).await?, None)
                     .await?;
             }
-            contact
-                .handle()
-                .set_presence(
-                    Some(0),
-                    parse_stanza("<presence from='bob@localhost/desk'/>").await?,
-                    None,
-                )
-                .await?;
             fill_queue(&handle, &phone).await?;
             match route {
-                "revocation" => {
-                    handle
-                        .route_unavailable_presence(
-                            &bob,
-                            "alice@localhost",
-                            DeliveryScope::ComponentAware,
-                            None,
-                        )
-                        .await?;
-                }
                 "own_withdrawal" => {
                     let source =
                         parse_stanza("<presence from='alice@localhost/desk' type='unavailable'/>")
@@ -2430,9 +2399,61 @@ fn required_presence_retires_a_resource_whose_queue_is_full() -> TestResult {
                 "{route}"
             );
             assert!(desk.liveness().is_alive(), "{route}");
-            drop((desk, phone, contact));
+            drop((desk, phone));
             router.shutdown().await?;
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_contacts_unavailable_presence_never_retires_a_resource() -> TestResult {
+    run_test(async {
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
+        let handle = router.handle();
+        let alice = account("alice@localhost")?;
+        let bob = account("bob@localhost")?;
+        let limit = NonZeroUsize::new(2).ok_or("limit")?;
+        let desk = handle.register(&alice, Some("desk"), limit).await?;
+        let phone = handle.register(&alice, Some("phone"), limit).await?;
+        let contact = handle.register(&bob, Some("desk"), limit).await?;
+        for resource in [&desk, &phone] {
+            resource
+                .handle()
+                .set_presence(Some(0), presence(resource.resource()).await?, None)
+                .await?;
+        }
+        contact
+            .handle()
+            .set_presence(
+                Some(0),
+                parse_stanza("<presence from='bob@localhost/desk'/>").await?,
+                None,
+            )
+            .await?;
+        fill_queue(&handle, &phone).await?;
+        handle
+            .route_unavailable_presence(
+                &bob,
+                "alice@localhost",
+                DeliveryScope::ComponentAware,
+                None,
+            )
+            .await?;
+        assert!(phone.liveness().is_alive());
+        assert!(handle.resource_match(&alice, "phone").await?.is_some());
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            1
+        );
+        assert_eq!(phone.take_queued().len(), QUEUE_ENTRIES);
+        assert!(desk.take_queued().iter().any(|entry| {
+            entry.stanza.resolve().is_ok_and(|view| {
+                view.stanza_type() == StanzaType::Presence(PresenceType::Unavailable)
+            })
+        }));
+        drop((desk, phone, contact));
+        router.shutdown().await?;
         Ok(())
     })
 }

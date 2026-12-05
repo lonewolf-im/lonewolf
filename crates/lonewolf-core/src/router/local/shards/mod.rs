@@ -19,8 +19,8 @@ use lonewolf_xmpp::stanza::{MessageType, PresenceType, StanzaRef, StanzaType};
 use parking_lot::Mutex as PlMutex;
 
 use super::registration::{
-    Delivery, MailboxBudget, MailboxEntry, Registration, ResourceMatch, SessionHandle,
-    SessionLiveness, StoredRelease, release_deferred, validate_resource,
+    MailboxBudget, MailboxEntry, Registration, ResourceMatch, SessionHandle, SessionLiveness,
+    StoredRelease, release_deferred, validate_resource,
 };
 use super::shard::{DirectedRecipient, Shard};
 #[cfg(test)]
@@ -422,7 +422,6 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         stanza: RoutedStanza<A>,
         target: SessionId,
         require_available: bool,
-        delivery: Delivery,
         source: Option<&SessionLiveness>,
     ) -> Result<(), RouterError> {
         let shard = {
@@ -431,7 +430,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         };
         let stanza = compact(stanza);
         self.with_shard(shard, |shard| {
-            shard.deliver_blocking_presence(stanza, target, require_available, delivery, source)
+            shard.deliver_blocking_presence(stanza, target, require_available, source)
         })
         .await?
     }
@@ -441,7 +440,6 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         stanza: RoutedStanza<A>,
         tag: Option<SessionTag>,
         allowed: Option<&[SessionId]>,
-        delivery: Delivery,
         source: Option<&SessionLiveness>,
     ) -> Result<(), RouterError> {
         let shard = {
@@ -450,7 +448,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         };
         let stanza = compact(stanza);
         self.with_shard(shard, |shard| {
-            shard.deliver_filtered_presence(stanza, tag, allowed, delivery, || {
+            shard.deliver_filtered_presence(stanza, tag, allowed, || {
                 source.is_none_or(SessionLiveness::is_alive)
             })
         })
@@ -460,17 +458,14 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
     pub(crate) async fn deliver_presence(
         &self,
         stanza: RoutedStanza<A>,
-        delivery: Delivery,
     ) -> Result<(), RouterError> {
         let shard = {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.bare_target_shard(&view)?
         };
         let stanza = compact(stanza);
-        self.with_shard(shard, |shard| {
-            shard.deliver_presence(stanza, None, delivery)
-        })
-        .await?
+        self.with_shard(shard, |shard| shard.deliver_presence(stanza, None))
+            .await?
     }
 
     pub(crate) async fn deliver_subscription_presence(
@@ -501,10 +496,8 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             self.bare_target_shard(&view)?
         };
-        self.with_shard(shard, |shard| {
-            shard.deliver_presence(stanza, Some(&source), Delivery::Required)
-        })
-        .await?
+        self.with_shard(shard, |shard| shard.deliver_presence(stanza, Some(&source)))
+            .await?
     }
 
     #[cfg(test)]
@@ -534,7 +527,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
             if source.as_ref().is_some_and(|session| !session.is_alive()) {
                 return Ok(());
             }
-            shard.deliver_filtered_presence(stanza, None, allowed, Delivery::BestEffort, || {
+            shard.deliver_filtered_presence(stanza, None, allowed, || {
                 source.as_ref().is_none_or(SessionLiveness::is_alive)
             })
         })

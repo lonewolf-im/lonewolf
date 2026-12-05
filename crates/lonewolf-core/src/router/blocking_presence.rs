@@ -14,7 +14,7 @@ use lonewolf_xmpp::jid::{Jid, JidRef};
 use lonewolf_xmpp::stanza::{PresenceType, Stanza, StanzaNamespace, StanzaType};
 
 use super::local::{DirectedRecipient, SessionLiveness};
-use super::{Delivery, DeliveryScope, Destination, RoutedStanza, RouterError, RouterHandle};
+use super::{DeliveryScope, Destination, RoutedStanza, RouterError, RouterHandle};
 use crate::order::PendingDirectedGrant;
 use crate::stages::policy::{self, Check};
 
@@ -413,11 +413,6 @@ impl<A: ChunkAllocator + Clone> Transition<'_, A> {
                     stanza,
                     target.session,
                     !directed,
-                    if observer.subscribed {
-                        Delivery::Required
-                    } else {
-                        Delivery::BestEffort
-                    },
                     source.restoration_guard(kind),
                 )
                 .await

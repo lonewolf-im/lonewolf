@@ -19,7 +19,7 @@ use lonewolf_extension::message::MessageHandler;
 use lonewolf_extension::observer::{MessageObserver, SessionObserver};
 use lonewolf_extension::policy::PolicyHandler;
 use lonewolf_extension::presence::PresenceRegistry;
-use lonewolf_extension::service::{FanOut, ServiceHandler};
+use lonewolf_extension::service::ServiceHandler;
 use lonewolf_extension::{ExtensionRegistry, RegisteredDecoration, RegisteredHandler};
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::roster::RosterJid;
@@ -36,7 +36,6 @@ use prometheus_client::registry::Registry;
 use crate::component::registry::{ComponentRegistry, EnqueueError, NOT_CONNECTED_TEXT};
 use crate::component::service::ComponentService;
 use crate::delivery::{WorkGroup, WorkHandle};
-use crate::fanout::LaneHub;
 use crate::hosts::Hosts;
 use crate::order::Order;
 use crate::stages::policy::{PresencePolicy, Selection};
@@ -246,7 +245,6 @@ pub(crate) struct RouterHandle<A: ChunkAllocator> {
     detached_work: DetachedWork,
     service_tasks: ServiceTasks,
     service_work: WorkHandle,
-    lanes: Option<Arc<LaneHub<A>>>,
 }
 
 pub(crate) struct ServiceRoute<A: ChunkAllocator> {
@@ -363,7 +361,6 @@ impl<A: ChunkAllocator + Clone> Router<A> {
             detached_work: DetachedWork::default(),
             service_tasks: ServiceTasks::new(),
             service_work: service_work.handle(),
-            lanes: None,
         };
         Self {
             local,
@@ -386,7 +383,6 @@ impl<A: ChunkAllocator + Clone> Router<A> {
             Arc::clone(self.handle.local.metrics()),
             self.handle.detached_work.clone(),
             self.handle.service_tasks.work.clone(),
-            self.handle.lanes.as_ref().map(|lanes| lanes.metrics()),
             Arc::clone(&self.handle.order),
         )));
     }
@@ -412,11 +408,6 @@ impl<A: ChunkAllocator + Clone> Router<A> {
     pub(crate) fn with_services(mut self, services: BTreeMap<String, ServiceRoute<A>>) -> Self {
         self.handle.service_presence = (!services.is_empty()).then(Arc::default);
         self.handle.services = Arc::new(services);
-        self
-    }
-
-    pub(crate) fn with_lanes(mut self, lanes: Arc<LaneHub<A>>) -> Self {
-        self.handle.lanes = Some(lanes);
         self
     }
 
@@ -453,7 +444,6 @@ impl<A: ChunkAllocator + Clone> Clone for RouterHandle<A> {
             detached_work: self.detached_work.clone(),
             service_tasks: self.service_tasks.clone(),
             service_work: self.service_work.clone(),
-            lanes: self.lanes.clone(),
         }
     }
 }
@@ -648,13 +638,6 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         self.service_presence
             .as_ref()
             .map(|gates| gates.gate(source))
-    }
-
-    pub(crate) fn fan_out(&self, domain: &str) -> Option<Arc<dyn FanOut<A>>>
-    where
-        A: 'static,
-    {
-        self.lanes.as_ref()?.fan_out(domain)
     }
 
     pub(crate) fn iq_handlers(&self, domain: &str) -> Option<&IqRegistry<A, RedbStorage>> {

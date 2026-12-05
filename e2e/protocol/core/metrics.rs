@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::support::{ALTERNATE_PASSWORD, OTHER_PASSWORD};
+use crate::support::{ALTERNATE_PASSWORD, OTHER_PASSWORD, PASSWORD};
 
 use crate::support::{C2sSuite, TestResult};
 
@@ -73,50 +73,6 @@ fn router_sessions_and_message_outcomes_are_reported() -> TestResult {
     suite.stop()
 }
 
-const SERVICE_FAMILIES: [&str; 31] = [
-    "# TYPE lonewolf_router_service_lane_queued_stanzas gauge",
-    "lonewolf_router_service_lane_queued_stanzas_limit 16384",
-    "lonewolf_router_service_lane_reservations_refused_total 0",
-    "lonewolf_router_service_undeliverable_total{cause=\"overflow\"} 0",
-    "lonewolf_router_service_undeliverable_total{cause=\"gone\"} 0",
-    "lonewolf_router_service_undeliverable_total{cause=\"unroutable\"} 0",
-    "lonewolf_router_service_stanzas_failed_total 0",
-    "# TYPE lonewolf_router_service_lane_queued_unmetered_sources gauge",
-    "lonewolf_router_service_lane_queued_unmetered_sources_limit 65536",
-    "lonewolf_router_service_sources_dropped_total{reason=\"unmetered_limit\"} 0",
-    "lonewolf_router_service_sources_dropped_total{reason=\"weight\"} 0",
-    "lonewolf_router_service_sources_dropped_total{reason=\"over_yield\"} 0",
-    "lonewolf_router_service_sources_dropped_total{reason=\"panic\"} 0",
-    "lonewolf_router_service_sources_dropped_total{reason=\"unknown_lane\"} 0",
-    "lonewolf_router_service_tasks 0",
-    "lonewolf_router_service_tasks_limit 4096",
-    "# TYPE lonewolf_router_service_lane_parked_recipients gauge",
-    "lonewolf_router_service_lane_parked_recipients_limit 256",
-    "# TYPE lonewolf_router_service_lane_parked_stanzas gauge",
-    "# TYPE lonewolf_router_service_lane_parked_bytes gauge",
-    "lonewolf_router_service_lane_parked_bytes_limit 67108864",
-    "lonewolf_router_service_parked_overflows_total{trigger=\"timeout\"} 0",
-    "lonewolf_router_service_parked_overflows_total{trigger=\"ceiling\"} 0",
-    "lonewolf_router_service_parked_overflows_total{trigger=\"buffer\"} 0",
-    "lonewolf_router_service_parked_overflows_total{trigger=\"quota\"} 0",
-    "lonewolf_router_service_parked_overflows_total{trigger=\"cap\"} 0",
-    "lonewolf_router_service_sources_dropped_total{reason=\"mismatch\"} 0",
-    "lonewolf_router_service_sources_dropped_total{reason=\"lost\"} 0",
-    "lonewolf_router_service_best_effort_dropped_total{reason=\"buffer\"} 0",
-    "lonewolf_router_service_best_effort_dropped_total{reason=\"displaced\"} 0",
-    "lonewolf_router_service_best_effort_dropped_total{reason=\"quota\"} 0",
-];
-
-#[test]
-fn service_lane_families_are_reported_without_services() -> TestResult {
-    let mut suite = C2sSuite::start()?;
-    let body = suite.wait_for_metric(SERVICE_FAMILIES[0])?;
-    for sample in SERVICE_FAMILIES {
-        assert!(body.lines().any(|line| line == sample), "{body}");
-    }
-    suite.stop()
-}
-
 const SERVICE_STANZA_OUTCOMES: [&str; 6] = [
     "lonewolf_router_service_stanzas_total{outcome=\"delivered\"} 0",
     "lonewolf_router_service_stanzas_total{outcome=\"filtered\"} 0",
@@ -137,38 +93,35 @@ fn service_stanza_outcomes_are_reported_without_services() -> TestResult {
 }
 
 #[test]
-fn service_lane_queue_drains_after_a_broadcast() -> TestResult {
+fn service_sends_are_counted_by_outcome() -> TestResult {
     let mut suite = C2sSuite::with_extensions("'test-fanout-service'")?;
     suite.create_account("alice", ALTERNATE_PASSWORD)?;
     suite.create_account("bob", OTHER_PASSWORD)?;
+    suite.create_account("carol", PASSWORD)?;
     let mut alice = suite.connect("alice", ALTERNATE_PASSWORD, "desk")?;
     let mut bob = suite.connect("bob", OTHER_PASSWORD, "desk")?;
-    bob.send("<presence to='room@fan.localhost/nick'/>")?;
-    bob.receive()?;
+    let mut carol = suite.connect("carol", PASSWORD, "desk")?;
+    for occupant in [&mut bob, &mut carol] {
+        occupant.send("<presence to='room@fan.localhost/nick'/>")?;
+        occupant.receive()?;
+    }
+    let delivered = "lonewolf_router_service_stanzas_total{outcome=\"delivered\"}";
+    let before = sample_value(&suite.scrape_metrics()?, delivered)
+        .ok_or("missing delivered service stanza count")?;
     alice.send(
         "<message type='groupchat' to='room@fan.localhost' id='broadcast'><body>hello</body></message>",
     )?;
-    for _ in 0..3 {
-        bob.receive()?;
-    }
-    let drained = |prefix: &'static str| {
-        move |body: &str| {
-            let lanes: Vec<_> = body
-                .lines()
-                .filter(|line| line.starts_with(prefix))
-                .collect();
-            !lanes.is_empty() && lanes.iter().all(|line| line.ends_with(" 0"))
+    for occupant in [&mut bob, &mut carol] {
+        for _ in 0..3 {
+            occupant.receive()?;
         }
-    };
-    let queued = "lonewolf_router_service_lane_queued_stanzas{lane=";
-    suite.wait_for_metrics(queued, drained(queued))?;
-    let unmetered = "lonewolf_router_service_lane_queued_unmetered_sources{lane=";
-    let body = suite.wait_for_metrics(unmetered, drained(unmetered))?;
-    for sample in SERVICE_FAMILIES[1..].iter().copied() {
-        assert!(body.lines().any(|line| line == sample), "{body}");
     }
+    suite.wait_for_metrics(delivered, |body| {
+        sample_value(body, delivered).is_some_and(|after| after >= before + 2.0)
+    })?;
     alice.close()?;
     bob.close()?;
+    carol.close()?;
     suite.stop()
 }
 

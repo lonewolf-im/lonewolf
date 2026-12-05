@@ -34,9 +34,7 @@ use lonewolf_extension::presence::{
     PresenceAudience, PresenceDecorator, PresenceFuture, PresenceHandler, PresenceRequest,
     PresenceRequestType, PresenceTransition, PresenceUpdate,
 };
-use lonewolf_extension::service::{
-    FanOut, LaneId, Outgoing, ServiceContext, ServiceHandler, StanzaSource,
-};
+use lonewolf_extension::service::{Sent, ServiceContext, ServiceHandler, ServiceSender};
 use lonewolf_extension::{
     Effects, Extension, ExtensionFuture, Extensions, RegistrationError, Slots,
 };
@@ -130,7 +128,7 @@ pub fn catalog() -> TestResult<Extensions<Arc<PooledChunkAllocator>, RedbStorage
     }))?;
     extensions.register(Arc::new(TestHostService))?;
     extensions.register(Arc::new(TestFederatedService))?;
-    extensions.register(Arc::new(TestFanOutService {
+    extensions.register(Arc::new(TestBroadcastService {
         occupants: PlMutex::new(Vec::new()),
     }))?;
     extensions.register(Arc::new(TestArchive {
@@ -602,13 +600,13 @@ impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestFederatedService {
     }
 }
 
-const FANOUT_PARTS: usize = 3;
+const BROADCAST_PARTS: usize = 3;
 
-struct TestFanOutService {
-    occupants: PlMutex<Vec<(String, LaneId)>>,
+struct TestBroadcastService {
+    occupants: PlMutex<Vec<String>>,
 }
 
-impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestFanOutService {
+impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestBroadcastService {
     fn name(&self) -> &'static str {
         "test-fanout-service"
     }
@@ -622,21 +620,18 @@ impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestFanOutService {
     }
 }
 
-struct Broadcast<A: ChunkAllocator> {
-    fan_out: Arc<dyn FanOut<A>>,
-    from: String,
-    body: String,
-    recipients: Vec<String>,
-    next: usize,
-}
-
-impl<A: ChunkAllocator> Broadcast<A> {
-    fn build(&self, to: &str) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.fan_out.arena()?;
-        let from = Jid::parse_in(&self.from, &mut arena)?;
+async fn broadcast<A: ChunkAllocator>(
+    sender: &dyn ServiceSender<A>,
+    hub: &str,
+    body: &str,
+    recipients: &[String],
+) -> Result<(), DeliveryError> {
+    for to in recipients {
+        let mut arena = sender.arena()?;
+        let from = Jid::parse_in(hub, &mut arena)?;
         let to = Jid::parse_in(to, &mut arena)?;
         let body = Element::builder_in("body", "jabber:client", &mut arena)?
-            .text(&self.body)?
+            .text(body)?
             .build()?;
         let stanza = Stanza::builder_in(
             StanzaType::Message(MessageType::Groupchat),
@@ -647,66 +642,14 @@ impl<A: ChunkAllocator> Broadcast<A> {
         .to(Some(to))?
         .child(body)?
         .build()?;
-        Ok(Outgoing {
-            stanza: RoutedStanza::from_parts(stanza, arena),
-            recipient: 0,
-        })
-    }
-}
-
-impl<A: ChunkAllocator> StanzaSource<A> for Broadcast<A> {
-    fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        let to = self.recipients.get(self.next)?;
-        self.next += 1;
-        Some(self.build(to))
-    }
-}
-
-impl TestFanOutService {
-    fn lanes(&self) -> Vec<(LaneId, Vec<String>)> {
-        let mut lanes: Vec<(LaneId, Vec<String>)> = Vec::new();
-        for (jid, lane) in self.occupants.lock().iter() {
-            match lanes.iter_mut().find(|(other, _)| other == lane) {
-                Some((_, jids)) => jids.push(jid.clone()),
-                None => lanes.push((*lane, vec![jid.clone()])),
-            }
+        if sender.send(RoutedStanza::from_parts(stanza, arena)).await == Sent::Failed {
+            return Err(DeliveryError);
         }
-        lanes
     }
-
-    fn broadcast<A: ChunkAllocator>(
-        &self,
-        fan_out: &Arc<dyn FanOut<A>>,
-        from: &str,
-        body: &str,
-    ) -> Result<(), DeliveryError> {
-        let lanes = self.lanes();
-        let weights: Vec<(LaneId, u32)> = lanes
-            .iter()
-            .map(|(lane, jids)| (*lane, (jids.len() * FANOUT_PARTS) as u32))
-            .collect();
-        let mut reservation = fan_out.reserve(&weights).ok_or(DeliveryError)?;
-        for part in 1..=FANOUT_PARTS {
-            for (lane, jids) in &lanes {
-                fan_out.submit(
-                    &mut reservation,
-                    *lane,
-                    jids.len() as u32,
-                    Box::new(Broadcast {
-                        fan_out: Arc::clone(fan_out),
-                        from: from.into(),
-                        body: format!("{body}-{part}"),
-                        recipients: jids.clone(),
-                        next: 0,
-                    }),
-                );
-            }
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
-impl<A: ChunkAllocator> ServiceHandler<A, RedbStorage> for TestFanOutService {
+impl<A: ChunkAllocator> ServiceHandler<A, RedbStorage> for TestBroadcastService {
     fn route<'a>(
         &'a self,
         stanza: RoutedStanza<A>,
@@ -719,8 +662,7 @@ impl<A: ChunkAllocator> ServiceHandler<A, RedbStorage> for TestFanOutService {
                 let hub = format!("room@{}/hub", context.domain);
                 match view.stanza_type() {
                     StanzaType::Presence(PresenceType::Available) => {
-                        let lane = context.outbound.fan_out().ok_or(DeliveryError)?.current();
-                        self.occupants.lock().push((from.as_str().into(), lane));
+                        self.occupants.lock().push(from.as_str().into());
                         let mut arena = context.outbound.arena()?;
                         let notice_from = Jid::parse_in(&hub, &mut arena)?;
                         let notice_to = Jid::parse_in(from.as_str(), &mut arena)?;
@@ -742,37 +684,28 @@ impl<A: ChunkAllocator> ServiceHandler<A, RedbStorage> for TestFanOutService {
                             .await
                     }
                     StanzaType::Presence(PresenceType::Unavailable) => {
-                        self.occupants
-                            .lock()
-                            .retain(|(jid, _)| jid != from.as_str());
+                        self.occupants.lock().retain(|jid| jid != from.as_str());
                         Ok(())
                     }
                     StanzaType::Message(MessageType::Groupchat) => {
-                        let fan_out = context.outbound.fan_out().ok_or(DeliveryError)?;
+                        let sender = context.outbound.sender().ok_or(DeliveryError)?;
                         let text = view
                             .child("body", "jabber:client")?
                             .map(|body| body.text())
                             .transpose()?
                             .flatten()
                             .unwrap_or_default();
+                        let recipients = self.occupants.lock().clone();
                         if text != "task" {
-                            return self.broadcast(&fan_out, &hub, text);
+                            for part in 1..=BROADCAST_PARTS {
+                                let body = format!("{text}-{part}");
+                                broadcast(&*sender, &hub, &body, &recipients).await?;
+                            }
+                            return Ok(());
                         }
-                        let lanes = self.lanes();
                         let task = Box::pin(async move {
                             compio::time::sleep(Duration::from_millis(50)).await;
-                            for (lane, recipients) in lanes {
-                                fan_out.submit_unmetered(
-                                    lane,
-                                    Box::new(Broadcast {
-                                        fan_out: Arc::clone(&fan_out),
-                                        from: hub.clone(),
-                                        body: "task-done".into(),
-                                        recipients,
-                                        next: 0,
-                                    }),
-                                );
-                            }
+                            let _ = broadcast(&*sender, &hub, "task-done", &recipients).await;
                         });
                         context.outbound.detach(task).map_err(|_| DeliveryError)
                     }

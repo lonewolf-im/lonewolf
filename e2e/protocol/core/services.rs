@@ -285,7 +285,7 @@ fn join_fan_out(client: &mut Client, to: &str) -> TestResult {
 }
 
 #[test]
-fn lane_broadcast_reaches_every_occupant_in_submission_order() -> TestResult {
+fn service_broadcast_reaches_every_occupant_in_send_order() -> TestResult {
     let suite = C2sSuite::with_extensions("'test-fanout-service'")?;
     let mut alice = fan_out_client(&suite, "alice")?;
     let mut bob = fan_out_client(&suite, "bob")?;

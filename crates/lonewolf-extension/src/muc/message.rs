@@ -10,7 +10,7 @@ const MESSAGE_BYTES_PER_ELEMENT: usize = 32;
 const COPY_FIXED_BYTES: usize = 16 * 1024;
 const COPY_BYTES_PER_ELEMENT: usize = 384;
 
-// A queued copy must fit a room's queue budget and a parked lane entry.
+// A queued copy must fit a room's queue budget.
 const _: () = assert!(copy_cap(MAX_MESSAGE_BYTES) < 1 << 20);
 
 /// The most storage the arena of a queued groupchat may reserve.

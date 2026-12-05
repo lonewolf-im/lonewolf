@@ -569,7 +569,7 @@ fn room_discovery_from_a_remote_domain_or_bare_jid_is_answered() -> TestResult {
         }
     }
     pair.a
-        .wait_for_metric("lonewolf_router_service_stanzas_failed_total 0")?;
+        .wait_for_metric("lonewolf_router_service_stanzas_total{outcome=\"failed\"} 0")?;
 
     peer.close()?;
     replies.close()?;

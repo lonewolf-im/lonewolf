@@ -2,18 +2,21 @@
 
 use std::cell::{Cell, RefCell};
 use std::io;
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::time::Duration;
 
 use compio::runtime::Runtime;
 use futures_channel::oneshot;
 use futures_util::poll;
-use lonewolf_util::arena::GlobalChunkAllocator;
+use lonewolf_storage::account::AccountKey;
+use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_util::core_dispatcher::CoreDispatcher;
+use lonewolf_xmpp::jid::Jid;
 
 use super::*;
 use crate::connection::{ListenerKind, ListenerOutcome};
-use crate::router::local::LocalRouter;
+use crate::router::local::{LocalRouter, RetireCause};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -134,21 +137,48 @@ fn join_retains_acme_interleave_and_runs_every_cleanup_after_errors() -> TestRes
 }
 
 #[test]
-fn join_reports_service_work_held_past_the_deadline_as_a_router_shutdown_timeout() -> TestResult {
+fn a_ready_step_is_not_reported_late_after_the_deadline() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let deadline = Instant::now();
+        // An unbiased race reports a ready step as late about half the time.
+        for _ in 0..64 {
+            assert_eq!(
+                until_deadline(deadline, std::future::ready(())).await,
+                Some(())
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn service_work_held_past_the_deadline_is_reported_and_the_router_still_shuts_down() -> TestResult {
     Runtime::new()?.block_on(async {
         let config = crate::Config::default();
         let hosts = crate::Hosts::new(&config.hosts, config.xmpp.default_host.as_deref())?;
         let router = Router::new(hosts, LocalRouter::new(GlobalChunkAllocator));
-        let guard = router.handle().service_work().start();
+        let handle = router.handle();
+        let mut arena = Arena::try_new(ArenaConfig::default())?;
+        let alice =
+            AccountKey::try_from(Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?)?;
+        let registration = handle
+            .register(&alice, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        let guard = handle.service_work().start();
         let mut serving = Serving::<GlobalChunkAllocator>::new();
         serving.router = Some(router);
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let deadline = Instant::now();
         serving.stop(deadline);
         let result = compio::time::timeout(TIMEOUT, serving.join(deadline, async { Ok(()) })).await?;
         assert!(serving.router.is_none());
         assert!(
             matches!(&result.router, Err(RunError::RouterShutdown(error)) if error.kind() == io::ErrorKind::TimedOut)
         );
+        let retired = registration
+            .wait_retired()
+            .now_or_never()
+            .ok_or("the router was not shut down after the drain timed out")??;
+        assert_eq!(retired.cause, RetireCause::RouterStopped);
         drop(guard);
         Ok(())
     })

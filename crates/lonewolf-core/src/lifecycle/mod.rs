@@ -4,7 +4,9 @@ use std::future::Future;
 use std::time::Instant;
 
 use futures_util::FutureExt as _;
+use futures_util::future::Either;
 use lonewolf_util::arena::ChunkAllocator;
+use lonewolf_util::race::race;
 
 use crate::component::registry::ComponentRegistry;
 use crate::connection::ListenerSet;
@@ -101,20 +103,20 @@ impl<A: ChunkAllocator + Clone> Serving<A> {
             },
             async {
                 let lanes = match lanes {
-                    Some(lanes) => compio::time::timeout_at(deadline, lanes.join())
+                    Some(lanes) => until_deadline(deadline, lanes.join())
                         .await
-                        .unwrap_or_else(|_| Err(shutdown_timeout()))
+                        .unwrap_or_else(|| Err(shutdown_timeout()))
                         .map_err(RunError::DispatcherShutdown),
                     None => Ok(()),
                 };
                 let router = match router.take() {
                     Some(mut router) => {
-                        let drained = compio::time::timeout_at(deadline, router.drain_services())
+                        let drained = until_deadline(deadline, router.drain_services())
                             .await
-                            .map_err(|_| RunError::RouterShutdown(shutdown_timeout()));
-                        let shutdown = compio::time::timeout_at(deadline, router.shutdown())
+                            .ok_or_else(|| RunError::RouterShutdown(shutdown_timeout()));
+                        let shutdown = until_deadline(deadline, router.shutdown())
                             .await
-                            .unwrap_or_else(|_| Err(shutdown_timeout()))
+                            .unwrap_or_else(|| Err(shutdown_timeout()))
                             .map_err(RunError::RouterShutdown);
                         drained.and(shutdown)
                     }
@@ -125,6 +127,17 @@ impl<A: ChunkAllocator + Clone> Serving<A> {
         )
         .await
     }
+}
+
+/// Polls `step` before the deadline, so a step that is ready still runs after earlier steps used up the time.
+fn until_deadline<F: Future>(
+    deadline: Instant,
+    step: F,
+) -> impl Future<Output = Option<F::Output>> {
+    race(step, compio::time::sleep_until(deadline)).map(|raced| match raced {
+        Either::Left(output) => Some(output),
+        Either::Right(()) => None,
+    })
 }
 
 struct ListenerJoin {
@@ -139,10 +152,7 @@ async fn join_listeners(
 ) -> ListenerJoin {
     match listeners {
         Some(listeners) => {
-            let result = futures_util::select_biased! {
-                result = listeners.join().fuse() => Some(result),
-                _ = compio::time::sleep_until(deadline).fuse() => None,
-            };
+            let result = until_deadline(deadline, listeners.join()).await;
             let drain_deadline_exceeded = result.is_none() || listeners.drain_deadline_exceeded();
             ListenerJoin {
                 result: result

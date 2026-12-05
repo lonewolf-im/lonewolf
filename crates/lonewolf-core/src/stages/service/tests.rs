@@ -782,6 +782,46 @@ fn a_sent_presence_to_a_missing_resource_is_gone() -> TestResult {
 }
 
 #[test]
+fn a_send_to_a_missing_resource_of_an_online_account_is_gone() -> TestResult {
+    run(async {
+        let fixture = Fixture::new()?;
+        let mut arena = Arena::try_new(ArenaConfig::default())?;
+        let alice =
+            AccountKey::try_from(Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?)?;
+        let other = fixture
+            .handle
+            .register(&alice, Some("other"), NonZeroUsize::MIN)
+            .await?;
+        let sender = fixture.sender()?;
+        for xml in [
+            "<message type='groupchat' id='m' from='room@echo.localhost/nick' to='alice@localhost/desk'/>",
+            "<presence id='p' from='room@echo.localhost/nick' to='alice@localhost/desk'/>",
+            concat!(
+                "<message type='error' id='e' from='room@echo.localhost/nick' to='alice@localhost/desk'>",
+                "<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error>",
+                "</message>"
+            ),
+        ] {
+            assert_sent(
+                &fixture.handle,
+                &*sender,
+                xml,
+                Sent::Gone,
+                ServiceStanzaOutcome::Gone,
+            )
+            .await?;
+        }
+        assert!(other.take_queued().is_empty());
+        let metrics = fixture.handle.metrics();
+        assert_eq!(metrics.messages(MessageOutcome::Rejected), 1);
+        assert_eq!(metrics.messages(MessageOutcome::Discarded), 1);
+        drop(other);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
 fn a_send_to_a_full_queue_is_busy_and_keeps_the_session() -> TestResult {
     run(async {
         let fixture = Fixture::with_services(BTreeMap::new(), MailboxBudget::entries(1, 1))?;

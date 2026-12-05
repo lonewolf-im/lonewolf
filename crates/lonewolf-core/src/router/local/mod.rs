@@ -6,7 +6,7 @@ mod registration;
 mod shard;
 mod shards;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) use registration::MailboxBudget;
 pub(crate) use registration::{
     Delivery, DirectedWithdrawal, Mailbox, MailboxCharge, MailboxEntry, Registration,

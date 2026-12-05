@@ -236,7 +236,7 @@ impl MailboxBudget {
     }
 
     /// The one-chunk entries this budget takes as ordinary.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) const fn soft_entries(self) -> usize {
         self.soft / ENTRY_CHARGE_FLOOR
     }

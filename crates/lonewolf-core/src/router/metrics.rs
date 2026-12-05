@@ -48,6 +48,38 @@ impl MessageOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ServiceStanzaOutcome {
+    Delivered,
+    Filtered,
+    Busy,
+    Gone,
+    Unroutable,
+    Failed,
+}
+
+impl ServiceStanzaOutcome {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Delivered,
+        Self::Filtered,
+        Self::Busy,
+        Self::Gone,
+        Self::Unroutable,
+        Self::Failed,
+    ];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Delivered => "delivered",
+            Self::Filtered => "filtered",
+            Self::Busy => "busy",
+            Self::Gone => "gone",
+            Self::Unroutable => "unroutable",
+            Self::Failed => "failed",
+        }
+    }
+}
+
 /// What happened to a stanza that a resource's storage budget would not take as usual.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum MailboxOutcome {
@@ -74,6 +106,7 @@ impl MailboxOutcome {
 pub(crate) struct RouterMetrics {
     sessions: Box<[CachePadded<AtomicU64>]>,
     messages: PerWorker<[AtomicU64; MessageOutcome::ALL.len()]>,
+    service_stanzas: PerWorker<[AtomicU64; ServiceStanzaOutcome::ALL.len()]>,
     mailbox_refused: AtomicU64,
     mailbox_dropped: AtomicU64,
     mailbox_over_budget: AtomicU64,
@@ -86,6 +119,7 @@ impl RouterMetrics {
                 .map(|_| CachePadded::new(AtomicU64::new(0)))
                 .collect(),
             messages: PerWorker::new(workers),
+            service_stanzas: PerWorker::new(workers),
             mailbox_refused: AtomicU64::new(0),
             mailbox_dropped: AtomicU64::new(0),
             mailbox_over_budget: AtomicU64::new(0),
@@ -99,6 +133,10 @@ impl RouterMetrics {
 
     pub(crate) fn message(&self, outcome: MessageOutcome) {
         self.messages.current()[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn service_stanza(&self, outcome: ServiceStanzaOutcome) {
+        self.service_stanzas.current()[outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn mailbox_rejection(&self, outcome: MailboxOutcome) {
@@ -125,6 +163,11 @@ impl RouterMetrics {
 
     pub(crate) fn messages(&self, outcome: MessageOutcome) -> u64 {
         self.messages
+            .sum(|slot| slot[outcome as usize].load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn service_stanzas(&self, outcome: ServiceStanzaOutcome) -> u64 {
+        self.service_stanzas
             .sum(|slot| slot[outcome as usize].load(Ordering::Relaxed))
     }
 }
@@ -390,7 +433,7 @@ struct MailboxLabels {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
-struct MessageLabels {
+struct OutcomeLabels {
     outcome: &'static str,
 }
 
@@ -622,7 +665,7 @@ impl Collector for RouterCollector {
             )?;
             for outcome in MessageOutcome::ALL {
                 ConstCounter::new(self.metrics.messages(outcome)).encode(family.encode_family(
-                    &MessageLabels {
+                    &OutcomeLabels {
                         outcome: outcome.as_str(),
                     },
                 )?)?;
@@ -639,6 +682,21 @@ impl Collector for RouterCollector {
                 ConstCounter::new(self.metrics.mailbox_rejections(outcome)).encode(
                     family.encode_family(&MailboxLabels {
                         reason: "storage",
+                        outcome: outcome.as_str(),
+                    })?,
+                )?;
+            }
+        }
+        {
+            let mut family = encoder.encode_descriptor(
+                "router_service_stanzas",
+                "Stanzas sent by service extensions, by outcome.",
+                None,
+                MetricType::Counter,
+            )?;
+            for outcome in ServiceStanzaOutcome::ALL {
+                ConstCounter::new(self.metrics.service_stanzas(outcome)).encode(
+                    family.encode_family(&OutcomeLabels {
                         outcome: outcome.as_str(),
                     })?,
                 )?;
@@ -689,6 +747,12 @@ mod tests {
         metrics.message(MessageOutcome::Routed);
         metrics.message(MessageOutcome::Routed);
         metrics.message(MessageOutcome::Failed);
+        metrics.service_stanza(ServiceStanzaOutcome::Delivered);
+        metrics.service_stanza(ServiceStanzaOutcome::Delivered);
+        metrics.service_stanza(ServiceStanzaOutcome::Delivered);
+        metrics.service_stanza(ServiceStanzaOutcome::Busy);
+        metrics.service_stanza(ServiceStanzaOutcome::Busy);
+        metrics.service_stanza(ServiceStanzaOutcome::Failed);
         metrics.mailbox_rejection(MailboxOutcome::Refused);
         metrics.mailbox_rejection(MailboxOutcome::Dropped);
         metrics.mailbox_rejection(MailboxOutcome::Dropped);
@@ -770,6 +834,12 @@ mod tests {
             "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"refused\"} 1",
             "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"dropped\"} 2",
             "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"over_budget\"} 1",
+            "lonewolf_router_service_stanzas_total{outcome=\"delivered\"} 3",
+            "lonewolf_router_service_stanzas_total{outcome=\"filtered\"} 0",
+            "lonewolf_router_service_stanzas_total{outcome=\"busy\"} 2",
+            "lonewolf_router_service_stanzas_total{outcome=\"gone\"} 0",
+            "lonewolf_router_service_stanzas_total{outcome=\"unroutable\"} 0",
+            "lonewolf_router_service_stanzas_total{outcome=\"failed\"} 1",
             "lonewolf_router_detached_tasks 1",
             "lonewolf_router_detached_tasks_limit 4096",
             "lonewolf_router_service_lane_queued_stanzas{lane=\"0\"} 5",
@@ -845,6 +915,12 @@ mod tests {
         let mut output = String::new();
         encode(&mut output, &registry)?;
         for sample in [
+            "lonewolf_router_service_stanzas_total{outcome=\"delivered\"} 0",
+            "lonewolf_router_service_stanzas_total{outcome=\"filtered\"} 0",
+            "lonewolf_router_service_stanzas_total{outcome=\"busy\"} 0",
+            "lonewolf_router_service_stanzas_total{outcome=\"gone\"} 0",
+            "lonewolf_router_service_stanzas_total{outcome=\"unroutable\"} 0",
+            "lonewolf_router_service_stanzas_total{outcome=\"failed\"} 0",
             "# TYPE lonewolf_router_service_lane_queued_stanzas gauge",
             "lonewolf_router_service_lane_queued_stanzas_limit 16384",
             "lonewolf_router_service_lane_reservations_refused_total 0",

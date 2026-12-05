@@ -108,10 +108,16 @@ impl<A: ChunkAllocator + Clone> Serving<A> {
                     None => Ok(()),
                 };
                 let router = match router.take() {
-                    Some(router) => compio::time::timeout_at(deadline, router.shutdown())
-                        .await
-                        .unwrap_or_else(|_| Err(shutdown_timeout()))
-                        .map_err(RunError::RouterShutdown),
+                    Some(mut router) => {
+                        let drained = compio::time::timeout_at(deadline, router.drain_services())
+                            .await
+                            .map_err(|_| RunError::RouterShutdown(shutdown_timeout()));
+                        let shutdown = compio::time::timeout_at(deadline, router.shutdown())
+                            .await
+                            .unwrap_or_else(|_| Err(shutdown_timeout()))
+                            .map_err(RunError::RouterShutdown);
+                        drained.and(shutdown)
+                    }
                     None => Ok(()),
                 };
                 lanes.and(router)

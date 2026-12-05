@@ -117,6 +117,25 @@ fn service_lane_families_are_reported_without_services() -> TestResult {
     suite.stop()
 }
 
+const SERVICE_STANZA_OUTCOMES: [&str; 6] = [
+    "lonewolf_router_service_stanzas_total{outcome=\"delivered\"} 0",
+    "lonewolf_router_service_stanzas_total{outcome=\"filtered\"} 0",
+    "lonewolf_router_service_stanzas_total{outcome=\"busy\"} 0",
+    "lonewolf_router_service_stanzas_total{outcome=\"gone\"} 0",
+    "lonewolf_router_service_stanzas_total{outcome=\"unroutable\"} 0",
+    "lonewolf_router_service_stanzas_total{outcome=\"failed\"} 0",
+];
+
+#[test]
+fn service_stanza_outcomes_are_reported_without_services() -> TestResult {
+    let mut suite = C2sSuite::start()?;
+    let body = suite.wait_for_metric(SERVICE_STANZA_OUTCOMES[0])?;
+    for sample in SERVICE_STANZA_OUTCOMES {
+        assert!(body.lines().any(|line| line == sample), "{body}");
+    }
+    suite.stop()
+}
+
 #[test]
 fn service_lane_queue_drains_after_a_broadcast() -> TestResult {
     let mut suite = C2sSuite::with_extensions("'test-fanout-service'")?;

@@ -5,10 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
+use lonewolf_xmpp::stanza::RoutedStanza;
 use parking_lot::Mutex as PlMutex;
 
-use super::{FanOut, LaneId, Outgoing, Reservation, StanzaSource};
-use crate::delivery::DeliveryError;
+use super::{FanOut, LaneId, Outgoing, Reservation, ServiceOutbound, StanzaSource};
+use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -238,4 +239,27 @@ fn split_refuses_unheld_or_excess_weight_without_changing_the_reservation() -> T
 fn reservation_is_send() {
     fn assert_send<T: Send>() {}
     assert_send::<Reservation>();
+}
+
+struct MinimalOutbound;
+
+impl HostLookup for MinimalOutbound {
+    fn is_local_host(&self, _domain: &str) -> bool {
+        false
+    }
+}
+
+impl ServiceOutbound<GlobalChunkAllocator> for MinimalOutbound {
+    fn arena(&self) -> Result<Arena<GlobalChunkAllocator>, DeliveryError> {
+        Arena::try_new(ArenaConfig::default()).map_err(|_| DeliveryError)
+    }
+
+    fn route<'a>(&'a self, _stanza: RoutedStanza<GlobalChunkAllocator>) -> DeliveryFuture<'a> {
+        Box::pin(async { Err(DeliveryError) })
+    }
+}
+
+#[test]
+fn sender_defaults_to_none() {
+    assert!(MinimalOutbound.sender().is_none());
 }

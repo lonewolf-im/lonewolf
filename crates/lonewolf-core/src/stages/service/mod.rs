@@ -3,9 +3,12 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use lonewolf_extension::ExtensionFuture;
 use lonewolf_extension::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use lonewolf_extension::policy::Verdict;
-use lonewolf_extension::service::{FanOut, ServiceContext, ServiceOutbound, UndeliverableReport};
+use lonewolf_extension::service::{
+    FanOut, Sent, ServiceContext, ServiceOutbound, ServiceSender, UndeliverableReport,
+};
 use lonewolf_storage::RedbStorage;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
@@ -25,7 +28,7 @@ use super::{Stage, StageFailure};
 use crate::component::registry::ComponentRegistry;
 use crate::delivery::WorkHandle;
 use crate::order::Ticket;
-use crate::router::metrics::MessageOutcome;
+use crate::router::metrics::{MessageOutcome, ServiceStanzaOutcome};
 use crate::router::{
     Delivery, Destination, RoutedStanza, RouterError, RouterHandle, ServiceRoute, ServiceTask,
 };
@@ -218,8 +221,80 @@ impl<A: ChunkAllocator + Clone + 'static> ServiceOutbound<A> for Outbound<'_, A>
         self.router.fan_out(self.domain)
     }
 
+    fn sender(&self) -> Option<Arc<dyn ServiceSender<A>>> {
+        Some(Arc::new(Sender {
+            router: self.router.clone(),
+            storage: self.storage.clone(),
+            allocator: self.allocator.clone(),
+            work: self.router.service_work().clone(),
+            domain: Arc::from(self.domain),
+        }))
+    }
+
     fn detach(&self, task: ServiceTask) -> Result<(), ServiceTask> {
         self.router.service_tasks().spawn(task)
+    }
+}
+
+struct Sender<A: ChunkAllocator> {
+    router: RouterHandle<A>,
+    storage: RedbStorage,
+    allocator: A,
+    work: WorkHandle,
+    domain: Arc<str>,
+}
+
+impl<A: ChunkAllocator + Clone + 'static> ServiceSender<A> for Sender<A> {
+    fn arena(&self) -> Result<Arena<A>, DeliveryError> {
+        Ok(Arena::try_new_in(
+            Default::default(),
+            self.allocator.clone(),
+        )?)
+    }
+
+    fn send<'a>(&'a self, stanza: RoutedStanza<A>) -> ExtensionFuture<'a, Sent> {
+        Box::pin(async move {
+            // Taken before the stop check, so a drain after the stop waits for every send that passed it.
+            let _guard = self.work.start();
+            let sent = if self.router.service_tasks().is_stopping() {
+                Sent::Failed
+            } else {
+                let stage = Stage {
+                    router: &self.router,
+                    storage: &self.storage,
+                    allocator: &self.allocator,
+                    work: &self.work,
+                };
+                match route_from_service(&stage, &self.domain, stanza).await {
+                    LaneDelivery::Busy(_) => Sent::Busy,
+                    LaneDelivery::Done(delivery) => sent_for(delivery),
+                }
+            };
+            self.router.metrics().service_stanza(outcome_for(sent));
+            sent
+        })
+    }
+}
+
+fn sent_for(delivery: ServiceDelivery) -> Sent {
+    match delivery {
+        ServiceDelivery::Delivered => Sent::Delivered,
+        ServiceDelivery::Filtered => Sent::Filtered,
+        ServiceDelivery::Busy => Sent::Busy,
+        ServiceDelivery::Gone => Sent::Gone,
+        ServiceDelivery::Unroutable => Sent::Unroutable,
+        ServiceDelivery::Failed => Sent::Failed,
+    }
+}
+
+fn outcome_for(sent: Sent) -> ServiceStanzaOutcome {
+    match sent {
+        Sent::Delivered => ServiceStanzaOutcome::Delivered,
+        Sent::Filtered => ServiceStanzaOutcome::Filtered,
+        Sent::Busy => ServiceStanzaOutcome::Busy,
+        Sent::Gone => ServiceStanzaOutcome::Gone,
+        Sent::Unroutable => ServiceStanzaOutcome::Unroutable,
+        Sent::Failed => ServiceStanzaOutcome::Failed,
     }
 }
 

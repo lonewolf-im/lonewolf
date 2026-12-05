@@ -25,6 +25,10 @@ pub use component_write::{
 };
 pub use process::spawn_child;
 
+/// The ordinary stanzas a session queue takes when each is charged one arena chunk.
+pub const SESSION_QUEUE_ENTRIES: usize =
+    crate::router::local::MailboxBudget::PRODUCTION.soft_entries();
+
 static S2S_REVALIDATION_MILLIS: AtomicU64 = AtomicU64::new(0);
 static S2S_CRL_PUBLIC_ONLY: AtomicBool = AtomicBool::new(false);
 

@@ -12,6 +12,7 @@ use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramHash, ScramIterations, ScramSha1Verifier,
     ScramVerifier,
 };
+use lonewolf_core::test_support::SESSION_QUEUE_ENTRIES;
 use lonewolf_storage::account::{AccountKey, AccountWrites, NewAccount};
 use lonewolf_storage::offline::OfflineWrites;
 use lonewolf_storage::roster::RosterQuota;
@@ -24,7 +25,7 @@ use lonewolf_xmpp::jid::Jid;
 use time::macros::datetime;
 
 use crate::support::clock::{Clock, with_clock};
-use crate::support::{ALTERNATE_PASSWORD, OTHER_PASSWORD, SESSION_QUEUE_ENTRIES};
+use crate::support::{ALTERNATE_PASSWORD, OTHER_PASSWORD};
 use crate::support::{C2sSuite, Client, Signal, TestResult};
 
 fn accounts(suite: &C2sSuite) -> TestResult {

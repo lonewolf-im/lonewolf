@@ -883,6 +883,54 @@ fn a_send_after_stop_fails() -> TestResult {
 }
 
 #[test]
+fn detach_refuses_tasks_beyond_the_limit_and_after_stop() -> TestResult {
+    run(async {
+        let fixture = Fixture::new()?;
+        let outbound = fixture.outbound();
+        let (release, gate) = async_channel::unbounded::<()>();
+        let (finished, ended) = async_channel::unbounded::<()>();
+        let task = || -> ServiceTask {
+            let (gate, finished) = (gate.clone(), finished.clone());
+            Box::pin(async move {
+                let _ = gate.recv().await;
+                let _ = finished.try_send(());
+            })
+        };
+        for _ in 0..4096 {
+            assert!(
+                outbound.detach(task()).is_ok(),
+                "a task within the limit was refused"
+            );
+        }
+        assert!(
+            outbound.detach(task()).is_err(),
+            "a task beyond the limit was accepted"
+        );
+        release.try_send(())?;
+        ended.recv().await?;
+        assert!(
+            outbound.detach(task()).is_ok(),
+            "a finished task kept its slot"
+        );
+        // Frees a slot, so only the stop can refuse the next task.
+        release.try_send(())?;
+        ended.recv().await?;
+        fixture.router.stop();
+        assert!(
+            outbound.detach(task()).is_err(),
+            "a task was accepted after stop"
+        );
+        drop(finished);
+        assert!(
+            ended.recv().await.is_err(),
+            "a task kept running after stop"
+        );
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
 fn a_send_to_an_unreachable_server_is_unroutable() -> TestResult {
     use crate::s2s::outbound::{
         RemoteFailure,

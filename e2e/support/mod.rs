@@ -31,6 +31,9 @@ pub const ALTERNATE_PASSWORD: &str = "forest silver river valley";
 pub const OTHER_PASSWORD: &str = "garden cobalt window harbor";
 pub const NEW_PASSWORD: &str = "violet cedar cloud orchard";
 
+/// The ordinary stanzas a session queue takes when each is charged one 4 KiB arena chunk.
+pub const SESSION_QUEUE_ENTRIES: usize = 1_024;
+
 const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub const OPEN: &str = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client' to='localhost' version='1.0'>";

@@ -731,7 +731,8 @@ fn release_through_releases_only_entries_up_to_the_flushed_sequence() -> TestRes
 #[test]
 fn replay_parses_only_one_arena_at_a_time_beyond_mailbox_capacity() -> TestResult {
     Runtime::new()?.block_on(async {
-        let messages: Vec<&[u8]> = (0..80).map(|_| MESSAGE).collect();
+        let records = MailboxBudget::PRODUCTION.soft_entries() + 1;
+        let messages: Vec<&[u8]> = (0..records).map(|_| MESSAGE).collect();
         let fixture = Fixture::new(&messages).await?;
         let pool = Arc::new(PooledChunkAllocator::try_new(PoolConfig {
             total_bytes: NonZeroUsize::new(8 * 1024 * 1024).ok_or("invalid pool size")?,
@@ -745,7 +746,7 @@ fn replay_parses_only_one_arena_at_a_time_beyond_mailbox_capacity() -> TestResul
             },
         );
         flush_and_ack(&fixture, &mut outbox).await?;
-        assert_eq!(outbox.writer.written.len(), 80);
+        assert_eq!(outbox.writer.written.len(), records);
         assert!(
             outbox.writer.maximum_chunks <= 3,
             "{} live chunks",

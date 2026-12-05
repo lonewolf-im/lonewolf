@@ -234,6 +234,12 @@ impl MailboxBudget {
             hard: hard * ENTRY_CHARGE_FLOOR,
         }
     }
+
+    /// The one-chunk entries this budget takes as ordinary.
+    #[cfg(test)]
+    pub(crate) const fn soft_entries(self) -> usize {
+        self.soft / ENTRY_CHARGE_FLOOR
+    }
 }
 
 /// Whether a queue that cannot take a stanza retires its resource or drops the stanza.

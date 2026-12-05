@@ -24,7 +24,7 @@ use lonewolf_xmpp::jid::Jid;
 use time::macros::datetime;
 
 use crate::support::clock::{Clock, with_clock};
-use crate::support::{ALTERNATE_PASSWORD, OTHER_PASSWORD};
+use crate::support::{ALTERNATE_PASSWORD, OTHER_PASSWORD, SESSION_QUEUE_ENTRIES};
 use crate::support::{C2sSuite, Client, Signal, TestResult};
 
 fn accounts(suite: &C2sSuite) -> TestResult {
@@ -265,10 +265,13 @@ fn prefixed_stored_stanzas_are_skipped_and_allow_valid_replay() -> TestResult {
 #[test]
 fn replay_exceeds_mailbox_capacity_and_uses_stored_size_instead_of_the_receivers_input_limit()
 -> TestResult {
+    const RECORDS: usize = SESSION_QUEUE_ENTRIES + 1;
     let body = "x".repeat(12_000);
-    let messages: Vec<Vec<u8>> = (0..80).map(|index| format!("<message xmlns='jabber:client' to='bob@localhost' type='chat' id='large-{index}'><body>{body}</body></message>").into_bytes()).collect();
-    let suite = C2sSuite::with_extensions_limits_and_setup(
-        "'offline', 'test-offline-inspect'",
+    let messages: Vec<Vec<u8>> = (0..RECORDS).map(|index| format!("<message xmlns='jabber:client' to='bob@localhost' type='chat' id='large-{index}'><body>{body}</body></message>").into_bytes()).collect();
+    let suite = C2sSuite::with_hosts_limits_and_setup(
+        &format!(
+            "[hosts.localhost]\nextensions = ['offline', 'test-offline-inspect']\n[hosts.localhost.offline]\nmax_messages_per_account = {RECORDS}"
+        ),
         "max_stanza_bytes = 10000",
         |directory| {
             seed_replay_roster(directory)?;
@@ -284,7 +287,7 @@ fn replay_exceeds_mailbox_capacity_and_uses_stored_size_instead_of_the_receivers
     )?;
     alice.send("<message to='bob@localhost' type='chat' id='live-after-eligibility'/>")?;
     barrier(&mut alice, "alice@localhost/desk")?;
-    for index in 0..80 {
+    for index in 0..RECORDS {
         bob.expect_xml(&format!("<message xmlns='jabber:client' to='bob@localhost' type='chat' id='large-{index}'><body>{body}</body></message>"))?;
     }
     bob.expect_xml("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='live-after-eligibility'/>")?;
@@ -729,7 +732,11 @@ fn deleting_and_recreating_an_account_clears_messages_before_eligible_replay() -
 
 #[test]
 fn sender_drains_more_than_mailbox_capacity_while_live_acknowledgement_is_blocked() -> TestResult {
-    let suite = C2sSuite::with_extensions("'test-blocked-offline-ack'")?;
+    let suite = C2sSuite::with_extensions_limits_and_setup(
+        "'test-blocked-offline-ack'",
+        "incoming_stanzas_per_connection = { per_second = 1000, burst = 2000 }",
+        |_| Ok(()),
+    )?;
     accounts(&suite)?;
     suite.create_account("charlie", OTHER_PASSWORD)?;
     let mut alice = suite.connect("alice", ALTERNATE_PASSWORD, "desk")?;
@@ -747,7 +754,7 @@ fn sender_drains_more_than_mailbox_capacity_while_live_acknowledgement_is_blocke
     )?;
     bob.expect_xml("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='raced'/>")?;
     suite.wait_for_signal(Signal::OfflineAcknowledgementWaiting, 1)?;
-    for index in 0..80 {
+    for index in 0..=SESSION_QUEUE_ENTRIES {
         charlie.send(&format!(
             "<message to='alice@localhost/desk' type='chat' id='incoming-{index}'/>"
         ))?;

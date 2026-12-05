@@ -22,8 +22,10 @@ use lonewolf_storage::{RedbStorage, RedbWrite, Storage, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig};
 use lonewolf_xmpp::jid::Jid;
 
-use crate::support::PASSWORD;
 use crate::support::{C2sSuite, Client, TestResult};
+use crate::support::{PASSWORD, SESSION_QUEUE_ENTRIES};
+
+const PENDING_SUBSCRIPTIONS: usize = SESSION_QUEUE_ENTRIES + 1;
 
 const ROSTER_NAMESPACE: &str = "jabber:iq:roster";
 const PROBE_NAMESPACE: &str = "urn:lonewolf:test:stream-probe";
@@ -281,13 +283,13 @@ fn seed_pending_subscriptions(directory: &Path) -> TestResult {
     let owner = Jid::parse_in("bob@localhost", &mut arena)?;
     let owner = AccountKey::try_from(owner.resolve(&arena)?)?;
     let mut subscriptions = Vec::new();
-    for index in 0..65 {
-        let sender = format!("sender{index:03}@localhost");
+    for index in 0..PENDING_SUBSCRIPTIONS {
+        let sender = format!("sender{index:04}@localhost");
         let jid = Jid::parse_in(&sender, &mut arena)?;
         subscriptions.push(PendingSubscription {
             sender: RosterJid::from(jid.resolve(&arena)?),
             stanza: format!(
-                "<presence xmlns='jabber:client' type='subscribe' id='pending-{index:03}' from='{sender}' to='bob@localhost'/>"
+                "<presence xmlns='jabber:client' type='subscribe' id='pending-{index:04}' from='{sender}' to='bob@localhost'/>"
             )
             .into_bytes()
             .into_boxed_slice(),
@@ -2197,16 +2199,21 @@ fn subscription_request_is_delivered_when_an_offline_contact_becomes_available()
 #[test]
 fn all_stored_subscription_requests_are_replayed_beyond_the_resource_mailbox_capacity() -> TestResult
 {
-    let suite = C2sSuite::with_extensions_and_setup("'roster'", seed_pending_subscriptions)?;
+    let suite = C2sSuite::with_hosts_and_setup(
+        &format!(
+            "[hosts.localhost]\nextensions = ['roster']\n[hosts.localhost.roster]\nmax_pending_subscription_requests = {PENDING_SUBSCRIPTIONS}"
+        ),
+        seed_pending_subscriptions,
+    )?;
     let mut bob = suite.connect("bob", PASSWORD, "phone")?;
 
     bob.send("<presence/>")?;
     bob.expect_xml(
         "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'/>",
     )?;
-    for index in 0..65 {
+    for index in 0..PENDING_SUBSCRIPTIONS {
         bob.expect_xml(&format!(
-            "<presence xmlns='jabber:client' type='subscribe' id='pending-{index:03}' from='sender{index:03}@localhost' to='bob@localhost'/>",
+            "<presence xmlns='jabber:client' type='subscribe' id='pending-{index:04}' from='sender{index:04}@localhost' to='bob@localhost'/>",
         ))?;
     }
 

@@ -190,9 +190,7 @@ fn a_send_to_a_missing_resource_of_a_blocker_is_gone() -> TestResult {
 }
 
 #[test]
-fn service_unavailable_presence_is_required_only_from_a_contact_the_recipient_subscribes_to()
--> TestResult {
-    use crate::router::local::RetireCause;
+fn service_unavailable_presence_never_retires_a_resource() -> TestResult {
     use crate::router::metrics::MailboxOutcome;
     use lonewolf_extension::roster::Roster;
     use lonewolf_storage::roster::{
@@ -200,122 +198,108 @@ fn service_unavailable_presence_is_required_only_from_a_contact_the_recipient_su
     };
 
     Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
-        for (sender, required) in [
-            ("lobby@echo.localhost/nick", false),
-            ("room@echo.localhost/nick", true),
-        ] {
-            let directory = tempfile::tempdir()?;
-            let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
-            let config = Config::default();
-            let mut catalog = Extensions::default();
-            catalog.register(Arc::new(Roster::default()))?;
-            let router = Router::new(
-                Hosts::new(&config.hosts, None)?,
-                LocalRouter::new(GlobalChunkAllocator)
-                    .with_mailbox_budget(MailboxBudget::entries(48, 64)),
-            )
-            .with_services(BTreeMap::from([(
-                "echo.localhost".into(),
-                ServiceRoute::extension(Arc::from("echo.localhost"), Arc::new(Silent)),
-            )]))
-            .with_extensions(BTreeMap::from([(
-                "localhost".into(),
-                catalog.enable_host("localhost", ["roster"])?,
-            )]));
-            let handle = router.handle();
-            let mut arena = lonewolf_util::arena::Arena::try_new(ArenaConfig::default())?;
-            let owner = AccountKey::try_from(
-                Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?,
-            )?;
-            let contact = Jid::parse_in("room@echo.localhost", &mut arena)?;
-            let mut write = storage.begin_write().await?;
-            write
-                .create_account(NewAccount {
-                    key: owner.clone(),
-                    credentials: ScramCredentials::new(ScramVerifier::Sha1(
-                        ScramSha1Verifier::new(
-                            [21; 16],
-                            SCRAM_POLICY_ITERATIONS,
-                            [22; 20],
-                            [23; 20],
-                        ),
-                    )),
-                })
-                .await?;
-            write
-                .put_roster_item(
-                    &owner,
-                    &RosterItem {
-                        jid: RosterJid::from(contact.resolve(&arena)?),
-                        name: None,
-                        groups: Vec::new(),
-                        subscription: RosterSubscription {
-                            state: SubscriptionState::To,
-                            pending_out: false,
-                            approved: false,
-                        },
-                    },
-                    Default::default(),
-                )
-                .await?;
-            write.commit().await?;
-            let desk = handle
-                .register(&owner, Some("desk"), NonZeroUsize::MIN)
-                .await?;
-            desk.handle()
-                .set_presence(
-                    Some(0),
-                    parsed("<presence from='alice@localhost/desk'/>").await?,
-                    None,
-                )
-                .await?;
-            for _ in 0..48 {
-                handle
-                    .route_full(parsed("<message to='alice@localhost/desk'/>").await?)
-                    .await?;
-            }
-            for _ in 48..64 {
-                handle
-                    .route_presence(
-                        parsed("<presence type='unavailable' from='filler@elsewhere.test/x' to='alice@localhost'/>").await?,
-                        Delivery::Required,
-                    )
-                    .await?;
-            }
-            let work = WorkGroup::new().handle();
-            let outbound = Outbound {
-                router: &handle,
-                storage: &storage,
-                allocator: &GlobalChunkAllocator,
-                work: &work,
-                domain: "echo.localhost",
-                component_reply: None,
-            };
-            let unavailable = parsed(&format!(
-                "<presence type='unavailable' from='{sender}' to='alice@localhost'/>"
-            ))
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
+        let config = Config::default();
+        let mut catalog = Extensions::default();
+        catalog.register(Arc::new(Roster::default()))?;
+        let router = Router::new(
+            Hosts::new(&config.hosts, None)?,
+            LocalRouter::new(GlobalChunkAllocator)
+                .with_mailbox_budget(MailboxBudget::entries(48, 64)),
+        )
+        .with_services(BTreeMap::from([(
+            "echo.localhost".into(),
+            ServiceRoute::extension(Arc::from("echo.localhost"), Arc::new(Silent)),
+        )]))
+        .with_extensions(BTreeMap::from([(
+            "localhost".into(),
+            catalog.enable_host("localhost", ["roster"])?,
+        )]));
+        let handle = router.handle();
+        let mut arena = lonewolf_util::arena::Arena::try_new(ArenaConfig::default())?;
+        let owner = AccountKey::try_from(
+            Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?,
+        )?;
+        let contact = Jid::parse_in("room@echo.localhost", &mut arena)?;
+        let mut write = storage.begin_write().await?;
+        write
+            .create_account(NewAccount {
+                key: owner.clone(),
+                credentials: ScramCredentials::new(ScramVerifier::Sha1(
+                    ScramSha1Verifier::new(
+                        [21; 16],
+                        SCRAM_POLICY_ITERATIONS,
+                        [22; 20],
+                        [23; 20],
+                    ),
+                )),
+            })
             .await?;
-            let _ = outbound.route(unavailable).await;
-            if required {
-                assert_eq!(
-                    desk.wait_retired().await?.cause,
-                    RetireCause::MailboxOverflow
-                );
-                assert_eq!(
-                    handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
-                    0
-                );
-            } else {
-                assert!(desk.liveness().is_alive());
-                assert_eq!(desk.take_queued().len(), 64);
-                assert_eq!(
-                    handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
-                    1
-                );
-            }
-            drop(desk);
-            router.shutdown().await?;
+        write
+            .put_roster_item(
+                &owner,
+                &RosterItem {
+                    jid: RosterJid::from(contact.resolve(&arena)?),
+                    name: None,
+                    groups: Vec::new(),
+                    subscription: RosterSubscription {
+                        state: SubscriptionState::To,
+                        pending_out: false,
+                        approved: false,
+                    },
+                },
+                Default::default(),
+            )
+            .await?;
+        write.commit().await?;
+        let desk = handle
+            .register(&owner, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        desk.handle()
+            .set_presence(
+                Some(0),
+                parsed("<presence from='alice@localhost/desk'/>").await?,
+                None,
+            )
+            .await?;
+        for _ in 0..48 {
+            handle
+                .route_full(parsed("<message to='alice@localhost/desk'/>").await?)
+                .await?;
         }
+        for _ in 48..64 {
+            handle
+                .route_presence(
+                    parsed("<presence type='unavailable' from='alice@localhost/tablet' to='alice@localhost'/>").await?,
+                )
+                .await?;
+        }
+        let work = WorkGroup::new().handle();
+        let outbound = Outbound {
+            router: &handle,
+            storage: &storage,
+            allocator: &GlobalChunkAllocator,
+            work: &work,
+            domain: "echo.localhost",
+            component_reply: None,
+        };
+        let unavailable = parsed(
+            "<presence type='unavailable' from='room@echo.localhost/nick' to='alice@localhost'/>",
+        )
+        .await?;
+        outbound
+            .route(unavailable)
+            .await
+            .map_err(|_| "service route failed")?;
+        assert!(desk.liveness().is_alive());
+        assert_eq!(desk.take_queued().len(), 64);
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            1
+        );
+        drop(desk);
+        router.shutdown().await?;
         Ok(())
     }))?
 }

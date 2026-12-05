@@ -242,13 +242,6 @@ impl MailboxBudget {
     }
 }
 
-/// Whether a queue that cannot take a stanza retires its resource or drops the stanza.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Delivery {
-    Required,
-    BestEffort,
-}
-
 #[derive(Default)]
 pub(crate) struct MailboxCharge(Option<(Arc<AtomicUsize>, usize)>);
 
@@ -365,10 +358,8 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         }
     }
 
-    /// Drops an entry beyond the soft budget.
-    ///
-    /// A drop is not an error, so the caller keeps the resource.
-    pub(super) fn try_send_best_effort(
+    /// Drops the entry when the queue is over its soft budget. A drop is not an error, so the caller keeps the resource.
+    pub(super) fn try_send_droppable(
         &self,
         entry: MailboxEntry<A>,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
@@ -387,36 +378,21 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         }
     }
 
-    /// Delivers presence by its kind and the caller's `delivery` class.
+    /// Sends presence that comes from the account's own resources.
     ///
-    /// Available presence, presence errors and subscription requests never retire the resource.
-    /// The sender's next update replaces available presence, so dropping it is preferred over retiring the resource.
-    /// Errors and subscription requests can come from any sender. Other kinds follow `delivery`.
-    pub(super) fn try_send_presence(
+    /// Unavailable presence is state the other resources must see, so it is queued up to the hard budget and a refusal retires the resource.
+    /// Every other kind is dropped at the soft budget, because the sender's next update replaces it.
+    pub(super) fn try_send_own_presence(
         &self,
         entry: MailboxEntry<A>,
-        delivery: Delivery,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
-        let best_effort = entry
-            .stanza
-            .resolve()
-            .map_or(delivery == Delivery::BestEffort, |view| {
-                match view.stanza_type() {
-                    StanzaType::Presence(
-                        PresenceType::Available
-                        | PresenceType::Error
-                        | PresenceType::Subscribe
-                        | PresenceType::Subscribed
-                        | PresenceType::Unsubscribe
-                        | PresenceType::Unsubscribed,
-                    ) => true,
-                    _ => delivery == Delivery::BestEffort,
-                }
-            });
-        if best_effort {
-            self.try_send_best_effort(entry)
-        } else {
+        let unavailable = entry.stanza.resolve().map_or(true, |view| {
+            view.stanza_type() == StanzaType::Presence(PresenceType::Unavailable)
+        });
+        if unavailable {
             self.try_send_stateful(entry)
+        } else {
+            self.try_send_droppable(entry)
         }
     }
 
@@ -733,7 +709,7 @@ impl<A: ChunkAllocator + Clone> SessionHandle<A> {
         available: bool,
         allowed: Option<&[SessionId]>,
     ) -> Result<(), RouterError> {
-        let (recipient, full, delivery) = {
+        let (recipient, full) = {
             let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
             let sender = view
                 .from()
@@ -748,16 +724,7 @@ impl<A: ChunkAllocator + Clone> SessionHandle<A> {
                 .to()
                 .map_err(|_| RouterError::InvalidTarget)?
                 .ok_or(RouterError::InvalidTarget)?;
-            let delivery = if to.bare().as_str() == self.account.as_str() {
-                Delivery::Required
-            } else {
-                Delivery::BestEffort
-            };
-            (
-                DirectedRecipient::new(to),
-                to.resourcepart().is_some(),
-                delivery,
-            )
+            (DirectedRecipient::new(to), to.resourcepart().is_some())
         };
         self.record_directed_presence(recipient, available).await?;
         let delivered = match (full, available) {
@@ -773,7 +740,6 @@ impl<A: ChunkAllocator + Clone> SessionHandle<A> {
                         stanza,
                         None,
                         allowed,
-                        delivery,
                         available.then_some(&self.liveness),
                     )
                     .await

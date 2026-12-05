@@ -19,7 +19,6 @@ use super::ingress::{
     Origin,
     checks::{self, Snapshot},
     message::{self, Handled, MessageDisposition},
-    peer::presence as peer_presence,
 };
 use super::message::Refusal;
 use super::{Stage, StageFailure};
@@ -28,7 +27,7 @@ use crate::delivery::WorkHandle;
 use crate::order::Ticket;
 use crate::router::metrics::{MessageOutcome, ServiceStanzaOutcome};
 use crate::router::{
-    Delivery, Destination, RoutedStanza, RouterError, RouterHandle, ServiceRoute, ServiceTask,
+    Destination, RoutedStanza, RouterError, RouterHandle, ServiceRoute, ServiceTask,
 };
 
 mod presence;
@@ -444,15 +443,7 @@ async fn try_route<A: ChunkAllocator + Clone + 'static>(
         },
         None => None,
     };
-    let delivery = match kind {
-        StanzaType::Presence(presence) => {
-            peer_presence::classify(stage, &view, presence, destination, None)
-                .await
-                .map_err(|_| DeliveryError)?
-        }
-        _ => Delivery::Required,
-    };
-    let routed = deliver_local(router, stanza, kind, destination, delivery).await;
+    let routed = deliver_local(router, stanza, kind, destination).await;
     drop(admission);
     Ok(routed)
 }
@@ -534,7 +525,6 @@ async fn deliver_local<A: ChunkAllocator + Clone>(
     stanza: RoutedStanza<A>,
     kind: StanzaType,
     destination: Destination,
-    delivery: Delivery,
 ) -> Routed {
     match kind {
         StanzaType::Presence(presence) => {
@@ -543,7 +533,7 @@ async fn deliver_local<A: ChunkAllocator + Clone>(
             } else if destination == Destination::Resource {
                 router.route_full(stanza).await
             } else {
-                router.route_presence(stanza, delivery).await
+                router.route_presence(stanza).await
             };
             match delivered {
                 Ok(()) => Routed::new(ServiceDelivery::Delivered, true),

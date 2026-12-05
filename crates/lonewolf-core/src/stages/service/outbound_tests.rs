@@ -68,50 +68,59 @@ async fn parsed(xml: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
     }
 }
 
+fn blocking_router() -> TestResult<Router<GlobalChunkAllocator>> {
+    let config = Config::default();
+    let mut catalog = Extensions::default();
+    catalog.register(Arc::new(Blocking))?;
+    Ok(Router::new(
+        Hosts::new(&config.hosts, None)?,
+        LocalRouter::new(GlobalChunkAllocator),
+    )
+    .with_services(BTreeMap::from([(
+        "echo.localhost".into(),
+        ServiceRoute::extension(Arc::from("echo.localhost"), Arc::new(Silent)),
+    )]))
+    .with_extensions(BTreeMap::from([(
+        "localhost".into(),
+        catalog.enable_host("localhost", ["blocking"])?,
+    )])))
+}
+
+async fn alice_blocks_the_room(storage: &RedbStorage) -> TestResult<AccountKey> {
+    let mut arena = lonewolf_util::arena::Arena::try_new(ArenaConfig::default())?;
+    let owner =
+        AccountKey::try_from(Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?)?;
+    let blocked = Jid::parse_in("room@echo.localhost", &mut arena)?;
+    let mut write = storage.begin_write().await?;
+    write
+        .create_account(NewAccount {
+            key: owner.clone(),
+            credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
+                [21; 16],
+                SCRAM_POLICY_ITERATIONS,
+                [22; 20],
+                [23; 20],
+            ))),
+        })
+        .await?;
+    write
+        .change_blocklist(
+            &owner,
+            BlockChange::Block(&[RosterJid::from(blocked.resolve(&arena)?)]),
+        )
+        .await?;
+    write.commit().await?;
+    Ok(owner)
+}
+
 #[test]
 fn handler_routing_keeps_reporting_success_for_a_missing_resource_of_a_blocker() -> TestResult {
     Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
-        let config = Config::default();
-        let mut catalog = Extensions::default();
-        catalog.register(Arc::new(Blocking))?;
-        let router = Router::new(
-            Hosts::new(&config.hosts, None)?,
-            LocalRouter::new(GlobalChunkAllocator),
-        )
-        .with_services(BTreeMap::from([(
-            "echo.localhost".into(),
-            ServiceRoute::extension(Arc::from("echo.localhost"), Arc::new(Silent)),
-        )]))
-        .with_extensions(BTreeMap::from([(
-            "localhost".into(),
-            catalog.enable_host("localhost", ["blocking"])?,
-        )]));
+        let router = blocking_router()?;
         let handle = router.handle();
-        let mut arena = lonewolf_util::arena::Arena::try_new(ArenaConfig::default())?;
-        let owner =
-            AccountKey::try_from(Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?)?;
-        let blocked = Jid::parse_in("room@echo.localhost", &mut arena)?;
-        let mut write = storage.begin_write().await?;
-        write
-            .create_account(NewAccount {
-                key: owner.clone(),
-                credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
-                    [21; 16],
-                    SCRAM_POLICY_ITERATIONS,
-                    [22; 20],
-                    [23; 20],
-                ))),
-            })
-            .await?;
-        write
-            .change_blocklist(
-                &owner,
-                BlockChange::Block(&[RosterJid::from(blocked.resolve(&arena)?)]),
-            )
-            .await?;
-        write.commit().await?;
+        alice_blocks_the_room(&storage).await?;
         let work = WorkGroup::new().handle();
         let outbound = Outbound {
             router: &handle,
@@ -131,6 +140,50 @@ fn handler_routing_keeps_reporting_success_for_a_missing_resource_of_a_blocker()
         ] {
             assert!(outbound.route(parsed(xml).await?).await.is_ok(), "{xml}");
         }
+        router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+#[test]
+fn a_send_to_a_missing_resource_of_a_blocker_is_gone() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
+        let router = blocking_router()?;
+        let handle = router.handle();
+        let alice = alice_blocks_the_room(&storage).await?;
+        let other = handle
+            .register(&alice, Some("other"), NonZeroUsize::MIN)
+            .await?;
+        let work = WorkGroup::new().handle();
+        let sender = Outbound {
+            router: &handle,
+            storage: &storage,
+            allocator: &GlobalChunkAllocator,
+            work: &work,
+            domain: "echo.localhost",
+            component_reply: None,
+        }
+        .sender()
+        .ok_or("outbound without a sender")?;
+        for xml in [
+            "<message type='groupchat' id='m' from='room@echo.localhost/nick' to='alice@localhost/desk'/>",
+            "<presence id='p' from='room@echo.localhost/nick' to='alice@localhost/desk'/>",
+            concat!(
+                "<message type='error' id='e' from='room@echo.localhost/nick' to='alice@localhost/desk'>",
+                "<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error>",
+                "</message>"
+            ),
+        ] {
+            assert_eq!(sender.send(parsed(xml).await?).await, Sent::Gone, "{xml}");
+        }
+        assert!(other.take_queued().is_empty());
+        let metrics = handle.metrics();
+        assert_eq!(metrics.service_stanzas(ServiceStanzaOutcome::Gone), 3);
+        assert_eq!(metrics.messages(MessageOutcome::Rejected), 1);
+        assert_eq!(metrics.messages(MessageOutcome::Discarded), 1);
+        drop(other);
         router.shutdown().await?;
         Ok(())
     }))?
@@ -272,21 +325,7 @@ fn drain_services_waits_for_a_send_in_flight() -> TestResult {
     Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
-        let config = Config::default();
-        let mut catalog = Extensions::default();
-        catalog.register(Arc::new(Blocking))?;
-        let mut router = Router::new(
-            Hosts::new(&config.hosts, None)?,
-            LocalRouter::new(GlobalChunkAllocator),
-        )
-        .with_services(BTreeMap::from([(
-            "echo.localhost".into(),
-            ServiceRoute::extension(Arc::from("echo.localhost"), Arc::new(Silent)),
-        )]))
-        .with_extensions(BTreeMap::from([(
-            "localhost".into(),
-            catalog.enable_host("localhost", ["blocking"])?,
-        )]));
+        let mut router = blocking_router()?;
         let handle = router.handle();
         let mut arena = Arena::try_new(ArenaConfig::default())?;
         let alice =

@@ -38,7 +38,7 @@ pub(in crate::muc) enum Refusal {
     Full,
     /// The service holds `max_rooms` rooms, or the creator holds its share of them.
     Exhausted,
-    /// No fan-out is bound or the actor could not start.
+    /// No sender is available or the actor could not start.
     Unavailable,
 }
 
@@ -189,7 +189,7 @@ impl<A: ChunkAllocator> Registry<A> {
         command: Command<A>,
         outbound: &dyn ServiceOutbound<A>,
     ) -> Result<(), Refused<A>> {
-        let Some(fan_out) = outbound.fan_out() else {
+        let Some(outgoing) = outbound.sender() else {
             return Err(refused(Refusal::Unavailable, command));
         };
         let CommandKind::Join { real, .. } = &command.kind else {
@@ -216,11 +216,10 @@ impl<A: ChunkAllocator> Registry<A> {
             room_jid: format!("{room}@{}", self.shared.domain).into(),
             mailbox,
             room: Room::new(
-                fan_out.lanes(),
                 Arc::clone(&self.shared.numbers),
                 Arc::clone(&self.shared.visitors),
             ),
-            fan_out,
+            sender: outgoing,
             limits: self.shared.limits,
             render: Arc::clone(&self.shared.render),
             retirement: Retirement {
@@ -229,6 +228,8 @@ impl<A: ChunkAllocator> Registry<A> {
                 slot,
             },
             buffer: Vec::new(),
+            lost: Vec::new(),
+            unyielded: 0,
         };
         if outbound.detach(Box::pin(actor::run(actor))).is_err() {
             return Err(refused(Refusal::Unavailable, command));
@@ -263,6 +264,11 @@ impl<A: ChunkAllocator> Registry<A> {
     #[cfg(test)]
     pub(in crate::muc) fn queued_bytes(&self, room: &str) -> Option<usize> {
         self.shared.shard(room).get(room).map(|m| m.bytes.get())
+    }
+
+    #[cfg(test)]
+    pub(in crate::muc) fn visits_issued(&self) -> u64 {
+        self.shared.numbers.issued()
     }
 
     #[cfg(test)]

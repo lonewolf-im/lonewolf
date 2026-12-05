@@ -1,43 +1,41 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::RefCell;
-use std::future::Future;
+use std::collections::HashMap;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
 
 use futures_executor::block_on;
 use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, Stanza, StanzaNamespace, StanzaType};
+use parking_lot::Mutex as PlMutex;
 use tempfile::TempDir;
 
+use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HandlerError, HostLookup};
 use crate::muc::Muc;
-use crate::muc::room::{QueueBudgets, Registry, Sourced};
-use crate::service::tests::RecordingFanOut;
-use crate::service::{
-    FanOut, LaneId, Outgoing, ServiceContext, ServiceHandler, ServiceOutbound, StanzaSource,
-    UndeliverableReport,
-};
+use crate::muc::room::{QueueBudgets, Registry};
+use crate::service::{Sent, ServiceContext, ServiceHandler, ServiceOutbound, ServiceSender};
 use crate::{HostOptions, OptionsError};
 
 pub(crate) type G = GlobalChunkAllocator;
 type Task = Pin<Box<dyn Future<Output = ()>>>;
 
 pub(crate) const SERVICE: &str = "conference.localhost";
+const MAX_POLL_ROUNDS: usize = 100_000;
 
-/// One stanza as a lane would deliver it.
+/// One stanza a room sent, with the outcome the sender returned for it.
 #[derive(Clone, Debug)]
 pub(crate) struct Out {
-    pub(crate) weight: Option<u32>,
-    pub(crate) declared: bool,
-    pub(crate) best_effort: bool,
-    pub(crate) recipient: u64,
     pub(crate) to: String,
     pub(crate) from: String,
     pub(crate) xml: String,
+    pub(crate) sent: Sent,
 }
 
 pub(crate) fn describe(stanza: &RoutedStanza<G>) -> (String, String, String) {
@@ -54,30 +52,111 @@ pub(crate) fn describe(stanza: &RoutedStanza<G>) -> (String, String, String) {
     )
 }
 
-/// Runs every source to its end, in order, and requires each stanza to build.
-pub(crate) fn drain(sources: Vec<Sourced<G>>) -> Vec<Out> {
-    let mut out = Vec::new();
-    for Sourced {
-        weight, mut source, ..
-    } in sources
-    {
-        let declared = source.single_recipient();
-        let best_effort = source.best_effort();
-        while let Some(item) = source.next() {
-            let Outgoing { stanza, recipient } = item.unwrap();
-            let (to, from, xml) = describe(&stanza);
-            out.push(Out {
-                weight,
-                declared,
-                best_effort,
-                recipient,
-                to,
-                from,
-                xml,
-            });
+/// Records each stanza in send order and returns the outcome scripted for its recipient, `Delivered` by default.
+#[derive(Default)]
+pub(crate) struct RecordingSender {
+    sent: PlMutex<Vec<(RoutedStanza<G>, Sent)>>,
+    outcomes: PlMutex<HashMap<String, Sent>>,
+    hold: PlMutex<Option<String>>,
+    holding: AtomicBool,
+}
+
+impl RecordingSender {
+    pub(crate) fn script(&self, to: &str, sent: Sent) {
+        self.outcomes.lock().insert(to.to_owned(), sent);
+    }
+
+    /// Keeps the next send to `to` pending until `release` is called.
+    pub(crate) fn hold(&self, to: &str) {
+        *self.hold.lock() = Some(to.to_owned());
+    }
+
+    pub(crate) fn release(&self) {
+        self.holding.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn take(&self) -> Vec<Out> {
+        std::mem::take(&mut *self.sent.lock())
+            .into_iter()
+            .map(|(stanza, sent)| {
+                let (to, from, xml) = describe(&stanza);
+                Out {
+                    to,
+                    from,
+                    xml,
+                    sent,
+                }
+            })
+            .collect()
+    }
+
+    pub(crate) fn clear(&self) {
+        self.sent.lock().clear();
+    }
+}
+
+impl ServiceSender<G> for RecordingSender {
+    fn arena(&self) -> Result<Arena<G>, DeliveryError> {
+        Ok(Arena::try_new(ArenaConfig::default())?)
+    }
+
+    fn send<'a>(&'a self, stanza: RoutedStanza<G>) -> ExtensionFuture<'a, Sent> {
+        let view = stanza.resolve().unwrap();
+        let to = view.to().unwrap().map_or("", |to| to.as_str());
+        let sent = self
+            .outcomes
+            .lock()
+            .get(to)
+            .copied()
+            .unwrap_or(Sent::Delivered);
+        let held = {
+            let mut hold = self.hold.lock();
+            let held = hold.as_deref() == Some(to);
+            if held {
+                *hold = None;
+                self.holding.store(true, Ordering::Relaxed);
+            }
+            held
+        };
+        self.sent.lock().push((stanza, sent));
+        Box::pin(poll_fn(move |_| {
+            if held && self.holding.load(Ordering::Relaxed) {
+                Poll::Pending
+            } else {
+                Poll::Ready(sent)
+            }
+        }))
+    }
+}
+
+#[derive(Default)]
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Polls each task until none of them asks to run again, which a held send never does.
+pub(crate) fn run_until_stalled(tasks: &RefCell<Vec<Task>>) {
+    let woken = Arc::new(Woken::default());
+    let waker = Waker::from(Arc::clone(&woken));
+    let mut context = Context::from_waker(&waker);
+    for _ in 0..MAX_POLL_ROUNDS {
+        woken.0.store(false, Ordering::Relaxed);
+        tasks
+            .borrow_mut()
+            .retain_mut(|task| task.as_mut().poll(&mut context).is_pending());
+        if !woken.0.load(Ordering::Relaxed) {
+            return;
         }
     }
-    out
+    panic!("room actors still run after {MAX_POLL_ROUNDS} rounds");
 }
 
 pub(crate) struct El {
@@ -218,7 +297,7 @@ pub(crate) fn stanza_scoped(
 }
 
 pub(crate) struct TestOutbound {
-    pub(crate) fan_out: Arc<RecordingFanOut>,
+    pub(crate) sender: Arc<RecordingSender>,
     tasks: RefCell<Vec<Task>>,
     pub(crate) routed: RefCell<Vec<RoutedStanza<G>>>,
     pub(crate) detaching: RefCell<bool>,
@@ -244,8 +323,8 @@ impl ServiceOutbound<G> for TestOutbound {
         Box::pin(async { Ok(()) })
     }
 
-    fn fan_out(&self) -> Option<Arc<dyn FanOut<G>>> {
-        Some(Arc::clone(&self.fan_out) as Arc<dyn FanOut<G>>)
+    fn sender(&self) -> Option<Arc<dyn ServiceSender<G>>> {
+        Some(Arc::clone(&self.sender) as Arc<dyn ServiceSender<G>>)
     }
 
     fn detach(&self, task: Task) -> Result<(), Task> {
@@ -265,16 +344,11 @@ pub(crate) struct Harness {
 }
 
 impl Harness {
-    pub(crate) fn new(lanes: usize, budget: u32, options: Option<&str>) -> Self {
-        Self::with_budgets(lanes, budget, options, QueueBudgets::PRODUCTION)
+    pub(crate) fn new(options: Option<&str>) -> Self {
+        Self::with_budgets(options, QueueBudgets::PRODUCTION)
     }
 
-    pub(crate) fn with_budgets(
-        lanes: usize,
-        budget: u32,
-        options: Option<&str>,
-        budgets: QueueBudgets,
-    ) -> Self {
+    pub(crate) fn with_budgets(options: Option<&str>, budgets: QueueBudgets) -> Self {
         let table = options.map(|options| toml::from_str::<toml::Table>(options).unwrap());
         let muc = Muc::<G>::from_hosts_with_budgets(
             &[HostOptions {
@@ -290,7 +364,7 @@ impl Harness {
         Self {
             muc,
             outbound: TestOutbound {
-                fan_out: Arc::new(RecordingFanOut::new(lanes, budget)),
+                sender: Arc::default(),
                 tasks: RefCell::new(Vec::new()),
                 routed: RefCell::new(Vec::new()),
                 detaching: RefCell::new(true),
@@ -308,8 +382,7 @@ impl Harness {
         }
     }
 
-    pub(crate) fn send(&self, lane: u16, stanza: RoutedStanza<G>) -> Result<(), HandlerError> {
-        self.outbound.fan_out.set_current(LaneId::new(lane));
+    pub(crate) fn send(&self, stanza: RoutedStanza<G>) -> Result<(), HandlerError> {
         block_on(<Muc<G> as ServiceHandler<G, RedbStorage>>::route(
             &self.muc,
             stanza,
@@ -317,36 +390,9 @@ impl Harness {
         ))
     }
 
-    pub(crate) fn report(&self, lane: u16, report: UndeliverableReport<'_>) {
-        self.outbound.fan_out.set_current(LaneId::new(lane));
-        block_on(<Muc<G> as ServiceHandler<G, RedbStorage>>::undeliverable(
-            &self.muc,
-            self.context(),
-            report,
-        ));
-    }
-
-    /// Polls the handler's report future once, so a test can tell whether it waits.
-    pub(crate) fn try_report(&self, lane: u16, report: UndeliverableReport<'_>) -> Poll<()> {
-        self.outbound.fan_out.set_current(LaneId::new(lane));
-        let mut context = Context::from_waker(Waker::noop());
-        let mut future = <Muc<G> as ServiceHandler<G, RedbStorage>>::undeliverable(
-            &self.muc,
-            self.context(),
-            report,
-        );
-        future.as_mut().poll(&mut context)
-    }
-
     /// Lets every room actor handle the commands queued so far.
     pub(crate) fn poll(&self) {
-        let mut context = Context::from_waker(Waker::noop());
-        for _ in 0..16 {
-            self.outbound
-                .tasks
-                .borrow_mut()
-                .retain_mut(|task| task.as_mut().poll(&mut context).is_pending());
-        }
+        run_until_stalled(&self.outbound.tasks);
     }
 
     pub(crate) fn queued_bytes(&self, room: &str) -> Option<usize> {
@@ -361,6 +407,10 @@ impl Harness {
         self.registry().visits_held(account, domain)
     }
 
+    pub(crate) fn visits_issued(&self) -> u64 {
+        self.registry().visits_issued()
+    }
+
     fn registry(&self) -> &Registry<G> {
         self.muc.service(SERVICE).unwrap().1
     }
@@ -369,33 +419,17 @@ impl Harness {
         self.outbound.tasks.borrow().len()
     }
 
-    /// Polls the actors, then delivers what each lane queued, lane by lane.
-    pub(crate) fn delivered(&self) -> Vec<Out> {
+    /// Polls the actors, then returns every stanza they sent, in send order, whatever its outcome.
+    pub(crate) fn sends(&self) -> Vec<Out> {
         self.poll();
-        let mut out = Vec::new();
-        for lane in 0..self.outbound.fan_out.lanes() {
-            let lane = LaneId::new(u16::try_from(lane).unwrap());
-            for submission in self.outbound.fan_out.take_submissions(lane) {
-                let declared = submission.source.single_recipient();
-                let best_effort = submission.source.best_effort();
-                let weight = submission.weight;
-                let mut source = submission.source;
-                while let Some(item) = StanzaSource::next(&mut *source) {
-                    let Outgoing { stanza, recipient } = item.unwrap();
-                    let (to, from, xml) = describe(&stanza);
-                    out.push(Out {
-                        weight,
-                        declared,
-                        best_effort,
-                        recipient,
-                        to,
-                        from,
-                        xml,
-                    });
-                }
-            }
-        }
-        out
+        self.outbound.sender.take()
+    }
+
+    /// Polls the actors, then returns the stanzas they sent that were delivered, in send order.
+    pub(crate) fn delivered(&self) -> Vec<Out> {
+        let mut sent = self.sends();
+        sent.retain(|out| out.sent == Sent::Delivered);
+        sent
     }
 
     pub(crate) fn routed(&self) -> Vec<String> {

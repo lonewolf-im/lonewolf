@@ -4,12 +4,11 @@ use lonewolf_xmpp::stanza::{IqType, MessageType, PresenceType, StanzaType};
 
 use super::budget::unlock;
 use super::rooms::{
-    ALICE, BOB, CLIENT, HEATH, OWNER, ROOM, assert_refused, iq, join, open_room, presence, report,
-    visit_of,
+    ALICE, BOB, CLIENT, HEATH, OWNER, ROOM, assert_refused, iq, join, open_room, presence,
 };
 use super::support::{Harness, Out, el, stanza};
 use crate::delivery::HandlerError;
-use crate::service::{FanOut, LaneId, Undeliverable};
+use crate::service::Sent;
 
 const TWO_PER_DOMAIN: &str = "max_rooms = 2\nmax_occupants_per_room = 16";
 const ONE_PER_DOMAIN: &str = "max_rooms = 2\nmax_occupants_per_room = 8";
@@ -24,8 +23,8 @@ fn occupant(room: &str, nick: &str) -> String {
 }
 
 fn open_cave(h: &Harness) {
-    h.send(0, join(BOB, &occupant(CAVE, "bob"))).unwrap();
-    h.send(0, unlock(BOB, CAVE)).unwrap();
+    h.send(join(BOB, &occupant(CAVE, "bob"))).unwrap();
+    h.send(unlock(BOB, CAVE)).unwrap();
     h.delivered();
 }
 
@@ -60,34 +59,31 @@ fn other_occupants(outs: &[Out]) -> Vec<&str> {
 
 #[test]
 fn an_account_holds_at_most_1024_visits_across_rooms() {
-    let h = Harness::new(1, 1_000_000, Some("max_occupants_per_room = 2048"));
+    let h = Harness::new(Some("max_occupants_per_room = 2048"));
     open_room(&h);
     for index in 1..1_023 {
-        h.send(
-            0,
-            join(
-                &format!("alice@localhost/r{index}"),
-                &occupant(ROOM, &format!("n{index}")),
-            ),
-        )
+        h.send(join(
+            &format!("alice@localhost/r{index}"),
+            &occupant(ROOM, &format!("n{index}")),
+        ))
         .unwrap();
         h.poll();
-        drop(h.outbound.fan_out.take_submissions(LaneId::new(0)));
+        h.outbound.sender.clear();
     }
     open_cave(&h);
 
     let last = "alice@localhost/r1023";
-    let outs = admitted(&h, h.send(0, join(last, &occupant(CAVE, "n1023"))), last);
-    let visit = visit_of(&outs, last);
+    admitted(&h, h.send(join(last, &occupant(CAVE, "n1023"))), last);
+    let issued = h.visits_issued();
     let over = "alice@localhost/r1024";
-    let result = h.send(0, join(over, &occupant(CAVE, "n1024")));
+    let result = h.send(join(over, &occupant(CAVE, "n1024")));
     assert_refused(&h, result, over, REFUSED);
 
     let carol = "carol@localhost/tablet";
-    let outs = admitted(&h, h.send(0, join(carol, &occupant(CAVE, "carol"))), carol);
+    let outs = admitted(&h, h.send(join(carol, &occupant(CAVE, "carol"))), carol);
     assert_eq!(
-        visit_of(&outs, carol),
-        visit + 1,
+        h.visits_issued(),
+        issued + 1,
         "the refused join took no visit number"
     );
     assert_eq!(
@@ -96,7 +92,7 @@ fn an_account_holds_at_most_1024_visits_across_rooms() {
     );
 
     let dave = "dave@localhost/laptop";
-    let outs = admitted(&h, h.send(0, join(dave, &occupant(ROOM, "dave"))), dave);
+    let outs = admitted(&h, h.send(join(dave, &occupant(ROOM, "dave"))), dave);
     assert_eq!(
         other_occupants(&outs).len(),
         1_023,
@@ -106,24 +102,20 @@ fn an_account_holds_at_most_1024_visits_across_rooms() {
 
 #[test]
 fn a_remote_domain_holds_at_most_a_sixteenth_of_the_service_places() {
-    let h = Harness::new(1, 10_000, Some(TWO_PER_DOMAIN));
+    let h = Harness::new(Some(TWO_PER_DOMAIN));
     open_room(&h);
     open_cave(&h);
-    admitted(&h, h.send(0, join(HEATH, &occupant(ROOM, "heath"))), HEATH);
-    let outs = admitted(&h, h.send(0, join(WITCH, &occupant(CAVE, "witch"))), WITCH);
-    let witch = visit_of(&outs, WITCH);
+    admitted(&h, h.send(join(HEATH, &occupant(ROOM, "heath"))), HEATH);
+    admitted(&h, h.send(join(WITCH, &occupant(CAVE, "witch"))), WITCH);
+    let issued = h.visits_issued();
 
-    let result = h.send(0, join(HAG, &occupant(ROOM, "hag")));
+    let result = h.send(join(HAG, &occupant(ROOM, "hag")));
     assert_refused(&h, result, HAG, REFUSED);
 
-    let outs = admitted(
-        &h,
-        h.send(0, join(HECATE, &occupant(ROOM, "hecate"))),
-        HECATE,
-    );
+    let outs = admitted(&h, h.send(join(HECATE, &occupant(ROOM, "hecate"))), HECATE);
     assert_eq!(
-        visit_of(&outs, HECATE),
-        witch + 1,
+        h.visits_issued(),
+        issued + 1,
         "the refused join took no visit number"
     );
     assert_eq!(
@@ -134,46 +126,38 @@ fn a_remote_domain_holds_at_most_a_sixteenth_of_the_service_places() {
 
 #[test]
 fn a_remote_domain_may_hold_one_visit_when_its_share_rounds_to_zero() {
-    let h = Harness::new(
-        1,
-        10_000,
-        Some("max_rooms = 1\nmax_occupants_per_room = 15"),
-    );
+    let h = Harness::new(Some("max_rooms = 1\nmax_occupants_per_room = 15"));
     open_room(&h);
-    admitted(&h, h.send(0, join(HEATH, &occupant(ROOM, "heath"))), HEATH);
-    let result = h.send(0, join(WITCH, &occupant(ROOM, "witch")));
+    admitted(&h, h.send(join(HEATH, &occupant(ROOM, "heath"))), HEATH);
+    let result = h.send(join(WITCH, &occupant(ROOM, "witch")));
     assert_refused(&h, result, WITCH, REFUSED);
 }
 
 #[test]
 fn local_accounts_never_count_toward_a_domain_visit_cap() {
-    let h = Harness::new(1, 10_000, Some(TWO_PER_DOMAIN));
+    let h = Harness::new(Some(TWO_PER_DOMAIN));
     open_room(&h);
     for (real, nick) in [
         ("carol@localhost/tablet", "carol"),
         ("dave@localhost/laptop", "dave"),
         ("erin@localhost/phone", "erin"),
     ] {
-        admitted(&h, h.send(0, join(real, &occupant(ROOM, nick))), real);
+        admitted(&h, h.send(join(real, &occupant(ROOM, nick))), real);
     }
-    admitted(&h, h.send(0, join(HEATH, &occupant(ROOM, "heath"))), HEATH);
-    admitted(&h, h.send(0, join(WITCH, &occupant(ROOM, "witch"))), WITCH);
-    let result = h.send(0, join(HAG, &occupant(ROOM, "hag")));
+    admitted(&h, h.send(join(HEATH, &occupant(ROOM, "heath"))), HEATH);
+    admitted(&h, h.send(join(WITCH, &occupant(ROOM, "witch"))), WITCH);
+    let result = h.send(join(HAG, &occupant(ROOM, "hag")));
     assert_refused(&h, result, HAG, REFUSED);
 }
 
 #[test]
 fn a_server_jid_counts_once_toward_its_domain() {
-    let h = Harness::new(1, 10_000, Some(TWO_PER_DOMAIN));
+    let h = Harness::new(Some(TWO_PER_DOMAIN));
     open_room(&h);
     let server = "remote.example/relay";
-    admitted(
-        &h,
-        h.send(0, join(server, &occupant(ROOM, "relay"))),
-        server,
-    );
-    admitted(&h, h.send(0, join(HEATH, &occupant(ROOM, "heath"))), HEATH);
-    let result = h.send(0, join(WITCH, &occupant(ROOM, "witch")));
+    admitted(&h, h.send(join(server, &occupant(ROOM, "relay"))), server);
+    admitted(&h, h.send(join(HEATH, &occupant(ROOM, "heath"))), HEATH);
+    let result = h.send(join(WITCH, &occupant(ROOM, "witch")));
     assert_refused(&h, result, WITCH, REFUSED);
 }
 
@@ -193,41 +177,50 @@ fn a_remote_domain_slot_returns_when_its_visit_ends() {
         Ending::Cancel,
         Ending::LastLeave,
     ] {
-        let h = Harness::new(1, 10_000, Some(ONE_PER_DOMAIN));
+        let h = Harness::new(Some(ONE_PER_DOMAIN));
         open_room(&h);
         let room = match ending {
             Ending::Leave | Ending::Gone => ROOM,
             Ending::Cancel | Ending::LastLeave => CAVE,
         };
         let nick = occupant(room, "heath");
-        let outs = admitted(&h, h.send(0, join(HEATH, &nick)), HEATH);
-        let visit = visit_of(&outs, HEATH);
-        let result = h.send(0, join(WITCH, &occupant(ROOM, "witch")));
+        admitted(&h, h.send(join(HEATH, &nick)), HEATH);
+        let result = h.send(join(WITCH, &occupant(ROOM, "witch")));
         assert_refused(&h, result, WITCH, REFUSED);
 
         match ending {
             Ending::Leave | Ending::LastLeave => h
-                .send(
-                    0,
-                    presence(HEATH, &nick, "leave", PresenceType::Unavailable, &[]),
-                )
+                .send(presence(
+                    HEATH,
+                    &nick,
+                    "leave",
+                    PresenceType::Unavailable,
+                    &[],
+                ))
                 .unwrap(),
-            Ending::Gone => report(&h, HEATH, visit, Undeliverable::Gone),
+            Ending::Gone => {
+                h.outbound.sender.script(HEATH, Sent::Gone);
+                h.send(stanza(
+                    StanzaType::Message(MessageType::Groupchat),
+                    ALICE,
+                    ROOM,
+                    Some("gone"),
+                    &[el("body", CLIENT).text("anyone there?")],
+                ))
+                .unwrap();
+            }
             Ending::Cancel => h
-                .send(
-                    0,
-                    iq(
-                        IqType::Set,
-                        HEATH,
-                        CAVE,
-                        el("query", OWNER).child(el("x", "jabber:x:data").attr("type", "cancel")),
-                    ),
-                )
+                .send(iq(
+                    IqType::Set,
+                    HEATH,
+                    CAVE,
+                    el("query", OWNER).child(el("x", "jabber:x:data").attr("type", "cancel")),
+                ))
                 .unwrap(),
         }
         h.delivered();
 
-        let result = h.send(0, join(WITCH, &occupant(ROOM, "witch")));
+        let result = h.send(join(WITCH, &occupant(ROOM, "witch")));
         assert!(result.is_ok(), "{ending:?}");
         let own: Vec<Out> = h
             .delivered()
@@ -243,39 +236,22 @@ fn a_remote_domain_slot_returns_when_its_visit_ends() {
 }
 
 #[test]
-fn a_join_refused_for_lane_space_returns_its_visit_cap_slot() {
-    let h = Harness::new(1, 20, Some(ONE_PER_DOMAIN));
-    open_room(&h);
-    let blocker = h.outbound.fan_out.reserve(&[(LaneId::new(0), 16)]).unwrap();
-    let result = h.send(0, join(HEATH, &occupant(ROOM, "heath")));
-    assert_refused(&h, result, HEATH, REFUSED);
-    drop(blocker);
-
-    admitted(&h, h.send(0, join(WITCH, &occupant(ROOM, "witch"))), WITCH);
-    let result = h.send(0, join(HAG, &occupant(ROOM, "hag")));
-    assert_refused(&h, result, HAG, REFUSED);
-}
-
-#[test]
 fn a_resync_at_the_visit_cap_is_answered() {
-    let h = Harness::new(1, 10_000, Some(ONE_PER_DOMAIN));
+    let h = Harness::new(Some(ONE_PER_DOMAIN));
     open_room(&h);
     let nick = occupant(ROOM, "heath");
-    admitted(&h, h.send(0, join(HEATH, &nick)), HEATH);
-    let result = h.send(0, join(WITCH, &occupant(ROOM, "witch")));
+    admitted(&h, h.send(join(HEATH, &nick)), HEATH);
+    let result = h.send(join(WITCH, &occupant(ROOM, "witch")));
     assert_refused(&h, result, WITCH, REFUSED);
 
-    admitted(&h, h.send(0, join(HEATH, &nick)), HEATH);
-    h.send(
-        0,
-        stanza(
-            StanzaType::Message(MessageType::Groupchat),
-            ALICE,
-            ROOM,
-            Some("still"),
-            &[el("body", CLIENT).text("still here")],
-        ),
-    )
+    admitted(&h, h.send(join(HEATH, &nick)), HEATH);
+    h.send(stanza(
+        StanzaType::Message(MessageType::Groupchat),
+        ALICE,
+        ROOM,
+        Some("still"),
+        &[el("body", CLIENT).text("still here")],
+    ))
     .unwrap();
     let reflected: Vec<String> = h.delivered().into_iter().map(|out| out.to).collect();
     assert_eq!(reflected, [ALICE, HEATH]);
@@ -283,38 +259,32 @@ fn a_resync_at_the_visit_cap_is_answered() {
 
 #[test]
 fn a_join_counts_toward_its_remote_domain_and_a_local_join_does_not() {
-    let h = Harness::new(1, 10_000, Some(TWO_PER_DOMAIN));
+    let h = Harness::new(Some(TWO_PER_DOMAIN));
     open_room(&h);
     assert_eq!(h.visits_held("alice@localhost", "localhost"), (1, 0));
 
-    admitted(&h, h.send(0, join(WITCH, &occupant(ROOM, "witch"))), WITCH);
+    admitted(&h, h.send(join(WITCH, &occupant(ROOM, "witch"))), WITCH);
     assert_eq!(
         h.visits_held("witch@remote.example", "remote.example"),
         (1, 1)
     );
     assert_eq!(h.visits_held("alice@localhost", "localhost"), (1, 0));
 
-    h.send(
-        0,
-        presence(
-            WITCH,
-            &occupant(ROOM, "witch"),
-            "bye",
-            PresenceType::Unavailable,
-            &[],
-        ),
-    )
+    h.send(presence(
+        WITCH,
+        &occupant(ROOM, "witch"),
+        "bye",
+        PresenceType::Unavailable,
+        &[],
+    ))
     .unwrap();
-    h.send(
-        0,
-        presence(
-            ALICE,
-            "room@conference.localhost/firstwitch",
-            "bye",
-            PresenceType::Unavailable,
-            &[],
-        ),
-    )
+    h.send(presence(
+        ALICE,
+        "room@conference.localhost/firstwitch",
+        "bye",
+        PresenceType::Unavailable,
+        &[],
+    ))
     .unwrap();
     h.delivered();
     assert_eq!(

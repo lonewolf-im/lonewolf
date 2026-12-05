@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::error::Error;
 use std::num::NonZeroUsize;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use compio::runtime::Runtime;
+use futures_util::poll;
 use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
 };
@@ -260,6 +263,71 @@ fn service_unavailable_presence_is_required_only_from_a_contact_the_recipient_su
             drop(desk);
             router.shutdown().await?;
         }
+        Ok(())
+    }))?
+}
+
+#[test]
+fn drain_services_waits_for_a_send_in_flight() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
+        let config = Config::default();
+        let mut catalog = Extensions::default();
+        catalog.register(Arc::new(Blocking))?;
+        let mut router = Router::new(
+            Hosts::new(&config.hosts, None)?,
+            LocalRouter::new(GlobalChunkAllocator),
+        )
+        .with_services(BTreeMap::from([(
+            "echo.localhost".into(),
+            ServiceRoute::extension(Arc::from("echo.localhost"), Arc::new(Silent)),
+        )]))
+        .with_extensions(BTreeMap::from([(
+            "localhost".into(),
+            catalog.enable_host("localhost", ["blocking"])?,
+        )]));
+        let handle = router.handle();
+        let mut arena = Arena::try_new(ArenaConfig::default())?;
+        let alice =
+            AccountKey::try_from(Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?)?;
+        let registration = handle
+            .register(&alice, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        let work = WorkGroup::new().handle();
+        let sender = Outbound {
+            router: &handle,
+            storage: &storage,
+            allocator: &GlobalChunkAllocator,
+            work: &work,
+            domain: "echo.localhost",
+            component_reply: None,
+        }
+        .sender()
+        .ok_or("outbound without a sender")?;
+        let ((), global) = handle
+            .order()
+            .fix_all(async { Ok::<_, Infallible>(()) })
+            .await?;
+        let stanza =
+            parsed("<presence from='room@echo.localhost/nick' to='alice@localhost/desk'/>").await?;
+        let mut send = pin!(sender.send(stanza));
+        assert!(
+            compio::time::timeout(Duration::from_millis(50), send.as_mut())
+                .await
+                .is_err(),
+            "the send finished before its order ticket's turn"
+        );
+        assert!(
+            poll!(pin!(router.drain_services())).is_pending(),
+            "the drain finished while a send was in flight"
+        );
+        drop(global);
+        assert_eq!(send.await, Sent::Delivered);
+        router.drain_services().await;
+        assert_eq!(registration.take_queued().len(), 1);
+        drop(registration);
+        router.shutdown().await?;
         Ok(())
     }))?
 }

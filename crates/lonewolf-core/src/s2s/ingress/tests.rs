@@ -30,10 +30,12 @@ use parking_lot::Mutex as PlMutex;
 use super::*;
 use crate::delivery::WorkGroup;
 use crate::retention_fixtures::declarations;
-use crate::router::{Router, local::LocalRouter};
+use crate::router::{MailboxBudget, Router, local::LocalRouter};
 use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const COUNTED_MAILBOX: MailboxBudget = MailboxBudget::entries(48, 64);
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -48,7 +50,20 @@ impl Fixture {
         extensions: Extensions<GlobalChunkAllocator, RedbStorage>,
         names: &[&str],
     ) -> TestResult<Self> {
-        Self::with_remote(extensions, names, RemoteFixture::new(AdmissionState::Link)?)
+        Self::with_mailbox(extensions, names, MailboxBudget::PRODUCTION)
+    }
+
+    fn with_mailbox(
+        extensions: Extensions<GlobalChunkAllocator, RedbStorage>,
+        names: &[&str],
+        budget: MailboxBudget,
+    ) -> TestResult<Self> {
+        Self::assemble(
+            extensions,
+            names,
+            RemoteFixture::new(AdmissionState::Link)?,
+            budget,
+        )
     }
 
     fn with_remote(
@@ -56,9 +71,19 @@ impl Fixture {
         names: &[&str],
         remote: RemoteFixture,
     ) -> TestResult<Self> {
+        Self::assemble(extensions, names, remote, MailboxBudget::PRODUCTION)
+    }
+
+    fn assemble(
+        extensions: Extensions<GlobalChunkAllocator, RedbStorage>,
+        names: &[&str],
+        remote: RemoteFixture,
+        budget: MailboxBudget,
+    ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
-        let router = Router::new(remote.hosts(), LocalRouter::new(GlobalChunkAllocator))
+        let local = LocalRouter::new(GlobalChunkAllocator).with_mailbox_budget(budget);
+        let router = Router::new(remote.hosts(), local)
             .with_remote(remote.remote())
             .with_extensions(BTreeMap::from([(
                 "example.com".into(),
@@ -1093,7 +1118,7 @@ fn full_iq_requests_map_unknown_and_full_mailbox_and_responses_are_silent() -> T
             let handler = Arc::new(Iqs::new(Verdict::Allow, true));
             let mut extensions = Extensions::default();
             extensions.register(handler.clone())?;
-            let fixture = Fixture::new(extensions, &["iqs"])?;
+            let fixture = Fixture::with_mailbox(extensions, &["iqs"], COUNTED_MAILBOX)?;
             let phone = fixture
                 .context
                 .router
@@ -1174,7 +1199,7 @@ fn full_iq_requests_map_unknown_and_full_mailbox_and_responses_are_silent() -> T
 #[test]
 fn full_iq_responses_without_policies_need_no_visibility_and_ignore_stopped_router() -> TestResult {
     compio::runtime::Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
-        let fixture = Fixture::new(Extensions::default(), &[])?;
+        let fixture = Fixture::with_mailbox(Extensions::default(), &[], COUNTED_MAILBOX)?;
         let phone = fixture.context.router.register(&account()?, Some("phone"), NonZeroUsize::MIN).await?;
         for _ in 0..65 { fixture.dispatch(&iq_xml("result", "bob@example.com/phone", "")).await?; }
         let delivered = phone.mailbox().take_queued();
@@ -2888,7 +2913,7 @@ fn inbound_unavailable_presence_is_required_only_from_a_contact_the_recipient_su
         ] {
             let mut extensions = Extensions::default();
             extensions.register(Arc::new(Roster::default()))?;
-            let mut fixture = Fixture::new(extensions, &["roster"])?;
+            let mut fixture = Fixture::with_mailbox(extensions, &["roster"], COUNTED_MAILBOX)?;
             create_iq_account(&fixture).await?;
             let owner = account()?;
             let phone = fixture
@@ -3001,7 +3026,11 @@ fn inbound_unavailable_presence_is_best_effort_and_the_stream_stays_open_when_th
     compio::runtime::Runtime::new()?.block_on(async {
         let mut extensions = Extensions::default();
         extensions.register(Arc::new(FailingSubscriptionLookup))?;
-        let mut fixture = Fixture::new(extensions, &["failing-subscription-lookup"])?;
+        let mut fixture = Fixture::with_mailbox(
+            extensions,
+            &["failing-subscription-lookup"],
+            COUNTED_MAILBOX,
+        )?;
         let owner = account()?;
         let phone = fixture
             .context

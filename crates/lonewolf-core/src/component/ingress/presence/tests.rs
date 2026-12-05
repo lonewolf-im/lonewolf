@@ -30,7 +30,7 @@ use crate::component::metrics::ComponentMetrics;
 use crate::component::registry::ComponentRegistry;
 use crate::delivery::WorkGroup;
 use crate::hosts::Hosts;
-use crate::router::{Router, local::LocalRouter};
+use crate::router::{MailboxBudget, Router, local::LocalRouter};
 
 struct FailingPresenceFilter(AtomicUsize);
 
@@ -324,7 +324,8 @@ fn component_unavailable_presence_is_required_only_from_a_contact_the_recipient_
             extensions.register(roster.clone())?;
             let router = Router::new(
                 Hosts::new(&config.hosts, None)?,
-                LocalRouter::new(GlobalChunkAllocator),
+                LocalRouter::new(GlobalChunkAllocator)
+                    .with_mailbox_budget(MailboxBudget::entries(48, 64)),
             )
             .with_extensions(BTreeMap::from([(
                 "localhost".into(),

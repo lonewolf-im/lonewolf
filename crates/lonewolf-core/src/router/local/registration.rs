@@ -208,11 +208,33 @@ pub(crate) struct StoredRelease<A: ChunkAllocator> {
     pub(crate) sequence: OfflineSequence,
 }
 
-/// Bounds the charged bytes of stanzas queued for one resource.
-const RESOURCE_QUEUE_BYTES: usize = 4 * 1024 * 1024;
+/// The least an entry is charged: one arena chunk, the least storage an entry keeps alive.
+const ENTRY_CHARGE_FLOOR: usize = 4 * 1024;
 
-/// Bounds state-bearing entries, which may exceed the usual bound because refusing one retires the resource.
-const RESOURCE_HARD_BYTES: usize = 2 * RESOURCE_QUEUE_BYTES;
+/// The charged bytes one resource's queue may hold.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct MailboxBudget {
+    /// Ordinary stanzas stop here.
+    pub(crate) soft: usize,
+    /// State-bearing stanzas stop here, and refusing one retires the resource.
+    pub(crate) hard: usize,
+}
+
+impl MailboxBudget {
+    pub(crate) const PRODUCTION: Self = Self {
+        soft: 4 * 1024 * 1024,
+        hard: 8 * 1024 * 1024,
+    };
+
+    /// A budget that takes `soft` one-chunk entries as ordinary and `hard` in total.
+    #[cfg(test)]
+    pub(crate) const fn entries(soft: usize, hard: usize) -> Self {
+        Self {
+            soft: soft * ENTRY_CHARGE_FLOOR,
+            hard: hard * ENTRY_CHARGE_FLOOR,
+        }
+    }
+}
 
 /// Whether a queue that cannot take a stanza retires its resource or drops the stanza.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,20 +285,27 @@ impl<A: ChunkAllocator> MailboxEntry<A> {
 pub(super) struct MailboxSender<A: ChunkAllocator> {
     channel: Sender<MailboxEntry<A>>,
     used: Arc<AtomicUsize>,
+    budget: MailboxBudget,
     metrics: Arc<RouterMetrics>,
 }
 
 pub(super) struct WeakMailboxSender<A: ChunkAllocator> {
     channel: WeakSender<MailboxEntry<A>>,
     used: Arc<AtomicUsize>,
+    budget: MailboxBudget,
     metrics: Arc<RouterMetrics>,
 }
 
 impl<A: ChunkAllocator> MailboxSender<A> {
-    pub(super) fn new(channel: Sender<MailboxEntry<A>>, metrics: Arc<RouterMetrics>) -> Self {
+    pub(super) fn new(
+        channel: Sender<MailboxEntry<A>>,
+        budget: MailboxBudget,
+        metrics: Arc<RouterMetrics>,
+    ) -> Self {
         Self {
             channel,
             used: Arc::new(AtomicUsize::new(0)),
+            budget,
             metrics,
         }
     }
@@ -286,22 +315,19 @@ impl<A: ChunkAllocator> MailboxSender<A> {
     pub(super) fn with_private_metrics(channel: Sender<MailboxEntry<A>>) -> Self {
         Self::new(
             channel,
+            MailboxBudget::PRODUCTION,
             Arc::new(RouterMetrics::new(1, std::num::NonZeroUsize::MIN)),
         )
     }
 
-    /// Reports a stanza that the storage budget or the entry headroom refuses as a full mailbox.
+    /// Reports a stanza beyond the soft budget as a full mailbox.
     ///
-    /// The last entries stay free for state-bearing stanzas.
+    /// The bytes between the soft and the hard budget stay free for state-bearing stanzas.
     pub(super) fn try_send(
         &self,
         entry: MailboxEntry<A>,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
-        if self.channel.len() >= self.best_effort_entries() {
-            self.metrics.mailbox_rejection(MailboxOutcome::Refused);
-            return Err(TrySendError::Full(entry));
-        }
-        match self.charged(entry, RESOURCE_QUEUE_BYTES) {
+        match self.charged(entry, self.budget.soft) {
             Ok(entry) => self.channel.try_send(entry),
             Err(entry) => {
                 self.metrics.mailbox_rejection(MailboxOutcome::Refused);
@@ -310,16 +336,16 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         }
     }
 
-    /// Admits state-bearing entries above the normal budget, up to a hard cap.
+    /// Admits state-bearing entries above the soft budget, up to the hard budget.
     ///
-    /// A stanza beyond the cap reports a full mailbox.
+    /// A stanza beyond the hard budget reports a full mailbox.
     pub(super) fn try_send_stateful(
         &self,
         entry: MailboxEntry<A>,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
-        match self.charged(entry, RESOURCE_HARD_BYTES) {
+        match self.charged(entry, self.budget.hard) {
             Ok(entry) => {
-                let over = self.used.load(Ordering::Relaxed) > RESOURCE_QUEUE_BYTES;
+                let over = self.used.load(Ordering::Relaxed) > self.budget.soft;
                 let sent = self.channel.try_send(entry);
                 if over && sent.is_ok() {
                     self.metrics.mailbox_rejection(MailboxOutcome::OverBudget);
@@ -333,18 +359,14 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         }
     }
 
-    /// Admits an entry only while the queue keeps headroom for state-bearing entries, and drops it otherwise.
+    /// Drops an entry beyond the soft budget.
     ///
     /// A drop is not an error, so the caller keeps the resource.
     pub(super) fn try_send_best_effort(
         &self,
         entry: MailboxEntry<A>,
     ) -> Result<(), TrySendError<MailboxEntry<A>>> {
-        if self.channel.len() >= self.best_effort_entries() {
-            self.metrics.mailbox_rejection(MailboxOutcome::Dropped);
-            return Ok(());
-        }
-        match self.charged(entry, RESOURCE_QUEUE_BYTES) {
+        match self.charged(entry, self.budget.soft) {
             Ok(entry) => match self.channel.try_send(entry) {
                 Err(TrySendError::Full(_)) => {
                     self.metrics.mailbox_rejection(MailboxOutcome::Dropped);
@@ -392,20 +414,12 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         }
     }
 
-    /// The entry check and the send are not atomic, so at most one non-required entry can land past the limit.
-    /// Shard sends are serialized, and the only other producer queues the session's own probe replies one at a time.
-    fn best_effort_entries(&self) -> usize {
-        self.channel
-            .capacity()
-            .map_or(usize::MAX, |capacity| (capacity * 3 / 4).max(1))
-    }
-
     fn charged(
         &self,
         mut entry: MailboxEntry<A>,
         cap: usize,
     ) -> Result<MailboxEntry<A>, MailboxEntry<A>> {
-        let bytes = retained_charge(&entry.stanza);
+        let bytes = retained_charge(&entry.stanza).max(ENTRY_CHARGE_FLOOR);
         let reserved = self
             .used
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
@@ -431,6 +445,7 @@ impl<A: ChunkAllocator> MailboxSender<A> {
         WeakMailboxSender {
             channel: self.channel.downgrade(),
             used: Arc::clone(&self.used),
+            budget: self.budget,
             metrics: Arc::clone(&self.metrics),
         }
     }
@@ -441,6 +456,7 @@ impl<A: ChunkAllocator> WeakMailboxSender<A> {
         Some(MailboxSender {
             channel: self.channel.upgrade()?,
             used: Arc::clone(&self.used),
+            budget: self.budget,
             metrics: Arc::clone(&self.metrics),
         })
     }
@@ -451,6 +467,7 @@ impl<A: ChunkAllocator> Clone for WeakMailboxSender<A> {
         Self {
             channel: self.channel.clone(),
             used: Arc::clone(&self.used),
+            budget: self.budget,
             metrics: Arc::clone(&self.metrics),
         }
     }

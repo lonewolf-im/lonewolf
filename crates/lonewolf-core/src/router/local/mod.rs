@@ -6,6 +6,8 @@ mod registration;
 mod shard;
 mod shards;
 
+#[cfg(test)]
+pub(crate) use registration::MailboxBudget;
 pub(crate) use registration::{
     Delivery, DirectedWithdrawal, Mailbox, MailboxCharge, MailboxEntry, Registration,
     ResourceMatch, RetireCause, SessionHandle, SessionLiveness, StoredRelease, release_deferred,

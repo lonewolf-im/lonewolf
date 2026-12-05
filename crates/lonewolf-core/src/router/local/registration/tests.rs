@@ -14,6 +14,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 const QUEUE_CAPACITY: usize = 64;
 const BEST_EFFORT_ENTRIES: usize = 48;
+const COUNTED: MailboxBudget = MailboxBudget::entries(BEST_EFFORT_ENTRIES, QUEUE_CAPACITY);
 
 struct Fixture {
     sender: MailboxSender<Allocator>,
@@ -22,11 +23,11 @@ struct Fixture {
 }
 
 impl Fixture {
-    fn new() -> Self {
+    fn new(budget: MailboxBudget) -> Self {
         let metrics = Arc::new(RouterMetrics::new(1, NonZeroUsize::MIN));
-        let (outbound, inbound) = async_channel::bounded(QUEUE_CAPACITY);
+        let (outbound, inbound) = async_channel::unbounded();
         Self {
-            sender: MailboxSender::new(outbound, Arc::clone(&metrics)),
+            sender: MailboxSender::new(outbound, budget, Arc::clone(&metrics)),
             inbound,
             metrics,
         }
@@ -67,9 +68,9 @@ async fn dense() -> Result<RoutedStanza<Allocator>, Box<dyn Error>> {
 }
 
 #[test]
-fn best_effort_entries_are_dropped_at_the_entry_headroom_without_error() -> TestResult {
+fn best_effort_sends_are_dropped_at_the_soft_budget_without_error() -> TestResult {
     Runtime::new()?.block_on(async {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(COUNTED);
         let stanza = presence("").await?;
         for _ in 0..BEST_EFFORT_ENTRIES {
             fixture
@@ -92,9 +93,9 @@ fn best_effort_entries_are_dropped_at_the_entry_headroom_without_error() -> Test
 }
 
 #[test]
-fn best_effort_entries_are_dropped_over_the_byte_budget_without_error() -> TestResult {
+fn best_effort_sends_are_dropped_over_the_byte_budget_without_error() -> TestResult {
     Runtime::new()?.block_on(async {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(MailboxBudget::PRODUCTION);
         let stanza = dense().await?;
         for _ in 0..16 {
             fixture
@@ -104,7 +105,7 @@ fn best_effort_entries_are_dropped_over_the_byte_budget_without_error() -> TestR
         }
         let admitted = fixture.inbound.len();
         assert!((1..BEST_EFFORT_ENTRIES).contains(&admitted), "{admitted}");
-        assert!(fixture.sender.used.load(Ordering::Relaxed) <= RESOURCE_QUEUE_BYTES);
+        assert!(fixture.sender.used.load(Ordering::Relaxed) <= MailboxBudget::PRODUCTION.soft);
         assert_eq!(
             fixture.rejections(MailboxOutcome::Dropped),
             (16 - admitted) as u64
@@ -115,9 +116,9 @@ fn best_effort_entries_are_dropped_over_the_byte_budget_without_error() -> TestR
 }
 
 #[test]
-fn best_effort_entries_report_a_closed_mailbox() -> TestResult {
+fn best_effort_sends_report_a_closed_mailbox() -> TestResult {
     Runtime::new()?.block_on(async {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(COUNTED);
         fixture.sender.close();
         let result = fixture
             .sender
@@ -128,9 +129,9 @@ fn best_effort_entries_report_a_closed_mailbox() -> TestResult {
 }
 
 #[test]
-fn required_entries_are_admitted_after_best_effort_entries_filled_the_queue() -> TestResult {
+fn required_entries_are_admitted_after_best_effort_sends_filled_the_queue() -> TestResult {
     Runtime::new()?.block_on(async {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(COUNTED);
         let stanza = presence("unavailable").await?;
         for _ in 0..QUEUE_CAPACITY {
             fixture
@@ -150,16 +151,16 @@ fn required_entries_are_admitted_after_best_effort_entries_filled_the_queue() ->
             fixture.sender.try_send_stateful(MailboxEntry::new(stanza)),
             Err(TrySendError::Full(_))
         ));
-        assert_eq!(fixture.rejections(MailboxOutcome::Refused), 0);
+        assert_eq!(fixture.rejections(MailboxOutcome::Refused), 1);
         Ok(())
     })
 }
 
 #[test]
-fn required_entries_use_the_byte_headroom_after_best_effort_entries_filled_the_budget() -> TestResult
+fn required_entries_use_the_byte_headroom_after_best_effort_sends_filled_the_budget() -> TestResult
 {
     Runtime::new()?.block_on(async {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(MailboxBudget::PRODUCTION);
         let stanza = dense().await?;
         for _ in 0..16 {
             fixture
@@ -178,7 +179,7 @@ fn required_entries_use_the_byte_headroom_after_best_effort_entries_filled_the_b
             assert!(required < 16);
         }
         assert!(required >= 1, "{best_effort}");
-        assert!(fixture.sender.used.load(Ordering::Relaxed) <= RESOURCE_HARD_BYTES);
+        assert!(fixture.sender.used.load(Ordering::Relaxed) <= MailboxBudget::PRODUCTION.hard);
         assert_eq!(fixture.rejections(MailboxOutcome::Refused), 1);
         assert_eq!(fixture.rejections(MailboxOutcome::OverBudget), required);
         Ok(())
@@ -186,9 +187,9 @@ fn required_entries_use_the_byte_headroom_after_best_effort_entries_filled_the_b
 }
 
 #[test]
-fn plain_entries_are_refused_as_full_at_the_entry_headroom() -> TestResult {
+fn plain_entries_are_refused_as_full_at_the_soft_budget() -> TestResult {
     Runtime::new()?.block_on(async {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(COUNTED);
         let stanza = presence("").await?;
         for _ in 0..BEST_EFFORT_ENTRIES {
             fixture
@@ -208,7 +209,7 @@ fn plain_entries_are_refused_as_full_at_the_entry_headroom() -> TestResult {
 #[test]
 fn required_entries_are_admitted_after_plain_entries_filled_the_queue() -> TestResult {
     Runtime::new()?.block_on(async {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(COUNTED);
         let stanza = presence("unavailable").await?;
         for _ in 0..QUEUE_CAPACITY {
             let _ = fixture.sender.try_send(MailboxEntry::new(stanza.clone()));
@@ -228,7 +229,7 @@ fn required_entries_are_admitted_after_plain_entries_filled_the_queue() -> TestR
 #[test]
 fn required_entries_still_report_a_full_queue() -> TestResult {
     Runtime::new()?.block_on(async {
-        let fixture = Fixture::new();
+        let fixture = Fixture::new(COUNTED);
         let stanza = presence("unavailable").await?;
         for _ in 0..QUEUE_CAPACITY {
             fixture
@@ -265,7 +266,7 @@ fn presence_kinds_follow_their_delivery_class() -> TestResult {
             ("unavailable", Delivery::BestEffort, false),
             ("unavailable", Delivery::Required, true),
         ] {
-            let fixture = Fixture::new();
+            let fixture = Fixture::new(COUNTED);
             let filler = presence("unavailable").await?;
             for _ in 0..BEST_EFFORT_ENTRIES {
                 fixture
@@ -283,6 +284,89 @@ fn presence_kinds_follow_their_delivery_class() -> TestResult {
                 "{kind:?} {delivery:?}"
             );
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_queue_takes_1024_one_chunk_entries_below_the_soft_budget() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(MailboxBudget::PRODUCTION);
+        let stanza = presence("").await?;
+        for _ in 0..1024 {
+            fixture
+                .sender
+                .try_send(MailboxEntry::new(stanza.clone()))
+                .map_err(|_| "refused")?;
+        }
+        assert!(matches!(
+            fixture.sender.try_send(MailboxEntry::new(stanza)),
+            Err(TrySendError::Full(_))
+        ));
+        assert_eq!(fixture.inbound.len(), 1024);
+        assert_eq!(fixture.rejections(MailboxOutcome::Refused), 1);
+        Ok(())
+    })
+}
+
+#[test]
+fn state_bearing_entries_are_taken_up_to_2048() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(MailboxBudget::PRODUCTION);
+        let stanza = presence("unavailable").await?;
+        for _ in 0..1024 {
+            fixture
+                .sender
+                .try_send(MailboxEntry::new(stanza.clone()))
+                .map_err(|_| "refused")?;
+        }
+        for admitted in 1..=1024 {
+            fixture
+                .sender
+                .try_send_stateful(MailboxEntry::new(stanza.clone()))
+                .map_err(|_| format!("state-bearing entry {admitted} was refused"))?;
+            assert_eq!(fixture.rejections(MailboxOutcome::OverBudget), admitted);
+        }
+        assert!(matches!(
+            fixture.sender.try_send_stateful(MailboxEntry::new(stanza)),
+            Err(TrySendError::Full(_))
+        ));
+        assert_eq!(fixture.inbound.len(), 2048);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_entry_that_shares_its_arena_is_charged_one_chunk() -> TestResult {
+    use lonewolf_util::arena::ArenaConfig;
+    use lonewolf_xmpp::stanza::{MessageType, Stanza, StanzaNamespace};
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(MailboxBudget::entries(2, 2));
+        let mut arena = Arena::try_new_in(ArenaConfig::default(), GlobalChunkAllocator)?;
+        let mut build = || {
+            Stanza::builder_in(
+                StanzaType::Message(MessageType::Chat),
+                StanzaNamespace::Client,
+                &mut arena,
+            )
+            .build()
+        };
+        let (first, second) = (build()?, build()?);
+        let (first, second) = RoutedStanza::from_parts_pair(first, second, arena);
+        assert_eq!(first.reserved_bytes(), 4096);
+        for (stanza, used) in [(first, 4096), (second, 8192)] {
+            fixture
+                .sender
+                .try_send(MailboxEntry::new(stanza))
+                .map_err(|_| "refused")?;
+            assert_eq!(fixture.sender.used.load(Ordering::Relaxed), used);
+        }
+        assert!(matches!(
+            fixture
+                .sender
+                .try_send(MailboxEntry::new(presence("").await?)),
+            Err(TrySendError::Full(_))
+        ));
         Ok(())
     })
 }

@@ -20,8 +20,8 @@ use crate::router::local::{LocalRouter, RetireCause};
 use crate::router::metrics::MailboxOutcome;
 use crate::router::presence_error_reply;
 use crate::router::{
-    Admitted, Delivery, DeliveryScope, Destination, Registration, RoutedStanza, Router,
-    RouterError, RouterHandle, ServiceRoute, StoredRelease,
+    Admitted, Delivery, DeliveryScope, Destination, MailboxBudget, Registration, RoutedStanza,
+    Router, RouterError, RouterHandle, ServiceRoute, StoredRelease,
 };
 use compio::runtime::Runtime;
 use compio::time::timeout;
@@ -48,6 +48,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 type TestRosterPush = Result<RoutedStanza<GlobalChunkAllocator>, RouterError>;
 const PLAIN_ENTRIES: usize = 48;
 const QUEUE_ENTRIES: usize = 64;
+const COUNTED_MAILBOX: MailboxBudget = MailboxBudget::entries(PLAIN_ENTRIES, QUEUE_ENTRIES);
 const TIMEOUT: Duration = Duration::from_secs(5);
 const STANZA_BYTES: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 const CHAT_TO_ALICE: &str =
@@ -1096,7 +1097,7 @@ fn addressed_presence_error_admits_the_selected_available_sessions() -> TestResu
 #[test]
 fn presence_errors_use_bounded_mailboxes_and_never_retire_the_recipient() -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let alice = account("alice@localhost")?;
         let desk = handle
@@ -1298,7 +1299,7 @@ fn subscription_presence_validates_kinds_and_targets_without_relaxing_ordinary_p
 fn subscription_presence_for_a_full_queue_is_dropped_and_still_reaches_healthy_siblings()
 -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let owner = account("alice@localhost")?;
         let limit = NonZeroUsize::new(2).ok_or("zero limit")?;
@@ -1585,7 +1586,7 @@ fn chat_fallback_keeps_the_release_after_a_missing_full_target() -> TestResult {
 #[test]
 fn full_eligible_mailboxes_remain_busy_instead_of_offline() -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let owner = account("alice@localhost")?;
         let resource = handle
@@ -1622,9 +1623,18 @@ fn full_eligible_mailboxes_remain_busy_instead_of_offline() -> TestResult {
 }
 
 fn setup() -> Result<Router<GlobalChunkAllocator>, Box<dyn Error>> {
+    setup_with_mailbox(MailboxBudget::PRODUCTION)
+}
+
+fn setup_with_mailbox(
+    budget: MailboxBudget,
+) -> Result<Router<GlobalChunkAllocator>, Box<dyn Error>> {
     let config = Config::default();
     let hosts = Hosts::new(&config.hosts, config.xmpp.default_host.as_deref())?;
-    Ok(Router::new(hosts, LocalRouter::new(GlobalChunkAllocator)))
+    Ok(Router::new(
+        hosts,
+        LocalRouter::new(GlobalChunkAllocator).with_mailbox_budget(budget),
+    ))
 }
 
 fn account(value: &str) -> Result<AccountKey, Box<dyn Error>> {
@@ -1954,7 +1964,7 @@ fn concurrent_registration_on_different_workers_is_atomic() -> TestResult {
 #[test]
 fn exact_delivery_respects_mailbox_capacity_and_lease() -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let alice = account("alice@localhost")?;
         let registration = handle
@@ -2062,7 +2072,7 @@ fn copies_reach_tagged_sessions_except_holders() -> TestResult {
 #[test]
 fn full_mailboxes_drop_copies_without_retiring_the_target() -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let owner = account("alice@localhost")?;
         let limit = NonZeroUsize::MIN.saturating_add(1);
@@ -2228,7 +2238,7 @@ fn best_effort_kinds_never_retire_a_resource_and_leave_headroom_for_required_one
     run_test(async {
         for kind in BestEffortKind::ALL {
             for queued_before in [2, PLAIN_ENTRIES] {
-                let router = setup()?;
+                let router = setup_with_mailbox(COUNTED_MAILBOX)?;
                 let handle = router.handle();
                 let owner = account("alice@localhost")?;
                 let limit = NonZeroUsize::new(2).ok_or("limit")?;
@@ -2290,7 +2300,7 @@ fn best_effort_kinds_never_retire_a_resource_and_leave_headroom_for_required_one
 fn plain_messages_stop_at_the_entry_headroom_without_retiring_and_leave_room_for_required_ones()
 -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let alice = account("alice@localhost")?;
         let desk = handle
@@ -2336,7 +2346,7 @@ fn plain_messages_stop_at_the_entry_headroom_without_retiring_and_leave_room_for
 fn required_presence_retires_a_resource_whose_queue_is_full() -> TestResult {
     run_test(async {
         for route in ["revocation", "own_directed", "own_withdrawal", "broadcast"] {
-            let router = setup()?;
+            let router = setup_with_mailbox(COUNTED_MAILBOX)?;
             let handle = router.handle();
             let alice = account("alice@localhost")?;
             let bob = account("bob@localhost")?;
@@ -2765,7 +2775,7 @@ fn roster_push_reaches_only_interested_resources() -> TestResult {
 #[test]
 fn roster_push_retires_an_interested_resource_with_a_full_mailbox() -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let alice = account("alice@localhost")?;
         let limit = NonZeroUsize::new(2).ok_or("zero resource limit")?;
@@ -2967,7 +2977,7 @@ fn presence_eligibility_only_changes_when_a_resource_enters_nonnegative_priority
 #[test]
 fn full_presence_mailbox_retires_recipient_and_notifies_peers() -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let alice = account("alice@localhost")?;
         let desk = handle
@@ -3194,7 +3204,7 @@ fn presence_snapshot_follows_queued_peer_updates() -> TestResult {
 #[test]
 fn full_unavailable_mailbox_retires_recipient() -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let alice = account("alice@localhost")?;
         let desk = handle
@@ -3280,7 +3290,7 @@ fn a_panic_while_holding_only_a_registration_unwinds_instead_of_aborting() -> Te
 #[test]
 fn dropping_an_evicted_registration_clears_its_retained_presence() -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let alice = account("alice@localhost")?;
         let desk = handle
@@ -3669,7 +3679,7 @@ fn iq_requests_authorize_exact_resource_grants_and_same_accounts() -> TestResult
 #[test]
 fn iq_requests_do_not_fall_back_on_backpressure_or_reuse_replaced_grants() -> TestResult {
     run_test(async {
-        let router = setup()?;
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
         let handle = router.handle();
         let alice = account("alice@localhost")?;
         let desk = handle

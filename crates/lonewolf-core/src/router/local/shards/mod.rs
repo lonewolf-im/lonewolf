@@ -19,8 +19,8 @@ use lonewolf_xmpp::stanza::{MessageType, PresenceType, StanzaRef, StanzaType};
 use parking_lot::Mutex as PlMutex;
 
 use super::registration::{
-    Delivery, MailboxEntry, Registration, ResourceMatch, SessionHandle, SessionLiveness,
-    StoredRelease, release_deferred, validate_resource,
+    Delivery, MailboxBudget, MailboxEntry, Registration, ResourceMatch, SessionHandle,
+    SessionLiveness, StoredRelease, release_deferred, validate_resource,
 };
 use super::shard::{DirectedRecipient, Shard};
 #[cfg(test)]
@@ -34,8 +34,6 @@ use crate::router::{
 use crate::xml_stream::compact;
 
 const SHARD_COUNT: usize = 256;
-
-const RESOURCE_QUEUE_CAPACITY: usize = 64;
 
 pub(crate) struct LocalRouter<A: ChunkAllocator> {
     handle: LocalRouterHandle<A>,
@@ -52,6 +50,7 @@ pub(super) struct Inner<A: ChunkAllocator> {
     hash_state: RandomState,
     lifecycle: PlMutex<Lifecycle>,
     allocator: A,
+    mailbox: MailboxBudget,
 }
 
 pub(super) struct Slot<A: ChunkAllocator> {
@@ -109,10 +108,19 @@ impl<A: ChunkAllocator + Clone> LocalRouter<A> {
                         notify: Some(notify),
                     }),
                     allocator,
+                    mailbox: MailboxBudget::PRODUCTION,
                 }),
             },
             failure,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_mailbox_budget(mut self, budget: MailboxBudget) -> Self {
+        Arc::get_mut(&mut self.handle.inner)
+            .expect("the mailbox budget is set before the router handle is shared")
+            .mailbox = budget;
+        self
     }
 
     pub(in crate::router) fn handle(&self) -> LocalRouterHandle<A> {
@@ -226,8 +234,7 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
         let requested = requested
             .map(|resource| validate_resource(account, resource, self.allocator()))
             .transpose()?;
-        let (outbound, inbound) =
-            async_channel::bounded::<MailboxEntry<A>>(RESOURCE_QUEUE_CAPACITY);
+        let (outbound, inbound) = async_channel::unbounded::<MailboxEntry<A>>();
         self.with_shard(self.shard_index(account.as_str()), |shard| {
             shard.register(
                 account.clone(),
@@ -674,6 +681,10 @@ impl<A: ChunkAllocator + Clone> LocalRouterHandle<A> {
 impl<A: ChunkAllocator> LocalRouterHandle<A> {
     pub(in crate::router) fn metrics(&self) -> &Arc<RouterMetrics> {
         &self.inner.metrics
+    }
+
+    pub(super) fn mailbox_budget(&self) -> MailboxBudget {
+        self.inner.mailbox
     }
 
     pub(in crate::router) fn state(&self) -> RouterState {

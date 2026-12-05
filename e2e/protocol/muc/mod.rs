@@ -2360,11 +2360,7 @@ fn occupant_who_blocks_another_occupant_stays_joined() -> TestResult {
 
 #[test]
 fn large_room_join_delivers_every_occupant() -> TestResult {
-    const SESSION_QUEUE_ENTRIES: usize = 64;
-    // The late joiner's occupant list must not fit in one session queue.
-    const EXISTING: usize = SESSION_QUEUE_ENTRIES + 8;
-    const REFUSED: &str =
-        "lonewolf_router_mailbox_rejections_total{reason=\"storage\",outcome=\"refused\"}";
+    const EXISTING: usize = 72;
     let suite = C2sSuite::with_extensions_limits_and_setup(
         "'disco', 'muc'",
         "connection_attempts_per_ip = { per_second = 1000, burst = 1000 }",
@@ -2395,7 +2391,6 @@ fn large_room_join_delivers_every_occupant() -> TestResult {
         client.expect_xml(&subject(ROOM, &real(index)))?;
     }
 
-    let refused_before = suite.metric_value(REFUSED)?;
     join(&mut late, late_nick)?;
     let mut expected = (0..EXISTING)
         .map(|index| {
@@ -2422,10 +2417,6 @@ fn large_room_join_delivers_every_occupant() -> TestResult {
         &[110],
     ))?;
     late.expect_xml(&subject(ROOM, late_real))?;
-    assert!(
-        suite.metric_value(REFUSED)? > refused_before,
-        "the join never reached the mailbox parking point"
-    );
 
     for (index, client) in occupants.iter_mut().enumerate() {
         let sees_jids = index == 0;

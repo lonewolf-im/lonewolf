@@ -12,8 +12,7 @@ use crate::muc::Limits;
 use crate::muc::room::{
     Command, CommandKind, InfoTarget, OwnerRequest, Room, VisitNumbers, Visitors,
 };
-use crate::muc::tests::support::{Out, crowded, drain, el, stanza, stanza_scoped};
-use crate::service::tests::RecordingFanOut;
+use crate::muc::tests::support::{RecordingSender, crowded, describe, el, stanza, stanza_scoped};
 use crate::tests::declarations;
 
 type G = lonewolf_util::arena::GlobalChunkAllocator;
@@ -25,9 +24,46 @@ const CAROL: &str = "carol@localhost/tablet";
 const ROOM: &str = "room@conference.localhost";
 const RETAINED: &str = "<retained xmlns=\"urn:lonewolf:muc:retained\" xml:lang=\"\" xml:space=\"default\"><show xmlns=\"jabber:client\">away</show></retained>";
 
+#[derive(Debug)]
+struct Out {
+    declared: bool,
+    visit: u64,
+    to: String,
+    from: String,
+    xml: String,
+}
+
+fn drain(sources: Vec<Box<dyn Source<G>>>) -> Vec<Out> {
+    let mut out = Vec::new();
+    for mut source in sources {
+        let declared = source.single_recipient();
+        while let Some(item) = source.next() {
+            let Outgoing {
+                stanza,
+                recipient,
+                visit,
+            } = item.unwrap();
+            let (to, from, xml) = describe(&stanza);
+            assert_eq!(&*recipient, to, "{xml}");
+            out.push(Out {
+                declared,
+                visit,
+                to,
+                from,
+                xml,
+            });
+        }
+    }
+    out
+}
+
+fn sender() -> Arc<dyn ServiceSender<G>> {
+    Arc::new(RecordingSender::default())
+}
+
 struct Rig {
     room: Room,
-    fan_out: Arc<RecordingFanOut>,
+    sender: Arc<dyn ServiceSender<G>>,
     limits: Limits,
     jid: Arc<str>,
 }
@@ -36,11 +72,10 @@ impl Rig {
     fn new() -> Self {
         Self {
             room: Room::new(
-                2,
                 Arc::new(VisitNumbers::default()),
                 Arc::new(Visitors::new(usize::MAX, usize::MAX)),
             ),
-            fan_out: Arc::new(RecordingFanOut::new(2, 1_000)),
+            sender: sender(),
             limits: Limits {
                 max_rooms: 16.try_into().unwrap(),
                 max_occupants_per_room: 16.try_into().unwrap(),
@@ -50,60 +85,43 @@ impl Rig {
         }
     }
 
-    fn run(&mut self, lane: u16, request: Option<Request>, kind: CommandKind<G>) -> Vec<Out> {
-        let origin = LaneId::new(lane);
+    fn sources(
+        &mut self,
+        request: Option<Request>,
+        kind: CommandKind<G>,
+    ) -> Vec<Box<dyn Source<G>>> {
         let command = Command {
-            origin,
-            reply: self.fan_out.reserve(&[(origin, 1)]).unwrap(),
             request,
             kind,
             charge: None,
         };
-        let outcome = self
-            .room
-            .apply(command, self.fan_out.as_ref(), &self.limits);
-        let fan_out: Arc<dyn FanOut<G>> = Arc::clone(&self.fan_out) as Arc<dyn FanOut<G>>;
+        let outcome = self.room.apply(command, &self.limits);
         let mut sources = Vec::new();
-        Renderer.sources(&self.jid, &fan_out, outcome.output, &mut sources);
-        let out = drain(sources);
-        drop(outcome.hold);
-        out
+        Renderer.sources(&self.jid, &self.sender, outcome.output, &mut sources);
+        sources
+    }
+
+    fn run(&mut self, request: Option<Request>, kind: CommandKind<G>) -> Vec<Out> {
+        drain(self.sources(request, kind))
     }
 
     fn run_stanzas(
         &mut self,
-        lane: u16,
         request: Option<Request>,
         kind: CommandKind<G>,
     ) -> Vec<RoutedStanza<G>> {
-        let origin = LaneId::new(lane);
-        let command = Command {
-            origin,
-            reply: self.fan_out.reserve(&[(origin, 1)]).unwrap(),
-            request,
-            kind,
-            charge: None,
-        };
-        let outcome = self
-            .room
-            .apply(command, self.fan_out.as_ref(), &self.limits);
-        let fan_out: Arc<dyn FanOut<G>> = Arc::clone(&self.fan_out) as Arc<dyn FanOut<G>>;
-        let mut sources = Vec::new();
-        Renderer.sources(&self.jid, &fan_out, outcome.output, &mut sources);
         let mut stanzas = Vec::new();
-        for Sourced { mut source, .. } in sources {
+        for mut source in self.sources(request, kind) {
             while let Some(item) = source.next() {
                 stanzas.push(item.unwrap().stanza);
             }
         }
-        drop(outcome.hold);
         stanzas
     }
 
-    fn join_with(&mut self, lane: u16, real: &str, nick: &str, presence: &str) -> Vec<Out> {
+    fn join_with(&mut self, real: &str, nick: &str, presence: &str) -> Vec<Out> {
         let request = request(real, Some(nick), RequestKind::Presence { echo_muc: true });
         self.run(
-            lane,
             Some(request),
             CommandKind::Join {
                 real: real.into(),
@@ -114,8 +132,8 @@ impl Rig {
         )
     }
 
-    fn join(&mut self, lane: u16, real: &str, nick: &str) -> Vec<Out> {
-        self.join_with(lane, real, nick, "")
+    fn join(&mut self, real: &str, nick: &str) -> Vec<Out> {
+        self.join_with(real, nick, "")
     }
 
     fn owner(&mut self, real: &str, request: OwnerRequest) -> Vec<Out> {
@@ -123,7 +141,7 @@ impl Rig {
             real: real.into(),
             request,
         };
-        self.run(0, Some(self::request(real, None, RequestKind::Iq)), kind)
+        self.run(Some(self::request(real, None, RequestKind::Iq)), kind)
     }
 
     fn unlock(&mut self, real: &str) -> Vec<Out> {
@@ -136,7 +154,6 @@ impl Rig {
             status: status.map(Into::into),
         };
         self.run(
-            0,
             Some(request(
                 real,
                 None,
@@ -190,9 +207,9 @@ fn occupant(nick: &str) -> String {
 #[test]
 fn render_includes_jid_only_for_moderators() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-    let out = rig.join(0, BOB, "bob");
+    let out = rig.join(BOB, "bob");
 
     assert_eq!(
         to(&out, BOB),
@@ -225,7 +242,7 @@ fn render_includes_jid_only_for_moderators() {
         )]
     );
 
-    let out = rig.join(0, CAROL, "carol");
+    let out = rig.join(CAROL, "carol");
     assert_eq!(
         to(&out, ALICE),
         [presence(
@@ -255,7 +272,7 @@ fn render_includes_jid_only_for_moderators() {
 #[test]
 fn self_presence_carries_110_and_201_only_for_the_creator() {
     let mut rig = Rig::new();
-    let created = rig.join(0, ALICE, "alice");
+    let created = rig.join(ALICE, "alice");
     assert_eq!(
         to(&created, ALICE)[0],
         presence(
@@ -268,7 +285,7 @@ fn self_presence_carries_110_and_201_only_for_the_creator() {
     );
 
     rig.unlock(ALICE);
-    let joined = rig.join(0, ALICE_PHONE, "phone");
+    let joined = rig.join(ALICE_PHONE, "phone");
     assert_eq!(
         to(&joined, ALICE_PHONE)[1],
         presence(
@@ -281,7 +298,7 @@ fn self_presence_carries_110_and_201_only_for_the_creator() {
         "a second visit of the owner is not a creation"
     );
 
-    let resynced = rig.join(0, ALICE_PHONE, "phone");
+    let resynced = rig.join(ALICE_PHONE, "phone");
     assert!(
         resynced.iter().all(|out| !out.xml.contains("code=\"201\"")),
         "a resync never reports a creation"
@@ -291,10 +308,10 @@ fn self_presence_carries_110_and_201_only_for_the_creator() {
 #[test]
 fn unavailable_keeps_item_with_role_none_and_status_text() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-    rig.join(0, BOB, "bob");
-    rig.join(0, CAROL, "carol");
+    rig.join(BOB, "bob");
+    rig.join(CAROL, "carol");
 
     let out = rig.leave(BOB, Some("Exit, pursued by a bear."));
     let status = "<status>Exit, pursued by a bear.</status>";
@@ -328,9 +345,9 @@ fn unavailable_keeps_item_with_role_none_and_status_text() {
 #[test]
 fn retained_children_are_rendered_before_the_item() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-    let out = rig.join_with(0, BOB, "bob", RETAINED);
+    let out = rig.join_with(BOB, "bob", RETAINED);
 
     let expected = |to: &str, jid: Option<&str>, extra: &str| {
         format!(
@@ -349,8 +366,8 @@ fn retained_children_are_rendered_before_the_item() {
 #[test]
 fn cancel_sends_each_visit_only_its_own_destroy_presence() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
-    rig.join(1, ALICE_PHONE, "phone");
+    rig.join(ALICE, "alice");
+    rig.join(ALICE_PHONE, "phone");
 
     let out = rig.owner(ALICE, OwnerRequest::Cancel);
     let destroy = |nick: &str, real: &str| {
@@ -382,7 +399,7 @@ fn cancel_sends_each_visit_only_its_own_destroy_presence() {
 #[test]
 fn owner_leaving_a_locked_room_gets_the_destroy_presence() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
 
     let out = rig.leave(ALICE, Some("goodbye"));
     assert_eq!(
@@ -403,10 +420,10 @@ fn owner_leaving_a_locked_room_gets_the_destroy_presence() {
 #[test]
 fn joiner_source_is_declared_single_recipient_and_broadcasts_are_not() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
 
-    let joined = rig.join(0, BOB, "bob");
+    let joined = rig.join(BOB, "bob");
     let flags = |out: &[Out], to: &str| {
         out.iter()
             .filter(|out| out.to == to)
@@ -416,14 +433,13 @@ fn joiner_source_is_declared_single_recipient_and_broadcasts_are_not() {
     assert_eq!(flags(&joined, BOB), [true, true, true]);
     assert_eq!(flags(&joined, ALICE), [false]);
 
-    let resynced = rig.join(0, BOB, "bob");
+    let resynced = rig.join(BOB, "bob");
     assert_eq!(flags(&resynced, BOB), [true, true, true]);
 
     let left = rig.leave(BOB, None);
     assert!(left.iter().all(|out| !out.declared));
 
     let replied = rig.run(
-        0,
         Some(request(ALICE, None, RequestKind::Iq)),
         CommandKind::Info {
             real: ALICE.into(),
@@ -434,59 +450,11 @@ fn joiner_source_is_declared_single_recipient_and_broadcasts_are_not() {
 }
 
 #[test]
-fn groupchat_broadcasts_are_best_effort_and_presence_is_not() {
+fn the_joiner_source_comes_first() {
     let mut rig = Rig::new();
-    let created = rig.join(0, ALICE, "alice");
-    assert!(created.iter().all(|out| !out.best_effort));
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-
-    let joined = rig.join(0, BOB, "bob");
-    assert_eq!(joined.len(), 4);
-    assert!(
-        joined.iter().all(|out| !out.best_effort),
-        "welcome and join presence are required"
-    );
-
-    let message = stanza(
-        StanzaType::Message(MessageType::Groupchat),
-        ALICE,
-        ROOM,
-        Some("m1"),
-        &[el("body", "jabber:client").text("Harpier cries")],
-    );
-    let said = rig.run(
-        0,
-        Some(request(ALICE, None, RequestKind::Message)),
-        CommandKind::Groupchat {
-            real: ALICE.into(),
-            message,
-        },
-    );
-    assert_eq!(said.len(), 2);
-    assert!(said.iter().all(|out| out.best_effort && !out.declared));
-
-    let replied = rig.run(
-        0,
-        Some(request(ALICE, None, RequestKind::Iq)),
-        CommandKind::Info {
-            real: ALICE.into(),
-            target: InfoTarget::Room,
-        },
-    );
-    assert_eq!(replied.len(), 1);
-    assert!(!replied[0].best_effort);
-
-    let left = rig.leave(BOB, None);
-    assert!(!left.is_empty());
-    assert!(left.iter().all(|out| !out.best_effort));
-}
-
-#[test]
-fn joiner_source_comes_first_on_its_lane() {
-    let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
-    rig.unlock(ALICE);
-    let out = rig.join(0, BOB, "bob");
+    let out = rig.join(BOB, "bob");
 
     let order: Vec<(&str, bool)> = out
         .iter()
@@ -496,19 +464,17 @@ fn joiner_source_comes_first_on_its_lane() {
         order,
         [(BOB, true), (BOB, true), (BOB, true), (ALICE, false)]
     );
-    assert_eq!(out[0].weight, Some(3));
-    assert_eq!(out[3].weight, Some(1));
 }
 
 #[test]
 fn stanzas_are_tagged_with_the_recipients_visit_number() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-    let joined = rig.join(0, BOB, "bob");
-    let bob_visit = joined[0].recipient;
-    assert!(joined[..3].iter().all(|out| out.recipient == bob_visit));
-    let alice_visit = joined[3].recipient;
+    let joined = rig.join(BOB, "bob");
+    let bob_visit = joined[0].visit;
+    assert!(joined[..3].iter().all(|out| out.visit == bob_visit));
+    let alice_visit = joined[3].visit;
     assert_ne!(alice_visit, bob_visit);
 
     let message = stanza(
@@ -519,17 +485,13 @@ fn stanzas_are_tagged_with_the_recipients_visit_number() {
         &[el("body", "jabber:client").text("Harpier cries")],
     );
     let out = rig.run(
-        0,
         Some(request(ALICE, None, RequestKind::Message)),
         CommandKind::Groupchat {
             real: ALICE.into(),
             message,
         },
     );
-    let recipients: Vec<(&str, u64)> = out
-        .iter()
-        .map(|out| (out.to.as_str(), out.recipient))
-        .collect();
+    let recipients: Vec<(&str, u64)> = out.iter().map(|out| (out.to.as_str(), out.visit)).collect();
     assert_eq!(recipients, [(ALICE, alice_visit), (BOB, bob_visit)]);
     assert_eq!(
         out[0].xml,
@@ -543,10 +505,10 @@ fn stanzas_are_tagged_with_the_recipients_visit_number() {
 #[test]
 fn reply_echoes_the_request_id_kind_and_addresses() {
     let mut rig = Rig::new();
-    let alice_visit = rig.join(0, ALICE, "alice")[0].recipient;
+    let alice_visit = rig.join(ALICE, "alice")[0].visit;
     rig.unlock(ALICE);
 
-    let conflict = rig.join(0, BOB, "alice");
+    let conflict = rig.join(BOB, "alice");
     assert_eq!(conflict.len(), 1, "{conflict:?}");
     assert_eq!(
         conflict[0].xml,
@@ -555,14 +517,10 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
             occupant("alice")
         )
     );
-    assert_eq!(conflict[0].recipient, NO_VISIT);
-    assert!(
-        !conflict[0].declared,
-        "replies without a visit share one recipient number"
-    );
+    assert_eq!(conflict[0].visit, NO_VISIT);
+    assert!(conflict[0].declared, "a reply has one recipient");
 
     let occupant_iq = rig.run(
-        0,
         Some(request(ALICE, Some("alice"), RequestKind::Iq)),
         CommandKind::Info {
             real: ALICE.into(),
@@ -577,11 +535,10 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
         "{}",
         occupant_iq[0].xml
     );
-    assert_eq!(occupant_iq[0].recipient, alice_visit);
+    assert_eq!(occupant_iq[0].visit, alice_visit);
     assert!(occupant_iq[0].declared);
 
     let message = rig.run(
-        0,
         Some(request(BOB, None, RequestKind::Message)),
         CommandKind::Groupchat {
             real: BOB.into(),
@@ -602,21 +559,20 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
         "{}",
         message[0].xml
     );
-    assert_eq!(message[0].recipient, NO_VISIT);
+    assert_eq!(message[0].visit, NO_VISIT);
 }
 
 #[test]
 fn rendered_stanzas_never_carry_a_real_jid_to_a_participant() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-    rig.join(0, BOB, "bob");
+    rig.join(BOB, "bob");
 
     let mut seen: Vec<Out> = Vec::new();
-    seen.extend(rig.join_with(1, CAROL, "carol", RETAINED));
-    seen.extend(rig.join(1, CAROL, "carol"));
+    seen.extend(rig.join_with(CAROL, "carol", RETAINED));
+    seen.extend(rig.join(CAROL, "carol"));
     seen.extend(rig.run(
-        0,
         Some(request(BOB, None, RequestKind::Message)),
         CommandKind::Groupchat {
             real: BOB.into(),
@@ -630,7 +586,6 @@ fn rendered_stanzas_never_carry_a_real_jid_to_a_participant() {
         },
     ));
     seen.extend(rig.run(
-        0,
         Some(request(
             BOB,
             Some("bob"),
@@ -642,7 +597,6 @@ fn rendered_stanzas_never_carry_a_real_jid_to_a_participant() {
         },
     ));
     seen.extend(rig.run(
-        0,
         Some(request(BOB, None, RequestKind::Iq)),
         CommandKind::Info {
             real: BOB.into(),
@@ -671,8 +625,7 @@ fn rendered_stanzas_never_carry_a_real_jid_to_a_participant() {
 
 #[test]
 fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
-    let fan_out = Arc::new(RecordingFanOut::new(1, 100));
-    let dynamic: Arc<dyn FanOut<G>> = Arc::clone(&fan_out) as Arc<dyn FanOut<G>>;
+    let sender = sender();
     let member = |nick: &str, real: &str| Member {
         nick: nick.into(),
         real: real.into(),
@@ -691,12 +644,11 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
                 sees_jids: false,
             })
             .collect();
-        Box::new([Arc::new(list)])
+        Arc::new(list)
     };
     let occupant_of = |member: &Member, visit| Occupant {
         member: member.clone(),
         visit,
-        lane: LaneId::new(0),
     };
     let events = [
         Event::Cancelled {
@@ -732,9 +684,8 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
         let mut sources = Vec::new();
         Renderer.sources(
             &ROOM.into(),
-            &dynamic,
+            &sender,
             Output {
-                origin: LaneId::new(0),
                 reply: None,
                 request: None,
                 visit: None,
@@ -753,7 +704,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
 #[test]
 fn owner_replies_are_results_from_the_room() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     let get = rig.owner(ALICE, OwnerRequest::Get);
     assert_eq!(
         get[0].xml,
@@ -806,9 +757,9 @@ fn reflection_strips_room_impersonating_children() {
     children.extend(claims);
     children.extend(own);
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-    rig.join(0, BOB, "bob");
+    rig.join(BOB, "bob");
     let message = stanza(
         StanzaType::Message(MessageType::Groupchat),
         ALICE,
@@ -817,7 +768,6 @@ fn reflection_strips_room_impersonating_children() {
         &children,
     );
     let out = rig.run(
-        0,
         Some(request(ALICE, None, RequestKind::Message)),
         CommandKind::Groupchat {
             real: ALICE.into(),
@@ -841,10 +791,10 @@ fn reflection_strips_room_impersonating_children() {
 #[test]
 fn retained_and_leave_languages_are_kept() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
     let retained = RETAINED.replace("xml:lang=\"\"", "xml:lang=\"fr\"");
-    let out = rig.join_with(0, BOB, "bob", &retained);
+    let out = rig.join_with(BOB, "bob", &retained);
     assert!(
         to(&out, ALICE)[0].starts_with(&format!(
             "<presence xmlns=\"jabber:client\" from=\"{}\" to=\"{ALICE}\" xml:lang=\"fr\"><show",
@@ -862,7 +812,6 @@ fn retained_and_leave_languages_are_kept() {
     let mut with_lang = request(BOB, None, RequestKind::Presence { echo_muc: false });
     with_lang.lang = Some("fr".into());
     let out = rig.run(
-        0,
         Some(with_lang),
         CommandKind::Leave {
             real: BOB.into(),
@@ -893,14 +842,10 @@ fn skipping_claimed_children_is_linear() {
 #[test]
 fn a_message_with_tens_of_thousands_of_children_reflects_correctly_to_every_recipient() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-    for (lane, real, nick) in [
-        (1, BOB, "bob"),
-        (0, CAROL, "carol"),
-        (1, ALICE_PHONE, "phone"),
-    ] {
-        rig.join(lane, real, nick);
+    for (real, nick) in [(BOB, "bob"), (CAROL, "carol"), (ALICE_PHONE, "phone")] {
+        rig.join(real, nick);
     }
     let mut children = vec![el("body", "jabber:client").text("Harpier cries")];
     for position in 0..40_000 {
@@ -918,7 +863,6 @@ fn a_message_with_tens_of_thousands_of_children_reflects_correctly_to_every_reci
         &children,
     );
     let out = rig.run(
-        0,
         Some(request(ALICE, None, RequestKind::Message)),
         CommandKind::Groupchat {
             real: ALICE.into(),
@@ -941,11 +885,11 @@ fn a_message_with_tens_of_thousands_of_children_reflects_correctly_to_every_reci
 #[test]
 fn claims_are_stripped_from_a_server_namespace_message_too() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-    rig.join(0, BOB, "bob");
+    rig.join(BOB, "bob");
     let remote = "heath@remote.example/laptop";
-    rig.join(0, remote, "heath");
+    rig.join(remote, "heath");
     let message = stanza_scoped(
         StanzaType::Message(MessageType::Groupchat),
         StanzaNamespace::Server,
@@ -963,7 +907,6 @@ fn claims_are_stripped_from_a_server_namespace_message_too() {
         ],
     );
     let out = rig.run(
-        0,
         Some(request(remote, None, RequestKind::Message)),
         CommandKind::Groupchat {
             real: remote.into(),
@@ -997,10 +940,10 @@ fn reflect_crowded(
     declarations: usize,
 ) -> Vec<RoutedStanza<G>> {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-    rig.join(0, "heath@remote.example/laptop", "heath");
-    rig.join(0, BOB, "bob");
+    rig.join("heath@remote.example/laptop", "heath");
+    rig.join(BOB, "bob");
     let message = stanza_scoped(
         StanzaType::Message(MessageType::Groupchat),
         namespace,
@@ -1011,7 +954,6 @@ fn reflect_crowded(
         &[crowded(declarations)],
     );
     rig.run_stanzas(
-        0,
         Some(request(from, None, RequestKind::Message)),
         CommandKind::Groupchat {
             real: from.into(),
@@ -1040,7 +982,7 @@ fn a_peer_message_at_the_peer_limit_renders_one_copy_per_occupant() {
 #[test]
 fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
     let remote = "heath@remote.example/laptop";
     let own = MAX_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS;
@@ -1049,7 +991,6 @@ fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
         declarations(own)
     );
     let rendered = rig.run_stanzas(
-        0,
         Some(request(
             remote,
             Some("heath"),
@@ -1068,10 +1009,10 @@ fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
 #[test]
 fn each_rendered_stanza_answers_in_full_for_its_own_arena() {
     let mut rig = Rig::new();
-    rig.join(0, ALICE, "alice");
+    rig.join(ALICE, "alice");
     rig.unlock(ALICE);
-    rig.join(0, BOB, "bob");
-    rig.join(0, CAROL, "carol");
+    rig.join(BOB, "bob");
+    rig.join(CAROL, "carol");
     let message = stanza(
         StanzaType::Message(MessageType::Groupchat),
         ALICE,
@@ -1080,7 +1021,6 @@ fn each_rendered_stanza_answers_in_full_for_its_own_arena() {
         &[el("body", "jabber:client").text(&"x".repeat(5000))],
     );
     let reflected = rig.run_stanzas(
-        0,
         Some(request(ALICE, None, RequestKind::Message)),
         CommandKind::Groupchat {
             real: ALICE.into(),

@@ -8,9 +8,9 @@ use async_channel::Receiver;
 use lonewolf_util::arena::ChunkAllocator;
 
 use super::registry::Retirement;
-use super::{Command, Outcome, Render, Room, Sourced};
+use super::{Command, CommandKind, NO_VISIT, Outcome, Output, Render, Room, Source};
 use crate::muc::Limits;
-use crate::service::FanOut;
+use crate::service::{Sent, ServiceSender};
 
 pub(super) const YIELD_EVERY: usize = 32;
 
@@ -19,11 +19,14 @@ pub(super) struct Actor<A: ChunkAllocator> {
     pub(super) room_jid: Arc<str>,
     pub(super) mailbox: Receiver<Command<A>>,
     pub(super) room: Room,
-    pub(super) fan_out: Arc<dyn FanOut<A>>,
+    pub(super) sender: Arc<dyn ServiceSender<A>>,
     pub(super) limits: Limits,
     pub(super) render: Arc<dyn Render<A>>,
     pub(super) retirement: Retirement<A>,
-    pub(super) buffer: Vec<Sourced<A>>,
+    pub(super) buffer: Vec<Box<dyn Source<A>>>,
+    /// Recipients that a send found gone, with the visit number the stanza was built for.
+    pub(super) lost: Vec<(Arc<str>, u64)>,
+    pub(super) unyielded: usize,
 }
 
 impl<A: ChunkAllocator> Drop for Actor<A> {
@@ -34,19 +37,12 @@ impl<A: ChunkAllocator> Drop for Actor<A> {
     }
 }
 
-/// Awaits the mailbox and, after a batch of commands, the runtime. Each command is applied and its
-/// sources are submitted without yielding in between.
+/// Sends every stanza of one command before it takes the next, so the room queue is the only backpressure.
 pub(super) async fn run<A: ChunkAllocator>(mut actor: Actor<A>) {
-    let mut batch = 0;
     while let Ok(command) = actor.mailbox.recv().await {
-        actor.step(command);
+        actor.step(command).await;
         if actor.room.is_vacant() && actor.retirement.retire(&actor.mailbox) {
             return;
-        }
-        batch += 1;
-        if batch >= YIELD_EVERY {
-            batch = 0;
-            yield_to_runtime().await;
         }
     }
 }
@@ -65,15 +61,25 @@ async fn yield_to_runtime() {
 }
 
 impl<A: ChunkAllocator> Actor<A> {
-    fn step(&mut self, command: Command<A>) {
+    /// Each lost recipient either removes its visit or is ignored as stale, so the removals end.
+    async fn step(&mut self, command: Command<A>) {
+        self.apply(command).await;
+        while let Some((real, visit)) = self.lost.pop() {
+            let removal = Command {
+                request: None,
+                kind: CommandKind::Undeliverable { real, visit },
+                charge: None,
+            };
+            self.apply(removal).await;
+        }
+    }
+
+    async fn apply(&mut self, command: Command<A>) {
         let Outcome {
             change,
             occupants,
-            mut hold,
             output,
-        } = self
-            .room
-            .apply(command, self.fan_out.as_ref(), &self.limits);
+        } = self.room.apply(command, &self.limits);
         tracing::debug!(
             service_domain = &*self.domain,
             room_jid = &*self.room_jid,
@@ -81,31 +87,44 @@ impl<A: ChunkAllocator> Actor<A> {
             occupants,
             "room command applied"
         );
+        self.deliver(output).await;
+    }
+
+    async fn deliver(&mut self, output: Output<A>) {
         if output.reply.is_none() && output.event.is_none() {
             return;
         }
+        let mut buffer = std::mem::take(&mut self.buffer);
         self.render
-            .sources(&self.room_jid, &self.fan_out, output, &mut self.buffer);
-        for Sourced {
-            lane,
-            weight,
-            source,
-        } in self.buffer.drain(..)
-        {
-            let Some(weight) = weight else {
-                self.fan_out.submit_unmetered(lane, source);
-                continue;
-            };
-            match hold.as_mut().and_then(|hold| hold.split(lane, weight)) {
-                Some(mut part) => self.fan_out.submit(&mut part, lane, weight, source),
-                None => tracing::error!(
-                    service_domain = &*self.domain,
-                    room_jid = &*self.room_jid,
-                    lane = lane.get(),
-                    weight,
-                    "room source exceeds its reservation and was dropped"
-                ),
+            .sources(&self.room_jid, &self.sender, output, &mut buffer);
+        for mut source in buffer.drain(..) {
+            while let Some(next) = source.next() {
+                let Ok(outgoing) = next else {
+                    tracing::debug!(
+                        service_domain = &*self.domain,
+                        room_jid = &*self.room_jid,
+                        outcome = "build_failed",
+                        "room stanza dropped"
+                    );
+                    continue;
+                };
+                let sent = self.sender.send(outgoing.stanza).await;
+                // Counts stanzas, not commands, so a broadcast to a large room lets the sessions on this worker drain.
+                self.unyielded += 1;
+                if self.unyielded >= YIELD_EVERY {
+                    self.unyielded = 0;
+                    yield_to_runtime().await;
+                }
+                if matches!(sent, Sent::Gone | Sent::Unroutable) {
+                    if outgoing.visit != NO_VISIT {
+                        self.lost.push((outgoing.recipient, outgoing.visit));
+                    }
+                    if source.single_recipient() {
+                        break;
+                    }
+                }
             }
         }
+        self.buffer = buffer;
     }
 }

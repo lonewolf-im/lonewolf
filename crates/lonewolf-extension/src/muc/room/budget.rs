@@ -99,7 +99,7 @@ impl Drop for Charge {
     }
 }
 
-/// A groupchat that lane sources share, so its charge lasts until the last of them drops.
+/// A groupchat that its broadcast holds, so its charge lasts until every occupant was sent a copy.
 pub(in crate::muc) struct Payload<A: ChunkAllocator> {
     pub(in crate::muc) message: RoutedStanza<A>,
     #[expect(dead_code, reason = "Held for its drop.")]

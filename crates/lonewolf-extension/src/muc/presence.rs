@@ -115,7 +115,7 @@ pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     })
 }
 
-/// Parses retained presence with one poll: an in-memory parse never waits, and a lane must not.
+/// Parses retained presence with one poll: an in-memory parse never waits, and a source builds its stanzas synchronously.
 pub(super) fn parse(
     xml: &str,
 ) -> Result<Option<Parsed<Element, GlobalChunkAllocator>>, DeliveryError> {

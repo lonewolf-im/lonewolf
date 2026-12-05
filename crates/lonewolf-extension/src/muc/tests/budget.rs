@@ -4,13 +4,12 @@ use lonewolf_util::arena::{Arena, ArenaConfig};
 use lonewolf_xmpp::stanza::{IqType, MessageType, PresenceType, RoutedStanza, StanzaType};
 
 use super::rooms::{
-    ALICE, BOB, CLIENT, OWNER, ROOM, THIRDWITCH, join, open_room, presence, report, visit_of,
+    ALICE, BOB, CLIENT, OWNER, ROOM, THIRDWITCH, join, open_room, presence, room_with_bob,
 };
 use super::support::{G, Harness, Out, el, stanza};
 use crate::delivery::HandlerError;
 use crate::muc::message::groupchat_copy;
 use crate::muc::room::QueueBudgets;
-use crate::service::{LaneId, Undeliverable};
 
 const LIMIT: &str = "max_message_bytes = 65536";
 const MAX_MESSAGE_BYTES: usize = 65_536;
@@ -18,8 +17,6 @@ const BODY_BYTES: usize = 60_000;
 const ROOM_BUDGET: usize = 1 << 20;
 const SERVICE_BUDGET: usize = 64 << 20;
 const MAX_SENDS: usize = 32;
-const CAROL: &str = "carol@localhost/tablet";
-const SECONDWITCH: &str = "room@conference.localhost/secondwitch";
 // Bounds the fixed command charge plus the request's id and JIDs, beyond the queued copy.
 const MAX_CHARGE_BEYOND_COPY: usize = 1_280;
 
@@ -62,7 +59,7 @@ fn send_until_refused(h: &Harness, from: &str, room: &str, prefix: &str) -> Vec<
     let mut accepted = Vec::new();
     for index in 0..MAX_SENDS {
         let id = format!("{prefix}{index:02}");
-        let result = h.send(0, big_groupchat(from, room, &id));
+        let result = h.send(big_groupchat(from, room, &id));
         if result.is_err() {
             assert_resource_constraint(&result, &id);
             return accepted;
@@ -95,12 +92,6 @@ fn reflected_ids(delivered: &[Out], to: &str) -> Vec<String> {
         .collect()
 }
 
-fn room_on_two_lanes(h: &Harness) {
-    open_room(h);
-    h.send(1, join(BOB, THIRDWITCH)).unwrap();
-    h.delivered();
-}
-
 pub(super) fn unlock(owner: &str, room: &str) -> RoutedStanza<G> {
     stanza(
         StanzaType::Iq(IqType::Set),
@@ -113,8 +104,8 @@ pub(super) fn unlock(owner: &str, room: &str) -> RoutedStanza<G> {
 
 #[test]
 fn a_room_refuses_groupchats_beyond_one_mebibyte_of_queued_bytes_and_changes_nothing() {
-    let h = Harness::new(2, 10_000, Some(LIMIT));
-    room_on_two_lanes(&h);
+    let h = Harness::new(Some(LIMIT));
+    room_with_bob(&h);
     let copy = copy_bytes(&big_groupchat(ALICE, ROOM, "m00"));
 
     let accepted = send_until_refused(&h, ALICE, ROOM, "m");
@@ -125,52 +116,45 @@ fn a_room_refuses_groupchats_beyond_one_mebibyte_of_queued_bytes_and_changes_not
     assert_eq!(reflected_ids(&delivered, BOB), accepted);
     assert_eq!(delivered.len(), 2 * accepted.len(), "nothing else was sent");
 
-    h.send(0, big_groupchat(ALICE, ROOM, "after"))
+    h.send(big_groupchat(ALICE, ROOM, "after"))
         .expect("delivered groupchats release their charge");
 }
 
 #[test]
-fn a_groupchat_keeps_its_queue_charge_until_its_last_lane_source_drops() {
-    let h = Harness::new(2, 10_000, Some(LIMIT));
-    room_on_two_lanes(&h);
+fn a_groupchat_keeps_its_queue_charge_until_every_occupant_was_sent_a_copy() {
+    let h = Harness::with_budgets(Some(LIMIT), small_budgets());
+    room_with_bob(&h);
+    h.outbound.sender.hold(BOB);
+    h.send(small_groupchat(ALICE, ROOM, "held")).unwrap();
+    let sent = h.sends();
+    assert_eq!(reflected_ids(&sent, ALICE), ["held"]);
+    assert_eq!(reflected_ids(&sent, BOB), ["held"]);
+    assert!(
+        h.queued_bytes("room").unwrap() > 0,
+        "the copy to the last occupant is still being sent"
+    );
 
-    let accepted = send_until_refused(&h, ALICE, ROOM, "a");
+    h.outbound.sender.release();
     h.poll();
-    assert_resource_constraint(
-        &h.send(0, big_groupchat(ALICE, ROOM, "applied")),
-        "applied groupchats stay charged while their lane sources hold them",
-    );
-
-    drop(h.outbound.fan_out.take_submissions(LaneId::new(0)));
-    assert_resource_constraint(
-        &h.send(0, big_groupchat(ALICE, ROOM, "one-lane")),
-        "a copy stays charged while another lane still holds it",
-    );
-
-    drop(h.outbound.fan_out.take_submissions(LaneId::new(1)));
-    let refilled = send_until_refused(&h, ALICE, ROOM, "b");
-    assert_eq!(
-        refilled.len(),
-        accepted.len(),
-        "each charge is released exactly once"
-    );
+    assert_eq!(h.queued_bytes("room"), Some(0));
+    assert_eq!(h.service_queued_bytes(), 0);
+    h.send(small_groupchat(ALICE, ROOM, "next")).unwrap();
 }
 
 #[test]
-fn leaves_and_undeliverable_reports_are_applied_when_the_room_queue_is_full() {
-    let h = Harness::new(1, 10_000, Some(LIMIT));
-    open_room(&h);
-    h.send(0, join(BOB, THIRDWITCH)).unwrap();
-    h.send(0, join(CAROL, SECONDWITCH)).unwrap();
-    let carol = visit_of(&h.delivered(), CAROL);
+fn leaves_are_applied_when_the_room_queue_is_full() {
+    let h = Harness::new(Some(LIMIT));
+    room_with_bob(&h);
 
     let accepted = send_until_refused(&h, ALICE, ROOM, "m");
-    h.send(
-        0,
-        presence(BOB, THIRDWITCH, "leave", PresenceType::Unavailable, &[]),
-    )
+    h.send(presence(
+        BOB,
+        THIRDWITCH,
+        "leave",
+        PresenceType::Unavailable,
+        &[],
+    ))
     .unwrap();
-    report(&h, CAROL, carol, Undeliverable::Gone);
 
     let delivered = h.delivered();
     assert_eq!(reflected_ids(&delivered, ALICE), accepted);
@@ -179,19 +163,19 @@ fn leaves_and_undeliverable_reports_are_applied_when_the_room_queue_is_full() {
         .filter(|out| out.to == ALICE && out.xml.contains("type=\"unavailable\""))
         .map(|out| out.from.as_str())
         .collect();
-    assert_eq!(departures, [THIRDWITCH, SECONDWITCH], "{delivered:?}");
+    assert_eq!(departures, [THIRDWITCH], "{delivered:?}");
 }
 
 #[test]
 fn rooms_share_a_sixty_four_mebibyte_queue_budget_per_conference_domain() {
     let rooms = 80;
-    let h = Harness::new(1, 100_000, Some(LIMIT));
+    let h = Harness::new(Some(LIMIT));
     let owner = |index: usize| format!("owner{index}@localhost/desk");
     let room = |index: usize| format!("r{index}@conference.localhost");
     for index in 0..rooms {
-        h.send(0, join(&owner(index), &format!("{}/owner", room(index))))
+        h.send(join(&owner(index), &format!("{}/owner", room(index))))
             .unwrap();
-        h.send(0, unlock(&owner(index), &room(index))).unwrap();
+        h.send(unlock(&owner(index), &room(index))).unwrap();
         h.delivered();
     }
     let copy = copy_bytes(&big_groupchat(&owner(0), &room(0), "m00"));
@@ -209,7 +193,7 @@ fn rooms_share_a_sixty_four_mebibyte_queue_budget_per_conference_domain() {
     assert_fills_budget(total, copy, SERVICE_BUDGET);
 
     h.delivered();
-    h.send(0, big_groupchat(&owner(fresh), &room(fresh), "after"))
+    h.send(big_groupchat(&owner(fresh), &room(fresh), "after"))
         .expect("delivered groupchats release the domain charge");
 }
 
@@ -243,7 +227,7 @@ fn send_small_until_refused(
     let mut accepted = Vec::new();
     for index in 0..MAX_SENDS {
         let id = format!("{local}{index:02}");
-        let result = h.send(0, small_groupchat(from, room, &id));
+        let result = h.send(small_groupchat(from, room, &id));
         assert!(h.queued_bytes(local).unwrap() <= budgets.room);
         assert!(h.service_queued_bytes() <= budgets.service);
         if result.is_err() {
@@ -258,16 +242,16 @@ fn send_small_until_refused(
 #[test]
 fn a_room_over_its_queue_bytes_refuses_and_changes_nothing() {
     let budgets = small_budgets();
-    let h = Harness::with_budgets(1, 10_000, Some(LIMIT), budgets);
+    let h = Harness::with_budgets(Some(LIMIT), budgets);
     open_room(&h);
-    h.send(0, join(BOB, THIRDWITCH)).unwrap();
+    h.send(join(BOB, THIRDWITCH)).unwrap();
     h.delivered();
 
     let mut accepted = Vec::new();
     loop {
         let id = format!("m{:02}", accepted.len());
         let before = h.queued_bytes("room").unwrap();
-        let result = h.send(0, small_groupchat(ALICE, ROOM, &id));
+        let result = h.send(small_groupchat(ALICE, ROOM, &id));
         let after = h.queued_bytes("room").unwrap();
         assert!(after <= budgets.room, "{after} bytes queued");
         if result.is_err() {
@@ -288,34 +272,17 @@ fn a_room_over_its_queue_bytes_refuses_and_changes_nothing() {
 }
 
 #[test]
-fn a_payload_held_by_a_lane_source_keeps_its_charge() {
-    let h = Harness::with_budgets(1, 10_000, Some(LIMIT), small_budgets());
-    open_room(&h);
-    h.send(0, small_groupchat(ALICE, ROOM, "held")).unwrap();
-    h.poll();
-    assert!(
-        h.queued_bytes("room").unwrap() > 0,
-        "the lane source still holds the payload"
-    );
-
-    h.delivered();
-    assert_eq!(h.queued_bytes("room"), Some(0));
-    assert_eq!(h.service_queued_bytes(), 0);
-    h.send(0, small_groupchat(ALICE, ROOM, "next")).unwrap();
-}
-
-#[test]
 fn the_service_queue_budget_is_shared_by_its_rooms() {
     let budgets = QueueBudgets {
         room: SMALL_ROOM_BUDGET,
         service: SMALL_ROOM_BUDGET * 3 / 2,
     };
-    let h = Harness::with_budgets(1, 10_000, Some(LIMIT), budgets);
+    let h = Harness::with_budgets(Some(LIMIT), budgets);
     let owner = "owner@localhost/desk";
     let second = "second@conference.localhost";
     open_room(&h);
-    h.send(0, join(owner, &format!("{second}/owner"))).unwrap();
-    h.send(0, unlock(owner, second)).unwrap();
+    h.send(join(owner, &format!("{second}/owner"))).unwrap();
+    h.send(unlock(owner, second)).unwrap();
     h.delivered();
 
     let first = send_small_until_refused(&h, ALICE, ROOM, "room", budgets);
@@ -326,7 +293,7 @@ fn the_service_queue_budget_is_shared_by_its_rooms() {
     let mut accepted = 0;
     loop {
         let id = format!("s{accepted:02}");
-        let result = h.send(0, small_groupchat(owner, second, &id));
+        let result = h.send(small_groupchat(owner, second, &id));
         assert!(h.service_queued_bytes() <= budgets.service);
         if result.is_err() {
             assert_resource_constraint(&result, &id);
@@ -346,27 +313,21 @@ fn the_service_queue_budget_is_shared_by_its_rooms() {
 }
 
 #[test]
-fn leaves_and_reports_are_charged_but_never_refused() {
-    let h = Harness::with_budgets(1, 10_000, Some(LIMIT), small_budgets());
-    open_room(&h);
-    h.send(0, join(BOB, THIRDWITCH)).unwrap();
-    h.send(0, join(CAROL, SECONDWITCH)).unwrap();
-    let carol = visit_of(&h.delivered(), CAROL);
+fn leaves_are_charged_but_never_refused() {
+    let h = Harness::with_budgets(Some(LIMIT), small_budgets());
+    room_with_bob(&h);
     send_small_until_refused(&h, ALICE, ROOM, "room", small_budgets());
     let full = h.queued_bytes("room").unwrap();
 
-    h.send(
-        0,
-        presence(BOB, THIRDWITCH, "leave", PresenceType::Unavailable, &[]),
-    )
+    h.send(presence(
+        BOB,
+        THIRDWITCH,
+        "leave",
+        PresenceType::Unavailable,
+        &[],
+    ))
     .unwrap();
     assert!(h.queued_bytes("room").unwrap() > full, "a leave is charged");
-    let after_leave = h.queued_bytes("room").unwrap();
-    report(&h, CAROL, carol, Undeliverable::Gone);
-    assert!(
-        h.queued_bytes("room").unwrap() > after_leave,
-        "a report is charged"
-    );
 
     let delivered = h.delivered();
     let departures: Vec<&str> = delivered
@@ -374,25 +335,22 @@ fn leaves_and_reports_are_charged_but_never_refused() {
         .filter(|out| out.to == ALICE && out.xml.contains("type=\"unavailable\""))
         .map(|out| out.from.as_str())
         .collect();
-    assert_eq!(departures, [THIRDWITCH, SECONDWITCH], "{delivered:?}");
+    assert_eq!(departures, [THIRDWITCH], "{delivered:?}");
     assert_eq!(h.queued_bytes("room"), Some(0));
 }
 
 #[test]
 fn service_charges_return_after_every_room_is_destroyed() {
-    let h = Harness::with_budgets(1, 10_000, Some(LIMIT), small_budgets());
+    let h = Harness::with_budgets(Some(LIMIT), small_budgets());
     open_room(&h);
-    h.send(0, small_groupchat(ALICE, ROOM, "last")).unwrap();
-    h.send(
-        0,
-        presence(
-            ALICE,
-            "room@conference.localhost/firstwitch",
-            "bye",
-            PresenceType::Unavailable,
-            &[],
-        ),
-    )
+    h.send(small_groupchat(ALICE, ROOM, "last")).unwrap();
+    h.send(presence(
+        ALICE,
+        "room@conference.localhost/firstwitch",
+        "bye",
+        PresenceType::Unavailable,
+        &[],
+    ))
     .unwrap();
     h.delivered();
     assert_eq!(h.live_rooms(), 0);

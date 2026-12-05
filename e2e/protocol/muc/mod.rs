@@ -2492,8 +2492,7 @@ fn oversized_groupchat_is_refused_with_policy_violation() -> TestResult {
 
 #[test]
 fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
-    const DROPPED: &str = "lonewolf_router_service_best_effort_dropped_total{reason=\"buffer\"}";
-    const OVERFLOWED: &str = "lonewolf_router_service_undeliverable_total{cause=\"overflow\"}";
+    const BUSY: &str = "lonewolf_router_service_stanzas_total{outcome=\"busy\"}";
     const CHECK_EVERY: usize = 16;
     const LIMIT: usize = 16_384;
     const DAVE: &str = "dave@localhost/laptop";
@@ -2545,10 +2544,7 @@ fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
         )
     };
     let mut sent = 0;
-    while sent < LIMIT
-        && (sent % CHECK_EVERY != 0
-            || (suite.metric_value(DROPPED)? == 0 && suite.metric_value(OVERFLOWED)? == 0))
-    {
+    while sent < LIMIT && (sent % CHECK_EVERY != 0 || suite.metric_value(BUSY)? == 0) {
         alice.send(&format!(
             "<message type='groupchat' to='{ROOM}' id='flood{sent}'><body>{padding}</body></message>"
         ))?;
@@ -2556,17 +2552,11 @@ fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
         bob.expect_xml(&reflected(sent, BOB))?;
         sent += 1;
     }
-    assert_eq!(
-        suite.metric_value(OVERFLOWED)?,
-        0,
-        "the slow occupant's parked entry was given up after {sent} messages"
-    );
     assert!(
-        suite.metric_value(DROPPED)? > 0,
-        "{sent} messages never made the slow occupant drop any"
+        suite.metric_value(BUSY)? > 0,
+        "{sent} messages never filled the slow occupant's queue"
     );
 
-    // Presence is required, so the lane delivers it behind every message the slow occupant kept.
     join(&mut dave, FOURTHWITCH)?;
     let mut present = (0..3)
         .map(|_| dave.receive())
@@ -2599,29 +2589,48 @@ fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
         &[],
     ))?;
 
-    assert_eq!(
-        suite.metric_value(OVERFLOWED)?,
-        0,
-        "the slow occupant's parked entry was given up before it started reading"
-    );
     let joined = presence(FOURTHWITCH, CAROL, &item("none", "participant", None), &[]);
     let mut next = 0;
     let mut kept = 0;
-    loop {
+    let mut read = |carol: &mut Client| -> TestResult<String> {
         let stanza = carol.receive()?;
         if stanza.name == "presence" {
             stanza.assert_xml(&joined)?;
-            break;
+            return Ok(String::new());
         }
-        let index: usize = stanza
-            .attribute("id")
-            .and_then(|id| id.strip_prefix("flood"))
-            .ok_or("carol received a stanza that is not a flood message")?
+        let id = stanza.attribute("id").unwrap_or_default().to_owned();
+        if id.starts_with("marker") {
+            stanza.assert_xml(&groupchat(FIRSTWITCH, CAROL, &id))?;
+            return Ok(id);
+        }
+        let index: usize = id
+            .strip_prefix("flood")
+            .ok_or_else(|| format!("carol received an unexpected message {id:?}"))?
             .parse()?;
         assert!(index >= next, "flood{index} arrived out of order");
         stanza.assert_xml(&reflected(index, CAROL))?;
         next = index + 1;
         kept += 1;
+        Ok(id)
+    };
+    for round in 0.. {
+        let busy = suite.metric_value(BUSY)?;
+        let marker = format!("marker{round}");
+        alice.send(&format!(
+            "<message type='groupchat' to='{ROOM}' id='{marker}'><body>{BODY}</body></message>"
+        ))?;
+        for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB), (&mut dave, DAVE)] {
+            client.expect_xml(&groupchat(FIRSTWITCH, to, &marker))?;
+        }
+        // Dave joined last, so the room sent to Carol before Dave received the marker and her outcome is counted.
+        if suite.metric_value(BUSY)? > busy {
+            for _ in 0..64 {
+                read(&mut carol)?;
+            }
+            continue;
+        }
+        while read(&mut carol)? != marker {}
+        break;
     }
     assert!(kept > 0, "the slow occupant received no message at all");
     assert!(

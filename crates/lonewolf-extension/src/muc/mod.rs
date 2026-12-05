@@ -24,7 +24,7 @@ use lonewolf_xmpp::stanza::{
 
 use crate::delivery::{Failure, FailureKind, HandlerError};
 use crate::discovery::{Query, QueryKind};
-use crate::service::{FanOut, ServiceContext, ServiceHandler, Undeliverable, UndeliverableReport};
+use crate::service::{ServiceContext, ServiceHandler};
 use crate::{
     Extension, ExtensionFactory, ExtensionFuture, HostOptions, OptionsError, RegistrationError,
     Slots,
@@ -32,9 +32,9 @@ use crate::{
 use address::{Address, classify};
 use message::{CopyRefusal, groupchat_copy};
 use options::MucOptions;
-use render::{Refusal as ErrorSpec, Renderer, error_stanza};
+use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza};
 use room::{
-    Command, CommandKind, InfoTarget, MAX_REQUEST_ID_BYTES, Output, QueueBudgets, Refusal, Refused,
+    Command, CommandKind, InfoTarget, MAX_REQUEST_ID_BYTES, QueueBudgets, Refusal, Refused,
     Registry, Render, Request, RequestKind, domain_of,
 };
 
@@ -270,7 +270,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 StanzaErrorCondition::ServiceUnavailable
             }
             StanzaType::Message(kind) if address.is_room_scoped() => {
-                match self.room_message(&view, kind, address, real) {
+                match self.room_message(&view, kind, address, real).await {
                     Ok(()) => return Ok(()),
                     Err(MessageRefusal::TooLarge) => {
                         return self
@@ -288,7 +288,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             StanzaType::Message(_) => StanzaErrorCondition::ItemNotFound,
             StanzaType::Iq(_) if address == Address::Invalid => StanzaErrorCondition::ItemNotFound,
             StanzaType::Iq(kind) if address.is_room_scoped() => {
-                match self.room_iq(&view, kind, address, sender) {
+                match self.room_iq(&view, kind, address, sender).await {
                     Ok(()) => return Ok(()),
                     Err(condition) => condition,
                 }
@@ -384,13 +384,6 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
     ) -> Result<(), StanzaErrorCondition> {
         let has_muc = presence::has_muc_element(view).map_err(internal)?;
         let outbound = self.context.outbound;
-        let Some(fan_out) = outbound.fan_out() else {
-            return if unavailable {
-                Ok(())
-            } else {
-                Err(StanzaErrorCondition::InternalServerError)
-            };
-        };
         let nick: Arc<str> = Arc::from(nick);
         if unavailable {
             let status = presence::status_text(view).map_err(internal)?;
@@ -406,10 +399,6 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                     .map(Box::from),
             };
             let command = Command {
-                origin: fan_out.current(),
-                reply: fan_out
-                    .reserve(&[])
-                    .ok_or(StanzaErrorCondition::InternalServerError)?,
                 request: Some(request),
                 kind: CommandKind::Leave { real, status },
                 charge: None,
@@ -441,10 +430,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         } else {
             CommandKind::Presence { real, nick }
         };
-        self.enqueue(room, &fan_out, request, kind)
+        self.enqueue(room, request, kind).await
     }
 
-    fn room_iq<R: ArenaRead>(
+    async fn room_iq<R: ArenaRead>(
         &self,
         view: &StanzaRef<'_, R>,
         kind: IqType,
@@ -503,15 +492,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             real,
             lang: None,
         };
-        let fan_out = self
-            .context
-            .outbound
-            .fan_out()
-            .ok_or(StanzaErrorCondition::InternalServerError)?;
-        self.enqueue(room, &fan_out, request, command)
+        self.enqueue(room, request, command).await
     }
 
-    fn room_message<R: ArenaRead>(
+    async fn room_message<R: ArenaRead>(
         &self,
         view: &StanzaRef<'_, R>,
         kind: MessageType,
@@ -538,28 +522,18 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             real: Arc::clone(&real),
             lang: None,
         };
-        let fan_out = outbound
-            .fan_out()
-            .ok_or(StanzaErrorCondition::InternalServerError)?;
         let command = CommandKind::Groupchat { real, message };
-        Ok(self.enqueue(room, &fan_out, request, command)?)
+        Ok(self.enqueue(room, request, command).await?)
     }
 
-    /// Takes the reply slot and enqueues without waiting, then answers here a room that does not exist.
-    fn enqueue(
+    /// Enqueues without waiting, then answers here a room that does not exist.
+    async fn enqueue(
         &self,
         room: &str,
-        fan_out: &Arc<dyn FanOut<A>>,
         request: Request,
         kind: CommandKind<A>,
     ) -> Result<(), StanzaErrorCondition> {
-        let origin = fan_out.current();
-        let reply = fan_out
-            .reserve(&[(origin, 1)])
-            .ok_or(StanzaErrorCondition::ResourceConstraint)?;
         let command = Command {
-            origin,
-            reply,
             request: Some(request),
             kind,
             charge: None,
@@ -570,36 +544,29 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 refusal: Refusal::Absent,
                 command,
             }) => {
-                self.answer_absent(room, fan_out, *command);
+                self.answer_absent(room, &command).await;
                 Ok(())
             }
             Err(Refused { .. }) => Err(StanzaErrorCondition::ResourceConstraint),
         }
     }
 
-    fn answer_absent(&self, room: &str, fan_out: &Arc<dyn FanOut<A>>, command: Command<A>) {
-        let Command {
-            origin,
-            mut reply,
-            request,
-            kind,
-            charge: _,
-        } = command;
-        let output = Output {
-            origin,
-            reply: kind.missing_reply(),
-            request,
-            visit: None,
-            event: None,
+    async fn answer_absent(&self, room: &str, command: &Command<A>) {
+        let (Some(reply), Some(request)) = (command.kind.missing_reply(), &command.request) else {
+            return;
+        };
+        let outbound = self.context.outbound;
+        let Ok(mut arena) = outbound.arena() else {
+            return;
         };
         let room_jid: Arc<str> = format!("{room}@{}", self.service.domain).into();
-        let mut sources = Vec::with_capacity(1);
-        Renderer.sources(&room_jid, fan_out, output, &mut sources);
-        for source in sources {
-            if let Some(weight) = source.weight {
-                fan_out.submit(&mut reply, source.lane, weight, source.source);
-            }
-        }
+        let Ok(stanza) = absent_reply(&room_jid, reply, request, &mut arena) else {
+            return;
+        };
+        // A lost reply is not an error of the request.
+        let _ = outbound
+            .route(RoutedStanza::from_parts(stanza, arena))
+            .await;
     }
 
     async fn refuse<R: ArenaRead>(
@@ -673,50 +640,6 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
             }
             .handle(&stanza)
             .await
-        })
-    }
-
-    fn undeliverable<'a>(
-        &'a self,
-        context: ServiceContext<'a, A, S>,
-        report: UndeliverableReport<'a>,
-    ) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            let Some((service, registry)) = self.service(context.domain) else {
-                return;
-            };
-            if matches!(report.cause, Undeliverable::Overflow) {
-                tracing::debug!(
-                    service_domain = service.domain(),
-                    cause = ?report.cause,
-                    outcome = "kept",
-                    "undeliverable occupant reported"
-                );
-                return;
-            }
-            let (Some(room), Some(fan_out)) = (report.from.localpart(), context.outbound.fan_out())
-            else {
-                return;
-            };
-            let Some(reply) = fan_out.reserve(&[]) else {
-                return;
-            };
-            tracing::debug!(
-                service_domain = service.domain(),
-                cause = ?report.cause,
-                "undeliverable occupant reported"
-            );
-            let command = Command {
-                origin: fan_out.current(),
-                reply,
-                request: None,
-                kind: CommandKind::Undeliverable {
-                    real: Arc::from(report.to.as_str()),
-                    visit: report.recipient,
-                },
-                charge: None,
-            };
-            registry.deliver(room, command).await;
         })
     }
 }

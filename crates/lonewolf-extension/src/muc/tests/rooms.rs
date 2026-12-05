@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::{Arena, ArenaConfig};
-use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{INGRESS_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
 use lonewolf_xmpp::stanza::{
     IqType, MessageType, PresenceType, RoutedStanza, StanzaNamespace, StanzaType,
@@ -11,7 +9,7 @@ use super::support::{
     El, G, Harness, Out, crowded, describe, el, stanza, stanza_in, stanza_scoped,
 };
 use crate::delivery::HandlerError;
-use crate::service::{Undeliverable, UndeliverableReport};
+use crate::service::Sent;
 
 const MUC: &str = "http://jabber.org/protocol/muc";
 pub(super) const OWNER: &str = "http://jabber.org/protocol/muc#owner";
@@ -20,8 +18,11 @@ pub(super) const CLIENT: &str = "jabber:client";
 pub(super) const ROOM: &str = "room@conference.localhost";
 const FIRSTWITCH: &str = "room@conference.localhost/firstwitch";
 pub(super) const THIRDWITCH: &str = "room@conference.localhost/thirdwitch";
+pub(super) const SECONDWITCH: &str = "room@conference.localhost/secondwitch";
 pub(super) const ALICE: &str = "alice@localhost/desk";
 pub(super) const BOB: &str = "bob@localhost/phone";
+pub(super) const CAROL: &str = "carol@localhost/tablet";
+const HEATHWITCH: &str = "room@conference.localhost/heath";
 const BODY: &str = "Harpier cries: 'tis time, 'tis time.";
 
 pub(super) fn presence(
@@ -69,12 +70,12 @@ fn unlock_request(from: &str) -> RoutedStanza<G> {
 }
 
 fn harness() -> Harness {
-    Harness::new(2, 10_000, None)
+    Harness::new(None)
 }
 
 pub(super) fn open_room(h: &Harness) {
-    h.send(0, join(ALICE, FIRSTWITCH)).unwrap();
-    h.send(0, unlock_request(ALICE)).unwrap();
+    h.send(join(ALICE, FIRSTWITCH)).unwrap();
+    h.send(unlock_request(ALICE)).unwrap();
     h.delivered();
 }
 
@@ -121,7 +122,7 @@ pub(super) fn assert_refused(
 #[test]
 fn join_to_the_room_jid_is_jid_malformed_modify() {
     let h = harness();
-    let result = h.send(0, join(ALICE, ROOM));
+    let result = h.send(join(ALICE, ROOM));
     assert_refused(&h, result, ALICE, ("modify", "jid-malformed"));
 }
 
@@ -130,7 +131,7 @@ fn presence_without_the_muc_element_to_the_room_jid_is_dropped() {
     let h = harness();
     open_room(&h);
     for kind in [PresenceType::Available, PresenceType::Unavailable] {
-        h.send(0, presence(ALICE, ROOM, "p1", kind, &[])).unwrap();
+        h.send(presence(ALICE, ROOM, "p1", kind, &[])).unwrap();
     }
     assert!(h.routed().is_empty());
     assert!(h.delivered().is_empty());
@@ -139,7 +140,7 @@ fn presence_without_the_muc_element_to_the_room_jid_is_dropped() {
 #[test]
 fn nick_with_no_visible_character_is_jid_malformed_modify() {
     let h = harness();
-    let result = h.send(0, join(ALICE, "room@conference.localhost/ "));
+    let result = h.send(join(ALICE, "room@conference.localhost/ "));
     assert_refused(&h, result, ALICE, ("modify", "jid-malformed"));
 }
 
@@ -154,34 +155,27 @@ fn oversized_retained_presence_is_not_acceptable_modify() {
         PresenceType::Available,
         &[status, el("x", MUC)],
     );
-    let result = h.send(0, join);
+    let result = h.send(join);
     assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
     assert_eq!(h.live_rooms(), 0, "nothing was enqueued");
 }
 
 #[test]
 fn max_rooms_reached_is_resource_constraint_wait() {
-    let h = Harness::new(1, 10_000, Some("max_rooms = 1"));
-    h.send(0, join(ALICE, FIRSTWITCH)).unwrap();
-    let result = h.send(0, join(BOB, "heath@conference.localhost/thirdwitch"));
+    let h = Harness::new(Some("max_rooms = 1"));
+    h.send(join(ALICE, FIRSTWITCH)).unwrap();
+    let result = h.send(join(BOB, "heath@conference.localhost/thirdwitch"));
     assert_refused(&h, result, BOB, ("wait", "resource-constraint"));
 }
 
 #[test]
 fn full_room_mailbox_is_resource_constraint_wait() {
     let h = harness();
-    h.send(0, join(ALICE, FIRSTWITCH)).unwrap();
+    h.send(join(ALICE, FIRSTWITCH)).unwrap();
     for _ in 1..super::super::room::ROOM_MAILBOX {
-        h.send(0, keepalive(ALICE, FIRSTWITCH)).unwrap();
+        h.send(keepalive(ALICE, FIRSTWITCH)).unwrap();
     }
-    let result = h.send(0, groupchat(ALICE, ROOM));
-    assert_refused(&h, result, ALICE, ("wait", "resource-constraint"));
-}
-
-#[test]
-fn missing_reply_slot_is_resource_constraint_wait() {
-    let h = Harness::new(1, 0, None);
-    let result = h.send(0, iq(IqType::Get, ALICE, ROOM, el("query", INFO)));
+    let result = h.send(groupchat(ALICE, ROOM));
     assert_refused(&h, result, ALICE, ("wait", "resource-constraint"));
 }
 
@@ -189,62 +183,51 @@ fn missing_reply_slot_is_resource_constraint_wait() {
 fn nick_conflict_is_conflict_cancel() {
     let h = harness();
     open_room(&h);
-    let result = h.send(0, join(BOB, FIRSTWITCH));
+    let result = h.send(join(BOB, FIRSTWITCH));
     assert_refused(&h, result, BOB, ("cancel", "conflict"));
 }
 
 #[test]
 fn locked_room_refuses_a_non_owner_with_item_not_found_cancel() {
     let h = harness();
-    h.send(0, join(ALICE, FIRSTWITCH)).unwrap();
+    h.send(join(ALICE, FIRSTWITCH)).unwrap();
     h.delivered();
-    let result = h.send(0, join(BOB, THIRDWITCH));
+    let result = h.send(join(BOB, THIRDWITCH));
     assert_refused(&h, result, BOB, ("cancel", "item-not-found"));
 }
 
 #[test]
 fn full_room_is_service_unavailable_wait() {
-    let h = Harness::new(1, 10_000, Some("max_occupants_per_room = 1"));
+    let h = Harness::new(Some("max_occupants_per_room = 1"));
     open_room(&h);
-    let result = h.send(0, join(BOB, THIRDWITCH));
+    let result = h.send(join(BOB, THIRDWITCH));
     assert_refused(&h, result, BOB, ("wait", "service-unavailable"));
-}
-
-#[test]
-fn failed_lane_admission_is_resource_constraint_wait() {
-    let h = Harness::new(1, 1, None);
-    let result = h.send(0, join(ALICE, FIRSTWITCH));
-    assert!(result.is_ok());
-    assert_refused(&h, Ok(()), ALICE, ("wait", "resource-constraint"));
 }
 
 #[test]
 fn nick_change_is_not_acceptable_cancel() {
     let h = harness();
     open_room(&h);
-    let result = h.send(0, join(ALICE, "room@conference.localhost/oldhag"));
+    let result = h.send(join(ALICE, "room@conference.localhost/oldhag"));
     assert_refused(&h, result, ALICE, ("cancel", "not-acceptable"));
-    let result = h.send(
-        0,
-        presence(
-            ALICE,
-            "room@conference.localhost/oldhag",
-            "p1",
-            PresenceType::Available,
-            &[el("show", CLIENT).text("xa")],
-        ),
-    );
+    let result = h.send(presence(
+        ALICE,
+        "room@conference.localhost/oldhag",
+        "p1",
+        PresenceType::Available,
+        &[el("show", CLIENT).text("xa")],
+    ));
     assert_refused(&h, result, ALICE, ("cancel", "not-acceptable"));
 }
 
 #[test]
 fn groupchat_to_a_locked_or_absent_room_is_item_not_found() {
     let h = harness();
-    let result = h.send(0, groupchat(ALICE, ROOM));
+    let result = h.send(groupchat(ALICE, ROOM));
     assert_refused(&h, result, ALICE, ("cancel", "item-not-found"));
-    h.send(0, join(ALICE, FIRSTWITCH)).unwrap();
+    h.send(join(ALICE, FIRSTWITCH)).unwrap();
     h.delivered();
-    let result = h.send(0, groupchat(ALICE, ROOM));
+    let result = h.send(groupchat(ALICE, ROOM));
     assert_refused(&h, result, ALICE, ("cancel", "item-not-found"));
 }
 
@@ -252,7 +235,7 @@ fn groupchat_to_a_locked_or_absent_room_is_item_not_found() {
 fn groupchat_from_a_non_occupant_is_not_acceptable_modify() {
     let h = harness();
     open_room(&h);
-    let result = h.send(0, groupchat(BOB, ROOM));
+    let result = h.send(groupchat(BOB, ROOM));
     assert_refused(&h, result, BOB, ("modify", "not-acceptable"));
 }
 
@@ -266,7 +249,7 @@ fn subject_without_a_body_is_forbidden() {
         ROOM,
         &[el("subject", CLIENT).text("Fire Burn and Cauldron Bubble!")],
     );
-    let result = h.send(0, subject);
+    let result = h.send(subject);
     assert_refused(&h, result, ALICE, ("auth", "forbidden"));
 }
 
@@ -274,7 +257,7 @@ fn subject_without_a_body_is_forbidden() {
 fn groupchat_to_an_occupant_is_bad_request_modify() {
     let h = harness();
     open_room(&h);
-    let result = h.send(0, groupchat(ALICE, FIRSTWITCH));
+    let result = h.send(groupchat(ALICE, FIRSTWITCH));
     assert_refused(&h, result, ALICE, ("modify", "bad-request"));
 }
 
@@ -288,10 +271,7 @@ fn other_message_types_are_service_unavailable_cancel() {
         MessageType::Headline,
     ] {
         for to in [ROOM, FIRSTWITCH] {
-            let result = h.send(
-                0,
-                message(kind, ALICE, to, &[el("body", CLIENT).text(BODY)]),
-            );
+            let result = h.send(message(kind, ALICE, to, &[el("body", CLIENT).text(BODY)]));
             assert_refused(&h, result, ALICE, ("cancel", "service-unavailable"));
         }
     }
@@ -301,24 +281,21 @@ fn other_message_types_are_service_unavailable_cancel() {
 fn owner_request_from_a_non_owner_of_an_open_room_is_forbidden_auth() {
     let h = harness();
     open_room(&h);
-    let result = h.send(0, iq(IqType::Get, BOB, ROOM, el("query", OWNER)));
+    let result = h.send(iq(IqType::Get, BOB, ROOM, el("query", OWNER)));
     assert_refused(&h, result, BOB, ("auth", "forbidden"));
 }
 
 #[test]
 fn submitting_fields_is_not_acceptable_modify() {
     let h = harness();
-    h.send(0, join(ALICE, FIRSTWITCH)).unwrap();
+    h.send(join(ALICE, FIRSTWITCH)).unwrap();
     h.delivered();
     let form = el("x", "jabber:x:data").attr("type", "submit").child(
         el("field", "jabber:x:data")
             .attr("var", "muc#roomconfig_roomname")
             .child(el("value", "jabber:x:data").text("A Dark Cave")),
     );
-    let result = h.send(
-        0,
-        iq(IqType::Set, ALICE, ROOM, el("query", OWNER).child(form)),
-    );
+    let result = h.send(iq(IqType::Set, ALICE, ROOM, el("query", OWNER).child(form)));
     assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
 }
 
@@ -326,7 +303,7 @@ fn submitting_fields_is_not_acceptable_modify() {
 fn occupant_discovery_from_a_non_occupant_is_bad_request_modify() {
     let h = harness();
     open_room(&h);
-    let result = h.send(0, iq(IqType::Get, BOB, FIRSTWITCH, el("query", INFO)));
+    let result = h.send(iq(IqType::Get, BOB, FIRSTWITCH, el("query", INFO)));
     assert_refused(&h, result, BOB, ("modify", "bad-request"));
 }
 
@@ -343,7 +320,7 @@ fn other_iq_requests_are_service_unavailable_cancel() {
             el("query", "http://jabber.org/protocol/muc#admin"),
         ),
     ] {
-        let result = h.send(0, iq(kind, ALICE, ROOM, child));
+        let result = h.send(iq(kind, ALICE, ROOM, child));
         assert_refused(&h, result, ALICE, ("cancel", "service-unavailable"));
     }
 }
@@ -362,7 +339,7 @@ fn overlong_request_id_is_refused() {
         PresenceType::Available,
         &[el("x", MUC)],
     );
-    let result = h.send(0, join);
+    let result = h.send(join);
     assert_refused(&h, result, BOB, ("modify", "not-acceptable"));
     let request = stanza(
         StanzaType::Iq(IqType::Get),
@@ -371,7 +348,7 @@ fn overlong_request_id_is_refused() {
         Some(&long),
         &[el("query", INFO)],
     );
-    let result = h.send(0, request);
+    let result = h.send(request);
     assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
     let chat = stanza(
         StanzaType::Message(MessageType::Groupchat),
@@ -380,7 +357,7 @@ fn overlong_request_id_is_refused() {
         Some(&long),
         &[el("body", CLIENT).text(BODY)],
     );
-    let result = h.send(0, chat);
+    let result = h.send(chat);
     assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
     assert!(h.delivered().is_empty(), "nothing was enqueued");
 
@@ -391,7 +368,7 @@ fn overlong_request_id_is_refused() {
         Some(&limit),
         &[el("query", INFO)],
     );
-    h.send(0, request).unwrap();
+    h.send(request).unwrap();
     let delivered = h.delivered();
     assert_eq!(delivered.len(), 1);
     assert!(delivered[0].xml.contains(&format!("id=\"{limit}\"")));
@@ -401,8 +378,8 @@ fn overlong_request_id_is_refused() {
 fn join_order_is_occupants_self_subject_then_live() {
     let h = harness();
     open_room(&h);
-    h.send(0, join(BOB, THIRDWITCH)).unwrap();
-    h.send(0, groupchat(ALICE, ROOM)).unwrap();
+    h.send(join(BOB, THIRDWITCH)).unwrap();
+    h.send(groupchat(ALICE, ROOM)).unwrap();
 
     let delivered = h.delivered();
     let kinds: Vec<&str> = delivered
@@ -435,142 +412,274 @@ fn join_order_is_occupants_self_subject_then_live() {
     assert_eq!(to_alice, ["join", "live"]);
 }
 
-pub(super) fn visit_of(delivered: &[Out], real: &str) -> u64 {
-    delivered
+fn said(from: &str, id: &str) -> RoutedStanza<G> {
+    groupchat_with(from, id, &[el("body", CLIENT).text(BODY)])
+}
+
+fn id_of(out: &Out) -> &str {
+    let start = out.xml.find(" id=\"").expect(&out.xml) + " id=\"".len();
+    let end = start + out.xml[start..].find('"').unwrap();
+    &out.xml[start..end]
+}
+
+fn messages(sent: &[Out]) -> Vec<(&str, &str, Sent)> {
+    sent.iter()
+        .map(|out| (out.to.as_str(), id_of(out), out.sent))
+        .collect()
+}
+
+fn departures(sent: &[Out], to: &str) -> Vec<String> {
+    let mut departed: Vec<String> = sent
         .iter()
-        .find(|out| out.to == real)
-        .expect(real)
-        .recipient
+        .filter(|out| out.to == to && out.xml.contains("type=\"unavailable\""))
+        .map(|out| out.from.clone())
+        .collect();
+    departed.sort_unstable();
+    departed
 }
 
-fn with_report<T>(
-    real: &str,
-    visit: u64,
-    cause: Undeliverable,
-    send: impl FnOnce(UndeliverableReport<'_>) -> T,
-) -> T {
-    let mut arena: Arena<G> = Arena::try_new(ArenaConfig::default()).unwrap();
-    let from = Jid::parse_in(ROOM, &mut arena).unwrap();
-    let to = Jid::parse_in(real, &mut arena).unwrap();
-    send(UndeliverableReport {
-        from: from.resolve(&arena).unwrap(),
-        to: to.resolve(&arena).unwrap(),
-        recipient: visit,
-        cause,
-    })
+#[test]
+fn a_join_sends_the_room_state_then_tells_the_others() {
+    let h = harness();
+    room_with_bob(&h);
+    h.send(join(CAROL, SECONDWITCH)).unwrap();
+
+    let shape = |out: &Out| {
+        let kind = if out.xml.contains("<subject/>") {
+            "subject"
+        } else if out.xml.contains("code=\"110\"") {
+            "self"
+        } else {
+            "presence"
+        };
+        (out.to.clone(), out.from.clone(), kind)
+    };
+    let sent: Vec<_> = h.sends().iter().map(shape).collect();
+    let expected = [
+        (CAROL, FIRSTWITCH, "presence"),
+        (CAROL, THIRDWITCH, "presence"),
+        (CAROL, SECONDWITCH, "self"),
+        (CAROL, ROOM, "subject"),
+        (ALICE, SECONDWITCH, "presence"),
+        (BOB, SECONDWITCH, "presence"),
+    ]
+    .map(|(to, from, kind)| (to.to_owned(), from.to_owned(), kind));
+    assert_eq!(sent, expected);
 }
 
-pub(super) fn report(h: &Harness, real: &str, visit: u64, cause: Undeliverable) {
-    with_report(real, visit, cause, |report| h.report(0, report));
+#[test]
+fn a_busy_occupant_keeps_its_place() {
+    let h = harness();
+    room_with_bob(&h);
+    h.send(join(CAROL, SECONDWITCH)).unwrap();
+    h.delivered();
+
+    h.outbound.sender.script(BOB, Sent::Busy);
+    h.send(said(ALICE, "dropped")).unwrap();
+    let sent = h.sends();
+    assert_eq!(
+        messages(&sent),
+        [
+            (ALICE, "dropped", Sent::Delivered),
+            (BOB, "dropped", Sent::Busy),
+            (CAROL, "dropped", Sent::Delivered),
+        ]
+    );
+
+    h.outbound.sender.script(BOB, Sent::Delivered);
+    h.send(said(BOB, "kept")).unwrap();
+    assert_reflected_to(&h, "kept", &[ALICE, BOB, CAROL]);
 }
 
-fn assert_removed_by_report(cause: Undeliverable) {
+#[test]
+fn a_gone_occupant_is_removed_and_the_others_are_told() {
+    for outcome in [Sent::Gone, Sent::Unroutable] {
+        let h = harness();
+        room_with_bob(&h);
+        h.send(join(HEATH, HEATHWITCH)).unwrap();
+        h.delivered();
+        let held = || h.visits_held("heath@remote.example", "remote.example");
+        assert_eq!(held(), (1, 1));
+
+        h.outbound.sender.script(HEATH, outcome);
+        h.send(said(ALICE, "lost")).unwrap();
+        let sent = h.sends();
+        assert_eq!(
+            messages(&sent[..3]),
+            [
+                (ALICE, "lost", Sent::Delivered),
+                (BOB, "lost", Sent::Delivered),
+                (HEATH, "lost", outcome),
+            ]
+        );
+        assert_eq!(sent.len(), 5, "{outcome:?}: {sent:?}");
+        assert_eq!(departures(&sent, ALICE), [HEATHWITCH]);
+        assert_eq!(departures(&sent, BOB), [HEATHWITCH]);
+        assert!(
+            sent[3..].iter().all(|out| out.to != HEATH),
+            "the removed occupant is not told: {sent:?}"
+        );
+        assert_eq!(held(), (0, 0), "{outcome:?}");
+
+        h.send(said(ALICE, "after")).unwrap();
+        let recipients: Vec<String> = h.sends().into_iter().map(|out| out.to).collect();
+        assert_eq!(recipients, [ALICE, BOB], "{outcome:?}");
+
+        h.outbound.sender.script(HEATH, Sent::Delivered);
+        h.send(said(HEATH, "back")).unwrap();
+        let sent = h.sends();
+        assert_eq!(
+            sent.len(),
+            1,
+            "the removed visit is not an occupant: {sent:?}"
+        );
+        assert!(sent[0].xml.contains("not-acceptable"), "{}", sent[0].xml);
+    }
+}
+
+#[test]
+fn a_gone_joiner_gets_one_stanza_of_room_state() {
+    let h = harness();
+    room_with_bob(&h);
+    h.outbound.sender.script(CAROL, Sent::Gone);
+    h.send(join(CAROL, SECONDWITCH)).unwrap();
+
+    let sent = h.sends();
+    let to_carol: Vec<&Out> = sent.iter().filter(|out| out.to == CAROL).collect();
+    assert_eq!(to_carol.len(), 1, "{sent:?}");
+    assert_eq!(to_carol[0].from, FIRSTWITCH);
+    let to_others: Vec<(&str, &str, bool)> = sent
+        .iter()
+        .filter(|out| out.to != CAROL)
+        .map(|out| {
+            let unavailable = out.xml.contains("type=\"unavailable\"");
+            (out.to.as_str(), out.from.as_str(), unavailable)
+        })
+        .collect();
+    assert_eq!(
+        to_others,
+        [
+            (ALICE, SECONDWITCH, false),
+            (BOB, SECONDWITCH, false),
+            (ALICE, SECONDWITCH, true),
+            (BOB, SECONDWITCH, true),
+        ]
+    );
+    assert_eq!(h.visits_held("carol@localhost", "localhost"), (0, 0));
+}
+
+#[test]
+fn two_gone_occupants_in_one_broadcast_are_both_removed() {
+    let h = harness();
+    room_with_bob(&h);
+    h.send(join(CAROL, SECONDWITCH)).unwrap();
+    h.send(join(HEATH, HEATHWITCH)).unwrap();
+    h.delivered();
+
+    h.outbound.sender.script(BOB, Sent::Gone);
+    h.outbound.sender.script(CAROL, Sent::Gone);
+    h.send(said(ALICE, "lost")).unwrap();
+    let sent = h.sends();
+    assert_eq!(departures(&sent, ALICE), [SECONDWITCH, THIRDWITCH]);
+    assert_eq!(departures(&sent, HEATH), [SECONDWITCH, THIRDWITCH]);
+    assert_eq!(h.visits_held("bob@localhost", "localhost"), (0, 0));
+    assert_eq!(h.visits_held("carol@localhost", "localhost"), (0, 0));
+
+    h.send(said(ALICE, "after")).unwrap();
+    assert_reflected_to(&h, "after", &[ALICE, HEATH]);
+}
+
+#[test]
+fn a_reply_to_a_sender_without_a_visit_removes_nobody() {
+    let h = harness();
+    room_with_bob(&h);
+    let issued = h.visits_issued();
+    h.outbound.sender.script(CAROL, Sent::Gone);
+
+    h.send(said(CAROL, "stranger")).unwrap();
+    let sent = h.sends();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].to, CAROL);
+    assert!(sent[0].xml.contains("not-acceptable"), "{}", sent[0].xml);
+
+    h.send(said(ALICE, "after")).unwrap();
+    assert_reflected_to(&h, "after", &[ALICE, BOB]);
+    assert_eq!(h.visits_issued(), issued);
+    assert_eq!(h.visits_held("bob@localhost", "localhost"), (1, 0));
+}
+
+#[test]
+fn the_next_command_waits_for_the_previous_output() {
+    let h = harness();
+    room_with_bob(&h);
+    h.outbound.sender.hold(BOB);
+    h.send(said(ALICE, "first")).unwrap();
+    h.send(said(ALICE, "second")).unwrap();
+
+    let sent = h.sends();
+    assert_eq!(
+        messages(&sent),
+        [
+            (ALICE, "first", Sent::Delivered),
+            (BOB, "first", Sent::Delivered),
+        ],
+        "the second groupchat waits for the held send"
+    );
+    h.outbound.sender.release();
+    let sent = h.sends();
+    assert_eq!(
+        messages(&sent),
+        [
+            (ALICE, "second", Sent::Delivered),
+            (BOB, "second", Sent::Delivered),
+        ]
+    );
+}
+
+#[test]
+fn a_room_is_retired_only_after_its_last_output_was_sent() {
     let h = harness();
     open_room(&h);
-    h.send(0, join(BOB, THIRDWITCH)).unwrap();
-    let visit = visit_of(&h.delivered(), BOB);
+    h.outbound.sender.hold(ALICE);
+    h.send(presence(
+        ALICE,
+        FIRSTWITCH,
+        "bye",
+        PresenceType::Unavailable,
+        &[],
+    ))
+    .unwrap();
 
-    report(&h, BOB, visit + 1_000, cause);
-    assert!(h.delivered().is_empty(), "a stale number is ignored");
+    let sent = h.sends();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(h.live_rooms(), 1, "the actor waits for its last send");
+    assert_eq!(h.queued_bytes("room"), Some(0), "the room keeps its entry");
 
-    report(&h, BOB, visit, cause);
-    let delivered = h.delivered();
-    assert_eq!(delivered.len(), 1, "{delivered:?}");
-    assert_eq!(delivered[0].to, ALICE);
-    assert!(delivered[0].xml.contains("type=\"unavailable\""));
-    assert!(delivered[0].xml.contains("role=\"none\""));
-
-    h.send(0, groupchat(BOB, ROOM)).unwrap();
-    let after = h.delivered();
-    assert_eq!(after.len(), 1, "the removed visit is not an occupant");
-    assert!(after[0].xml.contains("not-acceptable"));
-}
-
-#[test]
-fn undeliverable_report_reaches_the_room_named_by_from() {
-    assert_removed_by_report(Undeliverable::Gone);
-}
-
-#[test]
-fn an_unroutable_report_removes_the_occupant() {
-    assert_removed_by_report(Undeliverable::Unroutable);
-}
-
-#[test]
-fn an_overflow_report_keeps_the_occupant() {
-    let h = harness();
-    open_room(&h);
-    h.send(0, join(BOB, THIRDWITCH)).unwrap();
-    let visit = visit_of(&h.delivered(), BOB);
-
-    report(&h, BOB, visit, Undeliverable::Overflow);
+    h.outbound.sender.release();
     h.poll();
-    let delivered = h.delivered();
-    assert!(
-        delivered.is_empty(),
-        "no unavailable presence: {delivered:?}"
-    );
-
-    h.send(0, groupchat(BOB, ROOM)).unwrap();
-    let mut after = h.delivered();
-    after.sort_by(|left, right| left.to.cmp(&right.to));
-    let recipients: Vec<&str> = after.iter().map(|out| out.to.as_str()).collect();
-    assert_eq!(recipients, [ALICE, BOB], "{after:?}");
-    for out in &after {
-        assert!(out.xml.contains("type=\"groupchat\""), "{}", out.xml);
-        assert!(out.xml.contains(BODY), "{}", out.xml);
-        assert_eq!(out.from, THIRDWITCH);
-    }
-}
-
-#[test]
-fn an_overflow_report_never_waits_for_room_mailbox_space() {
-    let h = harness();
-    open_room(&h);
-    h.send(0, join(BOB, THIRDWITCH)).unwrap();
-    let visit = visit_of(&h.delivered(), BOB);
-    for _ in 0..super::super::room::ROOM_MAILBOX {
-        h.send(0, keepalive(ALICE, FIRSTWITCH)).unwrap();
-    }
-    for _ in 0..super::super::room::RELIABLE_HEADROOM {
-        report(&h, BOB, visit + 1_000, Undeliverable::Gone);
-    }
-    assert!(
-        with_report(BOB, visit + 1_000, Undeliverable::Gone, |report| {
-            h.try_report(0, report)
-        })
-        .is_pending(),
-        "the room mailbox is full"
-    );
-
-    assert!(
-        with_report(BOB, visit, Undeliverable::Overflow, |report| {
-            h.try_report(0, report)
-        })
-        .is_ready(),
-        "an overflow report does not wait for the room"
-    );
+    assert_eq!(h.live_rooms(), 0);
+    assert_eq!(h.queued_bytes("room"), None);
 }
 
 #[test]
 fn leave_from_a_sender_without_a_visit_is_ignored() {
     let h = harness();
     open_room(&h);
-    h.send(
-        0,
-        presence(BOB, THIRDWITCH, "p1", PresenceType::Unavailable, &[]),
-    )
+    h.send(presence(
+        BOB,
+        THIRDWITCH,
+        "p1",
+        PresenceType::Unavailable,
+        &[],
+    ))
     .unwrap();
-    h.send(
-        0,
-        presence(
-            BOB,
-            "absent@conference.localhost/thirdwitch",
-            "p2",
-            PresenceType::Unavailable,
-            &[],
-        ),
-    )
+    h.send(presence(
+        BOB,
+        "absent@conference.localhost/thirdwitch",
+        "p2",
+        PresenceType::Unavailable,
+        &[],
+    ))
     .unwrap();
     assert!(h.delivered().is_empty());
     assert!(h.routed().is_empty());
@@ -587,7 +696,7 @@ fn leave_is_never_refused_for_its_request_id() {
         PresenceType::Unavailable,
         &[],
     );
-    h.send(0, leave).unwrap();
+    h.send(leave).unwrap();
     assert!(h.routed().is_empty());
     let delivered = h.delivered();
     assert_eq!(delivered.len(), 1, "{delivered:?}");
@@ -604,7 +713,7 @@ fn room_discovery_answers_senders_without_a_resource() {
             (INFO, "<identity"),
             ("http://jabber.org/protocol/disco#items", "disco#items\"/>"),
         ] {
-            h.send(0, iq(IqType::Get, sender, ROOM, el("query", namespace)))
+            h.send(iq(IqType::Get, sender, ROOM, el("query", namespace)))
                 .unwrap();
             let delivered = h.delivered();
             assert_eq!(delivered.len(), 1, "{delivered:?}");
@@ -623,12 +732,9 @@ fn room_discovery_answers_senders_without_a_resource() {
 fn groupchat_and_owner_requests_without_a_resource_are_bad_requests() {
     let h = harness();
     open_room(&h);
-    let result = h.send(0, groupchat("alice@localhost", ROOM));
+    let result = h.send(groupchat("alice@localhost", ROOM));
     assert_refused(&h, result, ALICE, ("modify", "bad-request"));
-    let result = h.send(
-        0,
-        iq(IqType::Get, "alice@localhost", ROOM, el("query", OWNER)),
-    );
+    let result = h.send(iq(IqType::Get, "alice@localhost", ROOM, el("query", OWNER)));
     assert_refused(&h, result, ALICE, ("modify", "bad-request"));
 }
 
@@ -636,7 +742,7 @@ fn groupchat_and_owner_requests_without_a_resource_are_bad_requests() {
 fn leave_language_reaches_the_other_occupants() {
     let h = harness();
     open_room(&h);
-    h.send(0, join(BOB, THIRDWITCH)).unwrap();
+    h.send(join(BOB, THIRDWITCH)).unwrap();
     h.delivered();
     let leave = stanza_in(
         StanzaType::Presence(PresenceType::Unavailable),
@@ -646,7 +752,7 @@ fn leave_language_reaches_the_other_occupants() {
         Some("fr"),
         &[el("status", CLIENT).text("Au revoir")],
     );
-    h.send(0, leave).unwrap();
+    h.send(leave).unwrap();
     let delivered = h.delivered();
     assert_eq!(delivered.len(), 2, "{delivered:?}");
     for out in delivered {
@@ -713,9 +819,9 @@ fn crowded_groupchat(namespace: StanzaNamespace, from: &str, in_scope: usize) ->
         .expect("a message with that many declarations in scope")
 }
 
-fn room_with_bob(h: &Harness) {
+pub(super) fn room_with_bob(h: &Harness) {
     open_room(h);
-    h.send(0, join(BOB, THIRDWITCH)).unwrap();
+    h.send(join(BOB, THIRDWITCH)).unwrap();
     h.delivered();
 }
 
@@ -769,33 +875,31 @@ fn assert_policy_violation(h: &Harness, result: Result<(), HandlerError>, sender
 
 #[test]
 fn groupchat_over_the_message_limit_is_refused_with_policy_violation() {
-    let h = Harness::new(2, 10_000, Some(SMALL_LIMIT));
+    let h = Harness::new(Some(SMALL_LIMIT));
     room_with_bob(&h);
-    let result = h.send(0, groupchat_of_body(ALICE, "big", 2_000));
+    let result = h.send(groupchat_of_body(ALICE, "big", 2_000));
     assert_policy_violation(&h, result, ALICE, "big");
-    h.send(0, groupchat_of_body(ALICE, "small", 200)).unwrap();
+    h.send(groupchat_of_body(ALICE, "small", 200)).unwrap();
     assert_reflected_to(&h, "small", &[ALICE, BOB]);
 }
 
 #[test]
 fn groupchat_at_the_message_limit_is_reflected_and_one_byte_more_is_refused() {
-    let h = Harness::new(2, 10_000, Some(SMALL_LIMIT));
+    let h = Harness::new(Some(SMALL_LIMIT));
     room_with_bob(&h);
-    h.send(0, groupchat_written_as(ALICE, "limit", 1_024))
-        .unwrap();
+    h.send(groupchat_written_as(ALICE, "limit", 1_024)).unwrap();
     assert_reflected_to(&h, "limit", &[ALICE, BOB]);
-    let result = h.send(0, groupchat_written_as(ALICE, "over", 1_025));
+    let result = h.send(groupchat_written_as(ALICE, "over", 1_025));
     assert_policy_violation(&h, result, ALICE, "over");
 }
 
 #[test]
 fn groupchat_with_too_many_elements_is_refused() {
-    let h = Harness::new(2, 10_000, Some(SMALL_LIMIT));
+    let h = Harness::new(Some(SMALL_LIMIT));
     room_with_bob(&h);
-    let result = h.send(0, groupchat_of_elements(ALICE, "many", 33));
+    let result = h.send(groupchat_of_elements(ALICE, "many", 33));
     assert_policy_violation(&h, result, ALICE, "many");
-    h.send(0, groupchat_of_elements(ALICE, "enough", 32))
-        .unwrap();
+    h.send(groupchat_of_elements(ALICE, "enough", 32)).unwrap();
     assert_reflected_to(&h, "enough", &[ALICE, BOB]);
 }
 
@@ -803,15 +907,13 @@ fn groupchat_with_too_many_elements_is_refused() {
 fn default_message_limit_is_8192_bytes_with_one_element_per_32_bytes() {
     let h = harness();
     room_with_bob(&h);
-    h.send(0, groupchat_written_as(ALICE, "limit", 8_192))
-        .unwrap();
+    h.send(groupchat_written_as(ALICE, "limit", 8_192)).unwrap();
     assert_reflected_to(&h, "limit", &[ALICE, BOB]);
-    let result = h.send(0, groupchat_written_as(ALICE, "over", 8_193));
+    let result = h.send(groupchat_written_as(ALICE, "over", 8_193));
     assert_policy_violation(&h, result, ALICE, "over");
-    h.send(0, groupchat_of_elements(ALICE, "enough", 256))
-        .unwrap();
+    h.send(groupchat_of_elements(ALICE, "enough", 256)).unwrap();
     assert_reflected_to(&h, "enough", &[ALICE, BOB]);
-    let result = h.send(0, groupchat_of_elements(ALICE, "many", 257));
+    let result = h.send(groupchat_of_elements(ALICE, "many", 257));
     assert_policy_violation(&h, result, ALICE, "many");
 }
 
@@ -819,7 +921,7 @@ fn default_message_limit_is_8192_bytes_with_one_element_per_32_bytes() {
 fn peer_groupchat_beyond_the_client_namespace_limit_is_refused() {
     let h = harness();
     open_room(&h);
-    h.send(0, join(HEATH, "room@conference.localhost/heath"))
+    h.send(join(HEATH, "room@conference.localhost/heath"))
         .unwrap();
     h.delivered();
 
@@ -828,11 +930,11 @@ fn peer_groupchat_beyond_the_client_namespace_limit_is_refused() {
         (StanzaNamespace::Client, ALICE),
     ] {
         let at_limit = crowded_groupchat(namespace, sender, INGRESS_NAMESPACE_BINDINGS);
-        h.send(0, at_limit).unwrap();
+        h.send(at_limit).unwrap();
         assert_reflected_to(&h, "crowded", &[ALICE, HEATH]);
 
         let beyond = crowded_groupchat(namespace, sender, INGRESS_NAMESPACE_BINDINGS + 1);
-        let result = h.send(0, beyond);
+        let result = h.send(beyond);
         assert_policy_violation(&h, result, sender, "crowded");
     }
 }
@@ -841,7 +943,7 @@ fn peer_groupchat_beyond_the_client_namespace_limit_is_refused() {
 fn oversized_groupchat_from_a_non_occupant_is_refused_with_policy_violation() {
     let h = harness();
     open_room(&h);
-    let result = h.send(0, groupchat_of_body(BOB, "big", 9_000));
+    let result = h.send(groupchat_of_body(BOB, "big", 9_000));
     assert_policy_violation(&h, result, BOB, "big");
 }
 
@@ -851,23 +953,25 @@ fn earlier_groupchat_checks_take_precedence_over_the_message_limit() {
     open_room(&h);
     let body = || el("body", CLIENT).text(&"x".repeat(9_000));
 
-    let result = h.send(0, groupchat_with("alice@localhost", "bare", &[body()]));
+    let result = h.send(groupchat_with("alice@localhost", "bare", &[body()]));
     assert_refused(&h, result, ALICE, ("modify", "bad-request"));
 
-    let result = h.send(0, groupchat_with(ALICE, &"a".repeat(1_025), &[body()]));
+    let result = h.send(groupchat_with(ALICE, &"a".repeat(1_025), &[body()]));
     assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
 
-    let result = h.send(
-        0,
-        message(MessageType::Groupchat, ALICE, FIRSTWITCH, &[body()]),
-    );
+    let result = h.send(message(
+        MessageType::Groupchat,
+        ALICE,
+        FIRSTWITCH,
+        &[body()],
+    ));
     assert_refused(&h, result, ALICE, ("modify", "bad-request"));
 
-    let result = h.send(0, message(MessageType::Chat, ALICE, ROOM, &[body()]));
+    let result = h.send(message(MessageType::Chat, ALICE, ROOM, &[body()]));
     assert_refused(&h, result, ALICE, ("cancel", "service-unavailable"));
 
     let subject = el("subject", CLIENT).text(&"x".repeat(9_000));
-    let result = h.send(0, groupchat_with(ALICE, "subject", &[subject]));
+    let result = h.send(groupchat_with(ALICE, "subject", &[subject]));
     assert_refused(&h, result, ALICE, ("auth", "forbidden"));
 }
 
@@ -890,6 +994,6 @@ fn attribute_dense_groupchat_is_refused_with_policy_violation() {
     assert!(extent.len <= 8_192, "{} written bytes", extent.len);
     assert!(view.has_at_most_descendant_elements(256).unwrap());
     assert!(!view.has_at_most_descendant_elements(255).unwrap());
-    let result = h.send(0, message);
+    let result = h.send(message);
     assert_policy_violation(&h, result, ALICE, "dense");
 }

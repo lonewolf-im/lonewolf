@@ -11,33 +11,23 @@ use lonewolf_xmpp::stanza::{
 };
 
 use super::room::{
-    Affiliation, Event, Member, NO_VISIT, Occupant, Output, Payload, Render, Reply, Request,
-    RequestKind, Role, Sourced, Target, Targets, lane_at, weight,
+    Affiliation, Event, Member, NO_VISIT, Occupant, Outgoing, Output, Payload, Render, Reply,
+    Request, RequestKind, Role, Source, Target, Targets,
 };
 use super::{NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, presence};
 use crate::delivery::DeliveryError;
 use crate::discovery::QueryKind;
-use crate::service::{FanOut, LaneId, Outgoing, StanzaSource};
+use crate::service::ServiceSender;
 
 const CLIENT: StanzaNamespace = StanzaNamespace::Client;
 
 type Retained = Result<Option<Parsed<Element, GlobalChunkAllocator>>, DeliveryError>;
 
-/// Renders room output into lane sources that hold only reference-counted state.
 pub(super) struct Renderer;
 
-struct Env<A: ChunkAllocator> {
+#[derive(Clone)]
+struct Env {
     room: Arc<str>,
-    fan_out: Arc<dyn FanOut<A>>,
-}
-
-impl<A: ChunkAllocator> Clone for Env<A> {
-    fn clone(&self) -> Self {
-        Self {
-            room: Arc::clone(&self.room),
-            fan_out: Arc::clone(&self.fan_out),
-        }
-    }
 }
 
 fn trusted<A: ChunkAllocator>(text: &str, arena: &mut Arena<A>) -> Result<Jid, JidError> {
@@ -50,12 +40,16 @@ fn trusted<A: ChunkAllocator>(text: &str, arena: &mut Arena<A>) -> Result<Jid, J
     Jid::from_trusted_parts_in(local, domain, resource, arena)
 }
 
-impl<A: ChunkAllocator> Env<A> {
-    fn room_jid(&self, arena: &mut Arena<A>) -> Result<Jid, JidError> {
+impl Env {
+    fn room_jid<A: ChunkAllocator>(&self, arena: &mut Arena<A>) -> Result<Jid, JidError> {
         trusted(&self.room, arena)
     }
 
-    fn occupant(&self, nick: &str, arena: &mut Arena<A>) -> Result<Jid, JidError> {
+    fn occupant<A: ChunkAllocator>(
+        &self,
+        nick: &str,
+        arena: &mut Arena<A>,
+    ) -> Result<Jid, JidError> {
         let (local, domain) = self
             .room
             .split_once('@')
@@ -63,10 +57,16 @@ impl<A: ChunkAllocator> Env<A> {
         Jid::from_trusted_parts_in(local, domain, Some(nick), arena)
     }
 
-    fn outgoing(stanza: Stanza, arena: Arena<A>, recipient: u64) -> Outgoing<A> {
+    fn outgoing<A: ChunkAllocator>(
+        stanza: Stanza,
+        arena: Arena<A>,
+        recipient: &Arc<str>,
+        visit: u64,
+    ) -> Outgoing<A> {
         Outgoing {
             stanza: RoutedStanza::from_parts(stanza, arena),
-            recipient,
+            recipient: Arc::clone(recipient),
+            visit,
         }
     }
 }
@@ -253,7 +253,8 @@ fn names_room<A: ChunkAllocator>(
 /// `muc#user` content and claims that the room or its service stamped the message.
 fn room_claims<A: ChunkAllocator>(
     message: &RoutedStanza<A>,
-    env: &Env<A>,
+    room: &str,
+    sender: &dyn ServiceSender<A>,
 ) -> Result<Vec<usize>, DeliveryError> {
     let view = message.resolve()?;
     let mut claims = Vec::new();
@@ -278,9 +279,9 @@ fn room_claims<A: ChunkAllocator>(
         };
         let scratch = match &mut scratch {
             Some(scratch) => scratch,
-            None => scratch.insert(env.fan_out.arena()?),
+            None => scratch.insert(sender.arena()?),
         };
-        if names_room(value, &env.room, scratch)? {
+        if names_room(value, room, scratch)? {
             claims.push(index);
         }
     }
@@ -408,7 +409,7 @@ fn refusal_of(
 }
 
 fn reply_stanza<A: ChunkAllocator>(
-    env: &Env<A>,
+    env: &Env,
     reply: Reply,
     request: &Request,
     arena: &mut Arena<A>,
@@ -462,8 +463,22 @@ fn reply_stanza<A: ChunkAllocator>(
     Ok(result.build()?)
 }
 
+/// The answer to a request for a room that does not exist, built without a room actor.
+pub(super) fn absent_reply<A: ChunkAllocator>(
+    room: &Arc<str>,
+    reply: Reply,
+    request: &Request,
+    arena: &mut Arena<A>,
+) -> Result<Stanza, DeliveryError> {
+    let env = Env {
+        room: Arc::clone(room),
+    };
+    reply_stanza(&env, reply, request, arena)
+}
+
 struct ReplySource<A: ChunkAllocator> {
-    env: Env<A>,
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
     reply: Reply,
     request: Request,
     visit: u64,
@@ -472,13 +487,13 @@ struct ReplySource<A: ChunkAllocator> {
 
 impl<A: ChunkAllocator> ReplySource<A> {
     fn emit(&self) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.env.fan_out.arena()?;
+        let mut arena = self.sender.arena()?;
         let stanza = reply_stanza(&self.env, self.reply, &self.request, &mut arena)?;
-        Ok(Env::outgoing(stanza, arena, self.visit))
+        Ok(Env::outgoing(stanza, arena, &self.request.real, self.visit))
     }
 }
 
-impl<A: ChunkAllocator> StanzaSource<A> for ReplySource<A> {
+impl<A: ChunkAllocator> Source<A> for ReplySource<A> {
     fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
         if std::mem::replace(&mut self.done, true) {
             return None;
@@ -486,9 +501,8 @@ impl<A: ChunkAllocator> StanzaSource<A> for ReplySource<A> {
         Some(self.emit())
     }
 
-    /// Replies without a visit share one recipient number, so one lost reply must not make the lane drop the others for a while.
     fn single_recipient(&self) -> bool {
-        self.visit != NO_VISIT
+        true
     }
 }
 
@@ -501,7 +515,8 @@ enum Stage {
 
 /// The joiner's view of the room: every other member, itself and the empty subject.
 struct Welcome<A: ChunkAllocator> {
-    env: Env<A>,
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
     joiner: Occupant,
     created: bool,
     members: Arc<Vec<Member>>,
@@ -542,13 +557,19 @@ impl<A: ChunkAllocator> Welcome<A> {
     }
 
     fn emit(&self, other: Option<&Member>, own: bool) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.env.fan_out.arena()?;
+        let mut arena = self.sender.arena()?;
         let stanza = match other {
             Some(member) => self.presence_of(member, false, &mut arena)?,
             None if own => self.presence_of(&self.joiner.member, true, &mut arena)?,
             None => self.subject(&mut arena)?,
         };
-        Ok(Env::outgoing(stanza, arena, self.joiner.visit))
+        let joiner = &self.joiner;
+        Ok(Env::outgoing(
+            stanza,
+            arena,
+            &joiner.member.real,
+            joiner.visit,
+        ))
     }
 
     fn subject(&self, arena: &mut Arena<A>) -> Result<Stanza, DeliveryError> {
@@ -558,7 +579,7 @@ impl<A: ChunkAllocator> Welcome<A> {
     }
 }
 
-impl<A: ChunkAllocator> StanzaSource<A> for Welcome<A> {
+impl<A: ChunkAllocator> Source<A> for Welcome<A> {
     fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
         let members = Arc::clone(&self.members);
         let other = loop {
@@ -610,11 +631,12 @@ enum Cast<A: ChunkAllocator> {
     },
 }
 
-/// One stanza per target of one lane, built from the event's own membership.
+/// One stanza per target, built from the event's own membership.
 struct Broadcast<A: ChunkAllocator> {
-    env: Env<A>,
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
     cast: Cast<A>,
-    targets: Arc<Vec<Target>>,
+    targets: Targets,
     cursor: usize,
     member: usize,
     leaver_pending: bool,
@@ -623,7 +645,7 @@ struct Broadcast<A: ChunkAllocator> {
 }
 
 impl<A: ChunkAllocator> Broadcast<A> {
-    fn leaver_stanza(&self, arena: &mut Arena<A>) -> Result<(Stanza, u64), DeliveryError> {
+    fn leaver_stanza(&self, arena: &mut Arena<A>) -> Result<(Stanza, &Occupant), DeliveryError> {
         let Cast::Departed {
             leaver,
             status,
@@ -657,19 +679,24 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 codes: &["110"],
             }
         };
-        Ok((presence_stanza(from, to, &spec, arena)?, leaver.visit))
+        Ok((presence_stanza(from, to, &spec, arena)?, leaver))
     }
 
     fn emit_leaver(&self) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.env.fan_out.arena()?;
-        let (stanza, visit) = self.leaver_stanza(&mut arena)?;
-        Ok(Env::outgoing(stanza, arena, visit))
+        let mut arena = self.sender.arena()?;
+        let (stanza, leaver) = self.leaver_stanza(&mut arena)?;
+        Ok(Env::outgoing(
+            stanza,
+            arena,
+            &leaver.member.real,
+            leaver.visit,
+        ))
     }
 
     fn emit(&mut self, target: &Target) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.env.fan_out.arena()?;
+        let mut arena = self.sender.arena()?;
         let stanza = self.build(target, &mut arena)?;
-        Ok(Env::outgoing(stanza, arena, target.visit))
+        Ok(Env::outgoing(stanza, arena, &target.real, target.visit))
     }
 
     fn build(&mut self, target: &Target, arena: &mut Arena<A>) -> Result<Stanza, DeliveryError> {
@@ -740,7 +767,9 @@ impl<A: ChunkAllocator> Broadcast<A> {
             Cast::Message { nick, message } => {
                 let claims = self
                     .claims
-                    .get_or_insert_with(|| room_claims(&message.message, &self.env))
+                    .get_or_insert_with(|| {
+                        room_claims(&message.message, &self.env.room, self.sender.as_ref())
+                    })
                     .as_deref()
                     .map_err(|_| DeliveryError)?;
                 let from = self.env.occupant(nick, arena)?;
@@ -750,7 +779,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
     }
 }
 
-impl<A: ChunkAllocator> StanzaSource<A> for Broadcast<A> {
+impl<A: ChunkAllocator> Source<A> for Broadcast<A> {
     fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
         if std::mem::take(&mut self.leaver_pending) {
             return Some(self.emit_leaver());
@@ -760,68 +789,50 @@ impl<A: ChunkAllocator> StanzaSource<A> for Broadcast<A> {
         self.cursor += 1;
         Some(self.emit(target))
     }
-
-    fn best_effort(&self) -> bool {
-        matches!(self.cast, Cast::Message { .. })
-    }
 }
 
 impl<A: ChunkAllocator> Render<A> for Renderer {
     fn sources(
         &self,
         room: &Arc<str>,
-        fan_out: &Arc<dyn FanOut<A>>,
+        sender: &Arc<dyn ServiceSender<A>>,
         output: Output<A>,
-        into: &mut Vec<Sourced<A>>,
+        into: &mut Vec<Box<dyn Source<A>>>,
     ) {
         let env = Env {
             room: Arc::clone(room),
-            fan_out: Arc::clone(fan_out),
         };
         let Output {
-            origin,
             reply,
             request,
             visit,
             event,
         } = output;
-        match event {
-            None => {}
+        let welcome = |joiner, created, members| -> Box<dyn Source<A>> {
+            Box::new(Welcome {
+                env: env.clone(),
+                sender: Arc::clone(sender),
+                joiner,
+                created,
+                members,
+                cursor: 0,
+                stage: Stage::Others,
+            })
+        };
+        let cast = match event {
+            None => None,
             Some(Event::Joined {
                 joiner,
                 created,
                 members,
                 targets,
             }) => {
-                into.push(Sourced {
-                    lane: joiner.lane,
-                    weight: Some(weight(members.len() + 2)),
-                    source: Box::new(Welcome {
-                        env: env.clone(),
-                        joiner: joiner.clone(),
-                        created,
-                        members,
-                        cursor: 0,
-                        stage: Stage::Others,
-                    }),
-                });
-                broadcast(&env, &targets, true, None, into, || Cast::Joined {
-                    joiner: joiner.clone(),
-                });
+                into.push(welcome(joiner.clone(), created, members));
+                Some((Cast::Joined { joiner }, targets, false))
             }
             Some(Event::Resynced { joiner, members }) => {
-                into.push(Sourced {
-                    lane: joiner.lane,
-                    weight: Some(weight(members.len() + 1)),
-                    source: Box::new(Welcome {
-                        env: env.clone(),
-                        joiner,
-                        created: false,
-                        members,
-                        cursor: 0,
-                        stage: Stage::Others,
-                    }),
-                });
+                into.push(welcome(joiner, false, members));
+                None
             }
             Some(Event::Departed {
                 leaver,
@@ -830,82 +841,53 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 destroyed,
                 targets,
             }) => {
-                let leaver_lane = notify_leaver.then_some(leaver.lane);
                 let lang: Option<Arc<str>> = status
                     .as_ref()
                     .and(request.as_ref())
                     .and_then(|request| request.lang.as_deref())
                     .map(Arc::from);
-                broadcast(&env, &targets, false, leaver_lane, into, || {
-                    Cast::Departed {
-                        leaver: leaver.clone(),
-                        status: status.clone(),
-                        lang: lang.clone(),
-                        destroyed,
-                    }
-                });
+                let cast = Cast::Departed {
+                    leaver,
+                    status,
+                    lang,
+                    destroyed,
+                };
+                Some((cast, targets, notify_leaver))
             }
             Some(Event::Cancelled { members, targets }) => {
-                broadcast(&env, &targets, false, None, into, || Cast::Cancelled {
-                    members: Arc::clone(&members),
-                });
+                Some((Cast::Cancelled { members }, targets, false))
             }
             Some(Event::Message {
                 nick,
                 message,
                 targets,
-            }) => {
-                broadcast(&env, &targets, true, None, into, || Cast::Message {
-                    nick: Arc::clone(&nick),
-                    message: Arc::clone(&message),
-                });
-            }
-        }
-        if let (Some(reply), Some(request)) = (reply, request) {
-            into.push(Sourced {
-                lane: origin,
-                weight: Some(1),
-                source: Box::new(ReplySource {
-                    env,
-                    reply,
-                    request,
-                    visit: visit.unwrap_or(NO_VISIT),
-                    done: false,
-                }),
-            });
-        }
-    }
-}
-
-/// One source per lane that has targets, or that carries the leaver's own stanza.
-fn broadcast<A: ChunkAllocator>(
-    env: &Env<A>,
-    targets: &Targets,
-    metered: bool,
-    leaver_lane: Option<LaneId>,
-    into: &mut Vec<Sourced<A>>,
-    cast: impl Fn() -> Cast<A>,
-) {
-    for (index, list) in targets.iter().enumerate() {
-        let lane = lane_at(index);
-        let leaver_pending = leaver_lane == Some(lane);
-        if list.is_empty() && !leaver_pending {
-            continue;
-        }
-        into.push(Sourced {
-            lane,
-            weight: metered.then(|| weight(list.len())),
-            source: Box::new(Broadcast {
+            }) => Some((Cast::Message { nick, message }, targets, false)),
+        };
+        if let Some((cast, targets, leaver_pending)) = cast
+            && (!targets.is_empty() || leaver_pending)
+        {
+            into.push(Box::new(Broadcast {
                 env: env.clone(),
-                cast: cast(),
-                targets: Arc::clone(list),
+                sender: Arc::clone(sender),
+                cast,
+                targets,
                 cursor: 0,
                 member: 0,
                 leaver_pending,
                 retained: None,
                 claims: None,
-            }),
-        });
+            }));
+        }
+        if let (Some(reply), Some(request)) = (reply, request) {
+            into.push(Box::new(ReplySource {
+                env,
+                sender: Arc::clone(sender),
+                reply,
+                request,
+                visit: visit.unwrap_or(NO_VISIT),
+                done: false,
+            }));
+        }
     }
 }
 

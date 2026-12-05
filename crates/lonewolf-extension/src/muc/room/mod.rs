@@ -23,7 +23,8 @@ use lonewolf_xmpp::stanza::RoutedStanza;
 use budget::COMMAND_BYTES;
 
 use super::Limits;
-use crate::service::{FanOut, LaneId, Reservation, StanzaSource};
+use crate::delivery::DeliveryError;
+use crate::service::ServiceSender;
 
 pub(super) const ROOM_MAILBOX: usize = 256;
 pub(super) const RELIABLE_HEADROOM: usize = 32;
@@ -68,7 +69,6 @@ impl VisitNumbers {
 struct Visit {
     number: u64,
     nick: Arc<str>,
-    lane: LaneId,
     /// Releases the visitor slot, so every path that removes a visit returns it.
     _hold: VisitorHold,
 }
@@ -89,8 +89,8 @@ pub(super) struct Target {
     pub(super) sees_jids: bool,
 }
 
-/// Broadcast recipients, one list per lane.
-pub(super) type Targets = Box<[Arc<Vec<Target>>]>;
+/// Broadcast recipients in join order.
+pub(super) type Targets = Arc<Vec<Target>>;
 
 /// State of one room. Owned by one actor, so it needs no lock.
 pub(super) struct Room {
@@ -102,7 +102,6 @@ pub(super) struct Room {
     targets: Targets,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
-    scratch: Vec<(LaneId, u32)>,
 }
 
 /// What the renderer needs to answer the stanza behind a command. Holds no stanza and no arena.
@@ -132,10 +131,7 @@ pub(super) enum RequestKind {
 }
 
 pub(super) struct Command<A: ChunkAllocator> {
-    pub(super) origin: LaneId,
-    /// One stanza on the origin lane, so the actor can always answer without waiting.
-    pub(super) reply: Reservation,
-    /// None only for an undeliverable report.
+    /// None only for a command the actor builds itself.
     pub(super) request: Option<Request>,
     pub(super) kind: CommandKind<A>,
     /// Set by the registry once the command is queued.
@@ -264,7 +260,7 @@ pub(super) enum Reply {
     BadRequest,
     /// The room is at `max_occupants_per_room`.
     RoomFull,
-    /// Lane admission failed.
+    /// A place limit refused the join.
     ResourceConstraint,
     /// An occupant-addressed request from an occupant.
     Unsupported,
@@ -294,12 +290,11 @@ pub(super) enum Change {
 pub(super) struct Occupant {
     pub(super) member: Member,
     pub(super) visit: u64,
-    pub(super) lane: LaneId,
 }
 
 /// What the room tells its occupants. Membership lists are the ones the event applies to.
 pub(super) enum Event<A: ChunkAllocator> {
-    /// To the joiner, on its lane: the presence of every row in `members`, the joiner's own and the subject.
+    /// To the joiner: the presence of every row in `members`, the joiner's own and the subject.
     /// To each of `targets`: the joiner's presence.
     /// `members` and `targets` do not contain the joiner.
     Joined {
@@ -337,7 +332,6 @@ pub(super) enum Event<A: ChunkAllocator> {
 
 /// What one command asks the renderer to deliver.
 pub(super) struct Output<A: ChunkAllocator> {
-    pub(super) origin: LaneId,
     pub(super) reply: Option<Reply>,
     /// Moved from the command unchanged.
     pub(super) request: Option<Request>,
@@ -349,97 +343,77 @@ pub(super) struct Output<A: ChunkAllocator> {
 pub(super) struct Outcome<A: ChunkAllocator> {
     pub(super) change: Change,
     pub(super) occupants: usize,
-    /// Weight taken for the output: the event's lanes for a metered event, the reply slot otherwise.
-    pub(super) hold: Option<Reservation>,
     pub(super) output: Output<A>,
 }
 
-pub(super) struct Sourced<A: ChunkAllocator> {
-    pub(super) lane: LaneId,
-    /// None submits the source unmetered.
-    pub(super) weight: Option<u32>,
-    pub(super) source: Box<dyn StanzaSource<A>>,
+/// One stanza for one recipient.
+pub(super) struct Outgoing<A: ChunkAllocator> {
+    pub(super) stanza: RoutedStanza<A>,
+    /// The recipient's full JID.
+    pub(super) recipient: Arc<str>,
+    /// The recipient's visit number, or `NO_VISIT` for a sender that holds no visit.
+    pub(super) visit: u64,
+}
+
+/// Yields the stanzas of one output in delivery order and builds each one when it is asked for.
+pub(super) trait Source<A: ChunkAllocator> {
+    fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>>;
+
+    /// Every stanza goes to the same recipient, so the actor drops the source once that recipient is gone.
+    fn single_recipient(&self) -> bool {
+        false
+    }
 }
 
 pub(super) trait Render<A: ChunkAllocator>: Send + Sync {
-    /// Turns one output into sources: at most one undeclared source per lane, plus, on the joiner's lane,
-    /// the joiner's source, which declares `StanzaSource::single_recipient`.
-    /// A reply declares it too, unless the sender holds no visit.
-    /// A metered source weighs the stanzas it yields and draws on the outcome's hold.
+    /// Turns one output into sources in delivery order: the joiner's view, the broadcast, the reply.
     /// `room` is the room's bare JID.
     fn sources(
         &self,
         room: &Arc<str>,
-        fan_out: &Arc<dyn FanOut<A>>,
+        sender: &Arc<dyn ServiceSender<A>>,
         output: Output<A>,
-        into: &mut Vec<Sourced<A>>,
+        into: &mut Vec<Box<dyn Source<A>>>,
     );
 }
 
-struct Ctx<'a, A: ChunkAllocator> {
-    origin: LaneId,
-    slot: Reservation,
-    fan_out: &'a dyn FanOut<A>,
+struct Ctx<'a> {
     limits: &'a Limits,
 }
 
-impl<A: ChunkAllocator> Ctx<'_, A> {
-    fn answer(self, reply: Reply) -> Outcome<A> {
+impl Ctx<'_> {
+    fn outcome<A: ChunkAllocator>(reply: Option<Reply>, event: Option<Event<A>>) -> Outcome<A> {
         Outcome {
             change: Change::None,
             occupants: 0,
-            hold: Some(self.slot),
             output: Output {
-                origin: self.origin,
-                reply: Some(reply),
+                reply,
                 request: None,
                 visit: None,
-                event: None,
+                event,
             },
         }
     }
 
-    fn quiet(self) -> Outcome<A> {
-        Outcome {
-            change: Change::None,
-            occupants: 0,
-            hold: None,
-            output: Output {
-                origin: self.origin,
-                reply: None,
-                request: None,
-                visit: None,
-                event: None,
-            },
-        }
+    fn answer<A: ChunkAllocator>(self, reply: Reply) -> Outcome<A> {
+        Self::outcome(Some(reply), None)
     }
 
-    fn changed(self, change: Change, reply: Reply) -> Outcome<A> {
+    fn quiet<A: ChunkAllocator>(self) -> Outcome<A> {
+        Self::outcome(None, None)
+    }
+
+    fn changed<A: ChunkAllocator>(self, change: Change, reply: Reply) -> Outcome<A> {
         Outcome {
             change,
             ..self.answer(reply)
         }
     }
 
-    fn unmetered(self, change: Change, event: Event<A>) -> Outcome<A> {
+    fn told<A: ChunkAllocator>(self, change: Change, event: Event<A>) -> Outcome<A> {
         Outcome {
             change,
-            occupants: 0,
-            hold: None,
-            output: Output {
-                origin: self.origin,
-                reply: None,
-                request: None,
-                visit: None,
-                event: Some(event),
-            },
-        }
-    }
-
-    fn metered(self, change: Change, hold: Reservation, event: Event<A>) -> Outcome<A> {
-        Outcome {
-            hold: Some(hold),
-            ..self.unmetered(change, event)
+            ..Self::outcome(None, Some(event))
         }
     }
 }
@@ -453,27 +427,17 @@ pub(super) fn domain_of(full: &str) -> &str {
     bare.split_once('@').map_or(bare, |(_, domain)| domain)
 }
 
-pub(super) fn weight(count: usize) -> u32 {
-    u32::try_from(count).unwrap_or(u32::MAX)
-}
-
-pub(super) fn lane_at(index: usize) -> LaneId {
-    LaneId::new(u16::try_from(index).unwrap_or(u16::MAX))
-}
-
 impl Room {
-    pub(super) fn new(lanes: usize, numbers: Arc<VisitNumbers>, visitors: Arc<Visitors>) -> Self {
-        let lanes = lanes.min(usize::from(u16::MAX) + 1);
+    pub(super) fn new(numbers: Arc<VisitNumbers>, visitors: Arc<Visitors>) -> Self {
         Self {
             phase: Phase::Absent,
             affiliations: BTreeMap::new(),
             visits: HashMap::new(),
             nicks: HashMap::new(),
             members: Arc::default(),
-            targets: (0..lanes).map(|_| Arc::default()).collect(),
+            targets: Arc::default(),
             numbers,
             visitors,
-            scratch: Vec::new(),
         }
     }
 
@@ -481,28 +445,19 @@ impl Room {
         self.visits.is_empty()
     }
 
-    /// Applies one command and reserves lane weight before it mutates.
-    /// A refused admission leaves the room and the visit numbers unchanged.
+    /// Applies one command. A refused admission leaves the room and the visit numbers unchanged.
     pub(super) fn apply<A: ChunkAllocator>(
         &mut self,
         command: Command<A>,
-        fan_out: &dyn FanOut<A>,
         limits: &Limits,
     ) -> Outcome<A> {
         let Command {
-            origin,
-            reply,
             request,
             kind,
             charge,
         } = command;
         let visit = self.visits.get(kind.real()).map(|visit| visit.number);
-        let ctx = Ctx {
-            origin,
-            slot: reply,
-            fan_out,
-            limits,
-        };
+        let ctx = Ctx { limits };
         let mut outcome = if self.phase == Phase::Absent
             && !matches!(kind, CommandKind::Join { .. })
         {
@@ -540,7 +495,7 @@ impl Room {
 
     fn join<A: ChunkAllocator>(
         &mut self,
-        ctx: Ctx<'_, A>,
+        ctx: Ctx<'_>,
         real: Arc<str>,
         nick: Arc<str>,
         presence: Arc<str>,
@@ -572,7 +527,7 @@ impl Room {
 
     fn admit<A: ChunkAllocator>(
         &mut self,
-        ctx: Ctx<'_, A>,
+        ctx: Ctx<'_>,
         real: Arc<str>,
         nick: Arc<str>,
         presence: Arc<str>,
@@ -582,26 +537,21 @@ impl Room {
         let Some(visit_hold) = self.visitors.acquire(&real, remote) else {
             return ctx.answer(Reply::ResourceConstraint);
         };
-        let welcome = (ctx.origin, weight(self.members.len() + 2));
-        let Some(hold) = self.reserve(ctx.fan_out, welcome, true) else {
-            return ctx.answer(Reply::ResourceConstraint);
-        };
         let members = Arc::clone(&self.members);
-        let targets = self.targets.clone();
+        let targets = Arc::clone(&self.targets);
         if created {
             self.phase = Phase::Locked;
             self.affiliations
                 .insert(bare_jid(&real).into(), Affiliation::Owner);
         }
-        let joiner = self.add_visit(ctx.origin, real, nick, presence, visit_hold);
+        let joiner = self.add_visit(real, nick, presence, visit_hold);
         let change = if created {
             Change::Created
         } else {
             Change::Joined
         };
-        ctx.metered(
+        ctx.told(
             change,
-            hold,
             Event::Joined {
                 joiner,
                 created,
@@ -611,50 +561,24 @@ impl Room {
         )
     }
 
-    fn resync<A: ChunkAllocator>(&mut self, ctx: Ctx<'_, A>, real: &str) -> Outcome<A> {
+    fn resync<A: ChunkAllocator>(&mut self, ctx: Ctx<'_>, real: &str) -> Outcome<A> {
         let Some(visit) = self.visits.get(real) else {
             return ctx.quiet();
         };
-        let (number, lane) = (visit.number, visit.lane);
+        let number = visit.number;
         let Some(member) = self.members.iter().find(|member| &*member.real == real) else {
             return ctx.quiet();
         };
         let joiner = Occupant {
             member: member.clone(),
             visit: number,
-            lane,
-        };
-        let welcome = (lane, weight(self.members.len() + 1));
-        let Some(hold) = self.reserve(ctx.fan_out, welcome, false) else {
-            return ctx.answer(Reply::ResourceConstraint);
         };
         let members = Arc::clone(&self.members);
-        ctx.metered(Change::None, hold, Event::Resynced { joiner, members })
-    }
-
-    fn reserve<A: ChunkAllocator>(
-        &mut self,
-        fan_out: &dyn FanOut<A>,
-        welcome: (LaneId, u32),
-        broadcast: bool,
-    ) -> Option<Reservation> {
-        self.scratch.clear();
-        if broadcast {
-            for (index, targets) in self.targets.iter().enumerate() {
-                if !targets.is_empty() {
-                    self.scratch.push((lane_at(index), weight(targets.len())));
-                }
-            }
-        }
-        if welcome.1 > 0 {
-            self.scratch.push(welcome);
-        }
-        fan_out.reserve(&self.scratch)
+        ctx.told(Change::None, Event::Resynced { joiner, members })
     }
 
     fn add_visit(
         &mut self,
-        lane: LaneId,
         real: Arc<str>,
         nick: Arc<str>,
         presence: Arc<str>,
@@ -672,7 +596,6 @@ impl Room {
             Visit {
                 number,
                 nick: Arc::clone(&nick),
-                lane,
                 _hold: hold,
             },
         );
@@ -685,17 +608,14 @@ impl Room {
             presence,
         };
         Arc::make_mut(&mut self.members).push(member.clone());
-        if let Some(targets) = self.targets.get_mut(usize::from(lane.get())) {
-            Arc::make_mut(targets).push(Target {
-                real,
-                visit: number,
-                sees_jids: role == Role::Moderator,
-            });
-        }
+        Arc::make_mut(&mut self.targets).push(Target {
+            real,
+            visit: number,
+            sees_jids: role == Role::Moderator,
+        });
         Occupant {
             member,
             visit: number,
-            lane,
         }
     }
 
@@ -705,11 +625,9 @@ impl Room {
         let members = Arc::make_mut(&mut self.members);
         let position = members.iter().position(|member| &*member.real == real)?;
         let member = members.remove(position);
-        if let Some(targets) = self.targets.get_mut(usize::from(visit.lane.get())) {
-            let targets = Arc::make_mut(targets);
-            if let Some(position) = targets.iter().position(|t| t.visit == visit.number) {
-                targets.remove(position);
-            }
+        let targets = Arc::make_mut(&mut self.targets);
+        if let Some(position) = targets.iter().position(|t| t.visit == visit.number) {
+            targets.remove(position);
         }
         if self.visits.is_empty() {
             self.reset();
@@ -717,7 +635,6 @@ impl Room {
         Some(Occupant {
             member,
             visit: visit.number,
-            lane: visit.lane,
         })
     }
 
@@ -726,7 +643,7 @@ impl Room {
         self.affiliations.clear();
     }
 
-    fn presence<A: ChunkAllocator>(&self, ctx: Ctx<'_, A>, real: &str, nick: &str) -> Outcome<A> {
+    fn presence<A: ChunkAllocator>(&self, ctx: Ctx<'_>, real: &str, nick: &str) -> Outcome<A> {
         match self.visits.get(real) {
             Some(visit) if &*visit.nick == nick => ctx.quiet(),
             Some(_) => ctx.answer(Reply::NotAcceptable),
@@ -736,7 +653,7 @@ impl Room {
 
     fn leave<A: ChunkAllocator>(
         &mut self,
-        ctx: Ctx<'_, A>,
+        ctx: Ctx<'_>,
         real: &str,
         status: Option<Arc<str>>,
     ) -> Outcome<A> {
@@ -744,7 +661,7 @@ impl Room {
         match self.remove_visit(real) {
             Some(leaver) => {
                 let event = self.departed(leaver, status, true, destroyed);
-                ctx.unmetered(Change::Left, event)
+                ctx.told(Change::Left, event)
             }
             None => ctx.quiet(),
         }
@@ -752,7 +669,7 @@ impl Room {
 
     fn undeliverable<A: ChunkAllocator>(
         &mut self,
-        ctx: Ctx<'_, A>,
+        ctx: Ctx<'_>,
         real: &str,
         number: u64,
     ) -> Outcome<A> {
@@ -767,7 +684,7 @@ impl Room {
         match self.remove_visit(real) {
             Some(leaver) => {
                 let event = self.departed(leaver, None, false, destroyed);
-                ctx.unmetered(Change::Removed, event)
+                ctx.told(Change::Removed, event)
             }
             None => ctx.quiet(),
         }
@@ -785,13 +702,13 @@ impl Room {
             status,
             notify_leaver,
             destroyed,
-            targets: self.targets.clone(),
+            targets: Arc::clone(&self.targets),
         }
     }
 
     fn owner<A: ChunkAllocator>(
         &mut self,
-        ctx: Ctx<'_, A>,
+        ctx: Ctx<'_>,
         real: &str,
         request: OwnerRequest,
     ) -> Outcome<A> {
@@ -820,10 +737,9 @@ impl Room {
         }
     }
 
-    fn cancel<A: ChunkAllocator>(&mut self, ctx: Ctx<'_, A>) -> Outcome<A> {
+    fn cancel<A: ChunkAllocator>(&mut self, ctx: Ctx<'_>) -> Outcome<A> {
         let members = std::mem::take(&mut self.members);
-        let empty = self.targets.iter().map(|_| Arc::default()).collect();
-        let targets = std::mem::replace(&mut self.targets, empty);
+        let targets = std::mem::take(&mut self.targets);
         self.visits.clear();
         self.nicks.clear();
         self.reset();
@@ -839,7 +755,7 @@ impl Room {
 
     fn groupchat<A: ChunkAllocator>(
         &mut self,
-        ctx: Ctx<'_, A>,
+        ctx: Ctx<'_>,
         real: &str,
         message: RoutedStanza<A>,
         charge: Option<Charge>,
@@ -850,13 +766,9 @@ impl Room {
         let Some(nick) = self.visits.get(real).map(|visit| Arc::clone(&visit.nick)) else {
             return ctx.answer(Reply::NotAcceptable);
         };
-        let Some(hold) = self.reserve(ctx.fan_out, (ctx.origin, 0), true) else {
-            return ctx.answer(Reply::ResourceConstraint);
-        };
-        let targets = self.targets.clone();
-        ctx.metered(
+        let targets = Arc::clone(&self.targets);
+        ctx.told(
             Change::None,
-            hold,
             Event::Message {
                 nick,
                 message: Arc::new(Payload::new(message, charge)),
@@ -865,12 +777,7 @@ impl Room {
         )
     }
 
-    fn info<A: ChunkAllocator>(
-        &self,
-        ctx: Ctx<'_, A>,
-        real: &str,
-        target: InfoTarget,
-    ) -> Outcome<A> {
+    fn info<A: ChunkAllocator>(&self, ctx: Ctx<'_>, real: &str, target: InfoTarget) -> Outcome<A> {
         if self.phase == Phase::Locked && !self.is_owner(bare_jid(real)) {
             return ctx.answer(Reply::ItemNotFound);
         }

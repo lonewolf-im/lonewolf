@@ -700,7 +700,11 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         let (retired, retired_reply) = oneshot::channel();
         let (wake, blocked) = async_channel::bounded(1);
         let alive = Arc::new(AtomicBool::new(true));
-        let outbound = MailboxSender::new(outbound, Arc::clone(router.metrics()));
+        let outbound = MailboxSender::new(
+            outbound,
+            router.mailbox_budget(),
+            Arc::clone(router.metrics()),
+        );
         let mailbox = outbound.downgrade();
         sessions.insert(
             resource.clone(),

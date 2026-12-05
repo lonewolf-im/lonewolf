@@ -26,8 +26,8 @@ use super::*;
 use crate::config::Config;
 use crate::delivery::WorkGroup;
 use crate::hosts::Hosts;
-use crate::router::Router;
 use crate::router::local::LocalRouter;
+use crate::router::{MailboxBudget, Router};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -155,7 +155,8 @@ fn service_unavailable_presence_is_required_only_from_a_contact_the_recipient_su
             catalog.register(Arc::new(Roster::default()))?;
             let router = Router::new(
                 Hosts::new(&config.hosts, None)?,
-                LocalRouter::new(GlobalChunkAllocator),
+                LocalRouter::new(GlobalChunkAllocator)
+                    .with_mailbox_budget(MailboxBudget::entries(48, 64)),
             )
             .with_services(BTreeMap::from([(
                 "echo.localhost".into(),

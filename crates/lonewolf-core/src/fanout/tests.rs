@@ -48,7 +48,7 @@ use crate::config::{ComponentLimits, ComponentsConfig, Config};
 use crate::hosts::Hosts;
 use crate::router::local::LocalRouter;
 use crate::router::metrics::{DropReason, MailboxOutcome, MessageOutcome};
-use crate::router::{Registration, Router, ServiceRoute};
+use crate::router::{MailboxBudget, Registration, Router, ServiceRoute};
 use crate::s2s::outbound::RemoteFailure;
 use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
 use crate::stages::service::dispatch;
@@ -337,6 +337,7 @@ struct Setup {
     hosts: Option<Hosts>,
     remote: Option<crate::s2s::outbound::RemoteRouter<A>>,
     services: Vec<(String, Option<ComponentRegistry<A>>)>,
+    mailbox: MailboxBudget,
 }
 
 impl Setup {
@@ -350,7 +351,13 @@ impl Setup {
             hosts: None,
             remote: None,
             services: vec![(DOMAIN.into(), None)],
+            mailbox: MailboxBudget::entries(48, 64),
         }
+    }
+
+    fn mailbox(mut self, budget: MailboxBudget) -> Self {
+        self.mailbox = budget;
+        self
     }
 
     fn blocking(mut self) -> Self {
@@ -424,7 +431,8 @@ impl Fixture {
             GlobalChunkAllocator,
             default_max_directed_presence_recipients_per_resource(),
             workers,
-        );
+        )
+        .with_mailbox_budget(setup.mailbox);
         let mut router = Router::new(hosts, local)
             .with_services(services)
             .with_lanes(lanes.hub());
@@ -3443,7 +3451,7 @@ fn a_storage_refusal_parks_the_lane_stanza_and_the_recipient_keeps_its_session()
     run(async {
         for kind in ["message", "presence", "unavailable"] {
             let clock = FrozenClock::start();
-            let mut fixture = Fixture::new(1)?;
+            let mut fixture = Fixture::assemble(Setup::new(1).mailbox(MailboxBudget::PRODUCTION))?;
             let alice = fixture.register("alice@localhost", "desk").await?;
             submit(&fixture.fan_out()?, dense_items(kind, ADMITTED + 1).await?);
             let mut consumers = fixture.consumers();

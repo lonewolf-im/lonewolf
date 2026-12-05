@@ -30,7 +30,7 @@ use super::*;
 use crate::config::Config;
 use crate::hosts::Hosts;
 use crate::router::local::{LocalRouter, RetireCause};
-use crate::router::{MailboxCharge, Router, StoredRelease};
+use crate::router::{MailboxBudget, MailboxCharge, Router, StoredRelease};
 
 mod blocking;
 mod iq_destinations;
@@ -195,10 +195,14 @@ fn credentials() -> ScramCredentials {
 
 impl Fixture {
     pub(super) async fn new(messages: &[&[u8]]) -> TestResult<Self> {
+        Self::with_mailbox(messages, MailboxBudget::PRODUCTION).await
+    }
+
+    async fn with_mailbox(messages: &[&[u8]], budget: MailboxBudget) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
         let config = Config::default();
-        let local = LocalRouter::new(GlobalChunkAllocator);
+        let local = LocalRouter::new(GlobalChunkAllocator).with_mailbox_budget(budget);
         let router = Router::new(Hosts::new(&config.hosts, None)?, local);
         let mut arena = Arena::try_new(ArenaConfig::default())?;
         let account =
@@ -2053,7 +2057,13 @@ async fn subscription_effects(
 }
 
 async fn subscription_fixture() -> TestResult<(Fixture, Registration<GlobalChunkAllocator>)> {
-    let fixture = Fixture::new(&[]).await?;
+    subscription_fixture_with_mailbox(MailboxBudget::PRODUCTION).await
+}
+
+async fn subscription_fixture_with_mailbox(
+    budget: MailboxBudget,
+) -> TestResult<(Fixture, Registration<GlobalChunkAllocator>)> {
+    let fixture = Fixture::with_mailbox(&[], budget).await?;
     let router = fixture.router.handle();
     let mut arena = Arena::try_new(Default::default())?;
     let target =
@@ -2449,7 +2459,8 @@ fn admitted_pending_withdrawal_keeps_healthy_effects_under_mailbox_pressure_and_
 -> TestResult {
     Runtime::new()?.block_on(async {
         use lonewolf_storage::roster::RosterReads;
-        let (mut fixture, target) = subscription_fixture().await?;
+        let (mut fixture, target) =
+            subscription_fixture_with_mailbox(MailboxBudget::entries(48, 64)).await?;
         let router = fixture.router.handle();
         let sibling = router
             .register(

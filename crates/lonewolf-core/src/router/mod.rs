@@ -212,6 +212,8 @@ mod detached_tests {
     }
 }
 
+#[cfg(test)]
+pub(crate) use local::MailboxBudget;
 pub(crate) use local::Registration;
 use local::SessionLiveness;
 pub(crate) use local::{

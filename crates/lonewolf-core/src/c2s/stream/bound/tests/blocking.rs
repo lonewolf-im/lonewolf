@@ -27,7 +27,7 @@ use crate::delivery::{
     EffectsDiagnostics, EffectsError, EffectsIdentity, RouterDelivery, commit_and_deliver,
 };
 use crate::order::Ticket;
-use crate::router::ServiceRoute;
+use crate::router::{MailboxBudget, ServiceRoute};
 use crate::stages::ingress::iq::{IqDisposition, IqPending, prepare_get, prepare_set};
 
 use super::*;
@@ -39,6 +39,13 @@ fn router() -> TestResult<Router<GlobalChunkAllocator>> {
 fn blocking_router(
     presence_extension: Option<Arc<dyn Extension<GlobalChunkAllocator, RedbStorage>>>,
 ) -> TestResult<Router<GlobalChunkAllocator>> {
+    blocking_router_with_mailbox(presence_extension, MailboxBudget::PRODUCTION)
+}
+
+fn blocking_router_with_mailbox(
+    presence_extension: Option<Arc<dyn Extension<GlobalChunkAllocator, RedbStorage>>>,
+    budget: MailboxBudget,
+) -> TestResult<Router<GlobalChunkAllocator>> {
     let mut extensions = Extensions::default();
     extensions.register(Arc::new(Blocking))?;
     let mut names = vec![NAME];
@@ -48,7 +55,7 @@ fn blocking_router(
     }
     Ok(Router::new(
         Hosts::new(&Config::default().hosts, Some("localhost"))?,
-        LocalRouter::new(GlobalChunkAllocator),
+        LocalRouter::new(GlobalChunkAllocator).with_mailbox_budget(budget),
     )
     .with_extensions(BTreeMap::from([(
         "localhost".into(),
@@ -604,7 +611,10 @@ fn blocking_a_directed_only_observer_never_retires_a_resource_whose_queue_is_at_
 -> TestResult {
     Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
         let fixture = Fixture::new(&[]).await?;
-        let router = blocking_router(Some(Arc::new(Roster::default())))?;
+        let router = blocking_router_with_mailbox(
+            Some(Arc::new(Roster::default())),
+            MailboxBudget::entries(48, 64),
+        )?;
         let handle = router.handle();
         let victim_account = test_account("alice@localhost")?;
         let mut write = fixture.storage.begin_write().await?;

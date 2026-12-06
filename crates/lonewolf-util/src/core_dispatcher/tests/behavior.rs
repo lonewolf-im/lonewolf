@@ -226,6 +226,17 @@ fn deadline_cancels_unfinished_tasks_and_drops_them_on_the_worker() -> TestResul
 }
 
 #[test]
+fn an_idle_worker_shut_down_after_the_deadline_reports_its_drain_as_finished() -> TestResult {
+    run_test(async {
+        // An unbiased race reports a finished drain as late about half the time.
+        for _ in 0..64 {
+            dispatcher()?.shutdown_at(Instant::now()).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn task_panics_are_reported_without_stopping_the_worker() -> TestResult {
     run_test(async {
         let dispatcher = dispatcher()?;

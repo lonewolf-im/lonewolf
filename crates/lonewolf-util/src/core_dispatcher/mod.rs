@@ -24,6 +24,8 @@ use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Either, Shared, poll_fn, select};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
+use crate::race::race;
+
 thread_local! {
     static CURRENT_WORKER: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -373,7 +375,7 @@ async fn run_worker(context: WorkerContext, jobs: Inbox) -> io::Result<()> {
             panicked |= !matches!(result, Ok(false));
         }
     };
-    if compio::time::timeout_at(deadline, drain).await.is_err() {
+    if let Either::Right(()) = race(drain, compio::time::sleep_until(deadline)).await {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             "dispatcher worker exceeded shutdown deadline",

@@ -2459,6 +2459,44 @@ fn a_contacts_unavailable_presence_never_retires_a_resource() -> TestResult {
 }
 
 #[test]
+fn an_unavailable_presence_without_a_sender_never_retires_a_resource() -> TestResult {
+    run_test(async {
+        let router = setup_with_mailbox(COUNTED_MAILBOX)?;
+        let handle = router.handle();
+        let alice = account("alice@localhost")?;
+        let limit = NonZeroUsize::new(2).ok_or("limit")?;
+        let desk = handle.register(&alice, Some("desk"), limit).await?;
+        let phone = handle.register(&alice, Some("phone"), limit).await?;
+        for resource in [&desk, &phone] {
+            resource
+                .handle()
+                .set_presence(Some(0), presence(resource.resource()).await?, None)
+                .await?;
+        }
+        fill_queue(&handle, &phone).await?;
+        let unavailable =
+            parse_stanza("<presence to='alice@localhost' type='unavailable'/>").await?;
+        handle.route_presence(unavailable).await?;
+        assert!(phone.liveness().is_alive());
+        assert!(handle.resource_match(&alice, "phone").await?.is_some());
+        assert_eq!(
+            handle.metrics().mailbox_rejections(MailboxOutcome::Dropped),
+            1
+        );
+        assert_eq!(phone.take_queued().len(), QUEUE_ENTRIES);
+        assert!(desk.take_queued().iter().any(|entry| {
+            entry.stanza.resolve().is_ok_and(|view| {
+                view.from().is_ok_and(|from| from.is_none())
+                    && view.stanza_type() == StanzaType::Presence(PresenceType::Unavailable)
+            })
+        }));
+        drop((desk, phone));
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
 fn state_bearing_deliveries_queue_above_the_budget_and_retire_past_the_hard_cap() -> TestResult {
     run_test(async {
         for tag in [SessionTag::Interested] {

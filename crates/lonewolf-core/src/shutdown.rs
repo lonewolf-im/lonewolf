@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::future::Future;
 use std::io;
 use std::pin::pin;
 use std::task::Poll;
+use std::time::Instant;
 
+use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
 use futures_util::poll;
+use lonewolf_util::race::race;
 use nix::sys::signal::Signal;
 
 pub(crate) async fn wait() -> io::Result<()> {
@@ -33,10 +37,21 @@ async fn wait_after_registration(registered: impl FnOnce()) -> io::Result<()> {
     result
 }
 
+/// Polls `step` before the deadline, so a step that is ready when polled is never reported as late.
+pub(crate) fn until_deadline<F: Future>(
+    deadline: Instant,
+    step: F,
+) -> impl Future<Output = Option<F::Output>> {
+    race(step, compio::time::sleep_until(deadline)).map(|raced| match raced {
+        Either::Left(output) => Some(output),
+        Either::Right(()) => None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::process::Command;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use nix::sys::signal::{Signal, raise};
 
@@ -83,5 +98,19 @@ mod tests {
             Signal::SIGTERM,
             "shutdown::tests::sigterm_at_registration_is_registered",
         );
+    }
+
+    #[test]
+    fn a_ready_step_is_not_reported_late_after_the_deadline() {
+        compio::runtime::Runtime::new().unwrap().block_on(async {
+            let deadline = Instant::now();
+            // An unbiased race reports a ready step as late about half the time.
+            for _ in 0..64 {
+                assert_eq!(
+                    super::until_deadline(deadline, std::future::ready(())).await,
+                    Some(())
+                );
+            }
+        });
     }
 }

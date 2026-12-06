@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use compio::runtime::Runtime;
 use futures_channel::oneshot;
-use futures_util::poll;
+use futures_util::{FutureExt as _, poll};
 use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_util::core_dispatcher::CoreDispatcher;
@@ -132,21 +132,6 @@ fn join_retains_acme_interleave_and_runs_every_cleanup_after_errors() -> TestRes
         assert!(matches!(result.remote, Err(RunError::S2s(_))));
         assert!(matches!(result.router, Err(RunError::RouterShutdown(_))));
         assert!(matches!(result.acme_drain, Err(RunError::Acme { .. })));
-        Ok(())
-    })
-}
-
-#[test]
-fn a_ready_step_is_not_reported_late_after_the_deadline() -> TestResult {
-    Runtime::new()?.block_on(async {
-        let deadline = Instant::now();
-        // An unbiased race reports a ready step as late about half the time.
-        for _ in 0..64 {
-            assert_eq!(
-                until_deadline(deadline, std::future::ready(())).await,
-                Some(())
-            );
-        }
         Ok(())
     })
 }

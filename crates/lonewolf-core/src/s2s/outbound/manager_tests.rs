@@ -574,6 +574,19 @@ fn joins_keep_the_group_through_cancellation_mutex_wait_and_drain_deadlines() ->
 }
 
 #[test]
+fn join_after_the_deadline_reports_a_drain_with_no_work_as_finished() -> TestResult {
+    run(async {
+        let manager = manager(S2sLimits::default())?;
+        let deadline = Instant::now();
+        // An unbiased race reports a finished drain as late about half the time.
+        for _ in 0..64 {
+            manager.join(deadline).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn stop_interrupts_counted_component_work_and_prevents_late_registration() -> TestResult {
     run(async {
         let manager = manager(S2sLimits::default())?;

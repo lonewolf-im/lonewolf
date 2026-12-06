@@ -265,6 +265,23 @@ fn deadline_errors_keep_each_protocols_exact_text() -> TestResult {
 }
 
 #[test]
+fn connections_that_finish_after_the_deadline_are_drained() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let deadline = Instant::now();
+        // An unbiased race reports a finished drain as late about half the time.
+        for _ in 0..64 {
+            let active = FuturesUnordered::new();
+            active.push(ConnectionTask {
+                _socket: (),
+                future: Box::pin(std::future::ready(())),
+            });
+            drain_connections(active, deadline, ListenerKind::C2s, |_| {}).await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn stop_keeps_the_first_deadline_and_is_idempotent() -> TestResult {
     Runtime::new()?.block_on(async {
         let (stop, stopped) = oneshot::channel();

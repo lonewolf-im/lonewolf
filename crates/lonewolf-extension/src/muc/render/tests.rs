@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use lonewolf_xmpp::parser::{
@@ -37,7 +38,7 @@ fn drain(sources: Vec<Box<dyn Source<G>>>) -> Vec<Out> {
     let mut out = Vec::new();
     for mut source in sources {
         let declared = source.single_recipient();
-        while let Some(item) = source.next() {
+        while let Some(item) = source.next(&HashSet::new()) {
             let Outgoing {
                 stanza,
                 recipient,
@@ -112,7 +113,7 @@ impl Rig {
     ) -> Vec<RoutedStanza<G>> {
         let mut stanzas = Vec::new();
         for mut source in self.sources(request, kind) {
-            while let Some(item) = source.next() {
+            while let Some(item) = source.next(&HashSet::new()) {
                 stanzas.push(item.unwrap().stanza);
             }
         }
@@ -464,6 +465,35 @@ fn the_joiner_source_comes_first() {
         order,
         [(BOB, true), (BOB, true), (BOB, true), (ALICE, false)]
     );
+}
+
+#[test]
+fn a_broadcast_yields_nothing_for_a_gone_visit() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let bob_visit = rig.join(BOB, "bob")[0].visit;
+    rig.join(CAROL, "carol");
+
+    let message = stanza(
+        StanzaType::Message(MessageType::Groupchat),
+        ALICE,
+        ROOM,
+        Some("m1"),
+        &[el("body", "jabber:client").text("Harpier cries")],
+    );
+    let kind = CommandKind::Groupchat {
+        real: ALICE.into(),
+        message,
+    };
+    let gone = HashSet::from([bob_visit]);
+    let mut recipients = Vec::new();
+    for mut source in rig.sources(Some(request(ALICE, None, RequestKind::Message)), kind) {
+        while let Some(item) = source.next(&gone) {
+            recipients.push(item.unwrap().recipient.to_string());
+        }
+    }
+    assert_eq!(recipients, [ALICE, CAROL]);
 }
 
 #[test]

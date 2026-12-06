@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
@@ -26,6 +27,8 @@ pub(super) struct Actor<A: ChunkAllocator> {
     pub(super) buffer: Vec<Box<dyn Source<A>>>,
     /// Recipients that a send found gone, with the visit number the stanza was built for.
     pub(super) lost: Vec<(Arc<str>, u64)>,
+    /// Visits that a send found gone during this step, which get no further stanza.
+    pub(super) gone: HashSet<u64>,
     pub(super) unyielded: usize,
 }
 
@@ -72,6 +75,7 @@ impl<A: ChunkAllocator> Actor<A> {
             };
             self.apply(removal).await;
         }
+        self.gone.clear();
     }
 
     async fn apply(&mut self, command: Command<A>) {
@@ -98,7 +102,7 @@ impl<A: ChunkAllocator> Actor<A> {
         self.render
             .sources(&self.room_jid, &self.sender, output, &mut buffer);
         for mut source in buffer.drain(..) {
-            while let Some(next) = source.next() {
+            while let Some(next) = source.next(&self.gone) {
                 let Ok(outgoing) = next else {
                     tracing::debug!(
                         service_domain = &*self.domain,
@@ -108,6 +112,9 @@ impl<A: ChunkAllocator> Actor<A> {
                     );
                     continue;
                 };
+                if self.gone.contains(&outgoing.visit) {
+                    continue;
+                }
                 let sent = self.sender.send(outgoing.stanza).await;
                 // Counts stanzas, not commands, so a broadcast to a large room lets the sessions on this worker drain.
                 self.unyielded += 1;
@@ -117,6 +124,7 @@ impl<A: ChunkAllocator> Actor<A> {
                 }
                 if matches!(sent, Sent::Gone | Sent::Unroutable) {
                     if outgoing.visit != NO_VISIT {
+                        self.gone.insert(outgoing.visit);
                         self.lost.push((outgoing.recipient, outgoing.visit));
                     }
                     if source.single_recipient() {

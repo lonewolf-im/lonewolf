@@ -12,7 +12,7 @@ pub(super) use registry::{Refusal, Refused, Registry};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -357,7 +357,8 @@ pub(super) struct Outgoing<A: ChunkAllocator> {
 
 /// Yields the stanzas of one output in delivery order and builds each one when it is asked for.
 pub(super) trait Source<A: ChunkAllocator> {
-    fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>>;
+    /// May skip, without building, the visits in `gone`, which a send found gone earlier in this step.
+    fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>>;
 
     /// Every stanza goes to the same recipient, so the actor drops the source once that recipient is gone.
     fn single_recipient(&self) -> bool {

@@ -590,6 +590,60 @@ fn two_gone_occupants_in_one_broadcast_are_both_removed() {
 }
 
 #[test]
+fn occupants_found_gone_in_one_broadcast_are_sent_nothing_while_they_are_removed() {
+    const GONE: usize = 64;
+    let h = harness();
+    room_with_bob(&h);
+    let gone: Vec<(String, String)> = (0..GONE)
+        .map(|n| (format!("gone{n}@localhost/r"), format!("{ROOM}/gone{n}")))
+        .collect();
+    for (real, occupant) in &gone {
+        h.send(join(real, occupant)).unwrap();
+    }
+    h.delivered();
+
+    for (real, _) in &gone {
+        h.outbound.sender.script(real, Sent::Gone);
+    }
+    h.send(said(ALICE, "lost")).unwrap();
+    let sent = h.sends();
+    for (real, _) in &gone {
+        let to_gone: Vec<&str> = sent
+            .iter()
+            .filter(|out| out.to == *real)
+            .map(|out| out.from.as_str())
+            .collect();
+        assert_eq!(to_gone, [FIRSTWITCH], "{real}");
+        let account = real.split_once('/').unwrap().0;
+        assert_eq!(h.visits_held(account, "localhost"), (0, 0), "{account}");
+    }
+    let mut departed: Vec<&str> = gone.iter().map(|(_, occupant)| occupant.as_str()).collect();
+    departed.sort_unstable();
+    assert_eq!(departures(&sent, ALICE), departed);
+    assert_eq!(departures(&sent, BOB), departed);
+    let to_bob = sent.iter().filter(|out| out.to == BOB).count();
+    assert_eq!(to_bob, 1 + GONE);
+    assert_eq!(sent.len(), 2 + GONE + 2 * GONE);
+
+    h.send(said(ALICE, "after")).unwrap();
+    assert_reflected_to(&h, "after", &[ALICE, BOB]);
+}
+
+#[test]
+fn an_owner_found_gone_by_its_cancel_gets_no_reply() {
+    let h = harness();
+    h.send(join(ALICE, FIRSTWITCH)).unwrap();
+    h.delivered();
+
+    h.outbound.sender.script(ALICE, Sent::Gone);
+    let cancel = el("query", OWNER).child(el("x", "jabber:x:data").attr("type", "cancel"));
+    h.send(iq(IqType::Set, ALICE, ROOM, cancel)).unwrap();
+    let sent = h.sends();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].xml.contains("<destroy"), "{}", sent[0].xml);
+}
+
+#[test]
 fn a_reply_to_a_sender_without_a_visit_removes_nobody() {
     let h = harness();
     room_with_bob(&h);

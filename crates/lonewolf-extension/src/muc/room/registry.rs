@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -229,6 +229,7 @@ impl<A: ChunkAllocator> Registry<A> {
             },
             buffer: Vec::new(),
             lost: Vec::new(),
+            gone: HashSet::new(),
             unyielded: 0,
         };
         if outbound.detach(Box::pin(actor::run(actor))).is_err() {

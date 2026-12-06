@@ -19,6 +19,8 @@ use lonewolf_util::core_dispatcher::{DispatchHandle, Task, WorkerContext};
 use nix::errno::Errno;
 use socket2::SockRef;
 
+use crate::shutdown::until_deadline;
+
 pub(crate) mod socket;
 use socket::{ConnectionSocket, ConnectionTask};
 
@@ -602,13 +604,13 @@ pub(crate) async fn drain_connections<F: Future<Output = ()>, S: Unpin>(
     kind: ListenerKind,
     mut closed: impl FnMut(usize),
 ) -> io::Result<()> {
-    compio::time::timeout_at(deadline, async {
+    until_deadline(deadline, async {
         while active.next().await.is_some() {
             closed(active.len());
         }
     })
     .await
-    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, DrainDeadline(kind)))
+    .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, DrainDeadline(kind)))
 }
 
 enum ListenerEvent {

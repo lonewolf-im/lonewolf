@@ -3,15 +3,13 @@
 use std::future::Future;
 use std::time::Instant;
 
-use futures_util::FutureExt as _;
-use futures_util::future::Either;
 use lonewolf_util::arena::ChunkAllocator;
-use lonewolf_util::race::race;
 
 use crate::component::registry::ComponentRegistry;
 use crate::connection::ListenerSet;
 use crate::router::{Router, RouterFailure, RouterState};
 use crate::s2s::outbound::RemoteRouter;
+use crate::shutdown::until_deadline;
 use crate::{RunError, shutdown_timeout};
 
 pub(crate) struct Serving<A: ChunkAllocator> {
@@ -112,17 +110,6 @@ impl<A: ChunkAllocator + Clone> Serving<A> {
         )
         .await
     }
-}
-
-/// Polls `step` before the deadline, so a step that is ready still runs after earlier steps used up the time.
-fn until_deadline<F: Future>(
-    deadline: Instant,
-    step: F,
-) -> impl Future<Output = Option<F::Output>> {
-    race(step, compio::time::sleep_until(deadline)).map(|raced| match raced {
-        Either::Left(output) => Some(output),
-        Either::Right(()) => None,
-    })
 }
 
 struct ListenerJoin {

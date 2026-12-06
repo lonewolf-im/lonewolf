@@ -38,6 +38,7 @@ use crate::config::{TlsMode, limits::S2sLimits};
 use crate::delivery::{WorkGroup, WorkGuard, WorkHandle};
 use crate::hosts::{Hosts, peer_identity::PeerTrust};
 use crate::router::RouterHandle;
+use crate::shutdown::until_deadline;
 use crate::xml_stream::traffic::ObservedIo;
 use crate::xml_stream::{charged_extent, compact, refusal_of_answer};
 
@@ -558,11 +559,11 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
 
     pub(crate) async fn join(&self, deadline: Instant) -> io::Result<()> {
         self.stop();
-        compio::time::timeout_at(deadline, async {
+        until_deadline(deadline, async {
             self.inner.group.lock().await.drain().await;
         })
         .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "s2s outbound shutdown timed out"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "s2s outbound shutdown timed out"))
     }
 
     fn register(&self) -> Option<WorkGuard> {

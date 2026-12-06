@@ -766,9 +766,9 @@ async fn drain_services_until(
     router_failure: Option<router::RouterFailure>,
     drain: impl Future<Output = Result<(), RunError>>,
 ) -> Result<(), RunError> {
-    compio::time::timeout_at(deadline, drain)
+    shutdown::until_deadline(deadline, drain)
         .await
-        .unwrap_or_else(|_| {
+        .unwrap_or_else(|| {
             Err(match router_failure {
                 Some(failure) => RunError::RouterFailed(failure),
                 None => RunError::DispatcherShutdown(shutdown_timeout()),
@@ -832,6 +832,20 @@ mod supervision_tests {
             assert!(matches!(result, Err(RunError::RouterFailed(actual)) if actual == failure));
             let result = drain_services_until(Instant::now(), None, pending()).await;
             assert!(matches!(result, Err(RunError::DispatcherShutdown(error)) if error.kind() == io::ErrorKind::TimedOut));
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_service_drain_reports_a_ready_drain_as_finished_after_the_deadline() -> io::Result<()>
+    {
+        Runtime::new()?.block_on(async {
+            let deadline = Instant::now();
+            // An unbiased race reports a ready drain as late about half the time.
+            for _ in 0..64 {
+                let result = drain_services_until(deadline, None, std::future::ready(Ok(()))).await;
+                assert!(result.is_ok(), "{result:?}");
+            }
         });
         Ok(())
     }

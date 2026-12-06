@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
@@ -494,7 +495,7 @@ impl<A: ChunkAllocator> ReplySource<A> {
 }
 
 impl<A: ChunkAllocator> Source<A> for ReplySource<A> {
-    fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
+    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
         if std::mem::replace(&mut self.done, true) {
             return None;
         }
@@ -580,7 +581,7 @@ impl<A: ChunkAllocator> Welcome<A> {
 }
 
 impl<A: ChunkAllocator> Source<A> for Welcome<A> {
-    fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
+    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
         let members = Arc::clone(&self.members);
         let other = loop {
             match self.stage {
@@ -780,13 +781,18 @@ impl<A: ChunkAllocator> Broadcast<A> {
 }
 
 impl<A: ChunkAllocator> Source<A> for Broadcast<A> {
-    fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
+    fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
         if std::mem::take(&mut self.leaver_pending) {
             return Some(self.emit_leaver());
         }
         let targets = Arc::clone(&self.targets);
-        let target = targets.get(self.cursor)?;
-        self.cursor += 1;
+        let target = loop {
+            let target = targets.get(self.cursor)?;
+            self.cursor += 1;
+            if !gone.contains(&target.visit) {
+                break target;
+            }
+        };
         Some(self.emit(target))
     }
 }

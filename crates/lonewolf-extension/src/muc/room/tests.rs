@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
@@ -121,7 +122,7 @@ struct Held {
 }
 
 impl Source<A> for Held {
-    fn next(&mut self) -> Option<Result<Outgoing<A>, DeliveryError>> {
+    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
         self.stanzas = self.stanzas.checked_sub(1)?;
         Some(Ok(Outgoing {
             stanza: groupchat(),

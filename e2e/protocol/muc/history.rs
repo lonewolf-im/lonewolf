@@ -14,7 +14,8 @@ fn say(client: &mut Client, id: &str) -> TestResult {
     ))
 }
 
-/// About the characters of one history message with `BODY` to Carol, which the server counts exactly.
+/// Roughly the characters of one history message with `BODY` to Carol. The server counts the stanza as it writes it,
+/// namespace declarations included, so these cases only bracket that count; unit tests pin it exactly.
 fn about_one_history_message() -> usize {
     format!(
         "<message xmlns='{CLIENT}' from='{FIRSTWITCH}' to='{CAROL}' id='m3' type='groupchat'><body>{BODY}</body><delay xmlns='{DELAY}' from='{ROOM}' stamp='2026-12-07T10:20:30Z'/></message>"

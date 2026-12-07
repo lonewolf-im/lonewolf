@@ -532,6 +532,7 @@ fn closing_selected_bare_recipient_rechecks_eligibility_without_retrying_a_sibli
                             presence: None,
                             unavailable: None,
                             directed: Vec::new(),
+                            withdrawn: Vec::new(),
                             blocked: Default::default(),
                             retired,
                         },
@@ -580,6 +581,7 @@ fn headline_prefers_success_then_busy_and_keeps_closed_sessions() -> Result<(), 
                     presence: None,
                     unavailable: None,
                     directed: Vec::new(),
+                    withdrawn: Vec::new(),
                     blocked: Default::default(),
                     retired,
                 },
@@ -1174,6 +1176,140 @@ fn rename_unavailable_moves_the_grant_to_the_new_nickname() -> Result<(), Box<dy
                 .collect();
             assert_eq!(grants(&shard, &alice), expected, "{held:?} {exchanges:?}");
         }
+        Ok(())
+    })
+}
+
+const LEFT: &str = "<item affiliation='none' role='none'/><status code='110'/>";
+const KICKED: &str =
+    "<item affiliation='none' role='none'/><status code='307'/><status code='110'/>";
+
+fn grant(
+    shard: &mut Shard<GlobalChunkAllocator>,
+    account: &AccountKey,
+    token: u64,
+    nick: &str,
+    available: bool,
+) -> Result<(), Box<dyn Error>> {
+    shard.record_directed_presence(
+        account,
+        "desk",
+        token,
+        directed_recipient(&format!("{ROOM}/{nick}"))?,
+        available,
+    )?;
+    Ok(())
+}
+
+async fn answer(
+    shard: &mut Shard<GlobalChunkAllocator>,
+    nick: &str,
+    x: &str,
+) -> Result<(), Box<dyn Error>> {
+    shard.prune_directed(&routed(&occupant_unavailable(nick, x)).await?, None)?;
+    Ok(())
+}
+
+#[test]
+fn answer_to_an_own_unavailable_keeps_a_grant_renewed_before_it_arrives()
+-> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        let alice = account()?;
+        let mut shard = Shard::<GlobalChunkAllocator>::new();
+        let router = test_router();
+        let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+        let thirdwitch = vec![format!("{ROOM}/thirdwitch")];
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", false)?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        answer(&mut shard, "thirdwitch", LEFT).await?;
+        assert_eq!(grants(&shard, &alice), thirdwitch);
+        answer(&mut shard, "thirdwitch", KICKED).await?;
+        assert!(grants(&shard, &alice).is_empty());
+
+        grant(&mut shard, &alice, desk.token, "thirdwitch", false)?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        answer(&mut shard, "thirdwitch", LEFT).await?;
+        assert_eq!(grants(&shard, &alice), thirdwitch);
+        Ok(())
+    })
+}
+
+#[test]
+fn answer_before_the_renewal_uses_up_its_mark() -> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        let alice = account()?;
+        let mut shard = Shard::<GlobalChunkAllocator>::new();
+        let router = test_router();
+        let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", false)?;
+        answer(&mut shard, "thirdwitch", LEFT).await?;
+        assert!(grants(&shard, &alice).is_empty());
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        answer(&mut shard, "thirdwitch", KICKED).await?;
+        assert!(grants(&shard, &alice).is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn each_own_unavailable_marks_one_answer_and_the_newest_marks_stay() -> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        let alice = account()?;
+        let mut shard = Shard::<GlobalChunkAllocator>::new();
+        let router = test_router();
+        let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+        let thirdwitch = vec![format!("{ROOM}/thirdwitch")];
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        for available in [false, true, false, true] {
+            grant(&mut shard, &alice, desk.token, "thirdwitch", available)?;
+        }
+        answer(&mut shard, "thirdwitch", LEFT).await?;
+        answer(&mut shard, "thirdwitch", LEFT).await?;
+        assert_eq!(grants(&shard, &alice), thirdwitch);
+        answer(&mut shard, "thirdwitch", KICKED).await?;
+        assert!(grants(&shard, &alice).is_empty());
+
+        let mut shard =
+            Shard::with_directed_presence_limit(NonZeroUsize::new(2).ok_or("zero limit")?);
+        let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+        for nick in ["oldhag", "thirdwitch", "crone"] {
+            grant(&mut shard, &alice, desk.token, nick, false)?;
+        }
+        for nick in ["oldhag", "crone"] {
+            grant(&mut shard, &alice, desk.token, nick, true)?;
+        }
+        answer(&mut shard, "oldhag", LEFT).await?;
+        answer(&mut shard, "crone", LEFT).await?;
+        assert_eq!(grants(&shard, &alice), vec![format!("{ROOM}/crone")]);
+        Ok(())
+    })
+}
+
+#[test]
+fn broadcast_unavailable_marks_every_withdrawn_grant() -> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        let alice = account()?;
+        let mut shard = Shard::<GlobalChunkAllocator>::new();
+        let router = test_router();
+        let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+        let thirdwitch = vec![format!("{ROOM}/thirdwitch")];
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        let change = shard.presence(
+            &alice,
+            "desk",
+            desk.token,
+            None,
+            routed("<presence from='alice@localhost/desk' type='unavailable'/>").await?,
+            None,
+        )?;
+        assert_eq!(change.directed.recipients.len(), 1);
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        answer(&mut shard, "thirdwitch", LEFT).await?;
+        assert_eq!(grants(&shard, &alice), thirdwitch);
+        answer(&mut shard, "thirdwitch", KICKED).await?;
+        assert!(grants(&shard, &alice).is_empty());
         Ok(())
     })
 }
@@ -2191,6 +2327,7 @@ fn retirement_session(
                 presence: unavailable.clone(),
                 unavailable,
                 directed: Vec::new(),
+                withdrawn: Vec::new(),
                 blocked: Default::default(),
                 retired,
             },

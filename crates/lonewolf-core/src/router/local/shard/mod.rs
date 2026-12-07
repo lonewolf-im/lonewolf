@@ -158,11 +158,22 @@ pub(super) struct Session<A: ChunkAllocator> {
     presence: Option<RoutedStanza<A>>,
     unavailable: Option<RoutedStanza<A>>,
     directed: Vec<DirectedRecipient>,
+    /// Recipients of the client's own unavailable presences, oldest first, until each answers with one of its own.
+    /// That answer, such as a room's echo of a leave, must not remove a grant the client renewed before it arrived.
+    withdrawn: Vec<DirectedRecipient>,
     blocked: BlockWithdrawals,
     retired: oneshot::Sender<Retired<A>>,
 }
 
 impl<A: ChunkAllocator> Session<A> {
+    /// Bounded like the grants: past the limit, the oldest mark goes and its answer prunes as before.
+    fn mark_withdrawn(&mut self, recipient: DirectedRecipient, limit: NonZeroUsize) {
+        if self.withdrawn.len() >= limit.get() {
+            self.withdrawn.remove(0);
+        }
+        self.withdrawn.push(recipient);
+    }
+
     fn accepts_bare_message(&self) -> bool {
         self.alive.load(Ordering::Acquire)
             && !self.outbound.is_closed()
@@ -421,6 +432,7 @@ impl<A: ChunkAllocator> Shard<A> {
         };
 
         let mut failed = Vec::new();
+        let limit = self.max_directed_presence_recipients_per_resource;
         let directed;
         {
             let sessions = self
@@ -429,7 +441,11 @@ impl<A: ChunkAllocator> Shard<A> {
                 .ok_or(RouterError::NotFound)?;
             let source = sessions.get_mut(resource).ok_or(RouterError::NotFound)?;
             directed = if priority.is_none() {
-                take_directed(source, token)
+                let directed = take_directed(source, token);
+                for recipient in &directed.recipients {
+                    source.mark_withdrawn(recipient.clone(), limit);
+                }
+                directed
             } else {
                 DirectedWithdrawal {
                     source_token: token,
@@ -580,9 +596,15 @@ impl<A: ChunkAllocator> Shard<A> {
                 source.blocked.grants.retain(|grant| *grant != recipient);
             }
             (false, Some(index)) => {
-                source.directed.swap_remove(index);
+                let grant = source.directed.swap_remove(index);
+                source.mark_withdrawn(grant, self.max_directed_presence_recipients_per_resource);
             }
-            _ => {}
+            (false, None) => {
+                source.mark_withdrawn(
+                    recipient,
+                    self.max_directed_presence_recipients_per_resource,
+                );
+            }
         }
         Ok(())
     }
@@ -751,6 +773,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                 presence: None,
                 unavailable: None,
                 directed: Vec::new(),
+                withdrawn: Vec::new(),
                 blocked: BlockWithdrawals {
                     wake: Some(wake),
                     ..BlockWithdrawals::default()
@@ -1013,13 +1036,28 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                     sender.bare().as_str(),
                     nick,
                 ),
-                None => session.directed.retain(|grant| {
-                    if sender.resourcepart().is_some() {
-                        grant.as_str() != sender.as_str()
-                    } else {
-                        grant.bare() != sender.as_str()
-                    }
-                }),
+                None => {
+                    let answered = match session
+                        .withdrawn
+                        .iter()
+                        .position(|mark| mark.as_str() == sender.as_str())
+                    {
+                        Some(index) => {
+                            session.withdrawn.remove(index);
+                            true
+                        }
+                        None => false,
+                    };
+                    session.directed.retain(|grant| {
+                        if answered && grant.as_str() == sender.as_str() {
+                            true
+                        } else if sender.resourcepart().is_some() {
+                            grant.as_str() != sender.as_str()
+                        } else {
+                            grant.bare() != sender.as_str()
+                        }
+                    });
+                }
             }
         }
         Ok(())

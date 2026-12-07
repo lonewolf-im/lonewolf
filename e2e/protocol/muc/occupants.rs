@@ -4,8 +4,8 @@ use crate::support::{C2sSuite, Client, TestResult};
 
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH, THIRDWITCH,
-    alice, depart, enter_as_participant, expect_refusal, groupchat, item, open, presence,
-    renamed_item, stanza_error, statuses, subject, unavailable, user,
+    alice, assert_departure, depart, enter_as_participant, expect_refusal, groupchat, item, open,
+    presence, renamed_item, stanza_error, statuses, subject, unavailable, user,
 };
 
 const OLDHAG: &str = "room@conference.localhost/oldhag";
@@ -337,4 +337,63 @@ fn session_close_after_a_nickname_change_and_back_in_one_write_ends_the_visit() 
     alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-close"))?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     alice.close()
+}
+
+fn session_close_after_rejoining_in_one_write(leave: &str, own_unavailable: bool) -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    bob.send(&format!(
+        "{leave}<presence to='{THIRDWITCH}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    if own_unavailable {
+        assert_departure(&bob.receive()?, BOB);
+    }
+    assert_departure(&bob.receive()?, THIRDWITCH);
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    assert_departure(&alice.receive()?, THIRDWITCH);
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    bob.send("</stream:stream>")?;
+    bob.drain()?;
+    alice.expect_xml(&unavailable(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+
+    say(&mut alice, "after-close")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-close"))?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    alice.close()
+}
+
+#[test]
+fn session_close_after_a_leave_and_rejoin_in_one_write_ends_the_visit() -> TestResult {
+    session_close_after_rejoining_in_one_write(
+        &format!("<presence type='unavailable' to='{THIRDWITCH}'/>"),
+        false,
+    )
+}
+
+#[test]
+fn session_close_after_going_unavailable_and_rejoining_in_one_write_ends_the_visit() -> TestResult {
+    session_close_after_rejoining_in_one_write("<presence type='unavailable'/>", true)
 }

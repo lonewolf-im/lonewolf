@@ -149,6 +149,19 @@ impl Rig {
         self.owner(real, OwnerRequest::SubmitEmpty)
     }
 
+    fn update(&mut self, real: &str, nick: &str, presence: &str) -> Vec<Out> {
+        let request = request(real, Some(nick), RequestKind::Presence { echo_muc: false });
+        self.run(
+            Some(request),
+            CommandKind::Presence {
+                real: real.into(),
+                nick: nick.into(),
+                presence: presence.into(),
+                visible: true,
+            },
+        )
+    }
+
     fn leave(&mut self, real: &str, status: Option<&str>) -> Vec<Out> {
         let kind = CommandKind::Leave {
             real: real.into(),
@@ -193,6 +206,16 @@ fn item(affiliation: &str, role: &str, jid: Option<&str>) -> String {
         Some(jid) => format!("<item affiliation=\"{affiliation}\" role=\"{role}\" jid=\"{jid}\"/>"),
         None => format!("<item affiliation=\"{affiliation}\" role=\"{role}\"/>"),
     }
+}
+
+fn renamed_item(affiliation: &str, role: &str, jid: Option<&str>, nick: &str) -> String {
+    item(affiliation, role, jid).replace("/>", &format!(" nick=\"{nick}\"/>"))
+}
+
+fn away(from: &str, to: &str, item: &str, extra: &str) -> String {
+    format!(
+        "<presence xmlns=\"jabber:client\" from=\"{from}\" to=\"{to}\"><show xmlns=\"jabber:client\">away</show><x xmlns=\"http://jabber.org/protocol/muc#user\">{item}{extra}</x></presence>"
+    )
 }
 
 fn subject(to: &str) -> String {
@@ -615,17 +638,11 @@ fn rendered_stanzas_never_carry_a_real_jid_to_a_participant() {
             ),
         },
     ));
-    seen.extend(rig.run(
-        Some(request(
-            BOB,
-            Some("bob"),
-            RequestKind::Presence { echo_muc: false },
-        )),
-        CommandKind::Presence {
-            real: CAROL.into(),
-            nick: "bob".into(),
-        },
-    ));
+    seen.extend(rig.update(CAROL, "carol", ""));
+    seen.extend(rig.update(CAROL, "hag", RETAINED));
+    seen.extend(rig.update(CAROL, "bob", ""));
+    seen.extend(rig.join_with(CAROL, "witch", ""));
+    seen.extend(rig.join_with(BOB, "bob", RETAINED));
     seen.extend(rig.run(
         Some(request(BOB, None, RequestKind::Iq)),
         CommandKind::Info {
@@ -641,7 +658,7 @@ fn rendered_stanzas_never_carry_a_real_jid_to_a_participant() {
         .iter()
         .filter(|out| participants.contains(&out.to.as_str()))
         .collect();
-    assert!(to_participants.len() >= 8, "{}", to_participants.len());
+    assert!(to_participants.len() >= 20, "{}", to_participants.len());
     for out in to_participants {
         assert!(!out.xml.contains("jid="), "{}", out.xml);
         let others = [ALICE, ALICE_PHONE, BOB, CAROL]
@@ -702,6 +719,17 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
         Event::Resynced {
             joiner: occupant_of(&carol, 2),
             members: Arc::new(vec![bob.clone(), carol.clone()]),
+            update: Some(targets(&[(BOB, 1), (CAROL, 2)])),
+        },
+        Event::Updated {
+            occupant: occupant_of(&carol, 2),
+            targets: targets(&[(BOB, 1), (CAROL, 2)]),
+        },
+        Event::Renamed {
+            old: "witch".into(),
+            occupant: occupant_of(&carol, 2),
+            targets: targets(&[(BOB, 1), (CAROL, 2)]),
+            welcome: Some(Arc::new(vec![bob.clone(), carol.clone()])),
         },
         Event::Joined {
             joiner: occupant_of(&carol, 2),
@@ -729,6 +757,335 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             assert!(!out.xml.contains("jid="), "{}", out.xml);
         }
     }
+}
+
+#[test]
+fn availability_change_replaces_the_kept_presence_and_reaches_every_occupant() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    rig.join(CAROL, "carol");
+
+    let out = rig.update(BOB, "bob", RETAINED);
+    let bob = occupant("bob");
+    let expected = [
+        (
+            ALICE,
+            away(&bob, ALICE, &item("none", "participant", Some(BOB)), ""),
+        ),
+        (
+            BOB,
+            away(
+                &bob,
+                BOB,
+                &item("none", "participant", None),
+                "<status code=\"110\"/>",
+            ),
+        ),
+        (
+            CAROL,
+            away(&bob, CAROL, &item("none", "participant", None), ""),
+        ),
+    ];
+    let sent: Vec<(&str, &str)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.xml.as_str()))
+        .collect();
+    let expected: Vec<(&str, &str)> = expected
+        .iter()
+        .map(|(to, xml)| (*to, xml.as_str()))
+        .collect();
+    assert_eq!(sent, expected);
+
+    let joined = rig.join(ALICE_PHONE, "phone");
+    assert_eq!(
+        to(&joined, ALICE_PHONE)[1],
+        away(
+            &bob,
+            ALICE_PHONE,
+            &item("none", "participant", Some(BOB)),
+            ""
+        ),
+        "a later joiner sees the kept presence"
+    );
+}
+
+#[test]
+fn nick_change_sends_303_with_the_new_nick_then_the_new_presence_to_every_occupant() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    rig.join(CAROL, "carol");
+
+    let out = rig.update(BOB, "oldhag", "");
+    let (bob, oldhag) = (occupant("bob"), occupant("oldhag"));
+    let gone = |to: &str, jid: Option<&str>, extra: &str| {
+        presence(
+            &bob,
+            to,
+            " type=\"unavailable\"",
+            &renamed_item("none", "participant", jid, "oldhag"),
+            &format!("<status code=\"303\"/>{extra}"),
+        )
+    };
+    let back = |to: &str, jid: Option<&str>, extra: &str| {
+        presence(&oldhag, to, "", &item("none", "participant", jid), extra)
+    };
+    let self_code = "<status code=\"110\"/>";
+    let sent: Vec<String> = out.iter().map(|out| out.xml.clone()).collect();
+    assert_eq!(
+        sent,
+        [
+            gone(ALICE, Some(BOB), ""),
+            gone(BOB, None, self_code),
+            gone(CAROL, None, ""),
+            back(ALICE, Some(BOB), ""),
+            back(BOB, None, self_code),
+            back(CAROL, None, ""),
+        ]
+    );
+
+    let out = rig.update(ALICE, "crone", "");
+    assert_eq!(
+        to(&out, BOB),
+        [
+            presence(
+                &occupant("alice"),
+                BOB,
+                " type=\"unavailable\"",
+                &renamed_item("owner", "moderator", None, "crone"),
+                "<status code=\"303\"/>",
+            ),
+            presence(
+                &occupant("crone"),
+                BOB,
+                "",
+                &item("owner", "moderator", None),
+                ""
+            ),
+        ],
+        "the 303 presence keeps the role and affiliation"
+    );
+}
+
+#[test]
+fn nick_change_to_a_taken_nick_is_a_conflict_and_changes_nothing() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join_with(BOB, "bob", RETAINED);
+
+    let out = rig.update(BOB, "alice", "");
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(
+        (out[0].to.as_str(), out[0].from.as_str()),
+        (BOB, &*occupant("alice"))
+    );
+    assert!(
+        out[0]
+            .xml
+            .contains(" id=\"id1\" type=\"error\"><error type=\"cancel\"><conflict "),
+        "{}",
+        out[0].xml
+    );
+
+    let joined = rig.join(CAROL, "carol");
+    assert_eq!(
+        to(&joined, CAROL)[1],
+        away(
+            &occupant("bob"),
+            CAROL,
+            &item("none", "participant", None),
+            ""
+        ),
+        "the old nick and presence are kept"
+    );
+}
+
+#[test]
+fn join_under_another_nick_changes_the_nick_then_resynchronizes() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+
+    let out = rig.join_with(BOB, "oldhag", "");
+    let (bob, oldhag) = (occupant("bob"), occupant("oldhag"));
+    let self_code = "<status code=\"110\"/>";
+    let sent: Vec<(&str, String)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.xml.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (
+                ALICE,
+                presence(
+                    &bob,
+                    ALICE,
+                    " type=\"unavailable\"",
+                    &renamed_item("none", "participant", Some(BOB), "oldhag"),
+                    "<status code=\"303\"/>",
+                )
+            ),
+            (
+                BOB,
+                presence(
+                    &bob,
+                    BOB,
+                    " type=\"unavailable\"",
+                    &renamed_item("none", "participant", None, "oldhag"),
+                    &format!("<status code=\"303\"/>{self_code}"),
+                )
+            ),
+            (
+                ALICE,
+                presence(
+                    &oldhag,
+                    ALICE,
+                    "",
+                    &item("none", "participant", Some(BOB)),
+                    ""
+                )
+            ),
+            (
+                BOB,
+                presence(
+                    &oldhag,
+                    BOB,
+                    "",
+                    &item("none", "participant", None),
+                    self_code
+                )
+            ),
+            (
+                BOB,
+                presence(
+                    &occupant("alice"),
+                    BOB,
+                    "",
+                    &item("owner", "moderator", None),
+                    ""
+                )
+            ),
+            (
+                BOB,
+                presence(
+                    &oldhag,
+                    BOB,
+                    "",
+                    &item("none", "participant", None),
+                    self_code
+                )
+            ),
+            (BOB, subject(BOB)),
+        ]
+    );
+    assert!(
+        out[4..].iter().all(|out| out.declared),
+        "the welcome follows the exchange"
+    );
+}
+
+#[test]
+fn resync_with_a_different_presence_updates_the_others() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    rig.join(CAROL, "carol");
+
+    let out = rig.join_with(BOB, "bob", RETAINED);
+    let bob = occupant("bob");
+    let sent: Vec<(&str, String)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.xml.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (
+                BOB,
+                presence(
+                    &occupant("alice"),
+                    BOB,
+                    "",
+                    &item("owner", "moderator", None),
+                    ""
+                )
+            ),
+            (
+                BOB,
+                presence(
+                    &occupant("carol"),
+                    BOB,
+                    "",
+                    &item("none", "participant", None),
+                    ""
+                )
+            ),
+            (
+                BOB,
+                away(
+                    &bob,
+                    BOB,
+                    &item("none", "participant", None),
+                    "<status code=\"110\"/>"
+                )
+            ),
+            (BOB, subject(BOB)),
+            (
+                ALICE,
+                away(&bob, ALICE, &item("none", "participant", Some(BOB)), "")
+            ),
+            (
+                CAROL,
+                away(&bob, CAROL, &item("none", "participant", None), "")
+            ),
+        ]
+    );
+}
+
+#[test]
+fn resync_with_the_same_presence_tells_nobody() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join_with(BOB, "bob", RETAINED);
+    rig.join(CAROL, "carol");
+
+    let out = rig.join_with(BOB, "bob", RETAINED);
+    assert!(out.iter().all(|out| out.to == BOB), "{out:?}");
+    assert_eq!(
+        to(&out, BOB),
+        [
+            presence(
+                &occupant("alice"),
+                BOB,
+                "",
+                &item("owner", "moderator", None),
+                ""
+            ),
+            presence(
+                &occupant("carol"),
+                BOB,
+                "",
+                &item("none", "participant", None),
+                ""
+            ),
+            away(
+                &occupant("bob"),
+                BOB,
+                &item("none", "participant", None),
+                "<status code=\"110\"/>"
+            ),
+            subject(BOB),
+        ],
+        "the joiner gets the same stanzas as a join"
+    );
 }
 
 #[test]

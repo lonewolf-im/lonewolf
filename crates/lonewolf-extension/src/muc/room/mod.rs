@@ -152,6 +152,9 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     Presence {
         real: Arc<str>,
         nick: Arc<str>,
+        presence: Arc<str>,
+        /// The addressed nick has a visible character, which a nick change needs.
+        visible: bool,
     },
     Leave {
         real: Arc<str>,
@@ -205,8 +208,13 @@ impl<A: ChunkAllocator> Command<A> {
                 nick,
                 presence,
                 ..
+            }
+            | CommandKind::Presence {
+                real,
+                nick,
+                presence,
+                ..
             } => real.len() + nick.len() + presence.len(),
-            CommandKind::Presence { real, nick } => real.len() + nick.len(),
             CommandKind::Leave { real, status } => real.len() + len(status.as_deref()),
             CommandKind::Groupchat { real, message } => real.len() + message.reserved_bytes(),
             CommandKind::Owner { real, .. }
@@ -255,6 +263,7 @@ pub(super) enum Reply {
     NotJoined,
     ItemNotFound,
     Conflict,
+    JidMalformed,
     NotAcceptable,
     Forbidden,
     BadRequest,
@@ -279,6 +288,8 @@ pub(super) enum Change {
     None,
     Created,
     Joined,
+    Updated,
+    Renamed,
     Left,
     Removed,
     Unlocked,
@@ -303,10 +314,26 @@ pub(super) enum Event<A: ChunkAllocator> {
         members: Arc<Vec<Member>>,
         targets: Targets,
     },
-    /// To the joiner only. `members` still contains the joiner's row, which is skipped.
+    /// To the joiner: the room state as `Joined` sends it. `members` still contains the joiner's row, which is skipped.
+    /// Then, when `update` is set, the joiner's changed presence to each of those targets but the joiner.
     Resynced {
         joiner: Occupant,
         members: Arc<Vec<Member>>,
+        update: Option<Targets>,
+    },
+    /// To each of `targets`, the occupant included: the occupant's current presence.
+    Updated {
+        occupant: Occupant,
+        targets: Targets,
+    },
+    /// To each of `targets`, the renamed occupant included: the unavailable presence of nick `old`,
+    /// then the available presence of the new nick. Neither ends the visit.
+    /// `welcome` is set for a join under another nick: the renamed occupant then gets the room state as `Joined` sends it.
+    Renamed {
+        old: Arc<str>,
+        occupant: Occupant,
+        targets: Targets,
+        welcome: Option<Arc<Vec<Member>>>,
     },
     /// To the leaver when `notify_leaver`, and to each of `targets`, which no longer holds the leaver.
     /// `destroyed` is set when this leave emptied a locked room, which the leaver is told with the destroy form.
@@ -474,7 +501,12 @@ impl Room {
                     presence,
                     remote,
                 } => self.join(ctx, real, nick, presence, remote),
-                CommandKind::Presence { real, nick } => self.presence(ctx, &real, &nick),
+                CommandKind::Presence {
+                    real,
+                    nick,
+                    presence,
+                    visible,
+                } => self.presence(ctx, &real, nick, presence, visible),
                 CommandKind::Leave { real, status } => self.leave(ctx, &real, status),
                 CommandKind::Owner { real, request } => self.owner(ctx, &real, request),
                 CommandKind::Groupchat { real, message } => {
@@ -511,9 +543,9 @@ impl Room {
         }
         if let Some(visit) = self.visits.get(&*real) {
             return if visit.nick == nick {
-                self.resync(ctx, &real)
+                self.resync(ctx, &real, presence)
             } else {
-                ctx.answer(Reply::NotAcceptable)
+                self.rename(ctx, &real, nick, presence, true)
             };
         }
         if self.nicks.contains_key(&*nick) {
@@ -562,20 +594,94 @@ impl Room {
         )
     }
 
-    fn resync<A: ChunkAllocator>(&mut self, ctx: Ctx<'_>, real: &str) -> Outcome<A> {
-        let Some(visit) = self.visits.get(real) else {
+    fn resync<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        presence: Arc<str>,
+    ) -> Outcome<A> {
+        let Some(kept) = self.occupant(real) else {
             return ctx.quiet();
         };
+        let (change, joiner, update) = if kept.member.presence == presence {
+            (Change::None, kept, None)
+        } else {
+            let Some(joiner) = self.replace_presence(real, presence) else {
+                return ctx.quiet();
+            };
+            (Change::Updated, joiner, Some(Arc::clone(&self.targets)))
+        };
+        let members = Arc::clone(&self.members);
+        ctx.told(
+            change,
+            Event::Resynced {
+                joiner,
+                members,
+                update,
+            },
+        )
+    }
+
+    fn occupant(&self, real: &str) -> Option<Occupant> {
+        let visit = self.visits.get(real)?.number;
+        let member = self.members.iter().find(|member| &*member.real == real)?;
+        Some(Occupant {
+            member: member.clone(),
+            visit,
+        })
+    }
+
+    fn replace_presence(&mut self, real: &str, presence: Arc<str>) -> Option<Occupant> {
+        let visit = self.visits.get(real)?.number;
+        let member = Arc::make_mut(&mut self.members)
+            .iter_mut()
+            .find(|member| &*member.real == real)?;
+        member.presence = presence;
+        Some(Occupant {
+            member: member.clone(),
+            visit,
+        })
+    }
+
+    /// Moves a visit to another nick in one step. The visit keeps its number, role, affiliation and visitor hold.
+    fn rename<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        nick: Arc<str>,
+        presence: Arc<str>,
+        welcome: bool,
+    ) -> Outcome<A> {
+        if self.nicks.contains_key(&*nick) {
+            return ctx.answer(Reply::Conflict);
+        }
+        let Some(position) = self.members.iter().position(|member| &*member.real == real) else {
+            return ctx.quiet();
+        };
+        let Some(visit) = self.visits.get_mut(real) else {
+            return ctx.quiet();
+        };
+        let old = std::mem::replace(&mut visit.nick, Arc::clone(&nick));
         let number = visit.number;
-        let Some(member) = self.members.iter().find(|member| &*member.real == real) else {
-            return ctx.quiet();
-        };
-        let joiner = Occupant {
+        let holder = self.nicks.remove(&*old).unwrap_or_else(|| real.into());
+        self.nicks.insert(Arc::clone(&nick), holder);
+        let member = &mut Arc::make_mut(&mut self.members)[position];
+        member.nick = nick;
+        member.presence = presence;
+        let occupant = Occupant {
             member: member.clone(),
             visit: number,
         };
-        let members = Arc::clone(&self.members);
-        ctx.told(Change::None, Event::Resynced { joiner, members })
+        let welcome = welcome.then(|| Arc::clone(&self.members));
+        ctx.told(
+            Change::Renamed,
+            Event::Renamed {
+                old,
+                occupant,
+                targets: Arc::clone(&self.targets),
+                welcome,
+            },
+        )
     }
 
     fn add_visit(
@@ -644,11 +750,25 @@ impl Room {
         self.affiliations.clear();
     }
 
-    fn presence<A: ChunkAllocator>(&self, ctx: Ctx<'_>, real: &str, nick: &str) -> Outcome<A> {
-        match self.visits.get(real) {
-            Some(visit) if &*visit.nick == nick => ctx.quiet(),
-            Some(_) => ctx.answer(Reply::NotAcceptable),
+    fn presence<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        nick: Arc<str>,
+        presence: Arc<str>,
+        visible: bool,
+    ) -> Outcome<A> {
+        match self.visits.get(real).map(|visit| visit.nick == nick) {
             None => ctx.answer(Reply::NotJoined),
+            Some(true) => match self.replace_presence(real, presence) {
+                Some(occupant) => {
+                    let targets = Arc::clone(&self.targets);
+                    ctx.told(Change::Updated, Event::Updated { occupant, targets })
+                }
+                None => ctx.quiet(),
+            },
+            Some(false) if !visible => ctx.answer(Reply::JidMalformed),
+            Some(false) => self.rename(ctx, real, nick, presence, false),
         }
     }
 

@@ -12,6 +12,8 @@ use crate::delivery::HandlerError;
 use crate::service::Sent;
 
 const MUC: &str = "http://jabber.org/protocol/muc";
+const USER: &str = "http://jabber.org/protocol/muc#user";
+const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
 pub(super) const OWNER: &str = "http://jabber.org/protocol/muc#owner";
 const INFO: &str = "http://jabber.org/protocol/disco#info";
 pub(super) const CLIENT: &str = "jabber:client";
@@ -205,19 +207,221 @@ fn full_room_is_service_unavailable_wait() {
 }
 
 #[test]
-fn nick_change_is_not_acceptable_cancel() {
+fn availability_change_drops_client_muc_user_data() {
     let h = harness();
-    open_room(&h);
-    let result = h.send(join(ALICE, "room@conference.localhost/oldhag"));
-    assert_refused(&h, result, ALICE, ("cancel", "not-acceptable"));
-    let result = h.send(presence(
-        ALICE,
-        "room@conference.localhost/oldhag",
+    room_with_bob(&h);
+    let forged = el("x", USER)
+        .child(
+            el("item", USER)
+                .attr("affiliation", "owner")
+                .attr("role", "moderator")
+                .attr("jid", "mallory@localhost/forged"),
+        )
+        .child(el("status", USER).attr("code", "201"));
+    let update = presence(
+        BOB,
+        THIRDWITCH,
         "p1",
         PresenceType::Available,
-        &[el("show", CLIENT).text("xa")],
-    ));
-    assert_refused(&h, result, ALICE, ("cancel", "not-acceptable"));
+        &[el("show", CLIENT).text("xa"), forged],
+    );
+    h.send(update).unwrap();
+
+    let delivered = h.delivered();
+    let recipients: Vec<&str> = delivered.iter().map(|out| out.to.as_str()).collect();
+    assert_eq!(recipients, [ALICE, BOB]);
+    for out in &delivered {
+        assert!(out.xml.contains(">xa</show>"), "{}", out.xml);
+        assert_eq!(out.xml.matches(USER).count(), 1, "{}", out.xml);
+        assert!(!out.xml.contains("mallory"), "{}", out.xml);
+        assert!(!out.xml.contains("code=\"201\""), "{}", out.xml);
+    }
+}
+
+#[test]
+fn availability_change_over_the_retained_bound_is_not_acceptable_and_keeps_the_old_presence() {
+    let h = harness();
+    open_room(&h);
+    let chatty = presence(
+        BOB,
+        THIRDWITCH,
+        "join1",
+        PresenceType::Available,
+        &[el("show", CLIENT).text("chat"), el("x", MUC)],
+    );
+    h.send(chatty).unwrap();
+    h.delivered();
+
+    let status = el("status", CLIENT).text(&"a".repeat(4_096));
+    let oversized = presence(BOB, THIRDWITCH, "p1", PresenceType::Available, &[status]);
+    let result = h.send(oversized);
+    assert_refused(&h, result, BOB, ("modify", "not-acceptable"));
+    assert!(h.delivered().is_empty(), "nobody is told");
+
+    h.send(join(CAROL, SECONDWITCH)).unwrap();
+    let kept: Vec<Out> = h
+        .delivered()
+        .into_iter()
+        .filter(|out| out.to == CAROL && out.from == THIRDWITCH)
+        .collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].xml.contains(">chat</show>"), "{}", kept[0].xml);
+}
+
+#[test]
+fn nick_change_to_an_invisible_nick_is_jid_malformed() {
+    let h = harness();
+    room_with_bob(&h);
+    let invisible = "room@conference.localhost/ ";
+
+    h.send(presence(BOB, invisible, "p1", PresenceType::Available, &[]))
+        .unwrap();
+    let delivered = h.delivered();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(
+        (delivered[0].to.as_str(), delivered[0].from.as_str()),
+        (BOB, invisible)
+    );
+    assert_eq!(
+        error_of(&delivered[0].xml),
+        ("modify".to_owned(), "jid-malformed".to_owned())
+    );
+
+    let result = h.send(join(BOB, invisible));
+    assert_refused(&h, result, BOB, ("modify", "jid-malformed"));
+    h.send(groupchat(BOB, ROOM)).unwrap();
+    let froms: Vec<String> = h.delivered().into_iter().map(|out| out.from).collect();
+    assert_eq!(froms, [THIRDWITCH, THIRDWITCH], "the old nick is kept");
+}
+
+#[test]
+fn nick_change_keeps_role_affiliation_visit_and_charges() {
+    let h = harness();
+    room_with_bob(&h);
+    let issued = h.visits_issued();
+    let held = (
+        h.visits_held("alice@localhost", "localhost"),
+        h.visits_held("bob@localhost", "localhost"),
+    );
+    let queued = (h.queued_bytes(ROOM), h.service_queued_bytes());
+
+    for (real, nick) in [(BOB, "oldhag"), (ALICE, "crone")] {
+        let to = format!("{ROOM}/{nick}");
+        h.send(presence(real, &to, "p1", PresenceType::Available, &[]))
+            .unwrap();
+    }
+    let departures: Vec<String> = h
+        .delivered()
+        .into_iter()
+        .filter(|out| out.to == CAROL || out.xml.contains("code=\"303\""))
+        .map(|out| out.xml)
+        .collect();
+    assert_eq!(departures.len(), 4, "{departures:?}");
+    let roles = [
+        "role=\"participant\"",
+        "role=\"participant\"",
+        "role=\"moderator\"",
+        "role=\"moderator\"",
+    ];
+    for (xml, role) in departures.iter().zip(roles) {
+        assert!(
+            xml.contains(role) && !xml.contains("role=\"none\""),
+            "{xml}"
+        );
+    }
+    assert!(departures[2].contains("affiliation=\"owner\""));
+
+    assert_eq!(h.visits_issued(), issued, "no visit number was issued");
+    assert_eq!(
+        (
+            h.visits_held("alice@localhost", "localhost"),
+            h.visits_held("bob@localhost", "localhost"),
+        ),
+        held
+    );
+    assert_eq!((h.queued_bytes(ROOM), h.service_queued_bytes()), queued);
+}
+
+#[test]
+fn presence_without_muc_from_a_stranger_is_still_a_kick() {
+    let h = harness();
+    room_with_bob(&h);
+    for occupant in [SECONDWITCH, THIRDWITCH] {
+        let stranger = presence(
+            CAROL,
+            occupant,
+            "p1",
+            PresenceType::Available,
+            &[el("show", CLIENT).text("away")],
+        );
+        h.send(stranger).unwrap();
+        let delivered = h.delivered();
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        let kick = &delivered[0];
+        assert_eq!((kick.to.as_str(), kick.from.as_str()), (CAROL, occupant));
+        assert!(kick.xml.contains("type=\"unavailable\""), "{}", kick.xml);
+        for code in ["110", "307", "333"] {
+            assert!(
+                kick.xml.contains(&format!("code=\"{code}\"")),
+                "{}",
+                kick.xml
+            );
+        }
+    }
+
+    h.send(presence(
+        CAROL,
+        SECONDWITCH,
+        "p2",
+        PresenceType::Unavailable,
+        &[],
+    ))
+    .unwrap();
+    assert!(h.delivered().is_empty());
+    assert!(h.routed().is_empty());
+}
+
+#[test]
+fn presence_of_other_types_is_neither_join_nor_leave() {
+    let h = harness();
+    room_with_bob(&h);
+    let kinds = [
+        PresenceType::Probe,
+        PresenceType::Subscribe,
+        PresenceType::Error,
+    ];
+    for kind in kinds {
+        for (from, to) in [(BOB, THIRDWITCH), (BOB, FIRSTWITCH), (CAROL, SECONDWITCH)] {
+            for muc in [false, true] {
+                let mut children = Vec::new();
+                if muc {
+                    children.push(el("x", MUC));
+                }
+                if kind == PresenceType::Error {
+                    let condition = el("item-not-found", STANZAS);
+                    children.push(el("error", CLIENT).attr("type", "cancel").child(condition));
+                }
+                h.send(presence(from, to, "p1", kind, &children)).unwrap();
+            }
+        }
+    }
+    assert!(h.routed().is_empty());
+    assert!(h.delivered().is_empty());
+
+    h.send(groupchat(BOB, ROOM)).unwrap();
+    let reflected: Vec<(String, String)> = h
+        .delivered()
+        .into_iter()
+        .map(|out| (out.to, out.from))
+        .collect();
+    assert_eq!(
+        reflected,
+        [
+            (ALICE.to_owned(), THIRDWITCH.to_owned()),
+            (BOB.to_owned(), THIRDWITCH.to_owned())
+        ],
+        "only the two occupants are in the room, under their nicks"
+    );
 }
 
 #[test]

@@ -413,13 +413,13 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             real: Arc::clone(&real),
             lang: None,
         };
+        if has_muc && !presence::is_visible(&nick) {
+            return Err(StanzaErrorCondition::JidMalformed);
+        }
+        let mut build = outbound.arena().map_err(internal)?;
+        let mut scratch = outbound.arena().map_err(internal)?;
+        let retained = presence::retain(view, &mut build, &mut scratch).await?;
         let kind = if has_muc {
-            if !presence::is_visible(&nick) {
-                return Err(StanzaErrorCondition::JidMalformed);
-            }
-            let mut build = outbound.arena().map_err(internal)?;
-            let mut scratch = outbound.arena().map_err(internal)?;
-            let retained = presence::retain(view, &mut build, &mut scratch).await?;
             let remote = !outbound.is_local_host(domain_of(&real));
             CommandKind::Join {
                 real,
@@ -428,7 +428,13 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 remote,
             }
         } else {
-            CommandKind::Presence { real, nick }
+            let visible = presence::is_visible(&nick);
+            CommandKind::Presence {
+                real,
+                nick,
+                presence: retained,
+                visible,
+            }
         };
         self.enqueue(room, request, kind).await
     }

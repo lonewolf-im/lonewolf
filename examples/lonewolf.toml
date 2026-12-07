@@ -99,6 +99,9 @@
 # max_occupants_per_room = 256
 # Limit the size of one room message in bytes. The room refuses larger messages. Use a value from 1_024 to 65_536.
 # max_message_bytes = 8_192
+# Limit how many recent messages each room keeps to send to people who join. Use a value from 0 to 100; 0 keeps none.
+# Rooms keep these messages only in memory, so a restart clears them.
+# max_history_messages = 20
 
 # Choose certificate files or automatic certificates for each host except localhost.
 # Localhost uses a new self-signed certificate on each start if you omit its TLS section.

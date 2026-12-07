@@ -4,8 +4,9 @@ use crate::support::{C2sSuite, Client, TestResult};
 
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH, THIRDWITCH,
-    assert_departure, depart, enter_as_participant, expect_refusal, groupchat, item, presence,
-    renamed_item, room_with_bob, stanza_error, statuses, subject, unavailable, user,
+    assert_departure, depart, enter_as_participant, enter_with_history, expect_refusal, groupchat,
+    item, presence, renamed_item, room_with_bob, stanza_error, statuses, subject, unavailable,
+    user,
 };
 
 const OLDHAG: &str = "room@conference.localhost/oldhag";
@@ -168,7 +169,7 @@ fn nickname_change_to_a_taken_nickname_is_a_conflict() -> TestResult {
     alice.expect_xml(&groupchat(THIRDWITCH, ALICE, "after-conflict"))?;
 
     let mut carol = user(&suite, "carol", "tablet")?;
-    enter_as_participant(
+    enter_with_history(
         &mut carol,
         CAROL,
         SECONDWITCH,
@@ -176,6 +177,7 @@ fn nickname_change_to_a_taken_nickname_is_a_conflict() -> TestResult {
             presence(FIRSTWITCH, CAROL, &item("owner", "moderator", None), &[]),
             presence(THIRDWITCH, CAROL, &item("none", "participant", None), &[]),
         ],
+        &[groupchat(THIRDWITCH, CAROL, "after-conflict")],
     )?;
     alice.expect_xml(&presence(
         SECONDWITCH,

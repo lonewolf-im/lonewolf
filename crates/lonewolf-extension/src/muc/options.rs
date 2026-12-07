@@ -12,6 +12,8 @@ pub(super) const DEFAULT_MAX_OCCUPANTS_PER_ROOM: NonZeroUsize = NonZeroUsize::ne
 pub(super) const DEFAULT_MAX_MESSAGE_BYTES: usize = 8_192;
 pub(super) const MIN_MESSAGE_BYTES: usize = 1_024;
 pub(super) const MAX_MESSAGE_BYTES: usize = 65_536;
+pub(super) const DEFAULT_MAX_HISTORY_MESSAGES: usize = 20;
+pub(super) const MAX_HISTORY_MESSAGES: usize = 100;
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -20,6 +22,7 @@ pub(super) struct MucOptions {
     pub(super) max_rooms: NonZeroUsize,
     pub(super) max_occupants_per_room: NonZeroUsize,
     pub(super) max_message_bytes: usize,
+    pub(super) max_history_messages: usize,
 }
 
 impl Default for MucOptions {
@@ -29,6 +32,7 @@ impl Default for MucOptions {
             max_rooms: DEFAULT_MAX_ROOMS,
             max_occupants_per_room: DEFAULT_MAX_OCCUPANTS_PER_ROOM,
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
+            max_history_messages: DEFAULT_MAX_HISTORY_MESSAGES,
         }
     }
 }
@@ -42,6 +46,15 @@ impl MucOptions {
                     "max_message_bytes must be between {MIN_MESSAGE_BYTES} and {MAX_MESSAGE_BYTES}"
                 )
             })
+    }
+
+    pub(super) fn history_messages_limit(&self) -> Result<usize, String> {
+        if self.max_history_messages > MAX_HISTORY_MESSAGES {
+            return Err(format!(
+                "max_history_messages must be between 0 and {MAX_HISTORY_MESSAGES}"
+            ));
+        }
+        Ok(self.max_history_messages)
     }
 
     /// Returns the configured domain, or `conference.<host>` when none is configured.

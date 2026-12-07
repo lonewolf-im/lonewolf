@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,10 +15,10 @@ use lonewolf_xmpp::stanza::{
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
-use super::message::SUBJECT_CEILING;
+use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, Skip, room_claims};
 use super::room::{
-    Affiliation, Event, Member, NO_VISIT, Occupant, Outgoing, Output, Payload, Render, Reply,
-    Request, RequestKind, Role, Source, Subject, Target, Targets,
+    Affiliation, Event, HistoryEntry, Member, NO_VISIT, Occupant, Outgoing, Output, Payload,
+    Render, Reply, Request, RequestKind, Role, Source, Subject, Target, Targets,
 };
 use super::{NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, presence, retained};
 use crate::delivery::DeliveryError;
@@ -25,9 +26,11 @@ use crate::discovery::QueryKind;
 use crate::service::ServiceSender;
 
 const CLIENT: StanzaNamespace = StanzaNamespace::Client;
-const DELAY_NAMESPACE: &str = "urn:xmpp:delay";
 /// The length of an XEP-0082 UTC date and time with whole seconds: `YYYY-MM-DDThh:mm:ssZ`.
 const STAMP_BYTES: usize = 20;
+/// Stands in for the stamp of a history stanza that is only counted, which is formatted later but has the same length.
+const COUNTED_STAMP: &str = "1970-01-01T00:00:00Z";
+const _: () = assert!(COUNTED_STAMP.len() == STAMP_BYTES);
 
 type Retained = Result<Option<Parsed<Element, GlobalChunkAllocator>>, DeliveryError>;
 
@@ -287,6 +290,39 @@ fn stamp(time: SystemTime, into: &mut [u8; STAMP_BYTES]) -> Result<&str, Deliver
     std::str::from_utf8(&into[..written]).map_err(|_| DeliveryError)
 }
 
+/// A groupchat from `from` with the children of a retained `root` and its language, then one `<delay/>` from `room`.
+fn stamped_copy<A: ChunkAllocator>(
+    room: &str,
+    from: Jid,
+    to: Option<Jid>,
+    id: Option<&str>,
+    root: &ElementRef<'_, Arena<GlobalChunkAllocator>>,
+    stamp: &str,
+    arena: &mut Arena<A>,
+) -> Result<Stanza, DeliveryError> {
+    let mut children = Vec::new();
+    for node in root.children()? {
+        if let NodeRef::Element(child) = node? {
+            children.push(child.clone_in(arena)?);
+        }
+    }
+    let delay = Element::builder_in("delay", DELAY_NAMESPACE, arena)?
+        .attribute("from", "", room)?
+        .attribute("stamp", "", stamp)?
+        .build()?;
+    children.push(delay);
+    let mut builder =
+        Stanza::builder_in(StanzaType::Message(MessageType::Groupchat), CLIENT, arena)
+            .from(Some(from))?
+            .to(to)?
+            .id(id)?
+            .lang(retained_lang(Some(root)))?;
+    for child in children {
+        builder = builder.child(child)?;
+    }
+    Ok(builder.build()?)
+}
+
 /// The stored subject from the occupant JID that set it, with one `<delay/>` from the room at the time of the change.
 fn stored_subject<A: ChunkAllocator>(
     env: &Env,
@@ -296,120 +332,52 @@ fn stored_subject<A: ChunkAllocator>(
 ) -> Result<Stanza, DeliveryError> {
     let parsed = retained::parse(&subject.xml, SUBJECT_CEILING)?.ok_or(DeliveryError)?;
     let root = parsed.value().resolve(parsed.arena())?;
-    let mut children = Vec::with_capacity(2);
-    for node in root.children()? {
-        if let NodeRef::Element(child) = node? {
-            children.push(child.clone_in(arena)?);
-        }
-    }
     let mut stamped = [0; STAMP_BYTES];
-    let delay = Element::builder_in("delay", DELAY_NAMESPACE, arena)?
-        .attribute("from", "", &env.room)?
-        .attribute("stamp", "", stamp(subject.stamp, &mut stamped)?)?
-        .build()?;
-    children.push(delay);
+    let stamp = stamp(subject.stamp, &mut stamped)?;
     let from = env.occupant(&subject.nick, arena)?;
-    let mut builder =
-        Stanza::builder_in(StanzaType::Message(MessageType::Groupchat), CLIENT, arena)
-            .from(Some(from))?
-            .to(Some(to))?
-            .lang(retained_lang(Some(&root)))?;
-    for child in children {
-        builder = builder.child(child)?;
-    }
-    Ok(builder.build()?)
+    stamped_copy(&env.room, from, Some(to), None, &root, stamp, arena)
 }
 
-/// Top-level children that claim the room or its service vouched for a message, with the attribute that names the claimant.
-const CLAIMS: [(&str, &str, &str); 3] = [
-    ("delay", "urn:xmpp:delay", "from"),
-    ("x", "jabber:x:delay", "from"),
-    ("stanza-id", "urn:xmpp:sid:0", "by"),
-];
-
-/// Compares after normalization, because clients normalize an address back to the room whatever its spelling.
-/// A claim that is not an address carries nothing legitimate, so it counts as naming the room.
-fn names_room<A: ChunkAllocator>(
-    value: &str,
+/// One history message: the kept children of `xml` from `from`, with one `<delay/>` from `room`.
+fn history_message<A: ChunkAllocator>(
     room: &str,
-    scratch: &mut Arena<A>,
-) -> Result<bool, DeliveryError> {
-    let jid = match Jid::parse_in(value, scratch) {
-        Ok(jid) => jid,
-        Err(JidError::AllocationFailed(_) | JidError::AccessFailed(_)) => {
-            return Err(DeliveryError);
-        }
-        Err(_) => return Ok(true),
-    };
-    let jid = jid.resolve(scratch)?;
-    let (local, domain) = room
-        .split_once('@')
-        .map_or((None, room), |(local, domain)| (Some(local), domain));
-    Ok(jid.domainpart() == domain && (jid.localpart().is_none() || jid.localpart() == local))
+    from: Jid,
+    to: Option<Jid>,
+    id: Option<&str>,
+    xml: &str,
+    stamp: &str,
+    arena: &mut Arena<A>,
+) -> Result<Stanza, DeliveryError> {
+    let parsed = retained::parse(xml, HISTORY_CEILING)?.ok_or(DeliveryError)?;
+    let root = parsed.value().resolve(parsed.arena())?;
+    stamped_copy(room, from, to, id, &root, stamp, arena)
 }
 
-/// The positions of the top-level children that a reflected message must not carry:
-/// `muc#user` content and claims that the room or its service stamped the message.
-fn room_claims<A: ChunkAllocator>(
-    message: &RoutedStanza<A>,
+struct CharCount(usize);
+
+impl fmt::Write for CharCount {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        self.0 += value.chars().count();
+        Ok(())
+    }
+}
+
+/// The characters of the history message for `xml` as it is written from the bare `room` JID, without `to`.
+/// A history entry adds the sender's nick and each recipient's `to` to this count.
+pub(super) fn history_chars<A: ChunkAllocator>(
     room: &str,
-    sender: &dyn ServiceSender<A>,
-) -> Result<Vec<usize>, DeliveryError> {
-    let view = message.resolve()?;
-    let mut claims = Vec::new();
-    let mut scratch = None;
-    for (index, child) in view.children()?.enumerate() {
-        let child = child?;
-        if child.namespace() == USER_NAMESPACE {
-            claims.push(index);
-            continue;
-        }
-        let Some((_, _, attribute)) = CLAIMS
-            .iter()
-            .find(|(name, namespace, _)| child.name() == *name && child.namespace() == *namespace)
-        else {
-            continue;
-        };
-        let Some(value) = child
-            .attribute(attribute, "")?
-            .filter(|value| !value.is_empty())
-        else {
-            continue;
-        };
-        let scratch = match &mut scratch {
-            Some(scratch) => scratch,
-            None => scratch.insert(sender.arena()?),
-        };
-        if names_room(value, room, scratch)? {
-            claims.push(index);
-        }
-    }
-    Ok(claims)
-}
-
-/// Walks the ascending positions of the dropped children while the children are visited in order,
-/// so each child costs one comparison however many children a message carries.
-struct Skip<'a> {
-    claims: &'a [usize],
-    position: usize,
-}
-
-impl<'a> Skip<'a> {
-    fn new(claims: &'a [usize]) -> Self {
-        Self {
-            claims,
-            position: 0,
-        }
-    }
-
-    fn keeps_next(&mut self) -> bool {
-        let dropped = self.claims.first() == Some(&self.position);
-        if dropped {
-            self.claims = &self.claims[1..];
-        }
-        self.position += 1;
-        !dropped
-    }
+    id: Option<&str>,
+    xml: &str,
+    arena: &mut Arena<A>,
+) -> Result<usize, DeliveryError> {
+    let from = trusted(room, arena)?;
+    let stanza = history_message(room, from, None, id, xml, COUNTED_STAMP, arena)?;
+    let mut chars = CharCount(0);
+    stanza
+        .resolve(arena)?
+        .write_xml(&mut chars)
+        .map_err(|_| DeliveryError)?;
+    Ok(chars.0)
 }
 
 fn reflect<A: ChunkAllocator>(
@@ -603,17 +571,26 @@ impl<A: ChunkAllocator> Source<A> for ReplySource<A> {
 enum Stage {
     Others,
     OwnPresence,
+    History,
     Subject,
     Done,
 }
 
-/// The joiner's view of the room: every other member, itself and the subject.
+enum Part<'a> {
+    Other(&'a Member),
+    Own,
+    History(&'a HistoryEntry),
+    Subject,
+}
+
+/// The joiner's view of the room: every other member, itself, the history and the subject.
 struct Welcome<A: ChunkAllocator> {
     env: Env,
     sender: Arc<dyn ServiceSender<A>>,
     joiner: Occupant,
     created: bool,
     members: Arc<Vec<Member>>,
+    history: Vec<Arc<HistoryEntry>>,
     subject: Option<Arc<Subject>>,
     cursor: usize,
     stage: Stage,
@@ -637,12 +614,13 @@ impl<A: ChunkAllocator> Welcome<A> {
         available_presence(&self.env, &mut None, member, seen, codes, to, arena)
     }
 
-    fn emit(&self, other: Option<&Member>, own: bool) -> Result<Outgoing<A>, DeliveryError> {
+    fn emit(&self, part: Part<'_>) -> Result<Outgoing<A>, DeliveryError> {
         let mut arena = self.sender.arena()?;
-        let stanza = match other {
-            Some(member) => self.presence_of(member, false, &mut arena)?,
-            None if own => self.presence_of(&self.joiner.member, true, &mut arena)?,
-            None => self.subject(&mut arena)?,
+        let stanza = match part {
+            Part::Other(member) => self.presence_of(member, false, &mut arena)?,
+            Part::Own => self.presence_of(&self.joiner.member, true, &mut arena)?,
+            Part::History(entry) => self.history_of(entry, &mut arena)?,
+            Part::Subject => self.subject(&mut arena)?,
         };
         let joiner = &self.joiner;
         Ok(Env::outgoing(
@@ -651,6 +629,19 @@ impl<A: ChunkAllocator> Welcome<A> {
             &joiner.member.real,
             joiner.visit,
         ))
+    }
+
+    fn history_of(
+        &self,
+        entry: &HistoryEntry,
+        arena: &mut Arena<A>,
+    ) -> Result<Stanza, DeliveryError> {
+        let mut stamped = [0; STAMP_BYTES];
+        let stamp = stamp(entry.stamp, &mut stamped)?;
+        let from = self.env.occupant(&entry.nick, arena)?;
+        let to = trusted(&self.joiner.member.real, arena)?;
+        let id = entry.id.as_deref();
+        history_message(&self.env.room, from, Some(to), id, &entry.xml, stamp, arena)
     }
 
     fn subject(&self, arena: &mut Arena<A>) -> Result<Stanza, DeliveryError> {
@@ -667,30 +658,39 @@ impl<A: ChunkAllocator> Welcome<A> {
 
 impl<A: ChunkAllocator> Source<A> for Welcome<A> {
     fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        let members = Arc::clone(&self.members);
-        let other = loop {
+        loop {
+            let index = self.cursor;
             match self.stage {
-                Stage::Others => match members.get(self.cursor) {
-                    Some(member) => {
-                        self.cursor += 1;
-                        if member.real != self.joiner.member.real {
-                            break Some(member);
-                        }
+                Stage::Others => {
+                    let Some(member) = self.members.get(index) else {
+                        self.stage = Stage::OwnPresence;
+                        continue;
+                    };
+                    self.cursor += 1;
+                    if member.real != self.joiner.member.real {
+                        return Some(self.emit(Part::Other(&self.members[index])));
                     }
-                    None => self.stage = Stage::OwnPresence,
-                },
-                Stage::OwnPresence | Stage::Subject => break None,
+                }
+                Stage::OwnPresence => {
+                    self.stage = Stage::History;
+                    self.cursor = 0;
+                    return Some(self.emit(Part::Own));
+                }
+                Stage::History => {
+                    if index == self.history.len() {
+                        self.stage = Stage::Subject;
+                        continue;
+                    }
+                    self.cursor += 1;
+                    return Some(self.emit(Part::History(&self.history[index])));
+                }
+                Stage::Subject => {
+                    self.stage = Stage::Done;
+                    return Some(self.emit(Part::Subject));
+                }
                 Stage::Done => return None,
             }
-        };
-        let own = matches!(self.stage, Stage::OwnPresence);
-        let subject = matches!(self.stage, Stage::Subject);
-        if own {
-            self.stage = Stage::Subject;
-        } else if subject {
-            self.stage = Stage::Done;
         }
-        Some(self.emit(other, own))
     }
 
     fn single_recipient(&self) -> bool {
@@ -881,7 +881,8 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 let claims = self
                     .claims
                     .get_or_insert_with(|| {
-                        room_claims(&message.message, &self.env.room, self.sender.as_ref())
+                        let view = message.message.resolve()?;
+                        room_claims(&view, &self.env.room, || self.sender.arena())
                     })
                     .as_deref()
                     .map_err(|_| DeliveryError)?;
@@ -933,13 +934,14 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             visit,
             event,
         } = output;
-        let welcome = |joiner, created, members, subject| -> Box<dyn Source<A>> {
+        let welcome = |joiner, created, members, history, subject| -> Box<dyn Source<A>> {
             Box::new(Welcome {
                 env: env.clone(),
                 sender: Arc::clone(sender),
                 joiner,
                 created,
                 members,
+                history,
                 subject,
                 cursor: 0,
                 stage: Stage::Others,
@@ -952,10 +954,11 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 joiner,
                 created,
                 members,
+                history,
                 subject,
                 targets,
             }) => {
-                into.push(welcome(joiner.clone(), created, members, subject));
+                into.push(welcome(joiner.clone(), created, members, history, subject));
                 let cast = Cast::Presence {
                     occupant: joiner,
                     echo: false,
@@ -965,10 +968,11 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             Some(Event::Resynced {
                 joiner,
                 members,
+                history,
                 subject,
                 update,
             }) => {
-                into.push(welcome(joiner.clone(), false, members, subject));
+                into.push(welcome(joiner.clone(), false, members, history, subject));
                 update.map(|targets| {
                     let cast = Cast::Presence {
                         occupant: joiner,
@@ -989,10 +993,11 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 occupant,
                 targets,
                 welcome: members,
+                history,
                 subject,
             }) => {
-                renamed_welcome =
-                    members.map(|members| welcome(occupant.clone(), false, members, subject));
+                renamed_welcome = members
+                    .map(|members| welcome(occupant.clone(), false, members, history, subject));
                 Some((Cast::Renamed { old, occupant }, targets, false))
             }
             Some(Event::Departed {

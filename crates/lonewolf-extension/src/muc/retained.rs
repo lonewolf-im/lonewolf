@@ -25,7 +25,7 @@ pub(super) enum RetainError {
 
 fn copy_children<A: ChunkAllocator, R: ArenaRead>(
     view: &StanzaRef<'_, R>,
-    keep: impl Fn(&str, &str) -> bool,
+    mut keep: impl FnMut(&str, &str) -> bool,
     arena: &mut Arena<A>,
 ) -> Result<Vec<Element>, BuildError> {
     let mut children = Vec::new();
@@ -43,10 +43,10 @@ fn internal<E>(_: E) -> RetainError {
 }
 
 /// Encodes the top-level children that `keep` accepts by name and namespace, or an empty string when it accepts none.
-/// `keep` sees the children in the client namespace, whatever namespace the stanza arrived in.
+/// `keep` sees every child once, in order and in the client namespace, whatever namespace the stanza arrived in.
 pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     view: &StanzaRef<'_, R>,
-    keep: impl Fn(&str, &str) -> bool,
+    keep: impl FnMut(&str, &str) -> bool,
     limit: NonZeroUsize,
     build: &mut Arena<A>,
     scratch: &mut Arena<A>,

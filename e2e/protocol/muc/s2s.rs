@@ -11,8 +11,8 @@ use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{Client, PASSWORD, TestResult};
 
 use super::{
-    BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_USER, STANZAS, assert_refusal,
-    assert_service_info, expect_stored_subject, groupchat, item, presence, renamed_item, statuses,
+    BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_USER, STANZAS, assert_refusal,
+    assert_service_info, expect_delayed, groupchat, item, presence, renamed_item, statuses,
     stored_subject, subject, unavailable,
 };
 
@@ -672,7 +672,7 @@ fn remote_occupant_receives_the_subject_without_real_jids() -> TestResult {
         &[],
     ))?;
     bob_joins(&mut bob)?;
-    expect_stored_subject(
+    expect_delayed(
         &mut bob,
         room,
         &remote(stored_subject(firstwitch, BOB, subject_text)),
@@ -693,6 +693,183 @@ fn remote_occupant_receives_the_subject_without_real_jids() -> TestResult {
         &[],
     )))?;
     alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_joiner_receives_history_without_real_jids() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='create1'>{INSTANT}</iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='create1' from='{room}' to='{ALICE}'/>"
+    ))?;
+    carol.send(&format!(
+        "<presence to='{secondwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    carol.expect_xml(&presence(
+        firstwitch,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        secondwitch,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(room, CAROL))?;
+    alice.expect_xml(&presence(
+        secondwitch,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    alice.send(&format!(
+        "<message type='groupchat' to='{room}' id='from-owner'><body>{BODY}</body></message>"
+    ))?;
+    alice.expect_xml(&groupchat(firstwitch, ALICE, "from-owner"))?;
+    carol.expect_xml(&groupchat(firstwitch, CAROL, "from-owner"))?;
+    carol.send(&format!(
+        "<message type='groupchat' to='{room}' id='from-participant'><body>{BODY}</body></message>"
+    ))?;
+    carol.expect_xml(&groupchat(secondwitch, CAROL, "from-participant"))?;
+    alice.expect_xml(&groupchat(secondwitch, ALICE, "from-participant"))?;
+
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    let mut received = Vec::new();
+    for _ in 0..6 {
+        received.push(bob.receive()?);
+    }
+    for stanza in &received {
+        let xml = format!("{stanza:?}");
+        assert!(
+            !xml.contains("alice@a.test") && !xml.contains("carol@a.test"),
+            "{xml}"
+        );
+    }
+    let mut stanzas = received.into_iter();
+    let mut occupants = [
+        stanzas.next().ok_or("no owner presence")?,
+        stanzas.next().ok_or("no participant presence")?,
+    ];
+    occupants.sort_by(|left, right| left.attribute("from").cmp(&right.attribute("from")));
+    occupants[0].assert_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    occupants[1].assert_xml(&remote(presence(
+        secondwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    )))?;
+    stanzas
+        .next()
+        .ok_or("no own presence")?
+        .assert_xml(&remote(presence(
+            thirdwitch,
+            BOB,
+            &item("none", "participant", None),
+            &[110],
+        )))?;
+    for (from, id) in [
+        (firstwitch, "from-owner"),
+        (secondwitch, "from-participant"),
+    ] {
+        let mut history = stanzas.next().ok_or("no history message")?;
+        let delays = history
+            .children
+            .iter()
+            .filter(|child| child.namespace == DELAY && child.name == "delay")
+            .map(|delay| delay.attribute("from"))
+            .collect::<Vec<_>>();
+        assert_eq!(delays, [Some(room)], "{history:?}");
+        history
+            .children
+            .retain(|child| child.namespace != DELAY || child.name != "delay");
+        history.assert_xml(&remote(groupchat(from, BOB, id)))?;
+    }
+    stanzas
+        .next()
+        .ok_or("no subject")?
+        .assert_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        thirdwitch,
+        CAROL,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+
+    bob.send(&format!("<presence type='unavailable' to='{thirdwitch}'/>"))?;
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &item("none", "none", None),
+        &[110],
+    )))?;
+    alice.expect_xml(&unavailable(
+        thirdwitch,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+    carol.expect_xml(&unavailable(
+        thirdwitch,
+        CAROL,
+        &item("none", "none", None),
+        &[],
+    ))?;
+    carol.send(&format!(
+        "<presence type='unavailable' to='{secondwitch}'/>"
+    ))?;
+    carol.expect_xml(&unavailable(
+        secondwitch,
+        CAROL,
+        &item("none", "none", None),
+        &[110],
+    ))?;
+    alice.expect_xml(&unavailable(
+        secondwitch,
+        ALICE,
+        &item("none", "none", Some(CAROL)),
+        &[],
+    ))?;
+
+    alice.close()?;
+    carol.close()?;
     bob.close()?;
     pair.stop()?;
     Ok(())

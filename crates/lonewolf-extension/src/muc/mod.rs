@@ -36,8 +36,8 @@ use options::MucOptions;
 use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza};
 use retained::RetainError;
 use room::{
-    Command, CommandKind, InfoTarget, MAX_REQUEST_ID_BYTES, QueueBudgets, Refusal, Refused,
-    Registry, Render, Request, RequestKind, domain_of,
+    Command, CommandKind, HistoryCopy, InfoTarget, MAX_REQUEST_ID_BYTES, QueueBudgets, Refusal,
+    Refused, Registry, Render, Request, RequestKind, domain_of,
 };
 
 pub const NAME: &str = "muc";
@@ -92,6 +92,7 @@ pub struct Limits {
     pub max_rooms: NonZeroUsize,
     pub max_occupants_per_room: NonZeroUsize,
     pub max_message_bytes: NonZeroUsize,
+    pub max_history_messages: usize,
 }
 
 /// One conference domain served for one host.
@@ -155,6 +156,7 @@ impl<A: ChunkAllocator> Muc<A> {
             };
             let domain = options.conference_domain(host.domain).map_err(fail)?;
             let max_message_bytes = options.message_bytes_limit().map_err(fail)?;
+            let max_history_messages = options.history_messages_limit().map_err(fail)?;
             if hosts.iter().any(|enabling| enabling.domain == &*domain) {
                 return Err(fail(format!(
                     "domain {domain:?} is a host that enables muc"
@@ -172,6 +174,7 @@ impl<A: ChunkAllocator> Muc<A> {
                     max_rooms: options.max_rooms,
                     max_occupants_per_room: options.max_occupants_per_room,
                     max_message_bytes,
+                    max_history_messages,
                 },
             });
         }
@@ -468,6 +471,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 nick,
                 presence: retained,
                 remote,
+                history: presence::history_request(view).map_err(internal)?,
             }
         } else {
             let visible = presence::is_visible(&nick);
@@ -561,25 +565,55 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let outbound = self.context.outbound;
         let arena = || outbound.arena().map_err(|_| CopyRefusal::Unavailable);
         let message = groupchat_copy(view, self.service.limits.max_message_bytes.get(), arena()?)?;
-        let request = Request {
-            id,
-            kind: RequestKind::Message,
-            nick: None,
-            real: Arc::clone(&real),
-            lang: None,
-        };
         let command = if changes_subject {
             let (mut build, mut scratch) = (arena()?, arena()?);
             let subject = message::retain_subject(view, &mut build, &mut scratch).await?;
             CommandKind::Subject {
-                real,
+                real: Arc::clone(&real),
                 subject,
                 message,
             }
         } else {
-            CommandKind::Groupchat { real, message }
+            let history = self.history_copy(view, room, id.as_deref()).await;
+            CommandKind::Groupchat {
+                real: Arc::clone(&real),
+                message,
+                history,
+            }
+        };
+        let request = Request {
+            id,
+            kind: RequestKind::Message,
+            nick: None,
+            real,
+            lang: None,
         };
         Ok(self.enqueue(room, request, command).await?)
+    }
+
+    /// The copy of a groupchat that the room keeps for history. None when the room keeps no history, the message has
+    /// no body, or the copy fails, which never stops the reflection.
+    async fn history_copy<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        room: &str,
+        id: Option<&str>,
+    ) -> Option<HistoryCopy> {
+        let limits = self.service.limits;
+        if limits.max_history_messages == 0 || !message::has_body(view).ok()? {
+            return None;
+        }
+        let room_jid = format!("{room}@{}", self.service.domain);
+        let outbound = self.context.outbound;
+        let copy = message::history_copy(view, &room_jid, id, || outbound.arena()).await;
+        if copy.is_err() {
+            tracing::debug!(
+                service_domain = self.service.domain(),
+                outcome = "not_kept",
+                "conference message kept out of history"
+            );
+        }
+        copy.ok()
     }
 
     /// Enqueues without waiting, then answers here a room that does not exist.

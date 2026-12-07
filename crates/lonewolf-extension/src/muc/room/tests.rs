@@ -16,13 +16,14 @@ use parking_lot::Mutex as PlMutex;
 
 use super::actor::YIELD_EVERY;
 use super::budget::{COMMAND_BYTES, Charge, QueueBytes};
+use super::history::MAX_HISTORY_BYTES;
 use super::registry::{Refusal, Refused, Registry};
 use super::visitors::Visitors;
 use super::{
-    Affiliation, Change, Command, CommandKind, Event, InfoTarget, NO_VISIT, OWNER_HEADROOM,
-    Occupant, Outcome, Outgoing, Output, OwnerRequest, Phase, QueueBudgets, RELIABLE_HEADROOM,
-    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room, Source, Subject, Target,
-    VisitNumbers, bare_jid,
+    Affiliation, Change, Command, CommandKind, Event, HistoryCopy, HistoryRequest, InfoTarget,
+    NO_VISIT, OWNER_HEADROOM, Occupant, Outcome, Outgoing, Output, OwnerRequest, Phase,
+    QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room,
+    Source, Subject, Target, VisitNumbers, bare_jid,
 };
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
@@ -41,6 +42,7 @@ const ROOM: &str = "room";
 
 fn limits(max_rooms: usize, max_occupants: usize) -> Limits {
     Limits {
+        max_history_messages: 20,
         max_rooms: NonZeroUsize::new(max_rooms).unwrap(),
         max_occupants_per_room: NonZeroUsize::new(max_occupants).unwrap(),
         max_message_bytes: NonZeroUsize::new(8_192).unwrap(),
@@ -56,6 +58,7 @@ fn join(real: &str, nick: &str) -> CommandKind<A> {
 
 fn join_with(real: &str, nick: &str, presence: &str) -> CommandKind<A> {
     CommandKind::Join {
+        history: HistoryRequest::default(),
         real: real.into(),
         nick: nick.into(),
         presence: presence.into(),
@@ -122,6 +125,7 @@ fn groupchat() -> RoutedStanza<A> {
 
 fn chat(real: &str) -> CommandKind<A> {
     CommandKind::Groupchat {
+        history: None,
         real: real.into(),
         message: groupchat(),
     }
@@ -1907,6 +1911,7 @@ const HECATE: &str = "hecate@other.example/torch";
 
 fn join_from(real: &str, nick: &str, remote: bool) -> CommandKind<A> {
     CommandKind::Join {
+        history: HistoryRequest::default(),
         real: real.into(),
         nick: nick.into(),
         presence: "<presence/>".into(),
@@ -2014,6 +2019,7 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
     let reserved = message.reserved_bytes();
     let groupchat = Command {
         kind: CommandKind::Groupchat {
+            history: None,
             real: ALICE.into(),
             message,
         },
@@ -2031,6 +2037,15 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
     assert_eq!(
         subject.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + "<retained/>".len() + reserved
+    );
+
+    let kept = Command {
+        kind: kept(ALICE, "<retained/>"),
+        ..subject
+    };
+    assert_eq!(
+        kept.queued_bytes(),
+        COMMAND_BYTES + ALICE.len() + reserved + "<retained/>".len()
     );
 }
 
@@ -2489,4 +2504,273 @@ fn every_welcome_carries_the_stored_subject() {
     else {
         panic!("a nick change without a join sends no welcome");
     };
+}
+
+const COPY_CHARS: usize = 100;
+
+fn kept(real: &str, xml: &str) -> CommandKind<A> {
+    CommandKind::Groupchat {
+        real: real.into(),
+        message: groupchat(),
+        history: Some(HistoryCopy {
+            xml: xml.into(),
+            chars: COPY_CHARS,
+        }),
+    }
+}
+
+fn join_asking(real: &str, nick: &str, history: HistoryRequest) -> CommandKind<A> {
+    CommandKind::Join {
+        real: real.into(),
+        nick: nick.into(),
+        presence: KEPT.into(),
+        remote: false,
+        history,
+    }
+}
+
+fn history_of(outcome: &Outcome<A>) -> Vec<&str> {
+    let Some(
+        Event::Joined { history, .. }
+        | Event::Resynced { history, .. }
+        | Event::Renamed { history, .. },
+    ) = &outcome.output.event
+    else {
+        panic!("expected a join, a resync or a rename");
+    };
+    history.iter().map(|entry| &*entry.xml).collect()
+}
+
+fn kept_in(room: &Room) -> Vec<&str> {
+    room.history.entries().map(|entry| &*entry.xml).collect()
+}
+
+#[test]
+fn history_respects_maxstanzas_seconds_and_since() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    let start = UNIX_EPOCH + Duration::from_secs(1_796_638_830);
+    for (offset, xml) in [(0, "<m1/>"), (10, "<m2/>"), (20, "<m3/>"), (30, "<m4/>")] {
+        rig.wall = start + Duration::from_secs(offset);
+        rig.apply(kept(ALICE, xml));
+    }
+    rig.wall = start + Duration::from_secs(40);
+    let since = |offset| Some(start + Duration::from_secs(offset));
+    let all = HistoryRequest::default();
+
+    for (request, expected) in [
+        (all, &["<m1/>", "<m2/>", "<m3/>", "<m4/>"][..]),
+        (
+            HistoryRequest {
+                maxstanzas: Some(2),
+                ..all
+            },
+            &["<m3/>", "<m4/>"],
+        ),
+        (
+            HistoryRequest {
+                seconds: Some(20),
+                ..all
+            },
+            &["<m3/>", "<m4/>"],
+        ),
+        (
+            HistoryRequest {
+                seconds: Some(19),
+                ..all
+            },
+            &["<m4/>"],
+        ),
+        (
+            HistoryRequest {
+                since: since(10),
+                ..all
+            },
+            &["<m2/>", "<m3/>", "<m4/>"],
+        ),
+        (
+            HistoryRequest {
+                since: since(11),
+                ..all
+            },
+            &["<m3/>", "<m4/>"],
+        ),
+        (
+            HistoryRequest {
+                maxstanzas: Some(3),
+                seconds: Some(25),
+                since: since(5),
+                maxchars: None,
+            },
+            &["<m3/>", "<m4/>"],
+        ),
+        (
+            HistoryRequest {
+                maxstanzas: Some(1),
+                seconds: Some(25),
+                since: since(5),
+                maxchars: None,
+            },
+            &["<m4/>"],
+        ),
+    ] {
+        let joined = rig.apply(join_asking(BOB, "bob", request));
+        assert_eq!(history_of(&joined), expected, "{request:?}");
+        rig.apply(leave(BOB));
+    }
+}
+
+#[test]
+fn maxchars_zero_sends_no_history() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(kept(ALICE, "<m1/>"));
+    let nothing = HistoryRequest {
+        maxchars: Some(0),
+        ..HistoryRequest::default()
+    };
+    assert!(history_of(&rig.apply(join_asking(BOB, "bob", nothing))).is_empty());
+    assert_eq!(history_of(&rig.apply(join(BOB, "bob"))), ["<m1/>"]);
+}
+
+#[test]
+fn history_is_bounded_by_count_and_bytes() {
+    let mut rig = Rig::new();
+    rig.limits.max_history_messages = 3;
+    rig.open_room();
+    for xml in ["<m1/>", "<m2/>", "<m3/>", "<m4/>", "<m5/>"] {
+        rig.apply(kept(ALICE, xml));
+    }
+    assert_eq!(kept_in(&rig.room), ["<m3/>", "<m4/>", "<m5/>"]);
+
+    let large = |name: &str| format!("<{name}>{}</{name}>", "x".repeat(30_000));
+    for name in ["a", "b", "c"] {
+        rig.apply(kept(ALICE, &large(name)));
+    }
+    assert_eq!(kept_in(&rig.room), [large("b"), large("c")]);
+    let held: usize = rig
+        .room
+        .history
+        .entries()
+        .map(|entry| entry.xml.len() + entry.nick.len())
+        .sum();
+    assert_eq!(rig.room.history.bytes(), held);
+    assert!(held <= MAX_HISTORY_BYTES);
+}
+
+#[test]
+fn an_entry_larger_than_the_room_keeps_leaves_history_alone() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(kept(ALICE, "<m1/>"));
+    rig.apply(kept(ALICE, &"x".repeat(MAX_HISTORY_BYTES)));
+    assert_eq!(kept_in(&rig.room), ["<m1/>"]);
+}
+
+#[test]
+fn room_limit_caps_what_a_join_may_request() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    for xml in ["<m1/>", "<m2/>", "<m3/>", "<m4/>"] {
+        rig.apply(kept(ALICE, xml));
+    }
+    rig.room.config.maxhistoryfetch = Some(2);
+    let ten = HistoryRequest {
+        maxstanzas: Some(10),
+        ..HistoryRequest::default()
+    };
+    assert_eq!(
+        history_of(&rig.apply(join_asking(BOB, "bob", ten))),
+        ["<m3/>", "<m4/>"]
+    );
+    rig.limits.max_history_messages = 1;
+    assert_eq!(history_of(&rig.apply(join(BOB, "bob"))), ["<m4/>"]);
+}
+
+#[test]
+fn resync_honors_history_like_a_first_join() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(kept(ALICE, "<m1/>"));
+    rig.apply(kept(ALICE, "<m2/>"));
+    let one = HistoryRequest {
+        maxstanzas: Some(1),
+        ..HistoryRequest::default()
+    };
+
+    assert_eq!(
+        history_of(&rig.apply(join_asking(BOB, "bob", one))),
+        ["<m2/>"]
+    );
+    assert_eq!(history_of(&rig.apply(join(BOB, "bob"))), ["<m1/>", "<m2/>"]);
+    assert_eq!(
+        history_of(&rig.apply(join_asking(BOB, "hag", one))),
+        ["<m2/>"]
+    );
+    assert!(
+        history_of(&rig.apply(presence(BOB, "bob"))).is_empty(),
+        "a nick change without a join sends no welcome"
+    );
+}
+
+#[test]
+fn history_keeps_the_senders_nick_and_the_time_of_the_reflection() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "a&b"));
+    rig.apply(unlock(ALICE));
+    let reflected_at = UNIX_EPOCH + Duration::from_secs(1_796_638_830);
+    rig.wall = reflected_at;
+    rig.apply(kept(ALICE, "<m1/>"));
+    rig.wall = reflected_at + Duration::from_secs(60);
+    rig.apply(presence(ALICE, "hecate"));
+
+    let entry = rig.room.history.entries().next().unwrap();
+    assert_eq!(
+        (&*entry.nick, entry.stamp, entry.chars),
+        ("a&b", reflected_at, COPY_CHARS + "/a&amp;b".len())
+    );
+}
+
+#[test]
+fn refused_messages_are_never_kept() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    assert_eq!(
+        rig.reply(kept(ALICE, "<locked/>")),
+        Some(Reply::ItemNotFound)
+    );
+    rig.apply(unlock(ALICE));
+    assert_eq!(
+        rig.reply(kept(CAROL, "<stranger/>")),
+        Some(Reply::NotAcceptable)
+    );
+    rig.apply(change_subject(ALICE, "<subject/>"));
+    assert!(kept_in(&rig.room).is_empty());
+}
+
+#[test]
+fn history_ends_with_the_room() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(kept(ALICE, "<m1/>"));
+    rig.apply(leave(ALICE));
+    assert_eq!(rig.room.phase, Phase::Absent);
+
+    assert!(history_of(&rig.apply(join(BOB, "bob"))).is_empty());
+    assert!(kept_in(&rig.room).is_empty());
+}
+
+#[test]
+fn message_reflected_before_a_join_is_history_and_after_it_is_live() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(kept(ALICE, "<before/>"));
+    assert_eq!(history_of(&rig.apply(join(BOB, "bob"))), ["<before/>"]);
+
+    let after = rig.apply(kept(ALICE, "<after/>"));
+    let Some(Event::Message { targets, .. }) = &after.output.event else {
+        panic!("expected a reflection");
+    };
+    assert_eq!(reals(targets), [ALICE, BOB]);
 }

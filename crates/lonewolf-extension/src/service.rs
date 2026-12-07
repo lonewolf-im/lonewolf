@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use lonewolf_storage::Storage;
 use lonewolf_util::arena::{Arena, ChunkAllocator};
@@ -45,6 +46,9 @@ pub trait ServiceSender<A: ChunkAllocator>: Send + Sync {
     /// Sends one stanza from the service domain and never waits for the recipient.
     /// A presence, message or IQ request must be addressed to a full JID. An IQ result or error may be addressed to a bare or domain JID.
     fn send<'a>(&'a self, stanza: RoutedStanza<A>) -> ExtensionFuture<'a, Sent>;
+
+    /// The current wall-clock time, for what a service stamps. A service reads it here so that tests control it.
+    fn wall_now(&self) -> SystemTime;
 }
 
 pub trait ServiceOutbound<A: ChunkAllocator>: HostLookup {

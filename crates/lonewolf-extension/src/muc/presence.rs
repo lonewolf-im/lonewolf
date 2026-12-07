@@ -1,25 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::future::Future;
 use std::num::NonZeroUsize;
-use std::pin::pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker};
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::Parsed;
-use lonewolf_xmpp::stanza::{
-    BuildError, Element, StanzaErrorCondition, StanzaNamespace, StanzaRef,
-};
+use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, StanzaRef};
 
-use super::{NAMESPACE, USER_NAMESPACE, internal};
+use super::retained::{self, RetainError};
+use super::{NAMESPACE, USER_NAMESPACE};
 use crate::delivery::DeliveryError;
-use crate::detached::{self, EncodeError, Inherited};
 
 pub(super) const MAX_RETAINED_PRESENCE_BYTES: usize = 2_048;
 const CEILING: NonZeroUsize = NonZeroUsize::new(MAX_RETAINED_PRESENCE_BYTES).unwrap();
-/// A stanza element name would parse as a stanza, which a stored document cannot be.
-const RETAINED_NAMESPACE: &str = "urn:lonewolf:muc:retained";
 const MAX_STATUS_BYTES: usize = MAX_RETAINED_PRESENCE_BYTES;
 
 pub(super) fn has_muc_element<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
@@ -56,20 +49,6 @@ pub(super) fn status_text<R: ArenaRead>(
         .map(Arc::from))
 }
 
-fn copy_children<A: ChunkAllocator, R: ArenaRead>(
-    view: &StanzaRef<'_, R>,
-    arena: &mut Arena<A>,
-) -> Result<Vec<Element>, BuildError> {
-    let mut children = Vec::new();
-    for child in view.children()? {
-        let child = child?;
-        if child.namespace() != NAMESPACE && child.namespace() != USER_NAMESPACE {
-            children.push(child.clone_in(arena)?);
-        }
-    }
-    Ok(children)
-}
-
 /// Encodes the presence without its `muc` and `muc#user` children, or an empty string when nothing remains.
 /// The server never retains client-supplied `muc#user` content, so no occupant can forge an item or status.
 pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
@@ -77,63 +56,27 @@ pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     build: &mut Arena<A>,
     scratch: &mut Arena<A>,
 ) -> Result<Arc<str>, StanzaErrorCondition> {
-    let children = if view.namespace() == StanzaNamespace::Client {
-        copy_children(view, build)
-    } else {
-        let rescoped = view
-            .rescope_in(StanzaNamespace::Client, scratch)
-            .map_err(internal)?;
-        let rescoped = rescoped.resolve(&*scratch).map_err(internal)?;
-        copy_children(&rescoped, build)
-    }
-    .map_err(internal)?;
-    if children.is_empty() {
-        return Ok(Arc::default());
-    }
-    let mut wrapper =
-        Element::builder_in("retained", RETAINED_NAMESPACE, build).map_err(internal)?;
-    for child in children {
-        wrapper = wrapper.child(child).map_err(internal)?;
-    }
-    let wrapper = wrapper.build().map_err(internal)?;
-    let root = wrapper.resolve(&*build).map_err(internal)?;
-    let lang = view.lang().map_err(internal)?;
-    detached::encode(
-        &root,
-        Inherited { lang, space: None },
-        MAX_RETAINED_PRESENCE_BYTES,
-        CEILING,
-        scratch,
-        |root| root.name() == "retained",
-    )
-    .await
-    .map(Arc::from)
-    .map_err(|error| match error {
-        EncodeError::TooLarge { .. } => StanzaErrorCondition::NotAcceptable,
-        EncodeError::InvalidSpace | EncodeError::InheritedSpace => StanzaErrorCondition::BadRequest,
-        _ => StanzaErrorCondition::InternalServerError,
-    })
+    let keep = |_: &str, namespace: &str| namespace != NAMESPACE && namespace != USER_NAMESPACE;
+    retained::retain(view, keep, CEILING, build, scratch)
+        .await
+        .map_err(|error| match error {
+            RetainError::TooLarge => StanzaErrorCondition::NotAcceptable,
+            RetainError::BadRequest => StanzaErrorCondition::BadRequest,
+            RetainError::Internal => StanzaErrorCondition::InternalServerError,
+        })
 }
 
-/// Parses retained presence with one poll: an in-memory parse never waits, and a source builds its stanzas synchronously.
 pub(super) fn parse(
     xml: &str,
 ) -> Result<Option<Parsed<Element, GlobalChunkAllocator>>, DeliveryError> {
-    if xml.is_empty() {
-        return Ok(None);
-    }
-    let mut parse = pin!(detached::parse(xml, CEILING));
-    match parse.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
-        Poll::Ready(Ok(parsed)) => Ok(Some(parsed)),
-        _ => Err(DeliveryError),
-    }
+    retained::parse(xml, CEILING)
 }
 
 #[cfg(test)]
 mod tests {
     use futures_executor::block_on;
     use lonewolf_util::arena::{Arena, ArenaConfig};
-    use lonewolf_xmpp::stanza::{NodeRef, PresenceType, Stanza, StanzaType};
+    use lonewolf_xmpp::stanza::{NodeRef, PresenceType, Stanza, StanzaNamespace, StanzaType};
 
     use super::*;
 

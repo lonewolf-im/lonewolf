@@ -7,6 +7,7 @@ mod options;
 mod owner;
 mod presence;
 mod render;
+mod retained;
 mod room;
 
 #[cfg(test)]
@@ -33,6 +34,7 @@ use address::{Address, classify};
 use message::{CopyRefusal, groupchat_copy};
 use options::MucOptions;
 use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza};
+use retained::RetainError;
 use room::{
     Command, CommandKind, InfoTarget, MAX_REQUEST_ID_BYTES, QueueBudgets, Refusal, Refused,
     Registry, Render, Request, RequestKind, domain_of,
@@ -249,6 +251,16 @@ enum MessageRefusal {
 impl From<StanzaErrorCondition> for MessageRefusal {
     fn from(condition: StanzaErrorCondition) -> Self {
         Self::Condition(condition)
+    }
+}
+
+impl From<RetainError> for MessageRefusal {
+    fn from(error: RetainError) -> Self {
+        match error {
+            RetainError::TooLarge => Self::TooLarge,
+            RetainError::BadRequest => StanzaErrorCondition::BadRequest.into(),
+            RetainError::Internal => StanzaErrorCondition::InternalServerError.into(),
+        }
     }
 }
 
@@ -545,12 +557,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             (MessageType::Groupchat, _) => return Err(StanzaErrorCondition::BadRequest.into()),
             _ => return Err(StanzaErrorCondition::ServiceUnavailable.into()),
         };
-        if message::is_subject_change(view).map_err(internal)? {
-            return Err(StanzaErrorCondition::Forbidden.into());
-        }
+        let changes_subject = message::changes_subject(view).map_err(internal)?;
         let outbound = self.context.outbound;
-        let arena = outbound.arena().map_err(|_| CopyRefusal::Unavailable)?;
-        let message = groupchat_copy(view, self.service.limits.max_message_bytes.get(), arena)?;
+        let arena = || outbound.arena().map_err(|_| CopyRefusal::Unavailable);
+        let message = groupchat_copy(view, self.service.limits.max_message_bytes.get(), arena()?)?;
         let request = Request {
             id,
             kind: RequestKind::Message,
@@ -558,7 +568,17 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             real: Arc::clone(&real),
             lang: None,
         };
-        let command = CommandKind::Groupchat { real, message };
+        let command = if changes_subject {
+            let (mut build, mut scratch) = (arena()?, arena()?);
+            let subject = message::retain_subject(view, &mut build, &mut scratch).await?;
+            CommandKind::Subject {
+                real,
+                subject,
+                message,
+            }
+        } else {
+            CommandKind::Groupchat { real, message }
+        };
         Ok(self.enqueue(room, request, command).await?)
     }
 

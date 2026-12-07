@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::task::{Context, Waker};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::stanza::{MessageType, RoutedStanza, Stanza, StanzaNamespace, StanzaType};
@@ -20,8 +21,8 @@ use super::visitors::Visitors;
 use super::{
     Affiliation, Change, Command, CommandKind, Event, InfoTarget, NO_VISIT, OWNER_HEADROOM,
     Occupant, Outcome, Outgoing, Output, OwnerRequest, Phase, QueueBudgets, RELIABLE_HEADROOM,
-    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room, Source, Target, VisitNumbers,
-    bare_jid,
+    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room, Source, Subject, Target,
+    VisitNumbers, bare_jid,
 };
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
@@ -122,6 +123,14 @@ fn groupchat() -> RoutedStanza<A> {
 fn chat(real: &str) -> CommandKind<A> {
     CommandKind::Groupchat {
         real: real.into(),
+        message: groupchat(),
+    }
+}
+
+fn change_subject(real: &str, subject: &str) -> CommandKind<A> {
+    CommandKind::Subject {
+        real: real.into(),
+        subject: subject.into(),
         message: groupchat(),
     }
 }
@@ -304,6 +313,7 @@ impl World {
 struct Rig {
     room: Room,
     limits: Limits,
+    wall: SystemTime,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
 }
@@ -323,6 +333,7 @@ impl Rig {
         Self {
             room: Room::new(Arc::clone(&numbers), Arc::clone(&visitors)),
             limits: limits(16, max_occupants),
+            wall: UNIX_EPOCH,
             numbers,
             visitors,
         }
@@ -334,7 +345,7 @@ impl Rig {
             kind,
             charge: None,
         };
-        self.room.apply(command, &self.limits)
+        self.room.apply(command, &self.limits, self.wall)
     }
 
     fn reply(&mut self, kind: CommandKind<A>) -> Option<Reply> {
@@ -443,6 +454,7 @@ fn joined(output: &Output<A>) -> (&Occupant, bool, &Arc<Vec<super::Member>>, &su
         created,
         members,
         targets,
+        ..
     }) = &output.event
     else {
         panic!("expected a join event");
@@ -1032,6 +1044,7 @@ fn nick_conflict_and_same_jid_resync_are_distinguished() {
         joiner,
         members,
         update,
+        ..
     }) = &resync.output.event
     else {
         panic!("expected a resync");
@@ -1061,6 +1074,7 @@ fn resync_with_a_different_presence_replaces_it_and_targets_every_occupant() {
         joiner,
         members,
         update: Some(targets),
+        ..
     }) = &resync.output.event
     else {
         panic!("expected a resync with an update");
@@ -1123,6 +1137,7 @@ fn nick_change_keeps_role_affiliation_visit_and_hold() {
             occupant,
             targets,
             welcome,
+            ..
         }) = &renamed.output.event
         else {
             panic!("expected a rename");
@@ -2008,6 +2023,15 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
         groupchat.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + reserved
     );
+
+    let subject = Command {
+        kind: change_subject(ALICE, "<retained/>"),
+        ..groupchat
+    };
+    assert_eq!(
+        subject.queued_bytes(),
+        COMMAND_BYTES + ALICE.len() + "<retained/>".len() + reserved
+    );
 }
 
 #[test]
@@ -2358,4 +2382,111 @@ fn a_server_jid_counts_once_toward_its_domain() {
     assert_eq!(visitors.held("remote.example", "remote.example"), (1, 1));
     drop(hold);
     assert!(visitors.is_empty());
+}
+
+#[test]
+fn participant_may_change_the_subject_when_changesubject_is_set() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    let refused = rig.apply(change_subject(BOB, "<first/>"));
+    assert_eq!(refused.output.reply, Some(Reply::Forbidden));
+    assert!(refused.output.event.is_none());
+    assert!(rig.room.subject.is_none());
+
+    rig.room.config.changesubject = true;
+    rig.wall = UNIX_EPOCH + Duration::from_secs(1_796_638_830);
+    let changed = rig.apply(change_subject(BOB, "<first/>"));
+    assert_eq!(changed.change, Change::Subject);
+    assert!(changed.output.reply.is_none());
+    let Some(Event::Message { nick, targets, .. }) = &changed.output.event else {
+        panic!("expected the reflection");
+    };
+    assert_eq!(&**nick, "bob");
+    assert_eq!(reals(targets), [ALICE, BOB], "the changer is reflected too");
+    let expected = Subject {
+        xml: "<first/>".into(),
+        nick: "bob".into(),
+        stamp: rig.wall,
+    };
+    assert_eq!(rig.room.subject.as_deref(), Some(&expected));
+}
+
+#[test]
+fn stored_subject_keeps_the_changers_nick_and_time_after_a_rename_and_a_leave() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    let changed_at = UNIX_EPOCH + Duration::from_secs(1_796_638_830);
+    rig.wall = changed_at;
+    rig.apply(change_subject(ALICE, "<first/>"));
+    rig.wall = changed_at + Duration::from_secs(60);
+    rig.apply(presence(ALICE, "hecate"));
+    rig.apply(leave(ALICE));
+
+    let carol = rig.apply(join(CAROL, "carol"));
+    let Some(Event::Joined {
+        subject: Some(subject),
+        ..
+    }) = &carol.output.event
+    else {
+        panic!("expected a join with the stored subject");
+    };
+    assert_eq!(
+        (&*subject.xml, &*subject.nick, subject.stamp),
+        ("<first/>", "alice", changed_at)
+    );
+}
+
+#[test]
+fn subject_and_settings_end_with_the_room() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.room.config.changesubject = true;
+    rig.apply(change_subject(ALICE, "<first/>"));
+    rig.apply(leave(ALICE));
+    assert_eq!(rig.room.phase, Phase::Absent);
+
+    let created = rig.apply(join(BOB, "bob"));
+    let Some(Event::Joined { subject, .. }) = &created.output.event else {
+        panic!("expected a join");
+    };
+    assert!(subject.is_none());
+    assert!(rig.room.subject.is_none());
+    assert!(!rig.room.config.changesubject);
+}
+
+#[test]
+fn every_welcome_carries_the_stored_subject() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(change_subject(ALICE, "<first/>"));
+    let stored = rig.room.subject.clone();
+    assert!(stored.is_some());
+
+    let resync = rig.apply(join(BOB, "bob"));
+    let Some(Event::Resynced { subject, .. }) = &resync.output.event else {
+        panic!("expected a resync");
+    };
+    assert_eq!(subject, &stored);
+    let renamed = rig.apply(join(BOB, "oldhag"));
+    let Some(Event::Renamed {
+        welcome: Some(_),
+        subject,
+        ..
+    }) = &renamed.output.event
+    else {
+        panic!("expected a rename with a welcome");
+    };
+    assert_eq!(subject, &stored);
+    let renamed = rig.apply(presence(BOB, "bob"));
+    let Some(Event::Renamed {
+        welcome: None,
+        subject: None,
+        ..
+    }) = &renamed.output.event
+    else {
+        panic!("a nick change without a join sends no welcome");
+    };
 }

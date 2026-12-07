@@ -8,11 +8,12 @@ use crate::support::federation::peer::{self, RawS2sListener, RawS2sPeer};
 use crate::support::federation::single::{self, SingleServer};
 use crate::support::federation::workflow::{ACCOUNTS, iq_reply, stanza_error, workflow_options};
 use crate::support::federation::{FederatedPair, PairOptions};
-use crate::support::{PASSWORD, TestResult};
+use crate::support::{Client, PASSWORD, TestResult};
 
 use super::{
     BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_USER, STANZAS, assert_refusal,
-    assert_service_info, groupchat, item, presence, renamed_item, statuses, subject, unavailable,
+    assert_service_info, expect_stored_subject, groupchat, item, presence, renamed_item, statuses,
+    stored_subject, subject, unavailable,
 };
 
 const SERVICE: &str = "conference.a.test";
@@ -588,6 +589,110 @@ fn remote_occupant_changes_nickname_and_availability() -> TestResult {
 
     alice.close()?;
     carol.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_occupant_receives_the_subject_without_real_jids() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let subject_text = "<subject>Fire Burn and Cauldron Bubble!</subject>";
+
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='create1'>{INSTANT}</iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='create1' from='{room}' to='{ALICE}'/>"
+    ))?;
+    let bob_joins = |bob: &mut Client| -> TestResult {
+        bob.send(&format!(
+            "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+        ))?;
+        bob.expect_xml(&remote(presence(
+            firstwitch,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )))?;
+        bob.expect_xml(&remote(presence(
+            thirdwitch,
+            BOB,
+            &item("none", "participant", None),
+            &[110],
+        )))
+    };
+    let bob_seen = presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    );
+    bob_joins(&mut bob)?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&bob_seen)?;
+
+    alice.send(&format!(
+        "<message type='groupchat' to='{room}' id='lh2bs617'>{subject_text}</message>"
+    ))?;
+    let reflected = |to: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='lh2bs617' from='{firstwitch}' to='{to}'>{subject_text}</message>"
+        )
+    };
+    alice.expect_xml(&reflected(ALICE))?;
+    bob.expect_xml(&remote(reflected(BOB)))?;
+
+    bob.send(&format!("<presence type='unavailable' to='{thirdwitch}'/>"))?;
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &item("none", "none", None),
+        &[110],
+    )))?;
+    alice.expect_xml(&unavailable(
+        thirdwitch,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+    bob_joins(&mut bob)?;
+    expect_stored_subject(
+        &mut bob,
+        room,
+        &remote(stored_subject(firstwitch, BOB, subject_text)),
+    )?;
+    alice.expect_xml(&bob_seen)?;
+
+    alice.send(&format!("<presence type='unavailable' to='{firstwitch}'/>"))?;
+    alice.expect_xml(&unavailable(
+        firstwitch,
+        ALICE,
+        &item("owner", "none", Some(ALICE)),
+        &[110],
+    ))?;
+    bob.expect_xml(&remote(unavailable(
+        firstwitch,
+        BOB,
+        &item("owner", "none", None),
+        &[],
+    )))?;
+    alice.close()?;
     bob.close()?;
     pair.stop()?;
     Ok(())

@@ -18,13 +18,13 @@ pub(super) const OWNER: &str = "http://jabber.org/protocol/muc#owner";
 const INFO: &str = "http://jabber.org/protocol/disco#info";
 pub(super) const CLIENT: &str = "jabber:client";
 pub(super) const ROOM: &str = "room@conference.localhost";
-const FIRSTWITCH: &str = "room@conference.localhost/firstwitch";
+pub(super) const FIRSTWITCH: &str = "room@conference.localhost/firstwitch";
 pub(super) const THIRDWITCH: &str = "room@conference.localhost/thirdwitch";
 pub(super) const SECONDWITCH: &str = "room@conference.localhost/secondwitch";
 pub(super) const ALICE: &str = "alice@localhost/desk";
 pub(super) const BOB: &str = "bob@localhost/phone";
 pub(super) const CAROL: &str = "carol@localhost/tablet";
-const HEATHWITCH: &str = "room@conference.localhost/heath";
+pub(super) const HEATHWITCH: &str = "room@conference.localhost/heath";
 const BODY: &str = "Harpier cries: 'tis time, 'tis time.";
 
 pub(super) fn presence(
@@ -62,7 +62,7 @@ fn keepalive(from: &str, to: &str) -> RoutedStanza<G> {
     presence(from, to, "keepalive", PresenceType::Available, &[])
 }
 
-fn unlock_request(from: &str) -> RoutedStanza<G> {
+pub(super) fn unlock_request(from: &str) -> RoutedStanza<G> {
     iq(
         IqType::Set,
         from,
@@ -444,20 +444,6 @@ fn groupchat_from_a_non_occupant_is_not_acceptable_modify() {
 }
 
 #[test]
-fn subject_without_a_body_is_forbidden() {
-    let h = harness();
-    open_room(&h);
-    let subject = message(
-        MessageType::Groupchat,
-        ALICE,
-        ROOM,
-        &[el("subject", CLIENT).text("Fire Burn and Cauldron Bubble!")],
-    );
-    let result = h.send(subject);
-    assert_refused(&h, result, ALICE, ("auth", "forbidden"));
-}
-
-#[test]
 fn groupchat_to_an_occupant_is_bad_request_modify() {
     let h = harness();
     open_room(&h);
@@ -582,6 +568,10 @@ fn overlong_request_id_is_refused() {
 fn join_order_is_occupants_self_subject_then_live() {
     let h = harness();
     open_room(&h);
+    let subject = el("subject", CLIENT).text("Fire Burn and Cauldron Bubble!");
+    h.send(groupchat_with(ALICE, "subject", &[subject]))
+        .unwrap();
+    h.delivered();
     h.send(join(BOB, THIRDWITCH)).unwrap();
     h.send(groupchat(ALICE, ROOM)).unwrap();
 
@@ -594,7 +584,7 @@ fn join_order_is_occupants_self_subject_then_live() {
                 "self"
             } else if out.xml.starts_with("<presence") {
                 "occupant"
-            } else if out.xml.contains("<subject/>") {
+            } else if out.xml.contains("Cauldron Bubble!</subject><delay") {
                 "subject"
             } else {
                 "live"
@@ -1034,7 +1024,7 @@ fn written_extent(stanza: &RoutedStanza<G>) -> (usize, usize) {
     (extent.len, extent.declarations)
 }
 
-fn groupchat_with(from: &str, id: &str, children: &[El]) -> RoutedStanza<G> {
+pub(super) fn groupchat_with(from: &str, id: &str, children: &[El]) -> RoutedStanza<G> {
     stanza(
         StanzaType::Message(MessageType::Groupchat),
         from,
@@ -1083,7 +1073,7 @@ pub(super) fn room_with_bob(h: &Harness) {
     h.delivered();
 }
 
-fn assert_reflected_to(h: &Harness, id: &str, occupants: &[&str]) {
+pub(super) fn assert_reflected_to(h: &Harness, id: &str, occupants: &[&str]) {
     let routed = h.routed();
     assert!(routed.is_empty(), "{routed:?}");
     let delivered = h.delivered();
@@ -1102,7 +1092,12 @@ fn assert_reflected_to(h: &Harness, id: &str, occupants: &[&str]) {
     assert_eq!(reflected, expected, "{delivered:?}");
 }
 
-fn assert_policy_violation(h: &Harness, result: Result<(), HandlerError>, sender: &str, id: &str) {
+pub(super) fn assert_policy_violation(
+    h: &Harness,
+    result: Result<(), HandlerError>,
+    sender: &str,
+    id: &str,
+) {
     assert!(
         result.is_ok(),
         "the room answers with its own error stanza: {:?}",
@@ -1227,10 +1222,6 @@ fn earlier_groupchat_checks_take_precedence_over_the_message_limit() {
 
     let result = h.send(message(MessageType::Chat, ALICE, ROOM, &[body()]));
     assert_refused(&h, result, ALICE, ("cancel", "service-unavailable"));
-
-    let subject = el("subject", CLIENT).text(&"x".repeat(9_000));
-    let result = h.send(groupchat_with(ALICE, "subject", &[subject]));
-    assert_refused(&h, result, ALICE, ("auth", "forbidden"));
 }
 
 #[test]

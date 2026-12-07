@@ -79,11 +79,12 @@ impl<A: ChunkAllocator> Actor<A> {
     }
 
     async fn apply(&mut self, command: Command<A>) {
+        let wall = self.sender.wall_now();
         let Outcome {
             change,
             occupants,
             output,
-        } = self.room.apply(command, &self.limits);
+        } = self.room.apply(command, &self.limits, wall);
         tracing::debug!(
             service_domain = &*self.domain,
             room_jid = &*self.room_jid,

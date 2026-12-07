@@ -16,9 +16,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lonewolf_storage::Storage;
-use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
+use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::stanza::{
-    IqType, MessageType, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
+    IqType, MessageType, NodeRef, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
     StanzaErrorCondition, StanzaRef, StanzaType,
 };
 
@@ -43,6 +43,36 @@ pub const NAMESPACE: &str = "http://jabber.org/protocol/muc";
 const USER_NAMESPACE: &str = "http://jabber.org/protocol/muc#user";
 const MAX_LANG_BYTES: usize = 64;
 const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
+
+/// The nickname that an occupant's presence names with status 303. An unavailable presence that carries it ends
+/// no visit: the occupant stays in the room under that nickname.
+///
+/// # Errors
+///
+/// Returns the arena error when the stanza cannot be read.
+pub fn renamed_to<'a, R: ArenaRead>(
+    view: &StanzaRef<'a, R>,
+) -> Result<Option<&'a str>, HandleError> {
+    let Some(user) = view.child("x", USER_NAMESPACE)? else {
+        return Ok(None);
+    };
+    let mut renamed = false;
+    let mut nick = None;
+    for node in user.children()? {
+        let NodeRef::Element(child) = node? else {
+            continue;
+        };
+        if child.namespace() != USER_NAMESPACE {
+            continue;
+        }
+        match child.name() {
+            "status" => renamed |= child.attribute("code", "")? == Some("303"),
+            "item" if nick.is_none() => nick = child.attribute("nick", "")?,
+            _ => {}
+        }
+    }
+    Ok(nick.filter(|_| renamed))
+}
 
 const INTERNAL: HandlerError = HandlerError::Stanza(StanzaErrorCondition::InternalServerError);
 const REPLY_FAILURE: HandlerError = HandlerError::Internal {

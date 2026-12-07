@@ -11,9 +11,10 @@ use async_channel::{Receiver, Sender, TrySendError};
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 use lonewolf_extension::delivery::{BoundResource, SessionId, SessionTag, SessionTags, TagChange};
+use lonewolf_extension::muc::renamed_to;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
-use lonewolf_xmpp::jid::JidRef;
+use lonewolf_xmpp::jid::{JidRef, normalize_resourcepart};
 use lonewolf_xmpp::stanza::{IqType, MessageType, PresenceType, StanzaRef, StanzaType};
 use parking_lot::Mutex as PlMutex;
 
@@ -84,6 +85,31 @@ pub(crate) struct PresenceSource<'a, A: ChunkAllocator> {
     pub(crate) resource: &'a str,
     pub(crate) presence: Option<&'a RoutedStanza<A>>,
     pub(crate) access: PresenceAccess,
+}
+
+/// A room's unavailable presence with status 303 renames the occupant and keeps its visit, so the grant moves to the
+/// new nickname. Removing it would break a client that changes back to a nickname before the room processes the
+/// change away from it: the renewed grant was still present, this unavailable removes it, and the session's end no
+/// longer reaches the room.
+fn move_grant(grants: &mut Vec<DirectedRecipient>, from: &str, room: &str, nick: &str) {
+    let Some(index) = grants.iter().position(|grant| grant.as_str() == from) else {
+        return;
+    };
+    let names_nick = |grant: &DirectedRecipient| {
+        grant
+            .as_str()
+            .strip_prefix(room)
+            .and_then(|rest| rest.strip_prefix('/'))
+            == Some(nick)
+    };
+    if names_nick(&grants[index]) {
+        return;
+    }
+    if grants.iter().any(names_nick) {
+        grants.swap_remove(index);
+    } else {
+        grants[index] = DirectedRecipient(format!("{room}/{nick}").into());
+    }
 }
 
 fn take_directed<A: ChunkAllocator>(session: &mut Session<A>, token: u64) -> DirectedWithdrawal {
@@ -965,6 +991,12 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         let Some(sessions) = self.accounts.get_mut(to.bare().as_str()) else {
             return Ok(());
         };
+        let renamed = match sender.resourcepart() {
+            Some(_) => renamed_to(&view)
+                .map_err(|_| RouterError::InvalidTarget)?
+                .and_then(|nick| normalize_resourcepart(nick).ok()),
+            None => None,
+        };
         for (resource, session) in sessions {
             if to
                 .resourcepart()
@@ -974,13 +1006,21 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             {
                 continue;
             }
-            session.directed.retain(|grant| {
-                if sender.resourcepart().is_some() {
-                    grant.as_str() != sender.as_str()
-                } else {
-                    grant.bare() != sender.as_str()
-                }
-            });
+            match &renamed {
+                Some(nick) => move_grant(
+                    &mut session.directed,
+                    sender.as_str(),
+                    sender.bare().as_str(),
+                    nick,
+                ),
+                None => session.directed.retain(|grant| {
+                    if sender.resourcepart().is_some() {
+                        grant.as_str() != sender.as_str()
+                    } else {
+                        grant.bare() != sender.as_str()
+                    }
+                }),
+            }
         }
         Ok(())
     }

@@ -11,7 +11,9 @@ use std::thread;
 use parking_lot::Mutex as PlMutex;
 use proptest::prelude::*;
 
-use crate::jid::{Jid, JidError, JidPart, JidRef, MAX_JID_LEN, MAX_PART_LEN};
+use crate::jid::{
+    Jid, JidError, JidPart, JidRef, MAX_JID_LEN, MAX_PART_LEN, normalize_resourcepart,
+};
 use lonewolf_util::arena::{
     AllocationError, Arena, ArenaConfig, ArenaError, Chunk, ChunkAllocator, GlobalChunkAllocator,
     HandleError,
@@ -921,4 +923,27 @@ proptest! {
         assert_round_trip(&input, jid.resolve(&arena)?, &mut target)
             .map_err(|err| TestCaseError::fail(err.to_string()))?;
     }
+}
+
+#[test]
+fn resourcepart_normalization_matches_jid_parsing() -> TestResult {
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    for input in ["oldhag", "e\u{301}", "a\u{a0}b"] {
+        let jid = Jid::parse_in(&format!("room@conference.localhost/{input}"), &mut arena)?;
+        let parsed = jid
+            .resolve(&arena)?
+            .resourcepart()
+            .ok_or("missing resource")?;
+        let normalized = normalize_resourcepart(input)?;
+        assert_eq!(&*normalized, parsed);
+        assert_eq!(
+            matches!(normalized, std::borrow::Cow::Borrowed(_)),
+            input == parsed
+        );
+    }
+    assert_eq!(
+        normalize_resourcepart(""),
+        Err(JidError::EmptyPart(JidPart::Resourcepart))
+    );
+    Ok(())
 }

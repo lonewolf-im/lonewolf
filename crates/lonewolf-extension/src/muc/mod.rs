@@ -16,9 +16,9 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lonewolf_storage::Storage;
-use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
+use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::stanza::{
-    IqType, MessageType, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
+    IqType, MessageType, NodeRef, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
     StanzaErrorCondition, StanzaRef, StanzaType,
 };
 
@@ -43,6 +43,36 @@ pub const NAMESPACE: &str = "http://jabber.org/protocol/muc";
 const USER_NAMESPACE: &str = "http://jabber.org/protocol/muc#user";
 const MAX_LANG_BYTES: usize = 64;
 const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
+
+/// The nickname that an occupant's presence names with status 303. An unavailable presence that carries it ends
+/// no visit: the occupant stays in the room under that nickname.
+///
+/// # Errors
+///
+/// Returns the arena error when the stanza cannot be read.
+pub fn renamed_to<'a, R: ArenaRead>(
+    view: &StanzaRef<'a, R>,
+) -> Result<Option<&'a str>, HandleError> {
+    let Some(user) = view.child("x", USER_NAMESPACE)? else {
+        return Ok(None);
+    };
+    let mut renamed = false;
+    let mut nick = None;
+    for node in user.children()? {
+        let NodeRef::Element(child) = node? else {
+            continue;
+        };
+        if child.namespace() != USER_NAMESPACE {
+            continue;
+        }
+        match child.name() {
+            "status" => renamed |= child.attribute("code", "")? == Some("303"),
+            "item" if nick.is_none() => nick = child.attribute("nick", "")?,
+            _ => {}
+        }
+    }
+    Ok(nick.filter(|_| renamed))
+}
 
 const INTERNAL: HandlerError = HandlerError::Stanza(StanzaErrorCondition::InternalServerError);
 const REPLY_FAILURE: HandlerError = HandlerError::Internal {
@@ -413,13 +443,13 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             real: Arc::clone(&real),
             lang: None,
         };
+        if has_muc && !presence::is_visible(&nick) {
+            return Err(StanzaErrorCondition::JidMalformed);
+        }
+        let mut build = outbound.arena().map_err(internal)?;
+        let mut scratch = outbound.arena().map_err(internal)?;
+        let retained = presence::retain(view, &mut build, &mut scratch).await?;
         let kind = if has_muc {
-            if !presence::is_visible(&nick) {
-                return Err(StanzaErrorCondition::JidMalformed);
-            }
-            let mut build = outbound.arena().map_err(internal)?;
-            let mut scratch = outbound.arena().map_err(internal)?;
-            let retained = presence::retain(view, &mut build, &mut scratch).await?;
             let remote = !outbound.is_local_host(domain_of(&real));
             CommandKind::Join {
                 real,
@@ -428,7 +458,13 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 remote,
             }
         } else {
-            CommandKind::Presence { real, nick }
+            let visible = presence::is_visible(&nick);
+            CommandKind::Presence {
+                real,
+                nick,
+                presence: retained,
+                visible,
+            }
         };
         self.enqueue(room, request, kind).await
     }

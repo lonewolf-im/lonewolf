@@ -1079,6 +1079,133 @@ fn recipient_unavailable_releases_directed_presence_limit() -> Result<(), Box<dy
     })
 }
 
+const ROOM: &str = "room@conference.localhost";
+
+fn occupant_unavailable(nick: &str, x: &str) -> String {
+    format!(
+        "<presence from='{ROOM}/{nick}' to='alice@localhost/desk' type='unavailable'>\
+         <x xmlns='http://jabber.org/protocol/muc#user'>{x}</x></presence>"
+    )
+}
+
+fn renamed(from: &str, to: &str) -> String {
+    occupant_unavailable(
+        from,
+        &format!(
+            "<item affiliation='none' role='participant' nick='{to}'/>\
+             <status code='303'/><status code='110'/>"
+        ),
+    )
+}
+
+fn grants(shard: &Shard<GlobalChunkAllocator>, account: &AccountKey) -> Vec<String> {
+    let mut grants: Vec<String> = shard.accounts[account.as_str()]["desk"]
+        .directed
+        .iter()
+        .map(|grant| grant.as_str().to_owned())
+        .collect();
+    grants.sort();
+    grants
+}
+
+struct Rename {
+    held: &'static [&'static str],
+    exchanges: &'static [(&'static str, &'static str)],
+    expected: &'static [&'static str],
+}
+
+#[test]
+fn rename_unavailable_moves_the_grant_to_the_new_nickname() -> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        for Rename {
+            held,
+            exchanges,
+            expected,
+        } in [
+            Rename {
+                held: &["thirdwitch"],
+                exchanges: &[("thirdwitch", "oldhag")],
+                expected: &["oldhag"],
+            },
+            Rename {
+                held: &["thirdwitch", "oldhag"],
+                exchanges: &[("thirdwitch", "oldhag"), ("oldhag", "thirdwitch")],
+                expected: &["thirdwitch"],
+            },
+            Rename {
+                held: &["thirdwitch", "oldhag"],
+                exchanges: &[
+                    ("thirdwitch", "oldhag"),
+                    ("oldhag", "thirdwitch"),
+                    ("thirdwitch", "oldhag"),
+                ],
+                expected: &["oldhag"],
+            },
+            Rename {
+                held: &["thirdwitch"],
+                exchanges: &[("thirdwitch", "e\u{301}")],
+                expected: &["\u{e9}"],
+            },
+            Rename {
+                held: &["oldhag"],
+                exchanges: &[("thirdwitch", "crone")],
+                expected: &["oldhag"],
+            },
+        ] {
+            let alice = account()?;
+            let mut shard = Shard::<GlobalChunkAllocator>::new();
+            let router = test_router();
+            let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+            for nick in held {
+                shard.record_directed_presence(
+                    &alice,
+                    "desk",
+                    desk.token,
+                    directed_recipient(&format!("{ROOM}/{nick}"))?,
+                    true,
+                )?;
+            }
+            for (from, to) in exchanges {
+                shard.prune_directed(&routed(&renamed(from, to)).await?, None)?;
+            }
+            let expected: Vec<String> = expected
+                .iter()
+                .map(|nick| format!("{ROOM}/{nick}"))
+                .collect();
+            assert_eq!(grants(&shard, &alice), expected, "{held:?} {exchanges:?}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn occupant_unavailable_without_a_rename_removes_the_grant() -> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        for x in [
+            "<item affiliation='none' role='none'/><status code='110'/>",
+            "<item affiliation='none' role='participant'/><status code='303'/>",
+            "<item affiliation='none' role='participant' nick=''/><status code='303'/>",
+            "<item affiliation='none' role='participant' nick='oldhag'/><status code='307'/>",
+            "<status xmlns='urn:example' code='303'/><item nick='oldhag'/>",
+        ] {
+            let alice = account()?;
+            let mut shard = Shard::<GlobalChunkAllocator>::new();
+            let router = test_router();
+            let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+            shard.record_directed_presence(
+                &alice,
+                "desk",
+                desk.token,
+                directed_recipient(&format!("{ROOM}/thirdwitch"))?,
+                true,
+            )?;
+            shard.prune_directed(&routed(&occupant_unavailable("thirdwitch", x)).await?, None)?;
+            assert!(grants(&shard, &alice).is_empty(), "{x}");
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn directed_presence_limit_resets_on_withdrawal_and_retirement_without_touching_replacements()
 -> Result<(), Box<dyn Error>> {

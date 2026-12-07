@@ -11,8 +11,8 @@ use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{PASSWORD, TestResult};
 
 use super::{
-    BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, STANZAS, assert_refusal,
-    assert_service_info, groupchat, item, presence, subject, unavailable,
+    BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_USER, STANZAS, assert_refusal,
+    assert_service_info, groupchat, item, presence, renamed_item, statuses, subject, unavailable,
 };
 
 const SERVICE: &str = "conference.a.test";
@@ -405,6 +405,184 @@ fn remote_participant_never_sees_real_jids() -> TestResult {
         thirdwitch,
         ALICE,
         &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+
+    alice.close()?;
+    carol.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_occupant_changes_nickname_and_availability() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let oldhag = "room@conference.a.test/oldhag";
+
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='create1'>{INSTANT}</iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='create1' from='{room}' to='{ALICE}'/>"
+    ))?;
+    carol.send(&format!(
+        "<presence to='{secondwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    carol.expect_xml(&presence(
+        firstwitch,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        secondwitch,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(room, CAROL))?;
+    alice.expect_xml(&presence(
+        secondwitch,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        secondwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        thirdwitch,
+        CAROL,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><show>xa</show></presence>"
+    ))?;
+    let xa = |to: &str, item: &str, codes: &[u16]| {
+        let codes = statuses(codes);
+        remote(format!(
+            "<presence xmlns='{CLIENT}' from='{thirdwitch}' to='{to}'><show>xa</show><x xmlns='{MUC_USER}'>{item}{codes}</x></presence>"
+        ))
+    };
+    bob.expect_xml(&xa(BOB, &item("none", "participant", None), &[110]))?;
+    alice.expect_xml(&xa(ALICE, &item("none", "participant", Some(BOB)), &[]))?;
+    carol.expect_xml(&xa(CAROL, &item("none", "participant", None), &[]))?;
+
+    bob.send(&format!("<presence to='{oldhag}'/>"))?;
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &renamed_item("none", "participant", None, "oldhag"),
+        &[303, 110],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        oldhag,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    )))?;
+    alice.expect_xml(&unavailable(
+        thirdwitch,
+        ALICE,
+        &renamed_item("none", "participant", Some(BOB), "oldhag"),
+        &[303],
+    ))?;
+    alice.expect_xml(&presence(
+        oldhag,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    carol.expect_xml(&unavailable(
+        thirdwitch,
+        CAROL,
+        &renamed_item("none", "participant", None, "oldhag"),
+        &[303],
+    ))?;
+    carol.expect_xml(&presence(
+        oldhag,
+        CAROL,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+
+    bob.send(&format!("<presence type='unavailable' to='{oldhag}'/>"))?;
+    bob.expect_xml(&remote(unavailable(
+        oldhag,
+        BOB,
+        &item("none", "none", None),
+        &[110],
+    )))?;
+    alice.expect_xml(&unavailable(
+        oldhag,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+    carol.expect_xml(&unavailable(
+        oldhag,
+        CAROL,
+        &item("none", "none", None),
+        &[],
+    ))?;
+    carol.send(&format!(
+        "<presence type='unavailable' to='{secondwitch}'/>"
+    ))?;
+    carol.expect_xml(&unavailable(
+        secondwitch,
+        CAROL,
+        &item("none", "none", None),
+        &[110],
+    ))?;
+    alice.expect_xml(&unavailable(
+        secondwitch,
+        ALICE,
+        &item("none", "none", Some(CAROL)),
         &[],
     ))?;
 

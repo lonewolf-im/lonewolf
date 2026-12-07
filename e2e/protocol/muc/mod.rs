@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod occupants;
 mod s2s;
 
 use std::time::{Duration, Instant};
@@ -63,6 +64,10 @@ fn item(affiliation: &str, role: &str, jid: Option<&str>) -> String {
         Some(jid) => format!("<item affiliation='{affiliation}' role='{role}' jid='{jid}'/>"),
         None => format!("<item affiliation='{affiliation}' role='{role}'/>"),
     }
+}
+
+fn renamed_item(affiliation: &str, role: &str, jid: Option<&str>, nick: &str) -> String {
+    item(affiliation, role, jid).replacen("/>", &format!(" nick='{nick}'/>"), 1)
 }
 
 fn statuses(codes: &[u16]) -> String {
@@ -1036,64 +1041,6 @@ fn second_session_cannot_share_a_nickname() -> TestResult {
     depart(&mut desk, FIRSTWITCH, &mut [])?;
     phone.close()?;
     desk.close()
-}
-
-#[test]
-fn nickname_change_is_not_acceptable() -> TestResult {
-    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
-    let mut alice = alice(&suite)?;
-    let mut bob = user(&suite, "bob", "phone")?;
-    open(&mut alice, ALICE, FIRSTWITCH)?;
-    enter_as_participant(
-        &mut bob,
-        BOB,
-        THIRDWITCH,
-        &[presence(
-            FIRSTWITCH,
-            BOB,
-            &item("owner", "moderator", None),
-            &[],
-        )],
-    )?;
-    alice.expect_xml(&presence(
-        THIRDWITCH,
-        ALICE,
-        &item("none", "participant", Some(BOB)),
-        &[],
-    ))?;
-    let oldhag = format!("{ROOM}/oldhag");
-
-    refused_join(&mut bob, "ifd1c35", &oldhag)?;
-    expect_refusal(
-        &mut bob,
-        &presence_refusal(
-            "ifd1c35",
-            &oldhag,
-            BOB,
-            &stanza_error("cancel", "not-acceptable"),
-        ),
-    )?;
-    bob.send(&format!(
-        "<presence to='{oldhag}' id='kr7v143h'><show>xa</show></presence>"
-    ))?;
-    expect_refusal(
-        &mut bob,
-        &format!(
-            "<presence xmlns='jabber:client' type='error' id='kr7v143h' from='{oldhag}' to='{BOB}'>{}</presence>",
-            stanza_error("cancel", "not-acceptable")
-        ),
-    )?;
-
-    alice.send(&format!(
-        "<message type='groupchat' to='{ROOM}' id='after-change'><body>{BODY}</body></message>"
-    ))?;
-    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-change"))?;
-    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "after-change"))?;
-
-    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
-    depart(&mut alice, FIRSTWITCH, &mut [])?;
-    bob.close()?;
-    alice.close()
 }
 
 #[test]

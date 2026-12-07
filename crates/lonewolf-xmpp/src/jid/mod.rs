@@ -429,6 +429,16 @@ pub fn normalize_domainpart<'input>(
     prepare_domainpart(input, ip_buffer)
 }
 
+/// Normalizes a resourcepart as JID parsing does, borrowing the input when it is already canonical.
+///
+/// # Errors
+///
+/// Returns [`JidError::EmptyPart`], [`JidError::PartTooLong`], or
+/// [`JidError::InvalidPart`] when the input is not a valid resourcepart.
+pub fn normalize_resourcepart(input: &str) -> Result<Cow<'_, str>, JidError> {
+    prepare_resourcepart(input)
+}
+
 fn prepare_domainpart<'input>(
     input: &'input str,
     ip_buffer: &'input mut [u8; MAX_PART_LEN],

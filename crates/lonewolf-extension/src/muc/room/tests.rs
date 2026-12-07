@@ -25,6 +25,7 @@ use super::{
 };
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
+use crate::muc::presence::is_visible;
 use crate::muc::tests::support::RecordingSender;
 use crate::service::{ServiceOutbound, ServiceSender};
 
@@ -45,19 +46,32 @@ fn limits(max_rooms: usize, max_occupants: usize) -> Limits {
     }
 }
 
+const KEPT: &str = "<presence/>";
+const AWAY: &str = "<away/>";
+
 fn join(real: &str, nick: &str) -> CommandKind<A> {
+    join_with(real, nick, KEPT)
+}
+
+fn join_with(real: &str, nick: &str, presence: &str) -> CommandKind<A> {
     CommandKind::Join {
         real: real.into(),
         nick: nick.into(),
-        presence: "<presence/>".into(),
+        presence: presence.into(),
         remote: false,
     }
 }
 
 fn presence(real: &str, nick: &str) -> CommandKind<A> {
+    update(real, nick, KEPT)
+}
+
+fn update(real: &str, nick: &str, presence: &str) -> CommandKind<A> {
     CommandKind::Presence {
         real: real.into(),
         nick: nick.into(),
+        presence: presence.into(),
+        visible: is_visible(nick),
     }
 }
 
@@ -401,6 +415,16 @@ fn assert_invariants(room: &Room) {
             room.nicks.get(&visit.nick).map(|real| &**real),
             Some(&**real),
             "I5: nick does not map back to its visit"
+        );
+        let member = room
+            .members
+            .iter()
+            .find(|member| *member.real == **real)
+            .map(|member| &member.nick);
+        assert_eq!(
+            member,
+            Some(&visit.nick),
+            "member {real} names another nick"
         );
         let listed = room
             .targets
@@ -861,7 +885,7 @@ fn dead_actor_entry_is_replaced() {
 fn fill_mailbox(world: &World) {
     world.send(join(ALICE, "alice")).unwrap();
     for _ in 1..ROOM_MAILBOX {
-        world.send(presence(ALICE, "alice")).unwrap();
+        world.send(leave(BOB)).unwrap();
     }
     assert_eq!(world.registry.queued(ROOM), Some(ROOM_MAILBOX));
 }
@@ -995,29 +1019,156 @@ fn owner_affiliation_survives_a_visit_and_role_does_not() {
 fn nick_conflict_and_same_jid_resync_are_distinguished() {
     let mut rig = Rig::new();
     rig.open_room();
+    rig.apply(join(CAROL, "carol"));
     assert_eq!(rig.reply(join(BOB, "alice")), Some(Reply::Conflict));
     assert_eq!(rig.reply(join(ALICE_PHONE, "alice")), Some(Reply::Conflict));
-    assert_eq!(rig.reply(join(ALICE, "other")), Some(Reply::NotAcceptable));
+    assert_eq!(rig.reply(join(ALICE, "carol")), Some(Reply::Conflict));
     let before = rig.snapshot();
 
     let resync = rig.apply(join(ALICE, "alice"));
     assert_eq!(resync.change, Change::None);
     assert!(resync.output.reply.is_none());
-    let Some(Event::Resynced { joiner, members }) = &resync.output.event else {
+    let Some(Event::Resynced {
+        joiner,
+        members,
+        update,
+    }) = &resync.output.event
+    else {
         panic!("expected a resync");
     };
     assert_eq!(&*joiner.member.real, ALICE);
     assert_eq!(joiner.visit, rig.room.visits[ALICE].number);
-    assert_eq!(nicks(members), ["alice"]);
+    assert_eq!(nicks(members), ["alice", "carol"]);
+    assert!(update.is_none(), "an unchanged presence tells nobody");
     assert_eq!(rig.snapshot(), before, "a resync changes nothing");
 
-    assert_eq!(rig.reply(presence(ALICE, "alice")), None);
-    assert_eq!(
-        rig.reply(presence(ALICE, "other")),
-        Some(Reply::NotAcceptable)
-    );
+    assert_eq!(rig.reply(presence(ALICE, "carol")), Some(Reply::Conflict));
+    assert_eq!(rig.reply(presence(ALICE, " ")), Some(Reply::JidMalformed));
     assert_eq!(rig.reply(presence(BOB, "bob")), Some(Reply::NotJoined));
-    assert_eq!(rig.snapshot(), before);
+    assert_eq!(rig.snapshot(), before, "a refused change changes nothing");
+}
+
+#[test]
+fn resync_with_a_different_presence_replaces_it_and_targets_every_occupant() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    let visit = rig.room.visits[BOB].number;
+
+    let resync = rig.apply(join_with(BOB, "bob", AWAY));
+    assert_eq!(resync.change, Change::Updated);
+    let Some(Event::Resynced {
+        joiner,
+        members,
+        update: Some(targets),
+    }) = &resync.output.event
+    else {
+        panic!("expected a resync with an update");
+    };
+    assert_eq!((&*joiner.member.presence, joiner.visit), (AWAY, visit));
+    let kept: Vec<&str> = members.iter().map(|member| &*member.presence).collect();
+    assert_eq!(kept, [KEPT, AWAY], "the welcome shows the new presence");
+    assert_eq!(reals(targets), [ALICE, BOB]);
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn availability_change_replaces_the_kept_presence() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    let before = rig.snapshot();
+
+    let updated = rig.apply(update(BOB, "bob", AWAY));
+    assert_eq!(updated.change, Change::Updated);
+    assert!(updated.output.reply.is_none());
+    let Some(Event::Updated { occupant, targets }) = &updated.output.event else {
+        panic!("expected an availability broadcast");
+    };
+    assert_eq!(&*occupant.member.presence, AWAY);
+    assert_eq!(occupant.visit, rig.room.visits[BOB].number);
+    assert_eq!(reals(targets), [ALICE, BOB], "the sender is told too");
+
+    let mut expected = before;
+    expected.members[1].presence = AWAY.into();
+    assert_eq!(rig.snapshot(), expected, "only the kept presence changed");
+}
+
+#[test]
+fn nick_change_keeps_role_affiliation_visit_and_hold() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join_from(WITCH, "witch", true));
+    assert_eq!(held(&rig, WITCH), (1, 1));
+    let issued = rig.numbers.issued();
+    let cases = [
+        (WITCH, "witch", "oldhag", Role::Participant, None),
+        (
+            ALICE,
+            "alice",
+            "crone",
+            Role::Moderator,
+            Some(Affiliation::Owner),
+        ),
+    ];
+    for (real, was, now, role, affiliation) in cases {
+        let visit = rig.room.visits[real].number;
+        let hold = held(&rig, real);
+
+        let renamed = rig.apply(update(real, now, AWAY));
+        assert_eq!(renamed.change, Change::Renamed);
+        assert!(renamed.output.reply.is_none());
+        let Some(Event::Renamed {
+            old,
+            occupant,
+            targets,
+            welcome,
+        }) = &renamed.output.event
+        else {
+            panic!("expected a rename");
+        };
+        assert_eq!((&**old, &*occupant.member.nick), (was, now));
+        assert_eq!(&*occupant.member.presence, AWAY);
+        assert_eq!(occupant.visit, visit);
+        assert_eq!(
+            (occupant.member.role, occupant.member.affiliation),
+            (role, affiliation)
+        );
+        assert_eq!(reals(targets), [ALICE, WITCH]);
+        assert!(welcome.is_none());
+        assert_eq!(rig.room.visits[real].number, visit);
+        assert_eq!(held(&rig, real), hold);
+        assert!(!rig.room.nicks.contains_key(was));
+        assert_invariants(&rig.room);
+    }
+    assert_eq!(rig.numbers.issued(), issued, "no visit number was issued");
+}
+
+#[test]
+fn join_under_another_nick_renames_and_carries_the_welcome() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    let visit = rig.room.visits[BOB].number;
+
+    let renamed = rig.apply(join_with(BOB, "oldhag", AWAY));
+    assert_eq!(renamed.change, Change::Renamed);
+    let Some(Event::Renamed {
+        old,
+        occupant,
+        welcome: Some(members),
+        ..
+    }) = &renamed.output.event
+    else {
+        panic!("expected a rename with a welcome");
+    };
+    assert_eq!((&**old, occupant.visit), ("bob", visit));
+    assert_eq!(nicks(members), ["alice", "oldhag"]);
+    assert_eq!(&*members[1].presence, AWAY);
+
+    assert_eq!(rig.reply(join(BOB, "alice")), Some(Reply::Conflict));
+    assert_eq!(rig.room.visits[BOB].nick.as_ref(), "oldhag");
+    assert_invariants(&rig.room);
 }
 
 #[test]
@@ -1645,13 +1796,16 @@ fn random_command(rng: &mut Lcg) -> CommandKind<A> {
         "dave@localhost/desk",
     ];
     const NICKS: [&str; 4] = ["a", "b", "c", "d"];
+    const PAYLOADS: [&str; 2] = [KEPT, AWAY];
     let real = JIDS[rng.below(6) as usize];
     let nick = NICKS[rng.below(4) as usize];
-    match rng.below(10) {
-        0..=3 => join(real, nick),
+    let payload = PAYLOADS[rng.below(2) as usize];
+    match rng.below(12) {
+        0..=3 => join_with(real, nick, payload),
         4 | 5 => leave(real),
-        6 => presence(real, nick),
-        7 => owner(
+        6 | 7 => update(real, nick, payload),
+        8 => update(real, " ", payload),
+        9 => owner(
             real,
             [
                 OwnerRequest::Get,
@@ -1660,7 +1814,7 @@ fn random_command(rng: &mut Lcg) -> CommandKind<A> {
                 OwnerRequest::Cancel,
             ][rng.below(4) as usize],
         ),
-        8 => undeliverable(real, rng.below(40)),
+        10 => undeliverable(real, rng.below(40)),
         _ => chat(real),
     }
 }
@@ -1669,6 +1823,7 @@ fn walk(check: impl Fn(&Room, &Outcome<A>)) {
     let mut rig = Rig::with(3);
     let mut rng = Lcg(42);
     let mut last_issued = 0;
+    let (mut updates, mut renames, mut renaming_joins) = (0, 0, 0);
     for _ in 0..4_000 {
         let outcome = rig.apply(random_command(&mut rng));
         check(&rig.room, &outcome);
@@ -1676,8 +1831,20 @@ fn walk(check: impl Fn(&Room, &Outcome<A>)) {
         let issued = rig.numbers.issued();
         assert!(issued >= last_issued);
         last_issued = issued;
+        match (outcome.change, &outcome.output.event) {
+            (Change::Updated, _) => updates += 1,
+            (Change::Renamed, Some(Event::Renamed { welcome, .. })) => {
+                renames += 1;
+                renaming_joins += usize::from(welcome.is_some());
+            }
+            _ => {}
+        }
     }
     assert!(last_issued > 50, "the walk must exercise many joins");
+    assert!(
+        updates > 50 && renames > 50 && renaming_joins > 20,
+        "the walk must exercise presence and nick changes: {updates} {renames} {renaming_joins}"
+    );
 }
 
 #[test]
@@ -1687,8 +1854,8 @@ fn reply_carries_the_senders_visit_number_from_before_the_command() {
     assert_eq!(alice.output.visit, None, "a join starts the visit");
     let alice_visit = rig.room.visits[ALICE].number;
 
-    let refused = rig.apply(presence(ALICE, "other"));
-    assert_eq!(refused.output.reply, Some(Reply::NotAcceptable));
+    let refused = rig.apply(presence(ALICE, " "));
+    assert_eq!(refused.output.reply, Some(Reply::JidMalformed));
     assert_eq!(refused.output.visit, Some(alice_visit));
 
     let stranger = rig.apply(presence(BOB, "bob"));

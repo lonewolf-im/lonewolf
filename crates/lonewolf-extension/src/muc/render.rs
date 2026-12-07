@@ -90,6 +90,7 @@ struct Seen<'a> {
     affiliation: &'static str,
     role: &'static str,
     jid: Option<&'a str>,
+    nick: Option<&'a str>,
 }
 
 impl<'a> Seen<'a> {
@@ -98,6 +99,15 @@ impl<'a> Seen<'a> {
             affiliation: affiliation_text(member.affiliation),
             role: role_text(member.role),
             jid: sees_jids.then_some(&*member.real),
+            nick: None,
+        }
+    }
+
+    /// The member's row after a nick change, which names the new nick and keeps the role.
+    fn renamed(member: &'a Member, sees_jids: bool) -> Self {
+        Self {
+            nick: Some(&*member.nick),
+            ..Self::of(member, sees_jids)
         }
     }
 
@@ -137,6 +147,9 @@ fn user_payload<A: ChunkAllocator>(
         .attribute("role", "", seen.role)?;
     if let Some(jid) = seen.jid {
         item = item.attribute("jid", "", jid)?;
+    }
+    if let Some(nick) = seen.nick {
+        item = item.attribute("nick", "", nick)?;
     }
     let item = item.build()?;
     let destroy = if destroy {
@@ -207,6 +220,37 @@ fn presence_stanza<A: ChunkAllocator>(
         builder = builder.child(child)?;
     }
     builder.build()
+}
+
+/// The member's retained presence from its occupant JID. `retained` caches the parse for every recipient of one event.
+fn available_presence<A: ChunkAllocator>(
+    env: &Env,
+    retained: &mut Option<Retained>,
+    member: &Member,
+    seen: Seen<'_>,
+    codes: &[&str],
+    to: Jid,
+    arena: &mut Arena<A>,
+) -> Result<Stanza, DeliveryError> {
+    let retained = retained
+        .get_or_insert_with(|| presence::parse(&member.presence))
+        .as_ref()
+        .map_err(|_| DeliveryError)?;
+    let root = retained
+        .as_ref()
+        .map(|parsed| parsed.value().resolve(parsed.arena()))
+        .transpose()?;
+    let from = env.occupant(&member.nick, arena)?;
+    let spec = PresenceSpec {
+        unavailable: false,
+        lang: retained_lang(root.as_ref()),
+        retained: root.as_ref(),
+        status: None,
+        seen,
+        destroy: false,
+        codes,
+    };
+    Ok(presence_stanza(from, to, &spec, arena)?)
 }
 
 fn subject_stanza<A: ChunkAllocator>(
@@ -381,18 +425,12 @@ pub(super) fn error_stanza<A: ChunkAllocator>(
     reply.stanza_type(stanza_type).build()
 }
 
-fn refusal_of(
-    reply: Reply,
-    kind: RequestKind,
-) -> Option<(StanzaErrorCondition, Option<StanzaErrorClass>)> {
-    let presence = matches!(kind, RequestKind::Presence { .. });
+fn refusal_of(reply: Reply) -> Option<(StanzaErrorCondition, Option<StanzaErrorClass>)> {
     Some(match reply {
         Reply::ItemNotFound => (StanzaErrorCondition::ItemNotFound, None),
         Reply::Conflict => (StanzaErrorCondition::Conflict, None),
-        Reply::NotAcceptable => (
-            StanzaErrorCondition::NotAcceptable,
-            presence.then_some(StanzaErrorClass::Cancel),
-        ),
+        Reply::JidMalformed => (StanzaErrorCondition::JidMalformed, None),
+        Reply::NotAcceptable => (StanzaErrorCondition::NotAcceptable, None),
         Reply::Forbidden => (StanzaErrorCondition::Forbidden, None),
         Reply::BadRequest => (StanzaErrorCondition::BadRequest, None),
         Reply::RoomFull => (
@@ -420,7 +458,7 @@ fn reply_stanza<A: ChunkAllocator>(
         None => env.room_jid(arena)?,
     };
     let to = trusted(&request.real, arena)?;
-    if let Some((condition, class)) = refusal_of(reply, request.kind) {
+    if let Some((condition, class)) = refusal_of(reply) {
         let refusal = Refusal {
             kind: request.kind,
             id: request.id.as_deref(),
@@ -434,6 +472,7 @@ fn reply_stanza<A: ChunkAllocator>(
             affiliation: "none",
             role: "none",
             jid: None,
+            nick: None,
         };
         let spec = PresenceSpec {
             unavailable: true,
@@ -533,28 +572,14 @@ impl<A: ChunkAllocator> Welcome<A> {
         arena: &mut Arena<A>,
     ) -> Result<Stanza, DeliveryError> {
         let sees_jids = self.joiner.member.role == Role::Moderator;
-        let retained = presence::parse(&member.presence)?;
-        let root = retained
-            .as_ref()
-            .map(|parsed| parsed.value().resolve(parsed.arena()))
-            .transpose()?;
-        let from = self.env.occupant(&member.nick, arena)?;
         let to = trusted(&self.joiner.member.real, arena)?;
         let codes: &[&str] = match (own, self.created) {
             (true, true) => &["110", "201"],
             (true, false) => &["110"],
             (false, _) => &[],
         };
-        let spec = PresenceSpec {
-            unavailable: false,
-            lang: retained_lang(root.as_ref()),
-            retained: root.as_ref(),
-            status: None,
-            seen: Seen::of(member, sees_jids),
-            destroy: false,
-            codes,
-        };
-        Ok(presence_stanza(from, to, &spec, arena)?)
+        let seen = Seen::of(member, sees_jids);
+        available_presence(&self.env, &mut None, member, seen, codes, to, arena)
     }
 
     fn emit(&self, other: Option<&Member>, own: bool) -> Result<Outgoing<A>, DeliveryError> {
@@ -614,8 +639,15 @@ impl<A: ChunkAllocator> Source<A> for Welcome<A> {
 }
 
 enum Cast<A: ChunkAllocator> {
-    Joined {
-        joiner: Occupant,
+    /// The occupant's current presence. `echo` sends the occupant its own copy, with status 110.
+    Presence {
+        occupant: Occupant,
+        echo: bool,
+    },
+    /// The unavailable presence of nick `old` to every target, then the new presence to every target.
+    Renamed {
+        old: Arc<str>,
+        occupant: Occupant,
     },
     Departed {
         leaver: Occupant,
@@ -639,6 +671,8 @@ struct Broadcast<A: ChunkAllocator> {
     cast: Cast<A>,
     targets: Targets,
     cursor: usize,
+    /// A rename walks the targets again to send the new presence once every unavailable one is out.
+    second: bool,
     member: usize,
     leaver_pending: bool,
     retained: Option<Retained>,
@@ -646,6 +680,10 @@ struct Broadcast<A: ChunkAllocator> {
 }
 
 impl<A: ChunkAllocator> Broadcast<A> {
+    fn skips(&self, target: &Target) -> bool {
+        matches!(&self.cast, Cast::Presence { occupant, echo: false } if occupant.visit == target.visit)
+    }
+
     fn leaver_stanza(&self, arena: &mut Arena<A>) -> Result<(Stanza, &Occupant), DeliveryError> {
         let Cast::Departed {
             leaver,
@@ -703,27 +741,41 @@ impl<A: ChunkAllocator> Broadcast<A> {
     fn build(&mut self, target: &Target, arena: &mut Arena<A>) -> Result<Stanza, DeliveryError> {
         let to = trusted(&target.real, arena)?;
         match &self.cast {
-            Cast::Joined { joiner } => {
-                let member = &joiner.member;
-                let retained = self
-                    .retained
-                    .get_or_insert_with(|| presence::parse(&member.presence));
-                let retained = retained.as_ref().map_err(|_| DeliveryError)?;
-                let root = retained
-                    .as_ref()
-                    .map(|parsed| parsed.value().resolve(parsed.arena()))
-                    .transpose()?;
-                let from = self.env.occupant(&member.nick, arena)?;
+            Cast::Renamed { old, occupant } if !self.second => {
+                let from = self.env.occupant(old, arena)?;
+                let codes: &[&str] = if occupant.visit == target.visit {
+                    &["303", "110"]
+                } else {
+                    &["303"]
+                };
                 let spec = PresenceSpec {
-                    unavailable: false,
-                    lang: retained_lang(root.as_ref()),
-                    retained: root.as_ref(),
+                    unavailable: true,
+                    lang: None,
+                    retained: None,
                     status: None,
-                    seen: Seen::of(member, target.sees_jids),
+                    seen: Seen::renamed(&occupant.member, target.sees_jids),
                     destroy: false,
-                    codes: &[],
+                    codes,
                 };
                 Ok(presence_stanza(from, to, &spec, arena)?)
+            }
+            Cast::Presence { occupant, .. } | Cast::Renamed { occupant, .. } => {
+                let member = &occupant.member;
+                let codes: &[&str] = if occupant.visit == target.visit {
+                    &["110"]
+                } else {
+                    &[]
+                };
+                let seen = Seen::of(member, target.sees_jids);
+                available_presence(
+                    &self.env,
+                    &mut self.retained,
+                    member,
+                    seen,
+                    codes,
+                    to,
+                    arena,
+                )
             }
             Cast::Departed {
                 leaver,
@@ -787,9 +839,16 @@ impl<A: ChunkAllocator> Source<A> for Broadcast<A> {
         }
         let targets = Arc::clone(&self.targets);
         let target = loop {
-            let target = targets.get(self.cursor)?;
+            let Some(target) = targets.get(self.cursor) else {
+                if self.second || !matches!(self.cast, Cast::Renamed { .. }) {
+                    return None;
+                }
+                self.second = true;
+                self.cursor = 0;
+                continue;
+            };
             self.cursor += 1;
-            if !gone.contains(&target.visit) {
+            if !gone.contains(&target.visit) && !self.skips(target) {
                 break target;
             }
         };
@@ -825,6 +884,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 stage: Stage::Others,
             })
         };
+        let mut renamed_welcome = None;
         let cast = match event {
             None => None,
             Some(Event::Joined {
@@ -834,11 +894,41 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 targets,
             }) => {
                 into.push(welcome(joiner.clone(), created, members));
-                Some((Cast::Joined { joiner }, targets, false))
+                let cast = Cast::Presence {
+                    occupant: joiner,
+                    echo: false,
+                };
+                Some((cast, targets, false))
             }
-            Some(Event::Resynced { joiner, members }) => {
-                into.push(welcome(joiner, false, members));
-                None
+            Some(Event::Resynced {
+                joiner,
+                members,
+                update,
+            }) => {
+                into.push(welcome(joiner.clone(), false, members));
+                update.map(|targets| {
+                    let cast = Cast::Presence {
+                        occupant: joiner,
+                        echo: false,
+                    };
+                    (cast, targets, false)
+                })
+            }
+            Some(Event::Updated { occupant, targets }) => {
+                let cast = Cast::Presence {
+                    occupant,
+                    echo: true,
+                };
+                Some((cast, targets, false))
+            }
+            Some(Event::Renamed {
+                old,
+                occupant,
+                targets,
+                welcome: members,
+            }) => {
+                renamed_welcome = members.map(|members| welcome(occupant.clone(), false, members));
+                Some((Cast::Renamed { old, occupant }, targets, false))
             }
             Some(Event::Departed {
                 leaver,
@@ -878,12 +968,14 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 cast,
                 targets,
                 cursor: 0,
+                second: false,
                 member: 0,
                 leaver_pending,
                 retained: None,
                 claims: None,
             }));
         }
+        into.extend(renamed_welcome);
         if let (Some(reply), Some(request)) = (reply, request) {
             into.push(Box::new(ReplySource {
                 env,

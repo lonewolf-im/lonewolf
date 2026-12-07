@@ -7,5 +7,6 @@ mod message;
 mod options;
 mod reply;
 mod rooms;
+mod subject;
 pub(crate) mod support;
 mod visits;

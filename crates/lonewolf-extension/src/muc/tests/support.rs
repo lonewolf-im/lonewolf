@@ -5,8 +5,9 @@ use std::collections::HashMap;
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_executor::block_on;
 use lonewolf_storage::RedbStorage;
@@ -53,15 +54,22 @@ pub(crate) fn describe(stanza: &RoutedStanza<G>) -> (String, String, String) {
 }
 
 /// Records each stanza in send order and returns the outcome scripted for its recipient, `Delivered` by default.
+/// Its wall clock stands at the Unix epoch until a test sets it.
 #[derive(Default)]
 pub(crate) struct RecordingSender {
     sent: PlMutex<Vec<(RoutedStanza<G>, Sent)>>,
     outcomes: PlMutex<HashMap<String, Sent>>,
     hold: PlMutex<Option<String>>,
     holding: AtomicBool,
+    wall_seconds: AtomicU64,
 }
 
 impl RecordingSender {
+    pub(crate) fn set_wall(&self, since_epoch: Duration) {
+        self.wall_seconds
+            .store(since_epoch.as_secs(), Ordering::Relaxed);
+    }
+
     pub(crate) fn script(&self, to: &str, sent: Sent) {
         self.outcomes.lock().insert(to.to_owned(), sent);
     }
@@ -126,6 +134,10 @@ impl ServiceSender<G> for RecordingSender {
                 Poll::Ready(sent)
             }
         }))
+    }
+
+    fn wall_now(&self) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(self.wall_seconds.load(Ordering::Relaxed))
     }
 }
 

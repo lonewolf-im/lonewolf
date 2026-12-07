@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{Duration, UNIX_EPOCH};
 
 use lonewolf_xmpp::parser::{
     INGRESS_NAMESPACE_BINDINGS, MAX_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS,
@@ -24,6 +25,7 @@ const BOB: &str = "bob@localhost/phone";
 const CAROL: &str = "carol@localhost/tablet";
 const ROOM: &str = "room@conference.localhost";
 const RETAINED: &str = "<retained xmlns=\"urn:lonewolf:muc:retained\" xml:lang=\"\" xml:space=\"default\"><show xmlns=\"jabber:client\">away</show></retained>";
+const STORED_SUBJECT: &str = "<retained xmlns=\"urn:lonewolf:muc:retained\" xml:lang=\"\" xml:space=\"default\"><subject xmlns=\"jabber:client\">Fire Burn and Cauldron Bubble!</subject></retained>";
 
 #[derive(Debug)]
 struct Out {
@@ -64,6 +66,7 @@ fn sender() -> Arc<dyn ServiceSender<G>> {
 
 struct Rig {
     room: Room,
+    clock: Arc<RecordingSender>,
     sender: Arc<dyn ServiceSender<G>>,
     limits: Limits,
     jid: Arc<str>,
@@ -71,12 +74,14 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
+        let clock = Arc::new(RecordingSender::default());
         Self {
             room: Room::new(
                 Arc::new(VisitNumbers::default()),
                 Arc::new(Visitors::new(usize::MAX, usize::MAX)),
             ),
-            sender: sender(),
+            sender: Arc::clone(&clock) as Arc<dyn ServiceSender<G>>,
+            clock,
             limits: Limits {
                 max_rooms: 16.try_into().unwrap(),
                 max_occupants_per_room: 16.try_into().unwrap(),
@@ -96,7 +101,9 @@ impl Rig {
             kind,
             charge: None,
         };
-        let outcome = self.room.apply(command, &self.limits);
+        let outcome = self
+            .room
+            .apply(command, &self.limits, self.sender.wall_now());
         let mut sources = Vec::new();
         Renderer.sources(&self.jid, &self.sender, outcome.output, &mut sources);
         sources
@@ -160,6 +167,21 @@ impl Rig {
                 visible: true,
             },
         )
+    }
+
+    fn change_subject(&mut self, real: &str, subject: &str) -> Vec<Out> {
+        let kind = CommandKind::Subject {
+            real: real.into(),
+            subject: subject.into(),
+            message: stanza(
+                StanzaType::Message(MessageType::Groupchat),
+                real,
+                ROOM,
+                Some("lh2bs617"),
+                &[el("subject", "jabber:client").text("Fire Burn and Cauldron Bubble!")],
+            ),
+        };
+        self.run(Some(request(real, None, RequestKind::Message)), kind)
     }
 
     fn leave(&mut self, real: &str, status: Option<&str>) -> Vec<Out> {
@@ -697,6 +719,11 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
         member: member.clone(),
         visit,
     };
+    let subject = Some(Arc::new(Subject {
+        xml: STORED_SUBJECT.into(),
+        nick: "bob".into(),
+        stamp: UNIX_EPOCH,
+    }));
     let events = [
         Event::Cancelled {
             members: Arc::new(vec![bob.clone(), carol.clone()]),
@@ -719,6 +746,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
         Event::Resynced {
             joiner: occupant_of(&carol, 2),
             members: Arc::new(vec![bob.clone(), carol.clone()]),
+            subject: subject.clone(),
             update: Some(targets(&[(BOB, 1), (CAROL, 2)])),
         },
         Event::Updated {
@@ -730,11 +758,13 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             occupant: occupant_of(&carol, 2),
             targets: targets(&[(BOB, 1), (CAROL, 2)]),
             welcome: Some(Arc::new(vec![bob.clone(), carol.clone()])),
+            subject: subject.clone(),
         },
         Event::Joined {
             joiner: occupant_of(&carol, 2),
             created: false,
             members: Arc::new(vec![bob.clone()]),
+            subject,
             targets: targets(&[(BOB, 1)]),
         },
     ];
@@ -1418,4 +1448,77 @@ fn each_rendered_stanza_answers_in_full_for_its_own_arena() {
     for stanza in &reflected {
         assert_eq!(stanza.retained_share(), stanza.reserved_bytes());
     }
+}
+
+fn stored_subject_to(to: &str, from: &str, stamp: &str) -> String {
+    format!(
+        "<message xmlns=\"jabber:client\" from=\"{from}\" to=\"{to}\" type=\"groupchat\"><subject xmlns=\"jabber:client\">Fire Burn and Cauldron Bubble!</subject><delay xmlns=\"urn:xmpp:delay\" from=\"{ROOM}\" stamp=\"{stamp}\"/></message>"
+    )
+}
+
+#[test]
+fn never_set_subject_is_empty_without_delay() {
+    let mut rig = Rig::new();
+    let created = rig.join(ALICE, "alice");
+    assert_eq!(to(&created, ALICE).last(), Some(&&*subject(ALICE)));
+    rig.unlock(ALICE);
+    let joined = rig.join(BOB, "bob");
+    assert_eq!(to(&joined, BOB).last(), Some(&&*subject(BOB)));
+}
+
+#[test]
+fn stored_subject_on_join_is_from_the_setter_with_one_room_delay_in_utc() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.clock.set_wall(Duration::from_secs(1_796_638_830));
+    let reflected = rig.change_subject(ALICE, STORED_SUBJECT);
+    assert_eq!(
+        to(&reflected, ALICE),
+        [format!(
+            "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{ALICE}\" id=\"lh2bs617\" type=\"groupchat\"><subject>Fire Burn and Cauldron Bubble!</subject></message>",
+            occupant("alice")
+        )]
+    );
+    rig.clock
+        .set_wall(Duration::from_secs(1_796_638_830 + 3_600));
+
+    let joined = rig.join(BOB, "bob");
+    let expected = stored_subject_to(BOB, &occupant("alice"), "2026-12-07T10:20:30Z");
+    assert_eq!(to(&joined, BOB).last(), Some(&&*expected));
+    assert_eq!(expected.matches("urn:xmpp:delay").count(), 1);
+}
+
+#[test]
+fn every_welcome_sends_the_stored_subject_from_the_setters_nick_at_the_time() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    rig.change_subject(ALICE, STORED_SUBJECT);
+    rig.update(ALICE, "hecate", "");
+    let expected = stored_subject_to(BOB, &occupant("alice"), "1970-01-01T00:00:00Z");
+
+    let resync = rig.join(BOB, "bob");
+    assert_eq!(to(&resync, BOB).last(), Some(&&*expected));
+    let renamed = rig.join(BOB, "oldhag");
+    assert_eq!(to(&renamed, BOB).last(), Some(&&*expected));
+}
+
+#[test]
+fn stored_subject_keeps_its_language() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let stored = "<retained xmlns=\"urn:lonewolf:muc:retained\" xml:lang=\"en\" xml:space=\"default\"><subject xmlns=\"jabber:client\">Fire</subject><subject xmlns=\"jabber:client\" xml:lang=\"de\">Feuer</subject></retained>";
+    rig.change_subject(ALICE, stored);
+
+    let joined = rig.join(BOB, "bob");
+    assert_eq!(
+        to(&joined, BOB).last(),
+        Some(&&*format!(
+            "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{BOB}\" type=\"groupchat\" xml:lang=\"en\"><subject xmlns=\"jabber:client\">Fire</subject><subject xmlns=\"jabber:client\" xml:lang=\"de\">Feuer</subject><delay xmlns=\"urn:xmpp:delay\" from=\"{ROOM}\" stamp=\"1970-01-01T00:00:00Z\"/></message>",
+            occupant("alice")
+        ))
+    );
 }

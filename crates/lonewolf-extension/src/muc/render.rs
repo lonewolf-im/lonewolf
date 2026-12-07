@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::{Jid, JidError};
@@ -10,17 +11,23 @@ use lonewolf_xmpp::stanza::{
     BuildError, Element, ElementRef, IqType, MessageType, NodeRef, PresenceType, RoutedStanza,
     Stanza, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaType, XML_NAMESPACE,
 };
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
+use super::message::SUBJECT_CEILING;
 use super::room::{
     Affiliation, Event, Member, NO_VISIT, Occupant, Outgoing, Output, Payload, Render, Reply,
-    Request, RequestKind, Role, Source, Target, Targets,
+    Request, RequestKind, Role, Source, Subject, Target, Targets,
 };
-use super::{NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, presence};
+use super::{NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, presence, retained};
 use crate::delivery::DeliveryError;
 use crate::discovery::QueryKind;
 use crate::service::ServiceSender;
 
 const CLIENT: StanzaNamespace = StanzaNamespace::Client;
+const DELAY_NAMESPACE: &str = "urn:xmpp:delay";
+/// The length of an XEP-0082 UTC date and time with whole seconds: `YYYY-MM-DDThh:mm:ssZ`.
+const STAMP_BYTES: usize = 20;
 
 type Retained = Result<Option<Parsed<Element, GlobalChunkAllocator>>, DeliveryError>;
 
@@ -253,7 +260,8 @@ fn available_presence<A: ChunkAllocator>(
     Ok(presence_stanza(from, to, &spec, arena)?)
 }
 
-fn subject_stanza<A: ChunkAllocator>(
+/// The empty subject of a room that never had one, which carries no `<delay/>`.
+fn unset_subject<A: ChunkAllocator>(
     from: Jid,
     to: Jid,
     arena: &mut Arena<A>,
@@ -264,6 +272,52 @@ fn subject_stanza<A: ChunkAllocator>(
         .to(Some(to))?
         .child(subject)?
         .build()
+}
+
+fn stamp(time: SystemTime, into: &mut [u8; STAMP_BYTES]) -> Result<&str, DeliveryError> {
+    let seconds = time
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| DeliveryError)?
+        .as_secs();
+    let seconds = i64::try_from(seconds).map_err(|_| DeliveryError)?;
+    let time = OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| DeliveryError)?;
+    let written = time
+        .format_into(&mut into.as_mut_slice(), &Rfc3339)
+        .map_err(|_| DeliveryError)?;
+    std::str::from_utf8(&into[..written]).map_err(|_| DeliveryError)
+}
+
+/// The stored subject from the occupant JID that set it, with one `<delay/>` from the room at the time of the change.
+fn stored_subject<A: ChunkAllocator>(
+    env: &Env,
+    subject: &Subject,
+    to: Jid,
+    arena: &mut Arena<A>,
+) -> Result<Stanza, DeliveryError> {
+    let parsed = retained::parse(&subject.xml, SUBJECT_CEILING)?.ok_or(DeliveryError)?;
+    let root = parsed.value().resolve(parsed.arena())?;
+    let mut children = Vec::with_capacity(2);
+    for node in root.children()? {
+        if let NodeRef::Element(child) = node? {
+            children.push(child.clone_in(arena)?);
+        }
+    }
+    let mut stamped = [0; STAMP_BYTES];
+    let delay = Element::builder_in("delay", DELAY_NAMESPACE, arena)?
+        .attribute("from", "", &env.room)?
+        .attribute("stamp", "", stamp(subject.stamp, &mut stamped)?)?
+        .build()?;
+    children.push(delay);
+    let from = env.occupant(&subject.nick, arena)?;
+    let mut builder =
+        Stanza::builder_in(StanzaType::Message(MessageType::Groupchat), CLIENT, arena)
+            .from(Some(from))?
+            .to(Some(to))?
+            .lang(retained_lang(Some(&root)))?;
+    for child in children {
+        builder = builder.child(child)?;
+    }
+    Ok(builder.build()?)
 }
 
 /// Top-level children that claim the room or its service vouched for a message, with the attribute that names the claimant.
@@ -553,13 +607,14 @@ enum Stage {
     Done,
 }
 
-/// The joiner's view of the room: every other member, itself and the empty subject.
+/// The joiner's view of the room: every other member, itself and the subject.
 struct Welcome<A: ChunkAllocator> {
     env: Env,
     sender: Arc<dyn ServiceSender<A>>,
     joiner: Occupant,
     created: bool,
     members: Arc<Vec<Member>>,
+    subject: Option<Arc<Subject>>,
     cursor: usize,
     stage: Stage,
 }
@@ -599,9 +654,14 @@ impl<A: ChunkAllocator> Welcome<A> {
     }
 
     fn subject(&self, arena: &mut Arena<A>) -> Result<Stanza, DeliveryError> {
-        let from = self.env.room_jid(arena)?;
         let to = trusted(&self.joiner.member.real, arena)?;
-        Ok(subject_stanza(from, to, arena)?)
+        match &self.subject {
+            Some(subject) => stored_subject(&self.env, subject, to, arena),
+            None => {
+                let from = self.env.room_jid(arena)?;
+                Ok(unset_subject(from, to, arena)?)
+            }
+        }
     }
 }
 
@@ -873,13 +933,14 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             visit,
             event,
         } = output;
-        let welcome = |joiner, created, members| -> Box<dyn Source<A>> {
+        let welcome = |joiner, created, members, subject| -> Box<dyn Source<A>> {
             Box::new(Welcome {
                 env: env.clone(),
                 sender: Arc::clone(sender),
                 joiner,
                 created,
                 members,
+                subject,
                 cursor: 0,
                 stage: Stage::Others,
             })
@@ -891,9 +952,10 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 joiner,
                 created,
                 members,
+                subject,
                 targets,
             }) => {
-                into.push(welcome(joiner.clone(), created, members));
+                into.push(welcome(joiner.clone(), created, members, subject));
                 let cast = Cast::Presence {
                     occupant: joiner,
                     echo: false,
@@ -903,9 +965,10 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             Some(Event::Resynced {
                 joiner,
                 members,
+                subject,
                 update,
             }) => {
-                into.push(welcome(joiner.clone(), false, members));
+                into.push(welcome(joiner.clone(), false, members, subject));
                 update.map(|targets| {
                     let cast = Cast::Presence {
                         occupant: joiner,
@@ -926,8 +989,10 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 occupant,
                 targets,
                 welcome: members,
+                subject,
             }) => {
-                renamed_welcome = members.map(|members| welcome(occupant.clone(), false, members));
+                renamed_welcome =
+                    members.map(|members| welcome(occupant.clone(), false, members, subject));
                 Some((Cast::Renamed { old, occupant }, targets, false))
             }
             Some(Event::Departed {

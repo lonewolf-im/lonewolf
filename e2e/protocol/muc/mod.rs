@@ -2,6 +2,7 @@
 
 mod occupants;
 mod s2s;
+mod subject;
 
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,7 @@ const CAROL: &str = "carol@localhost/tablet";
 const BLOCKING: &str = "urn:xmpp:blocking";
 const MUC_USER: &str = "http://jabber.org/protocol/muc#user";
 const MUC_OWNER: &str = "http://jabber.org/protocol/muc#owner";
+const DELAY: &str = "urn:xmpp:delay";
 const FIRSTWITCH: &str = "room@conference.localhost/firstwitch";
 const SECONDWITCH: &str = "room@conference.localhost/secondwitch";
 const THIRDWITCH: &str = "room@conference.localhost/thirdwitch";
@@ -97,6 +99,34 @@ fn subject(room: &str, to: &str) -> String {
     )
 }
 
+fn stored_subject(from: &str, to: &str, subjects: &str) -> String {
+    format!(
+        "<message xmlns='{CLIENT}' type='groupchat' from='{from}' to='{to}'>{subjects}</message>"
+    )
+}
+
+/// Expects `expected` with one added `<delay/>` from `room` whose stamp is a UTC date and time.
+fn expect_stored_subject(client: &mut Client, room: &str, expected: &str) -> TestResult {
+    let mut message = client.receive()?;
+    let delays: Vec<&Element> = message
+        .children
+        .iter()
+        .filter(|child| child.namespace == DELAY && child.name == "delay")
+        .collect();
+    assert_eq!(delays.len(), 1, "{message:?}");
+    assert_eq!(delays[0].attribute("from"), Some(room), "{message:?}");
+    let stamp = delays[0].attribute("stamp").ok_or("missing delay stamp")?;
+    assert_eq!(stamp.len(), 20, "{stamp}");
+    assert!(
+        stamp.ends_with('Z') && stamp.as_bytes()[10] == b'T',
+        "{stamp}"
+    );
+    message
+        .children
+        .retain(|child| child.namespace != DELAY || child.name != "delay");
+    message.assert_xml(expected)
+}
+
 fn groupchat(from: &str, to: &str, id: &str) -> String {
     format!(
         "<message xmlns='{CLIENT}' type='groupchat' id='{id}' from='{from}' to='{to}'><body>{BODY}</body></message>"
@@ -148,6 +178,30 @@ fn enter_as_participant(
         &[110],
     ))?;
     joiner.expect_xml(&subject(ROOM, real))
+}
+
+fn room_with_bob(suite: &C2sSuite) -> TestResult<(Client, Client)> {
+    let mut alice = alice(suite)?;
+    let mut bob = user(suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        THIRDWITCH,
+        &[presence(
+            FIRSTWITCH,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    Ok((alice, bob))
 }
 
 fn assert_departure(stanza: &Element, occupant: &str) {
@@ -1128,55 +1182,6 @@ fn groupchat_to_a_locked_room_gets_item_not_found() -> TestResult {
         )?;
     }
 
-    depart(&mut alice, FIRSTWITCH, &mut [])?;
-    bob.close()?;
-    alice.close()
-}
-
-#[test]
-fn subject_change_is_forbidden() -> TestResult {
-    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
-    let mut alice = alice(&suite)?;
-    let mut bob = user(&suite, "bob", "phone")?;
-    open(&mut alice, ALICE, FIRSTWITCH)?;
-    enter_as_participant(
-        &mut bob,
-        BOB,
-        THIRDWITCH,
-        &[presence(
-            FIRSTWITCH,
-            BOB,
-            &item("owner", "moderator", None),
-            &[],
-        )],
-    )?;
-    alice.expect_xml(&presence(
-        THIRDWITCH,
-        ALICE,
-        &item("none", "participant", Some(BOB)),
-        &[],
-    ))?;
-
-    for (client, to) in [(&mut bob, BOB), (&mut alice, ALICE)] {
-        client.send(&format!(
-            "<message type='groupchat' to='{ROOM}' id='lh2bs617'><subject>Fire Burn and Cauldron Bubble!</subject></message>"
-        ))?;
-        expect_refusal(
-            client,
-            &format!(
-                "<message xmlns='jabber:client' type='error' id='lh2bs617' from='{ROOM}' to='{to}'>{}</message>",
-                stanza_error("auth", "forbidden")
-            ),
-        )?;
-    }
-
-    alice.send(&format!(
-        "<message type='groupchat' to='{ROOM}' id='after-subject'><body>{BODY}</body></message>"
-    ))?;
-    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-subject"))?;
-    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "after-subject"))?;
-
-    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()

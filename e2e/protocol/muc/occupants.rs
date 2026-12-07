@@ -4,35 +4,11 @@ use crate::support::{C2sSuite, Client, TestResult};
 
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH, THIRDWITCH,
-    alice, assert_departure, depart, enter_as_participant, expect_refusal, groupchat, item, open,
-    presence, renamed_item, stanza_error, statuses, subject, unavailable, user,
+    assert_departure, depart, enter_as_participant, expect_refusal, groupchat, item, presence,
+    renamed_item, room_with_bob, stanza_error, statuses, subject, unavailable, user,
 };
 
 const OLDHAG: &str = "room@conference.localhost/oldhag";
-
-fn room_with_bob(suite: &C2sSuite) -> TestResult<(Client, Client)> {
-    let mut alice = alice(suite)?;
-    let mut bob = user(suite, "bob", "phone")?;
-    open(&mut alice, ALICE, FIRSTWITCH)?;
-    enter_as_participant(
-        &mut bob,
-        BOB,
-        THIRDWITCH,
-        &[presence(
-            FIRSTWITCH,
-            BOB,
-            &item("owner", "moderator", None),
-            &[],
-        )],
-    )?;
-    alice.expect_xml(&presence(
-        THIRDWITCH,
-        ALICE,
-        &item("none", "participant", Some(BOB)),
-        &[],
-    ))?;
-    Ok((alice, bob))
-}
 
 fn with_show(from: &str, to: &str, show: &str, item: &str, codes: &[u16]) -> String {
     let codes = statuses(codes);

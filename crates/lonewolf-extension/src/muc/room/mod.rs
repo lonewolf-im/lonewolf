@@ -2,12 +2,14 @@
 
 mod actor;
 mod budget;
+mod config;
 mod registry;
 #[cfg(test)]
 mod tests;
 mod visitors;
 
 pub(super) use budget::{Charge, Payload, QueueBudgets};
+use config::RoomConfig;
 pub(super) use registry::{Refusal, Refused, Registry};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
@@ -16,6 +18,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::RoutedStanza;
@@ -92,6 +95,16 @@ pub(super) struct Target {
 /// Broadcast recipients in join order.
 pub(super) type Targets = Arc<Vec<Target>>;
 
+/// The room subject as its last change left it. An empty `<subject/>` is a cleared subject, not an unset one.
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct Subject {
+    /// The retained `<subject/>` elements.
+    pub(super) xml: Arc<str>,
+    /// The changer's nick at the time of the change.
+    pub(super) nick: Arc<str>,
+    pub(super) stamp: SystemTime,
+}
+
 /// State of one room. Owned by one actor, so it needs no lock.
 pub(super) struct Room {
     phase: Phase,
@@ -100,6 +113,8 @@ pub(super) struct Room {
     nicks: HashMap<Arc<str>, Box<str>>,
     members: Arc<Vec<Member>>,
     targets: Targets,
+    config: RoomConfig,
+    subject: Option<Arc<Subject>>,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
 }
@@ -168,6 +183,12 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         real: Arc<str>,
         message: RoutedStanza<A>,
     },
+    /// A groupchat that changes the subject to the retained `subject`.
+    Subject {
+        real: Arc<str>,
+        subject: Arc<str>,
+        message: RoutedStanza<A>,
+    },
     Info {
         real: Arc<str>,
         target: InfoTarget,
@@ -217,6 +238,11 @@ impl<A: ChunkAllocator> Command<A> {
             } => real.len() + nick.len() + presence.len(),
             CommandKind::Leave { real, status } => real.len() + len(status.as_deref()),
             CommandKind::Groupchat { real, message } => real.len() + message.reserved_bytes(),
+            CommandKind::Subject {
+                real,
+                subject,
+                message,
+            } => real.len() + subject.len() + message.reserved_bytes(),
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. } => real.len(),
@@ -238,6 +264,7 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Leave { real, .. }
             | Self::Owner { real, .. }
             | Self::Groupchat { real, .. }
+            | Self::Subject { real, .. }
             | Self::Info { real, .. }
             | Self::Undeliverable { real, .. } => real,
         }
@@ -248,9 +275,10 @@ impl<A: ChunkAllocator> CommandKind<A> {
     pub(super) fn missing_reply(&self) -> Option<Reply> {
         match self {
             Self::Presence { .. } => Some(Reply::NotJoined),
-            Self::Owner { .. } | Self::Groupchat { .. } | Self::Info { .. } => {
-                Some(Reply::ItemNotFound)
-            }
+            Self::Owner { .. }
+            | Self::Groupchat { .. }
+            | Self::Subject { .. }
+            | Self::Info { .. } => Some(Reply::ItemNotFound),
             Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } => None,
         }
     }
@@ -294,6 +322,7 @@ pub(super) enum Change {
     Removed,
     Unlocked,
     Cancelled,
+    Subject,
 }
 
 /// One visit, as the event sees it.
@@ -305,13 +334,14 @@ pub(super) struct Occupant {
 
 /// What the room tells its occupants. Membership lists are the ones the event applies to.
 pub(super) enum Event<A: ChunkAllocator> {
-    /// To the joiner: the presence of every row in `members`, the joiner's own and the subject.
+    /// To the joiner: the presence of every row in `members`, the joiner's own and the subject, which is unset when None.
     /// To each of `targets`: the joiner's presence.
     /// `members` and `targets` do not contain the joiner.
     Joined {
         joiner: Occupant,
         created: bool,
         members: Arc<Vec<Member>>,
+        subject: Option<Arc<Subject>>,
         targets: Targets,
     },
     /// To the joiner: the room state as `Joined` sends it. `members` still contains the joiner's row, which is skipped.
@@ -319,6 +349,7 @@ pub(super) enum Event<A: ChunkAllocator> {
     Resynced {
         joiner: Occupant,
         members: Arc<Vec<Member>>,
+        subject: Option<Arc<Subject>>,
         update: Option<Targets>,
     },
     /// To each of `targets`, the occupant included: the occupant's current presence.
@@ -328,12 +359,14 @@ pub(super) enum Event<A: ChunkAllocator> {
     },
     /// To each of `targets`, the renamed occupant included: the unavailable presence of nick `old`,
     /// then the available presence of the new nick. Neither ends the visit.
-    /// `welcome` is set for a join under another nick: the renamed occupant then gets the room state as `Joined` sends it.
+    /// `welcome` is set for a join under another nick: the renamed occupant then gets the room state as `Joined` sends it,
+    /// with `subject`.
     Renamed {
         old: Arc<str>,
         occupant: Occupant,
         targets: Targets,
         welcome: Option<Arc<Vec<Member>>>,
+        subject: Option<Arc<Subject>>,
     },
     /// To the leaver when `notify_leaver`, and to each of `targets`, which no longer holds the leaver.
     /// `destroyed` is set when this leave emptied a locked room, which the leaver is told with the destroy form.
@@ -407,6 +440,7 @@ pub(super) trait Render<A: ChunkAllocator>: Send + Sync {
 
 struct Ctx<'a> {
     limits: &'a Limits,
+    wall: SystemTime,
 }
 
 impl Ctx<'_> {
@@ -464,6 +498,8 @@ impl Room {
             nicks: HashMap::new(),
             members: Arc::default(),
             targets: Arc::default(),
+            config: RoomConfig::default(),
+            subject: None,
             numbers,
             visitors,
         }
@@ -473,11 +509,12 @@ impl Room {
         self.visits.is_empty()
     }
 
-    /// Applies one command. A refused admission leaves the room and the visit numbers unchanged.
+    /// Applies one command at wall-clock time `wall`. A refused admission leaves the room and the visit numbers unchanged.
     pub(super) fn apply<A: ChunkAllocator>(
         &mut self,
         command: Command<A>,
         limits: &Limits,
+        wall: SystemTime,
     ) -> Outcome<A> {
         let Command {
             request,
@@ -485,7 +522,7 @@ impl Room {
             charge,
         } = command;
         let visit = self.visits.get(kind.real()).map(|visit| visit.number);
-        let ctx = Ctx { limits };
+        let ctx = Ctx { limits, wall };
         let mut outcome = if self.phase == Phase::Absent
             && !matches!(kind, CommandKind::Join { .. })
         {
@@ -512,6 +549,11 @@ impl Room {
                 CommandKind::Groupchat { real, message } => {
                     self.groupchat(ctx, &real, message, charge)
                 }
+                CommandKind::Subject {
+                    real,
+                    subject,
+                    message,
+                } => self.change_subject(ctx, &real, subject, message, charge),
                 CommandKind::Info { real, target } => self.info(ctx, &real, target),
                 CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
             }
@@ -571,6 +613,7 @@ impl Room {
             return ctx.answer(Reply::ResourceConstraint);
         };
         let members = Arc::clone(&self.members);
+        let subject = self.subject.clone();
         let targets = Arc::clone(&self.targets);
         if created {
             self.phase = Phase::Locked;
@@ -589,6 +632,7 @@ impl Room {
                 joiner,
                 created,
                 members,
+                subject,
                 targets,
             },
         )
@@ -617,6 +661,7 @@ impl Room {
             Event::Resynced {
                 joiner,
                 members,
+                subject: self.subject.clone(),
                 update,
             },
         )
@@ -672,7 +717,11 @@ impl Room {
             member: member.clone(),
             visit: number,
         };
-        let welcome = welcome.then(|| Arc::clone(&self.members));
+        let (welcome, subject) = if welcome {
+            (Some(Arc::clone(&self.members)), self.subject.clone())
+        } else {
+            (None, None)
+        };
         ctx.told(
             Change::Renamed,
             Event::Renamed {
@@ -680,6 +729,7 @@ impl Room {
                 occupant,
                 targets: Arc::clone(&self.targets),
                 welcome,
+                subject,
             },
         )
     }
@@ -748,6 +798,8 @@ impl Room {
     fn reset(&mut self) {
         self.phase = Phase::Absent;
         self.affiliations.clear();
+        self.config = RoomConfig::default();
+        self.subject = None;
     }
 
     fn presence<A: ChunkAllocator>(
@@ -890,6 +942,41 @@ impl Room {
         let targets = Arc::clone(&self.targets);
         ctx.told(
             Change::None,
+            Event::Message {
+                nick,
+                message: Arc::new(Payload::new(message, charge)),
+                targets,
+            },
+        )
+    }
+
+    /// Stores the subject and reflects the change to every occupant, the changer included.
+    fn change_subject<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        subject: Arc<str>,
+        message: RoutedStanza<A>,
+        charge: Option<Charge>,
+    ) -> Outcome<A> {
+        if self.phase != Phase::Open {
+            return ctx.answer(Reply::ItemNotFound);
+        }
+        let Some(changer) = self.members.iter().find(|member| &*member.real == real) else {
+            return ctx.answer(Reply::NotAcceptable);
+        };
+        if changer.role != Role::Moderator && !self.config.changesubject {
+            return ctx.answer(Reply::Forbidden);
+        }
+        let nick = Arc::clone(&changer.nick);
+        self.subject = Some(Arc::new(Subject {
+            xml: subject,
+            nick: Arc::clone(&nick),
+            stamp: ctx.wall,
+        }));
+        let targets = Arc::clone(&self.targets);
+        ctx.told(
+            Change::Subject,
             Event::Message {
                 nick,
                 message: Arc::new(Payload::new(message, charge)),

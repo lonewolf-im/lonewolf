@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::{INGRESS_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
-use lonewolf_xmpp::stanza::{BuildError, RoutedStanza, StanzaRef};
+use lonewolf_xmpp::stanza::{BuildError, CLIENT_NAMESPACE, RoutedStanza, StanzaRef};
 
 use super::options::MAX_MESSAGE_BYTES;
+use super::retained::{self, RetainError};
 
 const MESSAGE_BYTES_PER_ELEMENT: usize = 32;
 const COPY_FIXED_BYTES: usize = 16 * 1024;
 const COPY_BYTES_PER_ELEMENT: usize = 384;
+/// The most bytes the stored subject may take as a retained document.
+pub(super) const MAX_SUBJECT_BYTES: usize = 2_048;
+pub(super) const SUBJECT_CEILING: NonZeroUsize = NonZeroUsize::new(MAX_SUBJECT_BYTES).unwrap();
 
 // A queued copy must fit a room's queue budget.
 const _: () = assert!(copy_cap(MAX_MESSAGE_BYTES) < 1 << 20);
@@ -18,12 +25,22 @@ pub(super) const fn copy_cap(max: usize) -> usize {
     COPY_FIXED_BYTES + max / MESSAGE_BYTES_PER_ELEMENT * COPY_BYTES_PER_ELEMENT
 }
 
-/// A groupchat message that only sets the subject: changing it is not supported yet.
-pub(super) fn is_subject_change<R: ArenaRead>(
-    view: &StanzaRef<'_, R>,
-) -> Result<bool, HandleError> {
+/// A groupchat changes the subject only with a `<subject/>` and neither a `<body/>` nor a `<thread/>`.
+pub(super) fn changes_subject<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
     let namespace = view.namespace().as_str();
-    Ok(view.child("subject", namespace)?.is_some() && view.child("body", namespace)?.is_none())
+    Ok(view.child("subject", namespace)?.is_some()
+        && view.child("body", namespace)?.is_none()
+        && view.child("thread", namespace)?.is_none())
+}
+
+/// Encodes every `<subject/>` child, with its language, as the document the room stores.
+pub(super) async fn retain_subject<A: ChunkAllocator, R: ArenaRead>(
+    view: &StanzaRef<'_, R>,
+    build: &mut Arena<A>,
+    scratch: &mut Arena<A>,
+) -> Result<Arc<str>, RetainError> {
+    let keep = |name: &str, namespace: &str| name == "subject" && namespace == CLIENT_NAMESPACE;
+    retained::retain(view, keep, SUBJECT_CEILING, build, scratch).await
 }
 
 #[derive(Debug, Eq, PartialEq)]

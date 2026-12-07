@@ -2,6 +2,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use lonewolf_extension::ExtensionFuture;
 use lonewolf_extension::delivery::{DeliveryError, DeliveryFuture, HostLookup};
@@ -263,6 +264,10 @@ impl<A: ChunkAllocator + Clone + 'static> ServiceSender<A> for Sender<A> {
             self.router.metrics().service_stanza(outcome_for(sent));
             sent
         })
+    }
+
+    fn wall_now(&self) -> SystemTime {
+        crate::clock::wall_now()
     }
 }
 

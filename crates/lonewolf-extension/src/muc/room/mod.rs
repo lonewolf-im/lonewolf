@@ -12,7 +12,7 @@ mod visitors;
 pub(super) use budget::{Charge, Payload, QueueBudgets};
 use config::RoomConfig;
 use history::History;
-pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest};
+pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest, MAX_HISTORY_BYTES};
 pub(super) use registry::{Refusal, Refused, Registry};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;

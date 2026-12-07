@@ -249,8 +249,7 @@ impl Rig {
 fn copy_for_history(message: &RoutedStanza<G>, id: &str) -> HistoryCopy {
     let view = message.resolve().unwrap();
     let arena = || Ok(Arena::try_new(ArenaConfig::default())?);
-    let max = 8_192.try_into().unwrap();
-    futures_executor::block_on(history_copy(&view, ROOM, Some(id), max, arena)).unwrap()
+    futures_executor::block_on(history_copy(&view, ROOM, Some(id), arena)).unwrap()
 }
 
 fn request(real: &str, nick: Option<&str>, kind: RequestKind) -> Request {

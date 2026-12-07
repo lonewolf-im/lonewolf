@@ -2659,6 +2659,15 @@ fn history_is_bounded_by_count_and_bytes() {
 }
 
 #[test]
+fn an_entry_larger_than_the_room_keeps_leaves_history_alone() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(kept(ALICE, "<m1/>"));
+    rig.apply(kept(ALICE, &"x".repeat(MAX_HISTORY_BYTES)));
+    assert_eq!(kept_in(&rig.room), ["<m1/>"]);
+}
+
+#[test]
 fn room_limit_caps_what_a_join_may_request() {
     let mut rig = Rig::new();
     rig.open_room();

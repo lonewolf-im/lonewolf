@@ -12,7 +12,7 @@ use super::USER_NAMESPACE;
 use super::options::MAX_MESSAGE_BYTES;
 use super::render;
 use super::retained::{self, RetainError};
-use super::room::HistoryCopy;
+use super::room::{HistoryCopy, MAX_HISTORY_BYTES};
 use crate::delivery::DeliveryError;
 
 const MESSAGE_BYTES_PER_ELEMENT: usize = 32;
@@ -21,12 +21,13 @@ const COPY_BYTES_PER_ELEMENT: usize = 384;
 /// The most bytes the stored subject may take as a retained document.
 pub(super) const MAX_SUBJECT_BYTES: usize = 2_048;
 pub(super) const SUBJECT_CEILING: NonZeroUsize = NonZeroUsize::new(MAX_SUBJECT_BYTES).unwrap();
-/// A history copy takes at most the service's message limit, which never exceeds this.
-pub(super) const HISTORY_CEILING: NonZeroUsize = NonZeroUsize::new(MAX_MESSAGE_BYTES).unwrap();
+/// A history copy may take all that a room keeps, not only the message limit, because copying repeats the declarations
+/// in scope on every top-level child, so a copy can outgrow a message that the room accepts.
+pub(super) const HISTORY_CEILING: NonZeroUsize = NonZeroUsize::new(MAX_HISTORY_BYTES).unwrap();
 pub(super) const DELAY_NAMESPACE: &str = "urn:xmpp:delay";
 
-// A queued copy must fit a room's queue budget.
-const _: () = assert!(copy_cap(MAX_MESSAGE_BYTES) < 1 << 20);
+// A queued copy and its history copy must fit a room's queue budget.
+const _: () = assert!(copy_cap(MAX_MESSAGE_BYTES) + HISTORY_CEILING.get() < 1 << 20);
 
 /// The most storage the arena of a queued groupchat may reserve.
 pub(super) const fn copy_cap(max: usize) -> usize {
@@ -201,7 +202,6 @@ pub(super) async fn history_copy<A: ChunkAllocator, R: ArenaRead>(
     view: &StanzaRef<'_, R>,
     room: &str,
     id: Option<&str>,
-    max: NonZeroUsize,
     arena: impl Fn() -> Result<Arena<A>, DeliveryError>,
 ) -> Result<HistoryCopy, DeliveryError> {
     let claims = room_claims(view, room, &arena)?;
@@ -210,7 +210,7 @@ pub(super) async fn history_copy<A: ChunkAllocator, R: ArenaRead>(
         skip.keeps_next() && !(name == "delay" && namespace == DELAY_NAMESPACE)
     };
     let (mut build, mut scratch) = (arena()?, arena()?);
-    let xml = retained::retain(view, keep, max, &mut build, &mut scratch)
+    let xml = retained::retain(view, keep, HISTORY_CEILING, &mut build, &mut scratch)
         .await
         .map_err(|_| DeliveryError)?;
     let chars = render::history_chars(room, id, &xml, &mut scratch)?;

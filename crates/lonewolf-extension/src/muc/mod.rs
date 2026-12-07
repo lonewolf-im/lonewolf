@@ -605,10 +605,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         }
         let room_jid = format!("{room}@{}", self.service.domain);
         let outbound = self.context.outbound;
-        let copy = message::history_copy(view, &room_jid, id, limits.max_message_bytes, || {
-            outbound.arena()
-        })
-        .await;
+        let copy = message::history_copy(view, &room_jid, id, || outbound.arena()).await;
         if copy.is_err() {
             tracing::debug!(
                 service_domain = self.service.domain(),

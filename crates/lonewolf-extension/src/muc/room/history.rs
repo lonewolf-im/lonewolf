@@ -75,7 +75,11 @@ fn count(limit: u32) -> usize {
 
 impl History {
     /// Appends `entry`, then drops the oldest entries while more than `max_entries` or `MAX_HISTORY_BYTES` remain.
+    /// An entry that alone exceeds `MAX_HISTORY_BYTES` is not kept and leaves the others in place.
     pub(in crate::muc) fn push(&mut self, entry: HistoryEntry, max_entries: usize) {
+        if entry.bytes() > MAX_HISTORY_BYTES {
+            return;
+        }
         self.bytes += entry.bytes();
         self.entries.push_back(Arc::new(entry));
         while self.entries.len() > max_entries || self.bytes > MAX_HISTORY_BYTES {

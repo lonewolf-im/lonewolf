@@ -285,3 +285,17 @@ fn a_kept_message_charges_its_copy_while_queued() {
         assert_eq!(h.queued_bytes("room"), Some(0));
     }
 }
+
+#[test]
+fn a_message_within_the_limit_is_kept_although_its_copy_is_larger() {
+    let h = Harness::new(Some("max_message_bytes = 1024"));
+    room_with_bob(&h);
+    let mut children = vec![el("body", CLIENT).text(&"x".repeat(640))];
+    children.extend((0..25).map(|_| el("e", CLIENT)));
+    h.send(groupchat_with(ALICE, "crowded", &children)).unwrap();
+    assert_reflected_to(&h, "crowded", &[ALICE, BOB]);
+
+    let history = history_on_join(&h, None);
+    assert_eq!(ids(&history), ["crowded"]);
+    assert!(history[0].len() > 1_024, "{}", history[0].len());
+}

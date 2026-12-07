@@ -222,3 +222,66 @@ fn service_and_rooms_advertise_stable_id() -> TestResult {
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     alice.close()
 }
+
+#[test]
+fn messages_within_the_limit_are_kept_with_their_extensions() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let extensions = "<active xmlns='http://jabber.org/protocol/chatstates'/><markable xmlns='urn:xmpp:chat-markers:0'/><origin-id xmlns='urn:xmpp:sid:0' id='de305d54-75b4-431b-adb2-eb6b9e546013'/><request xmlns='urn:xmpp:receipts'/>";
+    let long = format!(
+        "<message type='groupchat' to='{ROOM}' id='long'><body>{}</body>{extensions}</message>",
+        "x".repeat(7_680)
+    );
+    let crowded = format!(
+        "<message type='groupchat' to='{ROOM}' id='crowded'><body>{BODY}</body>{}</message>",
+        "<e/>".repeat(110)
+    );
+    for (id, message) in [("long", &long), ("crowded", &crowded)] {
+        alice.send(message)?;
+        let reflected = alice.receive()?;
+        assert_eq!(
+            (reflected.attribute("id"), reflected.attribute("type")),
+            (Some(id), Some("groupchat")),
+            "{} bytes",
+            message.len()
+        );
+    }
+
+    let mut carol = user(&suite, "carol", "tablet")?;
+    carol.send(&format!(
+        "<presence to='{SECONDWITCH}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    carol.expect_xml(&presence(
+        FIRSTWITCH,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    for id in ["long", "crowded"] {
+        let history = carol.receive()?;
+        let delays = history
+            .children
+            .iter()
+            .filter(|child| child.namespace == DELAY && child.name == "delay")
+            .count();
+        assert_eq!((history.attribute("id"), delays), (Some(id), 1));
+    }
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    alice.close()
+}

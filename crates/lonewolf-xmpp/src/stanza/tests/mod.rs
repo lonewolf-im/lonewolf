@@ -17,7 +17,7 @@ use crate::stanza::{
     ApplicationCondition, AsyncWriteError, BuildError, CLIENT_NAMESPACE, Element, IqType,
     MAX_ELEMENT_DEPTH, MessageType, NodeRef, PresenceType, SERVER_NAMESPACE,
     STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza, StanzaErrorCondition, StanzaKind,
-    StanzaNamespace, StanzaType, WriteError, XML_NAMESPACE,
+    StanzaNamespace, StanzaType, WriteError, XML_NAMESPACE, escaped_attribute_chars,
 };
 use crate::test_support::declarations;
 use futures_util::io::AsyncWrite;
@@ -1151,6 +1151,31 @@ fn represents_connection_elements_without_stanza_validation() -> TestResult {
         .build()?;
     assert_eq!(ack.resolve(&arena)?.attribute("h", "")?, Some("42"));
     assert_eq!(derived.resolve(&arena)?.attribute("h", "")?, Some("43"));
+    Ok(())
+}
+
+#[test]
+fn escaped_attribute_chars_counts_what_the_writer_writes() -> TestResult {
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    let bare = Element::builder_in("a", "urn:a", &mut arena)?.build()?;
+    let bare = element_xml(bare, &arena)?.chars().count();
+    for value in [
+        "",
+        "plain",
+        "room@conference.example/nick",
+        "a\t\n\r\"<&>'",
+        "Fünf Hexen 🧹 & \"Hekate\"",
+    ] {
+        let element = Element::builder_in("a", "urn:a", &mut arena)?
+            .attribute("v", "", value)?
+            .build()?;
+        let written = element_xml(element, &arena)?.chars().count();
+        assert_eq!(
+            bare + " v=\"\"".len() + escaped_attribute_chars(value),
+            written,
+            "{value:?}"
+        );
+    }
     Ok(())
 }
 

@@ -2,12 +2,16 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, StanzaRef};
+use time::OffsetDateTime;
+use time::format_description::well_known::Rfc3339;
 
 use super::retained::{self, RetainError};
+use super::room::HistoryRequest;
 use super::{NAMESPACE, USER_NAMESPACE};
 use crate::delivery::DeliveryError;
 
@@ -17,6 +21,43 @@ const MAX_STATUS_BYTES: usize = MAX_RETAINED_PRESENCE_BYTES;
 
 pub(super) fn has_muc_element<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
     Ok(view.child("x", NAMESPACE)?.is_some())
+}
+
+/// The limits of the join's `<history/>`. A limit that does not parse counts as absent, so it never refuses the join.
+pub(super) fn history_request<R: ArenaRead>(
+    view: &StanzaRef<'_, R>,
+) -> Result<HistoryRequest, HandleError> {
+    let Some(muc) = view.child("x", NAMESPACE)? else {
+        return Ok(HistoryRequest::default());
+    };
+    let Some(history) = muc.child("history", NAMESPACE)? else {
+        return Ok(HistoryRequest::default());
+    };
+    let number = |name| -> Result<Option<u32>, HandleError> {
+        Ok(history
+            .attribute(name, "")?
+            .and_then(|value| value.parse().ok()))
+    };
+    let since = history
+        .attribute("since", "")?
+        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
+        .and_then(system_time);
+    Ok(HistoryRequest {
+        maxchars: number("maxchars")?,
+        maxstanzas: number("maxstanzas")?,
+        seconds: number("seconds")?,
+        since,
+    })
+}
+
+/// None for a time the platform clock cannot hold.
+fn system_time(time: OffsetDateTime) -> Option<SystemTime> {
+    let seconds = time.unix_timestamp();
+    let whole = match u64::try_from(seconds) {
+        Ok(after) => UNIX_EPOCH.checked_add(Duration::from_secs(after)),
+        Err(_) => UNIX_EPOCH.checked_sub(Duration::from_secs(seconds.unsigned_abs())),
+    };
+    whole?.checked_add(Duration::from_nanos(time.nanosecond().into()))
 }
 
 /// A nick needs at least one character that is not whitespace, a control character or an invisible format mark.

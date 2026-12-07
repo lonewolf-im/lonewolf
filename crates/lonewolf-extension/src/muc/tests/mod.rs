@@ -3,6 +3,7 @@
 mod address;
 mod budget;
 mod handler;
+mod history;
 mod message;
 mod options;
 mod reply;

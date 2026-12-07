@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod history;
 mod occupants;
 mod s2s;
 mod subject;
@@ -19,6 +20,7 @@ const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
 const DISCO_INFO: &str = "http://jabber.org/protocol/disco#info";
 const DISCO_ITEMS: &str = "http://jabber.org/protocol/disco#items";
 const MUC: &str = "http://jabber.org/protocol/muc";
+const STABLE_ID: &str = "http://jabber.org/protocol/muc#stable_id";
 const SERVICE: &str = "conference.localhost";
 const ROOM: &str = "room@conference.localhost";
 const ALICE: &str = "alice@localhost/desk";
@@ -34,8 +36,9 @@ const SECONDWITCH: &str = "room@conference.localhost/secondwitch";
 const THIRDWITCH: &str = "room@conference.localhost/thirdwitch";
 const BODY: &str = "Harpier cries: 'tis time, 'tis time.";
 const INSTANT: &str = "<query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'/></query>";
-const ROOM_FEATURES: [&str; 7] = [
+const ROOM_FEATURES: [&str; 8] = [
     "http://jabber.org/protocol/muc",
+    "http://jabber.org/protocol/muc#stable_id",
     "muc_hidden",
     "muc_open",
     "muc_semianonymous",
@@ -106,7 +109,7 @@ fn stored_subject(from: &str, to: &str, subjects: &str) -> String {
 }
 
 /// Expects `expected` with one added `<delay/>` from `room` whose stamp is a UTC date and time.
-fn expect_stored_subject(client: &mut Client, room: &str, expected: &str) -> TestResult {
+fn expect_delayed(client: &mut Client, room: &str, expected: &str) -> TestResult {
     let mut message = client.receive()?;
     let delays: Vec<&Element> = message
         .children
@@ -167,6 +170,17 @@ fn enter_as_participant(
     occupant: &str,
     occupants: &[String],
 ) -> TestResult {
+    enter_with_history(joiner, real, occupant, occupants, &[])
+}
+
+/// Expects each of `history` with its `<delay/>` from the room between the joiner's own presence and the subject.
+fn enter_with_history(
+    joiner: &mut Client,
+    real: &str,
+    occupant: &str,
+    occupants: &[String],
+    history: &[String],
+) -> TestResult {
     join(joiner, occupant)?;
     for expected in occupants {
         joiner.expect_xml(expected)?;
@@ -177,6 +191,9 @@ fn enter_as_participant(
         &item("none", "participant", None),
         &[110],
     ))?;
+    for expected in history {
+        expect_delayed(joiner, ROOM, expected)?;
+    }
     joiner.expect_xml(&subject(ROOM, real))
 }
 
@@ -350,7 +367,11 @@ fn assert_service_info(
         .filter_map(|feature| feature.attribute("var"))
         .collect::<Vec<_>>();
     features.sort_unstable();
-    assert_eq!(features, [DISCO_INFO, DISCO_ITEMS, MUC], "{reply:?}");
+    assert_eq!(
+        features,
+        [DISCO_INFO, DISCO_ITEMS, MUC, STABLE_ID],
+        "{reply:?}"
+    );
     Ok(())
 }
 
@@ -2509,7 +2530,9 @@ fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
         "{sent} messages never filled the slow occupant's queue"
     );
 
-    join(&mut dave, FOURTHWITCH)?;
+    dave.send(&format!(
+        "<presence to='{FOURTHWITCH}'><x xmlns='{MUC}'><history maxchars='0'/></x></presence>"
+    ))?;
     let mut present = (0..3)
         .map(|_| dave.receive())
         .collect::<TestResult<Vec<_>>>()?;

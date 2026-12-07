@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::support::{C2sSuite, Client, TestResult};
+
+use super::{
+    ALICE, BOB, BODY, CAROL, CLIENT, DELAY, DISCO_INFO, FIRSTWITCH, MUC, ROOM, SECONDWITCH,
+    SERVICE, THIRDWITCH, alice, depart, enter_with_history, expect_delayed, expect_room_info,
+    groupchat, item, open, presence, room_with_bob, service_info, stored_subject, subject, user,
+};
+
+fn say(client: &mut Client, id: &str) -> TestResult {
+    client.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='{id}'><body>{BODY}</body></message>"
+    ))
+}
+
+/// About the characters of one history message with `BODY` to Carol, which the server counts exactly.
+fn about_one_history_message() -> usize {
+    format!(
+        "<message xmlns='{CLIENT}' from='{FIRSTWITCH}' to='{CAROL}' id='m3' type='groupchat'><body>{BODY}</body><delay xmlns='{DELAY}' from='{ROOM}' stamp='2026-12-07T10:20:30Z'/></message>"
+    )
+    .len()
+}
+
+fn alice_says_three_messages(suite: &C2sSuite) -> TestResult<Client> {
+    let mut alice = alice(suite)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    for id in ["m1", "m2", "m3"] {
+        say(&mut alice, id)?;
+        alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, id))?;
+    }
+    Ok(alice)
+}
+
+/// Carol joins with `<history/>` attributes `limits`, expects the messages `history` and leaves again.
+fn carol_visits(
+    carol: &mut Client,
+    alice: &mut Client,
+    limits: &str,
+    history: &[&str],
+) -> TestResult {
+    carol.send(&format!(
+        "<presence to='{SECONDWITCH}'><x xmlns='{MUC}'><history {limits}/></x></presence>"
+    ))?;
+    carol.expect_xml(&presence(
+        FIRSTWITCH,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    for id in history {
+        expect_delayed(carol, ROOM, &groupchat(FIRSTWITCH, CAROL, id))?;
+    }
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    depart(carol, SECONDWITCH, &mut [alice])
+}
+
+#[test]
+fn join_receives_occupants_self_history_subject_then_live() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    say(&mut alice, "m1")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "m1"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "m1"))?;
+    say(&mut bob, "m2")?;
+    alice.expect_xml(&groupchat(THIRDWITCH, ALICE, "m2"))?;
+    bob.expect_xml(&groupchat(THIRDWITCH, BOB, "m2"))?;
+    let topic = "<subject>Fire Burn and Cauldron Bubble!</subject>";
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='topic'>{topic}</message>"
+    ))?;
+    for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB)] {
+        client.expect_xml(&format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='topic' from='{FIRSTWITCH}' to='{to}'>{topic}</message>"
+        ))?;
+    }
+
+    let mut carol = user(&suite, "carol", "tablet")?;
+    carol.send(&format!(
+        "<presence to='{SECONDWITCH}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    carol.expect_xml(&presence(
+        FIRSTWITCH,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        THIRDWITCH,
+        CAROL,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    expect_delayed(&mut carol, ROOM, &groupchat(FIRSTWITCH, CAROL, "m1"))?;
+    expect_delayed(&mut carol, ROOM, &groupchat(THIRDWITCH, CAROL, "m2"))?;
+    expect_delayed(&mut carol, ROOM, &stored_subject(FIRSTWITCH, CAROL, topic))?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        SECONDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+
+    say(&mut alice, "live")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "live"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "live"))?;
+    carol.expect_xml(&groupchat(FIRSTWITCH, CAROL, "live"))?;
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice, &mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn history_limits_in_the_join_are_honored() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice_says_three_messages(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    let one = about_one_history_message();
+
+    for (limits, history) in [
+        ("maxstanzas='2'", &["m2", "m3"][..]),
+        ("seconds='86400'", &["m1", "m2", "m3"]),
+        ("seconds='86400' maxstanzas='1'", &["m3"]),
+        ("since='1970-01-01T00:00:00Z'", &["m1", "m2", "m3"]),
+        ("since='2999-01-01T00:00:00Z'", &[]),
+        (&format!("maxchars='{}'", one * 3 / 2), &["m3"]),
+        (&format!("maxchars='{}'", one / 2), &[]),
+        ("maxchars='0'", &[]),
+    ] {
+        carol_visits(&mut carol, &mut alice, limits, history)?;
+    }
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    alice.close()
+}
+
+#[test]
+fn rejoin_resends_history() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    say(&mut alice, "m1")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "m1"))?;
+    let owner = [presence(
+        FIRSTWITCH,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    )];
+    let history = [groupchat(FIRSTWITCH, CAROL, "m1")];
+    enter_with_history(&mut carol, CAROL, SECONDWITCH, &owner, &history)?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+
+    enter_with_history(&mut carol, CAROL, SECONDWITCH, &owner, &history)?;
+    carol.send(&format!(
+        "<presence to='{SECONDWITCH}'><x xmlns='{MUC}'><history maxstanzas='0'/></x></presence>"
+    ))?;
+    carol.expect_xml(&owner[0])?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+
+    say(&mut alice, "after-resync")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-resync"))?;
+    carol.expect_xml(&groupchat(FIRSTWITCH, CAROL, "after-resync"))?;
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    alice.close()
+}
+
+#[test]
+fn service_and_rooms_advertise_stable_id() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    service_info(&mut alice, "service-info", SERVICE, ALICE)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    alice.send(&format!(
+        "<iq type='get' to='{ROOM}' id='room-info'><query xmlns='{DISCO_INFO}'/></iq>"
+    ))?;
+    expect_room_info(&mut alice, "room-info", ALICE)?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    alice.close()
+}

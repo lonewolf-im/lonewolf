@@ -14,7 +14,7 @@ lonewolf-util.workspace = true
 lonewolf-xmpp.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
-time.workspace = true
+time = { workspace = true, features = ["parsing"] }
 toml.workspace = true
 tracing.workspace = true
 

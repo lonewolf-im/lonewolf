@@ -4,8 +4,8 @@ use crate::support::{C2sSuite, Client, TestResult};
 
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, ROOM, SECONDWITCH, THIRDWITCH, depart,
-    enter_as_participant, expect_refusal, expect_stored_subject, groupchat, item, presence,
-    room_with_bob, stanza_error, stored_subject, user,
+    enter_with_history, expect_delayed, expect_refusal, groupchat, item, presence, room_with_bob,
+    stanza_error, stored_subject, user,
 };
 
 const TEXT: &str = "Fire Burn and Cauldron Bubble!";
@@ -26,7 +26,7 @@ fn carol_joins(
     suite: &C2sSuite,
     alice: &mut Client,
     bob: &mut Client,
-    expect_subject: impl FnOnce(&mut Client) -> TestResult,
+    expect_history_and_subject: impl FnOnce(&mut Client) -> TestResult,
 ) -> TestResult<Client> {
     let mut carol = user(suite, "carol", "tablet")?;
     carol.send(&format!(
@@ -50,7 +50,7 @@ fn carol_joins(
         &item("none", "participant", None),
         &[110],
     ))?;
-    expect_subject(&mut carol)?;
+    expect_history_and_subject(&mut carol)?;
     alice.expect_xml(&presence(
         SECONDWITCH,
         ALICE,
@@ -86,7 +86,7 @@ fn subject_change_is_reflected_and_sent_to_later_joiners() -> TestResult {
     bob.expect_xml(&reflected(FIRSTWITCH, BOB, "lh2bs617", &subject))?;
 
     let mut carol = carol_joins(&suite, &mut alice, &mut bob, |carol| {
-        expect_stored_subject(carol, ROOM, &stored_subject(FIRSTWITCH, CAROL, &subject))
+        expect_delayed(carol, ROOM, &stored_subject(FIRSTWITCH, CAROL, &subject))
     })?;
     alice.send(&format!(
         "<message type='groupchat' to='{ROOM}' id='live'><body>{BODY}</body></message>"
@@ -118,7 +118,7 @@ fn participant_cannot_change_the_subject() -> TestResult {
     bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "after-subject"))?;
 
     let mut carol = user(&suite, "carol", "tablet")?;
-    enter_as_participant(
+    enter_with_history(
         &mut carol,
         CAROL,
         SECONDWITCH,
@@ -126,6 +126,7 @@ fn participant_cannot_change_the_subject() -> TestResult {
             presence(FIRSTWITCH, CAROL, &item("owner", "moderator", None), &[]),
             presence(THIRDWITCH, CAROL, &item("none", "participant", None), &[]),
         ],
+        &[groupchat(FIRSTWITCH, CAROL, "after-subject")],
     )?;
     alice.expect_xml(&presence(
         SECONDWITCH,
@@ -154,6 +155,11 @@ fn subject_with_a_body_is_reflected_as_a_message() -> TestResult {
     bob.expect_xml(&reflected(THIRDWITCH, BOB, "with-body", &payload))?;
 
     let carol = carol_joins(&suite, &mut alice, &mut bob, |carol| {
+        expect_delayed(
+            carol,
+            ROOM,
+            &reflected(THIRDWITCH, CAROL, "with-body", &payload),
+        )?;
         carol.expect_xml(&super::subject(ROOM, CAROL))
     })?;
     leave_all(alice, bob, carol)
@@ -173,7 +179,7 @@ fn cleared_subject_is_sent_empty_with_a_delay() -> TestResult {
     bob.expect_xml(&reflected(FIRSTWITCH, BOB, "clear", "<subject/>"))?;
 
     let carol = carol_joins(&suite, &mut alice, &mut bob, |carol| {
-        expect_stored_subject(
+        expect_delayed(
             carol,
             ROOM,
             &stored_subject(FIRSTWITCH, CAROL, "<subject/>"),

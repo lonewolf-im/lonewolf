@@ -12,9 +12,12 @@ const IDENTITY: Identity = Identity {
     kind: "text",
     name: None,
 };
-const FEATURES: [&str; 3] = [INFO_NAMESPACE, ITEMS_NAMESPACE, NAMESPACE];
-const ROOM_FEATURES: [&str; 7] = [
+/// History copies keep the sender's `id`, which `muc#stable_id` promises.
+const STABLE_ID: &str = "http://jabber.org/protocol/muc#stable_id";
+const FEATURES: [&str; 4] = [INFO_NAMESPACE, ITEMS_NAMESPACE, NAMESPACE, STABLE_ID];
+const ROOM_FEATURES: [&str; 8] = [
     NAMESPACE,
+    STABLE_ID,
     "muc_temporary",
     "muc_open",
     "muc_semianonymous",

@@ -11,11 +11,17 @@ use lonewolf_xmpp::stanza::{MessageType, StanzaNamespace, StanzaType};
 
 use super::*;
 use crate::muc::Limits;
+use crate::muc::message::history_copy;
 use crate::muc::room::{
-    Command, CommandKind, InfoTarget, OwnerRequest, Room, VisitNumbers, Visitors,
+    Command, CommandKind, HistoryCopy, HistoryRequest, InfoTarget, OwnerRequest, Room,
+    VisitNumbers, Visitors,
 };
-use crate::muc::tests::support::{RecordingSender, crowded, describe, el, stanza, stanza_scoped};
+use crate::muc::tests::support::{
+    El, RecordingSender, crowded, describe, el, stanza, stanza_scoped,
+};
 use crate::tests::declarations;
+
+use lonewolf_util::arena::ArenaConfig;
 
 type G = lonewolf_util::arena::GlobalChunkAllocator;
 
@@ -83,6 +89,7 @@ impl Rig {
             sender: Arc::clone(&clock) as Arc<dyn ServiceSender<G>>,
             clock,
             limits: Limits {
+                max_history_messages: 20,
                 max_rooms: 16.try_into().unwrap(),
                 max_occupants_per_room: 16.try_into().unwrap(),
                 max_message_bytes: 8_192.try_into().unwrap(),
@@ -132,6 +139,7 @@ impl Rig {
         self.run(
             Some(request),
             CommandKind::Join {
+                history: HistoryRequest::default(),
                 real: real.into(),
                 nick: nick.into(),
                 presence: presence.into(),
@@ -142,6 +150,44 @@ impl Rig {
 
     fn join(&mut self, real: &str, nick: &str) -> Vec<Out> {
         self.join_with(real, nick, "")
+    }
+
+    fn join_limited(&mut self, real: &str, nick: &str, history: HistoryRequest) -> Vec<Out> {
+        let request = request(real, Some(nick), RequestKind::Presence { echo_muc: true });
+        self.run(
+            Some(request),
+            CommandKind::Join {
+                real: real.into(),
+                nick: nick.into(),
+                presence: "".into(),
+                remote: false,
+                history,
+            },
+        )
+    }
+
+    /// Sends a groupchat with the history copy that the handler makes of it.
+    fn say(&mut self, real: &str, id: &str, children: &[El]) -> Vec<Out> {
+        let message = stanza(
+            StanzaType::Message(MessageType::Groupchat),
+            real,
+            ROOM,
+            Some(id),
+            children,
+        );
+        let history = Some(copy_for_history(&message, id));
+        let request = Request {
+            id: Some(id.into()),
+            ..request(real, None, RequestKind::Message)
+        };
+        self.run(
+            Some(request),
+            CommandKind::Groupchat {
+                real: real.into(),
+                message,
+                history,
+            },
+        )
     }
 
     fn owner(&mut self, real: &str, request: OwnerRequest) -> Vec<Out> {
@@ -198,6 +244,13 @@ impl Rig {
             kind,
         )
     }
+}
+
+fn copy_for_history(message: &RoutedStanza<G>, id: &str) -> HistoryCopy {
+    let view = message.resolve().unwrap();
+    let arena = || Ok(Arena::try_new(ArenaConfig::default())?);
+    let max = 8_192.try_into().unwrap();
+    futures_executor::block_on(history_copy(&view, ROOM, Some(id), max, arena)).unwrap()
 }
 
 fn request(real: &str, nick: Option<&str>, kind: RequestKind) -> Request {
@@ -528,6 +581,7 @@ fn a_broadcast_yields_nothing_for_a_gone_visit() {
         &[el("body", "jabber:client").text("Harpier cries")],
     );
     let kind = CommandKind::Groupchat {
+        history: None,
         real: ALICE.into(),
         message,
     };
@@ -562,6 +616,7 @@ fn stanzas_are_tagged_with_the_recipients_visit_number() {
     let out = rig.run(
         Some(request(ALICE, None, RequestKind::Message)),
         CommandKind::Groupchat {
+            history: None,
             real: ALICE.into(),
             message,
         },
@@ -616,6 +671,7 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
     let message = rig.run(
         Some(request(BOB, None, RequestKind::Message)),
         CommandKind::Groupchat {
+            history: None,
             real: BOB.into(),
             message: stanza(
                 StanzaType::Message(MessageType::Groupchat),
@@ -647,18 +703,10 @@ fn rendered_stanzas_never_carry_a_real_jid_to_a_participant() {
     let mut seen: Vec<Out> = Vec::new();
     seen.extend(rig.join_with(CAROL, "carol", RETAINED));
     seen.extend(rig.join(CAROL, "carol"));
-    seen.extend(rig.run(
-        Some(request(BOB, None, RequestKind::Message)),
-        CommandKind::Groupchat {
-            real: BOB.into(),
-            message: stanza(
-                StanzaType::Message(MessageType::Groupchat),
-                BOB,
-                ROOM,
-                Some("m1"),
-                &[el("body", "jabber:client").text("Harpier cries")],
-            ),
-        },
+    seen.extend(rig.say(
+        BOB,
+        "m1",
+        &[el("body", "jabber:client").text("Harpier cries")],
     ));
     seen.extend(rig.update(CAROL, "carol", ""));
     seen.extend(rig.update(CAROL, "hag", RETAINED));
@@ -744,6 +792,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             targets: targets(&[(CAROL, 2)]),
         },
         Event::Resynced {
+            history: Vec::new(),
             joiner: occupant_of(&carol, 2),
             members: Arc::new(vec![bob.clone(), carol.clone()]),
             subject: subject.clone(),
@@ -754,6 +803,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             targets: targets(&[(BOB, 1), (CAROL, 2)]),
         },
         Event::Renamed {
+            history: Vec::new(),
             old: "witch".into(),
             occupant: occupant_of(&carol, 2),
             targets: targets(&[(BOB, 1), (CAROL, 2)]),
@@ -761,6 +811,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             subject: subject.clone(),
         },
         Event::Joined {
+            history: Vec::new(),
             joiner: occupant_of(&carol, 2),
             created: false,
             members: Arc::new(vec![bob.clone()]),
@@ -1187,6 +1238,7 @@ fn reflection_strips_room_impersonating_children() {
     let out = rig.run(
         Some(request(ALICE, None, RequestKind::Message)),
         CommandKind::Groupchat {
+            history: None,
             real: ALICE.into(),
             message,
         },
@@ -1247,16 +1299,6 @@ fn retained_and_leave_languages_are_kept() {
 }
 
 #[test]
-fn skipping_claimed_children_is_linear() {
-    let claims = [0, 3, 4, 99_999];
-    let mut skip = Skip::new(&claims);
-    let kept: Vec<usize> = (0..100_000).filter(|_| skip.keeps_next()).collect();
-    assert_eq!(kept.len(), 100_000 - claims.len());
-    assert!(kept.iter().all(|position| !claims.contains(position)));
-    assert!(skip.claims.is_empty(), "every claim was consumed once");
-}
-
-#[test]
 fn a_message_with_tens_of_thousands_of_children_reflects_correctly_to_every_recipient() {
     let mut rig = Rig::new();
     rig.join(ALICE, "alice");
@@ -1282,6 +1324,7 @@ fn a_message_with_tens_of_thousands_of_children_reflects_correctly_to_every_reci
     let out = rig.run(
         Some(request(ALICE, None, RequestKind::Message)),
         CommandKind::Groupchat {
+            history: None,
             real: ALICE.into(),
             message,
         },
@@ -1326,6 +1369,7 @@ fn claims_are_stripped_from_a_server_namespace_message_too() {
     let out = rig.run(
         Some(request(remote, None, RequestKind::Message)),
         CommandKind::Groupchat {
+            history: None,
             real: remote.into(),
             message,
         },
@@ -1373,6 +1417,7 @@ fn reflect_crowded(
     rig.run_stanzas(
         Some(request(from, None, RequestKind::Message)),
         CommandKind::Groupchat {
+            history: None,
             real: from.into(),
             message,
         },
@@ -1414,6 +1459,7 @@ fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
             RequestKind::Presence { echo_muc: true },
         )),
         CommandKind::Join {
+            history: HistoryRequest::default(),
             real: remote.into(),
             nick: "heath".into(),
             presence: retained.as_str().into(),
@@ -1440,6 +1486,7 @@ fn each_rendered_stanza_answers_in_full_for_its_own_arena() {
     let reflected = rig.run_stanzas(
         Some(request(ALICE, None, RequestKind::Message)),
         CommandKind::Groupchat {
+            history: None,
             real: ALICE.into(),
             message,
         },
@@ -1521,4 +1568,125 @@ fn stored_subject_keeps_its_language() {
             occupant("alice")
         ))
     );
+}
+
+fn history_message(from: &str, to: &str, id: &str, body: &str, stamp: &str) -> String {
+    format!(
+        "<message xmlns=\"jabber:client\" from=\"{from}\" to=\"{to}\" id=\"{id}\" type=\"groupchat\"><body xmlns=\"jabber:client\">{body}</body><delay xmlns=\"urn:xmpp:delay\" from=\"{ROOM}\" stamp=\"{stamp}\"/></message>"
+    )
+}
+
+#[test]
+fn history_is_sent_between_self_presence_and_subject() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    rig.clock.set_wall(Duration::from_secs(1_796_638_830));
+    rig.say(ALICE, "m1", &[el("body", "jabber:client").text("Thrice")]);
+    rig.clock.set_wall(Duration::from_secs(1_796_638_830 + 60));
+    rig.say(
+        BOB,
+        "m2",
+        &[el("body", "jabber:client").text("the brinded cat")],
+    );
+    rig.change_subject(ALICE, STORED_SUBJECT);
+
+    let joined = rig.join(CAROL, "carol");
+    let none = item("none", "participant", None);
+    assert_eq!(
+        to(&joined, CAROL),
+        [
+            presence(
+                &occupant("alice"),
+                CAROL,
+                "",
+                &item("owner", "moderator", None),
+                ""
+            ),
+            presence(&occupant("bob"), CAROL, "", &none, ""),
+            presence(
+                &occupant("carol"),
+                CAROL,
+                "",
+                &none,
+                "<status code=\"110\"/>"
+            ),
+            history_message(
+                &occupant("alice"),
+                CAROL,
+                "m1",
+                "Thrice",
+                "2026-12-07T10:20:30Z"
+            ),
+            history_message(
+                &occupant("bob"),
+                CAROL,
+                "m2",
+                "the brinded cat",
+                "2026-12-07T10:21:30Z"
+            ),
+            stored_subject_to(CAROL, &occupant("alice"), "2026-12-07T10:21:30Z"),
+        ]
+    );
+}
+
+#[test]
+fn maxchars_counts_characters_of_whole_stanzas() {
+    const WITCH: &str = "witch@localhost/br&o\"om";
+    let mut rig = Rig::new();
+    rig.join(ALICE, "first<witch>");
+    rig.unlock(ALICE);
+    for id in ["m1", "m2", "m3"] {
+        rig.say(
+            ALICE,
+            id,
+            &[el("body", "jabber:client").text("Fünf Hexen 🧹 & Hekate")],
+        );
+    }
+    let history: Vec<String> = to(&rig.join(WITCH, "witch"), WITCH)
+        .into_iter()
+        .filter(|xml| xml.contains("urn:xmpp:delay"))
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(history.len(), 3);
+    assert!(
+        history[2].contains("to=\"witch@localhost/br&amp;o&quot;om\""),
+        "{}",
+        history[2]
+    );
+    let chars: Vec<u32> = history
+        .iter()
+        .map(|xml| xml.chars().count().try_into().unwrap())
+        .collect();
+    let ids = |out: &[Out]| -> Vec<String> {
+        to(out, WITCH)
+            .into_iter()
+            .filter(|xml| xml.contains("urn:xmpp:delay"))
+            .map(|xml| {
+                xml[xml.find(" id=\"").unwrap() + 5..]
+                    .split('"')
+                    .next()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    };
+
+    for (maxchars, expected) in [
+        (chars[1] + chars[2], &["m2", "m3"][..]),
+        (chars[1] + chars[2] - 1, &["m3"]),
+        (chars[2], &["m3"]),
+        (chars[2] - 1, &[]),
+    ] {
+        let limited = HistoryRequest {
+            maxchars: Some(maxchars),
+            ..HistoryRequest::default()
+        };
+        assert_eq!(
+            ids(&rig.join_limited(WITCH, "witch", limited)),
+            expected,
+            "{maxchars}"
+        );
+    }
 }

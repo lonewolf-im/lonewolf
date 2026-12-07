@@ -11,7 +11,8 @@ use crate::delivery::HandlerError;
 use crate::muc::message::groupchat_copy;
 use crate::muc::room::QueueBudgets;
 
-const LIMIT: &str = "max_message_bytes = 65536";
+// Without history, a queued groupchat charges only its copy, which these tests measure.
+const LIMIT: &str = "max_message_bytes = 65536\nmax_history_messages = 0";
 const MAX_MESSAGE_BYTES: usize = 65_536;
 const BODY_BYTES: usize = 60_000;
 const ROOM_BUDGET: usize = 1 << 20;

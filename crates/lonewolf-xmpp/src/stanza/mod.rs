@@ -121,6 +121,7 @@ pub enum StanzaErrorCondition {
     JidMalformed,
     NotAcceptable,
     NotAllowed,
+    NotAuthorized,
     /// Uses `wait` because the client can retry after the policy allows it.
     PolicyViolation,
     RemoteServerNotFound,
@@ -140,6 +141,7 @@ impl StanzaErrorCondition {
             Self::JidMalformed => "jid-malformed",
             Self::NotAcceptable => "not-acceptable",
             Self::NotAllowed => "not-allowed",
+            Self::NotAuthorized => "not-authorized",
             Self::PolicyViolation => "policy-violation",
             Self::RemoteServerNotFound => "remote-server-not-found",
             Self::RemoteServerTimeout => "remote-server-timeout",
@@ -158,6 +160,7 @@ impl StanzaErrorCondition {
             "jid-malformed" => Self::JidMalformed,
             "not-acceptable" => Self::NotAcceptable,
             "not-allowed" => Self::NotAllowed,
+            "not-authorized" => Self::NotAuthorized,
             "policy-violation" => Self::PolicyViolation,
             "remote-server-not-found" => Self::RemoteServerNotFound,
             "remote-server-timeout" => Self::RemoteServerTimeout,
@@ -180,7 +183,7 @@ impl StanzaErrorCondition {
             | Self::RemoteServerNotFound
             | Self::ServiceUnavailable
             | Self::InternalServerError => StanzaErrorClass::Cancel,
-            Self::Forbidden => StanzaErrorClass::Auth,
+            Self::Forbidden | Self::NotAuthorized => StanzaErrorClass::Auth,
             Self::PolicyViolation | Self::RemoteServerTimeout | Self::ResourceConstraint => {
                 StanzaErrorClass::Wait
             }

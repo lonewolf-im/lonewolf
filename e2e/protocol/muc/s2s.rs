@@ -11,9 +11,10 @@ use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{Client, PASSWORD, TestResult};
 
 use super::config::{
-    DEFAULTS, Settings, field, form, notice_from, request_form_of, result_from, submit_to,
+    DEFAULTS, PROTECTED, SECRET, Settings, WHOIS, field, form, notice_from, request_form_of,
+    result_from, status_notice_from, submit_to,
 };
-use super::occupants::forwarded;
+use super::occupants::{forwarded, with_show};
 use super::{
     BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_USER, STANZAS, assert_refusal,
     assert_service_info, expect_delayed, groupchat, item, presence, renamed_item, statuses,
@@ -1130,6 +1131,115 @@ fn remote_bob_leaves(alice: &mut Client, bob: &mut Client) -> TestResult {
         &item("none", "none", Some(BOB)),
         &[],
     ))
+}
+
+#[test]
+fn remote_joiner_enters_a_password_protected_room() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    submit_to(
+        &mut alice,
+        room,
+        "create1",
+        &[field(PROTECTED, &["1"]), field(SECRET, &["cauldronburn"])],
+    )?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+    alice.expect_xml(&notice_from(room, ALICE))?;
+
+    bob.send(&format!(
+        "<presence to='{thirdwitch}' id='djn4714'><x xmlns='{MUC}'><password>cauldronburnt</password></x></presence>"
+    ))?;
+    assert_refusal(
+        bob.receive()?,
+        &remote(format!(
+            "<presence xmlns='{CLIENT}' type='error' id='djn4714' from='{thirdwitch}' to='{BOB}'><x xmlns='{MUC}'/><error type='auth'><not-authorized xmlns='{STANZAS}'/></error></presence>"
+        )),
+    )?;
+
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'><password>cauldronburn</password></x></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_participant_stops_receiving_real_jids_after_173() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+
+    for (whois, code, show, seen) in [
+        ("anyone", 172, "away", Some(ALICE)),
+        ("moderators", 173, "xa", None),
+    ] {
+        submit_to(&mut alice, room, whois, &[field(WHOIS, &[whois])])?;
+        alice.expect_xml(&result_from(room, ALICE, whois))?;
+        alice.expect_xml(&status_notice_from(room, ALICE, &[code]))?;
+        bob.expect_xml(&remote(status_notice_from(room, BOB, &[code])))?;
+
+        alice.send(&format!(
+            "<presence to='{firstwitch}'><show>{show}</show></presence>"
+        ))?;
+        alice.expect_xml(&with_show(
+            firstwitch,
+            ALICE,
+            show,
+            &item("owner", "moderator", Some(ALICE)),
+            &[110],
+        ))?;
+        bob.expect_xml(&remote(with_show(
+            firstwitch,
+            BOB,
+            show,
+            &item("owner", "moderator", seen),
+            &[],
+        )))?;
+    }
+
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
 }
 
 #[test]

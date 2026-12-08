@@ -6,7 +6,7 @@ use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::stanza::{Element, ElementRef, NodeRef};
 
 use super::Limits;
-use super::room::{AllowPm, MAXUSERS_SIZES, MaxUsers, RoomConfig, offered_sizes};
+use super::room::{AllowPm, MAXUSERS_SIZES, MaxUsers, RoomConfig, Whois, offered_sizes};
 use crate::delivery::DeliveryError;
 
 pub(super) const DATA_NAMESPACE: &str = "jabber:x:data";
@@ -15,6 +15,9 @@ pub(super) const CHANGESUBJECT: &str = "muc#roomconfig_changesubject";
 pub(super) const ALLOWPM: &str = "muc#roomconfig_allowpm";
 pub(super) const MAXUSERS: &str = "muc#roomconfig_maxusers";
 pub(super) const MAXHISTORYFETCH: &str = "muc#maxhistoryfetch";
+pub(super) const PASSWORDPROTECTEDROOM: &str = "muc#roomconfig_passwordprotectedroom";
+pub(super) const ROOMSECRET: &str = "muc#roomconfig_roomsecret";
+pub(super) const WHOIS: &str = "muc#roomconfig_whois";
 const FORM_TYPE: &str = "FORM_TYPE";
 /// The most decimal digits of a `usize`.
 const DECIMAL_BYTES: usize = 20;
@@ -147,6 +150,17 @@ fn field<A: ChunkAllocator>(
     Ok(field.build()?)
 }
 
+fn boolean_value(value: bool) -> &'static str {
+    if value { "1" } else { "0" }
+}
+
+fn whois_label(whois: Whois) -> &'static str {
+    match whois {
+        Whois::Moderators => "Moderators Only",
+        Whois::Anyone => "Anyone",
+    }
+}
+
 fn allowpm_label(allowpm: AllowPm) -> &'static str {
     match allowpm {
         AllowPm::Anyone => "Anyone",
@@ -156,7 +170,8 @@ fn allowpm_label(allowpm: AllowPm) -> &'static str {
     }
 }
 
-/// The configuration form of the room `local`, with `config` as the current values.
+/// The configuration form of the room `local`, with `config` as the current values. It shows the room password,
+/// because only owners get it.
 pub(super) fn configuration_form<A: ChunkAllocator>(
     config: &RoomConfig,
     limits: &Limits,
@@ -178,7 +193,7 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         CHANGESUBJECT,
         "boolean",
         "Allow Occupants to Change Subject?",
-        if config.changesubject { "1" } else { "0" },
+        boolean_value(config.changesubject),
         &[],
         arena,
     )?;
@@ -213,6 +228,34 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         &options,
         arena,
     )?;
+    let protected = field(
+        PASSWORDPROTECTEDROOM,
+        "boolean",
+        "Password Required for Entry?",
+        boolean_value(config.password_protected),
+        &[],
+        arena,
+    )?;
+    let secret = field(
+        ROOMSECRET,
+        "text-private",
+        "Password",
+        config.secret.as_str(),
+        &[],
+        arena,
+    )?;
+    options.clear();
+    for whois in Whois::ALL {
+        options.push(option(whois_label(whois), whois.value(), arena)?);
+    }
+    let whois = field(
+        WHOIS,
+        "list-single",
+        "Who May Discover Real JIDs?",
+        config.whois.value(),
+        &options,
+        arena,
+    )?;
     let fetch = decimal(config.max_history(limits.max_history_messages), &mut buffer)?;
     let maxhistoryfetch = field(
         MAXHISTORYFETCH,
@@ -229,6 +272,9 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         .child(changesubject)?
         .child(allowpm)?
         .child(maxusers)?
+        .child(protected)?
+        .child(secret)?
+        .child(whois)?
         .child(maxhistoryfetch)?
         .build()?)
 }

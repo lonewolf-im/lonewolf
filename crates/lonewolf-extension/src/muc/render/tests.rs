@@ -14,7 +14,7 @@ use crate::muc::Limits;
 use crate::muc::message::history_copy;
 use crate::muc::room::{
     AllowPm, Command, CommandKind, Forward, HistoryCopy, HistoryRequest, InfoTarget, MaxUsers,
-    OwnerRequest, Room, Submission, VisitNumbers, Visitors,
+    OwnerRequest, Room, RoomConfig, RoomSecret, Submission, VisitNumbers, Visitors,
 };
 use crate::muc::tests::support::{
     El, RecordingSender, crowded, describe, el, stanza, stanza_scoped,
@@ -144,6 +144,7 @@ impl Rig {
                 nick: nick.into(),
                 presence: presence.into(),
                 remote: false,
+                password: None,
             },
         )
     }
@@ -162,6 +163,7 @@ impl Rig {
                 presence: "".into(),
                 remote: false,
                 history,
+                password: None,
             },
         )
     }
@@ -374,6 +376,265 @@ fn render_includes_jid_only_for_moderators() {
         to(&out, CAROL).iter().all(|xml| !xml.contains("jid=")),
         "a participant never sees a real JID, including in its own presence"
     );
+}
+
+fn whois(whois: Whois) -> OwnerRequest {
+    OwnerRequest::Submit(Submission {
+        whois: Some(whois),
+        ..Submission::default()
+    })
+}
+
+fn room_with_bob(rig: &mut Rig, setting: Whois) {
+    rig.join(ALICE, "alice");
+    rig.owner(ALICE, whois(setting));
+    rig.join(BOB, "bob");
+}
+
+#[test]
+fn non_anonymous_room_sends_jid_to_everyone_and_100_to_the_joiner() {
+    let mut rig = Rig::new();
+    room_with_bob(&mut rig, Whois::Anyone);
+    let welcome = [
+        presence(
+            &occupant("alice"),
+            CAROL,
+            "",
+            &item("owner", "moderator", Some(ALICE)),
+            "",
+        ),
+        presence(
+            &occupant("bob"),
+            CAROL,
+            "",
+            &item("none", "participant", Some(BOB)),
+            "",
+        ),
+        presence(
+            &occupant("carol"),
+            CAROL,
+            "",
+            &item("none", "participant", Some(CAROL)),
+            "<status code=\"100\"/><status code=\"110\"/>",
+        ),
+        subject(CAROL),
+    ];
+    let joined = rig.join(CAROL, "carol");
+    assert_eq!(to(&joined, CAROL), welcome);
+    for other in [ALICE, BOB] {
+        assert_eq!(
+            to(&joined, other),
+            [presence(
+                &occupant("carol"),
+                other,
+                "",
+                &item("none", "participant", Some(CAROL)),
+                ""
+            )]
+        );
+    }
+    assert_eq!(to(&rig.join(CAROL, "carol"), CAROL), welcome, "a resync");
+
+    let renamed = rig.update(CAROL, "hag", "");
+    assert_eq!(
+        to(&renamed, BOB),
+        [
+            presence(
+                &occupant("carol"),
+                BOB,
+                " type=\"unavailable\"",
+                &renamed_item("none", "participant", Some(CAROL), "hag"),
+                "<status code=\"303\"/>"
+            ),
+            presence(
+                &occupant("hag"),
+                BOB,
+                "",
+                &item("none", "participant", Some(CAROL)),
+                ""
+            ),
+        ]
+    );
+    let left = rig.leave(CAROL, None);
+    assert_eq!(
+        to(&left, CAROL),
+        [presence(
+            &occupant("hag"),
+            CAROL,
+            " type=\"unavailable\"",
+            &item("none", "none", Some(CAROL)),
+            "<status code=\"110\"/>"
+        )]
+    );
+    assert_eq!(
+        to(&left, BOB),
+        [presence(
+            &occupant("hag"),
+            BOB,
+            " type=\"unavailable\"",
+            &item("none", "none", Some(CAROL)),
+            ""
+        )]
+    );
+}
+
+#[test]
+fn semi_anonymous_room_sends_jid_only_to_moderators() {
+    let mut rig = Rig::new();
+    room_with_bob(&mut rig, Whois::Anyone);
+    rig.owner(ALICE, whois(Whois::Moderators));
+
+    let mut seen = rig.join(CAROL, "carol");
+    seen.extend(rig.join(CAROL, "carol"));
+    seen.extend(rig.update(CAROL, "carol", RETAINED));
+    seen.extend(rig.update(CAROL, "hag", ""));
+    seen.extend(rig.leave(CAROL, None));
+    seen.extend(rig.update(BOB, "bob", RETAINED));
+    let to_participants: Vec<&Out> = seen.iter().filter(|out| out.to != ALICE).collect();
+    assert!(to_participants.len() >= 15, "{}", to_participants.len());
+    for out in to_participants {
+        assert!(!out.xml.contains("jid="), "{}", out.xml);
+        assert!(!out.xml.contains("code=\"100\""), "{}", out.xml);
+    }
+    let to_owner = to(&seen, ALICE);
+    assert_eq!(to_owner.len(), 6, "{to_owner:?}");
+    for xml in to_owner {
+        assert!(
+            xml.contains("jid=\"carol@localhost/tablet\"")
+                || xml.contains("jid=\"bob@localhost/phone\""),
+            "{xml}"
+        );
+    }
+}
+
+#[test]
+fn notice_carries_172_and_104_when_both_changed() {
+    let mut rig = Rig::new();
+    room_with_bob(&mut rig, Whois::Moderators);
+    let notice = |to: &str, codes: &[&str]| {
+        let statuses: String = codes
+            .iter()
+            .map(|code| format!("<status code=\"{code}\"/>"))
+            .collect();
+        format!(
+            "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" type=\"groupchat\"><x xmlns=\"http://jabber.org/protocol/muc#user\">{statuses}</x></message>"
+        )
+    };
+    let result = format!(
+        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"/>"
+    );
+    let submissions = [
+        (
+            Submission {
+                whois: Some(Whois::Anyone),
+                changesubject: Some(true),
+                ..Submission::default()
+            },
+            &["172", "104"][..],
+        ),
+        (
+            Submission {
+                whois: Some(Whois::Moderators),
+                ..Submission::default()
+            },
+            &["173"][..],
+        ),
+        (
+            Submission {
+                whois: Some(Whois::Anyone),
+                ..Submission::default()
+            },
+            &["172"][..],
+        ),
+        (
+            Submission {
+                whois: Some(Whois::Moderators),
+                allowpm: Some(AllowPm::Nobody),
+                ..Submission::default()
+            },
+            &["173", "104"][..],
+        ),
+        (
+            Submission {
+                allowpm: Some(AllowPm::Moderators),
+                ..Submission::default()
+            },
+            &["104"][..],
+        ),
+    ];
+    for (submission, codes) in submissions {
+        let out = rig.owner(ALICE, OwnerRequest::Submit(submission));
+        let xml: Vec<&str> = out.iter().map(|out| out.xml.as_str()).collect();
+        assert_eq!(
+            xml,
+            [result.clone(), notice(ALICE, codes), notice(BOB, codes)],
+            "{codes:?}"
+        );
+    }
+    let unchanged = rig.owner(ALICE, whois(Whois::Moderators));
+    let xml: Vec<&str> = unchanged.iter().map(|out| out.xml.as_str()).collect();
+    assert_eq!(xml, [result]);
+}
+
+#[test]
+fn room_features_follow_protection_and_anonymity() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    let features = |rig: &mut Rig| {
+        let out = rig.run(
+            Some(request(ALICE, None, RequestKind::Iq)),
+            CommandKind::Info {
+                real: ALICE.into(),
+                target: InfoTarget::Room,
+            },
+        );
+        let xml = &out[0].xml;
+        [
+            "muc_semianonymous",
+            "muc_nonanonymous",
+            "muc_unsecured",
+            "muc_passwordprotected",
+        ]
+        .into_iter()
+        .filter(|feature| xml.contains(&format!("var=\"{feature}\"")))
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(features(&mut rig), ["muc_semianonymous", "muc_unsecured"]);
+    for (submission, expected) in [
+        (
+            Submission {
+                password_protected: Some(true),
+                secret: RoomSecret::new("cauldronburn"),
+                ..Submission::default()
+            },
+            ["muc_semianonymous", "muc_passwordprotected"],
+        ),
+        (
+            Submission {
+                whois: Some(Whois::Anyone),
+                ..Submission::default()
+            },
+            ["muc_nonanonymous", "muc_passwordprotected"],
+        ),
+        (
+            Submission {
+                password_protected: Some(false),
+                ..Submission::default()
+            },
+            ["muc_nonanonymous", "muc_unsecured"],
+        ),
+    ] {
+        rig.owner(ALICE, OwnerRequest::Submit(submission));
+        assert_eq!(features(&mut rig), expected);
+    }
+    let out = rig.run(
+        Some(request(ALICE, None, RequestKind::Iq)),
+        CommandKind::Info {
+            real: ALICE.into(),
+            target: InfoTarget::Room,
+        },
+    );
+    assert!(!out[0].xml.contains("cauldronburn"), "{}", out[0].xml);
 }
 
 #[test]
@@ -803,6 +1064,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             notify_leaver: true,
             destroyed: true,
             targets: targets(&[(CAROL, 2)]),
+            whois: Whois::Moderators,
         },
         Event::Departed {
             leaver: occupant_of(&bob, 1),
@@ -810,6 +1072,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             notify_leaver: true,
             destroyed: false,
             targets: targets(&[(CAROL, 2)]),
+            whois: Whois::Moderators,
         },
         Event::Resynced {
             history: Vec::new(),
@@ -817,6 +1080,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             members: Arc::new(vec![bob.clone(), carol.clone()]),
             subject: subject.clone(),
             update: Some(targets(&[(BOB, 1), (CAROL, 2)])),
+            whois: Whois::Moderators,
         },
         Event::Updated {
             occupant: occupant_of(&carol, 2),
@@ -829,6 +1093,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             targets: targets(&[(BOB, 1), (CAROL, 2)]),
             welcome: Some(Arc::new(vec![bob.clone(), carol.clone()])),
             subject: subject.clone(),
+            whois: Whois::Moderators,
         },
         Event::Joined {
             history: Vec::new(),
@@ -837,6 +1102,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             members: Arc::new(vec![bob.clone()]),
             subject,
             targets: targets(&[(BOB, 1)]),
+            whois: Whois::Moderators,
         },
     ];
     for event in events {
@@ -1190,53 +1456,101 @@ fn resync_with_the_same_presence_tells_nobody() {
     );
 }
 
-fn configuration_form(changesubject: &str, allowpm: &str, maxusers: &str, fetch: &str) -> String {
+struct Shown<'a> {
+    changesubject: &'a str,
+    allowpm: &'a str,
+    maxusers: &'a str,
+    protected: &'a str,
+    secret: &'a str,
+    whois: &'a str,
+    fetch: &'a str,
+}
+
+const DEFAULT_FORM: Shown<'static> = Shown {
+    changesubject: "0",
+    allowpm: "anyone",
+    maxusers: "none",
+    protected: "0",
+    secret: "",
+    whois: "moderators",
+    fetch: "20",
+};
+
+fn configuration_form(shown: &Shown<'_>) -> String {
     let field = |label: &str, kind: &str, var: &str, value: &str, options: &str| {
-        format!(
-            "<field label=\"{label}\" type=\"{kind}\" var=\"{var}\"><value>{value}</value>{options}</field>"
-        )
+        let value = if value.is_empty() {
+            "<value/>".to_owned()
+        } else {
+            format!("<value>{value}</value>")
+        };
+        format!("<field label=\"{label}\" type=\"{kind}\" var=\"{var}\">{value}{options}</field>")
     };
     let option = |label: &str, value: &str| {
         format!("<option label=\"{label}\"><value>{value}</value></option>")
     };
-    let allowpm_options: String = [
+    let options = |pairs: &[(&str, &str)]| -> String {
+        pairs
+            .iter()
+            .map(|(label, value)| option(label, value))
+            .collect()
+    };
+    let allowpm_options = options(&[
         ("Anyone", "anyone"),
         ("Anyone with Voice", "participants"),
         ("Moderators Only", "moderators"),
         ("Nobody", "none"),
-    ]
-    .iter()
-    .map(|(label, value)| option(label, value))
-    .collect();
-    let maxusers_options = option("10", "10") + &option("None", "none");
+    ]);
+    let maxusers_options = options(&[("10", "10"), ("None", "none")]);
+    let whois_options = options(&[("Moderators Only", "moderators"), ("Anyone", "anyone")]);
     format!(
-        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}</x></query></iq>",
+        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}</x></query></iq>",
         field(
             "Allow Occupants to Change Subject?",
             "boolean",
             "muc#roomconfig_changesubject",
-            changesubject,
+            shown.changesubject,
             ""
         ),
         field(
             "Who Can Send Private Messages?",
             "list-single",
             "muc#roomconfig_allowpm",
-            allowpm,
+            shown.allowpm,
             &allowpm_options
         ),
         field(
             "Maximum Number of Occupants",
             "list-single",
             "muc#roomconfig_maxusers",
-            maxusers,
+            shown.maxusers,
             &maxusers_options
+        ),
+        field(
+            "Password Required for Entry?",
+            "boolean",
+            "muc#roomconfig_passwordprotectedroom",
+            shown.protected,
+            ""
+        ),
+        field(
+            "Password",
+            "text-private",
+            "muc#roomconfig_roomsecret",
+            shown.secret,
+            ""
+        ),
+        field(
+            "Who May Discover Real JIDs?",
+            "list-single",
+            "muc#roomconfig_whois",
+            shown.whois,
+            &whois_options
         ),
         field(
             "Maximum Number of History Messages Returned by Room",
             "text-single",
             "muc#maxhistoryfetch",
-            fetch,
+            shown.fetch,
             ""
         ),
     )
@@ -1248,7 +1562,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
     rig.join(ALICE, "alice");
     let get = rig.owner(ALICE, OwnerRequest::Get);
     assert_eq!(get.len(), 1);
-    assert_eq!(get[0].xml, configuration_form("0", "anyone", "none", "20"));
+    assert_eq!(get[0].xml, configuration_form(&DEFAULT_FORM));
 
     rig.owner(
         ALICE,
@@ -1257,11 +1571,63 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             allowpm: Some(AllowPm::Moderators),
             maxusers: Some(MaxUsers::Size(10)),
             maxhistoryfetch: Some(5),
-            refused: false,
+            whois: Some(Whois::Anyone),
+            ..Submission::default()
         }),
     );
     let get = rig.owner(ALICE, OwnerRequest::Get);
-    assert_eq!(get[0].xml, configuration_form("1", "moderators", "10", "5"));
+    assert_eq!(
+        get[0].xml,
+        configuration_form(&Shown {
+            changesubject: "1",
+            allowpm: "moderators",
+            maxusers: "10",
+            whois: "anyone",
+            fetch: "5",
+            ..DEFAULT_FORM
+        })
+    );
+}
+
+#[test]
+fn room_secret_is_shown_to_the_owner_and_redacted_in_debug_output() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    let submission = Submission {
+        password_protected: Some(true),
+        secret: RoomSecret::new("cauldronburn"),
+        ..Submission::default()
+    };
+    assert!(!format!("{submission:?}").contains("cauldronburn"));
+    let request = OwnerRequest::Submit(submission);
+    assert!(!format!("{request:?}").contains("cauldronburn"));
+    rig.owner(ALICE, request);
+
+    let get = rig.owner(ALICE, OwnerRequest::Get);
+    assert_eq!(
+        get[0].xml,
+        configuration_form(&Shown {
+            protected: "1",
+            secret: "cauldronburn",
+            ..DEFAULT_FORM
+        })
+    );
+    let config = RoomConfig {
+        password_protected: true,
+        secret: RoomSecret::new("cauldronburn").unwrap(),
+        ..RoomConfig::default()
+    };
+    let shown = format!("{config:?}");
+    assert!(shown.contains("RoomSecret(..)"), "{shown}");
+    assert!(!shown.contains("cauldronburn"), "{shown}");
+    let reply = format!(
+        "{:?}",
+        Reply::Configuration {
+            config,
+            limits: rig.limits
+        }
+    );
+    assert!(!reply.contains("cauldronburn"), "{reply}");
 }
 
 #[test]
@@ -1274,7 +1640,7 @@ fn change_notice_follows_the_owners_result_and_a_no_op_sends_only_the_result() {
         allowpm: Some(AllowPm::Nobody),
         ..Submission::default()
     };
-    let changed = rig.owner(ALICE, OwnerRequest::Submit(changes));
+    let changed = rig.owner(ALICE, OwnerRequest::Submit(changes.clone()));
     let notice = |to: &str| {
         format!(
             "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" type=\"groupchat\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><status code=\"104\"/></x></message>"
@@ -1581,6 +1947,7 @@ fn retained_presence_at_the_peer_limit_renders_for_every_occupant() {
             nick: "heath".into(),
             presence: retained.as_str().into(),
             remote: true,
+            password: None,
         },
     );
     assert_eq!(rendered.len(), 4);

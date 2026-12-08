@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_xmpp::stanza::IqType;
+use lonewolf_xmpp::stanza::{IqType, PresenceType, RoutedStanza};
 
 use super::rooms::{
-    ALICE, BOB, CAROL, FIRSTWITCH, OWNER, ROOM, SECONDWITCH, THIRDWITCH, assert_refused, iq, join,
-    open_room, room_with_bob,
+    ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, OWNER, ROOM, SECONDWITCH, THIRDWITCH, assert_refused,
+    error_of, iq, join, open_room, presence, room_with_bob,
 };
-use super::support::{El, Harness, el};
+use super::support::{El, G, Harness, el};
 use crate::delivery::HandlerError;
 
 const DATA: &str = "jabber:x:data";
 const ROOMCONFIG: &str = "http://jabber.org/protocol/muc#roomconfig";
 const CHANGESUBJECT: &str = "muc#roomconfig_changesubject";
+const PROTECTED: &str = "muc#roomconfig_passwordprotectedroom";
+const SECRET: &str = "muc#roomconfig_roomsecret";
+const WHOIS: &str = "muc#roomconfig_whois";
+const MUC: &str = "http://jabber.org/protocol/muc";
+const INFO: &str = "http://jabber.org/protocol/disco#info";
 
 fn field(var: &str, values: &[&str]) -> El {
     values
@@ -37,9 +42,37 @@ fn result(to: &str) -> String {
 }
 
 fn notice(to: &str) -> String {
+    notice_of(to, "104")
+}
+
+fn notice_of(to: &str, code: &str) -> String {
     format!(
-        "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" type=\"groupchat\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><status code=\"104\"/></x></message>"
+        "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" type=\"groupchat\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><status code=\"{code}\"/></x></message>"
     )
+}
+
+fn join_giving(from: &str, to: &str, password: Option<&str>) -> RoutedStanza<G> {
+    let muc = match password {
+        Some(password) => el("x", MUC).child(el("password", MUC).text(password)),
+        None => el("x", MUC),
+    };
+    presence(from, to, "join1", PresenceType::Available, &[muc])
+}
+
+fn room_features(h: &Harness) -> Vec<&'static str> {
+    h.send(iq(IqType::Get, ALICE, ROOM, el("query", INFO)))
+        .unwrap();
+    let delivered = h.delivered();
+    let xml = &delivered.last().expect("the room answers").xml;
+    [
+        "muc_semianonymous",
+        "muc_nonanonymous",
+        "muc_unsecured",
+        "muc_passwordprotected",
+    ]
+    .into_iter()
+    .filter(|feature| xml.contains(&format!("var=\"{feature}\"")))
+    .collect()
 }
 
 fn sent(h: &Harness) -> Vec<(String, String)> {
@@ -135,9 +168,6 @@ fn not_yet_offered_fields_accept_only_their_default() {
         ("muc#roomconfig_lang", "en"),
         ("muc#roomconfig_publicroom", "1"),
         ("muc#roomconfig_persistentroom", "1"),
-        ("muc#roomconfig_passwordprotectedroom", "1"),
-        ("muc#roomconfig_roomsecret", "cauldronburn"),
-        ("muc#roomconfig_whois", "anyone"),
     ] {
         let result = configure(&h, ALICE, vec![form_type(), field(var, &[value])]);
         assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
@@ -154,9 +184,6 @@ fn not_yet_offered_fields_accept_only_their_default() {
             field("muc#roomconfig_lang", &[""]),
             field("muc#roomconfig_publicroom", &["0"]),
             field("muc#roomconfig_persistentroom", &["false"]),
-            field("muc#roomconfig_passwordprotectedroom", &["0"]),
-            field("muc#roomconfig_roomsecret", &[]),
-            field("muc#roomconfig_whois", &["moderators"]),
         ],
     )
     .unwrap();
@@ -260,4 +287,153 @@ fn form_shows_the_set_values_and_refuses_sizes_above_the_service_limit() {
     let result = configure(&h, ALICE, vec![field("muc#roomconfig_maxusers", &["30"])]);
     assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
     assert_eq!(form_value(&h, "muc#roomconfig_maxusers"), "10");
+}
+
+#[test]
+fn password_protected_room_refuses_a_missing_or_wrong_password_with_not_authorized() {
+    let h = Harness::new(None);
+    create(&h);
+    configure(
+        &h,
+        ALICE,
+        vec![field(PROTECTED, &["1"]), field(SECRET, &["cauldronburn"])],
+    )
+    .unwrap();
+    h.delivered();
+    let oversized = "cauldronburn".repeat(100);
+    for password in [
+        None,
+        Some(""),
+        Some("cauldronburnt"),
+        Some(oversized.as_str()),
+    ] {
+        h.send(join_giving(BOB, THIRDWITCH, password)).unwrap();
+        let delivered = h.delivered();
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        let refusal = &delivered[0];
+        assert_eq!(refusal.to, BOB);
+        assert_eq!(refusal.from, THIRDWITCH);
+        assert_eq!(
+            error_of(&refusal.xml),
+            ("auth".to_owned(), "not-authorized".to_owned())
+        );
+        assert!(
+            refusal.xml.starts_with(&format!(
+                "<presence xmlns=\"{CLIENT}\" from=\"{THIRDWITCH}\" to=\"{BOB}\" id=\"join1\" type=\"error\"><x xmlns=\"{MUC}\"/><error"
+            )),
+            "{}",
+            refusal.xml
+        );
+        assert!(!refusal.xml.contains("cauldronburn"), "{}", refusal.xml);
+        assert!(!refusal.xml.contains("password"), "{}", refusal.xml);
+    }
+
+    h.send(join_giving(BOB, THIRDWITCH, Some("cauldronburn")))
+        .unwrap();
+    let delivered = h.delivered();
+    assert!(
+        delivered
+            .iter()
+            .any(|out| out.to == BOB && out.xml.contains("<status code=\"110\"/>")),
+        "{delivered:?}"
+    );
+    assert!(
+        delivered
+            .iter()
+            .all(|out| !out.xml.contains("cauldronburn")),
+        "the retained presence drops the password: {delivered:?}"
+    );
+}
+
+#[test]
+fn whois_offers_moderators_and_anyone_only() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    h.send(iq(IqType::Get, ALICE, ROOM, el("query", OWNER)))
+        .unwrap();
+    let delivered = h.delivered();
+    let form = &delivered.last().expect("the owner gets the form").xml;
+    assert!(
+        form.contains(&format!(
+            "<field label=\"Who May Discover Real JIDs?\" type=\"list-single\" var=\"{WHOIS}\"><value>moderators</value><option label=\"Moderators Only\"><value>moderators</value></option><option label=\"Anyone\"><value>anyone</value></option></field>"
+        )),
+        "{form}"
+    );
+    assert_eq!(room_features(&h), ["muc_semianonymous", "muc_unsecured"]);
+
+    let result = configure(&h, ALICE, vec![field(WHOIS, &["none"])]);
+    assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
+    assert_eq!(form_value(&h, WHOIS), "moderators");
+
+    configure(&h, ALICE, vec![field(WHOIS, &["anyone"])]).unwrap();
+    h.delivered();
+    assert_eq!(form_value(&h, WHOIS), "anyone");
+    assert_eq!(room_features(&h), ["muc_nonanonymous", "muc_unsecured"]);
+
+    configure(&h, ALICE, vec![field(WHOIS, &["moderators"])]).unwrap();
+    h.delivered();
+    assert_eq!(room_features(&h), ["muc_semianonymous", "muc_unsecured"]);
+}
+
+#[test]
+fn whois_change_updates_every_view_and_sends_172_or_173() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    let away = |from: &str, to: &str| {
+        presence(
+            from,
+            to,
+            "p1",
+            PresenceType::Available,
+            &[el("show", CLIENT).text("away")],
+        )
+    };
+    for (whois, code, bob_sees_alice) in [("anyone", "172", true), ("moderators", "173", false)] {
+        configure(&h, ALICE, vec![field(WHOIS, &[whois])]).unwrap();
+        assert_eq!(
+            sent(&h),
+            pairs(&[
+                (ALICE, result(ALICE)),
+                (ALICE, notice_of(ALICE, code)),
+                (BOB, notice_of(BOB, code)),
+            ]),
+            "only the notice, no presence is sent again"
+        );
+
+        h.send(away(ALICE, FIRSTWITCH)).unwrap();
+        let delivered = h.delivered();
+        let to_bob: Vec<&str> = delivered
+            .iter()
+            .filter(|out| out.to == BOB)
+            .map(|out| out.xml.as_str())
+            .collect();
+        assert_eq!(to_bob.len(), 1, "{delivered:?}");
+        assert_eq!(
+            to_bob[0].contains(&format!("jid=\"{ALICE}\"")),
+            bob_sees_alice,
+            "{}",
+            to_bob[0]
+        );
+
+        h.send(away(BOB, THIRDWITCH)).unwrap();
+        let delivered = h.delivered();
+        let own: Vec<&str> = delivered
+            .iter()
+            .filter(|out| out.to == BOB)
+            .map(|out| out.xml.as_str())
+            .collect();
+        assert_eq!(own.len(), 1, "{delivered:?}");
+        assert_eq!(
+            own[0].contains(&format!("jid=\"{BOB}\"")),
+            bob_sees_alice,
+            "{}",
+            own[0]
+        );
+        assert!(
+            delivered
+                .iter()
+                .any(|out| out.to == ALICE && out.xml.contains(&format!("jid=\"{BOB}\""))),
+            "the owner always sees real JIDs: {delivered:?}"
+        );
+    }
 }

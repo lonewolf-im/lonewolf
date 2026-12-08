@@ -1623,10 +1623,12 @@ dependencies = [
  "parking_lot 0.13.0",
  "proptest",
  "serde",
+ "subtle",
  "tempfile",
  "time",
  "toml",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

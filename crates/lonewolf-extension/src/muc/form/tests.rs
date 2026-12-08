@@ -5,7 +5,7 @@ use lonewolf_xmpp::stanza::{IqType, StanzaType};
 use super::{DATA_NAMESPACE, ROOMCONFIG_FORM_TYPE, boolean};
 use crate::muc::OWNER_NAMESPACE;
 use crate::muc::owner;
-use crate::muc::room::{AllowPm, MaxUsers, OwnerRequest, Submission};
+use crate::muc::room::{AllowPm, MaxUsers, OwnerRequest, RoomSecret, Submission, Whois};
 use crate::muc::tests::support::{El, el, stanza};
 
 fn field(var: &str, values: &[&str]) -> El {
@@ -187,7 +187,7 @@ fn unreadable_values_and_repeated_fields_are_malformed() {
 #[test]
 fn pinned_fields_refuse_every_value_but_their_own() {
     type Values<'a> = &'a [&'a [&'a str]];
-    let cases: [(&str, Values<'_>, Values<'_>); 6] = [
+    let cases: [(&str, Values<'_>, Values<'_>); 4] = [
         (
             "muc#roomconfig_membersonly",
             &[&["0"], &["false"]],
@@ -210,12 +210,6 @@ fn pinned_fields_refuse_every_value_but_their_own() {
             &[&[], &[""]],
             &[&["A Dark Cave"], &["", ""]],
         ),
-        (
-            "muc#roomconfig_whois",
-            &[&["moderators"]],
-            &[&["anyone"], &[], &["moderators", "moderators"]],
-        ),
-        ("muc#roomconfig_roomsecret", &[&[]], &[&["cauldronburn"]]),
         ("muc#roomconfig_persistentroom", &[&["0"]], &[&["1"]]),
     ];
     for (var, kept, refused) in cases {
@@ -231,5 +225,44 @@ fn pinned_fields_refuse_every_value_but_their_own() {
                 "{var} {values:?}"
             );
         }
+    }
+}
+
+#[test]
+fn password_and_whois_fields_are_read_and_bounded() {
+    let submission = submitted(vec![
+        field("muc#roomconfig_passwordprotectedroom", &["1"]),
+        field("muc#roomconfig_roomsecret", &["cauldronburn"]),
+        field("muc#roomconfig_whois", &["anyone"]),
+    ]);
+    assert_eq!(submission.password_protected, Some(true));
+    assert_eq!(
+        submission.secret.as_ref().map(RoomSecret::as_str),
+        Some("cauldronburn")
+    );
+    assert_eq!(submission.whois, Some(Whois::Anyone));
+    let secret = |values: &[&str]| {
+        submitted(vec![field("muc#roomconfig_roomsecret", values)])
+            .secret
+            .map(|secret| secret.as_str().len())
+    };
+    assert_eq!(secret(&[]), Some(0));
+    assert_eq!(secret(&[""]), Some(0));
+    assert_eq!(secret(&[&"a".repeat(256)]), Some(256));
+    assert_eq!(
+        submitted(vec![field("muc#roomconfig_whois", &["moderators"])]).whois,
+        Some(Whois::Moderators)
+    );
+
+    for refused in [
+        field("muc#roomconfig_whois", &["none"]),
+        field("muc#roomconfig_whois", &["Anyone"]),
+        field("muc#roomconfig_whois", &[]),
+        field("muc#roomconfig_whois", &["anyone", "anyone"]),
+        field("muc#roomconfig_roomsecret", &[&"a".repeat(257)]),
+        field("muc#roomconfig_roomsecret", &["a", "b"]),
+        field("muc#roomconfig_passwordprotectedroom", &["yes"]),
+    ] {
+        assert_eq!(submitted(vec![refused]), Submission::REFUSED);
     }
 }

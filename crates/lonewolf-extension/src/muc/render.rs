@@ -18,13 +18,12 @@ use time::format_description::well_known::Rfc3339;
 
 use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, Skip, room_claims};
 use super::room::{
-    Affiliation, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry, Lapse, Lapsed, Member, NO_VISIT,
-    Occupant, Outgoing, Output, Payload, PendingIq, Render, Reply, Request, RequestKind, Role,
-    Source, Subject, Target, Targets, bare_jid,
+    Affiliation, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry, Lapse, Lapsed, Member,
+    NO_VISIT, Occupant, Outgoing, Output, Payload, PendingIq, Render, Reply, Request, RequestKind,
+    Role, Source, Subject, Target, Targets, Whois, bare_jid,
 };
 use super::{NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained};
 use crate::delivery::DeliveryError;
-use crate::discovery::QueryKind;
 use crate::service::ServiceSender;
 
 const CLIENT: StanzaNamespace = StanzaNamespace::Client;
@@ -279,19 +278,37 @@ fn unset_subject<A: ChunkAllocator>(
         .build()
 }
 
-/// A groupchat from the room with only a `muc#user` status `code` and no body.
+/// The status codes of a configuration notice, a change of JID visibility first.
+fn notice_codes(changes: Changes) -> &'static [&'static str] {
+    match (changes.whois, changes.other) {
+        (Some(Whois::Anyone), false) => &["172"],
+        (Some(Whois::Anyone), true) => &["172", "104"],
+        (Some(Whois::Moderators), false) => &["173"],
+        (Some(Whois::Moderators), true) => &["173", "104"],
+        (None, _) => &["104"],
+    }
+}
+
+/// A groupchat from the room with only `muc#user` status `codes` and no body.
 fn notice<A: ChunkAllocator>(
     from: Jid,
     to: Jid,
-    code: &str,
+    codes: &[&str],
     arena: &mut Arena<A>,
 ) -> Result<Stanza, BuildError> {
-    let status = Element::builder_in("status", USER_NAMESPACE, arena)?
-        .attribute("code", "", code)?
-        .build()?;
-    let user = Element::builder_in("x", USER_NAMESPACE, arena)?
-        .child(status)?
-        .build()?;
+    let mut statuses = [None; 2];
+    for (slot, code) in statuses.iter_mut().zip(codes) {
+        *slot = Some(
+            Element::builder_in("status", USER_NAMESPACE, arena)?
+                .attribute("code", "", code)?
+                .build()?,
+        );
+    }
+    let mut user = Element::builder_in("x", USER_NAMESPACE, arena)?;
+    for status in statuses.into_iter().flatten() {
+        user = user.child(status)?;
+    }
+    let user = user.build()?;
     Stanza::builder_in(StanzaType::Message(MessageType::Groupchat), CLIENT, arena)
         .from(Some(from))?
         .to(Some(to))?
@@ -519,12 +536,13 @@ pub(super) fn error_stanza<A: ChunkAllocator>(
     reply.stanza_type(stanza_type).build()
 }
 
-fn refusal_of(reply: Reply) -> Option<(StanzaErrorCondition, Option<StanzaErrorClass>)> {
+fn refusal_of(reply: &Reply) -> Option<(StanzaErrorCondition, Option<StanzaErrorClass>)> {
     Some(match reply {
         Reply::ItemNotFound => (StanzaErrorCondition::ItemNotFound, None),
         Reply::Conflict => (StanzaErrorCondition::Conflict, None),
         Reply::JidMalformed => (StanzaErrorCondition::JidMalformed, None),
         Reply::NotAcceptable => (StanzaErrorCondition::NotAcceptable, None),
+        Reply::NotAuthorized => (StanzaErrorCondition::NotAuthorized, None),
         Reply::NotOccupant => (
             StanzaErrorCondition::NotAcceptable,
             Some(StanzaErrorClass::Cancel),
@@ -539,14 +557,14 @@ fn refusal_of(reply: Reply) -> Option<(StanzaErrorCondition, Option<StanzaErrorC
         Reply::NotJoined
         | Reply::Done
         | Reply::Configuration { .. }
-        | Reply::RoomInfo
+        | Reply::RoomInfo { .. }
         | Reply::RoomItems => return None,
     })
 }
 
 fn reply_stanza<A: ChunkAllocator>(
     env: &Env,
-    reply: Reply,
+    reply: &Reply,
     request: &Request,
     arena: &mut Arena<A>,
 ) -> Result<Stanza, DeliveryError> {
@@ -564,7 +582,7 @@ fn reply_stanza<A: ChunkAllocator>(
         };
         return Ok(error_stanza(&refusal, addressed, to, arena)?);
     }
-    if reply == Reply::NotJoined {
+    if *reply == Reply::NotJoined {
         let seen = Seen {
             affiliation: "none",
             role: "none",
@@ -588,15 +606,18 @@ fn reply_stanza<A: ChunkAllocator>(
                 .room
                 .split_once('@')
                 .map_or(&*env.room, |(local, _)| local);
-            let form = form::configuration_form(&config, &limits, local, arena)?;
+            let form = form::configuration_form(config, limits, local, arena)?;
             Some(
                 Element::builder_in("query", OWNER_NAMESPACE, arena)?
                     .child(form)?
                     .build()?,
             )
         }
-        Reply::RoomInfo => Some(disco::room_answer(QueryKind::Info, arena)?),
-        Reply::RoomItems => Some(disco::room_answer(QueryKind::Items, arena)?),
+        Reply::RoomInfo {
+            password_protected,
+            whois,
+        } => Some(disco::room_info(*password_protected, *whois, arena)?),
+        Reply::RoomItems => Some(disco::room_items(arena)?),
         _ => None,
     };
     let mut result = Stanza::builder_in(StanzaType::Iq(IqType::Result), CLIENT, arena)
@@ -619,7 +640,7 @@ pub(super) fn absent_reply<A: ChunkAllocator>(
     let env = Env {
         room: Arc::clone(room),
     };
-    reply_stanza(&env, reply, request, arena)
+    reply_stanza(&env, &reply, request, arena)
 }
 
 struct ReplySource<A: ChunkAllocator> {
@@ -634,7 +655,7 @@ struct ReplySource<A: ChunkAllocator> {
 impl<A: ChunkAllocator> ReplySource<A> {
     fn emit(&self) -> Result<Outgoing<A>, DeliveryError> {
         let mut arena = self.sender.arena()?;
-        let stanza = reply_stanza(&self.env, self.reply, &self.request, &mut arena)?;
+        let stanza = reply_stanza(&self.env, &self.reply, &self.request, &mut arena)?;
         Ok(Env::outgoing(stanza, arena, &self.request.real, self.visit))
     }
 }
@@ -797,6 +818,7 @@ struct Welcome<A: ChunkAllocator> {
     sender: Arc<dyn ServiceSender<A>>,
     joiner: Occupant,
     created: bool,
+    whois: Whois,
     members: Arc<Vec<Member>>,
     history: Vec<Arc<HistoryEntry>>,
     subject: Option<Arc<Subject>>,
@@ -811,12 +833,14 @@ impl<A: ChunkAllocator> Welcome<A> {
         own: bool,
         arena: &mut Arena<A>,
     ) -> Result<Stanza, DeliveryError> {
-        let sees_jids = self.joiner.member.role == Role::Moderator;
+        let sees_jids = self.whois.reveals_to(self.joiner.member.role);
         let to = trusted(&self.joiner.member.real, arena)?;
-        let codes: &[&str] = match (own, self.created) {
-            (true, true) => &["110", "201"],
-            (true, false) => &["110"],
-            (false, _) => &[],
+        let codes: &[&str] = match (own, self.whois, self.created) {
+            (false, ..) => &[],
+            (true, Whois::Moderators, false) => &["110"],
+            (true, Whois::Moderators, true) => &["110", "201"],
+            (true, Whois::Anyone, false) => &["100", "110"],
+            (true, Whois::Anyone, true) => &["100", "110", "201"],
         };
         let seen = Seen::of(member, sees_jids);
         available_presence(&self.env, &mut None, member, seen, codes, to, arena)
@@ -922,6 +946,7 @@ enum Cast<A: ChunkAllocator> {
         status: Option<Arc<str>>,
         lang: Option<Arc<str>>,
         destroyed: bool,
+        whois: Whois,
     },
     Cancelled {
         members: Arc<Vec<Member>>,
@@ -930,8 +955,8 @@ enum Cast<A: ChunkAllocator> {
         nick: Arc<str>,
         message: Arc<Payload<A>>,
     },
-    /// Status 104: the configuration changed.
-    Configured,
+    /// The notice of a configuration change.
+    Configured(Changes),
 }
 
 /// One stanza per target, built from the event's own membership.
@@ -960,11 +985,12 @@ impl<A: ChunkAllocator> Broadcast<A> {
             status,
             lang,
             destroyed,
+            whois,
         } = &self.cast
         else {
             return Err(DeliveryError);
         };
-        let sees_jids = leaver.member.role == Role::Moderator;
+        let sees_jids = whois.reveals_to(leaver.member.role);
         let from = self.env.occupant(&leaver.member.nick, arena)?;
         let to = trusted(&leaver.member.real, arena)?;
         let spec = if *destroyed {
@@ -1099,9 +1125,9 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 let from = self.env.occupant(nick, arena)?;
                 reflect(&message.message, claims, from, to, None, arena)
             }
-            Cast::Configured => {
+            Cast::Configured(changes) => {
                 let from = self.env.room_jid(arena)?;
-                Ok(notice(from, to, "104", arena)?)
+                Ok(notice(from, to, notice_codes(*changes), arena)?)
             }
         }
     }
@@ -1149,12 +1175,13 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             event,
             lapsed,
         } = output;
-        let welcome = |joiner, created, members, history, subject| -> Box<dyn Source<A>> {
+        let welcome = |joiner, created, whois, members, history, subject| -> Box<dyn Source<A>> {
             Box::new(Welcome {
                 env: env.clone(),
                 sender: Arc::clone(sender),
                 joiner,
                 created,
+                whois,
                 members,
                 history,
                 subject,
@@ -1173,8 +1200,16 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 history,
                 subject,
                 targets,
+                whois,
             }) => {
-                into.push(welcome(joiner.clone(), created, members, history, subject));
+                into.push(welcome(
+                    joiner.clone(),
+                    created,
+                    whois,
+                    members,
+                    history,
+                    subject,
+                ));
                 let cast = Cast::Presence {
                     occupant: joiner,
                     echo: false,
@@ -1187,8 +1222,16 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 history,
                 subject,
                 update,
+                whois,
             }) => {
-                into.push(welcome(joiner.clone(), false, members, history, subject));
+                into.push(welcome(
+                    joiner.clone(),
+                    false,
+                    whois,
+                    members,
+                    history,
+                    subject,
+                ));
                 update.map(|targets| {
                     let cast = Cast::Presence {
                         occupant: joiner,
@@ -1211,9 +1254,11 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 welcome: members,
                 history,
                 subject,
+                whois,
             }) => {
-                renamed_welcome = members
-                    .map(|members| welcome(occupant.clone(), false, members, history, subject));
+                renamed_welcome = members.map(|members| {
+                    welcome(occupant.clone(), false, whois, members, history, subject)
+                });
                 Some((Cast::Renamed { old, occupant }, targets, false))
             }
             Some(Event::Departed {
@@ -1222,6 +1267,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 notify_leaver,
                 destroyed,
                 targets,
+                whois,
             }) => {
                 let lang: Option<Arc<str>> = status
                     .as_ref()
@@ -1233,14 +1279,15 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     status,
                     lang,
                     destroyed,
+                    whois,
                 };
                 Some((cast, targets, notify_leaver))
             }
             Some(Event::Cancelled { members, targets }) => {
                 Some((Cast::Cancelled { members }, targets, false))
             }
-            Some(Event::Configured { targets }) => {
-                notice = Some(targets);
+            Some(Event::Configured { changes, targets }) => {
+                notice = Some((changes, targets));
                 None
             }
             Some(Event::Message {
@@ -1325,8 +1372,8 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 done: false,
             }));
         }
-        if let Some(targets) = notice.filter(|targets| !targets.is_empty()) {
-            into.push(broadcast(Cast::Configured, targets, false));
+        if let Some((changes, targets)) = notice.filter(|(_, targets)| !targets.is_empty()) {
+            into.push(broadcast(Cast::Configured(changes), targets, false));
         }
     }
 }

@@ -18,16 +18,16 @@ use parking_lot::Mutex as PlMutex;
 
 use super::actor::YIELD_EVERY;
 use super::budget::{COMMAND_BYTES, Charge, QueueBytes};
-use super::config::{AllowPm, Invalid};
+use super::config::{AllowPm, Invalid, MAX_ROOM_SECRET_BYTES};
 use super::history::MAX_HISTORY_BYTES;
 use super::registry::{Refusal, Refused, Registry};
 use super::visitors::Visitors;
 use super::{
-    Affiliation, Change, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
+    Affiliation, Change, Changes, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
     HistoryRequest, InfoTarget, Lapse, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant, Outcome,
     Outgoing, Output, OwnerRequest, PendingIqs, Phase, QueueBudgets, RELIABLE_HEADROOM,
-    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room, RoomConfig, Source, Subject,
-    Submission, Target, VisitNumbers, bare_jid,
+    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room, RoomConfig, RoomSecret, Source,
+    Subject, Submission, Target, VisitNumbers, Whois, bare_jid,
 };
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
@@ -67,6 +67,18 @@ fn join_with(real: &str, nick: &str, presence: &str) -> CommandKind<A> {
         nick: nick.into(),
         presence: presence.into(),
         remote: false,
+        password: None,
+    }
+}
+
+fn join_giving(real: &str, nick: &str, password: &str) -> CommandKind<A> {
+    CommandKind::Join {
+        history: HistoryRequest::default(),
+        real: real.into(),
+        nick: nick.into(),
+        presence: KEPT.into(),
+        remote: false,
+        password: RoomSecret::new(password),
     }
 }
 
@@ -108,6 +120,21 @@ fn unlock(real: &str) -> CommandKind<A> {
 fn capacity(size: usize) -> Submission {
     Submission {
         maxusers: Some(MaxUsers::Size(size)),
+        ..Submission::default()
+    }
+}
+
+fn protect(secret: &str) -> Submission {
+    Submission {
+        password_protected: Some(true),
+        secret: RoomSecret::new(secret),
+        ..Submission::default()
+    }
+}
+
+fn whois(whois: Whois) -> Submission {
+    Submission {
+        whois: Some(whois),
         ..Submission::default()
     }
 }
@@ -731,7 +758,7 @@ fn owner_configures_without_a_visit() {
     let changed = rig.apply(submit(ALICE, subject_changes()));
     assert_eq!(changed.output.reply, Some(Reply::Done));
     assert_eq!(changed.change, Change::Configured);
-    let Some(Event::Configured { targets }) = &changed.output.event else {
+    let Some(Event::Configured { targets, .. }) = &changed.output.event else {
         panic!("expected a configuration notice");
     };
     assert_eq!(reals(targets), [BOB]);
@@ -750,12 +777,12 @@ fn valid_submission_unlocks_a_reserved_room_with_an_empty_result() {
             allowpm: Some(AllowPm::Moderators),
             maxusers: Some(MaxUsers::Size(10)),
             maxhistoryfetch: Some(5),
-            refused: false,
+            ..Submission::default()
         },
     ));
     assert_eq!(unlocked.output.reply, Some(Reply::Done));
     assert_eq!(unlocked.change, Change::Unlocked);
-    let Some(Event::Configured { targets }) = &unlocked.output.event else {
+    let Some(Event::Configured { targets, .. }) = &unlocked.output.event else {
         panic!("an unlocking change notifies like any other");
     };
     assert_eq!(reals(targets), [ALICE]);
@@ -767,6 +794,7 @@ fn valid_submission_unlocks_a_reserved_room_with_an_empty_result() {
             maxhistoryfetch: Some(5),
             allowpm: AllowPm::Moderators,
             maxusers: NonZeroUsize::new(10),
+            ..RoomConfig::default()
         }
     );
     assert!(was_admitted(&rig.apply(join(BOB, "bob"))));
@@ -818,9 +846,10 @@ fn omitted_fields_keep_their_values() {
         maxhistoryfetch: Some(3),
         allowpm: AllowPm::Moderators,
         maxusers: NonZeroUsize::new(50),
+        ..RoomConfig::default()
     };
     let cases = [
-        (Submission::default(), config),
+        (Submission::default(), config.clone()),
         (
             Submission {
                 changesubject: Some(false),
@@ -828,7 +857,7 @@ fn omitted_fields_keep_their_values() {
             },
             RoomConfig {
                 changesubject: false,
-                ..config
+                ..config.clone()
             },
         ),
         (
@@ -838,7 +867,7 @@ fn omitted_fields_keep_their_values() {
             },
             RoomConfig {
                 allowpm: AllowPm::Nobody,
-                ..config
+                ..config.clone()
             },
         ),
         (
@@ -848,7 +877,7 @@ fn omitted_fields_keep_their_values() {
             },
             RoomConfig {
                 maxusers: None,
-                ..config
+                ..config.clone()
             },
         ),
         (
@@ -858,7 +887,7 @@ fn omitted_fields_keep_their_values() {
             },
             RoomConfig {
                 maxhistoryfetch: Some(0),
-                ..config
+                ..config.clone()
             },
         ),
     ];
@@ -979,7 +1008,7 @@ fn non_owner_form_request_and_submission_are_forbidden_or_item_not_found() {
     let mut rig = Rig::new();
     rig.apply(join(ALICE, "alice"));
     let before = rig.snapshot();
-    for request in requests {
+    for request in requests.clone() {
         assert_eq!(rig.reply(owner(BOB, request)), Some(Reply::ItemNotFound));
         assert_eq!(rig.snapshot(), before);
     }
@@ -988,7 +1017,7 @@ fn non_owner_form_request_and_submission_are_forbidden_or_item_not_found() {
     rig.apply(join(BOB, "bob"));
     let before = rig.snapshot();
     for real in [BOB, CAROL] {
-        for request in requests {
+        for request in requests.clone() {
             let outcome = rig.apply(owner(real, request));
             assert_eq!(outcome.output.reply, Some(Reply::Forbidden));
             assert!(outcome.output.event.is_none());
@@ -996,6 +1025,214 @@ fn non_owner_form_request_and_submission_are_forbidden_or_item_not_found() {
             assert_eq!(rig.room.config, RoomConfig::default());
         }
     }
+}
+
+#[test]
+fn room_secret_holds_at_most_its_bound_and_matches_only_itself() {
+    let longest = "a".repeat(MAX_ROOM_SECRET_BYTES);
+    let secret = RoomSecret::new(&longest).unwrap();
+    assert!(RoomSecret::new(&format!("{longest}a")).is_none());
+    assert!(secret.matches(&RoomSecret::new(&longest).unwrap()));
+    for other in ["", "a", &format!("{}b", &longest[1..])] {
+        assert!(
+            !secret.matches(&RoomSecret::new(other).unwrap()),
+            "{other:?}"
+        );
+    }
+    let empty = RoomSecret::default();
+    assert!(empty.matches(&RoomSecret::new("").unwrap()));
+    assert!(!empty.matches(&RoomSecret::new("a").unwrap()));
+}
+
+#[test]
+fn password_protected_room_admits_only_the_right_password() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(submit(ALICE, protect("cauldronburn")));
+    let before = rig.snapshot();
+    for refused in [
+        join(BOB, "bob"),
+        join_giving(BOB, "bob", ""),
+        join_giving(BOB, "bob", "Cauldronburn"),
+        join_giving(BOB, "bob", "cauldronburnt"),
+    ] {
+        let outcome = rig.apply(refused);
+        assert_eq!(outcome.output.reply, Some(Reply::NotAuthorized));
+        assert!(outcome.output.event.is_none());
+        assert_eq!(rig.snapshot(), before);
+    }
+    assert!(was_admitted(&rig.apply(join_giving(
+        BOB,
+        "bob",
+        "cauldronburn"
+    ))));
+}
+
+#[test]
+fn password_check_precedes_nick_conflict_and_capacity() {
+    let mut rig = Rig::with(1);
+    rig.open_room();
+    rig.apply(submit(ALICE, protect("cauldronburn")));
+    let before = rig.snapshot();
+    for refused in [
+        join(BOB, "alice"),
+        join_giving(BOB, "alice", "wrong"),
+        join(BOB, "bob"),
+    ] {
+        assert_eq!(rig.reply(refused), Some(Reply::NotAuthorized));
+        assert_eq!(rig.snapshot(), before);
+    }
+    assert_eq!(
+        rig.reply(join_giving(BOB, "alice", "cauldronburn")),
+        Some(Reply::Conflict)
+    );
+    assert_eq!(
+        rig.reply(join_giving(BOB, "bob", "cauldronburn")),
+        Some(Reply::RoomFull)
+    );
+    assert_eq!(rig.snapshot(), before);
+}
+
+#[test]
+fn owners_need_the_password_too() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(submit(ALICE, protect("cauldronburn")));
+    assert_eq!(
+        rig.reply(join(ALICE_PHONE, "phone")),
+        Some(Reply::NotAuthorized)
+    );
+    assert_eq!(
+        rig.reply(join_giving(ALICE_PHONE, "phone", "wrong")),
+        Some(Reply::NotAuthorized)
+    );
+    assert!(was_admitted(&rig.apply(join_giving(
+        ALICE_PHONE,
+        "phone",
+        "cauldronburn"
+    ))));
+}
+
+#[test]
+fn resync_and_nick_change_do_not_ask_for_the_password() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    let protected = rig.apply(submit(ALICE, protect("cauldronburn")));
+    assert!(protected.output.event.is_some());
+    assert!(
+        rig.room.visits.contains_key(BOB),
+        "a new password applies to later joins only"
+    );
+
+    let resynced = rig.apply(join(BOB, "bob"));
+    assert!(matches!(
+        resynced.output.event,
+        Some(Event::Resynced { .. })
+    ));
+    assert_eq!(rig.apply(join(BOB, "hag")).change, Change::Renamed);
+    assert_eq!(rig.apply(presence(BOB, "witch")).change, Change::Renamed);
+    assert_eq!(rig.reply(join(CAROL, "carol")), Some(Reply::NotAuthorized));
+}
+
+#[test]
+fn protection_without_a_password_is_not_acceptable() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    let before = rig.snapshot();
+    for refused in [
+        Submission {
+            password_protected: Some(true),
+            ..Submission::default()
+        },
+        protect(""),
+    ] {
+        assert_eq!(
+            rig.reply(submit(ALICE, refused)),
+            Some(Reply::NotAcceptable)
+        );
+        assert_eq!(rig.snapshot(), before, "the room stays locked");
+        assert_eq!(rig.room.config, RoomConfig::default());
+    }
+
+    rig.apply(submit(ALICE, protect("cauldronburn")));
+    let cleared = Submission {
+        secret: RoomSecret::new(""),
+        ..Submission::default()
+    };
+    assert_eq!(
+        rig.reply(submit(ALICE, cleared)),
+        Some(Reply::NotAcceptable)
+    );
+    assert_eq!(rig.room.config.secret.as_str(), "cauldronburn");
+}
+
+#[test]
+fn protection_with_a_stored_password_is_accepted() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    let stored = Submission {
+        secret: RoomSecret::new("cauldronburn"),
+        ..Submission::default()
+    };
+    assert_eq!(rig.reply(submit(ALICE, stored)), Some(Reply::Done));
+    assert!(
+        was_admitted(&rig.apply(join(BOB, "bob"))),
+        "a password alone protects nothing"
+    );
+
+    let protected = Submission {
+        password_protected: Some(true),
+        ..Submission::default()
+    };
+    assert_eq!(rig.reply(submit(ALICE, protected)), Some(Reply::Done));
+    assert_eq!(rig.reply(join(CAROL, "carol")), Some(Reply::NotAuthorized));
+    assert!(was_admitted(&rig.apply(join_giving(
+        CAROL,
+        "carol",
+        "cauldronburn"
+    ))));
+}
+
+#[test]
+fn whois_change_rewrites_the_targets_of_later_events_only() {
+    let sees = |targets: &[Target]| {
+        targets
+            .iter()
+            .map(|target| target.sees_jids)
+            .collect::<Vec<_>>()
+    };
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    let earlier = rig.apply(update(BOB, "bob", AWAY));
+    let Some(Event::Updated { targets: kept, .. }) = &earlier.output.event else {
+        panic!("expected a presence update");
+    };
+
+    let changed = rig.apply(submit(ALICE, whois(Whois::Anyone)));
+    assert_eq!(changed.change, Change::Configured);
+    let Some(Event::Configured { changes, targets }) = &changed.output.event else {
+        panic!("expected a configuration notice");
+    };
+    assert_eq!(
+        *changes,
+        Changes {
+            other: false,
+            whois: Some(Whois::Anyone),
+        }
+    );
+    assert_eq!(sees(targets), [true, true]);
+    assert_eq!(sees(kept), [true, false], "an earlier event keeps its view");
+    rig.apply(join(CAROL, "carol"));
+    assert_eq!(sees(&rig.room.targets), [true, true, true]);
+
+    rig.apply(submit(ALICE, whois(Whois::Moderators)));
+    assert_eq!(sees(&rig.room.targets), [true, false, false]);
+    assert_invariants(&rig.room);
+    let unchanged = rig.apply(submit(ALICE, whois(Whois::Moderators)));
+    assert_eq!(unchanged.change, Change::None);
+    assert!(unchanged.output.event.is_none());
 }
 
 #[test]
@@ -1183,7 +1420,7 @@ fn actor_exits_only_with_no_visits_and_an_empty_mailbox() {
     world.step();
     let outputs = world.outputs();
     assert_eq!(
-        outputs.last().and_then(|output| output.reply),
+        outputs.last().and_then(|output| output.reply.clone()),
         Some(Reply::NotJoined),
         "the command queued behind the last leave is still served"
     );
@@ -1837,12 +2074,18 @@ fn info_is_answered_by_phase_and_requester() {
     );
     assert_eq!(
         rig.reply(info(ALICE, InfoTarget::Room)),
-        Some(Reply::RoomInfo)
+        Some(Reply::RoomInfo {
+            password_protected: false,
+            whois: Whois::Moderators,
+        })
     );
     rig.apply(unlock(ALICE));
     assert_eq!(
         rig.reply(info(BOB, InfoTarget::Room)),
-        Some(Reply::RoomInfo)
+        Some(Reply::RoomInfo {
+            password_protected: false,
+            whois: Whois::Moderators,
+        })
     );
     assert_eq!(
         rig.reply(info(BOB, InfoTarget::RoomItems)),
@@ -2243,7 +2486,8 @@ fn random_command(rng: &mut Lcg) -> CommandKind<A> {
                 OwnerRequest::Submit(Submission::default()),
                 OwnerRequest::Submit(Submission::REFUSED),
                 OwnerRequest::Cancel,
-            ][rng.below(4) as usize],
+            ][rng.below(4) as usize]
+                .clone(),
         ),
         10 => undeliverable(real, rng.below(40)),
         _ => chat(real),
@@ -2328,6 +2572,7 @@ fn join_from(real: &str, nick: &str, remote: bool) -> CommandKind<A> {
         nick: nick.into(),
         presence: "<presence/>".into(),
         remote,
+        password: None,
     }
 }
 
@@ -2467,6 +2712,24 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
     assert_eq!(
         private.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + "bob".len() + reserved
+    );
+
+    let join = Command {
+        kind: join_giving(ALICE, "bob", "cauldronburn"),
+        ..private
+    };
+    assert_eq!(
+        join.queued_bytes(),
+        COMMAND_BYTES + ALICE.len() + "bob".len() + KEPT.len() + "cauldronburn".len()
+    );
+
+    let configure = Command {
+        kind: submit(ALICE, protect("cauldronburn")),
+        ..join
+    };
+    assert_eq!(
+        configure.queued_bytes(),
+        COMMAND_BYTES + ALICE.len() + "cauldronburn".len()
     );
 }
 
@@ -2947,6 +3210,7 @@ fn join_asking(real: &str, nick: &str, history: HistoryRequest) -> CommandKind<A
         presence: KEPT.into(),
         remote: false,
         history,
+        password: None,
     }
 }
 

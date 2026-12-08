@@ -461,6 +461,19 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         self.to_builder_in(arena)?.build()
     }
 
+    /// Copies all content like [`Self::clone_in`], without any binding of the stream namespace.
+    ///
+    /// An element parsed from a stream inherits the stream header's `stream` prefix, which no stanza content can use.
+    /// A copy written outside its stanza would declare that prefix on its root, and a copy kept as its own document
+    /// would carry the declaration into every stanza built from it.
+    pub fn clone_without_stream_in<A: ChunkAllocator>(
+        &self,
+        arena: &mut Arena<A>,
+    ) -> Result<Element, BuildError> {
+        self.to_builder_with_namespaces(arena, &mut NamespaceCopies::without_stream())?
+            .build()
+    }
+
     pub(super) fn rescope_with_namespaces<A: ChunkAllocator>(
         &self,
         from: &'a str,

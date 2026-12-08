@@ -2362,3 +2362,44 @@ fn stanza_error_condition_names_round_trip_and_unknown_names_are_not_conditions(
         assert_eq!(StanzaErrorCondition::from_name(name), None);
     }
 }
+
+#[test]
+fn clone_without_stream_leaves_out_only_bindings_of_the_stream_namespace()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (stanza, arena) = parsed_stanza(
+        "<message xmlns:x='urn:x'><body>hi</body><x:a><x:b/></x:a><c xmlns='urn:c'><d/></c><e xmlns:stream='urn:other'/></message>",
+    )?;
+    let view = stanza.resolve(&arena)?;
+    let mut copies = Arena::try_new(ArenaConfig::default())?;
+    let mut written = Vec::new();
+    for child in view.children()? {
+        let child = child?;
+        let (mut kept, mut copied) = (String::new(), String::new());
+        child
+            .clone_in(&mut copies)?
+            .resolve(&copies)?
+            .write_xml(&mut kept)?;
+        child
+            .clone_without_stream_in(&mut copies)?
+            .resolve(&copies)?
+            .write_xml(&mut copied)?;
+        written.push((kept, copied));
+    }
+    let stream = " xmlns:stream=\"http://etherx.jabber.org/streams\"";
+    let expected = [
+        "<body xmlns:x=\"urn:x\" xmlns=\"jabber:client\">hi</body>",
+        "<x:a xmlns:x=\"urn:x\" xmlns=\"jabber:client\"><x:b/></x:a>",
+        "<c xmlns=\"urn:c\" xmlns:x=\"urn:x\"><d/></c>",
+        "<e xmlns:stream=\"urn:other\" xmlns:x=\"urn:x\" xmlns=\"jabber:client\"/>",
+    ];
+    for ((kept, copied), expected) in written.iter().zip(expected) {
+        assert_eq!(copied, expected);
+        assert_eq!(
+            kept.replace(stream, ""),
+            *expected,
+            "only the stream binding differs"
+        );
+    }
+    assert!(written[0].0.contains(stream), "{}", written[0].0);
+    Ok(())
+}

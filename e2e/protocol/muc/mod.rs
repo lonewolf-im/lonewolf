@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod config;
 mod history;
 mod occupants;
 mod private;
@@ -740,34 +741,6 @@ fn second_user_cannot_enter_a_locked_room() -> TestResult {
 }
 
 #[test]
-fn configuration_request_returns_an_empty_query() -> TestResult {
-    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
-    let mut alice = alice(&suite)?;
-    let mut bob = user(&suite, "bob", "phone")?;
-    create(&mut alice, ALICE, FIRSTWITCH)?;
-
-    alice.send(&format!(
-        "<iq type='get' to='{ROOM}' id='create1'><query xmlns='{MUC_OWNER}'/></iq>"
-    ))?;
-    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='result' id='create1' from='{ROOM}' to='{ALICE}'><query xmlns='{MUC_OWNER}'/></iq>"))?;
-
-    bob.send(&format!(
-        "<iq type='get' to='{ROOM}' id='configures'><query xmlns='{MUC_OWNER}'/></iq>"
-    ))?;
-    expect_refusal(
-        &mut bob,
-        &format!(
-            "<iq xmlns='jabber:client' type='error' id='configures' from='{ROOM}' to='{BOB}'>{}</iq>",
-            stanza_error("cancel", "item-not-found")
-        ),
-    )?;
-
-    depart(&mut alice, FIRSTWITCH, &mut [])?;
-    bob.close()?;
-    alice.close()
-}
-
-#[test]
 fn owner_submission_unlocks_and_others_are_forbidden() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let mut alice = alice(&suite)?;
@@ -854,40 +827,6 @@ fn form_type_only_submission_creates_an_instant_room() -> TestResult {
     ))?;
 
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
-    depart(&mut alice, FIRSTWITCH, &mut [])?;
-    bob.close()?;
-    alice.close()
-}
-
-#[test]
-fn submission_with_fields_is_not_acceptable_and_keeps_the_room_locked() -> TestResult {
-    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
-    let mut alice = alice(&suite)?;
-    let mut bob = user(&suite, "bob", "phone")?;
-    create(&mut alice, ALICE, FIRSTWITCH)?;
-
-    alice.send(&format!(
-        "<iq type='set' to='{ROOM}' id='create2'><query xmlns='{MUC_OWNER}'><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/muc#roomconfig</value></field><field var='muc#roomconfig_roomname'><value>A Dark Cave</value></field></x></query></iq>"
-    ))?;
-    expect_refusal(
-        &mut alice,
-        &format!(
-            "<iq xmlns='jabber:client' type='error' id='create2' from='{ROOM}' to='{ALICE}'>{}</iq>",
-            stanza_error("modify", "not-acceptable")
-        ),
-    )?;
-
-    refused_join(&mut bob, "n13mt3l", THIRDWITCH)?;
-    expect_refusal(
-        &mut bob,
-        &presence_refusal(
-            "n13mt3l",
-            THIRDWITCH,
-            BOB,
-            &stanza_error("cancel", "item-not-found"),
-        ),
-    )?;
-
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()

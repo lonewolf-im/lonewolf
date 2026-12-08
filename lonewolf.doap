@@ -93,6 +93,14 @@
 
     <implements>
       <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0004.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:version>2.13.2</xmpp:version>
+        <xmpp:note xml:lang="en">Data forms are used only to configure multi-user chat rooms. Not in a release yet.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0030.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:version>2.5.0</xmpp:version>
@@ -105,7 +113,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0045.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.35.6</xmpp:version>
-        <xmpp:note xml:lang="en">Users of this server can create instant rooms, join, chat and leave. Rooms are always temporary, open, unmoderated, semi-anonymous, hidden and unsecured, and only moderators see real addresses. Only instant creation works, and a configuration form with fields is refused. Occupants can change their availability and nickname. Moderators can change the subject, and joiners receive it with the time of the change. Occupants can exchange private messages and IQ requests, which carry only occupant addresses. A forwarded request waits at most 30 seconds for its answer, and a room waits for at most 64 answers at a time, 16 per requester. Joiners receive recent messages with the time the room reflected each, within their own limits and up to max_history_messages per room; rooms keep them only in memory. Moderation, member and ban lists, invitations and registration are not supported, and users on external component domains cannot join. Each nickname belongs to one session, and room names and nicknames follow RFC 7622 normalization. Users of other servers can join, chat, exchange private messages and requests, leave and create rooms. Remote occupants who do not leave are removed only when delivery to them fails; error replies from other servers do not remove them, and occupants get no notice when the server stops. An occupant that cannot keep up can miss messages and presence but keeps its place. Federation needs a host certificate that also names the conference domain, so hosts with automatic certificates cannot federate it. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Users of this server can create instant rooms, join, chat and leave. Rooms are always temporary, open, unmoderated, semi-anonymous, hidden and unsecured, and only moderators see real addresses. Owners configure a room with a data form that sets who may change the subject, who may send private messages, the occupant limit and the history limit, and occupants get status 104 when a setting changes. A submission that asks for a members-only, moderated, named, listed, persistent or password-protected room, or for visible real addresses, is refused. Occupants can change their availability and nickname. Moderators, and participants when the owner allows it, can change the subject, and joiners receive it with the time of the change. Occupants can exchange private messages and IQ requests, which carry only occupant addresses. A forwarded request waits at most 30 seconds for its answer, and a room waits for at most 64 answers at a time, 16 per requester. Joiners receive recent messages with the time the room reflected each, within their own limits and up to max_history_messages per room; rooms keep them only in memory. Moderation, member and ban lists, invitations and registration are not supported, and users on external component domains cannot join. Each nickname belongs to one session, and room names and nicknames follow RFC 7622 normalization. Users of other servers can join, chat, exchange private messages and requests, leave, and create and configure rooms. Remote occupants who do not leave are removed only when delivery to them fails; error replies from other servers do not remove them, and occupants get no notice when the server stops. An occupant that cannot keep up can miss messages and presence but keeps its place. Federation needs a host certificate that also names the conference domain, so hosts with automatic certificates cannot federate it. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

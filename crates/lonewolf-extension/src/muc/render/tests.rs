@@ -13,8 +13,8 @@ use super::*;
 use crate::muc::Limits;
 use crate::muc::message::history_copy;
 use crate::muc::room::{
-    Command, CommandKind, Forward, HistoryCopy, HistoryRequest, InfoTarget, OwnerRequest, Room,
-    VisitNumbers, Visitors,
+    AllowPm, Command, CommandKind, Forward, HistoryCopy, HistoryRequest, InfoTarget, MaxUsers,
+    OwnerRequest, Room, Submission, VisitNumbers, Visitors,
 };
 use crate::muc::tests::support::{
     El, RecordingSender, crowded, describe, el, stanza, stanza_scoped,
@@ -199,7 +199,7 @@ impl Rig {
     }
 
     fn unlock(&mut self, real: &str) -> Vec<Out> {
-        self.owner(real, OwnerRequest::SubmitEmpty)
+        self.owner(real, OwnerRequest::Submit(Submission::default()))
     }
 
     fn update(&mut self, real: &str, nick: &str, presence: &str) -> Vec<Out> {
@@ -1190,17 +1190,113 @@ fn resync_with_the_same_presence_tells_nobody() {
     );
 }
 
+fn configuration_form(changesubject: &str, allowpm: &str, maxusers: &str, fetch: &str) -> String {
+    let field = |label: &str, kind: &str, var: &str, value: &str, options: &str| {
+        format!(
+            "<field label=\"{label}\" type=\"{kind}\" var=\"{var}\"><value>{value}</value>{options}</field>"
+        )
+    };
+    let option = |label: &str, value: &str| {
+        format!("<option label=\"{label}\"><value>{value}</value></option>")
+    };
+    let allowpm_options: String = [
+        ("Anyone", "anyone"),
+        ("Anyone with Voice", "participants"),
+        ("Moderators Only", "moderators"),
+        ("Nobody", "none"),
+    ]
+    .iter()
+    .map(|(label, value)| option(label, value))
+    .collect();
+    let maxusers_options = option("10", "10") + &option("None", "none");
+    format!(
+        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}</x></query></iq>",
+        field(
+            "Allow Occupants to Change Subject?",
+            "boolean",
+            "muc#roomconfig_changesubject",
+            changesubject,
+            ""
+        ),
+        field(
+            "Who Can Send Private Messages?",
+            "list-single",
+            "muc#roomconfig_allowpm",
+            allowpm,
+            &allowpm_options
+        ),
+        field(
+            "Maximum Number of Occupants",
+            "list-single",
+            "muc#roomconfig_maxusers",
+            maxusers,
+            &maxusers_options
+        ),
+        field(
+            "Maximum Number of History Messages Returned by Room",
+            "text-single",
+            "muc#maxhistoryfetch",
+            fetch,
+            ""
+        ),
+    )
+}
+
 #[test]
-fn owner_replies_are_results_from_the_room() {
+fn configuration_form_lists_offered_fields_with_current_values() {
     let mut rig = Rig::new();
     rig.join(ALICE, "alice");
     let get = rig.owner(ALICE, OwnerRequest::Get);
-    assert_eq!(
-        get[0].xml,
-        format!(
-            "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"/></iq>"
-        )
+    assert_eq!(get.len(), 1);
+    assert_eq!(get[0].xml, configuration_form("0", "anyone", "none", "20"));
+
+    rig.owner(
+        ALICE,
+        OwnerRequest::Submit(Submission {
+            changesubject: Some(true),
+            allowpm: Some(AllowPm::Moderators),
+            maxusers: Some(MaxUsers::Size(10)),
+            maxhistoryfetch: Some(5),
+            refused: false,
+        }),
     );
+    let get = rig.owner(ALICE, OwnerRequest::Get);
+    assert_eq!(get[0].xml, configuration_form("1", "moderators", "10", "5"));
+}
+
+#[test]
+fn change_notice_follows_the_owners_result_and_a_no_op_sends_only_the_result() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    let changes = Submission {
+        allowpm: Some(AllowPm::Nobody),
+        ..Submission::default()
+    };
+    let changed = rig.owner(ALICE, OwnerRequest::Submit(changes));
+    let notice = |to: &str| {
+        format!(
+            "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" type=\"groupchat\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><status code=\"104\"/></x></message>"
+        )
+    };
+    let xml: Vec<&str> = changed.iter().map(|out| out.xml.as_str()).collect();
+    assert_eq!(
+        xml,
+        [
+            format!(
+                "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"/>"
+            ),
+            notice(ALICE),
+            notice(BOB),
+        ]
+    );
+    assert!(changed.iter().all(|out| out.from == ROOM));
+    assert!(!changed[1].declared, "the notice is a broadcast");
+
+    let unchanged = rig.owner(ALICE, OwnerRequest::Submit(changes));
+    assert_eq!(unchanged.len(), 1);
+    assert!(unchanged[0].xml.ends_with("type=\"result\"/>"));
 }
 
 #[test]

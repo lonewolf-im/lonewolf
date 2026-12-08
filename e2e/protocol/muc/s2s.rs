@@ -10,6 +10,9 @@ use crate::support::federation::workflow::{ACCOUNTS, iq_reply, stanza_error, wor
 use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{Client, PASSWORD, TestResult};
 
+use super::config::{
+    DEFAULTS, Settings, field, form, notice_from, request_form_of, result_from, submit_to,
+};
 use super::occupants::forwarded;
 use super::{
     BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_USER, STANZAS, assert_refusal,
@@ -248,6 +251,112 @@ fn remote_user_joins_chats_and_leaves() -> TestResult {
     ))?;
     bob.expect_xml(&remote(groupchat(remote_owner, BOB, "from-remote-owner")))?;
     alice.expect_xml(&remote(groupchat(remote_owner, ALICE, "from-remote-owner")))?;
+
+    alice.send(&format!(
+        "<presence type='unavailable' to='{local_guest}'/>"
+    ))?;
+    alice.expect_xml(&unavailable(
+        local_guest,
+        ALICE,
+        &item("none", "none", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&remote(unavailable(
+        local_guest,
+        BOB,
+        &item("none", "none", Some(ALICE)),
+        &[],
+    )))?;
+    bob.send(&format!(
+        "<presence type='unavailable' to='{remote_owner}'/>"
+    ))?;
+    bob.expect_xml(&remote(unavailable(
+        remote_owner,
+        BOB,
+        &item("owner", "none", Some(BOB)),
+        &[110],
+    )))?;
+
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_owner_configures_a_temporary_room() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let cauldron = "cauldron@conference.a.test";
+    let remote_owner = "cauldron@conference.a.test/thirdwitch";
+    let local_guest = "cauldron@conference.a.test/firstwitch";
+    let subject_text = "<subject>Fire Burn and Cauldron Bubble!</subject>";
+
+    bob.send(&format!(
+        "<presence to='{remote_owner}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        remote_owner,
+        BOB,
+        &item("owner", "moderator", Some(BOB)),
+        &[110, 201],
+    )))?;
+    bob.expect_xml(&remote(subject(cauldron, BOB)))?;
+    request_form_of(&mut bob, cauldron, "create1")?;
+    bob.expect_xml(&remote(form(cauldron, BOB, "create1", &DEFAULTS)))?;
+    submit_to(
+        &mut bob,
+        cauldron,
+        "create2",
+        &[field("muc#roomconfig_changesubject", &["1"])],
+    )?;
+    bob.expect_xml(&remote(result_from(cauldron, BOB, "create2")))?;
+    bob.expect_xml(&remote(notice_from(cauldron, BOB)))?;
+    request_form_of(&mut bob, cauldron, "configures")?;
+    bob.expect_xml(&remote(form(
+        cauldron,
+        BOB,
+        "configures",
+        &Settings {
+            changesubject: "1",
+            ..DEFAULTS
+        },
+    )))?;
+
+    alice.send(&format!(
+        "<presence to='{local_guest}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        remote_owner,
+        ALICE,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    alice.expect_xml(&presence(
+        local_guest,
+        ALICE,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    alice.expect_xml(&subject(cauldron, ALICE))?;
+    bob.expect_xml(&remote(presence(
+        local_guest,
+        BOB,
+        &item("none", "participant", Some(ALICE)),
+        &[],
+    )))?;
+
+    alice.send(&format!(
+        "<message type='groupchat' to='{cauldron}' id='lh2bs617'>{subject_text}</message>"
+    ))?;
+    let reflected = |to: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='lh2bs617' from='{local_guest}' to='{to}'>{subject_text}</message>"
+        )
+    };
+    alice.expect_xml(&reflected(ALICE))?;
+    bob.expect_xml(&remote(reflected(BOB)))?;
 
     alice.send(&format!(
         "<presence type='unavailable' to='{local_guest}'/>"

@@ -18,15 +18,16 @@ use parking_lot::Mutex as PlMutex;
 
 use super::actor::YIELD_EVERY;
 use super::budget::{COMMAND_BYTES, Charge, QueueBytes};
-use super::config::AllowPm;
+use super::config::{AllowPm, Invalid};
 use super::history::MAX_HISTORY_BYTES;
 use super::registry::{Refusal, Refused, Registry};
 use super::visitors::Visitors;
 use super::{
     Affiliation, Change, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
-    HistoryRequest, InfoTarget, Lapse, NO_VISIT, OWNER_HEADROOM, Occupant, Outcome, Outgoing,
-    Output, OwnerRequest, PendingIqs, Phase, QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, Render,
-    Reply, Request, RequestKind, Role, Room, Source, Subject, Target, VisitNumbers, bare_jid,
+    HistoryRequest, InfoTarget, Lapse, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant, Outcome,
+    Outgoing, Output, OwnerRequest, PendingIqs, Phase, QueueBudgets, RELIABLE_HEADROOM,
+    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room, RoomConfig, Source, Subject,
+    Submission, Target, VisitNumbers, bare_jid,
 };
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
@@ -96,8 +97,26 @@ fn owner(real: &str, request: OwnerRequest) -> CommandKind<A> {
     }
 }
 
+fn submit(real: &str, submission: Submission) -> CommandKind<A> {
+    owner(real, OwnerRequest::Submit(submission))
+}
+
 fn unlock(real: &str) -> CommandKind<A> {
-    owner(real, OwnerRequest::SubmitEmpty)
+    submit(real, Submission::default())
+}
+
+fn capacity(size: usize) -> Submission {
+    Submission {
+        maxusers: Some(MaxUsers::Size(size)),
+        ..Submission::default()
+    }
+}
+
+fn subject_changes() -> Submission {
+    Submission {
+        changesubject: Some(true),
+        ..Submission::default()
+    }
 }
 
 fn info(real: &str, target: InfoTarget) -> CommandKind<A> {
@@ -696,27 +715,317 @@ fn unlock_requires_owner_affiliation() {
 }
 
 #[test]
-fn owner_may_request_the_configuration_without_a_visit() {
+fn owner_configures_without_a_visit() {
     let mut rig = Rig::new();
     rig.open_room();
     rig.apply(join(BOB, "bob"));
     rig.apply(leave(ALICE));
     assert_eq!(
         rig.reply(owner(ALICE, OwnerRequest::Get)),
-        Some(Reply::Configuration)
+        Some(Reply::Configuration {
+            config: RoomConfig::default(),
+            limits: rig.limits,
+        })
     );
+
+    let changed = rig.apply(submit(ALICE, subject_changes()));
+    assert_eq!(changed.output.reply, Some(Reply::Done));
+    assert_eq!(changed.change, Change::Configured);
+    let Some(Event::Configured { targets }) = &changed.output.event else {
+        panic!("expected a configuration notice");
+    };
+    assert_eq!(reals(targets), [BOB]);
+    assert!(rig.room.config.changesubject);
+    assert!(!rig.room.visits.contains_key(ALICE));
 }
 
 #[test]
-fn submit_with_fields_keeps_the_room_locked() {
+fn valid_submission_unlocks_a_reserved_room_with_an_empty_result() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    let unlocked = rig.apply(submit(
+        ALICE,
+        Submission {
+            changesubject: Some(true),
+            allowpm: Some(AllowPm::Moderators),
+            maxusers: Some(MaxUsers::Size(10)),
+            maxhistoryfetch: Some(5),
+            refused: false,
+        },
+    ));
+    assert_eq!(unlocked.output.reply, Some(Reply::Done));
+    assert_eq!(unlocked.change, Change::Unlocked);
+    let Some(Event::Configured { targets }) = &unlocked.output.event else {
+        panic!("an unlocking change notifies like any other");
+    };
+    assert_eq!(reals(targets), [ALICE]);
+    assert_eq!(rig.room.phase, Phase::Open);
+    assert_eq!(
+        rig.room.config,
+        RoomConfig {
+            changesubject: true,
+            maxhistoryfetch: Some(5),
+            allowpm: AllowPm::Moderators,
+            maxusers: NonZeroUsize::new(10),
+        }
+    );
+    assert!(was_admitted(&rig.apply(join(BOB, "bob"))));
+}
+
+#[test]
+fn invalid_submission_changes_nothing_and_keeps_the_room_locked() {
     let mut rig = Rig::new();
     rig.apply(join(ALICE, "alice"));
     let before = rig.snapshot();
-    let refused = rig.apply(owner(ALICE, OwnerRequest::SubmitFields));
+    for submission in [
+        Submission {
+            maxusers: Some(MaxUsers::Size(15)),
+            ..subject_changes()
+        },
+        Submission {
+            refused: true,
+            ..subject_changes()
+        },
+    ] {
+        let refused = rig.apply(submit(ALICE, submission));
+        assert_eq!(refused.output.reply, Some(Reply::NotAcceptable));
+        assert_eq!(refused.change, Change::None);
+        assert!(refused.output.event.is_none());
+        assert_eq!(rig.snapshot(), before);
+        assert_eq!(rig.room.config, RoomConfig::default());
+    }
+    assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::ItemNotFound));
+
+    rig.apply(submit(ALICE, subject_changes()));
+    let refused = rig.apply(submit(
+        ALICE,
+        Submission {
+            changesubject: Some(false),
+            maxhistoryfetch: Some(21),
+            ..Submission::default()
+        },
+    ));
     assert_eq!(refused.output.reply, Some(Reply::NotAcceptable));
-    assert_eq!(refused.change, Change::None);
-    assert_eq!(rig.room.phase, Phase::Locked);
+    assert!(refused.output.event.is_none());
+    assert!(rig.room.config.changesubject);
+}
+
+#[test]
+fn omitted_fields_keep_their_values() {
+    let limits = limits(16, 256);
+    let config = RoomConfig {
+        changesubject: true,
+        maxhistoryfetch: Some(3),
+        allowpm: AllowPm::Moderators,
+        maxusers: NonZeroUsize::new(50),
+    };
+    let cases = [
+        (Submission::default(), config),
+        (
+            Submission {
+                changesubject: Some(false),
+                ..Submission::default()
+            },
+            RoomConfig {
+                changesubject: false,
+                ..config
+            },
+        ),
+        (
+            Submission {
+                allowpm: Some(AllowPm::Nobody),
+                ..Submission::default()
+            },
+            RoomConfig {
+                allowpm: AllowPm::Nobody,
+                ..config
+            },
+        ),
+        (
+            Submission {
+                maxusers: Some(MaxUsers::Ceiling),
+                ..Submission::default()
+            },
+            RoomConfig {
+                maxusers: None,
+                ..config
+            },
+        ),
+        (
+            Submission {
+                maxhistoryfetch: Some(0),
+                ..Submission::default()
+            },
+            RoomConfig {
+                maxhistoryfetch: Some(0),
+                ..config
+            },
+        ),
+    ];
+    for (submission, expected) in cases {
+        let (next, changes) = config.apply(&submission, &limits).unwrap();
+        assert_eq!(next, expected, "{submission:?}");
+        assert_eq!(changes.other, next != config, "{submission:?}");
+    }
+}
+
+#[test]
+fn values_above_operator_limits_are_invalid_not_clamped() {
+    let limits = limits(16, 100);
+    let config = RoomConfig::default();
+    for submission in [
+        capacity(200),
+        capacity(1_000),
+        capacity(0),
+        capacity(99),
+        Submission {
+            maxhistoryfetch: Some(21),
+            ..Submission::default()
+        },
+        Submission {
+            maxhistoryfetch: Some(usize::MAX),
+            ..Submission::default()
+        },
+    ] {
+        assert_eq!(
+            config.apply(&submission, &limits),
+            Err(Invalid),
+            "{submission:?}"
+        );
+    }
+
+    let (at_limits, changes) = config
+        .apply(
+            &Submission {
+                maxhistoryfetch: Some(20),
+                ..capacity(100)
+            },
+            &limits,
+        )
+        .unwrap();
+    assert_eq!(at_limits.maxusers, NonZeroUsize::new(100));
+    assert_eq!(at_limits.maxhistoryfetch, None, "the service limit itself");
+    assert!(changes.other);
+    let fetch = Submission {
+        maxhistoryfetch: Some(20),
+        ..Submission::default()
+    };
+    let (unchanged, changes) = config.apply(&fetch, &limits).unwrap();
+    assert_eq!(unchanged, config);
+    assert!(!changes.other, "the form shows the service limit as 20");
+}
+
+#[test]
+fn configuration_change_removes_nobody() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    let guests: Vec<String> = (0..12)
+        .map(|index| format!("guest{index}@localhost/desk"))
+        .collect();
+    for (index, guest) in guests.iter().enumerate() {
+        assert!(was_admitted(&rig.apply(join(guest, &format!("g{index}")))));
+    }
+    let before = rig.snapshot();
+
+    let changed = rig.apply(submit(ALICE, capacity(10)));
+    assert_eq!(changed.output.reply, Some(Reply::Done));
+    assert!(matches!(
+        changed.output.event,
+        Some(Event::Configured { .. })
+    ));
     assert_eq!(rig.snapshot(), before);
+    assert_eq!(rig.room.visits.len(), 13);
+    assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::RoomFull));
+}
+
+#[test]
+fn owner_set_capacity_refuses_later_joins_with_owner_headroom() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(submit(ALICE, capacity(10)));
+    for index in 1..10 {
+        let guest = format!("guest{index}@localhost/desk");
+        assert!(was_admitted(&rig.apply(join(&guest, &format!("g{index}")))));
+    }
+    assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::RoomFull));
+    for index in 0..OWNER_HEADROOM {
+        let session = format!("alice@localhost/extra{index}");
+        assert!(was_admitted(
+            &rig.apply(join(&session, &format!("a{index}")))
+        ));
+    }
+    assert_eq!(
+        rig.reply(join("alice@localhost/last", "last")),
+        Some(Reply::RoomFull)
+    );
+    assert_eq!(rig.room.visits.len(), 10 + OWNER_HEADROOM);
+
+    let above = RoomConfig {
+        maxusers: NonZeroUsize::new(500),
+        ..RoomConfig::default()
+    };
+    assert_eq!(above.capacity(NonZeroUsize::new(256).unwrap()), 256);
+}
+
+#[test]
+fn non_owner_form_request_and_submission_are_forbidden_or_item_not_found() {
+    let requests = [
+        OwnerRequest::Get,
+        OwnerRequest::Submit(Submission::default()),
+        OwnerRequest::Submit(subject_changes()),
+        OwnerRequest::Submit(Submission::REFUSED),
+        OwnerRequest::Cancel,
+    ];
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    let before = rig.snapshot();
+    for request in requests {
+        assert_eq!(rig.reply(owner(BOB, request)), Some(Reply::ItemNotFound));
+        assert_eq!(rig.snapshot(), before);
+    }
+
+    rig.apply(unlock(ALICE));
+    rig.apply(join(BOB, "bob"));
+    let before = rig.snapshot();
+    for real in [BOB, CAROL] {
+        for request in requests {
+            let outcome = rig.apply(owner(real, request));
+            assert_eq!(outcome.output.reply, Some(Reply::Forbidden));
+            assert!(outcome.output.event.is_none());
+            assert_eq!(rig.snapshot(), before);
+            assert_eq!(rig.room.config, RoomConfig::default());
+        }
+    }
+}
+
+#[test]
+fn lowering_maxhistoryfetch_drops_the_oldest_kept_messages() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    for xml in ["<one/>", "<two/>", "<three/>"] {
+        rig.apply(kept(ALICE, xml));
+    }
+    rig.apply(submit(
+        ALICE,
+        Submission {
+            maxhistoryfetch: Some(1),
+            ..Submission::default()
+        },
+    ));
+    assert_eq!(kept_in(&rig.room), ["<three/>"]);
+
+    rig.apply(submit(
+        ALICE,
+        Submission {
+            maxhistoryfetch: Some(20),
+            ..Submission::default()
+        },
+    ));
+    assert_eq!(
+        kept_in(&rig.room),
+        ["<three/>"],
+        "raising it again brings nothing back"
+    );
 }
 
 #[test]
@@ -1482,12 +1791,9 @@ fn absent_phase_answers_like_a_missing_entry() {
             (presence(ALICE, "alice"), Some(Reply::NotJoined)),
             (leave(ALICE), None),
             (owner(ALICE, OwnerRequest::Get), Some(Reply::ItemNotFound)),
+            (unlock(ALICE), Some(Reply::ItemNotFound)),
             (
-                owner(ALICE, OwnerRequest::SubmitEmpty),
-                Some(Reply::ItemNotFound),
-            ),
-            (
-                owner(ALICE, OwnerRequest::SubmitFields),
+                submit(ALICE, Submission::REFUSED),
                 Some(Reply::ItemNotFound),
             ),
             (
@@ -1934,8 +2240,8 @@ fn random_command(rng: &mut Lcg) -> CommandKind<A> {
             real,
             [
                 OwnerRequest::Get,
-                OwnerRequest::SubmitEmpty,
-                OwnerRequest::SubmitFields,
+                OwnerRequest::Submit(Submission::default()),
+                OwnerRequest::Submit(Submission::REFUSED),
                 OwnerRequest::Cancel,
             ][rng.below(4) as usize],
         ),
@@ -2006,7 +2312,7 @@ fn only_the_last_leave_from_a_locked_room_flags_destruction() {
     assert!(destroyed(&rig.apply(leave(ALICE))));
 
     rig.apply(join(ALICE, "alice"));
-    rig.apply(owner(ALICE, OwnerRequest::SubmitEmpty));
+    rig.apply(unlock(ALICE));
     assert!(!destroyed(&rig.apply(leave(ALICE))));
 }
 

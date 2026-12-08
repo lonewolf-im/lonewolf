@@ -11,7 +11,9 @@ mod tests;
 mod visitors;
 
 pub(super) use budget::{Charge, Payload, QueueBudgets};
-use config::RoomConfig;
+pub(super) use config::{
+    AllowPm, MAXUSERS_SIZES, MaxUsers, Pinned, RoomConfig, Submission, offered_sizes,
+};
 use history::History;
 pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest, MAX_HISTORY_BYTES};
 use pending::PENDING_IQ_TIMEOUT;
@@ -225,8 +227,7 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum OwnerRequest {
     Get,
-    SubmitEmpty,
-    SubmitFields,
+    Submit(Submission),
     Cancel,
 }
 
@@ -349,14 +350,17 @@ pub(super) enum Reply {
     NotOccupant,
     Forbidden,
     BadRequest,
-    /// The room is at `max_occupants_per_room`.
+    /// The room is at its capacity.
     RoomFull,
     /// A place limit refused the join, or the room holds as many forwarded requests as it may.
     ResourceConstraint,
     /// An empty IQ result.
     Done,
-    /// An IQ result with an empty configuration query.
-    Configuration,
+    /// An IQ result with the configuration form, which shows `config` as the current values.
+    Configuration {
+        config: RoomConfig,
+        limits: Limits,
+    },
     /// A `disco#info` result for the room.
     RoomInfo,
     /// An empty `disco#items` result for the room.
@@ -373,6 +377,7 @@ pub(super) enum Change {
     Left,
     Removed,
     Unlocked,
+    Configured,
     Cancelled,
     Subject,
 }
@@ -433,6 +438,8 @@ pub(super) enum Event<A: ChunkAllocator> {
         destroyed: bool,
         targets: Targets,
     },
+    /// After the reply, to every visit in `targets`: the status-only notice that the configuration changed.
+    Configured { targets: Targets },
     /// To every visit in `targets`, from its own row in `members`.
     Cancelled {
         members: Arc<Vec<Member>>,
@@ -702,7 +709,8 @@ impl Room {
             return ctx.answer(Reply::Conflict);
         }
         let headroom = if owner { OWNER_HEADROOM } else { 0 };
-        if self.visits.len() >= ctx.limits.max_occupants_per_room.get() + headroom {
+        let capacity = self.config.capacity(ctx.limits.max_occupants_per_room);
+        if self.visits.len() >= capacity + headroom {
             return ctx.answer(Reply::RoomFull);
         }
         self.admit(ctx, real, nick, presence, remote, history)
@@ -1036,20 +1044,47 @@ impl Room {
             });
         }
         match request {
-            OwnerRequest::Get => ctx.answer(Reply::Configuration),
-            OwnerRequest::SubmitFields => ctx.answer(Reply::NotAcceptable),
-            OwnerRequest::SubmitEmpty => {
-                let unlocked = self.phase == Phase::Locked;
-                self.phase = Phase::Open;
-                let change = if unlocked {
-                    Change::Unlocked
-                } else {
-                    Change::None
-                };
-                ctx.changed(change, Reply::Done)
+            OwnerRequest::Get => {
+                let limits = *ctx.limits;
+                ctx.answer(Reply::Configuration {
+                    config: self.config,
+                    limits,
+                })
             }
+            OwnerRequest::Submit(submission) => self.configure(ctx, &submission),
             OwnerRequest::Cancel if self.phase == Phase::Locked => self.cancel(ctx),
             OwnerRequest::Cancel => ctx.answer(Reply::Done),
+        }
+    }
+
+    /// Applies a submission as a whole and opens a locked room. Removes nobody, because a lower capacity applies only
+    /// to later joins.
+    fn configure<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        submission: &Submission,
+    ) -> Outcome<A> {
+        let Ok((config, changes)) = self.config.apply(submission, ctx.limits) else {
+            return ctx.answer(Reply::NotAcceptable);
+        };
+        let unlocked = self.phase == Phase::Locked;
+        self.phase = Phase::Open;
+        self.config = config;
+        self.history
+            .trim(config.max_history(ctx.limits.max_history_messages));
+        let change = if unlocked {
+            Change::Unlocked
+        } else if changes.other {
+            Change::Configured
+        } else {
+            Change::None
+        };
+        let event = changes.other.then(|| Event::Configured {
+            targets: Arc::clone(&self.targets),
+        });
+        Outcome {
+            change,
+            ..Ctx::outcome(Some(Reply::Done), event)
         }
     }
 

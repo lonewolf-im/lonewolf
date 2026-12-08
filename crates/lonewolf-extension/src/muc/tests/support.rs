@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_executor::block_on;
 use lonewolf_storage::RedbStorage;
@@ -54,20 +54,39 @@ pub(crate) fn describe(stanza: &RoutedStanza<G>) -> (String, String, String) {
 }
 
 /// Records each stanza in send order and returns the outcome scripted for its recipient, `Delivered` by default.
-/// Its wall clock stands at the Unix epoch until a test sets it.
-#[derive(Default)]
+/// Its wall clock stands at the Unix epoch until a test sets it, and its monotonic clock moves only when a test advances it.
 pub(crate) struct RecordingSender {
     sent: PlMutex<Vec<(RoutedStanza<G>, Sent)>>,
     outcomes: PlMutex<HashMap<String, Sent>>,
     hold: PlMutex<Option<String>>,
     holding: AtomicBool,
     wall_seconds: AtomicU64,
+    origin: Instant,
+    elapsed: PlMutex<Duration>,
+}
+
+impl Default for RecordingSender {
+    fn default() -> Self {
+        Self {
+            sent: PlMutex::default(),
+            outcomes: PlMutex::default(),
+            hold: PlMutex::default(),
+            holding: AtomicBool::default(),
+            wall_seconds: AtomicU64::default(),
+            origin: Instant::now(),
+            elapsed: PlMutex::default(),
+        }
+    }
 }
 
 impl RecordingSender {
     pub(crate) fn set_wall(&self, since_epoch: Duration) {
         self.wall_seconds
             .store(since_epoch.as_secs(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn advance(&self, by: Duration) {
+        *self.elapsed.lock() += by;
     }
 
     pub(crate) fn script(&self, to: &str, sent: Sent) {
@@ -138,6 +157,21 @@ impl ServiceSender<G> for RecordingSender {
 
     fn wall_now(&self) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(self.wall_seconds.load(Ordering::Relaxed))
+    }
+
+    fn now(&self) -> Instant {
+        self.origin + *self.elapsed.lock()
+    }
+
+    /// Resolves on the first poll after a test advanced the clock to `deadline`.
+    fn sleep_until(&self, deadline: Instant) -> ExtensionFuture<'_, ()> {
+        Box::pin(poll_fn(move |_| {
+            if self.now() >= deadline {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }))
     }
 }
 

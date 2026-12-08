@@ -3,7 +3,7 @@
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use lonewolf_storage::Storage;
 use lonewolf_util::arena::{Arena, ChunkAllocator};
@@ -51,6 +51,12 @@ pub trait ServiceSender<A: ChunkAllocator>: Send + Sync {
 
     /// The current wall-clock time, for what a service stamps. A service reads it here so that tests control it.
     fn wall_now(&self) -> SystemTime;
+
+    /// The current monotonic time, for what a service times. A service reads it here so that tests control it.
+    fn now(&self) -> Instant;
+
+    /// Resolves once [`Self::now`] reaches `deadline`.
+    fn sleep_until(&self, deadline: Instant) -> ExtensionFuture<'_, ()>;
 }
 
 pub trait ServiceOutbound<A: ChunkAllocator>: HostLookup {

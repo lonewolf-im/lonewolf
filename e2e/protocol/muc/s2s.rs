@@ -10,6 +10,7 @@ use crate::support::federation::workflow::{ACCOUNTS, iq_reply, stanza_error, wor
 use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{Client, PASSWORD, TestResult};
 
+use super::occupants::forwarded;
 use super::{
     BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_USER, STANZAS, assert_refusal,
     assert_service_info, expect_delayed, groupchat, item, presence, renamed_item, statuses,
@@ -951,6 +952,148 @@ fn remote_occupant_exchanges_private_messages_without_real_jids() -> TestResult 
         &[],
     ))?;
 
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+/// Opens `room@conference.a.test` with local `alice` as firstwitch and remote `bob` as thirdwitch.
+fn room_with_remote_bob(pair: &FederatedPair) -> TestResult<(Client, Client)> {
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='create1'>{INSTANT}</iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='create1' from='{room}' to='{ALICE}'/>"
+    ))?;
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    Ok((alice, bob))
+}
+
+fn remote_bob_leaves(alice: &mut Client, bob: &mut Client) -> TestResult {
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    bob.send(&format!("<presence type='unavailable' to='{thirdwitch}'/>"))?;
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &item("none", "none", None),
+        &[110],
+    )))?;
+    alice.expect_xml(&unavailable(
+        thirdwitch,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))
+}
+
+#[test]
+fn remote_occupant_iq_round_trip_hides_real_jids() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let query = "<query xmlns='jabber:iq:version'/>";
+    let version = "<query xmlns='jabber:iq:version'><name>Lonewolf</name></query>";
+
+    bob.send(&format!(
+        "<iq type='get' to='{firstwitch}' id='from-remote'>{query}</iq>"
+    ))?;
+    let id = forwarded(&mut alice, |id| {
+        remote(format!(
+            "<iq xmlns='{CLIENT}' type='get' id='{id}' from='{thirdwitch}' to='{ALICE}'>{query}</iq>"
+        ))
+    })?;
+    alice.send(&format!(
+        "<iq type='result' to='{thirdwitch}' id='{id}'>{version}</iq>"
+    ))?;
+    bob.expect_xml(&remote(format!(
+        "<iq xmlns='{CLIENT}' type='result' id='from-remote' from='{firstwitch}' to='{BOB}'>{version}</iq>"
+    )))?;
+
+    // Bob's server delivers a request to his full JID only from an address he sent presence to, and joining sent it
+    // only to his own occupant JID, so it refuses the forwarded request and the room relays the refusal (#1026).
+    alice.send(&format!(
+        "<iq type='get' to='{thirdwitch}' id='from-local'>{query}</iq>"
+    ))?;
+    let refusal = alice.receive()?;
+    assert_refusal(
+        refusal,
+        &remote(format!(
+            "<iq xmlns='{CLIENT}' type='error' id='from-local' from='{thirdwitch}' to='{ALICE}'><error type='cancel'><service-unavailable xmlns='{STANZAS}'/></error></iq>"
+        )),
+    )?;
+
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_target_vcard_request_reaches_its_server() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    bob.send(
+        "<iq type='set' id='publish'><vCard xmlns='vcard-temp'><FN>Third Witch</FN></vCard></iq>",
+    )?;
+    bob.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='publish' to='{BOB}'/>"
+    ))?;
+
+    alice.send(&format!(
+        "<iq type='get' to='{thirdwitch}' id='card1'><vCard xmlns='vcard-temp'/></iq>"
+    ))?;
+    let reply = alice.receive()?;
+    reply.assert_name(CLIENT, "iq");
+    assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
+    assert_eq!(reply.attribute("id"), Some("card1"), "{reply:?}");
+    assert_eq!(reply.attribute("from"), Some(thirdwitch), "{reply:?}");
+    assert_eq!(reply.attribute("to"), Some(ALICE), "{reply:?}");
+    let name = reply
+        .child("vcard-temp", "vCard")?
+        .child("vcard-temp", "FN")?;
+    assert_eq!(name.text, "Third Witch");
+
+    remote_bob_leaves(&mut alice, &mut bob)?;
     alice.close()?;
     bob.close()?;
     pair.stop()?;

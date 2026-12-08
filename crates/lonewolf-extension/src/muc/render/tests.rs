@@ -13,7 +13,7 @@ use super::*;
 use crate::muc::Limits;
 use crate::muc::message::history_copy;
 use crate::muc::room::{
-    Command, CommandKind, HistoryCopy, HistoryRequest, InfoTarget, OwnerRequest, Room,
+    Command, CommandKind, Forward, HistoryCopy, HistoryRequest, InfoTarget, OwnerRequest, Room,
     VisitNumbers, Visitors,
 };
 use crate::muc::tests::support::{
@@ -85,6 +85,7 @@ impl Rig {
             room: Room::new(
                 Arc::new(VisitNumbers::default()),
                 Arc::new(Visitors::new(usize::MAX, usize::MAX)),
+                Arc::default(),
             ),
             sender: Arc::clone(&clock) as Arc<dyn ServiceSender<G>>,
             clock,
@@ -108,9 +109,8 @@ impl Rig {
             kind,
             charge: None,
         };
-        let outcome = self
-            .room
-            .apply(command, &self.limits, self.sender.wall_now());
+        let (wall, now) = (self.sender.wall_now(), self.sender.now());
+        let outcome = self.room.apply(command, &self.limits, wall, now);
         let mut sources = Vec::new();
         Renderer.sources(&self.jid, &self.sender, outcome.output, &mut sources);
         sources
@@ -658,14 +658,26 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
     assert_eq!(conflict[0].visit, NO_VISIT);
     assert!(conflict[0].declared, "a reply has one recipient");
 
+    let iq = stanza(
+        StanzaType::Iq(IqType::Get),
+        ALICE,
+        &occupant("ghost"),
+        Some("id1"),
+        &[el("query", "jabber:iq:version")],
+    );
     let occupant_iq = rig.run(
-        Some(request(ALICE, Some("alice"), RequestKind::Iq)),
-        CommandKind::Info {
+        Some(request(ALICE, Some("ghost"), RequestKind::Iq)),
+        CommandKind::Forward {
             real: ALICE.into(),
-            target: InfoTarget::Occupant,
+            forward: Forward {
+                nick: "ghost".into(),
+                id: ForwardId::new(1),
+                bare: false,
+                request: iq,
+            },
         },
     );
-    assert_eq!(occupant_iq[0].from, occupant("alice"));
+    assert_eq!(occupant_iq[0].from, occupant("ghost"));
     assert_eq!(occupant_iq[0].to, ALICE);
     assert!(
         occupant_iq[0].xml.starts_with("<iq ")
@@ -837,6 +849,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
                 request: None,
                 visit: None,
                 event: Some(event),
+                lapsed: None,
             },
             &mut sources,
         );

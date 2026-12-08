@@ -4,6 +4,7 @@ mod address;
 mod budget;
 mod handler;
 mod history;
+mod iq;
 mod message;
 mod options;
 mod private;

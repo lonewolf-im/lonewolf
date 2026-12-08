@@ -5,20 +5,22 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::{Jid, JidError};
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{
     BuildError, Element, ElementRef, IqType, MessageType, NodeRef, PresenceType, RoutedStanza,
-    Stanza, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaType, XML_NAMESPACE,
+    Stanza, StanzaBuilder, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaRef,
+    StanzaType, XML_NAMESPACE,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, Skip, room_claims};
 use super::room::{
-    Affiliation, Event, HistoryEntry, Member, NO_VISIT, Occupant, Outgoing, Output, Payload,
-    Render, Reply, Request, RequestKind, Role, Source, Subject, Target, Targets,
+    Affiliation, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry, Lapse, Lapsed, Member, NO_VISIT,
+    Occupant, Outgoing, Output, Payload, PendingIq, Render, Reply, Request, RequestKind, Role,
+    Source, Subject, Target, Targets, bare_jid,
 };
 use super::{NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, presence, retained};
 use crate::delivery::DeliveryError;
@@ -380,6 +382,23 @@ pub(super) fn history_chars<A: ChunkAllocator>(
     Ok(chars.0)
 }
 
+/// A copy of `stanza` in the client namespace without the top-level children at `claims`.
+fn client_copy<'b, A: ChunkAllocator>(
+    stanza: &RoutedStanza<A>,
+    claims: &[usize],
+    arena: &'b mut Arena<A>,
+) -> Result<StanzaBuilder<'b, A>, DeliveryError> {
+    let view = stanza.resolve()?;
+    let mut skip = Skip::new(claims);
+    Ok(if view.namespace() == CLIENT {
+        view.to_builder_in_filtered(arena, |_| Ok(skip.keeps_next()))?
+    } else {
+        view.rescope_in(CLIENT, arena)?
+            .derive_in(arena)?
+            .retain_children(|_| Ok(skip.keeps_next()))?
+    })
+}
+
 fn reflect<A: ChunkAllocator>(
     message: &RoutedStanza<A>,
     claims: &[usize],
@@ -388,20 +407,48 @@ fn reflect<A: ChunkAllocator>(
     marker: Option<Element>,
     arena: &mut Arena<A>,
 ) -> Result<Stanza, DeliveryError> {
-    let view = message.resolve()?;
-    let mut skip = Skip::new(claims);
-    let builder = if view.namespace() == CLIENT {
-        view.to_builder_in_filtered(arena, |_| Ok(skip.keeps_next()))?
-    } else {
-        view.rescope_in(CLIENT, arena)?
-            .derive_in(arena)?
-            .retain_children(|_| Ok(skip.keeps_next()))?
-    };
-    let mut builder = builder.from(Some(from))?.to(Some(to))?;
+    let mut builder = client_copy(message, claims, arena)?
+        .from(Some(from))?
+        .to(Some(to))?;
     if let Some(marker) = marker {
         builder = builder.child(marker)?;
     }
     Ok(builder.build()?)
+}
+
+/// The answer to a forwarded request as its requester gets it: from the target's occupant JID, with the requester's
+/// `id`, and without the `by` of an error, which can name the target.
+pub(super) fn relayed_answer<A: ChunkAllocator, R: ArenaRead>(
+    answer: &StanzaRef<'_, R>,
+    room: &str,
+    service: &str,
+    entry: &PendingIq,
+    arena: &mut Arena<A>,
+) -> Result<Stanza, DeliveryError> {
+    let from = Jid::from_trusted_parts_in(Some(room), service, Some(&*entry.target_nick), arena)?;
+    let to = trusted(&entry.requester, arena)?;
+    let copy = answer.rescope_in(CLIENT, arena)?;
+    let error = copy.resolve(arena)?.child("error", CLIENT.as_str())?;
+    let error = match error.map(|error| error.handle()) {
+        Some(error) => Some(
+            error
+                .derive_in(arena)?
+                .remove_attribute("by", "")?
+                .build()?,
+        ),
+        None => None,
+    };
+    let mut builder = copy.derive_in(arena)?;
+    if let Some(error) = error {
+        builder = builder
+            .remove_children("error", CLIENT.as_str())?
+            .child(error)?;
+    }
+    Ok(builder
+        .id(entry.original_id.as_deref())?
+        .from(Some(from))?
+        .to(Some(to))?
+        .build()?)
 }
 
 /// The stanza a refusal sends. `class` overrides the condition's usual error type.
@@ -469,7 +516,6 @@ fn refusal_of(reply: Reply) -> Option<(StanzaErrorCondition, Option<StanzaErrorC
             Some(StanzaErrorClass::Wait),
         ),
         Reply::ResourceConstraint => (StanzaErrorCondition::ResourceConstraint, None),
-        Reply::Unsupported => (StanzaErrorCondition::ServiceUnavailable, None),
         Reply::NotJoined
         | Reply::Done
         | Reply::Configuration
@@ -618,6 +664,86 @@ impl<A: ChunkAllocator> Source<A> for Private<A> {
 
     fn single_recipient(&self) -> bool {
         true
+    }
+}
+
+/// One forwarded request, from the requester's occupant JID with the room's own `id`.
+struct Forwarded<A: ChunkAllocator> {
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
+    from_nick: Arc<str>,
+    to: Target,
+    bare: bool,
+    id: ForwardId,
+    request: Payload<A>,
+    done: bool,
+}
+
+impl<A: ChunkAllocator> Forwarded<A> {
+    fn emit(&self) -> Result<Outgoing<A>, DeliveryError> {
+        let mut arena = self.sender.arena()?;
+        let from = self.env.occupant(&self.from_nick, &mut arena)?;
+        let real = &*self.to.real;
+        let to = trusted(if self.bare { bare_jid(real) } else { real }, &mut arena)?;
+        let mut written = [0; FORWARD_ID_CHARS];
+        let id = self.id.write(&mut written).map_err(|_| DeliveryError)?;
+        let stanza = client_copy(&self.request.message, &[], &mut arena)?
+            .id(Some(id))?
+            .from(Some(from))?
+            .to(Some(to))?
+            .build()?;
+        Ok(Env::outgoing(stanza, arena, &self.to.real, self.to.visit))
+    }
+}
+
+impl<A: ChunkAllocator> Source<A> for Forwarded<A> {
+    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        if std::mem::replace(&mut self.done, true) {
+            return None;
+        }
+        Some(self.emit())
+    }
+
+    fn single_recipient(&self) -> bool {
+        true
+    }
+}
+
+/// One error per lapsed request, from the target's occupant JID with the requester's `id`.
+struct Lapses<A: ChunkAllocator> {
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
+    condition: StanzaErrorCondition,
+    entries: std::vec::IntoIter<PendingIq>,
+}
+
+impl<A: ChunkAllocator> Lapses<A> {
+    fn emit(&self, entry: &PendingIq) -> Result<Outgoing<A>, DeliveryError> {
+        let mut arena = self.sender.arena()?;
+        let addressed = self.env.occupant(&entry.target_nick, &mut arena)?;
+        let to = trusted(&entry.requester, &mut arena)?;
+        let refusal = Refusal {
+            kind: RequestKind::Iq,
+            id: entry.original_id.as_deref(),
+            condition: self.condition,
+            class: None,
+        };
+        let stanza = error_stanza(&refusal, addressed, to, &mut arena)?;
+        Ok(Env::outgoing(
+            stanza,
+            arena,
+            &entry.requester,
+            entry.requester_visit,
+        ))
+    }
+}
+
+impl<A: ChunkAllocator> Source<A> for Lapses<A> {
+    fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        let entry = self
+            .entries
+            .find(|entry| !gone.contains(&entry.requester_visit))?;
+        Some(self.emit(&entry))
     }
 }
 
@@ -986,6 +1112,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             request,
             visit,
             event,
+            lapsed,
         } = output;
         let welcome = |joiner, created, members, history, subject| -> Box<dyn Source<A>> {
             Box::new(Welcome {
@@ -1096,6 +1223,25 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 }));
                 None
             }
+            Some(Event::Forward {
+                from_nick,
+                to,
+                bare,
+                id,
+                request,
+            }) => {
+                into.push(Box::new(Forwarded {
+                    env: env.clone(),
+                    sender: Arc::clone(sender),
+                    from_nick,
+                    to,
+                    bare,
+                    id,
+                    request,
+                    done: false,
+                }));
+                None
+            }
         };
         if let Some((cast, targets, leaver_pending)) = cast
             && (!targets.is_empty() || leaver_pending)
@@ -1114,6 +1260,18 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             }));
         }
         into.extend(renamed_welcome);
+        if let Some(Lapsed { cause, entries }) = lapsed {
+            let condition = match cause {
+                Lapse::Expired => StanzaErrorCondition::RemoteServerTimeout,
+                Lapse::Withdrawn => StanzaErrorCondition::ItemNotFound,
+            };
+            into.push(Box::new(Lapses {
+                env: env.clone(),
+                sender: Arc::clone(sender),
+                condition,
+                entries: entries.into_iter(),
+            }));
+        }
         if let (Some(reply), Some(request)) = (reply, request) {
             into.push(Box::new(ReplySource {
                 env,

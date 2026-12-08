@@ -11,7 +11,7 @@ use lonewolf_xmpp::stanza::{
 
 use super::support::{El, G, describe, el, stanza};
 use crate::muc::message::{CopyRefusal, copy_cap, groupchat_copy};
-use crate::muc::{MessageRefusal, StanzaErrorCondition};
+use crate::muc::{RoomRefusal, StanzaErrorCondition};
 
 const CLIENT: &str = "jabber:client";
 
@@ -167,16 +167,16 @@ fn copy_failures_map_to_their_stanza_errors() {
         CopyRefusal::Internal
     );
     for (refusal, expected) in [
-        (CopyRefusal::TooLarge, MessageRefusal::TooLarge),
+        (CopyRefusal::TooLarge, RoomRefusal::TooLarge),
         (
             CopyRefusal::Unavailable,
-            MessageRefusal::Condition(StanzaErrorCondition::ResourceConstraint),
+            RoomRefusal::Condition(StanzaErrorCondition::ResourceConstraint),
         ),
         (
             CopyRefusal::Internal,
-            MessageRefusal::Condition(StanzaErrorCondition::InternalServerError),
+            RoomRefusal::Condition(StanzaErrorCondition::InternalServerError),
         ),
     ] {
-        assert_eq!(MessageRefusal::from(refusal), expected);
+        assert_eq!(RoomRefusal::from(refusal), expected);
     }
 }

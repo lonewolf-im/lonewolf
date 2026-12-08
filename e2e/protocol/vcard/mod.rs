@@ -5,7 +5,7 @@ mod s2s;
 use std::fs;
 use std::net::Shutdown;
 
-use crate::support::xml::Element;
+use crate::support::xml::{Element, STREAM_NAMESPACE};
 use crate::support::{C2sSuite, Client, OPEN, PASSWORD, TestResult, barrier, declarations};
 
 #[path = "../../support/vcard.rs"]
@@ -464,7 +464,7 @@ fn vcard_restart_retains_database_tls_accounts_and_reads_above_reduced_write_quo
 }
 
 #[test]
-fn vcard_semantics_namespace_qnames_and_xml_normalization_survive_repeated_storage() -> TestResult {
+fn vcard_semantics_namespaces_and_xml_normalization_survive_repeated_storage() -> TestResult {
     let suite = C2sSuite::start()?;
     suite.create_account("alice", PASSWORD)?;
     let mut alice = Client::secure(&suite)?;
@@ -495,14 +495,10 @@ fn vcard_semantics_namespace_qnames_and_xml_normalization_survive_repeated_stora
     assert_eq!(notes[0].children[0].text, "bold");
     assert_eq!(notes[1].text, "literal\nnext\nlast\rref");
     let foreign = card.child("urn:foreign", "data")?;
-    assert_eq!(
-        foreign.resolve_qname(foreign.attribute("q").ok_or("missing q")?)?,
-        ("http://etherx.jabber.org/streams", "Type")
-    );
-    assert_eq!(
-        foreign.resolve_qname(foreign.attribute("i").ok_or("missing i")?)?,
-        ("urn:iq-qname", "Type")
-    );
+    assert_eq!(foreign.attribute("q"), Some("s:Type"));
+    assert_eq!(foreign.attribute("i"), Some("i:Type"));
+    assert!(!card.declares_namespace(STREAM_NAMESPACE), "{card:?}");
+    assert!(!card.declares_namespace("urn:iq-qname"), "{card:?}");
     assert_eq!(foreign.attribute("literal"), Some("a  b c"));
     assert_eq!(foreign.attribute("referenced"), Some("a\t\nb\rc"));
     foreign.child("", "reset")?;
@@ -724,12 +720,13 @@ fn vcard_exact_encoded_quota_counts_context_namespaces_unicode_escaping_and_attr
     )?;
     suite.create_account("alice", PASSWORD)?;
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
-    let base = "<vCard xmlns='vcard-temp' xmlns:stream='http://etherx.jabber.org/streams' xmlns:q='urn:quota' xml:lang='es' xml:space='preserve' q:a='&amp;&quot;'><FN>é&amp;</FN></vCard>";
+    let base = "<vCard xmlns='vcard-temp' xmlns:q='urn:quota' xml:lang='es' xml:space='preserve' q:a='&amp;&quot;'><FN>é&amp;</FN></vCard>";
     let padding = 256 - base.len();
     let exact = base.replace("é&amp;", &format!("é&amp;{}", "x".repeat(padding)));
     assert_eq!(exact.len(), 256);
     publish(&mut alice, "desk", &exact)?;
     let before = own_card(&mut alice, "desk")?;
+    assert!(!before.declares_namespace(STREAM_NAMESPACE), "{before:?}");
     alice.send(&format!(
         "<iq type='set' id='over' xml:lang='es'>{}</iq>",
         exact.replace("</FN>", "x</FN>")
@@ -1431,7 +1428,7 @@ fn vcard_detached_root_attribute_growth_rejects_before_replacement() -> TestResu
         .map(|n| format!(" a{n}='{MARKER}'"))
         .collect::<String>();
     alice.send(&format!(
-        "<iq type='set' id='attribute-limit'{}><vCard xmlns='vcard-temp'{attributes}/></iq>",
+        "<iq type='set' id='attribute-limit'><vCard xmlns='vcard-temp'{}{attributes}/></iq>",
         declarations(50)
     ))?;
     omitted_error(&mut alice, "attribute-limit", "resource-constraint", "wait")?;
@@ -1457,7 +1454,7 @@ fn vcard_structural_rejection_has_english_text_without_profile_or_quota_claim() 
         .map(|index| format!(" a{index}='{MARKER}'"))
         .collect::<String>();
     alice.send(&format!(
-        "<iq type='set' id='structure' xml:lang='es'{}><vCard xmlns='vcard-temp'{attributes}/></iq>",
+        "<iq type='set' id='structure' xml:lang='es'><vCard xmlns='vcard-temp'{}{attributes}/></iq>",
         declarations(50)
     ))?;
     let reply = omitted_error(&mut alice, "structure", "resource-constraint", "wait")?;

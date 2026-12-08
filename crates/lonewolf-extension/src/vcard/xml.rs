@@ -102,7 +102,8 @@ pub(super) async fn decode<A: ChunkAllocator>(
         .resolve(parsed.arena())
         .map_err(|_| corrupt())?;
     validate(&root).map_err(|_| corrupt())?;
-    root.clone_in(response).map_err(build_error)
+    // A document stored before encoding left out the stream namespace still declares it.
+    root.clone_without_stream_in(response).map_err(build_error)
 }
 
 pub(super) fn byte_quota(max: usize) -> HandlerError {

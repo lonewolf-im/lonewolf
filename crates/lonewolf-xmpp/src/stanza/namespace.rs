@@ -66,6 +66,7 @@ pub(super) struct NamespaceCopies<'s> {
     strings: SmallVec<[(StringKey, Handle<str>); 4]>,
     interned: Option<HashMap<StringKey, Handle<str>>>,
     without_stream: bool,
+    boundary: Option<*const Binding>,
     source: PhantomData<&'s ()>,
 }
 
@@ -76,6 +77,18 @@ impl<'s> NamespaceCopies<'s> {
             without_stream: true,
             ..Self::default()
         }
+    }
+
+    /// Copies that leave out every binding of the stream namespace and every binding of `inherited`.
+    pub(super) fn detached(
+        inherited: NamespaceContext,
+        source: &impl ArenaRead,
+    ) -> Result<Self, HandleError> {
+        Ok(Self {
+            without_stream: true,
+            boundary: inherited.head(source)?,
+            ..Self::default()
+        })
     }
 
     /// Copies each distinct source string once, identified by its address in the source arena.
@@ -209,6 +222,46 @@ impl NamespaceContext {
         Ok(self
             .binding(prefix, arena)?
             .map(|binding| binding.namespace))
+    }
+
+    fn head(self, arena: &impl ArenaRead) -> Result<Option<*const Binding>, HandleError> {
+        self.0
+            .map(|handle| arena.get(handle).map(std::ptr::from_ref))
+            .transpose()
+    }
+
+    /// Returns the bytes that an element written on its own spends declaring the bindings that a detached copy
+    /// leaves out: those of `inherited`, and those of the stream namespace. A prefix that a nearer binding maps
+    /// elsewhere is not declared, so it does not count.
+    pub(super) fn detached_declaration_bytes(
+        self,
+        inherited: NamespaceContext,
+        arena: &impl ArenaRead,
+    ) -> Result<usize, HandleError> {
+        let boundary = inherited.head(arena)?;
+        let mut seen = SmallVec::<[&str; 8]>::new();
+        let mut outside = false;
+        let mut bytes = 0;
+        let mut current = self;
+        while let Some(handle) = current.0 {
+            let binding = arena.get(handle)?;
+            outside |= boundary == Some(std::ptr::from_ref(binding));
+            let prefix = arena.get(binding.prefix)?;
+            if !seen.contains(&prefix) {
+                seen.push(prefix);
+                let namespace = arena.get(binding.namespace)?;
+                if outside || namespace == STREAM_NAMESPACE {
+                    let name = if prefix.is_empty() {
+                        0
+                    } else {
+                        prefix.len() + 1
+                    };
+                    bytes += " xmlns=\"\"".len() + name + xml::escaped_attribute_bytes(namespace);
+                }
+            }
+            current = binding.parent;
+        }
+        Ok(bytes)
     }
 
     fn binding<'a>(
@@ -420,6 +473,9 @@ impl NamespaceContext {
         let mut result = Self::default();
         while let Some(handle) = current.0 {
             let original = std::ptr::from_ref(source.get(handle)?);
+            if copies.boundary == Some(original) {
+                break;
+            }
             if let Some(copied) = copies.get(original) {
                 result = Self(Some(copied));
                 break;

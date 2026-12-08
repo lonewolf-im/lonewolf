@@ -2403,3 +2403,70 @@ fn clone_without_stream_leaves_out_only_bindings_of_the_stream_namespace()
     assert!(written[0].0.contains(stream), "{}", written[0].0);
     Ok(())
 }
+
+#[test]
+fn detached_copy_keeps_only_the_declarations_inside_the_element()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (stanza, arena) = parsed_stanza(
+        "<message xmlns:x='urn:x'><c xmlns='urn:c'><d/></c><e xmlns='urn:e' xmlns:stream='http://etherx.jabber.org/streams' xmlns:y='urn:y'><y:f/></e><x:g/></message>",
+    )?;
+    let view = stanza.resolve(&arena)?;
+    let mut copies = Arena::try_new(ArenaConfig::default())?;
+    let mut written = Vec::new();
+    for child in view.children()? {
+        let child = child?;
+        let (mut kept, mut detached) = (String::new(), String::new());
+        child
+            .clone_in(&mut copies)?
+            .resolve(&copies)?
+            .write_xml(&mut kept)?;
+        child
+            .to_builder_detached_in(&mut copies)?
+            .build()?
+            .resolve(&copies)?
+            .write_xml(&mut detached)?;
+        written.push((kept, detached, child.detached_declaration_bytes()?));
+    }
+    let expected = [
+        "<c xmlns=\"urn:c\"><d/></c>",
+        "<e xmlns:y=\"urn:y\" xmlns=\"urn:e\"><y:f/></e>",
+        "<g xmlns=\"urn:x\"/>",
+    ];
+    for ((kept, detached, bytes), expected) in written.iter().zip(expected) {
+        assert_eq!(detached, expected);
+        assert!(*bytes >= kept.len() - detached.len(), "{kept}");
+    }
+    for (kept, detached, bytes) in &written[..2] {
+        assert_eq!(*bytes, kept.len() - detached.len(), "{kept}");
+    }
+    let c = view.children()?.next().ok_or("missing child")??;
+    let mut resolved = String::new();
+    c.handle()
+        .resolve(&arena)?
+        .to_builder_detached_in(&mut copies)?
+        .build()?
+        .resolve(&copies)?
+        .write_xml(&mut resolved)?;
+    assert_eq!(resolved, "<c xmlns=\"urn:c\" xmlns:x=\"urn:x\"><d/></c>");
+    Ok(())
+}
+
+#[test]
+fn clone_without_stream_keeps_names_in_the_stream_namespace_under_a_generated_prefix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (stanza, arena) =
+        parsed_stanza("<message><x xmlns='urn:x' stream:a='1'><stream:b/></x></message>")?;
+    let view = stanza.resolve(&arena)?;
+    let child = view.children()?.next().ok_or("missing child")??;
+    let mut copies = Arena::try_new(ArenaConfig::default())?;
+    let mut copied = String::new();
+    child
+        .clone_without_stream_in(&mut copies)?
+        .resolve(&copies)?
+        .write_xml(&mut copied)?;
+    assert_eq!(
+        copied,
+        "<x xmlns=\"urn:x\" xmlns:ns0=\"http://etherx.jabber.org/streams\" ns0:a=\"1\"><ns0:b xmlns:ns0=\"http://etherx.jabber.org/streams\"/></x>"
+    );
+    Ok(())
+}

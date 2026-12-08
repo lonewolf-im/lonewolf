@@ -361,6 +361,33 @@ fn stored_elements_round_trip_with_materialized_language_and_space() -> TestResu
 }
 
 #[test]
+fn stored_elements_keep_only_the_namespace_declarations_inside_them() -> TestResult {
+    block_on(async {
+        let test = Harness::new(&[("example.com", None)]).await?;
+        test.set(
+            DESK,
+            ALICE,
+            "<query xmlns='jabber:iq:private' xmlns:p='urn:p'><a xmlns='urn:a' xmlns:q='urn:q' p:x='q:y'><p:b/></a></query>",
+            None,
+            None,
+        )
+        .await
+        .and_then(accepted)?;
+        assert_eq!(
+            test.get(
+                DESK,
+                ALICE,
+                "<query xmlns='jabber:iq:private'><a xmlns='urn:a'/></query>"
+            )
+            .await
+            .and_then(accepted)?,
+            "<query xmlns=\"jabber:iq:private\"><a xmlns:ns0=\"urn:p\" xmlns:q=\"urn:q\" xmlns=\"urn:a\" ns0:x=\"q:y\" xml:lang=\"\" xml:space=\"default\"><ns0:b/></a></query>"
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn missing_elements_return_only_the_requested_name_and_namespace() -> TestResult {
     block_on(async {
         let test = Harness::new(&[("example.com", None)]).await?;
@@ -841,6 +868,27 @@ fn corrupt_records_map_to_payload_free_internal_failures() -> TestResult {
                 kind: FailureKind::Storage(StorageErrorKind::CorruptData),
                 operation: "private_xml_read",
             })
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn stored_stream_prefix_is_left_out_of_the_decoded_element() -> TestResult {
+    block_on(async {
+        let requested = parse("<a xmlns='urn:a'/>").await?;
+        let requested = requested.value().resolve(requested.arena())?;
+        let mut response = arena()?;
+        let decoded = super::decode(
+            "<a xmlns='urn:a' xmlns:stream='http://etherx.jabber.org/streams' xml:lang='' xml:space='default'>ok</a>",
+            &requested,
+            &mut response,
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            serialize(decoded, &response)?,
+            "<a xmlns=\"urn:a\" xml:lang=\"\" xml:space=\"default\">ok</a>"
         );
         Ok(())
     })

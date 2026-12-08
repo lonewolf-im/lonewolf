@@ -123,6 +123,8 @@ pub struct ElementRef<'a, R: ArenaRead> {
     data: &'a ElementData,
     name: &'a str,
     namespace: &'a str,
+    /// The bindings of the parent that this view was reached through, empty for a view resolved from a handle.
+    inherited: NamespaceContext,
 }
 
 struct WriteFrame<'a> {
@@ -301,6 +303,14 @@ impl Element {
         &self,
         arena: &'a R,
     ) -> Result<ElementRef<'a, R>, HandleError> {
+        self.resolve_within(arena, NamespaceContext::default())
+    }
+
+    pub(super) fn resolve_within<'a, R: ArenaRead>(
+        &self,
+        arena: &'a R,
+        inherited: NamespaceContext,
+    ) -> Result<ElementRef<'a, R>, HandleError> {
         let data = arena.get(self.data)?;
         Ok(ElementRef {
             handle: *self,
@@ -308,6 +318,7 @@ impl Element {
             data,
             name: arena.get(data.name.local)?,
             namespace: arena.get(data.name.namespace)?,
+            inherited,
         })
     }
 
@@ -420,13 +431,16 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
         &self,
     ) -> Result<impl Iterator<Item = Result<NodeRef<'a, R>, HandleError>> + 'a, HandleError> {
         let arena = self.arena;
+        let namespaces = self.data.namespaces;
         Ok(self
             .data
             .children
             .get(arena)?
             .iter()
             .map(move |node| match node {
-                Node::Element(element) => element.resolve(arena).map(NodeRef::Element),
+                Node::Element(element) => element
+                    .resolve_within(arena, namespaces)
+                    .map(NodeRef::Element),
                 Node::Text(text) => arena.get(*text).map(NodeRef::Text),
             }))
     }
@@ -463,15 +477,38 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
 
     /// Copies all content like [`Self::clone_in`], without any binding of the stream namespace.
     ///
-    /// An element parsed from a stream inherits the stream header's `stream` prefix, which no stanza content can use.
-    /// A copy written outside its stanza would declare that prefix on its root, and a copy kept as its own document
-    /// would carry the declaration into every stanza built from it.
+    /// An element parsed from a stream inherits the stream header's prefix for the stream namespace. A copy written
+    /// outside its stanza would declare that prefix on its root, and a copy kept as its own document would carry the
+    /// declaration into every stanza built from it. Element and attribute names in the stream namespace keep it under
+    /// a generated prefix, but a prefixed name inside an attribute value or text no longer resolves to it.
     pub fn clone_without_stream_in<A: ChunkAllocator>(
         &self,
         arena: &mut Arena<A>,
     ) -> Result<Element, BuildError> {
         self.to_builder_with_namespaces(arena, &mut NamespaceCopies::without_stream())?
             .build()
+    }
+
+    /// Copies all content before applying edits, keeping only the namespace declarations written on this element and
+    /// its descendants, and none of the stream namespace.
+    ///
+    /// A view reached through its parent's children leaves out what it inherits from the parent. A view resolved from
+    /// a handle cannot tell, so it keeps every binding outside the stream namespace. Names in a namespace left out
+    /// keep it under a generated prefix, but a prefixed name inside an attribute value or text no longer resolves.
+    pub fn to_builder_detached_in<'b, A: ChunkAllocator>(
+        &self,
+        arena: &'b mut Arena<A>,
+    ) -> Result<ElementBuilder<'b, A>, BuildError> {
+        let mut copies = NamespaceCopies::detached(self.inherited, self.arena)?;
+        self.to_builder_with_namespaces(arena, &mut copies)
+    }
+
+    /// Returns the bytes that [`Self::write_xml`] spends on this element's root declaring the bindings that
+    /// [`Self::to_builder_detached_in`] leaves out.
+    pub fn detached_declaration_bytes(&self) -> Result<usize, HandleError> {
+        self.data
+            .namespaces
+            .detached_declaration_bytes(self.inherited, self.arena)
     }
 
     pub(super) fn rescope_with_namespaces<A: ChunkAllocator>(

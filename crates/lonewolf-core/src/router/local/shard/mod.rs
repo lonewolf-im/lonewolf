@@ -1185,12 +1185,14 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             self.remove(to.bare().as_str(), resource, token, RetireCause::Evicted);
             return Err(RouterError::NotFound);
         }
+        // A grant to one resource admits requests from every resource of its bare JID. Presence sent to a MUC
+        // occupant JID reaches every occupant of that room, and their requests come from their own occupant JIDs.
         if !subscribed
             && to.bare() != observer.bare()
-            && !session.directed.iter().any(|grant| {
-                grant.as_str() == observer.as_str()
-                    || (!grant.as_str().contains('/') && grant.as_str() == observer.bare().as_str())
-            })
+            && !session
+                .directed
+                .iter()
+                .any(|grant| grant.bare() == observer.bare().as_str())
         {
             return Err(RouterError::NotFound);
         }

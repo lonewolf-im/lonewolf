@@ -1343,6 +1343,60 @@ fn occupant_unavailable_without_a_rename_removes_the_grant() -> Result<(), Box<d
 }
 
 #[test]
+fn requests_from_other_occupants_are_delivered_while_the_room_grant_lasts()
+-> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        let alice = account()?;
+        let mut shard = Shard::<GlobalChunkAllocator>::new();
+        let router = test_router();
+        let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+        let request = |from: &str| {
+            format!(
+                "<iq type='get' from='{from}' to='alice@localhost/desk' id='v1'>\
+                 <query xmlns='jabber:iq:version'/></iq>"
+            )
+        };
+        let occupant = request(&format!("{ROOM}/firstwitch"));
+        let stranger = request("bob@localhost/desk");
+
+        assert_eq!(
+            shard.deliver_iq_request(routed(&occupant).await?, false, None),
+            Err(RouterError::NotFound),
+            "before the join"
+        );
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        shard.deliver_iq_request(routed(&occupant).await?, false, None)?;
+        assert_eq!(
+            shard.deliver_iq_request(routed(&stranger).await?, false, None),
+            Err(RouterError::NotFound)
+        );
+        shard.prune_directed(&routed(&renamed("thirdwitch", "oldhag")).await?, None)?;
+        shard.deliver_iq_request(routed(&occupant).await?, false, None)?;
+
+        grant(&mut shard, &alice, desk.token, "oldhag", false)?;
+        answer(&mut shard, "oldhag", LEFT).await?;
+        assert_eq!(
+            shard.deliver_iq_request(routed(&occupant).await?, false, None),
+            Err(RouterError::NotFound),
+            "after leaving"
+        );
+
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", false)?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        answer(&mut shard, "thirdwitch", LEFT).await?;
+        shard.deliver_iq_request(routed(&occupant).await?, false, None)?;
+        answer(&mut shard, "thirdwitch", KICKED).await?;
+        assert_eq!(
+            shard.deliver_iq_request(routed(&occupant).await?, false, None),
+            Err(RouterError::NotFound),
+            "after a kick"
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn directed_presence_limit_resets_on_withdrawal_and_retirement_without_touching_replacements()
 -> Result<(), Box<dyn Error>> {
     Runtime::new()?.block_on(async {

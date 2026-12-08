@@ -3681,7 +3681,7 @@ async fn iq_request(
 }
 
 #[test]
-fn iq_requests_authorize_exact_resource_grants_and_same_accounts() -> TestResult {
+fn iq_requests_authorize_grants_by_bare_jid_and_same_accounts() -> TestResult {
     run_test(async {
         let router = setup()?;
         let handle = router.handle();
@@ -3711,23 +3711,28 @@ fn iq_requests_authorize_exact_resource_grants_and_same_accounts() -> TestResult
             Err(RouterError::NotFound)
         );
         directed_grant(&desk, "bob@localhost/desk", true).await?;
-        handle
-            .route_iq_request(iq_request("bob@localhost/desk", target).await?, false)
-            .await?;
-        assert_eq!(desk.take_queued().len(), 1);
+        for from in ["bob@localhost/desk", "bob@localhost/phone", "bob@localhost"] {
+            handle
+                .route_iq_request(iq_request(from, target).await?, false)
+                .await?;
+            assert_eq!(desk.take_queued().len(), 1, "{from}");
+        }
         assert_eq!(
             handle
-                .route_iq_request(iq_request("bob@localhost/phone", target).await?, false)
+                .route_iq_request(iq_request("carol@localhost/desk", target).await?, false)
                 .await,
             Err(RouterError::NotFound)
         );
         directed_grant(&desk, "bob@localhost/desk", false).await?;
-        assert_eq!(
-            handle
-                .route_iq_request(iq_request("bob@localhost/desk", target).await?, false)
-                .await,
-            Err(RouterError::NotFound)
-        );
+        for from in ["bob@localhost/desk", "bob@localhost/phone"] {
+            assert_eq!(
+                handle
+                    .route_iq_request(iq_request(from, target).await?, false)
+                    .await,
+                Err(RouterError::NotFound),
+                "{from}"
+            );
+        }
         directed_grant(&desk, "bob@localhost", true).await?;
         handle
             .route_iq_request(iq_request("bob@localhost/phone", target).await?, false)

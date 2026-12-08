@@ -75,6 +75,14 @@ pub fn escaped_attribute_chars(value: &str) -> usize {
         .sum()
 }
 
+/// The bytes that `value` takes when written as an attribute value.
+pub(super) fn escaped_attribute_bytes(value: &str) -> usize {
+    value
+        .chars()
+        .map(|ch| escape_replacement(ch, true).map_or(ch.len_utf8(), str::len))
+        .sum()
+}
+
 pub(super) fn attribute(output: &mut impl fmt::Write, name: &str, value: &str) -> fmt::Result {
     write!(output, " {name}=\"")?;
     escape(output, value, true)?;

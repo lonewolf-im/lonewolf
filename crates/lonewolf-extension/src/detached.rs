@@ -89,10 +89,12 @@ pub(crate) fn check_space<R: ArenaRead>(element: &ElementRef<'_, R>) -> Result<(
     Ok(())
 }
 
-/// Serializes `element` with explicit root `xml:lang` and `xml:space` values, then proves
-/// that [`parse`] accepts the result and that `check` holds for the parsed root.
+/// Serializes `element` with explicit root `xml:lang` and `xml:space` values, keeping only the namespace declarations
+/// written inside it and none of the stream namespace, then proves that [`parse`] accepts the result and that `check`
+/// holds for the parsed root.
 ///
-/// The size limit applies before any copy is made and again to the final document.
+/// The size limit applies before any copy is made, to the element less the root declarations that the document leaves
+/// out, and again to the final document.
 pub(crate) async fn encode<A: ChunkAllocator>(
     element: &ElementRef<'_, Arena<A>>,
     inherited: Inherited<'_>,
@@ -111,44 +113,50 @@ pub(crate) async fn encode<A: ChunkAllocator>(
     if root_space.is_none() && inherited.space == Some(XmlSpace::Invalid) {
         return Err(EncodeError::InheritedSpace);
     }
+    let limit = limit.min(ceiling.get());
+    let left_out = element
+        .detached_declaration_bytes()
+        .map_err(|_| EncodeError::Internal)?;
     let mut output = BoundedOutput {
         bytes: 0,
-        limit: limit.min(ceiling.get()),
+        limit: limit.saturating_add(left_out),
         exceeded: false,
         output: None,
     };
-    output.write(element)?;
+    output.write(element).map_err(|error| match error {
+        EncodeError::TooLarge { .. } => EncodeError::TooLarge { limit },
+        error => error,
+    })?;
     let lang_missing = element
         .attribute("lang", XML_NAMESPACE)
         .map_err(|_| EncodeError::Internal)?
         .is_none();
     output.output = Some(String::with_capacity(output.bytes));
     output.bytes = 0;
-    if lang_missing || root_space.is_none() {
-        let mut builder = element.to_builder_in(scratch).map_err(EncodeError::Build)?;
-        if lang_missing {
-            builder = builder
-                .attribute("lang", XML_NAMESPACE, inherited.lang.unwrap_or(""))
-                .map_err(EncodeError::Build)?;
-        }
-        if root_space.is_none() {
-            let space = if inherited.space == Some(XmlSpace::Preserve) {
-                "preserve"
-            } else {
-                "default"
-            };
-            builder = builder
-                .attribute("space", XML_NAMESPACE, space)
-                .map_err(EncodeError::Build)?;
-        }
-        let materialized = builder.build().map_err(EncodeError::Build)?;
-        let materialized = materialized
-            .resolve(scratch)
-            .map_err(|_| EncodeError::Internal)?;
-        output.write(&materialized)?;
-    } else {
-        output.write(element)?;
+    output.limit = limit;
+    let mut builder = element
+        .to_builder_detached_in(scratch)
+        .map_err(EncodeError::Build)?;
+    if lang_missing {
+        builder = builder
+            .attribute("lang", XML_NAMESPACE, inherited.lang.unwrap_or(""))
+            .map_err(EncodeError::Build)?;
     }
+    if root_space.is_none() {
+        let space = if inherited.space == Some(XmlSpace::Preserve) {
+            "preserve"
+        } else {
+            "default"
+        };
+        builder = builder
+            .attribute("space", XML_NAMESPACE, space)
+            .map_err(EncodeError::Build)?;
+    }
+    let materialized = builder.build().map_err(EncodeError::Build)?;
+    let materialized = materialized
+        .resolve(scratch)
+        .map_err(|_| EncodeError::Internal)?;
+    output.write(&materialized)?;
     let document = output.output.ok_or(EncodeError::Internal)?;
     let parsed = parse_document(&document, ceiling)
         .await

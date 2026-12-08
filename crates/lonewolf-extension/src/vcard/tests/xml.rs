@@ -174,8 +174,7 @@ fn normative_repeated_nested_opaque_fields_and_ordered_mixed_content_round_trip(
 }
 
 #[test]
-fn inherited_namespaces_qname_values_rebindings_and_default_resets_survive_detachment() -> TestResult
-{
+fn only_namespace_declarations_inside_the_card_survive_detachment() -> TestResult {
     block_on(async {
         let parsed = payload("<envelope xmlns='urn:envelope' xmlns:v='vcard-temp' xmlns:q='urn:qname-only' xmlns:a='urn:attribute' xml:base='https://ancestor.invalid/'><v:vCard a:type='q:Root'><v:FN>q:Text</v:FN><foreign xmlns='urn:foreign' xmlns:q='urn:rebound' a:type='q:Child'><reset xmlns=''>q:Plain</reset></foreign></v:vCard></envelope>").await?;
         let root = parsed.value().resolve(parsed.arena())?;
@@ -190,7 +189,7 @@ fn inherited_namespaces_qname_values_rebindings_and_default_resets_survive_detac
         )
         .await
         .map_err(|error| format!("{error:?}"))?;
-        assert!(document.contains("xmlns:q=\"urn:qname-only\""));
+        assert!(!document.contains("urn:qname-only"), "{document}");
         assert!(document.contains("xmlns:q=\"urn:rebound\""));
         assert!(document.contains("xmlns=\"\""));
         assert!(!document.contains("xml:base"));
@@ -213,7 +212,7 @@ fn inherited_namespaces_qname_values_rebindings_and_default_resets_survive_detac
             .await
             .map_err(|error| format!("{error:?}"))?;
         let replay = serialize(result, &response)?;
-        assert!(replay.contains("xmlns:q=\"urn:qname-only\""));
+        assert!(!replay.contains("urn:qname-only"), "{replay}");
         assert!(replay.contains("xmlns:q=\"urn:rebound\""));
         let reparsed = payload(&replay).await?;
         let card = reparsed.value().resolve(reparsed.arena())?;
@@ -308,7 +307,7 @@ fn original_size_count_rejects_before_any_context_clone_and_added_context_counts
 }
 
 #[test]
-fn detached_namespace_bytes_count_toward_the_exact_quota() -> TestResult {
+fn inherited_namespace_declarations_are_left_out_of_the_exact_quota() -> TestResult {
     block_on(async {
         let parsed = payload("<wrapper xmlns:q='urn:only-qname-value'><vCard xmlns='vcard-temp'><FN>q:Name</FN></vCard></wrapper>").await?;
         let parent = parsed.value().resolve(parsed.arena())?;
@@ -317,7 +316,10 @@ fn detached_namespace_bytes_count_toward_the_exact_quota() -> TestResult {
         let exact = encode(&root, None, None, VCardQuota::default(), &mut scratch)
             .await
             .map_err(|error| format!("{error:?}"))?;
-        assert!(exact.contains("xmlns:q=\"urn:only-qname-value\""));
+        assert_eq!(
+            exact,
+            "<vCard xmlns=\"vcard-temp\" xml:lang=\"\" xml:space=\"default\"><FN>q:Name</FN></vCard>"
+        );
         for (limit, succeeds) in [(exact.len(), true), (exact.len() - 1, false)] {
             let mut scratch = arena()?;
             let result = encode(&root, None, None, quota(limit)?, &mut scratch).await;
@@ -330,6 +332,78 @@ fn detached_namespace_bytes_count_toward_the_exact_quota() -> TestResult {
                 );
             }
         }
+        Ok(())
+    })
+}
+
+#[test]
+fn stream_and_iq_declarations_are_left_out_of_the_document_and_the_exact_quota() -> TestResult {
+    use lonewolf_xmpp::parser::{StreamEvent, XmppParser};
+    block_on(async {
+        let input = "<s:stream xmlns:s='http://etherx.jabber.org/streams' xmlns='jabber:client'><iq type='set' id='1' xmlns:i='urn:iq'><vCard xmlns='vcard-temp'><FN>i:Name</FN></vCard></iq>";
+        let mut parser = XmppParser::new(
+            input.as_bytes(),
+            ParserConfig {
+                max_stanza_bytes: NonZeroUsize::new(4_096).ok_or("limit")?,
+                arena: ArenaConfig::default(),
+            },
+            GlobalChunkAllocator,
+        );
+        assert!(matches!(
+            parser.next_event().await?,
+            Some(StreamEvent::StreamStart { .. })
+        ));
+        let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await? else {
+            return Err("expected parsed IQ".into());
+        };
+        let view = parsed.value().resolve(parsed.arena())?;
+        let card = view.child("vCard", NAMESPACE)?.ok_or("vCard")?;
+        let mut scratch = arena()?;
+        let exact = encode(&card, None, None, VCardQuota::default(), &mut scratch)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            exact,
+            "<vCard xmlns=\"vcard-temp\" xml:lang=\"\" xml:space=\"default\"><FN>i:Name</FN></vCard>"
+        );
+        for (limit, succeeds) in [(exact.len(), true), (exact.len() - 1, false)] {
+            let mut scratch = arena()?;
+            let result = encode(&card, None, None, quota(limit)?, &mut scratch).await;
+            if succeeds {
+                assert_eq!(result.map_err(|error| format!("{error:?}"))?, exact);
+            } else {
+                assert_eq!(
+                    result.err().ok_or("oversize accepted")?.condition(),
+                    StanzaErrorCondition::ResourceConstraint
+                );
+            }
+        }
+        let mut scratch = arena()?;
+        let before = scratch.stats();
+        let error = encode(&card, None, None, quota(1)?, &mut scratch)
+            .await
+            .err()
+            .ok_or("oversize accepted")?;
+        assert_eq!(error.condition(), StanzaErrorCondition::ResourceConstraint);
+        assert_eq!(scratch.stats(), before);
+        Ok(())
+    })
+}
+
+#[test]
+fn stored_stream_prefix_is_left_out_of_the_decoded_profile() -> TestResult {
+    block_on(async {
+        let mut response = arena()?;
+        let card = decode(
+            "<vCard xmlns='vcard-temp' xmlns:stream='http://etherx.jabber.org/streams' xml:lang='' xml:space='default'><FN>Name</FN></vCard>",
+            &mut response,
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            serialize(card, &response)?,
+            "<vCard xmlns=\"vcard-temp\" xml:lang=\"\" xml:space=\"default\"><FN>Name</FN></vCard>"
+        );
         Ok(())
     })
 }

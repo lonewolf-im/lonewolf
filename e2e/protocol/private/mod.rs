@@ -4,6 +4,7 @@ mod s2s;
 
 use std::fs;
 
+use crate::support::xml::STREAM_NAMESPACE;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier, declarations};
 
 #[path = "../../support/private.rs"]
@@ -76,7 +77,9 @@ fn private_xml_round_trips_between_resources_and_owner_aliases() -> TestResult {
     );
     let read = query("<exodus xmlns='exodus:prefs'/>");
     phone.send(&format!("<iq type='get' id='read'>{read}</iq>"))?;
-    expect_result(&mut phone, "read", None, "alice@localhost/phone", &stored)?;
+    let reply = phone.receive()?;
+    reply.assert_xml(&result_xml("read", None, "alice@localhost/phone", &stored))?;
+    assert!(!reply.declares_namespace(STREAM_NAMESPACE), "{reply:?}");
     phone.send(&format!(
         "<iq type='get' id='read' to='alice@localhost'>{read}</iq>"
     ))?;
@@ -370,7 +373,7 @@ fn private_xml_limits_follow_the_host_configuration() -> TestResult {
     ))?;
     expect_result(&mut alice, "store", None, DESK, "")?;
     let quota = "Private XML storage for this account is limited to 2 elements and 400 bytes. Remove stored elements or store less XML.";
-    let large = format!("<b xmlns='urn:b'>{}</b>", "x".repeat(250));
+    let large = format!("<b xmlns='urn:b'>{}</b>", "x".repeat(300));
     for children in [
         "<c xmlns='urn:c'>1</c>",
         "<a xmlns='urn:a'>new</a><c xmlns='urn:c'>1</c>",

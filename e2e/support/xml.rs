@@ -147,6 +147,16 @@ impl Element {
         self.attributes.get(name).map(String::as_str)
     }
 
+    /// Whether this element or one of its descendants declares a prefix for `namespace`.
+    pub fn declares_namespace(&self, namespace: &str) -> bool {
+        self.attributes.iter().any(|(name, value)| {
+            (name == "xmlns" || name.starts_with("xmlns:")) && value == namespace
+        }) || self
+            .children
+            .iter()
+            .any(|child| child.declares_namespace(namespace))
+    }
+
     pub fn without_attribute(mut self, name: &str) -> Self {
         self.attributes.remove(name);
         self

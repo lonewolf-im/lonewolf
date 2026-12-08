@@ -318,7 +318,8 @@ async fn decode<A: ChunkAllocator, R: ArenaRead>(
     if root.name() != requested.name() || root.namespace() != requested.namespace() {
         return Err(corrupt());
     }
-    root.clone_in(response).map_err(build_error)
+    // A document stored before encoding left out the stream namespace still declares it.
+    root.clone_without_stream_in(response).map_err(build_error)
 }
 
 fn described(condition: StanzaErrorCondition, text: &'static str) -> HandlerError {

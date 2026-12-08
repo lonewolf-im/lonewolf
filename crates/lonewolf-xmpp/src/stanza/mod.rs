@@ -611,12 +611,13 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
     ) -> Result<impl Iterator<Item = Result<ElementRef<'a, R>, HandleError>> + 'a, HandleError>
     {
         let arena = self.arena;
+        let namespaces = self.data.namespaces;
         Ok(self
             .data
             .children
             .get(arena)?
             .iter()
-            .map(move |child| child.resolve(arena)))
+            .map(move |child| child.resolve_within(arena, namespaces)))
     }
 
     /// Returns only the first child with this local name and namespace URI.

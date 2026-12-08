@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::support::xml::Element;
+use crate::support::xml::STREAM_NAMESPACE;
 use crate::support::{C2sSuite, Client, TestResult};
 
 use super::{
@@ -287,13 +287,6 @@ fn messages_within_the_limit_are_kept_with_their_extensions() -> TestResult {
     alice.close()
 }
 
-fn children_declare_stream_prefix(stanza: &Element) -> bool {
-    fn declares(element: &Element) -> bool {
-        element.attribute("xmlns:stream").is_some() || element.children.iter().any(declares)
-    }
-    stanza.children.iter().any(declares)
-}
-
 #[test]
 fn copies_kept_by_the_room_declare_no_stream_prefix() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
@@ -334,7 +327,13 @@ fn copies_kept_by_the_room_declare_no_stream_prefix() -> TestResult {
         ]
     );
     for stanza in welcome.iter().skip(1).chain([&seen]) {
-        assert!(!children_declare_stream_prefix(stanza), "{stanza:?}");
+        assert!(
+            !stanza
+                .children
+                .iter()
+                .any(|child| child.declares_namespace(STREAM_NAMESPACE)),
+            "{stanza:?}"
+        );
     }
 
     depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, TestResult};
 
 use super::{
@@ -280,6 +281,62 @@ fn messages_within_the_limit_are_kept_with_their_extensions() -> TestResult {
         &item("none", "participant", Some(CAROL)),
         &[],
     ))?;
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    alice.close()
+}
+
+fn children_declare_stream_prefix(stanza: &Element) -> bool {
+    fn declares(element: &Element) -> bool {
+        element.attribute("xmlns:stream").is_some() || element.children.iter().any(declares)
+    }
+    stanza.children.iter().any(declares)
+}
+
+#[test]
+fn copies_kept_by_the_room_declare_no_stream_prefix() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='topic'><subject>Fire Burn</subject></message>"
+    ))?;
+    alice.receive()?;
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='m1'><body>{BODY}</body><active xmlns='http://jabber.org/protocol/chatstates'/></message>"
+    ))?;
+    alice.receive()?;
+
+    let mut carol = user(&suite, "carol", "tablet")?;
+    carol.send(&format!(
+        "<presence to='{SECONDWITCH}'><show>away</show><status>Hover through the fog</status><x xmlns='{MUC}'/></presence>"
+    ))?;
+    let welcome = [
+        carol.receive()?,
+        carol.receive()?,
+        carol.receive()?,
+        carol.receive()?,
+    ];
+    let seen = alice.receive()?;
+    assert_eq!(
+        welcome
+            .iter()
+            .chain([&seen])
+            .map(|stanza| (stanza.name.as_str(), stanza.attribute("from")))
+            .collect::<Vec<_>>(),
+        [
+            ("presence", Some(FIRSTWITCH)),
+            ("presence", Some(SECONDWITCH)),
+            ("message", Some(FIRSTWITCH)),
+            ("message", Some(FIRSTWITCH)),
+            ("presence", Some(SECONDWITCH)),
+        ]
+    );
+    for stanza in welcome.iter().skip(1).chain([&seen]) {
+        assert!(!children_declare_stream_prefix(stanza), "{stanza:?}");
+    }
+
     depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     carol.close()?;

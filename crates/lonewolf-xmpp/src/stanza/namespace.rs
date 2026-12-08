@@ -10,7 +10,7 @@ use smallvec::SmallVec;
 
 use super::{
     AsyncWriteError, BuildError, CLIENT_NAMESPACE, COMPONENT_ACCEPT_NAMESPACE, SERVER_NAMESPACE,
-    xml,
+    STREAM_NAMESPACE, xml,
 };
 
 #[cfg(test)]
@@ -65,10 +65,19 @@ pub(super) struct NamespaceCopies<'s> {
     copied: Option<HashMap<*const Binding, Handle<Binding>>>,
     strings: SmallVec<[(StringKey, Handle<str>); 4]>,
     interned: Option<HashMap<StringKey, Handle<str>>>,
+    without_stream: bool,
     source: PhantomData<&'s ()>,
 }
 
 impl<'s> NamespaceCopies<'s> {
+    /// Copies that leave out every binding of the stream namespace.
+    pub(super) fn without_stream() -> Self {
+        Self {
+            without_stream: true,
+            ..Self::default()
+        }
+    }
+
     /// Copies each distinct source string once, identified by its address in the source arena.
     ///
     /// Source strings that share storage share one copy.
@@ -422,6 +431,9 @@ impl NamespaceContext {
             let binding = source.get(handle)?;
             let prefix = source.get(binding.prefix)?;
             let namespace = source.get(binding.namespace)?;
+            if copies.without_stream && namespace == STREAM_NAMESPACE {
+                continue;
+            }
             let namespace = match rescope {
                 Some((from, to)) if prefix.is_empty() && namespace == from => to,
                 _ => namespace,

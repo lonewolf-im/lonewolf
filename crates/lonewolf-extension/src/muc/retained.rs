@@ -32,7 +32,7 @@ fn copy_children<A: ChunkAllocator, R: ArenaRead>(
     for child in view.children()? {
         let child = child?;
         if keep(child.name(), child.namespace()) {
-            children.push(child.clone_in(arena)?);
+            children.push(child.clone_without_stream_in(arena)?);
         }
     }
     Ok(children)
@@ -101,5 +101,65 @@ pub(super) fn parse(
     match parse.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(Ok(parsed)) => Ok(Some(parsed)),
         _ => Err(DeliveryError),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroUsize;
+
+    use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
+    use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
+    use lonewolf_xmpp::stanza::RoutedStanza;
+
+    use super::retain;
+
+    fn from_stream(namespace: &str, xml: &str) -> RoutedStanza<GlobalChunkAllocator> {
+        futures_executor::block_on(async {
+            let input = format!(
+                "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='{namespace}'>{xml}"
+            );
+            let config = ParserConfig {
+                max_stanza_bytes: NonZeroUsize::new(4_096).unwrap(),
+                arena: ArenaConfig::default(),
+            };
+            let mut parser = XmppParser::new(input.as_bytes(), config, GlobalChunkAllocator);
+            assert!(matches!(
+                parser.next_event().await.unwrap(),
+                Some(StreamEvent::StreamStart { .. })
+            ));
+            let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await.unwrap() else {
+                panic!("expected a stanza");
+            };
+            RoutedStanza::from_parsed(parsed)
+        })
+    }
+
+    fn retained(stanza: &RoutedStanza<GlobalChunkAllocator>) -> String {
+        let view = stanza.resolve().unwrap();
+        let (mut build, mut scratch) = (
+            Arena::try_new(ArenaConfig::default()).unwrap(),
+            Arena::try_new(ArenaConfig::default()).unwrap(),
+        );
+        let limit = NonZeroUsize::new(4_096).unwrap();
+        let keep = |_: &str, _: &str| true;
+        let xml = futures_executor::block_on(retain(&view, keep, limit, &mut build, &mut scratch));
+        xml.unwrap().to_string()
+    }
+
+    #[test]
+    fn children_retained_from_a_stream_declare_no_stream_prefix() {
+        let children = "<body>Hail</body><x:a><x:b/></x:a><active xmlns='http://jabber.org/protocol/chatstates'/>";
+        for namespace in ["jabber:client", "jabber:server"] {
+            let message = from_stream(
+                namespace,
+                &format!(
+                    "<message from='a@b.example/c' to='room@conference.b.example' xmlns:x='urn:x'>{children}</message>"
+                ),
+            );
+            let xml = retained(&message);
+            assert!(!xml.contains("xmlns:stream"), "{xml}");
+            assert!(xml.contains("<x:a xmlns:x=\"urn:x\""), "{xml}");
+        }
     }
 }

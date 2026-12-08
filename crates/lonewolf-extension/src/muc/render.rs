@@ -385,6 +385,7 @@ fn reflect<A: ChunkAllocator>(
     claims: &[usize],
     from: Jid,
     to: Jid,
+    marker: Option<Element>,
     arena: &mut Arena<A>,
 ) -> Result<Stanza, DeliveryError> {
     let view = message.resolve()?;
@@ -396,7 +397,11 @@ fn reflect<A: ChunkAllocator>(
             .derive_in(arena)?
             .retain_children(|_| Ok(skip.keeps_next()))?
     };
-    Ok(builder.from(Some(from))?.to(Some(to))?.build()?)
+    let mut builder = builder.from(Some(from))?.to(Some(to))?;
+    if let Some(marker) = marker {
+        builder = builder.child(marker)?;
+    }
+    Ok(builder.build()?)
 }
 
 /// The stanza a refusal sends. `class` overrides the condition's usual error type.
@@ -453,6 +458,10 @@ fn refusal_of(reply: Reply) -> Option<(StanzaErrorCondition, Option<StanzaErrorC
         Reply::Conflict => (StanzaErrorCondition::Conflict, None),
         Reply::JidMalformed => (StanzaErrorCondition::JidMalformed, None),
         Reply::NotAcceptable => (StanzaErrorCondition::NotAcceptable, None),
+        Reply::NotOccupant => (
+            StanzaErrorCondition::NotAcceptable,
+            Some(StanzaErrorClass::Cancel),
+        ),
         Reply::Forbidden => (StanzaErrorCondition::Forbidden, None),
         Reply::BadRequest => (StanzaErrorCondition::BadRequest, None),
         Reply::RoomFull => (
@@ -556,6 +565,50 @@ impl<A: ChunkAllocator> ReplySource<A> {
 }
 
 impl<A: ChunkAllocator> Source<A> for ReplySource<A> {
+    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        if std::mem::replace(&mut self.done, true) {
+            return None;
+        }
+        Some(self.emit())
+    }
+
+    fn single_recipient(&self) -> bool {
+        true
+    }
+}
+
+/// One private message, which carries exactly one empty `muc#user` element so the recipient's server keeps Carbons
+/// copies from the recipient's other clients.
+struct Private<A: ChunkAllocator> {
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
+    from_nick: Arc<str>,
+    to: Target,
+    message: Payload<A>,
+    done: bool,
+}
+
+impl<A: ChunkAllocator> Private<A> {
+    fn emit(&self) -> Result<Outgoing<A>, DeliveryError> {
+        let view = self.message.message.resolve()?;
+        let claims = room_claims(&view, &self.env.room, || self.sender.arena())?;
+        let mut arena = self.sender.arena()?;
+        let from = self.env.occupant(&self.from_nick, &mut arena)?;
+        let to = trusted(&self.to.real, &mut arena)?;
+        let marker = Element::builder_in("x", USER_NAMESPACE, &mut arena)?.build()?;
+        let stanza = reflect(
+            &self.message.message,
+            &claims,
+            from,
+            to,
+            Some(marker),
+            &mut arena,
+        )?;
+        Ok(Env::outgoing(stanza, arena, &self.to.real, self.to.visit))
+    }
+}
+
+impl<A: ChunkAllocator> Source<A> for Private<A> {
     fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
         if std::mem::replace(&mut self.done, true) {
             return None;
@@ -887,7 +940,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                     .as_deref()
                     .map_err(|_| DeliveryError)?;
                 let from = self.env.occupant(nick, arena)?;
-                reflect(&message.message, claims, from, to, arena)
+                reflect(&message.message, claims, from, to, None, arena)
             }
         }
     }
@@ -1028,6 +1081,21 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 message,
                 targets,
             }) => Some((Cast::Message { nick, message }, targets, false)),
+            Some(Event::Private {
+                from_nick,
+                to,
+                message,
+            }) => {
+                into.push(Box::new(Private {
+                    env: env.clone(),
+                    sender: Arc::clone(sender),
+                    from_nick,
+                    to,
+                    message,
+                    done: false,
+                }));
+                None
+            }
         };
         if let Some((cast, targets, leaver_pending)) = cast
             && (!targets.is_empty() || leaver_pending)

@@ -16,6 +16,7 @@ use parking_lot::Mutex as PlMutex;
 
 use super::actor::YIELD_EVERY;
 use super::budget::{COMMAND_BYTES, Charge, QueueBytes};
+use super::config::AllowPm;
 use super::history::MAX_HISTORY_BYTES;
 use super::registry::{Refusal, Refused, Registry};
 use super::visitors::Visitors;
@@ -127,6 +128,14 @@ fn chat(real: &str) -> CommandKind<A> {
     CommandKind::Groupchat {
         history: None,
         real: real.into(),
+        message: groupchat(),
+    }
+}
+
+fn private(real: &str, nick: &str) -> CommandKind<A> {
+    CommandKind::Private {
+        real: real.into(),
+        nick: nick.into(),
         message: groupchat(),
     }
 }
@@ -1443,6 +1452,7 @@ fn absent_phase_answers_like_a_missing_entry() {
                 Some(Reply::ItemNotFound),
             ),
             (chat(ALICE), Some(Reply::ItemNotFound)),
+            (private(ALICE, "alice"), Some(Reply::ItemNotFound)),
             (info(ALICE, InfoTarget::Room), Some(Reply::ItemNotFound)),
             (info(ALICE, InfoTarget::Occupant), Some(Reply::ItemNotFound)),
             (undeliverable(ALICE, 0), None),
@@ -1819,11 +1829,12 @@ fn random_command(rng: &mut Lcg) -> CommandKind<A> {
     let real = JIDS[rng.below(6) as usize];
     let nick = NICKS[rng.below(4) as usize];
     let payload = PAYLOADS[rng.below(2) as usize];
-    match rng.below(12) {
+    match rng.below(13) {
         0..=3 => join_with(real, nick, payload),
         4 | 5 => leave(real),
         6 | 7 => update(real, nick, payload),
         8 => update(real, " ", payload),
+        11 => private(real, nick),
         9 => owner(
             real,
             [
@@ -2046,6 +2057,15 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
     assert_eq!(
         kept.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + reserved + "<retained/>".len()
+    );
+
+    let private = Command {
+        kind: private(ALICE, "bob"),
+        ..kept
+    };
+    assert_eq!(
+        private.queued_bytes(),
+        COMMAND_BYTES + ALICE.len() + "bob".len() + reserved
     );
 }
 
@@ -2773,4 +2793,96 @@ fn message_reflected_before_a_join_is_history_and_after_it_is_live() {
         panic!("expected a reflection");
     };
     assert_eq!(reals(targets), [ALICE, BOB]);
+}
+
+#[test]
+fn private_message_reaches_only_the_visit_that_holds_the_nick() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(join(CAROL, "carol"));
+    let bob = rig.room.visits[BOB].number;
+    let before = rig.snapshot();
+
+    let sent = rig.apply(private(CAROL, "bob"));
+    assert_eq!(sent.change, Change::None);
+    assert!(sent.output.reply.is_none());
+    let Some(Event::Private { from_nick, to, .. }) = &sent.output.event else {
+        panic!("expected a private message");
+    };
+    assert_eq!(
+        (&**from_nick, &*to.real, to.visit, to.sees_jids),
+        ("carol", BOB, bob, false)
+    );
+    assert_eq!(rig.snapshot(), before, "a private message changes no state");
+
+    rig.apply(presence(BOB, "hecate"));
+    assert_eq!(rig.reply(private(CAROL, "bob")), Some(Reply::ItemNotFound));
+    let renamed = rig.apply(private(CAROL, "hecate"));
+    let Some(Event::Private { to, .. }) = &renamed.output.event else {
+        panic!("expected a private message to the new nick");
+    };
+    assert_eq!((&*to.real, to.visit), (BOB, bob));
+}
+
+#[test]
+fn private_message_from_a_non_occupant_is_not_acceptable() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    for allowpm in [AllowPm::Anyone, AllowPm::Nobody] {
+        rig.room.config.allowpm = allowpm;
+        for nick in ["alice", "nobody"] {
+            let refused = rig.apply(private(CAROL, nick));
+            assert_eq!(
+                refused.output.reply,
+                Some(Reply::NotOccupant),
+                "{allowpm:?} to {nick}"
+            );
+            assert!(refused.output.event.is_none());
+        }
+    }
+}
+
+#[test]
+fn private_message_to_an_unknown_nick_is_item_not_found() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(join(ALICE_PHONE, "phone"));
+    assert_eq!(
+        rig.reply(private(ALICE, "phone")),
+        Some(Reply::ItemNotFound),
+        "a locked room delivers nothing"
+    );
+    rig.apply(unlock(ALICE));
+    rig.room.config.allowpm = AllowPm::Nobody;
+    let refused = rig.apply(private(ALICE, "nobody"));
+    assert_eq!(refused.output.reply, Some(Reply::ItemNotFound));
+    assert!(refused.output.event.is_none());
+}
+
+#[test]
+fn allowpm_controls_who_may_send() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    let roles: Vec<Role> = rig.room.members.iter().map(|member| member.role).collect();
+    assert_eq!(roles, [Role::Moderator, Role::Participant]);
+    for (allowpm, moderator, participant) in [
+        (AllowPm::Anyone, true, true),
+        (AllowPm::Participants, true, true),
+        (AllowPm::Moderators, true, false),
+        (AllowPm::Nobody, false, false),
+    ] {
+        rig.room.config.allowpm = allowpm;
+        for (real, nick, allowed) in [(ALICE, "bob", moderator), (BOB, "alice", participant)] {
+            let outcome = rig.apply(private(real, nick));
+            let refusal = (!allowed).then_some(Reply::Forbidden);
+            assert_eq!(outcome.output.reply, refusal, "{allowpm:?} from {real}");
+            assert_eq!(
+                matches!(outcome.output.event, Some(Event::Private { .. })),
+                allowed,
+                "{allowpm:?} from {real}"
+            );
+        }
+    }
 }

@@ -559,6 +559,9 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let room = match (kind, address) {
             (MessageType::Groupchat, Address::Room(room)) => room,
             (MessageType::Groupchat, _) => return Err(StanzaErrorCondition::BadRequest.into()),
+            (MessageType::Chat | MessageType::Normal, Address::Occupant { room, nick }) => {
+                return self.private(view, room, nick, real, id).await;
+            }
             _ => return Err(StanzaErrorCondition::ServiceUnavailable.into()),
         };
         let changes_subject = message::changes_subject(view).map_err(internal)?;
@@ -587,6 +590,36 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             nick: None,
             real,
             lang: None,
+        };
+        Ok(self.enqueue(room, request, command).await?)
+    }
+
+    async fn private<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        room: &str,
+        nick: &str,
+        real: Arc<str>,
+        id: Option<Box<str>>,
+    ) -> Result<(), MessageRefusal> {
+        let arena = self
+            .context
+            .outbound
+            .arena()
+            .map_err(|_| CopyRefusal::Unavailable)?;
+        let message = groupchat_copy(view, self.service.limits.max_message_bytes.get(), arena)?;
+        let nick: Arc<str> = Arc::from(nick);
+        let request = Request {
+            id,
+            kind: RequestKind::Message,
+            nick: Some(Arc::clone(&nick)),
+            real: Arc::clone(&real),
+            lang: None,
+        };
+        let command = CommandKind::Private {
+            real,
+            nick,
+            message,
         };
         Ok(self.enqueue(room, request, command).await?)
     }

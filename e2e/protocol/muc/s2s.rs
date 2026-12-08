@@ -876,6 +876,88 @@ fn remote_joiner_receives_history_without_real_jids() -> TestResult {
 }
 
 #[test]
+fn remote_occupant_exchanges_private_messages_without_real_jids() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let private = |from: &str, to: &str, id: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' type='chat' id='{id}' from='{from}' to='{to}'><body>{BODY}</body><x xmlns='{MUC_USER}'/></message>"
+        )
+    };
+
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='create1'>{INSTANT}</iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='create1' from='{room}' to='{ALICE}'/>"
+    ))?;
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    bob.send(&format!(
+        "<message type='chat' to='{firstwitch}' id='from-remote'><body>{BODY}</body><x xmlns='{MUC_USER}'><item jid='{BOB}'/></x></message>"
+    ))?;
+    alice.expect_xml(&remote(private(thirdwitch, ALICE, "from-remote")))?;
+    alice.send(&format!(
+        "<message type='chat' to='{thirdwitch}' id='from-local'><body>{BODY}</body></message>"
+    ))?;
+    bob.expect_xml(&remote(private(firstwitch, BOB, "from-local")))?;
+
+    bob.send(&format!("<presence type='unavailable' to='{thirdwitch}'/>"))?;
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &item("none", "none", None),
+        &[110],
+    )))?;
+    alice.expect_xml(&unavailable(
+        thirdwitch,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
 fn uncovered_conference_domain_stays_local() -> TestResult {
     let mut pair = start_federated_muc(false)?;
     let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;

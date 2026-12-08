@@ -2,6 +2,7 @@
 
 mod history;
 mod occupants;
+mod private;
 mod s2s;
 mod subject;
 
@@ -1265,8 +1266,8 @@ fn other_message_types_get_service_unavailable() -> TestResult {
         (" type='chat'", ROOM),
         (" type='normal'", ROOM),
         ("", ROOM),
-        (" type='chat'", FIRSTWITCH),
-        (" type='normal'", FIRSTWITCH),
+        (" type='headline'", ROOM),
+        (" type='headline'", FIRSTWITCH),
     ] {
         alice.send(&format!(
             "<message{kind} to='{to}' id='hgn27af1'><body>I'll give thee a wind.</body></message>"

@@ -196,6 +196,12 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         subject: Arc<str>,
         message: RoutedStanza<A>,
     },
+    /// A `chat` or `normal` message to the occupant `nick`.
+    Private {
+        real: Arc<str>,
+        nick: Arc<str>,
+        message: RoutedStanza<A>,
+    },
     Info {
         real: Arc<str>,
         target: InfoTarget,
@@ -258,6 +264,11 @@ impl<A: ChunkAllocator> Command<A> {
                 subject,
                 message,
             } => real.len() + subject.len() + message.reserved_bytes(),
+            CommandKind::Private {
+                real,
+                nick,
+                message,
+            } => real.len() + nick.len() + message.reserved_bytes(),
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. } => real.len(),
@@ -280,6 +291,7 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Owner { real, .. }
             | Self::Groupchat { real, .. }
             | Self::Subject { real, .. }
+            | Self::Private { real, .. }
             | Self::Info { real, .. }
             | Self::Undeliverable { real, .. } => real,
         }
@@ -293,6 +305,7 @@ impl<A: ChunkAllocator> CommandKind<A> {
             Self::Owner { .. }
             | Self::Groupchat { .. }
             | Self::Subject { .. }
+            | Self::Private { .. }
             | Self::Info { .. } => Some(Reply::ItemNotFound),
             Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } => None,
         }
@@ -308,6 +321,8 @@ pub(super) enum Reply {
     Conflict,
     JidMalformed,
     NotAcceptable,
+    /// A private message from a sender that holds no visit.
+    NotOccupant,
     Forbidden,
     BadRequest,
     /// The room is at `max_occupants_per_room`.
@@ -406,6 +421,12 @@ pub(super) enum Event<A: ChunkAllocator> {
         nick: Arc<str>,
         message: Arc<Payload<A>>,
         targets: Targets,
+    },
+    /// To `to` only, from the occupant JID of `from_nick`.
+    Private {
+        from_nick: Arc<str>,
+        to: Target,
+        message: Payload<A>,
     },
 }
 
@@ -578,6 +599,11 @@ impl Room {
                     subject,
                     message,
                 } => self.change_subject(ctx, &real, subject, message, charge),
+                CommandKind::Private {
+                    real,
+                    nick,
+                    message,
+                } => self.private(ctx, &real, &nick, message, charge),
                 CommandKind::Info { real, target } => self.info(ctx, &real, target),
                 CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
             }
@@ -1038,6 +1064,48 @@ impl Room {
                 nick,
                 message: Arc::new(Payload::new(message, charge)),
                 targets,
+            },
+        )
+    }
+
+    /// Checks occupancy before the nick, so that a sender outside the room cannot learn which nicks exist.
+    fn private<A: ChunkAllocator>(
+        &self,
+        ctx: Ctx<'_>,
+        real: &str,
+        nick: &str,
+        message: RoutedStanza<A>,
+        charge: Option<Charge>,
+    ) -> Outcome<A> {
+        if self.phase != Phase::Open {
+            return ctx.answer(Reply::ItemNotFound);
+        }
+        let Some(sender) = self.members.iter().find(|member| &*member.real == real) else {
+            return ctx.answer(Reply::NotOccupant);
+        };
+        let Some(visit) = self
+            .nicks
+            .get(nick)
+            .and_then(|holder| self.visits.get(holder))
+        else {
+            return ctx.answer(Reply::ItemNotFound);
+        };
+        if !self.config.allowpm.permits(sender.role) {
+            return ctx.answer(Reply::Forbidden);
+        }
+        let Some(to) = self
+            .targets
+            .iter()
+            .find(|target| target.visit == visit.number)
+        else {
+            return ctx.quiet();
+        };
+        ctx.told(
+            Change::None,
+            Event::Private {
+                from_nick: Arc::clone(&sender.nick),
+                to: to.clone(),
+                message: Payload::new(message, charge),
             },
         )
     }

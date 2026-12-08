@@ -21,7 +21,7 @@ pub struct ServiceContext<'a, A: ChunkAllocator, S: Storage> {
 /// What happened to one stanza a service sent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Sent {
-    /// Queued for the recipient, or for the recipient's server.
+    /// Queued for the recipient or for the recipient's server, or answered for a local account.
     Delivered,
     /// The recipient's policy dropped it.
     Filtered,
@@ -44,7 +44,9 @@ pub trait ServiceSender<A: ChunkAllocator>: Send + Sync {
     fn arena(&self) -> Result<Arena<A>, DeliveryError>;
 
     /// Sends one stanza from the service domain and never waits for the recipient.
-    /// A presence, message or IQ request must be addressed to a full JID. An IQ result or error may be addressed to a bare or domain JID.
+    /// A presence, message or IQ request must be addressed to a full JID, except that an IQ request may be addressed to an account's bare JID, which the account's server answers to the sending service address.
+    /// An IQ result or error may be addressed to a bare or domain JID.
+    /// For a local account, the service's handler receives the answer before this returns, so that handler call must not wait for the caller.
     fn send<'a>(&'a self, stanza: RoutedStanza<A>) -> ExtensionFuture<'a, Sent>;
 
     /// The current wall-clock time, for what a service stamps. A service reads it here so that tests control it.

@@ -20,6 +20,7 @@ use super::ingress::{
     Origin,
     checks::{self, Snapshot},
     message::{self, Handled, MessageDisposition},
+    peer,
 };
 use super::message::Refusal;
 use super::{Stage, StageFailure};
@@ -357,15 +358,14 @@ pub(crate) async fn route_from_service<A: ChunkAllocator + Clone + 'static>(
     if !view.from().is_ok_and(|from| sender_in_domain(from, domain)) {
         return ServiceDelivery::Failed;
     }
-    let reply = matches!(
-        view.stanza_type(),
-        StanzaType::Iq(IqType::Result | IqType::Error)
-    );
-    let addressed = view
-        .to()
-        .ok()
-        .flatten()
-        .is_some_and(|to| reply || to.is_full());
+    let addressed = view.to().ok().flatten().is_some_and(|to| {
+        to.is_full()
+            || match view.stanza_type() {
+                StanzaType::Iq(IqType::Result | IqType::Error) => true,
+                StanzaType::Iq(IqType::Get | IqType::Set) => to.localpart().is_some(),
+                StanzaType::Message(_) | StanzaType::Presence(_) => false,
+            }
+    });
     if !addressed {
         tracing::debug!(service_domain = %domain, outcome = "bare_recipient", "service stanza rejected");
         return ServiceDelivery::Failed;
@@ -376,7 +376,8 @@ pub(crate) async fn route_from_service<A: ChunkAllocator + Clone + 'static>(
         .delivery
 }
 
-/// Handlers keep the results they always had; only the sender checks for a missing resource before policy.
+/// Handlers keep the results they always had.
+/// Only the sender checks for a missing resource before policy and gets answers to IQ requests sent to a local account.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Caller {
     Handler,
@@ -416,6 +417,12 @@ async fn try_route<A: ChunkAllocator + Clone + 'static>(
             return Ok(Routed::new(ServiceDelivery::Unroutable, false));
         }
     }
+    if caller == Caller::Sender
+        && destination == Destination::Account
+        && let StanzaType::Iq(kind @ (IqType::Get | IqType::Set)) = view.stanza_type()
+    {
+        return Ok(answer_for_account(stage, domain, stanza, kind).await);
+    }
     let policies = !router.policies(to.domainpart()).is_empty();
     let kind = view.stanza_type();
     let origin = Origin::Service { domain };
@@ -451,6 +458,35 @@ async fn try_route<A: ChunkAllocator + Clone + 'static>(
     let routed = deliver_local(router, stanza, kind, destination).await;
     drop(admission);
     Ok(routed)
+}
+
+async fn answer_for_account<A: ChunkAllocator + Clone + 'static>(
+    stage: &Stage<'_, A>,
+    domain: &str,
+    stanza: RoutedStanza<A>,
+    kind: IqType,
+) -> Routed {
+    let Some(route) = stage.router.service(domain) else {
+        return Routed::FAILED;
+    };
+    let origin = Origin::Service { domain };
+    let answered = peer::answer_iq(
+        stage,
+        &origin,
+        stanza,
+        Destination::Account,
+        kind,
+        async |answer| {
+            // An IQ result or error never gets an error reply, so a failed dispatch needs no handling.
+            let _ = dispatch(stage, route, answer).await;
+        },
+    )
+    .await;
+    if answered.is_ok() {
+        Routed::new(ServiceDelivery::Delivered, true)
+    } else {
+        Routed::FAILED
+    }
 }
 
 async fn missing_resource<A: ChunkAllocator + Clone>(

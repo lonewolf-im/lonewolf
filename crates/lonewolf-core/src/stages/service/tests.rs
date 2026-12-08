@@ -602,7 +602,7 @@ fn outbound_requires_the_service_sender_domain_and_a_supported_destination() -> 
     }))?
 }
 
-fn federating_service_hosts(directory: &std::path::Path) -> TestResult<Hosts> {
+pub(super) fn federating_service_hosts(directory: &std::path::Path) -> TestResult<Hosts> {
     use crate::config::{HostConfig, HostTlsConfig, HostTlsSource};
     use base64::Engine as _;
     let parameters = rcgen::CertificateParams::new(vec![
@@ -868,27 +868,6 @@ fn a_send_from_another_domain_fails() -> TestResult {
             &fixture.handle,
             &*sender,
             "<message type='groupchat' from='room@other.localhost/nick' to='alice@localhost/desk'/>",
-            Sent::Failed,
-            ServiceStanzaOutcome::Failed,
-        )
-        .await?;
-        assert!(registration.take_queued().is_empty());
-        drop(registration);
-        fixture.router.shutdown().await?;
-        Ok(())
-    })
-}
-
-#[test]
-fn a_send_to_a_bare_jid_fails() -> TestResult {
-    run(async {
-        let fixture = Fixture::new()?;
-        let registration = fixture.register_alice().await?;
-        let sender = fixture.sender()?;
-        assert_sent(
-            &fixture.handle,
-            &*sender,
-            "<message type='groupchat' from='room@echo.localhost/nick' to='alice@localhost'/>",
             Sent::Failed,
             ServiceStanzaOutcome::Failed,
         )

@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use lonewolf_extension::ExtensionFuture;
 use lonewolf_extension::delivery::{DeliveryError, DeliveryFuture, HostLookup};
@@ -269,6 +269,14 @@ impl<A: ChunkAllocator + Clone + 'static> ServiceSender<A> for Sender<A> {
 
     fn wall_now(&self) -> SystemTime {
         crate::clock::wall_now()
+    }
+
+    fn now(&self) -> Instant {
+        crate::clock::now()
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> ExtensionFuture<'_, ()> {
+        Box::pin(crate::clock::sleep_until(deadline))
     }
 }
 

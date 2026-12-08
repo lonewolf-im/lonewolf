@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 async-channel.workspace = true
+futures-util.workspace = true
 getrandom.workspace = true
 lonewolf-storage.workspace = true
 lonewolf-util.workspace = true

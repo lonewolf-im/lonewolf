@@ -14,8 +14,8 @@ use super::actor::{self, Actor};
 use super::budget::{Charge, QueueBudgets, QueueBytes};
 use super::visitors::{MAX_VISITS_PER_ACCOUNT, VISITS_PER_DOMAIN_DIVISOR, Visitors};
 use super::{
-    Command, CommandKind, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Room, VisitNumbers, bare_jid,
-    domain_of,
+    Command, CommandKind, PendingIq, PendingIqs, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Room,
+    VisitNumbers, bare_jid, domain_of,
 };
 use crate::muc::Limits;
 use crate::service::ServiceOutbound;
@@ -26,6 +26,7 @@ const ROOMS_PER_CREATOR_DIVISOR: usize = 16;
 pub(in crate::muc) struct Mailbox<A: ChunkAllocator> {
     pub(super) sender: Sender<Command<A>>,
     bytes: Arc<QueueBytes>,
+    pending: Arc<PlMutex<PendingIqs>>,
 }
 
 pub(in crate::muc) type Shard<A> = HashMap<Box<str>, Mailbox<A>>;
@@ -182,6 +183,19 @@ impl<A: ChunkAllocator> Registry<A> {
         }
     }
 
+    /// Removes the forwarded request of `room` that `from` answers to `nick` with `id`.
+    /// Never holds the shard lock and the table lock together.
+    pub(in crate::muc) fn claim(
+        &self,
+        room: &str,
+        id: &str,
+        nick: &str,
+        from: &str,
+    ) -> Option<PendingIq> {
+        let pending = Arc::clone(&self.shared.shard(room).get(room)?.pending);
+        pending.lock().claim(id, nick, from)
+    }
+
     fn create(
         &self,
         shard: &mut Shard<A>,
@@ -211,6 +225,7 @@ impl<A: ChunkAllocator> Registry<A> {
             return Err(refused(Refusal::Exhausted, command));
         };
         let (sender, mailbox) = async_channel::bounded(ROOM_MAILBOX + RELIABLE_HEADROOM);
+        let pending = Arc::<PlMutex<PendingIqs>>::default();
         let actor = Actor {
             domain: Arc::clone(&self.shared.domain),
             room_jid: format!("{room}@{}", self.shared.domain).into(),
@@ -218,6 +233,7 @@ impl<A: ChunkAllocator> Registry<A> {
             room: Room::new(
                 Arc::clone(&self.shared.numbers),
                 Arc::clone(&self.shared.visitors),
+                Arc::clone(&pending),
             ),
             sender: outgoing,
             limits: self.shared.limits,
@@ -241,7 +257,14 @@ impl<A: ChunkAllocator> Registry<A> {
         };
         match sender.try_send(command) {
             Ok(()) => {
-                shard.insert(room.into(), Mailbox { sender, bytes });
+                shard.insert(
+                    room.into(),
+                    Mailbox {
+                        sender,
+                        bytes,
+                        pending,
+                    },
+                );
                 Ok(())
             }
             Err(error) => Err(refused(Refusal::Full, uncharged(error.into_inner()))),

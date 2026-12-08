@@ -1614,6 +1614,7 @@ version = "0.3.2"
 dependencies = [
  "async-channel",
  "futures-executor",
+ "futures-util",
  "getrandom 0.4.3",
  "lonewolf-auth",
  "lonewolf-storage",

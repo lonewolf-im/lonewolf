@@ -3,13 +3,35 @@
 use crate::support::{C2sSuite, Client, TestResult};
 
 use super::{
-    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH, THIRDWITCH,
-    assert_departure, depart, enter_as_participant, enter_with_history, expect_refusal, groupchat,
-    item, presence, renamed_item, room_with_bob, stanza_error, statuses, subject, unavailable,
-    user,
+    ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH,
+    STANZAS, THIRDWITCH, assert_departure, depart, enter_as_participant, enter_with_history,
+    expect_refusal, groupchat, item, presence, renamed_item, room_with_bob, stanza_error, statuses,
+    subject, unavailable, user,
 };
 
 const OLDHAG: &str = "room@conference.localhost/oldhag";
+const VERSION: &str = "jabber:iq:version";
+
+/// Receives a request that the room forwarded and returns the `id` the room gave it, which `expected` must use.
+pub(super) fn forwarded(
+    client: &mut Client,
+    expected: impl Fn(&str) -> String,
+) -> TestResult<String> {
+    let request = client.receive()?;
+    let id = request
+        .attribute("id")
+        .ok_or("forwarded request without an id")?
+        .to_owned();
+    assert!(
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+        "{request:?}"
+    );
+    request.assert_xml(&expected(&id))?;
+    Ok(id)
+}
 
 fn with_show(from: &str, to: &str, show: &str, item: &str, codes: &[u16]) -> String {
     let codes = statuses(codes);
@@ -374,4 +396,98 @@ fn session_close_after_a_leave_and_rejoin_in_one_write_ends_the_visit() -> TestR
 #[test]
 fn session_close_after_going_unavailable_and_rejoining_in_one_write_ends_the_visit() -> TestResult {
     session_close_after_rejoining_in_one_write("<presence type='unavailable'/>", true)
+}
+
+#[test]
+fn occupants_exchange_iq_requests_without_real_jids() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+
+    let query = format!("<query xmlns='{VERSION}'/>");
+    alice.send(&format!(
+        "<iq type='get' to='{THIRDWITCH}' id='version1'>{query}</iq>"
+    ))?;
+    let id = forwarded(&mut bob, |id| {
+        format!(
+            "<iq xmlns='{CLIENT}' type='get' id='{id}' from='{FIRSTWITCH}' to='{BOB}'>{query}</iq>"
+        )
+    })?;
+    let version = format!("<query xmlns='{VERSION}'><name>Lonewolf</name></query>");
+    bob.send(&format!(
+        "<iq type='result' to='{FIRSTWITCH}' id='{id}'>{version}</iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='version1' from='{THIRDWITCH}' to='{ALICE}'>{version}</iq>"
+    ))?;
+
+    let info = format!("<query xmlns='{DISCO_INFO}'/>");
+    bob.send(&format!(
+        "<iq type='get' to='{FIRSTWITCH}' id='info1'>{info}</iq>"
+    ))?;
+    let id = forwarded(&mut alice, |id| {
+        format!(
+            "<iq xmlns='{CLIENT}' type='get' id='{id}' from='{THIRDWITCH}' to='{ALICE}'>{info}</iq>"
+        )
+    })?;
+    let features = format!(
+        "<query xmlns='{DISCO_INFO}'><identity category='client' type='pc'/><feature var='{VERSION}'/></query>"
+    );
+    alice.send(&format!(
+        "<iq type='result' to='{THIRDWITCH}' id='{id}'>{features}</iq>"
+    ))?;
+    bob.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='info1' from='{FIRSTWITCH}' to='{BOB}'>{features}</iq>"
+    ))?;
+
+    let ping = "<ping xmlns='urn:xmpp:ping'/>";
+    alice.send(&format!(
+        "<iq type='get' to='{THIRDWITCH}' id='ping1'>{ping}</iq>"
+    ))?;
+    let id = forwarded(&mut bob, |id| {
+        format!(
+            "<iq xmlns='{CLIENT}' type='get' id='{id}' from='{FIRSTWITCH}' to='{BOB}'>{ping}</iq>"
+        )
+    })?;
+    bob.send(&format!(
+        "<iq type='error' to='{FIRSTWITCH}' id='{id}'>{ping}<error type='cancel' by='{BOB}'><service-unavailable xmlns='{STANZAS}'/></error></iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='error' id='ping1' from='{THIRDWITCH}' to='{ALICE}'>{ping}<error type='cancel'><service-unavailable xmlns='{STANZAS}'/></error></iq>"
+    ))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn occupant_vcard_request_is_answered_by_the_targets_server() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc', 'vcard'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    bob.send(
+        "<iq type='set' id='publish'><vCard xmlns='vcard-temp'><FN>Third Witch</FN></vCard></iq>",
+    )?;
+    bob.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='publish' to='{BOB}'/>"
+    ))?;
+
+    alice.send(&format!(
+        "<iq type='get' to='{THIRDWITCH}' id='card1'><vCard xmlns='vcard-temp'/></iq>"
+    ))?;
+    let reply = alice.receive()?;
+    reply.assert_name(CLIENT, "iq");
+    assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
+    assert_eq!(reply.attribute("id"), Some("card1"), "{reply:?}");
+    assert_eq!(reply.attribute("from"), Some(THIRDWITCH), "{reply:?}");
+    assert_eq!(reply.attribute("to"), Some(ALICE), "{reply:?}");
+    let name = reply
+        .child("vcard-temp", "vCard")?
+        .child("vcard-temp", "FN")?;
+    assert_eq!(name.text, "Third Witch");
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
 }

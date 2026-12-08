@@ -4,12 +4,16 @@ use std::collections::HashSet;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
+use std::time::Instant;
 
 use async_channel::Receiver;
+use futures_util::future::Either;
 use lonewolf_util::arena::ChunkAllocator;
+use lonewolf_util::race::race;
 
 use super::registry::Retirement;
 use super::{Command, CommandKind, NO_VISIT, Outcome, Output, Render, Room, Source};
+use crate::ExtensionFuture;
 use crate::muc::Limits;
 use crate::service::{Sent, ServiceSender};
 
@@ -41,9 +45,39 @@ impl<A: ChunkAllocator> Drop for Actor<A> {
 }
 
 /// Sends every stanza of one command before it takes the next, so the room queue is the only backpressure.
+/// While forwarded requests wait for answers, it also wakes at the earliest deadline to fail the expired ones.
 pub(super) async fn run<A: ChunkAllocator>(mut actor: Actor<A>) {
-    while let Ok(command) = actor.mailbox.recv().await {
-        actor.step(command).await;
+    let sender = Arc::clone(&actor.sender);
+    // Kept while the earliest deadline stays the same, so a command does not rearm the timer.
+    let mut timer: Option<(Instant, ExtensionFuture<'_, ()>)> = None;
+    loop {
+        let woken = match actor.room.next_deadline() {
+            None => {
+                timer = None;
+                Either::Left(actor.mailbox.recv().await)
+            }
+            // The race below prefers a waiting command, so a steady backlog would otherwise hold off every expiry.
+            Some(deadline) if deadline <= sender.now() => {
+                timer = None;
+                Either::Right(())
+            }
+            Some(deadline) => {
+                let mut sleep = match timer.take() {
+                    Some((armed, sleep)) if armed == deadline => sleep,
+                    _ => sender.sleep_until(deadline),
+                };
+                let woken = race(actor.mailbox.recv(), sleep.as_mut()).await;
+                if matches!(woken, Either::Left(_)) {
+                    timer = Some((deadline, sleep));
+                }
+                woken
+            }
+        };
+        match woken {
+            Either::Left(Ok(command)) => actor.step(command).await,
+            Either::Left(Err(_)) => return,
+            Either::Right(()) => actor.expire().await,
+        }
         if actor.room.is_vacant() && actor.retirement.retire(&actor.mailbox) {
             return;
         }
@@ -64,9 +98,27 @@ async fn yield_to_runtime() {
 }
 
 impl<A: ChunkAllocator> Actor<A> {
-    /// Each lost recipient either removes its visit or is ignored as stale, so the removals end.
     async fn step(&mut self, command: Command<A>) {
         self.apply(command).await;
+        self.settle().await;
+    }
+
+    async fn expire(&mut self) {
+        let output = self.room.expire(self.sender.now());
+        if let Some(lapsed) = &output.lapsed {
+            tracing::debug!(
+                service_domain = &*self.domain,
+                room_jid = &*self.room_jid,
+                expired = lapsed.entries.len(),
+                "forwarded requests expired"
+            );
+        }
+        self.deliver(output).await;
+        self.settle().await;
+    }
+
+    /// Each lost recipient either removes its visit or is ignored as stale, so the removals end.
+    async fn settle(&mut self) {
         while let Some((real, visit)) = self.lost.pop() {
             let removal = Command {
                 request: None,
@@ -84,7 +136,9 @@ impl<A: ChunkAllocator> Actor<A> {
             change,
             occupants,
             output,
-        } = self.room.apply(command, &self.limits, wall);
+        } = self
+            .room
+            .apply(command, &self.limits, wall, self.sender.now());
         tracing::debug!(
             service_domain = &*self.domain,
             room_jid = &*self.room_jid,
@@ -96,7 +150,7 @@ impl<A: ChunkAllocator> Actor<A> {
     }
 
     async fn deliver(&mut self, output: Output<A>) {
-        if output.reply.is_none() && output.event.is_none() {
+        if output.is_empty() {
             return;
         }
         let mut buffer = std::mem::take(&mut self.buffer);

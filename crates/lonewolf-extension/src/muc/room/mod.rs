@@ -4,6 +4,7 @@ mod actor;
 mod budget;
 mod config;
 mod history;
+mod pending;
 mod registry;
 #[cfg(test)]
 mod tests;
@@ -13,6 +14,8 @@ pub(super) use budget::{Charge, Payload, QueueBudgets};
 use config::RoomConfig;
 use history::History;
 pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest, MAX_HISTORY_BYTES};
+use pending::PENDING_IQ_TIMEOUT;
+pub(super) use pending::{FORWARD_ID_CHARS, ForwardId, Lapse, Lapsed, PendingIq, PendingIqs};
 pub(super) use registry::{Refusal, Refused, Registry};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
@@ -21,10 +24,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::RoutedStanza;
+use parking_lot::Mutex as PlMutex;
 
 use budget::COMMAND_BYTES;
 
@@ -121,6 +125,7 @@ pub(super) struct Room {
     history: History,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
+    pending: Arc<PlMutex<PendingIqs>>,
 }
 
 /// What the renderer needs to answer the stanza behind a command. Holds no stanza and no arena.
@@ -206,6 +211,11 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         real: Arc<str>,
         target: InfoTarget,
     },
+    /// An IQ request to an occupant.
+    Forward {
+        real: Arc<str>,
+        forward: Forward<A>,
+    },
     Undeliverable {
         real: Arc<str>,
         visit: u64,
@@ -224,7 +234,16 @@ pub(super) enum OwnerRequest {
 pub(super) enum InfoTarget {
     Room,
     RoomItems,
-    Occupant,
+}
+
+/// An IQ request to the occupant `nick`, which the room forwards with `id`.
+pub(super) struct Forward<A: ChunkAllocator> {
+    pub(super) nick: Arc<str>,
+    pub(super) id: ForwardId,
+    /// The request goes to the occupant's bare JID, which its server answers.
+    pub(super) bare: bool,
+    /// The bounded copy of the request.
+    pub(super) request: RoutedStanza<A>,
 }
 
 impl<A: ChunkAllocator> Command<A> {
@@ -269,6 +288,9 @@ impl<A: ChunkAllocator> Command<A> {
                 nick,
                 message,
             } => real.len() + nick.len() + message.reserved_bytes(),
+            CommandKind::Forward { real, forward } => {
+                real.len() + forward.nick.len() + forward.request.reserved_bytes()
+            }
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. } => real.len(),
@@ -293,6 +315,7 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Subject { real, .. }
             | Self::Private { real, .. }
             | Self::Info { real, .. }
+            | Self::Forward { real, .. }
             | Self::Undeliverable { real, .. } => real,
         }
     }
@@ -306,7 +329,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Groupchat { .. }
             | Self::Subject { .. }
             | Self::Private { .. }
-            | Self::Info { .. } => Some(Reply::ItemNotFound),
+            | Self::Info { .. }
+            | Self::Forward { .. } => Some(Reply::ItemNotFound),
             Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } => None,
         }
     }
@@ -327,10 +351,8 @@ pub(super) enum Reply {
     BadRequest,
     /// The room is at `max_occupants_per_room`.
     RoomFull,
-    /// A place limit refused the join.
+    /// A place limit refused the join, or the room holds as many forwarded requests as it may.
     ResourceConstraint,
-    /// An occupant-addressed request from an occupant.
-    Unsupported,
     /// An empty IQ result.
     Done,
     /// An IQ result with an empty configuration query.
@@ -428,6 +450,14 @@ pub(super) enum Event<A: ChunkAllocator> {
         to: Target,
         message: Payload<A>,
     },
+    /// To `to` only, or to its bare JID when `bare`: `request` from the occupant JID of `from_nick`, with `id`.
+    Forward {
+        from_nick: Arc<str>,
+        to: Target,
+        bare: bool,
+        id: ForwardId,
+        request: Payload<A>,
+    },
 }
 
 /// What one command asks the renderer to deliver.
@@ -438,12 +468,26 @@ pub(super) struct Output<A: ChunkAllocator> {
     /// The sender's visit number before the command ran.
     pub(super) visit: Option<u64>,
     pub(super) event: Option<Event<A>>,
+    pub(super) lapsed: Option<Lapsed>,
+}
+
+impl<A: ChunkAllocator> Output<A> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.reply.is_none() && self.event.is_none() && self.lapsed.is_none()
+    }
 }
 
 pub(super) struct Outcome<A: ChunkAllocator> {
     pub(super) change: Change,
     pub(super) occupants: usize,
     pub(super) output: Output<A>,
+}
+
+impl<A: ChunkAllocator> Outcome<A> {
+    fn lapsing(mut self, lapsed: Option<Lapsed>) -> Self {
+        self.output.lapsed = lapsed;
+        self
+    }
 }
 
 /// One stanza for one recipient.
@@ -481,6 +525,7 @@ pub(super) trait Render<A: ChunkAllocator>: Send + Sync {
 struct Ctx<'a> {
     limits: &'a Limits,
     wall: SystemTime,
+    now: Instant,
 }
 
 impl Ctx<'_> {
@@ -493,6 +538,7 @@ impl Ctx<'_> {
                 request: None,
                 visit: None,
                 event,
+                lapsed: None,
             },
         }
     }
@@ -520,7 +566,7 @@ impl Ctx<'_> {
     }
 }
 
-fn bare_jid(full: &str) -> &str {
+pub(super) fn bare_jid(full: &str) -> &str {
     full.split_once('/').map_or(full, |(bare, _)| bare)
 }
 
@@ -530,7 +576,11 @@ pub(super) fn domain_of(full: &str) -> &str {
 }
 
 impl Room {
-    pub(super) fn new(numbers: Arc<VisitNumbers>, visitors: Arc<Visitors>) -> Self {
+    pub(super) fn new(
+        numbers: Arc<VisitNumbers>,
+        visitors: Arc<Visitors>,
+        pending: Arc<PlMutex<PendingIqs>>,
+    ) -> Self {
         Self {
             phase: Phase::Absent,
             affiliations: BTreeMap::new(),
@@ -543,6 +593,7 @@ impl Room {
             history: History::default(),
             numbers,
             visitors,
+            pending,
         }
     }
 
@@ -550,21 +601,23 @@ impl Room {
         self.visits.is_empty()
     }
 
-    /// Applies one command at wall-clock time `wall`. A refused admission leaves the room and the visit numbers unchanged.
+    /// Applies one command at wall-clock time `wall` and monotonic time `now`.
+    /// A refused admission leaves the room and the visit numbers unchanged.
     pub(super) fn apply<A: ChunkAllocator>(
         &mut self,
         command: Command<A>,
         limits: &Limits,
         wall: SystemTime,
+        now: Instant,
     ) -> Outcome<A> {
         let Command {
-            request,
+            mut request,
             kind,
             charge,
         } = command;
         let visit = self.visits.get(kind.real()).map(|visit| visit.number);
         let id = request.as_ref().and_then(|request| request.id.as_deref());
-        let ctx = Ctx { limits, wall };
+        let ctx = Ctx { limits, wall, now };
         let mut outcome = if self.phase == Phase::Absent
             && !matches!(kind, CommandKind::Join { .. })
         {
@@ -605,6 +658,10 @@ impl Room {
                     message,
                 } => self.private(ctx, &real, &nick, message, charge),
                 CommandKind::Info { real, target } => self.info(ctx, &real, target),
+                CommandKind::Forward { real, forward } => {
+                    let original = request.as_mut().map(|request| &mut request.id);
+                    self.forward(ctx, real, forward, charge, original)
+                }
                 CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
             }
         };
@@ -787,6 +844,7 @@ impl Room {
             member: member.clone(),
             visit: number,
         };
+        let lapsed = Lapsed::new(Lapse::Withdrawn, self.pending.lock().for_target(number));
         let (welcome, history, subject) = match join {
             Some(request) => (
                 Some(Arc::clone(&self.members)),
@@ -806,6 +864,7 @@ impl Room {
                 subject,
             },
         )
+        .lapsing(lapsed)
     }
 
     fn add_visit(
@@ -908,8 +967,9 @@ impl Room {
         let destroyed = self.phase == Phase::Locked && self.visits.len() == 1;
         match self.remove_visit(real) {
             Some(leaver) => {
+                let lapsed = self.end_requests(leaver.visit);
                 let event = self.departed(leaver, status, true, destroyed);
-                ctx.told(Change::Left, event)
+                ctx.told(Change::Left, event).lapsing(lapsed)
             }
             None => ctx.quiet(),
         }
@@ -931,11 +991,19 @@ impl Room {
         let destroyed = self.phase == Phase::Locked && self.visits.len() == 1;
         match self.remove_visit(real) {
             Some(leaver) => {
+                let lapsed = self.end_requests(leaver.visit);
                 let event = self.departed(leaver, None, false, destroyed);
-                ctx.told(Change::Removed, event)
+                ctx.told(Change::Removed, event).lapsing(lapsed)
             }
             None => ctx.quiet(),
         }
+    }
+
+    /// Forgets the requests that an ended visit forwarded and fails those forwarded to it.
+    fn end_requests(&self, visit: u64) -> Option<Lapsed> {
+        let mut pending = self.pending.lock();
+        pending.drop_requester(visit);
+        Lapsed::new(Lapse::Withdrawn, pending.for_target(visit))
     }
 
     fn departed<A: ChunkAllocator>(
@@ -1117,8 +1185,81 @@ impl Room {
         ctx.answer(match target {
             InfoTarget::Room => Reply::RoomInfo,
             InfoTarget::RoomItems => Reply::RoomItems,
-            InfoTarget::Occupant if self.visits.contains_key(real) => Reply::Unsupported,
-            InfoTarget::Occupant => Reply::BadRequest,
         })
+    }
+
+    /// Checks occupancy before the nick, so that a sender outside the room cannot learn which nicks exist.
+    /// Takes the requester's `id` from `original` only once the request is forwarded, because a refusal answers with it.
+    fn forward<A: ChunkAllocator>(
+        &self,
+        ctx: Ctx<'_>,
+        real: Arc<str>,
+        forward: Forward<A>,
+        charge: Option<Charge>,
+        original: Option<&mut Option<Box<str>>>,
+    ) -> Outcome<A> {
+        if self.phase != Phase::Open {
+            return ctx.answer(Reply::ItemNotFound);
+        }
+        let Some(requester) = self.visits.get(&*real) else {
+            return ctx.answer(Reply::BadRequest);
+        };
+        let Some(target) = self
+            .nicks
+            .get(&*forward.nick)
+            .and_then(|holder| self.visits.get(holder))
+        else {
+            return ctx.answer(Reply::ItemNotFound);
+        };
+        let Some(to) = self.targets.iter().find(|to| to.visit == target.number) else {
+            return ctx.quiet();
+        };
+        let mut pending = self.pending.lock();
+        if !pending.admits(requester.number) {
+            return ctx.answer(Reply::ResourceConstraint);
+        }
+        let Forward {
+            id, bare, request, ..
+        } = forward;
+        pending.insert(
+            id,
+            PendingIq {
+                requester: real,
+                requester_visit: requester.number,
+                requester_nick: Arc::clone(&requester.nick),
+                original_id: original.and_then(Option::take),
+                target_visit: target.number,
+                target_nick: Arc::clone(&target.nick),
+                target: Arc::clone(&to.real),
+                bare,
+                deadline: ctx.now + PENDING_IQ_TIMEOUT,
+            },
+        );
+        drop(pending);
+        ctx.told(
+            Change::None,
+            Event::Forward {
+                from_nick: Arc::clone(&requester.nick),
+                to: to.clone(),
+                bare,
+                id,
+                request: Payload::new(request, charge),
+            },
+        )
+    }
+
+    /// Fails every forwarded request whose deadline passed by `now`.
+    pub(super) fn expire<A: ChunkAllocator>(&self, now: Instant) -> Output<A> {
+        Output {
+            reply: None,
+            request: None,
+            visit: None,
+            event: None,
+            lapsed: Lapsed::new(Lapse::Expired, self.pending.lock().expired(now)),
+        }
+    }
+
+    pub(super) fn next_deadline(&self) -> Option<Instant> {
+        self.pending.lock().earliest()
     }
 }

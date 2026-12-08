@@ -8,10 +8,12 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::task::{Context, Waker};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
-use lonewolf_xmpp::stanza::{MessageType, RoutedStanza, Stanza, StanzaNamespace, StanzaType};
+use lonewolf_xmpp::stanza::{
+    Element, IqType, MessageType, RoutedStanza, Stanza, StanzaNamespace, StanzaType,
+};
 use parking_lot::Mutex as PlMutex;
 
 use super::actor::YIELD_EVERY;
@@ -21,10 +23,10 @@ use super::history::MAX_HISTORY_BYTES;
 use super::registry::{Refusal, Refused, Registry};
 use super::visitors::Visitors;
 use super::{
-    Affiliation, Change, Command, CommandKind, Event, HistoryCopy, HistoryRequest, InfoTarget,
-    NO_VISIT, OWNER_HEADROOM, Occupant, Outcome, Outgoing, Output, OwnerRequest, Phase,
-    QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room,
-    Source, Subject, Target, VisitNumbers, bare_jid,
+    Affiliation, Change, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
+    HistoryRequest, InfoTarget, Lapse, NO_VISIT, OWNER_HEADROOM, Occupant, Outcome, Outgoing,
+    Output, OwnerRequest, PendingIqs, Phase, QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, Render,
+    Reply, Request, RequestKind, Role, Room, Source, Subject, Target, VisitNumbers, bare_jid,
 };
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
@@ -129,6 +131,38 @@ fn chat(real: &str) -> CommandKind<A> {
         history: None,
         real: real.into(),
         message: groupchat(),
+    }
+}
+
+fn forward(real: &str, nick: &str) -> CommandKind<A> {
+    forward_as(real, nick, 0)
+}
+
+fn forward_as(real: &str, nick: &str, id: u128) -> CommandKind<A> {
+    let mut arena: Arena<A> = Arena::try_new(ArenaConfig::default()).unwrap();
+    let ping = Element::builder_in("ping", "urn:xmpp:ping", &mut arena)
+        .unwrap()
+        .build()
+        .unwrap();
+    let stanza = Stanza::builder_in(
+        StanzaType::Iq(IqType::Get),
+        StanzaNamespace::Client,
+        &mut arena,
+    )
+    .id(Some("ping1"))
+    .unwrap()
+    .child(ping)
+    .unwrap()
+    .build()
+    .unwrap();
+    CommandKind::Forward {
+        real: real.into(),
+        forward: Forward {
+            nick: nick.into(),
+            id: ForwardId::new(id),
+            bare: false,
+            request: RoutedStanza::from_parts(stanza, arena),
+        },
     }
 }
 
@@ -327,8 +361,10 @@ struct Rig {
     room: Room,
     limits: Limits,
     wall: SystemTime,
+    now: Instant,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
+    pending: Arc<PlMutex<PendingIqs>>,
 }
 
 impl Rig {
@@ -343,12 +379,19 @@ impl Rig {
     fn with_visitors(max_occupants: usize, visitors: Visitors) -> Self {
         let numbers = Arc::new(VisitNumbers::default());
         let visitors = Arc::new(visitors);
+        let pending = Arc::<PlMutex<PendingIqs>>::default();
         Self {
-            room: Room::new(Arc::clone(&numbers), Arc::clone(&visitors)),
+            room: Room::new(
+                Arc::clone(&numbers),
+                Arc::clone(&visitors),
+                Arc::clone(&pending),
+            ),
             limits: limits(16, max_occupants),
             wall: UNIX_EPOCH,
+            now: Instant::now(),
             numbers,
             visitors,
+            pending,
         }
     }
 
@@ -358,7 +401,7 @@ impl Rig {
             kind,
             charge: None,
         };
-        self.room.apply(command, &self.limits, self.wall)
+        self.room.apply(command, &self.limits, self.wall, self.now)
     }
 
     fn reply(&mut self, kind: CommandKind<A>) -> Option<Reply> {
@@ -1454,7 +1497,7 @@ fn absent_phase_answers_like_a_missing_entry() {
             (chat(ALICE), Some(Reply::ItemNotFound)),
             (private(ALICE, "alice"), Some(Reply::ItemNotFound)),
             (info(ALICE, InfoTarget::Room), Some(Reply::ItemNotFound)),
-            (info(ALICE, InfoTarget::Occupant), Some(Reply::ItemNotFound)),
+            (forward(ALICE, "alice"), Some(Reply::ItemNotFound)),
             (undeliverable(ALICE, 0), None),
         ]
     };
@@ -1496,13 +1539,65 @@ fn info_is_answered_by_phase_and_requester() {
         Some(Reply::RoomInfo)
     );
     assert_eq!(
-        rig.reply(info(BOB, InfoTarget::Occupant)),
-        Some(Reply::BadRequest)
+        rig.reply(info(BOB, InfoTarget::RoomItems)),
+        Some(Reply::RoomItems)
     );
+}
+
+#[test]
+fn forward_checks_phase_then_occupancy_then_the_nick() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
     assert_eq!(
-        rig.reply(info(ALICE, InfoTarget::Occupant)),
-        Some(Reply::Unsupported)
+        rig.reply(forward(ALICE, "alice")),
+        Some(Reply::ItemNotFound)
     );
+    rig.apply(unlock(ALICE));
+    rig.apply(join(BOB, "bob"));
+    assert_eq!(rig.reply(forward(CAROL, "bob")), Some(Reply::BadRequest));
+    assert_eq!(rig.reply(forward(CAROL, "ghost")), Some(Reply::BadRequest));
+    assert_eq!(
+        rig.reply(forward(ALICE, "ghost")),
+        Some(Reply::ItemNotFound)
+    );
+    assert!(rig.pending.lock().requesters().is_empty());
+
+    let forwarded = rig.apply(forward(ALICE, "bob"));
+    let Some(Event::Forward { from_nick, to, .. }) = &forwarded.output.event else {
+        panic!("expected a forwarded request");
+    };
+    assert_eq!((&**from_nick, &*to.real), ("alice", BOB));
+    assert_eq!(rig.pending.lock().requesters(), [ALICE]);
+}
+
+#[test]
+fn an_ended_visit_fails_requests_to_it_and_forgets_its_own() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(forward_as(ALICE, "bob", 1));
+    rig.apply(forward_as(BOB, "carol", 2));
+    rig.apply(forward_as(CAROL, "alice", 3));
+    rig.apply(forward_as(BOB, "bob", 4));
+
+    let left = rig.apply(leave(BOB));
+    let Some(lapsed) = left.output.lapsed else {
+        panic!("expected lapsed requests");
+    };
+    assert_eq!(lapsed.cause, Lapse::Withdrawn);
+    let requesters: Vec<&str> = lapsed
+        .entries
+        .iter()
+        .map(|entry| &*entry.requester)
+        .collect();
+    assert_eq!(requesters, [ALICE]);
+    assert_eq!(rig.pending.lock().requesters(), [CAROL]);
+
+    rig.apply(leave(CAROL));
+    rig.apply(leave(ALICE));
+    assert!(rig.room.is_vacant());
+    assert!(rig.pending.lock().requesters().is_empty());
 }
 
 #[test]

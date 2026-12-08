@@ -1771,6 +1771,37 @@ fn occupant_discovery_from_a_non_occupant_is_a_bad_request() -> TestResult {
 }
 
 #[test]
+fn iq_to_an_occupant_from_a_non_occupant_is_a_bad_request() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+
+    for to in [THIRDWITCH, "room@conference.localhost/ghost"] {
+        for payload in [
+            "<query xmlns='jabber:iq:version'/>",
+            "<ping xmlns='urn:xmpp:ping'/>",
+        ] {
+            carol.send(&format!(
+                "<iq type='get' to='{to}' id='probe'>{payload}</iq>"
+            ))?;
+            expect_refusal(
+                &mut carol,
+                &format!(
+                    "<iq xmlns='jabber:client' type='error' id='probe' from='{to}' to='{CAROL}'>{}</iq>",
+                    stanza_error("modify", "bad-request")
+                ),
+            )?;
+        }
+    }
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
 fn other_room_requests_get_service_unavailable() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let mut alice = alice(&suite)?;

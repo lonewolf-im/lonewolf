@@ -33,11 +33,11 @@ use crate::{
 use address::{Address, classify};
 use message::{CopyRefusal, groupchat_copy};
 use options::MucOptions;
-use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza};
+use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza, relayed_answer};
 use retained::RetainError;
 use room::{
-    Command, CommandKind, HistoryCopy, InfoTarget, MAX_REQUEST_ID_BYTES, QueueBudgets, Refusal,
-    Refused, Registry, Render, Request, RequestKind, domain_of,
+    Command, CommandKind, Forward, ForwardId, HistoryCopy, InfoTarget, MAX_REQUEST_ID_BYTES,
+    QueueBudgets, Refusal, Refused, Registry, Render, Request, RequestKind, domain_of,
 };
 
 pub const NAME: &str = "muc";
@@ -246,18 +246,18 @@ fn request_id<R: ArenaRead>(
 }
 
 #[derive(Debug, Eq, PartialEq)]
-enum MessageRefusal {
+enum RoomRefusal {
     TooLarge,
     Condition(StanzaErrorCondition),
 }
 
-impl From<StanzaErrorCondition> for MessageRefusal {
+impl From<StanzaErrorCondition> for RoomRefusal {
     fn from(condition: StanzaErrorCondition) -> Self {
         Self::Condition(condition)
     }
 }
 
-impl From<RetainError> for MessageRefusal {
+impl From<RetainError> for RoomRefusal {
     fn from(error: RetainError) -> Self {
         match error {
             RetainError::TooLarge => Self::TooLarge,
@@ -267,7 +267,7 @@ impl From<RetainError> for MessageRefusal {
     }
 }
 
-impl From<CopyRefusal> for MessageRefusal {
+impl From<CopyRefusal> for RoomRefusal {
     fn from(refusal: CopyRefusal) -> Self {
         match refusal {
             CopyRefusal::TooLarge => Self::TooLarge,
@@ -301,9 +301,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             StanzaType::Presence(PresenceType::Available | PresenceType::Unavailable) => {
                 return self.presence(&view, address, component_sender, real).await;
             }
-            StanzaType::Presence(_)
-            | StanzaType::Iq(IqType::Result | IqType::Error)
-            | StanzaType::Message(MessageType::Error) => {
+            StanzaType::Iq(IqType::Result | IqType::Error) => {
+                return self.relay_answer(&view, address).await;
+            }
+            StanzaType::Presence(_) | StanzaType::Message(MessageType::Error) => {
                 tracing::debug!(
                     service_domain = self.service.domain(),
                     outcome = "ignored",
@@ -317,17 +318,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             StanzaType::Message(kind) if address.is_room_scoped() => {
                 match self.room_message(&view, kind, address, real).await {
                     Ok(()) => return Ok(()),
-                    Err(MessageRefusal::TooLarge) => {
-                        return self
-                            .refuse(
-                                &view,
-                                RequestKind::Message,
-                                StanzaErrorCondition::PolicyViolation,
-                                Some(StanzaErrorClass::Modify),
-                            )
-                            .await;
+                    Err(RoomRefusal::TooLarge) => {
+                        return self.too_large(&view, RequestKind::Message).await;
                     }
-                    Err(MessageRefusal::Condition(condition)) => condition,
+                    Err(RoomRefusal::Condition(condition)) => condition,
                 }
             }
             StanzaType::Message(_) => StanzaErrorCondition::ItemNotFound,
@@ -335,7 +329,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             StanzaType::Iq(kind) if address.is_room_scoped() => {
                 match self.room_iq(&view, kind, address, sender).await {
                     Ok(()) => return Ok(()),
-                    Err(condition) => condition,
+                    Err(RoomRefusal::TooLarge) => {
+                        return self.too_large(&view, RequestKind::Iq).await;
+                    }
+                    Err(RoomRefusal::Condition(condition)) => condition,
                 }
             }
             StanzaType::Iq(kind) => return self.service_discovery(&view, kind).await,
@@ -346,6 +343,56 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             "conference request refused"
         );
         Err(refusal.into())
+    }
+
+    async fn too_large<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        kind: RequestKind,
+    ) -> Result<(), HandlerError> {
+        let condition = StanzaErrorCondition::PolicyViolation;
+        self.refuse(view, kind, condition, Some(StanzaErrorClass::Modify))
+            .await
+    }
+
+    /// Relays the answer to a forwarded request to its requester and drops any other IQ result or error.
+    async fn relay_answer<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        address: Address<'_>,
+    ) -> Result<(), HandlerError> {
+        let claimed = match (address, view.id(), view.from()) {
+            (Address::Occupant { room, nick }, Ok(Some(id)), Ok(Some(from))) => self
+                .registry
+                .claim(room, id, nick, from.as_str())
+                .map(|entry| (room, entry)),
+            _ => None,
+        };
+        let Some((room, entry)) = claimed else {
+            tracing::debug!(
+                service_domain = self.service.domain(),
+                outcome = "unmatched",
+                "conference iq answer dropped"
+            );
+            return Ok(());
+        };
+        let outbound = self.context.outbound;
+        let mut arena = outbound.arena().map_err(|_| INTERNAL)?;
+        let answer = relayed_answer(view, room, self.service.domain(), &entry, &mut arena)
+            .map_err(|_| INTERNAL)?;
+        let delivered = outbound
+            .route(RoutedStanza::from_parts(answer, arena))
+            .await;
+        tracing::debug!(
+            service_domain = self.service.domain(),
+            outcome = if delivered.is_ok() {
+                "relayed"
+            } else {
+                "undeliverable"
+            },
+            "conference iq answer relayed"
+        );
+        Ok(())
     }
 
     async fn service_discovery<R: ArenaRead>(
@@ -491,14 +538,14 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         kind: IqType,
         address: Address<'_>,
         sender: Option<(Arc<str>, bool)>,
-    ) -> Result<(), StanzaErrorCondition> {
+    ) -> Result<(), RoomRefusal> {
         let (real, full) = sender.ok_or(StanzaErrorCondition::BadRequest)?;
         let id = request_id(view)?;
         let (room, nick) = match address {
             Address::Room(room) => (room, None),
             Address::Occupant { room, nick } => (room, Some(nick)),
             Address::Service | Address::Invalid => {
-                return Err(StanzaErrorCondition::ItemNotFound);
+                return Err(StanzaErrorCondition::ItemNotFound.into());
             }
         };
         let child = view
@@ -507,12 +554,15 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             .next()
             .ok_or(StanzaErrorCondition::BadRequest)?
             .map_err(internal)?;
+        if let Some(nick) = nick {
+            let bare = kind == IqType::Get
+                && child.name() == "vCard"
+                && child.namespace() == crate::vcard::NAMESPACE;
+            return self.forward(view, room, nick, real, id, bare).await;
+        }
         let command = if child.namespace() == OWNER_NAMESPACE {
-            if nick.is_some() {
-                return Err(StanzaErrorCondition::ServiceUnavailable);
-            }
             if !full {
-                return Err(StanzaErrorCondition::BadRequest);
+                return Err(StanzaErrorCondition::BadRequest.into());
             }
             CommandKind::Owner {
                 real: Arc::clone(&real),
@@ -523,28 +573,62 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             .filter(|_| kind == IqType::Get)
         {
             if query.node.is_some() {
-                return Err(StanzaErrorCondition::ItemNotFound);
+                return Err(StanzaErrorCondition::ItemNotFound.into());
             }
-            let target = match (nick, query.kind) {
-                (Some(_), _) => InfoTarget::Occupant,
-                (None, QueryKind::Info) => InfoTarget::Room,
-                (None, QueryKind::Items) => InfoTarget::RoomItems,
+            let target = match query.kind {
+                QueryKind::Info => InfoTarget::Room,
+                QueryKind::Items => InfoTarget::RoomItems,
             };
             CommandKind::Info {
                 real: Arc::clone(&real),
                 target,
             }
         } else {
-            return Err(StanzaErrorCondition::ServiceUnavailable);
+            return Err(StanzaErrorCondition::ServiceUnavailable.into());
         };
         let request = Request {
             id,
             kind: RequestKind::Iq,
-            nick: nick.map(Arc::from),
+            nick: None,
             real,
             lang: None,
         };
-        self.enqueue(room, request, command).await
+        Ok(self.enqueue(room, request, command).await?)
+    }
+
+    /// Queues a bounded copy of an IQ request to the occupant `nick`, whatever its payload.
+    /// `bare` sends it to the occupant's bare JID, which its server answers.
+    async fn forward<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        room: &str,
+        nick: &str,
+        real: Arc<str>,
+        id: Option<Box<str>>,
+        bare: bool,
+    ) -> Result<(), RoomRefusal> {
+        let arena = self
+            .context
+            .outbound
+            .arena()
+            .map_err(|_| CopyRefusal::Unavailable)?;
+        let copy = groupchat_copy(view, self.service.limits.max_message_bytes.get(), arena)?;
+        let nick: Arc<str> = Arc::from(nick);
+        let request = Request {
+            id,
+            kind: RequestKind::Iq,
+            nick: Some(Arc::clone(&nick)),
+            real: Arc::clone(&real),
+            lang: None,
+        };
+        let forward = Forward {
+            nick,
+            id: ForwardId::random().map_err(internal)?,
+            bare,
+            request: copy,
+        };
+        let command = CommandKind::Forward { real, forward };
+        Ok(self.enqueue(room, request, command).await?)
     }
 
     async fn room_message<R: ArenaRead>(
@@ -553,7 +637,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         kind: MessageType,
         address: Address<'_>,
         real: Option<Arc<str>>,
-    ) -> Result<(), MessageRefusal> {
+    ) -> Result<(), RoomRefusal> {
         let real = real.ok_or(StanzaErrorCondition::BadRequest)?;
         let id = request_id(view)?;
         let room = match (kind, address) {
@@ -601,7 +685,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         nick: &str,
         real: Arc<str>,
         id: Option<Box<str>>,
-    ) -> Result<(), MessageRefusal> {
+    ) -> Result<(), RoomRefusal> {
         let arena = self
             .context
             .outbound

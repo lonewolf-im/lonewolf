@@ -6,6 +6,7 @@ mod handler;
 mod history;
 mod message;
 mod options;
+mod private;
 mod reply;
 mod rooms;
 mod subject;

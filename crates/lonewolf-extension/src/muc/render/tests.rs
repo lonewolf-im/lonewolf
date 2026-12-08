@@ -230,6 +230,15 @@ impl Rig {
         self.run(Some(request(real, None, RequestKind::Message)), kind)
     }
 
+    fn private(&mut self, real: &str, nick: &str, message: RoutedStanza<G>) -> Vec<Out> {
+        let kind = CommandKind::Private {
+            real: real.into(),
+            nick: nick.into(),
+            message,
+        };
+        self.run(Some(request(real, Some(nick), RequestKind::Message)), kind)
+    }
+
     fn leave(&mut self, real: &str, status: Option<&str>) -> Vec<Out> {
         let kind = CommandKind::Leave {
             real: real.into(),
@@ -1686,6 +1695,115 @@ fn maxchars_counts_characters_of_whole_stanzas() {
             ids(&rig.join_limited(WITCH, "witch", limited)),
             expected,
             "{maxchars}"
+        );
+    }
+}
+
+const USER: &str = "http://jabber.org/protocol/muc#user";
+
+#[test]
+fn private_message_is_delivered_from_the_senders_occupant_jid_with_one_muc_user_x() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let bob = rig.join(BOB, "bob")[0].visit;
+    rig.join(CAROL, "carol");
+    let stamp = "2002-09-10T23:08:25Z";
+    let message = stanza(
+        StanzaType::Message(MessageType::Chat),
+        CAROL,
+        &occupant("bob"),
+        Some("hgn27af1"),
+        &[
+            el("body", "jabber:client").text("Harpier cries"),
+            el("x", USER).child(el("item", USER).attr("jid", CAROL)),
+            el("html", "http://jabber.org/protocol/xhtml-im")
+                .child(el("body", "http://www.w3.org/1999/xhtml").text("Harpier cries")),
+            el("status", USER).attr("code", "110"),
+            el("delay", "urn:xmpp:delay")
+                .attr("from", ROOM)
+                .attr("stamp", stamp),
+            el("delay", "urn:xmpp:delay")
+                .attr("from", "other.example")
+                .attr("stamp", stamp),
+            el("active", "http://jabber.org/protocol/chatstates"),
+        ],
+    );
+
+    let out = rig.private(CAROL, "bob", message);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!((out[0].to.as_str(), out[0].visit), (BOB, bob));
+    assert!(out[0].declared, "a private message has one recipient");
+    assert_eq!(
+        out[0].xml,
+        format!(
+            "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{BOB}\" id=\"hgn27af1\" type=\"chat\"><body>Harpier cries</body><html xmlns=\"http://jabber.org/protocol/xhtml-im\"><body xmlns=\"http://www.w3.org/1999/xhtml\">Harpier cries</body></html><delay xmlns=\"urn:xmpp:delay\" from=\"other.example\" stamp=\"{stamp}\"/><active xmlns=\"http://jabber.org/protocol/chatstates\"/><x xmlns=\"{USER}\"/></message>",
+            occupant("carol")
+        )
+    );
+}
+
+#[test]
+fn private_message_from_a_remote_occupant_is_rescoped_and_keeps_a_missing_type() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let remote = "heath@remote.example/laptop";
+    rig.join(remote, "heath");
+    let message = stanza_scoped(
+        StanzaType::Message(MessageType::Normal),
+        StanzaNamespace::Server,
+        remote,
+        &occupant("alice"),
+        Some("m1"),
+        None,
+        &[
+            el("body", "jabber:server").text("Harpier cries"),
+            el("x", USER),
+        ],
+    );
+
+    let out = rig.private(remote, "alice", message);
+    assert_eq!(out.len(), 1, "{out:?}");
+    assert_eq!(
+        out[0].xml,
+        format!(
+            "<message xmlns=\"jabber:client\" from=\"{}\" to=\"{ALICE}\" id=\"m1\"><body>Harpier cries</body><x xmlns=\"{USER}\"/></message>",
+            occupant("heath")
+        )
+    );
+}
+
+#[test]
+fn private_message_refusals_come_from_the_addressed_occupant_jid() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let body = [el("body", "jabber:client").text("Harpier cries")];
+    let message = |from: &str, nick: &str| {
+        stanza(
+            StanzaType::Message(MessageType::Chat),
+            from,
+            &occupant(nick),
+            None,
+            &body,
+        )
+    };
+    for (from, nick, condition) in [
+        (BOB, "alice", "not-acceptable"),
+        (ALICE, "nobody", "item-not-found"),
+    ] {
+        let out = rig.private(from, nick, message(from, nick));
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].from, occupant(nick));
+        assert_eq!(out[0].to, from);
+        let error = format!(
+            "<error type=\"cancel\"><{condition} xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/>"
+        );
+        let xml = &out[0].xml;
+        assert!(
+            xml.starts_with("<message ") && xml.contains(" type=\"error\"") && xml.contains(&error),
+            "{xml}"
         );
     }
 }

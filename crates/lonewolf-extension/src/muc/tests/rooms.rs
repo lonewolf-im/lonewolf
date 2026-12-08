@@ -25,7 +25,7 @@ pub(super) const ALICE: &str = "alice@localhost/desk";
 pub(super) const BOB: &str = "bob@localhost/phone";
 pub(super) const CAROL: &str = "carol@localhost/tablet";
 pub(super) const HEATHWITCH: &str = "room@conference.localhost/heath";
-const BODY: &str = "Harpier cries: 'tis time, 'tis time.";
+pub(super) const BODY: &str = "Harpier cries: 'tis time, 'tis time.";
 
 pub(super) fn presence(
     from: &str,
@@ -81,7 +81,7 @@ pub(super) fn open_room(h: &Harness) {
     h.delivered();
 }
 
-fn error_of(xml: &str) -> (String, String) {
+pub(super) fn error_of(xml: &str) -> (String, String) {
     let start = xml.find("<error type=\"").expect(xml) + "<error type=\"".len();
     let end = start + xml[start..].find('"').unwrap();
     let condition = &xml[xml[end..].find("><").unwrap() + end + 2..];
@@ -452,7 +452,7 @@ fn groupchat_to_an_occupant_is_bad_request_modify() {
 }
 
 #[test]
-fn other_message_types_are_service_unavailable_cancel() {
+fn other_message_types_to_the_room_jid_are_service_unavailable_cancel() {
     let h = harness();
     open_room(&h);
     for kind in [
@@ -460,10 +460,8 @@ fn other_message_types_are_service_unavailable_cancel() {
         MessageType::Normal,
         MessageType::Headline,
     ] {
-        for to in [ROOM, FIRSTWITCH] {
-            let result = h.send(message(kind, ALICE, to, &[el("body", CLIENT).text(BODY)]));
-            assert_refused(&h, result, ALICE, ("cancel", "service-unavailable"));
-        }
+        let result = h.send(message(kind, ALICE, ROOM, &[el("body", CLIENT).text(BODY)]));
+        assert_refused(&h, result, ALICE, ("cancel", "service-unavailable"));
     }
 }
 
@@ -622,7 +620,7 @@ fn messages(sent: &[Out]) -> Vec<(&str, &str, Sent)> {
         .collect()
 }
 
-fn departures(sent: &[Out], to: &str) -> Vec<String> {
+pub(super) fn departures(sent: &[Out], to: &str) -> Vec<String> {
     let mut departed: Vec<String> = sent
         .iter()
         .filter(|out| out.to == to && out.xml.contains("type=\"unavailable\""))
@@ -1014,7 +1012,7 @@ fn leave_language_reaches_the_other_occupants() {
 }
 
 pub(super) const HEATH: &str = "heath@remote.example/laptop";
-const SMALL_LIMIT: &str = "max_message_bytes = 1024";
+pub(super) const SMALL_LIMIT: &str = "max_message_bytes = 1024";
 
 fn written_extent(stanza: &RoutedStanza<G>) -> (usize, usize) {
     let view = stanza.resolve().unwrap();

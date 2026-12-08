@@ -63,6 +63,7 @@ impl StanzaErrorCondition {
                 "A request value exceeds an allowed limit or has an unsupported format."
             }
             Self::NotAllowed => "This operation is not allowed for the requested target.",
+            Self::NotAuthorized => "The request needs credentials that were missing or wrong.",
             Self::PolicyViolation => {
                 "The request violates a server policy. Change the request before retrying."
             }

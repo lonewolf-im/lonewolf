@@ -6,12 +6,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::Parsed;
-use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, StanzaRef};
+use lonewolf_xmpp::stanza::{Element, NodeRef, StanzaErrorCondition, StanzaRef};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::retained::{self, RetainError};
-use super::room::HistoryRequest;
+use super::room::{HistoryRequest, RoomSecret};
 use super::{NAMESPACE, USER_NAMESPACE};
 use crate::delivery::DeliveryError;
 
@@ -48,6 +48,34 @@ pub(super) fn history_request<R: ArenaRead>(
         seconds: number("seconds")?,
         since,
     })
+}
+
+/// The `<password/>` of the join's `muc` element. None when there is none, more than one, one with child elements, or
+/// one longer than a room password may be, so no protected room admits the join.
+pub(super) fn password<R: ArenaRead>(
+    view: &StanzaRef<'_, R>,
+) -> Result<Option<RoomSecret>, HandleError> {
+    let Some(muc) = view.child("x", NAMESPACE)? else {
+        return Ok(None);
+    };
+    let mut password = None;
+    for node in muc.children()? {
+        let NodeRef::Element(child) = node? else {
+            continue;
+        };
+        if child.name() != "password" || child.namespace() != NAMESPACE {
+            continue;
+        }
+        if password.is_some() {
+            return Ok(None);
+        }
+        password = match child.text()? {
+            Some(text) => Some(text),
+            None if child.children()?.next().is_none() => Some(""),
+            None => return Ok(None),
+        };
+    }
+    Ok(password.and_then(RoomSecret::new))
 }
 
 /// None for a time the platform clock cannot hold.
@@ -120,6 +148,7 @@ mod tests {
     use lonewolf_xmpp::stanza::{NodeRef, PresenceType, Stanza, StanzaNamespace, StanzaType};
 
     use super::*;
+    use crate::muc::tests::support::{El, el, stanza};
 
     type Test = Arena<GlobalChunkAllocator>;
 
@@ -193,6 +222,52 @@ mod tests {
         );
         let fits = "a".repeat(MAX_RETAINED_PRESENCE_BYTES / 2);
         assert!(retained(&[("status", "jabber:client", Some(&fits))]).is_ok());
+    }
+
+    #[test]
+    fn join_password_is_read_from_the_muc_element_only() {
+        let password = |children: Vec<El>| {
+            let join = stanza(
+                StanzaType::Presence(PresenceType::Available),
+                "alice@localhost/desk",
+                "room@conference.localhost/alice",
+                None,
+                &children,
+            );
+            super::password(&join.resolve().unwrap())
+                .unwrap()
+                .map(|secret| secret.as_str().to_owned())
+        };
+        let muc =
+            |children: Vec<El>| vec![children.into_iter().fold(el("x", NAMESPACE), El::child)];
+        let given = |text: &str| el("password", NAMESPACE).text(text);
+
+        for (children, expected) in [
+            (Vec::new(), None),
+            (muc(Vec::new()), None),
+            (muc(vec![given("cauldronburn")]), Some("cauldronburn")),
+            (muc(vec![given("a&b <c>")]), Some("a&b <c>")),
+            (muc(vec![el("password", NAMESPACE)]), Some("")),
+            (
+                muc(vec![el("history", NAMESPACE), given("cauldronburn")]),
+                Some("cauldronburn"),
+            ),
+            (muc(vec![given(&"a".repeat(4_096))]), None),
+            (muc(vec![given("a"), given("a")]), None),
+            (
+                muc(vec![
+                    el("password", NAMESPACE).child(el("b", "urn:example")),
+                ]),
+                None,
+            ),
+            (
+                muc(vec![el("password", USER_NAMESPACE).text("cauldronburn")]),
+                None,
+            ),
+            (vec![given("cauldronburn")], None),
+        ] {
+            assert_eq!(password(children).as_deref(), expected);
+        }
     }
 
     #[test]

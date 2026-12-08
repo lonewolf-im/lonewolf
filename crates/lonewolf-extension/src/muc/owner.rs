@@ -6,9 +6,9 @@ use lonewolf_xmpp::stanza::{ElementRef, IqType, NodeRef, StanzaErrorCondition};
 use super::OWNER_NAMESPACE;
 use super::form::{
     ALLOWPM, CHANGESUBJECT, DATA_NAMESPACE, FormError, MAXHISTORYFETCH, MAXUSERS,
-    ROOMCONFIG_FORM_TYPE, boolean, read_submit, single,
+    PASSWORDPROTECTEDROOM, ROOMCONFIG_FORM_TYPE, ROOMSECRET, WHOIS, boolean, read_submit, single,
 };
-use super::room::{AllowPm, MaxUsers, OwnerRequest, Pinned, Submission};
+use super::room::{AllowPm, MaxUsers, OwnerRequest, Pinned, RoomSecret, Submission, Whois};
 
 /// Reads a `muc#owner` query. An unsupported operation is `service-unavailable`, and a form that neither submits nor
 /// cancels is `bad-request`. A submitted form that cannot be read is still a submission, which the room refuses, so
@@ -56,6 +56,9 @@ fn submission<R: ArenaRead>(form: &ElementRef<'_, R>) -> Result<Submission, Form
             &mut submission.maxhistoryfetch,
             single(values)?.parse().ok(),
         ),
+        PASSWORDPROTECTEDROOM => set(&mut submission.password_protected, boolean(single(values)?)),
+        ROOMSECRET => set(&mut submission.secret, RoomSecret::new(single(values)?)),
+        WHOIS => set(&mut submission.whois, Whois::parse(single(values)?)),
         _ => {
             if Pinned::of(var).is_some_and(|pinned| !pinned.keeps(values)) {
                 submission.refused = true;

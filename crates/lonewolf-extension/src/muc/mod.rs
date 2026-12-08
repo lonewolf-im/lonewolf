@@ -520,6 +520,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 presence: retained,
                 remote,
                 history: presence::history_request(view).map_err(internal)?,
+                password: presence::password(view).map_err(internal)?,
             }
         } else {
             let visible = presence::is_visible(&nick);

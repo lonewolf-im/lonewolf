@@ -33,7 +33,7 @@ pub(super) fn forwarded(
     Ok(id)
 }
 
-fn with_show(from: &str, to: &str, show: &str, item: &str, codes: &[u16]) -> String {
+pub(super) fn with_show(from: &str, to: &str, show: &str, item: &str, codes: &[u16]) -> String {
     let codes = statuses(codes);
     format!(
         "<presence xmlns='{CLIENT}' from='{from}' to='{to}'><show>{show}</show><x xmlns='{MUC_USER}'>{item}{codes}</x></presence>"

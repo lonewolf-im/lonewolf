@@ -4,6 +4,7 @@ use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::stanza::{BuildError, Element, IqType, Stanza, StanzaRef, StanzaType};
 
 use super::NAMESPACE;
+use super::room::Whois;
 use crate::delivery::DeliveryError;
 use crate::discovery::{INFO_NAMESPACE, ITEMS_NAMESPACE, Identity, QueryKind, info_in, items_in};
 
@@ -15,16 +16,6 @@ const IDENTITY: Identity = Identity {
 /// History copies keep the sender's `id`, which `muc#stable_id` promises.
 const STABLE_ID: &str = "http://jabber.org/protocol/muc#stable_id";
 const FEATURES: [&str; 4] = [INFO_NAMESPACE, ITEMS_NAMESPACE, NAMESPACE, STABLE_ID];
-const ROOM_FEATURES: [&str; 8] = [
-    NAMESPACE,
-    STABLE_ID,
-    "muc_temporary",
-    "muc_open",
-    "muc_semianonymous",
-    "muc_unmoderated",
-    "muc_unsecured",
-    "muc_hidden",
-];
 
 /// Builds the result from the request's ID and addresses only, so the reply retains none of the request.
 pub(super) fn service_reply<A: ChunkAllocator, R: ArenaRead>(
@@ -56,13 +47,35 @@ fn service_answer<A: ChunkAllocator>(
     }
 }
 
-/// Rooms are temporary, open, unmoderated, semi-anonymous, hidden and unsecured, and never list items.
-pub(super) fn room_answer<A: ChunkAllocator>(
-    kind: QueryKind,
+/// Rooms are temporary, open, unmoderated and hidden. The other features follow the room's settings.
+pub(super) fn room_info<A: ChunkAllocator>(
+    password_protected: bool,
+    whois: Whois,
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
-    match kind {
-        QueryKind::Info => info_in(None, &[IDENTITY], &ROOM_FEATURES, arena),
-        QueryKind::Items => items_in(None, &[], arena),
-    }
+    let anonymity = match whois {
+        Whois::Moderators => "muc_semianonymous",
+        Whois::Anyone => "muc_nonanonymous",
+    };
+    let security = if password_protected {
+        "muc_passwordprotected"
+    } else {
+        "muc_unsecured"
+    };
+    let features = [
+        NAMESPACE,
+        STABLE_ID,
+        "muc_temporary",
+        "muc_open",
+        anonymity,
+        "muc_unmoderated",
+        security,
+        "muc_hidden",
+    ];
+    info_in(None, &[IDENTITY], &features, arena)
+}
+
+/// Rooms never list items.
+pub(super) fn room_items<A: ChunkAllocator>(arena: &mut Arena<A>) -> Result<Element, BuildError> {
+    items_in(None, &[], arena)
 }

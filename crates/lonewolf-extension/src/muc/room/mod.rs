@@ -12,7 +12,8 @@ mod visitors;
 
 pub(super) use budget::{Charge, Payload, QueueBudgets};
 pub(super) use config::{
-    AllowPm, MAXUSERS_SIZES, MaxUsers, Pinned, RoomConfig, Submission, offered_sizes,
+    AllowPm, Changes, MAXUSERS_SIZES, MaxUsers, Pinned, RoomConfig, RoomSecret, Submission, Whois,
+    offered_sizes,
 };
 use history::History;
 pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest, MAX_HISTORY_BYTES};
@@ -174,6 +175,7 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         /// The sender's domain is not a host this server serves.
         remote: bool,
         history: HistoryRequest,
+        password: Option<RoomSecret>,
     },
     /// An available presence without the `muc` element.
     Presence {
@@ -224,7 +226,7 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum OwnerRequest {
     Get,
     Submit(Submission),
@@ -261,9 +263,15 @@ impl<A: ChunkAllocator> Command<A> {
                 real,
                 nick,
                 presence,
+                password,
                 ..
+            } => {
+                real.len()
+                    + nick.len()
+                    + presence.len()
+                    + password.as_ref().map_or(0, RoomSecret::len)
             }
-            | CommandKind::Presence {
+            CommandKind::Presence {
                 real,
                 nick,
                 presence,
@@ -292,6 +300,10 @@ impl<A: ChunkAllocator> Command<A> {
             CommandKind::Forward { real, forward } => {
                 real.len() + forward.nick.len() + forward.request.reserved_bytes()
             }
+            CommandKind::Owner {
+                real,
+                request: OwnerRequest::Submit(submission),
+            } => real.len() + submission.secret_bytes(),
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. } => real.len(),
@@ -338,7 +350,7 @@ impl<A: ChunkAllocator> CommandKind<A> {
 }
 
 /// One stanza to the sender, named by its cause. The renderer picks the stanza type and error class.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Reply {
     /// Unavailable presence from the occupant JID with status 110, 307 and 333.
     NotJoined,
@@ -346,6 +358,8 @@ pub(super) enum Reply {
     Conflict,
     JidMalformed,
     NotAcceptable,
+    /// The join to a protected room gave no password or a wrong one.
+    NotAuthorized,
     /// A private message from a sender that holds no visit.
     NotOccupant,
     Forbidden,
@@ -361,8 +375,11 @@ pub(super) enum Reply {
         config: RoomConfig,
         limits: Limits,
     },
-    /// A `disco#info` result for the room.
-    RoomInfo,
+    /// A `disco#info` result for a room with these settings.
+    RoomInfo {
+        password_protected: bool,
+        whois: Whois,
+    },
     /// An empty `disco#items` result for the room.
     RoomItems,
 }
@@ -392,7 +409,7 @@ pub(super) struct Occupant {
 /// What the room tells its occupants. Membership lists are the ones the event applies to.
 pub(super) enum Event<A: ChunkAllocator> {
     /// To the joiner: the presence of every row in `members`, the joiner's own, each of `history` oldest first and the
-    /// subject, which is unset when None.
+    /// subject, which is unset when None. `whois` decides which real JIDs the joiner sees.
     /// To each of `targets`: the joiner's presence.
     /// `members` and `targets` do not contain the joiner.
     Joined {
@@ -402,6 +419,7 @@ pub(super) enum Event<A: ChunkAllocator> {
         history: Vec<Arc<HistoryEntry>>,
         subject: Option<Arc<Subject>>,
         targets: Targets,
+        whois: Whois,
     },
     /// To the joiner: the room state as `Joined` sends it. `members` still contains the joiner's row, which is skipped.
     /// Then, when `update` is set, the joiner's changed presence to each of those targets but the joiner.
@@ -411,6 +429,7 @@ pub(super) enum Event<A: ChunkAllocator> {
         history: Vec<Arc<HistoryEntry>>,
         subject: Option<Arc<Subject>>,
         update: Option<Targets>,
+        whois: Whois,
     },
     /// To each of `targets`, the occupant included: the occupant's current presence.
     Updated {
@@ -428,18 +447,21 @@ pub(super) enum Event<A: ChunkAllocator> {
         welcome: Option<Arc<Vec<Member>>>,
         history: Vec<Arc<HistoryEntry>>,
         subject: Option<Arc<Subject>>,
+        whois: Whois,
     },
     /// To the leaver when `notify_leaver`, and to each of `targets`, which no longer holds the leaver.
     /// `destroyed` is set when this leave emptied a locked room, which the leaver is told with the destroy form.
+    /// `whois` decides whether the leaver sees its own real JID.
     Departed {
         leaver: Occupant,
         status: Option<Arc<str>>,
         notify_leaver: bool,
         destroyed: bool,
         targets: Targets,
+        whois: Whois,
     },
-    /// After the reply, to every visit in `targets`: the status-only notice that the configuration changed.
-    Configured { targets: Targets },
+    /// After the reply, to every visit in `targets`: the status-only notice of `changes`.
+    Configured { changes: Changes, targets: Targets },
     /// To every visit in `targets`, from its own row in `members`.
     Cancelled {
         members: Arc<Vec<Member>>,
@@ -573,6 +595,14 @@ impl Ctx<'_> {
     }
 }
 
+/// Owners are moderators and everyone else a participant.
+fn role_of(affiliation: Option<Affiliation>) -> Role {
+    match affiliation {
+        Some(Affiliation::Owner) => Role::Moderator,
+        None => Role::Participant,
+    }
+}
+
 pub(super) fn bare_jid(full: &str) -> &str {
     full.split_once('/').map_or(full, |(bare, _)| bare)
 }
@@ -640,7 +670,16 @@ impl Room {
                     presence,
                     remote,
                     history,
-                } => self.join(ctx, real, nick, presence, remote, &history),
+                    password,
+                } => self.join(
+                    ctx,
+                    real,
+                    nick,
+                    presence,
+                    remote,
+                    &history,
+                    password.as_ref(),
+                ),
                 CommandKind::Presence {
                     real,
                     nick,
@@ -682,6 +721,11 @@ impl Room {
         self.affiliations.get(bare) == Some(&Affiliation::Owner)
     }
 
+    /// Checks the password of a new visit before any check whose answer shows who is in the room.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Each part of a join command feeds a different entry check."
+    )]
     fn join<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
@@ -690,6 +734,7 @@ impl Room {
         presence: Arc<str>,
         remote: bool,
         history: &HistoryRequest,
+        password: Option<&RoomSecret>,
     ) -> Outcome<A> {
         if self.phase == Phase::Absent {
             return self.admit(ctx, real, nick, presence, remote, history);
@@ -704,6 +749,11 @@ impl Room {
             } else {
                 self.rename(ctx, &real, nick, presence, Some(history))
             };
+        }
+        if self.config.password_protected
+            && !password.is_some_and(|offered| self.config.secret.matches(offered))
+        {
+            return ctx.answer(Reply::NotAuthorized);
         }
         if self.nicks.contains_key(&*nick) {
             return ctx.answer(Reply::Conflict);
@@ -765,6 +815,7 @@ impl Room {
                 history,
                 subject,
                 targets,
+                whois: self.config.whois,
             },
         )
     }
@@ -797,6 +848,7 @@ impl Room {
                 history,
                 subject: self.subject.clone(),
                 update,
+                whois: self.config.whois,
             },
         )
     }
@@ -870,6 +922,7 @@ impl Room {
                 welcome,
                 history,
                 subject,
+                whois: self.config.whois,
             },
         )
         .lapsing(lapsed)
@@ -883,11 +936,7 @@ impl Room {
         hold: VisitorHold,
     ) -> Occupant {
         let affiliation = self.affiliations.get(bare_jid(&real)).copied();
-        let role = if affiliation.is_some() {
-            Role::Moderator
-        } else {
-            Role::Participant
-        };
+        let role = role_of(affiliation);
         let number = self.numbers.next();
         self.visits.insert(
             (&*real).into(),
@@ -909,7 +958,7 @@ impl Room {
         Arc::make_mut(&mut self.targets).push(Target {
             real,
             visit: number,
-            sees_jids: role == Role::Moderator,
+            sees_jids: self.config.whois.reveals_to(role),
         });
         Occupant {
             member,
@@ -1027,6 +1076,7 @@ impl Room {
             notify_leaver,
             destroyed,
             targets: Arc::clone(&self.targets),
+            whois: self.config.whois,
         }
     }
 
@@ -1047,7 +1097,7 @@ impl Room {
             OwnerRequest::Get => {
                 let limits = *ctx.limits;
                 ctx.answer(Reply::Configuration {
-                    config: self.config,
+                    config: self.config.clone(),
                     limits,
                 })
             }
@@ -1058,7 +1108,7 @@ impl Room {
     }
 
     /// Applies a submission as a whole and opens a locked room. Removes nobody, because a lower capacity applies only
-    /// to later joins.
+    /// to later joins. A new password applies only to later joins, and new JID visibility only to later events.
     fn configure<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
@@ -1069,17 +1119,25 @@ impl Room {
         };
         let unlocked = self.phase == Phase::Locked;
         self.phase = Phase::Open;
-        self.config = config;
         self.history
             .trim(config.max_history(ctx.limits.max_history_messages));
+        self.config = config;
+        if let Some(whois) = changes.whois {
+            let affiliations = &self.affiliations;
+            for target in Arc::make_mut(&mut self.targets) {
+                let affiliation = affiliations.get(bare_jid(&target.real)).copied();
+                target.sees_jids = whois.reveals_to(role_of(affiliation));
+            }
+        }
         let change = if unlocked {
             Change::Unlocked
-        } else if changes.other {
+        } else if changes.any() {
             Change::Configured
         } else {
             Change::None
         };
-        let event = changes.other.then(|| Event::Configured {
+        let event = changes.any().then(|| Event::Configured {
+            changes,
             targets: Arc::clone(&self.targets),
         });
         Outcome {
@@ -1218,7 +1276,10 @@ impl Room {
             return ctx.answer(Reply::ItemNotFound);
         }
         ctx.answer(match target {
-            InfoTarget::Room => Reply::RoomInfo,
+            InfoTarget::Room => Reply::RoomInfo {
+                password_protected: self.config.password_protected,
+                whois: self.config.whois,
+            },
             InfoTarget::RoomItems => Reply::RoomItems,
         })
     }

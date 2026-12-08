@@ -2,20 +2,28 @@
 
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
+use super::occupants::with_show;
 use super::{
-    ALICE, ALICE_PHONE, BOB, CLIENT, FIRSTWITCH, MUC_OWNER, MUC_USER, ROOM, SECONDWITCH,
-    THIRDWITCH, alice, create, depart, enter_as_participant, expect_refusal, groupchat, item, join,
-    open, presence, presence_refusal, refused_join, room_with_bob, stanza_error, subject, user,
+    ALICE, ALICE_PHONE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_OWNER, MUC_USER, ROOM,
+    SECONDWITCH, THIRDWITCH, alice, create, depart, enter_as_participant, expect_refusal,
+    groupchat, item, join, open, presence, presence_refusal, refused_join, room_with_bob,
+    stanza_error, statuses, subject, user,
 };
 
 const DATA: &str = "jabber:x:data";
 const ROOMCONFIG: &str = "http://jabber.org/protocol/muc#roomconfig";
 const SIZES: [&str; 6] = ["10", "20", "30", "50", "100", "200"];
+pub(super) const PROTECTED: &str = "muc#roomconfig_passwordprotectedroom";
+pub(super) const SECRET: &str = "muc#roomconfig_roomsecret";
+pub(super) const WHOIS: &str = "muc#roomconfig_whois";
 
 pub(super) struct Settings<'a> {
     pub(super) changesubject: &'a str,
     pub(super) allowpm: &'a str,
     pub(super) maxusers: &'a str,
+    pub(super) protected: &'a str,
+    pub(super) secret: &'a str,
+    pub(super) whois: &'a str,
     pub(super) maxhistoryfetch: &'a str,
 }
 
@@ -23,6 +31,9 @@ pub(super) const DEFAULTS: Settings<'static> = Settings {
     changesubject: "0",
     allowpm: "anyone",
     maxusers: "none",
+    protected: "0",
+    secret: "",
+    whois: "moderators",
     maxhistoryfetch: "20",
 };
 
@@ -46,6 +57,7 @@ pub(super) fn form(room: &str, to: &str, id: &str, settings: &Settings<'_>) -> S
         .map(|size| option(size, size))
         .chain([option("None", "none")])
         .collect::<String>();
+    let whois = option("Moderators Only", "moderators") + &option("Anyone", "anyone");
     let (local, _) = room.split_once('@').unwrap_or((room, ""));
     format!(
         "<iq xmlns='{CLIENT}' type='result' id='{id}' from='{room}' to='{to}'><query xmlns='{MUC_OWNER}'><x xmlns='{DATA}' type='form'>\
@@ -54,9 +66,18 @@ pub(super) fn form(room: &str, to: &str, id: &str, settings: &Settings<'_>) -> S
 <field label='Allow Occupants to Change Subject?' type='boolean' var='muc#roomconfig_changesubject'><value>{}</value></field>\
 <field label='Who Can Send Private Messages?' type='list-single' var='muc#roomconfig_allowpm'><value>{}</value>{allowpm}</field>\
 <field label='Maximum Number of Occupants' type='list-single' var='muc#roomconfig_maxusers'><value>{}</value>{maxusers}</field>\
+<field label='Password Required for Entry?' type='boolean' var='{PROTECTED}'><value>{}</value></field>\
+<field label='Password' type='text-private' var='{SECRET}'><value>{}</value></field>\
+<field label='Who May Discover Real JIDs?' type='list-single' var='{WHOIS}'><value>{}</value>{whois}</field>\
 <field label='Maximum Number of History Messages Returned by Room' type='text-single' var='muc#maxhistoryfetch'><value>{}</value></field>\
 </x></query></iq>",
-        settings.changesubject, settings.allowpm, settings.maxusers, settings.maxhistoryfetch,
+        settings.changesubject,
+        settings.allowpm,
+        settings.maxusers,
+        settings.protected,
+        settings.secret,
+        settings.whois,
+        settings.maxhistoryfetch,
     )
 }
 
@@ -107,9 +128,20 @@ fn notice(to: &str) -> String {
 }
 
 pub(super) fn notice_from(room: &str, to: &str) -> String {
+    status_notice_from(room, to, &[104])
+}
+
+pub(super) fn status_notice_from(room: &str, to: &str, codes: &[u16]) -> String {
     format!(
-        "<message xmlns='{CLIENT}' type='groupchat' from='{room}' to='{to}'><x xmlns='{MUC_USER}'><status code='104'/></x></message>"
+        "<message xmlns='{CLIENT}' type='groupchat' from='{room}' to='{to}'><x xmlns='{MUC_USER}'>{}</x></message>",
+        statuses(codes)
     )
+}
+
+fn join_with_password(client: &mut Client, occupant: &str, id: &str, password: &str) -> TestResult {
+    client.send(&format!(
+        "<presence to='{occupant}' id='{id}'><x xmlns='{MUC}'><password>{password}</password></x></presence>"
+    ))
 }
 
 fn iq_refusal(id: &str, to: &str, error_type: &str, condition: &str) -> String {
@@ -181,6 +213,7 @@ fn reserved_room_is_configured_with_a_form_and_unlocked() -> TestResult {
             allowpm: "participants",
             maxusers: "20",
             maxhistoryfetch: "10",
+            ..DEFAULTS
         },
     ))?;
 
@@ -257,7 +290,7 @@ fn reconfiguration_sends_status_104_to_occupants() -> TestResult {
 }
 
 #[test]
-fn submission_with_unknown_fields_is_accepted() -> TestResult {
+fn submission_with_unknown_fields_and_a_password_is_accepted() -> TestResult {
     let suite = C2sSuite::with_hosts(
         "[hosts.localhost]\nextensions=['disco', 'muc']\n[hosts.localhost.muc]\nmax_history_messages=50",
     )?;
@@ -280,8 +313,9 @@ fn submission_with_unknown_fields_is_accepted() -> TestResult {
             field("muc#roomconfig_persistentroom", &["0"]),
             field("muc#roomconfig_moderatedroom", &["0"]),
             field("muc#roomconfig_membersonly", &["0"]),
-            field("muc#roomconfig_passwordprotectedroom", &["0"]),
-            field("muc#roomconfig_whois", &["moderators"]),
+            field(PROTECTED, &["1"]),
+            field(SECRET, &["cauldronburn"]),
+            field(WHOIS, &["moderators"]),
             field("muc#maxhistoryfetch", &["50"]),
             field(
                 "muc#roomconfig_roomadmins",
@@ -300,11 +334,188 @@ fn submission_with_unknown_fields_is_accepted() -> TestResult {
             changesubject: "1",
             allowpm: "anyone",
             maxusers: "10",
+            protected: "1",
+            secret: "cauldronburn",
+            whois: "moderators",
             maxhistoryfetch: "50",
         },
     ))?;
 
-    enter_open_room(&mut alice, &mut bob)?;
+    bob.send(&format!(
+        "<presence to='{THIRDWITCH}'><x xmlns='{MUC}'><password>cauldronburn</password></x></presence>"
+    ))?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn password_protected_room_admits_only_with_the_password() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+    submit(
+        &mut alice,
+        "create2",
+        &[
+            form_type(),
+            field(PROTECTED, &["1"]),
+            field(SECRET, &["cauldronburn"]),
+        ],
+    )?;
+    alice.expect_xml(&result(ALICE, "create2"))?;
+    alice.expect_xml(&notice(ALICE))?;
+
+    let not_authorized =
+        |id: &str| presence_refusal(id, THIRDWITCH, BOB, &stanza_error("auth", "not-authorized"));
+    refused_join(&mut bob, "n13mt3l", THIRDWITCH)?;
+    expect_refusal(&mut bob, &not_authorized("n13mt3l"))?;
+    join_with_password(&mut bob, THIRDWITCH, "djn4714", "cauldronburnt")?;
+    expect_refusal(&mut bob, &not_authorized("djn4714"))?;
+
+    bob.send(&format!(
+        "<presence to='{THIRDWITCH}'><x xmlns='{MUC}'><password>cauldronburn</password></x></presence>"
+    ))?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn non_anonymous_room_shows_real_jids_and_warns_with_100() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    submit(&mut alice, "config1", &[field(WHOIS, &["anyone"])])?;
+    alice.expect_xml(&result(ALICE, "config1"))?;
+    alice.expect_xml(&status_notice_from(ROOM, ALICE, &[172]))?;
+    bob.expect_xml(&status_notice_from(ROOM, BOB, &[172]))?;
+
+    let room_state = [
+        presence(
+            FIRSTWITCH,
+            CAROL,
+            &item("owner", "moderator", Some(ALICE)),
+            &[],
+        ),
+        presence(
+            THIRDWITCH,
+            CAROL,
+            &item("none", "participant", Some(BOB)),
+            &[],
+        ),
+        presence(
+            SECONDWITCH,
+            CAROL,
+            &item("none", "participant", Some(CAROL)),
+            &[100, 110],
+        ),
+        subject(ROOM, CAROL),
+    ];
+    join(&mut carol, SECONDWITCH)?;
+    for expected in &room_state {
+        carol.expect_xml(expected)?;
+    }
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        SECONDWITCH,
+        BOB,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    join(&mut carol, SECONDWITCH)?;
+    for expected in &room_state {
+        carol.expect_xml(expected)?;
+    }
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice, &mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn switching_whois_sends_172_then_173() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+
+    for (whois, code, show, seen) in [
+        ("anyone", 172, "away", Some(ALICE)),
+        ("moderators", 173, "xa", None),
+    ] {
+        submit(&mut alice, whois, &[field(WHOIS, &[whois])])?;
+        alice.expect_xml(&result(ALICE, whois))?;
+        alice.expect_xml(&status_notice_from(ROOM, ALICE, &[code]))?;
+        bob.expect_xml(&status_notice_from(ROOM, BOB, &[code]))?;
+
+        alice.send(&format!(
+            "<presence to='{FIRSTWITCH}'><show>{show}</show></presence>"
+        ))?;
+        alice.expect_xml(&with_show(
+            FIRSTWITCH,
+            ALICE,
+            show,
+            &item("owner", "moderator", Some(ALICE)),
+            &[110],
+        ))?;
+        bob.expect_xml(&with_show(
+            FIRSTWITCH,
+            BOB,
+            show,
+            &item("owner", "moderator", seen),
+            &[],
+        ))?;
+    }
+
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;

@@ -1047,18 +1047,20 @@ fn remote_occupant_iq_round_trip_hides_real_jids() -> TestResult {
         "<iq xmlns='{CLIENT}' type='result' id='from-remote' from='{firstwitch}' to='{BOB}'>{version}</iq>"
     )))?;
 
-    // Bob's server delivers a request to his full JID only from an address he sent presence to, and joining sent it
-    // only to his own occupant JID, so it refuses the forwarded request and the room relays the refusal (#1026).
     alice.send(&format!(
         "<iq type='get' to='{thirdwitch}' id='from-local'>{query}</iq>"
     ))?;
-    let refusal = alice.receive()?;
-    assert_refusal(
-        refusal,
-        &remote(format!(
-            "<iq xmlns='{CLIENT}' type='error' id='from-local' from='{thirdwitch}' to='{ALICE}'><error type='cancel'><service-unavailable xmlns='{STANZAS}'/></error></iq>"
-        )),
-    )?;
+    let id = forwarded(&mut bob, |id| {
+        remote(format!(
+            "<iq xmlns='{CLIENT}' type='get' id='{id}' from='{firstwitch}' to='{BOB}'>{query}</iq>"
+        ))
+    })?;
+    bob.send(&format!(
+        "<iq type='result' to='{firstwitch}' id='{id}'>{version}</iq>"
+    ))?;
+    alice.expect_xml(&remote(format!(
+        "<iq xmlns='{CLIENT}' type='result' id='from-local' from='{thirdwitch}' to='{ALICE}'>{version}</iq>"
+    )))?;
 
     remote_bob_leaves(&mut alice, &mut bob)?;
     alice.close()?;

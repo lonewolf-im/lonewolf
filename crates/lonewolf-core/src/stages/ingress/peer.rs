@@ -83,6 +83,21 @@ pub(crate) async fn complete_iq<A: ChunkAllocator + Clone + 'static>(
     destination: Destination,
     kind: IqType,
 ) -> Result<(), StageFailure> {
+    answer_iq(stage, origin, routed, destination, kind, async |answer| {
+        reply.send(answer);
+    })
+    .await
+}
+
+/// Passes each answer stanza to `deliver` only after the request's order ticket is released.
+pub(crate) async fn answer_iq<A: ChunkAllocator + Clone + 'static>(
+    stage: &Stage<'_, A>,
+    origin: &Origin<'_, A>,
+    routed: RoutedStanza<A>,
+    destination: Destination,
+    kind: IqType,
+    mut deliver: impl AsyncFnMut(RoutedStanza<A>),
+) -> Result<(), StageFailure> {
     if let Some(error) =
         crate::stages::iq::destination_error(stage.router, None, &routed.resolve()?)
             .map_err(|_| StageFailure)?
@@ -94,7 +109,7 @@ pub(crate) async fn complete_iq<A: ChunkAllocator + Clone + 'static>(
             error.handler_error().text(),
         )
         .map_err(|_| StageFailure)?;
-        reply.send(rendered);
+        deliver(rendered).await;
         return Ok(());
     }
     let disposition = iq::handle(stage, origin, IqInput::Routed(routed), destination, kind).await?;
@@ -105,19 +120,24 @@ pub(crate) async fn complete_iq<A: ChunkAllocator + Clone + 'static>(
             condition,
             application,
             text,
-        } => return reply.reject(stage.allocator, &routed, condition, application, text),
+        } => {
+            return reject(
+                stage.allocator,
+                &routed,
+                condition,
+                application,
+                text,
+                deliver,
+            )
+            .await;
+        }
         IqDisposition::Unavailable {
             input: IqInput::Routed(routed),
             condition,
             ..
         } => {
-            return reply.reject(
-                stage.allocator,
-                &routed,
-                condition,
-                None,
-                condition.default_text(),
-            );
+            let text = condition.default_text();
+            return reject(stage.allocator, &routed, condition, None, text, deliver).await;
         }
         IqDisposition::PolicyRejected { .. }
         | IqDisposition::Unavailable { .. }
@@ -126,12 +146,29 @@ pub(crate) async fn complete_iq<A: ChunkAllocator + Clone + 'static>(
         IqDisposition::Ordered(pending) => pending.finished().await.ok_or(StageFailure)??.answer,
     };
     match iq::render_answer(origin, stage.allocator, answer).map_err(|_| StageFailure)? {
-        AnswerStanzas::One { stanza, arena } => reply.send(RoutedStanza::from_parts(stanza, arena)),
+        AnswerStanzas::One { stanza, arena } => {
+            deliver(RoutedStanza::from_parts(stanza, arena)).await;
+        }
         AnswerStanzas::Shared(stanzas) => {
             for stanza in stanzas {
-                reply.send(stanza);
+                deliver(stanza).await;
             }
         }
+    }
+    Ok(())
+}
+
+async fn reject<A: ChunkAllocator + Clone>(
+    allocator: &A,
+    source: &RoutedStanza<A>,
+    condition: StanzaErrorCondition,
+    application: Option<ApplicationCondition>,
+    text: StanzaErrorText,
+    mut deliver: impl AsyncFnMut(RoutedStanza<A>),
+) -> Result<(), StageFailure> {
+    if let Some(rejection) = peer_rejection_reply(allocator, source, condition, application, text)?
+    {
+        deliver(rejection).await;
     }
     Ok(())
 }

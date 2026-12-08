@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use compio::runtime::Runtime;
@@ -16,15 +16,18 @@ use lonewolf_auth::scram::{
 use lonewolf_extension::blocking::Blocking;
 use lonewolf_extension::delivery::HandlerError;
 use lonewolf_extension::service::ServiceHandler;
+use lonewolf_extension::vcard::VCard;
 use lonewolf_extension::{ExtensionFuture, Extensions};
 use lonewolf_storage::account::{AccountKey, AccountWrites, NewAccount};
 use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
 use lonewolf_storage::roster::RosterJid;
+use lonewolf_storage::vcard::{VCardQuota, VCardReads, VCardWrites};
 use lonewolf_storage::{Storage, WriteTransaction};
 use lonewolf_util::arena::{ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
 
+use super::tests::federating_service_hosts;
 use super::*;
 use crate::config::Config;
 use crate::delivery::WorkGroup;
@@ -68,6 +71,15 @@ async fn parsed(xml: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
     }
 }
 
+fn credentials() -> ScramCredentials {
+    ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
+        [21; 16],
+        SCRAM_POLICY_ITERATIONS,
+        [22; 20],
+        [23; 20],
+    )))
+}
+
 fn blocking_router() -> TestResult<Router<GlobalChunkAllocator>> {
     let config = Config::default();
     let mut catalog = Extensions::default();
@@ -95,12 +107,7 @@ async fn alice_blocks_the_room(storage: &RedbStorage) -> TestResult<AccountKey> 
     write
         .create_account(NewAccount {
             key: owner.clone(),
-            credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
-                [21; 16],
-                SCRAM_POLICY_ITERATIONS,
-                [22; 20],
-                [23; 20],
-            ))),
+            credentials: credentials(),
         })
         .await?;
     write
@@ -226,14 +233,7 @@ fn service_unavailable_presence_never_retires_a_resource() -> TestResult {
         write
             .create_account(NewAccount {
                 key: owner.clone(),
-                credentials: ScramCredentials::new(ScramVerifier::Sha1(
-                    ScramSha1Verifier::new(
-                        [21; 16],
-                        SCRAM_POLICY_ITERATIONS,
-                        [22; 20],
-                        [23; 20],
-                    ),
-                )),
+                credentials: credentials(),
             })
             .await?;
         write
@@ -351,6 +351,386 @@ fn drain_services_waits_for_a_send_in_flight() -> TestResult {
         assert_eq!(registration.take_queued().len(), 1);
         drop(registration);
         router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+const CONFERENCE: &str = "conference.localhost";
+const ROOM_OCCUPANT: &str = "room@conference.localhost/nick";
+const ALICE_CARD: &str =
+    "<vCard xmlns='vcard-temp' xml:lang='' xml:space='default'><FN>Alice</FN></vCard>";
+const VCARD_GET: &str = "<iq type='get' id='card' from='room@conference.localhost/nick' to='alice@localhost'><vCard xmlns='vcard-temp'/></iq>";
+
+type SendOnce = (
+    RoutedStanza<GlobalChunkAllocator>,
+    async_channel::Sender<Sent>,
+);
+
+struct Recorder {
+    answers: async_channel::Sender<RoutedStanza<GlobalChunkAllocator>>,
+    send_once: Mutex<Option<SendOnce>>,
+}
+
+impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for Recorder {
+    fn route<'a>(
+        &'a self,
+        stanza: RoutedStanza<GlobalChunkAllocator>,
+        context: ServiceContext<'a, GlobalChunkAllocator, RedbStorage>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
+            let internal = || HandlerError::from(StanzaErrorCondition::InternalServerError);
+            let send_once = self.send_once.lock().map_err(|_| internal())?.take();
+            if let Some((request, sent)) = send_once {
+                let sender = context.outbound.sender().ok_or_else(internal)?;
+                sent.try_send(sender.send(request).await)
+                    .map_err(|_| internal())?;
+            }
+            self.answers.try_send(stanza).map_err(|_| internal())?;
+            Ok(())
+        })
+    }
+}
+
+struct Conference {
+    _directory: tempfile::TempDir,
+    storage: RedbStorage,
+    router: Router<GlobalChunkAllocator>,
+    handle: RouterHandle<GlobalChunkAllocator>,
+    work: WorkHandle,
+    alice: AccountKey,
+    answers: async_channel::Receiver<RoutedStanza<GlobalChunkAllocator>>,
+}
+
+impl Conference {
+    async fn new(send_once: Option<SendOnce>) -> TestResult<Self> {
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
+        let config = Config::default();
+        let mut catalog = Extensions::default();
+        catalog.register(Arc::new(VCard::default()))?;
+        catalog.register(Arc::new(Blocking))?;
+        let (record, answers) = async_channel::unbounded();
+        let recorder = Recorder {
+            answers: record,
+            send_once: Mutex::new(send_once),
+        };
+        let router = Router::new(
+            Hosts::new(&config.hosts, None)?,
+            LocalRouter::new(GlobalChunkAllocator),
+        )
+        .with_services(BTreeMap::from([(
+            CONFERENCE.into(),
+            ServiceRoute::extension(Arc::from(CONFERENCE), Arc::new(recorder)),
+        )]))
+        .with_extensions(BTreeMap::from([(
+            "localhost".into(),
+            catalog.enable_host("localhost", ["vcard", "blocking"])?,
+        )]));
+        let mut arena = Arena::try_new(ArenaConfig::default())?;
+        let alice =
+            AccountKey::try_from(Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?)?;
+        let mut write = storage.begin_write().await?;
+        write
+            .create_account(NewAccount {
+                key: alice.clone(),
+                credentials: credentials(),
+            })
+            .await?;
+        write
+            .replace_vcard(&alice, ALICE_CARD, VCardQuota::default())
+            .await?;
+        write.commit().await?;
+        let handle = router.handle();
+        Ok(Self {
+            _directory: directory,
+            storage,
+            router,
+            handle,
+            work: WorkGroup::new().handle(),
+            alice,
+            answers,
+        })
+    }
+
+    fn sender(&self) -> TestResult<Arc<dyn ServiceSender<GlobalChunkAllocator>>> {
+        Ok(Outbound {
+            router: &self.handle,
+            storage: &self.storage,
+            allocator: &GlobalChunkAllocator,
+            work: &self.work,
+            domain: CONFERENCE,
+            component_reply: None,
+        }
+        .sender()
+        .ok_or("outbound without a sender")?)
+    }
+
+    fn answer(&self) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
+        Ok(self.answers.try_recv()?)
+    }
+
+    async fn stored_card(&self) -> TestResult<String> {
+        let card = self
+            .storage
+            .begin_read()
+            .await?
+            .vcard(&self.alice)
+            .await?
+            .ok_or("alice has no vCard")?;
+        Ok(card.xml.to_string())
+    }
+}
+
+fn assert_answer(
+    answer: &RoutedStanza<GlobalChunkAllocator>,
+    kind: IqType,
+    from: &str,
+    id: &str,
+) -> TestResult {
+    let view = answer.resolve()?;
+    assert_eq!(view.stanza_type(), StanzaType::Iq(kind));
+    assert_eq!(view.from()?.ok_or("answer without from")?.as_str(), from);
+    assert_eq!(
+        view.to()?.ok_or("answer without to")?.as_str(),
+        ROOM_OCCUPANT
+    );
+    assert_eq!(view.id()?, Some(id));
+    Ok(())
+}
+
+fn assert_error_condition(
+    answer: &RoutedStanza<GlobalChunkAllocator>,
+    condition: &str,
+) -> TestResult {
+    let view = answer.resolve()?;
+    let error = view
+        .child("error", "jabber:client")?
+        .ok_or("answer without error")?;
+    assert!(
+        error
+            .child(condition, "urn:ietf:params:xml:ns:xmpp-stanzas")?
+            .is_some(),
+        "expected {condition}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_service_iq_get_to_a_local_bare_jid_is_answered_to_the_service() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let conference = Conference::new(None).await?;
+        let sender = conference.sender()?;
+        assert_eq!(sender.send(parsed(VCARD_GET).await?).await, Sent::Delivered);
+        let answer = conference.answer()?;
+        assert!(conference.answers.is_empty(), "more than one answer");
+        assert_answer(&answer, IqType::Result, "alice@localhost", "card")?;
+        let view = answer.resolve()?;
+        let card = view
+            .child("vCard", "vcard-temp")?
+            .ok_or("answer without vCard")?;
+        assert_eq!(
+            card.child("FN", "vcard-temp")?
+                .ok_or("vCard without FN")?
+                .text()?,
+            Some("Alice")
+        );
+        drop(sender);
+        conference.router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+#[test]
+fn a_service_iq_set_to_a_local_bare_jid_gets_the_iq_stage_error() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let conference = Conference::new(None).await?;
+        let sender = conference.sender()?;
+        let set = concat!(
+            "<iq type='set' id='replace' from='room@conference.localhost/nick' to='alice@localhost'>",
+            "<vCard xmlns='vcard-temp'><FN>Mallory</FN></vCard></iq>"
+        );
+        assert_eq!(sender.send(parsed(set).await?).await, Sent::Delivered);
+        let answer = conference.answer()?;
+        assert!(conference.answers.is_empty(), "more than one answer");
+        assert_answer(&answer, IqType::Error, "alice@localhost", "replace")?;
+        assert_error_condition(&answer, "forbidden")?;
+        assert_eq!(conference.stored_card().await?, ALICE_CARD);
+        drop(sender);
+        conference.router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+#[test]
+fn a_service_iq_to_a_missing_local_account_is_answered_with_an_error_to_the_service() -> TestResult
+{
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let conference = Conference::new(None).await?;
+        let sender = conference.sender()?;
+        let get = "<iq type='get' id='missing' from='room@conference.localhost/nick' to='bob@localhost'><vCard xmlns='vcard-temp'/></iq>";
+        assert_eq!(sender.send(parsed(get).await?).await, Sent::Delivered);
+        let answer = conference.answer()?;
+        assert!(conference.answers.is_empty(), "more than one answer");
+        assert_answer(&answer, IqType::Error, "bob@localhost", "missing")?;
+        assert_error_condition(&answer, "service-unavailable")?;
+        drop(sender);
+        conference.router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+#[test]
+fn a_service_iq_get_to_a_local_blocker_gets_the_policy_error() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let conference = Conference::new(None).await?;
+        let mut arena = Arena::try_new(ArenaConfig::default())?;
+        let room = Jid::parse_in(ROOM_OCCUPANT, &mut arena)?;
+        let mut write = conference.storage.begin_write().await?;
+        write
+            .change_blocklist(
+                &conference.alice,
+                BlockChange::Block(&[RosterJid::from(room.resolve(&arena)?)]),
+            )
+            .await?;
+        write.commit().await?;
+        let sender = conference.sender()?;
+        assert_eq!(sender.send(parsed(VCARD_GET).await?).await, Sent::Delivered);
+        let answer = conference.answer()?;
+        assert!(conference.answers.is_empty(), "more than one answer");
+        assert_answer(&answer, IqType::Error, "alice@localhost", "card")?;
+        assert_error_condition(&answer, "service-unavailable")?;
+        drop(sender);
+        conference.router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+#[test]
+fn a_service_iq_request_to_a_domain_jid_is_still_failed() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let conference = Conference::new(None).await?;
+        let sender = conference.sender()?;
+        for xml in [
+            "<iq type='get' id='server' from='room@conference.localhost/nick' to='localhost'><vCard xmlns='vcard-temp'/></iq>",
+            "<iq type='set' id='server' from='room@conference.localhost/nick' to='localhost'><vCard xmlns='vcard-temp'/></iq>",
+            "<iq type='get' id='remote' from='room@conference.localhost/nick' to='remote.test'><vCard xmlns='vcard-temp'/></iq>",
+        ] {
+            assert_eq!(sender.send(parsed(xml).await?).await, Sent::Failed, "{xml}");
+        }
+        assert!(conference.answers.is_empty());
+        assert_eq!(
+            conference
+                .handle
+                .metrics()
+                .service_stanzas(ServiceStanzaOutcome::Failed),
+            3
+        );
+        drop(sender);
+        conference.router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+#[test]
+fn a_service_presence_or_message_to_a_bare_jid_is_still_failed() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let conference = Conference::new(None).await?;
+        let desk = conference
+            .handle
+            .register(&conference.alice, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        let sender = conference.sender()?;
+        for xml in [
+            "<presence from='room@conference.localhost/nick' to='alice@localhost'/>",
+            "<message type='chat' from='room@conference.localhost/nick' to='alice@localhost'><body>hi</body></message>",
+            "<message type='groupchat' from='room@conference.localhost/nick' to='alice@localhost'><body>hi</body></message>",
+            "<message from='room@conference.localhost/nick' to='alice@localhost'><body>hi</body></message>",
+        ] {
+            assert_eq!(sender.send(parsed(xml).await?).await, Sent::Failed, "{xml}");
+        }
+        assert!(desk.take_queued().is_empty());
+        assert!(conference.answers.is_empty());
+        assert_eq!(
+            conference
+                .handle
+                .metrics()
+                .service_stanzas(ServiceStanzaOutcome::Failed),
+            4
+        );
+        drop(desk);
+        drop(sender);
+        conference.router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+#[test]
+fn a_service_iq_request_to_a_remote_bare_jid_is_routed_remotely() -> TestResult {
+    use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let directory = tempfile::tempdir()?;
+        let hosts = federating_service_hosts(directory.path())?;
+        let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
+        let mut remote = RemoteFixture::with_hosts_and_pair(
+            AdmissionState::Link,
+            NonZeroUsize::MIN,
+            hosts.clone(),
+            ("echo.example.com".into(), "remote.test".into()),
+        )?;
+        let router = Router::new(hosts, LocalRouter::new(GlobalChunkAllocator))
+            .with_remote(remote.remote())
+            .with_services(BTreeMap::from([(
+                "echo.example.com".into(),
+                ServiceRoute::extension(Arc::from("echo.example.com"), Arc::new(Silent)),
+            )]));
+        let handle = router.handle();
+        let work = WorkGroup::new().handle();
+        let sender = Outbound {
+            router: &handle,
+            storage: &storage,
+            allocator: &GlobalChunkAllocator,
+            work: &work,
+            domain: "echo.example.com",
+            component_reply: None,
+        }
+        .sender()
+        .ok_or("outbound without a sender")?;
+        let get = "<iq type='get' id='remote-card' from='room@echo.example.com/nick' to='alice@remote.test'><vCard xmlns='vcard-temp'/></iq>";
+        assert_eq!(sender.send(parsed(get).await?).await, Sent::Delivered);
+        let received = remote.receive()?.ok_or("request not routed remotely")?;
+        let view = received.resolve()?;
+        assert_eq!(view.stanza_type(), StanzaType::Iq(IqType::Get));
+        assert_eq!(view.to()?.ok_or("request without to")?.as_str(), "alice@remote.test");
+        assert_eq!(view.id()?, Some("remote-card"));
+        drop(sender);
+        remote.remote().stop();
+        remote
+            .finish(std::time::Instant::now() + Duration::from_secs(5))
+            .await?;
+        router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+#[test]
+fn the_answer_reaches_a_handler_that_sends_again_without_deadlock() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let (report, sent_again) = async_channel::unbounded();
+        let conference = Conference::new(Some((parsed(VCARD_GET).await?, report))).await?;
+        let sender = conference.sender()?;
+        assert_eq!(sender.send(parsed(VCARD_GET).await?).await, Sent::Delivered);
+        assert_eq!(sent_again.try_recv()?, Sent::Delivered);
+        for _ in 0..2 {
+            assert_answer(
+                &conference.answer()?,
+                IqType::Result,
+                "alice@localhost",
+                "card",
+            )?;
+        }
+        assert!(conference.answers.is_empty(), "more than two answers");
+        drop(sender);
+        conference.router.shutdown().await?;
         Ok(())
     }))?
 }

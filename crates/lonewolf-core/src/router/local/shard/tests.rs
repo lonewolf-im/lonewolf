@@ -1382,6 +1382,9 @@ fn requests_from_other_occupants_are_delivered_while_the_room_grant_lasts()
         );
 
         grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", false)?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        answer(&mut shard, "thirdwitch", LEFT).await?;
         shard.deliver_iq_request(routed(&occupant).await?, false, None)?;
         answer(&mut shard, "thirdwitch", KICKED).await?;
         assert_eq!(

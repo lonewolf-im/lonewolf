@@ -65,21 +65,14 @@ fn boolean_values_accept_both_styles() {
 
 #[test]
 fn single_valued_field_with_two_values_is_invalid() {
-    for var in [
-        "muc#roomconfig_changesubject",
-        "muc#roomconfig_allowpm",
-        "muc#roomconfig_maxusers",
-        "muc#maxhistoryfetch",
-        "muc#roomconfig_membersonly",
-        "muc#roomconfig_roomname",
+    for (var, value) in [
+        ("muc#roomconfig_changesubject", "0"),
+        ("muc#roomconfig_allowpm", "anyone"),
+        ("muc#roomconfig_maxusers", "10"),
+        ("muc#maxhistoryfetch", "0"),
+        ("muc#roomconfig_membersonly", "0"),
+        ("muc#roomconfig_roomname", ""),
     ] {
-        let value = if var == "muc#roomconfig_allowpm" {
-            "anyone"
-        } else if var == "muc#roomconfig_roomname" {
-            ""
-        } else {
-            "0"
-        };
         assert!(!submitted(vec![field(var, &[value])]).refused, "{var}");
         assert!(
             submitted(vec![field(var, &[value, value])]).refused,
@@ -106,7 +99,7 @@ fn list_single_value_outside_the_options_is_invalid() {
         submitted(vec![field("muc#roomconfig_maxusers", &["30"])]).maxusers,
         Some(MaxUsers::Size(30))
     );
-    for value in ["None", "ten", "-1", ""] {
+    for value in ["None", "ten", "-1", "", "010", "+10", "0"] {
         let submission = submitted(vec![field("muc#roomconfig_maxusers", &[value])]);
         assert_eq!(submission, Submission::REFUSED, "{value:?}");
     }

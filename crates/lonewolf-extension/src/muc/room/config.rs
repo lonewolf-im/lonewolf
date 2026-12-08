@@ -69,6 +69,11 @@ impl MaxUsers {
         if value == Self::CEILING {
             return Some(Self::Ceiling);
         }
+        // A list-single value must be an option's exact text, and integer parsing also accepts a sign and leading
+        // zeros.
+        if value.starts_with(['0', '+']) {
+            return None;
+        }
         value.parse().ok().map(Self::Size)
     }
 }

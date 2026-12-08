@@ -2,6 +2,7 @@
 
 mod address;
 mod disco;
+mod form;
 mod message;
 mod options;
 mod owner;

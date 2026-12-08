@@ -474,14 +474,14 @@ fn owner_request_from_a_non_owner_of_an_open_room_is_forbidden_auth() {
 }
 
 #[test]
-fn submitting_fields_is_not_acceptable_modify() {
+fn invalid_configuration_is_not_acceptable_modify() {
     let h = harness();
     h.send(join(ALICE, FIRSTWITCH)).unwrap();
     h.delivered();
     let form = el("x", "jabber:x:data").attr("type", "submit").child(
         el("field", "jabber:x:data")
-            .attr("var", "muc#roomconfig_roomname")
-            .child(el("value", "jabber:x:data").text("A Dark Cave")),
+            .attr("var", "muc#roomconfig_maxusers")
+            .child(el("value", "jabber:x:data").text("15")),
     );
     let result = h.send(iq(IqType::Set, ALICE, ROOM, el("query", OWNER).child(form)));
     assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));

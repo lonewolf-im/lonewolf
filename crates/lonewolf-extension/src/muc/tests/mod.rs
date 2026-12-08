@@ -2,6 +2,7 @@
 
 mod address;
 mod budget;
+mod config;
 mod handler;
 mod history;
 mod iq;

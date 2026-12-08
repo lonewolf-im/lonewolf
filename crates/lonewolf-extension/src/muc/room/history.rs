@@ -82,6 +82,11 @@ impl History {
         }
         self.bytes += entry.bytes();
         self.entries.push_back(Arc::new(entry));
+        self.trim(max_entries);
+    }
+
+    /// Drops the oldest entries while more than `max_entries` or `MAX_HISTORY_BYTES` remain.
+    pub(in crate::muc) fn trim(&mut self, max_entries: usize) {
         while self.entries.len() > max_entries || self.bytes > MAX_HISTORY_BYTES {
             let Some(oldest) = self.entries.pop_front() else {
                 break;

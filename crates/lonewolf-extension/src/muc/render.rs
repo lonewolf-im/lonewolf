@@ -22,7 +22,7 @@ use super::room::{
     Occupant, Outgoing, Output, Payload, PendingIq, Render, Reply, Request, RequestKind, Role,
     Source, Subject, Target, Targets, bare_jid,
 };
-use super::{NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, presence, retained};
+use super::{NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained};
 use crate::delivery::DeliveryError;
 use crate::discovery::QueryKind;
 use crate::service::ServiceSender;
@@ -279,6 +279,26 @@ fn unset_subject<A: ChunkAllocator>(
         .build()
 }
 
+/// A groupchat from the room with only a `muc#user` status `code` and no body.
+fn notice<A: ChunkAllocator>(
+    from: Jid,
+    to: Jid,
+    code: &str,
+    arena: &mut Arena<A>,
+) -> Result<Stanza, BuildError> {
+    let status = Element::builder_in("status", USER_NAMESPACE, arena)?
+        .attribute("code", "", code)?
+        .build()?;
+    let user = Element::builder_in("x", USER_NAMESPACE, arena)?
+        .child(status)?
+        .build()?;
+    Stanza::builder_in(StanzaType::Message(MessageType::Groupchat), CLIENT, arena)
+        .from(Some(from))?
+        .to(Some(to))?
+        .child(user)?
+        .build()
+}
+
 fn stamp(time: SystemTime, into: &mut [u8; STAMP_BYTES]) -> Result<&str, DeliveryError> {
     let seconds = time
         .duration_since(UNIX_EPOCH)
@@ -518,7 +538,7 @@ fn refusal_of(reply: Reply) -> Option<(StanzaErrorCondition, Option<StanzaErrorC
         Reply::ResourceConstraint => (StanzaErrorCondition::ResourceConstraint, None),
         Reply::NotJoined
         | Reply::Done
-        | Reply::Configuration
+        | Reply::Configuration { .. }
         | Reply::RoomInfo
         | Reply::RoomItems => return None,
     })
@@ -563,8 +583,17 @@ fn reply_stanza<A: ChunkAllocator>(
         return Ok(presence_stanza(addressed, to, &spec, arena)?);
     }
     let payload = match reply {
-        Reply::Configuration => {
-            Some(Element::builder_in("query", OWNER_NAMESPACE, arena)?.build()?)
+        Reply::Configuration { config, limits } => {
+            let local = env
+                .room
+                .split_once('@')
+                .map_or(&*env.room, |(local, _)| local);
+            let form = form::configuration_form(&config, &limits, local, arena)?;
+            Some(
+                Element::builder_in("query", OWNER_NAMESPACE, arena)?
+                    .child(form)?
+                    .build()?,
+            )
         }
         Reply::RoomInfo => Some(disco::room_answer(QueryKind::Info, arena)?),
         Reply::RoomItems => Some(disco::room_answer(QueryKind::Items, arena)?),
@@ -901,6 +930,8 @@ enum Cast<A: ChunkAllocator> {
         nick: Arc<str>,
         message: Arc<Payload<A>>,
     },
+    /// Status 104: the configuration changed.
+    Configured,
 }
 
 /// One stanza per target, built from the event's own membership.
@@ -1068,6 +1099,10 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 let from = self.env.occupant(nick, arena)?;
                 reflect(&message.message, claims, from, to, None, arena)
             }
+            Cast::Configured => {
+                let from = self.env.room_jid(arena)?;
+                Ok(notice(from, to, "104", arena)?)
+            }
         }
     }
 }
@@ -1128,6 +1163,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             })
         };
         let mut renamed_welcome = None;
+        let mut notice = None;
         let cast = match event {
             None => None,
             Some(Event::Joined {
@@ -1203,6 +1239,10 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             Some(Event::Cancelled { members, targets }) => {
                 Some((Cast::Cancelled { members }, targets, false))
             }
+            Some(Event::Configured { targets }) => {
+                notice = Some(targets);
+                None
+            }
             Some(Event::Message {
                 nick,
                 message,
@@ -1243,10 +1283,8 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 None
             }
         };
-        if let Some((cast, targets, leaver_pending)) = cast
-            && (!targets.is_empty() || leaver_pending)
-        {
-            into.push(Box::new(Broadcast {
+        let broadcast = |cast, targets, leaver_pending| -> Box<dyn Source<A>> {
+            Box::new(Broadcast {
                 env: env.clone(),
                 sender: Arc::clone(sender),
                 cast,
@@ -1257,7 +1295,12 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 leaver_pending,
                 retained: None,
                 claims: None,
-            }));
+            })
+        };
+        if let Some((cast, targets, leaver_pending)) = cast
+            && (!targets.is_empty() || leaver_pending)
+        {
+            into.push(broadcast(cast, targets, leaver_pending));
         }
         into.extend(renamed_welcome);
         if let Some(Lapsed { cause, entries }) = lapsed {
@@ -1274,13 +1317,16 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
         }
         if let (Some(reply), Some(request)) = (reply, request) {
             into.push(Box::new(ReplySource {
-                env,
+                env: env.clone(),
                 sender: Arc::clone(sender),
                 reply,
                 request,
                 visit: visit.unwrap_or(NO_VISIT),
                 done: false,
             }));
+        }
+        if let Some(targets) = notice.filter(|targets| !targets.is_empty()) {
+            into.push(broadcast(Cast::Configured, targets, false));
         }
     }
 }

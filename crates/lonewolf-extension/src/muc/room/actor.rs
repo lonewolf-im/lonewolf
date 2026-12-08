@@ -56,6 +56,11 @@ pub(super) async fn run<A: ChunkAllocator>(mut actor: Actor<A>) {
                 timer = None;
                 Either::Left(actor.mailbox.recv().await)
             }
+            // The race below prefers a waiting command, so a steady backlog would otherwise hold off every expiry.
+            Some(deadline) if deadline <= sender.now() => {
+                timer = None;
+                Either::Right(())
+            }
             Some(deadline) => {
                 let mut sleep = match timer.take() {
                     Some((armed, sleep)) if armed == deadline => sleep,

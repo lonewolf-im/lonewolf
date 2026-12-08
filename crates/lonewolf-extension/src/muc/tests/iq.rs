@@ -507,6 +507,31 @@ fn expiry_frees_the_requesters_share_of_the_table() {
 }
 
 #[test]
+fn an_overdue_request_expires_before_the_commands_waiting_for_the_room() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    h.send(version(ALICE, THIRDWITCH, "slow")).unwrap();
+    forwarded(&h);
+    h.outbound.sender.advance(Duration::from_secs(1));
+    h.outbound.sender.hold(ALICE);
+    for id in ["b1", "b2", "b3"] {
+        h.send(version(BOB, FIRSTWITCH, id)).unwrap();
+    }
+    assert_eq!(h.sends().len(), 1, "the room is still sending b1");
+
+    h.outbound.sender.advance(TIMEOUT - Duration::from_secs(1));
+    h.outbound.sender.release();
+    h.poll();
+    let sent = h.sends();
+    let types: Vec<&str> = sent.iter().map(|out| attribute(&out.xml, "type")).collect();
+    assert_eq!(types, ["error", "get", "get"], "{sent:?}");
+    assert_eq!(
+        errors_to(&sent, ALICE, THIRDWITCH, "slow"),
+        expected("wait", "remote-server-timeout")
+    );
+}
+
+#[test]
 fn target_leaving_or_renaming_fails_its_pending_requests() {
     for (to, kind) in [
         (THIRDWITCH, PresenceType::Unavailable),

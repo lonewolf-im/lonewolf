@@ -17,7 +17,8 @@ mod tests;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use lonewolf_storage::Storage;
+use lonewolf_storage::muc::{MucRoomError, MucRoomReads};
+use lonewolf_storage::{Storage, StorageError, StorageErrorKind};
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::stanza::{
     IqType, MessageType, NodeRef, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
@@ -38,7 +39,8 @@ use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza, relayed
 use retained::RetainError;
 use room::{
     Command, CommandKind, Forward, ForwardId, HistoryCopy, InfoTarget, MAX_REQUEST_ID_BYTES,
-    QueueBudgets, Refusal, Refused, Registry, Render, Request, RequestKind, domain_of,
+    QueueBudgets, Refusal, Refused, Registry, Render, Request, RequestKind, RoomRecord, RoomStore,
+    StoredRooms, domain_of,
 };
 
 pub const NAME: &str = "muc";
@@ -46,6 +48,8 @@ pub const NAMESPACE: &str = "http://jabber.org/protocol/muc";
 const USER_NAMESPACE: &str = "http://jabber.org/protocol/muc#user";
 const MAX_LANG_BYTES: usize = 64;
 const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
+/// The stored rooms that one startup read returns.
+const RESTORE_PAGE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 /// The nickname that an occupant's presence names with status 303. An unavailable presence that carries it ends
 /// no visit: the occupant stays in the room under that nickname.
@@ -570,6 +574,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             CommandKind::Owner {
                 real: Arc::clone(&real),
                 request: owner::parse(kind, &child, || outbound.arena())?,
+                local_owner: outbound.is_local_host(domain_of(&real)),
             }
         } else if let Some(query) = Query::parse(child)
             .map_err(internal)?
@@ -748,7 +753,14 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             kind,
             charge: None,
         };
-        match self.registry.enqueue(room, command, self.context.outbound) {
+        let storage = self.context.storage;
+        let store = |domain: &Arc<str>| -> Arc<dyn RoomStore> {
+            Arc::new(StoredRooms::new(storage.clone(), Arc::clone(domain)))
+        };
+        match self
+            .registry
+            .enqueue(room, command, self.context.outbound, &store)
+        {
             Ok(()) => Ok(()),
             Err(Refused {
                 refusal: Refusal::Absent,
@@ -833,7 +845,65 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
     }
 }
 
+impl<A: ChunkAllocator> Muc<A> {
+    /// Restores every stored room of `domain`, skipping each record that does not decode and changing none.
+    async fn restore<S: Storage>(&self, domain: &str, storage: &S) -> Result<(), StorageError> {
+        let Some((_, registry)) = self.service(domain) else {
+            return Ok(());
+        };
+        let read = storage.begin_read().await?;
+        let (mut restored, mut skipped) = (0_usize, 0_usize);
+        let mut after: Option<Box<str>> = None;
+        loop {
+            let page = read
+                .muc_rooms_after(domain, after.as_deref(), RESTORE_PAGE)
+                .await
+                .map_err(|error| match error {
+                    MucRoomError::Storage(error) => error,
+                    MucRoomError::TooLarge => StorageError::new(StorageErrorKind::Other),
+                })?;
+            let last = page.len() < RESTORE_PAGE.get();
+            for stored in &page {
+                match RoomRecord::decode(&stored.record) {
+                    Ok(record) => {
+                        registry.restore(&stored.room, record);
+                        restored += 1;
+                    }
+                    Err(_) => {
+                        tracing::warn!(
+                            service_domain = domain,
+                            room = &*stored.room,
+                            outcome = "undecodable",
+                            "stored room skipped"
+                        );
+                        skipped += 1;
+                    }
+                }
+            }
+            after = page.into_iter().last().map(|stored| stored.room);
+            if last {
+                break;
+            }
+        }
+        tracing::info!(
+            service_domain = domain,
+            restored,
+            skipped,
+            "stored rooms restored"
+        );
+        Ok(())
+    }
+}
+
 impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
+    fn start<'a>(
+        &'a self,
+        domain: &'a str,
+        storage: &'a S,
+    ) -> ExtensionFuture<'a, Result<(), StorageError>> {
+        Box::pin(self.restore(domain, storage))
+    }
+
     fn route<'a>(
         &'a self,
         stanza: RoutedStanza<A>,

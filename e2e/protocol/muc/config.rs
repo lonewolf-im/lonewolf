@@ -20,12 +20,14 @@ pub(super) const ROOMNAME: &str = "muc#roomconfig_roomname";
 pub(super) const ROOMDESC: &str = "muc#roomconfig_roomdesc";
 pub(super) const LANG: &str = "muc#roomconfig_lang";
 pub(super) const PUBLICROOM: &str = "muc#roomconfig_publicroom";
+pub(super) const PERSISTENTROOM: &str = "muc#roomconfig_persistentroom";
 
 pub(super) struct Settings<'a> {
     pub(super) name: &'a str,
     pub(super) description: &'a str,
     pub(super) lang: &'a str,
     pub(super) public: &'a str,
+    pub(super) persistent: &'a str,
     pub(super) changesubject: &'a str,
     pub(super) allowpm: &'a str,
     pub(super) maxusers: &'a str,
@@ -40,6 +42,7 @@ pub(super) const DEFAULTS: Settings<'static> = Settings {
     description: "",
     lang: "",
     public: "0",
+    persistent: "0",
     changesubject: "0",
     allowpm: "anyone",
     maxusers: "none",
@@ -82,6 +85,7 @@ pub(super) fn form(room: &str, to: &str, id: &str, settings: &Settings<'_>) -> S
 <field label='Who Can Send Private Messages?' type='list-single' var='muc#roomconfig_allowpm'><value>{}</value>{allowpm}</field>\
 <field label='Maximum Number of Occupants' type='list-single' var='muc#roomconfig_maxusers'><value>{}</value>{maxusers}</field>\
 <field label='Make Room Publicly Searchable?' type='boolean' var='{PUBLICROOM}'><value>{}</value></field>\
+<field label='Make Room Persistent?' type='boolean' var='{PERSISTENTROOM}'><value>{}</value></field>\
 <field label='Password Required for Entry?' type='boolean' var='{PROTECTED}'><value>{}</value></field>\
 <field label='Password' type='text-private' var='{SECRET}'><value>{}</value></field>\
 <field label='Who May Discover Real JIDs?' type='list-single' var='{WHOIS}'><value>{}</value>{whois}</field>\
@@ -94,6 +98,7 @@ pub(super) fn form(room: &str, to: &str, id: &str, settings: &Settings<'_>) -> S
         settings.allowpm,
         settings.maxusers,
         settings.public,
+        settings.persistent,
         settings.protected,
         settings.secret,
         settings.whois,

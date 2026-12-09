@@ -11,8 +11,8 @@ use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{Client, PASSWORD, TestResult};
 
 use super::config::{
-    DEFAULTS, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings, WHOIS, field, form, notice_from,
-    request_form_of, result_from, status_notice_from, submit_to,
+    DEFAULTS, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings, WHOIS, field,
+    form, notice_from, request_form_of, result_from, status_notice_from, submit_to,
 };
 use super::occupants::{forwarded, with_show};
 use super::{
@@ -385,6 +385,59 @@ fn remote_owner_configures_a_temporary_room() -> TestResult {
     )))?;
 
     alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_user_cannot_make_a_room_persistent() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let cauldron = "cauldron@conference.a.test";
+    let remote_owner = "cauldron@conference.a.test/thirdwitch";
+    let joined = remote(presence(
+        remote_owner,
+        BOB,
+        &item("owner", "moderator", Some(BOB)),
+        &[110, 201],
+    ));
+
+    bob.send(&format!(
+        "<presence to='{remote_owner}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&joined)?;
+    bob.expect_xml(&remote(subject(cauldron, BOB)))?;
+    submit_to(
+        &mut bob,
+        cauldron,
+        "persist",
+        &[field(PERSISTENTROOM, &["1"])],
+    )?;
+    assert_refusal(
+        bob.receive()?,
+        &remote(format!(
+            "<iq xmlns='{CLIENT}' type='error' id='persist' from='{cauldron}' to='{BOB}'><error type='modify'><not-acceptable xmlns='{STANZAS}'/></error></iq>"
+        )),
+    )?;
+    submit_to(&mut bob, cauldron, "instant", &[])?;
+    bob.expect_xml(&remote(result_from(cauldron, BOB, "instant")))?;
+
+    bob.send(&format!(
+        "<presence type='unavailable' to='{remote_owner}'/>"
+    ))?;
+    bob.expect_xml(&remote(unavailable(
+        remote_owner,
+        BOB,
+        &item("owner", "none", Some(BOB)),
+        &[110],
+    )))?;
+    bob.send(&format!(
+        "<presence to='{remote_owner}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&joined)?;
+    bob.expect_xml(&remote(subject(cauldron, BOB)))?;
+
     bob.close()?;
     pair.stop()?;
     Ok(())

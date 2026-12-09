@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use lonewolf_core::test_support::spawn_child;
 use lonewolf_extension::RegistrationError;
-use lonewolf_storage::RedbStorage;
+use lonewolf_storage::{RedbStorage, StorageError, StorageErrorKind};
 use lonewolf_util::arena::GlobalChunkAllocator;
 use parking_lot::{Condvar as PlCondvar, Mutex as PlMutex};
 use rustls::{ClientConfig, RootCertStore, SupportedProtocolVersion};
@@ -55,6 +55,10 @@ enum RunFailure {
     },
     RouterFailed {
         shard_id: usize,
+    },
+    ServiceStart {
+        domain: String,
+        kind: String,
     },
 }
 
@@ -100,6 +104,10 @@ impl RunFailure {
             lonewolf_core::RunError::RouterFailed(failure) => Some(Self::RouterFailed {
                 shard_id: failure.shard_id,
             }),
+            lonewolf_core::RunError::ServiceStart { domain, source } => Some(Self::ServiceStart {
+                domain: domain.clone(),
+                kind: source.kind().as_str().into(),
+            }),
             _ => None,
         }
     }
@@ -121,6 +129,15 @@ impl RunFailure {
             Self::RouterFailed { shard_id } => {
                 lonewolf_core::RunError::RouterFailed(lonewolf_core::RouterFailure { shard_id })
             }
+            Self::ServiceStart { domain, kind } => lonewolf_core::RunError::ServiceStart {
+                domain,
+                source: StorageError::new(
+                    StorageErrorKind::ALL
+                        .into_iter()
+                        .find(|known| known.as_str() == kind)
+                        .unwrap_or(StorageErrorKind::Other),
+                ),
+            },
             Self::ComponentSecret {
                 domain,
                 message,

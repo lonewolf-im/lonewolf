@@ -260,6 +260,16 @@ fn run_internal(
                     }
                 }
                 hosts.set_service_owners(service_owners);
+                for registry in enabled_extensions.values() {
+                    for (domain, handler) in registry.services() {
+                        handler.start(domain, &storage).await.map_err(|source| {
+                            RunError::ServiceStart {
+                                domain: domain.clone(),
+                                source,
+                            }
+                        })?;
+                    }
+                }
                 let mut server_metrics = metrics::ServerMetrics::new(&build, dropped_logs);
                 server_metrics.registry().register_collector(Box::new(
                     metrics::StorageCollector::new(

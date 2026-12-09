@@ -9,6 +9,7 @@ mod history;
 mod iq;
 mod message;
 mod options;
+mod persistence;
 mod private;
 mod reply;
 mod rooms;

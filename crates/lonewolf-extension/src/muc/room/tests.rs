@@ -5,30 +5,34 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use lonewolf_storage::muc::MucRoomError;
+use lonewolf_storage::{StorageError, StorageErrorKind};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::stanza::{
     Element, IqType, MessageType, RoutedStanza, Stanza, StanzaNamespace, StanzaType,
 };
 use parking_lot::Mutex as PlMutex;
 
+use super::RoomRecord;
 use super::actor::YIELD_EVERY;
 use super::budget::{COMMAND_BYTES, Charge, QueueBytes};
 use super::config::{AllowPm, Invalid, MAX_ROOM_SECRET_BYTES};
 use super::history::MAX_HISTORY_BYTES;
-use super::registry::{Refusal, Refused, Registry};
+use super::registry::{Entry, Refusal, Refused, Registry};
 use super::visitors::Visitors;
 use super::{
     Affiliation, Change, Changes, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
     HistoryRequest, InfoTarget, Lapse, Listing, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant,
     Outcome, Outgoing, Output, OwnerRequest, PendingIqs, Phase, QueueBudgets, RELIABLE_HEADROOM,
-    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room, RoomConfig, RoomSecret, Source,
-    Subject, Submission, Target, VisitNumbers, Whois, bare_jid,
+    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room, RoomConfig, RoomSecret,
+    RoomStore, Source, Subject, Submission, Target, VisitNumbers, Whois, bare_jid,
 };
+use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
 use crate::muc::presence::is_visible;
@@ -106,6 +110,7 @@ fn owner(real: &str, request: OwnerRequest) -> CommandKind<A> {
     CommandKind::Owner {
         real: real.into(),
         request,
+        local_owner: domain_of(real) == "localhost",
     }
 }
 
@@ -346,11 +351,64 @@ impl ServiceOutbound<A> for TestOutbound {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+enum Stored {
+    Put(Box<str>, RoomRecord),
+    Delete(Box<str>),
+}
+
+/// Keeps every write in order and fails each one while `failing` is set. `observe` runs on every write.
+#[derive(Default)]
+struct FakeStore {
+    writes: PlMutex<Vec<Stored>>,
+    failing: AtomicBool,
+    observe: PlMutex<Option<Box<dyn Fn() + Send>>>,
+}
+
+impl FakeStore {
+    fn record(&self, write: Stored) -> Result<(), MucRoomError> {
+        if let Some(observe) = &*self.observe.lock() {
+            observe();
+        }
+        if self.failing.load(Ordering::Relaxed) {
+            return Err(MucRoomError::Storage(StorageError::new(
+                StorageErrorKind::Unavailable,
+            )));
+        }
+        self.writes.lock().push(write);
+        Ok(())
+    }
+
+    fn take(&self) -> Vec<Stored> {
+        std::mem::take(&mut *self.writes.lock())
+    }
+}
+
+impl RoomStore for FakeStore {
+    fn put<'a>(
+        &'a self,
+        room: &'a str,
+        record: &'a [u8],
+    ) -> ExtensionFuture<'a, Result<(), MucRoomError>> {
+        let record = RoomRecord::decode(record).unwrap();
+        Box::pin(async move { self.record(Stored::Put(room.into(), record)) })
+    }
+
+    fn delete<'a>(&'a self, room: &'a str) -> ExtensionFuture<'a, Result<(), MucRoomError>> {
+        Box::pin(async move { self.record(Stored::Delete(room.into())) })
+    }
+}
+
+fn unused_store(_: &Arc<str>) -> Arc<dyn RoomStore> {
+    Arc::new(FakeStore::default())
+}
+
 struct World {
     sender: Arc<RecordingSender>,
     render: Arc<RecordingRender>,
     outbound: TestOutbound,
     registry: Arc<Registry<A>>,
+    store: Arc<FakeStore>,
 }
 
 impl World {
@@ -372,6 +430,7 @@ impl World {
             sender,
             render,
             registry,
+            store: Arc::default(),
         }
     }
 
@@ -384,8 +443,9 @@ impl World {
     }
 
     fn send_to(&self, room: &str, kind: CommandKind<A>) -> Result<(), Refused<A>> {
+        let store = |_: &Arc<str>| Arc::clone(&self.store) as Arc<dyn RoomStore>;
         self.registry
-            .enqueue(room, self.command(kind), &self.outbound)
+            .enqueue(room, self.command(kind), &self.outbound, &store)
     }
 
     fn send(&self, kind: CommandKind<A>) -> Result<(), Refused<A>> {
@@ -455,6 +515,24 @@ impl Rig {
         self.room.apply(command, &self.limits, self.wall, self.now)
     }
 
+    /// Does what the actor and the registry do to a persistent room without visits: moves its state out, then starts
+    /// a room from it. Returns whether the room slept.
+    fn sleep_and_wake(&mut self) -> bool {
+        let Some(dormant) = self.room.take_dormant() else {
+            return false;
+        };
+        assert_eq!(self.room.phase, Phase::Absent);
+        self.room = Room::woken(
+            ROOM,
+            dormant,
+            Arc::clone(&self.numbers),
+            Arc::clone(&self.visitors),
+            Arc::clone(&self.pending),
+            Arc::clone(&self.listing),
+        );
+        true
+    }
+
     fn reply(&mut self, kind: CommandKind<A>) -> Option<Reply> {
         self.apply(kind).output.reply
     }
@@ -511,8 +589,8 @@ struct Snapshot {
 fn assert_invariants(room: &Room) {
     assert_eq!(
         room.phase != Phase::Absent,
-        !room.visits.is_empty(),
-        "I2: phase and visits disagree"
+        !room.visits.is_empty() || room.config.persistent,
+        "I2: phase, visits and persistence disagree"
     );
     assert_eq!(
         room.affiliations.is_empty(),
@@ -687,7 +765,11 @@ fn racing_creates_yield_one_owner_across_threads() {
                         charge: None,
                     };
                     started.wait();
-                    assert!(registry.enqueue(room, command, outbound).is_ok());
+                    assert!(
+                        registry
+                            .enqueue(room, command, outbound, &unused_store)
+                            .is_ok()
+                    );
                     queued.wait();
                     checked.wait();
                     poll_thread_tasks();
@@ -907,7 +989,7 @@ fn omitted_fields_keep_their_values() {
         ),
     ];
     for (submission, expected) in cases {
-        let (next, changes) = config.apply(&submission, &limits).unwrap();
+        let (next, changes) = config.apply(&submission, &limits, true).unwrap();
         assert_eq!(next, expected, "{submission:?}");
         assert_eq!(changes.other, next != config, "{submission:?}");
     }
@@ -932,7 +1014,7 @@ fn values_above_operator_limits_are_invalid_not_clamped() {
         },
     ] {
         assert_eq!(
-            config.apply(&submission, &limits),
+            config.apply(&submission, &limits, true),
             Err(Invalid),
             "{submission:?}"
         );
@@ -945,6 +1027,7 @@ fn values_above_operator_limits_are_invalid_not_clamped() {
                 ..capacity(100)
             },
             &limits,
+            true,
         )
         .unwrap();
     assert_eq!(at_limits.maxusers, NonZeroUsize::new(100));
@@ -954,7 +1037,7 @@ fn values_above_operator_limits_are_invalid_not_clamped() {
         maxhistoryfetch: Some(20),
         ..Submission::default()
     };
-    let (unchanged, changes) = config.apply(&fetch, &limits).unwrap();
+    let (unchanged, changes) = config.apply(&fetch, &limits, true).unwrap();
     assert_eq!(unchanged, config);
     assert!(!changes.other, "the form shows the service limit as 20");
 }
@@ -1872,10 +1955,12 @@ fn detach_rejection_refuses_creation_and_releases_the_slot() {
     assert_eq!(world.registry.rooms(), 1);
 
     let unbound = TestOutbound::new(None);
-    let Err(refused) = world
-        .registry
-        .enqueue("other", world.command(join(BOB, "bob")), &unbound)
-    else {
+    let Err(refused) = world.registry.enqueue(
+        "other",
+        world.command(join(BOB, "bob")),
+        &unbound,
+        &unused_store,
+    ) else {
         panic!("a service without a sender created a room");
     };
     assert_eq!(refused.refusal, Refusal::Unavailable);
@@ -2235,19 +2320,28 @@ fn i1_one_entry_and_one_actor_per_room_id() {
 }
 
 #[test]
-fn i2_phase_is_not_absent_exactly_when_visits_exist() {
+fn i2_phase_is_not_absent_exactly_when_visits_exist_or_the_room_is_persistent() {
     walk(|room, _| {
-        assert_eq!(room.phase != Phase::Absent, !room.visits.is_empty());
+        assert_eq!(
+            room.phase != Phase::Absent,
+            !room.visits.is_empty() || room.config.persistent
+        );
     });
 }
 
 #[test]
-fn i3_owner_affiliation_is_written_by_the_creating_join_only() {
+fn i3_owner_affiliation_is_written_by_the_creating_join_or_restored_from_a_record() {
     let mut previous: Vec<(Box<str>, Affiliation)> = Vec::new();
     let mut rig = Rig::new();
     let mut rng = Lcg(7);
     for _ in 0..2_000 {
         let outcome = rig.apply(random_command(&mut rng));
+        let slept = rig.sleep_and_wake();
+        assert_eq!(
+            slept,
+            rig.room.config.persistent && rig.room.is_vacant(),
+            "only a persistent room without visits sleeps"
+        );
         let current: Vec<_> = rig
             .room
             .affiliations
@@ -2373,7 +2467,11 @@ fn i7_no_lock_is_held_while_waiting_and_exit_follows_an_empty_mailbox() {
     let late_join = world.command(join(BOB, "bob"));
     *world.render.hook.lock() = Some(Box::new(move || {
         let outbound = TestOutbound::new(None);
-        assert!(registry.enqueue(ROOM, late_join, &outbound).is_ok());
+        assert!(
+            registry
+                .enqueue(ROOM, late_join, &outbound, &unused_store)
+                .is_ok()
+        );
     }));
     world.send(leave(ALICE)).unwrap();
     world.step();
@@ -2397,7 +2495,9 @@ fn i7_no_lock_is_held_while_waiting_and_exit_follows_an_empty_mailbox() {
         scope.spawn(move || {
             let shard = registry.lock(ROOM);
             barrier.wait();
-            let mailbox = shard.get(ROOM).unwrap();
+            let Some(Entry::Running(mailbox)) = shard.get(ROOM) else {
+                panic!("the room has no running actor");
+            };
             assert!(mailbox.sender.try_send(late_join).is_ok());
         });
         barrier.wait();
@@ -2510,7 +2610,13 @@ fn random_command(rng: &mut Lcg) -> CommandKind<A> {
                     alternate: None,
                     reason: None,
                 },
-            ][rng.below(7) as usize]
+                OwnerRequest::Submit(persistence(true)),
+                OwnerRequest::Submit(persistence(false)),
+                OwnerRequest::Destroy {
+                    alternate: None,
+                    reason: None,
+                },
+            ][rng.below(10) as usize]
                 .clone(),
         ),
         10 => undeliverable(real, rng.below(40)),
@@ -2523,11 +2629,15 @@ fn walk(check: impl Fn(&Room, &Outcome<A>)) {
     let mut rng = Lcg(42);
     let mut last_issued = 0;
     let (mut updates, mut renames, mut renaming_joins) = (0, 0, 0);
-    let (mut listed, mut destroyed) = (0, 0);
+    let (mut listed, mut destroyed, mut slept) = (0, 0, 0);
     for _ in 0..4_000 {
         let outcome = rig.apply(random_command(&mut rng));
         check(&rig.room, &outcome);
         assert_invariants(&rig.room);
+        if rig.sleep_and_wake() {
+            slept += 1;
+            assert_invariants(&rig.room);
+        }
         listed += usize::from(rig.room.is_listed());
         destroyed += usize::from(outcome.change == Change::Destroyed);
         let issued = rig.numbers.issued();
@@ -2550,6 +2660,10 @@ fn walk(check: impl Fn(&Room, &Outcome<A>)) {
     assert!(
         listed > 50 && destroyed > 10,
         "the walk must list and destroy rooms: {listed} {destroyed}"
+    );
+    assert!(
+        slept > 10,
+        "the walk must keep empty persistent rooms: {slept}"
     );
 }
 
@@ -3650,6 +3764,13 @@ fn public(public: bool) -> Submission {
     }
 }
 
+fn persistence(persistent: bool) -> Submission {
+    Submission {
+        persistent: Some(persistent),
+        ..Submission::default()
+    }
+}
+
 fn named(name: &str) -> Submission {
     Submission {
         name: Some(name.into()),
@@ -3793,3 +3914,5 @@ fn destroy_drops_forwarded_requests_without_answers() {
     assert!(rig.pending.lock().requesters().is_empty());
     assert_eq!(rig.room.next_deadline(), None);
 }
+
+mod persistence;

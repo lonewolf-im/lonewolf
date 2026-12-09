@@ -16,6 +16,7 @@ pub(super) const ROOMNAME: &str = "muc#roomconfig_roomname";
 pub(super) const ROOMDESC: &str = "muc#roomconfig_roomdesc";
 pub(super) const LANG: &str = "muc#roomconfig_lang";
 pub(super) const PUBLICROOM: &str = "muc#roomconfig_publicroom";
+pub(super) const PERSISTENTROOM: &str = "muc#roomconfig_persistentroom";
 pub(super) const CHANGESUBJECT: &str = "muc#roomconfig_changesubject";
 pub(super) const ALLOWPM: &str = "muc#roomconfig_allowpm";
 pub(super) const MAXUSERS: &str = "muc#roomconfig_maxusers";
@@ -272,6 +273,14 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         &[],
         arena,
     )?;
+    let persistent = field(
+        PERSISTENTROOM,
+        "boolean",
+        "Make Room Persistent?",
+        boolean_value(config.persistent),
+        &[],
+        arena,
+    )?;
     let protected = field(
         PASSWORDPROTECTEDROOM,
         "boolean",
@@ -320,6 +329,7 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         .child(allowpm)?
         .child(maxusers)?
         .child(public)?
+        .child(persistent)?
         .child(protected)?
         .child(secret)?
         .child(whois)?

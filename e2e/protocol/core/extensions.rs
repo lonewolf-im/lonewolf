@@ -4,6 +4,9 @@ use crate::support::PASSWORD;
 
 use std::time::{Duration, Instant};
 
+use lonewolf_core::RunError;
+use lonewolf_storage::StorageErrorKind;
+
 use crate::support::{C2sSuite, Client, Signal, TestResult, mutually_subscribe};
 
 fn requester_outcome(client: &mut Client) -> TestResult<Option<String>> {
@@ -354,6 +357,29 @@ fn unknown_extensions_prevent_server_startup() -> TestResult {
     assert!(
         message.contains("unknown extension") && message.contains("missing-extension"),
         "{message}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_service_that_cannot_start_prevents_server_startup() -> TestResult {
+    let error = C2sSuite::with_extensions("'test-unready-service'")
+        .err()
+        .ok_or("server started with a service that could not start")?;
+    let error = error
+        .downcast::<RunError>()
+        .map_err(|_| "missing typed startup failure")?;
+    assert_eq!(
+        error.to_string(),
+        "cannot start service domain \"unready.localhost\": storage unavailable"
+    );
+    assert!(
+        matches!(
+            *error,
+            RunError::ServiceStart { ref domain, ref source }
+                if domain == "unready.localhost" && source.kind() == StorageErrorKind::Unavailable
+        ),
+        "{error:?}"
     );
     Ok(())
 }

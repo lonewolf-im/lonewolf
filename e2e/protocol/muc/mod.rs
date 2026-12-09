@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod config;
+mod discovery;
 mod history;
 mod occupants;
 mod private;
@@ -33,6 +34,7 @@ const BLOCKING: &str = "urn:xmpp:blocking";
 const MUC_USER: &str = "http://jabber.org/protocol/muc#user";
 const MUC_OWNER: &str = "http://jabber.org/protocol/muc#owner";
 const DELAY: &str = "urn:xmpp:delay";
+const DATA: &str = "jabber:x:data";
 const FIRSTWITCH: &str = "room@conference.localhost/firstwitch";
 const SECONDWITCH: &str = "room@conference.localhost/secondwitch";
 const THIRDWITCH: &str = "room@conference.localhost/thirdwitch";
@@ -308,10 +310,28 @@ fn expect_room_info(client: &mut Client, id: &str, to: &str) -> TestResult {
     assert_eq!(features, ROOM_FEATURES, "{reply:?}");
     assert_eq!(
         query.children.len(),
-        identities.len() + features.len(),
+        identities.len() + features.len() + 1,
         "{reply:?}"
     );
-    Ok(())
+    query
+        .child(DATA, "x")?
+        .assert_xml(&roominfo(&roominfo_field(
+            "muc#roominfo_subjectmod",
+            Some("boolean"),
+            "Subject can be modified",
+            "0",
+        )))
+}
+
+fn roominfo(fields: &str) -> String {
+    format!(
+        "<x xmlns='{DATA}' type='result'><field type='hidden' var='FORM_TYPE'><value>http://jabber.org/protocol/muc#roominfo</value></field>{fields}</x>"
+    )
+}
+
+fn roominfo_field(var: &str, kind: Option<&str>, label: &str, value: &str) -> String {
+    let kind = kind.map_or_else(String::new, |kind| format!(" type='{kind}'"));
+    format!("<field var='{var}' label='{label}'{kind}><value>{value}</value></field>")
 }
 
 fn expect_error(
@@ -427,17 +447,6 @@ fn service_info_reports_conference_text() -> TestResult {
     let suite = C2sSuite::with_extensions("'muc'")?;
     let mut alice = alice(&suite)?;
     service_info(&mut alice, "lx09df27", SERVICE, ALICE)?;
-    alice.close()
-}
-
-#[test]
-fn service_items_list_no_rooms() -> TestResult {
-    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
-    let mut alice = alice(&suite)?;
-    alice.send(&format!(
-        "<iq type='get' to='{SERVICE}' id='service-items'><query xmlns='{DISCO_ITEMS}'/></iq>"
-    ))?;
-    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='result' id='service-items' from='{SERVICE}' to='{ALICE}'><query xmlns='{DISCO_ITEMS}'/></iq>"))?;
     alice.close()
 }
 
@@ -1620,68 +1629,6 @@ fn full_room_refuses_participants_but_admits_owner_sessions() -> TestResult {
     bob.close()?;
     phone.close()?;
     desk.close()
-}
-
-#[test]
-fn room_info_reports_instant_room_features() -> TestResult {
-    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
-    let mut alice = alice(&suite)?;
-    let mut bob = user(&suite, "bob", "phone")?;
-    create(&mut alice, ALICE, FIRSTWITCH)?;
-
-    bob.send(&format!(
-        "<iq type='get' to='{ROOM}' id='locked-info'><query xmlns='{DISCO_INFO}'/></iq>"
-    ))?;
-    expect_refusal(
-        &mut bob,
-        &format!(
-            "<iq xmlns='jabber:client' type='error' id='locked-info' from='{ROOM}' to='{BOB}'>{}</iq>",
-            stanza_error("cancel", "item-not-found")
-        ),
-    )?;
-
-    unlock(&mut alice, ALICE)?;
-    bob.send(&format!(
-        "<iq type='get' to='{ROOM}' id='ik2bs71'><query xmlns='{DISCO_INFO}'/></iq>"
-    ))?;
-    expect_room_info(&mut bob, "ik2bs71", BOB)?;
-
-    depart(&mut alice, FIRSTWITCH, &mut [])?;
-    bob.close()?;
-    alice.close()
-}
-
-#[test]
-fn room_items_are_empty_and_rooms_stay_hidden() -> TestResult {
-    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
-    let mut alice = alice(&suite)?;
-    let mut bob = user(&suite, "bob", "phone")?;
-    create(&mut alice, ALICE, FIRSTWITCH)?;
-
-    bob.send(&format!(
-        "<iq type='get' to='{ROOM}' id='locked-items'><query xmlns='{DISCO_ITEMS}'/></iq>"
-    ))?;
-    expect_refusal(
-        &mut bob,
-        &format!(
-            "<iq xmlns='jabber:client' type='error' id='locked-items' from='{ROOM}' to='{BOB}'>{}</iq>",
-            stanza_error("cancel", "item-not-found")
-        ),
-    )?;
-
-    unlock(&mut alice, ALICE)?;
-    bob.send(&format!(
-        "<iq type='get' to='{ROOM}' id='room-items'><query xmlns='{DISCO_ITEMS}'/></iq>"
-    ))?;
-    bob.expect_xml(&format!("<iq xmlns='jabber:client' type='result' id='room-items' from='{ROOM}' to='{BOB}'><query xmlns='{DISCO_ITEMS}'/></iq>"))?;
-    bob.send(&format!(
-        "<iq type='get' to='{SERVICE}' id='service-items'><query xmlns='{DISCO_ITEMS}'/></iq>"
-    ))?;
-    bob.expect_xml(&format!("<iq xmlns='jabber:client' type='result' id='service-items' from='{SERVICE}' to='{BOB}'><query xmlns='{DISCO_ITEMS}'/></iq>"))?;
-
-    depart(&mut alice, FIRSTWITCH, &mut [])?;
-    bob.close()?;
-    alice.close()
 }
 
 #[test]

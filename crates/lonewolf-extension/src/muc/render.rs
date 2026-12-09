@@ -147,9 +147,38 @@ fn retained_lang<'a>(
         .filter(|lang| !lang.is_empty())
 }
 
+/// The `<destroy/>` of a presence that tells an occupant the room is gone.
+#[derive(Clone, Copy, Default)]
+struct Destroy<'a> {
+    alternate: Option<&'a str>,
+    reason: Option<&'a str>,
+}
+
+fn destroy_element<A: ChunkAllocator>(
+    destroy: Destroy<'_>,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    let reason = match destroy.reason {
+        Some(reason) => Some(
+            Element::builder_in("reason", USER_NAMESPACE, arena)?
+                .text(reason)?
+                .build()?,
+        ),
+        None => None,
+    };
+    let mut element = Element::builder_in("destroy", USER_NAMESPACE, arena)?;
+    if let Some(alternate) = destroy.alternate {
+        element = element.attribute("jid", "", alternate)?;
+    }
+    if let Some(reason) = reason {
+        element = element.child(reason)?;
+    }
+    element.build()
+}
+
 fn user_payload<A: ChunkAllocator>(
     seen: &Seen<'_>,
-    destroy: bool,
+    destroy: Option<Destroy<'_>>,
     codes: &[&str],
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
@@ -163,11 +192,9 @@ fn user_payload<A: ChunkAllocator>(
         item = item.attribute("nick", "", nick)?;
     }
     let item = item.build()?;
-    let destroy = if destroy {
-        Some(Element::builder_in("destroy", USER_NAMESPACE, arena)?.build()?)
-    } else {
-        None
-    };
+    let destroy = destroy
+        .map(|destroy| destroy_element(destroy, arena))
+        .transpose()?;
     let mut statuses = [None; 3];
     for (slot, code) in statuses.iter_mut().zip(codes) {
         *slot = Some(
@@ -192,7 +219,7 @@ struct PresenceSpec<'a, 'r> {
     retained: Option<&'a ElementRef<'r, Arena<GlobalChunkAllocator>>>,
     status: Option<&'a str>,
     seen: Seen<'a>,
-    destroy: bool,
+    destroy: Option<Destroy<'a>>,
     codes: &'a [&'a str],
 }
 
@@ -258,7 +285,7 @@ fn available_presence<A: ChunkAllocator>(
         retained: root.as_ref(),
         status: None,
         seen,
-        destroy: false,
+        destroy: None,
         codes,
     };
     Ok(presence_stanza(from, to, &spec, arena)?)
@@ -557,7 +584,7 @@ fn refusal_of(reply: &Reply) -> Option<(StanzaErrorCondition, Option<StanzaError
         Reply::NotJoined
         | Reply::Done
         | Reply::Configuration { .. }
-        | Reply::RoomInfo { .. }
+        | Reply::RoomInfo(_)
         | Reply::RoomItems => return None,
     })
 }
@@ -595,7 +622,7 @@ fn reply_stanza<A: ChunkAllocator>(
             retained: None,
             status: None,
             seen,
-            destroy: false,
+            destroy: None,
             codes: &["110", "307", "333"],
         };
         return Ok(presence_stanza(addressed, to, &spec, arena)?);
@@ -613,10 +640,7 @@ fn reply_stanza<A: ChunkAllocator>(
                     .build()?,
             )
         }
-        Reply::RoomInfo {
-            password_protected,
-            whois,
-        } => Some(disco::room_info(*password_protected, *whois, arena)?),
+        Reply::RoomInfo(info) => Some(disco::room_info(info, arena)?),
         Reply::RoomItems => Some(disco::room_items(arena)?),
         _ => None,
     };
@@ -932,15 +956,9 @@ impl<A: ChunkAllocator> Source<A> for Welcome<A> {
 
 enum Cast<A: ChunkAllocator> {
     /// The occupant's current presence. `echo` sends the occupant its own copy, with status 110.
-    Presence {
-        occupant: Occupant,
-        echo: bool,
-    },
+    Presence { occupant: Occupant, echo: bool },
     /// The unavailable presence of nick `old` to every target, then the new presence to every target.
-    Renamed {
-        old: Arc<str>,
-        occupant: Occupant,
-    },
+    Renamed { old: Arc<str>, occupant: Occupant },
     Departed {
         leaver: Occupant,
         status: Option<Arc<str>>,
@@ -948,8 +966,10 @@ enum Cast<A: ChunkAllocator> {
         destroyed: bool,
         whois: Whois,
     },
-    Cancelled {
+    Destroyed {
         members: Arc<Vec<Member>>,
+        alternate: Option<Box<str>>,
+        reason: Option<Box<str>>,
     },
     Message {
         nick: Arc<str>,
@@ -1000,7 +1020,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 retained: None,
                 status: None,
                 seen: Seen::destroyed(&leaver.member, sees_jids),
-                destroy: true,
+                destroy: Some(Destroy::default()),
                 codes: &["110"],
             }
         } else {
@@ -1010,7 +1030,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 retained: None,
                 status: status.as_deref(),
                 seen: Seen::left(&leaver.member, sees_jids),
-                destroy: false,
+                destroy: None,
                 codes: &["110"],
             }
         };
@@ -1050,7 +1070,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                     retained: None,
                     status: None,
                     seen: Seen::renamed(&occupant.member, target.sees_jids),
-                    destroy: false,
+                    destroy: None,
                     codes,
                 };
                 Ok(presence_stanza(from, to, &spec, arena)?)
@@ -1086,12 +1106,16 @@ impl<A: ChunkAllocator> Broadcast<A> {
                     retained: None,
                     status: status.as_deref(),
                     seen: Seen::left(&leaver.member, target.sees_jids),
-                    destroy: false,
+                    destroy: None,
                     codes: &[],
                 };
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
-            Cast::Cancelled { members } => {
+            Cast::Destroyed {
+                members,
+                alternate,
+                reason,
+            } => {
                 let position = members
                     .iter()
                     .skip(self.member)
@@ -1108,7 +1132,10 @@ impl<A: ChunkAllocator> Broadcast<A> {
                     retained: None,
                     status: None,
                     seen: Seen::destroyed(member, target.sees_jids),
-                    destroy: true,
+                    destroy: Some(Destroy {
+                        alternate: alternate.as_deref(),
+                        reason: reason.as_deref(),
+                    }),
                     codes: &["110"],
                 };
                 Ok(presence_stanza(from, to, &spec, arena)?)
@@ -1283,8 +1310,18 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 };
                 Some((cast, targets, notify_leaver))
             }
-            Some(Event::Cancelled { members, targets }) => {
-                Some((Cast::Cancelled { members }, targets, false))
+            Some(Event::Destroyed {
+                members,
+                targets,
+                alternate,
+                reason,
+            }) => {
+                let cast = Cast::Destroyed {
+                    members,
+                    alternate,
+                    reason,
+                };
+                Some((cast, targets, false))
             }
             Some(Event::Configured { changes, targets }) => {
                 notice = Some((changes, targets));

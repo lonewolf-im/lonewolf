@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_xmpp::stanza::{IqType, StanzaType};
+use lonewolf_util::arena::{Arena, ArenaConfig};
+use lonewolf_xmpp::stanza::{IqType, StanzaErrorCondition, StanzaType};
 
 use super::{DATA_NAMESPACE, ROOMCONFIG_FORM_TYPE, boolean};
+use crate::delivery::DeliveryError;
 use crate::muc::OWNER_NAMESPACE;
 use crate::muc::owner;
-use crate::muc::room::{AllowPm, MaxUsers, OwnerRequest, RoomSecret, Submission, Whois};
-use crate::muc::tests::support::{El, el, stanza};
+use crate::muc::room::{
+    AllowPm, MAX_DESTROY_REASON_BYTES, MAX_ROOM_DESCRIPTION_BYTES, MAX_ROOM_NAME_BYTES, MaxUsers,
+    OwnerRequest, RoomSecret, Submission, Whois,
+};
+use crate::muc::tests::support::{El, G, el, stanza};
 
 fn field(var: &str, values: &[&str]) -> El {
     values.iter().fold(
@@ -19,20 +24,26 @@ fn form_type() -> El {
     field("FORM_TYPE", &[ROOMCONFIG_FORM_TYPE]).attr("type", "hidden")
 }
 
-fn parse(fields: Vec<El>) -> OwnerRequest {
-    let form = fields
-        .into_iter()
-        .fold(el("x", DATA_NAMESPACE).attr("type", "submit"), El::child);
+fn parse_query(payload: El) -> Result<OwnerRequest, StanzaErrorCondition> {
     let iq = stanza(
         StanzaType::Iq(IqType::Set),
         "alice@localhost/desk",
         "room@conference.localhost",
         Some("create2"),
-        &[el("query", OWNER_NAMESPACE).child(form)],
+        &[el("query", OWNER_NAMESPACE).child(payload)],
     );
     let view = iq.resolve().unwrap();
     let query = view.children().unwrap().next().unwrap().unwrap();
-    owner::parse(IqType::Set, &query).unwrap()
+    owner::parse(IqType::Set, &query, || {
+        Arena::<G>::try_new(ArenaConfig::default()).map_err(|_| DeliveryError)
+    })
+}
+
+fn parse(fields: Vec<El>) -> OwnerRequest {
+    let form = fields
+        .into_iter()
+        .fold(el("x", DATA_NAMESPACE).attr("type", "submit"), El::child);
+    parse_query(form).unwrap()
 }
 
 fn submitted(fields: Vec<El>) -> Submission {
@@ -206,9 +217,9 @@ fn pinned_fields_refuse_every_value_but_their_own() {
             ],
         ),
         (
-            "muc#roomconfig_roomname",
-            &[&[], &[""]],
-            &[&["A Dark Cave"], &["", ""]],
+            "muc#roomconfig_moderatedroom",
+            &[&["0"], &["false"]],
+            &[&["1"], &[""], &["0", "0"]],
         ),
         ("muc#roomconfig_persistentroom", &[&["0"]], &[&["1"]]),
     ];
@@ -264,5 +275,155 @@ fn password_and_whois_fields_are_read_and_bounded() {
         field("muc#roomconfig_passwordprotectedroom", &["yes"]),
     ] {
         assert_eq!(submitted(vec![refused]), Submission::REFUSED);
+    }
+}
+
+#[test]
+fn name_description_lang_and_public_are_read_and_bounded() {
+    let submission = submitted(vec![
+        field("muc#roomconfig_roomname", &["A Dark Cave"]),
+        field(
+            "muc#roomconfig_roomdesc",
+            &["The place for all good witches!"],
+        ),
+        field("muc#roomconfig_lang", &["en-GB"]),
+        field("muc#roomconfig_publicroom", &["1"]),
+    ]);
+    assert_eq!(submission.name.as_deref(), Some("A Dark Cave"));
+    assert_eq!(
+        submission.description.as_deref(),
+        Some("The place for all good witches!")
+    );
+    assert_eq!(submission.lang.as_deref(), Some("en-GB"));
+    assert_eq!(submission.public, Some(true));
+    let cleared = submitted(vec![
+        field("muc#roomconfig_roomname", &[]),
+        field("muc#roomconfig_roomdesc", &[""]),
+        field("muc#roomconfig_lang", &[""]),
+    ]);
+    assert_eq!(cleared.name.as_deref(), Some(""));
+    assert_eq!(cleared.description.as_deref(), Some(""));
+    assert_eq!(cleared.lang.as_deref(), Some(""));
+    let name = "é".repeat(MAX_ROOM_NAME_BYTES / 2);
+    let description = "a".repeat(MAX_ROOM_DESCRIPTION_BYTES);
+    let lang = "a".repeat(64);
+    let longest = submitted(vec![
+        field("muc#roomconfig_roomname", &[&name]),
+        field("muc#roomconfig_roomdesc", &[&description]),
+        field("muc#roomconfig_lang", &[&lang]),
+    ]);
+    assert!(!longest.refused);
+    assert_eq!(longest.name.as_deref(), Some(name.as_str()));
+
+    for refused in [
+        field("muc#roomconfig_roomname", &[&format!("{name}a")]),
+        field("muc#roomconfig_roomdesc", &[&format!("{description}a")]),
+        field("muc#roomconfig_lang", &[&format!("{lang}a")]),
+        field("muc#roomconfig_lang", &["en_GB"]),
+        field("muc#roomconfig_lang", &["en GB"]),
+        field("muc#roomconfig_lang", &["én"]),
+        field("muc#roomconfig_publicroom", &["yes"]),
+        field("muc#roomconfig_publicroom", &[]),
+    ] {
+        assert_eq!(submitted(vec![refused]), Submission::REFUSED);
+    }
+}
+
+fn destroy(jid: Option<&str>, children: Vec<El>) -> El {
+    let destroy = el("destroy", OWNER_NAMESPACE);
+    let destroy = match jid {
+        Some(jid) => destroy.attr("jid", jid),
+        None => destroy,
+    };
+    children.into_iter().fold(destroy, El::child)
+}
+
+fn reason(text: &str) -> El {
+    el("reason", OWNER_NAMESPACE).text(text)
+}
+
+fn destroyed(alternate: Option<&str>, reason: Option<&str>) -> OwnerRequest {
+    OwnerRequest::Destroy {
+        alternate: alternate.map(Box::from),
+        reason: reason.map(Box::from),
+    }
+}
+
+#[test]
+fn destroy_is_read_with_its_alternate_venue_and_reason() {
+    assert_eq!(
+        parse_query(destroy(None, Vec::new())),
+        Ok(destroyed(None, None))
+    );
+    assert_eq!(
+        parse_query(destroy(
+            Some("Coven@Chat.Shakespeare.Lit"),
+            vec![reason("Macbeth doth come.")],
+        )),
+        Ok(destroyed(
+            Some("coven@chat.shakespeare.lit"),
+            Some("Macbeth doth come.")
+        )),
+        "the alternate venue is normalized"
+    );
+    assert_eq!(
+        parse_query(destroy(None, vec![reason("")])),
+        Ok(destroyed(None, None)),
+        "an empty reason is no reason"
+    );
+    let longest = "a".repeat(MAX_DESTROY_REASON_BYTES);
+    assert_eq!(
+        parse_query(destroy(None, vec![reason(&longest)])),
+        Ok(destroyed(None, Some(&longest)))
+    );
+    assert_eq!(
+        parse_query(destroy(
+            None,
+            vec![
+                el("password", OWNER_NAMESPACE).text("cauldronburn"),
+                reason("Macbeth doth come."),
+                el("other", "urn:example:other").text("ignored"),
+            ],
+        )),
+        Ok(destroyed(None, Some("Macbeth doth come."))),
+        "the alternate venue's password is dropped"
+    );
+}
+
+#[test]
+fn destroy_with_a_bad_venue_or_reason_is_refused() {
+    for (payload, condition) in [
+        (
+            destroy(Some("coven@chat@shakespeare.lit"), Vec::new()),
+            StanzaErrorCondition::BadRequest,
+        ),
+        (
+            destroy(Some(""), Vec::new()),
+            StanzaErrorCondition::BadRequest,
+        ),
+        (
+            destroy(None, vec![reason("one"), reason("two")]),
+            StanzaErrorCondition::BadRequest,
+        ),
+        (
+            destroy(
+                None,
+                vec![el("reason", OWNER_NAMESPACE).child(el("b", "urn:example:markup"))],
+            ),
+            StanzaErrorCondition::BadRequest,
+        ),
+        (
+            destroy(
+                None,
+                vec![reason(&"a".repeat(MAX_DESTROY_REASON_BYTES + 1))],
+            ),
+            StanzaErrorCondition::NotAcceptable,
+        ),
+        (
+            el("destroy", DATA_NAMESPACE),
+            StanzaErrorCondition::ServiceUnavailable,
+        ),
+    ] {
+        assert_eq!(parse_query(payload), Err(condition));
     }
 }

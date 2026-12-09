@@ -2,17 +2,34 @@
 
 use std::fmt;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::Role;
-use crate::muc::Limits;
 use crate::muc::form::boolean;
+use crate::muc::{Limits, MAX_LANG_BYTES};
 
 /// The capacities an owner may choose from.
 pub(in crate::muc) const MAXUSERS_SIZES: [usize; 8] = [10, 20, 30, 50, 100, 200, 500, 1_000];
 pub(in crate::muc) const MAX_ROOM_SECRET_BYTES: usize = 256;
+pub(in crate::muc) const MAX_ROOM_NAME_BYTES: usize = 256;
+pub(in crate::muc) const MAX_ROOM_DESCRIPTION_BYTES: usize = 1_024;
+
+/// A text setting of at most `max` bytes, where empty means unset.
+pub(in crate::muc) fn bounded_text(value: &str, max: usize) -> Option<Arc<str>> {
+    (value.len() <= max).then(|| value.into())
+}
+
+/// A room language of at most `MAX_LANG_BYTES` ASCII letters, digits and hyphens, where empty means unset.
+pub(in crate::muc) fn room_lang(value: &str) -> Option<Arc<str>> {
+    value
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        .then(|| bounded_text(value, MAX_LANG_BYTES))
+        .flatten()
+}
 
 /// A room password of at most `MAX_ROOM_SECRET_BYTES` bytes. Its `Debug` output never shows it.
 #[derive(Clone, Default)]
@@ -166,6 +183,14 @@ pub(in crate::muc) fn offered_sizes(ceiling: NonZeroUsize) -> impl Iterator<Item
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(in crate::muc) struct RoomConfig {
+    /// `muc#roomconfig_roomname`, which is unset when empty.
+    pub(in crate::muc) name: Arc<str>,
+    /// `muc#roomconfig_roomdesc`, which is unset when empty.
+    pub(in crate::muc) description: Arc<str>,
+    /// `muc#roomconfig_lang`, which is unset when empty.
+    pub(in crate::muc) lang: Arc<str>,
+    /// `muc#roomconfig_publicroom`: the service lists the open room.
+    pub(in crate::muc) public: bool,
     /// `muc#roomconfig_changesubject`: participants may change the subject, not only moderators.
     pub(in crate::muc) changesubject: bool,
     /// `muc#maxhistoryfetch`: the most history messages the room keeps and sends, or the service limit when None.
@@ -178,6 +203,20 @@ pub(in crate::muc) struct RoomConfig {
     /// `muc#roomconfig_roomsecret`, which is never empty while the room is protected.
     pub(in crate::muc) secret: RoomSecret,
     pub(in crate::muc) whois: Whois,
+}
+
+/// What discovery shows of a room, which never includes its password or subject.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::muc) struct RoomInfo {
+    pub(in crate::muc) name: Arc<str>,
+    pub(in crate::muc) description: Arc<str>,
+    pub(in crate::muc) lang: Arc<str>,
+    pub(in crate::muc) public: bool,
+    pub(in crate::muc) password_protected: bool,
+    pub(in crate::muc) whois: Whois,
+    pub(in crate::muc) changesubject: bool,
+    /// None for a hidden room, which keeps its occupant count private.
+    pub(in crate::muc) occupants: Option<usize>,
 }
 
 /// What an accepted submission changed.
@@ -200,6 +239,19 @@ impl Changes {
 pub(in crate::muc) struct Invalid;
 
 impl RoomConfig {
+    pub(in crate::muc) fn info(&self, occupants: usize) -> RoomInfo {
+        RoomInfo {
+            name: Arc::clone(&self.name),
+            description: Arc::clone(&self.description),
+            lang: Arc::clone(&self.lang),
+            public: self.public,
+            password_protected: self.password_protected,
+            whois: self.whois,
+            changesubject: self.changesubject,
+            occupants: self.public.then_some(occupants),
+        }
+    }
+
     /// The room limit, which never exceeds the service limit `service`.
     pub(in crate::muc) fn max_history(&self, service: usize) -> usize {
         self.maxhistoryfetch
@@ -223,6 +275,18 @@ impl RoomConfig {
             return Err(Invalid);
         }
         let mut next = self.clone();
+        if let Some(name) = &submission.name {
+            next.name = Arc::clone(name);
+        }
+        if let Some(description) = &submission.description {
+            next.description = Arc::clone(description);
+        }
+        if let Some(lang) = &submission.lang {
+            next.lang = Arc::clone(lang);
+        }
+        if let Some(public) = submission.public {
+            next.public = public;
+        }
         if let Some(changesubject) = submission.changesubject {
             next.changesubject = changesubject;
         }
@@ -268,6 +332,10 @@ impl RoomConfig {
 /// value.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(in crate::muc) struct Submission {
+    pub(in crate::muc) name: Option<Arc<str>>,
+    pub(in crate::muc) description: Option<Arc<str>>,
+    pub(in crate::muc) lang: Option<Arc<str>>,
+    pub(in crate::muc) public: Option<bool>,
     pub(in crate::muc) changesubject: Option<bool>,
     pub(in crate::muc) allowpm: Option<AllowPm>,
     pub(in crate::muc) maxusers: Option<MaxUsers>,
@@ -281,6 +349,10 @@ pub(in crate::muc) struct Submission {
 
 impl Submission {
     pub(in crate::muc) const REFUSED: Self = Self {
+        name: None,
+        description: None,
+        lang: None,
+        public: None,
         changesubject: None,
         allowpm: None,
         maxusers: None,
@@ -291,9 +363,13 @@ impl Submission {
         refused: true,
     };
 
-    /// The bytes of the password it carries.
-    pub(in crate::muc) fn secret_bytes(&self) -> usize {
-        self.secret.as_ref().map_or(0, RoomSecret::len)
+    /// The bytes of the texts it carries.
+    pub(in crate::muc) fn text_bytes(&self) -> usize {
+        let text = |text: &Option<Arc<str>>| text.as_deref().map_or(0, str::len);
+        text(&self.name)
+            + text(&self.description)
+            + text(&self.lang)
+            + self.secret.as_ref().map_or(0, RoomSecret::len)
     }
 }
 
@@ -301,7 +377,6 @@ impl Submission {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::muc) enum Pinned {
     False,
-    Empty,
     /// Presence goes to every role.
     AllRoles,
 }
@@ -309,15 +384,11 @@ pub(in crate::muc) enum Pinned {
 const ROLES: [&str; 3] = ["moderator", "participant", "visitor"];
 
 /// The fields that a submission may carry only with the value every room has. Ignoring them instead would confirm
-/// a room that is private, listed or kept when it is not.
-const PINNED: [(&str, Pinned); 8] = [
+/// a room that is private, moderated or kept when it is not.
+const PINNED: [(&str, Pinned); 4] = [
     ("muc#roomconfig_membersonly", Pinned::False),
     ("muc#roomconfig_moderatedroom", Pinned::False),
     ("muc#roomconfig_presencebroadcast", Pinned::AllRoles),
-    ("muc#roomconfig_roomname", Pinned::Empty),
-    ("muc#roomconfig_roomdesc", Pinned::Empty),
-    ("muc#roomconfig_lang", Pinned::Empty),
-    ("muc#roomconfig_publicroom", Pinned::False),
     ("muc#roomconfig_persistentroom", Pinned::False),
 ];
 
@@ -337,7 +408,6 @@ impl Pinned {
                     && ROLES.iter().all(|role| values.contains(role))
             }
             Self::False => matches!(values, [value] if boolean(value) == Some(false)),
-            Self::Empty => matches!(values, [] | [""]),
         }
     }
 }

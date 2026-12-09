@@ -14,8 +14,8 @@ use super::actor::{self, Actor};
 use super::budget::{Charge, QueueBudgets, QueueBytes};
 use super::visitors::{MAX_VISITS_PER_ACCOUNT, VISITS_PER_DOMAIN_DIVISOR, Visitors};
 use super::{
-    Command, CommandKind, PendingIq, PendingIqs, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Room,
-    VisitNumbers, bare_jid, domain_of,
+    Command, CommandKind, Listing, PendingIq, PendingIqs, RELIABLE_HEADROOM, ROOM_MAILBOX, Render,
+    Room, VisitNumbers, bare_jid, domain_of,
 };
 use crate::muc::Limits;
 use crate::service::ServiceOutbound;
@@ -67,6 +67,7 @@ struct Shared<A: ChunkAllocator> {
     budgets: QueueBudgets,
     service_bytes: Arc<QueueBytes>,
     render: Arc<dyn Render<A>>,
+    listing: Arc<Listing>,
 }
 
 impl<A: ChunkAllocator> Shared<A> {
@@ -109,8 +110,14 @@ impl<A: ChunkAllocator> Registry<A> {
                 budgets,
                 service_bytes: Arc::default(),
                 render,
+                listing: Arc::default(),
             }),
         }
+    }
+
+    /// The open public rooms of this conference domain.
+    pub(in crate::muc) fn listing(&self) -> &Listing {
+        &self.shared.listing
     }
 
     #[cfg(test)]
@@ -231,9 +238,11 @@ impl<A: ChunkAllocator> Registry<A> {
             room_jid: format!("{room}@{}", self.shared.domain).into(),
             mailbox,
             room: Room::new(
+                room,
                 Arc::clone(&self.shared.numbers),
                 Arc::clone(&self.shared.visitors),
                 Arc::clone(&pending),
+                Arc::clone(&self.shared.listing),
             ),
             sender: outgoing,
             limits: self.shared.limits,

@@ -17,7 +17,7 @@ use crate::stanza::{
     ApplicationCondition, AsyncWriteError, BuildError, CLIENT_NAMESPACE, Element, IqType,
     MAX_ELEMENT_DEPTH, MessageType, NodeRef, PresenceType, SERVER_NAMESPACE,
     STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza, StanzaErrorCondition, StanzaKind,
-    StanzaNamespace, StanzaType, WriteError, XML_NAMESPACE, escaped_attribute_chars,
+    StanzaNamespace, StanzaType, WriteError, XML_NAMESPACE, escaped_attribute_chars, escaped_len,
 };
 use crate::test_support::declarations;
 use futures_util::io::AsyncWrite;
@@ -1172,6 +1172,37 @@ fn escaped_attribute_chars_counts_what_the_writer_writes() -> TestResult {
         let written = element_xml(element, &arena)?.chars().count();
         assert_eq!(
             bare + " v=\"\"".len() + escaped_attribute_chars(value),
+            written,
+            "{value:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn escaped_len_matches_written_text_and_attributes() -> TestResult {
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    let marker = Element::builder_in("m", "urn:a", &mut arena)?.build()?;
+    let bare = Element::builder_in("a", "urn:a", &mut arena)?
+        .child(marker)?
+        .build()?;
+    let bare = element_xml(bare, &arena)?.len();
+    let empty = Element::builder_in("a", "urn:a", &mut arena)?.build()?;
+    let empty = element_xml(empty, &arena)?.len();
+    for value in ["", "plain", "é", "a&b<c>d\"e'f\tg\nh\ri"] {
+        let marker = Element::builder_in("m", "urn:a", &mut arena)?.build()?;
+        let text = Element::builder_in("a", "urn:a", &mut arena)?
+            .child(marker)?
+            .text(value)?
+            .build()?;
+        let written = element_xml(text, &arena)?.len();
+        assert_eq!(bare + escaped_len(value, false), written, "{value:?}");
+        let attribute = Element::builder_in("a", "urn:a", &mut arena)?
+            .attribute("v", "", value)?
+            .build()?;
+        let written = element_xml(attribute, &arena)?.len();
+        assert_eq!(
+            empty + " v=\"\"".len() + escaped_len(value, true),
             written,
             "{value:?}"
         );

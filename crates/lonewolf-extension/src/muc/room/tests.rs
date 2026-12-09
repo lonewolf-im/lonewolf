@@ -24,8 +24,8 @@ use super::registry::{Refusal, Refused, Registry};
 use super::visitors::Visitors;
 use super::{
     Affiliation, Change, Changes, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
-    HistoryRequest, InfoTarget, Lapse, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant, Outcome,
-    Outgoing, Output, OwnerRequest, PendingIqs, Phase, QueueBudgets, RELIABLE_HEADROOM,
+    HistoryRequest, InfoTarget, Lapse, Listing, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant,
+    Outcome, Outgoing, Output, OwnerRequest, PendingIqs, Phase, QueueBudgets, RELIABLE_HEADROOM,
     ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room, RoomConfig, RoomSecret, Source,
     Subject, Submission, Target, VisitNumbers, Whois, bare_jid,
 };
@@ -411,6 +411,7 @@ struct Rig {
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
     pending: Arc<PlMutex<PendingIqs>>,
+    listing: Arc<Listing>,
 }
 
 impl Rig {
@@ -426,11 +427,14 @@ impl Rig {
         let numbers = Arc::new(VisitNumbers::default());
         let visitors = Arc::new(visitors);
         let pending = Arc::<PlMutex<PendingIqs>>::default();
+        let listing = Arc::<Listing>::default();
         Self {
             room: Room::new(
+                ROOM,
                 Arc::clone(&numbers),
                 Arc::clone(&visitors),
                 Arc::clone(&pending),
+                Arc::clone(&listing),
             ),
             limits: limits(16, max_occupants),
             wall: UNIX_EPOCH,
@@ -438,6 +442,7 @@ impl Rig {
             numbers,
             visitors,
             pending,
+            listing,
         }
     }
 
@@ -548,6 +553,16 @@ fn assert_invariants(room: &Room) {
     }
     assert_eq!(room.members.len(), room.visits.len());
     assert_eq!(room.targets.len(), room.visits.len());
+    let listed = room.listing.read(|rooms| {
+        rooms
+            .after(None)
+            .find(|(id, _)| *id == &*room.id)
+            .map(|(_, name)| name.map(str::to_owned))
+    });
+    let expected = room
+        .is_listed()
+        .then(|| Some(room.config.name.to_string()).filter(|name| !name.is_empty()));
+    assert_eq!(listed, expected, "listed exactly while open and public");
 }
 
 fn joined(output: &Output<A>) -> (&Occupant, bool, &Arc<Vec<super::Member>>, &super::Targets) {
@@ -1274,7 +1289,13 @@ fn cancel_resets_a_locked_room_and_is_a_no_op_when_open() {
     let cancelled = rig.apply(owner(ALICE, OwnerRequest::Cancel));
     assert_eq!(cancelled.output.reply, Some(Reply::Done));
     assert_eq!(cancelled.change, Change::Cancelled);
-    let Some(Event::Cancelled { members, targets }) = &cancelled.output.event else {
+    let Some(Event::Destroyed {
+        members,
+        targets,
+        alternate: None,
+        reason: None,
+    }) = &cancelled.output.event
+    else {
         panic!("expected a cancellation event");
     };
     assert_eq!(nicks(members), ["alice", "phone"]);
@@ -2074,18 +2095,12 @@ fn info_is_answered_by_phase_and_requester() {
     );
     assert_eq!(
         rig.reply(info(ALICE, InfoTarget::Room)),
-        Some(Reply::RoomInfo {
-            password_protected: false,
-            whois: Whois::Moderators,
-        })
+        Some(Reply::RoomInfo(RoomConfig::default().info(1)))
     );
     rig.apply(unlock(ALICE));
     assert_eq!(
         rig.reply(info(BOB, InfoTarget::Room)),
-        Some(Reply::RoomInfo {
-            password_protected: false,
-            whois: Whois::Moderators,
-        })
+        Some(Reply::RoomInfo(RoomConfig::default().info(1)))
     );
     assert_eq!(
         rig.reply(info(BOB, InfoTarget::RoomItems)),
@@ -2486,7 +2501,16 @@ fn random_command(rng: &mut Lcg) -> CommandKind<A> {
                 OwnerRequest::Submit(Submission::default()),
                 OwnerRequest::Submit(Submission::REFUSED),
                 OwnerRequest::Cancel,
-            ][rng.below(4) as usize]
+                OwnerRequest::Submit(public(true)),
+                OwnerRequest::Submit(Submission {
+                    name: Some("A Dark Cave".into()),
+                    ..public(false)
+                }),
+                OwnerRequest::Destroy {
+                    alternate: None,
+                    reason: None,
+                },
+            ][rng.below(7) as usize]
                 .clone(),
         ),
         10 => undeliverable(real, rng.below(40)),
@@ -2499,10 +2523,13 @@ fn walk(check: impl Fn(&Room, &Outcome<A>)) {
     let mut rng = Lcg(42);
     let mut last_issued = 0;
     let (mut updates, mut renames, mut renaming_joins) = (0, 0, 0);
+    let (mut listed, mut destroyed) = (0, 0);
     for _ in 0..4_000 {
         let outcome = rig.apply(random_command(&mut rng));
         check(&rig.room, &outcome);
         assert_invariants(&rig.room);
+        listed += usize::from(rig.room.is_listed());
+        destroyed += usize::from(outcome.change == Change::Destroyed);
         let issued = rig.numbers.issued();
         assert!(issued >= last_issued);
         last_issued = issued;
@@ -2519,6 +2546,10 @@ fn walk(check: impl Fn(&Room, &Outcome<A>)) {
     assert!(
         updates > 50 && renames > 50 && renaming_joins > 20,
         "the walk must exercise presence and nick changes: {updates} {renames} {renaming_joins}"
+    );
+    assert!(
+        listed > 50 && destroyed > 10,
+        "the walk must list and destroy rooms: {listed} {destroyed}"
     );
 }
 
@@ -2730,6 +2761,39 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
     assert_eq!(
         configure.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + "cauldronburn".len()
+    );
+
+    let describe = Command {
+        kind: submit(
+            ALICE,
+            Submission {
+                name: Some("A Dark Cave".into()),
+                description: Some("Witches".into()),
+                lang: Some("en".into()),
+                ..protect("cauldronburn")
+            },
+        ),
+        ..configure
+    };
+    assert_eq!(
+        describe.queued_bytes(),
+        COMMAND_BYTES + ALICE.len() + "A Dark CaveWitchesencauldronburn".len()
+    );
+
+    let destroy = Command {
+        kind: destroy(
+            ALICE,
+            Some("coven@chat.shakespeare.lit"),
+            Some("Macbeth doth come."),
+        ),
+        ..describe
+    };
+    assert_eq!(
+        destroy.queued_bytes(),
+        COMMAND_BYTES
+            + ALICE.len()
+            + "coven@chat.shakespeare.lit".len()
+            + "Macbeth doth come.".len()
     );
 }
 
@@ -3550,4 +3614,182 @@ fn allowpm_controls_who_may_send() {
             );
         }
     }
+}
+
+fn destroy(real: &str, alternate: Option<&str>, reason: Option<&str>) -> CommandKind<A> {
+    owner(
+        real,
+        OwnerRequest::Destroy {
+            alternate: alternate.map(Box::from),
+            reason: reason.map(Box::from),
+        },
+    )
+}
+
+fn listed_in(listing: &super::Listing) -> Vec<(String, Option<String>)> {
+    listing.read(|rooms| {
+        rooms
+            .after(None)
+            .map(|(room, name)| (room.to_owned(), name.map(str::to_owned)))
+            .collect()
+    })
+}
+
+fn listed(rig: &Rig) -> Vec<(String, Option<String>)> {
+    listed_in(&rig.listing)
+}
+
+fn row(name: Option<&str>) -> Vec<(String, Option<String>)> {
+    vec![(ROOM.to_owned(), name.map(str::to_owned))]
+}
+
+fn public(public: bool) -> Submission {
+    Submission {
+        public: Some(public),
+        ..Submission::default()
+    }
+}
+
+fn named(name: &str) -> Submission {
+    Submission {
+        name: Some(name.into()),
+        ..Submission::default()
+    }
+}
+
+#[test]
+fn hidden_and_locked_rooms_are_never_listed() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    let refused = Submission {
+        refused: true,
+        ..public(true)
+    };
+    assert_eq!(
+        rig.reply(submit(ALICE, refused)),
+        Some(Reply::NotAcceptable)
+    );
+    assert!(listed(&rig).is_empty(), "a locked room is never listed");
+    rig.apply(unlock(ALICE));
+    assert!(listed(&rig).is_empty(), "a new room is hidden");
+
+    rig.apply(submit(ALICE, public(true)));
+    assert_eq!(listed(&rig), row(None));
+    rig.apply(submit(ALICE, named("A Dark Cave")));
+    assert_eq!(listed(&rig), row(Some("A Dark Cave")));
+    rig.apply(submit(ALICE, named("")));
+    assert_eq!(listed(&rig), row(None));
+    rig.apply(submit(ALICE, public(false)));
+    assert!(listed(&rig).is_empty(), "a room that turns hidden");
+    rig.apply(submit(
+        ALICE,
+        Submission {
+            name: Some("A Dark Cave".into()),
+            ..public(true)
+        },
+    ));
+    assert_eq!(listed(&rig), row(Some("A Dark Cave")));
+
+    rig.apply(destroy(ALICE, None, None));
+    assert!(listed(&rig).is_empty(), "a destroyed room");
+    rig.apply(join(ALICE, "alice"));
+    assert!(listed(&rig).is_empty(), "a recreated room starts hidden");
+    rig.apply(submit(ALICE, public(true)));
+    assert_eq!(listed(&rig), row(None));
+    rig.apply(leave(ALICE));
+    assert!(listed(&rig).is_empty(), "a room whose last occupant left");
+}
+
+#[test]
+fn a_killed_actor_unlists_its_room() {
+    let world = World::new(8, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.send(submit(ALICE, public(true))).unwrap();
+    world.step();
+    assert_eq!(listed_in(world.registry.listing()), row(None));
+
+    world.outbound.kill();
+    assert!(listed_in(world.registry.listing()).is_empty());
+}
+
+#[test]
+fn destroy_by_a_non_owner_is_forbidden_or_item_not_found() {
+    let mut rig = Rig::new();
+    assert_eq!(
+        rig.reply(destroy(BOB, None, None)),
+        Some(Reply::ItemNotFound),
+        "an absent room"
+    );
+    rig.apply(join(ALICE, "alice"));
+    let before = rig.snapshot();
+    assert_eq!(
+        rig.reply(destroy(BOB, Some("coven@chat.shakespeare.lit"), None)),
+        Some(Reply::ItemNotFound),
+        "a locked room"
+    );
+    assert_eq!(rig.snapshot(), before);
+
+    rig.apply(unlock(ALICE));
+    rig.apply(join(BOB, "bob"));
+    let before = rig.snapshot();
+    let refused = rig.apply(destroy(BOB, None, Some("Macbeth doth come.")));
+    assert_eq!(refused.output.reply, Some(Reply::Forbidden), "an open room");
+    assert!(refused.output.event.is_none());
+    assert_eq!(rig.snapshot(), before);
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn owner_destroys_without_a_visit() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(leave(ALICE));
+    assert!(!rig.room.visits.contains_key(ALICE));
+
+    let destroyed = rig.apply(destroy(
+        ALICE,
+        Some("coven@chat.shakespeare.lit"),
+        Some("Macbeth doth come."),
+    ));
+    assert_eq!(destroyed.change, Change::Destroyed);
+    assert_eq!(destroyed.output.reply, Some(Reply::Done));
+    let Some(Event::Destroyed {
+        members,
+        targets,
+        alternate,
+        reason,
+    }) = &destroyed.output.event
+    else {
+        panic!("expected a destruction event");
+    };
+    assert_eq!(nicks(members), ["bob", "carol"]);
+    assert_eq!(reals(targets), [BOB, CAROL]);
+    assert_eq!(alternate.as_deref(), Some("coven@chat.shakespeare.lit"));
+    assert_eq!(reason.as_deref(), Some("Macbeth doth come."));
+    assert_eq!(rig.room.phase, Phase::Absent);
+    assert!(rig.room.affiliations.is_empty());
+    assert_eq!(rig.room.config, RoomConfig::default());
+    assert_invariants(&rig.room);
+
+    rig.apply(join(ALICE, "alice"));
+    let destroyed = rig.apply(destroy(ALICE, None, None));
+    assert_eq!(destroyed.output.reply, Some(Reply::Done), "a locked room");
+    assert!(rig.room.is_vacant());
+}
+
+#[test]
+fn destroy_drops_forwarded_requests_without_answers() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(forward_as(BOB, "alice", 1));
+    rig.apply(forward_as(ALICE, "bob", 2));
+    assert_eq!(rig.pending.lock().requesters(), [BOB, ALICE]);
+
+    let destroyed = rig.apply(destroy(ALICE, None, None));
+    assert!(destroyed.output.lapsed.is_none());
+    assert!(rig.pending.lock().requesters().is_empty());
+    assert_eq!(rig.room.next_deadline(), None);
 }

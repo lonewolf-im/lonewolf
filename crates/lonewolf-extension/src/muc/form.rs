@@ -6,11 +6,16 @@ use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::stanza::{Element, ElementRef, NodeRef};
 
 use super::Limits;
-use super::room::{AllowPm, MAXUSERS_SIZES, MaxUsers, RoomConfig, Whois, offered_sizes};
+use super::room::{AllowPm, MAXUSERS_SIZES, MaxUsers, RoomConfig, RoomInfo, Whois, offered_sizes};
 use crate::delivery::DeliveryError;
 
 pub(super) const DATA_NAMESPACE: &str = "jabber:x:data";
 pub(super) const ROOMCONFIG_FORM_TYPE: &str = "http://jabber.org/protocol/muc#roomconfig";
+const ROOMINFO_FORM_TYPE: &str = "http://jabber.org/protocol/muc#roominfo";
+pub(super) const ROOMNAME: &str = "muc#roomconfig_roomname";
+pub(super) const ROOMDESC: &str = "muc#roomconfig_roomdesc";
+pub(super) const LANG: &str = "muc#roomconfig_lang";
+pub(super) const PUBLICROOM: &str = "muc#roomconfig_publicroom";
 pub(super) const CHANGESUBJECT: &str = "muc#roomconfig_changesubject";
 pub(super) const ALLOWPM: &str = "muc#roomconfig_allowpm";
 pub(super) const MAXUSERS: &str = "muc#roomconfig_maxusers";
@@ -130,6 +135,18 @@ fn option<A: ChunkAllocator>(
         .build()?)
 }
 
+fn form_type<A: ChunkAllocator>(
+    form_type: &str,
+    arena: &mut Arena<A>,
+) -> Result<Element, DeliveryError> {
+    let form_type = value(form_type, arena)?;
+    Ok(Element::builder_in("field", DATA_NAMESPACE, arena)?
+        .attribute("type", "", "hidden")?
+        .attribute("var", "", FORM_TYPE)?
+        .child(form_type)?
+        .build()?)
+}
+
 fn field<A: ChunkAllocator>(
     var: &str,
     kind: &str,
@@ -183,12 +200,31 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         .text(local)?
         .text("\" Room")?
         .build()?;
-    let form_type = value(ROOMCONFIG_FORM_TYPE, arena)?;
-    let form_type = Element::builder_in("field", DATA_NAMESPACE, arena)?
-        .attribute("type", "", "hidden")?
-        .attribute("var", "", FORM_TYPE)?
-        .child(form_type)?
-        .build()?;
+    let form_type = form_type(ROOMCONFIG_FORM_TYPE, arena)?;
+    let name = field(
+        ROOMNAME,
+        "text-single",
+        "Natural-Language Room Name",
+        &config.name,
+        &[],
+        arena,
+    )?;
+    let description = field(
+        ROOMDESC,
+        "text-single",
+        "Short Description of Room",
+        &config.description,
+        &[],
+        arena,
+    )?;
+    let lang = field(
+        LANG,
+        "text-single",
+        "Natural Language for Room Discussions",
+        &config.lang,
+        &[],
+        arena,
+    )?;
     let changesubject = field(
         CHANGESUBJECT,
         "boolean",
@@ -226,6 +262,14 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         "Maximum Number of Occupants",
         maxusers,
         &options,
+        arena,
+    )?;
+    let public = field(
+        PUBLICROOM,
+        "boolean",
+        "Make Room Publicly Searchable?",
+        boolean_value(config.public),
+        &[],
         arena,
     )?;
     let protected = field(
@@ -269,14 +313,85 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         .attribute("type", "", "form")?
         .child(title)?
         .child(form_type)?
+        .child(name)?
+        .child(description)?
+        .child(lang)?
         .child(changesubject)?
         .child(allowpm)?
         .child(maxusers)?
+        .child(public)?
         .child(protected)?
         .child(secret)?
         .child(whois)?
         .child(maxhistoryfetch)?
         .build()?)
+}
+
+fn result_field<A: ChunkAllocator>(
+    var: &str,
+    kind: Option<&str>,
+    label: &str,
+    current: &str,
+    arena: &mut Arena<A>,
+) -> Result<Element, DeliveryError> {
+    let current = value(current, arena)?;
+    let mut field =
+        Element::builder_in("field", DATA_NAMESPACE, arena)?.attribute("label", "", label)?;
+    if let Some(kind) = kind {
+        field = field.attribute("type", "", kind)?;
+    }
+    Ok(field.attribute("var", "", var)?.child(current)?.build()?)
+}
+
+/// The XEP-0128 room information, without empty values.
+pub(super) fn room_information<A: ChunkAllocator>(
+    info: &RoomInfo,
+    arena: &mut Arena<A>,
+) -> Result<Element, DeliveryError> {
+    let mut fields = [None; 5];
+    fields[0] = Some(form_type(ROOMINFO_FORM_TYPE, arena)?);
+    if !info.description.is_empty() {
+        fields[1] = Some(result_field(
+            "muc#roominfo_description",
+            None,
+            "Description",
+            &info.description,
+            arena,
+        )?);
+    }
+    if !info.lang.is_empty() {
+        fields[2] = Some(result_field(
+            "muc#roominfo_lang",
+            None,
+            "Language of discussion",
+            &info.lang,
+            arena,
+        )?);
+    }
+    fields[3] = Some(result_field(
+        "muc#roominfo_subjectmod",
+        Some("boolean"),
+        "Subject can be modified",
+        boolean_value(info.changesubject),
+        arena,
+    )?);
+    if let Some(occupants) = info.occupants {
+        let mut buffer = [0; DECIMAL_BYTES];
+        let occupants = decimal(occupants, &mut buffer)?;
+        fields[4] = Some(result_field(
+            "muc#roominfo_occupants",
+            None,
+            "Number of occupants",
+            occupants,
+            arena,
+        )?);
+    }
+    let mut form =
+        Element::builder_in("x", DATA_NAMESPACE, arena)?.attribute("type", "", "result")?;
+    for field in fields.into_iter().flatten() {
+        form = form.child(field)?;
+    }
+    Ok(form.build()?)
 }
 
 #[cfg(test)]

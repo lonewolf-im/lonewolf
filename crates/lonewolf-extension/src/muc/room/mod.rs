@@ -1407,6 +1407,10 @@ impl Room {
         self.config.persistent
     }
 
+    pub(super) fn is_absent(&self) -> bool {
+        self.phase == Phase::Absent
+    }
+
     /// Destroys the room with no alternate venue, no reason and no reply, as a temporary room without visits.
     pub(super) fn end_unanswered<A: ChunkAllocator>(&mut self) -> Output<A> {
         Output {

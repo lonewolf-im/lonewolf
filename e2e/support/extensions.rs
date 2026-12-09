@@ -41,7 +41,7 @@ use lonewolf_extension::{
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::offline::{OfflinePage, OfflineReads, OfflineSequence, OfflineWrites};
 use lonewolf_storage::roster::{RosterJid, RosterReads, RosterWrites};
-use lonewolf_storage::{RedbRead, RedbStorage, RedbWrite};
+use lonewolf_storage::{RedbRead, RedbStorage, RedbWrite, StorageError, StorageErrorKind};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_util::pool::PooledChunkAllocator;
 use lonewolf_xmpp::jid::Jid;
@@ -128,6 +128,7 @@ pub fn catalog() -> TestResult<Extensions<Arc<PooledChunkAllocator>, RedbStorage
     }))?;
     extensions.register(Arc::new(TestHostService))?;
     extensions.register(Arc::new(TestFederatedService))?;
+    extensions.register(Arc::new(UnreadyService))?;
     extensions.register(Arc::new(TestBroadcastService {
         occupants: PlMutex::new(Vec::new()),
     }))?;
@@ -597,6 +598,40 @@ impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestFederatedService {
                 joined: PlMutex::new(BTreeSet::new()),
             }),
         )
+    }
+}
+
+struct UnreadyService;
+
+impl<A: ChunkAllocator> Extension<A, RedbStorage> for UnreadyService {
+    fn name(&self) -> &'static str {
+        "test-unready-service"
+    }
+
+    fn register(
+        self: Arc<Self>,
+        host: &str,
+        slots: &mut Slots<'_, A, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        slots.service(&format!("unready.{host}"), self)
+    }
+}
+
+impl<A: ChunkAllocator> ServiceHandler<A, RedbStorage> for UnreadyService {
+    fn start<'a>(
+        &'a self,
+        _domain: &'a str,
+        _storage: &'a RedbStorage,
+    ) -> ExtensionFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Err(StorageError::new(StorageErrorKind::Unavailable)) })
+    }
+
+    fn route<'a>(
+        &'a self,
+        _stanza: RoutedStanza<A>,
+        _context: ServiceContext<'a, A, RedbStorage>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+        Box::pin(async { Ok(()) })
     }
 }
 

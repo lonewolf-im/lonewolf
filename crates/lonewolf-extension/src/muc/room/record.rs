@@ -96,6 +96,7 @@ pub(in crate::muc) fn encode(
         + config.lang.len()
         + config.secret.len()
         + subject.map_or(0, |subject| subject.xml.len() + subject.nick.len());
+    // Room for every field up front, so that growing never leaves an unwiped copy of the password behind.
     let mut out = Vec::with_capacity(
         15 * HEADER_BYTES + texts + 5 * FLAG_BYTES + 2 * NUMBER_BYTES + STAMP_BYTES,
     );
@@ -183,7 +184,8 @@ struct Fields {
 
 impl Fields {
     fn set(&mut self, tag: u8, value: &[u8]) -> Result<(), RecordError> {
-        if let Some(bit) = 1_u32.checked_shl(tag.into()) {
+        if (OWNER..=SUBJECT_STAMP).contains(&tag) {
+            let bit = 1 << tag;
             if self.seen & bit != 0 {
                 return Err(RecordError);
             }

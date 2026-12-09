@@ -105,6 +105,10 @@ fn record_decoder_skips_unknown_tags() {
     extended.extend(field(99, &[]));
     extended.extend_from_slice(&bytes[3 + original.owner.len()..]);
     extended.extend(field(16, &[0xff; 300]));
+    for unknown in [0, 16, 31, 200] {
+        extended.extend(field(unknown, b"again"));
+    }
+    extended.extend(field(0, b"once more"));
     assert_eq!(RoomRecord::decode(&extended), Ok(original));
 }
 
@@ -177,5 +181,10 @@ fn record_at_every_bound_fits_storage() {
     };
     let bytes = encoded(&largest);
     assert!(bytes.len() <= MAX_MUC_ROOM_BYTES, "{}", bytes.len());
+    assert_eq!(
+        bytes.capacity(),
+        bytes.len(),
+        "a full record fills what was reserved"
+    );
     assert_eq!(RoomRecord::decode(&bytes), Ok(largest));
 }

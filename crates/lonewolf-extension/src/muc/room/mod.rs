@@ -39,6 +39,7 @@ use std::time::{Instant, SystemTime};
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::RoutedStanza;
 use parking_lot::Mutex as PlMutex;
+use zeroize::Zeroizing;
 
 use budget::COMMAND_BYTES;
 
@@ -155,9 +156,9 @@ impl DormantRoom {
 }
 
 /// The record change that a command needs before it applies.
-#[derive(Debug, Eq, PartialEq)]
 pub(super) enum RoomWrite {
-    Put(Vec<u8>),
+    /// The record holds the room password, so its bytes are wiped when dropped and have no `Debug` output.
+    Put(Zeroizing<Vec<u8>>),
     Delete,
 }
 
@@ -905,7 +906,9 @@ impl Room {
 
     fn record(&self, config: &RoomConfig, subject: Option<&Subject>) -> Option<RoomWrite> {
         let owner = self.owner_jid()?;
-        Some(RoomWrite::Put(record::encode(owner, config, subject)))
+        Some(RoomWrite::Put(Zeroizing::new(record::encode(
+            owner, config, subject,
+        ))))
     }
 
     /// Answers the sender of `command` with `reply` and leaves the room as it is.

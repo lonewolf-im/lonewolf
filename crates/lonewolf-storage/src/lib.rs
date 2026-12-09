@@ -9,6 +9,7 @@ pub mod account;
 pub mod blocking;
 pub mod cache;
 pub mod metrics;
+pub mod muc;
 pub mod offline;
 pub mod page;
 pub mod private;

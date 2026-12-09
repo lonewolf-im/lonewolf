@@ -7,6 +7,7 @@ use lonewolf_auth::server::ScramDecoy;
 use crate::StorageError;
 use crate::account::{AccountReads, AccountWrites};
 use crate::blocking::{BlockingReads, BlockingWrites};
+use crate::muc::{MucRoomReads, MucRoomWrites};
 use crate::offline::{OfflineReads, OfflineWrites};
 use crate::private::{PrivateXmlReads, PrivateXmlWrites};
 use crate::roster::{RosterReads, RosterWrites};
@@ -44,6 +45,7 @@ impl CommitObserver for NoObserver {
 pub trait ReadTransaction:
     AccountReads
     + BlockingReads
+    + MucRoomReads
     + OfflineReads
     + PrivateXmlReads
     + RosterReads
@@ -59,6 +61,7 @@ pub trait WriteTransaction:
     ReadTransaction
     + AccountWrites
     + BlockingWrites
+    + MucRoomWrites
     + OfflineWrites
     + PrivateXmlWrites
     + RosterWrites

@@ -579,6 +579,7 @@ mod tests {
     use lonewolf_storage::blocking::{
         BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites,
     };
+    use lonewolf_storage::muc::{MucRoomError, MucRoomReads, MucRoomWrites, StoredMucRoom};
     use lonewolf_storage::offline::{
         OfflineError, OfflinePage, OfflineReads, OfflineSequence, OfflineWrites, StoredMessage,
     };
@@ -982,6 +983,27 @@ mod tests {
         }
 
         async fn delete_vcard(&mut self, _: &AccountKey) -> Result<(), VCardError> {
+            unreachable!()
+        }
+    }
+
+    impl MucRoomReads for MemoryTransaction {
+        async fn muc_rooms_after(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: NonZeroUsize,
+        ) -> Result<Vec<StoredMucRoom>, MucRoomError> {
+            unreachable!()
+        }
+    }
+
+    impl MucRoomWrites for MemoryTransaction {
+        async fn put_muc_room(&mut self, _: &str, _: &str, _: &[u8]) -> Result<(), MucRoomError> {
+            unreachable!()
+        }
+
+        async fn delete_muc_room(&mut self, _: &str, _: &str) -> Result<bool, MucRoomError> {
             unreachable!()
         }
     }

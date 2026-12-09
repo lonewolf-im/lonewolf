@@ -10,6 +10,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_executor::block_on;
+use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::muc::{MucRoomReads, MucRoomWrites};
 use lonewolf_storage::{RedbStorage, Storage, StorageError, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
@@ -18,11 +19,15 @@ use lonewolf_xmpp::stanza::{Element, RoutedStanza, Stanza, StanzaNamespace, Stan
 use parking_lot::{Condvar, Mutex as PlMutex};
 use tempfile::TempDir;
 
-use crate::ExtensionFuture;
-use crate::delivery::{DeliveryError, DeliveryFuture, HandlerError, HostLookup};
+use crate::account::AccountHandler;
+use crate::delivery::{
+    DeliveryError, DeliveryFuture, DeliveryHandle, HandlerError, HostLookup, SessionTag,
+    StanzaFactory,
+};
 use crate::muc::Muc;
 use crate::muc::room::{QueueBudgets, Registry};
 use crate::service::{Sent, ServiceContext, ServiceHandler, ServiceOutbound, ServiceSender};
+use crate::{Deliver, ExtensionFuture};
 use crate::{HostOptions, OptionsError};
 
 pub(crate) type G = GlobalChunkAllocator;
@@ -121,6 +126,10 @@ impl RecordingSender {
 
     pub(crate) fn clear(&self) {
         self.sent.lock().clear();
+    }
+
+    fn sent(&self) -> usize {
+        self.sent.lock().len()
     }
 
     fn has_sent_to(&self, to: &str) -> bool {
@@ -400,7 +409,7 @@ pub(crate) struct TestOutbound {
 
 impl HostLookup for TestOutbound {
     fn is_local_host(&self, domain: &str) -> bool {
-        domain == "localhost"
+        matches!(domain, "localhost" | "other.localhost")
     }
 
     fn is_component_domain(&self, domain: &str) -> bool {
@@ -440,15 +449,73 @@ pub(crate) struct Harness {
 
 fn muc(options: Option<&str>, budgets: QueueBudgets) -> Muc<G> {
     let table = options.map(|options| toml::from_str::<toml::Table>(options).unwrap());
-    Muc::<G>::from_hosts_with_budgets(
+    muc_for(
         &[HostOptions {
             domain: "localhost",
             options: table.as_ref(),
         }],
         budgets,
     )
-    .map_err(|error: OptionsError| error.reason)
-    .unwrap()
+}
+
+fn muc_for(hosts: &[HostOptions<'_>], budgets: QueueBudgets) -> Muc<G> {
+    Muc::<G>::from_hosts_with_budgets(hosts, budgets)
+        .map_err(|error: OptionsError| error.reason)
+        .unwrap()
+}
+
+/// A delivery handle that the conference service must never use.
+struct NoDelivery;
+
+impl HostLookup for NoDelivery {
+    fn is_local_host(&self, domain: &str) -> bool {
+        matches!(domain, "localhost" | "other.localhost")
+    }
+}
+
+impl DeliveryHandle<G> for NoDelivery {
+    fn arena(&self) -> Result<Arena<G>, DeliveryError> {
+        panic!("the conference service built a stanza through core")
+    }
+
+    fn tag_session<'a>(&'a self, _: SessionTag) -> DeliveryFuture<'a> {
+        panic!("the conference service tagged a session")
+    }
+
+    fn to_available<'a>(&'a self, _: RoutedStanza<G>) -> DeliveryFuture<'a> {
+        panic!("the conference service delivered through core")
+    }
+
+    fn to_tagged<'a>(&'a self, _: SessionTag, _: RoutedStanza<G>) -> DeliveryFuture<'a> {
+        panic!("the conference service delivered through core")
+    }
+
+    fn push_to_tagged<'a>(
+        &'a self,
+        _: &'a AccountKey,
+        _: SessionTag,
+        _: StanzaFactory<G>,
+    ) -> DeliveryFuture<'a> {
+        panic!("the conference service delivered through core")
+    }
+
+    fn retire_tagged<'a>(&'a self, _: &'a AccountKey, _: SessionTag) -> DeliveryFuture<'a> {
+        panic!("the conference service retired a session")
+    }
+
+    fn current_presence<'a>(&'a self, _: &'a AccountKey, _: &'a str) -> DeliveryFuture<'a> {
+        panic!("the conference service sent presence through core")
+    }
+
+    fn unavailable_presence<'a>(&'a self, _: &'a AccountKey, _: &'a str) -> DeliveryFuture<'a> {
+        panic!("the conference service sent presence through core")
+    }
+}
+
+fn account(bare: &str) -> AccountKey {
+    let mut arena = Arena::<G>::try_new(ArenaConfig::default()).unwrap();
+    let jid = Jid::parse_in(bare, &mut arena).unwrap();
+    AccountKey::try_from(jid.resolve(&arena).unwrap()).unwrap()
 }
 
 fn test_outbound() -> TestOutbound {
@@ -466,14 +533,68 @@ impl Harness {
     }
 
     pub(crate) fn with_budgets(options: Option<&str>, budgets: QueueBudgets) -> Self {
+        Self::with_muc(muc(options, budgets))
+    }
+
+    /// A service for each of `hosts`, with default options.
+    pub(crate) fn with_hosts(hosts: &[&str]) -> Self {
+        let hosts: Vec<HostOptions<'_>> = hosts
+            .iter()
+            .map(|domain| HostOptions {
+                domain,
+                options: None,
+            })
+            .collect();
+        Self::with_muc(muc_for(&hosts, QueueBudgets::PRODUCTION))
+    }
+
+    fn with_muc(muc: Muc<G>) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat")).unwrap();
         Self {
-            muc: muc(options, budgets),
+            muc,
             outbound: test_outbound(),
             storage,
             _directory: directory,
         }
+    }
+
+    /// Opens the write transaction that an account deletion holds.
+    pub(crate) fn begin_write(&self) -> <RedbStorage as Storage>::Write {
+        block_on(self.storage.begin_write()).unwrap()
+    }
+
+    /// Runs the service's part of deleting `bare` inside `write`, with the snapshot that the writer started from.
+    pub(crate) fn forget(
+        &self,
+        write: &mut <RedbStorage as Storage>::Write,
+        bare: &str,
+    ) -> Result<Deliver<G>, HandlerError> {
+        let account = account(bare);
+        block_on(async {
+            let before = Arc::new(self.storage.begin_read().await.unwrap());
+            <Muc<G> as AccountHandler<G, RedbStorage>>::forget_account(
+                &self.muc,
+                write,
+                &account,
+                before,
+                &NoDelivery,
+            )
+            .await
+        })
+    }
+
+    /// Runs what an account deletion delivers after its commit.
+    pub(crate) fn deliver(&self, deliver: Deliver<G>) {
+        block_on(deliver(&NoDelivery)).unwrap();
+    }
+
+    /// Deletes `bare` as core does: forgets it in one write transaction, commits, then delivers.
+    pub(crate) fn delete_account(&self, bare: &str) {
+        let mut write = self.begin_write();
+        let deliver = self.forget(&mut write, bare).unwrap();
+        block_on(write.commit()).unwrap();
+        self.deliver(deliver);
     }
 
     /// A new service with `options` on the same storage, which runs the startup hook as a restarted server does.
@@ -520,19 +641,27 @@ impl Harness {
         })
     }
 
-    fn context(&self) -> ServiceContext<'_, G, RedbStorage> {
+    fn context<'a>(&'a self, domain: &'a str) -> ServiceContext<'a, G, RedbStorage> {
         ServiceContext {
-            domain: SERVICE,
+            domain,
             storage: &self.storage,
             outbound: &self.outbound,
         }
     }
 
     pub(crate) fn send(&self, stanza: RoutedStanza<G>) -> Result<(), HandlerError> {
+        self.send_in(SERVICE, stanza)
+    }
+
+    pub(crate) fn send_in(
+        &self,
+        domain: &str,
+        stanza: RoutedStanza<G>,
+    ) -> Result<(), HandlerError> {
         block_on(<Muc<G> as ServiceHandler<G, RedbStorage>>::route(
             &self.muc,
             stanza,
-            self.context(),
+            self.context(domain),
         ))
     }
 
@@ -546,6 +675,14 @@ impl Harness {
     pub(crate) fn sends_until_one_to(&self, to: &str) -> Vec<Out> {
         let sender = &self.outbound.sender;
         run_until(&self.outbound.tasks, || sender.has_sent_to(to));
+        self.sends()
+    }
+
+    /// Polls the actors, waiting for storage writes, until they sent `count` stanzas; then returns every stanza they
+    /// sent, in send order.
+    pub(crate) fn sends_until(&self, count: usize) -> Vec<Out> {
+        let sender = &self.outbound.sender;
+        run_until(&self.outbound.tasks, || sender.sent() >= count);
         self.sends()
     }
 
@@ -566,7 +703,11 @@ impl Harness {
     }
 
     pub(crate) fn registry(&self) -> &Registry<G> {
-        self.muc.service(SERVICE).unwrap().1
+        self.registry_of(SERVICE)
+    }
+
+    pub(crate) fn registry_of(&self, domain: &str) -> &Registry<G> {
+        self.muc.service(domain).unwrap().1
     }
 
     pub(crate) fn live_rooms(&self) -> usize {

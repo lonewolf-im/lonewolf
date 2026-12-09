@@ -101,6 +101,43 @@ fn unavailable(from: &str, to: &str, item: &str, codes: &[u16]) -> String {
     )
 }
 
+/// Expects, in any order, one destroy notice to each `(owner, occupant)` pair's occupant address, for rooms destroyed
+/// because their owner's account was deleted. The owner's departure from a room may come before that room's notice,
+/// because the owner's sessions end while its rooms are destroyed.
+fn expect_owner_gone(
+    client: &mut Client,
+    rooms: &[(&str, &str)],
+    to: &str,
+    wrap: impl Fn(String) -> String,
+) -> TestResult {
+    let mut pending = rooms.to_vec();
+    while !pending.is_empty() {
+        let stanza = client.receive()?;
+        let from = stanza.attribute("from").unwrap_or_default();
+        let index = pending
+            .iter()
+            .position(|(owner, occupant)| *owner == from || *occupant == from)
+            .ok_or_else(|| format!("unexpected stanza {stanza:?}"))?;
+        let (owner, occupant) = pending[index];
+        if from == owner {
+            stanza.assert_xml(&wrap(unavailable(
+                owner,
+                to,
+                &item("owner", "none", None),
+                &[],
+            )))?;
+            continue;
+        }
+        stanza.assert_xml(&wrap(format!(
+            "<presence xmlns='{CLIENT}' type='unavailable' from='{occupant}' to='{to}'><x xmlns='{MUC_USER}'>{}<destroy/>{}</x></presence>",
+            item("none", "none", None),
+            statuses(&[110])
+        )))?;
+        pending.remove(index);
+    }
+    Ok(())
+}
+
 fn subject(room: &str, to: &str) -> String {
     format!(
         "<message xmlns='{CLIENT}' type='groupchat' from='{room}' to='{to}'><subject/></message>"

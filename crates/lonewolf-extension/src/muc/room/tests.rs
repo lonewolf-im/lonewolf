@@ -24,6 +24,7 @@ use super::budget::{COMMAND_BYTES, Charge, QueueBytes};
 use super::config::{AllowPm, Invalid, MAX_ROOM_SECRET_BYTES};
 use super::history::MAX_HISTORY_BYTES;
 use super::registry::{Entry, Refusal, Refused, Registry};
+use super::store::StoreError;
 use super::visitors::Visitors;
 use super::{
     Affiliation, Change, Changes, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
@@ -388,10 +389,12 @@ impl RoomStore for FakeStore {
     fn put<'a>(
         &'a self,
         room: &'a str,
+        owner: &'a str,
         record: &'a [u8],
-    ) -> ExtensionFuture<'a, Result<(), MucRoomError>> {
+    ) -> ExtensionFuture<'a, Result<(), StoreError>> {
         let record = RoomRecord::decode(record).unwrap();
-        Box::pin(async move { self.record(Stored::Put(room.into(), record)) })
+        assert_eq!(owner, &*record.owner, "the fence checks the record's owner");
+        Box::pin(async move { Ok(self.record(Stored::Put(room.into(), record))?) })
     }
 
     fn delete<'a>(&'a self, room: &'a str) -> ExtensionFuture<'a, Result<(), MucRoomError>> {
@@ -1691,6 +1694,173 @@ fn reliable_send_completes_while_refusable_commands_are_refused() {
         Some(Event::Departed { .. })
     ));
     assert_eq!(world.registry.entries(), 0);
+}
+
+#[test]
+fn owner_index_tracks_rooms_per_creator_and_keeps_the_quota() {
+    let world = World::new(32, 8);
+    world.send_to("a", join(ALICE, "alice")).unwrap();
+    world.send_to("b", join(ALICE_PHONE, "alice")).unwrap();
+    let Err(refused) = world.send_to("c", join(ALICE, "alice")) else {
+        panic!("a creator exceeded its quota of two rooms");
+    };
+    assert_eq!(refused.refusal, Refusal::Exhausted);
+    world.send_to("c", join(BOB, "bob")).unwrap();
+    world.step();
+    world.outputs();
+    assert_eq!(
+        world.registry.held_by("alice@localhost"),
+        ["a".into(), "b".into()]
+    );
+    assert_eq!(world.registry.held_by("bob@localhost"), ["c".into()]);
+
+    world.send_to("a", leave(ALICE)).unwrap();
+    world.step();
+    assert_eq!(world.registry.held_by("alice@localhost"), ["b".into()]);
+    world.send_to("d", join(ALICE, "alice")).unwrap();
+    world.step();
+    assert_eq!(
+        world.registry.held_by("alice@localhost"),
+        ["b".into(), "d".into()]
+    );
+    assert_eq!(world.registry.rooms(), 3);
+}
+
+/// A room whose actor is idle, with its mailbox then filled to the last place that a reliable send may take.
+fn room_with_a_full_mailbox(world: &World) {
+    world.send(join(ALICE, "alice")).unwrap();
+    world.step();
+    world.outputs();
+    for _ in 0..ROOM_MAILBOX {
+        world.send(leave(BOB)).unwrap();
+    }
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..RELIABLE_HEADROOM {
+        let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(BOB))));
+        assert!(deliver.as_mut().poll(&mut context).is_ready());
+    }
+    assert_eq!(
+        world.registry.queued(ROOM),
+        Some(ROOM_MAILBOX + RELIABLE_HEADROOM)
+    );
+}
+
+#[test]
+fn pass_reaches_a_room_whose_mailbox_is_full() {
+    let world = World::new(64, 8);
+    room_with_a_full_mailbox(&world);
+
+    world.registry.forget("alice@localhost");
+    assert_eq!(
+        world.registry.queued(ROOM),
+        Some(ROOM_MAILBOX + RELIABLE_HEADROOM),
+        "the pass queued nothing"
+    );
+
+    world.step();
+    let outputs = world.outputs();
+    assert_eq!(outputs.len(), 1, "only the destruction has output");
+    assert!(outputs[0].reply.is_none());
+    assert!(matches!(
+        &outputs[0].event,
+        Some(Event::Destroyed { members, alternate: None, reason: None, .. }) if members.len() == 1
+    ));
+    assert_eq!(world.registry.entries(), 0);
+    assert_eq!(world.registry.creator_rooms("alice@localhost"), 0);
+}
+
+#[test]
+fn reused_room_id_with_another_owner_is_not_destroyed() {
+    let world = World::new(64, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.step();
+    world.send(destroy(ALICE, None, None)).unwrap();
+    world.send(join(BOB, "bob")).unwrap();
+    world.send(unlock(BOB)).unwrap();
+    world.step();
+    world.outputs();
+    assert_eq!(
+        world.outbound.detached.get(),
+        1,
+        "one actor held both rooms"
+    );
+    assert!(world.registry.held_by("alice@localhost").is_empty());
+    assert_eq!(world.registry.held_by("bob@localhost"), [ROOM.into()]);
+
+    world.registry.forget("alice@localhost");
+    world.registry.condemn(ROOM, "alice@localhost");
+    world.send(info(CAROL, InfoTarget::Room)).unwrap();
+    world.step();
+    let outputs = world.outputs();
+    assert_eq!(outputs.len(), 1);
+    assert!(matches!(outputs[0].reply, Some(Reply::RoomInfo(_))));
+    world.send(owner(BOB, OwnerRequest::Get)).unwrap();
+    world.step();
+    assert!(matches!(
+        world.outputs()[0].reply,
+        Some(Reply::Configuration { .. })
+    ));
+}
+
+#[test]
+fn recreated_room_stays_charged_to_its_first_creator() {
+    let world = World::new(16, 8);
+    world.send_to("a", join(ALICE, "alice")).unwrap();
+    world.step();
+    world.send_to("a", destroy(ALICE, None, None)).unwrap();
+    world.send_to("a", join(BOB, "bob")).unwrap();
+    world.step();
+    world.outputs();
+    assert_eq!(world.registry.held_by("bob@localhost"), ["a".into()]);
+    assert!(world.registry.held_by("alice@localhost").is_empty());
+    assert_eq!(world.registry.creator_rooms("alice@localhost"), 1);
+    assert_eq!(world.registry.creator_rooms("bob@localhost"), 0);
+
+    let Err(refused) = world.send_to("b", join(ALICE, "alice")) else {
+        panic!("a recreated room freed its first creator's quota");
+    };
+    assert_eq!(refused.refusal, Refusal::Exhausted);
+    world.send_to("c", join(CAROL, "carol")).unwrap();
+    world.step();
+    assert_eq!(world.registry.rooms(), 2);
+
+    world.send_to("a", leave(BOB)).unwrap();
+    world.step();
+    assert_eq!(world.registry.creator_rooms("alice@localhost"), 0);
+    assert!(world.registry.held_by("bob@localhost").is_empty());
+    assert_eq!(world.registry.rooms(), 1);
+}
+
+#[test]
+fn forced_destroy_proceeds_when_the_record_delete_fails() {
+    let world = World::new(64, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.send(submit(ALICE, persistence(true))).unwrap();
+    world.send(join(BOB, "bob")).unwrap();
+    world.step();
+    world.outputs();
+    assert_eq!(world.store.take().len(), 1);
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&attempts);
+    *world.store.observe.lock() = Some(Box::new(move || {
+        counted.fetch_add(1, Ordering::Relaxed);
+    }));
+    world.store.failing.store(true, Ordering::Relaxed);
+
+    world.registry.forget("alice@localhost");
+    world.step();
+
+    assert_eq!(attempts.load(Ordering::Relaxed), 1, "the delete was tried");
+    let outputs = world.outputs();
+    assert_eq!(outputs.len(), 1);
+    assert!(outputs[0].reply.is_none());
+    assert!(matches!(
+        &outputs[0].event,
+        Some(Event::Destroyed { members, alternate: None, reason: None, .. }) if members.len() == 2
+    ));
+    assert_eq!(world.registry.entries(), 0);
+    assert_eq!(world.registry.rooms(), 0);
+    assert_eq!(world.outbound.live(), 0);
 }
 
 #[test]

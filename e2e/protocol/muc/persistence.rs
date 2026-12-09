@@ -7,9 +7,10 @@ use super::config::{
     notice_from, request_form_of, result_from, submit_to,
 };
 use super::{
-    ALICE, BOB, BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, FIRSTWITCH, MUC, MUC_OWNER, ROOM, SERVICE,
-    THIRDWITCH, alice, create, depart, expect_delayed, expect_refusal, groupchat, item, join,
-    presence, presence_refusal, refused_join, stanza_error, stored_subject, subject, user,
+    ALICE, BOB, BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, FIRSTWITCH, MUC, MUC_OWNER, OTHER_HOST,
+    ROOM, SERVICE, THIRDWITCH, alice, create, depart, expect_delayed, expect_owner_gone,
+    expect_refusal, groupchat, item, join, presence, presence_refusal, refused_join, stanza_error,
+    stored_subject, subject, user,
 };
 
 const SUBJECT: &str = "<subject>Fire Burn and Cauldron Bubble!</subject>";
@@ -222,6 +223,52 @@ fn destroying_a_persistent_room_removes_it_across_a_restart() -> TestResult {
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     destroy(&mut alice, "begone")?;
     alice.close()?;
+
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    create(&mut bob, BOB, THIRDWITCH)?;
+    bob.close()?;
+    Ok(())
+}
+
+#[test]
+fn deleting_an_account_destroys_its_room_on_another_hosts_conference_domain() -> TestResult {
+    const ROOM: &str = "room@conference.other.localhost";
+    const FIRSTWITCH: &str = "room@conference.other.localhost/firstwitch";
+    const THIRDWITCH: &str = "room@conference.other.localhost/thirdwitch";
+    let mut suite = C2sSuite::with_hosts(&format!(
+        "[hosts.localhost]\nextensions=['disco']\n[hosts.'other.localhost']\nextensions=['disco', 'muc']\n{OTHER_HOST}"
+    ))?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+    submit_to(
+        &mut alice,
+        ROOM,
+        "persist",
+        &[field(PERSISTENTROOM, &["1"])],
+    )?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "persist"))?;
+    alice.expect_xml(&notice_from(ROOM, ALICE))?;
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+
+    suite.delete_account("alice")?;
+    expect_owner_gone(&mut bob, &[(FIRSTWITCH, THIRDWITCH)], BOB, |xml| xml)?;
+    drop(alice);
+    bob.close()?;
 
     suite.restart()?;
     let mut bob = suite.connect("bob", PASSWORD, "phone")?;

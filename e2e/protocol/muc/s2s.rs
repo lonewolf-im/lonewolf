@@ -17,8 +17,8 @@ use super::config::{
 use super::occupants::{forwarded, with_show};
 use super::{
     BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_OWNER, MUC_USER, STANZAS,
-    assert_refusal, assert_service_info, expect_delayed, groupchat, item, presence, renamed_item,
-    statuses, stored_subject, subject, unavailable,
+    assert_refusal, assert_service_info, expect_delayed, expect_owner_gone, groupchat, item,
+    presence, renamed_item, statuses, stored_subject, subject, unavailable,
 };
 
 const SERVICE: &str = "conference.a.test";
@@ -1689,6 +1689,113 @@ fn remote_occupants_are_told_when_the_room_is_destroyed() -> TestResult {
 
     alice.close()?;
     bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn deleting_the_owner_account_destroys_its_rooms_across_a_restart() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let rooms = [
+        ("kept@conference.a.test", "1"),
+        ("passing@conference.a.test", "0"),
+    ];
+    for (room, persistent) in rooms {
+        let owner = format!("{room}/firstwitch");
+        let guest = format!("{room}/thirdwitch");
+        alice.send(&format!(
+            "<presence to='{owner}'><x xmlns='{MUC}'/></presence>"
+        ))?;
+        alice.expect_xml(&presence(
+            &owner,
+            ALICE,
+            &item("owner", "moderator", Some(ALICE)),
+            &[110, 201],
+        ))?;
+        alice.expect_xml(&subject(room, ALICE))?;
+        submit_to(
+            &mut alice,
+            room,
+            "configure",
+            &[
+                field(PERSISTENTROOM, &[persistent]),
+                field(PUBLICROOM, &["1"]),
+            ],
+        )?;
+        alice.expect_xml(&result_from(room, ALICE, "configure"))?;
+        alice.expect_xml(&notice_from(room, ALICE))?;
+        bob.send(&format!(
+            "<presence to='{guest}'><x xmlns='{MUC}'/></presence>"
+        ))?;
+        bob.expect_xml(&remote(presence(
+            &owner,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )))?;
+        bob.expect_xml(&remote(presence(
+            &guest,
+            BOB,
+            &item("none", "participant", None),
+            &[110],
+        )))?;
+        bob.expect_xml(&remote(subject(room, BOB)))?;
+        alice.expect_xml(&presence(
+            &guest,
+            ALICE,
+            &item("none", "participant", Some(BOB)),
+            &[],
+        ))?;
+    }
+    alice.send(&format!(
+        "<iq type='get' id='listed' to='{SERVICE}'><query xmlns='{DISCO_ITEMS}'/></iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='listed' from='{SERVICE}' to='{ALICE}'><query xmlns='{DISCO_ITEMS}'><item jid='{}'/><item jid='{}'/></query></iq>",
+        rooms[0].0, rooms[1].0
+    ))?;
+
+    pair.a.delete_account("alice")?;
+    let occupants =
+        rooms.map(|(room, _)| (format!("{room}/firstwitch"), format!("{room}/thirdwitch")));
+    let occupants = occupants
+        .iter()
+        .map(|(owner, guest)| (owner.as_str(), guest.as_str()))
+        .collect::<Vec<_>>();
+    expect_owner_gone(&mut bob, &occupants, BOB, remote)?;
+    drop(alice);
+    bob.close()?;
+
+    pair.a.restart()?;
+    pair.a.create_account("alice", PASSWORD)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    for (room, _) in rooms {
+        alice.send(&format!(
+            "<iq type='get' id='gone' to='{room}'><query xmlns='{DISCO_INFO}'/></iq>"
+        ))?;
+        let reply = iq_reply(&mut alice, "gone", "error", room, ALICE)?;
+        stanza_error(&reply, "item-not-found")?;
+    }
+    alice.send(&format!(
+        "<iq type='get' id='listed' to='{SERVICE}'><query xmlns='{DISCO_ITEMS}'/></iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='listed' from='{SERVICE}' to='{ALICE}'><query xmlns='{DISCO_ITEMS}'/></iq>"
+    ))?;
+    let owner = format!("{}/firstwitch", rooms[0].0);
+    alice.send(&format!(
+        "<presence to='{owner}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        &owner,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(rooms[0].0, ALICE))?;
+    alice.close()?;
     pair.stop()?;
     Ok(())
 }

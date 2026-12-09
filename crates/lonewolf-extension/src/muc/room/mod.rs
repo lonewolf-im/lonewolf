@@ -3,6 +3,7 @@
 mod actor;
 mod budget;
 mod config;
+mod forgotten;
 mod history;
 mod listing;
 mod pending;
@@ -19,6 +20,7 @@ pub(super) use config::{
     Pinned, RoomConfig, RoomInfo, RoomSecret, Submission, Whois, bounded_text, offered_sizes,
     room_lang,
 };
+pub(super) use forgotten::Forgotten;
 use history::History;
 pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest, MAX_HISTORY_BYTES};
 pub(super) use listing::Listing;
@@ -276,6 +278,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         real: Arc<str>,
         visit: u64,
     },
+    /// Wakes the actor of a room whose owner's account was deleted. Changes nothing itself.
+    OwnerGone,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -370,6 +374,7 @@ impl<A: ChunkAllocator> Command<A> {
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. } => real.len(),
+            CommandKind::OwnerGone => 0,
         };
         COMMAND_BYTES + request + kind
     }
@@ -380,7 +385,7 @@ fn len(text: Option<&str>) -> usize {
 }
 
 impl<A: ChunkAllocator> CommandKind<A> {
-    /// The sender's normalized full JID.
+    /// The sender's normalized full JID, empty for a command without a sender.
     pub(super) fn real(&self) -> &str {
         match self {
             Self::Join { real, .. }
@@ -393,6 +398,7 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Info { real, .. }
             | Self::Forward { real, .. }
             | Self::Undeliverable { real, .. } => real,
+            Self::OwnerGone => "",
         }
     }
 
@@ -407,7 +413,10 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Private { .. }
             | Self::Info { .. }
             | Self::Forward { .. } => Some(Reply::ItemNotFound),
-            Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } => None,
+            Self::Join { .. }
+            | Self::Leave { .. }
+            | Self::Undeliverable { .. }
+            | Self::OwnerGone => None,
         }
     }
 }
@@ -759,7 +768,7 @@ impl Room {
         })
     }
 
-    fn owner_jid(&self) -> Option<&str> {
+    pub(super) fn owner_jid(&self) -> Option<&str> {
         self.affiliations
             .iter()
             .find(|(_, affiliation)| **affiliation == Affiliation::Owner)
@@ -852,6 +861,7 @@ impl Room {
                     self.forward(ctx, real, forward, charge, original)
                 }
                 CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
+                CommandKind::OwnerGone => ctx.quiet(),
             }
         };
         outcome.occupants = self.visits.len();
@@ -1376,7 +1386,6 @@ impl Room {
         }
     }
 
-    /// Forwarded requests get no answer, because their requesters learn from the destruction that the room is gone.
     fn destroy<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
@@ -1384,19 +1393,49 @@ impl Room {
         alternate: Option<Box<str>>,
         reason: Option<Box<str>>,
     ) -> Outcome<A> {
+        let event = self.destroyed(alternate, reason);
+        ctx.changed(change, event, Reply::Done)
+    }
+
+    /// Whether the room exists and one of `owners`, bare JIDs, owns it.
+    pub(super) fn is_owned_by_any(&self, owners: &[Box<str>]) -> bool {
+        self.owner_jid()
+            .is_some_and(|owner| owners.iter().any(|listed| **listed == *owner))
+    }
+
+    pub(super) fn is_persistent(&self) -> bool {
+        self.config.persistent
+    }
+
+    /// Destroys the room with no alternate venue, no reason and no reply, as a temporary room without visits.
+    pub(super) fn end_unanswered<A: ChunkAllocator>(&mut self) -> Output<A> {
+        Output {
+            reply: None,
+            request: None,
+            visit: None,
+            event: Some(self.destroyed(None, None)),
+            lapsed: None,
+        }
+    }
+
+    /// Forwarded requests get no answer, because their requesters learn from the destruction that the room is gone.
+    fn destroyed<A: ChunkAllocator>(
+        &mut self,
+        alternate: Option<Box<str>>,
+        reason: Option<Box<str>>,
+    ) -> Event<A> {
         let members = std::mem::take(&mut self.members);
         let targets = std::mem::take(&mut self.targets);
         self.visits.clear();
         self.nicks.clear();
         self.pending.lock().clear();
         self.reset();
-        let event = Event::Destroyed {
+        Event::Destroyed {
             members,
             targets,
             alternate,
             reason,
-        };
-        ctx.changed(change, event, Reply::Done)
+        }
     }
 
     /// Reflects the message to every occupant, the sender included, and keeps `history` with the time of the reflection.

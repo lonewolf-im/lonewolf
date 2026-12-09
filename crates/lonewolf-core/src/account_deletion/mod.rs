@@ -17,7 +17,9 @@ use lonewolf_util::arena::ChunkAllocator;
 
 use crate::delivery::{RouterDelivery, report_failure, report_handler_failure};
 use crate::router::RouterHandle;
+use lonewolf_extension::account::AccountHandler;
 use lonewolf_extension::delivery::{Failure, FailureKind};
+use lonewolf_extension::{Deliver, RegisteredHandler};
 
 const QUEUE_CAPACITY: usize = 16;
 
@@ -85,25 +87,15 @@ async fn delete<A: ChunkAllocator + Clone>(
         Err(AccountError::NotFound) => false,
         Err(error) => return Err(error.into()),
     };
-    let mut deliveries = Vec::with_capacity(handlers.len());
-    for (name, handler) in handlers {
-        let effects = handler
-            .forget_account(&mut transaction, account, Arc::clone(&before), &delivery)
-            .await
-            .map_err(|error| {
-                if error.failure().is_some() {
-                    report_handler_failure(&error, account);
-                } else {
-                    tracing::error!(
-                        extension = name,
-                        condition = ?error.condition(),
-                        "account deletion aborted"
-                    );
-                }
-                deleter_error("an extension could not forget the account")
-            })?;
-        deliveries.push((name, effects));
-    }
+    let deliveries = forget(handlers, &mut transaction, account, &before, &delivery).await?;
+    let late_deliveries = forget(
+        router.every_host_account_handlers(),
+        &mut transaction,
+        account,
+        &before,
+        &delivery,
+    )
+    .await?;
     transaction
         .clear_offline_messages(account)
         .await
@@ -135,8 +127,54 @@ async fn delete<A: ChunkAllocator + Clone>(
     );
     ticket.turn().await;
     let delivery = delivery.with_presence_snapshot(router.has_explicit_policy().then_some(before));
+    run_deliveries(deliveries, &delivery, account).await;
+    // Retire sessions after commit so disconnect finds no remaining audience.
+    if let Err(error) = router.retire_account(account).await {
+        tracing::error!(error = ?error, "account session termination failed");
+    }
+    run_deliveries(late_deliveries, &delivery, account).await;
+    drop(ticket);
+    Ok(existed)
+}
+
+type Deliveries<A> = Vec<(&'static str, Deliver<A>)>;
+
+async fn forget<A: ChunkAllocator + Clone>(
+    handlers: &[RegisteredHandler<&'static str, dyn AccountHandler<A, RedbStorage>>],
+    transaction: &mut <RedbStorage as Storage>::Write,
+    account: &AccountKey,
+    before: &Arc<<RedbStorage as Storage>::Read>,
+    delivery: &RouterDelivery<A>,
+) -> Result<Deliveries<A>, DeleterError> {
+    let mut deliveries = Vec::with_capacity(handlers.len());
+    for (name, handler) in handlers {
+        let effects = handler
+            .forget_account(transaction, account, Arc::clone(before), delivery)
+            .await
+            .map_err(|error| {
+                if error.failure().is_some() {
+                    report_handler_failure(&error, account);
+                } else {
+                    tracing::error!(
+                        extension = name,
+                        condition = ?error.condition(),
+                        "account deletion aborted"
+                    );
+                }
+                deleter_error("an extension could not forget the account")
+            })?;
+        deliveries.push((*name, effects));
+    }
+    Ok(deliveries)
+}
+
+async fn run_deliveries<A: ChunkAllocator + Clone>(
+    deliveries: Deliveries<A>,
+    delivery: &RouterDelivery<A>,
+    account: &AccountKey,
+) {
     for (_extension, deliver) in deliveries {
-        if deliver(&delivery).await.is_err() {
+        if deliver(delivery).await.is_err() {
             report_failure(
                 Failure {
                     kind: FailureKind::Delivery,
@@ -146,12 +184,6 @@ async fn delete<A: ChunkAllocator + Clone>(
             );
         }
     }
-    // Retire sessions after commit so disconnect finds no remaining audience.
-    if let Err(error) = router.retire_account(account).await {
-        tracing::error!(error = ?error, "account session termination failed");
-    }
-    drop(ticket);
-    Ok(existed)
 }
 
 fn deleter_error(message: &'static str) -> DeleterError {

@@ -51,6 +51,7 @@ struct Fake {
     hosts: PlMutex<Vec<String>>,
     dependencies: &'static [&'static str],
     accounts: bool,
+    every_host_accounts: bool,
 }
 
 impl IqHandler<GlobalChunkAllocator, RedbStorage> for Fake {}
@@ -131,6 +132,9 @@ impl Extension<GlobalChunkAllocator, RedbStorage> for Fake {
         }
         if self.accounts {
             slots.account(self.clone());
+        }
+        if self.every_host_accounts {
+            slots.every_host_account(self.clone());
         }
         if self.messages {
             slots.offline(self)?;
@@ -723,6 +727,36 @@ fn account_handlers_follow_enable_order() -> Result<(), RegistrationError> {
             .account_handlers()
             .is_empty()
     );
+    Ok(())
+}
+
+#[test]
+fn every_host_account_handlers_are_kept_apart_from_host_account_handlers()
+-> Result<(), RegistrationError> {
+    let mut extensions = TestExtensions::default();
+    let host = Arc::new(Fake {
+        name: "host",
+        accounts: true,
+        ..Fake::default()
+    });
+    let every = Arc::new(Fake {
+        name: "every",
+        every_host_accounts: true,
+        ..Fake::default()
+    });
+    extensions.register(host)?;
+    extensions.register(every.clone())?;
+    let enabled = extensions.enable_host("example.com", ["every", "host"])?;
+    let names = |handlers: &[crate::RegisteredHandler<&'static str, _>]| {
+        handlers.iter().map(|(name, _)| *name).collect::<Vec<_>>()
+    };
+    assert_eq!(names(enabled.account_handlers()), ["host"]);
+    assert_eq!(names(enabled.every_host_account_handlers()), ["every"]);
+    let every: Arc<dyn AccountHandler<GlobalChunkAllocator, RedbStorage>> = every;
+    assert!(Arc::ptr_eq(
+        &enabled.every_host_account_handlers()[0].1,
+        &every
+    ));
     Ok(())
 }
 

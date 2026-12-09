@@ -7,6 +7,7 @@ use lonewolf_auth::scram::{ScramCredentials, ScramHash, ScramVerifier};
 
 use super::{CachedRead, CachedWrite};
 use crate::account::{Account, AccountError, AccountKey, AccountReads, AccountWrites, NewAccount};
+use crate::muc::{MucRoomError, MucRoomReads, MucRoomWrites, StoredMucRoom};
 use crate::offline::{
     OfflineError, OfflinePage, OfflineReads, OfflineSequence, OfflineWrites, StoredMessage,
 };
@@ -68,6 +69,31 @@ impl<T: AccountWrites> AccountWrites for CachedWrite<T> {
         credentials: ScramCredentials,
     ) -> impl Future<Output = Result<(), AccountError>> + Send {
         self.inner.replace_credentials(key, credentials)
+    }
+}
+
+forward_reads! {
+    MucRoomReads {
+        fn muc_rooms_after(&self, service: &str, after: Option<&str>, limit: NonZeroUsize) -> Result<Vec<StoredMucRoom>, MucRoomError>;
+    }
+}
+
+impl<T: MucRoomWrites> MucRoomWrites for CachedWrite<T> {
+    fn put_muc_room(
+        &mut self,
+        service: &str,
+        room: &str,
+        record: &[u8],
+    ) -> impl Future<Output = Result<(), MucRoomError>> + Send {
+        self.inner.put_muc_room(service, room, record)
+    }
+
+    fn delete_muc_room(
+        &mut self,
+        service: &str,
+        room: &str,
+    ) -> impl Future<Output = Result<bool, MucRoomError>> + Send {
+        self.inner.delete_muc_room(service, room)
     }
 }
 

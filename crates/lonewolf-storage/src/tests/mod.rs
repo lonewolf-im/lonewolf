@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub(crate) mod account;
+pub(crate) mod muc;
 pub(crate) mod offline;
 pub(crate) mod private;
 pub(crate) mod roster;
@@ -232,6 +233,13 @@ macro_rules! storage_contract_tests {
             private::private_xml_missing_accounts_reject_updates_and_allow_repeated_clearing,
             private::private_xml_clear_removes_only_one_owner,
             private::private_xml_snapshots_ignore_uncommitted_and_dropped_updates,
+            muc::muc_rooms_round_trip_and_replace_the_whole_record,
+            muc::muc_rooms_after_returns_rooms_in_key_order_and_resumes_after_the_cursor,
+            muc::muc_rooms_after_returns_at_most_limit_rooms,
+            muc::muc_rooms_are_isolated_by_service_including_prefix_names,
+            muc::muc_room_over_the_byte_limit_is_refused_and_writes_nothing,
+            muc::deleting_a_muc_room_reports_existence_and_repeated_deletion_succeeds,
+            muc::muc_room_writes_are_atomic_with_the_transaction,
             transaction::uncommitted_writes_are_visible_only_inside_their_transaction,
             transaction::dropping_a_write_transaction_aborts_every_write,
             transaction::commit_persists_account_and_roster_writes_together,

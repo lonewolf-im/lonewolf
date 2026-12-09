@@ -10,6 +10,7 @@ use lonewolf_storage::account::*;
 use lonewolf_storage::blocking::{
     BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites,
 };
+use lonewolf_storage::muc::{MucRoomError, MucRoomReads, MucRoomWrites, StoredMucRoom};
 use lonewolf_storage::offline::*;
 use lonewolf_storage::private::{
     PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
@@ -125,6 +126,27 @@ impl VCardWrites for FailedCommit {
     }
 
     async fn delete_vcard(&mut self, _: &AccountKey) -> Result<(), VCardError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+}
+
+impl MucRoomReads for FailedCommit {
+    async fn muc_rooms_after(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: NonZeroUsize,
+    ) -> Result<Vec<StoredMucRoom>, MucRoomError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+}
+
+impl MucRoomWrites for FailedCommit {
+    async fn put_muc_room(&mut self, _: &str, _: &str, _: &[u8]) -> Result<(), MucRoomError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn delete_muc_room(&mut self, _: &str, _: &str) -> Result<bool, MucRoomError> {
         unreachable!("commit test cannot use storage operations")
     }
 }

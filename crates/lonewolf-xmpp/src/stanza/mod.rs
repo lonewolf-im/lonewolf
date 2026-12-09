@@ -10,6 +10,7 @@ use lonewolf_util::arena::{Arena, ArenaError, ArenaRead, ChunkAllocator, Handle,
 
 use crate::jid::{Jid, JidError, JidRef};
 
+pub mod data_form;
 mod element;
 mod error;
 pub mod forwarding;

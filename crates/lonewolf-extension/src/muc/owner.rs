@@ -2,13 +2,13 @@
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::{Jid, JidError};
+use lonewolf_xmpp::stanza::data_form::{self, FormError, boolean, read_submit, single};
 use lonewolf_xmpp::stanza::{ElementRef, IqType, NodeRef, StanzaErrorCondition};
 
 use super::OWNER_NAMESPACE;
 use super::form::{
-    ALLOWPM, CHANGESUBJECT, DATA_NAMESPACE, FormError, LANG, MAXHISTORYFETCH, MAXUSERS,
-    PASSWORDPROTECTEDROOM, PERSISTENTROOM, PUBLICROOM, ROOMCONFIG_FORM_TYPE, ROOMDESC, ROOMNAME,
-    ROOMSECRET, WHOIS, boolean, read_submit, single,
+    ALLOWPM, CHANGESUBJECT, LANG, MAXHISTORYFETCH, MAXUSERS, PASSWORDPROTECTEDROOM, PERSISTENTROOM,
+    PUBLICROOM, ROOMCONFIG_FORM_TYPE, ROOMDESC, ROOMNAME, ROOMSECRET, WHOIS,
 };
 use super::room::{
     AllowPm, MAX_DESTROY_REASON_BYTES, MAX_ROOM_DESCRIPTION_BYTES, MAX_ROOM_NAME_BYTES, MaxUsers,
@@ -37,7 +37,7 @@ pub(super) fn parse<A: ChunkAllocator, R: ArenaRead>(
     let mut payload = None;
     for node in query.children().map_err(internal)? {
         if let NodeRef::Element(child) = node.map_err(internal)? {
-            let known = (child.name() == "x" && child.namespace() == DATA_NAMESPACE)
+            let known = (child.name() == "x" && child.namespace() == data_form::NAMESPACE)
                 || (child.name() == "destroy" && child.namespace() == OWNER_NAMESPACE);
             if !known || payload.is_some() {
                 return Err(StanzaErrorCondition::ServiceUnavailable);
@@ -55,7 +55,7 @@ pub(super) fn parse<A: ChunkAllocator, R: ArenaRead>(
         Some("submit") => match submission(&form) {
             Ok(submission) => Ok(OwnerRequest::Submit(submission)),
             Err(FormError::Malformed) => Ok(OwnerRequest::Submit(Submission::REFUSED)),
-            Err(FormError::Arena(error)) => Err(internal(error)),
+            Err(FormError::Access(error)) => Err(internal(error)),
         },
         _ => Err(StanzaErrorCondition::BadRequest),
     }

@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lonewolf_util::arena::{Arena, ArenaConfig};
+use lonewolf_xmpp::stanza::data_form::NAMESPACE as DATA_NAMESPACE;
 use lonewolf_xmpp::stanza::{IqType, StanzaErrorCondition, StanzaType};
 
-use super::{DATA_NAMESPACE, ROOMCONFIG_FORM_TYPE, boolean};
+use super::ROOMCONFIG_FORM_TYPE;
 use crate::delivery::DeliveryError;
 use crate::muc::OWNER_NAMESPACE;
 use crate::muc::owner;
@@ -55,18 +56,6 @@ fn submitted(fields: Vec<El>) -> Submission {
 
 #[test]
 fn boolean_values_accept_both_styles() {
-    for (value, expected) in [
-        ("0", Some(false)),
-        ("false", Some(false)),
-        ("1", Some(true)),
-        ("true", Some(true)),
-        ("", None),
-        ("True", None),
-        ("yes", None),
-        (" 1", None),
-    ] {
-        assert_eq!(boolean(value), expected, "{value:?}");
-    }
     for (value, expected) in [("true", true), ("0", false)] {
         let submission = submitted(vec![field("muc#roomconfig_changesubject", &[value])]);
         assert_eq!(submission.changesubject, Some(expected));

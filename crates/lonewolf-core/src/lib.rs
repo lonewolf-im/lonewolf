@@ -481,7 +481,7 @@ fn run_internal(
                 if runtime_shutdown_state.is_some() {
                     observed_registry = Some(Arc::clone(&registry));
                 }
-                Ok(Some(run_services(
+                Ok(Some(Box::pin(run_services(
                     BackgroundServices {
                         admin,
                         metrics: metrics_server.map(|server| (server, registry)),
@@ -496,7 +496,7 @@ fn run_internal(
                         &deletion_router,
                         &stanza_pool,
                     ),
-                )
+                ))
                 .await))
             }
             .await;

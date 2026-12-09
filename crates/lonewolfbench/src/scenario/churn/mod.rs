@@ -471,7 +471,7 @@ impl PrimeTally {
             let observed = completed.account.cached_scram_iterations();
             if counters.closed_cleanly == 1 {
                 *iterations = observed;
-                *tls = completed.tls.clone();
+                tls.clone_from(&completed.tls);
             } else if *iterations != observed {
                 *mixed_iterations = true;
             }

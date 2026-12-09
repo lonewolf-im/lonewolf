@@ -153,7 +153,7 @@ fn run_case_with_timeouts(
                 C2sWorkerMetrics::detached(),
             ),
         );
-        let outcome = stream.run().await;
+        let outcome = Box::pin(stream.run()).await;
         router.shutdown().await?;
         let elapsed = started.elapsed();
         assert!(matches!(
@@ -411,7 +411,7 @@ fn run_starttls_restart_case_with_timeout(
                 C2sWorkerMetrics::detached(),
             ),
         );
-        let outcome = stream.run().await;
+        let outcome = Box::pin(stream.run()).await;
         router.shutdown().await?;
         let (before_tls, after_tls) = client.join().map_err(|_| "client thread panicked")??;
         listener.close().await?;
@@ -640,7 +640,7 @@ where
             }
         }
         let router = test_router(&hosts);
-        let outcome = XmppStream::new(
+        let stream = XmppStream::new(
             transport,
             StreamAdmission::new(
                 permit,
@@ -667,9 +667,8 @@ where
                 GlobalChunkAllocator,
                 C2sWorkerMetrics::detached(),
             ),
-        )
-        .run()
-        .await;
+        );
+        let outcome = Box::pin(stream.run()).await;
         router.shutdown().await?;
         client.join().map_err(|_| "client thread panicked")??;
         listener.close().await?;
@@ -837,7 +836,7 @@ fn cancelled_rate_wait_releases_connection() -> Result<(), Box<dyn Error>> {
             ),
         );
         assert!(
-            timeout(Duration::from_millis(20), stream.run())
+            timeout(Duration::from_millis(20), Box::pin(stream.run()))
                 .await
                 .is_err()
         );

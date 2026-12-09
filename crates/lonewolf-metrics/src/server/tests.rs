@@ -132,7 +132,9 @@ fn accept_backoff_does_not_extend_connection_deadlines() -> TestResult {
 #[test]
 fn expired_connection_deadline_never_polls_work() -> TestResult {
     Runtime::new()?.block_on(async {
-        let deadline = Instant::now() - Duration::from_millis(1);
+        let deadline = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .ok_or("clock")?;
         assert!(
             until_deadline(deadline, async {
                 panic!("polled a connection after its deadline");

@@ -476,7 +476,9 @@ fn pending_request_expires_with_remote_server_timeout() {
     h.send(version(ALICE, THIRDWITCH, "slow")).unwrap();
     let (_, id) = forwarded(&h);
 
-    h.outbound.sender.advance(TIMEOUT - Duration::from_secs(1));
+    h.outbound
+        .sender
+        .advance(TIMEOUT.saturating_sub(Duration::from_secs(1)));
     assert!(h.sends().is_empty());
     h.outbound.sender.advance(Duration::from_secs(1));
     let sent = h.sends();
@@ -519,7 +521,9 @@ fn an_overdue_request_expires_before_the_commands_waiting_for_the_room() {
     }
     assert_eq!(h.sends().len(), 1, "the room is still sending b1");
 
-    h.outbound.sender.advance(TIMEOUT - Duration::from_secs(1));
+    h.outbound
+        .sender
+        .advance(TIMEOUT.saturating_sub(Duration::from_secs(1)));
     h.outbound.sender.release();
     h.poll();
     let sent = h.sends();

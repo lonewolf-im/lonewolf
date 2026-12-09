@@ -137,7 +137,7 @@ mod tests {
             let operation = pin!(pending());
             let mut watch = pin!(stall.watch(operation));
             assert!(poll!(watch.as_mut()).is_pending());
-            clock.advance(TIMEOUT - Duration::from_secs(1));
+            clock.advance(TIMEOUT.saturating_sub(Duration::from_secs(1)));
             assert!(poll!(watch.as_mut()).is_pending());
             clock.advance(Duration::from_secs(1));
             assert_eq!(
@@ -181,7 +181,7 @@ mod tests {
             let operation = pin!(pending());
             let mut watch = pin!(stall.watch(operation));
             assert!(poll!(watch.as_mut()).is_pending());
-            clock.advance(TIMEOUT - Duration::from_secs(1));
+            clock.advance(TIMEOUT.saturating_sub(Duration::from_secs(1)));
             assert!(poll!(watch.as_mut()).is_pending());
             clock.advance(Duration::from_secs(1));
             assert_eq!(

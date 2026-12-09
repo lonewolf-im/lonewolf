@@ -123,7 +123,10 @@ mod tests {
     #[test]
     fn accept_deadline_bounds_waiting() {
         let mut attempts = 0;
-        let error = accept_until(Instant::now() - Duration::from_millis(1), || {
+        let expired = Instant::now()
+            .checked_sub(Duration::from_millis(1))
+            .expect("clock");
+        let error = accept_until(expired, || {
             attempts += 1;
             Err(io::ErrorKind::WouldBlock.into())
         })

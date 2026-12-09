@@ -4,11 +4,11 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use lonewolf_xmpp::stanza::data_form::boolean;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use super::Role;
-use crate::muc::form::boolean;
 use crate::muc::{Limits, MAX_LANG_BYTES};
 
 /// The capacities an owner may choose from.

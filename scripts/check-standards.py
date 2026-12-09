@@ -1,0 +1,48 @@
+import re
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+DOAP = "{http://usefulinc.com/ns/doap#}"
+XMPP = "{https://linkmauve.fr/ns/xmpp-doap#}"
+RESOURCE = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}resource"
+ROW = re.compile(r"^\| \[XEP-(\d{4}): [^\]]*?, (\d+(?:\.\d+)+)", re.M)
+UNRELEASED = "Not in a release yet."
+
+
+def text(element, name):
+    child = element.find(XMPP + name)
+    return "" if child is None or child.text is None else child.text.strip()
+
+
+def check(standards, doap):
+    documented = dict(ROW.findall(standards.read_text()))
+    project = ET.parse(doap).getroot()
+    releases = {revision.text.strip() for revision in project.iter(DOAP + "revision")}
+    summarized = {}
+    for xep in project.iter(XMPP + "SupportedXep"):
+        number = re.search(r"xep-(\d{4})", xep.find(XMPP + "xep").get(RESOURCE))[1]
+        summarized[number] = xep
+
+    for number in sorted(documented.keys() - summarized.keys()):
+        yield f"XEP-{number}: listed in {standards} but not in {doap}"
+    for number in sorted(summarized.keys() - documented.keys()):
+        yield f"XEP-{number}: listed in {doap} but not in {standards}"
+    for number in sorted(documented.keys() & summarized.keys()):
+        xep = summarized[number]
+        version, since, note = text(xep, "version"), text(xep, "since"), text(xep, "note")
+        if version != documented[number]:
+            yield f"XEP-{number}: version {version} in {doap} differs from {documented[number]} in {standards}"
+        if not since and not note.endswith(UNRELEASED):
+            yield f"XEP-{number}: without since, the note in {doap} must end with '{UNRELEASED}'"
+        if since and note.endswith(UNRELEASED):
+            yield f"XEP-{number}: since {since} contradicts '{UNRELEASED}' in {doap}"
+        if since and since not in releases:
+            yield f"XEP-{number}: since {since} is not a release in {doap}"
+
+
+if __name__ == "__main__":
+    violations = list(check(Path("docs/STANDARDS.md"), Path("lonewolf.doap")))
+    for message in violations:
+        print(message, file=sys.stderr)
+    sys.exit(bool(violations))

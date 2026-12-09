@@ -56,6 +56,8 @@ jobs:
         run: python3 -B -m unittest discover -s scripts/tests
       - name: Check documentation line links
         run: python3 -B scripts/check-doc-links.py
+      - name: Check standards reference and DOAP summary
+        run: python3 -B scripts/check-standards.py
       - name: Check added Rust comments and logging
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || 'origin/main' }}

@@ -107,7 +107,7 @@ fn room_list<A: ChunkAllocator>(
     items_in(None, &items, arena)
 }
 
-/// Rooms are always temporary, open and unmoderated, so those features never change.
+/// Rooms are always open and unmoderated, so those features never change.
 pub(super) fn room_info<A: ChunkAllocator>(
     info: &RoomInfo,
     arena: &mut Arena<A>,
@@ -133,11 +133,16 @@ pub(super) fn room_info<A: ChunkAllocator>(
         Whois::Moderators => "muc_semianonymous",
         Whois::Anyone => "muc_nonanonymous",
     };
+    let lifetime = if info.persistent {
+        "muc_persistent"
+    } else {
+        "muc_temporary"
+    };
     let features = [
         NAMESPACE,
         STABLE_ID,
         listing,
-        "muc_temporary",
+        lifetime,
         security,
         anonymity,
         "muc_open",

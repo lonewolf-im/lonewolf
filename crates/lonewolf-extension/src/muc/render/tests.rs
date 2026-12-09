@@ -198,6 +198,7 @@ impl Rig {
         let kind = CommandKind::Owner {
             real: real.into(),
             request,
+            local_owner: true,
         };
         self.run(Some(self::request(real, None, RequestKind::Iq)), kind)
     }
@@ -1685,6 +1686,7 @@ struct Shown<'a> {
     description: &'a str,
     lang: &'a str,
     public: &'a str,
+    persistent: &'a str,
     changesubject: &'a str,
     allowpm: &'a str,
     maxusers: &'a str,
@@ -1699,6 +1701,7 @@ const DEFAULT_FORM: Shown<'static> = Shown {
     description: "",
     lang: "",
     public: "0",
+    persistent: "0",
     changesubject: "0",
     allowpm: "anyone",
     maxusers: "none",
@@ -1735,7 +1738,7 @@ fn configuration_form(shown: &Shown<'_>) -> String {
     let maxusers_options = options(&[("10", "10"), ("None", "none")]);
     let whois_options = options(&[("Moderators Only", "moderators"), ("Anyone", "anyone")]);
     format!(
-        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}{}{}{}{}</x></query></iq>",
+        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}{}{}{}{}{}</x></query></iq>",
         field(
             "Natural-Language Room Name",
             "text-single",
@@ -1786,6 +1789,13 @@ fn configuration_form(shown: &Shown<'_>) -> String {
             ""
         ),
         field(
+            "Make Room Persistent?",
+            "boolean",
+            "muc#roomconfig_persistentroom",
+            shown.persistent,
+            ""
+        ),
+        field(
             "Password Required for Entry?",
             "boolean",
             "muc#roomconfig_passwordprotectedroom",
@@ -1831,6 +1841,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             description: Some("The place for all \"good\" witches & <hags>".into()),
             lang: Some("en".into()),
             public: Some(true),
+            persistent: Some(true),
             changesubject: Some(true),
             allowpm: Some(AllowPm::Moderators),
             maxusers: Some(MaxUsers::Size(10)),
@@ -1847,6 +1858,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             description: "The place for all \"good\" witches &amp; &lt;hags&gt;",
             lang: "en",
             public: "1",
+            persistent: "1",
             changesubject: "1",
             allowpm: "moderators",
             maxusers: "10",

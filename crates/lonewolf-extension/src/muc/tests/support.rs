@@ -10,11 +10,12 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_executor::block_on;
-use lonewolf_storage::RedbStorage;
+use lonewolf_storage::muc::{MucRoomReads, MucRoomWrites};
+use lonewolf_storage::{RedbStorage, Storage, StorageError, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, Stanza, StanzaNamespace, StanzaType};
-use parking_lot::Mutex as PlMutex;
+use parking_lot::{Condvar, Mutex as PlMutex};
 use tempfile::TempDir;
 
 use crate::ExtensionFuture;
@@ -29,6 +30,7 @@ type Task = Pin<Box<dyn Future<Output = ()>>>;
 
 pub(crate) const SERVICE: &str = "conference.localhost";
 const MAX_POLL_ROUNDS: usize = 100_000;
+const STALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// One stanza a room sent, with the outcome the sender returned for it.
 #[derive(Clone, Debug)]
@@ -120,6 +122,13 @@ impl RecordingSender {
     pub(crate) fn clear(&self) {
         self.sent.lock().clear();
     }
+
+    fn has_sent_to(&self, to: &str) -> bool {
+        self.sent
+            .lock()
+            .iter()
+            .any(|(stanza, _)| describe(stanza).0 == to)
+    }
 }
 
 impl ServiceSender<G> for RecordingSender {
@@ -203,6 +212,46 @@ pub(crate) fn run_until_stalled(tasks: &RefCell<Vec<Task>>) {
         }
     }
     panic!("room actors still run after {MAX_POLL_ROUNDS} rounds");
+}
+
+/// Records wakes from any thread, such as a storage thread that finished a write.
+#[derive(Default)]
+struct Signal {
+    woken: PlMutex<bool>,
+    condvar: Condvar,
+}
+
+impl Wake for Signal {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        *self.woken.lock() = true;
+        self.condvar.notify_all();
+    }
+}
+
+/// Polls each task, and waits for the next wake whenever none is pending, until `done` holds.
+fn run_until(tasks: &RefCell<Vec<Task>>, mut done: impl FnMut() -> bool) {
+    let signal = Arc::new(Signal::default());
+    let waker = Waker::from(Arc::clone(&signal));
+    let mut context = Context::from_waker(&waker);
+    let deadline = Instant::now() + STALL_TIMEOUT;
+    loop {
+        *signal.woken.lock() = false;
+        tasks
+            .borrow_mut()
+            .retain_mut(|task| task.as_mut().poll(&mut context).is_pending());
+        if done() {
+            return;
+        }
+        let mut woken = signal.woken.lock();
+        while !*woken {
+            let waited = signal.condvar.wait_until(&mut woken, deadline);
+            assert!(!waited.timed_out(), "room actors stalled");
+        }
+    }
 }
 
 pub(crate) struct El {
@@ -389,35 +438,86 @@ pub(crate) struct Harness {
     _directory: TempDir,
 }
 
+fn muc(options: Option<&str>, budgets: QueueBudgets) -> Muc<G> {
+    let table = options.map(|options| toml::from_str::<toml::Table>(options).unwrap());
+    Muc::<G>::from_hosts_with_budgets(
+        &[HostOptions {
+            domain: "localhost",
+            options: table.as_ref(),
+        }],
+        budgets,
+    )
+    .map_err(|error: OptionsError| error.reason)
+    .unwrap()
+}
+
+fn test_outbound() -> TestOutbound {
+    TestOutbound {
+        sender: Arc::default(),
+        tasks: RefCell::new(Vec::new()),
+        routed: RefCell::new(Vec::new()),
+        detaching: RefCell::new(true),
+    }
+}
+
 impl Harness {
     pub(crate) fn new(options: Option<&str>) -> Self {
         Self::with_budgets(options, QueueBudgets::PRODUCTION)
     }
 
     pub(crate) fn with_budgets(options: Option<&str>, budgets: QueueBudgets) -> Self {
-        let table = options.map(|options| toml::from_str::<toml::Table>(options).unwrap());
-        let muc = Muc::<G>::from_hosts_with_budgets(
-            &[HostOptions {
-                domain: "localhost",
-                options: table.as_ref(),
-            }],
-            budgets,
-        )
-        .map_err(|error: OptionsError| error.reason)
-        .unwrap();
         let directory = tempfile::tempdir().unwrap();
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat")).unwrap();
         Self {
-            muc,
-            outbound: TestOutbound {
-                sender: Arc::default(),
-                tasks: RefCell::new(Vec::new()),
-                routed: RefCell::new(Vec::new()),
-                detaching: RefCell::new(true),
-            },
+            muc: muc(options, budgets),
+            outbound: test_outbound(),
             storage,
             _directory: directory,
         }
+    }
+
+    /// A new service with `options` on the same storage, which runs the startup hook as a restarted server does.
+    pub(crate) fn restarted(self, options: Option<&str>) -> Result<Self, StorageError> {
+        let restarted = Self {
+            muc: muc(options, QueueBudgets::PRODUCTION),
+            outbound: test_outbound(),
+            ..self
+        };
+        restarted.start()?;
+        Ok(restarted)
+    }
+
+    pub(crate) fn start(&self) -> Result<(), StorageError> {
+        self.start_domain(SERVICE)
+    }
+
+    pub(crate) fn start_domain(&self, domain: &str) -> Result<(), StorageError> {
+        block_on(<Muc<G> as ServiceHandler<G, RedbStorage>>::start(
+            &self.muc,
+            domain,
+            &self.storage,
+        ))
+    }
+
+    pub(crate) fn store_record(&self, service: &str, room: &str, record: &[u8]) {
+        block_on(async {
+            let mut write = self.storage.begin_write().await.unwrap();
+            write.put_muc_room(service, room, record).await.unwrap();
+            write.commit().await.unwrap();
+        });
+    }
+
+    /// Every stored room of `service` with its record.
+    pub(crate) fn stored(&self, service: &str) -> Vec<(String, Vec<u8>)> {
+        block_on(async {
+            let read = self.storage.begin_read().await.unwrap();
+            read.muc_rooms_after(service, None, 1_000.try_into().unwrap())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|stored| (stored.room.into(), stored.record.into()))
+                .collect()
+        })
     }
 
     fn context(&self) -> ServiceContext<'_, G, RedbStorage> {
@@ -441,6 +541,14 @@ impl Harness {
         run_until_stalled(&self.outbound.tasks);
     }
 
+    /// Polls the actors, waiting for storage writes, until one sent a stanza to `to`; then returns every stanza they
+    /// sent, in send order, whatever its outcome.
+    pub(crate) fn sends_until_one_to(&self, to: &str) -> Vec<Out> {
+        let sender = &self.outbound.sender;
+        run_until(&self.outbound.tasks, || sender.has_sent_to(to));
+        self.sends()
+    }
+
     pub(crate) fn queued_bytes(&self, room: &str) -> Option<usize> {
         self.registry().queued_bytes(room)
     }
@@ -457,7 +565,7 @@ impl Harness {
         self.registry().visits_issued()
     }
 
-    fn registry(&self) -> &Registry<G> {
+    pub(crate) fn registry(&self) -> &Registry<G> {
         self.muc.service(SERVICE).unwrap().1
     }
 

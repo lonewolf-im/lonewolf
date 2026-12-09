@@ -4,6 +4,7 @@ mod config;
 mod discovery;
 mod history;
 mod occupants;
+mod persistence;
 mod private;
 mod s2s;
 mod subject;

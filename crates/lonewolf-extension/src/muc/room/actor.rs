@@ -4,15 +4,19 @@ use std::collections::HashSet;
 use std::future::poll_fn;
 use std::sync::Arc;
 use std::task::Poll;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use async_channel::Receiver;
 use futures_util::future::Either;
+use lonewolf_storage::muc::MucRoomError;
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::race::race;
 
 use super::registry::Retirement;
-use super::{Command, CommandKind, NO_VISIT, Outcome, Output, Render, Room, Source};
+use super::{
+    Command, CommandKind, NO_VISIT, Outcome, Output, Render, Reply, Room, RoomStore, RoomWrite,
+    Source,
+};
 use crate::ExtensionFuture;
 use crate::muc::Limits;
 use crate::service::{Sent, ServiceSender};
@@ -25,6 +29,7 @@ pub(super) struct Actor<A: ChunkAllocator> {
     pub(super) mailbox: Receiver<Command<A>>,
     pub(super) room: Room,
     pub(super) sender: Arc<dyn ServiceSender<A>>,
+    pub(super) store: Arc<dyn RoomStore>,
     pub(super) limits: Limits,
     pub(super) render: Arc<dyn Render<A>>,
     pub(super) retirement: Retirement<A>,
@@ -80,7 +85,7 @@ pub(super) async fn run<A: ChunkAllocator>(mut actor: Actor<A>) {
             Either::Left(Err(_)) => return,
             Either::Right(()) => actor.expire().await,
         }
-        if actor.room.is_vacant() && actor.retirement.retire(&actor.mailbox) {
+        if actor.room.is_vacant() && actor.retirement.retire(&actor.mailbox, &mut actor.room) {
             return;
         }
     }
@@ -100,9 +105,37 @@ async fn yield_to_runtime() {
 }
 
 impl<A: ChunkAllocator> Actor<A> {
+    /// Stores the change a command makes before it applies, so that the room confirms only what a restart restores.
+    /// A failed write leaves the room unchanged.
     async fn step(&mut self, command: Command<A>) {
-        self.apply(command).await;
+        let wall = self.sender.wall_now();
+        if let Some(write) = self.room.pending_write(&command, &self.limits, wall)
+            && let Err(error) = self.write(write).await
+        {
+            let error_kind = match &error {
+                MucRoomError::TooLarge => "too_large",
+                MucRoomError::Storage(error) => error.kind().as_str(),
+            };
+            tracing::error!(
+                service_domain = &*self.domain,
+                room_jid = &*self.room_jid,
+                error_kind,
+                "room record write failed"
+            );
+            let output = self.room.refuse(command, Reply::StorageFailed);
+            self.deliver(output).await;
+        } else {
+            self.apply(command, wall).await;
+        }
         self.settle().await;
+    }
+
+    async fn write(&self, write: RoomWrite) -> Result<(), MucRoomError> {
+        let room = self.room.id();
+        match write {
+            RoomWrite::Put(record) => self.store.put(room, &record).await,
+            RoomWrite::Delete => self.store.delete(room).await,
+        }
     }
 
     async fn expire(&mut self) {
@@ -127,13 +160,13 @@ impl<A: ChunkAllocator> Actor<A> {
                 kind: CommandKind::Undeliverable { real, visit },
                 charge: None,
             };
-            self.apply(removal).await;
+            let wall = self.sender.wall_now();
+            self.apply(removal, wall).await;
         }
         self.gone.clear();
     }
 
-    async fn apply(&mut self, command: Command<A>) {
-        let wall = self.sender.wall_now();
+    async fn apply(&mut self, command: Command<A>, wall: SystemTime) {
         let Outcome {
             change,
             occupants,

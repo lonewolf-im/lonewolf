@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
-use lonewolf_storage::Storage;
+use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::stanza::RoutedStanza;
 
@@ -81,6 +81,16 @@ pub trait ServiceOutbound<A: ChunkAllocator>: HostLookup {
 }
 
 pub trait ServiceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
+    /// Runs once for each service domain the handler serves, before the server accepts any connection.
+    /// An error stops the server from starting.
+    fn start<'a>(
+        &'a self,
+        _domain: &'a str,
+        _storage: &'a S,
+    ) -> ExtensionFuture<'a, Result<(), StorageError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Receives an authenticated sender and must not block the calling worker.
     /// Errors answer IQ requests and messages other than errors.
     fn route<'a>(

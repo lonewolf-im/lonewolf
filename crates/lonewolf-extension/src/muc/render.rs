@@ -581,6 +581,10 @@ fn refusal_of(reply: &Reply) -> Option<(StanzaErrorCondition, Option<StanzaError
             Some(StanzaErrorClass::Wait),
         ),
         Reply::ResourceConstraint => (StanzaErrorCondition::ResourceConstraint, None),
+        Reply::StorageFailed => (
+            StanzaErrorCondition::InternalServerError,
+            Some(StanzaErrorClass::Cancel),
+        ),
         Reply::NotJoined
         | Reply::Done
         | Reply::Configuration { .. }

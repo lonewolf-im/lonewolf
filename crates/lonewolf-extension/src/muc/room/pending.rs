@@ -142,6 +142,10 @@ impl PendingIqs {
         self.take(|entry| entry.target_visit == visit)
     }
 
+    pub(in crate::muc) fn clear(&mut self) {
+        self.0.clear();
+    }
+
     pub(in crate::muc) fn drop_requester(&mut self, visit: u64) {
         self.0.retain(|(_, entry)| entry.requester_visit != visit);
     }

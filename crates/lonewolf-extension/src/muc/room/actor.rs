@@ -38,7 +38,9 @@ pub(super) struct Actor<A: ChunkAllocator> {
 
 impl<A: ChunkAllocator> Drop for Actor<A> {
     /// Releases what is still queued, because a closed mailbox keeps its commands until every sender is gone.
+    /// Unlists the room first, so that a room created after the close is never unlisted by this one.
     fn drop(&mut self) {
+        self.room.unlist();
         self.mailbox.close();
         while self.mailbox.try_recv().is_ok() {}
     }

@@ -4,6 +4,7 @@ mod actor;
 mod budget;
 mod config;
 mod history;
+mod listing;
 mod pending;
 mod registry;
 #[cfg(test)]
@@ -12,11 +13,13 @@ mod visitors;
 
 pub(super) use budget::{Charge, Payload, QueueBudgets};
 pub(super) use config::{
-    AllowPm, Changes, MAXUSERS_SIZES, MaxUsers, Pinned, RoomConfig, RoomSecret, Submission, Whois,
-    offered_sizes,
+    AllowPm, Changes, MAX_ROOM_DESCRIPTION_BYTES, MAX_ROOM_NAME_BYTES, MAXUSERS_SIZES, MaxUsers,
+    Pinned, RoomConfig, RoomInfo, RoomSecret, Submission, Whois, bounded_text, offered_sizes,
+    room_lang,
 };
 use history::History;
 pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest, MAX_HISTORY_BYTES};
+pub(super) use listing::Listing;
 use pending::PENDING_IQ_TIMEOUT;
 pub(super) use pending::{FORWARD_ID_CHARS, ForwardId, Lapse, Lapsed, PendingIq, PendingIqs};
 pub(super) use registry::{Refusal, Refused, Registry};
@@ -43,6 +46,7 @@ pub(super) const ROOM_MAILBOX: usize = 256;
 pub(super) const RELIABLE_HEADROOM: usize = 32;
 pub(super) const OWNER_HEADROOM: usize = 4;
 pub(super) const MAX_REQUEST_ID_BYTES: usize = 1_024;
+pub(in crate::muc) const MAX_DESTROY_REASON_BYTES: usize = 1_024;
 /// Never issued as a visit number.
 pub(super) const NO_VISIT: u64 = u64::MAX;
 
@@ -117,6 +121,8 @@ pub(super) struct Subject {
 
 /// State of one room. Owned by one actor, so it needs no lock.
 pub(super) struct Room {
+    /// The room ID, which keys the room in `listing`.
+    id: Box<str>,
     phase: Phase,
     affiliations: BTreeMap<Box<str>, Affiliation>,
     visits: HashMap<Box<str>, Visit>,
@@ -129,6 +135,7 @@ pub(super) struct Room {
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
     pending: Arc<PlMutex<PendingIqs>>,
+    listing: Arc<Listing>,
 }
 
 /// What the renderer needs to answer the stanza behind a command. Holds no stanza and no arena.
@@ -231,6 +238,11 @@ pub(super) enum OwnerRequest {
     Get,
     Submit(Submission),
     Cancel,
+    /// `alternate` is a normalized address and `reason` at most `MAX_DESTROY_REASON_BYTES` bytes.
+    Destroy {
+        alternate: Option<Box<str>>,
+        reason: Option<Box<str>>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -303,7 +315,11 @@ impl<A: ChunkAllocator> Command<A> {
             CommandKind::Owner {
                 real,
                 request: OwnerRequest::Submit(submission),
-            } => real.len() + submission.secret_bytes(),
+            } => real.len() + submission.text_bytes(),
+            CommandKind::Owner {
+                real,
+                request: OwnerRequest::Destroy { alternate, reason },
+            } => real.len() + len(alternate.as_deref()) + len(reason.as_deref()),
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. } => real.len(),
@@ -375,11 +391,8 @@ pub(super) enum Reply {
         config: RoomConfig,
         limits: Limits,
     },
-    /// A `disco#info` result for a room with these settings.
-    RoomInfo {
-        password_protected: bool,
-        whois: Whois,
-    },
+    /// A `disco#info` result with the room's identity, features and room information.
+    RoomInfo(RoomInfo),
     /// An empty `disco#items` result for the room.
     RoomItems,
 }
@@ -396,6 +409,7 @@ pub(super) enum Change {
     Unlocked,
     Configured,
     Cancelled,
+    Destroyed,
     Subject,
 }
 
@@ -462,10 +476,12 @@ pub(super) enum Event<A: ChunkAllocator> {
     },
     /// After the reply, to every visit in `targets`: the status-only notice of `changes`.
     Configured { changes: Changes, targets: Targets },
-    /// To every visit in `targets`, from its own row in `members`.
-    Cancelled {
+    /// To every visit in `targets`, from its own row in `members`, with the alternate venue and reason when given.
+    Destroyed {
         members: Arc<Vec<Member>>,
         targets: Targets,
+        alternate: Option<Box<str>>,
+        reason: Option<Box<str>>,
     },
     /// To every visit in `targets`, the sender included.
     Message {
@@ -580,10 +596,16 @@ impl Ctx<'_> {
         Self::outcome(None, None)
     }
 
-    fn changed<A: ChunkAllocator>(self, change: Change, reply: Reply) -> Outcome<A> {
+    /// Tells the occupants `event`, then answers the sender with `reply`.
+    fn changed<A: ChunkAllocator>(
+        self,
+        change: Change,
+        event: Event<A>,
+        reply: Reply,
+    ) -> Outcome<A> {
         Outcome {
             change,
-            ..self.answer(reply)
+            ..Self::outcome(Some(reply), Some(event))
         }
     }
 
@@ -614,11 +636,14 @@ pub(super) fn domain_of(full: &str) -> &str {
 
 impl Room {
     pub(super) fn new(
+        id: &str,
         numbers: Arc<VisitNumbers>,
         visitors: Arc<Visitors>,
         pending: Arc<PlMutex<PendingIqs>>,
+        listing: Arc<Listing>,
     ) -> Self {
         Self {
+            id: id.into(),
             phase: Phase::Absent,
             affiliations: BTreeMap::new(),
             visits: HashMap::new(),
@@ -631,11 +656,23 @@ impl Room {
             numbers,
             visitors,
             pending,
+            listing,
         }
     }
 
     pub(super) fn is_vacant(&self) -> bool {
         self.visits.is_empty()
+    }
+
+    fn is_listed(&self) -> bool {
+        self.phase == Phase::Open && self.config.public
+    }
+
+    /// Takes the room out of the listing, for an actor that ends without resetting the room.
+    pub(super) fn unlist(&self) {
+        if self.is_listed() {
+            self.listing.remove(&self.id);
+        }
     }
 
     /// Applies one command at wall-clock time `wall` and monotonic time `now`.
@@ -986,6 +1023,7 @@ impl Room {
     }
 
     fn reset(&mut self) {
+        self.unlist();
         self.phase = Phase::Absent;
         self.affiliations.clear();
         self.config = RoomConfig::default();
@@ -1102,8 +1140,13 @@ impl Room {
                 })
             }
             OwnerRequest::Submit(submission) => self.configure(ctx, &submission),
-            OwnerRequest::Cancel if self.phase == Phase::Locked => self.cancel(ctx),
+            OwnerRequest::Cancel if self.phase == Phase::Locked => {
+                self.destroy(ctx, Change::Cancelled, None, None)
+            }
             OwnerRequest::Cancel => ctx.answer(Reply::Done),
+            OwnerRequest::Destroy { alternate, reason } => {
+                self.destroy(ctx, Change::Destroyed, alternate, reason)
+            }
         }
     }
 
@@ -1118,10 +1161,20 @@ impl Room {
             return ctx.answer(Reply::NotAcceptable);
         };
         let unlocked = self.phase == Phase::Locked;
+        let listed = self.is_listed();
+        let renamed = config.name != self.config.name;
         self.phase = Phase::Open;
         self.history
             .trim(config.max_history(ctx.limits.max_history_messages));
         self.config = config;
+        if self.is_listed() {
+            if !listed || renamed {
+                let name = Some(&*self.config.name).filter(|name| !name.is_empty());
+                self.listing.set(&self.id, name);
+            }
+        } else if listed {
+            self.listing.remove(&self.id);
+        }
         if let Some(whois) = changes.whois {
             let affiliations = &self.affiliations;
             for target in Arc::make_mut(&mut self.targets) {
@@ -1146,20 +1199,27 @@ impl Room {
         }
     }
 
-    fn cancel<A: ChunkAllocator>(&mut self, ctx: Ctx<'_>) -> Outcome<A> {
+    /// Forwarded requests get no answer, because their requesters learn from the destruction that the room is gone.
+    fn destroy<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        change: Change,
+        alternate: Option<Box<str>>,
+        reason: Option<Box<str>>,
+    ) -> Outcome<A> {
         let members = std::mem::take(&mut self.members);
         let targets = std::mem::take(&mut self.targets);
         self.visits.clear();
         self.nicks.clear();
+        self.pending.lock().clear();
         self.reset();
-        let outcome = ctx.changed(Change::Cancelled, Reply::Done);
-        Outcome {
-            output: Output {
-                event: Some(Event::Cancelled { members, targets }),
-                ..outcome.output
-            },
-            ..outcome
-        }
+        let event = Event::Destroyed {
+            members,
+            targets,
+            alternate,
+            reason,
+        };
+        ctx.changed(change, event, Reply::Done)
     }
 
     /// Reflects the message to every occupant, the sender included, and keeps `history` with the time of the reflection.
@@ -1276,10 +1336,7 @@ impl Room {
             return ctx.answer(Reply::ItemNotFound);
         }
         ctx.answer(match target {
-            InfoTarget::Room => Reply::RoomInfo {
-                password_protected: self.config.password_protected,
-                whois: self.config.whois,
-            },
+            InfoTarget::Room => Reply::RoomInfo(self.config.info(self.visits.len())),
             InfoTarget::RoomItems => Reply::RoomItems,
         })
     }

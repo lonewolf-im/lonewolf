@@ -75,11 +75,10 @@ pub fn escaped_attribute_chars(value: &str) -> usize {
         .sum()
 }
 
-/// The bytes that `value` takes when written as an attribute value.
-pub(super) fn escaped_attribute_bytes(value: &str) -> usize {
-    value
-        .chars()
-        .map(|ch| escape_replacement(ch, true).map_or(ch.len_utf8(), str::len))
+/// Bytes `text` takes once written by the serializer, as text or as an attribute value.
+pub fn escaped_len(text: &str, attribute: bool) -> usize {
+    text.chars()
+        .map(|ch| escape_replacement(ch, attribute).map_or(ch.len_utf8(), str::len))
         .sum()
 }
 

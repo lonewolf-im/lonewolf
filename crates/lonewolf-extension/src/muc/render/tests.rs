@@ -83,8 +83,10 @@ impl Rig {
         let clock = Arc::new(RecordingSender::default());
         Self {
             room: Room::new(
+                "room",
                 Arc::new(VisitNumbers::default()),
                 Arc::new(Visitors::new(usize::MAX, usize::MAX)),
+                Arc::default(),
                 Arc::default(),
             ),
             sender: Arc::clone(&clock) as Arc<dyn ServiceSender<G>>,
@@ -577,64 +579,284 @@ fn notice_carries_172_and_104_when_both_changed() {
 }
 
 #[test]
-fn room_features_follow_protection_and_anonymity() {
+fn room_info_features_follow_the_configuration() {
     let mut rig = Rig::new();
     rig.join(ALICE, "alice");
-    let features = |rig: &mut Rig| {
-        let out = rig.run(
-            Some(request(ALICE, None, RequestKind::Iq)),
-            CommandKind::Info {
-                real: ALICE.into(),
-                target: InfoTarget::Room,
-            },
-        );
-        let xml = &out[0].xml;
-        [
-            "muc_semianonymous",
-            "muc_nonanonymous",
-            "muc_unsecured",
-            "muc_passwordprotected",
-        ]
-        .into_iter()
-        .filter(|feature| xml.contains(&format!("var=\"{feature}\"")))
-        .collect::<Vec<_>>()
+    rig.unlock(ALICE);
+    let info = |rig: &mut Rig| room_info(rig, ALICE);
+    let features = |xml: &str| -> Vec<String> {
+        xml.split("<feature var=\"")
+            .skip(1)
+            .map(|rest| rest[..rest.find('"').unwrap()].to_owned())
+            .collect()
     };
-    assert_eq!(features(&mut rig), ["muc_semianonymous", "muc_unsecured"]);
-    for (submission, expected) in [
+    let identity = |xml: &str| -> String {
+        let start = xml.find("<identity ").unwrap();
+        xml[start..start + xml[start..].find("/>").unwrap() + 2].to_owned()
+    };
+    let expected = |listing: &str, security: &str, anonymity: &str| {
+        [
+            "http://jabber.org/protocol/muc",
+            "http://jabber.org/protocol/muc#stable_id",
+            listing,
+            "muc_temporary",
+            security,
+            anonymity,
+            "muc_open",
+            "muc_unmoderated",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    };
+    let xml = info(&mut rig);
+    assert_eq!(
+        features(&xml),
+        expected("muc_hidden", "muc_unsecured", "muc_semianonymous")
+    );
+    assert_eq!(
+        identity(&xml),
+        "<identity category=\"conference\" type=\"text\"/>"
+    );
+    for (submission, listing, security, anonymity) in [
+        (
+            Submission {
+                public: Some(true),
+                ..Submission::default()
+            },
+            "muc_public",
+            "muc_unsecured",
+            "muc_semianonymous",
+        ),
         (
             Submission {
                 password_protected: Some(true),
                 secret: RoomSecret::new("cauldronburn"),
                 ..Submission::default()
             },
-            ["muc_semianonymous", "muc_passwordprotected"],
+            "muc_public",
+            "muc_passwordprotected",
+            "muc_semianonymous",
         ),
         (
             Submission {
                 whois: Some(Whois::Anyone),
+                public: Some(false),
                 ..Submission::default()
             },
-            ["muc_nonanonymous", "muc_passwordprotected"],
-        ),
-        (
-            Submission {
-                password_protected: Some(false),
-                ..Submission::default()
-            },
-            ["muc_nonanonymous", "muc_unsecured"],
+            "muc_hidden",
+            "muc_passwordprotected",
+            "muc_nonanonymous",
         ),
     ] {
         rig.owner(ALICE, OwnerRequest::Submit(submission));
-        assert_eq!(features(&mut rig), expected);
+        assert_eq!(
+            features(&info(&mut rig)),
+            expected(listing, security, anonymity)
+        );
     }
+    rig.owner(
+        ALICE,
+        OwnerRequest::Submit(Submission {
+            name: Some("A \"Dark\" Cave".into()),
+            ..Submission::default()
+        }),
+    );
+    assert_eq!(
+        identity(&info(&mut rig)),
+        "<identity category=\"conference\" type=\"text\" name=\"A &quot;Dark&quot; Cave\"/>"
+    );
+}
+
+fn room_info(rig: &mut Rig, real: &str) -> String {
     let out = rig.run(
-        Some(request(ALICE, None, RequestKind::Iq)),
+        Some(request(real, None, RequestKind::Iq)),
         CommandKind::Info {
-            real: ALICE.into(),
+            real: real.into(),
             target: InfoTarget::Room,
         },
     );
-    assert!(!out[0].xml.contains("cauldronburn"), "{}", out[0].xml);
+    assert_eq!(out.len(), 1);
+    out[0].xml.clone()
+}
+
+fn roominfo_form(fields: &str) -> String {
+    format!(
+        "<x xmlns=\"jabber:x:data\" type=\"result\"><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roominfo</value></field>{fields}</x>"
+    )
+}
+
+#[test]
+fn room_info_form_omits_empty_values_and_private_data() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let subjectmod = |value: &str| {
+        format!(
+            "<field label=\"Subject can be modified\" type=\"boolean\" var=\"muc#roominfo_subjectmod\"><value>{value}</value></field>"
+        )
+    };
+    let xml = room_info(&mut rig, ALICE);
+    assert!(
+        xml.ends_with(&format!("{}</query></iq>", roominfo_form(&subjectmod("0")))),
+        "{xml}"
+    );
+
+    rig.join(BOB, "bob");
+    rig.change_subject(ALICE, STORED_SUBJECT);
+    rig.owner(
+        ALICE,
+        OwnerRequest::Submit(Submission {
+            name: Some("A Dark Cave".into()),
+            description: Some("The place for all good witches!".into()),
+            lang: Some("en".into()),
+            public: Some(true),
+            changesubject: Some(true),
+            password_protected: Some(true),
+            secret: RoomSecret::new("cauldronburn"),
+            whois: Some(Whois::Anyone),
+            ..Submission::default()
+        }),
+    );
+    let xml = room_info(&mut rig, BOB);
+    let fields = format!(
+        "<field label=\"Description\" var=\"muc#roominfo_description\"><value>The place for all good witches!</value></field><field label=\"Language of discussion\" var=\"muc#roominfo_lang\"><value>en</value></field>{}<field label=\"Number of occupants\" var=\"muc#roominfo_occupants\"><value>2</value></field>",
+        subjectmod("1")
+    );
+    assert!(
+        xml.ends_with(&format!("{}</query></iq>", roominfo_form(&fields))),
+        "{xml}"
+    );
+    let query = &xml[xml.find("<query").unwrap()..];
+    for private in [
+        "cauldronburn",
+        "Fire Burn",
+        "<subject",
+        "alice@localhost",
+        "bob@localhost",
+    ] {
+        assert!(!query.contains(private), "{private}: {query}");
+    }
+
+    rig.owner(
+        ALICE,
+        OwnerRequest::Submit(Submission {
+            description: Some("".into()),
+            lang: Some("".into()),
+            public: Some(false),
+            ..Submission::default()
+        }),
+    );
+    let xml = room_info(&mut rig, BOB);
+    assert!(
+        xml.ends_with(&format!("{}</query></iq>", roominfo_form(&subjectmod("1")))),
+        "a hidden room keeps its occupant count private: {xml}"
+    );
+}
+
+#[test]
+fn room_items_stay_empty() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.owner(
+        ALICE,
+        OwnerRequest::Submit(Submission {
+            public: Some(true),
+            whois: Some(Whois::Anyone),
+            ..Submission::default()
+        }),
+    );
+    rig.join(BOB, "bob");
+    let out = rig.run(
+        Some(request(BOB, None, RequestKind::Iq)),
+        CommandKind::Info {
+            real: BOB.into(),
+            target: InfoTarget::RoomItems,
+        },
+    );
+    let xml: Vec<&str> = out.iter().map(|out| out.xml.as_str()).collect();
+    assert_eq!(
+        xml,
+        [format!(
+            "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{BOB}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/disco#items\"/></iq>"
+        )]
+    );
+}
+
+#[test]
+fn destroy_sends_one_unavailable_with_destroy_and_110_then_the_result() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    rig.join(CAROL, "carol");
+    let destroyed = |nick: &str, real: &str, jid: Option<&str>, destroy: &str| {
+        presence(
+            &occupant(nick),
+            real,
+            " type=\"unavailable\"",
+            &item("none", "none", jid),
+            &format!("{destroy}<status code=\"110\"/>"),
+        )
+    };
+    let result = format!(
+        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"/>"
+    );
+
+    let out = rig.owner(
+        ALICE,
+        OwnerRequest::Destroy {
+            alternate: Some("coven@chat.shakespeare.lit".into()),
+            reason: Some("Macbeth doth come & <go>.".into()),
+        },
+    );
+    let destroy = "<destroy jid=\"coven@chat.shakespeare.lit\"><reason>Macbeth doth come &amp; &lt;go&gt;.</reason></destroy>";
+    let xml: Vec<(&str, &str)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.xml.as_str()))
+        .collect();
+    assert_eq!(
+        xml,
+        [
+            (
+                ALICE,
+                destroyed("alice", ALICE, Some(ALICE), destroy).as_str()
+            ),
+            (BOB, destroyed("bob", BOB, None, destroy).as_str()),
+            (CAROL, destroyed("carol", CAROL, None, destroy).as_str()),
+            (ALICE, result.as_str()),
+        ],
+        "one presence per occupant from its own occupant JID, then the result"
+    );
+    assert!(rig.room.is_vacant());
+
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    for (alternate, reason, destroy) in [
+        (
+            Some("coven@chat.shakespeare.lit"),
+            None,
+            "<destroy jid=\"coven@chat.shakespeare.lit\"/>",
+        ),
+        (
+            None,
+            Some("Macbeth doth come."),
+            "<destroy><reason>Macbeth doth come.</reason></destroy>",
+        ),
+        (None, None, "<destroy/>"),
+    ] {
+        let out = rig.owner(
+            ALICE,
+            OwnerRequest::Destroy {
+                alternate: alternate.map(Box::from),
+                reason: reason.map(Box::from),
+            },
+        );
+        assert_eq!(to(&out, BOB), [destroyed("bob", BOB, None, destroy)]);
+        rig.join(ALICE, "alice");
+        rig.unlock(ALICE);
+        rig.join(BOB, "bob");
+    }
 }
 
 #[test]
@@ -1054,9 +1276,11 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
         stamp: UNIX_EPOCH,
     }));
     let events = [
-        Event::Cancelled {
+        Event::Destroyed {
             members: Arc::new(vec![bob.clone(), carol.clone()]),
             targets: targets(&[(BOB, 1), (CAROL, 2)]),
+            alternate: None,
+            reason: None,
         },
         Event::Departed {
             leaver: occupant_of(&bob, 1),
@@ -1457,6 +1681,10 @@ fn resync_with_the_same_presence_tells_nobody() {
 }
 
 struct Shown<'a> {
+    name: &'a str,
+    description: &'a str,
+    lang: &'a str,
+    public: &'a str,
     changesubject: &'a str,
     allowpm: &'a str,
     maxusers: &'a str,
@@ -1467,6 +1695,10 @@ struct Shown<'a> {
 }
 
 const DEFAULT_FORM: Shown<'static> = Shown {
+    name: "",
+    description: "",
+    lang: "",
+    public: "0",
     changesubject: "0",
     allowpm: "anyone",
     maxusers: "none",
@@ -1503,7 +1735,28 @@ fn configuration_form(shown: &Shown<'_>) -> String {
     let maxusers_options = options(&[("10", "10"), ("None", "none")]);
     let whois_options = options(&[("Moderators Only", "moderators"), ("Anyone", "anyone")]);
     format!(
-        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}</x></query></iq>",
+        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}{}{}{}{}</x></query></iq>",
+        field(
+            "Natural-Language Room Name",
+            "text-single",
+            "muc#roomconfig_roomname",
+            shown.name,
+            ""
+        ),
+        field(
+            "Short Description of Room",
+            "text-single",
+            "muc#roomconfig_roomdesc",
+            shown.description,
+            ""
+        ),
+        field(
+            "Natural Language for Room Discussions",
+            "text-single",
+            "muc#roomconfig_lang",
+            shown.lang,
+            ""
+        ),
         field(
             "Allow Occupants to Change Subject?",
             "boolean",
@@ -1524,6 +1777,13 @@ fn configuration_form(shown: &Shown<'_>) -> String {
             "muc#roomconfig_maxusers",
             shown.maxusers,
             &maxusers_options
+        ),
+        field(
+            "Make Room Publicly Searchable?",
+            "boolean",
+            "muc#roomconfig_publicroom",
+            shown.public,
+            ""
         ),
         field(
             "Password Required for Entry?",
@@ -1567,6 +1827,10 @@ fn configuration_form_lists_offered_fields_with_current_values() {
     rig.owner(
         ALICE,
         OwnerRequest::Submit(Submission {
+            name: Some("A Dark Cave".into()),
+            description: Some("The place for all \"good\" witches & <hags>".into()),
+            lang: Some("en".into()),
+            public: Some(true),
             changesubject: Some(true),
             allowpm: Some(AllowPm::Moderators),
             maxusers: Some(MaxUsers::Size(10)),
@@ -1579,6 +1843,10 @@ fn configuration_form_lists_offered_fields_with_current_values() {
     assert_eq!(
         get[0].xml,
         configuration_form(&Shown {
+            name: "A Dark Cave",
+            description: "The place for all \"good\" witches &amp; &lt;hags&gt;",
+            lang: "en",
+            public: "1",
             changesubject: "1",
             allowpm: "moderators",
             maxusers: "10",

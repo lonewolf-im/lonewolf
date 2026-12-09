@@ -415,8 +415,8 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         }
         let outbound = self.context.outbound;
         let mut arena = outbound.arena().map_err(|_| REPLY_FAILURE)?;
-        let reply =
-            disco::service_reply(view, query.kind, &mut arena).map_err(|_| REPLY_FAILURE)?;
+        let reply = disco::service_reply(view, query.kind, self.registry.listing(), &mut arena)
+            .map_err(|_| REPLY_FAILURE)?;
         let delivered = outbound.route(RoutedStanza::from_parts(reply, arena)).await;
         tracing::debug!(
             service_domain = self.service.domain(),
@@ -566,9 +566,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             if !full {
                 return Err(StanzaErrorCondition::BadRequest.into());
             }
+            let outbound = self.context.outbound;
             CommandKind::Owner {
                 real: Arc::clone(&real),
-                request: owner::parse(kind, &child)?,
+                request: owner::parse(kind, &child, || outbound.arena())?,
             }
         } else if let Some(query) = Query::parse(child)
             .map_err(internal)?

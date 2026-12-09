@@ -11,14 +11,14 @@ use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{Client, PASSWORD, TestResult};
 
 use super::config::{
-    DEFAULTS, PROTECTED, SECRET, Settings, WHOIS, field, form, notice_from, request_form_of,
-    result_from, status_notice_from, submit_to,
+    DEFAULTS, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings, WHOIS, field, form, notice_from,
+    request_form_of, result_from, status_notice_from, submit_to,
 };
 use super::occupants::{forwarded, with_show};
 use super::{
-    BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_USER, STANZAS, assert_refusal,
-    assert_service_info, expect_delayed, groupchat, item, presence, renamed_item, statuses,
-    stored_subject, subject, unavailable,
+    BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_OWNER, MUC_USER, STANZAS,
+    assert_refusal, assert_service_info, expect_delayed, groupchat, item, presence, renamed_item,
+    statuses, stored_subject, subject, unavailable,
 };
 
 const SERVICE: &str = "conference.a.test";
@@ -1562,6 +1562,77 @@ fn oversized_remote_groupchat_is_refused() -> TestResult {
         &item("none", "none", Some(BOB)),
         &[],
     ))?;
+
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_peer_lists_public_rooms() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let room = "room@conference.a.test";
+    let list = |bob: &mut Client, id: &str, items: &str| -> TestResult {
+        bob.send(&format!(
+            "<iq type='get' to='{SERVICE}' id='{id}'><query xmlns='{DISCO_ITEMS}'/></iq>"
+        ))?;
+        bob.expect_xml(&remote(format!(
+            "<iq xmlns='{CLIENT}' type='result' id='{id}' from='{SERVICE}' to='{BOB}'><query xmlns='{DISCO_ITEMS}'>{items}</query></iq>"
+        )))
+    };
+    list(&mut bob, "hidden", "")?;
+
+    submit_to(
+        &mut alice,
+        room,
+        "public",
+        &[field(ROOMNAME, &["A Dark Cave"]), field(PUBLICROOM, &["1"])],
+    )?;
+    alice.expect_xml(&result_from(room, ALICE, "public"))?;
+    alice.expect_xml(&notice_from(room, ALICE))?;
+    bob.expect_xml(&remote(notice_from(room, BOB)))?;
+    list(
+        &mut bob,
+        "public",
+        &format!("<item jid='{room}' name='A Dark Cave'/>"),
+    )?;
+
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_occupants_are_told_when_the_room_is_destroyed() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let room = "room@conference.a.test";
+    let destroyed = |from: &str, to: &str, jid: Option<&str>| {
+        format!(
+            "<presence xmlns='{CLIENT}' type='unavailable' from='{from}' to='{to}'><x xmlns='{MUC_USER}'>{}<destroy jid='coven@chat.shakespeare.lit'><reason>Macbeth doth come.</reason></destroy>{}</x></presence>",
+            item("none", "none", jid),
+            statuses(&[110])
+        )
+    };
+
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='begone'><query xmlns='{MUC_OWNER}'><destroy jid='coven@chat.shakespeare.lit'><reason>Macbeth doth come.</reason></destroy></query></iq>"
+    ))?;
+    alice.expect_xml(&destroyed(
+        "room@conference.a.test/firstwitch",
+        ALICE,
+        Some(ALICE),
+    ))?;
+    alice.expect_xml(&result_from(room, ALICE, "begone"))?;
+    bob.expect_xml(&remote(destroyed(
+        "room@conference.a.test/thirdwitch",
+        BOB,
+        None,
+    )))?;
 
     alice.close()?;
     bob.close()?;

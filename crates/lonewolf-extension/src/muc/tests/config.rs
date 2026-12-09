@@ -159,18 +159,39 @@ fn d3_fields_with_the_current_value_are_accepted() {
 }
 
 #[test]
-fn not_yet_offered_fields_accept_only_their_default() {
+fn persistence_accepts_only_its_default() {
     let h = Harness::new(None);
     create(&h);
-    for (var, value) in [
-        ("muc#roomconfig_roomname", "A Dark Cave"),
-        ("muc#roomconfig_roomdesc", "The place for all good witches!"),
-        ("muc#roomconfig_lang", "en"),
-        ("muc#roomconfig_publicroom", "1"),
-        ("muc#roomconfig_persistentroom", "1"),
+    let persistent = vec![form_type(), field("muc#roomconfig_persistentroom", &["1"])];
+    let refused = configure(&h, ALICE, persistent);
+    assert_refused(&h, refused, ALICE, ("modify", "not-acceptable"));
+    assert_still_locked(&h);
+
+    configure(
+        &h,
+        ALICE,
+        vec![
+            form_type(),
+            field("muc#roomconfig_persistentroom", &["false"]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(sent(&h), pairs(&[(ALICE, result(ALICE))]));
+    assert!(admitted(&h, BOB, THIRDWITCH));
+}
+
+#[test]
+fn name_description_lang_and_listing_are_offered_and_refused_beyond_their_bounds() {
+    let h = Harness::new(None);
+    create(&h);
+    for refused in [
+        field("muc#roomconfig_roomname", &[&"a".repeat(257)]),
+        field("muc#roomconfig_roomdesc", &[&"a".repeat(1_025)]),
+        field("muc#roomconfig_lang", &["en_GB"]),
+        field("muc#roomconfig_publicroom", &["maybe"]),
     ] {
-        let result = configure(&h, ALICE, vec![form_type(), field(var, &[value])]);
-        assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
+        let outcome = configure(&h, ALICE, vec![form_type(), refused]);
+        assert_refused(&h, outcome, ALICE, ("modify", "not-acceptable"));
     }
     assert_still_locked(&h);
 
@@ -179,16 +200,23 @@ fn not_yet_offered_fields_accept_only_their_default() {
         ALICE,
         vec![
             form_type(),
-            field("muc#roomconfig_roomname", &[""]),
-            field("muc#roomconfig_roomdesc", &[]),
-            field("muc#roomconfig_lang", &[""]),
-            field("muc#roomconfig_publicroom", &["0"]),
-            field("muc#roomconfig_persistentroom", &["false"]),
+            field("muc#roomconfig_roomname", &["A Dark Cave"]),
+            field(
+                "muc#roomconfig_roomdesc",
+                &["The place for all good witches!"],
+            ),
+            field("muc#roomconfig_lang", &["en"]),
+            field("muc#roomconfig_publicroom", &["1"]),
         ],
     )
     .unwrap();
-    assert_eq!(sent(&h), pairs(&[(ALICE, result(ALICE))]));
-    assert!(admitted(&h, BOB, THIRDWITCH));
+    assert_eq!(
+        sent(&h),
+        pairs(&[(ALICE, result(ALICE)), (ALICE, notice(ALICE))])
+    );
+    assert_eq!(form_value(&h, "muc#roomconfig_roomname"), "A Dark Cave");
+    assert_eq!(form_value(&h, "muc#roomconfig_lang"), "en");
+    assert_eq!(form_value(&h, "muc#roomconfig_publicroom"), "1");
 }
 
 #[test]

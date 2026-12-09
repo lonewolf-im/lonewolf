@@ -16,8 +16,16 @@ const SIZES: [&str; 6] = ["10", "20", "30", "50", "100", "200"];
 pub(super) const PROTECTED: &str = "muc#roomconfig_passwordprotectedroom";
 pub(super) const SECRET: &str = "muc#roomconfig_roomsecret";
 pub(super) const WHOIS: &str = "muc#roomconfig_whois";
+pub(super) const ROOMNAME: &str = "muc#roomconfig_roomname";
+pub(super) const ROOMDESC: &str = "muc#roomconfig_roomdesc";
+pub(super) const LANG: &str = "muc#roomconfig_lang";
+pub(super) const PUBLICROOM: &str = "muc#roomconfig_publicroom";
 
 pub(super) struct Settings<'a> {
+    pub(super) name: &'a str,
+    pub(super) description: &'a str,
+    pub(super) lang: &'a str,
+    pub(super) public: &'a str,
     pub(super) changesubject: &'a str,
     pub(super) allowpm: &'a str,
     pub(super) maxusers: &'a str,
@@ -28,6 +36,10 @@ pub(super) struct Settings<'a> {
 }
 
 pub(super) const DEFAULTS: Settings<'static> = Settings {
+    name: "",
+    description: "",
+    lang: "",
+    public: "0",
     changesubject: "0",
     allowpm: "anyone",
     maxusers: "none",
@@ -63,17 +75,25 @@ pub(super) fn form(room: &str, to: &str, id: &str, settings: &Settings<'_>) -> S
         "<iq xmlns='{CLIENT}' type='result' id='{id}' from='{room}' to='{to}'><query xmlns='{MUC_OWNER}'><x xmlns='{DATA}' type='form'>\
 <title>Configuration for \"{local}\" Room</title>\
 <field type='hidden' var='FORM_TYPE'><value>{ROOMCONFIG}</value></field>\
+<field label='Natural-Language Room Name' type='text-single' var='{ROOMNAME}'><value>{}</value></field>\
+<field label='Short Description of Room' type='text-single' var='{ROOMDESC}'><value>{}</value></field>\
+<field label='Natural Language for Room Discussions' type='text-single' var='{LANG}'><value>{}</value></field>\
 <field label='Allow Occupants to Change Subject?' type='boolean' var='muc#roomconfig_changesubject'><value>{}</value></field>\
 <field label='Who Can Send Private Messages?' type='list-single' var='muc#roomconfig_allowpm'><value>{}</value>{allowpm}</field>\
 <field label='Maximum Number of Occupants' type='list-single' var='muc#roomconfig_maxusers'><value>{}</value>{maxusers}</field>\
+<field label='Make Room Publicly Searchable?' type='boolean' var='{PUBLICROOM}'><value>{}</value></field>\
 <field label='Password Required for Entry?' type='boolean' var='{PROTECTED}'><value>{}</value></field>\
 <field label='Password' type='text-private' var='{SECRET}'><value>{}</value></field>\
 <field label='Who May Discover Real JIDs?' type='list-single' var='{WHOIS}'><value>{}</value>{whois}</field>\
 <field label='Maximum Number of History Messages Returned by Room' type='text-single' var='muc#maxhistoryfetch'><value>{}</value></field>\
 </x></query></iq>",
+        settings.name,
+        settings.description,
+        settings.lang,
         settings.changesubject,
         settings.allowpm,
         settings.maxusers,
+        settings.public,
         settings.protected,
         settings.secret,
         settings.whois,
@@ -303,6 +323,8 @@ fn submission_with_unknown_fields_and_a_password_is_accepted() -> TestResult {
         "create2",
         &[
             form_type(),
+            field(ROOMNAME, &["A Dark Cave"]),
+            field(ROOMDESC, &["The place for all good witches!"]),
             field("muc#roomconfig_enablelogging", &["0"]),
             field("muc#roomconfig_enablearchiving", &["1"]),
             field("muc#roomconfig_changesubject", &["1"]),
@@ -331,6 +353,8 @@ fn submission_with_unknown_fields_and_a_password_is_accepted() -> TestResult {
         ALICE,
         "configures",
         &Settings {
+            name: "A Dark Cave",
+            description: "The place for all good witches!",
             changesubject: "1",
             allowpm: "anyone",
             maxusers: "10",
@@ -338,6 +362,7 @@ fn submission_with_unknown_fields_and_a_password_is_accepted() -> TestResult {
             secret: "cauldronburn",
             whois: "moderators",
             maxhistoryfetch: "50",
+            ..DEFAULTS
         },
     ))?;
 

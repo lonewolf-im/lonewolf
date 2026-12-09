@@ -256,7 +256,7 @@ impl NamespaceContext {
                     } else {
                         prefix.len() + 1
                     };
-                    bytes += " xmlns=\"\"".len() + name + xml::escaped_attribute_bytes(namespace);
+                    bytes += " xmlns=\"\"".len() + name + xml::escaped_len(namespace, true);
                 }
             }
             current = binding.parent;

@@ -3,6 +3,7 @@
 mod address;
 mod budget;
 mod config;
+mod destroy;
 mod handler;
 mod history;
 mod iq;

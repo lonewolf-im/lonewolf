@@ -329,7 +329,7 @@ impl<A: ChunkAllocator> Registry<A> {
             return Err(refused(Refusal::Full, command));
         };
         let max_rooms = self.shared.limits.max_rooms.get();
-        let quota = (max_rooms / ROOMS_PER_CREATOR_DIVISOR).max(1);
+        let quota = creator_quota(&self.shared.limits);
         let Some(slot) = Rooms::acquire(&self.shared.rooms, creator, room, max_rooms, quota) else {
             return Err(refused(Refusal::Exhausted, command));
         };
@@ -521,7 +521,7 @@ impl<A: ChunkAllocator> Registry<A> {
 
     #[cfg(test)]
     pub(in crate::muc) fn creator_rooms(&self, creator: &str) -> usize {
-        self.shared.rooms.charged_to(creator)
+        self.shared.rooms.held_by(creator).len()
     }
 
     #[cfg(test)]
@@ -606,36 +606,11 @@ fn refused<A: ChunkAllocator>(refusal: Refusal, command: Command<A>) -> Refused<
     }
 }
 
-/// Rooms in use, in total and per creator, with the IDs of the rooms each owner holds.
+/// Rooms in use, in total and per creator, with the IDs of the rooms each creator holds.
 #[derive(Default)]
 struct Rooms {
     held: AtomicUsize,
-    per_creator: PlMutex<Creators>,
-}
-
-#[derive(Default)]
-struct Creators {
-    counts: HashMap<Box<str>, usize>,
-    owned: HashMap<Box<str>, HashSet<Box<str>>>,
-}
-
-impl Creators {
-    fn count(&mut self, creator: &str, owner: &str, room: &str) {
-        *self.counts.entry(creator.into()).or_default() += 1;
-        self.owned
-            .entry(owner.into())
-            .or_default()
-            .insert(room.into());
-    }
-
-    fn unindex(&mut self, owner: &str, room: &str) {
-        if let Some(rooms) = self.owned.get_mut(owner) {
-            rooms.remove(room);
-            if rooms.is_empty() {
-                self.owned.remove(owner);
-            }
-        }
-    }
+    per_creator: PlMutex<HashMap<Box<str>, HashSet<Box<str>>>>,
 }
 
 impl Rooms {
@@ -647,7 +622,7 @@ impl Rooms {
         quota: usize,
     ) -> Option<Slot> {
         let mut creators = rooms.per_creator.lock();
-        if creators.counts.get(&creator).copied().unwrap_or(0) >= quota {
+        if creators.get(&creator).map_or(0, HashSet::len) >= quota {
             return None;
         }
         rooms
@@ -656,12 +631,15 @@ impl Rooms {
                 (held < max).then_some(held + 1)
             })
             .ok()?;
-        creators.count(&creator, &creator, room);
+        let room: Box<str> = room.into();
+        creators
+            .entry(creator.clone())
+            .or_default()
+            .insert(room.clone());
         Some(Slot(Some(Held {
             rooms: Arc::clone(rooms),
-            owner: creator.clone(),
             creator,
-            room: room.into(),
+            room,
         })))
     }
 
@@ -669,33 +647,38 @@ impl Rooms {
     fn hold(rooms: &Arc<Self>, creator: Box<str>, room: Box<str>) -> Slot {
         let mut creators = rooms.per_creator.lock();
         rooms.held.fetch_add(1, Ordering::Relaxed);
-        creators.count(&creator, &creator, &room);
+        creators
+            .entry(creator.clone())
+            .or_default()
+            .insert(room.clone());
         Slot(Some(Held {
             rooms: Arc::clone(rooms),
-            owner: creator.clone(),
             creator,
             room,
         }))
     }
 
-    /// The IDs of the rooms that `owner` holds. One of them may by now hold another owner's room.
-    fn held_by(&self, owner: &str) -> Vec<Box<str>> {
+    /// The IDs of the rooms counted under `creator`. One of them may by now be absent, waiting for its actor to end.
+    fn held_by(&self, creator: &str) -> Vec<Box<str>> {
         self.per_creator
             .lock()
-            .owned
-            .get(owner)
+            .get(creator)
             .map(|rooms| rooms.iter().cloned().collect())
             .unwrap_or_default()
     }
+}
 
-    #[cfg(test)]
-    fn charged_to(&self, creator: &str) -> usize {
-        self.per_creator
-            .lock()
-            .counts
-            .get(creator)
-            .copied()
-            .unwrap_or(0)
+/// The most rooms that one creator key holds at once.
+pub(super) fn creator_quota(limits: &Limits) -> usize {
+    (limits.max_rooms.get() / ROOMS_PER_CREATOR_DIVISOR).max(1)
+}
+
+fn unindex(creators: &mut HashMap<Box<str>, HashSet<Box<str>>>, creator: &str, room: &str) {
+    if let Some(rooms) = creators.get_mut(creator) {
+        rooms.remove(room);
+        if rooms.is_empty() {
+            creators.remove(creator);
+        }
     }
 }
 
@@ -716,7 +699,6 @@ pub(super) fn creator_key_of(real: &str, remote: bool) -> &str {
 struct Held {
     rooms: Arc<Rooms>,
     creator: Box<str>,
-    owner: Box<str>,
     room: Box<str>,
 }
 
@@ -728,24 +710,26 @@ impl Slot {
         Self(self.0.take())
     }
 
-    /// Lists the room under `owner` from now on. The creator the slot was counted against stays charged until it is
-    /// released, so destroying a room and letting another user recreate it never frees a place in the quota.
-    fn rekey(&mut self, owner: &str) {
+    /// Counts the room under `creator` instead, unless `creator` already holds `quota` rooms.
+    fn rekey(&mut self, creator: &str, quota: usize) -> bool {
         let Some(held) = &mut self.0 else {
-            return;
+            return true;
         };
-        if *held.owner == *owner {
-            return;
+        if *held.creator == *creator {
+            return true;
         }
         let mut creators = held.rooms.per_creator.lock();
-        creators.unindex(&held.owner, &held.room);
+        if creators.get(creator).map_or(0, HashSet::len) >= quota {
+            return false;
+        }
+        unindex(&mut creators, &held.creator, &held.room);
         creators
-            .owned
-            .entry(owner.into())
+            .entry(creator.into())
             .or_default()
             .insert(held.room.clone());
         drop(creators);
-        held.owner = owner.into();
+        held.creator = creator.into();
+        true
     }
 
     fn release(&mut self) {
@@ -754,13 +738,7 @@ impl Slot {
         };
         let mut creators = held.rooms.per_creator.lock();
         held.rooms.held.fetch_sub(1, Ordering::Relaxed);
-        if let Some(count) = creators.counts.get_mut(&held.creator) {
-            *count -= 1;
-            if *count == 0 {
-                creators.counts.remove(&held.creator);
-            }
-        }
-        creators.unindex(&held.owner, &held.room);
+        unindex(&mut creators, &held.creator, &held.room);
     }
 }
 
@@ -778,9 +756,10 @@ pub(in crate::muc) struct Retirement<A: ChunkAllocator> {
 }
 
 impl<A: ChunkAllocator> Retirement<A> {
-    /// Lists the room under the owner of a room that a join recreated in this actor.
-    pub(in crate::muc) fn rekey(&mut self, owner: &str) {
-        self.slot.rekey(owner);
+    /// Counts the room under `creator`, the creator of a join that recreates it in this actor, unless that would
+    /// take `creator` past `quota`.
+    pub(in crate::muc) fn rekey(&mut self, creator: &str, quota: usize) -> bool {
+        self.slot.rekey(creator, quota)
     }
 
     /// Under the shard lock that senders use, and only while the mailbox is empty, replaces the entry of a persistent

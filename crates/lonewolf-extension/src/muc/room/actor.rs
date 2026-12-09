@@ -13,11 +13,11 @@ use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::race::race;
 
 use super::forgotten::Condemned;
-use super::registry::{Retirement, creator_key_of};
+use super::registry::{Retirement, creator_key_of, creator_quota};
 use super::store::StoreError;
 use super::{
-    Change, Command, CommandKind, NO_VISIT, Outcome, Output, Render, Reply, Room, RoomStore,
-    RoomWrite, Source,
+    Command, CommandKind, NO_VISIT, Outcome, Output, Render, Reply, Room, RoomStore, RoomWrite,
+    Source,
 };
 use crate::ExtensionFuture;
 use crate::muc::Limits;
@@ -205,10 +205,25 @@ impl<A: ChunkAllocator> Actor<A> {
     }
 
     async fn apply(&mut self, command: Command<A>, wall: SystemTime) {
-        let joiner = match &command.kind {
-            CommandKind::Join { real, remote, .. } => Some((Arc::clone(real), *remote)),
-            _ => None,
-        };
+        // A join that recreates a room in a running actor takes the room's place from the previous creator, under its
+        // own quota, as a creating join through the registry does. Otherwise the previous creator would pay for a room
+        // it no longer owns, and an account deletion, which finds rooms by creator, would miss the new owner's room.
+        if self.room.is_absent()
+            && let CommandKind::Join { real, remote, .. } = &command.kind
+            && !self
+                .retirement
+                .rekey(creator_key_of(real, *remote), creator_quota(&self.limits))
+        {
+            tracing::debug!(
+                service_domain = &*self.domain,
+                room_jid = &*self.room_jid,
+                outcome = "quota_exhausted",
+                "room command refused"
+            );
+            let output = self.room.refuse(command, Reply::ResourceConstraint);
+            self.deliver(output).await;
+            return;
+        }
         let Outcome {
             change,
             occupants,
@@ -216,13 +231,6 @@ impl<A: ChunkAllocator> Actor<A> {
         } = self
             .room
             .apply(command, &self.limits, wall, self.sender.now());
-        // A room recreated in a running actor is still listed under its previous owner, and an account deletion
-        // finds the rooms of an owner through that list.
-        if change == Change::Created
-            && let Some((real, remote)) = joiner
-        {
-            self.retirement.rekey(creator_key_of(&real, remote));
-        }
         tracing::debug!(
             service_domain = &*self.domain,
             room_jid = &*self.room_jid,

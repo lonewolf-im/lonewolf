@@ -499,7 +499,9 @@ fn timeout_grace_is_anchored_to_the_original_phase_deadline() -> TestResult {
         let listener = crate::connection::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let _peer = StdTcpStream::connect(listener.local_addr()?)?;
         let (socket, _) = listener.accept().await?;
-        let expired = Instant::now() - Duration::from_secs(1);
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .ok_or("clock")?;
         let mut context = CloseContext {
             socket,
             shutdown: std::future::pending::<Instant>().boxed_local().shared(),
@@ -582,7 +584,7 @@ fn elapsed_close_budgets_preserve_the_phase_timeout_without_polling_network_work
             let context = CloseContext {
                 socket,
                 shutdown,
-                phase_deadline: Some(expired - CLOSE_TIMEOUT),
+                phase_deadline: Some(expired.checked_sub(CLOSE_TIMEOUT).ok_or("clock")?),
             };
             let deadline = if expired_shutdown {
                 expired + Duration::from_secs(1)
@@ -901,7 +903,7 @@ fn failed_plaintext_parser_drains_raw_input_with_original_deadline_and_outcome()
             let remaining = Duration::from_secs(1);
             let deadline = clock.now() + remaining;
             context.phase_deadline = Some(if outcome.is_phase_timeout() {
-                deadline - CLOSE_TIMEOUT
+                deadline.checked_sub(CLOSE_TIMEOUT).ok_or("clock")?
             } else {
                 deadline
             });

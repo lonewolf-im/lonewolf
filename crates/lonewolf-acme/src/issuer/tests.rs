@@ -2310,7 +2310,7 @@ fn cancellation_during_hint_and_poll_sleeps_preserves_floor_for_a_fresh_engine()
         assert!(future.now_or_never().is_none());
         assert_eq!(
             clock.sleeps.borrow().last().copied(),
-            Some(Duration::from_secs(600) - clock.elapsed.get())
+            Duration::from_secs(600).checked_sub(clock.elapsed.get())
         );
         assert!(challenges.lookup(DNS, &"A".repeat(22)).is_none());
         let pending = {

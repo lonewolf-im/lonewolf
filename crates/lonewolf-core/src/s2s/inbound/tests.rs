@@ -1224,8 +1224,10 @@ fn failed_cancelled_and_aborted_close_abort_before_releasing_once() -> TestResul
                     validity.record_invalidation(StreamClose::CertificateRevoked);
                     drop(monitor);
                 } else {
-                    stop.send(Instant::now() - Duration::from_secs(1))
-                        .map_err(|_| "shutdown dropped")?;
+                    let expired = Instant::now()
+                        .checked_sub(Duration::from_secs(1))
+                        .ok_or("clock")?;
+                    stop.send(expired).map_err(|_| "shutdown dropped")?;
                 }
             }
             closing.await;

@@ -182,7 +182,9 @@ fn physical_activity_and_read_cooperation_follow_only_successful_positive_io() {
         },
         ConnectionActivity::new(Instant::now()),
     );
-    let old = Instant::now() - std::time::Duration::from_secs(1);
+    let old = Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .expect("clock");
     *io.observer_mut() = ConnectionActivity::new(old);
     let activity = io.observer().clone();
     let mut output = [0; 8];

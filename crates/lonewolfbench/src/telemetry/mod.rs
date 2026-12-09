@@ -354,7 +354,7 @@ impl Resources {
             self.identity.process_start = Some(value);
         }
         if snapshot.build.is_some() {
-            self.identity.build = snapshot.build.clone();
+            self.identity.build.clone_from(&snapshot.build);
         }
         if snapshot.invalid_samples
             || snapshot.process_start.is_none()

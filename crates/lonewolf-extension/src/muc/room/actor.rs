@@ -216,8 +216,8 @@ impl<A: ChunkAllocator> Actor<A> {
         } = self
             .room
             .apply(command, &self.limits, wall, self.sender.now());
-        // The slot of a room recreated in a running actor still names the previous creator, and an account deletion
-        // finds the rooms of its owner by slot.
+        // A room recreated in a running actor is still listed under its previous owner, and an account deletion
+        // finds the rooms of an owner through that list.
         if change == Change::Created
             && let Some((real, remote)) = joiner
         {

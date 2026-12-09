@@ -1803,6 +1803,35 @@ fn reused_room_id_with_another_owner_is_not_destroyed() {
 }
 
 #[test]
+fn recreated_room_stays_charged_to_its_first_creator() {
+    let world = World::new(16, 8);
+    world.send_to("a", join(ALICE, "alice")).unwrap();
+    world.step();
+    world.send_to("a", destroy(ALICE, None, None)).unwrap();
+    world.send_to("a", join(BOB, "bob")).unwrap();
+    world.step();
+    world.outputs();
+    assert_eq!(world.registry.held_by("bob@localhost"), ["a".into()]);
+    assert!(world.registry.held_by("alice@localhost").is_empty());
+    assert_eq!(world.registry.creator_rooms("alice@localhost"), 1);
+    assert_eq!(world.registry.creator_rooms("bob@localhost"), 0);
+
+    let Err(refused) = world.send_to("b", join(ALICE, "alice")) else {
+        panic!("a recreated room freed its first creator's quota");
+    };
+    assert_eq!(refused.refusal, Refusal::Exhausted);
+    world.send_to("c", join(CAROL, "carol")).unwrap();
+    world.step();
+    assert_eq!(world.registry.rooms(), 2);
+
+    world.send_to("a", leave(BOB)).unwrap();
+    world.step();
+    assert_eq!(world.registry.creator_rooms("alice@localhost"), 0);
+    assert!(world.registry.held_by("bob@localhost").is_empty());
+    assert_eq!(world.registry.rooms(), 1);
+}
+
+#[test]
 fn forced_destroy_proceeds_when_the_record_delete_fails() {
     let world = World::new(64, 8);
     world.send(join(ALICE, "alice")).unwrap();

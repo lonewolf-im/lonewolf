@@ -1,0 +1,110 @@
+# Threat model
+
+This page describes who can attack a Lonewolf server, what they can reach, and which properties the code must keep. It is written for people and agents who review changes. `REVIEW.md` says how a review is run and how severe a finding is; this page says what to look for.
+
+## What an attacker wants
+
+- Credentials: stored SCRAM keys, component secrets, TLS and ACME private keys.
+- Private data: messages, offline messages, presence, rosters, private XML storage, blocklists, room passwords, and the real addresses of room occupants who should not see them.
+- Identity: sending as another account, domain, or service.
+- Availability: exhausting memory, file descriptors, CPU, workers, or another tenant's share of a limit.
+
+## Who the attackers are
+
+Each actor below can do everything in its own row and nothing more. A change that lets one of them do more than its row says is a finding.
+
+| Actor | Reaches Lonewolf through | Is trusted to |
+| --- | --- | --- |
+| Anyone on the network | Client, server, and component listeners before authentication; the HTTP challenge listener on port 80 | Nothing |
+| Network attacker on the path | Every TCP connection, including outbound ones | Nothing; TLS must defeat it |
+| Local user with an account | An authenticated client stream | Act as that account only, within its quotas |
+| Remote server | An s2s stream authenticated with a certificate for its domain | Speak for addresses at the domain it authenticated as, within the s2s limits |
+| External component | A component stream authenticated with its domain's shared secret | Send from any address at its own domain |
+| DNS servers and CRL distribution points | Lookups and downloads Lonewolf starts | Nothing; their answers are untrusted input |
+| ACME certificate authority | HTTPS requests Lonewolf starts | Issue certificates; its responses are still parsed defensively |
+| Operator | The configuration file, the admin socket, and the data directory | Everything |
+
+Anyone who can open the admin socket is the operator: access to it relies only on file permissions. The configuration file is trusted. The data directory is trusted for integrity, but its contents came from peers (see [Storage](#storage)).
+
+## Trust boundaries and the properties to keep
+
+### Parsing
+
+- XML from every stream is restricted XML: DTDs, comments, processing instructions, and entities other than the five predefined ones are refused.
+- A limit applies before anything is buffered or allocated: the stanza size limit of the listener, the per-stanza memory budget, and the incoming byte and stanza rates. A new parser for peer data, such as a data form, an HTTP request, a DNS answer, or a CRL, needs its own bounds before it allocates.
+- Peer input never reaches a panic, including through indexing, slicing, or arithmetic overflow.
+
+### Identity and routing
+
+- A client stream sends only as its bound full JID; Lonewolf stamps or checks `from`.
+- An s2s stream carries only stanzas from the domain it authenticated as. A bidirectional stream (XEP-0288) carries only traffic between the authenticated domain pair.
+- A component sends only from its own domain, and each component connection serves exactly one domain.
+- JIDs are compared in their normalized form (RFC 7622). Two strings that normalize to the same JID are the same entity for authorization, quotas, and limits.
+- A hosted service federates only when a federating host's certificate covers its domain.
+
+### Authentication
+
+- Clients authenticate only after TLS, with the SASL mechanisms the listener offers: SCRAM, with channel binding in the `-PLUS` variants, or EXTERNAL with a verified client certificate for an existing account.
+- Remote servers authenticate only with SASL EXTERNAL and a trusted certificate for their domain that allows `serverAuth`. Dialback is not supported, and adding it would change this model.
+- Components prove the shared secret of their domain.
+- Retries and phase timeouts are bounded by the configured limits.
+- A failed authentication does not reveal whether the account exists. An unknown account gets a decoy SCRAM challenge that stays the same across attempts, so its salt and iteration count look like a real account's.
+- Credentials, channel binding data, and component secrets are compared in constant time.
+- Nothing a peer sends is processed as a stanza before its stream has authenticated, and for clients, bound a resource.
+
+### TLS
+
+- Before TLS, a client or server stream requires STARTTLS and offers no SASL mechanism. A network attacker cannot strip it to reach SASL in plaintext.
+- Peer certificates are checked for chain, name, validity, and, on s2s, the `serverAuth` key usage and revocation. No code path skips these checks.
+- Direct TLS client and server listeners select the certificate from SNI and need it to name a host they serve. Only the component listener falls back to the default host's certificate without SNI.
+
+### Authorization and privacy
+
+- An account reads and changes only its own roster, private XML storage, blocklist, offline messages, and vCard. Other people may read vCards, as described in the trade-offs below.
+- Presence follows subscriptions. Carbons and offline messages reach only the resources of the account they belong to.
+- The blocklist is enforced on every path that delivers to or from the blocking account.
+- In chat rooms, only owners configure or destroy a room, a password-protected room checks the password, and occupants see real addresses only when the room allows it.
+- An error reply reveals no more than the specification allows, for example to a sender whom the recipient has blocked.
+- When an account is deleted, every store and every piece of in-memory state that holds its data forgets it.
+
+### Resource exhaustion
+
+- Every queue, map, cache, timer, and retry that a peer can grow has a limit. The limit is configurable or derived from one that is, as `max_rooms` derives the per-account share of rooms.
+- One tenant cannot take another tenant's share: limits apply per connection, per IP address, per account, or per remote domain, as the existing limits in `examples/lonewolf.toml` do.
+- Rate limits and admission checks run before the work they protect.
+- A slow or stalled peer is closed by its timeout. It does not hold a worker or delay other connections.
+- Cancellation, errors, timeouts, and shutdown release every slot, counter, and quota a connection holds. A leaked slot slowly denies service, and a doubly released one lets a peer exceed its limit.
+
+### Storage
+
+- Stored data was written from peer input. Code that reads it does not assume it fits the current limits, because operators can lower a limit without removing stored data.
+- Initialization does not rewrite or delete existing account records.
+- Files that hold secrets or certificate state stay private to the user running Lonewolf.
+
+### Outbound requests
+
+- CRL addresses come from peer certificates. With the bundled public roots, Lonewolf downloads CRLs only from public unicast addresses. A new outbound request built from peer data needs the same kind of restriction.
+- DNS answers choose where Lonewolf connects, but certificate checks against the domain name still decide whom it trusts.
+
+### Logs and metrics
+
+- Logs follow section 8 of `AGENTS.md`: no payloads, credentials, IP addresses, stream IDs, or client stanza IDs.
+- Metric labels take no JID, domain, IP address, or other value a peer controls.
+
+## Trade-offs Lonewolf makes on purpose
+
+These are documented behaviors, not findings. A change that widens one of them is a finding.
+
+- Components can send from any address at their domain. Operators connect only components they trust.
+- The component listener uses no TLS by default and binds to the loopback address.
+- The admin API has no authentication of its own; socket permissions control access.
+- The metrics endpoint has no authentication. It is off by default and binds to the loopback address.
+- With downloaded CRLs, a peer whose revocation status is unknown is accepted. A local CRL file makes the check strict.
+- Stored vCards are public to authenticated local users and to users of federated domains.
+- The software version extension tells peers which Lonewolf release runs. The operating system is hidden unless the operator turns it on.
+
+## Out of scope
+
+- An attacker who controls the operator's account, the configuration file, or the data directory.
+- Volumetric attacks that cost the attacker as much bandwidth as they cost the server, within the configured rates.
+- Bugs in the operating system, the Rust toolchain, or the cryptography provider, other than how Lonewolf configures and calls them.

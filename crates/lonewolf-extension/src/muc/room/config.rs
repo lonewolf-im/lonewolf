@@ -191,6 +191,8 @@ pub(in crate::muc) struct RoomConfig {
     pub(in crate::muc) lang: Arc<str>,
     /// `muc#roomconfig_publicroom`: the service lists the open room.
     pub(in crate::muc) public: bool,
+    /// `muc#roomconfig_persistentroom`: the room outlives its last visit and a restart.
+    pub(in crate::muc) persistent: bool,
     /// `muc#roomconfig_changesubject`: participants may change the subject, not only moderators.
     pub(in crate::muc) changesubject: bool,
     /// `muc#maxhistoryfetch`: the most history messages the room keeps and sends, or the service limit when None.
@@ -212,6 +214,7 @@ pub(in crate::muc) struct RoomInfo {
     pub(in crate::muc) description: Arc<str>,
     pub(in crate::muc) lang: Arc<str>,
     pub(in crate::muc) public: bool,
+    pub(in crate::muc) persistent: bool,
     pub(in crate::muc) password_protected: bool,
     pub(in crate::muc) whois: Whois,
     pub(in crate::muc) changesubject: bool,
@@ -245,6 +248,7 @@ impl RoomConfig {
             description: Arc::clone(&self.description),
             lang: Arc::clone(&self.lang),
             public: self.public,
+            persistent: self.persistent,
             password_protected: self.password_protected,
             whois: self.whois,
             changesubject: self.changesubject,
@@ -265,16 +269,30 @@ impl RoomConfig {
             .get()
     }
 
-    /// The configuration that `submission` asks for and what it changes.
+    /// This configuration within the service limits, which a room restored after the limits were lowered can exceed.
+    pub(in crate::muc) fn effective(&self, limits: &Limits) -> Self {
+        let ceiling = limits.max_occupants_per_room;
+        let service = limits.max_history_messages;
+        Self {
+            maxusers: self.maxusers.map(|room| room.min(ceiling)),
+            maxhistoryfetch: self.maxhistoryfetch.filter(|room| *room < service),
+            ..self.clone()
+        }
+    }
+
+    /// The configuration that `submission` asks for and what it changes, both within the service limits.
+    /// Only a `local_owner` may make the room persistent.
     pub(in crate::muc) fn apply(
         &self,
         submission: &Submission,
         limits: &Limits,
+        local_owner: bool,
     ) -> Result<(Self, Changes), Invalid> {
-        if submission.refused {
+        if submission.refused || (submission.persistent == Some(true) && !local_owner) {
             return Err(Invalid);
         }
-        let mut next = self.clone();
+        let current = self.effective(limits);
+        let mut next = current.clone();
         if let Some(name) = &submission.name {
             next.name = Arc::clone(name);
         }
@@ -286,6 +304,9 @@ impl RoomConfig {
         }
         if let Some(public) = submission.public {
             next.public = public;
+        }
+        if let Some(persistent) = submission.persistent {
+            next.persistent = persistent;
         }
         if let Some(changesubject) = submission.changesubject {
             next.changesubject = changesubject;
@@ -319,8 +340,8 @@ impl RoomConfig {
         if next.password_protected && next.secret.is_empty() {
             return Err(Invalid);
         }
-        let other = next != *self;
-        let whois = submission.whois.filter(|whois| *whois != self.whois);
+        let other = next != current;
+        let whois = submission.whois.filter(|whois| *whois != current.whois);
         if let Some(whois) = whois {
             next.whois = whois;
         }
@@ -336,6 +357,7 @@ pub(in crate::muc) struct Submission {
     pub(in crate::muc) description: Option<Arc<str>>,
     pub(in crate::muc) lang: Option<Arc<str>>,
     pub(in crate::muc) public: Option<bool>,
+    pub(in crate::muc) persistent: Option<bool>,
     pub(in crate::muc) changesubject: Option<bool>,
     pub(in crate::muc) allowpm: Option<AllowPm>,
     pub(in crate::muc) maxusers: Option<MaxUsers>,
@@ -353,6 +375,7 @@ impl Submission {
         description: None,
         lang: None,
         public: None,
+        persistent: None,
         changesubject: None,
         allowpm: None,
         maxusers: None,
@@ -384,12 +407,11 @@ pub(in crate::muc) enum Pinned {
 const ROLES: [&str; 3] = ["moderator", "participant", "visitor"];
 
 /// The fields that a submission may carry only with the value every room has. Ignoring them instead would confirm
-/// a room that is private, moderated or kept when it is not.
-const PINNED: [(&str, Pinned); 4] = [
+/// a room that is private or moderated when it is not.
+const PINNED: [(&str, Pinned); 3] = [
     ("muc#roomconfig_membersonly", Pinned::False),
     ("muc#roomconfig_moderatedroom", Pinned::False),
     ("muc#roomconfig_presencebroadcast", Pinned::AllRoles),
-    ("muc#roomconfig_persistentroom", Pinned::False),
 ];
 
 impl Pinned {

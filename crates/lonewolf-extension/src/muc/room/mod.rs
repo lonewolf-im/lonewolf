@@ -6,7 +6,9 @@ mod config;
 mod history;
 mod listing;
 mod pending;
+mod record;
 mod registry;
+mod store;
 #[cfg(test)]
 mod tests;
 mod visitors;
@@ -22,7 +24,9 @@ pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest, MAX_HISTORY_
 pub(super) use listing::Listing;
 use pending::PENDING_IQ_TIMEOUT;
 pub(super) use pending::{FORWARD_ID_CHARS, ForwardId, Lapse, Lapsed, PendingIq, PendingIqs};
+pub(super) use record::RoomRecord;
 pub(super) use registry::{Refusal, Refused, Registry};
+pub(super) use store::{RoomStore, StoredRooms};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
 
@@ -35,6 +39,7 @@ use std::time::{Instant, SystemTime};
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::RoutedStanza;
 use parking_lot::Mutex as PlMutex;
+use zeroize::Zeroizing;
 
 use budget::COMMAND_BYTES;
 
@@ -119,6 +124,44 @@ pub(super) struct Subject {
     pub(super) stamp: SystemTime,
 }
 
+/// What a persistent room keeps while it has no visits and no actor.
+pub(super) struct DormantRoom {
+    owner: Box<str>,
+    config: RoomConfig,
+    subject: Option<Arc<Subject>>,
+    history: History,
+}
+
+impl DormantRoom {
+    /// A stored room, which starts without history.
+    pub(super) fn restored(record: RoomRecord) -> Self {
+        Self {
+            owner: record.owner,
+            config: record.config,
+            subject: record.subject.map(Arc::new),
+            history: History::default(),
+        }
+    }
+
+    pub(super) fn owner(&self) -> &str {
+        &self.owner
+    }
+
+    /// The name under which the room is listed, or None for a hidden room.
+    pub(super) fn listed_name(&self) -> Option<Option<&str>> {
+        self.config
+            .public
+            .then(|| Some(&*self.config.name).filter(|name| !name.is_empty()))
+    }
+}
+
+/// The record change that a command needs before it applies.
+pub(super) enum RoomWrite {
+    /// The record holds the room password, so its bytes are wiped when dropped and have no `Debug` output.
+    Put(Zeroizing<Vec<u8>>),
+    Delete,
+}
+
 /// State of one room. Owned by one actor, so it needs no lock.
 pub(super) struct Room {
     /// The room ID, which keys the room in `listing`.
@@ -199,6 +242,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     Owner {
         real: Arc<str>,
         request: OwnerRequest,
+        /// The sender's domain is a host this server serves.
+        local_owner: bool,
     },
     Groupchat {
         real: Arc<str>,
@@ -315,10 +360,12 @@ impl<A: ChunkAllocator> Command<A> {
             CommandKind::Owner {
                 real,
                 request: OwnerRequest::Submit(submission),
+                ..
             } => real.len() + submission.text_bytes(),
             CommandKind::Owner {
                 real,
                 request: OwnerRequest::Destroy { alternate, reason },
+                ..
             } => real.len() + len(alternate.as_deref()) + len(reason.as_deref()),
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
@@ -384,6 +431,8 @@ pub(super) enum Reply {
     RoomFull,
     /// A place limit refused the join, or the room holds as many forwarded requests as it may.
     ResourceConstraint,
+    /// The change could not be stored, so the room did not make it.
+    StorageFailed,
     /// An empty IQ result.
     Done,
     /// An IQ result with the configuration form, which shows `config` as the current values.
@@ -660,8 +709,61 @@ impl Room {
         }
     }
 
+    /// The persistent room that `dormant` kept, open and without visits.
+    pub(super) fn woken(
+        id: &str,
+        dormant: DormantRoom,
+        numbers: Arc<VisitNumbers>,
+        visitors: Arc<Visitors>,
+        pending: Arc<PlMutex<PendingIqs>>,
+        listing: Arc<Listing>,
+    ) -> Self {
+        let DormantRoom {
+            owner,
+            config,
+            subject,
+            history,
+        } = dormant;
+        Self {
+            phase: Phase::Open,
+            affiliations: BTreeMap::from([(owner, Affiliation::Owner)]),
+            config,
+            subject,
+            history,
+            ..Self::new(id, numbers, visitors, pending, listing)
+        }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        &self.id
+    }
+
     pub(super) fn is_vacant(&self) -> bool {
         self.visits.is_empty()
+    }
+
+    /// Moves out what a persistent room without visits keeps, which leaves the room absent but still listed.
+    /// None for any other room.
+    pub(super) fn take_dormant(&mut self) -> Option<DormantRoom> {
+        if !self.config.persistent || !self.visits.is_empty() {
+            return None;
+        }
+        let owner = self.owner_jid()?.into();
+        self.phase = Phase::Absent;
+        self.affiliations.clear();
+        Some(DormantRoom {
+            owner,
+            config: std::mem::take(&mut self.config),
+            subject: self.subject.take(),
+            history: std::mem::take(&mut self.history),
+        })
+    }
+
+    fn owner_jid(&self) -> Option<&str> {
+        self.affiliations
+            .iter()
+            .find(|(_, affiliation)| **affiliation == Affiliation::Owner)
+            .map(|(bare, _)| &**bare)
     }
 
     fn is_listed(&self) -> bool {
@@ -724,7 +826,11 @@ impl Room {
                     visible,
                 } => self.presence(ctx, &real, nick, presence, visible),
                 CommandKind::Leave { real, status } => self.leave(ctx, &real, status),
-                CommandKind::Owner { real, request } => self.owner(ctx, &real, request),
+                CommandKind::Owner {
+                    real,
+                    request,
+                    local_owner,
+                } => self.owner(ctx, &real, request, local_owner),
                 CommandKind::Groupchat {
                     real,
                     message,
@@ -752,6 +858,71 @@ impl Room {
         outcome.output.request = request;
         outcome.output.visit = visit;
         outcome
+    }
+
+    /// The record change that `command` needs before it applies at wall-clock time `wall`: a persistent room stores
+    /// every accepted change of its settings or subject, and deletes its record when it ends or stops being
+    /// persistent. Runs the checks that applying runs, so a command that would be refused needs no write.
+    pub(super) fn pending_write<A: ChunkAllocator>(
+        &self,
+        command: &Command<A>,
+        limits: &Limits,
+        wall: SystemTime,
+    ) -> Option<RoomWrite> {
+        if self.phase == Phase::Absent {
+            return None;
+        }
+        match &command.kind {
+            CommandKind::Owner {
+                real,
+                request,
+                local_owner,
+            } if self.is_owner(bare_jid(real)) => match request {
+                OwnerRequest::Submit(submission)
+                    if self.config.persistent || submission.persistent == Some(true) =>
+                {
+                    let (config, _) = self.config.apply(submission, limits, *local_owner).ok()?;
+                    if !config.persistent {
+                        return Some(RoomWrite::Delete);
+                    }
+                    let subject = self.subject.as_deref();
+                    (config != self.config).then(|| self.record(&config, subject))?
+                }
+                OwnerRequest::Destroy { .. } if self.config.persistent => Some(RoomWrite::Delete),
+                _ => None,
+            },
+            CommandKind::Subject { real, subject, .. } if self.config.persistent => {
+                let changer = self.subject_changer(real).ok()?;
+                let subject = Subject {
+                    xml: Arc::clone(subject),
+                    nick: Arc::clone(&changer.nick),
+                    stamp: wall,
+                };
+                self.record(&self.config, Some(&subject))
+            }
+            _ => None,
+        }
+    }
+
+    fn record(&self, config: &RoomConfig, subject: Option<&Subject>) -> Option<RoomWrite> {
+        let owner = self.owner_jid()?;
+        Some(RoomWrite::Put(Zeroizing::new(record::encode(
+            owner, config, subject,
+        ))))
+    }
+
+    /// Answers the sender of `command` with `reply` and leaves the room as it is.
+    pub(super) fn refuse<A: ChunkAllocator>(&self, command: Command<A>, reply: Reply) -> Output<A> {
+        Output {
+            reply: Some(reply),
+            visit: self
+                .visits
+                .get(command.kind.real())
+                .map(|visit| visit.number),
+            request: command.request,
+            event: None,
+            lapsed: None,
+        }
     }
 
     fn is_owner(&self, bare: &str) -> bool {
@@ -1013,7 +1184,7 @@ impl Room {
         if let Some(position) = targets.iter().position(|t| t.visit == visit.number) {
             targets.remove(position);
         }
-        if self.visits.is_empty() {
+        if self.visits.is_empty() && !self.config.persistent {
             self.reset();
         }
         Some(Occupant {
@@ -1123,6 +1294,7 @@ impl Room {
         ctx: Ctx<'_>,
         real: &str,
         request: OwnerRequest,
+        local_owner: bool,
     ) -> Outcome<A> {
         if !self.is_owner(bare_jid(real)) {
             return ctx.answer(if self.phase == Phase::Open {
@@ -1135,11 +1307,11 @@ impl Room {
             OwnerRequest::Get => {
                 let limits = *ctx.limits;
                 ctx.answer(Reply::Configuration {
-                    config: self.config.clone(),
+                    config: self.config.effective(&limits),
                     limits,
                 })
             }
-            OwnerRequest::Submit(submission) => self.configure(ctx, &submission),
+            OwnerRequest::Submit(submission) => self.configure(ctx, &submission, local_owner),
             OwnerRequest::Cancel if self.phase == Phase::Locked => {
                 self.destroy(ctx, Change::Cancelled, None, None)
             }
@@ -1152,12 +1324,14 @@ impl Room {
 
     /// Applies a submission as a whole and opens a locked room. Removes nobody, because a lower capacity applies only
     /// to later joins. A new password applies only to later joins, and new JID visibility only to later events.
+    /// A room without visits that stops being persistent ends.
     fn configure<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
         submission: &Submission,
+        local_owner: bool,
     ) -> Outcome<A> {
-        let Ok((config, changes)) = self.config.apply(submission, ctx.limits) else {
+        let Ok((config, changes)) = self.config.apply(submission, ctx.limits, local_owner) else {
             return ctx.answer(Reply::NotAcceptable);
         };
         let unlocked = self.phase == Phase::Locked;
@@ -1193,6 +1367,9 @@ impl Room {
             changes,
             targets: Arc::clone(&self.targets),
         });
+        if self.visits.is_empty() && !self.config.persistent {
+            self.reset();
+        }
         Outcome {
             change,
             ..Ctx::outcome(Some(Reply::Done), event)
@@ -1263,16 +1440,10 @@ impl Room {
         message: RoutedStanza<A>,
         charge: Option<Charge>,
     ) -> Outcome<A> {
-        if self.phase != Phase::Open {
-            return ctx.answer(Reply::ItemNotFound);
-        }
-        let Some(changer) = self.members.iter().find(|member| &*member.real == real) else {
-            return ctx.answer(Reply::NotAcceptable);
+        let nick = match self.subject_changer(real) {
+            Ok(changer) => Arc::clone(&changer.nick),
+            Err(reply) => return ctx.answer(reply),
         };
-        if changer.role != Role::Moderator && !self.config.changesubject {
-            return ctx.answer(Reply::Forbidden);
-        }
-        let nick = Arc::clone(&changer.nick);
         self.subject = Some(Arc::new(Subject {
             xml: subject,
             nick: Arc::clone(&nick),
@@ -1287,6 +1458,26 @@ impl Room {
                 targets,
             },
         )
+    }
+
+    /// The occupant `real` when it may change the subject of the open room, otherwise the refusal.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Only the configuration reply is large, and this returns refusals."
+    )]
+    fn subject_changer(&self, real: &str) -> Result<&Member, Reply> {
+        if self.phase != Phase::Open {
+            return Err(Reply::ItemNotFound);
+        }
+        let changer = self
+            .members
+            .iter()
+            .find(|member| &*member.real == real)
+            .ok_or(Reply::NotAcceptable)?;
+        if changer.role != Role::Moderator && !self.config.changesubject {
+            return Err(Reply::Forbidden);
+        }
+        Ok(changer)
     }
 
     /// Checks occupancy before the nick, so that a sender outside the room cannot learn which nicks exist.

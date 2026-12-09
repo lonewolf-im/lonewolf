@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
+
+use super::config::{
+    DEFAULTS, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings, field, form,
+    notice_from, request_form_of, result_from, submit_to,
+};
+use super::{
+    ALICE, BOB, BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, FIRSTWITCH, MUC, MUC_OWNER, ROOM, SERVICE,
+    THIRDWITCH, alice, create, depart, expect_delayed, expect_refusal, groupchat, item, join,
+    presence, presence_refusal, refused_join, stanza_error, stored_subject, subject, user,
+};
+
+const SUBJECT: &str = "<subject>Fire Burn and Cauldron Bubble!</subject>";
+
+fn persistent_room(alice: &mut Client, fields: &[String]) -> TestResult {
+    create(alice, ALICE, FIRSTWITCH)?;
+    let mut fields = fields.to_vec();
+    fields.push(field(PERSISTENTROOM, &["1"]));
+    submit_to(alice, ROOM, "persist", &fields)?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "persist"))?;
+    alice.expect_xml(&notice_from(ROOM, ALICE))
+}
+
+fn join_with_password(client: &mut Client, occupant: &str) -> TestResult {
+    client.send(&format!(
+        "<presence to='{occupant}'><x xmlns='{MUC}'><password>cauldronburn</password></x></presence>"
+    ))
+}
+
+fn destroy(client: &mut Client, id: &str) -> TestResult {
+    client.send(&format!(
+        "<iq type='set' to='{ROOM}' id='{id}'><query xmlns='{MUC_OWNER}'><destroy/></query></iq>"
+    ))?;
+    client.expect_xml(&result_from(ROOM, ALICE, id))
+}
+
+fn features(client: &mut Client) -> TestResult<Vec<String>> {
+    client.send(&format!(
+        "<iq type='get' to='{ROOM}' id='features'><query xmlns='{DISCO_INFO}'/></iq>"
+    ))?;
+    let reply = client.receive()?;
+    assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
+    Ok(reply
+        .child(DISCO_INFO, "query")?
+        .children
+        .iter()
+        .filter(|child| child.name == "feature")
+        .filter_map(|feature| feature.attribute("var"))
+        .map(str::to_owned)
+        .collect())
+}
+
+/// Joins as a participant and expects to be the only occupant of an existing room.
+fn enter_alone(client: &mut Client, real: &str, occupant: &str) -> TestResult {
+    join(client, occupant)?;
+    client.expect_xml(&presence(
+        occupant,
+        real,
+        &item("none", "participant", None),
+        &[110],
+    ))
+}
+
+#[test]
+fn persistent_room_keeps_owner_settings_and_subject_across_a_restart() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    suite.create_account("bob", PASSWORD)?;
+    persistent_room(
+        &mut alice,
+        &[
+            field(ROOMNAME, &["A Dark Cave"]),
+            field(PUBLICROOM, &["1"]),
+            field(PROTECTED, &["1"]),
+            field(SECRET, &["cauldronburn"]),
+        ],
+    )?;
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='subject'>{SUBJECT}</message>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<message xmlns='{CLIENT}' type='groupchat' id='subject' from='{FIRSTWITCH}' to='{ALICE}'>{SUBJECT}</message>"
+    ))?;
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='kept'><body>{BODY}</body></message>"
+    ))?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "kept"))?;
+    alice.close()?;
+
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    bob.send(&format!(
+        "<iq type='get' to='{SERVICE}' id='rooms'><query xmlns='{DISCO_ITEMS}'/></iq>"
+    ))?;
+    bob.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='rooms' from='{SERVICE}' to='{BOB}'><query xmlns='{DISCO_ITEMS}'><item jid='{ROOM}' name='A Dark Cave'/></query></iq>"
+    ))?;
+    let features = features(&mut bob)?;
+    for feature in ["muc_persistent", "muc_public", "muc_passwordprotected"] {
+        assert!(features.iter().any(|var| var == feature), "{features:?}");
+    }
+    refused_join(&mut bob, "no-password", THIRDWITCH)?;
+    expect_refusal(
+        &mut bob,
+        &presence_refusal(
+            "no-password",
+            THIRDWITCH,
+            BOB,
+            &stanza_error("auth", "not-authorized"),
+        ),
+    )?;
+    join_with_password(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    expect_delayed(&mut bob, ROOM, &stored_subject(FIRSTWITCH, BOB, SUBJECT))?;
+
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    join_with_password(&mut alice, FIRSTWITCH)?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    alice.expect_xml(&presence(
+        FIRSTWITCH,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110],
+    ))?;
+    expect_delayed(
+        &mut alice,
+        ROOM,
+        &stored_subject(FIRSTWITCH, ALICE, SUBJECT),
+    )?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    request_form_of(&mut alice, ROOM, "settings")?;
+    alice.expect_xml(&form(
+        ROOM,
+        ALICE,
+        "settings",
+        &Settings {
+            name: "A Dark Cave",
+            public: "1",
+            persistent: "1",
+            protected: "1",
+            secret: "cauldronburn",
+            ..DEFAULTS
+        },
+    ))?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [&mut bob])?;
+    alice.close()?;
+    bob.close()?;
+    Ok(())
+}
+
+#[test]
+fn persistent_room_survives_the_last_leave() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    persistent_room(&mut alice, &[])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+
+    let features = features(&mut bob)?;
+    assert!(
+        features.iter().any(|var| var == "muc_persistent"),
+        "{features:?}"
+    );
+    assert!(
+        !features.iter().any(|var| var == "muc_temporary"),
+        "{features:?}"
+    );
+    enter_alone(&mut bob, BOB, THIRDWITCH)?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+
+    alice.close()?;
+    bob.close()?;
+    Ok(())
+}
+
+#[test]
+fn unpersisting_an_empty_room_removes_it() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    persistent_room(&mut alice, &[])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+
+    submit_to(
+        &mut alice,
+        ROOM,
+        "unpersist",
+        &[field(PERSISTENTROOM, &["0"])],
+    )?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "unpersist"))?;
+    create(&mut bob, BOB, THIRDWITCH)?;
+
+    alice.close()?;
+    bob.close()?;
+    Ok(())
+}
+
+#[test]
+fn destroying_a_persistent_room_removes_it_across_a_restart() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    suite.create_account("bob", PASSWORD)?;
+    persistent_room(&mut alice, &[])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    destroy(&mut alice, "begone")?;
+    alice.close()?;
+
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    create(&mut bob, BOB, THIRDWITCH)?;
+    bob.close()?;
+    Ok(())
+}

@@ -71,13 +71,19 @@ fn boolean_values_accept_both_styles() {
         let submission = submitted(vec![field("muc#roomconfig_changesubject", &[value])]);
         assert_eq!(submission.changesubject, Some(expected));
         assert!(!submission.refused);
+        let submission = submitted(vec![field("muc#roomconfig_persistentroom", &[value])]);
+        assert_eq!(submission.persistent, Some(expected));
+        assert!(!submission.refused);
     }
+    let unreadable = submitted(vec![field("muc#roomconfig_persistentroom", &["yes"])]);
+    assert_eq!(unreadable, Submission::REFUSED);
 }
 
 #[test]
 fn single_valued_field_with_two_values_is_invalid() {
     for (var, value) in [
         ("muc#roomconfig_changesubject", "0"),
+        ("muc#roomconfig_persistentroom", "1"),
         ("muc#roomconfig_allowpm", "anyone"),
         ("muc#roomconfig_maxusers", "10"),
         ("muc#maxhistoryfetch", "0"),
@@ -198,7 +204,7 @@ fn unreadable_values_and_repeated_fields_are_malformed() {
 #[test]
 fn pinned_fields_refuse_every_value_but_their_own() {
     type Values<'a> = &'a [&'a [&'a str]];
-    let cases: [(&str, Values<'_>, Values<'_>); 4] = [
+    let cases: [(&str, Values<'_>, Values<'_>); 3] = [
         (
             "muc#roomconfig_membersonly",
             &[&["0"], &["false"]],
@@ -221,7 +227,6 @@ fn pinned_fields_refuse_every_value_but_their_own() {
             &[&["0"], &["false"]],
             &[&["1"], &[""], &["0", "0"]],
         ),
-        ("muc#roomconfig_persistentroom", &[&["0"]], &[&["1"]]),
     ];
     for (var, kept, refused) in cases {
         for values in kept {

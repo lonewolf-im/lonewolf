@@ -159,28 +159,6 @@ fn d3_fields_with_the_current_value_are_accepted() {
 }
 
 #[test]
-fn persistence_accepts_only_its_default() {
-    let h = Harness::new(None);
-    create(&h);
-    let persistent = vec![form_type(), field("muc#roomconfig_persistentroom", &["1"])];
-    let refused = configure(&h, ALICE, persistent);
-    assert_refused(&h, refused, ALICE, ("modify", "not-acceptable"));
-    assert_still_locked(&h);
-
-    configure(
-        &h,
-        ALICE,
-        vec![
-            form_type(),
-            field("muc#roomconfig_persistentroom", &["false"]),
-        ],
-    )
-    .unwrap();
-    assert_eq!(sent(&h), pairs(&[(ALICE, result(ALICE))]));
-    assert!(admitted(&h, BOB, THIRDWITCH));
-}
-
-#[test]
 fn name_description_lang_and_listing_are_offered_and_refused_beyond_their_bounds() {
     let h = Harness::new(None);
     create(&h);

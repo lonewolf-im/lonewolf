@@ -2,20 +2,59 @@
 
 use std::env;
 use std::error::Error;
-use std::io::IsTerminal;
+use std::io::{self, IsTerminal, Write};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Duration;
 
 use time::macros::format_description;
-use tracing_appender::non_blocking::{ErrorCounter, NonBlockingBuilder, WorkerGuard};
+use tracing_appender::non_blocking::{ErrorCounter, NonBlocking, NonBlockingBuilder, WorkerGuard};
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt::time::UtcTime;
 
 use crate::config::LogLevel;
 
+/// How long stopping waits for the log writer to catch up: long enough for a stalled machine, short enough not to
+/// hold up a restart.
+const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+/// Stops the log writer when dropped, and returns once it has written every line queued before, or after
+/// `DRAIN_LIMIT`. Whatever the process prints after that follows the last log line.
+pub(crate) struct LoggingGuard {
+    worker: Option<WorkerGuard>,
+    drained: Receiver<()>,
+}
+
+impl Drop for LoggingGuard {
+    fn drop(&mut self) {
+        drop(self.worker.take());
+        // The worker guard stops waiting after one second and does not say so. Lines still queued then would come
+        // after the fatal error, or be lost when the process exits.
+        let _ = self.drained.recv_timeout(DRAIN_LIMIT);
+    }
+}
+
+/// The log thread's writer. The thread drops it only after it has handled every line queued before it was told to
+/// stop, and dropping it is what the guard waits for.
+struct Drained<W> {
+    writer: W,
+    _drained: Sender<()>,
+}
+
+impl<W: Write> Write for Drained<W> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.writer.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.writer.flush()
+    }
+}
+
 /// Drops excess events when the queue is full instead of blocking callers.
 /// The caller must retain the guard until all log producers have stopped.
 pub(crate) fn init(
     level: LogLevel,
-) -> Result<(WorkerGuard, ErrorCounter), Box<dyn Error + Send + Sync>> {
+) -> Result<(LoggingGuard, ErrorCounter), Box<dyn Error + Send + Sync>> {
     let filter = match level {
         LogLevel::Off => LevelFilter::OFF,
         LogLevel::Error => LevelFilter::ERROR,
@@ -27,10 +66,7 @@ pub(crate) fn init(
     let ansi = std::io::stderr().is_terminal()
         && env::var_os("NO_COLOR").is_none_or(|value| value.is_empty())
         && env::var_os("TERM").is_none_or(|value| value != "dumb");
-    let (writer, guard) = NonBlockingBuilder::default()
-        .buffered_lines_limit(1024)
-        .lossy(true)
-        .finish(std::io::stderr());
+    let (writer, guard) = non_blocking(std::io::stderr());
     let dropped_logs = writer.error_counter();
     tracing_subscriber::fmt()
         .with_timer(UtcTime::new(format_description!(
@@ -42,3 +78,24 @@ pub(crate) fn init(
         .try_init()?;
     Ok((guard, dropped_logs))
 }
+
+fn non_blocking<W: Write + Send + 'static>(writer: W) -> (NonBlocking, LoggingGuard) {
+    let (sender, drained) = mpsc::channel();
+    let (writer, worker) = NonBlockingBuilder::default()
+        .buffered_lines_limit(1024)
+        .lossy(true)
+        .finish(Drained {
+            writer,
+            _drained: sender,
+        });
+    (
+        writer,
+        LoggingGuard {
+            worker: Some(worker),
+            drained,
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests;

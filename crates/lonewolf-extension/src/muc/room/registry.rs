@@ -14,6 +14,7 @@ use parking_lot::{Mutex as PlMutex, MutexGuard as PlMutexGuard};
 
 use super::actor::{self, Actor};
 use super::budget::{Charge, QueueBudgets, QueueBytes};
+use super::forgotten::Condemned;
 use super::visitors::{MAX_VISITS_PER_ACCOUNT, VISITS_PER_DOMAIN_DIVISOR, Visitors};
 use super::{
     Command, CommandKind, DormantRoom, Listing, PendingIq, PendingIqs, RELIABLE_HEADROOM,
@@ -29,6 +30,7 @@ pub(in crate::muc) struct Mailbox<A: ChunkAllocator> {
     pub(super) sender: Sender<Command<A>>,
     bytes: Arc<QueueBytes>,
     pending: Arc<PlMutex<PendingIqs>>,
+    condemned: Arc<Condemned>,
 }
 
 /// A persistent room without visits and without an actor, which keeps its room slot.
@@ -99,6 +101,14 @@ impl<A: ChunkAllocator> Shared<A> {
 /// Finds or creates the actor of each room on one conference domain.
 pub(in crate::muc) struct Registry<A: ChunkAllocator> {
     shared: Arc<Shared<A>>,
+}
+
+impl<A: ChunkAllocator> Clone for Registry<A> {
+    fn clone(&self) -> Self {
+        Self {
+            shared: Arc::clone(&self.shared),
+        }
+    }
 }
 
 impl<A: ChunkAllocator> Registry<A> {
@@ -215,6 +225,48 @@ impl<A: ChunkAllocator> Registry<A> {
         }
     }
 
+    /// Ends every room that `owner`, the bare JID of a deleted local account, owns on this domain, without waiting.
+    /// Removes a dormant room at once. Marks a running room so that its actor destroys it before its next command,
+    /// and queues a command unless the mailbox is full, because a full mailbox already holds a next command.
+    pub(in crate::muc) fn forget(&self, owner: &str) {
+        for room in self.shared.rooms.held_by(owner) {
+            let mut shard = self.shared.shard(&room);
+            match shard.get(&*room) {
+                Some(Entry::Running(mailbox)) if !mailbox.sender.is_closed() => {
+                    mailbox.condemned.push(owner);
+                    let command = Command {
+                        request: None,
+                        kind: CommandKind::OwnerGone,
+                        charge: None,
+                    };
+                    let charge = Charge::forced(
+                        command.queued_bytes(),
+                        &mailbox.bytes,
+                        &self.shared.service_bytes,
+                    );
+                    let command = Command {
+                        charge: Some(charge),
+                        ..command
+                    };
+                    mailbox.sender.try_send(command).ok();
+                }
+                Some(Entry::Dormant(dormant)) if dormant.room.owner() == owner => {
+                    if dormant.room.listed_name().is_some() {
+                        self.shared.listing.remove(&room);
+                    }
+                    shard.remove(&*room);
+                    tracing::info!(
+                        service_domain = &*self.shared.domain,
+                        room = &*room,
+                        outcome = "destroyed",
+                        "room of a deleted account ended"
+                    );
+                }
+                Some(Entry::Running(_) | Entry::Dormant(_)) | None => {}
+            }
+        }
+    }
+
     /// Removes the forwarded request of `room` that `from` answers to `nick` with `id`.
     /// Never holds the shard lock and the table lock together.
     pub(in crate::muc) fn claim(
@@ -242,7 +294,7 @@ impl<A: ChunkAllocator> Registry<A> {
         if let Some(name) = dormant.listed_name() {
             self.shared.listing.set(room, name);
         }
-        let slot = Rooms::hold(&self.shared.rooms, dormant.owner().into());
+        let slot = Rooms::hold(&self.shared.rooms, dormant.owner().into(), room.into());
         shard.insert(
             room.into(),
             Entry::Dormant(Box::new(Dormant {
@@ -278,7 +330,7 @@ impl<A: ChunkAllocator> Registry<A> {
         };
         let max_rooms = self.shared.limits.max_rooms.get();
         let quota = (max_rooms / ROOMS_PER_CREATOR_DIVISOR).max(1);
-        let Some(slot) = Rooms::acquire(&self.shared.rooms, creator, max_rooms, quota) else {
+        let Some(slot) = Rooms::acquire(&self.shared.rooms, creator, room, max_rooms, quota) else {
             return Err(refused(Refusal::Exhausted, command));
         };
         let pending = Arc::<PlMutex<PendingIqs>>::default();
@@ -376,6 +428,7 @@ impl<A: ChunkAllocator> Registry<A> {
             charge,
         } = start;
         let (sender, mailbox) = async_channel::bounded(ROOM_MAILBOX + RELIABLE_HEADROOM);
+        let condemned = Arc::<Condemned>::default();
         let actor = Actor {
             domain: Arc::clone(&self.shared.domain),
             room_jid: format!("{room}@{}", self.shared.domain).into(),
@@ -390,6 +443,7 @@ impl<A: ChunkAllocator> Registry<A> {
                 room: room.into(),
                 slot,
             },
+            condemned: Arc::clone(&condemned),
             buffer: Vec::new(),
             lost: Vec::new(),
             gone: HashSet::new(),
@@ -423,6 +477,7 @@ impl<A: ChunkAllocator> Registry<A> {
                         sender,
                         bytes,
                         pending,
+                        condemned,
                     }),
                 );
                 Ok(())
@@ -466,13 +521,22 @@ impl<A: ChunkAllocator> Registry<A> {
 
     #[cfg(test)]
     pub(in crate::muc) fn creator_rooms(&self, creator: &str) -> usize {
-        self.shared
-            .rooms
-            .per_creator
-            .lock()
-            .get(creator)
-            .copied()
-            .unwrap_or(0)
+        self.shared.rooms.held_by(creator).len()
+    }
+
+    #[cfg(test)]
+    pub(in crate::muc) fn held_by(&self, creator: &str) -> Vec<Box<str>> {
+        let mut rooms = self.shared.rooms.held_by(creator);
+        rooms.sort();
+        rooms
+    }
+
+    /// Marks the running `room` as a pass does, without looking at the index or queueing a command.
+    #[cfg(test)]
+    pub(in crate::muc) fn condemn(&self, room: &str, owner: &str) {
+        if let Some(Entry::Running(mailbox)) = self.shared.shard(room).get(room) {
+            mailbox.condemned.push(owner);
+        }
     }
 
     #[cfg(test)]
@@ -542,18 +606,23 @@ fn refused<A: ChunkAllocator>(refusal: Refusal, command: Command<A>) -> Refused<
     }
 }
 
-/// Rooms in use, in total and per creator.
+/// Rooms in use, in total and per creator, with the IDs of the rooms each creator holds.
 #[derive(Default)]
 struct Rooms {
     held: AtomicUsize,
-    per_creator: PlMutex<HashMap<Box<str>, usize>>,
+    per_creator: PlMutex<HashMap<Box<str>, HashSet<Box<str>>>>,
 }
 
 impl Rooms {
-    fn acquire(rooms: &Arc<Self>, creator: Box<str>, max: usize, quota: usize) -> Option<Slot> {
+    fn acquire(
+        rooms: &Arc<Self>,
+        creator: Box<str>,
+        room: &str,
+        max: usize,
+        quota: usize,
+    ) -> Option<Slot> {
         let mut creators = rooms.per_creator.lock();
-        let held = creators.get(&creator).copied().unwrap_or(0);
-        if held >= quota {
+        if creators.get(&creator).map_or(0, HashSet::len) >= quota {
             return None;
         }
         rooms
@@ -562,50 +631,105 @@ impl Rooms {
                 (held < max).then_some(held + 1)
             })
             .ok()?;
-        creators.insert(creator.clone(), held + 1);
-        Some(Slot(Some((Arc::clone(rooms), creator))))
+        let room: Box<str> = room.into();
+        creators
+            .entry(creator.clone())
+            .or_default()
+            .insert(room.clone());
+        Some(Slot(Some(Held {
+            rooms: Arc::clone(rooms),
+            creator,
+            room,
+        })))
     }
 
     /// Counts a room against the service and `creator` without checking either limit.
-    fn hold(rooms: &Arc<Self>, creator: Box<str>) -> Slot {
+    fn hold(rooms: &Arc<Self>, creator: Box<str>, room: Box<str>) -> Slot {
         let mut creators = rooms.per_creator.lock();
         rooms.held.fetch_add(1, Ordering::Relaxed);
-        *creators.entry(creator.clone()).or_default() += 1;
-        Slot(Some((Arc::clone(rooms), creator)))
+        creators
+            .entry(creator.clone())
+            .or_default()
+            .insert(room.clone());
+        Slot(Some(Held {
+            rooms: Arc::clone(rooms),
+            creator,
+            room,
+        }))
+    }
+
+    /// The IDs of the rooms counted under `creator`. One of them may by now hold another owner's room.
+    fn held_by(&self, creator: &str) -> Vec<Box<str>> {
+        self.per_creator
+            .lock()
+            .get(creator)
+            .map(|rooms| rooms.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+}
+
+fn unindex(creators: &mut HashMap<Box<str>, HashSet<Box<str>>>, creator: &str, room: &str) {
+    if let Some(rooms) = creators.get_mut(creator) {
+        rooms.remove(room);
+        if rooms.is_empty() {
+            creators.remove(creator);
+        }
     }
 }
 
 /// Keys a creating join by the sender's bare JID for a local host, and by its domain otherwise,
 /// so one remote server cannot hold a service's rooms through throwaway accounts.
 fn creator_key<A: ChunkAllocator>(real: &str, outbound: &dyn ServiceOutbound<A>) -> Box<str> {
-    let domain = domain_of(real);
-    if outbound.is_local_host(domain) {
-        bare_jid(real).into()
+    creator_key_of(real, !outbound.is_local_host(domain_of(real))).into()
+}
+
+pub(super) fn creator_key_of(real: &str, remote: bool) -> &str {
+    if remote {
+        domain_of(real)
     } else {
-        domain.into()
+        bare_jid(real)
     }
 }
 
+struct Held {
+    rooms: Arc<Rooms>,
+    creator: Box<str>,
+    room: Box<str>,
+}
+
 /// One room counted against the service and its creator, released at most once.
-struct Slot(Option<(Arc<Rooms>, Box<str>)>);
+struct Slot(Option<Held>);
 
 impl Slot {
     fn take(&mut self) -> Self {
         Self(self.0.take())
     }
 
-    fn release(&mut self) {
-        let Some((rooms, creator)) = self.0.take() else {
+    /// Counts the room under `creator` from now on. Checks no quota, because the room already exists.
+    fn rekey(&mut self, creator: &str) {
+        let Some(held) = &mut self.0 else {
             return;
         };
-        let mut creators = rooms.per_creator.lock();
-        rooms.held.fetch_sub(1, Ordering::Relaxed);
-        if let Some(held) = creators.get_mut(&creator) {
-            *held -= 1;
-            if *held == 0 {
-                creators.remove(&creator);
-            }
+        if *held.creator == *creator {
+            return;
         }
+        let mut creators = held.rooms.per_creator.lock();
+        unindex(&mut creators, &held.creator, &held.room);
+        creators
+            .entry(creator.into())
+            .or_default()
+            .insert(held.room.clone());
+        drop(creators);
+        held.creator = creator.into();
+    }
+
+    fn release(&mut self) {
+        let Some(held) = self.0.take() else {
+            return;
+        };
+        let mut creators = held.rooms.per_creator.lock();
+        held.rooms.held.fetch_sub(1, Ordering::Relaxed);
+        unindex(&mut creators, &held.creator, &held.room);
     }
 }
 
@@ -623,6 +747,11 @@ pub(in crate::muc) struct Retirement<A: ChunkAllocator> {
 }
 
 impl<A: ChunkAllocator> Retirement<A> {
+    /// Moves the room's slot to the creator of a room that a join recreated in this actor.
+    pub(in crate::muc) fn rekey(&mut self, creator: &str) {
+        self.slot.rekey(creator);
+    }
+
     /// Under the shard lock that senders use, and only while the mailbox is empty, replaces the entry of a persistent
     /// room with a dormant one that keeps the room slot, and otherwise removes the entry and releases the slot.
     /// Returns whether the actor must end.

@@ -12,10 +12,12 @@ use lonewolf_storage::muc::MucRoomError;
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::race::race;
 
-use super::registry::Retirement;
+use super::forgotten::Condemned;
+use super::registry::{Retirement, creator_key_of};
+use super::store::StoreError;
 use super::{
-    Command, CommandKind, NO_VISIT, Outcome, Output, Render, Reply, Room, RoomStore, RoomWrite,
-    Source,
+    Change, Command, CommandKind, NO_VISIT, Outcome, Output, Render, Reply, Room, RoomStore,
+    RoomWrite, Source,
 };
 use crate::ExtensionFuture;
 use crate::muc::Limits;
@@ -33,6 +35,8 @@ pub(super) struct Actor<A: ChunkAllocator> {
     pub(super) limits: Limits,
     pub(super) render: Arc<dyn Render<A>>,
     pub(super) retirement: Retirement<A>,
+    /// Owners of deleted accounts, whose room this actor destroys before its next command.
+    pub(super) condemned: Arc<Condemned>,
     pub(super) buffer: Vec<Box<dyn Source<A>>>,
     /// Recipients that a send found gone, with the visit number the stanza was built for.
     pub(super) lost: Vec<(Arc<str>, u64)>,
@@ -108,13 +112,14 @@ impl<A: ChunkAllocator> Actor<A> {
     /// Stores the change a command makes before it applies, so that the room confirms only what a restart restores.
     /// A failed write leaves the room unchanged.
     async fn step(&mut self, command: Command<A>) {
+        self.end_if_condemned().await;
         let wall = self.sender.wall_now();
         if let Some(write) = self.room.pending_write(&command, &self.limits, wall)
             && let Err(error) = self.write(write).await
         {
             let error_kind = match &error {
-                MucRoomError::TooLarge => "too_large",
-                MucRoomError::Storage(error) => error.kind().as_str(),
+                StoreError::OwnerForgotten => "owner_forgotten",
+                StoreError::Room(error) => room_error_kind(error),
             };
             tracing::error!(
                 service_domain = &*self.domain,
@@ -130,15 +135,48 @@ impl<A: ChunkAllocator> Actor<A> {
         self.settle().await;
     }
 
-    async fn write(&self, write: RoomWrite) -> Result<(), MucRoomError> {
+    async fn write(&self, write: RoomWrite) -> Result<(), StoreError> {
         let room = self.room.id();
         match write {
-            RoomWrite::Put(record) => self.store.put(room, &record).await,
-            RoomWrite::Delete => self.store.delete(room).await,
+            RoomWrite::Put(record) => {
+                let owner = self.room.owner_jid().unwrap_or_default();
+                self.store.put(room, owner, &record).await
+            }
+            RoomWrite::Delete => Ok(self.store.delete(room).await?),
         }
     }
 
+    /// Destroys the room when a deleted account owns it: occupants get the destroy notice without an alternate venue
+    /// or a reason, nobody gets a reply, and a stored record is deleted first. A failed delete does not keep the room,
+    /// because the account deletion has committed.
+    async fn end_if_condemned(&mut self) {
+        let owners = self.condemned.take();
+        if !self.room.is_owned_by_any(&owners) {
+            return;
+        }
+        if self.room.is_persistent()
+            && let Err(error) = self.store.delete(self.room.id()).await
+        {
+            tracing::error!(
+                service_domain = &*self.domain,
+                room = self.room.id(),
+                outcome = "delete_failed",
+                error_kind = room_error_kind(&error),
+                "room of a deleted account not unstored"
+            );
+        }
+        let output = self.room.end_unanswered();
+        tracing::info!(
+            service_domain = &*self.domain,
+            room = self.room.id(),
+            outcome = "destroyed",
+            "room of a deleted account ended"
+        );
+        self.deliver(output).await;
+    }
+
     async fn expire(&mut self) {
+        self.end_if_condemned().await;
         let output = self.room.expire(self.sender.now());
         if let Some(lapsed) = &output.lapsed {
             tracing::debug!(
@@ -167,6 +205,10 @@ impl<A: ChunkAllocator> Actor<A> {
     }
 
     async fn apply(&mut self, command: Command<A>, wall: SystemTime) {
+        let joiner = match &command.kind {
+            CommandKind::Join { real, remote, .. } => Some((Arc::clone(real), *remote)),
+            _ => None,
+        };
         let Outcome {
             change,
             occupants,
@@ -174,6 +216,13 @@ impl<A: ChunkAllocator> Actor<A> {
         } = self
             .room
             .apply(command, &self.limits, wall, self.sender.now());
+        // The slot of a room recreated in a running actor still names the previous creator, and an account deletion
+        // finds the rooms of its owner by slot.
+        if change == Change::Created
+            && let Some((real, remote)) = joiner
+        {
+            self.retirement.rekey(creator_key_of(&real, remote));
+        }
         tracing::debug!(
             service_domain = &*self.domain,
             room_jid = &*self.room_jid,
@@ -224,5 +273,12 @@ impl<A: ChunkAllocator> Actor<A> {
             }
         }
         self.buffer = buffer;
+    }
+}
+
+fn room_error_kind(error: &MucRoomError) -> &'static str {
+    match error {
+        MucRoomError::TooLarge => "too_large",
+        MucRoomError::Storage(error) => error.kind().as_str(),
     }
 }

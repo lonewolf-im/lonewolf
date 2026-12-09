@@ -163,4 +163,12 @@ impl<'r, A: ChunkAllocator, S: Storage> Slots<'r, A, S> {
     pub fn account(&mut self, handler: Arc<dyn AccountHandler<A, S>>) {
         self.registry.accounts.push((self.extension, handler));
     }
+
+    /// Adds a handler that runs once per extension for the deletion of an account on any host of this server,
+    /// and delivers after that account's sessions are retired. An extension uses this slot or `account`, never both.
+    pub fn every_host_account(&mut self, handler: Arc<dyn AccountHandler<A, S>>) {
+        self.registry
+            .every_host_accounts
+            .push((self.extension, handler));
+    }
 }

@@ -237,6 +237,7 @@ pub(crate) struct RouterHandle<A: ChunkAllocator> {
     remote: Option<crate::s2s::outbound::RemoteRouter<A>>,
     local: LocalRouterHandle<A>,
     extensions: Arc<BTreeMap<String, ExtensionRegistry<A, RedbStorage>>>,
+    every_host_accounts: Arc<[AccountHandlerEntry<A>]>,
     explicit_policy: bool,
     services: Arc<BTreeMap<String, ServiceRoute<A>>>,
     service_presence: Option<Arc<ServicePresenceGates>>,
@@ -246,6 +247,8 @@ pub(crate) struct RouterHandle<A: ChunkAllocator> {
     service_tasks: ServiceTasks,
     service_work: WorkHandle,
 }
+
+type AccountHandlerEntry<A> = RegisteredHandler<&'static str, dyn AccountHandler<A, RedbStorage>>;
 
 pub(crate) struct ServiceRoute<A: ChunkAllocator> {
     pub(crate) domain: Arc<str>,
@@ -353,6 +356,7 @@ impl<A: ChunkAllocator + Clone> Router<A> {
             remote: None,
             local: local.handle(),
             extensions: Arc::default(),
+            every_host_accounts: Arc::new([]),
             explicit_policy: false,
             services: Arc::default(),
             service_presence: None,
@@ -397,6 +401,17 @@ impl<A: ChunkAllocator + Clone> Router<A> {
                 .iter()
                 .any(|(_, policy)| policy.checks_explicit_addresses())
         });
+        let mut every_host_accounts: Vec<AccountHandlerEntry<A>> = Vec::new();
+        // One instance of an extension serves every host that enables it, so its first registration stands for all.
+        for (name, handler) in extensions
+            .values()
+            .flat_map(ExtensionRegistry::every_host_account_handlers)
+        {
+            if every_host_accounts.iter().all(|(listed, _)| listed != name) {
+                every_host_accounts.push((name, Arc::clone(handler)));
+            }
+        }
+        self.handle.every_host_accounts = every_host_accounts.into();
         self.handle.extensions = Arc::new(extensions);
         self
     }
@@ -436,6 +451,7 @@ impl<A: ChunkAllocator + Clone> Clone for RouterHandle<A> {
             remote: self.remote.clone(),
             local: self.local.clone(),
             extensions: Arc::clone(&self.extensions),
+            every_host_accounts: Arc::clone(&self.every_host_accounts),
             explicit_policy: self.explicit_policy,
             services: Arc::clone(&self.services),
             service_presence: self.service_presence.clone(),
@@ -728,6 +744,11 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         self.extensions
             .get(domain)
             .map_or(&[], ExtensionRegistry::account_handlers)
+    }
+
+    /// Each extension's handler for the deletion of an account on any host, once per extension.
+    pub(crate) fn every_host_account_handlers(&self) -> &[AccountHandlerEntry<A>] {
+        &self.every_host_accounts
     }
 
     pub(crate) async fn retire_account(&self, account: &AccountKey) -> Result<(), RouterError> {

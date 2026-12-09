@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod account;
 mod address;
 mod disco;
 mod form;
@@ -38,9 +39,9 @@ use options::MucOptions;
 use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza, relayed_answer};
 use retained::RetainError;
 use room::{
-    Command, CommandKind, Forward, ForwardId, HistoryCopy, InfoTarget, MAX_REQUEST_ID_BYTES,
-    QueueBudgets, Refusal, Refused, Registry, Render, Request, RequestKind, RoomRecord, RoomStore,
-    StoredRooms, domain_of,
+    Command, CommandKind, Forgotten, Forward, ForwardId, HistoryCopy, InfoTarget,
+    MAX_REQUEST_ID_BYTES, QueueBudgets, Refusal, Refused, Registry, Render, Request, RequestKind,
+    RoomRecord, RoomStore, StoredRooms, domain_of,
 };
 
 pub const NAME: &str = "muc";
@@ -48,8 +49,8 @@ pub const NAMESPACE: &str = "http://jabber.org/protocol/muc";
 const USER_NAMESPACE: &str = "http://jabber.org/protocol/muc#user";
 const MAX_LANG_BYTES: usize = 64;
 const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
-/// The stored rooms that one startup read returns.
-const RESTORE_PAGE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+/// The stored rooms that one read of a conference domain returns.
+const STORED_PAGE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 /// The nickname that an occupant's presence names with status 303. An unavailable presence that carries it ends
 /// no visit: the occupant stays in the room under that nickname.
@@ -126,6 +127,7 @@ impl Service {
 pub struct Muc<A: ChunkAllocator> {
     services: Box<[Service]>,
     registries: Box<[Registry<A>]>,
+    forgotten: Arc<Forgotten>,
 }
 
 impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for MucFactory {
@@ -198,6 +200,7 @@ impl<A: ChunkAllocator> Muc<A> {
         Ok(Self {
             services: services.into(),
             registries,
+            forgotten: Arc::default(),
         })
     }
 
@@ -232,6 +235,7 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Muc<A> {
                 reason: format!("host {host:?} was not built"),
             })?;
         let domain = service.domain.clone();
+        slots.every_host_account(Arc::clone(&self) as _);
         slots.service(&domain, self)
     }
 }
@@ -285,6 +289,7 @@ impl From<CopyRefusal> for RoomRefusal {
 struct Call<'a, A: ChunkAllocator, S: Storage> {
     service: &'a Service,
     registry: &'a Registry<A>,
+    forgotten: &'a Arc<Forgotten>,
     context: &'a ServiceContext<'a, A, S>,
 }
 
@@ -755,7 +760,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         };
         let storage = self.context.storage;
         let store = |domain: &Arc<str>| -> Arc<dyn RoomStore> {
-            Arc::new(StoredRooms::new(storage.clone(), Arc::clone(domain)))
+            Arc::new(StoredRooms::new(
+                storage.clone(),
+                Arc::clone(domain),
+                Arc::clone(self.forgotten),
+            ))
         };
         match self
             .registry
@@ -856,13 +865,13 @@ impl<A: ChunkAllocator> Muc<A> {
         let mut after: Option<Box<str>> = None;
         loop {
             let page = read
-                .muc_rooms_after(domain, after.as_deref(), RESTORE_PAGE)
+                .muc_rooms_after(domain, after.as_deref(), STORED_PAGE)
                 .await
                 .map_err(|error| match error {
                     MucRoomError::Storage(error) => error,
                     MucRoomError::TooLarge => StorageError::new(StorageErrorKind::Other),
                 })?;
-            let last = page.len() < RESTORE_PAGE.get();
+            let last = page.len() < STORED_PAGE.get();
             for stored in &page {
                 match RoomRecord::decode(&stored.record) {
                     Ok(record) => {
@@ -916,6 +925,7 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
             Call {
                 service,
                 registry,
+                forgotten: &self.forgotten,
                 context: &context,
             }
             .handle(&stanza)

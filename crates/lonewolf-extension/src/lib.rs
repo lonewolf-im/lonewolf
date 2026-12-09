@@ -264,6 +264,7 @@ pub struct ExtensionRegistry<A: ChunkAllocator, S: Storage> {
     services: Vec<RegisteredHandler<String, dyn ServiceHandler<A, S>>>,
     discovery: Arc<Discovery>,
     accounts: Vec<RegisteredHandler<&'static str, dyn AccountHandler<A, S>>>,
+    every_host_accounts: Vec<RegisteredHandler<&'static str, dyn AccountHandler<A, S>>>,
     message_observers: Vec<RegisteredHandler<&'static str, dyn MessageObserver<A, S>>>,
     session_observers: Vec<RegisteredHandler<&'static str, dyn SessionObserver<A, S>>>,
     presence_decorations: Vec<RegisteredDecoration<A, S>>,
@@ -282,6 +283,7 @@ impl<A: ChunkAllocator, S: Storage> Default for ExtensionRegistry<A, S> {
             services: Vec::new(),
             discovery: Arc::new(Discovery::default()),
             accounts: Vec::new(),
+            every_host_accounts: Vec::new(),
             policies: Vec::new(),
             message_observers: Vec::new(),
             session_observers: Vec::new(),
@@ -324,6 +326,12 @@ impl<A: ChunkAllocator, S: Storage> ExtensionRegistry<A, S> {
 
     pub fn account_handlers(&self) -> &[RegisteredHandler<&'static str, dyn AccountHandler<A, S>>] {
         &self.accounts
+    }
+
+    pub fn every_host_account_handlers(
+        &self,
+    ) -> &[RegisteredHandler<&'static str, dyn AccountHandler<A, S>>] {
+        &self.every_host_accounts
     }
 
     pub fn message_observers(

@@ -69,19 +69,45 @@ impl RoomRecord {
     /// Skips fields with unknown tags, so that a record from a later version still decodes.
     pub(in crate::muc) fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
         let mut fields = Fields::default();
-        let mut rest = bytes;
-        while let Some((&tag, after)) = rest.split_first() {
-            let (length, after) = after.split_first_chunk::<2>().ok_or(RecordError)?;
-            let length = usize::from(u16::from_be_bytes(*length));
-            if after.len() < length {
-                return Err(RecordError);
-            }
-            let (value, after) = after.split_at(length);
+        for field in framed(bytes) {
+            let (tag, value) = field?;
             fields.set(tag, value)?;
-            rest = after;
         }
         fields.record()
     }
+
+    /// The owner's bare JID, read without decoding any other field. None for a record whose framing is cut short or
+    /// that does not hold exactly one valid owner.
+    pub(in crate::muc) fn owner(bytes: &[u8]) -> Option<&str> {
+        let mut owner = None;
+        for field in framed(bytes) {
+            let (tag, value) = field.ok()?;
+            if tag == OWNER {
+                if owner.is_some() {
+                    return None;
+                }
+                owner = Some(
+                    text(value, MAX_JID_LEN)
+                        .ok()
+                        .filter(|owner| !owner.is_empty())?,
+                );
+            }
+        }
+        owner
+    }
+}
+
+/// Yields each tag with its value in record order, and an error for a value that the record cuts short.
+fn framed(bytes: &[u8]) -> impl Iterator<Item = Result<(u8, &[u8]), RecordError>> {
+    let mut rest = Some(bytes);
+    std::iter::from_fn(move || {
+        let (&tag, after) = rest?.split_first()?;
+        let field = after.split_first_chunk::<2>().and_then(|(length, after)| {
+            after.split_at_checked(usize::from(u16::from_be_bytes(*length)))
+        });
+        rest = field.map(|(_, after)| after);
+        Some(field.map(|(value, _)| (tag, value)).ok_or(RecordError))
+    })
 }
 
 /// Encodes the record of a room owned by `owner`, a bare JID, without checking any bound.

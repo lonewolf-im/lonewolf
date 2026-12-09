@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::future::Future;
 use std::io;
@@ -16,6 +17,11 @@ use lonewolf_admin::DeleterError;
 use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
 };
+use lonewolf_extension::account::AccountHandler;
+use lonewolf_extension::delivery::{HandlerError, HostLookup};
+use lonewolf_extension::{
+    Deliver, Effects, Extension, ExtensionFuture, Extensions, RegistrationError, Slots,
+};
 use lonewolf_storage::account::{AccountKey, AccountReads, AccountWrites, NewAccount};
 use lonewolf_storage::blocking::{BlockChange, BlockingReads, BlockingWrites};
 use lonewolf_storage::offline::{OfflineReads, OfflineWrites};
@@ -27,6 +33,7 @@ use lonewolf_storage::vcard::{MAX_VCARD_BYTES, VCardQuota, VCardReads, VCardWrit
 use lonewolf_storage::{RedbStorage, Storage, StorageErrorKind, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
+use parking_lot::Mutex as PlMutex;
 use redb::backends::InMemoryBackend;
 use redb::{
     BackendError, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
@@ -34,10 +41,10 @@ use redb::{
 };
 
 use super::delete;
-use crate::config::Config;
+use crate::config::{Config, HostConfig, HostTlsConfig, HostTlsSource};
 use crate::hosts::Hosts;
 use crate::router::Router;
-use crate::router::local::{LocalRouter, RetireCause};
+use crate::router::local::{LocalRouter, RetireCause, SessionLiveness};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -656,6 +663,190 @@ fn precommit_private_xml_cleanup_failure_rolls_back_every_other_cleanup() -> Tes
             CARD
         );
         assert_eq!(after.offline_count(&alice).await?, 1);
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+/// Records each account it forgets and, when its delivery runs, whether the watched session was still alive.
+struct Forgetter {
+    name: &'static str,
+    every_host: bool,
+    log: Arc<PlMutex<Vec<String>>>,
+    watched: PlMutex<Option<SessionLiveness>>,
+}
+
+impl Forgetter {
+    fn new(name: &'static str, every_host: bool, log: &Arc<PlMutex<Vec<String>>>) -> Arc<Self> {
+        Arc::new(Self {
+            name,
+            every_host,
+            log: Arc::clone(log),
+            watched: PlMutex::new(None),
+        })
+    }
+}
+
+impl Extension<GlobalChunkAllocator, RedbStorage> for Forgetter {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+
+    fn register(
+        self: Arc<Self>,
+        _: &str,
+        slots: &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        if self.every_host {
+            slots.every_host_account(self);
+        } else {
+            slots.account(self);
+        }
+        Ok(())
+    }
+}
+
+impl AccountHandler<GlobalChunkAllocator, RedbStorage> for Forgetter {
+    fn forget_account<'a>(
+        &'a self,
+        _: &'a mut <RedbStorage as Storage>::Write,
+        account: &'a AccountKey,
+        _: Arc<<RedbStorage as Storage>::Read>,
+        _: &'a dyn HostLookup,
+    ) -> ExtensionFuture<'a, Result<Deliver<GlobalChunkAllocator>, HandlerError>> {
+        self.log
+            .lock()
+            .push(format!("{} forgets {}", self.name, account.as_str()));
+        let name = self.name;
+        let log = Arc::clone(&self.log);
+        let watched = self.watched.lock().take();
+        Box::pin(async move {
+            let effects = Effects::new(Vec::new(), move |_| {
+                let alive = watched.is_some_and(|session| session.is_alive());
+                log.lock()
+                    .push(format!("{name} delivers, session alive: {alive}"));
+                Box::pin(async { Ok(()) })
+            });
+            Ok(effects.deliver)
+        })
+    }
+}
+
+fn other_host() -> HostConfig {
+    HostConfig {
+        tls: Some(HostTlsConfig {
+            source: HostTlsSource::LetsEncrypt,
+            client_auth: None,
+        }),
+        extensions: Vec::new(),
+        ..HostConfig::default()
+    }
+}
+
+#[test]
+fn every_host_account_handler_runs_once_for_accounts_of_a_host_without_it() -> TestResult {
+    run_test(async {
+        let storage = storage(InMemoryBackend::new())?;
+        let mut config = Config::default();
+        for host in config.hosts.values_mut() {
+            host.extensions.clear();
+        }
+        config.hosts.insert("other.localhost".into(), other_host());
+        config.hosts.insert("third.localhost".into(), other_host());
+        let log = Arc::default();
+        let mut extensions = Extensions::default();
+        extensions.register(Forgetter::new("every-host", true, &log))?;
+        let mut registries = BTreeMap::new();
+        for (domain, enabled) in [
+            ("localhost", &["every-host"][..]),
+            ("other.localhost", &["every-host"][..]),
+            ("third.localhost", &[][..]),
+        ] {
+            registries.insert(
+                domain.to_owned(),
+                extensions.enable_host(domain, enabled.iter().copied())?,
+            );
+        }
+        let router = Router::new(
+            Hosts::new(&config.hosts, Some("localhost"))?,
+            LocalRouter::new(GlobalChunkAllocator),
+        )
+        .with_extensions(registries);
+        let handle = router.handle();
+        assert_eq!(handle.every_host_account_handlers().len(), 1);
+        let accounts = [
+            key("alice@localhost")?,
+            key("bob@other.localhost")?,
+            key("carol@third.localhost")?,
+        ];
+        for account in &accounts {
+            seed(&storage, account, CARD).await?;
+            assert!(delete(account, &storage, &handle, &GlobalChunkAllocator).await?);
+        }
+
+        assert_eq!(
+            *log.lock(),
+            [
+                "every-host forgets alice@localhost",
+                "every-host delivers, session alive: false",
+                "every-host forgets bob@other.localhost",
+                "every-host delivers, session alive: false",
+                "every-host forgets carol@third.localhost",
+                "every-host delivers, session alive: false",
+            ]
+        );
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn every_host_account_delivery_runs_after_sessions_are_retired() -> TestResult {
+    run_test(async {
+        let storage = storage(InMemoryBackend::new())?;
+        let log = Arc::default();
+        let host_only = Forgetter::new("host-only", false, &log);
+        let every_host = Forgetter::new("every-host", true, &log);
+        let mut extensions = Extensions::default();
+        extensions.register(every_host.clone())?;
+        extensions.register(host_only.clone())?;
+        let mut config = Config::default();
+        for host in config.hosts.values_mut() {
+            host.extensions.clear();
+        }
+        let router = Router::new(
+            Hosts::new(&config.hosts, config.xmpp.default_host.as_deref())?,
+            LocalRouter::new(GlobalChunkAllocator),
+        )
+        .with_extensions(BTreeMap::from([(
+            "localhost".to_owned(),
+            extensions.enable_host("localhost", ["every-host", "host-only"])?,
+        )]));
+        let handle = router.handle();
+        let alice = key("alice@localhost")?;
+        seed(&storage, &alice, CARD).await?;
+        let session = handle
+            .register(&alice, Some("desk"), NonZeroUsize::MIN)
+            .await?;
+        *host_only.watched.lock() = Some(session.liveness());
+        *every_host.watched.lock() = Some(session.liveness());
+
+        assert!(delete(&alice, &storage, &handle, &GlobalChunkAllocator).await?);
+
+        assert_eq!(
+            *log.lock(),
+            [
+                "host-only forgets alice@localhost",
+                "every-host forgets alice@localhost",
+                "host-only delivers, session alive: true",
+                "every-host delivers, session alive: false",
+            ]
+        );
+        assert_eq!(
+            session.wait_retired().await?.cause,
+            RetireCause::AccountDeleted
+        );
+        drop(session);
         router.shutdown().await?;
         Ok(())
     })

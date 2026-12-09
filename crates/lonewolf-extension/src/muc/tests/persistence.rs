@@ -17,7 +17,7 @@ fn field(var: &str, value: &str) -> El {
         .child(el("value", DATA).text(value))
 }
 
-fn submit(h: &Harness, from: &str, room: &str, fields: &[(&str, &str)]) -> String {
+pub(super) fn submit(h: &Harness, from: &str, room: &str, fields: &[(&str, &str)]) -> String {
     let form = fields.iter().fold(
         el("x", DATA)
             .attr("type", "submit")
@@ -41,7 +41,7 @@ fn submit(h: &Harness, from: &str, room: &str, fields: &[(&str, &str)]) -> Strin
     answers.remove(0)
 }
 
-fn create(h: &Harness, real: &str, room: &str) -> bool {
+pub(super) fn create(h: &Harness, real: &str, room: &str) -> bool {
     h.send(join(real, &format!("{room}@{SERVICE}/owner")))
         .unwrap();
     h.delivered()
@@ -49,7 +49,7 @@ fn create(h: &Harness, real: &str, room: &str) -> bool {
         .any(|out| out.to == real && out.xml.contains("<status code=\"201\"/>"))
 }
 
-fn persistent_room(h: &Harness, real: &str, room: &str) {
+pub(super) fn persistent_room(h: &Harness, real: &str, room: &str) {
     assert!(create(h, real, room));
     let answer = submit(h, real, room, &[("muc#roomconfig_persistentroom", "1")]);
     assert!(answer.contains("type=\"result\""), "{answer}");
@@ -71,7 +71,7 @@ fn destroy(h: &Harness, real: &str, room: &str) {
     );
 }
 
-fn listed(h: &Harness) -> String {
+pub(super) fn listed(h: &Harness) -> String {
     h.send(stanza(
         StanzaType::Iq(IqType::Get),
         BOB,

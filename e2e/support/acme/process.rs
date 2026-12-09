@@ -42,6 +42,7 @@ pub struct AcmeServer {
 }
 
 pub struct SetupFailure {
+    pub status: ExitStatus,
     pub error: String,
     pub ca_unchanged: bool,
     pub state_unchanged: bool,
@@ -317,6 +318,7 @@ ca_certificates_path = {:?}
                 ca_unchanged && state_unchanged,
             );
             self.setup_failures.push(SetupFailure {
+                status,
                 error,
                 ca_unchanged,
                 state_unchanged,

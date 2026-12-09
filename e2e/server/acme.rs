@@ -1236,7 +1236,9 @@ fn automatic_setup_does_not_retry_port_zero_or_corrupt_locked_insecure_cache() -
         for failed in retried {
             assert_eq!(failed.error, BIND_FAILURE, "{mode}");
         }
-        assert_eq!(terminal.error, expected_error, "{mode}");
+        let logs = server.logs()?;
+        assert_eq!(terminal.status.code(), Some(1), "{mode}: {logs}");
+        assert_eq!(terminal.error, expected_error, "{mode}: {logs}");
         drop(held);
     }
     assert_eq!(ca.counts().at(AcmeStage::NewOrder), 0);

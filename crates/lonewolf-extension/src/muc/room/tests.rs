@@ -1803,7 +1803,7 @@ fn reused_room_id_with_another_owner_is_not_destroyed() {
 }
 
 #[test]
-fn recreated_room_stays_charged_to_its_first_creator() {
+fn recreating_join_moves_the_room_to_its_new_creator() {
     let world = World::new(16, 8);
     world.send_to("a", join(ALICE, "alice")).unwrap();
     world.step();
@@ -1811,24 +1811,45 @@ fn recreated_room_stays_charged_to_its_first_creator() {
     world.send_to("a", join(BOB, "bob")).unwrap();
     world.step();
     world.outputs();
-    assert_eq!(world.registry.held_by("bob@localhost"), ["a".into()]);
+    assert_eq!(
+        world.outbound.detached.get(),
+        1,
+        "one actor held both rooms"
+    );
     assert!(world.registry.held_by("alice@localhost").is_empty());
-    assert_eq!(world.registry.creator_rooms("alice@localhost"), 1);
-    assert_eq!(world.registry.creator_rooms("bob@localhost"), 0);
+    assert_eq!(world.registry.held_by("bob@localhost"), ["a".into()]);
 
-    let Err(refused) = world.send_to("b", join(ALICE, "alice")) else {
-        panic!("a recreated room freed its first creator's quota");
+    world.send_to("b", join(ALICE, "alice")).unwrap();
+    world.step();
+    let Err(refused) = world.send_to("c", join(BOB, "bob")) else {
+        panic!("the recreated room was not counted against its new creator");
     };
     assert_eq!(refused.refusal, Refusal::Exhausted);
-    world.send_to("c", join(CAROL, "carol")).unwrap();
-    world.step();
     assert_eq!(world.registry.rooms(), 2);
+}
 
-    world.send_to("a", leave(BOB)).unwrap();
+#[test]
+fn recreating_join_beyond_the_joiners_quota_is_refused() {
+    let world = World::new(16, 8);
+    world.send_to("b", join(BOB, "bob")).unwrap();
+    world.send_to("a", join(ALICE, "alice")).unwrap();
     world.step();
-    assert_eq!(world.registry.creator_rooms("alice@localhost"), 0);
-    assert!(world.registry.held_by("bob@localhost").is_empty());
-    assert_eq!(world.registry.rooms(), 1);
+    world.outputs();
+    world.send_to("a", destroy(ALICE, None, None)).unwrap();
+    world.send_to("a", join(BOB, "bob")).unwrap();
+    world.step();
+
+    let outputs = world.outputs();
+    assert_eq!(outputs.len(), 2);
+    assert_eq!(outputs[1].reply, Some(Reply::ResourceConstraint));
+    assert!(outputs[1].event.is_none());
+    assert_eq!(world.registry.entries(), 1, "the absent room ended");
+    assert!(world.registry.held_by("alice@localhost").is_empty());
+    assert_eq!(world.registry.held_by("bob@localhost"), ["b".into()]);
+
+    world.send_to("a", join(CAROL, "carol")).unwrap();
+    world.step();
+    assert_eq!(world.registry.held_by("carol@localhost"), ["a".into()]);
 }
 
 #[test]

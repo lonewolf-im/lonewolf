@@ -173,6 +173,21 @@ fn locked_room_is_listed_and_destroyed_room_is_not() {
 }
 
 #[test]
+fn room_ended_by_deleting_its_owner_is_unlisted_before_its_notices_are_delivered() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    h.outbound.sender.hold(BOB);
+
+    h.delete_account("alice@localhost");
+    h.sends_until_one_to(BOB);
+    assert_eq!(
+        rooms(&h, None, 10),
+        [],
+        "unlisted while bob's destroy notice is pending"
+    );
+}
+
+#[test]
 fn listing_does_not_wake_a_dormant_room() {
     let h = Harness::new(None);
     dormant(&h, ALICE, "a");

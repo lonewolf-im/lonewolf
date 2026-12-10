@@ -278,7 +278,7 @@ impl<A: ChunkAllocator> Registry<A> {
         after: Option<&str>,
         limit: NonZeroUsize,
     ) -> Vec<(Box<str>, RoomFacts)> {
-        let mut page = BinaryHeap::with_capacity(limit.get() + 1);
+        let mut page = BinaryHeap::new();
         for shard in &self.shared.shards {
             let shard = shard.lock();
             for (room, entry) in shard.iter() {

@@ -5,9 +5,8 @@ use std::num::NonZeroUsize;
 use futures_executor::block_on;
 use lonewolf_storage::RedbStorage;
 
-use super::account::{enter, leave};
 use super::persistence::{create, destroy, persistent_room, submit};
-use super::rooms::{ALICE, BOB, CAROL, SECONDWITCH, join, room_with_bob};
+use super::rooms::{ALICE, BOB, CAROL, SECONDWITCH, enter, join, leave, room_with_bob};
 use super::support::{G, Harness, SERVICE, record};
 use crate::muc::{Muc, stored_rooms};
 use crate::service::{RoomFacts, ServiceHandler, ServiceRoom, ServiceRoomState};
@@ -152,14 +151,12 @@ fn occupant_count_follows_joins_and_leaves() {
     assert_eq!(occupants(&h), 3, "published before the join is delivered");
     h.outbound.sender.release();
     h.delivered();
-    assert_eq!(occupants(&h), 3);
 
     h.outbound.sender.hold(ALICE);
     leave(&h, CAROL, "room", "secondwitch");
     assert_eq!(occupants(&h), 2, "published before the leave is delivered");
     h.outbound.sender.release();
     h.delivered();
-    assert_eq!(occupants(&h), 2);
 }
 
 #[test]

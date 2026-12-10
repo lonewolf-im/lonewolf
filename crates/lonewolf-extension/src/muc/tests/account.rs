@@ -3,37 +3,16 @@
 use futures_executor::block_on;
 use lonewolf_storage::WriteTransaction;
 use lonewolf_storage::muc::MucRoomWrites;
-use lonewolf_xmpp::stanza::{MessageType, PresenceType, StanzaType};
+use lonewolf_xmpp::stanza::{MessageType, StanzaType};
 
 use super::persistence::{create, listed, persistent_room, submit};
-use super::rooms::{ALICE, BOB, CAROL, CLIENT, error_of, join, presence};
+use super::rooms::{ALICE, BOB, CAROL, CLIENT, enter, error_of, leave, occupant};
 use super::support::{Harness, Out, SERVICE, el, record, stanza};
 
 const OTHER_SERVICE: &str = "conference.other.localhost";
 const UNCONFIGURED: &str = "conference.gone.localhost";
 const OWNER: &str = "alice@localhost";
 const REMOTE_ALICE: &str = "alice@remote.example/laptop";
-
-fn occupant(room: &str, nick: &str) -> String {
-    format!("{room}@{SERVICE}/{nick}")
-}
-
-pub(super) fn leave(h: &Harness, real: &str, room: &str, nick: &str) {
-    h.send(presence(
-        real,
-        &occupant(room, nick),
-        "leave",
-        PresenceType::Unavailable,
-        &[],
-    ))
-    .unwrap();
-    h.delivered();
-}
-
-pub(super) fn enter(h: &Harness, real: &str, room: &str, nick: &str) -> Vec<Out> {
-    h.send(join(real, &occupant(room, nick))).unwrap();
-    h.delivered()
-}
 
 fn change_subject(h: &Harness, real: &str, room: &str) {
     h.send(stanza(

@@ -272,7 +272,7 @@ impl<A: ChunkAllocator> Registry<A> {
     }
 
     /// The rooms whose IDs sort after `after` in byte order, sorted, at most `limit`, without waking or waiting for any
-    /// actor. Holds one shard lock at a time, and copies only the rooms that make the page.
+    /// actor. Holds one shard lock at a time.
     pub(in crate::muc) fn census(
         &self,
         after: Option<&str>,

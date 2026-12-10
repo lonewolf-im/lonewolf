@@ -14,30 +14,16 @@ impl Facts {
     pub(in crate::muc) fn publish(&self, room: &Room) {
         let owner = room.owner_jid().filter(|_| !room.is_absent());
         let mut published = self.0.lock();
-        let Some(owner) = owner else {
-            *published = None;
-            return;
-        };
-        let (persistent, public, occupants) =
-            (room.is_persistent(), room.is_public(), room.occupants());
-        match &mut *published {
-            Some(facts) => {
-                if *facts.owner != *owner {
-                    facts.owner = owner.into();
-                }
-                facts.persistent = persistent;
-                facts.public = public;
-                facts.occupants = occupants;
-            }
-            None => {
-                *published = Some(RoomFacts {
-                    owner: owner.into(),
-                    persistent,
-                    public,
-                    occupants,
-                });
-            }
-        }
+        let previous = published.take();
+        *published = owner.map(|owner| RoomFacts {
+            owner: match previous {
+                Some(facts) if *facts.owner == *owner => facts.owner,
+                _ => owner.into(),
+            },
+            persistent: room.is_persistent(),
+            public: room.is_public(),
+            occupants: room.occupants(),
+        });
     }
 
     pub(in crate::muc) fn get(&self) -> Option<RoomFacts> {

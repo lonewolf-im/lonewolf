@@ -146,6 +146,24 @@ fn host_items_list_hosted_service_domains() -> TestResult {
 }
 
 #[test]
+fn host_and_account_items_ignore_a_paging_request() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    suite.create_account("alice", PASSWORD)?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    for paging in [
+        "",
+        "<set xmlns='http://jabber.org/protocol/rsm'><max>0</max></set>",
+        "<set xmlns='http://jabber.org/protocol/rsm'><max>x</max><index>1</index></set>",
+    ] {
+        alice.send(&format!("<iq type='get' to='localhost' id='host-items'><query xmlns='{ITEMS_NAMESPACE}'>{paging}</query></iq>"))?;
+        alice.expect_xml("<iq xmlns='jabber:client' type='result' id='host-items' from='localhost' to='alice@localhost/desk'><query xmlns='http://jabber.org/protocol/disco#items'><item jid='conference.localhost'/></query></iq>")?;
+        alice.send(&format!("<iq type='get' to='alice@localhost' id='account-items'><query xmlns='{ITEMS_NAMESPACE}'>{paging}</query></iq>"))?;
+        alice.expect_xml("<iq xmlns='jabber:client' type='result' id='account-items' from='alice@localhost' to='alice@localhost/desk'><query xmlns='http://jabber.org/protocol/disco#items'><item jid='alice@localhost/desk'/></query></iq>")?;
+    }
+    alice.close()
+}
+
+#[test]
 fn host_items_without_services_are_empty() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco'")?;
     suite.create_account("alice", PASSWORD)?;

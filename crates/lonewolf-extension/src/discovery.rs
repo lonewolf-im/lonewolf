@@ -94,12 +94,22 @@ pub fn items_in<A: ChunkAllocator>(
     items: &[Element],
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
+    items_with_set_in(node, items, None, arena)
+}
+
+/// Builds an items result with entries in input order, then `set`.
+pub fn items_with_set_in<A: ChunkAllocator>(
+    node: Option<&str>,
+    items: &[Element],
+    set: Option<Element>,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
     let mut query = Element::builder_in("query", ITEMS_NAMESPACE, arena)?;
     if let Some(node) = node {
         query = query.attribute("node", "", node)?;
     }
-    for item in items {
-        query = query.child(*item)?;
+    for child in items.iter().copied().chain(set) {
+        query = query.child(child)?;
     }
     query.build()
 }
@@ -182,5 +192,80 @@ impl Discovery {
             DiscoScope::Server => &mut self.server,
             DiscoScope::Account => &mut self.account,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use lonewolf_util::arena::{ArenaConfig, GlobalChunkAllocator};
+    use lonewolf_xmpp::stanza::rsm::{Page, Reply};
+
+    use super::*;
+
+    type TestResult = Result<(), Box<dyn Error>>;
+
+    fn xml(
+        element: Element,
+        arena: &Arena<GlobalChunkAllocator>,
+    ) -> Result<String, Box<dyn Error>> {
+        let mut output = String::new();
+        element.resolve(arena)?.write_xml(&mut output)?;
+        Ok(output)
+    }
+
+    #[test]
+    fn items_with_set_in_puts_the_set_after_the_items() -> TestResult {
+        let mut arena = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
+        let items = [
+            item_in("a.example", None, None, &mut arena)?,
+            item_in("b.example", None, None, &mut arena)?,
+        ];
+        let set = Reply {
+            page: Some(Page {
+                first: "a",
+                index: Some(0),
+                last: "b",
+            }),
+            count: Some(2),
+        }
+        .build_in(&mut arena)?;
+        let query = items_with_set_in(None, &items, Some(set), &mut arena)?;
+        assert_eq!(
+            xml(query, &arena)?,
+            "<query xmlns=\"http://jabber.org/protocol/disco#items\"><item jid=\"a.example\"/><item jid=\"b.example\"/><set xmlns=\"http://jabber.org/protocol/rsm\"><first index=\"0\">a</first><last>b</last><count>2</count></set></query>"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_set_adds_its_written_len_to_an_items_result() -> TestResult {
+        for reply in [
+            Reply {
+                page: Some(Page {
+                    first: "a&b<c>d\re",
+                    index: Some(1_000_000_000),
+                    last: "☃🐺",
+                }),
+                count: Some(4_000_000_000),
+            },
+            Reply {
+                page: None,
+                count: None,
+            },
+        ] {
+            let mut arena = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
+            let item = item_in("conference.localhost", None, None, &mut arena)?;
+            let set = reply.build_in(&mut arena)?;
+            let bare = items_in(None, &[item], &mut arena)?;
+            let paged = items_with_set_in(None, &[item], Some(set), &mut arena)?;
+            assert_eq!(
+                xml(paged, &arena)?.len(),
+                xml(bare, &arena)?.len() + reply.written_len(),
+                "{reply:?}"
+            );
+        }
+        Ok(())
     }
 }

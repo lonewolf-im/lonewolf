@@ -17,6 +17,7 @@ pub mod forwarding;
 pub(crate) mod incoming;
 pub(crate) mod namespace;
 mod routed;
+pub mod rsm;
 mod storage;
 pub(crate) mod xml;
 

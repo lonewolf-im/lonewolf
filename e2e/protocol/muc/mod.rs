@@ -5,6 +5,7 @@ mod config;
 mod discovery;
 mod history;
 mod occupants;
+mod paging;
 mod persistence;
 mod private;
 mod s2s;
@@ -26,6 +27,7 @@ const DISCO_INFO: &str = "http://jabber.org/protocol/disco#info";
 const DISCO_ITEMS: &str = "http://jabber.org/protocol/disco#items";
 const MUC: &str = "http://jabber.org/protocol/muc";
 const STABLE_ID: &str = "http://jabber.org/protocol/muc#stable_id";
+const RSM: &str = "http://jabber.org/protocol/rsm";
 const SERVICE: &str = "conference.localhost";
 const ROOM: &str = "room@conference.localhost";
 const ALICE: &str = "alice@localhost/desk";
@@ -430,7 +432,7 @@ fn assert_service_info(
     features.sort_unstable();
     assert_eq!(
         features,
-        [DISCO_INFO, DISCO_ITEMS, MUC, STABLE_ID],
+        [DISCO_INFO, DISCO_ITEMS, MUC, STABLE_ID, RSM],
         "{reply:?}"
     );
     Ok(())

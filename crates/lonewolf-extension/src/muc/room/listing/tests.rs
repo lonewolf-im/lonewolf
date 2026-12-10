@@ -95,3 +95,63 @@ fn set_replaces_the_name_and_remove_forgets_the_room() {
         [("heath".to_owned(), Some("A Lonely Heath".to_owned()))]
     );
 }
+
+#[test]
+fn listed_rooms_count_rank_and_read_backwards_and_from_a_position() {
+    let sorted = sorted();
+    let listing = Listing::default();
+    for room in ROOMS {
+        listing.set(room, (room == "heath").then_some("A Lonely Heath"));
+    }
+    let rooms = |iter: &mut dyn Iterator<Item = (&str, Option<&str>)>| -> Vec<String> {
+        iter.map(|(room, _)| room.to_owned()).collect()
+    };
+    let reversed = |rooms: &[&str]| -> Vec<String> {
+        rooms.iter().rev().map(|room| (*room).to_owned()).collect()
+    };
+    listing.read(|listed| {
+        assert_eq!(listed.len(), ROOMS.len());
+
+        for (index, room) in sorted.iter().enumerate() {
+            assert_eq!(listed.rank(room), index, "rank of {room:?}");
+        }
+        for (cursor, rank) in [("", 0), ("b", 1), ("room-", 4), ("room/", 6), ("zzz", 7)] {
+            assert_eq!(listed.rank(cursor), rank, "rank of unlisted {cursor:?}");
+        }
+
+        assert_eq!(rooms(&mut listed.before(None)), reversed(&sorted));
+        for (index, room) in sorted.iter().enumerate() {
+            assert_eq!(
+                rooms(&mut listed.before(Some(room))),
+                reversed(&sorted[..index]),
+                "before {room:?}"
+            );
+        }
+        for (cursor, rank) in [("", 0), ("b", 1), ("room/", 6), ("zzz", 7)] {
+            assert_eq!(
+                rooms(&mut listed.before(Some(cursor))),
+                reversed(&sorted[..rank]),
+                "before unlisted {cursor:?}"
+            );
+        }
+        assert_eq!(
+            listed.before(Some("i")).next(),
+            Some(("heath", Some("A Lonely Heath")))
+        );
+
+        for position in [0, 3, ROOMS.len() - 1] {
+            assert_eq!(
+                rooms(&mut listed.starting_at(position)),
+                sorted[position..],
+                "from {position}"
+            );
+        }
+        assert_eq!(
+            listed.starting_at(2).next(),
+            Some(("heath", Some("A Lonely Heath")))
+        );
+        for position in [ROOMS.len(), ROOMS.len() + 1, usize::MAX] {
+            assert_eq!(listed.starting_at(position).next(), None, "from {position}");
+        }
+    });
+}

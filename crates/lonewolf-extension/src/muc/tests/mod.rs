@@ -11,6 +11,7 @@ mod iq;
 mod message;
 mod operator;
 mod options;
+mod paging;
 mod persistence;
 mod private;
 mod reply;

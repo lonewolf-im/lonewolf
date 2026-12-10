@@ -1694,6 +1694,42 @@ fn remote_occupants_are_told_when_the_room_is_destroyed() -> TestResult {
 }
 
 #[test]
+fn operator_destroy_tells_a_remote_occupant() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let destroyed = |from: &str, to: &str, jid: Option<&str>| {
+        format!(
+            "<presence xmlns='{CLIENT}' type='unavailable' from='{from}' to='{to}'><x xmlns='{MUC_USER}'>{}<destroy><reason>ops</reason></destroy>{}</x></presence>",
+            item("none", "none", jid),
+            statuses(&[110])
+        )
+    };
+
+    assert_eq!(
+        pair.a.admin_delete(
+            "/v1/rooms/room%40conference.a.test",
+            Some(r#"{"reason":"ops"}"#)
+        )?,
+        (204, None)
+    );
+    alice.expect_xml(&destroyed(
+        "room@conference.a.test/firstwitch",
+        ALICE,
+        Some(ALICE),
+    ))?;
+    bob.expect_xml(&remote(destroyed(
+        "room@conference.a.test/thirdwitch",
+        BOB,
+        None,
+    )))?;
+
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
 fn deleting_the_owner_account_destroys_its_rooms_across_a_restart() -> TestResult {
     let mut pair = start_federated_muc(true)?;
     let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;

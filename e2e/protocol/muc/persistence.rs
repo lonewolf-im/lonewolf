@@ -15,7 +15,7 @@ use super::{
 
 const SUBJECT: &str = "<subject>Fire Burn and Cauldron Bubble!</subject>";
 
-fn persistent_room(alice: &mut Client, fields: &[String]) -> TestResult {
+pub(super) fn persistent_room(alice: &mut Client, fields: &[String]) -> TestResult {
     create(alice, ALICE, FIRSTWITCH)?;
     let mut fields = fields.to_vec();
     fields.push(field(PERSISTENTROOM, &["1"]));

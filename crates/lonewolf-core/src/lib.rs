@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 
 use compio::runtime::Runtime;
 use futures_channel::oneshot;
+use futures_util::FutureExt as _;
 use futures_util::future::{Either, join, select};
 use lonewolf_extension::{Extensions, HostSelection};
 use lonewolf_storage::RedbStorage;
@@ -51,6 +52,7 @@ mod panic;
 mod readiness;
 #[cfg(test)]
 mod retention_fixtures;
+mod room_admin;
 pub(crate) mod router;
 mod s2s;
 mod shutdown;
@@ -360,6 +362,7 @@ fn run_internal(
                     None
                 };
                 let (deleter, deletions) = account_deletion::channel();
+                let (rooms, room_requests) = room_admin::channel();
                 let admin = if config.admin.enabled {
                     Some(
                         lonewolf_admin::Server::bind(
@@ -369,7 +372,7 @@ fn run_internal(
                             s2s_connections.clone().map(|registry| {
                                 registry as Arc<dyn lonewolf_admin::S2sConnections>
                             }),
-                            None,
+                            Some(rooms as Arc<dyn lonewolf_admin::ConferenceRooms>),
                         )
                         .map_err(RunError::Admin)?,
                     )
@@ -436,6 +439,8 @@ fn run_internal(
                 let router_handle = serving_router.handle();
                 let deletion_router = router_handle.clone();
                 let deletion_storage = storage.clone();
+                let room_router = router_handle.clone();
+                let room_storage = storage.clone();
                 serving.c2s = Some(
                     c2s::Listeners::start(
                         &config.c2s,
@@ -501,12 +506,16 @@ fn run_internal(
                     &mut serving,
                     &mut shutdown_deadline,
                     stop_signal.as_mut(),
-                    account_deletion::run(
-                        deletions,
-                        &deletion_storage,
-                        &deletion_router,
-                        &stanza_pool,
-                    ),
+                    join(
+                        account_deletion::run(
+                            deletions,
+                            &deletion_storage,
+                            &deletion_router,
+                            &stanza_pool,
+                        ),
+                        room_admin::run(room_requests, &room_storage, &room_router),
+                    )
+                    .map(|((), ())| ()),
                 ))
                 .await))
             }
@@ -592,7 +601,7 @@ async fn run_services<A: ChunkAllocator + Clone>(
     serving: &mut Serving<A>,
     shutdown_deadline: &mut Option<Instant>,
     stop_signal: impl Future<Output = io::Result<()>>,
-    deletions: impl Future<Output = ()>,
+    admin_tasks: impl Future<Output = ()>,
 ) -> ServiceJoin {
     let BackgroundServices {
         admin,
@@ -619,7 +628,7 @@ async fn run_services<A: ChunkAllocator + Clone>(
     });
     let admin_enabled = admin.is_some();
     let (stop_admin, stopped) = oneshot::channel::<()>();
-    // The admin service can wait for accepted deletions while it drains.
+    // The admin service can wait for accepted deletions and room requests while it drains.
     let mut services = pin!(async move {
         let server = async move {
             match admin {
@@ -633,7 +642,7 @@ async fn run_services<A: ChunkAllocator + Clone>(
                 None => pending().await,
             }
         };
-        let (result, ()) = join(server, deletions).await;
+        let (result, ()) = join(server, admin_tasks).await;
         result
     });
     let acme_enabled = acme.is_some();

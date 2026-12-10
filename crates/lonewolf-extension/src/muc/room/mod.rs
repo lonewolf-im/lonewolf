@@ -3,6 +3,7 @@
 mod actor;
 mod budget;
 mod config;
+mod facts;
 mod forgotten;
 mod history;
 mod listing;
@@ -47,7 +48,7 @@ use budget::COMMAND_BYTES;
 
 use super::Limits;
 use crate::delivery::DeliveryError;
-use crate::service::ServiceSender;
+use crate::service::{RoomFacts, ServiceSender};
 
 pub(super) const ROOM_MAILBOX: usize = 256;
 pub(super) const RELIABLE_HEADROOM: usize = 32;
@@ -154,6 +155,15 @@ impl DormantRoom {
         self.config
             .public
             .then(|| Some(&*self.config.name).filter(|name| !name.is_empty()))
+    }
+
+    pub(in crate::muc) fn facts(&self) -> RoomFacts {
+        RoomFacts {
+            owner: self.owner.clone(),
+            persistent: true,
+            public: self.config.public,
+            occupants: 0,
+        }
     }
 }
 
@@ -864,7 +874,7 @@ impl Room {
                 CommandKind::OwnerGone => ctx.quiet(),
             }
         };
-        outcome.occupants = self.visits.len();
+        outcome.occupants = self.occupants();
         outcome.output.request = request;
         outcome.output.visit = visit;
         outcome
@@ -1409,6 +1419,14 @@ impl Room {
 
     pub(super) fn is_absent(&self) -> bool {
         self.phase == Phase::Absent
+    }
+
+    pub(in crate::muc) fn is_public(&self) -> bool {
+        self.config.public
+    }
+
+    pub(in crate::muc) fn occupants(&self) -> usize {
+        self.visits.len()
     }
 
     /// Destroys the room with no alternate venue, no reason and no reply, as a temporary room without visits.

@@ -6,7 +6,7 @@ use lonewolf_xmpp::stanza::{
 };
 
 use super::support::{
-    El, G, Harness, Out, crowded, describe, el, stanza, stanza_in, stanza_scoped,
+    El, G, Harness, Out, SERVICE, crowded, describe, el, stanza, stanza_in, stanza_scoped,
 };
 use crate::delivery::HandlerError;
 use crate::service::Sent;
@@ -39,6 +39,27 @@ pub(super) fn presence(
 
 pub(super) fn join(from: &str, to: &str) -> RoutedStanza<G> {
     presence(from, to, "join1", PresenceType::Available, &[el("x", MUC)])
+}
+
+pub(super) fn occupant(room: &str, nick: &str) -> String {
+    format!("{room}@{SERVICE}/{nick}")
+}
+
+pub(super) fn leave(h: &Harness, real: &str, room: &str, nick: &str) {
+    h.send(presence(
+        real,
+        &occupant(room, nick),
+        "leave",
+        PresenceType::Unavailable,
+        &[],
+    ))
+    .unwrap();
+    h.delivered();
+}
+
+pub(super) fn enter(h: &Harness, real: &str, room: &str, nick: &str) -> Vec<Out> {
+    h.send(join(real, &occupant(room, nick))).unwrap();
+    h.delivered()
 }
 
 pub(super) fn iq(kind: IqType, from: &str, to: &str, child: El) -> RoutedStanza<G> {

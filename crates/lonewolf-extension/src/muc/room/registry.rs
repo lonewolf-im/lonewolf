@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
+use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
@@ -14,6 +16,7 @@ use parking_lot::{Mutex as PlMutex, MutexGuard as PlMutexGuard};
 
 use super::actor::{self, Actor};
 use super::budget::{Charge, QueueBudgets, QueueBytes};
+use super::facts::Facts;
 use super::forgotten::Condemned;
 use super::visitors::{MAX_VISITS_PER_ACCOUNT, VISITS_PER_DOMAIN_DIVISOR, Visitors};
 use super::{
@@ -21,7 +24,7 @@ use super::{
     ROOM_MAILBOX, Render, Room, RoomRecord, RoomStore, VisitNumbers, bare_jid, domain_of,
 };
 use crate::muc::Limits;
-use crate::service::{ServiceOutbound, ServiceSender};
+use crate::service::{RoomFacts, ServiceOutbound, ServiceSender};
 
 const SHARDS: usize = 16;
 const ROOMS_PER_CREATOR_DIVISOR: usize = 16;
@@ -31,6 +34,7 @@ pub(in crate::muc) struct Mailbox<A: ChunkAllocator> {
     bytes: Arc<QueueBytes>,
     pending: Arc<PlMutex<PendingIqs>>,
     condemned: Arc<Condemned>,
+    facts: Arc<Facts>,
 }
 
 /// A persistent room without visits and without an actor, which keeps its room slot.
@@ -267,6 +271,50 @@ impl<A: ChunkAllocator> Registry<A> {
         }
     }
 
+    /// The rooms whose IDs sort after `after` in byte order, sorted, at most `limit`, without waking or waiting for any
+    /// actor. Holds one shard lock at a time.
+    pub(in crate::muc) fn census(
+        &self,
+        after: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> Vec<(Box<str>, RoomFacts)> {
+        let mut page = BinaryHeap::new();
+        for shard in &self.shared.shards {
+            let shard = shard.lock();
+            for (room, entry) in shard.iter() {
+                if after.is_some_and(|after| **room <= *after) {
+                    continue;
+                }
+                if page.len() == limit.get()
+                    && page
+                        .peek()
+                        .is_some_and(|last: &Censused| *last.room < **room)
+                {
+                    continue;
+                }
+                let facts = match entry {
+                    Entry::Running(mailbox) if !mailbox.sender.is_closed() => mailbox.facts.get(),
+                    Entry::Running(_) => None,
+                    Entry::Dormant(dormant) => Some(dormant.room.facts()),
+                };
+                let Some(facts) = facts else {
+                    continue;
+                };
+                page.push(Censused {
+                    room: room.clone(),
+                    facts,
+                });
+                if page.len() > limit.get() {
+                    page.pop();
+                }
+            }
+        }
+        page.into_sorted_vec()
+            .into_iter()
+            .map(|censused| (censused.room, censused.facts))
+            .collect()
+    }
+
     /// Removes the forwarded request of `room` that `from` answers to `nick` with `id`.
     /// Never holds the shard lock and the table lock together.
     pub(in crate::muc) fn claim(
@@ -429,6 +477,8 @@ impl<A: ChunkAllocator> Registry<A> {
         } = start;
         let (sender, mailbox) = async_channel::bounded(ROOM_MAILBOX + RELIABLE_HEADROOM);
         let condemned = Arc::<Condemned>::default();
+        let facts = Arc::<Facts>::default();
+        facts.publish(&state);
         let actor = Actor {
             domain: Arc::clone(&self.shared.domain),
             room_jid: format!("{room}@{}", self.shared.domain).into(),
@@ -444,6 +494,7 @@ impl<A: ChunkAllocator> Registry<A> {
                 slot,
             },
             condemned: Arc::clone(&condemned),
+            facts: Arc::clone(&facts),
             buffer: Vec::new(),
             lost: Vec::new(),
             gone: HashSet::new(),
@@ -478,6 +529,7 @@ impl<A: ChunkAllocator> Registry<A> {
                         bytes,
                         pending,
                         condemned,
+                        facts,
                     }),
                 );
                 Ok(())
@@ -562,6 +614,32 @@ impl<A: ChunkAllocator> Registry<A> {
     #[cfg(test)]
     pub(in crate::muc) fn is_unlocked(&self, room: &str) -> bool {
         self.shared.slot(room).try_lock().is_some()
+    }
+}
+
+/// A room of a census page, ordered by ID alone.
+struct Censused {
+    room: Box<str>,
+    facts: RoomFacts,
+}
+
+impl PartialEq for Censused {
+    fn eq(&self, other: &Self) -> bool {
+        self.room == other.room
+    }
+}
+
+impl Eq for Censused {}
+
+impl PartialOrd for Censused {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Censused {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.room.cmp(&other.room)
     }
 }
 

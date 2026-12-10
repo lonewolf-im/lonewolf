@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
@@ -14,6 +15,7 @@ use crate::muc::room::{
     Affiliation, Command, Event, InfoTarget, Output, OwnerRequest, Reply, Role, RoomConfig,
     RoomRecord, RoomWrite, Submission,
 };
+use crate::service::RoomFacts;
 
 const ROMEO: &str = "romeo@montague.lit/garden";
 
@@ -132,6 +134,30 @@ fn any_command_wakes_a_dormant_room_and_racing_commands_share_one_actor() {
         assert_eq!(world.outbound.live(), 0);
     }
     assert_eq!(world.registry.rooms(), 1);
+}
+
+#[test]
+fn woken_room_is_listed_before_its_first_command() {
+    let world = World::new(16, 8);
+    dormant_room(&world);
+
+    world.send(join(BOB, "bob")).unwrap();
+    assert!(!world.registry.is_dormant(ROOM));
+    assert_eq!(
+        world.registry.queued(ROOM),
+        Some(1),
+        "the actor has not run"
+    );
+    let facts = RoomFacts {
+        owner: "alice@localhost".into(),
+        persistent: true,
+        public: true,
+        occupants: 0,
+    };
+    assert_eq!(
+        world.registry.census(None, NonZeroUsize::MIN),
+        [(ROOM.into(), facts)]
+    );
 }
 
 #[test]

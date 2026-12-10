@@ -3184,6 +3184,17 @@ fn a_closed_mailbox_releases_a_delivered_command() {
 }
 
 #[test]
+fn census_skips_a_room_whose_actor_died() {
+    let world = World::new(8, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.step();
+    assert_eq!(world.registry.census(None, NonZeroUsize::MIN).len(), 1);
+
+    world.outbound.kill();
+    assert_eq!(world.registry.census(None, NonZeroUsize::MIN), []);
+}
+
+#[test]
 fn a_cancelled_deliver_returns_its_charge() {
     let world = World::new(64, 8);
     fill_mailbox(&world);

@@ -460,7 +460,7 @@ impl ServiceOutbound<G> for TestOutbound {
 pub(crate) struct Harness {
     pub(crate) muc: Muc<G>,
     pub(crate) outbound: TestOutbound,
-    storage: RedbStorage,
+    pub(crate) storage: RedbStorage,
     _directory: TempDir,
 }
 
@@ -527,6 +527,14 @@ impl DeliveryHandle<G> for NoDelivery {
     fn unavailable_presence<'a>(&'a self, _: &'a AccountKey, _: &'a str) -> DeliveryFuture<'a> {
         panic!("the conference service sent presence through core")
     }
+}
+
+/// A record that names `owner` and keeps every setting at its default.
+pub(crate) fn record(owner: &str) -> Vec<u8> {
+    let mut record = vec![1];
+    record.extend_from_slice(&u16::try_from(owner.len()).unwrap().to_be_bytes());
+    record.extend_from_slice(owner.as_bytes());
+    record
 }
 
 fn account(bare: &str) -> AccountKey {

@@ -5,6 +5,7 @@ mod address;
 mod disco;
 mod form;
 mod message;
+mod operator;
 mod options;
 mod owner;
 mod presence;
@@ -15,11 +16,13 @@ mod room;
 #[cfg(test)]
 mod tests;
 
+pub use operator::stored_rooms;
+
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use lonewolf_storage::muc::{MucRoomError, MucRoomReads};
-use lonewolf_storage::{Storage, StorageError, StorageErrorKind};
+use lonewolf_storage::muc::MucRoomReads;
+use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::stanza::{
     IqType, MessageType, NodeRef, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
@@ -28,13 +31,14 @@ use lonewolf_xmpp::stanza::{
 
 use crate::delivery::{Failure, FailureKind, HandlerError};
 use crate::discovery::{Query, QueryKind};
-use crate::service::{ServiceContext, ServiceHandler};
+use crate::service::{ServiceContext, ServiceHandler, ServiceRoom};
 use crate::{
     Extension, ExtensionFactory, ExtensionFuture, HostOptions, OptionsError, RegistrationError,
     Slots,
 };
 use address::{Address, classify};
 use message::{CopyRefusal, groupchat_copy};
+use operator::{operator_rooms, storage_error};
 use options::MucOptions;
 use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza, relayed_answer};
 use retained::RetainError;
@@ -887,10 +891,7 @@ impl<A: ChunkAllocator> Muc<A> {
             let page = read
                 .muc_rooms_after(domain, after.as_deref(), STORED_PAGE)
                 .await
-                .map_err(|error| match error {
-                    MucRoomError::Storage(error) => error,
-                    MucRoomError::TooLarge => StorageError::new(StorageErrorKind::Other),
-                })?;
+                .map_err(storage_error)?;
             let last = page.len() < STORED_PAGE.get();
             for stored in &page {
                 match RoomRecord::decode(&stored.record) {
@@ -951,5 +952,18 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
             .handle(&stanza)
             .await
         })
+    }
+
+    fn rooms<'a>(
+        &'a self,
+        domain: &'a str,
+        storage: &'a S,
+        after: Option<&'a str>,
+        limit: NonZeroUsize,
+    ) -> Option<ExtensionFuture<'a, Result<Vec<ServiceRoom>, StorageError>>> {
+        let (_, registry) = self.service(domain)?;
+        Some(Box::pin(operator_rooms(
+            registry, domain, storage, after, limit,
+        )))
     }
 }

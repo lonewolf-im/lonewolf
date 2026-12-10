@@ -191,3 +191,18 @@ fn exposes(bytes: &[u8], sentinel: &str, public: &[&str]) -> bool {
                 })
         })
 }
+
+#[test]
+fn a_sentinel_is_accepted_only_when_wholly_inside_a_public_value() {
+    let bytes = br#"{"branch":"feat/password-x","log":"<auth"}"#;
+    assert!(exposes(bytes, "password", &[]));
+    assert!(!exposes(bytes, "password", &["feat/password-x"]));
+    assert!(exposes(bytes, "password", &["feat/passw"]));
+    assert!(exposes(bytes, "password", &["word-x"]));
+    assert!(exposes(bytes, "<auth", &["auth"]));
+    assert!(exposes(
+        b"feat/password-x password",
+        "password",
+        &["feat/password-x"]
+    ));
+}

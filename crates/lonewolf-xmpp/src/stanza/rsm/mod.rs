@@ -125,7 +125,7 @@ impl Reply<'_> {
         set.build()
     }
 
-    /// Bytes this element adds to a serialized parent in another namespace.
+    /// Bytes this element adds to a serialized parent that is in another namespace and already has content.
     pub fn written_len(&self) -> usize {
         let page = self.page.map_or(0, |page| {
             let index = page

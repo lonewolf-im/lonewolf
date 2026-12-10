@@ -78,6 +78,14 @@ pub(super) fn password<R: ArenaRead>(
     Ok(password.and_then(RoomSecret::new))
 }
 
+/// Whether the join's `muc` element has a `<password/>`, including one that [`password`] refuses.
+pub(super) fn carries_password<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
+    let Some(muc) = view.child("x", NAMESPACE)? else {
+        return Ok(false);
+    };
+    Ok(muc.child("password", NAMESPACE)?.is_some())
+}
+
 /// None for a time the platform clock cannot hold.
 fn system_time(time: OffsetDateTime) -> Option<SystemTime> {
     let seconds = time.unix_timestamp();
@@ -125,6 +133,10 @@ pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     build: &mut Arena<A>,
     scratch: &mut Arena<A>,
 ) -> Result<Arc<str>, StanzaErrorCondition> {
+    // A presence from another server is rescoped whole into `scratch`, password included.
+    if carries_password(view).map_err(|_| StanzaErrorCondition::InternalServerError)? {
+        scratch.wipe_on_release();
+    }
     let keep = |_: &str, namespace: &str| namespace != NAMESPACE && namespace != USER_NAMESPACE;
     retained::retain(view, keep, CEILING, build, scratch)
         .await

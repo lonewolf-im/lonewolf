@@ -105,6 +105,16 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
     pub fn allocator(&self) -> &A {
         self.arena.allocator()
     }
+
+    /// Asks for the arena to be zeroed when the last stanza that shares it drops.
+    pub fn wipe_on_release(&self) {
+        self.arena.wipe_on_release();
+    }
+
+    /// Whether [`Self::wipe_on_release`] was asked for this stanza or one that shares its arena.
+    pub fn wipes_on_release(&self) -> bool {
+        self.arena.wipes_on_release()
+    }
 }
 
 impl<A: ChunkAllocator> RoutedStanza<A> {
@@ -159,7 +169,8 @@ impl CopyError {
 impl<A: ChunkAllocator + Clone> RoutedStanza<A> {
     /// Copies the stanza with [`StanzaRef::compact_in`] into an arena that reserves at most `max_reserved_bytes`.
     ///
-    /// A caller keeps this stanza when the copy does not fit or cannot be allocated.
+    /// A caller keeps this stanza when the copy does not fit or cannot be allocated. The copy asks for a wipe when
+    /// this stanza does.
     ///
     /// # Errors
     ///
@@ -171,6 +182,9 @@ impl<A: ChunkAllocator + Clone> RoutedStanza<A> {
             NonZeroUsize::new(max_reserved_bytes).ok_or(CopyError::DoesNotFit)?;
         let mut arena = Arena::try_new_in(config, self.arena.allocator().clone())
             .map_err(CopyError::from_arena)?;
+        if self.wipes_on_release() {
+            arena.wipe_on_release();
+        }
         let stanza = self
             .resolve()
             .map_err(|_| CopyError::DoesNotFit)?
@@ -231,6 +245,27 @@ mod tests {
             assert_eq!(result.namespace(), "urn:lonewolf:test:results");
             assert_eq!(result.name(), "result");
             assert_eq!(result.attribute("index", "")?, Some(index));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_copy_asks_for_a_wipe_only_when_its_source_does() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for wipe in [false, true] {
+            let mut arena = Arena::try_new(Default::default())?;
+            let stanza = Stanza::builder_in(
+                StanzaType::Message(MessageType::Normal),
+                StanzaNamespace::Client,
+                &mut arena,
+            )
+            .build()?;
+            let source = RoutedStanza::from_parts(stanza, arena);
+            if wipe {
+                source.wipe_on_release();
+            }
+            let copy = source.copied_within(source.reserved_bytes())?;
+            assert_eq!(copy.wipes_on_release(), wipe);
         }
         Ok(())
     }

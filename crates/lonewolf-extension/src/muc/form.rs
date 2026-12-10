@@ -153,6 +153,7 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         &[],
         arena,
     )?;
+    arena.wipe_on_release();
     let secret = field_in(
         ROOMSECRET,
         Some(FieldType::TextPrivate),

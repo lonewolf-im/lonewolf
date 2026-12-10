@@ -13,7 +13,7 @@ use futures_executor::block_on;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::muc::{MucRoomReads, MucRoomWrites};
 use lonewolf_storage::{RedbStorage, Storage, StorageError, WriteTransaction};
-use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, Stanza, StanzaNamespace, StanzaType};
 use parking_lot::{Condvar, Mutex as PlMutex};
@@ -31,7 +31,7 @@ use crate::{Deliver, ExtensionFuture};
 use crate::{HostOptions, OptionsError};
 
 pub(crate) type G = GlobalChunkAllocator;
-type Task = Pin<Box<dyn Future<Output = ()>>>;
+pub(crate) type Task = Pin<Box<dyn Future<Output = ()>>>;
 
 pub(crate) const SERVICE: &str = "conference.localhost";
 const MAX_POLL_ROUNDS: usize = 100_000;
@@ -46,7 +46,7 @@ pub(crate) struct Out {
     pub(crate) sent: Sent,
 }
 
-pub(crate) fn describe(stanza: &RoutedStanza<G>) -> (String, String, String) {
+pub(crate) fn describe<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> (String, String, String) {
     let view = stanza.resolve().unwrap();
     let mut xml = String::new();
     view.write_xml(&mut xml).unwrap();
@@ -305,7 +305,7 @@ impl El {
         self
     }
 
-    fn build(&self, arena: &mut Arena<G>) -> Element {
+    fn build<A: ChunkAllocator>(&self, arena: &mut Arena<A>) -> Element {
         let children = self
             .children
             .iter()
@@ -373,11 +373,28 @@ pub(crate) fn stanza_scoped(
     lang: Option<&str>,
     children: &[El],
 ) -> RoutedStanza<G> {
-    let mut arena: Arena<G> = Arena::try_new(ArenaConfig {
+    let arena: Arena<G> = Arena::try_new(ArenaConfig {
         max_reserved_bytes: (64 << 20).try_into().unwrap(),
         ..ArenaConfig::default()
     })
     .unwrap();
+    stanza_built_in(arena, stanza_type, namespace, from, to, id, lang, children)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "A test stanza takes every part of a stanza and the arena to build it in."
+)]
+pub(crate) fn stanza_built_in<A: ChunkAllocator>(
+    mut arena: Arena<A>,
+    stanza_type: StanzaType,
+    namespace: StanzaNamespace,
+    from: &str,
+    to: &str,
+    id: Option<&str>,
+    lang: Option<&str>,
+    children: &[El],
+) -> RoutedStanza<A> {
     let from = Jid::parse_in(from, &mut arena).unwrap();
     let to = Jid::parse_in(to, &mut arena).unwrap();
     let children = children

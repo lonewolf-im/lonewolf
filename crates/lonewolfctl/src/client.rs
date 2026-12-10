@@ -130,8 +130,15 @@ struct ApiErrorCode {
 
 impl Reply {
     pub(crate) fn expect_status(self, expected: StatusCode) -> Result<Vec<u8>, CtlError> {
-        if self.status == expected {
-            return Ok(self.body);
+        self.expect_one_of(&[expected]).map(|(_, body)| body)
+    }
+
+    pub(crate) fn expect_one_of(
+        self,
+        expected: &[StatusCode],
+    ) -> Result<(StatusCode, Vec<u8>), CtlError> {
+        if expected.contains(&self.status) {
+            return Ok((self.status, self.body));
         }
         if self.status.is_success() {
             return Err(CtlError::invalid_response());
@@ -205,6 +212,40 @@ mod tests {
             };
             assert_eq!(error.code, "not_found");
             assert_eq!(error.to_string(), "account not found");
+        }
+    }
+
+    #[test]
+    fn expect_one_of_accepts_any_listed_status_and_maps_others() {
+        let expected = [StatusCode::NO_CONTENT, StatusCode::ACCEPTED];
+        for status in expected {
+            let reply = Reply {
+                status,
+                body: b"kept".to_vec(),
+            };
+            let (actual, body) = reply
+                .expect_one_of(&expected)
+                .unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(actual, status);
+            assert_eq!(body, b"kept");
+        }
+        for (status, code, message) in [
+            (
+                StatusCode::OK,
+                "invalid_response",
+                "admin service returned an invalid response",
+            ),
+            (StatusCode::NOT_FOUND, "room_not_found", "room not found"),
+        ] {
+            let reply = Reply {
+                status,
+                body: br#"{"error":{"code":"room_not_found"}}"#.to_vec(),
+            };
+            let Err(error) = reply.expect_one_of(&expected) else {
+                panic!("accepted unlisted status {status}");
+            };
+            assert_eq!(error.code, code, "{status}");
+            assert_eq!(error.to_string(), message, "{status}");
         }
     }
 

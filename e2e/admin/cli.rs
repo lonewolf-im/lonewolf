@@ -11,27 +11,36 @@ use std::num::NonZeroUsize;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
 use compio::runtime::Runtime;
 use futures_channel::oneshot;
 use lonewolf_admin::{
-    RecordDeleter, S2sConnection, S2sConnections, S2sDirection, S2sTlsMode, Server,
+    ConferenceRoom, ConferenceRoomState, ConferenceRooms, RecordDeleter, RoomDestroyed, RoomPage,
+    RoomSummary, RoomsError, RoomsFuture, S2sConnection, S2sConnections, S2sDirection, S2sTlsMode,
+    Server,
 };
-use lonewolf_storage::RedbStorage;
+use lonewolf_storage::{RedbStorage, StorageError, StorageErrorKind};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn with_admin_server(test: impl FnOnce(&Path) -> TestResult) -> TestResult {
-    with_admin_server_and_s2s(None, test)
+    with_admin_server_and_sources(None, None, test)
 }
 
 fn with_admin_server_and_s2s(
     source: Option<Arc<dyn S2sConnections>>,
+    test: impl FnOnce(&Path) -> TestResult,
+) -> TestResult {
+    with_admin_server_and_sources(source, None, test)
+}
+
+fn with_admin_server_and_sources(
+    s2s: Option<Arc<dyn S2sConnections>>,
+    rooms: Option<Arc<dyn ConferenceRooms>>,
     test: impl FnOnce(&Path) -> TestResult,
 ) -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -45,8 +54,8 @@ fn with_admin_server_and_s2s(
                 &socket,
                 storage.clone(),
                 Arc::new(RecordDeleter::new(storage)),
-                source,
-                None,
+                s2s,
+                rooms,
             )?;
             ready.send(()).map_err(io::Error::other)?;
             server
@@ -158,7 +167,10 @@ fn account_commands_use_the_default_socket_and_preserve_json_errors() -> TestRes
 
         let unconfirmed = ctl(directory, &["account", "delete", "alice@example.org"], None)?;
         assert_eq!(unconfirmed.status.code(), Some(1));
-        assert!(String::from_utf8_lossy(&unconfirmed.stderr).contains("--yes"));
+        assert_eq!(
+            unconfirmed.stderr,
+            b"deletion requires a terminal confirmation or --yes\n"
+        );
         assert!(
             ctl(directory, &["account", "get", "alice@example.org"], None)?
                 .status
@@ -245,7 +257,7 @@ fn scripted_server(
             .map(|(target, status, body)| ScriptedExchange {
                 method: "GET",
                 target,
-                request_body: None,
+                request_body: RequestBody::Unchecked,
                 response: http_response(status, &body),
             })
             .collect(),
@@ -255,8 +267,14 @@ fn scripted_server(
 struct ScriptedExchange {
     method: &'static str,
     target: String,
-    request_body: Option<Value>,
+    request_body: RequestBody,
     response: Vec<u8>,
+}
+
+enum RequestBody {
+    Unchecked,
+    Empty,
+    Json(Value),
 }
 
 fn http_response(status: u16, body: &[u8]) -> Vec<u8> {
@@ -330,10 +348,14 @@ fn scripted_exchanges(
                 }
                 request.extend_from_slice(&buffer[..read]);
             }
-            if let Some(expected) = exchange.request_body {
-                let actual: Value =
-                    serde_json::from_slice(&request[header_end..]).map_err(io::Error::other)?;
-                assert_eq!(actual, expected);
+            match exchange.request_body {
+                RequestBody::Unchecked => {}
+                RequestBody::Empty => assert_eq!(content_length, 0),
+                RequestBody::Json(expected) => {
+                    let actual: Value =
+                        serde_json::from_slice(&request[header_end..]).map_err(io::Error::other)?;
+                    assert_eq!(actual, expected);
+                }
             }
             stream.write_all(&exchange.response)?;
         }
@@ -533,6 +555,7 @@ fn s2s_connection(id: u64) -> Value {
 }
 
 fn scripted_listing(
+    command: &[&str],
     args: &[&str],
     script: &[(&str, u16, Value)],
 ) -> Result<Output, Box<dyn Error>> {
@@ -543,8 +566,9 @@ fn scripted_listing(
             Ok(((*target).to_owned(), *status, serde_json::to_vec(body)?))
         })
         .collect::<serde_json::Result<_>>()?;
-    let worker = scripted_server(directory.path().join("s2s.sock"), exchanges)?;
-    let mut arguments = vec!["--socket", "s2s.sock", "s2s", "list"];
+    let worker = scripted_server(directory.path().join("listing.sock"), exchanges)?;
+    let mut arguments = vec!["--socket", "listing.sock"];
+    arguments.extend_from_slice(command);
     arguments.extend_from_slice(args);
     let output = ctl(directory.path(), &arguments, None)?;
     assert_ne!(
@@ -563,6 +587,7 @@ fn s2s_list_follows_pages_and_honors_total_limit() -> TestResult {
     let mut first = rows[0].clone();
     first["future_field"] = json!("ignored");
     let output = scripted_listing(
+        &["s2s", "list"],
         &["--domain", "b.test", "--limit", "3", "--json"],
         &[
             (
@@ -671,7 +696,7 @@ fn s2s_list_rejects_malformed_pages_without_printing_rows() -> TestResult {
             if json_mode {
                 args.push("--json");
             }
-            let output = scripted_listing(&args, &script)?;
+            let output = scripted_listing(&["s2s", "list"], &args, &script)?;
             assert_eq!(output.status.code(), Some(1), "{code}");
             assert!(output.stdout.is_empty(), "{code}");
             if json_mode {
@@ -692,6 +717,7 @@ fn s2s_list_replaces_control_characters() -> TestResult {
     let mut row = s2s_connection(8);
     row["remote_domain"] = json!("b\u{1b}[31m.test");
     let output = scripted_listing(
+        &["s2s", "list"],
         &[],
         &[(
             "/v1/s2s/connections?limit=100",
@@ -829,7 +855,7 @@ fn malformed_http_and_json_replies_return_specific_client_errors() -> TestResult
             vec![ScriptedExchange {
                 method: "GET",
                 target: "/v1/accounts/alice%40example%2Eorg".into(),
-                request_body: None,
+                request_body: RequestBody::Unchecked,
                 response,
             }],
         )?;
@@ -1026,7 +1052,7 @@ fn password_stdin_preserves_maximum_bytes_and_strips_only_line_endings() -> Test
                 vec![ScriptedExchange {
                     method,
                     target: target.into(),
-                    request_body: Some(expected_body),
+                    request_body: RequestBody::Json(expected_body),
                     response: http_response(status, response),
                 }],
             )?;
@@ -1089,6 +1115,558 @@ fn empty_and_oversized_password_stdin_fail_before_connecting() -> TestResult {
                 json!({"error":{"code":code}})
             );
         }
+    }
+    Ok(())
+}
+
+type Destroy = (String, String, Option<String>);
+
+struct FakeRooms {
+    configured: bool,
+    rooms: Vec<ConferenceRoom>,
+    outcome: Result<RoomDestroyed, StorageErrorKind>,
+    destroys: Mutex<Vec<Destroy>>,
+}
+
+impl FakeRooms {
+    fn listing(configured: bool, rooms: Vec<ConferenceRoom>) -> Arc<Self> {
+        Arc::new(Self {
+            configured,
+            rooms,
+            outcome: Ok(RoomDestroyed::Done),
+            destroys: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn destroying(outcome: Result<RoomDestroyed, StorageErrorKind>) -> Arc<Self> {
+        Arc::new(Self {
+            configured: true,
+            rooms: Vec::new(),
+            outcome,
+            destroys: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn destroys(&self) -> Vec<Destroy> {
+        self.destroys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl ConferenceRooms for FakeRooms {
+    fn rooms<'a>(
+        &'a self,
+        _domain: &'a str,
+        after: Option<&'a str>,
+        limit: NonZeroUsize,
+    ) -> RoomsFuture<'a, RoomPage> {
+        let rooms = self
+            .rooms
+            .iter()
+            .filter(|room| after.is_none_or(|after| &*room.room > after))
+            .take(limit.get())
+            .cloned()
+            .collect();
+        Box::pin(std::future::ready(Ok(RoomPage {
+            configured: self.configured,
+            rooms,
+        })))
+    }
+
+    fn destroy<'a>(
+        &'a self,
+        domain: &'a str,
+        room: &'a str,
+        reason: Option<&'a str>,
+    ) -> RoomsFuture<'a, RoomDestroyed> {
+        self.destroys
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((domain.into(), room.into(), reason.map(str::to_owned)));
+        let outcome = self
+            .outcome
+            .map_err(|kind| RoomsError::Storage(StorageError::new(kind)));
+        Box::pin(std::future::ready(outcome))
+    }
+}
+
+fn with_rooms(rooms: &Arc<FakeRooms>, test: impl FnOnce(&Path) -> TestResult) -> TestResult {
+    let rooms: Arc<dyn ConferenceRooms> = Arc::clone(rooms) as _;
+    with_admin_server_and_sources(None, Some(rooms), test)
+}
+
+fn conference_room(room: &str, state: ConferenceRoomState) -> ConferenceRoom {
+    ConferenceRoom {
+        room: room.into(),
+        state,
+    }
+}
+
+fn room_summary(owner: &str, persistent: bool, public: bool, occupants: usize) -> RoomSummary {
+    RoomSummary {
+        owner: owner.into(),
+        persistent,
+        public,
+        occupants,
+    }
+}
+
+#[test]
+fn room_list_prints_an_aligned_table_and_json() -> TestResult {
+    let rooms = FakeRooms::listing(
+        true,
+        vec![
+            conference_room("broken", ConferenceRoomState::Undecodable),
+            conference_room(
+                "coven",
+                ConferenceRoomState::Live(room_summary("alice@localhost", false, true, 2)),
+            ),
+            conference_room(
+                "old",
+                ConferenceRoomState::Stored(room_summary(
+                    "bob\u{1b}[31m@localhost",
+                    true,
+                    false,
+                    0,
+                )),
+            ),
+        ],
+    );
+    with_rooms(&rooms, |directory| {
+        let plain = ctl(directory, &["room", "list", "Conference.LOCALHOST"], None)?;
+        assert!(
+            plain.status.success(),
+            "{}",
+            String::from_utf8_lossy(&plain.stderr)
+        );
+        assert!(plain.stderr.is_empty());
+        assert_eq!(
+            std::str::from_utf8(&plain.stdout)?,
+            concat!(
+                "JID                          OWNER               PERSISTENT  PUBLIC  OCCUPANTS  STATE\n",
+                "broken@conference.localhost  -                   yes         -       0          undecodable\n",
+                "coven@conference.localhost   alice@localhost     no          yes     2          live\n",
+                "old@conference.localhost     bob?[31m@localhost  yes         no      0          stored\n",
+            )
+        );
+        let output = ctl(
+            directory,
+            &["--json", "room", "list", "conference.localhost"],
+            None,
+        )?;
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            std::str::from_utf8(&output.stdout)?,
+            concat!(
+                r#"{"configured":true,"rooms":["#,
+                r#"{"jid":"broken@conference.localhost","state":"undecodable","owner":null,"persistent":true,"public":null,"occupants":0},"#,
+                r#"{"jid":"coven@conference.localhost","state":"live","owner":"alice@localhost","persistent":false,"public":true,"occupants":2},"#,
+                r#"{"jid":"old@conference.localhost","state":"stored","owner":"bob\u001b[31m@localhost","persistent":true,"public":false,"occupants":0}"#,
+                "]}\n"
+            )
+        );
+        Ok(())
+    })
+}
+
+fn room_row(room: &str) -> Value {
+    json!({
+        "jid":format!("{room}@conference.localhost"), "state":"live", "owner":"alice@localhost",
+        "persistent":true, "public":true, "occupants":1
+    })
+}
+
+#[test]
+fn room_list_follows_pages_and_honors_total_limit() -> TestResult {
+    let rows = [room_row("a"), room_row("b+c"), room_row("c")];
+    let mut first = rows[0].clone();
+    first["future_field"] = json!("ignored");
+    let output = scripted_listing(
+        &["room", "list"],
+        &["conference.localhost", "--limit", "3", "--json"],
+        &[
+            (
+                "/v1/rooms?domain=conference%2Elocalhost&limit=3",
+                200,
+                json!({"configured":true,"rooms":[first,rows[1]],"next_cursor":"b+c"}),
+            ),
+            (
+                "/v1/rooms?domain=conference%2Elocalhost&limit=1&after=b%2Bc",
+                200,
+                json!({"configured":false,"rooms":[rows[2]],"next_cursor":"c"}),
+            ),
+        ],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?,
+        json!({"configured":true,"rooms":rows})
+    );
+    Ok(())
+}
+
+#[test]
+fn room_list_notes_an_unconfigured_domain() -> TestResult {
+    let rooms = FakeRooms::listing(
+        false,
+        vec![conference_room(
+            "old",
+            ConferenceRoomState::Stored(room_summary("bob@localhost", true, false, 0)),
+        )],
+    );
+    with_rooms(&rooms, |directory| {
+        let plain = ctl(directory, &["room", "list", "conference.localhost"], None)?;
+        assert_eq!(plain.status.code(), Some(0));
+        assert_eq!(
+            std::str::from_utf8(&plain.stderr)?,
+            "note: conference.localhost is not a configured conference domain; showing stored rooms only\n"
+        );
+        assert_eq!(
+            std::str::from_utf8(&plain.stdout)?,
+            concat!(
+                "JID                       OWNER          PERSISTENT  PUBLIC  OCCUPANTS  STATE\n",
+                "old@conference.localhost  bob@localhost  yes         no      0          stored\n",
+            )
+        );
+        let output = ctl(
+            directory,
+            &["room", "list", "conference.localhost", "--json"],
+            None,
+        )?;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout)?,
+            json!({"configured":false,"rooms":[{
+                "jid":"old@conference.localhost", "state":"stored", "owner":"bob@localhost",
+                "persistent":true, "public":false, "occupants":0
+            }]})
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn room_list_rejects_malformed_pages_without_printing_rows() -> TestResult {
+    let first = "/v1/rooms?domain=conference%2Elocalhost&limit=2";
+    let next = "/v1/rooms?domain=conference%2Elocalhost&limit=1&after=a";
+    let row = room_row("a");
+    for script in [
+        vec![(
+            first,
+            200,
+            json!({"configured":true,"rooms":[row,row,row],"next_cursor":null}),
+        )],
+        vec![(
+            first,
+            200,
+            json!({"configured":true,"rooms":[],"next_cursor":"a"}),
+        )],
+        vec![
+            (
+                first,
+                200,
+                json!({"configured":true,"rooms":[row],"next_cursor":"a"}),
+            ),
+            (
+                next,
+                200,
+                json!({"configured":true,"rooms":[room_row("b")],"next_cursor":"a"}),
+            ),
+        ],
+    ] {
+        for json_mode in [false, true] {
+            let mut args = vec!["conference.localhost", "--limit", "2"];
+            if json_mode {
+                args.push("--json");
+            }
+            let output = scripted_listing(&["room", "list"], &args, &script)?;
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            if json_mode {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&output.stderr)?,
+                    json!({"error":{"code":"invalid_response"}})
+                );
+            } else {
+                assert_eq!(
+                    output.stderr,
+                    b"admin service returned an invalid response\n"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn room_commands_report_an_inactive_server_and_invalid_input() -> TestResult {
+    with_admin_server(|directory| {
+        for (args, code, message) in [
+            (
+                vec!["room", "list", "conference.localhost"],
+                "rooms_inactive",
+                "room administration is not available on this server\n",
+            ),
+            (
+                vec!["room", "destroy", "coven@conference.localhost", "--yes"],
+                "rooms_inactive",
+                "room administration is not available on this server\n",
+            ),
+            (
+                vec!["room", "list", "alice@localhost"],
+                "invalid_domain",
+                "invalid domain name\n",
+            ),
+            (
+                vec!["room", "destroy", "conference.localhost", "--yes"],
+                "invalid_jid",
+                "invalid bare JID\n",
+            ),
+        ] {
+            let plain = ctl(directory, &args, None)?;
+            assert_eq!(plain.status.code(), Some(1), "{code}");
+            assert!(plain.stdout.is_empty());
+            assert_eq!(plain.stderr, message.as_bytes());
+            let mut args = args;
+            args.push("--json");
+            let output = ctl(directory, &args, None)?;
+            assert_eq!(output.status.code(), Some(1));
+            assert!(output.stdout.is_empty());
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stderr)?,
+                json!({"error":{"code":code}})
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn room_destroy_sends_the_reason_and_reports_success() -> TestResult {
+    let rooms = FakeRooms::destroying(Ok(RoomDestroyed::Done));
+    with_rooms(&rooms, |directory| {
+        let output = ctl(
+            directory,
+            &[
+                "room",
+                "destroy",
+                "Coven@conference.localhost",
+                "--reason",
+                "Closed by the operator",
+                "--yes",
+                "--json",
+            ],
+            None,
+        )?;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, b"{\"ok\":true}\n");
+
+        let plain = ctl(
+            directory,
+            &["room", "destroy", "old@conference.localhost", "--yes"],
+            None,
+        )?;
+        assert_eq!(plain.status.code(), Some(0));
+        assert!(plain.stdout.is_empty());
+        assert!(plain.stderr.is_empty());
+        Ok(())
+    })?;
+    assert_eq!(
+        rooms.destroys(),
+        [
+            (
+                "conference.localhost".to_owned(),
+                "coven".to_owned(),
+                Some("Closed by the operator".to_owned())
+            ),
+            ("conference.localhost".to_owned(), "old".to_owned(), None),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn room_destroy_without_a_reason_sends_no_body() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let worker = scripted_exchanges(
+        directory.path().join("destroy.sock"),
+        vec![ScriptedExchange {
+            method: "DELETE",
+            target: "/v1/rooms/coven%40conference%2Elocalhost".into(),
+            request_body: RequestBody::Empty,
+            response: http_response(204, b""),
+        }],
+    )?;
+    let output = ctl(
+        directory.path(),
+        &[
+            "--socket",
+            "destroy.sock",
+            "--json",
+            "room",
+            "destroy",
+            "coven@conference.localhost",
+            "--yes",
+        ],
+        None,
+    )?;
+    worker.join().map_err(|_| "fake server panicked")??;
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, b"{\"ok\":true}\n");
+    Ok(())
+}
+
+#[test]
+fn room_destroy_reports_pending() -> TestResult {
+    let rooms = FakeRooms::destroying(Ok(RoomDestroyed::Pending));
+    with_rooms(&rooms, |directory| {
+        let args = ["room", "destroy", "coven@conference.localhost", "--yes"];
+        let output = ctl(directory, &[&args[..], &["--json"]].concat(), None)?;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, b"{\"ok\":true,\"pending\":true}\n");
+
+        let plain = ctl(directory, &args, None)?;
+        assert_eq!(plain.status.code(), Some(0));
+        assert!(plain.stdout.is_empty());
+        assert_eq!(
+            std::str::from_utf8(&plain.stderr)?,
+            "note: the room's record is deleted and the room ends before it handles anything else\n"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn room_destroy_reports_room_not_found() -> TestResult {
+    let rooms = FakeRooms::destroying(Ok(RoomDestroyed::NotFound));
+    with_rooms(&rooms, |directory| {
+        let args = ["room", "destroy", "coven@conference.localhost", "--yes"];
+        let plain = ctl(directory, &args, None)?;
+        assert_eq!(plain.status.code(), Some(1));
+        assert!(plain.stdout.is_empty());
+        assert_eq!(plain.stderr, b"room not found\n");
+
+        let output = ctl(directory, &[&args[..], &["--json"]].concat(), None)?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr)?,
+            json!({"error":{"code":"room_not_found"}})
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn room_destroy_reports_storage_failures_in_neutral_terms() -> TestResult {
+    for (kind, code, message) in [
+        (
+            StorageErrorKind::Unavailable,
+            "storage_unavailable",
+            "storage is unavailable\n",
+        ),
+        (
+            StorageErrorKind::CommitUnknown,
+            "commit_unknown",
+            "change outcome is unknown\n",
+        ),
+    ] {
+        let rooms = FakeRooms::destroying(Err(kind));
+        with_rooms(&rooms, |directory| {
+            let args = ["room", "destroy", "coven@conference.localhost", "--yes"];
+            let plain = ctl(directory, &args, None)?;
+            assert_eq!(plain.status.code(), Some(1), "{code}");
+            assert!(plain.stdout.is_empty());
+            assert_eq!(plain.stderr, message.as_bytes());
+
+            let output = ctl(directory, &[&args[..], &["--json"]].concat(), None)?;
+            assert_eq!(output.status.code(), Some(1));
+            assert_eq!(
+                serde_json::from_slice::<Value>(&output.stderr)?,
+                json!({"error":{"code":code}})
+            );
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn room_destroy_requires_confirmation_without_yes() -> TestResult {
+    let rooms = FakeRooms::destroying(Ok(RoomDestroyed::Done));
+    with_rooms(&rooms, |directory| {
+        let output = ctl(
+            directory,
+            &["room", "destroy", "coven@conference.localhost"],
+            None,
+        )?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            b"destroy requires a terminal confirmation or --yes\n"
+        );
+        Ok(())
+    })?;
+    assert!(rooms.destroys().is_empty());
+    Ok(())
+}
+
+#[test]
+fn room_destroy_refuses_an_overlong_reason_locally() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let longest = "a".repeat(1024);
+    let longest_utf8 = "é".repeat(512);
+    let oversized = "a".repeat(1025);
+    let oversized_utf8 = "é".repeat(513);
+    for (reason, code) in [
+        (&longest, "connection_failed"),
+        (&longest_utf8, "connection_failed"),
+        (&oversized, "invalid_reason"),
+        (&oversized_utf8, "invalid_reason"),
+    ] {
+        let mut args = vec![
+            "--socket",
+            "missing.sock",
+            "room",
+            "destroy",
+            "coven@conference.localhost",
+            "--reason",
+            reason,
+        ];
+        if code == "connection_failed" {
+            args.push("--yes");
+        }
+        let plain = ctl(directory.path(), &args, None)?;
+        assert_eq!(plain.status.code(), Some(1), "{code}");
+        assert!(plain.stdout.is_empty());
+        if code == "invalid_reason" {
+            assert_eq!(
+                plain.stderr,
+                b"destroy reason must contain at most 1024 bytes\n"
+            );
+        }
+
+        args.push("--json");
+        let output = ctl(directory.path(), &args, None)?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr)?,
+            json!({"error":{"code":code}})
+        );
     }
     Ok(())
 }

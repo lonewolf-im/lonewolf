@@ -62,6 +62,17 @@ pub(super) fn enter(h: &Harness, real: &str, room: &str, nick: &str) -> Vec<Out>
     h.delivered()
 }
 
+pub(super) fn change_subject(h: &Harness, real: &str, room: &str) {
+    h.send(stanza(
+        StanzaType::Message(MessageType::Groupchat),
+        real,
+        &format!("{room}@{SERVICE}"),
+        None,
+        &[el("subject", CLIENT).text("Fire Burn")],
+    ))
+    .unwrap();
+}
+
 pub(super) fn iq(kind: IqType, from: &str, to: &str, child: El) -> RoutedStanza<G> {
     stanza(StanzaType::Iq(kind), from, to, Some("iq1"), &[child])
 }

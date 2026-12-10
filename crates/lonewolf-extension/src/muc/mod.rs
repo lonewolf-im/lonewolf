@@ -16,7 +16,7 @@ mod room;
 #[cfg(test)]
 mod tests;
 
-pub use operator::stored_rooms;
+pub use operator::{delete_stored_room, stored_rooms};
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -31,14 +31,14 @@ use lonewolf_xmpp::stanza::{
 
 use crate::delivery::{Failure, FailureKind, HandlerError};
 use crate::discovery::{Query, QueryKind};
-use crate::service::{ServiceContext, ServiceHandler, ServiceRoom};
+use crate::service::{RoomDestruction, ServiceContext, ServiceHandler, ServiceRoom};
 use crate::{
     Extension, ExtensionFactory, ExtensionFuture, HostOptions, OptionsError, RegistrationError,
     Slots,
 };
 use address::{Address, classify};
 use message::{CopyRefusal, groupchat_copy};
-use operator::{operator_rooms, storage_error};
+use operator::{operator_destroy, operator_rooms, storage_error};
 use options::MucOptions;
 use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza, relayed_answer};
 use retained::RetainError;
@@ -964,6 +964,23 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
         let (_, registry) = self.service(domain)?;
         Some(Box::pin(operator_rooms(
             registry, domain, storage, after, limit,
+        )))
+    }
+
+    fn destroy_room<'a>(
+        &'a self,
+        domain: &'a str,
+        storage: &'a S,
+        room: &'a str,
+        reason: Option<&'a str>,
+    ) -> Option<ExtensionFuture<'a, Result<RoomDestruction, StorageError>>> {
+        let (_, registry) = self.service(domain)?;
+        Some(Box::pin(operator_destroy(
+            registry,
+            storage,
+            &self.forgotten,
+            room,
+            reason,
         )))
     }
 }

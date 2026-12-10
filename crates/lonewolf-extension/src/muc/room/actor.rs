@@ -13,7 +13,7 @@ use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::race::race;
 
 use super::facts::Facts;
-use super::forgotten::Condemned;
+use super::forgotten::{Condemnations, Condemned};
 use super::registry::{Retirement, creator_key_of, creator_quota};
 use super::store::StoreError;
 use super::{
@@ -36,7 +36,7 @@ pub(super) struct Actor<A: ChunkAllocator> {
     pub(super) limits: Limits,
     pub(super) render: Arc<dyn Render<A>>,
     pub(super) retirement: Retirement<A>,
-    /// Owners of deleted accounts, whose room this actor destroys before its next command.
+    /// What this actor handles before its next command.
     pub(super) condemned: Arc<Condemned>,
     pub(super) facts: Arc<Facts>,
     pub(super) buffer: Vec<Box<dyn Source<A>>>,
@@ -53,6 +53,7 @@ impl<A: ChunkAllocator> Drop for Actor<A> {
     fn drop(&mut self) {
         self.room.unlist();
         self.mailbox.close();
+        self.condemned.close();
         while self.mailbox.try_recv().is_ok() {}
     }
 }
@@ -121,6 +122,7 @@ impl<A: ChunkAllocator> Actor<A> {
         {
             let error_kind = match &error {
                 StoreError::OwnerForgotten => "owner_forgotten",
+                StoreError::RoomDestroyed => "room_destroyed",
                 StoreError::Room(error) => room_error_kind(error),
             };
             tracing::error!(
@@ -144,38 +146,61 @@ impl<A: ChunkAllocator> Actor<A> {
                 let owner = self.room.owner_jid().unwrap_or_default();
                 self.store.put(room, owner, &record).await
             }
-            RoomWrite::Delete => Ok(self.store.delete(room).await?),
+            RoomWrite::Delete => Ok(self.store.delete(room).await.map(|_| ())?),
         }
     }
 
-    /// Destroys the room when a deleted account owns it: occupants get the destroy notice without an alternate venue
-    /// or a reason, nobody gets a reply, and a stored record is deleted first. A failed delete does not keep the room,
-    /// because the account deletion has committed.
+    /// Ends the room when the operator condemned it or a deleted account owns it, with the first reason an operator
+    /// gave and no reply. A failed record delete does not keep the room, because that deletion already committed.
+    /// Operators are answered only after the notices are handed over.
     async fn end_if_condemned(&mut self) {
-        let owners = self.condemned.take();
-        if !self.room.is_owned_by_any(&owners) {
+        let Condemnations {
+            owners,
+            mut operators,
+        } = self.condemned.take();
+        if owners.is_empty() && operators.is_empty() {
             return;
         }
-        if self.room.is_persistent()
-            && let Err(error) = self.store.delete(self.room.id()).await
-        {
-            tracing::error!(
-                service_domain = &*self.domain,
-                room = self.room.id(),
-                outcome = "delete_failed",
-                error_kind = room_error_kind(&error),
-                "room of a deleted account not unstored"
-            );
+        let by_operator = !operators.is_empty() && !self.room.is_absent();
+        if by_operator || self.room.is_owned_by_any(&owners) {
+            // Repeats an earlier delete on purpose: a store that committed after its fence dropped wrote the record
+            // back.
+            if self.room.is_persistent()
+                && let Err(error) = self.store.delete(self.room.id()).await
+            {
+                tracing::error!(
+                    service_domain = &*self.domain,
+                    room = self.room.id(),
+                    outcome = "delete_failed",
+                    error_kind = room_error_kind(&error),
+                    "room record not unstored"
+                );
+            }
+            let reason = operators
+                .iter_mut()
+                .find_map(|verdict| verdict.reason.take());
+            let output = self.room.end_unanswered(reason);
+            self.facts.publish(&self.room);
+            if by_operator {
+                tracing::info!(
+                    service_domain = &*self.domain,
+                    room = self.room.id(),
+                    outcome = "destroyed",
+                    "room destroyed by the operator"
+                );
+            } else {
+                tracing::info!(
+                    service_domain = &*self.domain,
+                    room = self.room.id(),
+                    outcome = "destroyed",
+                    "room of a deleted account ended"
+                );
+            }
+            self.deliver(output).await;
         }
-        let output = self.room.end_unanswered();
-        self.facts.publish(&self.room);
-        tracing::info!(
-            service_domain = &*self.domain,
-            room = self.room.id(),
-            outcome = "destroyed",
-            "room of a deleted account ended"
-        );
-        self.deliver(output).await;
+        for verdict in operators {
+            verdict.done.try_send(by_operator).ok();
+        }
     }
 
     async fn expire(&mut self) {

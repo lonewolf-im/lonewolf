@@ -7,6 +7,7 @@ mod facts;
 mod forgotten;
 mod history;
 mod listing;
+pub(super) mod operator;
 mod pending;
 mod record;
 mod registry;
@@ -28,6 +29,8 @@ pub(super) use listing::Listing;
 use pending::PENDING_IQ_TIMEOUT;
 pub(super) use pending::{FORWARD_ID_CHARS, ForwardId, Lapse, Lapsed, PendingIq, PendingIqs};
 pub(super) use record::RoomRecord;
+#[cfg(test)]
+pub(super) use registry::Ended;
 pub(super) use registry::{Refusal, Refused, Registry};
 pub(super) use store::{RoomStore, StoredRooms};
 use visitors::VisitorHold;
@@ -288,8 +291,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         real: Arc<str>,
         visit: u64,
     },
-    /// Wakes the actor of a room whose owner's account was deleted. Changes nothing itself.
-    OwnerGone,
+    /// Carries nothing; the actor handles its condemnations before every command.
+    Wake,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -384,7 +387,7 @@ impl<A: ChunkAllocator> Command<A> {
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. } => real.len(),
-            CommandKind::OwnerGone => 0,
+            CommandKind::Wake => 0,
         };
         COMMAND_BYTES + request + kind
     }
@@ -408,7 +411,7 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Info { real, .. }
             | Self::Forward { real, .. }
             | Self::Undeliverable { real, .. } => real,
-            Self::OwnerGone => "",
+            Self::Wake => "",
         }
     }
 
@@ -423,10 +426,9 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Private { .. }
             | Self::Info { .. }
             | Self::Forward { .. } => Some(Reply::ItemNotFound),
-            Self::Join { .. }
-            | Self::Leave { .. }
-            | Self::Undeliverable { .. }
-            | Self::OwnerGone => None,
+            Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } | Self::Wake => {
+                None
+            }
         }
     }
 }
@@ -871,7 +873,7 @@ impl Room {
                     self.forward(ctx, real, forward, charge, original)
                 }
                 CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
-                CommandKind::OwnerGone => ctx.quiet(),
+                CommandKind::Wake => ctx.quiet(),
             }
         };
         outcome.occupants = self.occupants();
@@ -1429,13 +1431,16 @@ impl Room {
         self.visits.len()
     }
 
-    /// Destroys the room with no alternate venue, no reason and no reply, as a temporary room without visits.
-    pub(super) fn end_unanswered<A: ChunkAllocator>(&mut self) -> Output<A> {
+    /// Destroys the room with no alternate venue and no reply, as a temporary room without visits.
+    pub(super) fn end_unanswered<A: ChunkAllocator>(
+        &mut self,
+        reason: Option<Box<str>>,
+    ) -> Output<A> {
         Output {
             reply: None,
             request: None,
             visit: None,
-            event: Some(self.destroyed(None, None)),
+            event: Some(self.destroyed(None, reason)),
             lapsed: None,
         }
     }

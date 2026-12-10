@@ -241,8 +241,9 @@ impl Wake for Signal {
     }
 }
 
-/// Polls each task, and waits for the next wake whenever none is pending, until `done` holds.
-fn run_until(tasks: &RefCell<Vec<Task>>, mut done: impl FnMut() -> bool) {
+/// Polls each task, and waits for the next wake whenever none is pending, until `done`, which may poll with the given
+/// context, holds.
+fn run_until(tasks: &RefCell<Vec<Task>>, mut done: impl FnMut(&mut Context<'_>) -> bool) {
     let signal = Arc::new(Signal::default());
     let waker = Waker::from(Arc::clone(&signal));
     let mut context = Context::from_waker(&waker);
@@ -252,7 +253,7 @@ fn run_until(tasks: &RefCell<Vec<Task>>, mut done: impl FnMut() -> bool) {
         tasks
             .borrow_mut()
             .retain_mut(|task| task.as_mut().poll(&mut context).is_pending());
-        if done() {
+        if done(&mut context) {
             return;
         }
         let mut woken = signal.woken.lock();
@@ -529,6 +530,30 @@ impl DeliveryHandle<G> for NoDelivery {
     }
 }
 
+/// The destroy notice an occupant gets from its own occupant JID, with `reason` if any and no alternate venue.
+pub(crate) fn assert_destroy_notice(out: &Out, to: &str, from: &str, reason: Option<&str>) {
+    assert_eq!((out.to.as_str(), out.from.as_str()), (to, from), "{out:?}");
+    let destroy = reason.map_or_else(
+        || "<destroy/>".to_owned(),
+        |reason| format!("<destroy><reason>{reason}</reason></destroy>"),
+    );
+    for part in [
+        "type=\"unavailable\"",
+        "affiliation=\"none\"",
+        "role=\"none\"",
+        &destroy,
+        "<status code=\"110\"/>",
+    ] {
+        assert!(out.xml.contains(part), "{part} missing: {}", out.xml);
+    }
+    assert_eq!(
+        out.xml.matches("<reason").count(),
+        usize::from(reason.is_some()),
+        "{}",
+        out.xml
+    );
+}
+
 /// A record that names `owner` and keeps every setting at its default.
 pub(crate) fn record(owner: &str) -> Vec<u8> {
     let mut record = vec![1];
@@ -699,7 +724,7 @@ impl Harness {
     /// sent, in send order, whatever its outcome.
     pub(crate) fn sends_until_one_to(&self, to: &str) -> Vec<Out> {
         let sender = &self.outbound.sender;
-        run_until(&self.outbound.tasks, || sender.has_sent_to(to));
+        run_until(&self.outbound.tasks, |_| sender.has_sent_to(to));
         self.sends()
     }
 
@@ -707,8 +732,20 @@ impl Harness {
     /// sent, in send order.
     pub(crate) fn sends_until(&self, count: usize) -> Vec<Out> {
         let sender = &self.outbound.sender;
-        run_until(&self.outbound.tasks, || sender.sent() >= count);
+        run_until(&self.outbound.tasks, |_| sender.sent() >= count);
         self.sends()
+    }
+
+    /// Polls `future` with the actors, waiting for storage writes, until it completes.
+    pub(crate) fn alongside<F: Future + Unpin>(&self, mut future: F) -> F::Output {
+        let mut output = None;
+        run_until(&self.outbound.tasks, |context| {
+            if let Poll::Ready(ready) = Pin::new(&mut future).poll(context) {
+                output = Some(ready);
+            }
+            output.is_some()
+        });
+        output.unwrap()
     }
 
     pub(crate) fn queued_bytes(&self, room: &str) -> Option<usize> {

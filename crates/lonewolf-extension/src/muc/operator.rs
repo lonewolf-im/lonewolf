@@ -2,14 +2,16 @@
 
 use std::cmp::Ordering;
 use std::num::NonZeroUsize;
+use std::sync::Arc;
 
-use lonewolf_storage::muc::{MucRoomError, MucRoomReads, StoredMucRoom};
-use lonewolf_storage::{Storage, StorageError, StorageErrorKind};
+use lonewolf_storage::muc::{MucRoomError, MucRoomReads, MucRoomWrites, StoredMucRoom};
+use lonewolf_storage::{Storage, StorageError, StorageErrorKind, WriteTransaction};
 use lonewolf_util::arena::ChunkAllocator;
 use zeroize::Zeroize;
 
-use super::room::{Registry, RoomRecord};
-use crate::service::{RoomFacts, ServiceRoom, ServiceRoomState};
+use super::room::operator::destroy;
+use super::room::{Forgotten, Registry, RoomRecord, StoredRooms};
+use crate::service::{RoomDestruction, RoomFacts, ServiceRoom, ServiceRoomState};
 
 pub(in crate::muc) fn storage_error(error: MucRoomError) -> StorageError {
     match error {
@@ -44,6 +46,53 @@ pub(in crate::muc) async fn operator_rooms<A: ChunkAllocator, S: Storage>(
 ) -> Result<Vec<ServiceRoom>, StorageError> {
     let mut records = read_page(storage, domain, after, limit).await?;
     Ok(merge(&mut records, registry.census(after, limit), limit))
+}
+
+/// Deletes the stored record `room` of `domain` without a running service, as for a conference domain that is no
+/// longer configured. Returns whether a record existed.
+///
+/// # Errors
+///
+/// Returns the storage error when the record cannot be deleted.
+pub async fn delete_stored_room<S: Storage>(
+    storage: &S,
+    domain: &str,
+    room: &str,
+) -> Result<bool, StorageError> {
+    let mut write = storage.begin_write().await?;
+    let existed = write
+        .delete_muc_room(domain, room)
+        .await
+        .map_err(storage_error)?;
+    write.commit().await?;
+    Ok(existed)
+}
+
+/// Destroys `room` of the conference domain that `registry` serves, for the operator.
+pub(in crate::muc) async fn operator_destroy<A: ChunkAllocator, S: Storage>(
+    registry: &Registry<A>,
+    storage: &S,
+    forgotten: &Arc<Forgotten>,
+    room: &str,
+    reason: Option<&str>,
+) -> Result<RoomDestruction, StorageError> {
+    let domain = registry.domain();
+    let store = StoredRooms::new(storage.clone(), Arc::clone(domain), Arc::clone(forgotten));
+    let destruction = destroy(registry, &store, forgotten, domain, room, reason)
+        .await
+        .map_err(storage_error)?;
+    let outcome = match &destruction {
+        RoomDestruction::Absent => "absent",
+        RoomDestruction::Destroyed => "destroyed",
+        RoomDestruction::Ending(_) => "ending",
+    };
+    tracing::info!(
+        service_domain = &**domain,
+        room,
+        outcome,
+        "operator destroy"
+    );
+    Ok(destruction)
 }
 
 /// Leaves every record in `records`, so that all of them are wiped, including those skipped or past `limit`.

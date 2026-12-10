@@ -46,6 +46,7 @@ fn with_admin_server_and_s2s(
                 storage.clone(),
                 Arc::new(RecordDeleter::new(storage)),
                 source,
+                None,
             )?;
             ready.send(()).map_err(io::Error::other)?;
             server

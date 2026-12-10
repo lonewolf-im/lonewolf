@@ -12,10 +12,10 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{FromRequest, FromRequestParts, MatchedPath, Path, Request, State};
 use axum::http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderValue, Method, StatusCode, Uri, request::Parts};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, request::Parts};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, put};
+use axum::routing::{delete, get, put};
 use futures_channel::oneshot;
 use http_body_util::BodyExt;
 use lonewolf_auth::scram::{
@@ -27,10 +27,14 @@ use lonewolf_storage::account::{
 use lonewolf_storage::{Storage, StorageError, StorageErrorKind, WriteTransaction};
 
 use crate::deleter::{AccountDeleter, DeleterError};
+use crate::rooms::{
+    self, ConferenceRooms, MAX_DESTROY_REASON_BYTES, RoomDestroyed, RoomsError, rooms_inactive,
+};
 use crate::s2s::{self, S2sConnections};
 use lonewolf_util::arena::{Arena, ArenaConfig};
 use lonewolf_util::blocking::BlockingExecutor;
-use lonewolf_xmpp::jid::{Jid, JidError, MAX_PART_LEN};
+use lonewolf_xmpp::jid::{Jid, JidError, JidRef, MAX_PART_LEN};
+use lonewolf_xmpp::stanza::is_xml_text;
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
@@ -38,6 +42,8 @@ use zeroize::{Zeroize, Zeroizing};
 const MAX_BODY: usize = 16 * 1024;
 const LIFECYCLE_SHARDS: usize = 64;
 const S2S_CONNECTIONS_PATH: &str = "/v1/s2s/connections";
+const ROOMS_PATH: &str = "/v1/rooms";
+const ROOM_PATH: &str = "/v1/rooms/{jid}";
 pub(crate) const MAX_PAGE: usize = 100;
 pub(crate) const DEFAULT_PAGE: usize = 50;
 
@@ -45,6 +51,7 @@ pub(crate) fn router<S: Storage>(
     storage: S,
     deleter: Arc<dyn AccountDeleter>,
     s2s: Option<Arc<dyn S2sConnections>>,
+    rooms: Option<Arc<dyn ConferenceRooms>>,
 ) -> Router {
     Router::new()
         .route(
@@ -60,16 +67,21 @@ pub(crate) fn router<S: Storage>(
             S2S_CONNECTIONS_PATH,
             get(list_s2s_connections::<S>).head(method_not_allowed),
         )
+        .route(ROOMS_PATH, get(list_rooms::<S>).head(method_not_allowed))
+        .route(ROOM_PATH, delete(destroy_room::<S>))
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(log_request))
-        .with_state(Arc::new(Api::new(storage, deleter, s2s)))
+        .with_state(Arc::new(Api::new(storage, deleter, s2s, rooms)))
 }
 
 async fn method_not_allowed(route: Option<MatchedPath>) -> Response {
     let mut response =
         ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed").into_response();
-    if route.as_ref().map(MatchedPath::as_str) == Some(S2S_CONNECTIONS_PATH) {
+    if matches!(
+        route.as_ref().map(MatchedPath::as_str),
+        Some(S2S_CONNECTIONS_PATH | ROOMS_PATH)
+    ) {
         response
             .headers_mut()
             .insert(ALLOW, HeaderValue::from_static("GET"));
@@ -109,6 +121,8 @@ fn admin_command(method: &Method, route: Option<&str>) -> Option<&'static str> {
         ("DELETE", Some("/v1/accounts/{jid}")) => Some("account_delete"),
         ("PUT", Some("/v1/accounts/{jid}/password")) => Some("account_password"),
         ("GET", Some(S2S_CONNECTIONS_PATH)) => Some("s2s_connection_list"),
+        ("GET", Some(ROOMS_PATH)) => Some("room_list"),
+        ("DELETE", Some(ROOM_PATH)) => Some("room_destroy"),
         _ => None,
     }
 }
@@ -125,6 +139,43 @@ async fn list_s2s_connections<S: Storage>(
     uri: Uri,
 ) -> Result<Response, ApiError> {
     s2s::list(api.s2s.as_deref(), uri.query())
+}
+
+async fn list_rooms<S: Storage>(
+    State(api): State<Arc<Api<S>>>,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    rooms::list(api.rooms.as_deref(), uri.query()).await
+}
+
+async fn destroy_room<S: Storage>(
+    State(api): State<Arc<Api<S>>>,
+    RoomPath { domain, room }: RoomPath,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, ApiError> {
+    let rooms = api.rooms.as_deref().ok_or_else(rooms_inactive)?;
+    let body = read_body(body).await?;
+    let reason = if body.is_empty() {
+        None
+    } else {
+        require_json(&headers)?;
+        serde_json::from_slice::<DestroyRoom>(&body)
+            .map_err(|_| ApiError::bad_request())?
+            .reason
+            .filter(|reason| !reason.is_empty())
+    };
+    if reason
+        .as_deref()
+        .is_some_and(|reason| reason.len() > MAX_DESTROY_REASON_BYTES || !is_xml_text(reason))
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_reason"));
+    }
+    match rooms.destroy(&domain, &room, reason.as_deref()).await? {
+        RoomDestroyed::Done => Ok(empty()),
+        RoomDestroyed::Pending => Ok(response(StatusCode::ACCEPTED, Bytes::new())),
+        RoomDestroyed::NotFound => Err(ApiError::new(StatusCode::NOT_FOUND, "room_not_found")),
+    }
 }
 
 async fn create_account<S: Storage>(
@@ -178,15 +229,33 @@ impl<S: Send + Sync> FromRequestParts<S> for AccountPath {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        if parts.uri.query().is_some() {
-            return Err(ApiError::bad_request());
-        }
-        validate_percent_encoding(parts.uri.path())?;
-        let Path(jid) = Path::<String>::from_request_parts(parts, state)
-            .await
-            .map_err(|_| ApiError::bad_request())?;
-        account_key(&jid).map(Self)
+        account_key(&path_jid(parts, state).await?).map(Self)
     }
+}
+
+struct RoomPath {
+    domain: Box<str>,
+    room: Box<str>,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for RoomPath {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let (domain, room) = room_address(&path_jid(parts, state).await?)?;
+        Ok(Self { domain, room })
+    }
+}
+
+async fn path_jid<S: Send + Sync>(parts: &mut Parts, state: &S) -> Result<String, ApiError> {
+    if parts.uri.query().is_some() {
+        return Err(ApiError::bad_request());
+    }
+    validate_percent_encoding(parts.uri.path())?;
+    let Path(jid) = Path::<String>::from_request_parts(parts, state)
+        .await
+        .map_err(|_| ApiError::bad_request())?;
+    Ok(jid)
 }
 
 struct SensitiveJson<T>(T);
@@ -211,6 +280,7 @@ struct Api<S> {
     storage: S,
     deleter: Arc<dyn AccountDeleter>,
     s2s: Option<Arc<dyn S2sConnections>>,
+    rooms: Option<Arc<dyn ConferenceRooms>>,
     passwords: BlockingExecutor,
     /// New sessions must wait until account deletion retires the old sessions.
     lifecycle: [Mutex<()>; LIFECYCLE_SHARDS],
@@ -222,11 +292,13 @@ impl<S: Storage> Api<S> {
         storage: S,
         deleter: Arc<dyn AccountDeleter>,
         s2s: Option<Arc<dyn S2sConnections>>,
+        rooms: Option<Arc<dyn ConferenceRooms>>,
     ) -> Self {
         Self {
             storage,
             deleter,
             s2s,
+            rooms,
             passwords: BlockingExecutor::new(const { NonZeroUsize::new(2).unwrap() }),
             lifecycle: [const { Mutex::new(()) }; LIFECYCLE_SHARDS],
             hash_state: RandomState::new(),
@@ -356,6 +428,12 @@ struct ChangePassword {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DestroyRoom {
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
 #[serde(transparent)]
 struct Password(String);
 
@@ -371,9 +449,14 @@ struct AccountView<'a> {
 }
 
 async fn read_json<T: serde::de::DeserializeOwned>(
-    headers: &axum::http::HeaderMap,
-    mut body: Body,
+    headers: &HeaderMap,
+    body: Body,
 ) -> Result<T, ApiError> {
+    require_json(headers)?;
+    serde_json::from_slice(&read_body(body).await?).map_err(|_| ApiError::bad_request())
+}
+
+fn require_json(headers: &HeaderMap) -> Result<(), ApiError> {
     let content_type = headers
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -390,6 +473,10 @@ async fn read_json<T: serde::de::DeserializeOwned>(
             "unsupported_media_type",
         ));
     }
+    Ok(())
+}
+
+async fn read_body(mut body: Body) -> Result<Zeroizing<Vec<u8>>, ApiError> {
     let mut bytes = Zeroizing::new(Vec::new());
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| ApiError::bad_request())?;
@@ -403,20 +490,33 @@ async fn read_json<T: serde::de::DeserializeOwned>(
             bytes.extend_from_slice(&data);
         }
     }
-    serde_json::from_slice(&bytes).map_err(|_| ApiError::bad_request())
+    Ok(bytes)
 }
 
 fn account_key(text: &str) -> Result<AccountKey, ApiError> {
+    parse_jid(text, |jid| AccountKey::try_from(jid).ok())
+}
+
+/// Returns the prepared domainpart and localpart of a bare room address.
+fn room_address(text: &str) -> Result<(Box<str>, Box<str>), ApiError> {
+    parse_jid(text, |jid| match (jid.localpart(), jid.resourcepart()) {
+        (Some(room), None) => Some((jid.domainpart().into(), room.into())),
+        _ => None,
+    })
+}
+
+fn parse_jid<T>(text: &str, accept: impl FnOnce(JidRef<'_>) -> Option<T>) -> Result<T, ApiError> {
+    let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_jid");
     if text.len() > MAX_PART_LEN * 2 + 1 {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid_jid"));
+        return Err(invalid());
     }
     let mut arena = Arena::try_new(ArenaConfig::default()).map_err(|_| ApiError::internal())?;
     let jid = Jid::parse_in(text, &mut arena).map_err(|error| match error {
         JidError::AllocationFailed(_) | JidError::AccessFailed(_) => ApiError::internal(),
-        _ => ApiError::new(StatusCode::BAD_REQUEST, "invalid_jid"),
+        _ => invalid(),
     })?;
     let jid = jid.resolve(&arena).map_err(|_| ApiError::internal())?;
-    AccountKey::try_from(jid).map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "invalid_jid"))
+    accept(jid).ok_or_else(invalid)
 }
 
 // The percent decoder preserves malformed escapes instead of rejecting them.
@@ -561,6 +661,18 @@ impl From<DeleterError> for ApiError {
     }
 }
 
+impl From<RoomsError> for ApiError {
+    fn from(error: RoomsError) -> Self {
+        match error {
+            RoomsError::Storage(error) => Self::from(error),
+            RoomsError::Other(error) => {
+                tracing::error!(error = %error, "room request failed");
+                Self::internal()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -572,6 +684,8 @@ mod tests {
 
     use async_lock::{Mutex, MutexGuardArc};
     use compio::time::timeout;
+    use hyper::service::Service as _;
+    use hyper_util::service::TowerToHyperService;
     use lonewolf_auth::scram::{ScramHash, ScramVerifier};
     use lonewolf_auth::server::ScramDecoy;
     use lonewolf_storage::ReadTransaction;
@@ -595,6 +709,7 @@ mod tests {
 
     use super::*;
     use crate::deleter::{DeleterError, RecordDeleter};
+    use crate::rooms::tests::{FakeRooms, Outcome};
 
     type TestError = Box<dyn std::error::Error + Send + Sync>;
     type TestResult = Result<(), TestError>;
@@ -619,12 +734,16 @@ mod tests {
                 "/v1/accounts/{jid}/password",
                 "account_password",
             ),
+            (Method::GET, "/v1/rooms", "room_list"),
+            (Method::DELETE, "/v1/rooms/{jid}", "room_destroy"),
         ] {
             assert_eq!(admin_command(&method, Some(route)), Some(command));
         }
         for route in [
             "/v1/accounts/private-account%40example.org",
             "/v1/accounts?token=private-token",
+            "/v1/rooms/coven%40conference.example.org",
+            "/v1/rooms?domain=conference.example.org",
         ] {
             assert_eq!(admin_command(&Method::GET, Some(route)), None);
         }
@@ -633,6 +752,13 @@ mod tests {
             None
         );
         assert_eq!(admin_command(&Method::GET, None), None);
+        assert_eq!(
+            admin_command(
+                &Method::DELETE,
+                Some("/v1/rooms/coven%40conference.example.org")
+            ),
+            None
+        );
     }
 
     /// Read snapshots exclude staged writes until the single writer commits.
@@ -1261,7 +1387,7 @@ mod tests {
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let storage = MemoryStorage::new([key.clone()]);
             let deleter = GatedDeleter::counting(storage.clone());
-            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None));
+            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
 
             let response = api.delete(key.clone()).await.map_err(|error| error.code)?;
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
@@ -1277,7 +1403,7 @@ mod tests {
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let storage = MemoryStorage::new([]);
             let deleter = GatedDeleter::counting(storage.clone());
-            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None));
+            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
 
             let result = api.delete(key.clone()).await;
             expect_error(result, StatusCode::NOT_FOUND, "not_found").await?;
@@ -1292,7 +1418,7 @@ mod tests {
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let storage = MemoryStorage::new([key.clone()]);
             let deleter = GatedDeleter::failing_once(storage.clone());
-            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None));
+            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
 
             let failed = api.delete(key.clone()).await;
             expect_error(failed, StatusCode::INTERNAL_SERVER_ERROR, "internal_error").await?;
@@ -1313,7 +1439,7 @@ mod tests {
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let storage = MemoryStorage::new([key.clone()]);
             let (deleter, deletion_started, release) = GatedDeleter::gated(storage.clone());
-            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None));
+            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
             {
                 let mut delete = pin!(api.delete(key.clone()));
                 assert!(poll_once(delete.as_mut()).is_pending());
@@ -1355,7 +1481,7 @@ mod tests {
                 let key = account_key("alice@example.org").map_err(|error| error.code)?;
                 let storage = MemoryStorage::new([key.clone()]);
                 let deleter = GatedDeleter::failing_once_with(storage.clone(), kind);
-                let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None));
+                let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
                 let failed = api.delete(key.clone()).await;
                 expect_error(failed, status, code).await?;
                 assert!(stored(&storage, &key).await?);
@@ -1370,7 +1496,7 @@ mod tests {
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let storage = MemoryStorage::new([key.clone()]);
             let deleter = GatedDeleter::counting(storage.clone());
-            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None));
+            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
 
             let response = api.delete(key.clone()).await.map_err(|error| error.code)?;
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
@@ -1417,6 +1543,7 @@ mod tests {
                     storage.clone(),
                     Arc::new(RecordDeleter::new(storage.clone())),
                     None,
+                    None,
                 );
                 let body = list_body(&api, "limit=2").await?;
                 assert_eq!(
@@ -1436,6 +1563,7 @@ mod tests {
             let api = Api::new(
                 storage.clone(),
                 Arc::new(RecordDeleter::new(storage.clone())),
+                None,
                 None,
             );
             let body = list_body(&api, "after=user00000%40example.org&limit=2").await?;
@@ -1474,6 +1602,7 @@ mod tests {
                     storage.clone(),
                     Arc::new(RecordDeleter::new(storage.clone())),
                     None,
+                    None,
                 );
                 let Err(error) = api.list(Some("limit=2")).await else {
                     return Err("listing should fail".into());
@@ -1510,6 +1639,7 @@ mod tests {
                 storage.clone(),
                 Arc::new(RecordDeleter::new(storage.clone())),
                 None,
+                None,
             );
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let Err(error) = api.create(key.clone(), Password("a".into())).await else {
@@ -1523,6 +1653,249 @@ mod tests {
                 return Err("empty prepared input succeeded".into());
             };
             assert_eq!(error.code, "invalid_password");
+            Ok(())
+        })
+    }
+    const JSON: &str = "application/json";
+
+    fn room_router(rooms: Option<Arc<FakeRooms>>) -> Router {
+        let storage = MemoryStorage::new([]);
+        router(
+            storage.clone(),
+            Arc::new(RecordDeleter::new(storage)),
+            None,
+            rooms.map(|rooms| rooms as Arc<dyn ConferenceRooms>),
+        )
+    }
+
+    struct Reply {
+        status: StatusCode,
+        allow: Option<HeaderValue>,
+        body: Bytes,
+    }
+
+    async fn send(
+        router: &Router,
+        method: Method,
+        target: &str,
+        content_type: Option<&str>,
+        body: impl Into<Body>,
+    ) -> Result<Reply, TestError> {
+        let mut request = axum::http::Request::builder().method(method).uri(target);
+        if let Some(content_type) = content_type {
+            request = request.header(CONTENT_TYPE, content_type);
+        }
+        let response = TowerToHyperService::new(router.clone())
+            .call(request.body(body.into())?)
+            .await?;
+        Ok(Reply {
+            status: response.status(),
+            allow: response.headers().get(ALLOW).cloned(),
+            body: response.into_body().collect().await?.to_bytes(),
+        })
+    }
+
+    fn error_body(code: &str) -> String {
+        format!("{{\"error\":{{\"code\":\"{code}\"}}}}")
+    }
+
+    #[test]
+    fn room_routes_answer_rooms_inactive_without_a_source() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let router = room_router(None);
+            for (method, target, content_type) in [
+                (Method::GET, "/v1/rooms?domain=x", None),
+                (Method::DELETE, "/v1/rooms/a%40x", None),
+                (Method::DELETE, "/v1/rooms/a%40x", Some("text/plain")),
+            ] {
+                let reply = send(&router, method, target, content_type, "not json").await?;
+                assert_eq!(reply.status, StatusCode::NOT_FOUND, "{target}");
+                assert_eq!(reply.body, error_body("rooms_inactive"), "{target}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn room_routes_reject_other_methods_and_advertise_the_allowed_one() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let rooms = Arc::new(FakeRooms::destroying(Outcome::Destroyed(
+                RoomDestroyed::Done,
+            )));
+            let router = room_router(Some(Arc::clone(&rooms)));
+            for (method, target, allow) in [
+                (Method::POST, "/v1/rooms?domain=x", "GET"),
+                (Method::HEAD, "/v1/rooms?domain=x", "GET"),
+                (Method::GET, "/v1/rooms/a%40x", "DELETE"),
+            ] {
+                let reply = send(&router, method.clone(), target, None, Body::empty()).await?;
+                assert_eq!(
+                    reply.status,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "{method} {target}"
+                );
+                assert_eq!(
+                    reply.allow,
+                    Some(HeaderValue::from_static(allow)),
+                    "{method} {target}"
+                );
+            }
+            assert!(rooms.listings.lock().is_empty());
+            assert!(rooms.destroys.lock().is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn room_destroy_prepares_the_address_and_maps_every_outcome() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            for (outcome, status, code) in [
+                (
+                    Outcome::Destroyed(RoomDestroyed::Done),
+                    StatusCode::NO_CONTENT,
+                    None,
+                ),
+                (
+                    Outcome::Destroyed(RoomDestroyed::Pending),
+                    StatusCode::ACCEPTED,
+                    None,
+                ),
+                (
+                    Outcome::Destroyed(RoomDestroyed::NotFound),
+                    StatusCode::NOT_FOUND,
+                    Some("room_not_found"),
+                ),
+                (
+                    Outcome::Storage(StorageErrorKind::Unavailable),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("storage_unavailable"),
+                ),
+                (
+                    Outcome::Storage(StorageErrorKind::CommitUnknown),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some("commit_unknown"),
+                ),
+                (
+                    Outcome::Other,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some("internal_error"),
+                ),
+            ] {
+                let rooms = Arc::new(FakeRooms::destroying(outcome));
+                let reply = send(
+                    &room_router(Some(Arc::clone(&rooms))),
+                    Method::DELETE,
+                    "/v1/rooms/Coven%40Conference.Localhost",
+                    None,
+                    Body::empty(),
+                )
+                .await?;
+                assert_eq!(reply.status, status);
+                assert_eq!(reply.body, code.map(error_body).unwrap_or_default());
+                assert_eq!(
+                    *rooms.destroys.lock(),
+                    [("conference.localhost".to_owned(), "coven".to_owned(), None)]
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn room_destroy_rejects_addresses_that_are_not_bare_room_jids() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let rooms = Arc::new(FakeRooms::destroying(Outcome::Destroyed(
+                RoomDestroyed::Done,
+            )));
+            let router = room_router(Some(Arc::clone(&rooms)));
+            let overlong = format!("/v1/rooms/{}%40x", "a".repeat(MAX_PART_LEN * 2));
+            for (target, code) in [
+                ("/v1/rooms/conference.localhost", "invalid_jid"),
+                ("/v1/rooms/a%40b%2Fc", "invalid_jid"),
+                (&overlong, "invalid_jid"),
+                ("/v1/rooms/a%40b?reason=x", "invalid_request"),
+                ("/v1/rooms/a%zz%40b", "invalid_request"),
+            ] {
+                let reply = send(&router, Method::DELETE, target, None, Body::empty()).await?;
+                assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{target}");
+                assert_eq!(reply.body, error_body(code), "{target}");
+            }
+            assert!(rooms.destroys.lock().is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn room_destroy_takes_an_optional_reason() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let longest = "a".repeat(MAX_DESTROY_REASON_BYTES);
+            let reason = |text: &str| format!("{{\"reason\":\"{text}\"}}");
+            let accepted = reason(&longest);
+            let too_long = reason(&"a".repeat(MAX_DESTROY_REASON_BYTES + 1));
+            let oversized = reason(&"a".repeat(MAX_BODY));
+            for (content_type, body, expected) in [
+                (None, "", Ok(None)),
+                (Some(JSON), r#"{"reason":"Spam"}"#, Ok(Some("Spam"))),
+                (Some(JSON), r#"{"reason":""}"#, Ok(None)),
+                (Some(JSON), "{}", Ok(None)),
+                (Some(JSON), &accepted, Ok(Some(longest.as_str()))),
+                (
+                    Some(JSON),
+                    &too_long,
+                    Err((StatusCode::BAD_REQUEST, "invalid_reason")),
+                ),
+                (
+                    Some(JSON),
+                    r#"{"reason":"\u0001"}"#,
+                    Err((StatusCode::BAD_REQUEST, "invalid_reason")),
+                ),
+                (
+                    Some(JSON),
+                    r#"{"reason":"x","jid":"y"}"#,
+                    Err((StatusCode::BAD_REQUEST, "invalid_request")),
+                ),
+                (
+                    Some("text/plain"),
+                    r#"{"reason":"x"}"#,
+                    Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type")),
+                ),
+                (
+                    Some(JSON),
+                    &oversized,
+                    Err((StatusCode::PAYLOAD_TOO_LARGE, "body_too_large")),
+                ),
+            ] {
+                let rooms = Arc::new(FakeRooms::destroying(Outcome::Destroyed(
+                    RoomDestroyed::Done,
+                )));
+                let reply = send(
+                    &room_router(Some(Arc::clone(&rooms))),
+                    Method::DELETE,
+                    "/v1/rooms/coven%40conference.localhost",
+                    content_type,
+                    body.to_owned(),
+                )
+                .await?;
+                let destroys = rooms.destroys.lock();
+                match expected {
+                    Ok(reason) => {
+                        assert_eq!(reply.status, StatusCode::NO_CONTENT, "{reason:?}");
+                        assert_eq!(
+                            *destroys,
+                            [(
+                                "conference.localhost".to_owned(),
+                                "coven".to_owned(),
+                                reason.map(str::to_owned)
+                            )]
+                        );
+                    }
+                    Err((status, code)) => {
+                        assert_eq!(reply.status, status, "{code}");
+                        assert_eq!(reply.body, error_body(code), "{code}");
+                        assert!(destroys.is_empty(), "{code}");
+                    }
+                }
+            }
             Ok(())
         })
     }

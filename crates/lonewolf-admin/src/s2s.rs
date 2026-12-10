@@ -143,7 +143,7 @@ fn list_parameters(query: Option<&str>) -> Result<ListParameters<'_>, ApiError> 
     })
 }
 
-fn prepare_domain<'a>(domain: &str, arena: &'a mut Arena) -> Result<&'a str, ApiError> {
+pub(crate) fn prepare_domain<'a>(domain: &str, arena: &'a mut Arena) -> Result<&'a str, ApiError> {
     let jid = Jid::parse_in(domain, arena).map_err(|error| match error {
         JidError::AllocationFailed(_) | JidError::AccessFailed(_) => ApiError::internal(),
         _ => invalid_domain(),
@@ -155,7 +155,7 @@ fn prepare_domain<'a>(domain: &str, arena: &'a mut Arena) -> Result<&'a str, Api
     Ok(jid.domainpart())
 }
 
-fn invalid_domain() -> ApiError {
+pub(crate) fn invalid_domain() -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "invalid_domain")
 }
 

@@ -49,6 +49,7 @@ where
             storage.clone(),
             Arc::new(RecordDeleter::new(storage.clone())),
             source,
+            None,
         )?;
         let (stop, stopped) = oneshot::channel();
         let client = async {
@@ -699,6 +700,7 @@ fn shutdown_drains_an_accepted_request_and_removes_the_socket() -> TestResult {
             &path,
             storage.clone(),
             Arc::new(RecordDeleter::new(storage.clone())),
+            None,
             None,
         )?;
         let (stop, stopped) = oneshot::channel();

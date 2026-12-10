@@ -369,6 +369,7 @@ fn run_internal(
                             s2s_connections.clone().map(|registry| {
                                 registry as Arc<dyn lonewolf_admin::S2sConnections>
                             }),
+                            None,
                         )
                         .map_err(RunError::Admin)?,
                     )

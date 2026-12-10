@@ -45,13 +45,18 @@ fn name_start(ch: char) -> bool {
 }
 
 pub(crate) fn validate_text(text: &str) -> Result<(), BuildError> {
-    if text.chars().all(|ch| {
-        matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
-    }) {
+    if is_xml_text(text) {
         Ok(())
     } else {
         Err(BuildError::InvalidText)
     }
+}
+
+/// True when every character may appear in XML 1.0 character data.
+pub fn is_xml_text(text: &str) -> bool {
+    text.chars().all(|ch| {
+        matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
+    })
 }
 
 pub(super) fn escape(output: &mut impl fmt::Write, text: &str, attribute: bool) -> fmt::Result {

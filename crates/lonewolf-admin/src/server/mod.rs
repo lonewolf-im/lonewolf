@@ -23,6 +23,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use crate::api;
 use crate::deleter::AccountDeleter;
+use crate::rooms::ConferenceRooms;
 use crate::s2s::S2sConnections;
 
 const MAX_CONNECTIONS: usize = 32;
@@ -40,7 +41,8 @@ impl Server {
     ///
     /// Creates missing directories with mode 0700 and the socket with mode 0600.
     /// Refuses existing paths, including stale sockets.
-    /// The S2S listing answers `s2s_inactive` without a source.
+    /// The S2S listing answers `s2s_inactive` without a source, and the room routes answer
+    /// `rooms_inactive` without one.
     ///
     /// # Errors
     ///
@@ -57,6 +59,7 @@ impl Server {
         storage: impl Storage,
         deleter: Arc<dyn AccountDeleter>,
         s2s: Option<Arc<dyn S2sConnections>>,
+        rooms: Option<Arc<dyn ConferenceRooms>>,
     ) -> io::Result<Self> {
         let parent = path
             .parent()
@@ -96,7 +99,7 @@ impl Server {
         Ok(Self {
             listener: UnixListener::from_std(listener)?,
             socket,
-            router: api::router(storage, deleter, s2s),
+            router: api::router(storage, deleter, s2s, rooms),
         })
     }
 

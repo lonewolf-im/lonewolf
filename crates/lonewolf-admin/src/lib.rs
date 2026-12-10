@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Serves the administration API for accounts and federation connections over a private Unix socket.
+//! Serves the administration API for accounts, federation connections and conference rooms over a
+//! private Unix socket.
 //! Access relies on socket permissions.
 
 #[cfg(not(unix))]
@@ -8,9 +9,14 @@ compile_error!("Lonewolf supports Unix targets only.");
 
 mod api;
 mod deleter;
+mod rooms;
 mod s2s;
 mod server;
 
 pub use deleter::{AccountDeleter, DeleterError, RecordDeleter};
+pub use rooms::{
+    ConferenceRoom, ConferenceRoomState, ConferenceRooms, MAX_DESTROY_REASON_BYTES, RoomDestroyed,
+    RoomPage, RoomSummary, RoomsError, RoomsFuture,
+};
 pub use s2s::{S2sConnection, S2sConnections, S2sDirection, S2sTlsMode};
 pub use server::Server;

@@ -18,6 +18,7 @@ use crate::stanza::{
     MAX_ELEMENT_DEPTH, MessageType, NodeRef, PresenceType, SERVER_NAMESPACE,
     STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza, StanzaErrorCondition, StanzaKind,
     StanzaNamespace, StanzaType, WriteError, XML_NAMESPACE, escaped_attribute_chars, escaped_len,
+    is_xml_text,
 };
 use crate::test_support::declarations;
 use futures_util::io::AsyncWrite;
@@ -1208,6 +1209,16 @@ fn escaped_len_matches_written_text_and_attributes() -> TestResult {
         );
     }
     Ok(())
+}
+
+#[test]
+fn is_xml_text_matches_xml_character_data() {
+    for text in ["", "a\tb\nc\r", "é😀", "\u{fffd}"] {
+        assert!(is_xml_text(text), "{text:?}");
+    }
+    for text in ["\u{0}", "\u{1}", "\u{fffe}", "\u{b}"] {
+        assert!(!is_xml_text(text), "{text:?}");
+    }
 }
 
 #[test]

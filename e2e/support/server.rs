@@ -882,13 +882,38 @@ timeout_secs = 1
     }
 
     pub fn admin_get(&self, target: &str) -> TestResult<(u16, serde_json::Value)> {
+        let (status, body) = self.admin_exchange(&format!(
+            "GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        ))?;
+        Ok((status, serde_json::from_str(&body)?))
+    }
+
+    pub fn admin_delete(
+        &self,
+        target: &str,
+        body: Option<&str>,
+    ) -> TestResult<(u16, Option<serde_json::Value>)> {
+        let request = match body {
+            Some(body) => format!(
+                "DELETE {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len(),
+            ),
+            None => {
+                format!("DELETE {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            }
+        };
+        let (status, body) = self.admin_exchange(&request)?;
+        let body = (!body.is_empty())
+            .then(|| serde_json::from_str(&body))
+            .transpose()?;
+        Ok((status, body))
+    }
+
+    fn admin_exchange(&self, request: &str) -> TestResult<(u16, String)> {
         let mut stream = UnixStream::connect(self.fixture_path().join("run/lonewolf/admin.sock"))?;
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
-        write!(
-            stream,
-            "GET {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        )?;
+        stream.write_all(request.as_bytes())?;
         let mut response = String::new();
         stream.read_to_string(&mut response)?;
         let (headers, body) = response
@@ -899,7 +924,7 @@ timeout_secs = 1
             .next()
             .and_then(|line| line.split_whitespace().nth(1))
             .ok_or("missing HTTP status")?;
-        Ok((status.parse()?, serde_json::from_str(body)?))
+        Ok((status.parse()?, body.to_owned()))
     }
 
     pub fn create_account(&self, username: &str, password: &str) -> TestResult {
@@ -964,17 +989,11 @@ timeout_secs = 1
     }
 
     pub fn delete_account(&self, username: &str) -> TestResult {
-        let mut stream = UnixStream::connect(self.fixture_path().join("run/lonewolf/admin.sock"))?;
-        stream.set_read_timeout(Some(TIMEOUT))?;
-        stream.set_write_timeout(Some(TIMEOUT))?;
-        write!(
-            stream,
-            "DELETE /v1/accounts/{username}%40{domain} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-            domain = self.domain,
+        let (status, body) = self.admin_delete(
+            &format!("/v1/accounts/{username}%40{domain}", domain = self.domain),
+            None,
         )?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response)?;
-        assert!(response.starts_with("HTTP/1.1 204 "), "{response}");
+        assert_eq!(status, 204, "{body:?}");
         Ok(())
     }
 }

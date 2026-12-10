@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fs;
+
+use compio::runtime::Runtime;
+use lonewolf_storage::muc::MucRoomWrites;
+use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
+use serde_json::{Value, json};
+
+use crate::support::{C2sSuite, PASSWORD, TestResult};
+
+use super::config::{PUBLICROOM, field, result_from, submit_to};
+use super::persistence::persistent_room;
+use super::{
+    ALICE, BOB, CLIENT, FIRSTWITCH, MUC_USER, ROOM, SERVICE, THIRDWITCH, alice, create, depart,
+    enter_as_participant, item, join, presence, room_with_bob, statuses, subject, user,
+};
+
+const ROOMS: &str = "/v1/rooms?domain=conference.localhost";
+const ROOM_PATH: &str = "/v1/rooms/room%40conference.localhost";
+const TMP: &str = "tmp@conference.localhost";
+const TMP_FIRSTWITCH: &str = "tmp@conference.localhost/firstwitch";
+const TMP_THIRDWITCH: &str = "tmp@conference.localhost/thirdwitch";
+const REASON: &str = "Closed by the operator";
+
+fn destroyed(from: &str, to: &str, jid: Option<&str>, destroy: &str) -> String {
+    format!(
+        "<presence xmlns='{CLIENT}' type='unavailable' from='{from}' to='{to}'><x xmlns='{MUC_USER}'>{}{destroy}{}</x></presence>",
+        item("none", "none", jid),
+        statuses(&[110])
+    )
+}
+
+fn with_reason(reason: &str) -> String {
+    format!("<destroy><reason>{reason}</reason></destroy>")
+}
+
+fn listed(suite: &C2sSuite, target: &str) -> TestResult<Value> {
+    let (status, body) = suite.admin_get(target)?;
+    assert_eq!(status, 200, "{body}");
+    Ok(body)
+}
+
+fn no_rooms(configured: bool) -> Value {
+    json!({"configured": configured, "rooms": [], "next_cursor": null})
+}
+
+fn not_found() -> Value {
+    json!({"error": {"code": "room_not_found"}})
+}
+
+fn reason_body(reason: &str) -> String {
+    json!({ "reason": reason }).to_string()
+}
+
+#[test]
+fn operator_lists_rooms_with_owner_persistence_visibility_and_occupants() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    persistent_room(&mut alice, &[field(PUBLICROOM, &["1"])])?;
+    create(&mut alice, ALICE, TMP_FIRSTWITCH)?;
+    submit_to(&mut alice, TMP, "unlock", &[])?;
+    alice.expect_xml(&result_from(TMP, ALICE, "unlock"))?;
+    join(&mut bob, TMP_THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        TMP_FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        TMP_THIRDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(TMP, BOB))?;
+    alice.expect_xml(&presence(
+        TMP_THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    let persistent = json!({
+        "jid": ROOM,
+        "state": "live",
+        "owner": "alice@localhost",
+        "persistent": true,
+        "public": true,
+        "occupants": 1,
+    });
+    let temporary = json!({
+        "jid": TMP,
+        "state": "live",
+        "owner": "alice@localhost",
+        "persistent": false,
+        "public": false,
+        "occupants": 2,
+    });
+
+    assert_eq!(
+        listed(&suite, ROOMS)?,
+        json!({
+            "configured": true,
+            "rooms": [persistent, temporary],
+            "next_cursor": null,
+        })
+    );
+    assert_eq!(
+        listed(&suite, &format!("{ROOMS}&limit=1"))?,
+        json!({"configured": true, "rooms": [persistent], "next_cursor": "room"})
+    );
+    assert_eq!(
+        listed(&suite, &format!("{ROOMS}&limit=1&after=room"))?,
+        json!({"configured": true, "rooms": [temporary], "next_cursor": null})
+    );
+
+    depart(&mut bob, TMP_THIRDWITCH, &mut [&mut alice])?;
+    alice.close()?;
+    bob.close()?;
+    Ok(())
+}
+
+#[test]
+fn operator_destroys_a_room_with_a_reason_and_it_stays_gone_after_a_restart() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    persistent_room(&mut alice, &[])?;
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        THIRDWITCH,
+        &[presence(
+            FIRSTWITCH,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    assert_eq!(
+        suite.admin_delete(ROOM_PATH, Some(&reason_body(REASON)))?,
+        (204, None)
+    );
+    alice.expect_xml(&destroyed(
+        FIRSTWITCH,
+        ALICE,
+        Some(ALICE),
+        &with_reason(REASON),
+    ))?;
+    bob.expect_xml(&destroyed(THIRDWITCH, BOB, None, &with_reason(REASON)))?;
+    alice.close()?;
+    bob.close()?;
+    assert_eq!(listed(&suite, ROOMS)?, no_rooms(true));
+
+    suite.restart()?;
+    assert_eq!(listed(&suite, ROOMS)?, no_rooms(true));
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+    alice.close()?;
+    Ok(())
+}
+
+#[test]
+fn operator_destroys_a_temporary_room_without_a_reason() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+
+    assert_eq!(suite.admin_delete(ROOM_PATH, None)?, (204, None));
+    alice.expect_xml(&destroyed(FIRSTWITCH, ALICE, Some(ALICE), "<destroy/>"))?;
+    bob.expect_xml(&destroyed(THIRDWITCH, BOB, None, "<destroy/>"))?;
+    assert_eq!(
+        suite.admin_delete(ROOM_PATH, None)?,
+        (404, Some(not_found()))
+    );
+
+    alice.close()?;
+    bob.close()?;
+    Ok(())
+}
+
+#[test]
+fn operator_destroy_reason_of_the_largest_size_reaches_occupants() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    persistent_room(&mut alice, &[])?;
+    let largest = "x".repeat(1024);
+
+    assert_eq!(
+        suite.admin_delete(ROOM_PATH, Some(&reason_body(&format!("{largest}x"))))?,
+        (400, Some(json!({"error": {"code": "invalid_reason"}})))
+    );
+    assert_eq!(
+        listed(&suite, ROOMS)?,
+        json!({
+            "configured": true,
+            "rooms": [{
+                "jid": ROOM,
+                "state": "live",
+                "owner": "alice@localhost",
+                "persistent": true,
+                "public": false,
+                "occupants": 1,
+            }],
+            "next_cursor": null,
+        })
+    );
+    assert_eq!(
+        suite.admin_delete(ROOM_PATH, Some(&reason_body(&largest)))?,
+        (204, None)
+    );
+    alice.expect_xml(&destroyed(
+        FIRSTWITCH,
+        ALICE,
+        Some(ALICE),
+        &with_reason(&largest),
+    ))?;
+
+    alice.close()?;
+    Ok(())
+}
+
+#[test]
+fn operator_destroy_of_an_unknown_room_is_not_found() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+
+    assert_eq!(
+        suite.admin_delete("/v1/rooms/nobody%40conference.localhost", None)?,
+        (404, Some(not_found()))
+    );
+    Ok(())
+}
+
+#[test]
+fn operator_lists_and_deletes_an_undecodable_record() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    suite.stop()?;
+    let storage = RedbStorage::open(suite.fixture_path().join("data/lonewolf.dat"))?;
+    Runtime::new()?.block_on(async {
+        let mut transaction = storage.begin_write().await?;
+        transaction.put_muc_room(SERVICE, "broken", &[0xff]).await?;
+        transaction.commit().await?;
+        TestResult::Ok(())
+    })?;
+    drop(storage);
+    suite.restart()?;
+
+    assert_eq!(
+        listed(&suite, ROOMS)?,
+        json!({
+            "configured": true,
+            "rooms": [{
+                "jid": "broken@conference.localhost",
+                "state": "undecodable",
+                "owner": null,
+                "persistent": true,
+                "public": null,
+                "occupants": 0,
+            }],
+            "next_cursor": null,
+        })
+    );
+    let broken = "/v1/rooms/broken%40conference.localhost";
+    assert_eq!(suite.admin_delete(broken, None)?, (204, None));
+    assert_eq!(listed(&suite, ROOMS)?, no_rooms(true));
+    assert_eq!(suite.admin_delete(broken, None)?, (404, Some(not_found())));
+    Ok(())
+}
+
+#[test]
+fn operator_reaches_rooms_of_an_unconfigured_conference_domain() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    persistent_room(&mut alice, &[field(PUBLICROOM, &["1"])])?;
+    alice.close()?;
+    suite.stop()?;
+    let config = suite.fixture_path().join("lonewolf.toml");
+    let settings = fs::read_to_string(&config)?;
+    assert_eq!(settings.matches("extensions = ['disco', 'muc']").count(), 1);
+    fs::write(
+        &config,
+        settings.replace("extensions = ['disco', 'muc']", "extensions = ['disco']"),
+    )?;
+    suite.restart()?;
+
+    assert_eq!(
+        listed(&suite, ROOMS)?,
+        json!({
+            "configured": false,
+            "rooms": [{
+                "jid": ROOM,
+                "state": "stored",
+                "owner": "alice@localhost",
+                "persistent": true,
+                "public": true,
+                "occupants": 0,
+            }],
+            "next_cursor": null,
+        })
+    );
+    assert_eq!(suite.admin_delete(ROOM_PATH, None)?, (204, None));
+    assert_eq!(listed(&suite, ROOMS)?, no_rooms(false));
+    Ok(())
+}
+
+#[test]
+fn room_routes_validate_their_input() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let error = |code: &str| json!({"error": {"code": code}});
+
+    assert_eq!(
+        suite.admin_get("/v1/rooms")?,
+        (400, error("invalid_request"))
+    );
+    assert_eq!(
+        suite.admin_get("/v1/rooms?domain=alice%40localhost")?,
+        (400, error("invalid_domain"))
+    );
+    assert_eq!(
+        suite.admin_delete("/v1/rooms/conference.localhost", None)?,
+        (400, Some(error("invalid_jid")))
+    );
+    Ok(())
+}

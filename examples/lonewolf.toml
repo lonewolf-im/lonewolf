@@ -85,7 +85,7 @@
 
 # Choose the domain and limits of the chat room service for this host.
 # Keep muc in this host's extension list when configuring these settings.
-# Deleting an account removes the rooms it owns, which is the only way to remove a persistent room without its owner.
+# Deleting an account removes the rooms it owns. The operator can also list and remove rooms with lonewolfctl room list and lonewolfctl room destroy.
 # [hosts."example.com".muc]
 # Choose the domain that serves chat rooms. The default adds the conference. prefix to the host name.
 # Use a name that no host, component, or route uses. Other servers reach it only when this host

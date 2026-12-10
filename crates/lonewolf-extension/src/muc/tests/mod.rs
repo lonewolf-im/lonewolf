@@ -9,6 +9,7 @@ mod handler;
 mod history;
 mod iq;
 mod message;
+mod operator;
 mod options;
 mod persistence;
 mod private;

@@ -7,26 +7,18 @@ use lonewolf_xmpp::stanza::{MessageType, PresenceType, StanzaType};
 
 use super::persistence::{create, listed, persistent_room, submit};
 use super::rooms::{ALICE, BOB, CAROL, CLIENT, error_of, join, presence};
-use super::support::{Harness, Out, SERVICE, el, stanza};
+use super::support::{Harness, Out, SERVICE, el, record, stanza};
 
 const OTHER_SERVICE: &str = "conference.other.localhost";
 const UNCONFIGURED: &str = "conference.gone.localhost";
 const OWNER: &str = "alice@localhost";
 const REMOTE_ALICE: &str = "alice@remote.example/laptop";
 
-/// A record that names `owner` and keeps every setting at its default.
-fn record(owner: &str) -> Vec<u8> {
-    let mut record = vec![1];
-    record.extend_from_slice(&u16::try_from(owner.len()).unwrap().to_be_bytes());
-    record.extend_from_slice(owner.as_bytes());
-    record
-}
-
 fn occupant(room: &str, nick: &str) -> String {
     format!("{room}@{SERVICE}/{nick}")
 }
 
-fn leave(h: &Harness, real: &str, room: &str, nick: &str) {
+pub(super) fn leave(h: &Harness, real: &str, room: &str, nick: &str) {
     h.send(presence(
         real,
         &occupant(room, nick),
@@ -38,7 +30,7 @@ fn leave(h: &Harness, real: &str, room: &str, nick: &str) {
     h.delivered();
 }
 
-fn enter(h: &Harness, real: &str, room: &str, nick: &str) -> Vec<Out> {
+pub(super) fn enter(h: &Harness, real: &str, room: &str, nick: &str) -> Vec<Out> {
     h.send(join(real, &occupant(room, nick))).unwrap();
     h.delivered()
 }

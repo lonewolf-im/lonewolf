@@ -55,7 +55,7 @@ pub(super) fn persistent_room(h: &Harness, real: &str, room: &str) {
     assert!(answer.contains("type=\"result\""), "{answer}");
 }
 
-fn destroy(h: &Harness, real: &str, room: &str) {
+pub(super) fn destroy(h: &Harness, real: &str, room: &str) {
     let jid = format!("{room}@{SERVICE}");
     h.send(iq(
         IqType::Set,

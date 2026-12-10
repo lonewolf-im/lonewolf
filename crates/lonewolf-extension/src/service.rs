@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime};
@@ -80,6 +81,33 @@ pub trait ServiceOutbound<A: ChunkAllocator>: HostLookup {
     }
 }
 
+/// One room of a service, as an operator sees it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceRoom {
+    /// The room ID: the prepared localpart of the room's address.
+    pub room: Box<str>,
+    pub state: ServiceRoomState,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ServiceRoomState {
+    /// Held by the running service, with or without occupants.
+    Live(RoomFacts),
+    /// A readable stored record that the running service does not hold.
+    Stored(RoomFacts),
+    /// A stored record that cannot be read.
+    Undecodable,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RoomFacts {
+    /// The owner's bare JID.
+    pub owner: Box<str>,
+    pub persistent: bool,
+    pub public: bool,
+    pub occupants: usize,
+}
+
 pub trait ServiceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
     /// Runs once for each service domain the handler serves, before the server accepts any connection.
     /// An error stops the server from starting.
@@ -98,6 +126,18 @@ pub trait ServiceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         stanza: RoutedStanza<A>,
         context: ServiceContext<'a, A, S>,
     ) -> ExtensionFuture<'a, Result<(), HandlerError>>;
+
+    /// One page of the rooms of `domain` whose IDs sort after `after`, in byte order of the ID, at most `limit`.
+    /// None when the handler holds no rooms on `domain`.
+    fn rooms<'a>(
+        &'a self,
+        _domain: &'a str,
+        _storage: &'a S,
+        _after: Option<&'a str>,
+        _limit: NonZeroUsize,
+    ) -> Option<ExtensionFuture<'a, Result<Vec<ServiceRoom>, StorageError>>> {
+        None
+    }
 }
 
 #[cfg(test)]

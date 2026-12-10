@@ -12,6 +12,7 @@ use lonewolf_storage::muc::MucRoomError;
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::race::race;
 
+use super::facts::Facts;
 use super::forgotten::Condemned;
 use super::registry::{Retirement, creator_key_of, creator_quota};
 use super::store::StoreError;
@@ -37,6 +38,7 @@ pub(super) struct Actor<A: ChunkAllocator> {
     pub(super) retirement: Retirement<A>,
     /// Owners of deleted accounts, whose room this actor destroys before its next command.
     pub(super) condemned: Arc<Condemned>,
+    pub(super) facts: Arc<Facts>,
     pub(super) buffer: Vec<Box<dyn Source<A>>>,
     /// Recipients that a send found gone, with the visit number the stanza was built for.
     pub(super) lost: Vec<(Arc<str>, u64)>,
@@ -166,6 +168,7 @@ impl<A: ChunkAllocator> Actor<A> {
             );
         }
         let output = self.room.end_unanswered();
+        self.facts.publish(&self.room);
         tracing::info!(
             service_domain = &*self.domain,
             room = self.room.id(),
@@ -231,6 +234,7 @@ impl<A: ChunkAllocator> Actor<A> {
         } = self
             .room
             .apply(command, &self.limits, wall, self.sender.now());
+        self.facts.publish(&self.room);
         tracing::debug!(
             service_domain = &*self.domain,
             room_jid = &*self.room_jid,

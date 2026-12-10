@@ -21,13 +21,14 @@ use serde::{Deserialize, Serialize};
 use tokio::runtime::Builder;
 use zeroize::Zeroizing;
 
-use crate::cli::{AccountCommand, Cli, Command, S2sCommand};
+use crate::cli::{AccountCommand, Cli, Command, RoomCommand, S2sCommand};
 use crate::client::Client;
 
 mod cli;
 mod client;
 
 const MAX_PASSWORD_BYTES: usize = 8192;
+const MAX_DESTROY_REASON_BYTES: usize = 1024;
 const PAGE_SIZE: usize = 100;
 
 fn main() -> ExitCode {
@@ -68,7 +69,11 @@ async fn execute(cli: Cli) -> Result<(), CtlError> {
             AccountCommand::List { limit } => list_accounts(&client, cli.json, limit).await,
             AccountCommand::Get { jid } => {
                 let body = client
-                    .request(Method::GET, &account_path(&jid), Vec::new())
+                    .request(
+                        Method::GET,
+                        &resource_path("/v1/accounts", &jid),
+                        Vec::new(),
+                    )
                     .await?
                     .expect_status(StatusCode::OK)?;
                 print_account(&body, cli.json)
@@ -90,10 +95,14 @@ async fn execute(cli: Cli) -> Result<(), CtlError> {
             }
             AccountCommand::Delete { jid, yes } => {
                 if !yes {
-                    confirm_delete(&jid)?;
+                    confirm(&format!("Delete account {jid}?"), "deletion")?;
                 }
                 client
-                    .request(Method::DELETE, &account_path(&jid), Vec::new())
+                    .request(
+                        Method::DELETE,
+                        &resource_path("/v1/accounts", &jid),
+                        Vec::new(),
+                    )
                     .await?
                     .expect_status(StatusCode::NO_CONTENT)?;
                 print_mutation(cli.json)
@@ -106,7 +115,7 @@ async fn execute(cli: Cli) -> Result<(), CtlError> {
                 let body = serialize(&ChangePassword {
                     password: &password,
                 })?;
-                let path = format!("{}/password", account_path(&jid));
+                let path = format!("{}/password", resource_path("/v1/accounts", &jid));
                 client
                     .request(Method::PUT, &path, body)
                     .await?
@@ -117,14 +126,19 @@ async fn execute(cli: Cli) -> Result<(), CtlError> {
         Command::S2s {
             command: S2sCommand::List { domain, limit },
         } => list_s2s(&client, cli.json, domain.as_deref(), limit).await,
+        Command::Room { command } => match command {
+            RoomCommand::List { domain, limit } => {
+                list_rooms(&client, cli.json, &domain, limit).await
+            }
+            RoomCommand::Destroy { jid, reason, yes } => {
+                destroy_room(&client, cli.json, &jid, reason.as_deref(), yes).await
+            }
+        },
     }
 }
 
-fn account_path(jid: &str) -> String {
-    format!(
-        "/v1/accounts/{}",
-        utf8_percent_encode(jid, NON_ALPHANUMERIC)
-    )
+fn resource_path(prefix: &str, jid: &str) -> String {
+    format!("{prefix}/{}", utf8_percent_encode(jid, NON_ALPHANUMERIC))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -326,52 +340,224 @@ async fn list_s2s(
 }
 
 fn write_s2s_table(output: &mut impl Write, connections: &[S2sConnection]) -> io::Result<()> {
-    let headers = [
-        "ID",
-        "DIRECTION",
-        "BIDI",
-        "LOCAL",
-        "REMOTE",
-        "ADDRESS",
-        "TLS",
-        "UPTIME",
-        "RECEIVED",
-        "SENT",
-    ];
+    let rows = connections
+        .iter()
+        .map(|connection| {
+            let tls_mode = table_value(&connection.tls_mode);
+            let tls_version = table_value(&connection.tls_version);
+            [
+                Cow::Owned(connection.connection_id.to_string()),
+                table_value(&connection.direction),
+                Cow::Borrowed(yes_no(connection.bidirectional)),
+                table_value(&connection.local_domain),
+                table_value(&connection.remote_domain),
+                table_value(connection.remote_address.as_deref().unwrap_or("-")),
+                Cow::Owned(format!("{tls_mode} {tls_version}")),
+                Cow::Owned(format_uptime(connection.uptime_secs)),
+                Cow::Owned(format_bytes(connection.bytes_received)),
+                Cow::Owned(format_bytes(connection.bytes_sent)),
+            ]
+        })
+        .collect();
+    write_table(
+        output,
+        [
+            "ID",
+            "DIRECTION",
+            "BIDI",
+            "LOCAL",
+            "REMOTE",
+            "ADDRESS",
+            "TLS",
+            "UPTIME",
+            "RECEIVED",
+            "SENT",
+        ],
+        rows,
+    )
+}
+
+#[derive(Deserialize, Serialize)]
+struct RoomRow {
+    jid: String,
+    state: String,
+    owner: Option<String>,
+    persistent: bool,
+    public: Option<bool>,
+    occupants: u64,
+}
+
+#[derive(Deserialize)]
+struct RoomPage {
+    configured: bool,
+    rooms: Vec<RoomRow>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RoomListing<'a> {
+    configured: bool,
+    rooms: &'a [RoomRow],
+}
+
+async fn list_rooms(
+    client: &Client,
+    json: bool,
+    domain: &str,
+    limit: Option<NonZeroUsize>,
+) -> Result<(), CtlError> {
+    let limit = limit.map_or(usize::MAX, NonZeroUsize::get);
+    let mut configured = true;
+    let mut rooms = Vec::new();
+    let mut cursor: Option<String> = None;
+    while rooms.len() < limit {
+        let page_size = (limit - rooms.len()).min(PAGE_SIZE);
+        let mut uri = format!(
+            "/v1/rooms?domain={}&limit={page_size}",
+            utf8_percent_encode(domain, NON_ALPHANUMERIC)
+        );
+        if let Some(after) = cursor.as_deref() {
+            uri.push_str("&after=");
+            uri.extend(utf8_percent_encode(after, NON_ALPHANUMERIC));
+        }
+        let body = client
+            .request(Method::GET, &uri, Vec::new())
+            .await?
+            .expect_status(StatusCode::OK)?;
+        let page: RoomPage =
+            serde_json::from_slice(&body).map_err(|_| CtlError::invalid_response())?;
+        if page.rooms.len() > page_size
+            || (page.rooms.is_empty() && page.next_cursor.is_some())
+            || cursor
+                .as_deref()
+                .zip(page.next_cursor.as_deref())
+                .is_some_and(|(after, next)| next <= after)
+        {
+            return Err(CtlError::invalid_response());
+        }
+
+        if cursor.is_none() {
+            configured = page.configured;
+        }
+        rooms.extend(page.rooms);
+        let Some(next) = page.next_cursor else { break };
+        cursor = Some(next);
+    }
+
+    if !json && !configured {
+        eprintln!(
+            "note: {} is not a configured conference domain; showing stored rooms only",
+            table_value(domain)
+        );
+    }
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    if json {
+        serde_json::to_writer(
+            &mut output,
+            &RoomListing {
+                configured,
+                rooms: &rooms,
+            },
+        )
+        .map_err(|_| CtlError::output(io::Error::other("cannot write JSON")))?;
+        output.write_all(b"\n").map_err(CtlError::output)?;
+    } else {
+        write_room_table(&mut output, &rooms).map_err(CtlError::output)?;
+    }
+    output.flush().map_err(CtlError::output)
+}
+
+fn write_room_table(output: &mut impl Write, rooms: &[RoomRow]) -> io::Result<()> {
+    let rows = rooms
+        .iter()
+        .map(|room| {
+            [
+                table_value(&room.jid),
+                table_value(room.owner.as_deref().unwrap_or("-")),
+                Cow::Borrowed(yes_no(room.persistent)),
+                Cow::Borrowed(room.public.map_or("-", yes_no)),
+                Cow::Owned(room.occupants.to_string()),
+                table_value(&room.state),
+            ]
+        })
+        .collect();
+    write_table(
+        output,
+        ["JID", "OWNER", "PERSISTENT", "PUBLIC", "OCCUPANTS", "STATE"],
+        rows,
+    )
+}
+
+#[derive(Serialize)]
+struct DestroyRoom<'a> {
+    reason: &'a str,
+}
+
+async fn destroy_room(
+    client: &Client,
+    json: bool,
+    jid: &str,
+    reason: Option<&str>,
+    yes: bool,
+) -> Result<(), CtlError> {
+    if reason.is_some_and(|reason| reason.len() > MAX_DESTROY_REASON_BYTES) {
+        return Err(CtlError::new(
+            "invalid_reason",
+            "destroy reason must contain at most 1024 bytes",
+        ));
+    }
+    if !yes {
+        confirm(&format!("Destroy room {jid}?"), "destroy")?;
+    }
+    let body = match reason {
+        Some(reason) => serialize(&DestroyRoom { reason })?,
+        None => Vec::new(),
+    };
+    let (status, _) = client
+        .request(Method::DELETE, &resource_path("/v1/rooms", jid), body)
+        .await?
+        .expect_one_of(&[StatusCode::NO_CONTENT, StatusCode::ACCEPTED])?;
+    if status != StatusCode::ACCEPTED {
+        return print_mutation(json);
+    }
+    if json {
+        io::stdout()
+            .lock()
+            .write_all(b"{\"ok\":true,\"pending\":true}\n")
+            .map_err(CtlError::output)?;
+    } else {
+        eprintln!(
+            "note: the room's record is deleted and the room ends before it handles anything else"
+        );
+    }
+    Ok(())
+}
+
+fn write_table<'a, const N: usize>(
+    output: &mut impl Write,
+    headers: [&'a str; N],
+    rows: Vec<[Cow<'a, str>; N]>,
+) -> io::Result<()> {
     let mut widths = headers.map(str::len);
-    let mut rows = Vec::with_capacity(connections.len());
-    for connection in connections {
-        let tls_mode = table_value(&connection.tls_mode);
-        let tls_version = table_value(&connection.tls_version);
-        let row = [
-            Cow::Owned(connection.connection_id.to_string()),
-            table_value(&connection.direction),
-            Cow::Borrowed(if connection.bidirectional {
-                "yes"
-            } else {
-                "no"
-            }),
-            table_value(&connection.local_domain),
-            table_value(&connection.remote_domain),
-            table_value(connection.remote_address.as_deref().unwrap_or("-")),
-            Cow::Owned(format!("{tls_mode} {tls_version}")),
-            Cow::Owned(format_uptime(connection.uptime_secs)),
-            Cow::Owned(format_bytes(connection.bytes_received)),
-            Cow::Owned(format_bytes(connection.bytes_sent)),
-        ];
-        for (width, value) in widths.iter_mut().zip(&row) {
+    for row in &rows {
+        for (width, value) in widths.iter_mut().zip(row) {
             *width = (*width).max(value.chars().count());
         }
-        rows.push(row);
     }
     for row in std::iter::once(headers.map(Cow::Borrowed)).chain(rows) {
-        let [columns @ .., last] = row;
-        for (value, width) in columns.into_iter().zip(widths) {
+        let Some((last, columns)) = row.split_last() else {
+            continue;
+        };
+        for (value, width) in columns.iter().zip(widths) {
             write!(output, "{value:<width$}  ")?;
         }
         writeln!(output, "{last}")?;
     }
     Ok(())
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value { "yes" } else { "no" }
 }
 
 fn table_value(value: &str) -> Cow<'_, str> {
@@ -463,14 +649,14 @@ fn prompt_password(prompt: &str) -> Result<Zeroizing<String>, CtlError> {
         })
 }
 
-fn confirm_delete(jid: &str) -> Result<(), CtlError> {
+fn confirm(question: &str, action: &str) -> Result<(), CtlError> {
     if !io::stdin().is_terminal() {
         return Err(CtlError::new(
             "confirmation_required",
-            "deletion requires a terminal confirmation or --yes",
+            format!("{action} requires a terminal confirmation or --yes"),
         ));
     }
-    eprint!("Delete account {jid}? [y/N] ");
+    eprint!("{question} [y/N] ");
     io::stderr().flush().map_err(CtlError::input)?;
     let mut answer = String::new();
     io::stdin()
@@ -479,7 +665,7 @@ fn confirm_delete(jid: &str) -> Result<(), CtlError> {
     if answer.trim().eq_ignore_ascii_case("y") || answer.trim().eq_ignore_ascii_case("yes") {
         Ok(())
     } else {
-        Err(CtlError::new("cancelled", "deletion cancelled"))
+        Err(CtlError::new("cancelled", format!("{action} cancelled")))
     }
 }
 
@@ -514,13 +700,16 @@ impl CtlError {
             "weak_password" => {
                 "password must contain at least 15 characters and 3 distinct characters after SASLprep"
             }
-            "storage_unavailable" => "account storage is unavailable",
-            "commit_unknown" => "account change outcome is unknown",
+            "storage_unavailable" => "storage is unavailable",
+            "commit_unknown" => "change outcome is unknown",
             "invalid_request" => "admin service rejected the request",
             "body_too_large" => "password is too long for the admin service",
             "internal_error" => "admin service failed",
             "s2s_inactive" => "federation is not active on this server",
             "invalid_domain" => "invalid domain name",
+            "room_not_found" => "room not found",
+            "rooms_inactive" => "room administration is not available on this server",
+            "invalid_reason" => "invalid destroy reason",
             _ => "admin service returned an error",
         };
         Self::new(code, message)
@@ -587,6 +776,22 @@ mod tests {
         for (code, message) in [
             ("s2s_inactive", "federation is not active on this server"),
             ("invalid_domain", "invalid domain name"),
+        ] {
+            let error = CtlError::api(Some(code));
+            assert_eq!(error.code, code);
+            assert_eq!(error.message, message);
+        }
+    }
+
+    #[test]
+    fn room_error_codes_have_public_messages() {
+        for (code, message) in [
+            ("room_not_found", "room not found"),
+            (
+                "rooms_inactive",
+                "room administration is not available on this server",
+            ),
+            ("invalid_reason", "invalid destroy reason"),
         ] {
             let error = CtlError::api(Some(code));
             assert_eq!(error.code, code);

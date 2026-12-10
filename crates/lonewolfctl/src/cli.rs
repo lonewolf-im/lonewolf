@@ -36,6 +36,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: S2sCommand,
     },
+    #[command(about = "Manage conference rooms")]
+    Room {
+        #[command(subcommand)]
+        command: RoomCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -79,5 +84,23 @@ pub(crate) enum S2sCommand {
         domain: Option<String>,
         #[arg(long, value_name = "COUNT", help = "Maximum connections to print")]
         limit: Option<NonZeroUsize>,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum RoomCommand {
+    #[command(about = "List the rooms of a conference domain")]
+    List {
+        domain: String,
+        #[arg(long, value_name = "COUNT", help = "Maximum rooms to print")]
+        limit: Option<NonZeroUsize>,
+    },
+    #[command(about = "Destroy a room and tell its occupants")]
+    Destroy {
+        jid: String,
+        #[arg(long, value_name = "TEXT", help = "Reason sent to the occupants")]
+        reason: Option<String>,
+        #[arg(long, help = "Skip deletion confirmation")]
+        yes: bool,
     },
 }

@@ -1879,6 +1879,41 @@ fn operator_condemnation_of_a_stopped_actor_answers_nothing() {
 }
 
 #[test]
+fn operator_is_answered_only_after_the_notices_are_sent() {
+    let world = World::new(64, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.step();
+    world.outputs();
+    world.render.stanzas.store(1, Ordering::Relaxed);
+    world.sender.hold("");
+
+    let Ended::Condemned(receiver) = world.registry.end(ROOM, None) else {
+        panic!("the room is not running");
+    };
+    world.step();
+    assert_eq!(world.sender.take().len(), 1, "the notice is being sent");
+    assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+
+    world.sender.release();
+    world.step();
+    assert_eq!(receiver.try_recv(), Ok(true));
+}
+
+#[test]
+fn room_fences_nest_until_the_last_one_drops() {
+    let forgotten = Arc::<Forgotten>::default();
+    let first = forgotten.fence_room(DOMAIN, ROOM);
+    let second = forgotten.fence_room(DOMAIN, ROOM);
+    assert!(!forgotten.is_fenced(DOMAIN, "other"));
+    assert!(!forgotten.is_fenced("conference.other.localhost", ROOM));
+
+    drop(first);
+    assert!(forgotten.is_fenced(DOMAIN, ROOM));
+    drop(second);
+    assert!(!forgotten.is_fenced(DOMAIN, ROOM));
+}
+
+#[test]
 fn reused_room_id_with_another_owner_is_not_destroyed() {
     let world = World::new(64, 8);
     world.send(join(ALICE, "alice")).unwrap();

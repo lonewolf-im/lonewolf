@@ -152,6 +152,8 @@ pub trait ServiceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
 
     /// Destroys `room` of `domain` for the operator and tells its occupants `reason`, which is at most 1,024 bytes of
     /// XML character data. Deleting the stored record is the commit point: on an error nothing changed.
+    /// Run the returned future to completion, because dropped after the commit it leaves the room in place. Only the
+    /// wait in [`RoomDestruction::Ending`] may be bounded.
     /// None when the handler holds no rooms on `domain`.
     fn destroy_room<'a>(
         &'a self,

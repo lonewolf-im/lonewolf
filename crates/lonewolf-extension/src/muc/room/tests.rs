@@ -10,6 +10,8 @@ use std::sync::{Arc, Barrier};
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use async_channel::TryRecvError;
+use futures_executor::block_on;
 use lonewolf_storage::muc::MucRoomError;
 use lonewolf_storage::{StorageError, StorageErrorKind};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
@@ -22,8 +24,10 @@ use super::RoomRecord;
 use super::actor::YIELD_EVERY;
 use super::budget::{COMMAND_BYTES, Charge, QueueBytes};
 use super::config::{AllowPm, Invalid, MAX_ROOM_SECRET_BYTES};
+use super::forgotten::Forgotten;
 use super::history::MAX_HISTORY_BYTES;
-use super::registry::{Entry, Refusal, Refused, Registry};
+use super::operator;
+use super::registry::{Ended, Entry, Refusal, Refused, Registry};
 use super::store::StoreError;
 use super::visitors::Visitors;
 use super::{
@@ -38,7 +42,7 @@ use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
 use crate::muc::presence::is_visible;
 use crate::muc::tests::support::RecordingSender;
-use crate::service::{ServiceOutbound, ServiceSender};
+use crate::service::{RoomDestruction, ServiceOutbound, ServiceSender};
 
 type A = GlobalChunkAllocator;
 type Task = Pin<Box<dyn Future<Output = ()>>>;
@@ -48,6 +52,7 @@ const ALICE_PHONE: &str = "alice@localhost/phone";
 const BOB: &str = "bob@localhost/desk";
 const CAROL: &str = "carol@localhost/desk";
 const ROOM: &str = "room";
+const DOMAIN: &str = "conference.localhost";
 
 fn limits(max_rooms: usize, max_occupants: usize) -> Limits {
     Limits {
@@ -397,8 +402,8 @@ impl RoomStore for FakeStore {
         Box::pin(async move { Ok(self.record(Stored::Put(room.into(), record))?) })
     }
 
-    fn delete<'a>(&'a self, room: &'a str) -> ExtensionFuture<'a, Result<(), MucRoomError>> {
-        Box::pin(async move { self.record(Stored::Delete(room.into())) })
+    fn delete<'a>(&'a self, room: &'a str) -> ExtensionFuture<'a, Result<bool, MucRoomError>> {
+        Box::pin(async move { self.record(Stored::Delete(room.into())).map(|()| true) })
     }
 }
 
@@ -1767,6 +1772,145 @@ fn pass_reaches_a_room_whose_mailbox_is_full() {
     ));
     assert_eq!(world.registry.entries(), 0);
     assert_eq!(world.registry.creator_rooms("alice@localhost"), 0);
+}
+
+#[test]
+fn failed_record_delete_changes_nothing() {
+    let world = World::new(64, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.send(submit(ALICE, persistence(true))).unwrap();
+    world.send(join(BOB, "bob")).unwrap();
+    world.step();
+    world.outputs();
+    world.store.take();
+    let forgotten = Arc::<Forgotten>::default();
+    world.store.failing.store(true, Ordering::Relaxed);
+
+    let failed = block_on(operator::destroy(
+        &world.registry,
+        &*world.store,
+        &forgotten,
+        DOMAIN,
+        ROOM,
+        Some("ops"),
+    ));
+    assert!(failed.is_err());
+    world.step();
+    assert!(world.outputs().is_empty(), "nobody was told");
+    assert!(!forgotten.is_fenced(DOMAIN, ROOM));
+    assert_eq!(world.registry.held_by("alice@localhost"), [ROOM.into()]);
+    world.send(info(CAROL, InfoTarget::Room)).unwrap();
+    world.step();
+    let outputs = world.outputs();
+    assert!(matches!(outputs[0].reply, Some(Reply::RoomInfo(_))));
+    world.store.failing.store(false, Ordering::Relaxed);
+    world.send(submit(ALICE, named("Heath"))).unwrap();
+    world.step();
+    world.outputs();
+    assert!(matches!(&world.store.take()[..], [Stored::Put(..)]));
+
+    let RoomDestruction::Ending(mut ending) = block_on(operator::destroy(
+        &world.registry,
+        &*world.store,
+        &forgotten,
+        DOMAIN,
+        ROOM,
+        Some("ops"),
+    ))
+    .unwrap() else {
+        panic!("the running room is not ending");
+    };
+    world.step();
+    let outputs = world.outputs();
+    assert_eq!(outputs.len(), 1);
+    assert!(matches!(
+        &outputs[0].event,
+        Some(Event::Destroyed { members, alternate: None, reason: Some(reason), .. })
+            if members.len() == 2 && &**reason == "ops"
+    ));
+    let mut context = Context::from_waker(Waker::noop());
+    assert_eq!(
+        ending.as_mut().poll(&mut context),
+        std::task::Poll::Ready(Some(true))
+    );
+}
+
+#[test]
+fn operator_condemnation_of_an_absent_room_answers_false() {
+    let world = World::new(64, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.step();
+    world.outputs();
+    world.render.stanzas.store(1, Ordering::Relaxed);
+    world.sender.hold("");
+    world.send(destroy(ALICE, None, None)).unwrap();
+    world.step();
+    assert_eq!(
+        world.outputs().len(),
+        1,
+        "the owner's destroy is being sent"
+    );
+
+    let Ended::Condemned(receiver) = world.registry.end(ROOM, None) else {
+        panic!("the owner's destroy already retired the actor");
+    };
+    world.sender.release();
+    world.step();
+
+    assert_eq!(receiver.try_recv(), Ok(false));
+    assert!(world.outputs().is_empty(), "nothing more was sent");
+    assert_eq!(world.sender.take().len(), 1);
+    assert_eq!(world.registry.entries(), 0);
+}
+
+#[test]
+fn operator_condemnation_of_a_stopped_actor_answers_nothing() {
+    let world = World::new(64, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.step();
+    let Ended::Condemned(receiver) = world.registry.end(ROOM, None) else {
+        panic!("the room is not running");
+    };
+
+    world.outbound.kill();
+
+    assert_eq!(receiver.try_recv(), Err(TryRecvError::Closed));
+    assert!(matches!(world.registry.end(ROOM, None), Ended::Nothing));
+}
+
+#[test]
+fn operator_is_answered_only_after_the_notices_are_sent() {
+    let world = World::new(64, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.step();
+    world.outputs();
+    world.render.stanzas.store(1, Ordering::Relaxed);
+    world.sender.hold("");
+
+    let Ended::Condemned(receiver) = world.registry.end(ROOM, None) else {
+        panic!("the room is not running");
+    };
+    world.step();
+    assert_eq!(world.sender.take().len(), 1, "the notice is being sent");
+    assert_eq!(receiver.try_recv(), Err(TryRecvError::Empty));
+
+    world.sender.release();
+    world.step();
+    assert_eq!(receiver.try_recv(), Ok(true));
+}
+
+#[test]
+fn room_fences_nest_until_the_last_one_drops() {
+    let forgotten = Arc::<Forgotten>::default();
+    let first = forgotten.fence_room(DOMAIN, ROOM);
+    let second = forgotten.fence_room(DOMAIN, ROOM);
+    assert!(!forgotten.is_fenced(DOMAIN, "other"));
+    assert!(!forgotten.is_fenced("conference.other.localhost", ROOM));
+
+    drop(first);
+    assert!(forgotten.is_fenced(DOMAIN, ROOM));
+    drop(second);
+    assert!(!forgotten.is_fenced(DOMAIN, ROOM));
 }
 
 #[test]

@@ -3,41 +3,15 @@
 use futures_executor::block_on;
 use lonewolf_storage::WriteTransaction;
 use lonewolf_storage::muc::MucRoomWrites;
-use lonewolf_xmpp::stanza::{MessageType, StanzaType};
 
 use super::persistence::{create, listed, persistent_room, submit};
-use super::rooms::{ALICE, BOB, CAROL, CLIENT, enter, error_of, leave, occupant};
-use super::support::{Harness, Out, SERVICE, el, record, stanza};
+use super::rooms::{ALICE, BOB, CAROL, change_subject, enter, error_of, leave, occupant};
+use super::support::{Harness, SERVICE, assert_destroy_notice, record};
 
 const OTHER_SERVICE: &str = "conference.other.localhost";
 const UNCONFIGURED: &str = "conference.gone.localhost";
 const OWNER: &str = "alice@localhost";
 const REMOTE_ALICE: &str = "alice@remote.example/laptop";
-
-fn change_subject(h: &Harness, real: &str, room: &str) {
-    h.send(stanza(
-        StanzaType::Message(MessageType::Groupchat),
-        real,
-        &format!("{room}@{SERVICE}"),
-        None,
-        &[el("subject", CLIENT).text("Fire Burn")],
-    ))
-    .unwrap();
-}
-
-fn assert_destroy_notice(out: &Out, to: &str, from: &str) {
-    assert_eq!((out.to.as_str(), out.from.as_str()), (to, from), "{out:?}");
-    for part in [
-        "type=\"unavailable\"",
-        "affiliation=\"none\"",
-        "role=\"none\"",
-        "<destroy/>",
-        "<status code=\"110\"/>",
-    ] {
-        assert!(out.xml.contains(part), "{part} missing: {}", out.xml);
-    }
-    assert!(!out.xml.contains("<reason"), "{}", out.xml);
-}
 
 #[test]
 fn forget_account_deletes_only_the_accounts_records_on_every_configured_domain() {
@@ -185,10 +159,10 @@ fn pass_destroys_running_and_dormant_rooms_of_the_owner() {
     let mut sent = h.sends_until(4);
     sent.sort_by(|a, b| (&a.from, &a.to).cmp(&(&b.from, &b.to)));
     assert_eq!(sent.len(), 4, "{sent:?}");
-    assert_destroy_notice(&sent[0], BOB, &occupant("room", "bob"));
-    assert_destroy_notice(&sent[1], ALICE, &occupant("room", "owner"));
-    assert_destroy_notice(&sent[2], BOB, &occupant("temp", "bob"));
-    assert_destroy_notice(&sent[3], ALICE, &occupant("temp", "owner"));
+    assert_destroy_notice(&sent[0], BOB, &occupant("room", "bob"), None);
+    assert_destroy_notice(&sent[1], ALICE, &occupant("room", "owner"), None);
+    assert_destroy_notice(&sent[2], BOB, &occupant("temp", "bob"), None);
+    assert_destroy_notice(&sent[3], ALICE, &occupant("temp", "owner"), None);
     assert_eq!(h.registry().entries(), 0);
     assert_eq!(h.registry().rooms(), 0);
     assert_eq!(h.registry().creator_rooms(OWNER), 0);

@@ -108,6 +108,17 @@ pub struct RoomFacts {
     pub occupants: usize,
 }
 
+/// What an operator's destroy did.
+pub enum RoomDestruction {
+    /// Neither a stored record nor a room existed.
+    Absent,
+    /// The record is deleted, or a room without occupants is removed.
+    Destroyed,
+    /// The record, if any, is deleted and the room's actor will end the room. Resolves to Some(true) once something
+    /// was destroyed, Some(false) when there was nothing to destroy, and None when the actor stopped without answering.
+    Ending(ExtensionFuture<'static, Option<bool>>),
+}
+
 pub trait ServiceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
     /// Runs once for each service domain the handler serves, before the server accepts any connection.
     /// An error stops the server from starting.
@@ -136,6 +147,21 @@ pub trait ServiceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         _after: Option<&'a str>,
         _limit: NonZeroUsize,
     ) -> Option<ExtensionFuture<'a, Result<Vec<ServiceRoom>, StorageError>>> {
+        None
+    }
+
+    /// Destroys `room` of `domain` for the operator and tells its occupants `reason`, which is at most 1,024 bytes of
+    /// XML character data. Deleting the stored record is the commit point: on an error nothing changed.
+    /// Run the returned future to completion, because dropped after the commit it leaves the room in place. Only the
+    /// wait in [`RoomDestruction::Ending`] may be bounded.
+    /// None when the handler holds no rooms on `domain`.
+    fn destroy_room<'a>(
+        &'a self,
+        _domain: &'a str,
+        _storage: &'a S,
+        _room: &'a str,
+        _reason: Option<&'a str>,
+    ) -> Option<ExtensionFuture<'a, Result<RoomDestruction, StorageError>>> {
         None
     }
 }

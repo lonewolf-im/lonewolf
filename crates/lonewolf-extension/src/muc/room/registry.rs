@@ -70,6 +70,16 @@ pub(in crate::muc) struct Refused<A: ChunkAllocator> {
     pub(in crate::muc) command: Box<Command<A>>,
 }
 
+/// What ending a room for the operator did.
+pub(in crate::muc) enum Ended {
+    /// No room holds the ID.
+    Nothing,
+    /// A dormant room was removed, with its room slot and creator place.
+    Removed,
+    /// The room's actor ends it before its next command. The receiver yields whether a room was ended.
+    Condemned(Receiver<bool>),
+}
+
 impl<A: ChunkAllocator> fmt::Debug for Refused<A> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Refused")
@@ -143,6 +153,10 @@ impl<A: ChunkAllocator> Registry<A> {
                 listing: Arc::default(),
             }),
         }
+    }
+
+    pub(in crate::muc) fn domain(&self) -> &Arc<str> {
+        &self.shared.domain
     }
 
     /// The open public rooms of this conference domain.
@@ -238,21 +252,7 @@ impl<A: ChunkAllocator> Registry<A> {
             match shard.get(&*room) {
                 Some(Entry::Running(mailbox)) if !mailbox.sender.is_closed() => {
                     mailbox.condemned.push(owner);
-                    let command = Command {
-                        request: None,
-                        kind: CommandKind::OwnerGone,
-                        charge: None,
-                    };
-                    let charge = Charge::forced(
-                        command.queued_bytes(),
-                        &mailbox.bytes,
-                        &self.shared.service_bytes,
-                    );
-                    let command = Command {
-                        charge: Some(charge),
-                        ..command
-                    };
-                    mailbox.sender.try_send(command).ok();
+                    self.wake_condemned(mailbox);
                 }
                 Some(Entry::Dormant(dormant)) if dormant.room.owner() == owner => {
                     if dormant.room.listed_name().is_some() {
@@ -269,6 +269,46 @@ impl<A: ChunkAllocator> Registry<A> {
                 Some(Entry::Running(_) | Entry::Dormant(_)) | None => {}
             }
         }
+    }
+
+    /// Ends `room` for the operator without waiting: removes a dormant room at once, and condemns a running room so that
+    /// its actor ends whichever room it then holds, with `reason`, before its next command.
+    pub(in crate::muc) fn end(&self, room: &str, reason: Option<&str>) -> Ended {
+        let mut shard = self.shared.shard(room);
+        match shard.get(room) {
+            Some(Entry::Running(mailbox)) if !mailbox.sender.is_closed() => {
+                let receiver = mailbox.condemned.push_operator(reason.map(Box::from));
+                self.wake_condemned(mailbox);
+                Ended::Condemned(receiver)
+            }
+            Some(Entry::Dormant(dormant)) => {
+                if dormant.room.listed_name().is_some() {
+                    self.shared.listing.remove(room);
+                }
+                shard.remove(room);
+                Ended::Removed
+            }
+            Some(Entry::Running(_)) | None => Ended::Nothing,
+        }
+    }
+
+    /// Queues a command unless the mailbox is full, because a full mailbox already holds a next command.
+    fn wake_condemned(&self, mailbox: &Mailbox<A>) {
+        let command = Command {
+            request: None,
+            kind: CommandKind::Wake,
+            charge: None,
+        };
+        let charge = Charge::forced(
+            command.queued_bytes(),
+            &mailbox.bytes,
+            &self.shared.service_bytes,
+        );
+        let command = Command {
+            charge: Some(charge),
+            ..command
+        };
+        mailbox.sender.try_send(command).ok();
     }
 
     /// The rooms whose IDs sort after `after` in byte order, sorted, at most `limit`, without waking or waiting for any

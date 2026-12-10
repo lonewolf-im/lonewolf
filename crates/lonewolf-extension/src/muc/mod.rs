@@ -24,6 +24,7 @@ use std::sync::Arc;
 use lonewolf_storage::muc::MucRoomReads;
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
+use lonewolf_xmpp::stanza::rsm;
 use lonewolf_xmpp::stanza::{
     IqType, MessageType, NodeRef, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
     StanzaErrorCondition, StanzaRef, StanzaType,
@@ -37,6 +38,7 @@ use crate::{
     Slots,
 };
 use address::{Address, classify};
+use disco::ServiceQuery;
 use message::{CopyRefusal, groupchat_copy};
 use operator::{operator_destroy, operator_rooms, storage_error};
 use options::MucOptions;
@@ -434,11 +436,13 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         view: &StanzaRef<'_, R>,
         kind: IqType,
     ) -> Result<(), HandlerError> {
-        let query = match (kind, view.children().map_err(|_| INTERNAL)?.next()) {
+        let (query, paging) = match (kind, view.children().map_err(|_| INTERNAL)?.next()) {
             (IqType::Get, Some(child)) => {
-                Query::parse(child.map_err(|_| INTERNAL)?).map_err(|_| INTERNAL)?
+                let child = child.map_err(|_| INTERNAL)?;
+                let paging = rsm::Request::parse(&child);
+                (Query::parse(child).map_err(|_| INTERNAL)?, paging)
             }
-            _ => None,
+            _ => (None, Ok(None)),
         };
         let Some(query) = query else {
             return Err(StanzaErrorCondition::ServiceUnavailable.into());
@@ -446,9 +450,19 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         if query.node.is_some() {
             return Err(StanzaErrorCondition::ItemNotFound.into());
         }
+        let query = match query.kind {
+            QueryKind::Info => ServiceQuery::Info,
+            QueryKind::Items => {
+                let paging = paging?;
+                if let Some(paging) = &paging {
+                    disco::check_paging(paging)?;
+                }
+                ServiceQuery::Items(paging)
+            }
+        };
         let outbound = self.context.outbound;
         let mut arena = outbound.arena().map_err(|_| REPLY_FAILURE)?;
-        let reply = disco::service_reply(view, query.kind, self.registry.listing(), &mut arena)
+        let reply = disco::service_reply(view, query, self.registry.listing(), &mut arena)
             .map_err(|_| REPLY_FAILURE)?;
         let delivered = outbound.route(RoutedStanza::from_parts(reply, arena)).await;
         tracing::debug!(

@@ -25,7 +25,7 @@ pub(super) use config::{
 pub(super) use forgotten::Forgotten;
 use history::History;
 pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest, MAX_HISTORY_BYTES};
-pub(super) use listing::Listing;
+pub(super) use listing::{ListedRooms, Listing};
 use pending::PENDING_IQ_TIMEOUT;
 pub(super) use pending::{FORWARD_ID_CHARS, ForwardId, Lapse, Lapsed, PendingIq, PendingIqs};
 pub(super) use record::RoomRecord;

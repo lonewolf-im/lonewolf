@@ -15,10 +15,11 @@ use super::config::{
     form, notice_from, request_form_of, result_from, status_notice_from, submit_to,
 };
 use super::occupants::{forwarded, with_show};
+use super::paging::{items, list, occupant, open_public, page, page_set};
 use super::{
     BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_OWNER, MUC_USER, STANZAS,
-    assert_refusal, assert_service_info, expect_delayed, expect_owner_gone, groupchat, item,
-    presence, renamed_item, statuses, stored_subject, subject, unavailable,
+    assert_refusal, assert_service_info, depart, expect_delayed, expect_owner_gone, groupchat,
+    item, presence, renamed_item, statuses, stored_subject, subject, unavailable,
 };
 
 const SERVICE: &str = "conference.a.test";
@@ -1653,6 +1654,54 @@ fn remote_peer_lists_public_rooms() -> TestResult {
     )?;
 
     remote_bob_leaves(&mut alice, &mut bob)?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_peer_pages_through_public_rooms() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let rooms = ["r1", "r2", "r3"];
+    for room in rooms {
+        open_public(&mut alice, ALICE, SERVICE, room)?;
+    }
+
+    for (id, set, listed, reply_set) in [
+        (
+            "first",
+            "<max>2</max>",
+            &rooms[..2],
+            page_set("r1", 0, "r2", 3),
+        ),
+        (
+            "next",
+            "<max>2</max><after>r2</after>",
+            &rooms[2..],
+            page_set("r3", 2, "r3", 3),
+        ),
+        (
+            "position",
+            "<max>2</max><index>1</index>",
+            &rooms[1..],
+            page_set("r2", 1, "r3", 3),
+        ),
+    ] {
+        list(&mut bob, SERVICE, id, Some(set))?;
+        bob.expect_xml(&remote(page(
+            SERVICE,
+            BOB,
+            id,
+            &format!("{}{reply_set}", items(SERVICE, listed)),
+        )))?;
+    }
+
+    for room in rooms {
+        depart(&mut alice, &occupant(SERVICE, room), &mut [])?;
+    }
     alice.close()?;
     bob.close()?;
     pair.stop()?;

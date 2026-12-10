@@ -4,15 +4,16 @@ use std::error::Error;
 
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
+use lonewolf_xmpp::stanza::rsm::{self, Page, Reply};
 use lonewolf_xmpp::stanza::{Element, IqType, NodeRef, Stanza, StanzaNamespace, StanzaType};
 
-use crate::discovery::{INFO_NAMESPACE, ITEMS_NAMESPACE, QueryKind};
+use crate::discovery::{INFO_NAMESPACE, ITEMS_NAMESPACE};
 use crate::muc::disco::{
-    MAX_ROOM_LIST_REPLY_BYTES, reply_envelope_len, room_item_len, service_reply,
+    MAX_ROOM_LIST_REPLY_BYTES, ServiceQuery, reply_envelope_len, room_item_len, service_reply,
 };
 use crate::muc::room::Listing;
 
-type TestResult = Result<(), Box<dyn Error>>;
+pub(super) type TestResult = Result<(), Box<dyn Error>>;
 pub(super) type TestArena = Arena<GlobalChunkAllocator>;
 
 pub(super) fn request(padding: usize, arena: &mut TestArena) -> Result<Stanza, Box<dyn Error>> {
@@ -44,12 +45,12 @@ pub(super) fn request(padding: usize, arena: &mut TestArena) -> Result<Stanza, B
     )
 }
 
-fn reply_bytes(padding: usize, kind: QueryKind) -> Result<usize, Box<dyn Error>> {
+fn reply_bytes(padding: usize, query: ServiceQuery<'_>) -> Result<usize, Box<dyn Error>> {
     let mut source: TestArena = Arena::try_new(ArenaConfig::default())?;
     let stanza = request(padding, &mut source)?;
     let view = stanza.resolve(&source)?;
     let mut arena: TestArena = Arena::try_new(ArenaConfig::default())?;
-    let reply = service_reply(&view, kind, &Listing::default(), &mut arena)?;
+    let reply = service_reply(&view, query, &Listing::default(), &mut arena)?;
     let result = reply.resolve(&arena)?;
     assert_eq!(result.stanza_type(), StanzaType::Iq(IqType::Result));
     assert_eq!(result.id()?, Some("request"));
@@ -62,9 +63,9 @@ fn reply_bytes(padding: usize, kind: QueryKind) -> Result<usize, Box<dyn Error>>
         Some("alice@localhost/desk")
     );
     let payload = result.children()?.next().transpose()?.ok_or("no payload")?;
-    let namespace = match kind {
-        QueryKind::Info => INFO_NAMESPACE,
-        QueryKind::Items => ITEMS_NAMESPACE,
+    let namespace = match query {
+        ServiceQuery::Info => INFO_NAMESPACE,
+        ServiceQuery::Items(_) => ITEMS_NAMESPACE,
     };
     assert_eq!(payload.namespace(), namespace);
     Ok(arena.stats().used_bytes)
@@ -72,15 +73,15 @@ fn reply_bytes(padding: usize, kind: QueryKind) -> Result<usize, Box<dyn Error>>
 
 #[test]
 fn discovery_reply_does_not_retain_the_request() -> TestResult {
-    for kind in [QueryKind::Info, QueryKind::Items] {
-        let minimal = reply_bytes(0, kind)?;
-        assert_eq!(reply_bytes(256 * 1024, kind)?, minimal);
+    for query in [ServiceQuery::Info, ServiceQuery::Items(None)] {
+        let minimal = reply_bytes(0, query)?;
+        assert_eq!(reply_bytes(256 * 1024, query)?, minimal);
     }
     Ok(())
 }
 
-const SERVICE: &str = "conference.localhost";
-const ALICE: &str = "alice@localhost/desk";
+pub(super) const SERVICE: &str = "conference.localhost";
+pub(super) const ALICE: &str = "alice@localhost/desk";
 
 /// Builds the addresses without preparation, because the largest parts a JID allows exceed the length of a DNS name.
 fn unprepared(text: &str, arena: &mut TestArena) -> Result<Jid, Box<dyn Error>> {
@@ -93,15 +94,41 @@ fn unprepared(text: &str, arena: &mut TestArena) -> Result<Jid, Box<dyn Error>> 
     Ok(Jid::from_trusted_parts_in(local, domain, resource, arena)?)
 }
 
+/// The children of a `<set/>` as name and text; an empty text leaves the element empty.
+pub(super) type SetRequest<'a> = &'a [(&'a str, &'a str)];
+
 fn items_request(
     from: &str,
     to: &str,
     id: Option<&str>,
+    set: Option<SetRequest<'_>>,
     arena: &mut TestArena,
 ) -> Result<Stanza, Box<dyn Error>> {
     let from = unprepared(from, arena)?;
     let to = unprepared(to, arena)?;
-    let query = Element::builder_in("query", ITEMS_NAMESPACE, arena)?.build()?;
+    let set = match set {
+        Some(children) => {
+            let mut built = Vec::with_capacity(children.len());
+            for (name, text) in children {
+                let mut child = Element::builder_in(name, rsm::NAMESPACE, arena)?;
+                if !text.is_empty() {
+                    child = child.text(text)?;
+                }
+                built.push(child.build()?);
+            }
+            let mut set = Element::builder_in("set", rsm::NAMESPACE, arena)?;
+            for child in built {
+                set = set.child(child)?;
+            }
+            Some(set.build()?)
+        }
+        None => None,
+    };
+    let mut query = Element::builder_in("query", ITEMS_NAMESPACE, arena)?;
+    if let Some(set) = set {
+        query = query.child(set)?;
+    }
+    let query = query.build()?;
     Ok(
         Stanza::builder_in(StanzaType::Iq(IqType::Get), StanzaNamespace::Client, arena)
             .id(id)?
@@ -112,35 +139,76 @@ fn items_request(
     )
 }
 
-fn room_list(
+#[derive(Debug, Eq, PartialEq)]
+pub(super) struct RoomList {
+    pub(super) xml: String,
+    pub(super) rooms: Vec<String>,
+    /// The serialized `<set/>`, which must follow every item.
+    pub(super) set: Option<String>,
+}
+
+/// Reads the request's `<set/>` as the handler does and answers it from `listing`.
+pub(super) fn room_list(
     from: &str,
     to: &str,
     id: Option<&str>,
+    set: Option<SetRequest<'_>>,
     listing: &Listing,
-) -> Result<(String, Vec<String>), Box<dyn Error>> {
+) -> Result<RoomList, Box<dyn Error>> {
     let mut source: TestArena = Arena::try_new(ArenaConfig::default())?;
-    let request = items_request(from, to, id, &mut source)?;
+    let request = items_request(from, to, id, set, &mut source)?;
     let view = request.resolve(&source)?;
+    let query = view.children()?.next().transpose()?.ok_or("no query")?;
+    let paging = rsm::Request::parse(&query).map_err(|condition| condition.as_str())?;
     let mut arena: TestArena = Arena::try_new(ArenaConfig::default())?;
-    let reply = service_reply(&view, QueryKind::Items, listing, &mut arena)?;
+    let reply = service_reply(&view, ServiceQuery::Items(paging), listing, &mut arena)?;
     let reply = reply.resolve(&arena)?;
     assert_eq!(reply.stanza_type(), StanzaType::Iq(IqType::Result));
     let mut xml = String::new();
     reply.write_xml(&mut xml)?;
+    assert_eq!(
+        reply.written_len_as(StanzaNamespace::Client, usize::MAX)?,
+        xml.len()
+    );
     let query = reply.children()?.next().transpose()?.ok_or("no query")?;
     let mut rooms = Vec::new();
-    for item in query.children()? {
-        if let NodeRef::Element(item) = item? {
-            let jid = item.attribute("jid", "")?.ok_or("item without a jid")?;
-            let (room, service) = jid.split_once('@').ok_or("item without a room")?;
-            assert_eq!(service, to);
-            rooms.push(room.to_owned());
+    let mut set = None;
+    for child in query.children()? {
+        let NodeRef::Element(child) = child? else {
+            return Err("text in the query".into());
+        };
+        if set.is_some() {
+            return Err("a child after the set".into());
         }
+        if (child.name(), child.namespace()) == ("set", rsm::NAMESPACE) {
+            let start = xml.find("<set ").ok_or("set not written")?;
+            let end = start + xml[start..].find("</set>").ok_or("set not closed")? + "</set>".len();
+            set = Some(xml[start..end].to_owned());
+            continue;
+        }
+        assert_eq!(child.name(), "item");
+        let jid = child.attribute("jid", "")?.ok_or("item without a jid")?;
+        let (room, service) = jid.split_once('@').ok_or("item without a room")?;
+        assert_eq!(service, to);
+        rooms.push(room.to_owned());
     }
-    Ok((xml, rooms))
+    Ok(RoomList { xml, rooms, set })
 }
 
-fn domain_of_length(length: usize) -> String {
+/// The largest `<set/>` that a page from `first` to `last` can carry in a list of `count` rooms.
+pub(super) fn largest_set_len(first: &str, last: &str, count: usize) -> usize {
+    Reply {
+        page: Some(Page {
+            first,
+            index: Some(count - 1),
+            last,
+        }),
+        count: Some(count),
+    }
+    .written_len()
+}
+
+pub(super) fn domain_of_length(length: usize) -> String {
     let mut domain = String::with_capacity(length);
     while domain.len() < length {
         if !domain.is_empty() {
@@ -162,66 +230,101 @@ fn room_list_reply_stays_within_the_reply_bound() -> TestResult {
     }
     rooms.sort_unstable_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
     for id in ["zb8q41f4".to_owned(), "\"i\t".repeat(700)] {
-        let (xml, listed) = room_list(ALICE, SERVICE, Some(&id), &listing)?;
-        assert!(xml.len() <= MAX_ROOM_LIST_REPLY_BYTES, "{}", xml.len());
+        let list = room_list(ALICE, SERVICE, Some(&id), None, &listing)?;
+        assert!(
+            list.xml.len() <= MAX_ROOM_LIST_REPLY_BYTES,
+            "{}",
+            list.xml.len()
+        );
+        let listed = &list.rooms;
         assert!(!listed.is_empty() && listed.len() < rooms.len());
-        assert_eq!(listed, rooms[..listed.len()], "list order");
-        let measured = reply_envelope_len(Some(&id), SERVICE, ALICE)
+        assert_eq!(*listed, rooms[..listed.len()], "list order");
+        let (first, last) = (&listed[0], &listed[listed.len() - 1]);
+        let set = Reply {
+            page: Some(Page {
+                first,
+                index: Some(0),
+                last,
+            }),
+            count: Some(rooms.len()),
+        };
+        assert_eq!(
+            list.set,
+            Some(format!(
+                "<set xmlns=\"{}\"><first index=\"0\">{first}</first><last>{last}</last><count>400</count></set>",
+                rsm::NAMESPACE
+            ))
+        );
+        let items = reply_envelope_len(Some(&id), SERVICE, ALICE)
             + listed
                 .iter()
                 .map(|room| room_item_len(room, SERVICE, Some(name)))
                 .sum::<usize>();
         assert_eq!(
-            xml.len(),
-            measured,
+            list.xml.len(),
+            items + set.written_len(),
             "the measurement follows the serializer"
         );
-        let next = room_item_len(&rooms[listed.len()], SERVICE, Some(name));
-        assert!(xml.len() + next > MAX_ROOM_LIST_REPLY_BYTES);
+        let next = &rooms[listed.len()];
+        assert!(
+            items + room_item_len(next, SERVICE, Some(name)) + largest_set_len(first, next, 400)
+                > MAX_ROOM_LIST_REPLY_BYTES
+        );
     }
     Ok(())
 }
 
 #[test]
 fn largest_addresses_still_fit_one_maximal_room() -> TestResult {
-    let service = domain_of_length(1_023);
+    let service = domain_of_length(253);
     let requester = format!(
         "{}@{}/{}",
         "h".repeat(1_023),
         domain_of_length(1_023),
         "r".repeat(1_023)
     );
-    assert_eq!((service.len(), requester.len()), (1_023, 3_071));
-    let id = "i".repeat(36);
+    assert_eq!((service.len(), requester.len()), (253, 3_071));
+    let id = "i".repeat(1_546);
     let room = "c".repeat(1_023);
     let name = "\"".repeat(256);
-    assert_eq!(room_item_len(&room, &service, Some(&name)), 3_605);
+    assert_eq!(room_item_len(&room, &service, Some(&name)), 2_835);
     let listing = Listing::default();
     listing.set(&room, Some(&name));
-    let (xml, listed) = room_list(&requester, &service, Some(&id), &listing)?;
-    assert_eq!(listed, [room]);
-    assert!(xml.len() <= MAX_ROOM_LIST_REPLY_BYTES, "{}", xml.len());
-    assert_eq!(xml.len(), 127 + 36 + 1_023 + 3_071 + 3_605);
+    let list = room_list(&requester, &service, Some(&id), None, &listing)?;
+    assert_eq!(list.rooms, [room]);
+    assert_eq!(list.set, None);
+    assert_eq!(list.xml.len(), 127 + 1_546 + 253 + 3_071 + 2_835);
     Ok(())
 }
 
 #[test]
-fn room_list_is_empty_when_the_request_leaves_no_room_for_one_item() -> TestResult {
+fn room_list_is_count_only_when_the_request_leaves_no_room_for_one_item() -> TestResult {
     let listing = Listing::default();
     listing.set("coven", None);
     assert_eq!(room_item_len("coven", SERVICE, None), 40);
     assert_eq!(reply_envelope_len(None, SERVICE, ALICE), 167);
+    assert_eq!(largest_set_len("coven", "coven", 1), 114);
+    let count_only = format!("<set xmlns=\"{}\"><count>1</count></set>", rsm::NAMESPACE);
+    assert_eq!(count_only.len(), 66);
 
-    let (xml, listed) = room_list(ALICE, SERVICE, Some(&"a".repeat(9_794)), &listing)?;
-    assert!(listed.is_empty());
+    let list = room_list(ALICE, SERVICE, Some(&"a".repeat(9_679)), None, &listing)?;
+    assert_eq!((list.rooms, list.set), (vec!["coven".to_owned()], None));
+
+    let list = room_list(ALICE, SERVICE, Some(&"a".repeat(9_680)), None, &listing)?;
+    assert!(list.rooms.is_empty());
+    assert_eq!(list.set, Some(count_only.clone()));
+
+    let list = room_list(ALICE, SERVICE, Some(&"a".repeat(9_767)), None, &listing)?;
+    assert_eq!(list.set, Some(count_only));
+    assert_eq!(list.xml.len(), MAX_ROOM_LIST_REPLY_BYTES);
+
+    let list = room_list(ALICE, SERVICE, Some(&"a".repeat(9_768)), None, &listing)?;
+    assert_eq!((list.rooms.len(), list.set), (0, None));
     assert!(
-        xml.ends_with(&format!("<query xmlns=\"{ITEMS_NAMESPACE}\"/></iq>")),
+        list.xml
+            .ends_with(&format!("<query xmlns=\"{ITEMS_NAMESPACE}\"/></iq>")),
         "{}",
-        &xml[xml.len() - 80..]
+        &list.xml[list.xml.len() - 80..]
     );
-
-    let (xml, listed) = room_list(ALICE, SERVICE, Some(&"a".repeat(9_793)), &listing)?;
-    assert_eq!(listed, ["coven"]);
-    assert_eq!(xml.len(), MAX_ROOM_LIST_REPLY_BYTES);
     Ok(())
 }

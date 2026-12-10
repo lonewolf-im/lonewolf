@@ -144,6 +144,16 @@ pub fn assert_no_secret(
     output: Option<&Output>,
     sentinels: &[&str],
 ) -> TestResult {
+    assert_no_secret_outside(directory, output, sentinels, &[])
+}
+
+/// Accepts a sentinel found wholly inside an occurrence of a `public` value.
+pub fn assert_no_secret_outside(
+    directory: &Path,
+    output: Option<&Output>,
+    sentinels: &[&str],
+    public: &[&str],
+) -> TestResult {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         // The copied server log is not a test oracle.
@@ -151,9 +161,7 @@ pub fn assert_no_secret(
             let bytes = fs::read(entry.path())?;
             for sentinel in sentinels {
                 assert!(
-                    !bytes
-                        .windows(sentinel.len())
-                        .any(|w| w == sentinel.as_bytes()),
+                    !exposes(&bytes, sentinel, public),
                     "secret in {:?}",
                     entry.file_name()
                 );
@@ -163,13 +171,23 @@ pub fn assert_no_secret(
     if let Some(output) = output {
         for bytes in [&output.stdout, &output.stderr] {
             for sentinel in sentinels {
-                assert!(
-                    !bytes
-                        .windows(sentinel.len())
-                        .any(|w| w == sentinel.as_bytes())
-                );
+                assert!(!exposes(bytes, sentinel, public));
             }
         }
     }
     Ok(())
+}
+
+fn exposes(bytes: &[u8], sentinel: &str, public: &[&str]) -> bool {
+    let sentinel = sentinel.as_bytes();
+    bytes
+        .windows(sentinel.len())
+        .enumerate()
+        .any(|(at, window)| {
+            window == sentinel
+                && !public.iter().any(|value| {
+                    let first = (at + sentinel.len()).saturating_sub(value.len());
+                    (first..=at).any(|start| bytes[start..].starts_with(value.as_bytes()))
+                })
+        })
 }

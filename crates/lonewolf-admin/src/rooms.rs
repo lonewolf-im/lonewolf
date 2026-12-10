@@ -32,7 +32,8 @@ pub trait ConferenceRooms: Send + Sync {
     ) -> RoomsFuture<'a, RoomPage>;
 
     /// Destroys the room `room` (its ID) of `domain`. `reason` is at most
-    /// `MAX_DESTROY_REASON_BYTES` bytes of XML character data and is never empty.
+    /// `MAX_DESTROY_REASON_BYTES` bytes of XML character data and is never empty. Dropping
+    /// the future must leave the room either untouched or destroyed, never partly destroyed.
     fn destroy<'a>(
         &'a self,
         domain: &'a str,
@@ -283,21 +284,29 @@ pub(crate) mod tests {
     pub(crate) type Destroy = (String, String, Option<String>);
 
     #[derive(Clone, Copy)]
-    pub(crate) enum Outcome {
-        Destroyed(RoomDestroyed),
+    pub(crate) enum Failure {
         Storage(StorageErrorKind),
         Other,
     }
 
+    impl Failure {
+        fn error(self) -> RoomsError {
+            match self {
+                Self::Storage(kind) => RoomsError::Storage(StorageError::new(kind)),
+                Self::Other => RoomsError::Other("room actor stopped".into()),
+            }
+        }
+    }
+
     pub(crate) struct FakeRooms {
-        page: RoomPage,
-        outcome: Outcome,
+        page: Result<RoomPage, Failure>,
+        outcome: Result<RoomDestroyed, Failure>,
         pub(crate) listings: PlMutex<Vec<Listing>>,
         pub(crate) destroys: PlMutex<Vec<Destroy>>,
     }
 
     impl FakeRooms {
-        pub(crate) fn new(page: RoomPage, outcome: Outcome) -> Self {
+        fn new(page: Result<RoomPage, Failure>, outcome: Result<RoomDestroyed, Failure>) -> Self {
             Self {
                 page,
                 outcome,
@@ -306,16 +315,16 @@ pub(crate) mod tests {
             }
         }
 
-        pub(crate) fn listing(page: RoomPage) -> Self {
-            Self::new(page, Outcome::Destroyed(RoomDestroyed::Done))
+        fn listing(page: Result<RoomPage, Failure>) -> Self {
+            Self::new(page, Ok(RoomDestroyed::Done))
         }
 
-        pub(crate) fn destroying(outcome: Outcome) -> Self {
+        pub(crate) fn destroying(outcome: Result<RoomDestroyed, Failure>) -> Self {
             Self::new(
-                RoomPage {
+                Ok(RoomPage {
                     configured: true,
                     rooms: Vec::new(),
-                },
+                }),
                 outcome,
             )
         }
@@ -331,8 +340,8 @@ pub(crate) mod tests {
             self.listings
                 .lock()
                 .push((domain.to_owned(), after.map(str::to_owned), limit.get()));
-            let page = self.page.clone();
-            Box::pin(async move { Ok(page) })
+            let page = self.page.clone().map_err(Failure::error);
+            Box::pin(async move { page })
         }
 
         fn destroy<'a>(
@@ -346,11 +355,7 @@ pub(crate) mod tests {
                 room.to_owned(),
                 reason.map(str::to_owned),
             ));
-            let result = match self.outcome {
-                Outcome::Destroyed(destroyed) => Ok(destroyed),
-                Outcome::Storage(kind) => Err(RoomsError::Storage(StorageError::new(kind))),
-                Outcome::Other => Err(RoomsError::Other("room actor stopped".into())),
-            };
+            let result = self.outcome.map_err(Failure::error);
             Box::pin(async move { result })
         }
     }
@@ -393,10 +398,10 @@ pub(crate) mod tests {
 
     #[test]
     fn room_list_requires_a_domain_and_valid_parameters() {
-        let source = FakeRooms::listing(RoomPage {
+        let source = FakeRooms::listing(Ok(RoomPage {
             configured: true,
             rooms: Vec::new(),
-        });
+        }));
         for query in [
             None,
             Some("limit=10"),
@@ -416,10 +421,10 @@ pub(crate) mod tests {
 
     #[test]
     fn room_list_rejects_a_domain_that_is_not_a_bare_domain() {
-        let source = FakeRooms::listing(RoomPage {
+        let source = FakeRooms::listing(Ok(RoomPage {
             configured: true,
             rooms: Vec::new(),
-        });
+        }));
         let oversized = format!("domain={}", "a".repeat(MAX_PART_LEN + 1));
         for query in [
             "domain=alice%40localhost",
@@ -435,10 +440,10 @@ pub(crate) mod tests {
 
     #[test]
     fn room_list_prepares_the_domain_and_asks_for_one_more_row() {
-        let source = FakeRooms::listing(RoomPage {
+        let source = FakeRooms::listing(Ok(RoomPage {
             configured: true,
             rooms: Vec::new(),
-        });
+        }));
         assert_eq!(
             get(&source, Some("domain=Conference.LOCALHOST")).0,
             StatusCode::OK
@@ -466,10 +471,10 @@ pub(crate) mod tests {
 
     #[test]
     fn room_list_passes_the_cursor_on_verbatim() {
-        let source = FakeRooms::listing(RoomPage {
+        let source = FakeRooms::listing(Ok(RoomPage {
             configured: true,
             rooms: Vec::new(),
-        });
+        }));
         assert_eq!(
             get(&source, Some("domain=x&after=Coven%20Hall")).0,
             StatusCode::OK
@@ -479,7 +484,7 @@ pub(crate) mod tests {
 
     #[test]
     fn room_list_renders_every_state_and_the_next_cursor() -> Result<(), serde_json::Error> {
-        let source = FakeRooms::listing(RoomPage {
+        let source = FakeRooms::listing(Ok(RoomPage {
             configured: true,
             rooms: vec![
                 room("broken", ConferenceRoomState::Undecodable),
@@ -492,7 +497,7 @@ pub(crate) mod tests {
                     ConferenceRoomState::Stored(summary("bob@example.com", false, 0)),
                 ),
             ],
-        });
+        }));
         let (status, body) = get(&source, Some("domain=conference.example.com&limit=2"));
         assert_eq!(status, StatusCode::OK);
         assert_eq!(
@@ -512,14 +517,45 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn room_list_maps_source_failures_without_a_partial_body() {
+        for (failure, status, code) in [
+            (
+                Failure::Storage(StorageErrorKind::Unavailable),
+                StatusCode::SERVICE_UNAVAILABLE,
+                "storage_unavailable",
+            ),
+            (
+                Failure::Storage(StorageErrorKind::CommitUnknown),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "commit_unknown",
+            ),
+            (
+                Failure::Storage(StorageErrorKind::CorruptData),
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ),
+            (
+                Failure::Other,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+            ),
+        ] {
+            let source = FakeRooms::listing(Err(failure));
+            let (actual, body) = get(&source, Some("domain=conference.localhost"));
+            assert_eq!(actual, status, "{code}");
+            assert_eq!(body, error(code), "{code}");
+        }
+    }
+
+    #[test]
     fn room_list_reports_an_unconfigured_domain() -> Result<(), serde_json::Error> {
-        let source = FakeRooms::listing(RoomPage {
+        let source = FakeRooms::listing(Ok(RoomPage {
             configured: false,
             rooms: vec![room(
                 "old",
                 ConferenceRoomState::Stored(summary("bob@example.com", false, 0)),
             )],
-        });
+        }));
         let (status, body) = get(&source, Some("domain=gone.example.com"));
         assert_eq!(status, StatusCode::OK);
         assert_eq!(

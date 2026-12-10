@@ -709,7 +709,7 @@ mod tests {
 
     use super::*;
     use crate::deleter::{DeleterError, RecordDeleter};
-    use crate::rooms::tests::{FakeRooms, Outcome};
+    use crate::rooms::tests::{Failure, FakeRooms};
 
     type TestError = Box<dyn std::error::Error + Send + Sync>;
     type TestResult = Result<(), TestError>;
@@ -1719,9 +1719,7 @@ mod tests {
     #[test]
     fn room_routes_reject_other_methods_and_advertise_the_allowed_one() -> TestResult {
         compio::runtime::Runtime::new()?.block_on(async {
-            let rooms = Arc::new(FakeRooms::destroying(Outcome::Destroyed(
-                RoomDestroyed::Done,
-            )));
+            let rooms = Arc::new(FakeRooms::destroying(Ok(RoomDestroyed::Done)));
             let router = room_router(Some(Arc::clone(&rooms)));
             for (method, target, allow) in [
                 (Method::POST, "/v1/rooms?domain=x", "GET"),
@@ -1750,33 +1748,25 @@ mod tests {
     fn room_destroy_prepares_the_address_and_maps_every_outcome() -> TestResult {
         compio::runtime::Runtime::new()?.block_on(async {
             for (outcome, status, code) in [
+                (Ok(RoomDestroyed::Done), StatusCode::NO_CONTENT, None),
+                (Ok(RoomDestroyed::Pending), StatusCode::ACCEPTED, None),
                 (
-                    Outcome::Destroyed(RoomDestroyed::Done),
-                    StatusCode::NO_CONTENT,
-                    None,
-                ),
-                (
-                    Outcome::Destroyed(RoomDestroyed::Pending),
-                    StatusCode::ACCEPTED,
-                    None,
-                ),
-                (
-                    Outcome::Destroyed(RoomDestroyed::NotFound),
+                    Ok(RoomDestroyed::NotFound),
                     StatusCode::NOT_FOUND,
                     Some("room_not_found"),
                 ),
                 (
-                    Outcome::Storage(StorageErrorKind::Unavailable),
+                    Err(Failure::Storage(StorageErrorKind::Unavailable)),
                     StatusCode::SERVICE_UNAVAILABLE,
                     Some("storage_unavailable"),
                 ),
                 (
-                    Outcome::Storage(StorageErrorKind::CommitUnknown),
+                    Err(Failure::Storage(StorageErrorKind::CommitUnknown)),
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Some("commit_unknown"),
                 ),
                 (
-                    Outcome::Other,
+                    Err(Failure::Other),
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Some("internal_error"),
                 ),
@@ -1804,9 +1794,7 @@ mod tests {
     #[test]
     fn room_destroy_rejects_addresses_that_are_not_bare_room_jids() -> TestResult {
         compio::runtime::Runtime::new()?.block_on(async {
-            let rooms = Arc::new(FakeRooms::destroying(Outcome::Destroyed(
-                RoomDestroyed::Done,
-            )));
+            let rooms = Arc::new(FakeRooms::destroying(Ok(RoomDestroyed::Done)));
             let router = room_router(Some(Arc::clone(&rooms)));
             let overlong = format!("/v1/rooms/{}%40x", "a".repeat(MAX_PART_LEN * 2));
             for (target, code) in [
@@ -1865,9 +1853,7 @@ mod tests {
                     Err((StatusCode::PAYLOAD_TOO_LARGE, "body_too_large")),
                 ),
             ] {
-                let rooms = Arc::new(FakeRooms::destroying(Outcome::Destroyed(
-                    RoomDestroyed::Done,
-                )));
+                let rooms = Arc::new(FakeRooms::destroying(Ok(RoomDestroyed::Done)));
                 let reply = send(
                     &room_router(Some(Arc::clone(&rooms))),
                     Method::DELETE,

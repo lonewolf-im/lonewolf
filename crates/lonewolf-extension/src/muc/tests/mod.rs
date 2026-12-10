@@ -14,6 +14,7 @@ mod persistence;
 mod private;
 mod reply;
 mod rooms;
+mod secrets;
 mod subject;
 pub(crate) mod support;
 mod visits;

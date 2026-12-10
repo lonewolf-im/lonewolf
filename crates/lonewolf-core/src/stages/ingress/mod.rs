@@ -75,6 +75,10 @@ pub(crate) fn rejection_reply<A: ChunkAllocator + Clone>(
     text: StanzaErrorText,
 ) -> Result<RoutedStanza<A>, StageFailure> {
     let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
+    // The reply copies the payload, so it holds whatever secret made the source ask for a wipe.
+    if source.wipes_on_release() {
+        arena.wipe_on_release();
+    }
     let reply = source
         .resolve()?
         .error_reply_copied_in(&mut arena, condition, application, text)?

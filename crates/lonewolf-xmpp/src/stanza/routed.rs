@@ -105,6 +105,16 @@ impl<A: ChunkAllocator> RoutedStanza<A> {
     pub fn allocator(&self) -> &A {
         self.arena.allocator()
     }
+
+    /// Asks for the arena to be zeroed when the last stanza that shares it drops.
+    pub fn wipe_on_release(&self) {
+        self.arena.wipe_on_release();
+    }
+
+    /// Whether [`Self::wipe_on_release`] was asked for this stanza or one that shares its arena.
+    pub fn wipes_on_release(&self) -> bool {
+        self.arena.wipes_on_release()
+    }
 }
 
 impl<A: ChunkAllocator> RoutedStanza<A> {

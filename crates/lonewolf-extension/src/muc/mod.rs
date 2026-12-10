@@ -244,6 +244,23 @@ pub(super) fn internal<E>(_: E) -> StanzaErrorCondition {
     StanzaErrorCondition::InternalServerError
 }
 
+/// Whether the stanza may carry a room password, valid or not: a presence with a `<password/>`, or any `muc#owner`
+/// set, since both a form and a destruction can carry one.
+fn may_hold_room_secret<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
+    match view.stanza_type() {
+        StanzaType::Presence(_) => presence::carries_password(view),
+        StanzaType::Iq(IqType::Set) => {
+            for child in view.children()? {
+                if child?.namespace() == OWNER_NAMESPACE {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// Refuses an `id` that a full mailbox would have to hold in every queued command.
 fn request_id<R: ArenaRead>(
     view: &StanzaRef<'_, R>,
@@ -296,6 +313,9 @@ struct Call<'a, A: ChunkAllocator, S: Storage> {
 impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
     async fn handle(&self, stanza: &RoutedStanza<A>) -> Result<(), HandlerError> {
         let view = stanza.resolve().map_err(|_| INTERNAL)?;
+        if may_hold_room_secret(&view).map_err(|_| INTERNAL)? {
+            stanza.wipe_on_release();
+        }
         let Some(to) = view.to().map_err(|_| INTERNAL)? else {
             return Ok(());
         };

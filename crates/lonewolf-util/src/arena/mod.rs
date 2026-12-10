@@ -9,13 +9,15 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::Cell;
 use std::fmt;
 use std::marker::PhantomData;
-use std::mem::ManuallyDrop;
+use std::mem::{ManuallyDrop, MaybeUninit};
 use std::num::NonZeroUsize;
 use std::ptr::{self, NonNull};
+use std::slice;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
 
 use crossbeam_utils::CachePadded;
+use zeroize::Zeroize;
 
 pub const DEFAULT_CHUNK_SIZE: usize = 4 * 1024;
 pub const DEFAULT_MAX_RESERVED_BYTES: usize = 8 * 1024 * 1024;
@@ -354,6 +356,7 @@ impl<A: ChunkAllocator> Arena<A> {
             inner.as_ptr().write(ArenaInner {
                 allocator,
                 owners: AtomicUsize::new(1),
+                wipe: AtomicBool::new(false),
                 identity,
                 config,
                 stats: ArenaStats {
@@ -478,6 +481,11 @@ impl<A: ChunkAllocator> Arena<A> {
         unsafe { self.inner.as_ref() }.stats
     }
 
+    /// Asks the final owner to zero every byte the arena wrote before returning its chunks.
+    pub fn wipe_on_release(&self) {
+        unsafe { self.inner.as_ref() }.request_wipe();
+    }
+
     fn reserve_slice<T>(&mut self, length: usize) -> Result<NonNull<[T]>, ArenaError> {
         let layout = Layout::array::<T>(length).map_err(|_| ArenaError::CapacityOverflow)?;
         let pointer = if layout.size() == 0 {
@@ -558,6 +566,16 @@ impl<A: ChunkAllocator> SharedArena<A> {
     pub fn allocator(&self) -> &A {
         &unsafe { self.inner.as_ref() }.allocator
     }
+
+    /// Asks the final owner to zero every byte the arena wrote before returning its chunks.
+    pub fn wipe_on_release(&self) {
+        unsafe { self.inner.as_ref() }.request_wipe();
+    }
+
+    /// Whether an owner asked for [`Self::wipe_on_release`].
+    pub fn wipes_on_release(&self) -> bool {
+        unsafe { self.inner.as_ref() }.wipe.load(Ordering::Relaxed)
+    }
 }
 
 impl<A: ChunkAllocator> sealed::ArenaRead for SharedArena<A> {}
@@ -597,10 +615,18 @@ impl<A: ChunkAllocator> Drop for SharedArena<A> {
 struct ArenaInner<A> {
     allocator: A,
     owners: AtomicUsize,
+    wipe: AtomicBool,
     identity: usize,
     config: ArenaConfig,
     stats: ArenaStats,
     head: NonNull<ChunkHeader>,
+}
+
+impl<A> ArenaInner<A> {
+    fn request_wipe(&self) {
+        // Each owner's release decrement publishes this store to the final owner.
+        self.wipe.store(true, Ordering::Relaxed);
+    }
 }
 
 impl<A: ChunkAllocator> ArenaInner<A> {
@@ -713,12 +739,23 @@ fn reserve_identities(counter: &AtomicUsize) -> Result<(usize, usize), ArenaErro
 ///
 /// `inner` must be live and have no remaining owners or borrowed views.
 unsafe fn release_storage<A: ChunkAllocator>(inner: NonNull<ArenaInner<A>>) {
+    let wipe = unsafe { (*inner.as_ptr()).wipe.load(Ordering::Relaxed) };
     // Move the allocator out before returning the block that stores it.
     let allocator = unsafe { ptr::read(&raw const (*inner.as_ptr()).allocator) };
     let mut cursor = Some(unsafe { (*inner.as_ptr()).head });
     while let Some(pointer) = cursor {
         let header = unsafe { pointer.as_ptr().read() };
         cursor = header.next;
+        if wipe {
+            // Every write, including the header and ownership metadata, stays below the used offset.
+            let written = unsafe {
+                slice::from_raw_parts_mut(
+                    header.chunk.as_ptr().cast::<MaybeUninit<u8>>(),
+                    header.used,
+                )
+            };
+            written.zeroize();
+        }
         unsafe { allocator.deallocate(header.chunk) };
     }
 }

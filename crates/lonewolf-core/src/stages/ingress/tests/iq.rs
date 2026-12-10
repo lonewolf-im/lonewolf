@@ -1441,6 +1441,35 @@ fn rejection_reply_copies_only_serialized_parts() -> TestResult {
 }
 
 #[test]
+fn rejection_reply_asks_for_a_wipe_only_when_its_source_does() -> TestResult {
+    for wipe in [false, true] {
+        let (request, arena, _) = request(
+            GlobalChunkAllocator,
+            "alice@localhost/desk",
+            "room@conference.localhost",
+            "fog-and-filthy-air",
+        )?;
+        let source = RoutedStanza::from_parts(request, arena);
+        if wipe {
+            source.wipe_on_release();
+        }
+        let reply = crate::stages::ingress::rejection_reply(
+            &GlobalChunkAllocator,
+            &source,
+            StanzaErrorCondition::BadRequest,
+            None,
+            StanzaErrorCondition::BadRequest.default_text(),
+        )
+        .map_err(|_| "rejection failed")?;
+        let mut xml = String::new();
+        reply.resolve()?.write_xml(&mut xml)?;
+        assert!(xml.contains("fog-and-filthy-air"), "{xml}");
+        assert_eq!(reply.wipes_on_release(), wipe);
+    }
+    Ok(())
+}
+
+#[test]
 fn outbound_blocked_reply_copies_only_serialized_parts() -> TestResult {
     assert_reply_copies_only_serialized_parts(|allocator, source| {
         crate::stages::ingress::outbound_blocked_reply(allocator, source)

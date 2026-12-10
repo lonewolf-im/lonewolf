@@ -17,6 +17,7 @@ futures-channel.workspace = true
 futures-util.workspace = true
 pin-project-lite.workspace = true
 tokio.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 nix = { workspace = true, features = ["sched"] }

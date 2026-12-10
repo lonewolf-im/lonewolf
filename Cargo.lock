@@ -1688,6 +1688,7 @@ dependencies = [
  "pin-project-lite",
  "proptest",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

@@ -121,10 +121,17 @@ async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() 
         }
         let comparison = compare_runs(&persisted, &persisted);
         assert!(comparison.comparable, "{:?}", comparison.refusals);
-        bench_support::assert_no_secret(
+        let branch = persisted
+            .target
+            .server_build
+            .as_ref()
+            .and_then(|build| build.get("branch"))
+            .ok_or("build branch")?;
+        bench_support::assert_no_secret_outside(
             &output,
             None,
             &["PRIVATE KEY", "password", "<auth", "<message"],
+            &[branch, server().to_str().ok_or("server path")?],
         )?;
         assert!(output.join("server.log").is_file());
         assert!(persisted.phases.iter().any(|phase| phase.name

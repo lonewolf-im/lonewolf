@@ -1281,7 +1281,7 @@ fn room_row(room: &str) -> Value {
 
 #[test]
 fn room_list_follows_pages_and_honors_total_limit() -> TestResult {
-    let rows = [room_row("a"), room_row("b"), room_row("c")];
+    let rows = [room_row("a"), room_row("b+c"), room_row("c")];
     let mut first = rows[0].clone();
     first["future_field"] = json!("ignored");
     let output = scripted_listing(
@@ -1291,10 +1291,10 @@ fn room_list_follows_pages_and_honors_total_limit() -> TestResult {
             (
                 "/v1/rooms?domain=conference%2Elocalhost&limit=3",
                 200,
-                json!({"configured":true,"rooms":[first,rows[1]],"next_cursor":"b"}),
+                json!({"configured":true,"rooms":[first,rows[1]],"next_cursor":"b+c"}),
             ),
             (
-                "/v1/rooms?domain=conference%2Elocalhost&limit=1&after=b",
+                "/v1/rooms?domain=conference%2Elocalhost&limit=1&after=b%2Bc",
                 200,
                 json!({"configured":false,"rooms":[rows[2]],"next_cursor":"c"}),
             ),

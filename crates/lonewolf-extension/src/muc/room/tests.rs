@@ -157,6 +157,13 @@ fn subject_changes() -> Submission {
     }
 }
 
+fn moderation(moderated: bool) -> Submission {
+    Submission {
+        moderated: Some(moderated),
+        ..Submission::default()
+    }
+}
+
 fn info(real: &str, target: InfoTarget) -> CommandKind<A> {
     CommandKind::Info {
         real: real.into(),
@@ -4074,6 +4081,191 @@ fn allowpm_controls_who_may_send() {
             );
         }
     }
+}
+
+#[test]
+fn a_visit_enters_with_the_default_role_of_its_affiliation_and_the_room_type() {
+    for (affiliation, moderated, role) in [
+        (Some(Affiliation::Owner), false, Role::Moderator),
+        (Some(Affiliation::Owner), true, Role::Moderator),
+        (None, false, Role::Participant),
+        (None, true, Role::Visitor),
+    ] {
+        assert_eq!(
+            super::default_role(affiliation, moderated),
+            role,
+            "{affiliation:?} in a moderated room: {moderated}"
+        );
+    }
+
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(submit(ALICE, moderation(true)));
+    for (real, nick, role) in [
+        (BOB, "bob", Role::Visitor),
+        (ALICE_PHONE, "phone", Role::Moderator),
+    ] {
+        let entered = rig.apply(join(real, nick));
+        assert_eq!(joined(&entered.output).0.member.role, role, "{real}");
+    }
+    rig.apply(submit(ALICE, moderation(false)));
+    let entered = rig.apply(join(CAROL, "carol"));
+    assert_eq!(joined(&entered.output).0.member.role, Role::Participant);
+}
+
+#[test]
+fn a_visitor_message_is_forbidden_reflected_to_nobody_and_not_kept() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(submit(ALICE, moderation(true)));
+    rig.apply(join(BOB, "bob"));
+    rig.apply(kept(ALICE, "<first/>"));
+
+    let refused = rig.apply(kept(BOB, "<refused/>"));
+    assert_eq!(refused.output.reply, Some(Reply::Forbidden));
+    assert!(refused.output.event.is_none());
+    assert_eq!(refused.change, Change::None);
+    assert_eq!(kept_in(&rig.room), ["<first/>"]);
+    assert_eq!(
+        rig.reply(kept(CAROL, "<outside/>")),
+        Some(Reply::NotAcceptable),
+        "a sender outside the room is refused as before"
+    );
+}
+
+#[test]
+fn switching_moderation_changes_no_role() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    let before = rig.snapshot();
+    let changed = rig.apply(submit(ALICE, moderation(true)));
+    assert_eq!(changed.change, Change::Configured);
+    let Some(Event::Configured { changes, targets }) = &changed.output.event else {
+        panic!("expected a configuration notice");
+    };
+    assert_eq!(
+        *changes,
+        Changes {
+            other: true,
+            whois: None
+        }
+    );
+    assert_eq!(reals(targets), [ALICE, BOB]);
+    assert_eq!(rig.snapshot(), before, "the participant keeps its role");
+    let message = rig.apply(chat(BOB));
+    assert!(
+        matches!(message.output.event, Some(Event::Message { .. })),
+        "and its voice"
+    );
+
+    rig.apply(join(CAROL, "carol"));
+    assert_eq!(rig.reply(chat(CAROL)), Some(Reply::Forbidden));
+    let before = rig.snapshot();
+    rig.apply(submit(ALICE, moderation(false)));
+    assert_eq!(rig.snapshot(), before, "the visitor keeps its role");
+    let message = rig.apply(chat(CAROL));
+    assert!(message.output.reply.is_none());
+    assert!(
+        matches!(message.output.event, Some(Event::Message { .. })),
+        "a visitor has voice in an unmoderated room"
+    );
+}
+
+#[test]
+fn only_a_moderator_or_an_occupant_with_voice_changes_the_subject() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(submit(
+        ALICE,
+        Submission {
+            moderated: Some(true),
+            ..subject_changes()
+        },
+    ));
+    rig.apply(join(BOB, "bob"));
+    let refused = rig.apply(change_subject(BOB, "<first/>"));
+    assert_eq!(refused.output.reply, Some(Reply::Forbidden));
+    assert!(refused.output.event.is_none());
+    assert!(rig.room.subject.is_none());
+    let changed = rig.apply(change_subject(ALICE, "<first/>"));
+    assert_eq!(changed.change, Change::Subject);
+
+    rig.apply(submit(ALICE, moderation(false)));
+    let changed = rig.apply(change_subject(BOB, "<second/>"));
+    assert_eq!(changed.change, Change::Subject);
+    rig.apply(submit(
+        ALICE,
+        Submission {
+            changesubject: Some(false),
+            ..Submission::default()
+        },
+    ));
+    assert_eq!(
+        rig.reply(change_subject(BOB, "<third/>")),
+        Some(Reply::Forbidden)
+    );
+}
+
+#[test]
+fn allowpm_participants_admits_only_occupants_with_voice() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(submit(
+        ALICE,
+        Submission {
+            allowpm: Some(AllowPm::Participants),
+            ..moderation(true)
+        },
+    ));
+    rig.apply(join(BOB, "bob"));
+    let refused = rig.apply(private(BOB, "alice"));
+    assert_eq!(refused.output.reply, Some(Reply::Forbidden));
+    assert!(refused.output.event.is_none());
+    let sent = rig.apply(private(ALICE, "bob"));
+    assert!(matches!(sent.output.event, Some(Event::Private { .. })));
+
+    rig.apply(submit(ALICE, moderation(false)));
+    let sent = rig.apply(private(BOB, "alice"));
+    assert!(sent.output.reply.is_none());
+    assert!(matches!(sent.output.event, Some(Event::Private { .. })));
+
+    rig.apply(submit(
+        ALICE,
+        Submission {
+            allowpm: Some(AllowPm::Anyone),
+            ..moderation(true)
+        },
+    ));
+    let sent = rig.apply(private(BOB, "alice"));
+    assert!(
+        matches!(sent.output.event, Some(Event::Private { .. })),
+        "anyone includes visitors"
+    );
+}
+
+#[test]
+fn whois_change_reveals_real_jids_by_the_role_of_each_visit() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(submit(ALICE, moderation(true)));
+    rig.apply(join(BOB, "bob"));
+    rig.apply(submit(ALICE, moderation(false)));
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(join(ALICE_PHONE, "phone"));
+    let seeing = |rig: &Rig| -> Vec<bool> {
+        rig.room
+            .targets
+            .iter()
+            .map(|target| target.sees_jids)
+            .collect()
+    };
+    assert_eq!(seeing(&rig), [true, false, false, true]);
+
+    rig.apply(submit(ALICE, whois(Whois::Anyone)));
+    assert_eq!(seeing(&rig), [true, true, true, true]);
+    rig.apply(submit(ALICE, whois(Whois::Moderators)));
+    assert_eq!(seeing(&rig), [true, false, false, true]);
 }
 
 fn destroy(real: &str, alternate: Option<&str>, reason: Option<&str>) -> CommandKind<A> {

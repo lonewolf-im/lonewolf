@@ -2,6 +2,7 @@
 
 use lonewolf_xmpp::stanza::{MessageType, RoutedStanza, StanzaType};
 
+use super::config::{MODERATED, configure, field, moderated_room_with_bob};
 use super::rooms::{
     ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, HEATH, HEATHWITCH, SECONDWITCH, SMALL_LIMIT,
     THIRDWITCH, assert_refused, departures, error_of, join, room_with_bob,
@@ -75,6 +76,36 @@ fn chat_and_normal_messages_reach_only_the_addressed_occupant() {
         ]
     );
     assert!(h.routed().is_empty(), "the sender gets no reply");
+}
+
+#[test]
+fn private_messages_for_occupants_with_voice_refuse_a_visitor_only_in_a_moderated_room() {
+    let h = Harness::new(None);
+    moderated_room_with_bob(&h, vec![field("muc#roomconfig_allowpm", &["participants"])]);
+    h.send(private(MessageType::Chat, BOB, FIRSTWITCH, "p1", BODY))
+        .unwrap();
+    let delivered = h.delivered();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    let refusal = &delivered[0];
+    assert_eq!(
+        (refusal.to.as_str(), refusal.from.as_str()),
+        (BOB, FIRSTWITCH)
+    );
+    assert_eq!(
+        error_of(&refusal.xml),
+        ("auth".to_owned(), "forbidden".to_owned())
+    );
+
+    configure(&h, ALICE, vec![field(MODERATED, &["0"])]).unwrap();
+    h.delivered();
+    h.send(private(MessageType::Chat, BOB, FIRSTWITCH, "p2", BODY))
+        .unwrap();
+    let delivered: Vec<(String, String)> = h
+        .delivered()
+        .into_iter()
+        .map(|out| (out.to, out.from))
+        .collect();
+    assert_eq!(delivered, [(ALICE.to_owned(), THIRDWITCH.to_owned())]);
 }
 
 #[test]

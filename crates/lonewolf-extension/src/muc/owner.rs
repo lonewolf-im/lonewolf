@@ -7,8 +7,8 @@ use lonewolf_xmpp::stanza::{ElementRef, IqType, NodeRef, StanzaErrorCondition};
 
 use super::OWNER_NAMESPACE;
 use super::form::{
-    ALLOWPM, CHANGESUBJECT, LANG, MAXHISTORYFETCH, MAXUSERS, PASSWORDPROTECTEDROOM, PERSISTENTROOM,
-    PUBLICROOM, ROOMCONFIG_FORM_TYPE, ROOMDESC, ROOMNAME, ROOMSECRET, WHOIS,
+    ALLOWPM, CHANGESUBJECT, LANG, MAXHISTORYFETCH, MAXUSERS, MODERATEDROOM, PASSWORDPROTECTEDROOM,
+    PERSISTENTROOM, PUBLICROOM, ROOMCONFIG_FORM_TYPE, ROOMDESC, ROOMNAME, ROOMSECRET, WHOIS,
 };
 use super::room::{
     AllowPm, MAX_DESTROY_REASON_BYTES, MAX_ROOM_DESCRIPTION_BYTES, MAX_ROOM_NAME_BYTES, MaxUsers,
@@ -76,6 +76,7 @@ fn submission<R: ArenaRead>(form: &ElementRef<'_, R>) -> Result<Submission, Form
         LANG => set(&mut submission.lang, room_lang(single(values)?)),
         PUBLICROOM => set(&mut submission.public, boolean(single(values)?)),
         PERSISTENTROOM => set(&mut submission.persistent, boolean(single(values)?)),
+        MODERATEDROOM => set(&mut submission.moderated, boolean(single(values)?)),
         CHANGESUBJECT => set(&mut submission.changesubject, boolean(single(values)?)),
         ALLOWPM => set(&mut submission.allowpm, AllowPm::parse(single(values)?)),
         MAXUSERS => set(&mut submission.maxusers, MaxUsers::parse(single(values)?)),

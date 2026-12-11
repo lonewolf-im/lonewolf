@@ -77,6 +77,7 @@ pub(super) enum Affiliation {
 pub(super) enum Role {
     Moderator,
     Participant,
+    Visitor,
 }
 
 /// Issues visit numbers that never repeat within one conference service.
@@ -687,10 +688,10 @@ impl Ctx<'_> {
     }
 }
 
-/// Owners are moderators and everyone else a participant.
-fn role_of(affiliation: Option<Affiliation>) -> Role {
+fn default_role(affiliation: Option<Affiliation>, moderated: bool) -> Role {
     match affiliation {
         Some(Affiliation::Owner) => Role::Moderator,
+        None if moderated => Role::Visitor,
         None => Role::Participant,
     }
 }
@@ -1166,7 +1167,7 @@ impl Room {
         hold: VisitorHold,
     ) -> Occupant {
         let affiliation = self.affiliations.get(bare_jid(&real)).copied();
-        let role = role_of(affiliation);
+        let role = default_role(affiliation, self.config.moderated);
         let number = self.numbers.next();
         self.visits.insert(
             (&*real).into(),
@@ -1373,9 +1374,11 @@ impl Room {
         }
         if let Some(whois) = changes.whois {
             let affiliations = &self.affiliations;
+            let moderated = self.config.moderated;
             for target in Arc::make_mut(&mut self.targets) {
                 let affiliation = affiliations.get(bare_jid(&target.real)).copied();
-                target.sees_jids = whois.reveals_to(role_of(affiliation));
+                // The room type decides only between participant and visitor, which see the same addresses.
+                target.sees_jids = whois.reveals_to(default_role(affiliation, moderated));
             }
         }
         let change = if unlocked {
@@ -1478,9 +1481,13 @@ impl Room {
         if self.phase != Phase::Open {
             return ctx.answer(Reply::ItemNotFound);
         }
-        let Some(nick) = self.visits.get(real).map(|visit| Arc::clone(&visit.nick)) else {
+        let Some(sender) = self.members.iter().find(|member| &*member.real == real) else {
             return ctx.answer(Reply::NotAcceptable);
         };
+        if !self.config.gives_voice(sender.role) {
+            return ctx.answer(Reply::Forbidden);
+        }
+        let nick = Arc::clone(&sender.nick);
         if let Some(copy) = history {
             let max = self.config.max_history(ctx.limits.max_history_messages);
             let entry = HistoryEntry::new(copy, Arc::clone(&nick), id, ctx.wall);
@@ -1540,7 +1547,9 @@ impl Room {
             .iter()
             .find(|member| &*member.real == real)
             .ok_or(Reply::NotAcceptable)?;
-        if changer.role != Role::Moderator && !self.config.changesubject {
+        let allowed = changer.role == Role::Moderator
+            || (self.config.changesubject && self.config.gives_voice(changer.role));
+        if !allowed {
             return Err(Reply::Forbidden);
         }
         Ok(changer)
@@ -1568,7 +1577,8 @@ impl Room {
         else {
             return ctx.answer(Reply::ItemNotFound);
         };
-        if !self.config.allowpm.permits(sender.role) {
+        let voice = self.config.gives_voice(sender.role);
+        if !self.config.allowpm.permits(sender.role, voice) {
             return ctx.answer(Reply::Forbidden);
         }
         let Some(to) = self

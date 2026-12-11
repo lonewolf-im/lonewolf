@@ -4,6 +4,7 @@ mod admin;
 mod config;
 mod discovery;
 mod history;
+mod moderation;
 mod occupants;
 mod paging;
 mod persistence;

@@ -87,6 +87,7 @@ fn role_text(role: Role) -> &'static str {
     match role {
         Role::Moderator => "moderator",
         Role::Participant => "participant",
+        Role::Visitor => "visitor",
     }
 }
 

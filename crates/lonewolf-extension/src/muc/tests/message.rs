@@ -9,7 +9,9 @@ use lonewolf_xmpp::stanza::{
     BuildError, Element, MessageType, RoutedStanza, Stanza, StanzaNamespace, StanzaType,
 };
 
-use super::support::{El, G, describe, el, stanza};
+use super::config::moderated_room_with_bob;
+use super::rooms::{ALICE, BOB, BODY, ROOM, assert_reflected_to, groupchat_with};
+use super::support::{El, G, Harness, describe, el, stanza};
 use crate::muc::message::{CopyRefusal, copy_cap, groupchat_copy};
 use crate::muc::{RoomRefusal, StanzaErrorCondition};
 
@@ -179,4 +181,33 @@ fn copy_failures_map_to_their_stanza_errors() {
     ] {
         assert_eq!(RoomRefusal::from(refusal), expected);
     }
+}
+
+#[test]
+fn a_visitor_message_in_a_moderated_room_is_forbidden_and_reflected_to_nobody() {
+    let h = Harness::new(None);
+    moderated_room_with_bob(&h, Vec::new());
+    h.send(groupchat_with(
+        BOB,
+        "hysf1v37",
+        &[el("body", CLIENT).text(BODY)],
+    ))
+    .unwrap();
+    let delivered: Vec<(String, String, String)> = h
+        .delivered()
+        .into_iter()
+        .map(|out| (out.to, out.from, out.xml))
+        .collect();
+    let error = format!(
+        "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{BOB}\" id=\"hysf1v37\" type=\"error\"><error type=\"auth\"><forbidden xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">You do not have permission to perform this operation.</text></error></message>"
+    );
+    assert_eq!(delivered, [(BOB.to_owned(), ROOM.to_owned(), error)]);
+
+    h.send(groupchat_with(
+        ALICE,
+        "after",
+        &[el("body", CLIENT).text(BODY)],
+    ))
+    .unwrap();
+    assert_reflected_to(&h, "after", &[ALICE, BOB]);
 }

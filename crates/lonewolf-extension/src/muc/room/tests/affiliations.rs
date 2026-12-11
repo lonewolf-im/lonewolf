@@ -160,10 +160,18 @@ fn an_owner_cannot_grant_or_change_owner_status_yet() {
         assert_eq!(refused.output.reply, Some(reply), "{item:?}");
         assert_eq!(refused.output.refused, Some(RefusedItem::Affiliation(item)));
     }
+    rig.apply(set(
+        ALICE,
+        vec![
+            grant("aaron@localhost", Some(Affiliation::Member)),
+            ban("zed@localhost", TREASON),
+        ],
+    ));
     assert_eq!(
         rig.room.affiliations.own("alice@localhost"),
         Some(Affiliation::Owner)
     );
+    assert_eq!(rig.room.owner_jid(), Some("alice@localhost"));
 }
 
 #[test]

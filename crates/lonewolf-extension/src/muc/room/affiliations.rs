@@ -30,6 +30,8 @@ fn cost(jid: &str, affiliation: Affiliation, reason: Option<&str>) -> Option<usi
 #[derive(Clone, Debug, Default)]
 pub(super) struct Affiliations {
     entries: BTreeMap<Arc<str>, Held>,
+    /// The owner's entry, also kept here because every room command reads it.
+    owner: Option<Arc<str>>,
     /// The admins, members and outcasts.
     listed: usize,
     /// The address and reason bytes of the admins, members and outcasts.
@@ -66,10 +68,7 @@ impl Affiliations {
     }
 
     pub(super) fn owner(&self) -> Option<&str> {
-        self.entries
-            .iter()
-            .find(|(_, held)| held.affiliation == Affiliation::Owner)
-            .map(|(jid, _)| &**jid)
+        self.owner.as_deref()
     }
 
     /// Gives `jid` `affiliation`, keeping `reason` only for an outcast, or removes its entry when `affiliation` is None.
@@ -79,6 +78,11 @@ impl Affiliations {
         affiliation: Option<Affiliation>,
         reason: Option<&Arc<str>>,
     ) {
+        if affiliation == Some(Affiliation::Owner) {
+            self.owner = Some(Arc::clone(jid));
+        } else if self.owner.as_ref() == Some(jid) {
+            self.owner = None;
+        }
         let old = match affiliation {
             Some(affiliation) => {
                 let reason = reason.filter(|_| affiliation == Affiliation::Outcast);

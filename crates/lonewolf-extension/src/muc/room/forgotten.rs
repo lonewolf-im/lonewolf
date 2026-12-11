@@ -102,6 +102,8 @@ impl Drop for RoomFence {
 pub(in crate::muc) struct Condemnations {
     /// Owners of deleted accounts, whose room the actor destroys.
     pub(in crate::muc) owners: Vec<Box<str>>,
+    /// Deleted accounts, whose remembered roles the actor forgets.
+    pub(in crate::muc) accounts: Vec<Box<str>>,
     /// Operator destroys, in arrival order, which end whatever room the actor holds.
     pub(in crate::muc) operators: Vec<Verdict>,
 }
@@ -125,6 +127,12 @@ impl Condemned {
     pub(in crate::muc) fn push(&self, owner: &str) {
         if let Some(condemnations) = &mut *self.0.lock() {
             condemnations.owners.push(owner.into());
+        }
+    }
+
+    pub(in crate::muc) fn push_account(&self, account: &str) {
+        if let Some(condemnations) = &mut *self.0.lock() {
+            condemnations.accounts.push(account.into());
         }
     }
 

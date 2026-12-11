@@ -295,6 +295,51 @@ fn dormant_room_keeps_its_remembered_roles_for_the_next_visit() {
 }
 
 #[test]
+fn account_deletion_forgets_only_that_accounts_role_in_a_dormant_room() {
+    let world = World::new(16, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world
+        .send(submit(
+            ALICE,
+            Submission {
+                moderated: Some(true),
+                ..persistence(true)
+            },
+        ))
+        .unwrap();
+    world.send(join(BOB, "bob")).unwrap();
+    world.send(join(CAROL, "carol")).unwrap();
+    world
+        .send(roles(
+            ALICE,
+            &[
+                ("bob", Some(Role::Participant)),
+                ("carol", Some(Role::Participant)),
+            ],
+        ))
+        .unwrap();
+    for real in [BOB, CAROL, ALICE] {
+        world.send(leave(real)).unwrap();
+    }
+    world.step();
+    assert!(world.registry.is_dormant(ROOM));
+    world.outputs();
+
+    world.registry.forget("bob@localhost");
+    assert!(world.registry.is_dormant(ROOM), "alice still owns the room");
+
+    world.send(join(BOB, "bob")).unwrap();
+    world.send(join(CAROL, "carol")).unwrap();
+    world.step();
+    let roles: Vec<Role> = world
+        .outputs()
+        .iter()
+        .map(|output| joined(output).0.member.role)
+        .collect();
+    assert_eq!(roles, [Role::Visitor, Role::Participant]);
+}
+
+#[test]
 fn storage_failure_leaves_the_configuration_unchanged_and_answers_an_error() {
     let world = World::new(16, 8);
     world.send(join(ALICE, "alice")).unwrap();

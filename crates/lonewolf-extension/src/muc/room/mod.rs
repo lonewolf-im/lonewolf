@@ -150,6 +150,10 @@ pub(super) struct DormantRoom {
 }
 
 impl DormantRoom {
+    fn forget_role(&mut self, bare: &str) {
+        self.remembered.forget(bare);
+    }
+
     /// A stored room, which starts without history and without remembered roles.
     pub(super) fn restored(record: RoomRecord) -> Self {
         Self {
@@ -1320,6 +1324,10 @@ impl Room {
             return default;
         }
         self.remembered.get(bare).unwrap_or(default)
+    }
+
+    fn forget_role(&mut self, bare: &str) {
+        self.remembered.forget(bare);
     }
 
     /// Remembers the role a request gave the visit `real`, which only a moderated room does.

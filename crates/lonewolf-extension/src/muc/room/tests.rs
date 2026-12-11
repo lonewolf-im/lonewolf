@@ -4957,6 +4957,83 @@ fn voice_decisions_outlive_the_visit_in_a_moderated_room() {
 }
 
 #[test]
+fn a_role_set_again_is_remembered_only_from_a_sender_who_could_give_it() {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(submit(ALICE, moderation(false)));
+    rig.apply(join(BOB, "bob"));
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(submit(ALICE, moderation(true)));
+    assert_eq!(role_of(&rig.room, BOB), Some(Role::Participant));
+
+    rig.apply(leave(ALICE));
+    let outside = rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
+    assert_eq!(outside.output.reply, Some(Reply::Done));
+    assert!(
+        rig.room.remembered.held().is_empty(),
+        "an owner outside the room cannot give voice"
+    );
+
+    rig.apply(join(ALICE, "alice"));
+    let kept = rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
+    assert_eq!(kept.output.reply, Some(Reply::Done));
+    assert!(kept.output.event.is_none(), "no presence changes");
+    assert_eq!(
+        rig.room.remembered.held(),
+        [("bob@localhost", Role::Participant)]
+    );
+    for (real, nick, role) in [
+        (BOB, "bob", Role::Participant),
+        (CAROL, "carol", Role::Visitor),
+    ] {
+        rig.apply(leave(real));
+        rig.apply(join(real, nick));
+        assert_eq!(role_of(&rig.room, real), Some(role), "{real}");
+    }
+}
+
+#[test]
+fn account_deletion_wakes_a_running_room_to_forget_only_that_accounts_role() {
+    let world = World::new(16, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.send(submit(ALICE, moderation(true))).unwrap();
+    world.send(join(BOB, "bob")).unwrap();
+    world.send(join(CAROL, "carol")).unwrap();
+    world
+        .send(roles(
+            ALICE,
+            &[
+                ("bob", Some(Role::Participant)),
+                ("carol", Some(Role::Participant)),
+            ],
+        ))
+        .unwrap();
+    world.send(leave(BOB)).unwrap();
+    world.send(leave(CAROL)).unwrap();
+    world.step();
+    world.outputs();
+
+    world.registry.forget("bob@localhost");
+    assert_eq!(world.registry.queued(ROOM), Some(1));
+    world.step();
+    assert_eq!(world.registry.queued(ROOM), Some(0));
+    assert!(
+        world.outputs().iter().all(|output| output.event.is_none()),
+        "the room of another owner goes on"
+    );
+
+    world.send(join(BOB, "bob")).unwrap();
+    world.send(join(CAROL, "carol")).unwrap();
+    world.step();
+    let roles: Vec<Role> = world
+        .outputs()
+        .iter()
+        .map(|output| joined(output).0.member.role)
+        .collect();
+    assert_eq!(roles, [Role::Visitor, Role::Participant]);
+}
+
+#[test]
 fn unmoderated_rooms_remember_no_role_and_forget_on_the_change() {
     let mut rig = moderated_room_with_bob();
     rig.apply(join(CAROL, "carol"));

@@ -150,14 +150,18 @@ impl<A: ChunkAllocator> Actor<A> {
         }
     }
 
-    /// Ends the room when the operator condemned it or a deleted account owns it, with the first reason an operator
-    /// gave and no reply. A failed record delete does not keep the room, because that deletion already committed.
-    /// Operators are answered only after the notices are handed over.
+    /// Forgets the roles remembered for deleted accounts. Ends the room when the operator condemned it or a deleted
+    /// account owns it, with the first reason an operator gave and no reply. A failed record delete does not keep the
+    /// room, because that deletion already committed. Operators are answered only after the notices are handed over.
     async fn end_if_condemned(&mut self) {
         let Condemnations {
             owners,
+            accounts,
             mut operators,
         } = self.condemned.take();
+        for account in &accounts {
+            self.room.forget_role(account);
+        }
         if owners.is_empty() && operators.is_empty() {
             return;
         }

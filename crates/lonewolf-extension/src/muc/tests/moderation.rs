@@ -7,7 +7,7 @@ use lonewolf_xmpp::stanza::{IqType, MessageType, RoutedStanza, StanzaErrorCondit
 use super::config::moderated_room_with_bob;
 use super::rooms::{
     ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, ROOM, SECONDWITCH, THIRDWITCH, assert_refused, error_of,
-    iq, join, room_with_bob,
+    iq, join, leave, room_with_bob,
 };
 use super::support::{El, G, Harness, el, stanza};
 use crate::delivery::DeliveryError;
@@ -915,4 +915,24 @@ fn visitor_voice_request_reaches_only_the_moderator_and_its_approval_everyone() 
         );
     }
     assert!(h.routed().is_empty(), "the moderator gets no other answer");
+}
+
+#[test]
+fn deleted_account_rejoins_without_its_remembered_voice() {
+    let h = Harness::new(None);
+    moderated_room_with_bob(&h, Vec::new());
+    let grant = query(vec![item("thirdwitch", "participant")]);
+    h.send(iq(IqType::Set, ALICE, ROOM, grant)).unwrap();
+    h.delivered();
+    leave(&h, BOB, "room", "thirdwitch");
+
+    h.delete_account("bob@localhost");
+    h.send(join(BOB, THIRDWITCH)).unwrap();
+    let rejoined = h.delivered();
+    assert!(
+        rejoined.iter().any(|out| out.to == BOB
+            && out.xml.contains("role=\"visitor\"")
+            && out.xml.contains("<status code=\"110\"/>")),
+        "{rejoined:?}"
+    );
 }

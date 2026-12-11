@@ -24,6 +24,8 @@ struct Standing {
 struct Step {
     real: Arc<str>,
     role: Option<Role>,
+    /// The target already holds `role`, which the room only remembers.
+    kept: bool,
 }
 
 impl Room {
@@ -65,7 +67,7 @@ impl Room {
         let mut regraded: Vec<Regrade> = Vec::new();
         let mut withdrawn = Vec::new();
         for (step, item) in steps.into_iter().zip(items) {
-            let Some(Step { real, role }) = step else {
+            let Some(Step { real, role, kept }) = step else {
                 continue;
             };
             let reason = item.reason;
@@ -80,6 +82,7 @@ impl Room {
                     }
                     kicked.push(Regrade { occupant, reason });
                 }
+                Some(role) if kept => self.remember(&real, role),
                 Some(role) => {
                     let Some(occupant) = self.set_role(&real, role) else {
                         continue;
@@ -110,7 +113,8 @@ impl Room {
             .lapsing(Lapsed::new(Lapse::Withdrawn, withdrawn))
     }
 
-    /// The change `item` makes, None when the target already holds the role, or the refusal.
+    /// The change `item` makes, or the refusal. None, or a kept step when the sender could have given the role, when
+    /// the target already holds it.
     /// Standing is checked before the nick, so that a sender without it cannot learn which nicks exist.
     #[expect(
         clippy::result_large_err,
@@ -139,7 +143,12 @@ impl Room {
             .map_or(Some(target.role), |step| step.role)
             .ok_or(Reply::ItemNotFound)?;
         if item.role == Some(current) {
-            return Ok(None);
+            let kept = current != Role::Moderator && standing.moderates;
+            return Ok(kept.then(|| Step {
+                real: Arc::clone(&target.real),
+                role: item.role,
+                kept: true,
+            }));
         }
         match target.affiliation {
             Some(Affiliation::Owner) => return Err(Reply::NotAllowed),
@@ -156,6 +165,7 @@ impl Room {
         Ok(Some(Step {
             real: Arc::clone(&target.real),
             role: item.role,
+            kept: false,
         }))
     }
 

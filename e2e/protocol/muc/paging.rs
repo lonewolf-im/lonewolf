@@ -317,7 +317,7 @@ fn paging_errors_follow_the_check_order() -> TestResult {
 }
 
 #[test]
-fn service_advertises_result_set_management_and_rooms_and_host_do_not() -> TestResult {
+fn service_and_rooms_advertise_result_set_management_and_host_does_not() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let mut alice = alice(&suite)?;
     let mut bob = user(&suite, "bob", "phone")?;
@@ -325,7 +325,10 @@ fn service_advertises_result_set_management_and_rooms_and_host_do_not() -> TestR
 
     open_public(&mut alice, ALICE, SERVICE, "r1")?;
     let room = format!("r1@{SERVICE}");
-    for (id, target) in [("room-info", room.as_str()), ("host-info", "localhost")] {
+    for (id, target, advertised) in [
+        ("room-info", room.as_str(), true),
+        ("host-info", "localhost", false),
+    ] {
         bob.send(&format!(
             "<iq type='get' to='{target}' id='{id}'><query xmlns='{DISCO_INFO}'/></iq>"
         ))?;
@@ -334,8 +337,18 @@ fn service_advertises_result_set_management_and_rooms_and_host_do_not() -> TestR
         assert_eq!(reply.attribute("from"), Some(target), "{reply:?}");
         let features = features(&reply, DISCO_INFO)?;
         assert!(!features.is_empty(), "{reply:?}");
-        assert!(!features.iter().any(|feature| feature == RSM), "{reply:?}");
+        assert_eq!(
+            features.iter().any(|feature| feature == RSM),
+            advertised,
+            "{reply:?}"
+        );
     }
+    bob.send(&format!(
+        "<iq type='get' to='{room}' id='room-items'><query xmlns='{DISCO_ITEMS}'><set xmlns='{RSM}'><max>1</max></set></query></iq>"
+    ))?;
+    bob.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='room-items' from='{room}' to='{BOB}'><query xmlns='{DISCO_ITEMS}'/></iq>"
+    ))?;
 
     depart(&mut alice, &occupant(SERVICE, "r1"), &mut [])?;
     bob.close()?;

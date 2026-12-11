@@ -654,6 +654,7 @@ fn room_info_features_follow_the_configuration() {
         [
             "http://jabber.org/protocol/muc",
             "http://jabber.org/protocol/muc#stable_id",
+            "http://jabber.org/protocol/rsm",
             listing,
             "muc_temporary",
             security,

@@ -535,10 +535,7 @@ fn other_iq_requests_are_service_unavailable_cancel() {
         (IqType::Get, el("query", "jabber:iq:version")),
         (IqType::Get, el("ping", "urn:xmpp:ping")),
         (IqType::Set, el("query", INFO)),
-        (
-            IqType::Get,
-            el("query", "http://jabber.org/protocol/muc#admin"),
-        ),
+        (IqType::Get, el("x", "http://jabber.org/protocol/muc#admin")),
     ] {
         let result = h.send(iq(kind, ALICE, ROOM, child));
         assert_refused(&h, result, ALICE, ("cancel", "service-unavailable"));

@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, TestResult};
 
 use super::config::{
     MODERATEDROOM, WHOIS, field, notice_from, result_from, status_notice_from, submit_to,
 };
 use super::occupants::with_show;
+use super::paging::{count_only, page_set};
 use super::persistence::features;
 use super::{
-    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, ROOM, SECONDWITCH, STANZAS, THIRDWITCH, alice,
-    create, depart, enter_as_participant, expect_refusal, groupchat, item, join, presence,
-    room_with_bob, stanza_error, subject, unavailable, user,
+    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, ROOM, RSM, SECONDWITCH, STANZAS, THIRDWITCH,
+    alice, create, depart, enter_as_participant, expect_refusal, groupchat, item, join, open,
+    presence, room_with_bob, stanza_error, subject, unavailable, user,
 };
 
 pub(super) const ADMIN: &str = "http://jabber.org/protocol/muc#admin";
@@ -747,12 +749,14 @@ fn malformed_role_requests_are_refused() -> TestResult {
         set_roles(&mut alice, id, items)?;
         expect_refusal(&mut alice, &iq_refusal(id, ALICE, error_type, condition))?;
     }
-    alice.send(&format!(
-        "<iq type='get' to='{ROOM}' id='list1'><query xmlns='{ADMIN}'><item role='participant'/></query></iq>"
-    ))?;
+    set_roles(
+        &mut alice,
+        "member1",
+        &format!("<item affiliation='member' jid='{CAROL}'/>"),
+    )?;
     expect_refusal(
         &mut alice,
-        &iq_refusal("list1", ALICE, "cancel", "service-unavailable"),
+        &iq_refusal("member1", ALICE, "cancel", "service-unavailable"),
     )?;
 
     let unknown = role("oldhag", "none");
@@ -846,6 +850,407 @@ fn new_moderator_sees_real_addresses_from_then_on() -> TestResult {
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     carol.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+pub(super) fn list_roles(
+    client: &mut Client,
+    id: &str,
+    role: &str,
+    set: Option<&str>,
+) -> TestResult {
+    let set = set.map_or_else(String::new, |set| format!("<set xmlns='{RSM}'>{set}</set>"));
+    client.send(&format!(
+        "<iq type='get' to='{ROOM}' id='{id}'><query xmlns='{ADMIN}'><item role='{role}'/>{set}</query></iq>"
+    ))
+}
+
+fn role_list(id: &str, to: &str, content: &str) -> String {
+    format!(
+        "<iq xmlns='{CLIENT}' type='result' id='{id}' from='{ROOM}' to='{to}'><query xmlns='{ADMIN}'>{content}</query></iq>"
+    )
+}
+
+pub(super) fn listed(affiliation: &str, jid: &str, nick: &str, role: &str) -> String {
+    format!("<item affiliation='{affiliation}' jid='{jid}' nick='{nick}' role='{role}'/>")
+}
+
+struct Guest {
+    client: Client,
+    real: String,
+    nick: String,
+    occupant: String,
+}
+
+fn assert_joined(stanza: &Element, occupant: &str) {
+    stanza.assert_name(CLIENT, "presence");
+    assert_eq!(stanza.attribute("type"), None, "{stanza:?}");
+    assert_eq!(stanza.attribute("from"), Some(occupant), "{stanza:?}");
+}
+
+/// Lets a new account join the room under each of `nicks` in turn. Each joiner reads the room state up to the
+/// subject, and everyone already in the room reads the joiner's presence.
+fn join_guests(
+    suite: &C2sSuite,
+    nicks: &[&str],
+    present: &mut [&mut Client],
+) -> TestResult<Vec<Guest>> {
+    let mut guests: Vec<Guest> = Vec::with_capacity(nicks.len());
+    for (index, nick) in nicks.iter().enumerate() {
+        let name = format!("guest{index}");
+        let mut client = user(suite, &name, "inn")?;
+        let occupant = format!("{ROOM}/{nick}");
+        join(&mut client, &occupant)?;
+        while client.receive()?.name != "message" {}
+        for other in present.iter_mut() {
+            assert_joined(&other.receive()?, &occupant);
+        }
+        for guest in &mut guests {
+            assert_joined(&guest.client.receive()?, &occupant);
+        }
+        guests.push(Guest {
+            client,
+            real: format!("{name}@localhost/inn"),
+            nick: (*nick).to_owned(),
+            occupant,
+        });
+    }
+    Ok(guests)
+}
+
+fn leave_guests(mut guests: Vec<Guest>, present: &mut [&mut Client]) -> TestResult {
+    while let Some(mut leaver) = guests.pop() {
+        let mut remaining: Vec<&mut Client> =
+            present.iter_mut().map(|client| &mut **client).collect();
+        remaining.extend(guests.iter_mut().map(|guest| &mut guest.client));
+        depart(&mut leaver.client, &leaver.occupant, &mut remaining)?;
+        leaver.client.close()?;
+    }
+    Ok(())
+}
+
+fn in_nick_order(guests: &[Guest]) -> Vec<&Guest> {
+    let mut sorted: Vec<&Guest> = guests.iter().collect();
+    sorted.sort_unstable_by(|a, b| a.nick.cmp(&b.nick));
+    sorted
+}
+
+fn participants(guests: &[&Guest]) -> String {
+    guests
+        .iter()
+        .map(|guest| listed("none", &guest.real, &guest.nick, "participant"))
+        .collect()
+}
+
+#[test]
+fn moderator_reads_the_role_lists() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    let voiced = [
+        listed("none", CAROL, "secondwitch", "participant"),
+        listed("none", BOB, "thirdwitch", "participant"),
+    ]
+    .concat();
+    let moderators = listed("owner", ALICE, "firstwitch", "moderator");
+    for (id, role, content) in [
+        ("voice3", "participant", voiced.as_str()),
+        ("mod3", "moderator", moderators.as_str()),
+        ("visitors", "visitor", ""),
+    ] {
+        list_roles(&mut alice, id, role, None)?;
+        alice.expect_xml(&role_list(id, ALICE, content))?;
+    }
+
+    for (client, to) in [(&mut bob, BOB), (&mut dave, "dave@localhost/cave")] {
+        list_roles(client, "voice3", "participant", None)?;
+        expect_refusal(client, &iq_refusal("voice3", to, "auth", "forbidden"))?;
+    }
+
+    depart(&mut alice, FIRSTWITCH, &mut [&mut bob, &mut carol])?;
+    list_roles(&mut alice, "outside", "participant", None)?;
+    alice.expect_xml(&role_list("outside", ALICE, &voiced))?;
+    list_roles(&mut alice, "no-moderators", "moderator", None)?;
+    alice.expect_xml(&role_list("no-moderators", ALICE, ""))?;
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    dave.close()?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn role_list_requests_with_a_bad_shape_are_refused() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    for (id, items, error_type, condition) in [
+        ("role-none", "<item role='none'/>", "modify", "bad-request"),
+        ("no-item", "", "modify", "bad-request"),
+        (
+            "two-items",
+            "<item role='participant'/><item role='visitor'/>",
+            "modify",
+            "bad-request",
+        ),
+        (
+            "both",
+            "<item role='participant' affiliation='none'/>",
+            "modify",
+            "bad-request",
+        ),
+        (
+            "affiliation",
+            "<item affiliation='member'/>",
+            "cancel",
+            "service-unavailable",
+        ),
+    ] {
+        alice.send(&format!(
+            "<iq type='get' to='{ROOM}' id='{id}'><query xmlns='{ADMIN}'>{items}</query></iq>"
+        ))?;
+        expect_refusal(&mut alice, &iq_refusal(id, ALICE, error_type, condition))?;
+    }
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn role_list_is_paged_forward_backward_by_position_and_to_the_last_page() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let guests = join_guests(
+        &suite,
+        &["rosencrantz", "Polo", "Guildenstern", "horatio", "Hamlet"],
+        &mut [&mut alice],
+    )?;
+    let sorted = in_nick_order(&guests);
+    let nick = |index: usize| sorted[index].nick.as_str();
+    assert_eq!(
+        (0..5).map(nick).collect::<Vec<_>>(),
+        ["Guildenstern", "Hamlet", "Polo", "horatio", "rosencrantz"]
+    );
+
+    for (id, set, shown, reply_set) in [
+        (
+            "first",
+            "<max>2</max>",
+            0..2,
+            page_set(nick(0), 0, nick(1), 5),
+        ),
+        (
+            "next",
+            "<max>2</max><after>Hamlet</after>",
+            2..4,
+            page_set(nick(2), 2, nick(3), 5),
+        ),
+        (
+            "one-left",
+            "<max>2</max><after>horatio</after>",
+            4..5,
+            page_set(nick(4), 4, nick(4), 5),
+        ),
+        (
+            "past-last",
+            "<after>rosencrantz</after>",
+            5..5,
+            count_only(5),
+        ),
+        (
+            "previous",
+            "<max>2</max><before>Polo</before>",
+            0..2,
+            page_set(nick(0), 0, nick(1), 5),
+        ),
+        (
+            "before-last",
+            "<max>2</max><before>rosencrantz</before>",
+            2..4,
+            page_set(nick(2), 2, nick(3), 5),
+        ),
+        (
+            "last",
+            "<max>3</max><before/>",
+            2..5,
+            page_set(nick(2), 2, nick(4), 5),
+        ),
+        (
+            "position",
+            "<max>2</max><index>3</index>",
+            3..5,
+            page_set(nick(3), 3, nick(4), 5),
+        ),
+        ("count", "<max>0</max>", 0..0, count_only(5)),
+        (
+            "past-count",
+            "<max>2</max><index>5</index>",
+            5..5,
+            count_only(5),
+        ),
+    ] {
+        list_roles(&mut alice, id, "participant", Some(set))?;
+        let content = format!("{}{reply_set}", participants(&sorted[shown]));
+        alice.expect_xml(&role_list(id, ALICE, &content))?;
+    }
+
+    leave_guests(guests, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    alice.close()
+}
+
+#[test]
+fn unpaged_role_list_that_does_not_fit_gets_the_first_page_and_a_set() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let nicks: Vec<String> = (0..5)
+        .map(|index| format!("{index}{}", "\"".repeat(400)))
+        .collect();
+    let nicks: Vec<&str> = nicks.iter().map(String::as_str).collect();
+    let guests = join_guests(&suite, &nicks, &mut [&mut alice])?;
+    let sorted = in_nick_order(&guests);
+
+    list_roles(&mut alice, "unpaged", "participant", None)?;
+    let first = format!(
+        "{}{}",
+        participants(&sorted[..3]),
+        page_set(nicks[0], 0, nicks[2], 5)
+    );
+    alice.expect_xml_with_max_bytes(&role_list("unpaged", ALICE, &first), 10_000)?;
+    let after = format!("<after>{}</after>", nicks[2]);
+    list_roles(&mut alice, "rest", "participant", Some(&after))?;
+    let rest = format!(
+        "{}{}",
+        participants(&sorted[3..]),
+        page_set(nicks[3], 3, nicks[4], 5)
+    );
+    alice.expect_xml_with_max_bytes(&role_list("rest", ALICE, &rest), 10_000)?;
+    let after = format!("<after>{}</after>", nicks[4]);
+    list_roles(&mut alice, "done", "participant", Some(&after))?;
+    alice.expect_xml(&role_list("done", ALICE, &count_only(5)))?;
+
+    leave_guests(guests, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    alice.close()
+}
+
+#[test]
+fn role_list_paging_errors_follow_the_check_order() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let guests = join_guests(
+        &suite,
+        &["Polo", "Hamlet", "horatio"],
+        &mut [&mut alice, &mut bob],
+    )?;
+
+    for (id, set) in [
+        (
+            "two-sets",
+            format!("<max>2</max></set><set xmlns='{RSM}'><max>2</max>"),
+        ),
+        ("max-word", "<max>two</max>".to_owned()),
+        (
+            "after-and-before",
+            "<after>a</after><before>b</before>".to_owned(),
+        ),
+        (
+            "index-and-after",
+            "<index>1</index><after>a</after>".to_owned(),
+        ),
+    ] {
+        list_roles(&mut bob, id, "participant", Some(&set))?;
+        expect_refusal(&mut bob, &iq_refusal(id, BOB, "modify", "bad-request"))?;
+    }
+    let long = format!("<after>{}</after>", "z".repeat(1_024));
+    list_roles(&mut bob, "long-uid", "participant", Some(&long))?;
+    expect_refusal(
+        &mut bob,
+        &iq_refusal("long-uid", BOB, "cancel", "item-not-found"),
+    )?;
+    list_roles(&mut bob, "standing", "participant", Some("<max>2</max>"))?;
+    expect_refusal(&mut bob, &iq_refusal("standing", BOB, "auth", "forbidden"))?;
+
+    let voiced = |nick: &str, jid: &str| listed("none", jid, nick, "participant");
+    let (polo, hamlet, horatio) = (
+        guests[0].real.clone(),
+        guests[1].real.clone(),
+        guests[2].real.clone(),
+    );
+    list_roles(
+        &mut alice,
+        "unused-uid",
+        "participant",
+        Some("<max>2</max><after>I</after>"),
+    )?;
+    alice.expect_xml(&role_list(
+        "unused-uid",
+        ALICE,
+        &format!(
+            "{}{}{}",
+            voiced("Polo", &polo),
+            voiced("horatio", &horatio),
+            page_set("Polo", 1, "horatio", 4)
+        ),
+    ))?;
+
+    list_roles(&mut alice, "page1", "participant", Some("<max>2</max>"))?;
+    alice.expect_xml(&role_list(
+        "page1",
+        ALICE,
+        &format!(
+            "{}{}{}",
+            voiced("Hamlet", &hamlet),
+            voiced("Polo", &polo),
+            page_set("Hamlet", 0, "Polo", 4)
+        ),
+    ))?;
+    let mut guests = guests.into_iter();
+    let (Some(mut polo_guest), Some(mut hamlet_guest), Some(mut horatio_guest)) =
+        (guests.next(), guests.next(), guests.next())
+    else {
+        return Err("three guests joined".into());
+    };
+    depart(
+        &mut polo_guest.client,
+        &polo_guest.occupant,
+        &mut [
+            &mut alice,
+            &mut bob,
+            &mut hamlet_guest.client,
+            &mut horatio_guest.client,
+        ],
+    )?;
+    polo_guest.client.close()?;
+    list_roles(
+        &mut alice,
+        "page2",
+        "participant",
+        Some("<max>2</max><after>Polo</after>"),
+    )?;
+    alice.expect_xml(&role_list(
+        "page2",
+        ALICE,
+        &format!(
+            "{}{}{}",
+            voiced("horatio", &horatio),
+            voiced("thirdwitch", BOB),
+            page_set("horatio", 1, "thirdwitch", 3)
+        ),
+    ))?;
+
+    leave_guests(
+        vec![hamlet_guest, horatio_guest],
+        &mut [&mut alice, &mut bob],
+    )?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()
 }

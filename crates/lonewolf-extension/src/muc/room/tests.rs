@@ -33,9 +33,10 @@ use super::visitors::Visitors;
 use super::{
     Affiliation, Change, Changes, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
     HistoryRequest, InfoTarget, Lapse, Listing, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant,
-    Outcome, Outgoing, Output, OwnerRequest, PendingIqs, Phase, QueueBudgets, RELIABLE_HEADROOM,
-    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, RoleItem, Room, RoomConfig,
-    RoomSecret, RoomStore, Source, Subject, Submission, Target, VisitNumbers, Whois, bare_jid,
+    Outcome, Outgoing, Output, OwnerRequest, PagePosition, PageRequest, PendingIqs, Phase,
+    QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role,
+    RoleItem, Room, RoomConfig, RoomSecret, RoomStore, Source, Subject, Submission, Target,
+    VisitNumbers, Whois, bare_jid,
 };
 use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
@@ -3206,6 +3207,34 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
         kick.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + item + 6 + 7 + item + 3
     );
+
+    let list = |position| -> Command<A> {
+        Command {
+            request: None,
+            kind: CommandKind::RoleList {
+                real: ALICE.into(),
+                role: Role::Participant,
+                page: PageRequest {
+                    paged: true,
+                    max: 2,
+                    position,
+                    budget: 9_000,
+                },
+            },
+            charge: None,
+        }
+    };
+    for (position, uid) in [
+        (PagePosition::After("Guildenstern".into()), 12),
+        (PagePosition::Before("Polo".into()), 4),
+        (PagePosition::Index(3), 0),
+        (PagePosition::End, 0),
+    ] {
+        assert_eq!(
+            list(position).queued_bytes(),
+            COMMAND_BYTES + ALICE.len() + uid
+        );
+    }
 
     let CommandKind::Groupchat { message, .. } = chat(ALICE) else {
         unreachable!();

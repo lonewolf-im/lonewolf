@@ -49,7 +49,7 @@ pub(super) enum ServiceQuery<'a> {
     Items(Option<rsm::Request<'a>>),
 }
 
-/// Refuses a UID longer than any room ID, which this service cannot have issued.
+/// Refuses a UID longer than any room ID or nickname, which this service cannot have issued.
 pub(super) fn check_paging(paging: &rsm::Request<'_>) -> Result<(), StanzaErrorCondition> {
     match paging.position {
         Position::After(uid) | Position::Before(uid) if uid.len() > MAX_PART_LEN => {
@@ -287,7 +287,15 @@ pub(super) fn room_info<A: ChunkAllocator>(
         "muc_unmoderated"
     };
     let features = [
-        NAMESPACE, STABLE_ID, listing, lifetime, security, anonymity, "muc_open", moderation,
+        NAMESPACE,
+        STABLE_ID,
+        rsm::NAMESPACE,
+        listing,
+        lifetime,
+        security,
+        anonymity,
+        "muc_open",
+        moderation,
     ];
     let mut children = Vec::with_capacity(features.len() + 2);
     children.push(identity);

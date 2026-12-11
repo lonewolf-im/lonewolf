@@ -45,9 +45,10 @@ const SECONDWITCH: &str = "room@conference.localhost/secondwitch";
 const THIRDWITCH: &str = "room@conference.localhost/thirdwitch";
 const BODY: &str = "Harpier cries: 'tis time, 'tis time.";
 const INSTANT: &str = "<query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'/></query>";
-const ROOM_FEATURES: [&str; 8] = [
+const ROOM_FEATURES: [&str; 9] = [
     "http://jabber.org/protocol/muc",
     "http://jabber.org/protocol/muc#stable_id",
+    "http://jabber.org/protocol/rsm",
     "muc_hidden",
     "muc_open",
     "muc_semianonymous",

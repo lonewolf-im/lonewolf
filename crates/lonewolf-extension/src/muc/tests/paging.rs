@@ -4,15 +4,18 @@ use std::collections::BTreeSet;
 use std::error::Error;
 
 use lonewolf_xmpp::stanza::rsm::{NAMESPACE as RSM, Page, Reply};
-use lonewolf_xmpp::stanza::{IqType, StanzaErrorCondition};
+use lonewolf_xmpp::stanza::{IqType, RoutedStanza, StanzaErrorCondition, StanzaType};
 
+use super::budget::unlock;
 use super::reply::{
     ALICE, RoomList, SERVICE, SetRequest, TestResult, domain_of_length, largest_set_len, room_list,
 };
-use super::rooms::{ROOM, iq, open_room};
-use super::support::{El, Harness, el};
+use super::rooms::{ROOM, iq, join, open_room};
+use super::support::{El, G, Harness, el, stanza};
+use crate::muc::ADMIN_NAMESPACE;
+use crate::muc::admin::{MAX_ADMIN_LIST_REPLY_BYTES, admin_envelope_len, role_item_len};
 use crate::muc::disco::{MAX_ROOM_LIST_REPLY_BYTES, reply_envelope_len, room_item_len};
-use crate::muc::room::Listing;
+use crate::muc::room::{Listing, Member, Role};
 
 const ITEMS: &str = "http://jabber.org/protocol/disco#items";
 const INFO: &str = "http://jabber.org/protocol/disco#info";
@@ -492,7 +495,7 @@ fn forward_paging_neither_repeats_nor_skips_while_rooms_change() -> TestResult {
     Ok(())
 }
 
-fn items_query(set: &[(&'static str, &str)]) -> El {
+fn paging_set(set: &[(&'static str, &str)]) -> El {
     let mut paging = el("set", RSM);
     for (name, text) in set {
         let mut child = el(name, RSM);
@@ -501,7 +504,11 @@ fn items_query(set: &[(&'static str, &str)]) -> El {
         }
         paging = paging.child(child);
     }
-    el("query", ITEMS).child(paging)
+    paging
+}
+
+fn items_query(set: &[(&'static str, &str)]) -> El {
+    el("query", ITEMS).child(paging_set(set))
 }
 
 fn refusal(h: &Harness, kind: IqType, query: El) -> Option<StanzaErrorCondition> {
@@ -636,7 +643,7 @@ fn room_items_and_service_info_ignore_a_paging_element() {
 }
 
 #[test]
-fn service_info_lists_rsm_and_room_info_does_not() {
+fn service_and_room_info_list_rsm() {
     let h = Harness::new(None);
     open_room(&h);
     let feature = format!("<feature var=\"{RSM}\"/>");
@@ -657,5 +664,237 @@ fn service_info_lists_rsm_and_room_info_does_not() {
         "{}",
         delivered[0].xml
     );
-    assert!(!delivered[0].xml.contains(&feature), "{}", delivered[0].xml);
+    assert!(delivered[0].xml.contains(&feature), "{}", delivered[0].xml);
+}
+
+fn participants_request(
+    from: &str,
+    id: &str,
+    set: Option<&[(&'static str, &str)]>,
+) -> RoutedStanza<G> {
+    let mut query =
+        el("query", ADMIN_NAMESPACE).child(el("item", ADMIN_NAMESPACE).attr("role", "participant"));
+    if let Some(set) = set {
+        query = query.child(paging_set(set));
+    }
+    stanza(StanzaType::Iq(IqType::Get), from, ROOM, Some(id), &[query])
+}
+
+fn participant(real: &str, nick: &str) -> Member {
+    Member {
+        nick: nick.into(),
+        real: real.into(),
+        affiliation: None,
+        role: Role::Participant,
+        presence: "".into(),
+    }
+}
+
+/// Opens the room under `owner` and lets each of `occupants`, as real JID and nick, join it as a participant.
+fn room_of(owner: &str, owner_nick: &str, occupants: &[Member]) -> Harness {
+    let h = Harness::new(None);
+    h.send(join(owner, &format!("{ROOM}/{owner_nick}")))
+        .unwrap();
+    h.send(unlock(owner, ROOM)).unwrap();
+    for occupant in occupants {
+        h.send(join(&occupant.real, &format!("{ROOM}/{}", occupant.nick)))
+            .unwrap();
+    }
+    assert!(!h.delivered().is_empty());
+    h
+}
+
+#[derive(Debug)]
+struct RoleList {
+    xml: String,
+    items: usize,
+    set: Option<String>,
+}
+
+impl RoleList {
+    fn last(&self) -> &str {
+        let start = self.xml.find("<last>").expect(&self.xml) + "<last>".len();
+        &self.xml[start..start + self.xml[start..].find("</last>").unwrap()]
+    }
+}
+
+fn role_list(h: &Harness, from: &str, id: &str, set: Option<&[(&'static str, &str)]>) -> RoleList {
+    h.send(participants_request(from, id, set)).unwrap();
+    let delivered = h.delivered();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(delivered[0].to, from);
+    let xml = delivered[0].xml.clone();
+    let set = xml.find("<set ").map(|start| {
+        let end = start + xml[start..].find("</set>").expect(&xml) + "</set>".len();
+        assert!(xml[end..].starts_with("</query></iq>"), "{xml}");
+        xml[start..end].to_owned()
+    });
+    RoleList {
+        items: xml.matches("<item ").count(),
+        xml,
+        set,
+    }
+}
+
+fn written_set(first: &str, index: usize, last: &str, count: usize) -> usize {
+    Reply {
+        page: Some(Page {
+            first,
+            index: Some(index),
+            last,
+        }),
+        count: Some(count),
+    }
+    .written_len()
+}
+
+#[test]
+fn role_list_lengths_follow_the_serializer_with_escaped_characters() {
+    let owner = "alice@localhost/d\"e&s<k'>";
+    let occupants = [
+        participant("bob@localhost/ph\"o&ne", "Gu\"ild&en<stern'>"),
+        participant("carol@localhost/t'a>b<let", "Ham&let\""),
+        participant("dave@localhost/cave", "Polo"),
+    ];
+    let h = room_of(owner, "first\"witch&", &occupants);
+    let id = "l\"i&s<t'1>\t";
+    let envelope = admin_envelope_len(Some(id), ROOM, owner);
+
+    let whole = role_list(&h, owner, id, None);
+    assert_eq!((whole.items, whole.set.as_deref()), (3, None), "{whole:?}");
+    let items: usize = occupants.iter().map(role_item_len).sum();
+    assert_eq!(whole.xml.len(), envelope + items, "{}", whole.xml);
+
+    let page = role_list(&h, owner, id, Some(&[("max", "2"), ("after", "Gu")]));
+    assert_eq!(page.items, 2, "{page:?}");
+    let (first, last) = (&occupants[0].nick, &occupants[1].nick);
+    assert_eq!(
+        page.xml.len(),
+        envelope
+            + role_item_len(&occupants[0])
+            + role_item_len(&occupants[1])
+            + written_set(first, 0, last, 3),
+        "{}",
+        page.xml
+    );
+
+    let count = role_list(&h, owner, id, Some(&[("max", "0")]));
+    let count_only = Reply {
+        page: None,
+        count: Some(3),
+    };
+    assert_eq!(
+        page_len(&count),
+        (0, envelope + count_only.written_len()),
+        "{count:?}"
+    );
+
+    let empty = role_list(&h, owner, "", Some(&[("max", "0")]));
+    assert_eq!(
+        empty.xml.len(),
+        admin_envelope_len(Some(""), ROOM, owner) + count_only.written_len()
+    );
+}
+
+fn page_len(list: &RoleList) -> (usize, usize) {
+    (list.items, list.xml.len())
+}
+
+fn crowd(count: usize, nick: impl Fn(usize) -> String) -> Vec<Member> {
+    (0..count)
+        .map(|index| participant(&format!("user{index:02}@localhost/r"), &nick(index)))
+        .collect()
+}
+
+#[test]
+fn role_list_pages_stay_within_the_bound_and_end_before_the_first_item_that_does_not_fit() {
+    let occupants = crowd(40, |index| format!("{index:02}{}", "\"".repeat(150)));
+    let h = room_of(ALICE, "firstwitch", &occupants);
+    let envelope = admin_envelope_len(Some("page"), ROOM, ALICE);
+    let mut seen = 0;
+    let mut after: Option<String> = None;
+    while seen < occupants.len() {
+        let set: Option<Vec<(&'static str, &str)>> =
+            after.as_deref().map(|after| vec![("after", after)]);
+        let list = role_list(&h, ALICE, "page", set.as_deref());
+        assert!(list.items >= 2, "{list:?}");
+        assert!(
+            list.xml.len() <= MAX_ADMIN_LIST_REPLY_BYTES,
+            "{}",
+            list.xml.len()
+        );
+        let page = &occupants[seen..seen + list.items];
+        let (first, last) = (&page[0].nick, &page[page.len() - 1].nick);
+        assert_eq!(list.last(), last.as_ref());
+        let used = envelope + page.iter().map(role_item_len).sum::<usize>();
+        assert_eq!(
+            list.xml.len(),
+            used + written_set(first, seen, last, 40),
+            "{}",
+            list.xml
+        );
+        if let Some(next) = occupants.get(seen + list.items) {
+            assert!(
+                used + role_item_len(next) + written_set(first, seen, &next.nick, 40)
+                    > MAX_ADMIN_LIST_REPLY_BYTES,
+                "the page could hold one more item"
+            );
+        }
+        seen += list.items;
+        after = Some(last.to_string());
+    }
+    let after = after.unwrap();
+    let past = role_list(&h, ALICE, "page", Some(&[("after", &after)]));
+    assert_eq!(
+        past.set,
+        Some(format!("<set xmlns=\"{RSM}\"><count>40</count></set>"))
+    );
+}
+
+#[test]
+fn occupant_whose_item_exceeds_the_bound_is_a_page_of_one_that_paging_passes() {
+    let huge = format!("m{}", "\"".repeat(1_022));
+    let occupants = [
+        participant("bob@localhost/phone", "b"),
+        participant(&format!("carol@localhost/{}", "\"".repeat(1_023)), &huge),
+        participant("dave@localhost/cave", "z"),
+    ];
+    assert!(role_item_len(&occupants[1]) > MAX_ADMIN_LIST_REPLY_BYTES);
+    let h = room_of(ALICE, "firstwitch", &occupants);
+    let first = role_list(&h, ALICE, "unpaged", None);
+    assert_eq!((first.items, first.last()), (1, "b"), "{first:?}");
+    let alone = role_list(&h, ALICE, "next", Some(&[("after", "b")]));
+    assert_eq!((alone.items, alone.last()), (1, huge.as_str()));
+    assert!(alone.xml.len() > MAX_ADMIN_LIST_REPLY_BYTES);
+    let rest = role_list(&h, ALICE, "rest", Some(&[("after", &huge)]));
+    assert_eq!((rest.items, rest.last()), (1, "z"));
+    let back = role_list(&h, ALICE, "back", Some(&[("before", "z")]));
+    assert_eq!((back.items, back.last()), (1, huge.as_str()));
+}
+
+#[test]
+fn request_whose_id_and_addresses_use_up_the_bound_gets_pages_of_one_item() {
+    let occupants = [
+        participant("bob@localhost/phone", "b"),
+        participant("carol@localhost/tablet", "c"),
+        participant("dave@localhost/cave", "d"),
+    ];
+    let h = room_of(ALICE, "firstwitch", &occupants);
+    let requester = format!("alice@localhost/{}", "\"".repeat(1_023));
+    let id = "\"".repeat(1_024);
+    assert!(admin_envelope_len(Some(&id), ROOM, &requester) > MAX_ADMIN_LIST_REPLY_BYTES);
+    let mut after: Option<&str> = None;
+    for (index, nick) in ["b", "c", "d"].into_iter().enumerate() {
+        let set: Option<Vec<(&'static str, &str)>> = after.map(|after| vec![("after", after)]);
+        let list = role_list(&h, &requester, &id, set.as_deref());
+        assert_eq!(list.items, 1, "{list:?}");
+        assert!(
+            list.set.as_deref().is_some_and(
+                |set| set.contains(&format!("<first index=\"{index}\">{nick}</first>"))
+            ),
+            "{:?}",
+            list.set
+        );
+        after = Some(nick);
+    }
 }

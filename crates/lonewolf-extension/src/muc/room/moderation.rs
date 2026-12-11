@@ -1,0 +1,172 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::sync::Arc;
+
+use lonewolf_util::arena::ChunkAllocator;
+
+use super::{
+    Affiliation, Change, Ctx, Event, Lapse, Lapsed, Occupant, Outcome, Phase, Regrade, Reply, Role,
+    RoleItem, Room, bare_jid,
+};
+
+/// What the requester may do, taken from before its request.
+#[derive(Clone, Copy)]
+struct Standing {
+    /// A visit of the requester's bare JID is a moderator in the room.
+    moderates: bool,
+    /// The requester's bare JID owns the room.
+    administers: bool,
+}
+
+/// One accepted item: the visit `real` gets `role`, or leaves when `role` is None.
+struct Step {
+    real: Arc<str>,
+    role: Option<Role>,
+}
+
+impl Room {
+    /// Applies every role item or none. Each item is checked against the room as the earlier items leave it.
+    pub(super) fn moderate<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        items: Vec<RoleItem>,
+    ) -> Outcome<A> {
+        let bare = bare_jid(real);
+        let standing = Standing {
+            moderates: self
+                .members
+                .iter()
+                .any(|member| member.role == Role::Moderator && bare_jid(&member.real) == bare),
+            administers: self.is_owner(bare),
+        };
+        if self.phase == Phase::Locked && !standing.administers {
+            return ctx.answer(Reply::ItemNotFound);
+        }
+        let mut steps: Vec<Option<Step>> = Vec::with_capacity(items.len());
+        for (index, item) in items.iter().enumerate() {
+            match self.check(&steps, standing, real, item) {
+                Ok(step) => steps.push(step),
+                Err(reply) => {
+                    let mut outcome = ctx.answer(reply);
+                    outcome.output.refused = items.into_iter().nth(index);
+                    return outcome;
+                }
+            }
+        }
+        let actor = self.visits.get(real).map(|visit| Arc::clone(&visit.nick));
+        let mut kicked: Vec<Regrade> = Vec::new();
+        let mut regraded: Vec<Regrade> = Vec::new();
+        let mut withdrawn = Vec::new();
+        for (step, item) in steps.into_iter().zip(items) {
+            let Some(Step { real, role }) = step else {
+                continue;
+            };
+            let reason = item.reason;
+            match role {
+                None => {
+                    let Some(occupant) = self.remove_visit(&real) else {
+                        continue;
+                    };
+                    regraded.retain(|earlier| earlier.occupant.visit != occupant.visit);
+                    if let Some(lapsed) = self.end_requests(occupant.visit) {
+                        withdrawn.extend(lapsed.entries);
+                    }
+                    kicked.push(Regrade { occupant, reason });
+                }
+                Some(role) => {
+                    let Some(occupant) = self.set_role(&real, role) else {
+                        continue;
+                    };
+                    let regrade = Regrade { occupant, reason };
+                    match regraded
+                        .iter_mut()
+                        .find(|earlier| earlier.occupant.visit == regrade.occupant.visit)
+                    {
+                        Some(earlier) => *earlier = regrade,
+                        None => regraded.push(regrade),
+                    }
+                }
+            }
+        }
+        if kicked.is_empty() && regraded.is_empty() {
+            return ctx.answer(Reply::Done);
+        }
+        let event = Event::Moderated {
+            kicked,
+            regraded,
+            actor,
+            targets: Arc::clone(&self.targets),
+            whois: self.config.whois,
+        };
+        ctx.changed(Change::Moderated, event, Reply::Done)
+            .lapsing(Lapsed::new(Lapse::Withdrawn, withdrawn))
+    }
+
+    /// The change `item` makes, None when the target already holds the role, or the refusal.
+    /// Standing is checked before the nick, so that a sender without it cannot learn which nicks exist.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Only the configuration reply is large, and this returns refusals."
+    )]
+    fn check(
+        &self,
+        earlier: &[Option<Step>],
+        standing: Standing,
+        requester: &str,
+        item: &RoleItem,
+    ) -> Result<Option<Step>, Reply> {
+        if !standing.moderates && !standing.administers {
+            return Err(Reply::Forbidden);
+        }
+        let target = self
+            .nicks
+            .get(&*item.nick)
+            .and_then(|real| self.members.iter().find(|member| *member.real == **real))
+            .ok_or(Reply::ItemNotFound)?;
+        let current = earlier
+            .iter()
+            .rev()
+            .flatten()
+            .find(|step| step.real == target.real)
+            .map_or(Some(target.role), |step| step.role)
+            .ok_or(Reply::ItemNotFound)?;
+        if item.role == Some(current) {
+            return Ok(None);
+        }
+        match target.affiliation {
+            Some(Affiliation::Owner) => return Err(Reply::NotAllowed),
+            None => {}
+        }
+        let allowed = match (current, item.role) {
+            (Role::Moderator, None) => standing.administers && standing.moderates,
+            (Role::Moderator, Some(_)) | (_, Some(Role::Moderator)) => standing.administers,
+            (Role::Participant | Role::Visitor, _) => standing.moderates,
+        };
+        if !allowed || (item.role.is_none() && *target.real == *requester) {
+            return Err(Reply::Forbidden);
+        }
+        Ok(Some(Step {
+            real: Arc::clone(&target.real),
+            role: item.role,
+        }))
+    }
+
+    fn set_role(&mut self, real: &str, role: Role) -> Option<Occupant> {
+        let visit = self.visits.get(real)?.number;
+        let sees_jids = self.config.whois.reveals_to(role);
+        let member = Arc::make_mut(&mut self.members)
+            .iter_mut()
+            .find(|member| &*member.real == real)?;
+        member.role = role;
+        let occupant = Occupant {
+            member: member.clone(),
+            visit,
+        };
+        let target = Arc::make_mut(&mut self.targets)
+            .iter_mut()
+            .find(|target| target.visit == visit)?;
+        target.sees_jids = sees_jids;
+        Some(occupant)
+    }
+}

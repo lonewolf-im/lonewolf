@@ -9,6 +9,7 @@ mod handler;
 mod history;
 mod iq;
 mod message;
+mod moderation;
 mod operator;
 mod options;
 mod paging;

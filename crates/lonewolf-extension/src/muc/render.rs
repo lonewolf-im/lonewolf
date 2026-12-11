@@ -19,10 +19,12 @@ use time::format_description::well_known::Rfc3339;
 use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, Skip, room_claims};
 use super::room::{
     Affiliation, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry, Lapse, Lapsed, Member,
-    NO_VISIT, Occupant, Outgoing, Output, Payload, PendingIq, Render, Reply, Request, RequestKind,
-    Role, Source, Subject, Target, Targets, Whois, bare_jid,
+    NO_VISIT, Occupant, Outgoing, Output, Payload, PendingIq, Regrade, Render, Reply, Request,
+    RequestKind, Role, RoleItem, Source, Subject, Target, Targets, Whois, bare_jid,
 };
-use super::{NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained};
+use super::{
+    ADMIN_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained,
+};
 use crate::delivery::DeliveryError;
 use crate::service::ServiceSender;
 
@@ -103,6 +105,9 @@ struct Seen<'a> {
     role: &'static str,
     jid: Option<&'a str>,
     nick: Option<&'a str>,
+    /// The nick of the moderator who made the change.
+    actor: Option<&'a str>,
+    reason: Option<&'a str>,
 }
 
 impl<'a> Seen<'a> {
@@ -112,6 +117,17 @@ impl<'a> Seen<'a> {
             role: role_text(member.role),
             jid: sees_jids.then_some(&*member.real),
             nick: None,
+            actor: None,
+            reason: None,
+        }
+    }
+
+    /// The row as a moderator's request left it.
+    fn moderated(self, actor: Option<&'a str>, reason: Option<&'a str>) -> Self {
+        Self {
+            actor,
+            reason,
+            ..self
         }
     }
 
@@ -155,18 +171,24 @@ struct Destroy<'a> {
     reason: Option<&'a str>,
 }
 
+fn reason_element<A: ChunkAllocator>(
+    reason: Option<&str>,
+    arena: &mut Arena<A>,
+) -> Result<Option<Element>, BuildError> {
+    reason
+        .map(|reason| {
+            Element::builder_in("reason", USER_NAMESPACE, arena)?
+                .text(reason)?
+                .build()
+        })
+        .transpose()
+}
+
 fn destroy_element<A: ChunkAllocator>(
     destroy: Destroy<'_>,
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
-    let reason = match destroy.reason {
-        Some(reason) => Some(
-            Element::builder_in("reason", USER_NAMESPACE, arena)?
-                .text(reason)?
-                .build()?,
-        ),
-        None => None,
-    };
+    let reason = reason_element(destroy.reason, arena)?;
     let mut element = Element::builder_in("destroy", USER_NAMESPACE, arena)?;
     if let Some(alternate) = destroy.alternate {
         element = element.attribute("jid", "", alternate)?;
@@ -183,6 +205,15 @@ fn user_payload<A: ChunkAllocator>(
     codes: &[&str],
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
+    let actor = seen
+        .actor
+        .map(|nick| {
+            Element::builder_in("actor", USER_NAMESPACE, arena)?
+                .attribute("nick", "", nick)?
+                .build()
+        })
+        .transpose()?;
+    let reason = reason_element(seen.reason, arena)?;
     let mut item = Element::builder_in("item", USER_NAMESPACE, arena)?
         .attribute("affiliation", "", seen.affiliation)?
         .attribute("role", "", seen.role)?;
@@ -191,6 +222,9 @@ fn user_payload<A: ChunkAllocator>(
     }
     if let Some(nick) = seen.nick {
         item = item.attribute("nick", "", nick)?;
+    }
+    for child in [actor, reason].into_iter().flatten() {
+        item = item.child(child)?;
     }
     let item = item.build()?;
     let destroy = destroy
@@ -286,6 +320,30 @@ fn available_presence<A: ChunkAllocator>(
         retained: root.as_ref(),
         status: None,
         seen,
+        destroy: None,
+        codes,
+    };
+    Ok(presence_stanza(from, to, &spec, arena)?)
+}
+
+/// The unavailable presence of an occupant that a moderator removed, with status `codes`.
+fn kicked_presence<A: ChunkAllocator>(
+    env: &Env,
+    kicked: &Regrade,
+    actor: Option<&str>,
+    sees_jids: bool,
+    codes: &[&str],
+    to: Jid,
+    arena: &mut Arena<A>,
+) -> Result<Stanza, DeliveryError> {
+    let member = &kicked.occupant.member;
+    let from = env.occupant(&member.nick, arena)?;
+    let spec = PresenceSpec {
+        unavailable: true,
+        lang: None,
+        retained: None,
+        status: None,
+        seen: Seen::left(member, sees_jids).moderated(actor, kicked.reason.as_deref()),
         destroy: None,
         codes,
     };
@@ -522,9 +580,25 @@ pub(super) struct Refusal<'a> {
     pub(super) id: Option<&'a str>,
     pub(super) condition: StanzaErrorCondition,
     pub(super) class: Option<StanzaErrorClass>,
+    /// The role item that the error names.
+    pub(super) item: Option<&'a RoleItem>,
 }
 
-/// Builds an error from `addressed` to `to`, echoing the `muc` element of a join.
+fn refused_item<A: ChunkAllocator>(
+    item: &RoleItem,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    let role = item.role.map_or("none", role_text);
+    let item = Element::builder_in("item", ADMIN_NAMESPACE, arena)?
+        .attribute("nick", "", &item.nick)?
+        .attribute("role", "", role)?
+        .build()?;
+    Element::builder_in("query", ADMIN_NAMESPACE, arena)?
+        .child(item)?
+        .build()
+}
+
+/// Builds an error from `addressed` to `to`, echoing the `muc` element of a join or the refused role item.
 /// The error is built from a request-shaped message because only a request can become a reply.
 pub(super) fn error_stanza<A: ChunkAllocator>(
     refusal: &Refusal<'_>,
@@ -532,8 +606,9 @@ pub(super) fn error_stanza<A: ChunkAllocator>(
     to: Jid,
     arena: &mut Arena<A>,
 ) -> Result<Stanza, BuildError> {
-    let echo = match refusal.kind {
-        RequestKind::Presence { echo_muc: true } => {
+    let echo = match (refusal.kind, refusal.item) {
+        (_, Some(item)) => Some(refused_item(item, arena)?),
+        (RequestKind::Presence { echo_muc: true }, None) => {
             Some(Element::builder_in("x", NAMESPACE, arena)?.build()?)
         }
         _ => None,
@@ -576,6 +651,7 @@ fn refusal_of(reply: &Reply) -> Option<(StanzaErrorCondition, Option<StanzaError
             Some(StanzaErrorClass::Cancel),
         ),
         Reply::Forbidden => (StanzaErrorCondition::Forbidden, None),
+        Reply::NotAllowed => (StanzaErrorCondition::NotAllowed, None),
         Reply::BadRequest => (StanzaErrorCondition::BadRequest, None),
         Reply::RoomFull => (
             StanzaErrorCondition::ServiceUnavailable,
@@ -598,6 +674,7 @@ fn reply_stanza<A: ChunkAllocator>(
     env: &Env,
     reply: &Reply,
     request: &Request,
+    refused: Option<&RoleItem>,
     arena: &mut Arena<A>,
 ) -> Result<Stanza, DeliveryError> {
     let addressed = match &request.nick {
@@ -611,6 +688,7 @@ fn reply_stanza<A: ChunkAllocator>(
             id: request.id.as_deref(),
             condition,
             class,
+            item: refused,
         };
         return Ok(error_stanza(&refusal, addressed, to, arena)?);
     }
@@ -620,6 +698,8 @@ fn reply_stanza<A: ChunkAllocator>(
             role: "none",
             jid: None,
             nick: None,
+            actor: None,
+            reason: None,
         };
         let spec = PresenceSpec {
             unavailable: true,
@@ -669,7 +749,7 @@ pub(super) fn absent_reply<A: ChunkAllocator>(
     let env = Env {
         room: Arc::clone(room),
     };
-    reply_stanza(&env, &reply, request, arena)
+    reply_stanza(&env, &reply, request, None, arena)
 }
 
 struct ReplySource<A: ChunkAllocator> {
@@ -677,6 +757,7 @@ struct ReplySource<A: ChunkAllocator> {
     sender: Arc<dyn ServiceSender<A>>,
     reply: Reply,
     request: Request,
+    refused: Option<RoleItem>,
     visit: u64,
     done: bool,
 }
@@ -684,7 +765,8 @@ struct ReplySource<A: ChunkAllocator> {
 impl<A: ChunkAllocator> ReplySource<A> {
     fn emit(&self) -> Result<Outgoing<A>, DeliveryError> {
         let mut arena = self.sender.arena()?;
-        let stanza = reply_stanza(&self.env, &self.reply, &self.request, &mut arena)?;
+        let refused = self.refused.as_ref();
+        let stanza = reply_stanza(&self.env, &self.reply, &self.request, refused, &mut arena)?;
         Ok(Env::outgoing(stanza, arena, &self.request.real, self.visit))
     }
 }
@@ -806,6 +888,7 @@ impl<A: ChunkAllocator> Lapses<A> {
             id: entry.original_id.as_deref(),
             condition: self.condition,
             class: None,
+            item: None,
         };
         let stanza = error_stanza(&refusal, addressed, to, &mut arena)?;
         Ok(Env::outgoing(
@@ -823,6 +906,42 @@ impl<A: ChunkAllocator> Source<A> for Lapses<A> {
             .entries
             .find(|entry| !gone.contains(&entry.requester_visit))?;
         Some(self.emit(&entry))
+    }
+}
+
+/// Each kicked occupant's own unavailable presence, with status 110 and 307.
+struct Kicked<A: ChunkAllocator> {
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
+    kicked: std::vec::IntoIter<Regrade>,
+    actor: Option<Arc<str>>,
+    whois: Whois,
+}
+
+impl<A: ChunkAllocator> Kicked<A> {
+    fn emit(&self, kicked: &Regrade) -> Result<Outgoing<A>, DeliveryError> {
+        let mut arena = self.sender.arena()?;
+        let occupant = &kicked.occupant;
+        let to = trusted(&occupant.member.real, &mut arena)?;
+        let sees_jids = self.whois.reveals_to(occupant.member.role);
+        let actor = self.actor.as_deref();
+        let codes = &["110", "307"];
+        let stanza = kicked_presence(&self.env, kicked, actor, sees_jids, codes, to, &mut arena)?;
+        Ok(Env::outgoing(
+            stanza,
+            arena,
+            &occupant.member.real,
+            occupant.visit,
+        ))
+    }
+}
+
+impl<A: ChunkAllocator> Source<A> for Kicked<A> {
+    fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        let kicked = self
+            .kicked
+            .find(|kicked| !gone.contains(&kicked.occupant.visit))?;
+        Some(self.emit(&kicked))
     }
 }
 
@@ -982,6 +1101,16 @@ enum Cast<A: ChunkAllocator> {
     },
     /// The notice of a configuration change.
     Configured(Changes),
+    /// A kicked occupant's unavailable presence with status 307.
+    Kicked {
+        kicked: Regrade,
+        actor: Option<Arc<str>>,
+    },
+    /// The presence of an occupant with the role a request gave it, with status 110 to the occupant itself.
+    Regraded {
+        regraded: Regrade,
+        actor: Option<Arc<str>>,
+    },
 }
 
 /// One stanza per target, built from the event's own membership.
@@ -1161,6 +1290,34 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 let from = self.env.room_jid(arena)?;
                 Ok(notice(from, to, notice_codes(*changes), arena)?)
             }
+            Cast::Kicked { kicked, actor } => kicked_presence(
+                &self.env,
+                kicked,
+                actor.as_deref(),
+                target.sees_jids,
+                &["307"],
+                to,
+                arena,
+            ),
+            Cast::Regraded { regraded, actor } => {
+                let occupant = &regraded.occupant;
+                let codes: &[&str] = if occupant.visit == target.visit {
+                    &["110"]
+                } else {
+                    &[]
+                };
+                let seen = Seen::of(&occupant.member, target.sees_jids)
+                    .moderated(actor.as_deref(), regraded.reason.as_deref());
+                available_presence(
+                    &self.env,
+                    &mut self.retained,
+                    &occupant.member,
+                    seen,
+                    codes,
+                    to,
+                    arena,
+                )
+            }
         }
     }
 }
@@ -1201,8 +1358,9 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             room: Arc::clone(room),
         };
         let Output {
-            reply,
-            request,
+            mut reply,
+            mut refused,
+            mut request,
             visit,
             event,
             lapsed,
@@ -1219,6 +1377,31 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 subject,
                 cursor: 0,
                 stage: Stage::Others,
+            })
+        };
+        let broadcast = |cast, targets, leaver_pending| -> Box<dyn Source<A>> {
+            Box::new(Broadcast {
+                env: env.clone(),
+                sender: Arc::clone(sender),
+                cast,
+                targets,
+                cursor: 0,
+                second: false,
+                member: 0,
+                leaver_pending,
+                retained: None,
+                claims: None,
+            })
+        };
+        let reply_source = |reply, request, refused| -> Box<dyn Source<A>> {
+            Box::new(ReplySource {
+                env: env.clone(),
+                sender: Arc::clone(sender),
+                reply,
+                request,
+                refused,
+                visit: visit.unwrap_or(NO_VISIT),
+                done: false,
             })
         };
         let mut renamed_welcome = None;
@@ -1332,6 +1515,40 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 notice = Some((changes, targets));
                 None
             }
+            Some(Event::Moderated {
+                kicked,
+                regraded,
+                actor,
+                targets,
+                whois,
+            }) => {
+                if !kicked.is_empty() {
+                    into.push(Box::new(Kicked {
+                        env: env.clone(),
+                        sender: Arc::clone(sender),
+                        kicked: kicked.clone().into_iter(),
+                        actor: actor.clone(),
+                        whois,
+                    }));
+                }
+                if let (Some(reply), Some(request)) = (reply.take(), request.take()) {
+                    into.push(reply_source(reply, request, refused.take()));
+                }
+                if !targets.is_empty() {
+                    let kicked = kicked.into_iter().map(|kicked| Cast::Kicked {
+                        kicked,
+                        actor: actor.clone(),
+                    });
+                    let regraded = regraded.into_iter().map(|regraded| Cast::Regraded {
+                        regraded,
+                        actor: actor.clone(),
+                    });
+                    for cast in kicked.chain(regraded) {
+                        into.push(broadcast(cast, Arc::clone(&targets), false));
+                    }
+                }
+                None
+            }
             Some(Event::Message {
                 nick,
                 message,
@@ -1372,20 +1589,6 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 None
             }
         };
-        let broadcast = |cast, targets, leaver_pending| -> Box<dyn Source<A>> {
-            Box::new(Broadcast {
-                env: env.clone(),
-                sender: Arc::clone(sender),
-                cast,
-                targets,
-                cursor: 0,
-                second: false,
-                member: 0,
-                leaver_pending,
-                retained: None,
-                claims: None,
-            })
-        };
         if let Some((cast, targets, leaver_pending)) = cast
             && (!targets.is_empty() || leaver_pending)
         {
@@ -1405,14 +1608,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             }));
         }
         if let (Some(reply), Some(request)) = (reply, request) {
-            into.push(Box::new(ReplySource {
-                env: env.clone(),
-                sender: Arc::clone(sender),
-                reply,
-                request,
-                visit: visit.unwrap_or(NO_VISIT),
-                done: false,
-            }));
+            into.push(reply_source(reply, request, refused));
         }
         if let Some((changes, targets)) = notice.filter(|(_, targets)| !targets.is_empty()) {
             into.push(broadcast(Cast::Configured(changes), targets, false));

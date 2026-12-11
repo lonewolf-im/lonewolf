@@ -7,6 +7,7 @@ mod facts;
 mod forgotten;
 mod history;
 mod listing;
+mod moderation;
 pub(super) mod operator;
 mod pending;
 mod record;
@@ -292,6 +293,11 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         real: Arc<str>,
         visit: u64,
     },
+    /// A `muc#admin` set of role items, at least one.
+    Roles {
+        real: Arc<str>,
+        items: Vec<RoleItem>,
+    },
     /// Carries nothing; the actor handles its condemnations before every command.
     Wake,
 }
@@ -306,6 +312,15 @@ pub(super) enum OwnerRequest {
         alternate: Option<Box<str>>,
         reason: Option<Box<str>>,
     },
+}
+
+/// One item of a role request, with a normalized `nick` and a bounded `reason`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct RoleItem {
+    pub(super) nick: Arc<str>,
+    /// None is a kick.
+    pub(super) role: Option<Role>,
+    pub(super) reason: Option<Arc<str>>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -385,6 +400,15 @@ impl<A: ChunkAllocator> Command<A> {
                 request: OwnerRequest::Destroy { alternate, reason },
                 ..
             } => real.len() + len(alternate.as_deref()) + len(reason.as_deref()),
+            CommandKind::Roles { real, items } => {
+                real.len()
+                    + items
+                        .iter()
+                        .map(|item| {
+                            size_of::<RoleItem>() + item.nick.len() + len(item.reason.as_deref())
+                        })
+                        .sum::<usize>()
+            }
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. } => real.len(),
@@ -411,7 +435,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Private { real, .. }
             | Self::Info { real, .. }
             | Self::Forward { real, .. }
-            | Self::Undeliverable { real, .. } => real,
+            | Self::Undeliverable { real, .. }
+            | Self::Roles { real, .. } => real,
             Self::Wake => "",
         }
     }
@@ -426,7 +451,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Subject { .. }
             | Self::Private { .. }
             | Self::Info { .. }
-            | Self::Forward { .. } => Some(Reply::ItemNotFound),
+            | Self::Forward { .. }
+            | Self::Roles { .. } => Some(Reply::ItemNotFound),
             Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } | Self::Wake => {
                 None
             }
@@ -448,6 +474,8 @@ pub(super) enum Reply {
     /// A private message from a sender that holds no visit.
     NotOccupant,
     Forbidden,
+    /// The role of an owner cannot change.
+    NotAllowed,
     BadRequest,
     /// The room is at its capacity.
     RoomFull,
@@ -482,6 +510,7 @@ pub(super) enum Change {
     Cancelled,
     Destroyed,
     Subject,
+    Moderated,
 }
 
 /// One visit, as the event sees it.
@@ -489,6 +518,13 @@ pub(super) enum Change {
 pub(super) struct Occupant {
     pub(super) member: Member,
     pub(super) visit: u64,
+}
+
+/// One occupant whose role a request changed, with the reason the request gave.
+#[derive(Clone, Debug)]
+pub(super) struct Regrade {
+    pub(super) occupant: Occupant,
+    pub(super) reason: Option<Arc<str>>,
 }
 
 /// What the room tells its occupants. Membership lists are the ones the event applies to.
@@ -545,6 +581,17 @@ pub(super) enum Event<A: ChunkAllocator> {
         targets: Targets,
         whois: Whois,
     },
+    /// To each of `kicked` before the reply: its own unavailable presence, from its row as it was before the kick.
+    /// After the reply, to each of `targets`, which no longer holds the kicked: every unavailable presence of
+    /// `kicked`, then the current presence of each of `regraded`. `actor` is the requester's nick when it is in the
+    /// room. `whois` decides whether a kicked occupant sees its own real JID.
+    Moderated {
+        kicked: Vec<Regrade>,
+        regraded: Vec<Regrade>,
+        actor: Option<Arc<str>>,
+        targets: Targets,
+        whois: Whois,
+    },
     /// After the reply, to every visit in `targets`: the status-only notice of `changes`.
     Configured { changes: Changes, targets: Targets },
     /// To every visit in `targets`, from its own row in `members`, with the alternate venue and reason when given.
@@ -579,6 +626,8 @@ pub(super) enum Event<A: ChunkAllocator> {
 /// What one command asks the renderer to deliver.
 pub(super) struct Output<A: ChunkAllocator> {
     pub(super) reply: Option<Reply>,
+    /// The role item that the error reply carries.
+    pub(super) refused: Option<RoleItem>,
     /// Moved from the command unchanged.
     pub(super) request: Option<Request>,
     /// The sender's visit number before the command ran.
@@ -651,6 +700,7 @@ impl Ctx<'_> {
             occupants: 0,
             output: Output {
                 reply,
+                refused: None,
                 request: None,
                 visit: None,
                 event,
@@ -874,6 +924,7 @@ impl Room {
                     self.forward(ctx, real, forward, charge, original)
                 }
                 CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
+                CommandKind::Roles { real, items } => self.moderate(ctx, &real, items),
                 CommandKind::Wake => ctx.quiet(),
             }
         };
@@ -938,6 +989,7 @@ impl Room {
     pub(super) fn refuse<A: ChunkAllocator>(&self, command: Command<A>, reply: Reply) -> Output<A> {
         Output {
             reply: Some(reply),
+            refused: None,
             visit: self
                 .visits
                 .get(command.kind.real())
@@ -1373,12 +1425,10 @@ impl Room {
             self.listing.remove(&self.id);
         }
         if let Some(whois) = changes.whois {
-            let affiliations = &self.affiliations;
-            let moderated = self.config.moderated;
-            for target in Arc::make_mut(&mut self.targets) {
-                let affiliation = affiliations.get(bare_jid(&target.real)).copied();
-                // The room type decides only between participant and visitor, which see the same addresses.
-                target.sees_jids = whois.reveals_to(default_role(affiliation, moderated));
+            let targets = Arc::make_mut(&mut self.targets);
+            for (target, member) in targets.iter_mut().zip(self.members.iter()) {
+                // Members and targets are kept in join order, and a pair that names two visits reveals nothing.
+                target.sees_jids = member.real == target.real && whois.reveals_to(member.role);
             }
         }
         let change = if unlocked {
@@ -1441,6 +1491,7 @@ impl Room {
     ) -> Output<A> {
         Output {
             reply: None,
+            refused: None,
             request: None,
             visit: None,
             event: Some(self.destroyed(None, reason)),
@@ -1672,6 +1723,7 @@ impl Room {
     pub(super) fn expire<A: ChunkAllocator>(&self, now: Instant) -> Output<A> {
         Output {
             reply: None,
+            refused: None,
             request: None,
             visit: None,
             event: None,

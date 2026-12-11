@@ -353,5 +353,4 @@ fn rejection_reason(rejection: &AdmissionRejection) -> RejectReason {
 }
 
 #[cfg(test)]
-#[path = "tests/listeners.rs"]
 mod tests;

@@ -123,7 +123,7 @@ Do not add AI or tool attribution anywhere in commits or pull requests.
 
 - Keep all end-to-end (e2e) test sources and fixtures under the root `e2e/` directory.
 - An e2e test covers a complete client-server, client-component, or server-server workflow, including its failure and shutdown paths. Using a public Rust API or a real file does not by itself make a test an e2e test.
-- Keep all other tests with the implementation they exercise, in a `#[cfg(test)]` module. Small suites may be inline; larger suites may use `src/<module>/tests.rs` and child modules.
+- Keep all other tests with the implementation they exercise, in a `#[cfg(test)]` module. Small suites may be inline; larger suites may use `src/<module>/tests.rs` and child modules, with the module itself in `src/<module>/mod.rs`. A module with child modules always lives in `<module>/mod.rs`, never in a `<module>.rs` beside a `<module>/` directory; Clippy's `self_named_module_files` lint enforces this. Do not use `#[path]` under `crates/`; `scripts/check-module-paths.py` enforces this.
 - Keep implementation test fixtures under `src/`. Do not include test cases from the e2e directory into implementation modules.
 - Write named e2e scenarios with visible setup, actions, and expected replies. Share transport and setup helpers without hiding the interaction being tested.
 - When a workflow tests an executable, declare its Cargo test target in the executable's package with a `path` under the root `e2e/` directory, so Cargo supplies the executable path.

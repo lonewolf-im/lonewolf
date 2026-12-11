@@ -548,5 +548,4 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 mod tests;

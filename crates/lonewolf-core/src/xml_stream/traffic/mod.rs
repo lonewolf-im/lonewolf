@@ -184,5 +184,4 @@ impl<T: compio::io::util::Splittable, O: TrafficObserver + Clone> compio::io::ut
 }
 
 #[cfg(test)]
-#[path = "tests/traffic.rs"]
 mod tests;

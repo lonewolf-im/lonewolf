@@ -26,5 +26,4 @@ impl RejectionReport {
 }
 
 #[cfg(test)]
-#[path = "tests/rejection_report.rs"]
 mod tests;

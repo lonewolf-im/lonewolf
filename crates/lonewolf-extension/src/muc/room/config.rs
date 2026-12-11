@@ -192,7 +192,7 @@ pub(in crate::muc) struct RoomConfig {
     pub(in crate::muc) public: bool,
     /// `muc#roomconfig_persistentroom`: the room outlives its last visit and a restart.
     pub(in crate::muc) persistent: bool,
-    /// `muc#roomconfig_changesubject`: participants may change the subject, not only moderators.
+    /// `muc#roomconfig_changesubject`: occupants with voice may change the subject, not only moderators.
     pub(in crate::muc) changesubject: bool,
     /// `muc#maxhistoryfetch`: the most history messages the room keeps and sends, or the service limit when None.
     pub(in crate::muc) maxhistoryfetch: Option<usize>,

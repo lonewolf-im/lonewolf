@@ -1373,10 +1373,12 @@ impl Room {
             self.listing.remove(&self.id);
         }
         if let Some(whois) = changes.whois {
-            // Both list the visits in join order.
-            let targets = Arc::make_mut(&mut self.targets).iter_mut();
-            for (target, member) in targets.zip(self.members.iter()) {
-                target.sees_jids = whois.reveals_to(member.role);
+            let affiliations = &self.affiliations;
+            let moderated = self.config.moderated;
+            for target in Arc::make_mut(&mut self.targets) {
+                let affiliation = affiliations.get(bare_jid(&target.real)).copied();
+                // The room type decides only between participant and visitor, which see the same addresses.
+                target.sees_jids = whois.reveals_to(default_role(affiliation, moderated));
             }
         }
         let change = if unlocked {

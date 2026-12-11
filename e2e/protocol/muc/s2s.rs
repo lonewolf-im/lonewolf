@@ -14,6 +14,7 @@ use super::config::{
     DEFAULTS, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings,
     WHOIS, field, form, notice_from, request_form_of, result_from, status_notice_from, submit_to,
 };
+use super::moderation::{ADMIN, REASON, changed};
 use super::occupants::{forwarded, with_show};
 use super::paging::{items, list, occupant, open_public, page, page_set};
 use super::{
@@ -1315,6 +1316,155 @@ fn remote_user_joins_a_moderated_room_as_visitor() -> TestResult {
     bob.expect_xml(&remote(groupchat(firstwitch, BOB, "after-refusal")))?;
 
     remote_bob_leaves(&mut alice, &mut bob)?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_moderator_kicks_a_local_occupant() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    carol.send(&format!(
+        "<presence to='{secondwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    carol.expect_xml(&presence(
+        firstwitch,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        thirdwitch,
+        CAROL,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        secondwitch,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(room, CAROL))?;
+    alice.expect_xml(&presence(
+        secondwitch,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&remote(presence(
+        secondwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    )))?;
+
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='mod1'><query xmlns='{ADMIN}'><item nick='thirdwitch' role='moderator'/></query></iq>"
+    ))?;
+    let promoted = |jid| changed("none", "moderator", jid, Some("firstwitch"), None);
+    alice.expect_xml(&result_from(room, ALICE, "mod1"))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &promoted(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &promoted(Some(BOB)),
+        &[110],
+    )))?;
+    carol.expect_xml(&presence(thirdwitch, CAROL, &promoted(None), &[]))?;
+
+    bob.send(&format!(
+        "<iq type='set' to='{room}' id='kick1'><query xmlns='{ADMIN}'><item nick='secondwitch' role='none'><reason>{REASON}</reason></item></query></iq>"
+    ))?;
+    let kicked = |jid| changed("none", "none", jid, Some("thirdwitch"), Some(REASON));
+    carol.expect_xml(&unavailable(secondwitch, CAROL, &kicked(None), &[110, 307]))?;
+    bob.expect_xml(&remote(result_from(room, BOB, "kick1")))?;
+    alice.expect_xml(&unavailable(
+        secondwitch,
+        ALICE,
+        &kicked(Some(CAROL)),
+        &[307],
+    ))?;
+    bob.expect_xml(&remote(unavailable(
+        secondwitch,
+        BOB,
+        &kicked(Some(CAROL)),
+        &[307],
+    )))?;
+
+    bob.send(&format!("<presence type='unavailable' to='{thirdwitch}'/>"))?;
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &item("none", "none", Some(BOB)),
+        &[110],
+    )))?;
+    alice.expect_xml(&unavailable(
+        thirdwitch,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    carol.close()?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_occupant_is_kicked_and_joins_again() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='kick1'><query xmlns='{ADMIN}'><item nick='thirdwitch' role='none'><reason>{REASON}</reason></item></query></iq>"
+    ))?;
+    let kicked = |jid| changed("none", "none", jid, Some("firstwitch"), Some(REASON));
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &kicked(None),
+        &[110, 307],
+    )))?;
+    alice.expect_xml(&result_from(room, ALICE, "kick1"))?;
+    alice.expect_xml(&unavailable(thirdwitch, ALICE, &kicked(Some(BOB)), &[307]))?;
+
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    depart(&mut alice, firstwitch, &mut [])?;
     alice.close()?;
     bob.close()?;
     pair.stop()?;

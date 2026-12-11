@@ -116,12 +116,25 @@ fn destroy<A: ChunkAllocator, R: ArenaRead>(
         Some(venue) => Some(normalized(venue, scratch)?),
         None => None,
     };
+    Ok(OwnerRequest::Destroy {
+        alternate,
+        reason: reason(destroy, OWNER_NAMESPACE, MAX_DESTROY_REASON_BYTES)?.map(Box::from),
+    })
+}
+
+/// The text of the one `<reason/>` child of `parent` in `namespace`, None when it is absent or empty.
+/// A text longer than `max` bytes is `not-acceptable`, and a second reason or one with child elements `bad-request`.
+pub(super) fn reason<'a, R: ArenaRead>(
+    parent: &ElementRef<'a, R>,
+    namespace: &str,
+    max: usize,
+) -> Result<Option<&'a str>, StanzaErrorCondition> {
     let mut reason = None;
-    for node in destroy.children().map_err(internal)? {
+    for node in parent.children().map_err(internal)? {
         let NodeRef::Element(child) = node.map_err(internal)? else {
             continue;
         };
-        if child.name() != "reason" || child.namespace() != OWNER_NAMESPACE {
+        if child.name() != "reason" || child.namespace() != namespace {
             continue;
         }
         if reason.is_some() {
@@ -132,15 +145,12 @@ fn destroy<A: ChunkAllocator, R: ArenaRead>(
             None if child.children().map_err(internal)?.next().is_none() => "",
             None => return Err(StanzaErrorCondition::BadRequest),
         };
-        if text.len() > MAX_DESTROY_REASON_BYTES {
+        if text.len() > max {
             return Err(StanzaErrorCondition::NotAcceptable);
         }
         reason = Some(text);
     }
-    Ok(OwnerRequest::Destroy {
-        alternate,
-        reason: reason.filter(|reason| !reason.is_empty()).map(Box::from),
-    })
+    Ok(reason.filter(|reason| !reason.is_empty()))
 }
 
 fn normalized<A: ChunkAllocator>(

@@ -2,6 +2,7 @@
 
 mod account;
 mod address;
+mod admin;
 mod disco;
 mod form;
 mod message;
@@ -55,6 +56,7 @@ pub const NAMESPACE: &str = "http://jabber.org/protocol/muc";
 const USER_NAMESPACE: &str = "http://jabber.org/protocol/muc#user";
 const MAX_LANG_BYTES: usize = 64;
 const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
+const ADMIN_NAMESPACE: &str = "http://jabber.org/protocol/muc#admin";
 /// The stored rooms that one read of a conference domain returns.
 const STORED_PAGE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
@@ -609,15 +611,21 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 && child.namespace() == crate::vcard::NAMESPACE;
             return self.forward(view, room, nick, real, id, bare).await;
         }
-        let command = if child.namespace() == OWNER_NAMESPACE {
-            if !full {
-                return Err(StanzaErrorCondition::BadRequest.into());
-            }
+        let namespace = child.namespace();
+        if (namespace == OWNER_NAMESPACE || namespace == ADMIN_NAMESPACE) && !full {
+            return Err(StanzaErrorCondition::BadRequest.into());
+        }
+        let command = if namespace == OWNER_NAMESPACE {
             let outbound = self.context.outbound;
             CommandKind::Owner {
                 real: Arc::clone(&real),
                 request: owner::parse(kind, &child, || outbound.arena())?,
                 local_owner: outbound.is_local_host(domain_of(&real)),
+            }
+        } else if namespace == ADMIN_NAMESPACE {
+            CommandKind::Roles {
+                real: Arc::clone(&real),
+                items: admin::parse(kind, &child)?,
             }
         } else if let Some(query) = Query::parse(child)
             .map_err(internal)?
@@ -860,6 +868,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             id: view.id().map_err(|_| INTERNAL)?,
             condition,
             class,
+            item: None,
         };
         let stanza: Stanza =
             error_stanza(&spec, addressed, sender, &mut arena).map_err(|_| INTERNAL)?;

@@ -34,8 +34,8 @@ use super::{
     Affiliation, Change, Changes, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
     HistoryRequest, InfoTarget, Lapse, Listing, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant,
     Outcome, Outgoing, Output, OwnerRequest, PendingIqs, Phase, QueueBudgets, RELIABLE_HEADROOM,
-    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, Room, RoomConfig, RoomSecret,
-    RoomStore, Source, Subject, Submission, Target, VisitNumbers, Whois, bare_jid,
+    ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role, RoleItem, Room, RoomConfig,
+    RoomSecret, RoomStore, Source, Subject, Submission, Target, VisitNumbers, Whois, bare_jid,
 };
 use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
@@ -227,6 +227,24 @@ fn forward_as(real: &str, nick: &str, id: u128) -> CommandKind<A> {
             bare: false,
             request: RoutedStanza::from_parts(stanza, arena),
         },
+    }
+}
+
+fn role_item(nick: &str, role: Option<Role>) -> RoleItem {
+    RoleItem {
+        nick: nick.into(),
+        role,
+        reason: None,
+    }
+}
+
+fn roles(real: &str, items: &[(&str, Option<Role>)]) -> CommandKind<A> {
+    CommandKind::Roles {
+        real: real.into(),
+        items: items
+            .iter()
+            .map(|(nick, role)| role_item(nick, *role))
+            .collect(),
     }
 }
 
@@ -646,6 +664,18 @@ fn assert_invariants(room: &Room) {
     }
     assert_eq!(room.members.len(), room.visits.len());
     assert_eq!(room.targets.len(), room.visits.len());
+    for (member, target) in room.members.iter().zip(room.targets.iter()) {
+        assert_eq!(
+            member.real, target.real,
+            "members and targets are in join order"
+        );
+        assert_eq!(
+            target.sees_jids,
+            room.config.whois.reveals_to(member.role),
+            "{} sees real JIDs by its role",
+            member.real
+        );
+    }
     let listed = room.listing.read(|rooms| {
         rooms
             .after(None)
@@ -3157,6 +3187,26 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
     };
     assert_eq!(report.queued_bytes(), COMMAND_BYTES + ALICE.len());
 
+    let kick: Command<A> = Command {
+        request: None,
+        kind: CommandKind::Roles {
+            real: ALICE.into(),
+            items: vec![
+                RoleItem {
+                    reason: Some("cullion".into()),
+                    ..role_item("pistol", None)
+                },
+                role_item("nym", Some(Role::Visitor)),
+            ],
+        },
+        charge: None,
+    };
+    let item = size_of::<RoleItem>();
+    assert_eq!(
+        kick.queued_bytes(),
+        COMMAND_BYTES + ALICE.len() + item + 6 + 7 + item + 3
+    );
+
     let CommandKind::Groupchat { message, .. } = chat(ALICE) else {
         unreachable!();
     };
@@ -4454,3 +4504,210 @@ fn destroy_drops_forwarded_requests_without_answers() {
 }
 
 mod persistence;
+
+type Rows<'a> = Vec<(&'a str, Role)>;
+
+fn rows(changes: &[super::Regrade]) -> Rows<'_> {
+    changes
+        .iter()
+        .map(|change| (&*change.occupant.member.nick, change.occupant.member.role))
+        .collect()
+}
+
+fn moderated(outcome: &Outcome<A>) -> (Rows<'_>, Rows<'_>, Option<&str>) {
+    let Some(Event::Moderated {
+        kicked,
+        regraded,
+        actor,
+        ..
+    }) = &outcome.output.event
+    else {
+        panic!("expected a role change");
+    };
+    (rows(kicked), rows(regraded), actor.as_deref())
+}
+
+fn room_with_bob_and_carol() -> Rig {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(join(CAROL, "carol"));
+    rig
+}
+
+#[test]
+fn role_set_with_a_refused_item_changes_nothing() {
+    let mut rig = room_with_bob_and_carol();
+    let before = rig.snapshot();
+    let refused = rig.apply(roles(
+        ALICE,
+        &[
+            ("bob", Some(Role::Visitor)),
+            ("alice", Some(Role::Participant)),
+        ],
+    ));
+    assert_eq!(refused.output.reply, Some(Reply::NotAllowed));
+    assert_eq!(
+        refused.output.refused,
+        Some(role_item("alice", Some(Role::Participant)))
+    );
+    assert!(refused.output.event.is_none());
+    assert_eq!(refused.change, Change::None);
+    assert_eq!(rig.snapshot(), before);
+}
+
+#[test]
+fn each_item_sees_the_room_as_the_earlier_items_leave_it() {
+    let mut rig = room_with_bob_and_carol();
+    let promoted_then_kicked = rig.apply(roles(
+        ALICE,
+        &[("bob", Some(Role::Moderator)), ("bob", None)],
+    ));
+    assert_eq!(promoted_then_kicked.output.reply, Some(Reply::Done));
+    assert_eq!(promoted_then_kicked.change, Change::Moderated);
+    assert_eq!(
+        moderated(&promoted_then_kicked),
+        (vec![("bob", Role::Moderator)], Vec::new(), Some("alice"))
+    );
+
+    let kicked_twice = rig.apply(roles(
+        ALICE,
+        &[("carol", None), ("carol", Some(Role::Visitor))],
+    ));
+    assert_eq!(kicked_twice.output.reply, Some(Reply::ItemNotFound));
+    assert_eq!(
+        kicked_twice.output.refused,
+        Some(role_item("carol", Some(Role::Visitor)))
+    );
+    assert!(rig.room.nicks.contains_key("carol"));
+
+    let changed_twice = rig.apply(roles(
+        ALICE,
+        &[
+            ("carol", Some(Role::Visitor)),
+            ("carol", Some(Role::Moderator)),
+        ],
+    ));
+    assert_eq!(
+        moderated(&changed_twice),
+        (Vec::new(), vec![("carol", Role::Moderator)], Some("alice"))
+    );
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_role_already_held_changes_nothing_and_succeeds() {
+    let mut rig = room_with_bob_and_carol();
+    let unchanged = rig.apply(roles(
+        ALICE,
+        &[
+            ("bob", Some(Role::Participant)),
+            ("alice", Some(Role::Moderator)),
+        ],
+    ));
+    assert_eq!(unchanged.output.reply, Some(Reply::Done));
+    assert!(unchanged.output.event.is_none());
+    assert_eq!(unchanged.change, Change::None);
+}
+
+#[test]
+fn nobody_kicks_its_own_visit() {
+    let bob_phone = "bob@localhost/phone";
+    let mut rig = room_with_bob_and_carol();
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Moderator))]));
+    rig.apply(join(bob_phone, "phone"));
+    assert_eq!(
+        rig.reply(roles(BOB, &[("bob", None)])),
+        Some(Reply::Forbidden)
+    );
+    assert_eq!(
+        rig.reply(roles(bob_phone, &[("phone", None)])),
+        Some(Reply::Forbidden)
+    );
+    assert_eq!(
+        rig.reply(roles(ALICE, &[("alice", None)])),
+        Some(Reply::NotAllowed)
+    );
+    assert_eq!(rig.room.occupants(), 4);
+}
+
+#[test]
+fn owner_outside_the_room_changes_moderator_status_only() {
+    let mut rig = room_with_bob_and_carol();
+    rig.apply(leave(ALICE));
+    for kind in [
+        roles(ALICE, &[("bob", None)]),
+        roles(ALICE, &[("bob", Some(Role::Visitor))]),
+    ] {
+        assert_eq!(rig.reply(kind), Some(Reply::Forbidden));
+    }
+    let granted = rig.apply(roles(ALICE, &[("bob", Some(Role::Moderator))]));
+    assert_eq!(
+        moderated(&granted),
+        (Vec::new(), vec![("bob", Role::Moderator)], None)
+    );
+    assert_eq!(
+        rig.reply(roles(CAROL, &[("bob", Some(Role::Participant))])),
+        Some(Reply::Forbidden)
+    );
+    assert_eq!(
+        rig.reply(roles(ALICE, &[("bob", Some(Role::Participant))])),
+        Some(Reply::Done)
+    );
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_kick_ends_the_forwarded_requests_that_wait_on_the_kicked_visit() {
+    let mut rig = room_with_bob_and_carol();
+    rig.apply(forward_as(CAROL, "bob", 1));
+    rig.apply(forward_as(BOB, "carol", 2));
+    rig.apply(forward_as(ALICE, "carol", 3));
+
+    let kicked = rig.apply(roles(ALICE, &[("bob", None)]));
+    let Some(lapsed) = kicked.output.lapsed else {
+        panic!("expected lapsed requests");
+    };
+    assert_eq!(lapsed.cause, Lapse::Withdrawn);
+    let requesters: Vec<&str> = lapsed
+        .entries
+        .iter()
+        .map(|entry| &*entry.requester)
+        .collect();
+    assert_eq!(requesters, [CAROL]);
+    assert_eq!(rig.pending.lock().requesters(), [ALICE]);
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn real_addresses_follow_the_role_each_visit_holds() {
+    let sees = |rig: &Rig| {
+        rig.room
+            .targets
+            .iter()
+            .map(|target| target.sees_jids)
+            .collect::<Vec<_>>()
+    };
+    let mut rig = room_with_bob_and_carol();
+    assert_eq!(sees(&rig), [true, false, false]);
+    let granted = rig.apply(roles(ALICE, &[("bob", Some(Role::Moderator))]));
+    assert_eq!(sees(&rig), [true, true, false]);
+    let Some(Event::Moderated { targets, .. }) = &granted.output.event else {
+        panic!("expected a role change");
+    };
+    assert_eq!(
+        targets
+            .iter()
+            .map(|target| target.sees_jids)
+            .collect::<Vec<_>>(),
+        [true, true, false],
+        "the new moderator sees real JIDs from its own update on"
+    );
+
+    rig.apply(submit(ALICE, whois(Whois::Anyone)));
+    rig.apply(submit(ALICE, whois(Whois::Moderators)));
+    assert_eq!(sees(&rig), [true, true, false]);
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
+    assert_eq!(sees(&rig), [true, false, false]);
+    assert_invariants(&rig.room);
+}

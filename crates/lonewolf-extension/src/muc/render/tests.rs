@@ -14,7 +14,7 @@ use crate::muc::Limits;
 use crate::muc::message::history_copy;
 use crate::muc::room::{
     AllowPm, Command, CommandKind, Forward, HistoryCopy, HistoryRequest, InfoTarget, MaxUsers,
-    OwnerRequest, Room, RoomConfig, RoomSecret, Submission, VisitNumbers, Visitors,
+    OwnerRequest, RoleItem, Room, RoomConfig, RoomSecret, Submission, VisitNumbers, Visitors,
 };
 use crate::muc::tests::support::{
     El, RecordingSender, crowded, describe, el, stanza, stanza_scoped,
@@ -1420,6 +1420,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             &sender,
             Output {
                 reply: None,
+                refused: None,
                 request: None,
                 visit: None,
                 event: Some(event),
@@ -2656,4 +2657,134 @@ fn private_message_refusals_come_from_the_addressed_occupant_jid() {
             "{xml}"
         );
     }
+}
+
+fn roles(real: &str, items: &[(&str, Option<Role>, &str)]) -> CommandKind<G> {
+    CommandKind::Roles {
+        real: real.into(),
+        items: items
+            .iter()
+            .map(|(nick, role, reason)| RoleItem {
+                nick: (*nick).into(),
+                role: *role,
+                reason: Some((*reason).into()),
+            })
+            .collect(),
+    }
+}
+
+fn moderated_item(affiliation: &str, role: &str, jid: Option<&str>, reason: &str) -> String {
+    item(affiliation, role, jid).replace(
+        "/>",
+        &format!("><actor nick=\"alice\"/><reason>{reason}</reason></item>"),
+    )
+}
+
+#[test]
+fn role_set_tells_the_kicked_then_the_requester_then_everyone_else() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join_with(BOB, "bob", RETAINED);
+    rig.join(CAROL, "carol");
+
+    let out = rig.run(
+        Some(request(ALICE, None, RequestKind::Iq)),
+        roles(
+            ALICE,
+            &[
+                ("bob", Some(Role::Visitor), "Not so worthy"),
+                ("carol", None, "Avaunt"),
+            ],
+        ),
+    );
+    let unavailable = " type=\"unavailable\"";
+    let kicked = |to, jid| {
+        presence(
+            &occupant("carol"),
+            to,
+            unavailable,
+            &moderated_item("none", "none", jid, "Avaunt"),
+            if to == CAROL {
+                "<status code=\"110\"/><status code=\"307\"/>"
+            } else {
+                "<status code=\"307\"/>"
+            },
+        )
+    };
+    let silenced = |to, jid, extra| {
+        away(
+            &occupant("bob"),
+            to,
+            &moderated_item("none", "visitor", jid, "Not so worthy"),
+            extra,
+        )
+    };
+    let sent: Vec<(&str, &str)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.xml.as_str()))
+        .collect();
+    let expected = [
+        (CAROL, kicked(CAROL, None)),
+        (
+            ALICE,
+            format!(
+                "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"/>"
+            ),
+        ),
+        (ALICE, kicked(ALICE, Some(CAROL))),
+        (BOB, kicked(BOB, None)),
+        (ALICE, silenced(ALICE, Some(BOB), "")),
+        (BOB, silenced(BOB, None, "<status code=\"110\"/>")),
+    ];
+    let expected: Vec<(&str, &str)> = expected
+        .iter()
+        .map(|(to, xml)| (*to, xml.as_str()))
+        .collect();
+    assert_eq!(sent, expected);
+}
+
+#[test]
+fn role_set_skips_recipients_already_gone() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let bob_visit = rig.join(BOB, "bob")[0].visit;
+    let carol_visit = rig.join(CAROL, "carol")[0].visit;
+    rig.join("dave@localhost/desk", "dave");
+
+    let gone = HashSet::from([bob_visit, carol_visit]);
+    let mut recipients = Vec::new();
+    let kind = roles(
+        ALICE,
+        &[
+            ("bob", None, "Avaunt"),
+            ("dave", Some(Role::Moderator), "Worthy"),
+        ],
+    );
+    for mut source in rig.sources(Some(request(ALICE, None, RequestKind::Iq)), kind) {
+        while let Some(item) = source.next(&gone) {
+            recipients.push(item.unwrap().recipient.to_string());
+        }
+    }
+    let dave = "dave@localhost/desk";
+    assert_eq!(recipients, [ALICE, ALICE, dave, ALICE, dave]);
+}
+
+#[test]
+fn refused_role_item_is_echoed_without_its_reason() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    let out = rig.run(
+        Some(request(BOB, None, RequestKind::Iq)),
+        roles(BOB, &[("alice", None, "Avaunt")]),
+    );
+    assert_eq!(
+        to(&out, BOB),
+        [format!(
+            "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{BOB}\" id=\"id1\" type=\"error\"><query xmlns=\"http://jabber.org/protocol/muc#admin\"><item nick=\"alice\" role=\"none\"/></query><error type=\"auth\"><forbidden xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">You do not have permission to perform this operation.</text></error></iq>"
+        )]
+    );
 }

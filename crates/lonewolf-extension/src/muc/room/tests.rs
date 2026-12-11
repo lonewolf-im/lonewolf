@@ -28,6 +28,7 @@ use super::forgotten::Forgotten;
 use super::history::MAX_HISTORY_BYTES;
 use super::operator;
 use super::registry::{Ended, Entry, Refusal, Refused, Registry};
+use super::remembered::RememberedRoles;
 use super::store::StoreError;
 use super::visitors::Visitors;
 use super::{
@@ -36,7 +37,7 @@ use super::{
     Outcome, Outgoing, Output, OwnerRequest, PagePosition, PageRequest, PendingIqs, Phase,
     QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role,
     RoleItem, Room, RoomConfig, RoomSecret, RoomStore, Source, Subject, Submission, Target,
-    VisitNumbers, Whois, bare_jid,
+    VisitNumbers, VoiceRequest, Whois, bare_jid,
 };
 use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
@@ -4739,4 +4740,320 @@ fn real_addresses_follow_the_role_each_visit_holds() {
     rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
     assert_eq!(sees(&rig), [true, false, false]);
     assert_invariants(&rig.room);
+}
+
+fn ask_voice(real: &str) -> CommandKind<A> {
+    CommandKind::Voice {
+        real: real.into(),
+        request: VoiceRequest::Ask,
+    }
+}
+
+fn decide_voice(real: &str, nick: &str, jid: &str, allow: bool) -> CommandKind<A> {
+    CommandKind::Voice {
+        real: real.into(),
+        request: VoiceRequest::Decide {
+            nick: nick.into(),
+            jid: jid.into(),
+            allow,
+        },
+    }
+}
+
+fn moderated_room_with_bob() -> Rig {
+    let mut rig = Rig::new();
+    rig.apply(join(ALICE, "alice"));
+    rig.apply(submit(ALICE, moderation(true)));
+    rig.apply(join(BOB, "bob"));
+    rig
+}
+
+/// The visitor and the moderators of a forwarded voice request, None when nothing is forwarded.
+fn asked(outcome: &Outcome<A>) -> Option<(&str, &str, Vec<&str>)> {
+    let Some(Event::VoiceAsked {
+        nick,
+        real,
+        moderators,
+    }) = &outcome.output.event
+    else {
+        return None;
+    };
+    Some((&**nick, &**real, reals(moderators)))
+}
+
+fn role_of(room: &Room, real: &str) -> Option<Role> {
+    room.members
+        .iter()
+        .find(|member| &*member.real == real)
+        .map(|member| member.role)
+}
+
+#[test]
+fn a_voice_request_reaches_every_moderator_once_per_interval() {
+    let mut rig = moderated_room_with_bob();
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(join(ALICE_PHONE, "phone"));
+
+    let first = rig.apply(ask_voice(BOB));
+    assert_eq!(first.output.reply, None);
+    assert_eq!(asked(&first), Some(("bob", BOB, vec![ALICE, ALICE_PHONE])));
+
+    rig.now += Duration::from_secs(59);
+    let early = rig.apply(ask_voice(BOB));
+    assert_eq!(early.output.reply, Some(Reply::ResourceConstraint));
+    assert!(early.output.event.is_none());
+    assert_eq!(
+        asked(&rig.apply(ask_voice(CAROL))).map(|(nick, ..)| nick),
+        Some("carol"),
+        "each visit has its own interval"
+    );
+
+    rig.now += Duration::from_secs(1);
+    let again = rig.apply(ask_voice(BOB));
+    assert_eq!(again.output.reply, None);
+    assert_eq!(asked(&again), Some(("bob", BOB, vec![ALICE, ALICE_PHONE])));
+}
+
+#[test]
+fn a_voice_request_that_cannot_be_forwarded_gets_no_answer() {
+    let mut rig = moderated_room_with_bob();
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
+    let from_participant = rig.apply(ask_voice(BOB));
+    assert!(from_participant.output.is_empty());
+
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    assert!(rig.apply(ask_voice(BOB)).output.is_empty(), "unmoderated");
+
+    let mut rig = moderated_room_with_bob();
+    rig.apply(leave(ALICE));
+    let unheard = rig.apply(ask_voice(BOB));
+    assert!(unheard.output.is_empty(), "no moderator is in the room");
+    rig.apply(join(ALICE, "alice"));
+    assert!(
+        asked(&rig.apply(ask_voice(BOB))).is_some(),
+        "an unforwarded request starts no interval"
+    );
+}
+
+#[test]
+fn a_voice_request_outside_an_open_room_or_its_visits_is_refused() {
+    let mut rig = Rig::new();
+    assert_eq!(rig.reply(ask_voice(BOB)), Some(Reply::ItemNotFound));
+    rig.apply(join(ALICE, "alice"));
+    assert_eq!(rig.reply(ask_voice(ALICE)), Some(Reply::ItemNotFound));
+    rig.apply(unlock(ALICE));
+    assert_eq!(rig.reply(ask_voice(BOB)), Some(Reply::NotAcceptable));
+}
+
+#[test]
+fn a_voice_decision_grants_voice_only_to_the_visitor_it_names() {
+    let mut rig = moderated_room_with_bob();
+    rig.apply(join(CAROL, "carol"));
+    let before = rig.snapshot();
+    for (from, nick, jid, allow, reply) in [
+        (BOB, "carol", CAROL, true, Some(Reply::Forbidden)),
+        (
+            "dave@localhost/desk",
+            "bob",
+            BOB,
+            true,
+            Some(Reply::Forbidden),
+        ),
+        (ALICE, "bob", BOB, false, None),
+        (ALICE, "bob", CAROL, true, Some(Reply::ItemNotFound)),
+        (
+            ALICE,
+            "bob",
+            "bob@localhost/other",
+            true,
+            Some(Reply::ItemNotFound),
+        ),
+        (ALICE, "nobody", BOB, true, Some(Reply::ItemNotFound)),
+        (ALICE, "alice", ALICE, true, Some(Reply::ItemNotFound)),
+    ] {
+        let outcome = rig.apply(decide_voice(from, nick, jid, allow));
+        assert_eq!(outcome.output.reply, reply, "{from} on {nick} as {jid}");
+        assert!(outcome.output.event.is_none(), "{from} on {nick} as {jid}");
+    }
+    assert_eq!(rig.snapshot(), before);
+
+    let granted = rig.apply(decide_voice(ALICE, "bob", BOB, true));
+    assert_eq!(granted.output.reply, None);
+    assert_eq!(granted.change, Change::Moderated);
+    assert_eq!(
+        moderated(&granted),
+        (Vec::new(), vec![("bob", Role::Participant)], Some("alice"))
+    );
+    let Some(Event::Moderated {
+        regraded, targets, ..
+    }) = &granted.output.event
+    else {
+        unreachable!();
+    };
+    assert_eq!(regraded[0].reason, None);
+    assert_eq!(reals(targets), [ALICE, BOB, CAROL]);
+    assert_eq!(
+        rig.reply(decide_voice(ALICE, "bob", BOB, true)),
+        Some(Reply::ItemNotFound),
+        "the occupant is no longer a visitor"
+    );
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_moderator_of_another_resource_decides_without_an_actor() {
+    let mut rig = moderated_room_with_bob();
+    rig.apply(join(ALICE_PHONE, "phone"));
+    rig.apply(leave(ALICE));
+    let granted = rig.apply(decide_voice(ALICE, "bob", BOB, true));
+    assert_eq!(
+        moderated(&granted),
+        (Vec::new(), vec![("bob", Role::Participant)], None)
+    );
+}
+
+#[test]
+fn voice_decisions_outlive_the_visit_in_a_moderated_room() {
+    let mut rig = moderated_room_with_bob();
+    rig.apply(decide_voice(ALICE, "bob", BOB, true));
+    rig.apply(leave(BOB));
+    rig.apply(join(BOB, "bob"));
+    assert_eq!(role_of(&rig.room, BOB), Some(Role::Participant));
+    rig.apply(join("bob@localhost/laptop", "laptop"));
+    assert_eq!(
+        role_of(&rig.room, "bob@localhost/laptop"),
+        Some(Role::Participant),
+        "the role belongs to the bare JID"
+    );
+
+    rig.apply(roles(ALICE, &[("bob", None)]));
+    rig.apply(join(BOB, "bob"));
+    assert_eq!(
+        role_of(&rig.room, BOB),
+        Some(Role::Participant),
+        "a kick changes no remembered role"
+    );
+
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Visitor))]));
+    assert!(
+        rig.room.remembered.held().is_empty(),
+        "the default is not kept"
+    );
+    rig.apply(leave(BOB));
+    rig.apply(join(BOB, "bob"));
+    assert_eq!(role_of(&rig.room, BOB), Some(Role::Visitor));
+
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Moderator))]));
+    assert!(
+        rig.room.remembered.held().is_empty(),
+        "moderator status lasts one visit"
+    );
+    rig.apply(leave(BOB));
+    rig.apply(join(BOB, "bob"));
+    assert_eq!(role_of(&rig.room, BOB), Some(Role::Visitor));
+}
+
+#[test]
+fn unmoderated_rooms_remember_no_role_and_forget_on_the_change() {
+    let mut rig = moderated_room_with_bob();
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
+    assert_eq!(
+        rig.room.remembered.held(),
+        [("bob@localhost", Role::Participant)]
+    );
+    rig.apply(submit(ALICE, moderation(false)));
+    assert!(rig.room.remembered.held().is_empty());
+
+    rig.apply(roles(ALICE, &[("carol", Some(Role::Participant))]));
+    assert!(rig.room.remembered.held().is_empty());
+    rig.apply(submit(ALICE, moderation(true)));
+    rig.apply(leave(BOB));
+    rig.apply(join(BOB, "bob"));
+    assert_eq!(role_of(&rig.room, BOB), Some(Role::Visitor));
+}
+
+#[test]
+fn remembered_roles_end_with_the_room() {
+    let mut rig = moderated_room_with_bob();
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
+    rig.apply(leave(BOB));
+    rig.apply(leave(ALICE));
+    assert_eq!(rig.room.phase, Phase::Absent);
+    assert!(rig.room.remembered.held().is_empty());
+}
+
+#[test]
+fn an_owner_always_enters_as_moderator() {
+    let mut rig = moderated_room_with_bob();
+    rig.room.remembered.set(
+        "alice@localhost",
+        Role::Visitor,
+        Role::Participant,
+        super::MAX_REMEMBERED_ROLES,
+    );
+    rig.apply(join(ALICE_PHONE, "phone"));
+    assert_eq!(role_of(&rig.room, ALICE_PHONE), Some(Role::Moderator));
+}
+
+#[test]
+fn remembered_roles_drop_the_oldest_entry_at_either_limit() {
+    let mut remembered = RememberedRoles::default();
+    let set = |remembered: &mut RememberedRoles, bare: &str| {
+        remembered.set(bare, Role::Participant, Role::Visitor, 2);
+    };
+    set(&mut remembered, "a@localhost");
+    set(&mut remembered, "b@localhost");
+    set(&mut remembered, "a@localhost");
+    set(&mut remembered, "c@localhost");
+    assert_eq!(
+        remembered.held(),
+        [
+            ("a@localhost", Role::Participant),
+            ("c@localhost", Role::Participant)
+        ],
+        "a role set again is the newest"
+    );
+
+    let long = format!("{}@localhost", "l".repeat(110));
+    set(&mut remembered, &long);
+    assert_eq!(remembered.held(), [(long.as_str(), Role::Participant)]);
+    assert_eq!(remembered.bytes(), long.len());
+    let longest = format!("{}@localhost", "l".repeat(120));
+    set(&mut remembered, &longest);
+    assert!(remembered.held().is_empty(), "no entry fits 128 bytes");
+    assert_eq!(remembered.bytes(), 0);
+
+    remembered.set("a@localhost", Role::Visitor, Role::Participant, 2);
+    assert_eq!(remembered.get("a@localhost"), Some(Role::Visitor));
+    remembered.set("a@localhost", Role::Participant, Role::Participant, 2);
+    assert_eq!(
+        remembered.get("a@localhost"),
+        None,
+        "the default is dropped"
+    );
+    remembered.set("a@localhost", Role::Visitor, Role::Participant, 0);
+    assert!(remembered.held().is_empty());
+}
+
+#[test]
+fn the_queued_bytes_of_a_voice_decision_include_its_nick_and_jid() {
+    let command = |kind| -> Command<A> {
+        Command {
+            request: None,
+            kind,
+            charge: None,
+        }
+    };
+    assert_eq!(
+        command(ask_voice(BOB)).queued_bytes(),
+        COMMAND_BYTES + BOB.len()
+    );
+    assert_eq!(
+        command(decide_voice(ALICE, "bob", BOB, true)).queued_bytes(),
+        COMMAND_BYTES + ALICE.len() + "bob".len() + BOB.len()
+    );
 }

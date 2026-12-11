@@ -105,6 +105,37 @@ pub fn single<'v>(values: &[&'v str]) -> Result<&'v str, FormError> {
     }
 }
 
+/// The `var` of a form field and whether the field names the form type (XEP-0068), None for any other child.
+fn field_var<'a, R: ArenaRead>(
+    child: &ElementRef<'a, R>,
+) -> Result<Option<(&'a str, bool)>, FormError> {
+    if child.name() != "field" || child.namespace() != NAMESPACE {
+        return Ok(None);
+    }
+    let Some(var) = child.attribute("var", "")? else {
+        return Ok(None);
+    };
+    let kind = child.attribute("type", "")?;
+    let typing = var == FORM_TYPE && kind.is_none_or(|kind| kind == FieldType::Hidden.as_str());
+    Ok(Some((var, typing)))
+}
+
+fn field_values<'a, R: ArenaRead>(
+    field: &ElementRef<'a, R>,
+    values: &mut Vec<&'a str>,
+) -> Result<(), FormError> {
+    values.clear();
+    for node in field.children()? {
+        if let NodeRef::Element(value) = node?
+            && value.name() == "value"
+            && value.namespace() == NAMESPACE
+        {
+            values.push(value_text(&value)?);
+        }
+    }
+    Ok(())
+}
+
 /// Calls `field` with the `var` and values of every field of a `submit` form except its `FORM_TYPE`.
 ///
 /// A `FORM_TYPE` without a `type` is the form type (XEP-0068), and a form of another type than `form_type` is
@@ -120,23 +151,11 @@ pub fn read_submit<'a, R: ArenaRead>(
         let NodeRef::Element(child) = node? else {
             continue;
         };
-        if child.name() != "field" || child.namespace() != NAMESPACE {
-            continue;
-        }
-        let Some(var) = child.attribute("var", "")? else {
+        let Some((var, typing)) = field_var(&child)? else {
             continue;
         };
-        values.clear();
-        for node in child.children()? {
-            if let NodeRef::Element(value) = node?
-                && value.name() == "value"
-                && value.namespace() == NAMESPACE
-            {
-                values.push(value_text(&value)?);
-            }
-        }
-        let kind = child.attribute("type", "")?;
-        if var == FORM_TYPE && kind.is_none_or(|kind| kind == FieldType::Hidden.as_str()) {
+        field_values(&child, &mut values)?;
+        if typing {
             if typed || single(&values)? != form_type {
                 return Err(FormError::Malformed);
             }
@@ -146,6 +165,32 @@ pub fn read_submit<'a, R: ArenaRead>(
         field(var, &values)?;
     }
     Ok(())
+}
+
+/// The form type (XEP-0068) that `form` names, None when it names none. Reads no other field.
+///
+/// # Errors
+///
+/// Returns [`FormError::Malformed`] when the form names its type twice or with other than one value.
+pub fn form_type<'a, R: ArenaRead>(form: &ElementRef<'a, R>) -> Result<Option<&'a str>, FormError> {
+    let mut named = None;
+    let mut values = Vec::new();
+    for node in form.children()? {
+        let NodeRef::Element(child) = node? else {
+            continue;
+        };
+        if !matches!(field_var(&child)?, Some((_, true))) {
+            continue;
+        }
+        field_values(&child, &mut values)?;
+        let [value] = values[..] else {
+            return Err(FormError::Malformed);
+        };
+        if named.replace(value).is_some() {
+            return Err(FormError::Malformed);
+        }
+    }
+    Ok(named)
 }
 
 pub fn value_in<A: ChunkAllocator>(

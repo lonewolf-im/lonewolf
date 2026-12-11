@@ -9,7 +9,7 @@ use parking_lot::Mutex as PlMutex;
 
 use super::{
     ALICE, BOB, CAROL, ROOM, Rig, Stored, World, change_subject, destroy, forward_as, info, join,
-    joined, kept, leave, listed_in, named, owner, persistence, public, submit,
+    joined, kept, leave, listed_in, named, owner, persistence, public, roles, submit,
 };
 use crate::muc::room::{
     Affiliation, Command, Event, InfoTarget, Output, OwnerRequest, Reply, Role, RoomConfig,
@@ -258,6 +258,40 @@ fn dormant_room_keeps_its_history_while_the_server_runs() {
         }),
         "D5: history is never stored"
     );
+}
+
+#[test]
+fn dormant_room_keeps_its_remembered_roles_for_the_next_visit() {
+    let world = World::new(16, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world
+        .send(submit(
+            ALICE,
+            Submission {
+                moderated: Some(true),
+                ..persistence(true)
+            },
+        ))
+        .unwrap();
+    world.send(join(BOB, "bob")).unwrap();
+    world
+        .send(roles(ALICE, &[("bob", Some(Role::Participant))]))
+        .unwrap();
+    world.send(leave(BOB)).unwrap();
+    world.send(leave(ALICE)).unwrap();
+    world.step();
+    assert!(world.registry.is_dormant(ROOM));
+    world.outputs();
+
+    world.send(join(BOB, "bob")).unwrap();
+    world.send(join(CAROL, "carol")).unwrap();
+    world.step();
+    let roles: Vec<Role> = world
+        .outputs()
+        .iter()
+        .map(|output| joined(output).0.member.role)
+        .collect();
+    assert_eq!(roles, [Role::Participant, Role::Visitor]);
 }
 
 #[test]

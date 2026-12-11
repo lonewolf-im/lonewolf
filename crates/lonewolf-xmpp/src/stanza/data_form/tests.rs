@@ -3,8 +3,8 @@
 use lonewolf_util::arena::{Arena, ArenaConfig};
 
 use super::{
-    FORM_TYPE, FieldType, FormError, NAMESPACE, boolean, boolean_value, field_in, form_type_in,
-    option_in, read_submit, single, value_in,
+    FORM_TYPE, FieldType, FormError, NAMESPACE, boolean, boolean_value, field_in, form_type,
+    form_type_in, option_in, read_submit, single, value_in,
 };
 use crate::stanza::{BuildError, Element};
 
@@ -165,6 +165,68 @@ fn form_type_must_match_and_appear_at_most_once() -> TestResult {
         read(&[hidden, text], &mut arena)?,
         Ok(fields(&[(FORM_TYPE, &["urn:example:another"])])),
         "a typed field named FORM_TYPE is an ordinary field"
+    );
+    Ok(())
+}
+
+fn named_type(
+    children: &[Element],
+    arena: &mut Arena,
+) -> Result<Result<Option<String>, FormError>, BuildError> {
+    let mut form = Element::builder_in("x", NAMESPACE, arena)?;
+    for child in children {
+        form = form.child(*child)?;
+    }
+    let form = form.build()?;
+    let form = form.resolve(&*arena)?;
+    Ok(form_type(&form).map(|named| named.map(str::to_owned)))
+}
+
+#[test]
+fn form_type_is_read_alone_and_must_be_single() -> TestResult {
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    assert_eq!(named_type(&[], &mut arena)?, Ok(None));
+    let untyped = field(FORM_TYPE, None, &[FORM], &mut arena)?;
+    let hidden = form_type_in(FORM, &mut arena)?;
+    let markup = Element::builder_in("b", "urn:example:markup", &mut arena)?.build()?;
+    let value = Element::builder_in("value", NAMESPACE, &mut arena)?
+        .child(markup)?
+        .build()?;
+    let nested = Element::builder_in("field", NAMESPACE, &mut arena)?
+        .attribute("var", "", "nested")?
+        .child(value)?
+        .build()?;
+    let text = field(
+        FORM_TYPE,
+        Some("text-single"),
+        &["urn:example:another"],
+        &mut arena,
+    )?;
+    for (case, children) in [
+        ("untyped", &[untyped][..]),
+        ("hidden", &[hidden]),
+        ("after a malformed field", &[nested, hidden]),
+        ("beside a typed FORM_TYPE field", &[text, hidden]),
+    ] {
+        assert_eq!(
+            named_type(children, &mut arena)?,
+            Ok(Some(FORM.to_owned())),
+            "{case}"
+        );
+    }
+    assert_eq!(named_type(&[text], &mut arena)?, Ok(None));
+    for values in [&[][..], &[FORM, FORM]] {
+        let other = field(FORM_TYPE, Some("hidden"), values, &mut arena)?;
+        assert_eq!(
+            named_type(&[other], &mut arena)?,
+            Err(FormError::Malformed),
+            "{values:?}"
+        );
+    }
+    assert_eq!(
+        named_type(&[untyped, hidden], &mut arena)?,
+        Err(FormError::Malformed),
+        "a form has one form type"
     );
     Ok(())
 }

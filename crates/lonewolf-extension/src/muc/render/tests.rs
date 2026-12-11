@@ -15,6 +15,7 @@ use crate::muc::message::history_copy;
 use crate::muc::room::{
     AllowPm, Command, CommandKind, Forward, HistoryCopy, HistoryRequest, InfoTarget, MaxUsers,
     OwnerRequest, RoleItem, Room, RoomConfig, RoomSecret, Submission, VisitNumbers, Visitors,
+    VoiceRequest,
 };
 use crate::muc::tests::support::{
     El, RecordingSender, crowded, describe, el, stanza, stanza_scoped,
@@ -2788,4 +2789,117 @@ fn refused_role_item_is_echoed_without_its_reason() {
             "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{BOB}\" id=\"id1\" type=\"error\"><query xmlns=\"http://jabber.org/protocol/muc#admin\"><item nick=\"alice\" role=\"none\"/></query><error type=\"auth\"><forbidden xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">You do not have permission to perform this operation.</text></error></iq>"
         )]
     );
+}
+
+fn ask_voice(real: &str) -> CommandKind<G> {
+    CommandKind::Voice {
+        real: real.into(),
+        request: VoiceRequest::Ask,
+    }
+}
+
+fn approval(to: &str, nick: &str, real: &str) -> String {
+    format!(
+        "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Voice request</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#request</value></field><field label=\"Requested role\" type=\"list-single\" var=\"muc#role\"><value>participant</value></field><field label=\"User ID\" type=\"jid-single\" var=\"muc#jid\"><value>{real}</value></field><field label=\"Room Nickname\" type=\"text-single\" var=\"muc#roomnick\"><value>{nick}</value></field><field label=\"Grant voice to this person?\" type=\"boolean\" var=\"muc#request_allow\"><value>false</value></field></x></message>"
+    )
+}
+
+fn moderated_room_with_bob_and_carol(rig: &mut Rig) {
+    rig.join(ALICE, "alice");
+    rig.owner(
+        ALICE,
+        OwnerRequest::Submit(Submission {
+            moderated: Some(true),
+            ..Submission::default()
+        }),
+    );
+    rig.join(BOB, "bob");
+    rig.join(CAROL, "carol");
+}
+
+#[test]
+fn voice_request_sends_each_moderator_the_approval_form_from_the_room() {
+    let mut rig = Rig::new();
+    moderated_room_with_bob_and_carol(&mut rig);
+    rig.join(ALICE_PHONE, "phone");
+
+    let out = rig.run(
+        Some(request(BOB, None, RequestKind::Message)),
+        ask_voice(BOB),
+    );
+    let sent: Vec<(&str, &str, bool)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.xml.as_str(), out.declared))
+        .collect();
+    let (to_alice, to_phone) = (
+        approval(ALICE, "bob", BOB),
+        approval(ALICE_PHONE, "bob", BOB),
+    );
+    assert_eq!(
+        sent,
+        [
+            (ALICE, to_alice.as_str(), false),
+            (ALICE_PHONE, to_phone.as_str(), false),
+        ]
+    );
+}
+
+#[test]
+fn voice_approval_skips_moderators_already_gone() {
+    let mut rig = Rig::new();
+    moderated_room_with_bob_and_carol(&mut rig);
+    let phone_visit = rig.join(ALICE_PHONE, "phone")[0].visit;
+
+    let gone = HashSet::from([phone_visit]);
+    let mut recipients = Vec::new();
+    let request = request(BOB, None, RequestKind::Message);
+    for mut source in rig.sources(Some(request), ask_voice(BOB)) {
+        while let Some(item) = source.next(&gone) {
+            recipients.push(item.unwrap().recipient.to_string());
+        }
+    }
+    assert_eq!(recipients, [ALICE]);
+}
+
+#[test]
+fn approved_voice_request_reaches_every_occupant_with_the_moderator_as_actor() {
+    let mut rig = Rig::new();
+    moderated_room_with_bob_and_carol(&mut rig);
+    rig.run(
+        Some(request(BOB, None, RequestKind::Message)),
+        ask_voice(BOB),
+    );
+
+    let decision = CommandKind::Voice {
+        real: ALICE.into(),
+        request: VoiceRequest::Decide {
+            nick: "bob".into(),
+            jid: BOB.into(),
+            allow: true,
+        },
+    };
+    let out = rig.run(Some(request(ALICE, None, RequestKind::Message)), decision);
+    let granted = |to, jid, extra| {
+        presence(
+            &occupant("bob"),
+            to,
+            "",
+            &item("none", "participant", jid).replace("/>", "><actor nick=\"alice\"/></item>"),
+            extra,
+        )
+    };
+    let sent: Vec<(&str, &str)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.xml.as_str()))
+        .collect();
+    let expected = [
+        (ALICE, granted(ALICE, Some(BOB), "")),
+        (BOB, granted(BOB, None, "<status code=\"110\"/>")),
+        (CAROL, granted(CAROL, None, "")),
+    ];
+    let expected: Vec<(&str, &str)> = expected
+        .iter()
+        .map(|(to, xml)| (*to, xml.as_str()))
+        .collect();
+    assert_eq!(sent, expected);
 }

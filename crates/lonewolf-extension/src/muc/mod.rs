@@ -13,6 +13,7 @@ mod presence;
 mod render;
 mod retained;
 mod room;
+mod voice;
 
 #[cfg(test)]
 mod tests;
@@ -721,6 +722,9 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             (MessageType::Chat | MessageType::Normal, Address::Occupant { room, nick }) => {
                 return self.private(view, room, nick, real, id).await;
             }
+            (MessageType::Normal, Address::Room(room)) => {
+                return self.voice(view, room, real, id).await;
+            }
             _ => return Err(StanzaErrorCondition::ServiceUnavailable.into()),
         };
         let changes_subject = message::changes_subject(view).map_err(internal)?;
@@ -779,6 +783,33 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             real,
             nick,
             message,
+        };
+        Ok(self.enqueue(room, request, command).await?)
+    }
+
+    /// Queues a voice request or a moderator's decision. Any other normal message to the room is
+    /// `service-unavailable`.
+    async fn voice<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        room: &str,
+        real: Arc<str>,
+        id: Option<Box<str>>,
+    ) -> Result<(), RoomRefusal> {
+        let form = voice::request_form(view)
+            .map_err(internal)?
+            .ok_or(StanzaErrorCondition::ServiceUnavailable)?;
+        let request = voice::parse(&form, || self.context.outbound.arena())?;
+        let command = CommandKind::Voice {
+            real: Arc::clone(&real),
+            request,
+        };
+        let request = Request {
+            id,
+            kind: RequestKind::Message,
+            nick: None,
+            real,
+            lang: None,
         };
         Ok(self.enqueue(room, request, command).await?)
     }

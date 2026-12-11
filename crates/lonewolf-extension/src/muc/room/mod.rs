@@ -13,6 +13,7 @@ mod paging;
 mod pending;
 mod record;
 mod registry;
+mod remembered;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -35,6 +36,7 @@ pub(super) use record::RoomRecord;
 #[cfg(test)]
 pub(super) use registry::Ended;
 pub(super) use registry::{Refusal, Refused, Registry};
+use remembered::{MAX_REMEMBERED_ROLES, RememberedRoles};
 pub(super) use store::{RoomStore, StoredRooms};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
@@ -43,7 +45,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::RoutedStanza;
@@ -63,6 +65,8 @@ pub(super) const MAX_REQUEST_ID_BYTES: usize = 1_024;
 pub(in crate::muc) const MAX_DESTROY_REASON_BYTES: usize = 1_024;
 /// Never issued as a visit number.
 pub(super) const NO_VISIT: u64 = u64::MAX;
+/// The least time between two voice requests that one visit gets forwarded.
+pub(super) const VOICE_REQUEST_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
@@ -101,6 +105,8 @@ impl VisitNumbers {
 struct Visit {
     number: u64,
     nick: Arc<str>,
+    /// When the room last forwarded a voice request of this visit.
+    voice_asked: Option<Instant>,
     /// Releases the visitor slot, so every path that removes a visit returns it.
     _hold: VisitorHold,
 }
@@ -140,16 +146,22 @@ pub(super) struct DormantRoom {
     config: RoomConfig,
     subject: Option<Arc<Subject>>,
     history: History,
+    remembered: RememberedRoles,
 }
 
 impl DormantRoom {
-    /// A stored room, which starts without history.
+    fn forget_role(&mut self, bare: &str) {
+        self.remembered.forget(bare);
+    }
+
+    /// A stored room, which starts without history and without remembered roles.
     pub(super) fn restored(record: RoomRecord) -> Self {
         Self {
             owner: record.owner,
             config: record.config,
             subject: record.subject.map(Arc::new),
             history: History::default(),
+            remembered: RememberedRoles::default(),
         }
     }
 
@@ -194,6 +206,7 @@ pub(super) struct Room {
     config: RoomConfig,
     subject: Option<Arc<Subject>>,
     history: History,
+    remembered: RememberedRoles,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
     pending: Arc<PlMutex<PendingIqs>>,
@@ -306,6 +319,11 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         role: Role,
         page: PageRequest,
     },
+    /// A submitted `muc#request` form.
+    Voice {
+        real: Arc<str>,
+        request: VoiceRequest,
+    },
     /// Carries nothing; the actor handles its condemnations before every command.
     Wake,
 }
@@ -319,6 +337,18 @@ pub(super) enum OwnerRequest {
     Destroy {
         alternate: Option<Box<str>>,
         reason: Option<Box<str>>,
+    },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum VoiceRequest {
+    /// A visitor asks the moderators for voice.
+    Ask,
+    /// A moderator's answer for the occupant `nick`, whose normalized full JID the answer names as `jid`.
+    Decide {
+        nick: Arc<str>,
+        jid: Arc<str>,
+        allow: bool,
     },
 }
 
@@ -418,9 +448,14 @@ impl<A: ChunkAllocator> Command<A> {
                         .sum::<usize>()
             }
             CommandKind::RoleList { real, page, .. } => real.len() + page.uid_len(),
+            CommandKind::Voice {
+                real,
+                request: VoiceRequest::Decide { nick, jid, .. },
+            } => real.len() + nick.len() + jid.len(),
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
-            | CommandKind::Undeliverable { real, .. } => real.len(),
+            | CommandKind::Undeliverable { real, .. }
+            | CommandKind::Voice { real, .. } => real.len(),
             CommandKind::Wake => 0,
         };
         COMMAND_BYTES + request + kind
@@ -446,7 +481,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Forward { real, .. }
             | Self::Undeliverable { real, .. }
             | Self::Roles { real, .. }
-            | Self::RoleList { real, .. } => real,
+            | Self::RoleList { real, .. }
+            | Self::Voice { real, .. } => real,
             Self::Wake => "",
         }
     }
@@ -463,7 +499,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Info { .. }
             | Self::Forward { .. }
             | Self::Roles { .. }
-            | Self::RoleList { .. } => Some(Reply::ItemNotFound),
+            | Self::RoleList { .. }
+            | Self::Voice { .. } => Some(Reply::ItemNotFound),
             Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } | Self::Wake => {
                 None
             }
@@ -634,6 +671,13 @@ pub(super) enum Event<A: ChunkAllocator> {
         id: ForwardId,
         request: Payload<A>,
     },
+    /// To each of `moderators`, from the room: the form that approves voice for the visitor `nick` with real JID
+    /// `real`.
+    VoiceAsked {
+        nick: Arc<str>,
+        real: Arc<str>,
+        moderators: Vec<Target>,
+    },
 }
 
 /// What one command asks the renderer to deliver.
@@ -787,6 +831,7 @@ impl Room {
             config: RoomConfig::default(),
             subject: None,
             history: History::default(),
+            remembered: RememberedRoles::default(),
             numbers,
             visitors,
             pending,
@@ -808,6 +853,7 @@ impl Room {
             config,
             subject,
             history,
+            remembered,
         } = dormant;
         Self {
             phase: Phase::Open,
@@ -815,6 +861,7 @@ impl Room {
             config,
             subject,
             history,
+            remembered,
             ..Self::new(id, numbers, visitors, pending, listing)
         }
     }
@@ -841,6 +888,7 @@ impl Room {
             config: std::mem::take(&mut self.config),
             subject: self.subject.take(),
             history: std::mem::take(&mut self.history),
+            remembered: std::mem::take(&mut self.remembered),
         })
     }
 
@@ -941,6 +989,7 @@ impl Room {
                 CommandKind::RoleList { real, role, page } => {
                     self.role_list(ctx, &real, role, &page)
                 }
+                CommandKind::Voice { real, request } => self.voice(ctx, &real, request),
                 CommandKind::Wake => ctx.quiet(),
             }
         };
@@ -1234,14 +1283,16 @@ impl Room {
         presence: Arc<str>,
         hold: VisitorHold,
     ) -> Occupant {
-        let affiliation = self.affiliations.get(bare_jid(&real)).copied();
-        let role = default_role(affiliation, self.config.moderated);
+        let bare = bare_jid(&real);
+        let affiliation = self.affiliations.get(bare).copied();
+        let role = self.entry_role(bare, affiliation);
         let number = self.numbers.next();
         self.visits.insert(
             (&*real).into(),
             Visit {
                 number,
                 nick: Arc::clone(&nick),
+                voice_asked: None,
                 _hold: hold,
             },
         );
@@ -1263,6 +1314,31 @@ impl Room {
             member,
             visit: number,
         }
+    }
+
+    /// The role a new visit of `bare` gets: the default, unless a moderated room remembers another for an occupant
+    /// whose default is not `moderator`.
+    fn entry_role(&self, bare: &str, affiliation: Option<Affiliation>) -> Role {
+        let default = default_role(affiliation, self.config.moderated);
+        if !self.config.moderated || default == Role::Moderator {
+            return default;
+        }
+        self.remembered.get(bare).unwrap_or(default)
+    }
+
+    fn forget_role(&mut self, bare: &str) {
+        self.remembered.forget(bare);
+    }
+
+    /// Remembers the role a request gave the visit `real`, which only a moderated room does.
+    fn remember(&mut self, real: &str, role: Role) {
+        if !self.config.moderated {
+            return;
+        }
+        let bare = bare_jid(real);
+        let default = default_role(self.affiliations.get(bare).copied(), true);
+        self.remembered
+            .set(bare, role, default, MAX_REMEMBERED_ROLES);
     }
 
     fn remove_visit(&mut self, real: &str) -> Option<Occupant> {
@@ -1291,6 +1367,7 @@ impl Room {
         self.config = RoomConfig::default();
         self.subject = None;
         self.history = History::default();
+        self.remembered.clear();
     }
 
     fn presence<A: ChunkAllocator>(
@@ -1432,6 +1509,9 @@ impl Room {
         self.history
             .trim(config.max_history(ctx.limits.max_history_messages));
         self.config = config;
+        if !self.config.moderated {
+            self.remembered.clear();
+        }
         if self.is_listed() {
             if !listed || renamed {
                 let name = Some(&*self.config.name).filter(|name| !name.is_empty());

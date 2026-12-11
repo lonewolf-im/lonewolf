@@ -6,7 +6,8 @@ use lonewolf_util::arena::ChunkAllocator;
 
 use super::{
     Affiliation, Change, Ctx, Event, Lapse, Lapsed, ListPage, Member, Occupant, Outcome,
-    PageRequest, Phase, Regrade, Reply, Role, RoleItem, Room, Selection, bare_jid, select,
+    PageRequest, Phase, Regrade, Reply, Role, RoleItem, Room, Selection, Target,
+    VOICE_REQUEST_INTERVAL, VoiceRequest, bare_jid, select,
 };
 use crate::muc::admin::role_item_len;
 
@@ -23,6 +24,8 @@ struct Standing {
 struct Step {
     real: Arc<str>,
     role: Option<Role>,
+    /// The target already holds `role`, which the room only remembers.
+    kept: bool,
 }
 
 impl Room {
@@ -64,7 +67,7 @@ impl Room {
         let mut regraded: Vec<Regrade> = Vec::new();
         let mut withdrawn = Vec::new();
         for (step, item) in steps.into_iter().zip(items) {
-            let Some(Step { real, role }) = step else {
+            let Some(Step { real, role, kept }) = step else {
                 continue;
             };
             let reason = item.reason;
@@ -79,10 +82,12 @@ impl Room {
                     }
                     kicked.push(Regrade { occupant, reason });
                 }
+                Some(role) if kept => self.remember(&real, role),
                 Some(role) => {
                     let Some(occupant) = self.set_role(&real, role) else {
                         continue;
                     };
+                    self.remember(&real, role);
                     let regrade = Regrade { occupant, reason };
                     match regraded
                         .iter_mut()
@@ -108,7 +113,8 @@ impl Room {
             .lapsing(Lapsed::new(Lapse::Withdrawn, withdrawn))
     }
 
-    /// The change `item` makes, None when the target already holds the role, or the refusal.
+    /// The change `item` makes, or the refusal. None, or a kept step when the sender could have given the role, when
+    /// the target already holds it.
     /// Standing is checked before the nick, so that a sender without it cannot learn which nicks exist.
     #[expect(
         clippy::result_large_err,
@@ -137,7 +143,12 @@ impl Room {
             .map_or(Some(target.role), |step| step.role)
             .ok_or(Reply::ItemNotFound)?;
         if item.role == Some(current) {
-            return Ok(None);
+            let kept = current != Role::Moderator && standing.moderates;
+            return Ok(kept.then(|| Step {
+                real: Arc::clone(&target.real),
+                role: item.role,
+                kept: true,
+            }));
         }
         match target.affiliation {
             Some(Affiliation::Owner) => return Err(Reply::NotAllowed),
@@ -154,6 +165,7 @@ impl Room {
         Ok(Some(Step {
             real: Arc::clone(&target.real),
             role: item.role,
+            kept: false,
         }))
     }
 
@@ -189,6 +201,107 @@ impl Room {
             .map(|member| Member::clone(member))
             .collect();
         ctx.answer(Reply::RoleList(ListPage { items, set }))
+    }
+
+    pub(super) fn voice<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        request: VoiceRequest,
+    ) -> Outcome<A> {
+        if self.phase != Phase::Open {
+            return ctx.answer(Reply::ItemNotFound);
+        }
+        match request {
+            VoiceRequest::Ask => self.ask_voice(ctx, real),
+            VoiceRequest::Decide { nick, jid, allow } => {
+                self.decide_voice(ctx, real, &nick, &jid, allow)
+            }
+        }
+    }
+
+    /// Forwards at most one request per visit and interval. A sender with voice, or with no moderator to ask, gets no
+    /// answer.
+    fn ask_voice<A: ChunkAllocator>(&mut self, ctx: Ctx<'_>, real: &str) -> Outcome<A> {
+        let Some(asker) = self.members.iter().find(|member| &*member.real == real) else {
+            return ctx.answer(Reply::NotAcceptable);
+        };
+        if self.config.gives_voice(asker.role) {
+            return ctx.quiet();
+        }
+        let Some(visit) = self.visits.get_mut(real) else {
+            return ctx.quiet();
+        };
+        if visit
+            .voice_asked
+            .is_some_and(|last| ctx.now.saturating_duration_since(last) < VOICE_REQUEST_INTERVAL)
+        {
+            return ctx.answer(Reply::ResourceConstraint);
+        }
+        let moderators: Vec<Target> = self
+            .members
+            .iter()
+            .filter(|member| member.role == Role::Moderator)
+            .filter_map(|member| {
+                self.targets
+                    .iter()
+                    .find(|target| target.real == member.real)
+                    .cloned()
+            })
+            .collect();
+        if moderators.is_empty() {
+            return ctx.quiet();
+        }
+        visit.voice_asked = Some(ctx.now);
+        let event = Event::VoiceAsked {
+            nick: Arc::clone(&asker.nick),
+            real: Arc::clone(&asker.real),
+            moderators,
+        };
+        ctx.told(Change::None, event)
+    }
+
+    /// Gives voice to the visitor `nick` when the moderator allows it and `jid` still holds that nick. The change
+    /// reaches every occupant as a role item would, and the moderator gets no other answer.
+    fn decide_voice<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        nick: &str,
+        jid: &str,
+        allow: bool,
+    ) -> Outcome<A> {
+        if !self.standing(real).moderates {
+            return ctx.answer(Reply::Forbidden);
+        }
+        if !allow {
+            return ctx.quiet();
+        }
+        let Some(target) = self
+            .nicks
+            .get(nick)
+            .filter(|holder| ***holder == *jid)
+            .and_then(|holder| self.members.iter().find(|member| *member.real == **holder))
+            .filter(|member| member.role == Role::Visitor)
+            .map(|member| Arc::clone(&member.real))
+        else {
+            return ctx.answer(Reply::ItemNotFound);
+        };
+        let Some(occupant) = self.set_role(&target, Role::Participant) else {
+            return ctx.quiet();
+        };
+        self.remember(&target, Role::Participant);
+        let event = Event::Moderated {
+            kicked: Vec::new(),
+            regraded: vec![Regrade {
+                occupant,
+                reason: None,
+            }],
+            actor: self.visits.get(real).map(|visit| Arc::clone(&visit.nick)),
+            targets: Arc::clone(&self.targets),
+            whois: self.config.whois,
+        };
+        ctx.told(Change::Moderated, event)
     }
 
     fn set_role(&mut self, real: &str, role: Role) -> Option<Occupant> {

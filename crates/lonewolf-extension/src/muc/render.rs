@@ -25,6 +25,7 @@ use super::room::{
 };
 use super::{
     ADMIN_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained,
+    voice,
 };
 use crate::delivery::DeliveryError;
 use crate::service::ServiceSender;
@@ -950,6 +951,45 @@ impl<A: ChunkAllocator> Source<A> for Lapses<A> {
     }
 }
 
+/// The voice approval form, from the room to each moderator in turn.
+struct VoiceApproval<A: ChunkAllocator> {
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
+    nick: Arc<str>,
+    real: Arc<str>,
+    moderators: std::vec::IntoIter<Target>,
+}
+
+impl<A: ChunkAllocator> VoiceApproval<A> {
+    fn emit(&self, moderator: &Target) -> Result<Outgoing<A>, DeliveryError> {
+        let mut arena = self.sender.arena()?;
+        let from = self.env.room_jid(&mut arena)?;
+        let to = trusted(&moderator.real, &mut arena)?;
+        let form = voice::approval_form(&self.nick, &self.real, &mut arena)?;
+        let stanza =
+            Stanza::builder_in(StanzaType::Message(MessageType::Normal), CLIENT, &mut arena)
+                .from(Some(from))?
+                .to(Some(to))?
+                .child(form)?
+                .build()?;
+        Ok(Env::outgoing(
+            stanza,
+            arena,
+            &moderator.real,
+            moderator.visit,
+        ))
+    }
+}
+
+impl<A: ChunkAllocator> Source<A> for VoiceApproval<A> {
+    fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        let moderator = self
+            .moderators
+            .find(|moderator| !gone.contains(&moderator.visit))?;
+        Some(self.emit(&moderator))
+    }
+}
+
 /// Each kicked occupant's own unavailable presence, with status 110 and 307.
 struct Kicked<A: ChunkAllocator> {
     env: Env,
@@ -1626,6 +1666,20 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     id,
                     request,
                     done: false,
+                }));
+                None
+            }
+            Some(Event::VoiceAsked {
+                nick,
+                real,
+                moderators,
+            }) => {
+                into.push(Box::new(VoiceApproval {
+                    env: env.clone(),
+                    sender: Arc::clone(sender),
+                    nick,
+                    real,
+                    moderators: moderators.into_iter(),
                 }));
                 None
             }

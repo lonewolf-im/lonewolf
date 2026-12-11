@@ -98,7 +98,7 @@ fn submission<R: ArenaRead>(form: &ElementRef<'_, R>) -> Result<Submission, Form
 }
 
 /// Stores a field's value, which is malformed when it cannot be read or the field repeats.
-fn set<T>(slot: &mut Option<T>, value: Option<T>) -> Result<(), FormError> {
+pub(super) fn set<T>(slot: &mut Option<T>, value: Option<T>) -> Result<(), FormError> {
     if slot.is_some() {
         return Err(FormError::Malformed);
     }
@@ -153,7 +153,8 @@ pub(super) fn reason<'a, R: ArenaRead>(
     Ok(reason.filter(|reason| !reason.is_empty()))
 }
 
-fn normalized<A: ChunkAllocator>(
+/// The normalized form of the address `venue`, which is `bad-request` when it is not one.
+pub(super) fn normalized<A: ChunkAllocator>(
     venue: &str,
     scratch: impl FnOnce() -> Result<Arena<A>, DeliveryError>,
 ) -> Result<Box<str>, StanzaErrorCondition> {

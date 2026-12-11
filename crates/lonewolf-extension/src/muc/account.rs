@@ -15,7 +15,8 @@ use crate::delivery::{Failure, FailureKind, HandlerError, HostLookup};
 use crate::{Deliver, Effects, ExtensionFuture};
 
 /// Changes no room and sends nothing while the deletion's write transaction is open. Deletes the account's records
-/// and refuses their writes until the returned delivery has ended the account's rooms in memory.
+/// and refuses their writes until the returned delivery has ended the account's rooms in memory. That delivery also
+/// makes every room forget the roles it remembers for the account.
 impl<A: ChunkAllocator, S: Storage> AccountHandler<A, S> for Muc<A> {
     fn forget_account<'a>(
         &'a self,

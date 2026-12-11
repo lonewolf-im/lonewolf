@@ -14,7 +14,9 @@ use super::config::{
     DEFAULTS, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings,
     WHOIS, field, form, notice_from, request_form_of, result_from, status_notice_from, submit_to,
 };
-use super::moderation::{ADMIN, REASON, changed, listed};
+use super::moderation::{
+    ADMIN, REASON, approval_form, ask_for_voice, changed, decide_voice, listed,
+};
 use super::occupants::{forwarded, with_show};
 use super::paging::{count_only, items, list, occupant, open_public, page, page_set};
 use super::{
@@ -1314,6 +1316,74 @@ fn remote_user_joins_a_moderated_room_as_visitor() -> TestResult {
     ))?;
     alice.expect_xml(&groupchat(firstwitch, ALICE, "after-refusal"))?;
     bob.expect_xml(&remote(groupchat(firstwitch, BOB, "after-refusal")))?;
+
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_visitor_asks_for_voice_and_a_local_moderator_approves() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    submit_to(&mut alice, room, "create1", &[field(MODERATEDROOM, &["1"])])?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+    alice.expect_xml(&notice_from(room, ALICE))?;
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("none", "visitor", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "visitor", Some(BOB)),
+        &[],
+    ))?;
+
+    ask_for_voice(&mut bob, room, "yd53c486")?;
+    alice.expect_xml(&approval_form(room, ALICE, BOB, "thirdwitch"))?;
+    decide_voice(
+        &mut alice,
+        room,
+        "approve",
+        ["participant", BOB, "thirdwitch", "true"],
+    )?;
+    let granted = |jid| changed("none", "participant", jid, Some("firstwitch"), None);
+    alice.expect_xml(&presence(thirdwitch, ALICE, &granted(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(thirdwitch, BOB, &granted(None), &[110])))?;
+    bob.send(&format!(
+        "<message type='groupchat' to='{room}' id='heard'><body>{BODY}</body></message>"
+    ))?;
+    bob.expect_xml(&remote(groupchat(thirdwitch, BOB, "heard")))?;
+    alice.expect_xml(&remote(groupchat(thirdwitch, ALICE, "heard")))?;
 
     remote_bob_leaves(&mut alice, &mut bob)?;
     alice.close()?;

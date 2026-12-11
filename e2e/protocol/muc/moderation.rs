@@ -10,7 +10,7 @@ use super::occupants::with_show;
 use super::paging::{count_only, page_set};
 use super::persistence::features;
 use super::{
-    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, ROOM, RSM, SECONDWITCH, STANZAS, THIRDWITCH,
+    ALICE, BOB, BODY, CAROL, CLIENT, DATA, FIRSTWITCH, ROOM, RSM, SECONDWITCH, STANZAS, THIRDWITCH,
     alice, create, depart, enter_as_participant, expect_refusal, groupchat, item, join, open,
     presence, room_with_bob, stanza_error, subject, unavailable, user,
 };
@@ -235,6 +235,42 @@ fn carol_joins(carol: &mut Client, alice: &mut Client, bob: &mut Client) -> Test
     ))
 }
 
+/// Carol joins a moderated room where bob is a visitor.
+fn carol_enters_as_visitor(carol: &mut Client, alice: &mut Client, bob: &mut Client) -> TestResult {
+    join(carol, SECONDWITCH)?;
+    carol.expect_xml(&presence(
+        FIRSTWITCH,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        THIRDWITCH,
+        CAROL,
+        &item("none", "visitor", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("none", "visitor", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "visitor", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        SECONDWITCH,
+        BOB,
+        &item("none", "visitor", None),
+        &[],
+    ))
+}
+
 fn room_with_bob_and_carol(suite: &C2sSuite) -> TestResult<(Client, Client, Client)> {
     let (mut alice, mut bob) = room_with_bob(suite)?;
     let mut carol = user(suite, "carol", "tablet")?;
@@ -377,38 +413,7 @@ fn owner_assigns_and_removes_a_moderator() -> TestResult {
     create(&mut alice, ALICE, FIRSTWITCH)?;
     configure(&mut alice, "create2", &[field(MODERATEDROOM, &["1"])])?;
     enter_as_visitor(&mut alice, &mut bob)?;
-    join(&mut carol, SECONDWITCH)?;
-    carol.expect_xml(&presence(
-        FIRSTWITCH,
-        CAROL,
-        &item("owner", "moderator", None),
-        &[],
-    ))?;
-    carol.expect_xml(&presence(
-        THIRDWITCH,
-        CAROL,
-        &item("none", "visitor", None),
-        &[],
-    ))?;
-    carol.expect_xml(&presence(
-        SECONDWITCH,
-        CAROL,
-        &item("none", "visitor", None),
-        &[110],
-    ))?;
-    carol.expect_xml(&subject(ROOM, CAROL))?;
-    alice.expect_xml(&presence(
-        SECONDWITCH,
-        ALICE,
-        &item("none", "visitor", Some(CAROL)),
-        &[],
-    ))?;
-    bob.expect_xml(&presence(
-        SECONDWITCH,
-        BOB,
-        &item("none", "visitor", None),
-        &[],
-    ))?;
+    carol_enters_as_visitor(&mut carol, &mut alice, &mut bob)?;
 
     set_roles(&mut alice, "mod1", &role("thirdwitch", "moderator"))?;
     alice.expect_xml(&result_from(ROOM, ALICE, "mod1"))?;
@@ -1249,6 +1254,281 @@ fn role_list_paging_errors_follow_the_check_order() -> TestResult {
         vec![hamlet_guest, horatio_guest],
         &mut [&mut alice, &mut bob],
     )?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+const REQUEST: &str = "http://jabber.org/protocol/muc#request";
+
+/// Example 79.
+pub(super) fn ask_for_voice(client: &mut Client, room: &str, id: &str) -> TestResult {
+    client.send(&format!(
+        "<message to='{room}' id='{id}'><x xmlns='{DATA}' type='submit'><field var='FORM_TYPE'><value>{REQUEST}</value></field><field var='muc#role' type='list-single' label='Requested role'><value>participant</value></field></x></message>"
+    ))
+}
+
+/// Example 108, without its instructions.
+pub(super) fn approval_form(room: &str, to: &str, real: &str, nick: &str) -> String {
+    format!(
+        "<message xmlns='{CLIENT}' from='{room}' to='{to}'><x xmlns='{DATA}' type='form'><title>Voice request</title><field var='FORM_TYPE' type='hidden'><value>{REQUEST}</value></field><field var='muc#role' type='list-single' label='Requested role'><value>participant</value></field><field var='muc#jid' type='jid-single' label='User ID'><value>{real}</value></field><field var='muc#roomnick' type='text-single' label='Room Nickname'><value>{nick}</value></field><field var='muc#request_allow' type='boolean' label='Grant voice to this person?'><value>false</value></field></x></message>"
+    )
+}
+
+/// Example 109, with `role` as the requested role.
+pub(super) fn decide_voice(
+    client: &mut Client,
+    room: &str,
+    id: &str,
+    [role, jid, nick, allow]: [&str; 4],
+) -> TestResult {
+    client.send(&format!(
+        "<message to='{room}' id='{id}'><x xmlns='{DATA}' type='submit'><field var='FORM_TYPE' type='hidden'><value>{REQUEST}</value></field><field var='muc#role'><value>{role}</value></field><field var='muc#jid'><value>{jid}</value></field><field var='muc#roomnick'><value>{nick}</value></field><field var='muc#request_allow'><value>{allow}</value></field></x></message>"
+    ))
+}
+
+fn message_refusal(id: &str, to: &str, error_type: &str, condition: &str) -> String {
+    format!(
+        "<message xmlns='{CLIENT}' type='error' id='{id}' from='{ROOM}' to='{to}'>{}</message>",
+        stanza_error(error_type, condition)
+    )
+}
+
+fn moderated_room_with_visitor_bob(suite: &C2sSuite) -> TestResult<(Client, Client)> {
+    let mut alice = alice(suite)?;
+    let mut bob = user(suite, "bob", "phone")?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+    configure(&mut alice, "create2", &[field(MODERATEDROOM, &["1"])])?;
+    enter_as_visitor(&mut alice, &mut bob)?;
+    Ok((alice, bob))
+}
+
+/// Bob's role changes to `role`, which every client of `others` is told without bob's real JID.
+fn bob_regraded(
+    alice: &mut Client,
+    bob: &mut Client,
+    others: &mut [(&mut Client, &str)],
+    role: &str,
+) -> TestResult {
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &by_firstwitch(role, Some(BOB), None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &by_firstwitch(role, None, None),
+        &[110],
+    ))?;
+    for (other, to) in others {
+        other.expect_xml(&presence(
+            THIRDWITCH,
+            to,
+            &by_firstwitch(role, None, None),
+            &[],
+        ))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn visitor_requests_voice_and_speaks_after_approval() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = moderated_room_with_visitor_bob(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    carol_enters_as_visitor(&mut carol, &mut alice, &mut bob)?;
+
+    ask_for_voice(&mut bob, ROOM, "yd53c486")?;
+    alice.expect_xml(&approval_form(ROOM, ALICE, BOB, "thirdwitch"))?;
+    decide_voice(
+        &mut alice,
+        ROOM,
+        "approve",
+        ["participant", BOB, "thirdwitch", "true"],
+    )?;
+    bob_regraded(
+        &mut alice,
+        &mut bob,
+        &mut [(&mut carol, CAROL)],
+        "participant",
+    )?;
+
+    say(&mut bob, "heard")?;
+    bob.expect_xml(&groupchat(THIRDWITCH, BOB, "heard"))?;
+    alice.expect_xml(&groupchat(THIRDWITCH, ALICE, "heard"))?;
+    carol.expect_xml(&groupchat(THIRDWITCH, CAROL, "heard"))?;
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice, &mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn voice_request_is_forwarded_once_a_minute() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = moderated_room_with_visitor_bob(&suite)?;
+
+    ask_for_voice(&mut bob, ROOM, "ask1")?;
+    alice.expect_xml(&approval_form(ROOM, ALICE, BOB, "thirdwitch"))?;
+    ask_for_voice(&mut bob, ROOM, "ask2")?;
+    expect_refusal(
+        &mut bob,
+        &message_refusal("ask2", BOB, "wait", "resource-constraint"),
+    )?;
+    say(&mut alice, "after-requests")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-requests"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "after-requests"))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn approval_that_does_not_match_grants_nothing() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = moderated_room_with_visitor_bob(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    carol_enters_as_visitor(&mut carol, &mut alice, &mut bob)?;
+    ask_for_voice(&mut bob, ROOM, "ask1")?;
+    alice.expect_xml(&approval_form(ROOM, ALICE, BOB, "thirdwitch"))?;
+
+    decide_voice(
+        &mut alice,
+        ROOM,
+        "deny",
+        ["participant", BOB, "thirdwitch", "false"],
+    )?;
+    decide_voice(
+        &mut alice,
+        ROOM,
+        "other",
+        ["participant", CAROL, "thirdwitch", "true"],
+    )?;
+    expect_refusal(
+        &mut alice,
+        &message_refusal("other", ALICE, "cancel", "item-not-found"),
+    )?;
+
+    set_roles(&mut alice, "voice1", &role("secondwitch", "participant"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "voice1"))?;
+    for (client, to, jid, codes) in [
+        (&mut alice, ALICE, Some(CAROL), &[][..]),
+        (&mut bob, BOB, None, &[]),
+        (&mut carol, CAROL, None, &[110]),
+    ] {
+        client.expect_xml(&presence(
+            SECONDWITCH,
+            to,
+            &by_firstwitch("participant", jid, None),
+            codes,
+        ))?;
+    }
+    decide_voice(
+        &mut carol,
+        ROOM,
+        "unentitled",
+        ["participant", BOB, "thirdwitch", "true"],
+    )?;
+    expect_refusal(
+        &mut carol,
+        &message_refusal("unentitled", CAROL, "auth", "forbidden"),
+    )?;
+    decide_voice(
+        &mut alice,
+        ROOM,
+        "promote",
+        ["moderator", BOB, "thirdwitch", "true"],
+    )?;
+    expect_refusal(
+        &mut alice,
+        &message_refusal("promote", ALICE, "modify", "bad-request"),
+    )?;
+
+    say(&mut bob, "still-silent")?;
+    expect_refusal(&mut bob, &forbidden("still-silent", BOB))?;
+    say(&mut alice, "after-decisions")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-decisions"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "after-decisions"))?;
+    carol.expect_xml(&groupchat(FIRSTWITCH, CAROL, "after-decisions"))?;
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice, &mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+fn bob_enters_moderated_as_participant(alice: &mut Client, bob: &mut Client) -> TestResult {
+    join(bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))
+}
+
+#[test]
+fn voice_decisions_outlive_the_visit() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = moderated_room_with_visitor_bob(&suite)?;
+    ask_for_voice(&mut bob, ROOM, "ask1")?;
+    alice.expect_xml(&approval_form(ROOM, ALICE, BOB, "thirdwitch"))?;
+    decide_voice(
+        &mut alice,
+        ROOM,
+        "approve",
+        ["participant", BOB, "thirdwitch", "1"],
+    )?;
+    bob_regraded(&mut alice, &mut bob, &mut [], "participant")?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    bob_enters_moderated_as_participant(&mut alice, &mut bob)?;
+
+    set_roles(&mut alice, "revoke", &role("thirdwitch", "visitor"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "revoke"))?;
+    bob_regraded(&mut alice, &mut bob, &mut [], "visitor")?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    enter_as_visitor(&mut alice, &mut bob)?;
+
+    set_roles(&mut alice, "grant", &role("thirdwitch", "participant"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "grant"))?;
+    bob_regraded(&mut alice, &mut bob, &mut [], "participant")?;
+    set_roles(&mut alice, "kick1", &role("thirdwitch", "none"))?;
+    bob.expect_xml(&unavailable(
+        THIRDWITCH,
+        BOB,
+        &by_firstwitch("none", None, None),
+        &[110, 307],
+    ))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "kick1"))?;
+    alice.expect_xml(&unavailable(
+        THIRDWITCH,
+        ALICE,
+        &by_firstwitch("none", Some(BOB), None),
+        &[307],
+    ))?;
+    bob_enters_moderated_as_participant(&mut alice, &mut bob)?;
+
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;

@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use lonewolf_util::arena::{Arena, ArenaConfig};
 use lonewolf_xmpp::stanza::rsm::NAMESPACE as RSM;
-use lonewolf_xmpp::stanza::{IqType, RoutedStanza, StanzaErrorCondition, StanzaType};
+use lonewolf_xmpp::stanza::{IqType, MessageType, RoutedStanza, StanzaErrorCondition, StanzaType};
 
+use super::config::moderated_room_with_bob;
 use super::rooms::{
-    ALICE, BOB, CAROL, FIRSTWITCH, ROOM, SECONDWITCH, THIRDWITCH, assert_refused, iq, join,
-    room_with_bob,
+    ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, ROOM, SECONDWITCH, THIRDWITCH, assert_refused, error_of,
+    iq, join, leave, room_with_bob,
 };
 use super::support::{El, G, Harness, el, stanza};
-use crate::muc::ADMIN_NAMESPACE;
+use crate::delivery::DeliveryError;
 use crate::muc::admin::{
     self, AdminRequest, MAX_ADMIN_ITEMS, MAX_ADMIN_ITEMS_PER_PAGE, MAX_ADMIN_REASON_BYTES,
     page_request,
 };
-use crate::muc::room::{PagePosition, PageRequest, Role, RoleItem};
+use crate::muc::room::{PagePosition, PageRequest, Role, RoleItem, VoiceRequest};
+use crate::muc::{ADMIN_NAMESPACE, voice};
 
 const USER: &str = "http://jabber.org/protocol/muc#user";
 const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
@@ -653,5 +656,283 @@ fn role_list_of_an_absent_or_locked_room_is_item_not_found_to_non_owners() {
             ALICE,
             &listed_item("owner", ALICE, "firstwitch", "moderator")
         )
+    );
+}
+
+const DATA: &str = "jabber:x:data";
+const REQUEST: &str = "http://jabber.org/protocol/muc#request";
+const HAG: &str = "hag66@shakespeare.lit/pda";
+
+fn form_field(var: &str, values: &[&str]) -> El {
+    values
+        .iter()
+        .fold(el("field", DATA).attr("var", var), |field, value| {
+            field.child(el("value", DATA).text(value))
+        })
+}
+
+fn request_type() -> El {
+    form_field("FORM_TYPE", &[REQUEST]).attr("type", "hidden")
+}
+
+fn submitted(fields: Vec<El>) -> El {
+    fields
+        .into_iter()
+        .fold(el("x", DATA).attr("type", "submit"), El::child)
+}
+
+fn normal(from: &str, children: &[El]) -> RoutedStanza<G> {
+    stanza(
+        StanzaType::Message(MessageType::Normal),
+        from,
+        ROOM,
+        Some("voice1"),
+        children,
+    )
+}
+
+fn voice_request() -> El {
+    submitted(vec![
+        request_type(),
+        form_field("muc#role", &["participant"]),
+    ])
+}
+
+fn decision(nick: &str, jid: &str, allow: &str) -> El {
+    submitted(vec![
+        request_type(),
+        form_field("muc#role", &["participant"]),
+        form_field("muc#jid", &[jid]),
+        form_field("muc#roomnick", &[nick]),
+        form_field("muc#request_allow", &[allow]),
+    ])
+}
+
+fn parse_voice(form: El) -> Result<Option<VoiceRequest>, StanzaErrorCondition> {
+    let message = normal(HAG, &[el("body", CLIENT).text("Let me speak"), form]);
+    let view = message.resolve().unwrap();
+    let Some(form) = voice::request_form(&view).unwrap() else {
+        return Ok(None);
+    };
+    let scratch = || Arena::try_new(ArenaConfig::default()).map_err(|_| DeliveryError);
+    voice::parse::<G, _>(&form, scratch).map(Some)
+}
+
+fn decided(nick: &str, jid: &str, allow: bool) -> VoiceRequest {
+    VoiceRequest::Decide {
+        nick: nick.into(),
+        jid: jid.into(),
+        allow,
+    }
+}
+
+#[test]
+fn voice_forms_of_the_specification_are_read() {
+    assert_eq!(parse_voice(voice_request()), Ok(Some(VoiceRequest::Ask)));
+    let labelled = submitted(vec![
+        form_field("FORM_TYPE", &[REQUEST]),
+        form_field("muc#role", &["participant"])
+            .attr("type", "list-single")
+            .attr("label", "Requested role"),
+        form_field("muc#roomnick", &["thirdwitch"]),
+        form_field("muc#request_allowed", &["true"]),
+    ]);
+    assert_eq!(
+        parse_voice(labelled),
+        Ok(Some(VoiceRequest::Ask)),
+        "Example 79, where an unknown field decides nothing"
+    );
+    assert_eq!(
+        parse_voice(decision("thirdwitch", HAG, "true")),
+        Ok(Some(decided("thirdwitch", HAG, true))),
+        "Example 109"
+    );
+    assert_eq!(
+        parse_voice(decision("thirdwitch", "HAG66@Shakespeare.LIT/pda", "0")),
+        Ok(Some(decided("thirdwitch", HAG, false))),
+        "the JID is normalized"
+    );
+}
+
+#[test]
+fn malformed_voice_forms_are_refused_before_the_room_sees_them() {
+    let h = room_with_bob_and_carol();
+    let cases = [
+        (
+            "a moderator role",
+            submitted(vec![request_type(), form_field("muc#role", &["moderator"])]),
+        ),
+        ("no role", submitted(vec![request_type()])),
+        (
+            "two roles",
+            submitted(vec![
+                request_type(),
+                form_field("muc#role", &["participant"]),
+                form_field("muc#role", &["participant"]),
+            ]),
+        ),
+        (
+            "two values",
+            submitted(vec![
+                request_type(),
+                form_field("muc#role", &["participant", "participant"]),
+            ]),
+        ),
+        (
+            "a decision of no boolean",
+            decision("thirdwitch", BOB, "yes"),
+        ),
+        (
+            "a decision for a bare JID",
+            decision("thirdwitch", "bob@localhost", "1"),
+        ),
+        (
+            "a decision for an invalid JID",
+            decision("thirdwitch", "@localhost", "1"),
+        ),
+        ("a decision for an empty nick", decision("", BOB, "1")),
+        (
+            "a decision without a nick",
+            submitted(vec![
+                request_type(),
+                form_field("muc#role", &["participant"]),
+                form_field("muc#jid", &[BOB]),
+                form_field("muc#request_allow", &["1"]),
+            ]),
+        ),
+        (
+            "a decision without a JID",
+            submitted(vec![
+                request_type(),
+                form_field("muc#role", &["participant"]),
+                form_field("muc#roomnick", &["thirdwitch"]),
+                form_field("muc#request_allow", &["1"]),
+            ]),
+        ),
+    ];
+    for (shape, form) in cases {
+        let result = h.send(normal(BOB, &[form]));
+        assert!(result.is_err(), "{shape}: refused by the handler");
+        assert_refused(&h, result, BOB, ("modify", "bad-request"));
+        let delivered = h.delivered();
+        assert!(delivered.is_empty(), "{shape}: {delivered:?}");
+    }
+}
+
+#[test]
+fn other_normal_messages_to_the_room_stay_service_unavailable() {
+    let h = room_with_bob_and_carol();
+    let unsubmitted = el("x", DATA)
+        .attr("type", "form")
+        .child(request_type())
+        .child(form_field("muc#role", &["participant"]));
+    let cases = [
+        ("a body", el("body", CLIENT).text("Let me speak")),
+        ("an unsubmitted form", unsubmitted),
+        (
+            "a registration request",
+            submitted(vec![form_field(
+                "FORM_TYPE",
+                &["http://jabber.org/protocol/muc#register"],
+            )]),
+        ),
+        (
+            "an untyped form",
+            submitted(vec![form_field("muc#role", &["participant"])]),
+        ),
+        (
+            "two form types",
+            submitted(vec![request_type(), request_type()]),
+        ),
+    ];
+    for (shape, child) in cases {
+        let result = h.send(normal(BOB, &[child]));
+        assert!(result.is_err(), "{shape}: refused by the handler");
+        assert_refused(&h, result, BOB, ("cancel", "service-unavailable"));
+    }
+    let delivered = h.delivered();
+    assert!(delivered.is_empty(), "{delivered:?}");
+}
+
+#[test]
+fn voice_request_to_an_absent_room_is_item_not_found_from_the_room() {
+    let h = Harness::new(None);
+    h.send(normal(BOB, &[voice_request()])).unwrap();
+    let routed = h.routed();
+    assert_eq!(routed.len(), 1, "{routed:?}");
+    assert!(routed[0].starts_with("<message ") && routed[0].contains(&format!("from=\"{ROOM}\"")));
+    assert_eq!(
+        error_of(&routed[0]),
+        ("cancel".to_owned(), "item-not-found".to_owned())
+    );
+}
+
+#[test]
+fn visitor_voice_request_reaches_only_the_moderator_and_its_approval_everyone() {
+    let h = Harness::new(None);
+    moderated_room_with_bob(&h, Vec::new());
+    h.send(join(CAROL, SECONDWITCH)).unwrap();
+    h.delivered();
+
+    h.send(normal(BOB, &[voice_request()])).unwrap();
+    let delivered = h.delivered();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(
+        (delivered[0].to.as_str(), delivered[0].from.as_str()),
+        (ALICE, ROOM)
+    );
+    let xml = &delivered[0].xml;
+    for field in [
+        format!("<value>{BOB}</value>"),
+        "<value>thirdwitch</value>".to_owned(),
+        "var=\"muc#request_allow\"><value>false</value>".to_owned(),
+    ] {
+        assert!(xml.contains(&field), "{xml}");
+    }
+
+    h.send(normal(CAROL, &[decision("thirdwitch", BOB, "true")]))
+        .unwrap();
+    let delivered = h.delivered();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(
+        error_of(&delivered[0].xml),
+        ("auth".to_owned(), "forbidden".to_owned())
+    );
+
+    h.send(normal(ALICE, &[decision("thirdwitch", BOB, "true")]))
+        .unwrap();
+    let delivered = h.delivered();
+    let granted: Vec<&str> = delivered.iter().map(|out| out.to.as_str()).collect();
+    assert_eq!(granted, [ALICE, BOB, CAROL]);
+    for out in &delivered {
+        assert_eq!(out.from, THIRDWITCH);
+        assert!(
+            out.xml.starts_with("<presence ")
+                && out.xml.contains("role=\"participant\"")
+                && out.xml.contains("<actor nick=\"firstwitch\"/>"),
+            "{}",
+            out.xml
+        );
+    }
+    assert!(h.routed().is_empty(), "the moderator gets no other answer");
+}
+
+#[test]
+fn deleted_account_rejoins_without_its_remembered_voice() {
+    let h = Harness::new(None);
+    moderated_room_with_bob(&h, Vec::new());
+    let grant = query(vec![item("thirdwitch", "participant")]);
+    h.send(iq(IqType::Set, ALICE, ROOM, grant)).unwrap();
+    h.delivered();
+    leave(&h, BOB, "room", "thirdwitch");
+
+    h.delete_account("bob@localhost");
+    h.send(join(BOB, THIRDWITCH)).unwrap();
+    let rejoined = h.delivered();
+    assert!(
+        rejoined.iter().any(|out| out.to == BOB
+            && out.xml.contains("role=\"visitor\"")
+            && out.xml.contains("<status code=\"110\"/>")),
+        "{rejoined:?}"
     );
 }

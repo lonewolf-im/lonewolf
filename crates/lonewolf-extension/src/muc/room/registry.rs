@@ -243,9 +243,10 @@ impl<A: ChunkAllocator> Registry<A> {
         }
     }
 
-    /// Ends every room that `owner`, the bare JID of a deleted local account, owns on this domain, without waiting.
-    /// Removes a dormant room at once. Marks a running room so that its actor destroys it before its next command,
-    /// and queues a command unless the mailbox is full, because a full mailbox already holds a next command.
+    /// Ends every room that `owner`, the bare JID of a deleted local account, owns on this domain, and makes every
+    /// other room forget the roles it remembers for `owner`, without waiting. Changes a dormant room at once. Marks a
+    /// running room so that its actor acts before its next command, and queues a command unless the mailbox is full,
+    /// because a full mailbox already holds a next command.
     pub(in crate::muc) fn forget(&self, owner: &str) {
         for room in self.shared.rooms.held_by(owner) {
             let mut shard = self.shared.shard(&room);
@@ -267,6 +268,18 @@ impl<A: ChunkAllocator> Registry<A> {
                     );
                 }
                 Some(Entry::Running(_) | Entry::Dormant(_)) | None => {}
+            }
+        }
+        for shard in &self.shared.shards {
+            for entry in shard.lock().values_mut() {
+                match entry {
+                    Entry::Running(mailbox) if !mailbox.sender.is_closed() => {
+                        mailbox.condemned.push_account(owner);
+                        self.wake_condemned(mailbox);
+                    }
+                    Entry::Dormant(dormant) => dormant.room.forget_role(owner),
+                    Entry::Running(_) => {}
+                }
             }
         }
     }

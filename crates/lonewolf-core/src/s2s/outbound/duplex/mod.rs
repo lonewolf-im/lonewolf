@@ -512,5 +512,4 @@ where
 }
 
 #[cfg(test)]
-#[path = "duplex_tests.rs"]
 mod tests;

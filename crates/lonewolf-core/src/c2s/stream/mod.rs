@@ -420,5 +420,4 @@ async fn run_phase<T>(
 }
 
 #[cfg(test)]
-#[path = "../tests/stream.rs"]
 mod tests;

@@ -586,5 +586,4 @@ async fn close<A, R, W>(
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 mod tests;

@@ -71,5 +71,4 @@ impl Drop for UnauthenticatedPermit {
 }
 
 #[cfg(test)]
-#[path = "tests/unauthenticated_limit.rs"]
 mod tests;

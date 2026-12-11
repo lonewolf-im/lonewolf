@@ -105,6 +105,28 @@ class DocLinksTest(unittest.TestCase):
             ])
 
 
+class ModulePathsTest(unittest.TestCase):
+    def test_path_attributes_fail_but_comments_strings_and_other_attributes_pass(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            (root / "lib.rs").write_text(
+                '// #[path = "comment.rs"]\n'
+                'const TEXT: &str = "#[path = \\"string.rs\\"]";\n'
+                '#[cfg(test)]\n'
+                '#[path = "tests/lib.rs"]\n'
+                'mod tests;\n'
+                '#[doc = "path"]\n'
+                'mod inline {\n'
+                '    #[path="nested.rs"] mod nested;\n'
+                '}\n'
+            )
+            result = subprocess.run([sys.executable, SCRIPTS / "check-module-paths.py", "lib.rs"],
+                                    cwd=root, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual([line.split(": ")[0] for line in result.stderr.splitlines()],
+                             ["lib.rs:4", "lib.rs:8"])
+
+
 class NativeDependenciesTest(unittest.TestCase):
     def test_only_enabled_native_build_edges_and_links_fail(self):
         with tempfile.TemporaryDirectory() as work:

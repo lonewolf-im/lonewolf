@@ -1009,5 +1009,4 @@ fn safe_domain(domain: &str) -> String {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 mod tests;

@@ -1033,5 +1033,4 @@ impl Ledger {
 }
 
 #[cfg(test)]
-#[path = "tests.rs"]
 mod tests;

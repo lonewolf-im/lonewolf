@@ -66,5 +66,4 @@ impl StanzaLimiter {
 }
 
 #[cfg(test)]
-#[path = "tests/limiter.rs"]
 mod tests;

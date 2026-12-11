@@ -30,6 +30,7 @@ fn configured() -> RoomConfig {
         password_protected: true,
         secret: RoomSecret::new("cauldronburn").unwrap(),
         whois: Whois::Anyone,
+        moderated: true,
     }
 }
 
@@ -97,6 +98,20 @@ fn a_stored_room_decodes_as_persistent() {
 }
 
 #[test]
+fn a_record_without_the_moderation_tag_decodes_as_unmoderated() {
+    let owner = field(1, b"crone@shakespeare.lit");
+    let decoded = RoomRecord::decode(&owner).unwrap();
+    assert!(!decoded.config.moderated);
+    for moderated in [false, true] {
+        let bytes = [owner.clone(), field(16, &[u8::from(moderated)])].concat();
+        assert_eq!(
+            RoomRecord::decode(&bytes).map(|record| record.config.moderated),
+            Ok(moderated)
+        );
+    }
+}
+
+#[test]
 fn record_decoder_skips_unknown_tags() {
     let original = record(configured(), Some(subject()));
     let bytes = encoded(&original);
@@ -104,8 +119,8 @@ fn record_decoder_skips_unknown_tags() {
     extended.extend_from_slice(&bytes[..3 + original.owner.len()]);
     extended.extend(field(99, &[]));
     extended.extend_from_slice(&bytes[3 + original.owner.len()..]);
-    extended.extend(field(16, &[0xff; 300]));
-    for unknown in [0, 16, 31, 200] {
+    extended.extend(field(17, &[0xff; 300]));
+    for unknown in [0, 17, 31, 200] {
         extended.extend(field(unknown, b"again"));
     }
     extended.extend(field(0, b"once more"));
@@ -116,7 +131,7 @@ fn record_decoder_skips_unknown_tags() {
 fn record_decoder_refuses_what_it_did_not_write() {
     let bytes = encoded(&record(configured(), Some(subject())));
     let with = |extra: &[u8]| [&bytes[..], extra].concat();
-    let cases: [(&str, Vec<u8>); 9] = [
+    let cases: [(&str, Vec<u8>); 11] = [
         ("truncated", bytes[..bytes.len() - 1].to_vec()),
         ("cut header", with(&[1, 0])),
         ("repeated owner", with(&field(1, b"other@shakespeare.lit"))),
@@ -148,6 +163,11 @@ fn record_decoder_refuses_what_it_did_not_write() {
         (
             "protected without a password",
             [field(1, b"crone@shakespeare.lit"), field(10, &[1])].concat(),
+        ),
+        ("repeated moderation", with(&field(16, &[0]))),
+        (
+            "moderation of two",
+            [field(1, b"crone@shakespeare.lit"), field(16, &[2])].concat(),
         ),
     ];
     for (case, bytes) in cases {

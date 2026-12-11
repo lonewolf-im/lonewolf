@@ -124,11 +124,10 @@ impl AllowPm {
         Self::Nobody,
     ];
 
-    pub(in crate::muc) fn permits(self, role: Role) -> bool {
+    pub(in crate::muc) fn permits(self, role: Role, voice: bool) -> bool {
         match self {
             Self::Anyone => true,
-            // Every role has voice while rooms have no visitors.
-            Self::Participants => true,
+            Self::Participants => voice,
             Self::Moderators => role == Role::Moderator,
             Self::Nobody => false,
         }
@@ -205,6 +204,8 @@ pub(in crate::muc) struct RoomConfig {
     /// `muc#roomconfig_roomsecret`, which is never empty while the room is protected.
     pub(in crate::muc) secret: RoomSecret,
     pub(in crate::muc) whois: Whois,
+    /// `muc#roomconfig_moderatedroom`: visitors have no voice.
+    pub(in crate::muc) moderated: bool,
 }
 
 /// What discovery shows of a room, which never includes its password or subject.
@@ -218,6 +219,7 @@ pub(in crate::muc) struct RoomInfo {
     pub(in crate::muc) password_protected: bool,
     pub(in crate::muc) whois: Whois,
     pub(in crate::muc) changesubject: bool,
+    pub(in crate::muc) moderated: bool,
     /// None for a hidden room, which keeps its occupant count private.
     pub(in crate::muc) occupants: Option<usize>,
 }
@@ -252,8 +254,14 @@ impl RoomConfig {
             password_protected: self.password_protected,
             whois: self.whois,
             changesubject: self.changesubject,
+            moderated: self.moderated,
             occupants: self.public.then_some(occupants),
         }
+    }
+
+    /// Whether an occupant with `role` may send to all occupants.
+    pub(in crate::muc) fn gives_voice(&self, role: Role) -> bool {
+        !self.moderated || role != Role::Visitor
     }
 
     /// The room limit, which never exceeds the service limit `service`.
@@ -311,6 +319,9 @@ impl RoomConfig {
         if let Some(changesubject) = submission.changesubject {
             next.changesubject = changesubject;
         }
+        if let Some(moderated) = submission.moderated {
+            next.moderated = moderated;
+        }
         if let Some(allowpm) = submission.allowpm {
             next.allowpm = allowpm;
         }
@@ -365,6 +376,7 @@ pub(in crate::muc) struct Submission {
     pub(in crate::muc) password_protected: Option<bool>,
     pub(in crate::muc) secret: Option<RoomSecret>,
     pub(in crate::muc) whois: Option<Whois>,
+    pub(in crate::muc) moderated: Option<bool>,
     /// The form cannot be read, or a field asks for a setting that no room provides.
     pub(in crate::muc) refused: bool,
 }
@@ -383,6 +395,7 @@ impl Submission {
         password_protected: None,
         secret: None,
         whois: None,
+        moderated: None,
         refused: true,
     };
 
@@ -407,10 +420,9 @@ pub(in crate::muc) enum Pinned {
 const ROLES: [&str; 3] = ["moderator", "participant", "visitor"];
 
 /// The fields that a submission may carry only with the value every room has. Ignoring them instead would confirm
-/// a room that is private or moderated when it is not.
-const PINNED: [(&str, Pinned); 3] = [
+/// a room that is private, or that hides presence from some roles, when it is not.
+const PINNED: [(&str, Pinned); 2] = [
     ("muc#roomconfig_membersonly", Pinned::False),
-    ("muc#roomconfig_moderatedroom", Pinned::False),
     ("muc#roomconfig_presencebroadcast", Pinned::AllRoles),
 ];
 

@@ -456,6 +456,33 @@ fn owner_configures_an_empty_persistent_room_without_joining() {
 }
 
 #[test]
+fn moderation_is_stored_and_a_woken_room_admits_newcomers_as_visitors() {
+    let world = World::new(16, 8);
+    dormant_room(&world);
+    world
+        .send(submit(
+            ALICE,
+            Submission {
+                moderated: Some(true),
+                ..Submission::default()
+            },
+        ))
+        .unwrap();
+    world.step();
+    let Some(Stored::Put(_, record)) = world.store.take().pop() else {
+        panic!("the change is stored");
+    };
+    assert!(record.config.moderated);
+    world.outputs();
+    assert!(world.registry.is_dormant(ROOM));
+
+    world.send(join(BOB, "bob")).unwrap();
+    world.step();
+    let outputs = world.outputs();
+    assert_eq!(joined(&outputs[0]).0.member.role, Role::Visitor);
+}
+
+#[test]
 fn subject_change_is_stored_with_its_setter_and_time() {
     let world = World::new(16, 8);
     world.sender.set_wall(Duration::from_secs(1_765_000_000));

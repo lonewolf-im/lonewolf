@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use lonewolf_xmpp::stanza::{MessageType, RoutedStanza, StanzaNamespace, StanzaType};
 
+use super::config::{field, moderated_room_with_bob};
 use super::rooms::{
     ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, HEATH, HEATHWITCH, ROOM, SECONDWITCH,
     assert_policy_violation, assert_reflected_to, assert_refused, groupchat_with, join, open_room,
@@ -74,6 +75,25 @@ fn moderator_changes_the_subject_and_it_is_reflected_with_its_id() {
 fn participant_subject_change_is_forbidden_by_default() {
     let h = Harness::new(None);
     room_with_bob(&h);
+    h.send(groupchat_with(BOB, "lh2bs617", &[subject(TEXT)]))
+        .unwrap();
+
+    let delivered = h.delivered();
+    let error = format!(
+        "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{BOB}\" id=\"lh2bs617\" type=\"error\"><error type=\"auth\"><forbidden xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">You do not have permission to perform this operation.</text></error></message>"
+    );
+    assert_eq!(
+        sent(&delivered),
+        [(BOB, ROOM, &*error)],
+        "nothing is reflected"
+    );
+    assert_eq!(subject_on_join(&h), unset_subject(CAROL));
+}
+
+#[test]
+fn visitor_subject_change_is_forbidden_when_occupants_may_change_it() {
+    let h = Harness::new(None);
+    moderated_room_with_bob(&h, vec![field("muc#roomconfig_changesubject", &["1"])]);
     h.send(groupchat_with(BOB, "lh2bs617", &[subject(TEXT)]))
         .unwrap();
 

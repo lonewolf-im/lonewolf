@@ -381,6 +381,61 @@ fn render_includes_jid_only_for_moderators() {
     );
 }
 
+#[test]
+fn visitor_presence_carries_the_visitor_role() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.owner(
+        ALICE,
+        OwnerRequest::Submit(Submission {
+            moderated: Some(true),
+            ..Submission::default()
+        }),
+    );
+    let out = rig.join(BOB, "bob");
+    assert_eq!(
+        to(&out, BOB),
+        [
+            presence(
+                &occupant("alice"),
+                BOB,
+                "",
+                &item("owner", "moderator", None),
+                ""
+            ),
+            presence(
+                &occupant("bob"),
+                BOB,
+                "",
+                &item("none", "visitor", None),
+                "<status code=\"110\"/>"
+            ),
+            subject(BOB),
+        ]
+    );
+    assert_eq!(
+        to(&out, ALICE),
+        [presence(
+            &occupant("bob"),
+            ALICE,
+            "",
+            &item("none", "visitor", Some(BOB)),
+            ""
+        )]
+    );
+
+    let out = rig.update(BOB, "bob", RETAINED);
+    assert_eq!(
+        to(&out, ALICE),
+        [away(
+            &occupant("bob"),
+            ALICE,
+            &item("none", "visitor", Some(BOB)),
+            ""
+        )]
+    );
+}
+
 fn whois(whois: Whois) -> OwnerRequest {
     OwnerRequest::Submit(Submission {
         whois: Some(whois),
@@ -595,7 +650,7 @@ fn room_info_features_follow_the_configuration() {
         let start = xml.find("<identity ").unwrap();
         xml[start..start + xml[start..].find("/>").unwrap() + 2].to_owned()
     };
-    let expected = |listing: &str, security: &str, anonymity: &str| {
+    let expected = |listing: &str, security: &str, anonymity: &str, moderation: &str| {
         [
             "http://jabber.org/protocol/muc",
             "http://jabber.org/protocol/muc#stable_id",
@@ -604,7 +659,7 @@ fn room_info_features_follow_the_configuration() {
             security,
             anonymity,
             "muc_open",
-            "muc_unmoderated",
+            moderation,
         ]
         .map(str::to_owned)
         .to_vec()
@@ -612,13 +667,18 @@ fn room_info_features_follow_the_configuration() {
     let xml = info(&mut rig);
     assert_eq!(
         features(&xml),
-        expected("muc_hidden", "muc_unsecured", "muc_semianonymous")
+        expected(
+            "muc_hidden",
+            "muc_unsecured",
+            "muc_semianonymous",
+            "muc_unmoderated"
+        )
     );
     assert_eq!(
         identity(&xml),
         "<identity category=\"conference\" type=\"text\"/>"
     );
-    for (submission, listing, security, anonymity) in [
+    for (submission, listing, security, anonymity, moderation) in [
         (
             Submission {
                 public: Some(true),
@@ -627,6 +687,7 @@ fn room_info_features_follow_the_configuration() {
             "muc_public",
             "muc_unsecured",
             "muc_semianonymous",
+            "muc_unmoderated",
         ),
         (
             Submission {
@@ -637,6 +698,7 @@ fn room_info_features_follow_the_configuration() {
             "muc_public",
             "muc_passwordprotected",
             "muc_semianonymous",
+            "muc_unmoderated",
         ),
         (
             Submission {
@@ -647,12 +709,33 @@ fn room_info_features_follow_the_configuration() {
             "muc_hidden",
             "muc_passwordprotected",
             "muc_nonanonymous",
+            "muc_unmoderated",
+        ),
+        (
+            Submission {
+                moderated: Some(true),
+                ..Submission::default()
+            },
+            "muc_hidden",
+            "muc_passwordprotected",
+            "muc_nonanonymous",
+            "muc_moderated",
+        ),
+        (
+            Submission {
+                moderated: Some(false),
+                ..Submission::default()
+            },
+            "muc_hidden",
+            "muc_passwordprotected",
+            "muc_nonanonymous",
+            "muc_unmoderated",
         ),
     ] {
         rig.owner(ALICE, OwnerRequest::Submit(submission));
         assert_eq!(
             features(&info(&mut rig)),
-            expected(listing, security, anonymity)
+            expected(listing, security, anonymity, moderation)
         );
     }
     rig.owner(
@@ -1687,6 +1770,7 @@ struct Shown<'a> {
     lang: &'a str,
     public: &'a str,
     persistent: &'a str,
+    moderated: &'a str,
     changesubject: &'a str,
     allowpm: &'a str,
     maxusers: &'a str,
@@ -1702,6 +1786,7 @@ const DEFAULT_FORM: Shown<'static> = Shown {
     lang: "",
     public: "0",
     persistent: "0",
+    moderated: "0",
     changesubject: "0",
     allowpm: "anyone",
     maxusers: "none",
@@ -1738,7 +1823,7 @@ fn configuration_form(shown: &Shown<'_>) -> String {
     let maxusers_options = options(&[("10", "10"), ("None", "none")]);
     let whois_options = options(&[("Moderators Only", "moderators"), ("Anyone", "anyone")]);
     format!(
-        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}{}{}{}{}{}</x></query></iq>",
+        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}{}{}{}{}{}{}</x></query></iq>",
         field(
             "Natural-Language Room Name",
             "text-single",
@@ -1796,6 +1881,13 @@ fn configuration_form(shown: &Shown<'_>) -> String {
             ""
         ),
         field(
+            "Make Room Moderated?",
+            "boolean",
+            "muc#roomconfig_moderatedroom",
+            shown.moderated,
+            ""
+        ),
+        field(
             "Password Required for Entry?",
             "boolean",
             "muc#roomconfig_passwordprotectedroom",
@@ -1847,6 +1939,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             maxusers: Some(MaxUsers::Size(10)),
             maxhistoryfetch: Some(5),
             whois: Some(Whois::Anyone),
+            moderated: Some(true),
             ..Submission::default()
         }),
     );
@@ -1859,6 +1952,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             lang: "en",
             public: "1",
             persistent: "1",
+            moderated: "1",
             changesubject: "1",
             allowpm: "moderators",
             maxusers: "10",

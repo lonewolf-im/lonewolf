@@ -3,8 +3,8 @@
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
 use super::config::{
-    DEFAULTS, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings, field, form,
-    notice_from, request_form_of, result_from, submit_to,
+    DEFAULTS, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings,
+    field, form, notice_from, request_form_of, result_from, submit_to,
 };
 use super::{
     ALICE, BOB, BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, FIRSTWITCH, MUC, MUC_OWNER, OTHER_HOST,
@@ -37,7 +37,7 @@ fn destroy(client: &mut Client, id: &str) -> TestResult {
     client.expect_xml(&result_from(ROOM, ALICE, id))
 }
 
-fn features(client: &mut Client) -> TestResult<Vec<String>> {
+pub(super) fn features(client: &mut Client) -> TestResult<Vec<String>> {
     client.send(&format!(
         "<iq type='get' to='{ROOM}' id='features'><query xmlns='{DISCO_INFO}'/></iq>"
     ))?;
@@ -163,6 +163,45 @@ fn persistent_room_keeps_owner_settings_and_subject_across_a_restart() -> TestRe
 
     depart(&mut alice, FIRSTWITCH, &mut [&mut bob])?;
     alice.close()?;
+    bob.close()?;
+    Ok(())
+}
+
+#[test]
+fn persistent_moderated_room_admits_a_newcomer_as_visitor_after_a_restart() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    suite.create_account("bob", PASSWORD)?;
+    persistent_room(&mut alice, &[field(MODERATEDROOM, &["1"])])?;
+    alice.close()?;
+
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    let features = features(&mut bob)?;
+    assert!(
+        features.iter().any(|var| var == "muc_moderated"),
+        "{features:?}"
+    );
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("none", "visitor", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    bob.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='unheard'><body>{BODY}</body></message>"
+    ))?;
+    expect_refusal(
+        &mut bob,
+        &format!(
+            "<message xmlns='{CLIENT}' type='error' id='unheard' from='{ROOM}' to='{BOB}'>{}</message>",
+            stanza_error("auth", "forbidden")
+        ),
+    )?;
+
+    depart(&mut bob, THIRDWITCH, &mut [])?;
     bob.close()?;
     Ok(())
 }

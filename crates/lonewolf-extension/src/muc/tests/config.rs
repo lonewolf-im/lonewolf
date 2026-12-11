@@ -15,10 +15,11 @@ const CHANGESUBJECT: &str = "muc#roomconfig_changesubject";
 const PROTECTED: &str = "muc#roomconfig_passwordprotectedroom";
 const SECRET: &str = "muc#roomconfig_roomsecret";
 const WHOIS: &str = "muc#roomconfig_whois";
+pub(super) const MODERATED: &str = "muc#roomconfig_moderatedroom";
 const MUC: &str = "http://jabber.org/protocol/muc";
 const INFO: &str = "http://jabber.org/protocol/disco#info";
 
-fn field(var: &str, values: &[&str]) -> El {
+pub(super) fn field(var: &str, values: &[&str]) -> El {
     values
         .iter()
         .fold(el("field", DATA).attr("var", var), |field, value| {
@@ -30,7 +31,7 @@ fn form_type() -> El {
     field("FORM_TYPE", &[ROOMCONFIG]).attr("type", "hidden")
 }
 
-fn configure(h: &Harness, from: &str, fields: Vec<El>) -> Result<(), HandlerError> {
+pub(super) fn configure(h: &Harness, from: &str, fields: Vec<El>) -> Result<(), HandlerError> {
     let form = fields
         .into_iter()
         .fold(el("x", DATA).attr("type", "submit"), El::child);
@@ -75,6 +76,14 @@ fn room_features(h: &Harness) -> Vec<&'static str> {
     .collect()
 }
 
+fn has_feature(h: &Harness, feature: &str) -> bool {
+    h.send(iq(IqType::Get, ALICE, ROOM, el("query", INFO)))
+        .unwrap();
+    let delivered = h.delivered();
+    let xml = &delivered.last().expect("the room answers").xml;
+    xml.contains(&format!("var=\"{feature}\""))
+}
+
 fn sent(h: &Harness) -> Vec<(String, String)> {
     h.delivered()
         .into_iter()
@@ -111,18 +120,32 @@ fn create(h: &Harness) {
     h.delivered();
 }
 
+/// Opens a moderated room with `fields` as further settings, which bob then joins as a visitor.
+pub(super) fn moderated_room_with_bob(h: &Harness, mut fields: Vec<El>) {
+    create(h);
+    fields.push(field(MODERATED, &["1"]));
+    configure(h, ALICE, fields).unwrap();
+    h.send(join(BOB, THIRDWITCH)).unwrap();
+    let delivered = h.delivered();
+    assert!(
+        delivered.iter().any(|out| out.to == BOB
+            && out.xml.contains("role=\"visitor\"")
+            && out.xml.contains("<status code=\"110\"/>")),
+        "{delivered:?}"
+    );
+}
+
 fn assert_still_locked(h: &Harness) {
     let result = h.send(join(BOB, THIRDWITCH));
     assert_refused(h, result, BOB, ("cancel", "item-not-found"));
 }
 
 #[test]
-fn members_only_moderated_or_restricted_broadcast_is_not_acceptable() {
+fn members_only_or_restricted_broadcast_is_not_acceptable() {
     let h = Harness::new(None);
     create(&h);
     for refused in [
         field("muc#roomconfig_membersonly", &["1"]),
-        field("muc#roomconfig_moderatedroom", &["true"]),
         field(
             "muc#roomconfig_presencebroadcast",
             &["moderator", "participant"],
@@ -134,6 +157,43 @@ fn members_only_moderated_or_restricted_broadcast_is_not_acceptable() {
     }
     assert_eq!(form_value(&h, CHANGESUBJECT), "0");
     assert_still_locked(&h);
+}
+
+#[test]
+fn moderation_is_offered_announced_and_advertised() {
+    let h = Harness::new(None);
+    create(&h);
+    let fields = vec![
+        field(MODERATED, &["1"]),
+        field("muc#roomconfig_membersonly", &["true"]),
+    ];
+    let refused = configure(&h, ALICE, fields);
+    assert_refused(&h, refused, ALICE, ("modify", "not-acceptable"));
+    assert_eq!(form_value(&h, MODERATED), "0");
+    assert_still_locked(&h);
+
+    configure(&h, ALICE, vec![form_type(), field(MODERATED, &["1"])]).unwrap();
+    assert_eq!(
+        sent(&h),
+        pairs(&[(ALICE, result(ALICE)), (ALICE, notice(ALICE))])
+    );
+    assert_eq!(form_value(&h, MODERATED), "1");
+    assert!(has_feature(&h, "muc_moderated"));
+    assert!(!has_feature(&h, "muc_unmoderated"));
+
+    assert!(admitted(&h, BOB, THIRDWITCH));
+    configure(&h, ALICE, vec![field(MODERATED, &["0"])]).unwrap();
+    assert_eq!(
+        sent(&h),
+        pairs(&[
+            (ALICE, result(ALICE)),
+            (ALICE, notice(ALICE)),
+            (BOB, notice(BOB)),
+        ])
+    );
+    assert_eq!(form_value(&h, MODERATED), "0");
+    assert!(has_feature(&h, "muc_unmoderated"));
+    assert!(!has_feature(&h, "muc_moderated"));
 }
 
 #[test]

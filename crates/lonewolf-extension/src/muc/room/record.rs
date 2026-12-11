@@ -30,6 +30,7 @@ const WHOIS: u8 = 12;
 const SUBJECT: u8 = 13;
 const SUBJECT_NICK: u8 = 14;
 const SUBJECT_STAMP: u8 = 15;
+const MODERATED: u8 = 16;
 
 /// A tag byte and a big-endian length of two bytes.
 const HEADER_BYTES: usize = 3;
@@ -38,12 +39,12 @@ const NUMBER_BYTES: usize = 8;
 const STAMP_BYTES: usize = 12;
 
 /// The longest record, with every field at its bound.
-const MAX_RECORD_BYTES: usize = 15 * HEADER_BYTES
+const MAX_RECORD_BYTES: usize = 16 * HEADER_BYTES
     + MAX_JID_LEN
     + MAX_ROOM_NAME_BYTES
     + MAX_ROOM_DESCRIPTION_BYTES
     + MAX_LANG_BYTES
-    + 5 * FLAG_BYTES
+    + 6 * FLAG_BYTES
     + 2 * NUMBER_BYTES
     + MAX_ROOM_SECRET_BYTES
     + MAX_SUBJECT_BYTES
@@ -124,7 +125,7 @@ pub(in crate::muc) fn encode(
         + subject.map_or(0, |subject| subject.xml.len() + subject.nick.len());
     // Room for every field up front, so that growing never leaves an unwiped copy of the password behind.
     let mut out = Vec::with_capacity(
-        15 * HEADER_BYTES + texts + 5 * FLAG_BYTES + 2 * NUMBER_BYTES + STAMP_BYTES,
+        16 * HEADER_BYTES + texts + 6 * FLAG_BYTES + 2 * NUMBER_BYTES + STAMP_BYTES,
     );
     field(&mut out, OWNER, owner.as_bytes());
     field(&mut out, NAME, config.name.as_bytes());
@@ -146,6 +147,7 @@ pub(in crate::muc) fn encode(
     );
     field(&mut out, SECRET, config.secret.as_str().as_bytes());
     field(&mut out, WHOIS, &[whois_code(config.whois)]);
+    field(&mut out, MODERATED, &[u8::from(config.moderated)]);
     if let Some(subject) = subject {
         field(&mut out, SUBJECT, subject.xml.as_bytes());
         field(&mut out, SUBJECT_NICK, subject.nick.as_bytes());
@@ -210,7 +212,7 @@ struct Fields {
 
 impl Fields {
     fn set(&mut self, tag: u8, value: &[u8]) -> Result<(), RecordError> {
-        if (OWNER..=SUBJECT_STAMP).contains(&tag) {
+        if (OWNER..=MODERATED).contains(&tag) {
             let bit = 1 << tag;
             if self.seen & bit != 0 {
                 return Err(RecordError);
@@ -248,6 +250,7 @@ impl Fields {
             PASSWORD_PROTECTED => config.password_protected = flag(value)?,
             SECRET => config.secret = RoomSecret::new(utf8(value)?).ok_or(RecordError)?,
             WHOIS => config.whois = whois_of(byte(value)?).ok_or(RecordError)?,
+            MODERATED => config.moderated = flag(value)?,
             SUBJECT => self.subject = Some(text(value, MAX_SUBJECT_BYTES)?.into()),
             SUBJECT_NICK => self.subject_nick = Some(text(value, MAX_PART_LEN)?.into()),
             SUBJECT_STAMP => {

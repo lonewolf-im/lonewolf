@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
-use lonewolf_xmpp::jid::MAX_PART_LEN;
 use lonewolf_xmpp::stanza::rsm::{self, Page, Position, Reply};
 use lonewolf_xmpp::stanza::{
     BuildError, Element, IqType, Stanza, StanzaErrorCondition, StanzaRef, StanzaType, escaped_len,
@@ -49,10 +48,13 @@ pub(super) enum ServiceQuery<'a> {
     Items(Option<rsm::Request<'a>>),
 }
 
-/// Refuses a UID longer than any room ID or nickname, which this service cannot have issued.
-pub(super) fn check_paging(paging: &rsm::Request<'_>) -> Result<(), StanzaErrorCondition> {
+/// Refuses a UID longer than `max_uid`, which no entry of the list can match.
+pub(super) fn check_paging(
+    paging: &rsm::Request<'_>,
+    max_uid: usize,
+) -> Result<(), StanzaErrorCondition> {
     match paging.position {
-        Position::After(uid) | Position::Before(uid) if uid.len() > MAX_PART_LEN => {
+        Position::After(uid) | Position::Before(uid) if uid.len() > max_uid => {
             Err(StanzaErrorCondition::ItemNotFound)
         }
         _ => Ok(()),

@@ -55,7 +55,7 @@ fn forbidden(id: &str, to: &str) -> String {
     )
 }
 
-fn say(client: &mut Client, id: &str) -> TestResult {
+pub(super) fn say(client: &mut Client, id: &str) -> TestResult {
     client.send(&format!(
         "<message type='groupchat' to='{ROOM}' id='{id}'><body>{BODY}</body></message>"
     ))
@@ -145,17 +145,17 @@ fn moderation_is_advertised_and_announced() -> TestResult {
     alice.close()
 }
 
-fn set_roles(client: &mut Client, id: &str, items: &str) -> TestResult {
+pub(super) fn set_roles(client: &mut Client, id: &str, items: &str) -> TestResult {
     client.send(&format!(
         "<iq type='set' to='{ROOM}' id='{id}'><query xmlns='{ADMIN}'>{items}</query></iq>"
     ))
 }
 
-fn role(nick: &str, role: &str) -> String {
+pub(super) fn role(nick: &str, role: &str) -> String {
     format!("<item nick='{nick}' role='{role}'/>")
 }
 
-fn role_because(nick: &str, role: &str, reason: &str) -> String {
+pub(super) fn role_because(nick: &str, role: &str, reason: &str) -> String {
     format!("<item nick='{nick}' role='{role}'><reason>{reason}</reason></item>")
 }
 
@@ -184,7 +184,13 @@ fn by_firstwitch(role: &str, jid: Option<&str>, reason: Option<&str>) -> String 
     changed("none", role, jid, Some("firstwitch"), reason)
 }
 
-fn item_refusal(id: &str, to: &str, refused: &str, error_type: &str, condition: &str) -> String {
+pub(super) fn item_refusal(
+    id: &str,
+    to: &str,
+    refused: &str,
+    error_type: &str,
+    condition: &str,
+) -> String {
     format!(
         "<iq xmlns='{CLIENT}' type='error' id='{id}' from='{ROOM}' to='{to}'><query xmlns='{ADMIN}'>{refused}</query>{}</iq>",
         stanza_error(error_type, condition)
@@ -192,7 +198,7 @@ fn item_refusal(id: &str, to: &str, refused: &str, error_type: &str, condition: 
 }
 
 /// Compares an error that names the refused item, without the optional error text.
-fn expect_item_refusal(client: &mut Client, expected: &str) -> TestResult {
+pub(super) fn expect_item_refusal(client: &mut Client, expected: &str) -> TestResult {
     let mut stanza = client.receive()?;
     for child in &mut stanza.children {
         if child.name == "error" {
@@ -204,7 +210,7 @@ fn expect_item_refusal(client: &mut Client, expected: &str) -> TestResult {
     stanza.assert_xml(expected)
 }
 
-fn iq_refusal(id: &str, to: &str, error_type: &str, condition: &str) -> String {
+pub(super) fn iq_refusal(id: &str, to: &str, error_type: &str, condition: &str) -> String {
     format!(
         "<iq xmlns='{CLIENT}' type='error' id='{id}' from='{ROOM}' to='{to}'>{}</iq>",
         stanza_error(error_type, condition)
@@ -271,14 +277,14 @@ fn carol_enters_as_visitor(carol: &mut Client, alice: &mut Client, bob: &mut Cli
     ))
 }
 
-fn room_with_bob_and_carol(suite: &C2sSuite) -> TestResult<(Client, Client, Client)> {
+pub(super) fn room_with_bob_and_carol(suite: &C2sSuite) -> TestResult<(Client, Client, Client)> {
     let (mut alice, mut bob) = room_with_bob(suite)?;
     let mut carol = user(suite, "carol", "tablet")?;
     carol_joins(&mut carol, &mut alice, &mut bob)?;
     Ok((alice, bob, carol))
 }
 
-fn leave_all(mut alice: Client, mut bob: Client, mut carol: Client) -> TestResult {
+pub(super) fn leave_all(mut alice: Client, mut bob: Client, mut carol: Client) -> TestResult {
     depart(&mut carol, SECONDWITCH, &mut [&mut alice, &mut bob])?;
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
@@ -756,12 +762,15 @@ fn malformed_role_requests_are_refused() -> TestResult {
     }
     set_roles(
         &mut alice,
-        "member1",
-        &format!("<item affiliation='member' jid='{CAROL}'/>"),
+        "mixed",
+        &format!(
+            "{}<item affiliation='member' jid='{CAROL}'/>",
+            role("thirdwitch", "none")
+        ),
     )?;
     expect_refusal(
         &mut alice,
-        &iq_refusal("member1", ALICE, "cancel", "service-unavailable"),
+        &iq_refusal("mixed", ALICE, "modify", "bad-request"),
     )?;
 
     let unknown = role("oldhag", "none");
@@ -1007,10 +1016,10 @@ fn role_list_requests_with_a_bad_shape_are_refused() -> TestResult {
             "bad-request",
         ),
         (
-            "affiliation",
-            "<item affiliation='member'/>",
-            "cancel",
-            "service-unavailable",
+            "affiliation-none",
+            "<item affiliation='none'/>",
+            "modify",
+            "bad-request",
         ),
     ] {
         alice.send(&format!(

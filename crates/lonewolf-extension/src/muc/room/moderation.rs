@@ -5,19 +5,83 @@ use std::sync::Arc;
 use lonewolf_util::arena::ChunkAllocator;
 
 use super::{
-    Affiliation, Change, Ctx, Event, Lapse, Lapsed, ListPage, Member, Occupant, Outcome,
-    PageRequest, Phase, Regrade, Reply, Role, RoleItem, Room, Selection, Target,
-    VOICE_REQUEST_INTERVAL, VoiceRequest, bare_jid, select,
+    Affiliation, AffiliationEntry, AffiliationItem, Change, Ctx, Event, Lapse, Lapsed, ListPage,
+    Member, Occupant, Outcome, PageRequest, Phase, RefusedItem, Regrade, Removal, Reply, Role,
+    RoleItem, Room, Selection, Target, VOICE_REQUEST_INTERVAL, VoiceRequest, Whois, administers,
+    bare_jid, default_role, domain_of, select,
 };
-use crate::muc::admin::role_item_len;
+use crate::muc::admin::{affiliation_item_len, role_item_len};
 
 /// What the requester may do, taken from before its request.
 #[derive(Clone, Copy)]
 struct Standing {
     /// A visit of the requester's bare JID is a moderator in the room.
     moderates: bool,
-    /// The requester's bare JID owns the room.
-    administers: bool,
+    /// A visit of the requester's bare JID is in the room.
+    occupies: bool,
+    /// The requester's bare JID's affiliation.
+    affiliation: Option<Affiliation>,
+}
+
+impl Standing {
+    fn administers(self) -> bool {
+        administers(self.affiliation)
+    }
+
+    fn owns(self) -> bool {
+        self.affiliation == Some(Affiliation::Owner)
+    }
+}
+
+/// The refusal of one affiliation item checked against `current`, the affiliation that the item's address holds by
+/// its own entry as the earlier items leave it. A self-ban is refused before the rules that protect admins and owners.
+fn refusal(
+    standing: Standing,
+    requester: &str,
+    current: Option<Affiliation>,
+    item: &AffiliationItem,
+) -> Option<Reply> {
+    if !standing.administers() {
+        return Some(Reply::Forbidden);
+    }
+    let bans = item.affiliation == Some(Affiliation::Outcast);
+    if bans && *item.jid == *requester {
+        return Some(Reply::Conflict);
+    }
+    let touches =
+        |affiliation| current == Some(affiliation) || item.affiliation == Some(affiliation);
+    if touches(Affiliation::Owner) {
+        return Some(if standing.owns() || bans {
+            Reply::NotAllowed
+        } else {
+            Reply::Forbidden
+        });
+    }
+    if !standing.owns() && touches(Affiliation::Admin) {
+        return Some(if bans {
+            Reply::NotAllowed
+        } else {
+            Reply::Forbidden
+        });
+    }
+    None
+}
+
+/// The item that decides the affiliation of `bare` once `items` apply: its own last item while it keeps an entry of
+/// its own, else the last item for its domain.
+fn deciding<'a>(
+    items: &'a [AffiliationItem],
+    bare: &str,
+    has_own_entry: bool,
+) -> Option<&'a AffiliationItem> {
+    let own = items.iter().rev().find(|item| *item.jid == *bare);
+    if has_own_entry {
+        return own;
+    }
+    let domain = bare
+        .split_once('@')
+        .and_then(|(_, domain)| items.iter().rev().find(|item| *item.jid == *domain));
+    domain.or(own)
 }
 
 /// One accepted item: the visit `real` gets `role`, or leaves when `role` is None.
@@ -31,12 +95,19 @@ struct Step {
 impl Room {
     fn standing(&self, real: &str) -> Standing {
         let bare = bare_jid(real);
+        let (mut moderates, mut occupies) = (false, false);
+        for member in self
+            .members
+            .iter()
+            .filter(|member| bare_jid(&member.real) == bare)
+        {
+            occupies = true;
+            moderates |= member.role == Role::Moderator;
+        }
         Standing {
-            moderates: self
-                .members
-                .iter()
-                .any(|member| member.role == Role::Moderator && bare_jid(&member.real) == bare),
-            administers: self.is_owner(bare),
+            moderates,
+            occupies,
+            affiliation: self.affiliations.own(bare),
         }
     }
 
@@ -48,7 +119,7 @@ impl Room {
         items: Vec<RoleItem>,
     ) -> Outcome<A> {
         let standing = self.standing(real);
-        if self.phase == Phase::Locked && !standing.administers {
+        if self.phase == Phase::Locked && !standing.owns() {
             return ctx.answer(Reply::ItemNotFound);
         }
         let mut steps: Vec<Option<Step>> = Vec::with_capacity(items.len());
@@ -57,7 +128,7 @@ impl Room {
                 Ok(step) => steps.push(step),
                 Err(reply) => {
                     let mut outcome = ctx.answer(reply);
-                    outcome.output.refused = items.into_iter().nth(index);
+                    outcome.output.refused = items.into_iter().nth(index).map(RefusedItem::Role);
                     return outcome;
                 }
             }
@@ -105,6 +176,7 @@ impl Room {
         let event = Event::Moderated {
             kicked,
             regraded,
+            removal: Removal::Kicked,
             actor,
             targets: Arc::clone(&self.targets),
             whois: self.config.whois,
@@ -114,7 +186,8 @@ impl Room {
     }
 
     /// The change `item` makes, or the refusal. None, or a kept step when the sender could have given the role, when
-    /// the target already holds it.
+    /// the target already holds it. An admin's role, like an owner's, never drops below moderator, and only an owner
+    /// who is a moderator kicks an admin.
     /// Standing is checked before the nick, so that a sender without it cannot learn which nicks exist.
     #[expect(
         clippy::result_large_err,
@@ -127,7 +200,7 @@ impl Room {
         requester: &str,
         item: &RoleItem,
     ) -> Result<Option<Step>, Reply> {
-        if !standing.moderates && !standing.administers {
+        if !standing.moderates && !standing.administers() {
             return Err(Reply::Forbidden);
         }
         let target = self
@@ -152,11 +225,16 @@ impl Room {
         }
         match target.affiliation {
             Some(Affiliation::Owner) => return Err(Reply::NotAllowed),
-            None => {}
+            Some(Affiliation::Admin)
+                if item.role.is_some() || !(standing.owns() && standing.moderates) =>
+            {
+                return Err(Reply::NotAllowed);
+            }
+            Some(Affiliation::Admin | Affiliation::Member | Affiliation::Outcast) | None => {}
         }
         let allowed = match (current, item.role) {
-            (Role::Moderator, None) => standing.administers && standing.moderates,
-            (Role::Moderator, Some(_)) | (_, Some(Role::Moderator)) => standing.administers,
+            (Role::Moderator, None) => standing.administers() && standing.moderates,
+            (Role::Moderator, Some(_)) | (_, Some(Role::Moderator)) => standing.administers(),
             (Role::Participant | Role::Visitor, _) => standing.moderates,
         };
         if !allowed || (item.role.is_none() && *target.real == *requester) {
@@ -178,10 +256,10 @@ impl Room {
         page: &PageRequest,
     ) -> Outcome<A> {
         let standing = self.standing(real);
-        if self.phase == Phase::Locked && !standing.administers {
+        if self.phase == Phase::Locked && !standing.owns() {
             return ctx.answer(Reply::ItemNotFound);
         }
-        if !standing.moderates && !standing.administers {
+        if !standing.moderates && !standing.administers() {
             return ctx.answer(Reply::Forbidden);
         }
         let mut holders: Vec<&Member> = self
@@ -297,11 +375,199 @@ impl Room {
                 occupant,
                 reason: None,
             }],
+            removal: Removal::Kicked,
             actor: self.visits.get(real).map(|visit| Arc::clone(&visit.nick)),
             targets: Arc::clone(&self.targets),
             whois: self.config.whois,
         };
         ctx.told(Change::Moderated, event)
+    }
+
+    /// Applies every affiliation item or none. Each item is checked against the room as the earlier items leave it,
+    /// with the requester's standing from before the request, and the limits against the entries the whole set leaves.
+    /// One pass over the occupants then updates every visit whose affiliation changed and removes the banned.
+    pub(super) fn change_affiliations<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        items: Vec<AffiliationItem>,
+    ) -> Outcome<A> {
+        let requester = bare_jid(real);
+        let standing = self.standing(real);
+        if self.phase == Phase::Locked && !standing.owns() {
+            return ctx.answer(Reply::ItemNotFound);
+        }
+        for (index, item) in items.iter().enumerate() {
+            let current = items[..index]
+                .iter()
+                .rev()
+                .find(|earlier| earlier.jid == item.jid)
+                .map_or_else(
+                    || self.affiliations.own(&item.jid),
+                    |earlier| earlier.affiliation,
+                );
+            if let Some(reply) = refusal(standing, requester, current, item) {
+                let mut outcome = ctx.answer(reply);
+                outcome.output.refused = items.into_iter().nth(index).map(RefusedItem::Affiliation);
+                return outcome;
+            }
+        }
+        if !self.affiliations.admits(&items) {
+            return ctx.answer(Reply::ResourceConstraint);
+        }
+        let changed: Vec<&str> = items
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| {
+                !items[index + 1..].iter().any(|later| later.jid == item.jid)
+                    && self.affiliations.own(&item.jid) != item.affiliation
+            })
+            .map(|(_, item)| &*item.jid)
+            .collect();
+        for item in &items {
+            self.affiliations
+                .set(&item.jid, item.affiliation, item.reason.as_ref());
+        }
+        let affiliations = &self.affiliations;
+        self.remembered.forget_where(|bare| {
+            changed.iter().any(|jid| {
+                **jid == *bare || (affiliations.own(bare).is_none() && **jid == *domain_of(bare))
+            })
+        });
+        let actor = self.visits.get(real).map(|visit| Arc::clone(&visit.nick));
+        let (banned, regraded) = self.apply_affiliations(&items);
+        let removed = self.remove_visits(banned.iter().map(|(real, _)| &**real));
+        let mut kicked = Vec::with_capacity(removed.len());
+        let mut withdrawn = Vec::new();
+        // Both lists are in join order, so one forward walk pairs each removed visit with its reason.
+        let mut reasons = banned.into_iter();
+        for occupant in removed {
+            if let Some(lapsed) = self.end_requests(occupant.visit) {
+                withdrawn.extend(lapsed.entries);
+            }
+            let reason = reasons
+                .find(|(real, _)| *real == occupant.member.real)
+                .and_then(|(_, reason)| reason);
+            kicked.push(Regrade { occupant, reason });
+        }
+        if kicked.is_empty() && regraded.is_empty() {
+            return ctx.answer(Reply::Done);
+        }
+        let event = Event::Moderated {
+            kicked,
+            regraded,
+            removal: Removal::Banned,
+            actor,
+            targets: Arc::clone(&self.targets),
+            whois: self.config.whois,
+        };
+        ctx.changed(Change::Moderated, event, Reply::Done)
+            .lapsing(Lapsed::new(Lapse::Withdrawn, withdrawn))
+    }
+
+    /// Gives every visit whose affiliation `items` changed its new affiliation and role. Returns the visits that a ban
+    /// now covers, which keep their role until they are removed, and the regraded visits, each with the reason of the
+    /// item that decided its affiliation.
+    #[expect(
+        clippy::type_complexity,
+        reason = "The banned visits are only named here and by the one caller that removes them."
+    )]
+    fn apply_affiliations(
+        &mut self,
+        items: &[AffiliationItem],
+    ) -> (Vec<(Arc<str>, Option<Arc<str>>)>, Vec<Regrade>) {
+        let (moderated, whois) = (self.config.moderated, self.config.whois);
+        let mut banned = Vec::new();
+        let mut regraded = Vec::new();
+        let members = Arc::make_mut(&mut self.members);
+        let targets = Arc::make_mut(&mut self.targets);
+        for (member, target) in members.iter_mut().zip(targets.iter_mut()) {
+            let bare = bare_jid(&member.real);
+            let affiliation = self.affiliations.of(bare);
+            if affiliation == member.affiliation {
+                continue;
+            }
+            let reason = deciding(items, bare, self.affiliations.own(bare).is_some())
+                .and_then(|item| item.reason.clone());
+            let was_administering = administers(member.affiliation);
+            member.affiliation = affiliation;
+            if affiliation == Some(Affiliation::Outcast) {
+                banned.push((Arc::clone(&member.real), reason));
+                continue;
+            }
+            let stays_moderator = !was_administering && member.role == Role::Moderator;
+            if administers(affiliation) || stays_moderator {
+                member.role = Role::Moderator;
+            } else {
+                member.role = default_role(affiliation, moderated);
+            }
+            // Members and targets are kept in join order, and a pair that names two visits reveals nothing.
+            target.sees_jids = member.real == target.real && whois.reveals_to(member.role);
+            let Some(visit) = self.visits.get(&*member.real) else {
+                continue;
+            };
+            regraded.push(Regrade {
+                occupant: Occupant {
+                    member: member.clone(),
+                    visit: visit.number,
+                },
+                reason,
+            });
+        }
+        (banned, regraded)
+    }
+
+    /// Whether the requester may read the list of `affiliation`. The ban list is for admins and owners; in a
+    /// non-anonymous room the member list is also for occupants and members, and the admin and owner lists are also
+    /// for occupants, members and admins.
+    fn may_list(&self, standing: Standing, affiliation: Affiliation) -> bool {
+        let open = self.config.whois == Whois::Anyone;
+        let member = standing.affiliation == Some(Affiliation::Member);
+        match affiliation {
+            Affiliation::Outcast => standing.administers(),
+            Affiliation::Member => {
+                standing.administers() || (open && (standing.occupies || member))
+            }
+            Affiliation::Admin | Affiliation::Owner => {
+                standing.owns() || (open && (standing.occupies || member || standing.administers()))
+            }
+        }
+    }
+
+    /// Answers with the page that `page` asks of the addresses holding `affiliation`, in byte order of the address.
+    /// Access is checked first, so that a refused requester learns nothing about the list.
+    pub(super) fn affiliation_list<A: ChunkAllocator>(
+        &self,
+        ctx: Ctx<'_>,
+        real: &str,
+        affiliation: Affiliation,
+        page: &PageRequest,
+    ) -> Outcome<A> {
+        let standing = self.standing(real);
+        if self.phase == Phase::Locked && !standing.owns() {
+            return ctx.answer(Reply::ItemNotFound);
+        }
+        if !self.may_list(standing, affiliation) {
+            return ctx.answer(Reply::Forbidden);
+        }
+        let holders: Vec<_> = self.affiliations.holding(affiliation).collect();
+        let Selection { range, set } = select(
+            &holders,
+            |(jid, _)| jid,
+            |(jid, reason)| affiliation_item_len(affiliation, jid, reason.map(|reason| &**reason)),
+            page,
+        );
+        let items = holders[range]
+            .iter()
+            .map(|(jid, reason)| AffiliationEntry {
+                jid: Arc::clone(jid),
+                reason: reason.cloned(),
+            })
+            .collect();
+        ctx.answer(Reply::AffiliationList {
+            affiliation,
+            page: ListPage { items, set },
+        })
     }
 
     fn set_role(&mut self, real: &str, role: Role) -> Option<Occupant> {

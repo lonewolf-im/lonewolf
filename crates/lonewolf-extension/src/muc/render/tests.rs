@@ -13,9 +13,9 @@ use super::*;
 use crate::muc::Limits;
 use crate::muc::message::history_copy;
 use crate::muc::room::{
-    AllowPm, Command, CommandKind, Forward, HistoryCopy, HistoryRequest, InfoTarget, MaxUsers,
-    OwnerRequest, RoleItem, Room, RoomConfig, RoomSecret, Submission, VisitNumbers, Visitors,
-    VoiceRequest,
+    AffiliationItem, AllowPm, Command, CommandKind, Forward, HistoryCopy, HistoryRequest,
+    InfoTarget, MaxUsers, OwnerRequest, PagePosition, PageRequest, RoleItem, Room, RoomConfig,
+    RoomSecret, Submission, VisitNumbers, Visitors, VoiceRequest,
 };
 use crate::muc::tests::support::{
     El, RecordingSender, crowded, describe, el, stanza, stanza_scoped,
@@ -2902,4 +2902,172 @@ fn approved_voice_request_reaches_every_occupant_with_the_moderator_as_actor() {
         .map(|(to, xml)| (*to, xml.as_str()))
         .collect();
     assert_eq!(sent, expected);
+}
+
+fn affiliations(real: &str, items: &[(&str, Option<Affiliation>, Option<&str>)]) -> CommandKind<G> {
+    CommandKind::Affiliations {
+        real: real.into(),
+        items: items
+            .iter()
+            .map(|(jid, affiliation, reason)| AffiliationItem {
+                jid: (*jid).into(),
+                affiliation: *affiliation,
+                reason: reason.map(Into::into),
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn ban_tells_the_banned_with_301_then_the_requester_then_everyone_else() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    rig.join(CAROL, "carol");
+
+    let out = rig.run(
+        Some(request(ALICE, None, RequestKind::Iq)),
+        affiliations(
+            ALICE,
+            &[
+                ("bob@localhost", Some(Affiliation::Outcast), Some("Treason")),
+                ("carol@localhost", Some(Affiliation::Member), Some("Worthy")),
+            ],
+        ),
+    );
+    let banned = |to, jid| {
+        presence(
+            &occupant("bob"),
+            to,
+            " type=\"unavailable\"",
+            &moderated_item("outcast", "none", jid, "Treason"),
+            if to == BOB {
+                "<status code=\"110\"/><status code=\"301\"/>"
+            } else {
+                "<status code=\"301\"/>"
+            },
+        )
+    };
+    let member = |to, jid, extra| {
+        presence(
+            &occupant("carol"),
+            to,
+            "",
+            &moderated_item("member", "participant", jid, "Worthy"),
+            extra,
+        )
+    };
+    let sent: Vec<(&str, &str)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.xml.as_str()))
+        .collect();
+    let expected = [
+        (BOB, banned(BOB, None)),
+        (
+            ALICE,
+            format!(
+                "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"/>"
+            ),
+        ),
+        (ALICE, banned(ALICE, Some(BOB))),
+        (CAROL, banned(CAROL, None)),
+        (ALICE, member(ALICE, Some(CAROL), "")),
+        (CAROL, member(CAROL, None, "<status code=\"110\"/>")),
+    ];
+    let expected: Vec<(&str, &str)> = expected
+        .iter()
+        .map(|(to, xml)| (*to, xml.as_str()))
+        .collect();
+    assert_eq!(sent, expected);
+}
+
+#[test]
+fn refused_affiliation_item_is_echoed_without_its_reason() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let out = rig.run(
+        Some(request(ALICE, None, RequestKind::Iq)),
+        affiliations(
+            ALICE,
+            &[(
+                "alice@localhost",
+                Some(Affiliation::Outcast),
+                Some("Treason"),
+            )],
+        ),
+    );
+    assert_eq!(
+        to(&out, ALICE),
+        [format!(
+            "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"error\"><query xmlns=\"{ADMIN_NAMESPACE}\"><item affiliation=\"outcast\" jid=\"alice@localhost\"/></query><error type=\"cancel\"><conflict xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The request conflicts with the current state. Choose another value or refresh the state.</text></error></iq>"
+        )]
+    );
+}
+
+#[test]
+fn affiliation_list_shows_bare_addresses_and_kept_reasons_only() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.run(
+        Some(request(ALICE, None, RequestKind::Iq)),
+        affiliations(
+            ALICE,
+            &[
+                (
+                    "bob@localhost",
+                    Some(Affiliation::Outcast),
+                    Some("Treason & <worse>"),
+                ),
+                ("carol@localhost", Some(Affiliation::Outcast), None),
+                ("dave@localhost", Some(Affiliation::Member), Some("Worthy")),
+            ],
+        ),
+    );
+    let list = |affiliation, paged| CommandKind::AffiliationList {
+        real: ALICE.into(),
+        affiliation,
+        page: PageRequest {
+            paged,
+            max: if paged { 1 } else { 256 },
+            position: PagePosition::Start,
+            budget: 10_000,
+        },
+    };
+    let result = |content: &str| {
+        let query = if content.is_empty() {
+            format!("<query xmlns=\"{ADMIN_NAMESPACE}\"/>")
+        } else {
+            format!("<query xmlns=\"{ADMIN_NAMESPACE}\">{content}</query>")
+        };
+        format!(
+            "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\">{query}</iq>"
+        )
+    };
+    let bob = "<item affiliation=\"outcast\" jid=\"bob@localhost\"><reason>Treason &amp; &lt;worse&gt;</reason></item>";
+    let carol = "<item affiliation=\"outcast\" jid=\"carol@localhost\"/>";
+    for (affiliation, paged, content) in [
+        (Affiliation::Outcast, false, format!("{bob}{carol}")),
+        (
+            Affiliation::Outcast,
+            true,
+            format!(
+                "{bob}<set xmlns=\"http://jabber.org/protocol/rsm\"><first index=\"0\">bob@localhost</first><last>bob@localhost</last><count>2</count></set>"
+            ),
+        ),
+        (
+            Affiliation::Member,
+            false,
+            "<item affiliation=\"member\" jid=\"dave@localhost\"/>".to_owned(),
+        ),
+        (Affiliation::Admin, false, String::new()),
+    ] {
+        let out = rig.run(
+            Some(request(ALICE, None, RequestKind::Iq)),
+            list(affiliation, paged),
+        );
+        assert_eq!(to(&out, ALICE), [result(&content)], "{affiliation:?}");
+    }
 }

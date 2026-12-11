@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use lonewolf_xmpp::stanza::rsm::{NAMESPACE as RSM, Page, Reply};
+use lonewolf_xmpp::stanza::{IqType, RoutedStanza, StanzaErrorCondition, StanzaType};
+
+use super::moderation::scratch;
+use super::rooms::{
+    ALICE, BOB, FIRSTWITCH, ROOM, assert_refused, iq, join, room_with_bob, unlock_request,
+};
+use super::support::{El, G, Harness, el, stanza};
+use crate::muc::ADMIN_NAMESPACE;
+use crate::muc::admin::{
+    self, AdminRequest, MAX_ADMIN_ITEMS, MAX_ADMIN_LIST_REPLY_BYTES, MAX_ADMIN_REASON_BYTES,
+    MAX_BARE_JID_BYTES, admin_envelope_len, affiliation_item_len, page_request,
+};
+use crate::muc::room::{Affiliation, AffiliationItem, PagePosition, PageRequest};
+
+const TREASON: &str = "Treason";
+const BUDGET: usize = 9_000;
+
+fn item(affiliation: &str, jid: &str) -> El {
+    el("item", ADMIN_NAMESPACE)
+        .attr("affiliation", affiliation)
+        .attr("jid", jid)
+}
+
+fn because(item: El, reason: &str) -> El {
+    item.child(el("reason", ADMIN_NAMESPACE).text(reason))
+}
+
+fn query(items: Vec<El>) -> El {
+    items
+        .into_iter()
+        .fold(el("query", ADMIN_NAMESPACE), El::child)
+}
+
+fn listed(affiliation: &str) -> El {
+    el("item", ADMIN_NAMESPACE).attr("affiliation", affiliation)
+}
+
+fn paging(set: &[(&'static str, &str)]) -> El {
+    set.iter().fold(el("set", RSM), |paging, (name, text)| {
+        let child = el(name, RSM);
+        paging.child(if text.is_empty() {
+            child
+        } else {
+            child.text(text)
+        })
+    })
+}
+
+fn parse_set(items: Vec<El>) -> Result<Vec<AffiliationItem>, StanzaErrorCondition> {
+    let request = stanza(
+        StanzaType::Iq(IqType::Set),
+        ALICE,
+        ROOM,
+        Some("ban1"),
+        &[query(items)],
+    );
+    let view = request.resolve().unwrap();
+    let query = view.children().unwrap().next().unwrap().unwrap();
+    match admin::parse(IqType::Set, &query, scratch)? {
+        AdminRequest::Affiliations(items) => Ok(items),
+        other => panic!("an affiliation set read as {other:?}"),
+    }
+}
+
+fn parse_list(items: Vec<El>) -> Result<(Affiliation, PageRequest), StanzaErrorCondition> {
+    let request = stanza(
+        StanzaType::Iq(IqType::Get),
+        ALICE,
+        ROOM,
+        Some("ban2"),
+        &[query(items)],
+    );
+    let view = request.resolve().unwrap();
+    let query = view.children().unwrap().next().unwrap().unwrap();
+    match admin::parse(IqType::Get, &query, scratch)? {
+        AdminRequest::AffiliationList {
+            affiliation,
+            paging,
+        } => Ok((affiliation, page_request(paging, BUDGET))),
+        other => panic!("an affiliation list request read as {other:?}"),
+    }
+}
+
+fn read(jid: &str, affiliation: Option<Affiliation>, reason: Option<&str>) -> AffiliationItem {
+    AffiliationItem {
+        jid: jid.into(),
+        affiliation,
+        reason: reason.map(Into::into),
+    }
+}
+
+#[test]
+fn affiliation_sets_of_the_specification_are_read() {
+    let cambridge = "earlofcambridge@shakespeare.lit";
+    let (scroop, grey) = (
+        "lordscroop@shakespeare.lit",
+        "sirthomasgrey@shakespeare.lit",
+    );
+    let (hag, hecate) = ("hag66@shakespeare.lit", "hecate@shakespeare.lit");
+    let wicca = "wiccarocks@shakespeare.lit";
+    let outcast = Some(Affiliation::Outcast);
+    let cases = [
+        (
+            "Example 110",
+            vec![item("outcast", cambridge)],
+            vec![read(cambridge, outcast, None)],
+        ),
+        (
+            "Example 111",
+            vec![because(item("outcast", cambridge), TREASON)],
+            vec![read(cambridge, outcast, Some(TREASON))],
+        ),
+        (
+            "Example 118",
+            vec![
+                because(item("outcast", scroop), TREASON),
+                because(item("outcast", grey), TREASON),
+            ],
+            vec![
+                read(scroop, outcast, Some(TREASON)),
+                read(grey, outcast, Some(TREASON)),
+            ],
+        ),
+        (
+            "Example 120",
+            vec![item("member", hag).attr("nick", "thirdwitch")],
+            vec![read(hag, Some(Affiliation::Member), None)],
+        ),
+        (
+            "Example 124",
+            vec![item("none", hag)],
+            vec![read(hag, None, None)],
+        ),
+        (
+            "Example 131",
+            vec![item("none", hag), item("member", hecate)],
+            vec![
+                read(hag, None, None),
+                read(hecate, Some(Affiliation::Member), None),
+            ],
+        ),
+        (
+            "Example 183",
+            vec![item("owner", hecate)],
+            vec![read(hecate, Some(Affiliation::Owner), None)],
+        ),
+        (
+            "Example 186",
+            vec![item("admin", wicca)],
+            vec![read(wicca, Some(Affiliation::Admin), None)],
+        ),
+        (
+            "Example 191",
+            vec![item("none", wicca)],
+            vec![read(wicca, None, None)],
+        ),
+        (
+            "Example 198",
+            vec![item("none", hag), item("admin", hecate)],
+            vec![
+                read(hag, None, None),
+                read(hecate, Some(Affiliation::Admin), None),
+            ],
+        ),
+    ];
+    for (example, items, expected) in cases {
+        assert_eq!(parse_set(items), Ok(expected), "{example}");
+    }
+}
+
+#[test]
+fn affiliation_list_requests_of_the_specification_are_read() {
+    let unpaged = page_request(None, BUDGET);
+    for (example, affiliation, expected) in [
+        ("Example 116", "outcast", Affiliation::Outcast),
+        ("Example 129", "member", Affiliation::Member),
+        ("Example 181", "owner", Affiliation::Owner),
+        ("Example 196", "admin", Affiliation::Admin),
+    ] {
+        assert_eq!(
+            parse_list(vec![listed(affiliation)]),
+            Ok((expected, unpaged.clone())),
+            "{example}"
+        );
+    }
+}
+
+#[test]
+fn an_address_is_normalized_to_its_bare_jid_or_its_domain() {
+    assert_eq!(
+        parse_set(vec![item("member", "Hag66@Shakespeare.LIT/pda")]),
+        Ok(vec![read(
+            "hag66@shakespeare.lit",
+            Some(Affiliation::Member),
+            None
+        )])
+    );
+    assert_eq!(
+        parse_set(vec![
+            because(item("outcast", "Shakespeare.LIT/globe"), TREASON),
+            item("none", "shakespeare.lit"),
+        ]),
+        Ok(vec![
+            read("shakespeare.lit", Some(Affiliation::Outcast), Some(TREASON)),
+            read("shakespeare.lit", None, None),
+        ])
+    );
+}
+
+#[test]
+fn affiliation_sets_at_their_bounds_are_read_and_empty_reasons_dropped() {
+    let items = (0..MAX_ADMIN_ITEMS)
+        .map(|index| item("member", &format!("witch{index}@shakespeare.lit")))
+        .collect();
+    assert_eq!(
+        parse_set(items).map(|items| items.len()),
+        Ok(MAX_ADMIN_ITEMS)
+    );
+    let hag = "hag66@shakespeare.lit";
+    let longest = "r".repeat(MAX_ADMIN_REASON_BYTES);
+    assert_eq!(
+        parse_set(vec![because(item("outcast", hag), &longest)]),
+        Ok(vec![read(hag, Some(Affiliation::Outcast), Some(&longest))])
+    );
+    assert_eq!(
+        parse_set(vec![because(item("outcast", hag), "")]),
+        Ok(vec![read(hag, Some(Affiliation::Outcast), None)])
+    );
+}
+
+#[test]
+fn a_uid_as_long_as_the_longest_bare_jid_is_read() {
+    let longest = "u".repeat(MAX_BARE_JID_BYTES);
+    let (_, page) = parse_list(vec![listed("outcast"), paging(&[("after", &longest)])]).unwrap();
+    assert_eq!(page.position, PagePosition::After(longest.into()));
+}
+
+#[test]
+fn malformed_affiliation_requests_are_refused_before_the_room_sees_them() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    let hag = "hag66@shakespeare.lit";
+    let too_many = (0..=MAX_ADMIN_ITEMS)
+        .map(|index| item("member", &format!("witch{index}@shakespeare.lit")))
+        .collect();
+    let too_long = "r".repeat(MAX_ADMIN_REASON_BYTES + 1);
+    let long_uid = "u".repeat(MAX_BARE_JID_BYTES + 1);
+    let cases = [
+        (
+            "a malformed address",
+            IqType::Set,
+            query(vec![item("member", "hag66@")]),
+            ("modify", "jid-malformed"),
+        ),
+        (
+            "a domain made a member",
+            IqType::Set,
+            query(vec![item("member", "shakespeare.lit")]),
+            ("modify", "not-acceptable"),
+        ),
+        (
+            "a domain made an admin",
+            IqType::Set,
+            query(vec![item("admin", "shakespeare.lit")]),
+            ("modify", "not-acceptable"),
+        ),
+        (
+            "an affiliation item then a role item",
+            IqType::Set,
+            query(vec![
+                item("member", hag),
+                el("item", ADMIN_NAMESPACE)
+                    .attr("nick", "thirdwitch")
+                    .attr("role", "none"),
+            ]),
+            ("modify", "bad-request"),
+        ),
+        (
+            "no address",
+            IqType::Set,
+            query(vec![listed("member")]),
+            ("modify", "bad-request"),
+        ),
+        (
+            "an unknown affiliation",
+            IqType::Set,
+            query(vec![item("king", hag)]),
+            ("modify", "bad-request"),
+        ),
+        (
+            "too many items",
+            IqType::Set,
+            query(too_many),
+            ("modify", "not-acceptable"),
+        ),
+        (
+            "too long a reason",
+            IqType::Set,
+            query(vec![because(item("outcast", hag), &too_long)]),
+            ("modify", "not-acceptable"),
+        ),
+        (
+            "a list of no affiliation",
+            IqType::Get,
+            query(vec![listed("none")]),
+            ("modify", "bad-request"),
+        ),
+        (
+            "a list item with an address",
+            IqType::Get,
+            query(vec![listed("member"), listed("outcast")]),
+            ("modify", "bad-request"),
+        ),
+        (
+            "a UID longer than any bare JID",
+            IqType::Get,
+            query(vec![listed("outcast"), paging(&[("before", &long_uid)])]),
+            ("cancel", "item-not-found"),
+        ),
+    ];
+    for (shape, kind, payload, expected) in cases {
+        let result = h.send(iq(kind, ALICE, ROOM, payload));
+        assert!(result.is_err(), "{shape}: refused by the handler");
+        assert_refused(&h, result, ALICE, expected);
+        let delivered = h.delivered();
+        assert!(delivered.is_empty(), "{shape}: {delivered:?}");
+    }
+}
+
+fn set_affiliations(h: &Harness, from: &str, items: Vec<El>) {
+    h.send(iq(IqType::Set, from, ROOM, query(items))).unwrap();
+    let delivered = h.delivered();
+    assert!(
+        delivered
+            .iter()
+            .any(|out| out.to == from && out.xml.contains("type=\"result\"")),
+        "{delivered:?}"
+    );
+}
+
+#[derive(Debug)]
+struct AffiliationList {
+    xml: String,
+    items: usize,
+    set: Option<String>,
+}
+
+impl AffiliationList {
+    fn last(&self) -> &str {
+        let start = self.xml.find("<last>").expect(&self.xml) + "<last>".len();
+        &self.xml[start..start + self.xml[start..].find("</last>").unwrap()]
+    }
+}
+
+fn list_request(
+    from: &str,
+    id: &str,
+    affiliation: &str,
+    set: Option<&[(&'static str, &str)]>,
+) -> RoutedStanza<G> {
+    let mut items = vec![listed(affiliation)];
+    items.extend(set.map(paging));
+    stanza(
+        StanzaType::Iq(IqType::Get),
+        from,
+        ROOM,
+        Some(id),
+        &[query(items)],
+    )
+}
+
+fn affiliation_list(
+    h: &Harness,
+    from: &str,
+    id: &str,
+    affiliation: &str,
+    set: Option<&[(&'static str, &str)]>,
+) -> AffiliationList {
+    h.send(list_request(from, id, affiliation, set)).unwrap();
+    let delivered = h.delivered();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(delivered[0].to, from);
+    let xml = delivered[0].xml.clone();
+    let set = xml.find("<set ").map(|start| {
+        let end = start + xml[start..].find("</set>").expect(&xml) + "</set>".len();
+        assert!(xml[end..].starts_with("</query></iq>"), "{xml}");
+        xml[start..end].to_owned()
+    });
+    AffiliationList {
+        items: xml.matches("<item ").count(),
+        xml,
+        set,
+    }
+}
+
+fn written_set(first: &str, index: usize, last: &str, count: usize) -> usize {
+    Reply {
+        page: Some(Page {
+            first,
+            index: Some(index),
+            last,
+        }),
+        count: Some(count),
+    }
+    .written_len()
+}
+
+#[test]
+fn affiliation_item_lengths_follow_the_serializer_with_escaped_characters() {
+    let owner = "alice@localhost/d\"e&s<k'>";
+    let h = Harness::new(None);
+    h.send(join(owner, FIRSTWITCH)).unwrap();
+    h.send(unlock_request(owner)).unwrap();
+    h.delivered();
+    let quoted = "A \"worthy\" <fellow> & 'friend'";
+    let escaped = "\"&<>'".repeat(MAX_ADMIN_REASON_BYTES / 5);
+    let bans = [
+        ("bob@localhost", Some(quoted)),
+        ("carol@localhost", None),
+        ("shakespeare.lit", Some(escaped.as_str())),
+    ];
+    let items = bans
+        .iter()
+        .map(|(jid, reason)| match reason {
+            Some(reason) => because(item("outcast", jid), reason),
+            None => item("outcast", jid),
+        })
+        .collect();
+    set_affiliations(&h, owner, items);
+    let id = "l\"i&s<t'1>\t";
+    let envelope = admin_envelope_len(Some(id), ROOM, owner);
+    let len = |(jid, reason): &(&str, Option<&str>)| {
+        affiliation_item_len(Affiliation::Outcast, jid, *reason)
+    };
+
+    let whole = affiliation_list(&h, owner, id, "outcast", None);
+    assert_eq!((whole.items, whole.set.as_deref()), (3, None), "{whole:?}");
+    assert_eq!(
+        whole.xml.len(),
+        envelope + bans.iter().map(len).sum::<usize>(),
+        "{}",
+        whole.xml
+    );
+
+    let page = affiliation_list(
+        &h,
+        owner,
+        id,
+        "outcast",
+        Some(&[("max", "2"), ("after", "b")]),
+    );
+    assert_eq!(page.items, 2, "{page:?}");
+    assert_eq!(
+        page.xml.len(),
+        envelope + len(&bans[0]) + len(&bans[1]) + written_set(bans[0].0, 0, bans[1].0, 3),
+        "{}",
+        page.xml
+    );
+
+    set_affiliations(&h, owner, vec![item("member", "dave@localhost")]);
+    let members = affiliation_list(&h, owner, id, "member", None);
+    assert_eq!(
+        members.xml.len(),
+        envelope + affiliation_item_len(Affiliation::Member, "dave@localhost", None),
+        "{}",
+        members.xml
+    );
+}
+
+fn long_domain() -> String {
+    let label = |letter: &str, len: usize| letter.repeat(len);
+    [
+        label("d", 63),
+        label("e", 63),
+        label("f", 63),
+        label("g", 61),
+    ]
+    .join(".")
+}
+
+#[test]
+fn ban_list_pages_stay_within_the_bound_with_the_longest_addresses_and_reasons() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    let domain = long_domain();
+    assert_eq!(domain.len(), 253);
+    let reason = "&".repeat(MAX_ADMIN_REASON_BYTES);
+    let bans: Vec<String> = (0..24)
+        .map(|index| format!("{index:02}{}@{domain}", "l".repeat(1_021)))
+        .collect();
+    for ban in &bans {
+        set_affiliations(&h, ALICE, vec![because(item("outcast", ban), &reason)]);
+    }
+    let len = |jid: &str| affiliation_item_len(Affiliation::Outcast, jid, Some(&reason));
+    let envelope = admin_envelope_len(Some("page"), ROOM, ALICE);
+    let mut seen = 0;
+    let mut after: Option<String> = None;
+    while seen < bans.len() {
+        let set: Option<Vec<(&'static str, &str)>> =
+            after.as_deref().map(|after| vec![("after", after)]);
+        let list = affiliation_list(&h, ALICE, "page", "outcast", set.as_deref());
+        assert!(list.items >= 2, "{list:?}");
+        assert!(
+            list.xml.len() <= MAX_ADMIN_LIST_REPLY_BYTES,
+            "{}",
+            list.xml.len()
+        );
+        let page = &bans[seen..seen + list.items];
+        let (first, last) = (&page[0], &page[page.len() - 1]);
+        assert_eq!(list.last(), last);
+        let used = envelope + page.iter().map(|jid| len(jid)).sum::<usize>();
+        assert_eq!(
+            list.xml.len(),
+            used + written_set(first, seen, last, bans.len()),
+            "{}",
+            list.xml
+        );
+        if let Some(next) = bans.get(seen + list.items) {
+            assert!(
+                used + len(next) + written_set(first, seen, next, bans.len())
+                    > MAX_ADMIN_LIST_REPLY_BYTES,
+                "the page could hold one more item"
+            );
+        }
+        seen += list.items;
+        after = Some(last.clone());
+    }
+    let bob = affiliation_list(&h, BOB, "page", "outcast", Some(&[("max", "0")]));
+    assert!(bob.xml.contains("<forbidden "), "{}", bob.xml);
+    assert!(!bob.xml.contains("<count>"), "{}", bob.xml);
+}

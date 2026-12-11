@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use lonewolf_util::arena::{ArenaRead, HandleError};
-use lonewolf_xmpp::jid::normalize_resourcepart;
+use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
+use lonewolf_xmpp::jid::{Jid, JidError, MAX_PART_LEN, normalize_resourcepart};
 use lonewolf_xmpp::stanza::rsm::{self, Position};
 use lonewolf_xmpp::stanza::{ElementRef, IqType, NodeRef, StanzaErrorCondition, escaped_len};
 
@@ -11,18 +11,27 @@ use super::ADMIN_NAMESPACE;
 use super::disco::check_paging;
 use super::owner::reason;
 use super::render::{affiliation_text, role_text};
-use super::room::{Member, PagePosition, PageRequest, Role, RoleItem};
+use super::room::{
+    Affiliation, AffiliationItem, Member, PagePosition, PageRequest, Role, RoleItem,
+};
+use crate::delivery::DeliveryError;
 
 pub(super) const MAX_ADMIN_ITEMS: usize = 64;
 pub(super) const MAX_ADMIN_REASON_BYTES: usize = 256;
 /// The same bound as the public room list: the stanza size every peer must accept.
 pub(super) const MAX_ADMIN_LIST_REPLY_BYTES: usize = 10_000;
 pub(super) const MAX_ADMIN_ITEMS_PER_PAGE: usize = 256;
+/// The longest bare JID: a localpart, `@` and a domainpart.
+pub(super) const MAX_BARE_JID_BYTES: usize = 2 * MAX_PART_LEN + 1;
 /// `<iq xmlns='jabber:client' type='result' id='' from='' to=''>`, the `muc#admin` query start tag and
 /// `</query></iq>`. `jabber:server` has the same length.
 const ENVELOPE_SYNTAX_BYTES: usize = 125;
 /// `<item affiliation='' jid='' nick='' role=''/>`.
 const ITEM_SYNTAX_BYTES: usize = 45;
+/// `<item affiliation='' jid=''/>`.
+const AFFILIATION_ITEM_SYNTAX_BYTES: usize = 29;
+/// What a `<reason/>` child adds to an affiliation item: `<reason></reason>`, and `></item>` in place of `/>`.
+const REASON_SYNTAX_BYTES: usize = 23;
 
 #[derive(Debug, Eq, PartialEq)]
 pub(super) enum AdminRequest<'a> {
@@ -33,23 +42,38 @@ pub(super) enum AdminRequest<'a> {
         role: Role,
         paging: Option<rsm::Request<'a>>,
     },
+    /// A set of affiliation items, at least one.
+    Affiliations(Vec<AffiliationItem>),
+    /// `paging` is None when the request has no `<set/>`.
+    AffiliationList {
+        affiliation: Affiliation,
+        paging: Option<rsm::Request<'a>>,
+    },
+}
+
+/// What one item names.
+enum Named<'a> {
+    Role(&'a str),
+    Affiliation(&'a str),
 }
 
 fn internal(_: HandleError) -> StanzaErrorCondition {
     StanzaErrorCondition::InternalServerError
 }
 
-/// Reads a `muc#admin` set of role items or a role list request.
-pub(super) fn parse<'a, R: ArenaRead>(
+/// Reads a `muc#admin` set of role or affiliation items, or a role or affiliation list request. `scratch` gives the
+/// arena that normalizes the addresses of affiliation items.
+pub(super) fn parse<'a, A: ChunkAllocator, R: ArenaRead>(
     kind: IqType,
     query: &ElementRef<'a, R>,
+    scratch: impl FnOnce() -> Result<Arena<A>, DeliveryError>,
 ) -> Result<AdminRequest<'a>, StanzaErrorCondition> {
     if query.name() != "query" || query.namespace() != ADMIN_NAMESPACE {
         return Err(StanzaErrorCondition::ServiceUnavailable);
     }
     match kind {
-        IqType::Set => role_items(query).map(AdminRequest::Roles),
-        IqType::Get => role_list(query),
+        IqType::Set => admin_set(query, scratch),
+        IqType::Get => admin_list(query),
         IqType::Result | IqType::Error => Err(StanzaErrorCondition::ServiceUnavailable),
     }
 }
@@ -74,24 +98,59 @@ fn admin_items<'a, R: ArenaRead>(
         }))
 }
 
-fn role_items<R: ArenaRead>(
-    query: &ElementRef<'_, R>,
-) -> Result<Vec<RoleItem>, StanzaErrorCondition> {
-    let mut items = Vec::new();
-    for item in admin_items(query)? {
-        if items.len() == MAX_ADMIN_ITEMS {
-            return Err(StanzaErrorCondition::NotAcceptable);
-        }
-        items.push(role_item(&item?)?);
+/// An item names a role or an affiliation, never both.
+fn named<'a, R: ArenaRead>(item: &ElementRef<'a, R>) -> Result<Named<'a>, StanzaErrorCondition> {
+    match (
+        item.attribute("role", "").map_err(internal)?,
+        item.attribute("affiliation", "").map_err(internal)?,
+    ) {
+        (Some(role), None) => Ok(Named::Role(role)),
+        (None, Some(affiliation)) => Ok(Named::Affiliation(affiliation)),
+        _ => Err(StanzaErrorCondition::BadRequest),
     }
-    if items.is_empty() {
-        return Err(StanzaErrorCondition::BadRequest);
-    }
-    Ok(items)
 }
 
-/// Checks the query's shape before its `<set/>`, then refuses a UID that no nickname can match.
-fn role_list<'a, R: ArenaRead>(
+/// Reads a set whose items all name roles or all name affiliations.
+fn admin_set<'a, A: ChunkAllocator, R: ArenaRead>(
+    query: &ElementRef<'a, R>,
+    scratch: impl FnOnce() -> Result<Arena<A>, DeliveryError>,
+) -> Result<AdminRequest<'a>, StanzaErrorCondition> {
+    let mut roles = Vec::new();
+    let mut affiliations = Vec::new();
+    let mut scratch = Some(scratch);
+    let mut arena = None;
+    for item in admin_items(query)? {
+        if roles.len() + affiliations.len() == MAX_ADMIN_ITEMS {
+            return Err(StanzaErrorCondition::NotAcceptable);
+        }
+        let item = item?;
+        match named(&item)? {
+            Named::Role(role) if affiliations.is_empty() => roles.push(role_item(&item, role)?),
+            Named::Affiliation(affiliation) if roles.is_empty() => {
+                if let Some(scratch) = scratch.take() {
+                    arena = Some(scratch().map_err(|_| StanzaErrorCondition::InternalServerError)?);
+                }
+                let arena = arena
+                    .as_mut()
+                    .ok_or(StanzaErrorCondition::InternalServerError)?;
+                affiliations.push(affiliation_item(&item, affiliation, arena)?);
+            }
+            Named::Role(_) | Named::Affiliation(_) => {
+                return Err(StanzaErrorCondition::BadRequest);
+            }
+        }
+    }
+    if !roles.is_empty() {
+        Ok(AdminRequest::Roles(roles))
+    } else if !affiliations.is_empty() {
+        Ok(AdminRequest::Affiliations(affiliations))
+    } else {
+        Err(StanzaErrorCondition::BadRequest)
+    }
+}
+
+/// Checks the query's shape before its `<set/>`, then refuses a UID that no entry of the list can match.
+fn admin_list<'a, R: ArenaRead>(
     query: &ElementRef<'a, R>,
 ) -> Result<AdminRequest<'a>, StanzaErrorCondition> {
     let mut items = admin_items(query)?;
@@ -99,27 +158,29 @@ fn role_list<'a, R: ArenaRead>(
     if items.next().is_some() {
         return Err(StanzaErrorCondition::BadRequest);
     }
-    let role = named_role(&item)?.ok_or(StanzaErrorCondition::BadRequest)?;
+    let named = named(&item)?;
     let paging = rsm::Request::parse(query)?;
+    let max_uid = match named {
+        Named::Role(_) => MAX_PART_LEN,
+        Named::Affiliation(_) => MAX_BARE_JID_BYTES,
+    };
     if let Some(paging) = &paging {
-        check_paging(paging)?;
+        check_paging(paging, max_uid)?;
     }
-    Ok(AdminRequest::RoleList { role, paging })
+    match named {
+        Named::Role(role) => Ok(AdminRequest::RoleList {
+            role: role_of(role)?.ok_or(StanzaErrorCondition::BadRequest)?,
+            paging,
+        }),
+        Named::Affiliation(affiliation) => Ok(AdminRequest::AffiliationList {
+            affiliation: affiliation_of(affiliation)?.ok_or(StanzaErrorCondition::BadRequest)?,
+            paging,
+        }),
+    }
 }
 
-/// The role an item names, None for `none`. An item that names only an affiliation is `service-unavailable`, because
-/// affiliations cannot be read or changed yet.
-fn named_role<R: ArenaRead>(
-    item: &ElementRef<'_, R>,
-) -> Result<Option<Role>, StanzaErrorCondition> {
-    let role = match (
-        item.attribute("role", "").map_err(internal)?,
-        item.attribute("affiliation", "").map_err(internal)?,
-    ) {
-        (Some(role), None) => role,
-        (None, Some(_)) => return Err(StanzaErrorCondition::ServiceUnavailable),
-        _ => return Err(StanzaErrorCondition::BadRequest),
-    };
+/// The role a value names, None for `none`.
+fn role_of(role: &str) -> Result<Option<Role>, StanzaErrorCondition> {
     match role {
         "none" => Ok(None),
         "visitor" => Ok(Some(Role::Visitor)),
@@ -129,8 +190,23 @@ fn named_role<R: ArenaRead>(
     }
 }
 
-fn role_item<R: ArenaRead>(item: &ElementRef<'_, R>) -> Result<RoleItem, StanzaErrorCondition> {
-    let role = named_role(item)?;
+/// The affiliation a value names, None for `none`.
+fn affiliation_of(affiliation: &str) -> Result<Option<Affiliation>, StanzaErrorCondition> {
+    match affiliation {
+        "none" => Ok(None),
+        "outcast" => Ok(Some(Affiliation::Outcast)),
+        "member" => Ok(Some(Affiliation::Member)),
+        "admin" => Ok(Some(Affiliation::Admin)),
+        "owner" => Ok(Some(Affiliation::Owner)),
+        _ => Err(StanzaErrorCondition::BadRequest),
+    }
+}
+
+fn role_item<R: ArenaRead>(
+    item: &ElementRef<'_, R>,
+    role: &str,
+) -> Result<RoleItem, StanzaErrorCondition> {
+    let role = role_of(role)?;
     let nick = item
         .attribute("nick", "")
         .map_err(internal)?
@@ -139,6 +215,35 @@ fn role_item<R: ArenaRead>(item: &ElementRef<'_, R>) -> Result<RoleItem, StanzaE
     Ok(RoleItem {
         nick: Arc::from(&*nick),
         role,
+        reason: reason(item, ADMIN_NAMESPACE, MAX_ADMIN_REASON_BYTES)?.map(Arc::from),
+    })
+}
+
+/// Reads an item that gives its `jid` an affiliation, reduced to the bare JID. Only a ban, or its removal, may name a
+/// bare domain. A `nick` is ignored.
+fn affiliation_item<A: ChunkAllocator, R: ArenaRead>(
+    item: &ElementRef<'_, R>,
+    affiliation: &str,
+    arena: &mut Arena<A>,
+) -> Result<AffiliationItem, StanzaErrorCondition> {
+    let affiliation = affiliation_of(affiliation)?;
+    let jid = item
+        .attribute("jid", "")
+        .map_err(internal)?
+        .ok_or(StanzaErrorCondition::BadRequest)?;
+    let jid = Jid::parse_in(jid, arena).map_err(|error| match error {
+        JidError::AllocationFailed(_) | JidError::AccessFailed(_) => {
+            StanzaErrorCondition::InternalServerError
+        }
+        _ => StanzaErrorCondition::JidMalformed,
+    })?;
+    let jid = jid.resolve(arena).map_err(internal)?.bare();
+    if jid.localpart().is_none() && !matches!(affiliation, None | Some(Affiliation::Outcast)) {
+        return Err(StanzaErrorCondition::NotAcceptable);
+    }
+    Ok(AffiliationItem {
+        jid: Arc::from(jid.as_str()),
+        affiliation,
         reason: reason(item, ADMIN_NAMESPACE, MAX_ADMIN_REASON_BYTES)?.map(Arc::from),
     })
 }
@@ -188,4 +293,16 @@ pub(super) fn role_item_len(member: &Member) -> usize {
         + escaped_len(&member.real, true)
         + escaped_len(&member.nick, true)
         + role_text(member.role).len()
+}
+
+/// The bytes one affiliation `<item/>` adds to the reply, its `<reason/>` included.
+pub(super) fn affiliation_item_len(
+    affiliation: Affiliation,
+    jid: &str,
+    reason: Option<&str>,
+) -> usize {
+    AFFILIATION_ITEM_SYNTAX_BYTES
+        + affiliation_text(Some(affiliation)).len()
+        + escaped_len(jid, true)
+        + reason.map_or(0, |reason| REASON_SYNTAX_BYTES + escaped_len(reason, false))
 }

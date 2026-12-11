@@ -9,6 +9,7 @@ mod history;
 mod listing;
 mod moderation;
 pub(super) mod operator;
+mod paging;
 mod pending;
 mod record;
 mod registry;
@@ -27,6 +28,7 @@ pub(super) use forgotten::Forgotten;
 use history::History;
 pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest, MAX_HISTORY_BYTES};
 pub(super) use listing::{ListedRooms, Listing};
+pub(super) use paging::{ListPage, PagePosition, PageRequest, Selection, select};
 use pending::PENDING_IQ_TIMEOUT;
 pub(super) use pending::{FORWARD_ID_CHARS, ForwardId, Lapse, Lapsed, PendingIq, PendingIqs};
 pub(super) use record::RoomRecord;
@@ -298,6 +300,12 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         real: Arc<str>,
         items: Vec<RoleItem>,
     },
+    /// A `muc#admin` request for the occupants that hold `role`.
+    RoleList {
+        real: Arc<str>,
+        role: Role,
+        page: PageRequest,
+    },
     /// Carries nothing; the actor handles its condemnations before every command.
     Wake,
 }
@@ -409,6 +417,7 @@ impl<A: ChunkAllocator> Command<A> {
                         })
                         .sum::<usize>()
             }
+            CommandKind::RoleList { real, page, .. } => real.len() + page.uid_len(),
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. } => real.len(),
@@ -436,7 +445,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Info { real, .. }
             | Self::Forward { real, .. }
             | Self::Undeliverable { real, .. }
-            | Self::Roles { real, .. } => real,
+            | Self::Roles { real, .. }
+            | Self::RoleList { real, .. } => real,
             Self::Wake => "",
         }
     }
@@ -452,7 +462,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Private { .. }
             | Self::Info { .. }
             | Self::Forward { .. }
-            | Self::Roles { .. } => Some(Reply::ItemNotFound),
+            | Self::Roles { .. }
+            | Self::RoleList { .. } => Some(Reply::ItemNotFound),
             Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } | Self::Wake => {
                 None
             }
@@ -494,6 +505,8 @@ pub(super) enum Reply {
     RoomInfo(RoomInfo),
     /// An empty `disco#items` result for the room.
     RoomItems,
+    /// A `muc#admin` result with one page of a role list.
+    RoleList(ListPage<Member>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -925,6 +938,9 @@ impl Room {
                 }
                 CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
                 CommandKind::Roles { real, items } => self.moderate(ctx, &real, items),
+                CommandKind::RoleList { real, role, page } => {
+                    self.role_list(ctx, &real, role, &page)
+                }
                 CommandKind::Wake => ctx.quiet(),
             }
         };

@@ -39,6 +39,7 @@ use crate::{
     Slots,
 };
 use address::{Address, classify};
+use admin::{AdminRequest, MAX_ADMIN_LIST_REPLY_BYTES, admin_envelope_len, page_request};
 use disco::ServiceQuery;
 use message::{CopyRefusal, groupchat_copy};
 use operator::{operator_destroy, operator_rooms, storage_error};
@@ -623,9 +624,24 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 local_owner: outbound.is_local_host(domain_of(&real)),
             }
         } else if namespace == ADMIN_NAMESPACE {
-            CommandKind::Roles {
-                real: Arc::clone(&real),
-                items: admin::parse(kind, &child)?,
+            match admin::parse(kind, &child)? {
+                AdminRequest::Roles(items) => CommandKind::Roles {
+                    real: Arc::clone(&real),
+                    items,
+                },
+                AdminRequest::RoleList { role, paging } => {
+                    let to = view
+                        .to()
+                        .map_err(internal)?
+                        .ok_or(StanzaErrorCondition::InternalServerError)?;
+                    let envelope = admin_envelope_len(id.as_deref(), to.as_str(), &real);
+                    let budget = MAX_ADMIN_LIST_REPLY_BYTES.saturating_sub(envelope);
+                    CommandKind::RoleList {
+                        real: Arc::clone(&real),
+                        role,
+                        page: page_request(paging, budget),
+                    }
+                }
             }
         } else if let Some(query) = Query::parse(child)
             .map_err(internal)?

@@ -14,11 +14,11 @@ use super::config::{
     DEFAULTS, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings,
     WHOIS, field, form, notice_from, request_form_of, result_from, status_notice_from, submit_to,
 };
-use super::moderation::{ADMIN, REASON, changed};
+use super::moderation::{ADMIN, REASON, changed, listed};
 use super::occupants::{forwarded, with_show};
-use super::paging::{items, list, occupant, open_public, page, page_set};
+use super::paging::{count_only, items, list, occupant, open_public, page, page_set};
 use super::{
-    BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_OWNER, MUC_USER, STANZAS,
+    BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_OWNER, MUC_USER, RSM, STANZAS,
     assert_refusal, assert_service_info, depart, expect_delayed, expect_owner_gone, groupchat,
     item, presence, renamed_item, statuses, stored_subject, subject, unavailable,
 };
@@ -1414,6 +1414,80 @@ fn remote_moderator_kicks_a_local_occupant() -> TestResult {
     ))?;
     depart(&mut alice, firstwitch, &mut [])?;
     carol.close()?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_moderator_pages_a_role_list() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let list = |bob: &mut Client, id: &str, set: &str| {
+        bob.send(&format!(
+            "<iq type='get' to='{room}' id='{id}'><query xmlns='{ADMIN}'><item role='moderator'/><set xmlns='{RSM}'>{set}</set></query></iq>"
+        ))
+    };
+    let result = |id: &str, content: &str| {
+        remote(format!(
+            "<iq xmlns='{CLIENT}' type='result' id='{id}' from='{room}' to='{BOB}'><query xmlns='{ADMIN}'>{content}</query></iq>"
+        ))
+    };
+
+    list(&mut bob, "early", "<max>1</max>")?;
+    assert_refusal(
+        bob.receive()?,
+        &remote(format!(
+            "<iq xmlns='{CLIENT}' type='error' id='early' from='{room}' to='{BOB}'><error type='auth'><forbidden xmlns='{STANZAS}'/></error></iq>"
+        )),
+    )?;
+
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='mod1'><query xmlns='{ADMIN}'><item nick='thirdwitch' role='moderator'/></query></iq>"
+    ))?;
+    let promoted = |jid| changed("none", "moderator", jid, Some("firstwitch"), None);
+    alice.expect_xml(&result_from(room, ALICE, "mod1"))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &promoted(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &promoted(Some(BOB)),
+        &[110],
+    )))?;
+
+    let alice_item = listed("owner", ALICE, "firstwitch", "moderator");
+    let bob_item = listed("none", BOB, "thirdwitch", "moderator");
+    list(&mut bob, "page1", "<max>1</max>")?;
+    bob.expect_xml(&result(
+        "page1",
+        &format!("{alice_item}{}", page_set("firstwitch", 0, "firstwitch", 2)),
+    ))?;
+    list(&mut bob, "page2", "<max>1</max><after>firstwitch</after>")?;
+    bob.expect_xml(&result(
+        "page2",
+        &format!("{bob_item}{}", page_set("thirdwitch", 1, "thirdwitch", 2)),
+    ))?;
+    list(&mut bob, "page3", "<after>thirdwitch</after>")?;
+    bob.expect_xml(&result("page3", &count_only(2)))?;
+
+    bob.send(&format!("<presence type='unavailable' to='{thirdwitch}'/>"))?;
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &item("none", "none", Some(BOB)),
+        &[110],
+    )))?;
+    alice.expect_xml(&unavailable(
+        thirdwitch,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+    depart(&mut alice, firstwitch, &mut [])?;
     alice.close()?;
     bob.close()?;
     pair.stop()?;

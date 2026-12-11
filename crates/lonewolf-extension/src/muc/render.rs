@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::{Jid, JidError};
 use lonewolf_xmpp::parser::Parsed;
+use lonewolf_xmpp::stanza::rsm;
 use lonewolf_xmpp::stanza::{
     BuildError, Element, ElementRef, IqType, MessageType, NodeRef, PresenceType, RoutedStanza,
     Stanza, StanzaBuilder, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaRef,
@@ -18,9 +19,9 @@ use time::format_description::well_known::Rfc3339;
 
 use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, Skip, room_claims};
 use super::room::{
-    Affiliation, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry, Lapse, Lapsed, Member,
-    NO_VISIT, Occupant, Outgoing, Output, Payload, PendingIq, Regrade, Render, Reply, Request,
-    RequestKind, Role, RoleItem, Source, Subject, Target, Targets, Whois, bare_jid,
+    Affiliation, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry, Lapse, Lapsed,
+    ListPage, Member, NO_VISIT, Occupant, Outgoing, Output, Payload, PendingIq, Regrade, Render,
+    Reply, Request, RequestKind, Role, RoleItem, Source, Subject, Target, Targets, Whois, bare_jid,
 };
 use super::{
     ADMIN_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained,
@@ -85,7 +86,7 @@ impl Env {
     }
 }
 
-fn role_text(role: Role) -> &'static str {
+pub(super) fn role_text(role: Role) -> &'static str {
     match role {
         Role::Moderator => "moderator",
         Role::Participant => "participant",
@@ -93,7 +94,7 @@ fn role_text(role: Role) -> &'static str {
     }
 }
 
-fn affiliation_text(affiliation: Option<Affiliation>) -> &'static str {
+pub(super) fn affiliation_text(affiliation: Option<Affiliation>) -> &'static str {
     match affiliation {
         Some(Affiliation::Owner) => "owner",
         None => "none",
@@ -666,7 +667,8 @@ fn refusal_of(reply: &Reply) -> Option<(StanzaErrorCondition, Option<StanzaError
         | Reply::Done
         | Reply::Configuration { .. }
         | Reply::RoomInfo(_)
-        | Reply::RoomItems => return None,
+        | Reply::RoomItems
+        | Reply::RoleList(_) => return None,
     })
 }
 
@@ -727,6 +729,7 @@ fn reply_stanza<A: ChunkAllocator>(
         }
         Reply::RoomInfo(info) => Some(disco::room_info(info, arena)?),
         Reply::RoomItems => Some(disco::room_items(arena)?),
+        Reply::RoleList(page) => Some(role_list(page, arena)?),
         _ => None,
     };
     let mut result = Stanza::builder_in(StanzaType::Iq(IqType::Result), CLIENT, arena)
@@ -737,6 +740,44 @@ fn reply_stanza<A: ChunkAllocator>(
         result = result.child(payload)?;
     }
     Ok(result.build()?)
+}
+
+/// Each item shows the occupant's full JID, because only moderators and owners read role lists.
+fn role_list<A: ChunkAllocator>(
+    page: &ListPage<Member>,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    let mut children = Vec::with_capacity(page.items.len() + 1);
+    for member in &page.items {
+        children.push(
+            Element::builder_in("item", ADMIN_NAMESPACE, arena)?
+                .attribute("affiliation", "", affiliation_text(member.affiliation))?
+                .attribute("jid", "", &member.real)?
+                .attribute("nick", "", &member.nick)?
+                .attribute("role", "", role_text(member.role))?
+                .build()?,
+        );
+    }
+    if let Some(set) = page.set {
+        let shown = match (set.index, page.items.first(), page.items.last()) {
+            (Some(index), Some(first), Some(last)) => Some(rsm::Page {
+                first: &first.nick,
+                index: Some(index),
+                last: &last.nick,
+            }),
+            _ => None,
+        };
+        let set = rsm::Reply {
+            page: shown,
+            count: Some(set.count),
+        };
+        children.push(set.build_in(arena)?);
+    }
+    let mut query = Element::builder_in("query", ADMIN_NAMESPACE, arena)?;
+    for child in children {
+        query = query.child(child)?;
+    }
+    query.build()
 }
 
 /// The answer to a request for a room that does not exist, built without a room actor.

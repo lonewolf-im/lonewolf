@@ -5,9 +5,10 @@ use std::sync::Arc;
 use lonewolf_util::arena::ChunkAllocator;
 
 use super::{
-    Affiliation, Change, Ctx, Event, Lapse, Lapsed, Occupant, Outcome, Phase, Regrade, Reply, Role,
-    RoleItem, Room, bare_jid,
+    Affiliation, Change, Ctx, Event, Lapse, Lapsed, ListPage, Member, Occupant, Outcome,
+    PageRequest, Phase, Regrade, Reply, Role, RoleItem, Room, Selection, bare_jid, select,
 };
+use crate::muc::admin::role_item_len;
 
 /// What the requester may do, taken from before its request.
 #[derive(Clone, Copy)]
@@ -25,6 +26,17 @@ struct Step {
 }
 
 impl Room {
+    fn standing(&self, real: &str) -> Standing {
+        let bare = bare_jid(real);
+        Standing {
+            moderates: self
+                .members
+                .iter()
+                .any(|member| member.role == Role::Moderator && bare_jid(&member.real) == bare),
+            administers: self.is_owner(bare),
+        }
+    }
+
     /// Applies every role item or none. Each item is checked against the room as the earlier items leave it.
     pub(super) fn moderate<A: ChunkAllocator>(
         &mut self,
@@ -32,14 +44,7 @@ impl Room {
         real: &str,
         items: Vec<RoleItem>,
     ) -> Outcome<A> {
-        let bare = bare_jid(real);
-        let standing = Standing {
-            moderates: self
-                .members
-                .iter()
-                .any(|member| member.role == Role::Moderator && bare_jid(&member.real) == bare),
-            administers: self.is_owner(bare),
-        };
+        let standing = self.standing(real);
         if self.phase == Phase::Locked && !standing.administers {
             return ctx.answer(Reply::ItemNotFound);
         }
@@ -150,6 +155,40 @@ impl Room {
             real: Arc::clone(&target.real),
             role: item.role,
         }))
+    }
+
+    /// Answers with the page that `page` asks of the occupants holding `role`, in byte order of their nicks.
+    pub(super) fn role_list<A: ChunkAllocator>(
+        &self,
+        ctx: Ctx<'_>,
+        real: &str,
+        role: Role,
+        page: &PageRequest,
+    ) -> Outcome<A> {
+        let standing = self.standing(real);
+        if self.phase == Phase::Locked && !standing.administers {
+            return ctx.answer(Reply::ItemNotFound);
+        }
+        if !standing.moderates && !standing.administers {
+            return ctx.answer(Reply::Forbidden);
+        }
+        let mut holders: Vec<&Member> = self
+            .members
+            .iter()
+            .filter(|member| member.role == role)
+            .collect();
+        holders.sort_unstable_by(|a, b| a.nick.cmp(&b.nick));
+        let Selection { range, set } = select(
+            &holders,
+            |member| &member.nick,
+            |member| role_item_len(member),
+            page,
+        );
+        let items = holders[range]
+            .iter()
+            .map(|member| Member::clone(member))
+            .collect();
+        ctx.answer(Reply::RoleList(ListPage { items, set }))
     }
 
     fn set_role(&mut self, real: &str, role: Role) -> Option<Occupant> {

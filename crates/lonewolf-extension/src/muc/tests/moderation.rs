@@ -1,15 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_xmpp::stanza::{IqType, StanzaErrorCondition, StanzaType};
+use lonewolf_xmpp::stanza::rsm::NAMESPACE as RSM;
+use lonewolf_xmpp::stanza::{IqType, RoutedStanza, StanzaErrorCondition, StanzaType};
 
 use super::rooms::{
     ALICE, BOB, CAROL, FIRSTWITCH, ROOM, SECONDWITCH, THIRDWITCH, assert_refused, iq, join,
     room_with_bob,
 };
-use super::support::{El, Harness, el, stanza};
+use super::support::{El, G, Harness, el, stanza};
 use crate::muc::ADMIN_NAMESPACE;
-use crate::muc::admin::{self, MAX_ADMIN_ITEMS, MAX_ADMIN_REASON_BYTES};
-use crate::muc::room::{Role, RoleItem};
+use crate::muc::admin::{
+    self, AdminRequest, MAX_ADMIN_ITEMS, MAX_ADMIN_ITEMS_PER_PAGE, MAX_ADMIN_REASON_BYTES,
+    page_request,
+};
+use crate::muc::room::{PagePosition, PageRequest, Role, RoleItem};
 
 const USER: &str = "http://jabber.org/protocol/muc#user";
 const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
@@ -41,7 +45,10 @@ fn parse(items: Vec<El>) -> Result<Vec<RoleItem>, StanzaErrorCondition> {
     );
     let view = request.resolve().unwrap();
     let query = view.children().unwrap().next().unwrap().unwrap();
-    admin::parse(IqType::Set, &query)
+    match admin::parse(IqType::Set, &query)? {
+        AdminRequest::Roles(items) => Ok(items),
+        other => panic!("a role set read as {other:?}"),
+    }
 }
 
 fn read(nick: &str, role: Option<Role>, reason: Option<&str>) -> RoleItem {
@@ -156,13 +163,6 @@ fn malformed_role_requests_are_refused_before_the_room_sees_them() {
                     .attr("jid", BOB)
                     .attr("affiliation", "member"),
             ]),
-            ("cancel", "service-unavailable"),
-        ),
-        (
-            "a get",
-            IqType::Get,
-            ALICE,
-            query(vec![el("item", ADMIN_NAMESPACE).attr("role", "visitor")]),
             ("cancel", "service-unavailable"),
         ),
         (
@@ -359,5 +359,299 @@ fn moderator_of_another_resource_moderates_without_an_actor() {
     assert!(
         delivered.iter().all(|out| out.from != FIRSTWITCH),
         "{delivered:?}"
+    );
+}
+
+const BUDGET: usize = 9_000;
+
+fn listed(role: &str) -> El {
+    el("item", ADMIN_NAMESPACE).attr("role", role)
+}
+
+fn paging(children: &[(&'static str, &str)]) -> El {
+    children.iter().fold(el("set", RSM), |set, (name, text)| {
+        let child = el(name, RSM);
+        set.child(if text.is_empty() {
+            child
+        } else {
+            child.text(text)
+        })
+    })
+}
+
+fn list_request(from: &str, query: El) -> RoutedStanza<G> {
+    iq(IqType::Get, from, ROOM, query)
+}
+
+fn parse_list(query: El) -> Result<(Role, PageRequest), StanzaErrorCondition> {
+    let request = stanza(
+        StanzaType::Iq(IqType::Get),
+        "bard@localhost/globe",
+        ROOM,
+        Some("voice3"),
+        &[query],
+    );
+    let view = request.resolve().unwrap();
+    let query = view.children().unwrap().next().unwrap().unwrap();
+    match admin::parse(IqType::Get, &query)? {
+        AdminRequest::RoleList { role, paging } => Ok((role, page_request(paging, BUDGET))),
+        other => panic!("a role list request read as {other:?}"),
+    }
+}
+
+fn pages(max: usize, position: PagePosition) -> PageRequest {
+    PageRequest {
+        paged: true,
+        max,
+        position,
+        budget: BUDGET,
+    }
+}
+
+#[test]
+fn role_list_requests_of_the_specification_are_read_with_and_without_a_set() {
+    let whole = PageRequest {
+        paged: false,
+        max: MAX_ADMIN_ITEMS_PER_PAGE,
+        position: PagePosition::Start,
+        budget: BUDGET,
+    };
+    let cases = [
+        (
+            "Example 103",
+            query(vec![listed("participant")]),
+            (Role::Participant, whole.clone()),
+        ),
+        (
+            "Example 146",
+            query(vec![listed("moderator")]),
+            (Role::Moderator, whole.clone()),
+        ),
+        (
+            "visitors",
+            query(vec![listed("visitor")]),
+            (Role::Visitor, whole),
+        ),
+        (
+            "Example 103 in pages",
+            query(vec![
+                listed("participant"),
+                paging(&[("max", "2"), ("after", "Guildenstern")]),
+            ]),
+            (
+                Role::Participant,
+                pages(2, PagePosition::After("Guildenstern".into())),
+            ),
+        ),
+        (
+            "Example 146 from the end",
+            query(vec![listed("moderator"), paging(&[("before", "")])]),
+            (
+                Role::Moderator,
+                pages(MAX_ADMIN_ITEMS_PER_PAGE, PagePosition::End),
+            ),
+        ),
+        (
+            "a page before a nick",
+            query(vec![
+                paging(&[("max", "1000"), ("before", "Polo")]),
+                listed("participant"),
+            ]),
+            (
+                Role::Participant,
+                pages(
+                    MAX_ADMIN_ITEMS_PER_PAGE,
+                    PagePosition::Before("Polo".into()),
+                ),
+            ),
+        ),
+        (
+            "a position",
+            query(vec![
+                listed("visitor"),
+                paging(&[("max", "0"), ("index", "3")]),
+            ]),
+            (Role::Visitor, pages(0, PagePosition::Index(3))),
+        ),
+    ];
+    for (example, request, expected) in cases {
+        assert_eq!(parse_list(request), Ok(expected), "{example}");
+    }
+}
+
+#[test]
+fn malformed_role_list_requests_are_refused_before_the_room_sees_them() {
+    let h = room_with_bob_and_carol();
+    let stranger = "dave@localhost/cave";
+    let long = "z".repeat(1_024);
+    let bad = ("modify", "bad-request");
+    let cases = || {
+        [
+            ("role none", vec![listed("none")], bad),
+            ("unknown role", vec![listed("king")], bad),
+            ("no item", Vec::new(), bad),
+            ("no role", vec![el("item", ADMIN_NAMESPACE)], bad),
+            (
+                "two items",
+                vec![listed("participant"), listed("visitor")],
+                bad,
+            ),
+            (
+                "role and affiliation",
+                vec![listed("participant").attr("affiliation", "member")],
+                bad,
+            ),
+            (
+                "affiliation only",
+                vec![el("item", ADMIN_NAMESPACE).attr("affiliation", "member")],
+                ("cancel", "service-unavailable"),
+            ),
+            (
+                "two sets",
+                vec![
+                    listed("participant"),
+                    paging(&[("max", "2")]),
+                    paging(&[("max", "2")]),
+                ],
+                bad,
+            ),
+            (
+                "max not a number",
+                vec![listed("participant"), paging(&[("max", "two")])],
+                bad,
+            ),
+            (
+                "after and before",
+                vec![
+                    listed("participant"),
+                    paging(&[("after", "a"), ("before", "b")]),
+                ],
+                bad,
+            ),
+            (
+                "index and after",
+                vec![
+                    listed("participant"),
+                    paging(&[("index", "1"), ("after", "a")]),
+                ],
+                bad,
+            ),
+            (
+                "uid after too long",
+                vec![listed("participant"), paging(&[("after", &long)])],
+                ("cancel", "item-not-found"),
+            ),
+            (
+                "uid before too long",
+                vec![listed("participant"), paging(&[("before", &long)])],
+                ("cancel", "item-not-found"),
+            ),
+        ]
+    };
+    for from in [ALICE, BOB, stranger] {
+        for (shape, items, expected) in cases() {
+            let result = h.send(list_request(from, query(items)));
+            assert!(
+                result.is_err(),
+                "{shape} from {from}: refused by the handler"
+            );
+            assert_refused(&h, result, from, expected);
+        }
+    }
+    let result = h.send(list_request(
+        "alice@localhost",
+        query(vec![listed("participant")]),
+    ));
+    assert_refused(&h, result, "alice@localhost", bad);
+    let delivered = h.delivered();
+    assert!(delivered.is_empty(), "{delivered:?}");
+}
+
+fn list_reply(to: &str, items: &str) -> String {
+    let query = if items.is_empty() {
+        format!("<query xmlns=\"{ADMIN_NAMESPACE}\"/>")
+    } else {
+        format!("<query xmlns=\"{ADMIN_NAMESPACE}\">{items}</query>")
+    };
+    format!(
+        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" id=\"iq1\" type=\"result\">{query}</iq>"
+    )
+}
+
+fn listed_item(affiliation: &str, jid: &str, nick: &str, role: &str) -> String {
+    format!("<item affiliation=\"{affiliation}\" jid=\"{jid}\" nick=\"{nick}\" role=\"{role}\"/>")
+}
+
+fn reply_to(h: &Harness, from: &str, role: &str) -> String {
+    h.send(list_request(from, query(vec![listed(role)])))
+        .unwrap();
+    let delivered = h.delivered();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    assert_eq!(delivered[0].to, from);
+    delivered[0].xml.clone()
+}
+
+#[test]
+fn moderators_and_owners_read_role_lists_with_full_jids_in_nick_order() {
+    let h = room_with_bob_and_carol();
+    let participants = [
+        listed_item("none", CAROL, "secondwitch", "participant"),
+        listed_item("none", BOB, "thirdwitch", "participant"),
+    ]
+    .concat();
+    let moderators = listed_item("owner", ALICE, "firstwitch", "moderator");
+    for from in [ALICE, "alice@localhost/phone"] {
+        assert_eq!(
+            reply_to(&h, from, "participant"),
+            list_reply(from, &participants)
+        );
+        assert_eq!(
+            reply_to(&h, from, "moderator"),
+            list_reply(from, &moderators)
+        );
+        assert_eq!(reply_to(&h, from, "visitor"), list_reply(from, ""));
+    }
+
+    h.send(iq(
+        IqType::Set,
+        ALICE,
+        ROOM,
+        query(vec![item("thirdwitch", "moderator")]),
+    ))
+    .unwrap();
+    h.delivered();
+    let moderators = [
+        listed_item("owner", ALICE, "firstwitch", "moderator"),
+        listed_item("none", BOB, "thirdwitch", "moderator"),
+    ]
+    .concat();
+    assert_eq!(reply_to(&h, BOB, "moderator"), list_reply(BOB, &moderators));
+}
+
+#[test]
+fn others_are_forbidden_to_read_role_lists() {
+    let h = room_with_bob_and_carol();
+    for from in [BOB, CAROL, "bob@localhost/desk", "dave@localhost/cave"] {
+        let result = h.send(list_request(from, query(vec![listed("participant")])));
+        assert_refused(&h, result, from, ("auth", "forbidden"));
+    }
+}
+
+#[test]
+fn role_list_of_an_absent_or_locked_room_is_item_not_found_to_non_owners() {
+    let h = Harness::new(None);
+    let result = h.send(list_request(ALICE, query(vec![listed("moderator")])));
+    assert_refused(&h, result, ALICE, ("cancel", "item-not-found"));
+
+    h.send(join(ALICE, FIRSTWITCH)).unwrap();
+    h.delivered();
+    let result = h.send(list_request(BOB, query(vec![listed("moderator")])));
+    assert_refused(&h, result, BOB, ("cancel", "item-not-found"));
+    assert_eq!(
+        reply_to(&h, ALICE, "moderator"),
+        list_reply(
+            ALICE,
+            &listed_item("owner", ALICE, "firstwitch", "moderator")
+        )
     );
 }

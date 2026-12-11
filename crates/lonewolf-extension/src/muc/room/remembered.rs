@@ -44,6 +44,18 @@ impl RememberedRoles {
         }
     }
 
+    /// Forgets every address for which `forgets` holds.
+    pub(super) fn forget_where(&mut self, mut forgets: impl FnMut(&str) -> bool) {
+        let bytes = &mut self.bytes;
+        self.entries.retain(|(bare, _)| {
+            let forgotten = forgets(bare);
+            if forgotten {
+                *bytes -= bare.len();
+            }
+            !forgotten
+        });
+    }
+
     pub(super) fn get(&self, bare: &str) -> Option<Role> {
         self.entries
             .iter()

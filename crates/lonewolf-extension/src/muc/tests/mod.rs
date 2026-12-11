@@ -2,6 +2,7 @@
 
 mod account;
 mod address;
+mod affiliations;
 mod budget;
 mod config;
 mod destroy;

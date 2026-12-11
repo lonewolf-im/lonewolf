@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod actor;
+mod affiliations;
 mod budget;
 mod config;
 mod facts;
@@ -19,6 +20,9 @@ mod store;
 mod tests;
 mod visitors;
 
+use affiliations::Affiliations;
+#[cfg(test)]
+pub(super) use affiliations::{AFFILIATION_BYTES_PER_ENTRY, MAX_AFFILIATIONS};
 pub(super) use budget::{Charge, Payload, QueueBudgets};
 pub(super) use config::{
     AllowPm, Changes, MAX_ROOM_DESCRIPTION_BYTES, MAX_ROOM_NAME_BYTES, MAXUSERS_SIZES, MaxUsers,
@@ -41,7 +45,7 @@ pub(super) use store::{RoomStore, StoredRooms};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -78,6 +82,9 @@ pub(super) enum Phase {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Affiliation {
     Owner,
+    Admin,
+    Member,
+    Outcast,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -142,7 +149,7 @@ pub(super) struct Subject {
 
 /// What a persistent room keeps while it has no visits and no actor.
 pub(super) struct DormantRoom {
-    owner: Box<str>,
+    affiliations: Affiliations,
     config: RoomConfig,
     subject: Option<Arc<Subject>>,
     history: History,
@@ -154,10 +161,11 @@ impl DormantRoom {
         self.remembered.forget(bare);
     }
 
-    /// A stored room, which starts without history and without remembered roles.
+    /// A stored room, which starts with its owner as its only affiliation, without history and without remembered
+    /// roles.
     pub(super) fn restored(record: RoomRecord) -> Self {
         Self {
-            owner: record.owner,
+            affiliations: Affiliations::with_owner(record.owner.into()),
             config: record.config,
             subject: record.subject.map(Arc::new),
             history: History::default(),
@@ -166,7 +174,7 @@ impl DormantRoom {
     }
 
     pub(super) fn owner(&self) -> &str {
-        &self.owner
+        self.affiliations.owner().unwrap_or_default()
     }
 
     /// The name under which the room is listed, or None for a hidden room.
@@ -178,7 +186,7 @@ impl DormantRoom {
 
     pub(in crate::muc) fn facts(&self) -> RoomFacts {
         RoomFacts {
-            owner: self.owner.clone(),
+            owner: self.owner().into(),
             persistent: true,
             public: self.config.public,
             occupants: 0,
@@ -198,7 +206,7 @@ pub(super) struct Room {
     /// The room ID, which keys the room in `listing`.
     id: Box<str>,
     phase: Phase,
-    affiliations: BTreeMap<Box<str>, Affiliation>,
+    affiliations: Affiliations,
     visits: HashMap<Box<str>, Visit>,
     nicks: HashMap<Arc<str>, Box<str>>,
     members: Arc<Vec<Member>>,
@@ -319,6 +327,17 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         role: Role,
         page: PageRequest,
     },
+    /// A `muc#admin` set of affiliation items, at least one.
+    Affiliations {
+        real: Arc<str>,
+        items: Vec<AffiliationItem>,
+    },
+    /// A `muc#admin` request for the addresses that hold `affiliation`.
+    AffiliationList {
+        real: Arc<str>,
+        affiliation: Affiliation,
+        page: PageRequest,
+    },
     /// A submitted `muc#request` form.
     Voice {
         real: Arc<str>,
@@ -359,6 +378,37 @@ pub(super) struct RoleItem {
     /// None is a kick.
     pub(super) role: Option<Role>,
     pub(super) reason: Option<Arc<str>>,
+}
+
+/// One item of an affiliation request, with a bounded `reason`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AffiliationItem {
+    /// A normalized bare JID, or a bare domain.
+    pub(super) jid: Arc<str>,
+    /// None removes the affiliation.
+    pub(super) affiliation: Option<Affiliation>,
+    pub(super) reason: Option<Arc<str>>,
+}
+
+/// One entry of an affiliation list.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct AffiliationEntry {
+    pub(super) jid: Arc<str>,
+    pub(super) reason: Option<Arc<str>>,
+}
+
+/// The item that the error reply to a refused `muc#admin` set names.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum RefusedItem {
+    Role(RoleItem),
+    Affiliation(AffiliationItem),
+}
+
+/// Why a `muc#admin` request removed occupants.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Removal {
+    Kicked,
+    Banned,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -447,7 +497,19 @@ impl<A: ChunkAllocator> Command<A> {
                         })
                         .sum::<usize>()
             }
-            CommandKind::RoleList { real, page, .. } => real.len() + page.uid_len(),
+            CommandKind::Affiliations { real, items } => {
+                real.len()
+                    + items
+                        .iter()
+                        .map(|item| {
+                            size_of::<AffiliationItem>()
+                                + item.jid.len()
+                                + len(item.reason.as_deref())
+                        })
+                        .sum::<usize>()
+            }
+            CommandKind::RoleList { real, page, .. }
+            | CommandKind::AffiliationList { real, page, .. } => real.len() + page.uid_len(),
             CommandKind::Voice {
                 real,
                 request: VoiceRequest::Decide { nick, jid, .. },
@@ -482,6 +544,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Undeliverable { real, .. }
             | Self::Roles { real, .. }
             | Self::RoleList { real, .. }
+            | Self::Affiliations { real, .. }
+            | Self::AffiliationList { real, .. }
             | Self::Voice { real, .. } => real,
             Self::Wake => "",
         }
@@ -500,6 +564,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Forward { .. }
             | Self::Roles { .. }
             | Self::RoleList { .. }
+            | Self::Affiliations { .. }
+            | Self::AffiliationList { .. }
             | Self::Voice { .. } => Some(Reply::ItemNotFound),
             Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } | Self::Wake => {
                 None
@@ -522,7 +588,7 @@ pub(super) enum Reply {
     /// A private message from a sender that holds no visit.
     NotOccupant,
     Forbidden,
-    /// The role of an owner cannot change.
+    /// The role of an owner or admin cannot change that way, or the affiliation change is not permitted.
     NotAllowed,
     BadRequest,
     /// The room is at its capacity.
@@ -544,6 +610,11 @@ pub(super) enum Reply {
     RoomItems,
     /// A `muc#admin` result with one page of a role list.
     RoleList(ListPage<Member>),
+    /// A `muc#admin` result with one page of the addresses that hold `affiliation`.
+    AffiliationList {
+        affiliation: Affiliation,
+        page: ListPage<AffiliationEntry>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -631,13 +702,14 @@ pub(super) enum Event<A: ChunkAllocator> {
         targets: Targets,
         whois: Whois,
     },
-    /// To each of `kicked` before the reply: its own unavailable presence, from its row as it was before the kick.
+    /// To each of `kicked` before the reply: its own unavailable presence, from its row as it was before the removal.
     /// After the reply, to each of `targets`, which no longer holds the kicked: every unavailable presence of
-    /// `kicked`, then the current presence of each of `regraded`. `actor` is the requester's nick when it is in the
-    /// room. `whois` decides whether a kicked occupant sees its own real JID.
+    /// `kicked`, then the current presence of each of `regraded`. `removal` is why every one of `kicked` left. `actor`
+    /// is the requester's nick when it is in the room. `whois` decides whether a kicked occupant sees its own real JID.
     Moderated {
         kicked: Vec<Regrade>,
         regraded: Vec<Regrade>,
+        removal: Removal,
         actor: Option<Arc<str>>,
         targets: Targets,
         whois: Whois,
@@ -683,8 +755,8 @@ pub(super) enum Event<A: ChunkAllocator> {
 /// What one command asks the renderer to deliver.
 pub(super) struct Output<A: ChunkAllocator> {
     pub(super) reply: Option<Reply>,
-    /// The role item that the error reply carries.
-    pub(super) refused: Option<RoleItem>,
+    /// The item that the error reply carries.
+    pub(super) refused: Option<RefusedItem>,
     /// Moved from the command unchanged.
     pub(super) request: Option<Request>,
     /// The sender's visit number before the command ran.
@@ -797,10 +869,16 @@ impl Ctx<'_> {
 
 fn default_role(affiliation: Option<Affiliation>, moderated: bool) -> Role {
     match affiliation {
-        Some(Affiliation::Owner) => Role::Moderator,
-        None if moderated => Role::Visitor,
-        None => Role::Participant,
+        Some(Affiliation::Owner | Affiliation::Admin) => Role::Moderator,
+        Some(Affiliation::Member) => Role::Participant,
+        Some(Affiliation::Outcast) | None if moderated => Role::Visitor,
+        Some(Affiliation::Outcast) | None => Role::Participant,
     }
+}
+
+/// Whether `affiliation` is admin or owner, which administers the room.
+fn administers(affiliation: Option<Affiliation>) -> bool {
+    matches!(affiliation, Some(Affiliation::Owner | Affiliation::Admin))
 }
 
 pub(super) fn bare_jid(full: &str) -> &str {
@@ -823,7 +901,7 @@ impl Room {
         Self {
             id: id.into(),
             phase: Phase::Absent,
-            affiliations: BTreeMap::new(),
+            affiliations: Affiliations::default(),
             visits: HashMap::new(),
             nicks: HashMap::new(),
             members: Arc::default(),
@@ -849,7 +927,7 @@ impl Room {
         listing: Arc<Listing>,
     ) -> Self {
         let DormantRoom {
-            owner,
+            affiliations,
             config,
             subject,
             history,
@@ -857,7 +935,7 @@ impl Room {
         } = dormant;
         Self {
             phase: Phase::Open,
-            affiliations: BTreeMap::from([(owner, Affiliation::Owner)]),
+            affiliations,
             config,
             subject,
             history,
@@ -877,14 +955,12 @@ impl Room {
     /// Moves out what a persistent room without visits keeps, which leaves the room absent but still listed.
     /// None for any other room.
     pub(super) fn take_dormant(&mut self) -> Option<DormantRoom> {
-        if !self.config.persistent || !self.visits.is_empty() {
+        if !self.config.persistent || !self.visits.is_empty() || self.owner_jid().is_none() {
             return None;
         }
-        let owner = self.owner_jid()?.into();
         self.phase = Phase::Absent;
-        self.affiliations.clear();
         Some(DormantRoom {
-            owner,
+            affiliations: std::mem::take(&mut self.affiliations),
             config: std::mem::take(&mut self.config),
             subject: self.subject.take(),
             history: std::mem::take(&mut self.history),
@@ -893,10 +969,7 @@ impl Room {
     }
 
     pub(super) fn owner_jid(&self) -> Option<&str> {
-        self.affiliations
-            .iter()
-            .find(|(_, affiliation)| **affiliation == Affiliation::Owner)
-            .map(|(bare, _)| &**bare)
+        self.affiliations.owner()
     }
 
     fn is_listed(&self) -> bool {
@@ -989,6 +1062,14 @@ impl Room {
                 CommandKind::RoleList { real, role, page } => {
                     self.role_list(ctx, &real, role, &page)
                 }
+                CommandKind::Affiliations { real, items } => {
+                    self.change_affiliations(ctx, &real, items)
+                }
+                CommandKind::AffiliationList {
+                    real,
+                    affiliation,
+                    page,
+                } => self.affiliation_list(ctx, &real, affiliation, &page),
                 CommandKind::Voice { real, request } => self.voice(ctx, &real, request),
                 CommandKind::Wake => ctx.quiet(),
             }
@@ -1066,10 +1147,11 @@ impl Room {
     }
 
     fn is_owner(&self, bare: &str) -> bool {
-        self.affiliations.get(bare) == Some(&Affiliation::Owner)
+        self.affiliations.own(bare) == Some(Affiliation::Owner)
     }
 
-    /// Checks the password of a new visit before any check whose answer shows who is in the room.
+    /// Refuses a banned user before the password, and checks the password of a new visit before any check whose
+    /// answer shows who is in the room.
     #[expect(
         clippy::too_many_arguments,
         reason = "Each part of a join command feeds a different entry check."
@@ -1087,8 +1169,8 @@ impl Room {
         if self.phase == Phase::Absent {
             return self.admit(ctx, real, nick, presence, remote, history);
         }
-        let owner = self.is_owner(bare_jid(&real));
-        if self.phase == Phase::Locked && !owner {
+        let affiliation = self.affiliations.of(bare_jid(&real));
+        if self.phase == Phase::Locked && affiliation != Some(Affiliation::Owner) {
             return ctx.answer(Reply::ItemNotFound);
         }
         if let Some(visit) = self.visits.get(&*real) {
@@ -1098,6 +1180,9 @@ impl Room {
                 self.rename(ctx, &real, nick, presence, Some(history))
             };
         }
+        if affiliation == Some(Affiliation::Outcast) {
+            return ctx.answer(Reply::Forbidden);
+        }
         if self.config.password_protected
             && !password.is_some_and(|offered| self.config.secret.matches(offered))
         {
@@ -1106,7 +1191,11 @@ impl Room {
         if self.nicks.contains_key(&*nick) {
             return ctx.answer(Reply::Conflict);
         }
-        let headroom = if owner { OWNER_HEADROOM } else { 0 };
+        let headroom = if administers(affiliation) {
+            OWNER_HEADROOM
+        } else {
+            0
+        };
         let capacity = self.config.capacity(ctx.limits.max_occupants_per_room);
         if self.visits.len() >= capacity + headroom {
             return ctx.answer(Reply::RoomFull);
@@ -1145,8 +1234,7 @@ impl Room {
         let targets = Arc::clone(&self.targets);
         if created {
             self.phase = Phase::Locked;
-            self.affiliations
-                .insert(bare_jid(&real).into(), Affiliation::Owner);
+            self.affiliations = Affiliations::with_owner(bare_jid(&real).into());
         }
         let joiner = self.add_visit(real, nick, presence, visit_hold);
         let change = if created {
@@ -1284,7 +1372,7 @@ impl Room {
         hold: VisitorHold,
     ) -> Occupant {
         let bare = bare_jid(&real);
-        let affiliation = self.affiliations.get(bare).copied();
+        let affiliation = self.affiliations.of(bare);
         let role = self.entry_role(bare, affiliation);
         let number = self.numbers.next();
         self.visits.insert(
@@ -1336,7 +1424,7 @@ impl Room {
             return;
         }
         let bare = bare_jid(real);
-        let default = default_role(self.affiliations.get(bare).copied(), true);
+        let default = default_role(self.affiliations.of(bare), true);
         self.remembered
             .set(bare, role, default, MAX_REMEMBERED_ROLES);
     }
@@ -1358,6 +1446,36 @@ impl Room {
             member,
             visit: visit.number,
         })
+    }
+
+    /// Removes the visits of `reals` with one pass over the occupant lists, and resets a temporary room left without
+    /// visits. Returns the removed occupants in join order.
+    fn remove_visits<'a>(
+        &mut self,
+        reals: impl ExactSizeIterator<Item = &'a str>,
+    ) -> Vec<Occupant> {
+        let mut numbers: HashMap<&str, u64> = HashMap::with_capacity(reals.len());
+        for real in reals {
+            if let Some(visit) = self.visits.remove(real) {
+                self.nicks.remove(&*visit.nick);
+                numbers.insert(real, visit.number);
+            }
+        }
+        if numbers.is_empty() {
+            return Vec::new();
+        }
+        Arc::make_mut(&mut self.targets).retain(|target| !numbers.contains_key(&*target.real));
+        let removed = Arc::make_mut(&mut self.members)
+            .extract_if(.., |member| numbers.contains_key(&*member.real))
+            .filter_map(|member| {
+                let visit = *numbers.get(&*member.real)?;
+                Some(Occupant { member, visit })
+            })
+            .collect();
+        if self.visits.is_empty() && !self.config.persistent {
+            self.reset();
+        }
+        removed
     }
 
     fn reset(&mut self) {

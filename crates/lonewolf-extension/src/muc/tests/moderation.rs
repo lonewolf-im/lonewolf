@@ -38,6 +38,10 @@ fn query(items: Vec<El>) -> El {
         .fold(el("query", ADMIN_NAMESPACE), El::child)
 }
 
+pub(super) fn scratch() -> Result<Arena<G>, DeliveryError> {
+    Arena::try_new(ArenaConfig::default()).map_err(|_| DeliveryError)
+}
+
 fn parse(items: Vec<El>) -> Result<Vec<RoleItem>, StanzaErrorCondition> {
     let request = stanza(
         StanzaType::Iq(IqType::Set),
@@ -48,7 +52,7 @@ fn parse(items: Vec<El>) -> Result<Vec<RoleItem>, StanzaErrorCondition> {
     );
     let view = request.resolve().unwrap();
     let query = view.children().unwrap().next().unwrap().unwrap();
-    match admin::parse(IqType::Set, &query)? {
+    match admin::parse(IqType::Set, &query, scratch)? {
         AdminRequest::Roles(items) => Ok(items),
         other => panic!("a role set read as {other:?}"),
     }
@@ -158,15 +162,16 @@ fn malformed_role_requests_are_refused_before_the_room_sees_them() {
             ("modify", "bad-request"),
         ),
         (
-            "affiliation only",
+            "a role item then an affiliation item",
             IqType::Set,
             ALICE,
             query(vec![
+                item("thirdwitch", "none"),
                 el("item", ADMIN_NAMESPACE)
                     .attr("jid", BOB)
                     .attr("affiliation", "member"),
             ]),
-            ("cancel", "service-unavailable"),
+            ("modify", "bad-request"),
         ),
         (
             "too many items",
@@ -396,7 +401,7 @@ fn parse_list(query: El) -> Result<(Role, PageRequest), StanzaErrorCondition> {
     );
     let view = request.resolve().unwrap();
     let query = view.children().unwrap().next().unwrap().unwrap();
-    match admin::parse(IqType::Get, &query)? {
+    match admin::parse(IqType::Get, &query, scratch)? {
         AdminRequest::RoleList { role, paging } => Ok((role, page_request(paging, BUDGET))),
         other => panic!("a role list request read as {other:?}"),
     }
@@ -505,9 +510,9 @@ fn malformed_role_list_requests_are_refused_before_the_room_sees_them() {
                 bad,
             ),
             (
-                "affiliation only",
-                vec![el("item", ADMIN_NAMESPACE).attr("affiliation", "member")],
-                ("cancel", "service-unavailable"),
+                "affiliation none",
+                vec![el("item", ADMIN_NAMESPACE).attr("affiliation", "none")],
+                bad,
             ),
             (
                 "two sets",

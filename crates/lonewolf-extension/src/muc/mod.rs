@@ -26,6 +26,7 @@ use std::sync::Arc;
 use lonewolf_storage::muc::MucRoomReads;
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
+use lonewolf_xmpp::jid::MAX_PART_LEN;
 use lonewolf_xmpp::stanza::rsm;
 use lonewolf_xmpp::stanza::{
     IqType, MessageType, NodeRef, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
@@ -459,7 +460,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             QueryKind::Items => {
                 let paging = paging?;
                 if let Some(paging) = &paging {
-                    disco::check_paging(paging)?;
+                    disco::check_paging(paging, MAX_PART_LEN)?;
                 }
                 ServiceQuery::Items(paging)
             }
@@ -625,24 +626,38 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 local_owner: outbound.is_local_host(domain_of(&real)),
             }
         } else if namespace == ADMIN_NAMESPACE {
-            match admin::parse(kind, &child)? {
+            let outbound = self.context.outbound;
+            let request = admin::parse(kind, &child, || outbound.arena())?;
+            let budget = || -> Result<usize, StanzaErrorCondition> {
+                let to = view
+                    .to()
+                    .map_err(internal)?
+                    .ok_or(StanzaErrorCondition::InternalServerError)?;
+                let envelope = admin_envelope_len(id.as_deref(), to.as_str(), &real);
+                Ok(MAX_ADMIN_LIST_REPLY_BYTES.saturating_sub(envelope))
+            };
+            match request {
                 AdminRequest::Roles(items) => CommandKind::Roles {
                     real: Arc::clone(&real),
                     items,
                 },
-                AdminRequest::RoleList { role, paging } => {
-                    let to = view
-                        .to()
-                        .map_err(internal)?
-                        .ok_or(StanzaErrorCondition::InternalServerError)?;
-                    let envelope = admin_envelope_len(id.as_deref(), to.as_str(), &real);
-                    let budget = MAX_ADMIN_LIST_REPLY_BYTES.saturating_sub(envelope);
-                    CommandKind::RoleList {
-                        real: Arc::clone(&real),
-                        role,
-                        page: page_request(paging, budget),
-                    }
-                }
+                AdminRequest::RoleList { role, paging } => CommandKind::RoleList {
+                    real: Arc::clone(&real),
+                    role,
+                    page: page_request(paging, budget()?),
+                },
+                AdminRequest::Affiliations(items) => CommandKind::Affiliations {
+                    real: Arc::clone(&real),
+                    items,
+                },
+                AdminRequest::AffiliationList {
+                    affiliation,
+                    paging,
+                } => CommandKind::AffiliationList {
+                    real: Arc::clone(&real),
+                    affiliation,
+                    page: page_request(paging, budget()?),
+                },
             }
         } else if let Some(query) = Query::parse(child)
             .map_err(internal)?

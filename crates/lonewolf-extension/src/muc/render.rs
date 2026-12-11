@@ -19,9 +19,10 @@ use time::format_description::well_known::Rfc3339;
 
 use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, Skip, room_claims};
 use super::room::{
-    Affiliation, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry, Lapse, Lapsed,
-    ListPage, Member, NO_VISIT, Occupant, Outgoing, Output, Payload, PendingIq, Regrade, Render,
-    Reply, Request, RequestKind, Role, RoleItem, Source, Subject, Target, Targets, Whois, bare_jid,
+    Affiliation, AffiliationEntry, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry,
+    Lapse, Lapsed, ListPage, Member, NO_VISIT, Occupant, Outgoing, Output, Payload, PendingIq,
+    RefusedItem, Regrade, Removal, Render, Reply, Request, RequestKind, Role, Source, Subject,
+    Target, Targets, Whois, bare_jid,
 };
 use super::{
     ADMIN_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained,
@@ -98,7 +99,20 @@ pub(super) fn role_text(role: Role) -> &'static str {
 pub(super) fn affiliation_text(affiliation: Option<Affiliation>) -> &'static str {
     match affiliation {
         Some(Affiliation::Owner) => "owner",
+        Some(Affiliation::Admin) => "admin",
+        Some(Affiliation::Member) => "member",
+        Some(Affiliation::Outcast) => "outcast",
         None => "none",
+    }
+}
+
+/// The status codes of a removed occupant's unavailable presence, with 110 for the occupant itself.
+fn removal_codes(removal: Removal, own: bool) -> &'static [&'static str] {
+    match (removal, own) {
+        (Removal::Kicked, true) => &["110", "307"],
+        (Removal::Kicked, false) => &["307"],
+        (Removal::Banned, true) => &["110", "301"],
+        (Removal::Banned, false) => &["301"],
     }
 }
 
@@ -582,25 +596,29 @@ pub(super) struct Refusal<'a> {
     pub(super) id: Option<&'a str>,
     pub(super) condition: StanzaErrorCondition,
     pub(super) class: Option<StanzaErrorClass>,
-    /// The role item that the error names.
-    pub(super) item: Option<&'a RoleItem>,
+    /// The item that the error names.
+    pub(super) item: Option<&'a RefusedItem>,
 }
 
 fn refused_item<A: ChunkAllocator>(
-    item: &RoleItem,
+    item: &RefusedItem,
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
-    let role = item.role.map_or("none", role_text);
-    let item = Element::builder_in("item", ADMIN_NAMESPACE, arena)?
-        .attribute("nick", "", &item.nick)?
-        .attribute("role", "", role)?
-        .build()?;
+    let item = match item {
+        RefusedItem::Role(item) => Element::builder_in("item", ADMIN_NAMESPACE, arena)?
+            .attribute("nick", "", &item.nick)?
+            .attribute("role", "", item.role.map_or("none", role_text))?,
+        RefusedItem::Affiliation(item) => Element::builder_in("item", ADMIN_NAMESPACE, arena)?
+            .attribute("affiliation", "", affiliation_text(item.affiliation))?
+            .attribute("jid", "", &item.jid)?,
+    }
+    .build()?;
     Element::builder_in("query", ADMIN_NAMESPACE, arena)?
         .child(item)?
         .build()
 }
 
-/// Builds an error from `addressed` to `to`, echoing the `muc` element of a join or the refused role item.
+/// Builds an error from `addressed` to `to`, echoing the `muc` element of a join or the refused `muc#admin` item.
 /// The error is built from a request-shaped message because only a request can become a reply.
 pub(super) fn error_stanza<A: ChunkAllocator>(
     refusal: &Refusal<'_>,
@@ -669,7 +687,8 @@ fn refusal_of(reply: &Reply) -> Option<(StanzaErrorCondition, Option<StanzaError
         | Reply::Configuration { .. }
         | Reply::RoomInfo(_)
         | Reply::RoomItems
-        | Reply::RoleList(_) => return None,
+        | Reply::RoleList(_)
+        | Reply::AffiliationList { .. } => return None,
     })
 }
 
@@ -677,7 +696,7 @@ fn reply_stanza<A: ChunkAllocator>(
     env: &Env,
     reply: &Reply,
     request: &Request,
-    refused: Option<&RoleItem>,
+    refused: Option<&RefusedItem>,
     arena: &mut Arena<A>,
 ) -> Result<Stanza, DeliveryError> {
     let addressed = match &request.nick {
@@ -731,6 +750,9 @@ fn reply_stanza<A: ChunkAllocator>(
         Reply::RoomInfo(info) => Some(disco::room_info(info, arena)?),
         Reply::RoomItems => Some(disco::room_items(arena)?),
         Reply::RoleList(page) => Some(role_list(page, arena)?),
+        Reply::AffiliationList { affiliation, page } => {
+            Some(affiliation_list(*affiliation, page, arena)?)
+        }
         _ => None,
     };
     let mut result = Stanza::builder_in(StanzaType::Iq(IqType::Result), CLIENT, arena)
@@ -781,6 +803,53 @@ fn role_list<A: ChunkAllocator>(
     query.build()
 }
 
+/// Each item shows the bare address and, for a ban that kept one, its reason.
+fn affiliation_list<A: ChunkAllocator>(
+    affiliation: Affiliation,
+    page: &ListPage<AffiliationEntry>,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    let mut children = Vec::with_capacity(page.items.len() + 1);
+    for entry in &page.items {
+        let reason = entry
+            .reason
+            .as_deref()
+            .map(|reason| {
+                Element::builder_in("reason", ADMIN_NAMESPACE, arena)?
+                    .text(reason)?
+                    .build()
+            })
+            .transpose()?;
+        let mut item = Element::builder_in("item", ADMIN_NAMESPACE, arena)?
+            .attribute("affiliation", "", affiliation_text(Some(affiliation)))?
+            .attribute("jid", "", &entry.jid)?;
+        if let Some(reason) = reason {
+            item = item.child(reason)?;
+        }
+        children.push(item.build()?);
+    }
+    if let Some(set) = page.set {
+        let shown = match (set.index, page.items.first(), page.items.last()) {
+            (Some(index), Some(first), Some(last)) => Some(rsm::Page {
+                first: &first.jid,
+                index: Some(index),
+                last: &last.jid,
+            }),
+            _ => None,
+        };
+        let set = rsm::Reply {
+            page: shown,
+            count: Some(set.count),
+        };
+        children.push(set.build_in(arena)?);
+    }
+    let mut query = Element::builder_in("query", ADMIN_NAMESPACE, arena)?;
+    for child in children {
+        query = query.child(child)?;
+    }
+    query.build()
+}
+
 /// The answer to a request for a room that does not exist, built without a room actor.
 pub(super) fn absent_reply<A: ChunkAllocator>(
     room: &Arc<str>,
@@ -799,7 +868,7 @@ struct ReplySource<A: ChunkAllocator> {
     sender: Arc<dyn ServiceSender<A>>,
     reply: Reply,
     request: Request,
-    refused: Option<RoleItem>,
+    refused: Option<RefusedItem>,
     visit: u64,
     done: bool,
 }
@@ -990,11 +1059,12 @@ impl<A: ChunkAllocator> Source<A> for VoiceApproval<A> {
     }
 }
 
-/// Each kicked occupant's own unavailable presence, with status 110 and 307.
+/// Each removed occupant's own unavailable presence, with status 110 and the code of its removal.
 struct Kicked<A: ChunkAllocator> {
     env: Env,
     sender: Arc<dyn ServiceSender<A>>,
     kicked: std::vec::IntoIter<Regrade>,
+    removal: Removal,
     actor: Option<Arc<str>>,
     whois: Whois,
 }
@@ -1006,7 +1076,7 @@ impl<A: ChunkAllocator> Kicked<A> {
         let to = trusted(&occupant.member.real, &mut arena)?;
         let sees_jids = self.whois.reveals_to(occupant.member.role);
         let actor = self.actor.as_deref();
-        let codes = &["110", "307"];
+        let codes = removal_codes(self.removal, true);
         let stanza = kicked_presence(&self.env, kicked, actor, sees_jids, codes, to, &mut arena)?;
         Ok(Env::outgoing(
             stanza,
@@ -1182,9 +1252,10 @@ enum Cast<A: ChunkAllocator> {
     },
     /// The notice of a configuration change.
     Configured(Changes),
-    /// A kicked occupant's unavailable presence with status 307.
+    /// A removed occupant's unavailable presence with the code of its removal.
     Kicked {
         kicked: Regrade,
+        removal: Removal,
         actor: Option<Arc<str>>,
     },
     /// The presence of an occupant with the role a request gave it, with status 110 to the occupant itself.
@@ -1371,12 +1442,16 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 let from = self.env.room_jid(arena)?;
                 Ok(notice(from, to, notice_codes(*changes), arena)?)
             }
-            Cast::Kicked { kicked, actor } => kicked_presence(
+            Cast::Kicked {
+                kicked,
+                removal,
+                actor,
+            } => kicked_presence(
                 &self.env,
                 kicked,
                 actor.as_deref(),
                 target.sees_jids,
-                &["307"],
+                removal_codes(*removal, false),
                 to,
                 arena,
             ),
@@ -1599,6 +1674,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             Some(Event::Moderated {
                 kicked,
                 regraded,
+                removal,
                 actor,
                 targets,
                 whois,
@@ -1608,6 +1684,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                         env: env.clone(),
                         sender: Arc::clone(sender),
                         kicked: kicked.clone().into_iter(),
+                        removal,
                         actor: actor.clone(),
                         whois,
                     }));
@@ -1618,6 +1695,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 if !targets.is_empty() {
                     let kicked = kicked.into_iter().map(|kicked| Cast::Kicked {
                         kicked,
+                        removal,
                         actor: actor.clone(),
                     });
                     let regraded = regraded.into_iter().map(|regraded| Cast::Regraded {

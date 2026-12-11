@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod admin;
+mod affiliations;
 mod config;
 mod discovery;
 mod history;
@@ -1739,10 +1740,6 @@ fn other_room_requests_get_service_unavailable() -> TestResult {
     for (kind, payload) in [
         ("get", "<query xmlns='jabber:iq:version'/>".to_owned()),
         ("get", "<ping xmlns='urn:xmpp:ping'/>".to_owned()),
-        (
-            "get",
-            format!("<query xmlns='{MUC}#admin'><item affiliation='owner'/></query>"),
-        ),
         ("set", format!("<query xmlns='{DISCO_INFO}'/>")),
     ] {
         alice.send(&format!(

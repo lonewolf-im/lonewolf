@@ -35,9 +35,9 @@ use super::{
     Affiliation, Change, Changes, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
     HistoryRequest, InfoTarget, Lapse, Listing, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant,
     Outcome, Outgoing, Output, OwnerRequest, PagePosition, PageRequest, PendingIqs, Phase,
-    QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, Render, Reply, Request, RequestKind, Role,
-    RoleItem, Room, RoomConfig, RoomSecret, RoomStore, Source, Subject, Submission, Target,
-    VisitNumbers, VoiceRequest, Whois, bare_jid,
+    QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, RefusedItem, Render, Reply, Request,
+    RequestKind, Role, RoleItem, Room, RoomConfig, RoomSecret, RoomStore, Source, Subject,
+    Submission, Target, VisitNumbers, VoiceRequest, Whois, bare_jid,
 };
 use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
@@ -587,7 +587,7 @@ impl Rig {
         visits.sort_by_key(|(real, _)| real.clone());
         Snapshot {
             phase: self.room.phase,
-            affiliations: self.room.affiliations.clone().into_iter().collect(),
+            affiliations: self.room.affiliations.entries(),
             visits,
             members: self.room.members.to_vec(),
             targets: self.room.targets.to_vec(),
@@ -635,7 +635,7 @@ fn assert_invariants(room: &Room) {
     if room.phase == Phase::Locked {
         for real in room.visits.keys() {
             assert!(
-                room.affiliations.contains_key(bare_jid(real)),
+                room.affiliations.own(bare_jid(real)).is_some(),
                 "I4: {real} visits a locked room without owning it"
             );
         }
@@ -727,8 +727,10 @@ fn racing_creates_yield_one_owner() {
         assert_eq!(joiner.member.affiliation, Some(Affiliation::Owner));
         assert_eq!(second.output.reply, Some(Reply::ItemNotFound));
         assert!(second.output.event.is_none());
-        let owners: Vec<_> = rig.room.affiliations.keys().map(|bare| &**bare).collect();
-        assert_eq!(owners, [bare_jid(order[0].0)]);
+        assert_eq!(
+            rig.room.affiliations.entries(),
+            [(bare_jid(order[0].0).into(), Affiliation::Owner)]
+        );
         assert_eq!(rig.room.visits.len(), 1);
     }
 
@@ -738,7 +740,7 @@ fn racing_creates_yield_one_owner() {
     let (joiner, created, _, _) = joined(&second.output);
     assert!(!created, "the owner's second resource does not create");
     assert_eq!(joiner.member.role, Role::Moderator);
-    assert_eq!(rig.room.affiliations.len(), 1);
+    assert_eq!(rig.room.affiliations.entries().len(), 1);
 }
 
 thread_local! {
@@ -1500,7 +1502,7 @@ fn last_leave_and_join_in_either_order() {
     rig.apply(leave(ALICE));
     assert_eq!(rig.room.phase, Phase::Open);
     assert_eq!(rig.room.visits.len(), 1);
-    assert!(rig.room.affiliations.contains_key("alice@localhost"));
+    assert!(rig.room.affiliations.own("alice@localhost").is_some());
     assert_invariants(&rig.room);
 }
 
@@ -1511,8 +1513,10 @@ fn cancel_and_join_in_either_order() {
     rig.apply(owner(ALICE, OwnerRequest::Cancel));
     let bob = rig.apply(join(BOB, "bob"));
     assert!(joined(&bob.output).1, "the join after a cancel creates");
-    let owners: Vec<_> = rig.room.affiliations.keys().map(|bare| &**bare).collect();
-    assert_eq!(owners, ["bob@localhost"]);
+    assert_eq!(
+        rig.room.affiliations.entries(),
+        [("bob@localhost".into(), Affiliation::Owner)]
+    );
 
     let mut rig = Rig::new();
     rig.apply(join(ALICE, "alice"));
@@ -2092,8 +2096,8 @@ fn owner_affiliation_survives_a_visit_and_role_does_not() {
         "the visit and its role are gone"
     );
     assert_eq!(
-        rig.room.affiliations.get("alice@localhost"),
-        Some(&Affiliation::Owner)
+        rig.room.affiliations.own("alice@localhost"),
+        Some(Affiliation::Owner)
     );
 
     let again = rig.apply(join(ALICE, "alice"));
@@ -2104,7 +2108,7 @@ fn owner_affiliation_survives_a_visit_and_role_does_not() {
     assert_eq!(joiner.member.role, Role::Moderator);
     let member = rig.room.members.iter().find(|m| &*m.real == ALICE).unwrap();
     assert_eq!(member.role, Role::Moderator);
-    assert!(!rig.room.affiliations.contains_key("bob@localhost"));
+    assert!(rig.room.affiliations.own("bob@localhost").is_none());
 }
 
 #[test]
@@ -2716,12 +2720,7 @@ fn i3_owner_affiliation_is_written_by_the_creating_join_or_restored_from_a_recor
             rig.room.config.persistent && rig.room.is_vacant(),
             "only a persistent room without visits sleeps"
         );
-        let current: Vec<_> = rig
-            .room
-            .affiliations
-            .iter()
-            .map(|(bare, affiliation)| (bare.clone(), *affiliation))
-            .collect();
+        let current = rig.room.affiliations.entries();
         if current != previous {
             let reset = current.is_empty();
             assert!(
@@ -4533,6 +4532,7 @@ fn destroy_drops_forwarded_requests_without_answers() {
     assert_eq!(rig.room.next_deadline(), None);
 }
 
+mod affiliations;
 mod persistence;
 
 type Rows<'a> = Vec<(&'a str, Role)>;
@@ -4579,7 +4579,10 @@ fn role_set_with_a_refused_item_changes_nothing() {
     assert_eq!(refused.output.reply, Some(Reply::NotAllowed));
     assert_eq!(
         refused.output.refused,
-        Some(role_item("alice", Some(Role::Participant)))
+        Some(RefusedItem::Role(role_item(
+            "alice",
+            Some(Role::Participant)
+        )))
     );
     assert!(refused.output.event.is_none());
     assert_eq!(refused.change, Change::None);
@@ -4607,7 +4610,7 @@ fn each_item_sees_the_room_as_the_earlier_items_leave_it() {
     assert_eq!(kicked_twice.output.reply, Some(Reply::ItemNotFound));
     assert_eq!(
         kicked_twice.output.refused,
-        Some(role_item("carol", Some(Role::Visitor)))
+        Some(RefusedItem::Role(role_item("carol", Some(Role::Visitor))))
     );
     assert!(rig.room.nicks.contains_key("carol"));
 

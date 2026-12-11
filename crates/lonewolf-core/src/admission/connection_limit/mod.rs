@@ -2,51 +2,44 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use async_lock::Mutex;
-use lonewolf_util::token_bucket::TokenBucket;
-
-use crate::config::limits::EventRate;
 
 use super::rejection_report::RejectionReport;
 
 const MAX_TRACKED_SOURCES: usize = 16_384;
 const CLEANUP_INTERVAL: Duration = Duration::from_secs(1);
 
-pub(crate) struct AttemptLimiter {
-    per_second: NonZeroUsize,
-    burst: NonZeroUsize,
+pub(crate) struct ConnectionLimiter {
+    max_per_ip: usize,
     state: Mutex<State>,
 }
 
-pub(crate) enum Admission {
-    Allowed,
+pub(crate) enum ConnectionAdmission {
+    Allowed(ConnectionPermit),
     Denied {
         outcome: &'static str,
         report_count: Option<u64>,
     },
 }
 
-impl Admission {
-    #[cfg(test)]
-    fn is_allowed(&self) -> bool {
-        matches!(self, Self::Allowed)
-    }
+pub(crate) struct ConnectionPermit {
+    active: Arc<AtomicUsize>,
 }
 
 struct State {
-    sources: HashMap<IpAddr, TokenBucket>,
+    sources: HashMap<IpAddr, Arc<AtomicUsize>>,
     next_cleanup: Instant,
     report: RejectionReport,
 }
 
-impl AttemptLimiter {
-    pub(crate) fn new(rate: &EventRate) -> Self {
+impl ConnectionLimiter {
+    pub(crate) fn new(max_per_ip: usize) -> Self {
         Self {
-            per_second: rate.per_second,
-            burst: rate.burst,
+            max_per_ip,
             state: Mutex::new(State {
                 sources: HashMap::new(),
                 next_cleanup: Instant::now(),
@@ -55,42 +48,48 @@ impl AttemptLimiter {
         }
     }
 
-    pub(crate) async fn admit(&self, source: IpAddr, now: Instant) -> Admission {
+    pub(crate) async fn reserve(&self, source: IpAddr, now: Instant) -> ConnectionAdmission {
         let mut state = self.state.lock().await;
         if !state.sources.contains_key(&source) && state.sources.len() >= MAX_TRACKED_SOURCES {
             if now >= state.next_cleanup {
-                state.sources.retain(|_, bucket| {
-                    bucket.replenish(self.per_second, self.burst, now);
-                    bucket.available() < self.burst.get()
-                });
+                state
+                    .sources
+                    .retain(|_, active| active.load(Ordering::Acquire) != 0);
                 state.next_cleanup = now.checked_add(CLEANUP_INTERVAL).unwrap_or(now);
             }
             if state.sources.len() >= MAX_TRACKED_SOURCES {
                 return state.deny(now, "source_tracking_full");
             }
         }
-        let bucket = state
+        let active = state
             .sources
             .entry(source)
-            .or_insert(TokenBucket::new(self.burst, now));
-        bucket.replenish(self.per_second, self.burst, now);
-        if bucket.available() == 0 {
-            return state.deny(now, "rate_limited");
+            .or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+        if active.load(Ordering::Acquire) >= self.max_per_ip {
+            return state.deny(now, "connection_limit");
         }
-        bucket.consume(1);
-        Admission::Allowed
+        active.fetch_add(1, Ordering::AcqRel);
+        ConnectionAdmission::Allowed(ConnectionPermit {
+            active: Arc::clone(active),
+        })
     }
 }
 
 impl State {
-    fn deny(&mut self, now: Instant, outcome: &'static str) -> Admission {
-        Admission::Denied {
+    fn deny(&mut self, now: Instant, outcome: &'static str) -> ConnectionAdmission {
+        ConnectionAdmission::Denied {
             outcome,
             report_count: self.report.record(now),
         }
     }
 }
 
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let previous = self.active.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(previous > 0);
+    }
+}
+
 #[cfg(test)]
-#[path = "tests/attempt_limit.rs"]
 mod tests;

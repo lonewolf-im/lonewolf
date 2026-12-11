@@ -150,5 +150,4 @@ impl<W: AsyncWrite + Unpin> StreamWriter<W> {
 }
 
 #[cfg(test)]
-#[path = "tests/writer.rs"]
 mod tests;

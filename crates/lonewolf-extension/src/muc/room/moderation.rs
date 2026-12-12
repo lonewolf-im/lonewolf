@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use lonewolf_util::arena::ChunkAllocator;
 
+use super::rows::{Listed, StoredAffiliation};
 use super::{
     Affiliation, AffiliationEntry, AffiliationItem, Change, Ctx, Event, Lapse, Lapsed, ListPage,
     Member, Occupant, Outcome, Output, PageRequest, Phase, RefusedItem, Regrade, Removal, Reply,
-    Role, RoleItem, Room, Selection, Target, VOICE_REQUEST_INTERVAL, VoiceRequest, Whois,
-    administers, bare_jid, default_role, domain_of, select,
+    Role, RoleItem, Room, RoomWrite, Selection, Target, VOICE_REQUEST_INTERVAL, VoiceRequest,
+    Whois, administers, bare_jid, default_role, domain_of, select,
 };
+use crate::muc::Limits;
 use crate::muc::admin::{affiliation_item_len, role_item_len};
 
 /// What the requester may do, taken from before its request.
@@ -392,31 +394,12 @@ impl Room {
         real: &str,
         items: Vec<AffiliationItem>,
     ) -> Outcome<A> {
-        let requester = bare_jid(real);
-        let standing = self.standing(real);
-        if self.phase == Phase::Locked && !standing.owns() {
-            return ctx.answer(Reply::ItemNotFound);
-        }
-        for (index, item) in items.iter().enumerate() {
-            let current = items[..index]
-                .iter()
-                .rev()
-                .find(|earlier| earlier.jid == item.jid)
-                .map_or_else(
-                    || self.affiliations.own(&item.jid),
-                    |earlier| earlier.affiliation,
-                );
-            if let Some(reply) = refusal(standing, requester, current, item) {
-                let mut outcome = ctx.answer(reply);
-                outcome.output.refused = items.into_iter().nth(index).map(RefusedItem::Affiliation);
-                return outcome;
-            }
-        }
-        if !self
-            .affiliations
-            .admits(&items, ctx.limits.max_affiliations_per_room)
-        {
-            return ctx.answer(Reply::ResourceConstraint);
+        if let Some((reply, index)) = self.affiliation_refusal(real, &items, ctx.limits) {
+            let mut outcome = ctx.answer(reply);
+            outcome.output.refused = index
+                .and_then(|index| items.into_iter().nth(index))
+                .map(RefusedItem::Affiliation);
+            return outcome;
         }
         let changed: Vec<&str> = items
             .iter()
@@ -444,6 +427,67 @@ impl Room {
                 .lapsing(lapsed),
             None => ctx.answer(Reply::Done),
         }
+    }
+
+    /// The refusal of the affiliation set `items` from `real`, with the index of the item that the refusal names, or None
+    /// when the set applies.
+    pub(super) fn affiliation_refusal(
+        &self,
+        real: &str,
+        items: &[AffiliationItem],
+        limits: &Limits,
+    ) -> Option<(Reply, Option<usize>)> {
+        let requester = bare_jid(real);
+        let standing = self.standing(real);
+        if self.phase == Phase::Locked && !standing.owns() {
+            return Some((Reply::ItemNotFound, None));
+        }
+        for (index, item) in items.iter().enumerate() {
+            let current = items[..index]
+                .iter()
+                .rev()
+                .find(|earlier| earlier.jid == item.jid)
+                .map_or_else(
+                    || self.affiliations.own(&item.jid),
+                    |earlier| earlier.affiliation,
+                );
+            if let Some(reply) = refusal(standing, requester, current, item) {
+                return Some((reply, Some(index)));
+            }
+        }
+        (!self
+            .affiliations
+            .admits(items, limits.max_affiliations_per_room))
+        .then_some((Reply::ResourceConstraint, None))
+    }
+
+    /// The rows that the accepted set `items` changes: the entry each changed address ends with, the last item for an
+    /// address deciding it, and the addresses that lose their entry. None when no entry changes.
+    pub(super) fn affiliation_rows(&self, items: &[AffiliationItem]) -> Option<RoomWrite> {
+        let mut put = Vec::new();
+        let mut delete = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let reason = item.reason.as_deref();
+            if items[index + 1..].iter().any(|later| later.jid == item.jid)
+                || self.affiliations.holds(&item.jid, item.affiliation, reason)
+            {
+                continue;
+            }
+            match item.affiliation {
+                None => delete.push(Arc::clone(&item.jid)),
+                Some(affiliation) => put.extend(Listed::of(affiliation).map(|affiliation| {
+                    StoredAffiliation {
+                        jid: Arc::clone(&item.jid),
+                        affiliation,
+                        reason: item
+                            .reason
+                            .clone()
+                            .filter(|_| affiliation == Listed::Outcast),
+                    }
+                })),
+            }
+        }
+        (!put.is_empty() || !delete.is_empty()).then_some(RoomWrite::Affiliations { put, delete })
     }
 
     /// Removes the affiliations and remembered roles of `accounts`, bare JIDs of deleted local accounts, and tells the

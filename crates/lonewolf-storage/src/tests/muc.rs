@@ -5,7 +5,10 @@ use std::num::NonZeroUsize;
 use futures_executor::block_on;
 
 use super::TestResult;
-use crate::muc::{MAX_MUC_ROOM_BYTES, MucRoomError, MucRoomReads, MucRoomWrites, StoredMucRoom};
+use crate::muc::{
+    MAX_MUC_AFFILIATION_BYTES, MAX_MUC_ROOM_BYTES, MucRoomError, MucRoomReads, MucRoomWrites,
+    StoredMucAffiliation, StoredMucRoom,
+};
 use crate::{Storage, WriteTransaction};
 
 const SERVICE: &str = "conference.example.com";
@@ -286,6 +289,249 @@ pub(crate) fn muc_room_writes_are_atomic_with_the_transaction<S: Storage>(
         assert_eq!(
             rooms(&storage.begin_read().await?, SERVICE).await?,
             [room("coven", b"new")]
+        );
+        Ok(())
+    })
+}
+
+fn row(jid: &str, value: &[u8]) -> StoredMucAffiliation {
+    StoredMucAffiliation {
+        jid: Box::from(jid),
+        value: Box::from(value),
+    }
+}
+
+async fn rows(
+    reader: &impl MucRoomReads,
+    service: &str,
+    room: &str,
+) -> TestResult<Vec<StoredMucAffiliation>> {
+    Ok(reader
+        .muc_affiliations_after(service, room, None, NonZeroUsize::MAX)
+        .await?)
+}
+
+pub(crate) fn muc_affiliations_are_read_per_room_in_address_order_and_paged_once<S: Storage>(
+    storage: S,
+) -> TestResult {
+    block_on(async {
+        let rooms = [
+            (SERVICE, "coven"),
+            (SERVICE, "covens"),
+            ("conference.example.org", "coven"),
+        ];
+        let mut writer = storage.begin_write().await?;
+        for (service, room) in rooms {
+            for jid in ["witch@shakespeare.lit", "", "crone@shakespeare.lit", "z"] {
+                let value = format!("{service}/{room}/{jid}");
+                writer
+                    .put_muc_affiliation(service, room, jid, value.as_bytes())
+                    .await?;
+            }
+        }
+        writer.commit().await?;
+
+        let reader = storage.begin_read().await?;
+        for (service, room) in rooms {
+            let expected = ["", "crone@shakespeare.lit", "witch@shakespeare.lit", "z"]
+                .map(|jid| row(jid, format!("{service}/{room}/{jid}").as_bytes()));
+            assert_eq!(rows(&reader, service, room).await?, expected);
+
+            let mut paged = Vec::new();
+            let mut after: Option<Box<str>> = None;
+            loop {
+                let page = reader
+                    .muc_affiliations_after(
+                        service,
+                        room,
+                        after.as_deref(),
+                        NonZeroUsize::new(3).ok_or("zero limit")?,
+                    )
+                    .await?;
+                after = page.last().map(|row| row.jid.clone());
+                let last = page.len() < 3;
+                paged.extend(page);
+                if last {
+                    break;
+                }
+            }
+            assert_eq!(paged, expected);
+            assert_eq!(
+                reader
+                    .muc_affiliations_after(service, room, Some("d"), NonZeroUsize::MIN)
+                    .await?,
+                [row(
+                    "witch@shakespeare.lit",
+                    format!("{service}/{room}/witch@shakespeare.lit").as_bytes()
+                )]
+            );
+        }
+        assert!(rows(&reader, SERVICE, "cove").await?.is_empty());
+        assert!(
+            rows(&reader, "conference.example", "coven")
+                .await?
+                .is_empty()
+        );
+        assert!(rooms_after(&reader, SERVICE, None).await?.is_empty());
+        Ok(())
+    })
+}
+
+pub(crate) fn a_muc_affiliation_put_replaces_and_a_delete_reports_existence_once<S: Storage>(
+    storage: S,
+) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        writer
+            .put_muc_affiliation(SERVICE, "coven", "witch@shakespeare.lit", b"\x03old")
+            .await?;
+        writer
+            .put_muc_affiliation(SERVICE, "coven", "witch@shakespeare.lit", b"\x02")
+            .await?;
+        assert_eq!(
+            rows(&writer, SERVICE, "coven").await?,
+            [row("witch@shakespeare.lit", b"\x02")]
+        );
+        writer.commit().await?;
+
+        let mut writer = storage.begin_write().await?;
+        for existed in [true, false] {
+            assert_eq!(
+                writer
+                    .delete_muc_affiliation(SERVICE, "coven", "witch@shakespeare.lit")
+                    .await?,
+                existed
+            );
+        }
+        assert!(
+            !writer
+                .delete_muc_affiliation(SERVICE, "absent", "witch@shakespeare.lit")
+                .await?
+        );
+        writer.commit().await?;
+        assert!(
+            rows(&storage.begin_read().await?, SERVICE, "coven")
+                .await?
+                .is_empty()
+        );
+        Ok(())
+    })
+}
+
+pub(crate) fn a_muc_affiliation_over_the_byte_limit_is_refused_and_writes_nothing<S: Storage>(
+    storage: S,
+) -> TestResult {
+    block_on(async {
+        let largest = vec![b'a'; MAX_MUC_AFFILIATION_BYTES];
+        let oversized = vec![b'b'; MAX_MUC_AFFILIATION_BYTES + 1];
+        assert_eq!(oversized.len(), 258);
+        let mut writer = storage.begin_write().await?;
+        writer
+            .put_muc_affiliation(SERVICE, "coven", "crone@shakespeare.lit", &largest)
+            .await?;
+        for jid in ["crone@shakespeare.lit", "witch@shakespeare.lit"] {
+            let error = writer
+                .put_muc_affiliation(SERVICE, "coven", jid, &oversized)
+                .await
+                .expect_err("oversized affiliation accepted");
+            assert!(matches!(error, MucRoomError::TooLarge));
+        }
+        writer.commit().await?;
+        assert_eq!(
+            rows(&storage.begin_read().await?, SERVICE, "coven").await?,
+            [row("crone@shakespeare.lit", &largest)]
+        );
+        Ok(())
+    })
+}
+
+pub(crate) fn deleting_a_muc_room_removes_its_affiliations_and_only_its_own<S: Storage>(
+    storage: S,
+) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        writer.put_muc_room(SERVICE, "coven", b"coven").await?;
+        writer.put_muc_room(SERVICE, "covens", b"covens").await?;
+        for room in ["coven", "covens", "cove", "unrecorded"] {
+            for jid in ["", "witch@shakespeare.lit"] {
+                writer
+                    .put_muc_affiliation(SERVICE, room, jid, room.as_bytes())
+                    .await?;
+            }
+        }
+        writer
+            .put_muc_affiliation(
+                "conference.example.org",
+                "coven",
+                "witch@shakespeare.lit",
+                b"",
+            )
+            .await?;
+        writer.commit().await?;
+
+        let mut writer = storage.begin_write().await?;
+        assert!(writer.delete_muc_room(SERVICE, "coven").await?);
+        assert!(!writer.delete_muc_room(SERVICE, "unrecorded").await?);
+        writer.commit().await?;
+
+        let reader = storage.begin_read().await?;
+        assert_eq!(rooms(&reader, SERVICE).await?, [room("covens", b"covens")]);
+        for gone in ["coven", "unrecorded"] {
+            assert!(rows(&reader, SERVICE, gone).await?.is_empty());
+        }
+        for kept in ["covens", "cove"] {
+            assert_eq!(
+                rows(&reader, SERVICE, kept).await?,
+                [
+                    row("", kept.as_bytes()),
+                    row("witch@shakespeare.lit", kept.as_bytes())
+                ]
+            );
+        }
+        assert_eq!(
+            rows(&reader, "conference.example.org", "coven").await?,
+            [row("witch@shakespeare.lit", b"")]
+        );
+        Ok(())
+    })
+}
+
+pub(crate) fn dropping_a_muc_write_leaves_records_and_affiliations_unchanged<S: Storage>(
+    storage: S,
+) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        writer.put_muc_room(SERVICE, "coven", b"old").await?;
+        writer
+            .put_muc_affiliation(SERVICE, "coven", "witch@shakespeare.lit", b"\x03")
+            .await?;
+        writer.commit().await?;
+
+        let mut writer = storage.begin_write().await?;
+        writer.put_muc_room(SERVICE, "coven", b"new").await?;
+        writer
+            .put_muc_affiliation(SERVICE, "coven", "witch@shakespeare.lit", b"\x01")
+            .await?;
+        writer
+            .put_muc_affiliation(SERVICE, "coven", "crone@shakespeare.lit", b"\x02")
+            .await?;
+        drop(writer);
+        let mut writer = storage.begin_write().await?;
+        assert!(
+            writer
+                .delete_muc_affiliation(SERVICE, "coven", "witch@shakespeare.lit")
+                .await?
+        );
+        drop(writer);
+        let mut writer = storage.begin_write().await?;
+        assert!(writer.delete_muc_room(SERVICE, "coven").await?);
+        drop(writer);
+
+        let reader = storage.begin_read().await?;
+        assert_eq!(rooms(&reader, SERVICE).await?, [room("coven", b"old")]);
+        assert_eq!(
+            rows(&reader, SERVICE, "coven").await?,
+            [row("witch@shakespeare.lit", b"\x03")]
         );
         Ok(())
     })

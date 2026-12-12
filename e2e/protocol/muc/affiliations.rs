@@ -22,21 +22,21 @@ const FOURTHWITCH: &str = "room@conference.localhost/fourthwitch";
 const BOB_LAPTOP: &str = "bob@localhost/laptop";
 const DAVE: &str = "dave@localhost/cave";
 
-fn affiliate(client: &mut Client, id: &str, items: &str) -> TestResult {
+pub(super) fn affiliate(client: &mut Client, id: &str, items: &str) -> TestResult {
     client.send(&format!(
         "<iq type='set' to='{ROOM}' id='{id}'><query xmlns='{ADMIN}'>{items}</query></iq>"
     ))
 }
 
-fn grant(affiliation: &str, jid: &str) -> String {
+pub(super) fn grant(affiliation: &str, jid: &str) -> String {
     format!("<item affiliation='{affiliation}' jid='{jid}'/>")
 }
 
-fn ban(jid: &str, reason: &str) -> String {
+pub(super) fn ban(jid: &str, reason: &str) -> String {
     format!("<item affiliation='outcast' jid='{jid}'><reason>{reason}</reason></item>")
 }
 
-fn list_affiliation(
+pub(super) fn list_affiliation(
     client: &mut Client,
     id: &str,
     affiliation: &str,
@@ -48,13 +48,13 @@ fn list_affiliation(
     ))
 }
 
-fn admin_result(id: &str, to: &str, content: &str) -> String {
+pub(super) fn admin_result(id: &str, to: &str, content: &str) -> String {
     format!(
         "<iq xmlns='{CLIENT}' type='result' id='{id}' from='{ROOM}' to='{to}'><query xmlns='{ADMIN}'>{content}</query></iq>"
     )
 }
 
-fn forbidden_join(id: &str, occupant: &str, to: &str) -> String {
+pub(super) fn forbidden_join(id: &str, occupant: &str, to: &str) -> String {
     presence_refusal(id, occupant, to, &stanza_error("auth", "forbidden"))
 }
 

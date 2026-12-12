@@ -10,6 +10,8 @@ use std::num::NonZeroUsize;
 use crate::StorageError;
 
 pub const MAX_MUC_ROOM_BYTES: usize = 16_384;
+/// One affiliation byte and a reason of at most 256 bytes.
+pub const MAX_MUC_AFFILIATION_BYTES: usize = 257;
 
 #[derive(Eq, PartialEq)]
 pub struct StoredMucRoom {
@@ -26,13 +28,20 @@ impl fmt::Debug for StoredMucRoom {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
+pub struct StoredMucAffiliation {
+    pub jid: Box<str>,
+    pub value: Box<[u8]>,
+}
+
 #[derive(Debug)]
 pub enum MucRoomError {
     TooLarge,
     Storage(StorageError),
 }
 
-/// Keys are the conference domain and room localpart, compared byte for byte as given.
+/// Keys are the conference domain and room localpart, and for an affiliation also its address, compared byte for byte
+/// as given.
 pub trait MucRoomReads {
     /// Returns up to `limit` rooms of `service` in room order, starting after `after`.
     ///
@@ -44,6 +53,17 @@ pub trait MucRoomReads {
         after: Option<&str>,
         limit: NonZeroUsize,
     ) -> impl Future<Output = Result<Vec<StoredMucRoom>, MucRoomError>> + Send;
+
+    /// Returns up to `limit` affiliations of `room` in address order, starting after `after`.
+    ///
+    /// A missing `after` address is a valid cursor. Values are returned as stored, without checking the write limit.
+    fn muc_affiliations_after(
+        &self,
+        service: &str,
+        room: &str,
+        after: Option<&str>,
+        limit: NonZeroUsize,
+    ) -> impl Future<Output = Result<Vec<StoredMucAffiliation>, MucRoomError>> + Send;
 }
 
 pub trait MucRoomWrites {
@@ -55,18 +75,35 @@ pub trait MucRoomWrites {
         record: &[u8],
     ) -> impl Future<Output = Result<(), MucRoomError>> + Send;
 
-    /// Reports whether a record existed.
+    /// Deletes the record and every affiliation of the room, and reports whether a record existed.
     fn delete_muc_room(
         &mut self,
         service: &str,
         room: &str,
+    ) -> impl Future<Output = Result<bool, MucRoomError>> + Send;
+
+    /// Inserts or replaces the affiliation, refusing a value longer than [`MAX_MUC_AFFILIATION_BYTES`].
+    fn put_muc_affiliation(
+        &mut self,
+        service: &str,
+        room: &str,
+        jid: &str,
+        value: &[u8],
+    ) -> impl Future<Output = Result<(), MucRoomError>> + Send;
+
+    /// Reports whether the affiliation existed.
+    fn delete_muc_affiliation(
+        &mut self,
+        service: &str,
+        room: &str,
+        jid: &str,
     ) -> impl Future<Output = Result<bool, MucRoomError>> + Send;
 }
 
 impl fmt::Display for MucRoomError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::TooLarge => formatter.write_str("MUC room record exceeds the byte limit"),
+            Self::TooLarge => formatter.write_str("MUC room data exceeds its byte limit"),
             Self::Storage(error) => write!(formatter, "MUC room storage failed: {error}"),
         }
     }

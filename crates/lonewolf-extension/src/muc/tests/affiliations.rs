@@ -4,15 +4,17 @@ use lonewolf_xmpp::stanza::rsm::{NAMESPACE as RSM, Page, Reply};
 use lonewolf_xmpp::stanza::{IqType, RoutedStanza, StanzaErrorCondition, StanzaType};
 
 use super::moderation::scratch;
+use super::persistence::persistent_room;
 use super::rooms::{
     ALICE, BOB, FIRSTWITCH, ROOM, assert_refused, iq, join, room_with_bob, unlock_request,
 };
-use super::support::{El, G, Harness, el, stanza};
+use super::support::{El, G, Harness, SERVICE, el, record, stanza};
 use crate::muc::ADMIN_NAMESPACE;
 use crate::muc::admin::{
     self, AdminRequest, MAX_ADMIN_ITEMS, MAX_ADMIN_LIST_REPLY_BYTES, MAX_ADMIN_REASON_BYTES,
     MAX_BARE_JID_BYTES, admin_envelope_len, affiliation_item_len, page_request,
 };
+use crate::muc::options::MAX_AFFILIATIONS_PER_ROOM;
 use crate::muc::room::{Affiliation, AffiliationItem, PagePosition, PageRequest};
 
 const TREASON: &str = "Treason";
@@ -531,4 +533,195 @@ fn ban_list_pages_stay_within_the_bound_with_the_longest_addresses_and_reasons()
     let bob = affiliation_list(&h, BOB, "page", "outcast", Some(&[("max", "0")]));
     assert!(bob.xml.contains("<forbidden "), "{}", bob.xml);
     assert!(!bob.xml.contains("<count>"), "{}", bob.xml);
+}
+
+/// Sends an affiliation set to `room` and waits for its answer, which may follow a storage write.
+fn stored_set(h: &Harness, from: &str, room: &str, items: Vec<El>) -> String {
+    let jid = format!("{room}@{SERVICE}");
+    h.send(iq(IqType::Set, from, &jid, query(items))).unwrap();
+    let answers: Vec<String> = h
+        .sends_until_one_to(from)
+        .into_iter()
+        .filter(|out| out.to == from && out.xml.starts_with("<iq"))
+        .map(|out| out.xml)
+        .collect();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    answers.into_iter().next().unwrap_or_default()
+}
+
+fn addresses(list: &AffiliationList) -> Vec<&str> {
+    list.xml
+        .split("jid=\"")
+        .skip(1)
+        .filter_map(|rest| rest.split('"').next())
+        .collect()
+}
+
+fn count(h: &Harness, affiliation: &str) -> String {
+    let list = affiliation_list(h, ALICE, "count", affiliation, Some(&[("max", "0")]));
+    let start = list.xml.find("<count>").expect(&list.xml) + "<count>".len();
+    list.xml[start..start + list.xml[start..].find("</count>").unwrap()].to_owned()
+}
+
+#[test]
+fn a_persistent_room_keeps_its_lists_across_a_restart_and_startup_writes_nothing() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    let answer = stored_set(
+        &h,
+        ALICE,
+        "room",
+        vec![
+            because(item("outcast", "bob@localhost"), TREASON),
+            item("member", "carol@localhost"),
+            item("admin", "dave@localhost"),
+        ],
+    );
+    assert!(answer.contains("type=\"result\""), "{answer}");
+    let rows = h.stored_rows(SERVICE, "room");
+    assert_eq!(rows.len(), 3);
+
+    let h = h.restarted(None).unwrap();
+    assert_eq!(h.stored_rows(SERVICE, "room"), rows);
+    let bans = affiliation_list(&h, ALICE, "bans", "outcast", None);
+    assert!(bans.xml.contains(TREASON), "{}", bans.xml);
+    for (affiliation, jid) in [
+        ("outcast", "bob@localhost"),
+        ("member", "carol@localhost"),
+        ("admin", "dave@localhost"),
+    ] {
+        let list = affiliation_list(&h, ALICE, "list", affiliation, None);
+        assert_eq!(addresses(&list), [jid]);
+    }
+    let result = h.send(join(BOB, &format!("{ROOM}/bob")));
+    assert_refused(&h, result, BOB, ("auth", "forbidden"));
+}
+
+#[test]
+fn restore_skips_entries_it_cannot_read_and_keeps_the_others() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    let longest_reason = [&[3][..], "r".repeat(MAX_ADMIN_REASON_BYTES).as_bytes()].concat();
+    h.store_rows(
+        SERVICE,
+        "room",
+        &[
+            ("alice@localhost", b"\x01"),
+            ("bob@localhost", b"\x03Treason"),
+            ("carol@localhost", b"\x09"),
+            ("dave@localhost", b"\x02"),
+            ("erin@localhost", b"\x01reason"),
+            ("heath@localhost", &longest_reason),
+            ("", b"\x02"),
+        ],
+    );
+    let rows = h.stored_rows(SERVICE, "room");
+
+    let h = h.restarted(None).unwrap();
+    assert_eq!(
+        h.stored_rows(SERVICE, "room"),
+        rows,
+        "skipped entries stay stored"
+    );
+    let owners = affiliation_list(&h, ALICE, "owners", "owner", None);
+    assert_eq!(addresses(&owners), ["alice@localhost"]);
+    let admins = affiliation_list(&h, ALICE, "admins", "admin", None);
+    assert!(addresses(&admins).is_empty());
+    let members = affiliation_list(&h, ALICE, "members", "member", None);
+    assert_eq!(addresses(&members), ["dave@localhost"]);
+    let bans = affiliation_list(&h, ALICE, "bans", "outcast", None);
+    assert_eq!(addresses(&bans), ["bob@localhost", "heath@localhost"]);
+}
+
+#[test]
+fn restore_keeps_at_most_the_entries_and_bytes_that_any_setting_allows() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    persistent_room(&h, ALICE, "coven");
+    let many: Vec<String> = (0..=MAX_AFFILIATIONS_PER_ROOM)
+        .map(|index| format!("m{index:04}@localhost"))
+        .collect();
+    let rows: Vec<(&str, &[u8])> = many
+        .iter()
+        .map(|jid| (jid.as_str(), &b"\x02"[..]))
+        .collect();
+    h.store_rows(SERVICE, "room", &rows);
+    let long: Vec<String> = (0..=128)
+        .map(|index| format!("{index:03}{}", "a".repeat(1_021)))
+        .collect();
+    let rows: Vec<(&str, &[u8])> = long
+        .iter()
+        .map(|jid| (jid.as_str(), &b"\x02"[..]))
+        .collect();
+    h.store_rows(SERVICE, "coven", &rows);
+
+    let h = h.restarted(None).unwrap();
+    assert_eq!(count(&h, "member"), MAX_AFFILIATIONS_PER_ROOM.to_string());
+    let last = affiliation_list(&h, ALICE, "last", "member", Some(&[("before", "")]));
+    assert_eq!(last.last(), many[MAX_AFFILIATIONS_PER_ROOM - 1]);
+    let coven = format!("coven@{SERVICE}");
+    h.send(stanza(
+        StanzaType::Iq(IqType::Get),
+        ALICE,
+        &coven,
+        Some("coven"),
+        &[query(vec![listed("member"), paging(&[("max", "0")])])],
+    ))
+    .unwrap();
+    let reply = h.delivered().remove(0).xml;
+    assert!(reply.contains("<count>128</count>"), "{reply}");
+}
+
+#[test]
+fn a_room_restored_beyond_a_lowered_limit_keeps_its_entries_and_refuses_only_additions() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    let answer = stored_set(
+        &h,
+        ALICE,
+        "room",
+        vec![
+            because(item("outcast", "bob@localhost"), TREASON),
+            item("member", "carol@localhost"),
+            item("admin", "dave@localhost"),
+        ],
+    );
+    assert!(answer.contains("type=\"result\""), "{answer}");
+
+    let lowered = Some("max_affiliations_per_room = 1");
+    let h = h.restarted(lowered).unwrap();
+    assert_eq!(count(&h, "member"), "1");
+    assert_eq!(count(&h, "outcast"), "1");
+    assert_eq!(count(&h, "admin"), "1");
+    let result = h.send(join(BOB, &format!("{ROOM}/bob")));
+    assert_refused(&h, result, BOB, ("auth", "forbidden"));
+
+    let added = stored_set(&h, ALICE, "room", vec![item("member", "erin@localhost")]);
+    assert_eq!(
+        super::rooms::error_of(&added),
+        ("wait".into(), "resource-constraint".into())
+    );
+    let removed = stored_set(&h, ALICE, "room", vec![item("none", "carol@localhost")]);
+    assert!(removed.contains("type=\"result\""), "{removed}");
+    let members = affiliation_list(&h, ALICE, "members", "member", None);
+    assert!(addresses(&members).is_empty(), "{}", members.xml);
+    assert!(
+        h.stored_rows(SERVICE, "room")
+            .iter()
+            .all(|(jid, _)| jid != "carol@localhost")
+    );
+}
+
+#[test]
+fn a_record_without_entries_restores_as_a_room_without_lists() {
+    let h = Harness::new(None);
+    h.store_record(SERVICE, "room", &record("alice@localhost"));
+    h.start().unwrap();
+
+    for affiliation in ["admin", "member", "outcast"] {
+        let list = affiliation_list(&h, ALICE, "empty", affiliation, None);
+        assert!(addresses(&list).is_empty(), "{}", list.xml);
+    }
+    let owners = affiliation_list(&h, ALICE, "owners", "owner", None);
+    assert_eq!(addresses(&owners), ["alice@localhost"]);
 }

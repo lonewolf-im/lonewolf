@@ -2,18 +2,24 @@
 
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
+use super::affiliations::{admin_result, affiliate, ban, forbidden_join, grant, list_affiliation};
 use super::config::{
     DEFAULTS, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings,
     field, form, notice_from, request_form_of, result_from, submit_to,
 };
+use super::moderation::REASON;
 use super::{
-    ALICE, BOB, BODY, CLIENT, DISCO_INFO, DISCO_ITEMS, FIRSTWITCH, MUC, MUC_OWNER, OTHER_HOST,
-    ROOM, SERVICE, THIRDWITCH, alice, create, depart, expect_delayed, expect_owner_gone,
-    expect_refusal, groupchat, item, join, presence, presence_refusal, refused_join, stanza_error,
-    stored_subject, subject, user,
+    ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, DISCO_ITEMS, FIRSTWITCH, MUC, MUC_OWNER,
+    OTHER_HOST, ROOM, SECONDWITCH, SERVICE, THIRDWITCH, alice, create, depart, expect_delayed,
+    expect_owner_gone, expect_refusal, groupchat, item, join, open, presence, presence_refusal,
+    refused_join, stanza_error, stored_subject, subject, user,
 };
 
 const SUBJECT: &str = "<subject>Fire Burn and Cauldron Bubble!</subject>";
+const FOURTHWITCH: &str = "room@conference.localhost/fourthwitch";
+const FIFTHWITCH: &str = "room@conference.localhost/fifthwitch";
+const DAVE: &str = "dave@localhost/cave";
+const ERIN: &str = "erin@localhost/loom";
 
 pub(super) fn persistent_room(alice: &mut Client, fields: &[String]) -> TestResult {
     create(alice, ALICE, FIRSTWITCH)?;
@@ -314,4 +320,164 @@ fn deleting_an_account_destroys_its_room_on_another_hosts_conference_domain() ->
     create(&mut bob, BOB, THIRDWITCH)?;
     bob.close()?;
     Ok(())
+}
+
+#[test]
+fn ban_survives_a_restart() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    for name in ["bob", "carol", "dave", "erin"] {
+        suite.create_account(name, PASSWORD)?;
+    }
+    persistent_room(&mut alice, &[field(MODERATEDROOM, &["1"])])?;
+    let banned = ban("bob@localhost", REASON);
+    affiliate(
+        &mut alice,
+        "entries",
+        &[
+            banned.as_str(),
+            &grant("member", "carol@localhost"),
+            &grant("admin", "dave@localhost"),
+            &ban("erin@localhost", REASON),
+        ]
+        .concat(),
+    )?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "entries"))?;
+    affiliate(&mut alice, "lift", &grant("none", "erin@localhost"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "lift"))?;
+    alice.close()?;
+
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    refused_join(&mut bob, "banned", THIRDWITCH)?;
+    expect_refusal(&mut bob, &forbidden_join("banned", THIRDWITCH, BOB))?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    list_affiliation(&mut alice, "bans", "outcast", None)?;
+    alice.expect_xml(&admin_result("bans", ALICE, &banned))?;
+
+    let mut carol = suite.connect("carol", PASSWORD, "tablet")?;
+    join(&mut carol, SECONDWITCH)?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("member", "participant", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    depart(&mut carol, SECONDWITCH, &mut [])?;
+    let mut dave = suite.connect("dave", PASSWORD, "cave")?;
+    join(&mut dave, FOURTHWITCH)?;
+    dave.expect_xml(&presence(
+        FOURTHWITCH,
+        DAVE,
+        &item("admin", "moderator", Some(DAVE)),
+        &[110],
+    ))?;
+    dave.expect_xml(&subject(ROOM, DAVE))?;
+    depart(&mut dave, FOURTHWITCH, &mut [])?;
+    let mut erin = suite.connect("erin", PASSWORD, "loom")?;
+    join(&mut erin, FIFTHWITCH)?;
+    erin.expect_xml(&presence(
+        FIFTHWITCH,
+        ERIN,
+        &item("none", "visitor", None),
+        &[110],
+    ))?;
+    erin.expect_xml(&subject(ROOM, ERIN))?;
+    depart(&mut erin, FIFTHWITCH, &mut [])?;
+
+    for mut client in [alice, bob, carol, dave, erin] {
+        client.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn room_made_persistent_keeps_its_lists() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    suite.create_account("bob", PASSWORD)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    affiliate(&mut alice, "ban", &ban("bob@localhost", REASON))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "ban"))?;
+    submit_to(
+        &mut alice,
+        ROOM,
+        "persist",
+        &[field(PERSISTENTROOM, &["1"])],
+    )?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "persist"))?;
+    alice.expect_xml(&notice_from(ROOM, ALICE))?;
+    alice.close()?;
+
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    refused_join(&mut bob, "banned", THIRDWITCH)?;
+    expect_refusal(&mut bob, &forbidden_join("banned", THIRDWITCH, BOB))?;
+    bob.close()
+}
+
+#[test]
+fn destroyed_room_leaves_no_lists() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    persistent_room(&mut alice, &[])?;
+    affiliate(&mut alice, "ban", &ban("bob@localhost", REASON))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "ban"))?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    destroy(&mut alice, "begone")?;
+    persistent_room(&mut alice, &[])?;
+    alice.close()?;
+
+    suite.restart()?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    list_affiliation(&mut alice, "destroyed", "outcast", None)?;
+    alice.expect_xml(&admin_result("destroyed", ALICE, ""))?;
+
+    join(&mut alice, FIRSTWITCH)?;
+    alice.expect_xml(&presence(
+        FIRSTWITCH,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110],
+    ))?;
+    alice.expect_xml(&subject(ROOM, ALICE))?;
+    affiliate(&mut alice, "ban", &ban("bob@localhost", REASON))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "ban"))?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    submit_to(
+        &mut alice,
+        ROOM,
+        "unpersist",
+        &[field(PERSISTENTROOM, &["0"])],
+    )?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "unpersist"))?;
+    persistent_room(&mut alice, &[])?;
+    alice.close()?;
+
+    suite.restart()?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    list_affiliation(&mut alice, "ended", "outcast", None)?;
+    alice.expect_xml(&admin_result("ended", ALICE, ""))?;
+    alice.close()
+}
+
+#[test]
+fn deleted_account_stays_forgotten_after_a_restart() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    suite.create_account("dave", PASSWORD)?;
+    persistent_room(&mut alice, &[])?;
+    let admin = grant("admin", "dave@localhost");
+    affiliate(&mut alice, "admin", &admin)?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "admin"))?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+
+    suite.delete_account("dave")?;
+    alice.close()?;
+    suite.restart()?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    list_affiliation(&mut alice, "admins", "admin", None)?;
+    alice.expect_xml(&admin_result("admins", ALICE, ""))?;
+    alice.close()
 }

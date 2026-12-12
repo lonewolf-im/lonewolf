@@ -693,7 +693,9 @@ mod tests {
     use lonewolf_storage::blocking::{
         BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites,
     };
-    use lonewolf_storage::muc::{MucRoomError, MucRoomReads, MucRoomWrites, StoredMucRoom};
+    use lonewolf_storage::muc::{
+        MucRoomError, MucRoomReads, MucRoomWrites, StoredMucAffiliation, StoredMucRoom,
+    };
     use lonewolf_storage::offline::{
         OfflineError, OfflinePage, OfflineReads, OfflineSequence, OfflineWrites, StoredMessage,
     };
@@ -1122,6 +1124,16 @@ mod tests {
         ) -> Result<Vec<StoredMucRoom>, MucRoomError> {
             unreachable!()
         }
+
+        async fn muc_affiliations_after(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: NonZeroUsize,
+        ) -> Result<Vec<StoredMucAffiliation>, MucRoomError> {
+            unreachable!()
+        }
     }
 
     impl MucRoomWrites for MemoryTransaction {
@@ -1130,6 +1142,25 @@ mod tests {
         }
 
         async fn delete_muc_room(&mut self, _: &str, _: &str) -> Result<bool, MucRoomError> {
+            unreachable!()
+        }
+
+        async fn put_muc_affiliation(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[u8],
+        ) -> Result<(), MucRoomError> {
+            unreachable!()
+        }
+
+        async fn delete_muc_affiliation(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<bool, MucRoomError> {
             unreachable!()
         }
     }

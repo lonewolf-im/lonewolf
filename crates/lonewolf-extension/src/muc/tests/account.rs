@@ -237,3 +237,95 @@ fn a_deleted_admin_in_the_room_is_shown_without_an_affiliation() {
         );
     }
 }
+
+fn affiliate(h: &Harness, room: &str, items: &[(&str, &str)]) {
+    let query = items
+        .iter()
+        .fold(el("query", ADMIN_NAMESPACE), |query, (affiliation, jid)| {
+            query.child(
+                el("item", ADMIN_NAMESPACE)
+                    .attr("affiliation", affiliation)
+                    .attr("jid", jid),
+            )
+        });
+    h.send(iq(IqType::Set, ALICE, &format!("{room}@{SERVICE}"), query))
+        .unwrap();
+}
+
+fn stored_jids(h: &Harness, room: &str) -> Vec<String> {
+    h.stored_rows(SERVICE, room)
+        .into_iter()
+        .map(|(jid, _)| jid)
+        .collect()
+}
+
+#[test]
+fn deletion_removes_the_accounts_stored_entries_from_every_stored_room_in_its_own_transaction() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    persistent_room(&h, ALICE, "coven");
+    for (room, affiliation) in [("room", "admin"), ("coven", "outcast")] {
+        affiliate(
+            &h,
+            room,
+            &[
+                (affiliation, "bob@localhost"),
+                ("member", "carol@localhost"),
+            ],
+        );
+        assert!(
+            h.sends_until_one_to(ALICE)
+                .iter()
+                .any(|out| out.xml.contains("type=\"result\""))
+        );
+    }
+    leave(&h, ALICE, "coven", "owner");
+    assert!(h.registry().is_dormant("coven"));
+
+    let mut write = h.begin_write();
+    let deliver = h.forget(&mut write, "bob@localhost").unwrap();
+    block_on(write.commit()).unwrap();
+
+    for room in ["room", "coven"] {
+        assert_eq!(stored_jids(&h, room), ["carol@localhost"], "{room}");
+    }
+    h.deliver(deliver);
+    assert!(
+        h.sends().is_empty(),
+        "the running room only repeats the removal"
+    );
+    assert_eq!(stored_jids(&h, "room"), ["carol@localhost"]);
+}
+
+#[test]
+fn an_entry_write_queued_behind_the_deletion_of_its_account_is_refused() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    let mut write = h.begin_write();
+    affiliate(
+        &h,
+        "room",
+        &[("admin", "bob@localhost"), ("member", "carol@localhost")],
+    );
+    h.poll();
+    assert!(h.sends().is_empty(), "the store waits for the writer");
+
+    let deliver = h.forget(&mut write, "bob@localhost").unwrap();
+    block_on(write.commit()).unwrap();
+    let refused = h.sends_until_one_to(ALICE);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert_eq!(
+        error_of(&refused[0].xml),
+        ("cancel".into(), "internal-server-error".into())
+    );
+    assert!(stored_jids(&h, "room").is_empty());
+
+    h.deliver(deliver);
+    affiliate(&h, "room", &[("member", "carol@localhost")]);
+    assert!(
+        h.sends_until_one_to(ALICE)[0]
+            .xml
+            .contains("type=\"result\"")
+    );
+    assert_eq!(stored_jids(&h, "room"), ["carol@localhost"]);
+}

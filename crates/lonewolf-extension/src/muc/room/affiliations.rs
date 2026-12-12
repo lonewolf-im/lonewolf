@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use super::rows::{Listed, StoredAffiliation};
 use super::{Affiliation, AffiliationItem};
 
 /// The address and reason bytes a room may keep for each entry it may hold.
@@ -56,6 +57,34 @@ impl Affiliations {
     /// The affiliation that `jid` holds by its own entry.
     pub(super) fn own(&self, jid: &str) -> Option<Affiliation> {
         self.entries.get(jid).map(|held| held.affiliation)
+    }
+
+    /// Whether `jid` holds an own entry with `affiliation` and `reason`, which an outcast alone keeps.
+    pub(super) fn holds(
+        &self,
+        jid: &str,
+        affiliation: Option<Affiliation>,
+        reason: Option<&str>,
+    ) -> bool {
+        let reason = reason.filter(|_| affiliation == Some(Affiliation::Outcast));
+        match (self.entries.get(jid), affiliation) {
+            (Some(held), Some(affiliation)) => {
+                held.affiliation == affiliation && held.reason.as_deref() == reason
+            }
+            (None, None) => true,
+            (Some(_), None) | (None, Some(_)) => false,
+        }
+    }
+
+    /// Every entry but the owner's, as a persistent room stores it.
+    pub(super) fn rows(&self) -> impl Iterator<Item = StoredAffiliation> + '_ {
+        self.entries.iter().filter_map(|(jid, held)| {
+            Some(StoredAffiliation {
+                jid: Arc::clone(jid),
+                affiliation: Listed::of(held.affiliation)?,
+                reason: held.reason.clone(),
+            })
+        })
     }
 
     /// The affiliation of the bare JID `bare`: its own entry, else outcast when its domain is banned.
@@ -121,7 +150,7 @@ impl Affiliations {
     }
 
     /// Whether the entries stay within `max_entries` and its byte budget once every item of `items` applies, the last
-    /// item for an address deciding its entry.
+    /// item for an address deciding its entry. Entries restored beyond a limit lowered since only refuse growth.
     pub(super) fn admits(&self, items: &[AffiliationItem], max_entries: NonZeroUsize) -> bool {
         let (mut listed, mut bytes) = (self.listed, self.bytes);
         for (index, item) in items.iter().enumerate() {
@@ -144,11 +173,12 @@ impl Affiliations {
                 bytes -= removed;
             }
         }
-        listed <= max_entries.get()
+        let within = listed <= max_entries.get()
             && bytes
                 <= max_entries
                     .get()
-                    .saturating_mul(AFFILIATION_BYTES_PER_ENTRY)
+                    .saturating_mul(AFFILIATION_BYTES_PER_ENTRY);
+        within || (listed <= self.listed && bytes <= self.bytes)
     }
 
     /// The addresses that hold `affiliation` with their kept reasons, in byte order of the address.

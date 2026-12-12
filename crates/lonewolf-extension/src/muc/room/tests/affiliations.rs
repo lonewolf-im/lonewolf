@@ -2,18 +2,20 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::{Context, Waker};
 
 use super::{
-    A, ALICE, BOB, CAROL, RELIABLE_HEADROOM, ROOM, ROOM_MAILBOX, Rig, World, assert_invariants,
-    decide_voice, join, join_giving, leave, moderated, moderated_room_with_bob, persistence,
-    role_item, role_of, roles, submit, unlock, whois,
+    A, ALICE, BOB, CAROL, RELIABLE_HEADROOM, ROOM, ROOM_MAILBOX, Rig, Stored, World,
+    assert_invariants, decide_voice, join, join_giving, leave, moderated, moderated_room_with_bob,
+    persistence, role_item, role_of, roles, submit, unlock, whois,
 };
 use crate::muc::room::budget::COMMAND_BYTES;
+use crate::muc::room::rows::Listed;
 use crate::muc::room::{
     AFFILIATION_BYTES_PER_ENTRY, Affiliation, AffiliationEntry, AffiliationItem, Command,
     CommandKind, Event, Outcome, Output, PagePosition, PageRequest, Phase, RefusedItem, Regrade,
-    Removal, Reply, Role, RoomSecret, Submission, Whois,
+    Removal, Reply, Role, RoomRecord, RoomSecret, StoredAffiliation, Submission, Whois,
 };
 
 const DAVE: &str = "dave@localhost/desk";
@@ -1176,4 +1178,291 @@ fn a_room_without_occupants_forgets_a_deleted_account_at_once() {
     let outputs = world.outputs();
     assert_eq!(listed_in(&outputs[0]), ["carol@localhost"]);
     assert!(listed_in(&outputs[1]).is_empty());
+}
+
+fn stored(jid: &str, affiliation: Listed, reason: Option<&str>) -> StoredAffiliation {
+    StoredAffiliation {
+        jid: jid.into(),
+        affiliation,
+        reason: reason.map(Into::into),
+    }
+}
+
+/// A persistent room that alice owns and occupies, with bob in it as a member, and nothing stored since.
+fn stored_room(world: &World) {
+    world.send(join(ALICE, "alice")).unwrap();
+    world.send(submit(ALICE, persistence(true))).unwrap();
+    world
+        .send(affiliate(ALICE, "bob@localhost", Some(Affiliation::Member)))
+        .unwrap();
+    world.send(join(BOB, "bob")).unwrap();
+    world.step();
+    world.outputs();
+    world.store.take();
+}
+
+#[test]
+fn a_persistent_room_stores_each_changed_entry_before_it_answers() {
+    let world = World::new(16, 8);
+    stored_room(&world);
+
+    world
+        .send(set(
+            ALICE,
+            vec![
+                ban("bob@localhost", TREASON),
+                grant("carol@localhost", Some(Affiliation::Member)),
+                grant("carol@localhost", Some(Affiliation::Admin)),
+                grant("dave@localhost", None),
+                ban("montague.lit", ""),
+            ],
+        ))
+        .unwrap();
+    world.step();
+    assert_eq!(
+        world.store.take(),
+        [Stored::Affiliations(
+            ROOM.into(),
+            vec![
+                stored("bob@localhost", Listed::Outcast, Some(TREASON)),
+                stored("carol@localhost", Listed::Admin, None),
+                stored("montague.lit", Listed::Outcast, Some("")),
+            ],
+            Vec::new(),
+        )]
+    );
+    assert_eq!(world.outputs()[0].reply, Some(Reply::Done));
+
+    world
+        .send(set(
+            ALICE,
+            vec![
+                ban("bob@localhost", TREASON),
+                grant("carol@localhost", None),
+                grant("erin@localhost", None),
+            ],
+        ))
+        .unwrap();
+    world
+        .send(set(ALICE, vec![ban("bob@localhost", TREASON)]))
+        .unwrap();
+    world.step();
+    assert_eq!(
+        world.store.take(),
+        [Stored::Affiliations(
+            ROOM.into(),
+            Vec::new(),
+            vec!["carol@localhost".into()]
+        )],
+        "an unchanged entry is not written again"
+    );
+}
+
+#[test]
+fn a_set_of_64_items_is_one_store_write() {
+    let world = World::new(16, 8);
+    stored_room(&world);
+    let items: Vec<AffiliationItem> = (0..64)
+        .map(|index| ban(&format!("m{index:02}@localhost"), TREASON))
+        .collect();
+
+    world.send(set(ALICE, items)).unwrap();
+    world.step();
+
+    let writes = world.store.take();
+    let [Stored::Affiliations(room, put, delete)] = &writes[..] else {
+        panic!("expected one write, got {writes:?}");
+    };
+    assert_eq!(&**room, ROOM);
+    assert_eq!(put.len(), 64);
+    assert!(delete.is_empty());
+}
+
+#[test]
+fn a_failed_store_answers_an_error_and_changes_no_list_or_occupant() {
+    let world = World::new(16, 8);
+    stored_room(&world);
+    world.store.failing.store(true, Ordering::Relaxed);
+
+    world
+        .send(set(
+            ALICE,
+            vec![
+                ban("bob@localhost", TREASON),
+                grant("carol@localhost", Some(Affiliation::Admin)),
+            ],
+        ))
+        .unwrap();
+    world.send(whole_list(ALICE, Affiliation::Member)).unwrap();
+    world.send(whole_list(ALICE, Affiliation::Outcast)).unwrap();
+    world.send(whole_list(ALICE, Affiliation::Admin)).unwrap();
+    world.step();
+
+    let outputs = world.outputs();
+    assert_eq!(outputs[0].reply, Some(Reply::StorageFailed));
+    assert!(outputs[0].event.is_none(), "no presence is sent");
+    assert_eq!(listed_in(&outputs[1]), ["bob@localhost"]);
+    assert!(listed_in(&outputs[2]).is_empty());
+    assert!(listed_in(&outputs[3]).is_empty());
+    assert!(world.store.take().is_empty());
+    world.send(leave(BOB)).unwrap();
+    world.step();
+    assert!(
+        matches!(&world.outputs()[0].event, Some(Event::Departed { .. })),
+        "bob is still in the room"
+    );
+}
+
+#[test]
+fn a_refused_set_calls_the_store_not_at_all() {
+    let world = World::new(16, 8);
+    stored_room(&world);
+    let members = |batch: usize| -> Vec<AffiliationItem> {
+        (0..64)
+            .map(|index| {
+                grant(
+                    &format!("m{batch:02}{index:02}@localhost"),
+                    Some(Affiliation::Member),
+                )
+            })
+            .collect()
+    };
+
+    world
+        .send(affiliate(BOB, "carol@localhost", Some(Affiliation::Member)))
+        .unwrap();
+    world
+        .send(affiliate(
+            ALICE,
+            "alice@localhost",
+            Some(Affiliation::Admin),
+        ))
+        .unwrap();
+    for batch in 0..16 {
+        world.send(set(ALICE, members(batch))).unwrap();
+    }
+    world.step();
+
+    let replies: Vec<_> = world
+        .outputs()
+        .iter()
+        .map(|output| output.reply.clone())
+        .collect();
+    assert_eq!(replies[0], Some(Reply::Forbidden));
+    assert_eq!(replies[1], Some(Reply::NotAllowed));
+    assert_eq!(replies[17], Some(Reply::ResourceConstraint));
+    let stored = world.store.take();
+    assert!(
+        stored
+            .iter()
+            .all(|write| matches!(write, Stored::Affiliations(_, put, _) if put.len() == 64)),
+        "only the accepted sets are stored: {stored:?}"
+    );
+    assert_eq!(stored.len(), 15, "the 16th set is refused");
+}
+
+#[test]
+fn a_temporary_room_stores_nothing_and_stores_its_whole_lists_once_it_becomes_persistent() {
+    let world = World::new(16, 8);
+    running_room(
+        &world,
+        vec![
+            grant("erin@localhost", Some(Affiliation::Admin)),
+            ban("bob@localhost", TREASON),
+            grant("carol@localhost", Some(Affiliation::Member)),
+        ],
+    );
+    assert!(world.store.take().is_empty());
+
+    world.send(submit(ALICE, persistence(true))).unwrap();
+    world
+        .send(super::change_subject(ALICE, "<subject>Toil</subject>"))
+        .unwrap();
+    world.step();
+
+    let writes = world.store.take();
+    let [
+        Stored::Put(_, _, Some(lists)),
+        Stored::Put(
+            _,
+            RoomRecord {
+                subject: Some(_), ..
+            },
+            None,
+        ),
+    ] = &writes[..]
+    else {
+        panic!("expected the record with the lists, then the record alone: {writes:?}");
+    };
+    assert_eq!(
+        lists,
+        &[
+            stored("bob@localhost", Listed::Outcast, Some(TREASON)),
+            stored("carol@localhost", Listed::Member, None),
+            stored("erin@localhost", Listed::Admin, None),
+        ]
+    );
+}
+
+#[test]
+fn a_running_persistent_room_unstores_a_deleted_accounts_entry_again_and_forgets_it() {
+    let world = World::new(16, 8);
+    stored_room(&world);
+    world
+        .send(set(
+            ALICE,
+            vec![
+                grant("carol@localhost", Some(Affiliation::Admin)),
+                ban("localhost.example", TREASON),
+            ],
+        ))
+        .unwrap();
+    world.step();
+    world.outputs();
+    world.store.take();
+
+    world.registry.forget("dave@localhost");
+    world.step();
+    assert!(world.store.take().is_empty(), "no entry, no write");
+
+    world.registry.forget("carol@localhost");
+    world.step();
+    assert_eq!(
+        world.store.take(),
+        [Stored::DeleteAffiliation(
+            ROOM.into(),
+            "carol@localhost".into()
+        )]
+    );
+
+    world.store.failing.store(true, Ordering::Relaxed);
+    world.registry.forget("bob@localhost");
+    world.send(whole_list(ALICE, Affiliation::Member)).unwrap();
+    world.send(whole_list(ALICE, Affiliation::Admin)).unwrap();
+    world.step();
+    let outputs = world.outputs();
+    let lists: Vec<_> = outputs
+        .iter()
+        .filter(|output| output.reply.is_some())
+        .map(|output| listed_in(output))
+        .collect();
+    assert_eq!(
+        lists,
+        [Vec::<String>::new(), Vec::new()],
+        "a failed repeat still forgets"
+    );
+}
+
+#[test]
+fn a_temporary_room_forgets_a_deleted_account_without_a_write() {
+    let world = World::new(16, 8);
+    running_room(
+        &world,
+        vec![grant("bob@localhost", Some(Affiliation::Admin))],
+    );
+
+    world.registry.forget("bob@localhost");
+    world.step();
+
+    assert!(world.store.take().is_empty());
 }

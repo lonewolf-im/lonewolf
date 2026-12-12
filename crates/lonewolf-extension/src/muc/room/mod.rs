@@ -15,12 +15,12 @@ mod pending;
 mod record;
 mod registry;
 mod remembered;
+mod rows;
 mod store;
 #[cfg(test)]
 mod tests;
 mod visitors;
 
-#[cfg(test)]
 pub(super) use affiliations::AFFILIATION_BYTES_PER_ENTRY;
 use affiliations::Affiliations;
 pub(super) use budget::{Charge, Payload, QueueBudgets};
@@ -41,6 +41,7 @@ pub(super) use record::RoomRecord;
 pub(super) use registry::Ended;
 pub(super) use registry::{Refusal, Refused, Registry};
 use remembered::RememberedRoles;
+pub(super) use rows::StoredAffiliation;
 pub(super) use store::{RoomStore, StoredRooms};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
@@ -163,11 +164,19 @@ impl DormantRoom {
         self.remembered.forget(account);
     }
 
-    /// A stored room, which starts with its owner as its only affiliation, without history and without remembered
-    /// roles.
-    pub(super) fn restored(record: RoomRecord) -> Self {
+    /// A stored room with its owner and the stored entries of its lists, which a limit lowered since does not cut,
+    /// without history and without remembered roles.
+    pub(super) fn restored(record: RoomRecord, lists: Vec<StoredAffiliation>) -> Self {
+        let mut affiliations = Affiliations::with_owner(record.owner.into());
+        for entry in lists {
+            affiliations.set(
+                &entry.jid,
+                Some(entry.affiliation.into()),
+                entry.reason.as_ref(),
+            );
+        }
         Self {
-            affiliations: Affiliations::with_owner(record.owner.into()),
+            affiliations,
             config: record.config,
             subject: record.subject.map(Arc::new),
             history: History::default(),
@@ -196,10 +205,19 @@ impl DormantRoom {
     }
 }
 
-/// The record change that a command needs before it applies.
+/// The stored change that a command needs before it applies.
 pub(super) enum RoomWrite {
-    /// The record holds the room password, so its bytes are wiped when dropped and have no `Debug` output.
-    Put(Zeroizing<Vec<u8>>),
+    Put {
+        /// Holds the room password, so its bytes are wiped when dropped and have no `Debug` output.
+        record: Zeroizing<Vec<u8>>,
+        /// Set when the room becomes persistent, and then replaces every stored entry of the room.
+        lists: Option<Vec<StoredAffiliation>>,
+    },
+    Affiliations {
+        put: Vec<StoredAffiliation>,
+        delete: Vec<Arc<str>>,
+    },
+    /// Removes the record and every stored entry.
     Delete,
 }
 
@@ -1082,9 +1100,10 @@ impl Room {
         outcome
     }
 
-    /// The record change that `command` needs before it applies at wall-clock time `wall`: a persistent room stores
-    /// every accepted change of its settings or subject, and deletes its record when it ends or stops being
-    /// persistent. Runs the checks that applying runs, so a command that would be refused needs no write.
+    /// The stored change that `command` needs before it applies at wall-clock time `wall`: a persistent room stores
+    /// every accepted change of its settings, subject or lists, stores its lists whole when it becomes persistent, and
+    /// deletes its record and lists when it ends or stops being persistent. Runs the checks that applying runs, so a
+    /// command that would be refused needs no write.
     pub(super) fn pending_write<A: ChunkAllocator>(
         &self,
         command: &Command<A>,
@@ -1107,8 +1126,12 @@ impl Room {
                     if !config.persistent {
                         return Some(RoomWrite::Delete);
                     }
-                    let subject = self.subject.as_deref();
-                    (config != self.config).then(|| self.record(&config, subject))?
+                    if config == self.config {
+                        return None;
+                    }
+                    let lists =
+                        (!self.config.persistent).then(|| self.affiliations.rows().collect());
+                    self.record(&config, self.subject.as_deref(), lists)
                 }
                 OwnerRequest::Destroy { .. } if self.config.persistent => Some(RoomWrite::Delete),
                 _ => None,
@@ -1120,17 +1143,29 @@ impl Room {
                     nick: Arc::clone(&changer.nick),
                     stamp: wall,
                 };
-                self.record(&self.config, Some(&subject))
+                self.record(&self.config, Some(&subject), None)
+            }
+            CommandKind::Affiliations { real, items } if self.config.persistent => {
+                if self.affiliation_refusal(real, items, limits).is_some() {
+                    return None;
+                }
+                self.affiliation_rows(items)
             }
             _ => None,
         }
     }
 
-    fn record(&self, config: &RoomConfig, subject: Option<&Subject>) -> Option<RoomWrite> {
+    fn record(
+        &self,
+        config: &RoomConfig,
+        subject: Option<&Subject>,
+        lists: Option<Vec<StoredAffiliation>>,
+    ) -> Option<RoomWrite> {
         let owner = self.owner_jid()?;
-        Some(RoomWrite::Put(Zeroizing::new(record::encode(
-            owner, config, subject,
-        ))))
+        Some(RoomWrite::Put {
+            record: Zeroizing::new(record::encode(owner, config, subject)),
+            lists,
+        })
     }
 
     /// Answers the sender of `command` with `reply` and leaves the room as it is.
@@ -1678,6 +1713,13 @@ impl Room {
     pub(super) fn is_owned_by_any(&self, owners: &[Box<str>]) -> bool {
         self.owner_jid()
             .is_some_and(|owner| owners.iter().any(|listed| **listed == *owner))
+    }
+
+    /// Whether `jid` holds an admin, member or ban entry of its own.
+    pub(super) fn lists(&self, jid: &str) -> bool {
+        self.affiliations
+            .own(jid)
+            .is_some_and(|affiliation| affiliation != Affiliation::Owner)
     }
 
     pub(super) fn is_persistent(&self) -> bool {

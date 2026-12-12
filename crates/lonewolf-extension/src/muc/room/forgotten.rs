@@ -9,26 +9,27 @@ use parking_lot::Mutex as PlMutex;
 /// Fence counts by conference domain, then room ID.
 type Fences = HashMap<Box<str>, HashMap<Box<str>, usize>>;
 
-/// Owners whose account deletion is in progress, and rooms whose operator destroy is in progress.
-/// No room record of a listed owner or of a fenced room is written.
+/// Accounts whose deletion is in progress, and rooms whose operator destroy is in progress.
+/// No room record or stored entry that names a listed account, and nothing of a fenced room, is written.
 #[derive(Default)]
 pub(in crate::muc) struct Forgotten {
-    owners: PlMutex<HashSet<Box<str>>>,
+    accounts: PlMutex<HashSet<Box<str>>>,
     rooms: PlMutex<Fences>,
 }
 
 impl Forgotten {
-    /// Lists `owner` until the returned guard drops.
-    pub(in crate::muc) fn insert(self: &Arc<Self>, owner: &str) -> ForgetGuard {
-        self.owners.lock().insert(owner.into());
+    /// Lists `account` until the returned guard drops.
+    pub(in crate::muc) fn insert(self: &Arc<Self>, account: &str) -> ForgetGuard {
+        self.accounts.lock().insert(account.into());
         ForgetGuard {
             forgotten: Arc::clone(self),
-            owner: owner.into(),
+            account: account.into(),
         }
     }
 
-    pub(in crate::muc) fn contains(&self, owner: &str) -> bool {
-        self.owners.lock().contains(owner)
+    pub(in crate::muc) fn contains_any<'a>(&self, jids: impl IntoIterator<Item = &'a str>) -> bool {
+        let accounts = self.accounts.lock();
+        !accounts.is_empty() && jids.into_iter().any(|jid| accounts.contains(jid))
     }
 
     /// Fences `room` of `domain` until the returned fence drops. Fences of one room nest.
@@ -58,18 +59,18 @@ impl Forgotten {
 
 pub(in crate::muc) struct ForgetGuard {
     forgotten: Arc<Forgotten>,
-    owner: Box<str>,
+    account: Box<str>,
 }
 
 impl ForgetGuard {
-    pub(in crate::muc) fn owner(&self) -> &str {
-        &self.owner
+    pub(in crate::muc) fn account(&self) -> &str {
+        &self.account
     }
 }
 
 impl Drop for ForgetGuard {
     fn drop(&mut self) {
-        self.forgotten.owners.lock().remove(&*self.owner);
+        self.forgotten.accounts.lock().remove(&*self.account);
     }
 }
 

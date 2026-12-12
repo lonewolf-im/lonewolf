@@ -10,7 +10,9 @@ use lonewolf_storage::account::*;
 use lonewolf_storage::blocking::{
     BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites,
 };
-use lonewolf_storage::muc::{MucRoomError, MucRoomReads, MucRoomWrites, StoredMucRoom};
+use lonewolf_storage::muc::{
+    MucRoomError, MucRoomReads, MucRoomWrites, StoredMucAffiliation, StoredMucRoom,
+};
 use lonewolf_storage::offline::*;
 use lonewolf_storage::private::{
     PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
@@ -139,6 +141,16 @@ impl MucRoomReads for FailedCommit {
     ) -> Result<Vec<StoredMucRoom>, MucRoomError> {
         unreachable!("commit test cannot use storage operations")
     }
+
+    async fn muc_affiliations_after(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: NonZeroUsize,
+    ) -> Result<Vec<StoredMucAffiliation>, MucRoomError> {
+        unreachable!("commit test cannot use storage operations")
+    }
 }
 
 impl MucRoomWrites for FailedCommit {
@@ -147,6 +159,25 @@ impl MucRoomWrites for FailedCommit {
     }
 
     async fn delete_muc_room(&mut self, _: &str, _: &str) -> Result<bool, MucRoomError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn put_muc_affiliation(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &[u8],
+    ) -> Result<(), MucRoomError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn delete_muc_affiliation(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<bool, MucRoomError> {
         unreachable!("commit test cannot use storage operations")
     }
 }

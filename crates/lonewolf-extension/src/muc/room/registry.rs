@@ -21,7 +21,8 @@ use super::forgotten::Condemned;
 use super::visitors::{MAX_VISITS_PER_ACCOUNT, VISITS_PER_DOMAIN_DIVISOR, Visitors};
 use super::{
     Command, CommandKind, DormantRoom, Listing, PendingIq, PendingIqs, RELIABLE_HEADROOM,
-    ROOM_MAILBOX, Render, Room, RoomRecord, RoomStore, VisitNumbers, bare_jid, domain_of,
+    ROOM_MAILBOX, Render, Room, RoomRecord, RoomStore, StoredAffiliation, VisitNumbers, bare_jid,
+    domain_of,
 };
 use crate::muc::Limits;
 use crate::service::{RoomFacts, ServiceOutbound, ServiceSender};
@@ -378,14 +379,19 @@ impl<A: ChunkAllocator> Registry<A> {
         pending.lock().claim(id, nick, from)
     }
 
-    /// Adds a stored room as a dormant entry, counted under its owner beyond `max_rooms` and the creator quota, and
-    /// lists it when it is public. A room ID that already has an entry keeps it.
-    pub(in crate::muc) fn restore(&self, room: &str, record: RoomRecord) {
+    /// Adds a stored room with its stored `lists` as a dormant entry, counted under its owner beyond `max_rooms` and the
+    /// creator quota, and lists it when it is public. A room ID that already has an entry keeps it.
+    pub(in crate::muc) fn restore(
+        &self,
+        room: &str,
+        record: RoomRecord,
+        lists: Vec<StoredAffiliation>,
+    ) {
         let mut shard = self.shared.shard(room);
         if shard.contains_key(room) {
             return;
         }
-        let dormant = DormantRoom::restored(record);
+        let dormant = DormantRoom::restored(record, lists);
         if let Some(name) = dormant.listed_name() {
             self.shared.listing.set(room, name);
         }

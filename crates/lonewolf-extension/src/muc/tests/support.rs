@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::{Future, poll_fn};
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -676,6 +677,33 @@ impl Harness {
             write.put_muc_room(service, room, record).await.unwrap();
             write.commit().await.unwrap();
         });
+    }
+
+    /// Stores `rows`, each an address and a value, under `room` of `service` in one write transaction.
+    pub(crate) fn store_rows(&self, service: &str, room: &str, rows: &[(&str, &[u8])]) {
+        block_on(async {
+            let mut write = self.storage.begin_write().await.unwrap();
+            for (jid, value) in rows {
+                write
+                    .put_muc_affiliation(service, room, jid, value)
+                    .await
+                    .unwrap();
+            }
+            write.commit().await.unwrap();
+        });
+    }
+
+    /// Every stored entry of `room` of `service` with its value.
+    pub(crate) fn stored_rows(&self, service: &str, room: &str) -> Vec<(String, Vec<u8>)> {
+        block_on(async {
+            let read = self.storage.begin_read().await.unwrap();
+            read.muc_affiliations_after(service, room, None, NonZeroUsize::MAX)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|stored| (stored.jid.into(), stored.value.into()))
+                .collect()
+        })
     }
 
     /// Every stored room of `service` with its record.

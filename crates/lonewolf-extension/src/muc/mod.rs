@@ -45,13 +45,13 @@ use admin::{AdminRequest, MAX_ADMIN_LIST_REPLY_BYTES, admin_envelope_len, page_r
 use disco::ServiceQuery;
 use message::{CopyRefusal, groupchat_copy};
 use operator::{operator_destroy, operator_rooms, storage_error};
-use options::MucOptions;
+use options::{MAX_AFFILIATIONS_PER_ROOM, MucOptions};
 use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza, relayed_answer};
 use retained::RetainError;
 use room::{
-    Command, CommandKind, Forgotten, Forward, ForwardId, HistoryCopy, InfoTarget,
-    MAX_REQUEST_ID_BYTES, QueueBudgets, Refusal, Refused, Registry, Render, Request, RequestKind,
-    RoomRecord, RoomStore, StoredRooms, domain_of,
+    AFFILIATION_BYTES_PER_ENTRY, Command, CommandKind, Forgotten, Forward, ForwardId, HistoryCopy,
+    InfoTarget, MAX_REQUEST_ID_BYTES, QueueBudgets, Refusal, Refused, Registry, Render, Request,
+    RequestKind, RoomRecord, RoomStore, StoredAffiliation, StoredRooms, domain_of,
 };
 
 pub const NAME: &str = "muc";
@@ -60,8 +60,10 @@ const USER_NAMESPACE: &str = "http://jabber.org/protocol/muc#user";
 const MAX_LANG_BYTES: usize = 64;
 const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
 const ADMIN_NAMESPACE: &str = "http://jabber.org/protocol/muc#admin";
-/// The stored rooms that one read of a conference domain returns.
+/// The stored rooms, or stored entries of one room, that one read returns.
 const STORED_PAGE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+/// The most address and reason bytes of admins, members and bans that any configuration lets one room hold.
+const MAX_STORED_AFFILIATION_BYTES: usize = MAX_AFFILIATIONS_PER_ROOM * AFFILIATION_BYTES_PER_ENTRY;
 
 /// The nickname that an occupant's presence names with status 303. An unavailable presence that carries it ends
 /// no visit: the occupant stays in the room under that nickname.
@@ -985,7 +987,9 @@ impl<A: ChunkAllocator> Muc<A> {
             for stored in &page {
                 match RoomRecord::decode(&stored.record) {
                     Ok(record) => {
-                        registry.restore(&stored.room, record);
+                        let lists =
+                            stored_lists(&read, domain, &stored.room, &record.owner).await?;
+                        registry.restore(&stored.room, record, lists);
                         restored += 1;
                     }
                     Err(_) => {
@@ -1012,6 +1016,65 @@ impl<A: ChunkAllocator> Muc<A> {
         );
         Ok(())
     }
+}
+
+/// The stored admins, members and bans of `room`, within what any configuration lets one room hold. Skips an entry
+/// that cannot be read or that names the owner, and stops at the first entry past either bound.
+async fn stored_lists<R: MucRoomReads>(
+    read: &R,
+    domain: &str,
+    room: &str,
+    owner: &str,
+) -> Result<Vec<StoredAffiliation>, StorageError> {
+    let mut lists = Vec::new();
+    let (mut bytes, mut skipped, mut cut) = (0_usize, 0_usize, false);
+    let mut after: Option<Box<str>> = None;
+    'pages: loop {
+        let page = read
+            .muc_affiliations_after(domain, room, after.as_deref(), STORED_PAGE)
+            .await
+            .map_err(storage_error)?;
+        let last = page.len() < STORED_PAGE.get();
+        for stored in &page {
+            let Some(entry) = StoredAffiliation::decode(&stored.jid, &stored.value)
+                .filter(|entry| *entry.jid != *owner)
+            else {
+                skipped += 1;
+                continue;
+            };
+            if lists.len() == MAX_AFFILIATIONS_PER_ROOM
+                || bytes + entry.bytes() > MAX_STORED_AFFILIATION_BYTES
+            {
+                cut = true;
+                break 'pages;
+            }
+            bytes += entry.bytes();
+            lists.push(entry);
+        }
+        after = page.into_iter().last().map(|stored| stored.jid);
+        if last {
+            break;
+        }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            service_domain = domain,
+            room,
+            skipped,
+            outcome = "undecodable",
+            "stored affiliations skipped"
+        );
+    }
+    if cut {
+        tracing::warn!(
+            service_domain = domain,
+            room,
+            kept = lists.len(),
+            outcome = "over_limit",
+            "stored affiliations cut"
+        );
+    }
+    Ok(lists)
 }
 
 impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {

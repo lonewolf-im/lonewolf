@@ -14,9 +14,10 @@ use crate::account::AccountHandler;
 use crate::delivery::{Failure, FailureKind, HandlerError, HostLookup};
 use crate::{Deliver, Effects, ExtensionFuture};
 
-/// Changes no room and sends nothing while the deletion's write transaction is open. Deletes the account's records
-/// and refuses their writes until the returned delivery has ended the account's rooms in memory. That delivery also
-/// removes the account's affiliations and remembered roles from every other room.
+/// Changes no room and sends nothing while the deletion's write transaction is open. Deletes the account's records and
+/// its stored entries in every other room, and refuses writes that name the account until the returned delivery has
+/// ended the account's rooms in memory. That delivery also removes the account's affiliations and remembered roles from
+/// every other room.
 impl<A: ChunkAllocator, S: Storage> AccountHandler<A, S> for Muc<A> {
     fn forget_account<'a>(
         &'a self,
@@ -28,7 +29,7 @@ impl<A: ChunkAllocator, S: Storage> AccountHandler<A, S> for Muc<A> {
         Box::pin(async move {
             let guard = self.forgotten.insert(account.as_str());
             for service in &self.services {
-                delete_owned(&*before, transaction, service.domain(), account.as_str())
+                forget_stored(&*before, transaction, service.domain(), account.as_str())
                     .await
                     .map_err(forget_failure)?;
             }
@@ -36,7 +37,7 @@ impl<A: ChunkAllocator, S: Storage> AccountHandler<A, S> for Muc<A> {
             // Runs under the deletion's global ticket, which a room actor may be waiting behind, so it never waits.
             let effects = Effects::new(Vec::new(), move |_| {
                 for registry in &registries {
-                    registry.forget(guard.owner());
+                    registry.forget(guard.account());
                 }
                 drop(guard);
                 Box::pin(async { Ok(()) })
@@ -46,12 +47,13 @@ impl<A: ChunkAllocator, S: Storage> AccountHandler<A, S> for Muc<A> {
     }
 }
 
-/// Deletes the records of `domain` that `owner` holds, as `read` shows them. Leaves a record whose owner is unreadable.
-async fn delete_owned<R: MucRoomReads, W: MucRoomWrites>(
+/// Deletes the stored rooms of `domain` that `account` owns, as `read` shows them, and the account's stored entry in
+/// every other one. Takes a room whose owner is unreadable as owned by another account.
+async fn forget_stored<R: MucRoomReads, W: MucRoomWrites>(
     read: &R,
     write: &mut W,
     domain: &str,
-    owner: &str,
+    account: &str,
 ) -> Result<(), MucRoomError> {
     let mut after: Option<Box<str>> = None;
     loop {
@@ -60,8 +62,12 @@ async fn delete_owned<R: MucRoomReads, W: MucRoomWrites>(
             .await?;
         let last = page.len() < STORED_PAGE.get();
         for stored in &page {
-            if RoomRecord::owner(&stored.record) == Some(owner) {
+            if RoomRecord::owner(&stored.record) == Some(account) {
                 write.delete_muc_room(domain, &stored.room).await?;
+            } else {
+                write
+                    .delete_muc_affiliation(domain, &stored.room, account)
+                    .await?;
             }
         }
         after = page.into_iter().last().map(|stored| stored.room);

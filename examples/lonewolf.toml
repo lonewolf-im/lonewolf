@@ -106,6 +106,7 @@
 # max_history_messages = 20
 # Limit how many admins, members, and bans one room keeps. Owners are not counted. Use a value from 1 to 2_048.
 # Each allowed entry also allows 64 bytes of addresses and ban reasons.
+# A persistent room keeps the entries it stored before you lower this, and refuses any change that would make its lists bigger.
 # A moderated room remembers voice for at most this many users.
 # max_affiliations_per_room = 1_024
 

@@ -5,17 +5,31 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, UNIX_EPOCH};
 
-use parking_lot::Mutex as PlMutex;
-
-use super::{
-    ALICE, BOB, CAROL, ROOM, Rig, Stored, World, change_subject, destroy, forward_as, info, join,
-    joined, kept, leave, listed_in, named, owner, persistence, public, roles, submit,
+use futures_executor::block_on;
+use lonewolf_storage::muc::{
+    MAX_MUC_AFFILIATION_BYTES, MucRoomError, MucRoomReads, StoredMucAffiliation,
 };
+use lonewolf_storage::{RedbStorage, Storage};
+use parking_lot::Mutex as PlMutex;
+use tempfile::TempDir;
+
+use super::super::forgotten::Forgotten;
+use super::super::rows::Listed;
+use super::super::store::StoreError;
+use super::{
+    ALICE, BOB, CAROL, DOMAIN, ROOM, Rig, Stored, World, change_subject, destroy, forward_as, info,
+    join, joined, kept, leave, listed_in, named, owner, persistence, public, roles, submit,
+};
+use crate::muc::admin::{MAX_ADMIN_REASON_BYTES, MAX_BARE_JID_BYTES};
 use crate::muc::room::{
     Affiliation, Command, Event, InfoTarget, Output, OwnerRequest, Reply, Role, RoomConfig,
-    RoomRecord, RoomWrite, Submission,
+    RoomRecord, RoomStore, RoomWrite, StoredAffiliation, StoredRooms, Submission,
 };
 use crate::service::RoomFacts;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const TREASON: &str = "Treason";
 
 const ROMEO: &str = "romeo@montague.lit/garden";
 
@@ -69,7 +83,7 @@ fn persistent_room_becomes_dormant_after_the_last_leave_and_keeps_its_slot() {
     world.send(join(ALICE, "alice")).unwrap();
     world.send(submit(ALICE, persistence(true))).unwrap();
     world.step();
-    let Some(Stored::Put(room, record)) = world.store.take().pop() else {
+    let Some(Stored::Put(room, record, _)) = world.store.take().pop() else {
         panic!("making the room persistent stores it");
     };
     assert_eq!((&*room, &*record.owner), (ROOM, "alice@localhost"));
@@ -253,8 +267,8 @@ fn dormant_room_keeps_its_history_while_the_server_runs() {
     assert_eq!(kept, ["<body>Fair is foul</body>"]);
     assert!(
         world.store.take().iter().all(|write| match write {
-            Stored::Put(_, record) => record.subject.is_none(),
-            Stored::Delete(_) => true,
+            Stored::Put(_, record, _) => record.subject.is_none(),
+            Stored::Affiliations(..) | Stored::DeleteAffiliation(..) | Stored::Delete(_) => true,
         }),
         "D5: history is never stored"
     );
@@ -429,7 +443,7 @@ fn result_is_sent_after_the_record_is_stored() {
     );
     let writes = world.store.take();
     assert!(
-        matches!(&writes[1], Stored::Put(_, RoomRecord { subject: Some(subject), .. }) if &*subject.xml == "<subject>Toil</subject>")
+        matches!(&writes[1], Stored::Put(_, RoomRecord { subject: Some(subject), .. }, _) if &*subject.xml == "<subject>Toil</subject>")
     );
     assert_eq!(writes[2], Stored::Delete(ROOM.into()));
 }
@@ -516,7 +530,7 @@ fn owner_configures_an_empty_persistent_room_without_joining() {
     world.step();
     let outputs = world.outputs();
     assert_eq!(outputs[0].reply, Some(Reply::Done));
-    let Some(Stored::Put(_, record)) = world.store.take().pop() else {
+    let Some(Stored::Put(_, record, _)) = world.store.take().pop() else {
         panic!("the change is stored");
     };
     assert_eq!(&*record.config.name, "A Dark Cave");
@@ -548,7 +562,7 @@ fn moderation_is_stored_and_a_woken_room_admits_newcomers_as_visitors() {
         ))
         .unwrap();
     world.step();
-    let Some(Stored::Put(_, record)) = world.store.take().pop() else {
+    let Some(Stored::Put(_, record, _)) = world.store.take().pop() else {
         panic!("the change is stored");
     };
     assert!(record.config.moderated);
@@ -571,7 +585,7 @@ fn subject_change_is_stored_with_its_setter_and_time() {
         .send(change_subject(ALICE, "<subject>Toil</subject>"))
         .unwrap();
     world.step();
-    let Some(Stored::Put(_, record)) = world.store.take().pop() else {
+    let Some(Stored::Put(_, record, _)) = world.store.take().pop() else {
         panic!("the subject is stored");
     };
     let subject = record.subject.unwrap();
@@ -611,7 +625,7 @@ fn restored_limits_apply_within_the_service_limits_and_the_next_submission_store
         },
         subject: None,
     };
-    world.registry.restore(ROOM, record);
+    world.registry.restore(ROOM, record, Vec::new());
     let shown = current_config(&world);
     assert_eq!(shown.maxusers, std::num::NonZeroUsize::new(8));
     assert_eq!(shown.maxhistoryfetch, None, "the service limit");
@@ -628,7 +642,7 @@ fn restored_limits_apply_within_the_service_limits_and_the_next_submission_store
         outputs[0].event.is_none(),
         "nothing changed that occupants see"
     );
-    let Some(Stored::Put(_, stored)) = world.store.take().pop() else {
+    let Some(Stored::Put(_, stored, _)) = world.store.take().pop() else {
         panic!("the effective limits are stored");
     };
     assert_eq!(stored.config.maxusers, std::num::NonZeroUsize::new(8));
@@ -651,7 +665,10 @@ fn record_never_contains_occupants_history_or_pending_iqs() {
         kind: change_subject(ALICE, "<subject>Toil</subject>"),
         charge: None,
     };
-    let Some(RoomWrite::Put(bytes)) = rig.room.pending_write(&command, &rig.limits, rig.wall)
+    let Some(RoomWrite::Put {
+        record: bytes,
+        lists: None,
+    }) = rig.room.pending_write(&command, &rig.limits, rig.wall)
     else {
         panic!("a subject change in a persistent room is stored");
     };
@@ -671,4 +688,190 @@ fn record_never_contains_occupants_history_or_pending_iqs() {
     ] {
         assert!(!text.contains(absent), "{absent} is stored");
     }
+}
+
+#[test]
+fn an_entry_value_round_trips_each_affiliation_with_and_without_a_reason() {
+    let longest = "&".repeat(MAX_ADMIN_REASON_BYTES);
+    let entries = [
+        (Listed::Admin, None),
+        (Listed::Member, None),
+        (Listed::Outcast, None),
+        (Listed::Outcast, Some(TREASON)),
+        (Listed::Outcast, Some(longest.as_str())),
+    ];
+    let mut value = Vec::new();
+    for (affiliation, reason) in entries {
+        let entry = StoredAffiliation {
+            jid: "witch@shakespeare.lit".into(),
+            affiliation,
+            reason: reason.map(Into::into),
+        };
+        entry.encode(&mut value);
+        assert!(value.len() <= MAX_MUC_AFFILIATION_BYTES);
+        assert_eq!(
+            StoredAffiliation::decode(&entry.jid, &value),
+            Some(entry),
+            "{value:?}"
+        );
+    }
+    assert_eq!(value[0], 3);
+    assert_eq!(&value[1..], longest.as_bytes());
+}
+
+#[test]
+fn an_entry_value_this_codec_did_not_write_is_refused() {
+    let jid = "witch@shakespeare.lit";
+    let too_long = [&[3][..], "r".repeat(MAX_ADMIN_REASON_BYTES + 1).as_bytes()].concat();
+    for value in [
+        &b""[..],
+        b"\x00",
+        b"\x04",
+        b"\x01reason",
+        b"\x02reason",
+        b"\x03\xff",
+        &too_long,
+    ] {
+        assert_eq!(StoredAffiliation::decode(jid, value), None, "{value:?}");
+    }
+    assert_eq!(StoredAffiliation::decode("", b"\x02"), None);
+    let longest = "a".repeat(MAX_BARE_JID_BYTES);
+    assert!(StoredAffiliation::decode(&longest, b"\x02").is_some());
+    assert_eq!(
+        StoredAffiliation::decode(&format!("{longest}a"), b"\x02"),
+        None
+    );
+}
+
+fn store() -> TestResult<(
+    TempDir,
+    RedbStorage,
+    Arc<Forgotten>,
+    StoredRooms<RedbStorage>,
+)> {
+    let directory = tempfile::tempdir()?;
+    let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
+    let forgotten = Arc::<Forgotten>::default();
+    let store = StoredRooms::new(storage.clone(), DOMAIN.into(), Arc::clone(&forgotten));
+    Ok((directory, storage, forgotten, store))
+}
+
+fn stored_rows(storage: &RedbStorage) -> TestResult<Vec<StoredMucAffiliation>> {
+    block_on(async {
+        let read = storage.begin_read().await?;
+        Ok(read
+            .muc_affiliations_after(DOMAIN, ROOM, None, NonZeroUsize::MAX)
+            .await?)
+    })
+}
+
+fn stored_records(storage: &RedbStorage) -> TestResult<usize> {
+    block_on(async {
+        let read = storage.begin_read().await?;
+        Ok(read
+            .muc_rooms_after(DOMAIN, None, NonZeroUsize::MAX)
+            .await?
+            .len())
+    })
+}
+
+fn ban_of(index: usize, reason: &str) -> StoredAffiliation {
+    StoredAffiliation {
+        jid: format!("m{index:02}@localhost").into(),
+        affiliation: Listed::Outcast,
+        reason: Some(reason.into()),
+    }
+}
+
+#[test]
+fn a_set_is_stored_in_one_transaction_or_not_at_all() -> TestResult {
+    let (_directory, storage, _, store) = store()?;
+    let mut rows: Vec<_> = (0..64).map(|index| ban_of(index, TREASON)).collect();
+    rows[63] = ban_of(63, &"r".repeat(MAX_MUC_AFFILIATION_BYTES));
+
+    let failed = block_on(store.put_affiliations(ROOM, &rows, &[]));
+    assert!(matches!(
+        failed,
+        Err(StoreError::Room(MucRoomError::TooLarge))
+    ));
+    assert!(stored_rows(&storage)?.is_empty());
+
+    rows[63] = ban_of(63, TREASON);
+    block_on(store.put_affiliations(ROOM, &rows, &[])).map_err(|error| format!("{error:?}"))?;
+    assert_eq!(stored_rows(&storage)?.len(), 64);
+    let removed: Vec<Arc<str>> = rows.iter().map(|row| Arc::clone(&row.jid)).collect();
+    block_on(store.put_affiliations(ROOM, &[], &removed)).map_err(|error| format!("{error:?}"))?;
+    assert!(stored_rows(&storage)?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_write_that_names_an_account_being_deleted_is_refused_and_changes_nothing() -> TestResult {
+    let (_directory, storage, forgotten, store) = store()?;
+    let record = super::super::record::encode("alice@localhost", &RoomConfig::default(), None);
+    let bob = StoredAffiliation {
+        jid: "bob@localhost".into(),
+        affiliation: Listed::Member,
+        reason: None,
+    };
+    let carol = StoredAffiliation {
+        jid: "carol@localhost".into(),
+        ..bob.clone()
+    };
+
+    let guard = forgotten.insert("bob@localhost");
+    let lists = [carol.clone(), bob.clone()];
+    for refused in [
+        block_on(store.put_affiliations(ROOM, &lists, &[])),
+        block_on(store.put(ROOM, "alice@localhost", &record, Some(&lists))),
+    ] {
+        assert!(matches!(refused, Err(StoreError::AccountForgotten)));
+    }
+    block_on(store.put_affiliations(
+        ROOM,
+        std::slice::from_ref(&carol),
+        std::slice::from_ref(&bob.jid),
+    ))
+    .map_err(|error| format!("{error:?}"))?;
+    drop(guard);
+    assert_eq!(stored_records(&storage)?, 0);
+    assert_eq!(stored_rows(&storage)?.len(), 1);
+
+    let fence = forgotten.fence_room(DOMAIN, ROOM);
+    assert!(matches!(
+        block_on(store.put_affiliations(ROOM, std::slice::from_ref(&bob), &[])),
+        Err(StoreError::RoomDestroyed)
+    ));
+    drop(fence);
+    block_on(store.put(ROOM, "alice@localhost", &record, Some(&lists)))
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(stored_records(&storage)?, 1);
+    assert_eq!(stored_rows(&storage)?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn becoming_persistent_replaces_every_entry_left_under_the_room() -> TestResult {
+    let (_directory, storage, _, store) = store()?;
+    let record = super::super::record::encode("alice@localhost", &RoomConfig::default(), None);
+    let left: Vec<_> = (0..3).map(|index| ban_of(index, "left")).collect();
+    block_on(store.put_affiliations(ROOM, &left, &[])).map_err(|error| format!("{error:?}"))?;
+
+    let lists = [ban_of(1, TREASON), ban_of(7, TREASON)];
+    block_on(store.put(ROOM, "alice@localhost", &record, Some(&lists)))
+        .map_err(|error| format!("{error:?}"))?;
+    let rows = stored_rows(&storage)?;
+    let jids: Vec<&str> = rows.iter().map(|row| &*row.jid).collect();
+    assert_eq!(jids, ["m01@localhost", "m07@localhost"]);
+
+    block_on(store.put(ROOM, "alice@localhost", &record, None))
+        .map_err(|error| format!("{error:?}"))?;
+    assert_eq!(
+        stored_rows(&storage)?.len(),
+        2,
+        "a record alone keeps the lists"
+    );
+    assert!(block_on(store.delete(ROOM))?);
+    assert!(stored_rows(&storage)?.is_empty());
+    Ok(())
 }

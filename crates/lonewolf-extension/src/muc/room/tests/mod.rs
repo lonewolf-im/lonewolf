@@ -36,8 +36,8 @@ use super::{
     HistoryRequest, InfoTarget, Lapse, Listing, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant,
     Outcome, Outgoing, Output, OwnerRequest, PagePosition, PageRequest, PendingIqs, Phase,
     QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, RefusedItem, Render, Reply, Request,
-    RequestKind, Role, RoleItem, Room, RoomConfig, RoomSecret, RoomStore, Source, Subject,
-    Submission, Target, VisitNumbers, VoiceRequest, Whois, bare_jid,
+    RequestKind, Role, RoleItem, Room, RoomConfig, RoomSecret, RoomStore, Source,
+    StoredAffiliation, Subject, Submission, Target, VisitNumbers, VoiceRequest, Whois, bare_jid,
 };
 use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
@@ -387,7 +387,10 @@ impl ServiceOutbound<A> for TestOutbound {
 
 #[derive(Debug, Eq, PartialEq)]
 enum Stored {
-    Put(Box<str>, RoomRecord),
+    /// A record, with the lists that replace every stored entry when the room becomes persistent.
+    Put(Box<str>, RoomRecord, Option<Vec<StoredAffiliation>>),
+    Affiliations(Box<str>, Vec<StoredAffiliation>, Vec<Arc<str>>),
+    DeleteAffiliation(Box<str>, Box<str>),
     Delete(Box<str>),
 }
 
@@ -424,10 +427,31 @@ impl RoomStore for FakeStore {
         room: &'a str,
         owner: &'a str,
         record: &'a [u8],
+        lists: Option<&'a [StoredAffiliation]>,
     ) -> ExtensionFuture<'a, Result<(), StoreError>> {
         let record = RoomRecord::decode(record).unwrap();
         assert_eq!(owner, &*record.owner, "the fence checks the record's owner");
-        Box::pin(async move { Ok(self.record(Stored::Put(room.into(), record))?) })
+        let write = Stored::Put(room.into(), record, lists.map(<[_]>::to_vec));
+        Box::pin(async move { Ok(self.record(write)?) })
+    }
+
+    fn put_affiliations<'a>(
+        &'a self,
+        room: &'a str,
+        put: &'a [StoredAffiliation],
+        delete: &'a [Arc<str>],
+    ) -> ExtensionFuture<'a, Result<(), StoreError>> {
+        let write = Stored::Affiliations(room.into(), put.to_vec(), delete.to_vec());
+        Box::pin(async move { Ok(self.record(write)?) })
+    }
+
+    fn delete_affiliation<'a>(
+        &'a self,
+        room: &'a str,
+        jid: &'a str,
+    ) -> ExtensionFuture<'a, Result<bool, MucRoomError>> {
+        let write = Stored::DeleteAffiliation(room.into(), jid.into());
+        Box::pin(async move { self.record(write).map(|()| true) })
     }
 
     fn delete<'a>(&'a self, room: &'a str) -> ExtensionFuture<'a, Result<bool, MucRoomError>> {

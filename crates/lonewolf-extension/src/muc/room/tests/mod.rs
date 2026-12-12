@@ -62,6 +62,7 @@ fn limits(max_rooms: usize, max_occupants: usize) -> Limits {
         max_rooms: NonZeroUsize::new(max_rooms).unwrap(),
         max_occupants_per_room: NonZeroUsize::new(max_occupants).unwrap(),
         max_message_bytes: NonZeroUsize::new(8_192).unwrap(),
+        max_affiliations_per_room: NonZeroUsize::new(1_024).unwrap(),
     }
 }
 
@@ -5073,7 +5074,7 @@ fn an_owner_always_enters_as_moderator() {
         "alice@localhost",
         Role::Visitor,
         Role::Participant,
-        super::MAX_REMEMBERED_ROLES,
+        rig.limits.max_affiliations_per_room.get(),
     );
     rig.apply(join(ALICE_PHONE, "phone"));
     assert_eq!(role_of(&rig.room, ALICE_PHONE), Some(Role::Moderator));

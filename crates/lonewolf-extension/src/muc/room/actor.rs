@@ -150,23 +150,23 @@ impl<A: ChunkAllocator> Actor<A> {
         }
     }
 
-    /// Forgets the roles remembered for deleted accounts. Ends the room when the operator condemned it or a deleted
-    /// account owns it, with the first reason an operator gave and no reply. A failed record delete does not keep the
-    /// room, because that deletion already committed. Operators are answered only after the notices are handed over.
+    /// Ends the room when the operator condemned it or a deleted account owns it, with the first reason an operator
+    /// gave and no reply, and otherwise removes the affiliations and remembered roles of deleted accounts. A failed
+    /// record delete does not keep the room, because that deletion already committed. Operators are answered only
+    /// after the notices are handed over.
     async fn end_if_condemned(&mut self) {
         let Condemnations {
-            owners,
             accounts,
             mut operators,
         } = self.condemned.take();
-        for account in &accounts {
-            self.room.forget_role(account);
-        }
-        if owners.is_empty() && operators.is_empty() {
+        if accounts.is_empty() && operators.is_empty() {
             return;
         }
         let by_operator = !operators.is_empty() && !self.room.is_absent();
-        if by_operator || self.room.is_owned_by_any(&owners) {
+        // A remote owner's room is counted under the owner's domain, so no deleted account of the same address ends it.
+        let by_owner =
+            self.room.is_owned_by_any(&accounts) && self.retirement.is_held_by_any(&accounts);
+        if by_operator || by_owner {
             // Repeats an earlier delete on purpose: a store that committed after its fence dropped wrote the record
             // back.
             if self.room.is_persistent()
@@ -200,6 +200,10 @@ impl<A: ChunkAllocator> Actor<A> {
                     "room of a deleted account ended"
                 );
             }
+            self.deliver(output).await;
+        } else if !accounts.is_empty() {
+            let output = self.room.forget_accounts(&accounts);
+            self.facts.publish(&self.room);
             self.deliver(output).await;
         }
         for verdict in operators {
@@ -239,7 +243,7 @@ impl<A: ChunkAllocator> Actor<A> {
     async fn apply(&mut self, command: Command<A>, wall: SystemTime) {
         // A join that recreates a room in a running actor takes the room's place from the previous creator, under its
         // own quota, as a creating join through the registry does. Otherwise the previous creator would pay for a room
-        // it no longer owns, and an account deletion, which finds rooms by creator, would miss the new owner's room.
+        // it no longer owns.
         if self.room.is_absent()
             && let CommandKind::Join { real, remote, .. } = &command.kind
             && !self

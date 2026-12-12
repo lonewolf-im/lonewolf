@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use super::{Affiliation, AffiliationItem};
 
-pub(in crate::muc) const MAX_AFFILIATIONS: usize = 1_024;
 /// The address and reason bytes a room may keep for each entry it may hold.
 pub(in crate::muc) const AFFILIATION_BYTES_PER_ENTRY: usize = 64;
-const MAX_AFFILIATION_BYTES: usize = MAX_AFFILIATIONS * AFFILIATION_BYTES_PER_ENTRY;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Held {
@@ -106,9 +105,24 @@ impl Affiliations {
         }
     }
 
-    /// Whether the entries stay within the room's limits once every item of `items` applies, the last item for an
-    /// address deciding its entry.
-    pub(super) fn admits(&self, items: &[AffiliationItem]) -> bool {
+    /// Removes the entry of `jid` unless it is the owner's. Returns whether an entry went.
+    pub(super) fn remove_listed(&mut self, jid: &str) -> bool {
+        let Some(cost) = self
+            .entries
+            .get(jid)
+            .and_then(|held| cost(jid, held.affiliation, held.reason.as_deref()))
+        else {
+            return false;
+        };
+        self.entries.remove(jid);
+        self.listed -= 1;
+        self.bytes -= cost;
+        true
+    }
+
+    /// Whether the entries stay within `max_entries` and its byte budget once every item of `items` applies, the last
+    /// item for an address deciding its entry.
+    pub(super) fn admits(&self, items: &[AffiliationItem], max_entries: NonZeroUsize) -> bool {
         let (mut listed, mut bytes) = (self.listed, self.bytes);
         for (index, item) in items.iter().enumerate() {
             if items[index + 1..].iter().any(|later| later.jid == item.jid) {
@@ -130,7 +144,11 @@ impl Affiliations {
                 bytes -= removed;
             }
         }
-        listed <= MAX_AFFILIATIONS && bytes <= MAX_AFFILIATION_BYTES
+        listed <= max_entries.get()
+            && bytes
+                <= max_entries
+                    .get()
+                    .saturating_mul(AFFILIATION_BYTES_PER_ENTRY)
     }
 
     /// The addresses that hold `affiliation` with their kept reasons, in byte order of the address.

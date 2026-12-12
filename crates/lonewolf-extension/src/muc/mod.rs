@@ -110,6 +110,8 @@ pub struct Limits {
     pub max_occupants_per_room: NonZeroUsize,
     pub max_message_bytes: NonZeroUsize,
     pub max_history_messages: usize,
+    /// Admins, members and outcasts of one room together, and the users whose voice one room remembers.
+    pub max_affiliations_per_room: NonZeroUsize,
 }
 
 /// One conference domain served for one host.
@@ -175,6 +177,7 @@ impl<A: ChunkAllocator> Muc<A> {
             let domain = options.conference_domain(host.domain).map_err(fail)?;
             let max_message_bytes = options.message_bytes_limit().map_err(fail)?;
             let max_history_messages = options.history_messages_limit().map_err(fail)?;
+            let max_affiliations_per_room = options.affiliations_limit().map_err(fail)?;
             if hosts.iter().any(|enabling| enabling.domain == &*domain) {
                 return Err(fail(format!(
                     "domain {domain:?} is a host that enables muc"
@@ -193,6 +196,7 @@ impl<A: ChunkAllocator> Muc<A> {
                     max_occupants_per_room: options.max_occupants_per_room,
                     max_message_bytes,
                     max_history_messages,
+                    max_affiliations_per_room,
                 },
             });
         }

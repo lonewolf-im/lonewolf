@@ -7,8 +7,8 @@ use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::GlobalChunkAllocator;
 
 use crate::muc::options::{
-    DEFAULT_MAX_HISTORY_MESSAGES, DEFAULT_MAX_MESSAGE_BYTES, DEFAULT_MAX_OCCUPANTS_PER_ROOM,
-    DEFAULT_MAX_ROOMS, MucOptions,
+    DEFAULT_MAX_AFFILIATIONS_PER_ROOM, DEFAULT_MAX_HISTORY_MESSAGES, DEFAULT_MAX_MESSAGE_BYTES,
+    DEFAULT_MAX_OCCUPANTS_PER_ROOM, DEFAULT_MAX_ROOMS, MucOptions,
 };
 use crate::muc::{Limits, Muc};
 use crate::{EnableError, Extensions, HostOptions, HostSelection, RegistrationError, builtin};
@@ -135,6 +135,7 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
                     max_rooms: 3.try_into()?,
                     max_occupants_per_room: 5.try_into()?,
                     max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES.try_into()?,
+                    max_affiliations_per_room: DEFAULT_MAX_AFFILIATIONS_PER_ROOM,
                 },
             ),
             (
@@ -145,6 +146,7 @@ fn muc_options_default_and_validate_per_host() -> TestResult {
                     max_rooms: DEFAULT_MAX_ROOMS,
                     max_occupants_per_room: DEFAULT_MAX_OCCUPANTS_PER_ROOM,
                     max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES.try_into()?,
+                    max_affiliations_per_room: DEFAULT_MAX_AFFILIATIONS_PER_ROOM,
                 },
             ),
         ]
@@ -271,6 +273,53 @@ fn max_history_messages_defaults_to_20_and_rejects_out_of_range() -> TestResult 
         }];
         Muc::<GlobalChunkAllocator>::from_hosts(&hosts)
             .map_err(|error| format!("{setting}: {}", error.reason))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn max_affiliations_per_room_defaults_to_1024_and_rejects_out_of_range() -> TestResult {
+    let defaults: MucOptions = toml::from_str("")?;
+    assert_eq!(
+        defaults.max_affiliations_per_room,
+        DEFAULT_MAX_AFFILIATIONS_PER_ROOM
+    );
+    assert_eq!(defaults.max_affiliations_per_room.get(), 1_024);
+
+    let table: toml::Table = toml::from_str("max_affiliations_per_room = 2049")?;
+    let hosts = [HostOptions {
+        domain: "invalid.example",
+        options: Some(&table),
+    }];
+    let error = Muc::<GlobalChunkAllocator>::from_hosts(&hosts)
+        .err()
+        .ok_or("out-of-range max_affiliations_per_room accepted")?;
+    assert_eq!(error.domain, "invalid.example");
+    assert_eq!(
+        error.reason,
+        "max_affiliations_per_room must be between 1 and 2048"
+    );
+    for setting in [
+        "max_affiliations_per_room = 0",
+        "max_affiliations_per_room = -1",
+    ] {
+        let refused: Result<MucOptions, _> = toml::from_str(setting);
+        assert!(refused.is_err(), "{setting}");
+    }
+
+    for (setting, limit) in [
+        ("max_affiliations_per_room = 1", 1),
+        ("max_affiliations_per_room = 2048", 2_048),
+    ] {
+        let table: toml::Table = toml::from_str(setting)?;
+        let hosts = [HostOptions {
+            domain: "limits.example",
+            options: Some(&table),
+        }];
+        let muc = Muc::<GlobalChunkAllocator>::from_hosts(&hosts)
+            .map_err(|error| format!("{setting}: {}", error.reason))?;
+        let limits = muc.services()[0].limits();
+        assert_eq!(limits.max_affiliations_per_room.get(), limit, "{setting}");
     }
     Ok(())
 }

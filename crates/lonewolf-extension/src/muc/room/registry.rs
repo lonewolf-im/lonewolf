@@ -243,44 +243,38 @@ impl<A: ChunkAllocator> Registry<A> {
         }
     }
 
-    /// Ends every room that `owner`, the bare JID of a deleted local account, owns on this domain, and makes every
-    /// other room forget the roles it remembers for `owner`, without waiting. Changes a dormant room at once. Marks a
-    /// running room so that its actor acts before its next command, and queues a command unless the mailbox is full,
-    /// because a full mailbox already holds a next command.
-    pub(in crate::muc) fn forget(&self, owner: &str) {
-        for room in self.shared.rooms.held_by(owner) {
-            let mut shard = self.shared.shard(&room);
-            match shard.get(&*room) {
-                Some(Entry::Running(mailbox)) if !mailbox.sender.is_closed() => {
-                    mailbox.condemned.push(owner);
-                    self.wake_condemned(mailbox);
-                }
-                Some(Entry::Dormant(dormant)) if dormant.room.owner() == owner => {
-                    if dormant.room.listed_name().is_some() {
-                        self.shared.listing.remove(&room);
+    /// Ends every room that `account`, the bare JID of a deleted local account, owns on this domain, and removes the
+    /// account's affiliations and remembered roles from every other room, without waiting. Holds one shard lock at a
+    /// time. Changes a dormant room at once, without starting its actor. Marks a running room so that its actor acts
+    /// before its next command, and queues a command unless the mailbox is full, because a full mailbox already holds
+    /// a next command.
+    pub(in crate::muc) fn forget(&self, account: &str) {
+        for shard in &self.shared.shards {
+            shard.lock().retain(|room, entry| match entry {
+                Entry::Running(mailbox) => {
+                    if !mailbox.sender.is_closed() {
+                        mailbox.condemned.push(account);
+                        self.wake_condemned(mailbox);
                     }
-                    shard.remove(&*room);
+                    true
+                }
+                Entry::Dormant(dormant) if dormant.room.owner() == account => {
+                    if dormant.room.listed_name().is_some() {
+                        self.shared.listing.remove(room);
+                    }
                     tracing::info!(
                         service_domain = &*self.shared.domain,
-                        room = &*room,
+                        room = &**room,
                         outcome = "destroyed",
                         "room of a deleted account ended"
                     );
+                    false
                 }
-                Some(Entry::Running(_) | Entry::Dormant(_)) | None => {}
-            }
-        }
-        for shard in &self.shared.shards {
-            for entry in shard.lock().values_mut() {
-                match entry {
-                    Entry::Running(mailbox) if !mailbox.sender.is_closed() => {
-                        mailbox.condemned.push_account(owner);
-                        self.wake_condemned(mailbox);
-                    }
-                    Entry::Dormant(dormant) => dormant.room.forget_role(owner),
-                    Entry::Running(_) => {}
+                Entry::Dormant(dormant) => {
+                    dormant.room.forget(account);
+                    true
                 }
-            }
+            });
         }
     }
 
@@ -636,11 +630,11 @@ impl<A: ChunkAllocator> Registry<A> {
         rooms
     }
 
-    /// Marks the running `room` as a pass does, without looking at the index or queueing a command.
+    /// Marks the running `room` as a pass does, without queueing a command.
     #[cfg(test)]
-    pub(in crate::muc) fn condemn(&self, room: &str, owner: &str) {
+    pub(in crate::muc) fn condemn(&self, room: &str, account: &str) {
         if let Some(Entry::Running(mailbox)) = self.shared.shard(room).get(room) {
-            mailbox.condemned.push(owner);
+            mailbox.condemned.push(account);
         }
     }
 
@@ -790,6 +784,7 @@ impl Rooms {
     }
 
     /// The IDs of the rooms counted under `creator`. One of them may by now be absent, waiting for its actor to end.
+    #[cfg(test)]
     fn held_by(&self, creator: &str) -> Vec<Box<str>> {
         self.per_creator
             .lock()
@@ -863,6 +858,12 @@ impl Slot {
         true
     }
 
+    fn is_held_by_any(&self, creators: &[Box<str>]) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|held| creators.iter().any(|creator| **creator == *held.creator))
+    }
+
     fn release(&mut self) {
         let Some(held) = self.0.take() else {
             return;
@@ -891,6 +892,11 @@ impl<A: ChunkAllocator> Retirement<A> {
     /// take `creator` past `quota`.
     pub(in crate::muc) fn rekey(&mut self, creator: &str, quota: usize) -> bool {
         self.slot.rekey(creator, quota)
+    }
+
+    /// Whether the room is counted under one of `creators`.
+    pub(in crate::muc) fn is_held_by_any(&self, creators: &[Box<str>]) -> bool {
+        self.slot.is_held_by_any(creators)
     }
 
     /// Under the shard lock that senders use, and only while the mailbox is empty, replaces the entry of a persistent

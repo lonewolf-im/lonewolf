@@ -11,6 +11,7 @@ use super::moderation::{
     listed, role, role_because, room_with_bob_and_carol, say, set_roles,
 };
 use super::paging::{count_only, page_set};
+use super::persistence::persistent_room;
 use super::{
     ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC, ROOM, RSM, SECONDWITCH, THIRDWITCH, alice, create,
     depart, enter_as_participant, expect_refusal, groupchat, item, join, open, presence,
@@ -1057,5 +1058,150 @@ fn admin_joins_a_full_room() -> TestResult {
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     carol.close()?;
     bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn affiliation_limit_follows_the_setting() -> TestResult {
+    let suite = C2sSuite::with_hosts(
+        "[hosts.localhost]\nextensions=['disco', 'muc']\n[hosts.localhost.muc]\nmax_affiliations_per_room=2",
+    )?;
+    let mut alice = alice(&suite)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let (admin, witch) = (
+        grant("admin", "bob@localhost"),
+        ban("witch@shakespeare.lit", REASON),
+    );
+    affiliate(&mut alice, "two", &[admin.as_str(), &witch].concat())?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "two"))?;
+
+    affiliate(&mut alice, "third", &grant("member", "carol@localhost"))?;
+    expect_refusal(
+        &mut alice,
+        &iq_refusal("third", ALICE, "wait", "resource-constraint"),
+    )?;
+    for (affiliation, content) in [
+        ("admin", admin.as_str()),
+        ("outcast", &witch),
+        ("member", ""),
+    ] {
+        list_affiliation(&mut alice, affiliation, affiliation, None)?;
+        alice.expect_xml(&admin_result(affiliation, ALICE, content))?;
+    }
+
+    let member = grant("member", "carol@localhost");
+    let swap = [grant("none", "witch@shakespeare.lit"), member.clone()].concat();
+    affiliate(&mut alice, "swap", &swap)?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "swap"))?;
+    for (affiliation, content) in [
+        ("admin", admin.as_str()),
+        ("outcast", ""),
+        ("member", &member),
+    ] {
+        list_affiliation(&mut alice, affiliation, affiliation, None)?;
+        alice.expect_xml(&admin_result(affiliation, ALICE, content))?;
+    }
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    alice.close()
+}
+
+#[test]
+fn deleting_an_account_removes_its_affiliations() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    for name in ["bob", "carol", "dave"] {
+        suite.create_account(name, PASSWORD)?;
+    }
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let entries = [
+        grant("admin", "bob@localhost"),
+        ban("carol@localhost", REASON),
+        grant("member", "dave@localhost"),
+    ];
+    affiliate(&mut alice, "entries", &entries.concat())?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "entries"))?;
+
+    suite.delete_account("bob")?;
+    suite.delete_account("carol")?;
+    for affiliation in ["admin", "outcast"] {
+        list_affiliation(&mut alice, affiliation, affiliation, None)?;
+        alice.expect_xml(&admin_result(affiliation, ALICE, ""))?;
+    }
+
+    let mut bob = user(&suite, "bob", "phone")?;
+    let owner = |to| presence(FIRSTWITCH, to, &item("owner", "moderator", None), &[]);
+    enter_as_participant(&mut bob, BOB, THIRDWITCH, &[owner(BOB)])?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    affiliate(&mut bob, "ban", &ban("dave@localhost", REASON))?;
+    expect_refusal(&mut bob, &iq_refusal("ban", BOB, "auth", "forbidden"))?;
+
+    let mut carol = user(&suite, "carol", "tablet")?;
+    enter_as_participant(
+        &mut carol,
+        CAROL,
+        SECONDWITCH,
+        &[
+            owner(CAROL),
+            presence(THIRDWITCH, CAROL, &item("none", "participant", None), &[]),
+        ],
+    )?;
+    let joined = |to, jid| presence(SECONDWITCH, to, &item("none", "participant", jid), &[]);
+    alice.expect_xml(&joined(ALICE, Some(CAROL)))?;
+    bob.expect_xml(&joined(BOB, None))?;
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice, &mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+
+    let domain = ban("localhost", REASON);
+    affiliate(&mut alice, "domain", &domain)?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "domain"))?;
+    suite.delete_account("dave")?;
+    for (affiliation, content) in [("member", ""), ("outcast", domain.as_str())] {
+        list_affiliation(&mut alice, affiliation, affiliation, None)?;
+        alice.expect_xml(&admin_result(affiliation, ALICE, content))?;
+    }
+    let mut dave = user(&suite, "dave", "cave")?;
+    refused_join(&mut dave, "again", FOURTHWITCH)?;
+    expect_refusal(&mut dave, &forbidden_join("again", FOURTHWITCH, DAVE))?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    dave.close()?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn deleting_an_account_reaches_a_room_without_occupants() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    suite.create_account("bob", PASSWORD)?;
+    persistent_room(&mut alice, &[])?;
+    let member = grant("member", "bob@localhost");
+    affiliate(&mut alice, "member", &member)?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "member"))?;
+    list_affiliation(&mut alice, "before", "member", None)?;
+    alice.expect_xml(&admin_result("before", ALICE, &member))?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+
+    suite.delete_account("bob")?;
+
+    join(&mut alice, FIRSTWITCH)?;
+    alice.expect_xml(&presence(
+        FIRSTWITCH,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110],
+    ))?;
+    alice.expect_xml(&subject(ROOM, ALICE))?;
+    list_affiliation(&mut alice, "after", "member", None)?;
+    alice.expect_xml(&admin_result("after", ALICE, ""))?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
     alice.close()
 }

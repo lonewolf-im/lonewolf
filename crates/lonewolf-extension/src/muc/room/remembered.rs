@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 
 use super::Role;
 
-pub(super) const MAX_REMEMBERED_ROLES: usize = 1_024;
 /// The address bytes a room may keep for each role it may remember.
 const ADDRESS_BYTES_PER_ROLE: usize = 64;
 

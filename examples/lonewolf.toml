@@ -85,7 +85,8 @@
 
 # Choose the domain and limits of the chat room service for this host.
 # Keep muc in this host's extension list when configuring these settings.
-# Deleting an account removes the rooms it owns. The operator can also list and remove rooms with lonewolfctl room list and lonewolfctl room destroy.
+# Deleting an account removes the rooms it owns, and removes the account from the admins, members, and bans of other rooms.
+# The operator can also list and remove rooms with lonewolfctl room list and lonewolfctl room destroy.
 # [hosts."example.com".muc]
 # Choose the domain that serves chat rooms. The default adds the conference. prefix to the host name.
 # Use a name that no host, component, or route uses. Other servers reach it only when this host
@@ -103,6 +104,10 @@
 # Limit how many recent messages each room keeps to send to people who join. Use a value from 0 to 100; 0 keeps none.
 # Rooms keep these messages only in memory, so a restart clears them.
 # max_history_messages = 20
+# Limit how many admins, members, and bans one room keeps. Owners are not counted. Use a value from 1 to 2_048.
+# Each allowed entry also allows 64 bytes of addresses and ban reasons.
+# A moderated room remembers voice for at most this many users.
+# max_affiliations_per_room = 1_024
 
 # Choose certificate files or automatic certificates for each host except localhost.
 # Localhost uses a new self-signed certificate on each start if you omit its TLS section.

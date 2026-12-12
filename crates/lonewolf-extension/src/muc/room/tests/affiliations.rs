@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::task::{Context, Waker};
 
 use super::{
-    A, ALICE, BOB, CAROL, Rig, assert_invariants, decide_voice, join, join_giving, leave,
-    moderated, moderated_room_with_bob, persistence, role_item, role_of, roles, submit, whois,
+    A, ALICE, BOB, CAROL, RELIABLE_HEADROOM, ROOM, ROOM_MAILBOX, Rig, World, assert_invariants,
+    decide_voice, join, join_giving, leave, moderated, moderated_room_with_bob, persistence,
+    role_item, role_of, roles, submit, unlock, whois,
 };
 use crate::muc::room::budget::COMMAND_BYTES;
 use crate::muc::room::{
     AFFILIATION_BYTES_PER_ENTRY, Affiliation, AffiliationEntry, AffiliationItem, Command,
-    CommandKind, Event, MAX_AFFILIATIONS, Outcome, PagePosition, PageRequest, Phase, RefusedItem,
-    Regrade, Removal, Reply, Role, RoomSecret, Submission, Whois,
+    CommandKind, Event, Outcome, Output, PagePosition, PageRequest, Phase, RefusedItem, Regrade,
+    Removal, Reply, Role, RoomSecret, Submission, Whois,
 };
 
 const DAVE: &str = "dave@localhost/desk";
@@ -473,50 +476,66 @@ fn a_remembered_voice_decision_is_dropped_when_the_affiliation_changes() {
     assert_eq!(role_of(&rig.room, ROMEO), Some(Role::Visitor));
 }
 
-#[test]
-fn an_entry_past_either_limit_is_refused_and_changes_nothing() {
+fn rig_allowing(max_affiliations: usize) -> Rig {
     let mut rig = Rig::new();
+    rig.limits.max_affiliations_per_room = NonZeroUsize::new(max_affiliations).unwrap();
     rig.open_room();
-    let member = |index: usize| grant(&format!("m{index:04}@localhost"), Some(Affiliation::Member));
-    let all: Vec<usize> = (0..MAX_AFFILIATIONS).collect();
-    for chunk in all.chunks(64) {
-        let items = chunk.iter().map(|index| member(*index)).collect();
-        assert_eq!(rig.reply(set(ALICE, items)), Some(Reply::Done));
-    }
-    let before = rig.snapshot();
-    let refused = rig.apply(set(ALICE, vec![member(MAX_AFFILIATIONS)]));
-    assert_eq!(refused.output.reply, Some(Reply::ResourceConstraint));
-    assert_eq!(refused.output.refused, None);
-    assert_eq!(rig.snapshot(), before);
-    let swapped = set(
-        ALICE,
-        vec![grant("m0000@localhost", None), member(MAX_AFFILIATIONS)],
-    );
-    assert_eq!(rig.reply(swapped), Some(Reply::Done));
-    assert_eq!(rig.room.affiliations.totals().0, MAX_AFFILIATIONS);
+    rig
+}
 
-    let mut rig = Rig::new();
-    rig.open_room();
-    let budget = MAX_AFFILIATIONS * AFFILIATION_BYTES_PER_ENTRY;
-    let address = |index: usize, len: usize| format!("{index:02}{}", "a".repeat(len - 2));
-    let items = (0..15)
-        .map(|index| grant(&address(index, budget / 16), Some(Affiliation::Member)))
-        .collect();
-    assert_eq!(rig.reply(set(ALICE, items)), Some(Reply::Done));
-    let banned = address(15, budget / 16 - 96);
-    assert_eq!(
-        rig.reply(set(ALICE, vec![ban(&banned, &"r".repeat(96))])),
-        Some(Reply::Done)
-    );
-    assert_eq!(rig.room.affiliations.totals(), (16, budget));
-    let longer = rig.apply(set(ALICE, vec![ban(&banned, &"r".repeat(97))]));
-    assert_eq!(longer.output.reply, Some(Reply::ResourceConstraint));
-    assert_eq!(rig.room.affiliations.totals(), (16, budget));
-    assert_eq!(
-        rig.reply(set(ALICE, vec![ban(&banned, "")])),
-        Some(Reply::Done),
-        "a new ban replaces the reason"
-    );
+#[test]
+fn an_entry_past_the_setting_is_refused_and_changes_nothing() {
+    for max in [1, 3, 1_024] {
+        let mut rig = rig_allowing(max);
+        let member =
+            |index: usize| grant(&format!("m{index:04}@localhost"), Some(Affiliation::Member));
+        let all: Vec<usize> = (0..max).collect();
+        for chunk in all.chunks(64) {
+            let items = chunk.iter().map(|index| member(*index)).collect();
+            assert_eq!(rig.reply(set(ALICE, items)), Some(Reply::Done), "{max}");
+        }
+        let before = rig.snapshot();
+        let refused = rig.apply(set(ALICE, vec![member(max)]));
+        assert_eq!(
+            refused.output.reply,
+            Some(Reply::ResourceConstraint),
+            "{max}"
+        );
+        assert_eq!(refused.output.refused, None);
+        assert_eq!(rig.snapshot(), before);
+        let swapped = set(ALICE, vec![grant("m0000@localhost", None), member(max)]);
+        assert_eq!(rig.reply(swapped), Some(Reply::Done), "{max}");
+        assert_eq!(rig.room.affiliations.totals().0, max);
+    }
+}
+
+#[test]
+fn the_byte_budget_follows_the_setting() {
+    for max in [16, 1_024] {
+        let mut rig = rig_allowing(max);
+        let budget = max * AFFILIATION_BYTES_PER_ENTRY;
+        let share = budget / 16;
+        let address = |index: usize, len: usize| format!("{index:02}{}", "a".repeat(len - 2));
+        let items = (0..15)
+            .map(|index| grant(&address(index, share), Some(Affiliation::Member)))
+            .collect();
+        assert_eq!(rig.reply(set(ALICE, items)), Some(Reply::Done), "{max}");
+        let banned = address(15, share / 2);
+        assert_eq!(
+            rig.reply(set(ALICE, vec![ban(&banned, &"r".repeat(share / 2))])),
+            Some(Reply::Done),
+            "{max}"
+        );
+        assert_eq!(rig.room.affiliations.totals(), (16, budget));
+        let longer = rig.apply(set(ALICE, vec![ban(&banned, &"r".repeat(share / 2 + 1))]));
+        assert_eq!(longer.output.reply, Some(Reply::ResourceConstraint));
+        assert_eq!(rig.room.affiliations.totals(), (16, budget));
+        assert_eq!(
+            rig.reply(set(ALICE, vec![ban(&banned, "")])),
+            Some(Reply::Done),
+            "a new ban replaces the reason"
+        );
+    }
 }
 
 #[test]
@@ -838,4 +857,309 @@ fn the_queued_bytes_of_an_affiliation_request_include_its_addresses_and_reasons(
         .queued_bytes(),
         COMMAND_BYTES + ALICE.len() + uid.len()
     );
+}
+
+#[test]
+fn remembered_voice_follows_the_setting_and_drops_the_oldest() {
+    let mut rig = moderated_room_with_bob();
+    rig.limits.max_affiliations_per_room = NonZeroUsize::new(2).unwrap();
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(join(DAVE, "dave"));
+    for nick in ["bob", "carol", "dave"] {
+        rig.apply(roles(ALICE, &[(nick, Some(Role::Participant))]));
+    }
+    assert_eq!(
+        rig.room.remembered.held(),
+        [
+            ("carol@localhost", Role::Participant),
+            ("dave@localhost", Role::Participant)
+        ]
+    );
+}
+
+fn forgotten(rig: &mut Rig, accounts: &[&str]) -> Output<A> {
+    let accounts: Vec<Box<str>> = accounts.iter().map(|account| (*account).into()).collect();
+    let output = rig.room.forget_accounts(&accounts);
+    assert_invariants(&rig.room);
+    output
+}
+
+#[test]
+fn a_forgotten_accounts_visit_gets_its_default_role_without_an_actor_or_a_reason() {
+    let mut rig = moderated_room_with_bob();
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(set(
+        ALICE,
+        vec![
+            AffiliationItem {
+                reason: Some(TREASON.into()),
+                ..grant("bob@localhost", Some(Affiliation::Member))
+            },
+            grant("carol@localhost", Some(Affiliation::Admin)),
+        ],
+    ));
+    assert_eq!(role_of(&rig.room, BOB), Some(Role::Participant));
+    assert_eq!(role_of(&rig.room, CAROL), Some(Role::Moderator));
+
+    let output = forgotten(&mut rig, &["bob@localhost", "carol@localhost"]);
+    assert_eq!(output.reply, None);
+    assert!(output.request.is_none());
+    let Some(Event::Moderated {
+        kicked,
+        regraded,
+        actor,
+        targets,
+        ..
+    }) = &output.event
+    else {
+        panic!("expected the changed presence");
+    };
+    assert!(kicked.is_empty());
+    assert_eq!(*actor, None);
+    let changed: Vec<_> = regraded
+        .iter()
+        .map(|regrade| {
+            let member = &regrade.occupant.member;
+            (
+                &*member.real,
+                member.affiliation,
+                member.role,
+                regrade.reason.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        changed,
+        [
+            (BOB, None, Role::Visitor, None),
+            (CAROL, None, Role::Visitor, None)
+        ]
+    );
+    assert_eq!(targets.len(), 3);
+    assert_eq!(
+        rig.room.affiliations.entries(),
+        [("alice@localhost".into(), Affiliation::Owner)]
+    );
+}
+
+#[test]
+fn a_forgotten_account_loses_its_remembered_voice_and_others_keep_theirs() {
+    let mut rig = moderated_room_with_bob();
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(roles(
+        ALICE,
+        &[
+            ("bob", Some(Role::Participant)),
+            ("carol", Some(Role::Participant)),
+        ],
+    ));
+
+    let output = forgotten(&mut rig, &["bob@localhost"]);
+    assert!(output.is_empty(), "no affiliation changed");
+    assert_eq!(
+        rig.room.remembered.held(),
+        [("carol@localhost", Role::Participant)]
+    );
+    assert_eq!(
+        role_of(&rig.room, BOB),
+        Some(Role::Participant),
+        "the visit keeps its role"
+    );
+}
+
+#[test]
+fn forgetting_an_account_keeps_the_ban_of_its_domain() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(affiliate(ALICE, "bob@localhost", Some(Affiliation::Member)));
+    rig.apply(join(BOB, "bob"));
+    rig.apply(set(ALICE, vec![ban("localhost", TREASON)]));
+    assert_eq!(role_of(&rig.room, BOB), Some(Role::Participant));
+
+    let output = forgotten(&mut rig, &["bob@localhost"]);
+    let Some(Event::Moderated {
+        kicked,
+        regraded,
+        removal,
+        actor,
+        ..
+    }) = &output.event
+    else {
+        panic!("expected the removal");
+    };
+    let kicked: Vec<_> = kicked
+        .iter()
+        .map(|kick| (&*kick.occupant.member.real, kick.reason.as_deref()))
+        .collect();
+    assert_eq!(kicked, [(BOB, None)]);
+    assert!(regraded.is_empty());
+    assert_eq!(*removal, Removal::Banned);
+    assert_eq!(*actor, None);
+    assert_eq!(
+        rig.room.affiliations.own("localhost"),
+        Some(Affiliation::Outcast)
+    );
+    assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::Forbidden));
+}
+
+#[test]
+fn forgetting_an_account_without_an_entry_changes_nothing() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(set(ALICE, vec![ban("bob@remote.example", TREASON)]));
+    let before = rig.snapshot();
+
+    assert!(forgotten(&mut rig, &["carol@localhost"]).is_empty());
+    assert_eq!(rig.snapshot(), before);
+}
+
+fn running_room(world: &World, items: Vec<AffiliationItem>) {
+    world.send(join(ALICE, "alice")).unwrap();
+    world.send(unlock(ALICE)).unwrap();
+    world.send(set(ALICE, items)).unwrap();
+    world.step();
+    world.outputs();
+}
+
+fn listed_in(output: &Output<A>) -> Vec<String> {
+    let Some(Reply::AffiliationList { page, .. }) = &output.reply else {
+        panic!("expected an affiliation list");
+    };
+    page.items
+        .iter()
+        .map(|entry| entry.jid.to_string())
+        .collect()
+}
+
+#[test]
+fn a_running_room_forgets_a_deleted_account_before_its_next_command() {
+    let world = World::new(16, 8);
+    running_room(
+        &world,
+        vec![
+            grant("bob@localhost", Some(Affiliation::Admin)),
+            grant("carol@localhost", Some(Affiliation::Admin)),
+            ban("dave@localhost", TREASON),
+            ban("localhost.example", TREASON),
+        ],
+    );
+
+    world.registry.forget("bob@localhost");
+    world.registry.forget("dave@localhost");
+    assert_eq!(world.registry.queued(ROOM), Some(2), "one wake per account");
+    world.send(whole_list(ALICE, Affiliation::Admin)).unwrap();
+    world.send(whole_list(ALICE, Affiliation::Outcast)).unwrap();
+    world.step();
+
+    let outputs = world.outputs();
+    assert_eq!(outputs.len(), 2, "nobody in the room was affected");
+    assert_eq!(listed_in(&outputs[0]), ["carol@localhost"]);
+    assert_eq!(listed_in(&outputs[1]), ["localhost.example"]);
+}
+
+#[test]
+fn a_full_mailbox_still_forgets_before_its_next_command() {
+    let world = World::new(16, 8);
+    running_room(
+        &world,
+        vec![grant("bob@localhost", Some(Affiliation::Admin))],
+    );
+    for _ in 0..ROOM_MAILBOX {
+        world.send(whole_list(ALICE, Affiliation::Admin)).unwrap();
+    }
+    let mut context = Context::from_waker(Waker::noop());
+    for _ in 0..RELIABLE_HEADROOM {
+        let command = world.command(whole_list(ALICE, Affiliation::Admin));
+        let mut deliver = Box::pin(world.registry.deliver(ROOM, command));
+        assert!(deliver.as_mut().poll(&mut context).is_ready());
+    }
+    let full = Some(ROOM_MAILBOX + RELIABLE_HEADROOM);
+    assert_eq!(world.registry.queued(ROOM), full);
+
+    world.registry.forget("bob@localhost");
+    assert_eq!(world.registry.queued(ROOM), full, "the pass queued nothing");
+    world.step();
+
+    let outputs = world.outputs();
+    assert_eq!(outputs.len(), ROOM_MAILBOX + RELIABLE_HEADROOM);
+    assert!(outputs.iter().all(|output| listed_in(output).is_empty()));
+}
+
+#[test]
+fn a_room_that_a_deleted_account_owns_ends_with_nothing_else_sent() {
+    let world = World::new(16, 8);
+    running_room(
+        &world,
+        vec![grant("bob@localhost", Some(Affiliation::Member))],
+    );
+    world.send(join(BOB, "bob")).unwrap();
+    world.step();
+    world.outputs();
+
+    world.registry.forget("bob@localhost");
+    world.registry.forget("alice@localhost");
+    world.step();
+
+    let outputs = world.outputs();
+    assert_eq!(outputs.len(), 1, "only the destruction has output");
+    assert!(matches!(
+        &outputs[0].event,
+        Some(Event::Destroyed { members, reason: None, .. }) if members.len() == 2
+    ));
+    assert_eq!(world.registry.entries(), 0);
+}
+
+#[test]
+fn a_running_room_that_a_deleted_account_neither_owns_nor_lists_sends_nothing() {
+    let world = World::new(16, 8);
+    running_room(
+        &world,
+        vec![grant("bob@localhost", Some(Affiliation::Member))],
+    );
+    world.send(join(CAROL, "carol")).unwrap();
+    world.step();
+    world.outputs();
+
+    world.registry.forget("carol@localhost");
+    world.step();
+
+    assert!(world.outputs().is_empty());
+    world.send(whole_list(ALICE, Affiliation::Member)).unwrap();
+    world.step();
+    assert_eq!(listed_in(&world.outputs()[0]), ["bob@localhost"]);
+}
+
+#[test]
+fn a_room_without_occupants_forgets_a_deleted_account_at_once() {
+    let world = World::new(16, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.send(submit(ALICE, persistence(true))).unwrap();
+    world
+        .send(set(
+            ALICE,
+            vec![
+                grant("bob@localhost", Some(Affiliation::Member)),
+                grant("carol@localhost", Some(Affiliation::Member)),
+                ban("dave@localhost", TREASON),
+            ],
+        ))
+        .unwrap();
+    world.send(leave(ALICE)).unwrap();
+    world.step();
+    world.outputs();
+    assert!(world.registry.is_dormant(ROOM));
+    let launched = world.outbound.detached.get();
+
+    world.registry.forget("bob@localhost");
+    world.registry.forget("dave@localhost");
+
+    assert!(world.registry.is_dormant(ROOM));
+    assert_eq!(world.outbound.detached.get(), launched, "no actor started");
+    world.send(whole_list(ALICE, Affiliation::Member)).unwrap();
+    world.send(whole_list(ALICE, Affiliation::Outcast)).unwrap();
+    world.step();
+    let outputs = world.outputs();
+    assert_eq!(listed_in(&outputs[0]), ["carol@localhost"]);
+    assert!(listed_in(&outputs[1]).is_empty());
 }

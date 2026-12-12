@@ -3,10 +3,15 @@
 use futures_executor::block_on;
 use lonewolf_storage::WriteTransaction;
 use lonewolf_storage::muc::MucRoomWrites;
+use lonewolf_xmpp::stanza::IqType;
 
 use super::persistence::{create, listed, persistent_room, submit};
-use super::rooms::{ALICE, BOB, CAROL, change_subject, enter, error_of, leave, occupant};
-use super::support::{Harness, SERVICE, assert_destroy_notice, record};
+use super::rooms::{
+    ALICE, BOB, CAROL, ROOM, THIRDWITCH, change_subject, enter, error_of, iq, leave, occupant,
+    room_with_bob,
+};
+use super::support::{Harness, SERVICE, assert_destroy_notice, el, record};
+use crate::muc::ADMIN_NAMESPACE;
 
 const OTHER_SERVICE: &str = "conference.other.localhost";
 const UNCONFIGURED: &str = "conference.gone.localhost";
@@ -197,4 +202,38 @@ fn remote_owner_is_never_affected() {
             .any(|out| out.to == REMOTE_ALICE && out.from == occupant("room", "bob")),
         "{joined:?}"
     );
+}
+
+#[test]
+fn a_deleted_admin_in_the_room_is_shown_without_an_affiliation() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    let grant = el("query", ADMIN_NAMESPACE).child(
+        el("item", ADMIN_NAMESPACE)
+            .attr("affiliation", "admin")
+            .attr("jid", "bob@localhost")
+            .child(el("reason", ADMIN_NAMESPACE).text("Trusted")),
+    );
+    h.send(iq(IqType::Set, ALICE, ROOM, grant)).unwrap();
+    h.delivered();
+
+    h.delete_account("bob@localhost");
+
+    let sent = h.delivered();
+    let recipients: Vec<&str> = sent.iter().map(|out| out.to.as_str()).collect();
+    assert_eq!(recipients, [ALICE, BOB], "{sent:?}");
+    for out in &sent {
+        assert_eq!(out.from, THIRDWITCH);
+        assert!(
+            out.xml.starts_with("<presence ")
+                && !out.xml.contains("type=\"unavailable\"")
+                && out
+                    .xml
+                    .contains("affiliation=\"none\" role=\"participant\"")
+                && !out.xml.contains("<actor")
+                && !out.xml.contains("<reason"),
+            "{}",
+            out.xml
+        );
+    }
 }

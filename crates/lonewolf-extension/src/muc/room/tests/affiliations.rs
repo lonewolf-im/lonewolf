@@ -877,6 +877,20 @@ fn remembered_voice_follows_the_setting_and_drops_the_oldest() {
     );
 }
 
+#[test]
+fn a_voice_decision_too_long_for_the_setting_drops_no_other() {
+    let mut rig = moderated_room_with_bob();
+    rig.limits.max_affiliations_per_room = NonZeroUsize::new(2).unwrap();
+    let long = format!("{}@localhost/desk", "l".repeat(120));
+    rig.apply(join(&long, "long"));
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
+    rig.apply(roles(ALICE, &[("long", Some(Role::Participant))]));
+    assert_eq!(
+        rig.room.remembered.held(),
+        [("bob@localhost", Role::Participant)]
+    );
+}
+
 fn forgotten(rig: &mut Rig, accounts: &[&str]) -> Output<A> {
     let accounts: Vec<Box<str>> = accounts.iter().map(|account| (*account).into()).collect();
     let output = rig.room.forget_accounts(&accounts);

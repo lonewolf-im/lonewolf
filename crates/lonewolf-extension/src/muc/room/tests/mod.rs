@@ -5105,8 +5105,12 @@ fn remembered_roles_drop_the_oldest_entry_at_either_limit() {
     assert_eq!(remembered.bytes(), long.len());
     let longest = format!("{}@localhost", "l".repeat(120));
     set(&mut remembered, &longest);
-    assert!(remembered.held().is_empty(), "no entry fits 128 bytes");
-    assert_eq!(remembered.bytes(), 0);
+    assert_eq!(
+        remembered.held(),
+        [(long.as_str(), Role::Participant)],
+        "an address over 128 bytes is not kept and drops nothing"
+    );
+    assert_eq!(remembered.bytes(), long.len());
 
     remembered.set("a@localhost", Role::Visitor, Role::Participant, 2);
     assert_eq!(remembered.get("a@localhost"), Some(Role::Visitor));

@@ -97,6 +97,7 @@ impl Rig {
                 max_rooms: 16.try_into().unwrap(),
                 max_occupants_per_room: 16.try_into().unwrap(),
                 max_message_bytes: 8_192.try_into().unwrap(),
+                max_affiliations_per_room: 1_024.try_into().unwrap(),
             },
             jid: ROOM.into(),
         }

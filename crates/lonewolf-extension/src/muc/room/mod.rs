@@ -20,9 +20,9 @@ mod store;
 mod tests;
 mod visitors;
 
-use affiliations::Affiliations;
 #[cfg(test)]
-pub(super) use affiliations::{AFFILIATION_BYTES_PER_ENTRY, MAX_AFFILIATIONS};
+pub(super) use affiliations::AFFILIATION_BYTES_PER_ENTRY;
+use affiliations::Affiliations;
 pub(super) use budget::{Charge, Payload, QueueBudgets};
 pub(super) use config::{
     AllowPm, Changes, MAX_ROOM_DESCRIPTION_BYTES, MAX_ROOM_NAME_BYTES, MAXUSERS_SIZES, MaxUsers,
@@ -40,7 +40,7 @@ pub(super) use record::RoomRecord;
 #[cfg(test)]
 pub(super) use registry::Ended;
 pub(super) use registry::{Refusal, Refused, Registry};
-use remembered::{MAX_REMEMBERED_ROLES, RememberedRoles};
+use remembered::RememberedRoles;
 pub(super) use store::{RoomStore, StoredRooms};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
@@ -157,8 +157,10 @@ pub(super) struct DormantRoom {
 }
 
 impl DormantRoom {
-    fn forget_role(&mut self, bare: &str) {
-        self.remembered.forget(bare);
+    /// Removes the affiliation and remembered role of `account`, the bare JID of a deleted local account.
+    fn forget(&mut self, account: &str) {
+        self.affiliations.remove_listed(account);
+        self.remembered.forget(account);
     }
 
     /// A stored room, which starts with its owner as its only affiliation, without history and without remembered
@@ -1414,19 +1416,15 @@ impl Room {
         self.remembered.get(bare).unwrap_or(default)
     }
 
-    fn forget_role(&mut self, bare: &str) {
-        self.remembered.forget(bare);
-    }
-
     /// Remembers the role a request gave the visit `real`, which only a moderated room does.
-    fn remember(&mut self, real: &str, role: Role) {
+    fn remember(&mut self, real: &str, role: Role, limits: &Limits) {
         if !self.config.moderated {
             return;
         }
         let bare = bare_jid(real);
         let default = default_role(self.affiliations.of(bare), true);
         self.remembered
-            .set(bare, role, default, MAX_REMEMBERED_ROLES);
+            .set(bare, role, default, limits.max_affiliations_per_room.get());
     }
 
     fn remove_visit(&mut self, real: &str) -> Option<Occupant> {

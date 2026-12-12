@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 
 use super::Role;
 
-pub(super) const MAX_REMEMBERED_ROLES: usize = 1_024;
 /// The address bytes a room may keep for each role it may remember.
 const ADDRESS_BYTES_PER_ROLE: usize = 64;
 
@@ -18,13 +17,14 @@ pub(super) struct RememberedRoles {
 
 impl RememberedRoles {
     /// Remembers `role` for `bare` as its newest entry, or forgets `bare` when `role` is its default or `moderator`.
-    /// Drops the oldest entries until the new one fits `max_entries` and its address bytes.
+    /// Drops the oldest entries until the new one fits `max_entries` and its address bytes. An address longer than all
+    /// those bytes is not remembered and drops nothing.
     pub(super) fn set(&mut self, bare: &str, role: Role, default: Role, max_entries: usize) {
         self.forget(bare);
-        if role == default || role == Role::Moderator {
+        let max_bytes = max_entries.saturating_mul(ADDRESS_BYTES_PER_ROLE);
+        if role == default || role == Role::Moderator || bare.len() > max_bytes {
             return;
         }
-        let max_bytes = max_entries.saturating_mul(ADDRESS_BYTES_PER_ROLE);
         while self.entries.len() >= max_entries || self.bytes + bare.len() > max_bytes {
             let Some((dropped, _)) = self.entries.pop_front() else {
                 return;

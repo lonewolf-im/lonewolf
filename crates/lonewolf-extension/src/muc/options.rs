@@ -14,6 +14,9 @@ pub(super) const MIN_MESSAGE_BYTES: usize = 1_024;
 pub(super) const MAX_MESSAGE_BYTES: usize = 65_536;
 pub(super) const DEFAULT_MAX_HISTORY_MESSAGES: usize = 20;
 pub(super) const MAX_HISTORY_MESSAGES: usize = 100;
+pub(super) const DEFAULT_MAX_AFFILIATIONS_PER_ROOM: NonZeroUsize =
+    NonZeroUsize::new(1_024).unwrap();
+pub(super) const MAX_AFFILIATIONS_PER_ROOM: usize = 2_048;
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -23,6 +26,7 @@ pub(super) struct MucOptions {
     pub(super) max_occupants_per_room: NonZeroUsize,
     pub(super) max_message_bytes: usize,
     pub(super) max_history_messages: usize,
+    pub(super) max_affiliations_per_room: NonZeroUsize,
 }
 
 impl Default for MucOptions {
@@ -33,6 +37,7 @@ impl Default for MucOptions {
             max_occupants_per_room: DEFAULT_MAX_OCCUPANTS_PER_ROOM,
             max_message_bytes: DEFAULT_MAX_MESSAGE_BYTES,
             max_history_messages: DEFAULT_MAX_HISTORY_MESSAGES,
+            max_affiliations_per_room: DEFAULT_MAX_AFFILIATIONS_PER_ROOM,
         }
     }
 }
@@ -55,6 +60,15 @@ impl MucOptions {
             ));
         }
         Ok(self.max_history_messages)
+    }
+
+    pub(super) fn affiliations_limit(&self) -> Result<NonZeroUsize, String> {
+        if self.max_affiliations_per_room.get() > MAX_AFFILIATIONS_PER_ROOM {
+            return Err(format!(
+                "max_affiliations_per_room must be between 1 and {MAX_AFFILIATIONS_PER_ROOM}"
+            ));
+        }
+        Ok(self.max_affiliations_per_room)
     }
 
     /// Returns the configured domain, or `conference.<host>` when none is configured.

@@ -126,6 +126,7 @@ pub enum StanzaErrorCondition {
     NotAuthorized,
     /// Uses `wait` because the client can retry after the policy allows it.
     PolicyViolation,
+    RegistrationRequired,
     RemoteServerNotFound,
     RemoteServerTimeout,
     ResourceConstraint,
@@ -145,6 +146,7 @@ impl StanzaErrorCondition {
             Self::NotAllowed => "not-allowed",
             Self::NotAuthorized => "not-authorized",
             Self::PolicyViolation => "policy-violation",
+            Self::RegistrationRequired => "registration-required",
             Self::RemoteServerNotFound => "remote-server-not-found",
             Self::RemoteServerTimeout => "remote-server-timeout",
             Self::ResourceConstraint => "resource-constraint",
@@ -164,6 +166,7 @@ impl StanzaErrorCondition {
             "not-allowed" => Self::NotAllowed,
             "not-authorized" => Self::NotAuthorized,
             "policy-violation" => Self::PolicyViolation,
+            "registration-required" => Self::RegistrationRequired,
             "remote-server-not-found" => Self::RemoteServerNotFound,
             "remote-server-timeout" => Self::RemoteServerTimeout,
             "resource-constraint" => Self::ResourceConstraint,
@@ -185,7 +188,9 @@ impl StanzaErrorCondition {
             | Self::RemoteServerNotFound
             | Self::ServiceUnavailable
             | Self::InternalServerError => StanzaErrorClass::Cancel,
-            Self::Forbidden | Self::NotAuthorized => StanzaErrorClass::Auth,
+            Self::Forbidden | Self::NotAuthorized | Self::RegistrationRequired => {
+                StanzaErrorClass::Auth
+            }
             Self::PolicyViolation | Self::RemoteServerTimeout | Self::ResourceConstraint => {
                 StanzaErrorClass::Wait
             }

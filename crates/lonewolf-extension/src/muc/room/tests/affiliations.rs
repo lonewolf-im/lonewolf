@@ -14,7 +14,7 @@ use crate::muc::room::budget::COMMAND_BYTES;
 use crate::muc::room::rows::Listed;
 use crate::muc::room::{
     AFFILIATION_BYTES_PER_ENTRY, Affiliation, AffiliationEntry, AffiliationItem, Command,
-    CommandKind, Event, Outcome, Output, PagePosition, PageRequest, Phase, RefusedItem, Regrade,
+    CommandKind, Event, Occupant, Outcome, Output, PagePosition, PageRequest, Phase, RefusedItem,
     Removal, Reply, Role, RoomRecord, RoomSecret, StoredAffiliation, Submission, Whois,
 };
 
@@ -24,7 +24,7 @@ const ROMEO: &str = "romeo@montague.lit/garden";
 const BENVOLIO: &str = "benvolio@montague.lit/street";
 const TREASON: &str = "Treason";
 
-fn grant(jid: &str, affiliation: Option<Affiliation>) -> AffiliationItem {
+pub(super) fn grant(jid: &str, affiliation: Option<Affiliation>) -> AffiliationItem {
     AffiliationItem {
         jid: jid.into(),
         affiliation,
@@ -32,21 +32,21 @@ fn grant(jid: &str, affiliation: Option<Affiliation>) -> AffiliationItem {
     }
 }
 
-fn ban(jid: &str, reason: &str) -> AffiliationItem {
+pub(super) fn ban(jid: &str, reason: &str) -> AffiliationItem {
     AffiliationItem {
         reason: Some(reason.into()),
         ..grant(jid, Some(Affiliation::Outcast))
     }
 }
 
-fn set(real: &str, items: Vec<AffiliationItem>) -> CommandKind<A> {
+pub(super) fn set(real: &str, items: Vec<AffiliationItem>) -> CommandKind<A> {
     CommandKind::Affiliations {
         real: real.into(),
         items,
     }
 }
 
-fn affiliate(real: &str, jid: &str, affiliation: Option<Affiliation>) -> CommandKind<A> {
+pub(super) fn affiliate(real: &str, jid: &str, affiliation: Option<Affiliation>) -> CommandKind<A> {
     set(real, vec![grant(jid, affiliation)])
 }
 
@@ -89,28 +89,33 @@ fn listed(rig: &mut Rig, real: &str, affiliation: Affiliation) -> Vec<(String, O
 
 type Rows<'a> = Vec<(&'a str, Option<Affiliation>, Role)>;
 
-fn rows(changes: &[Regrade]) -> Rows<'_> {
-    changes
-        .iter()
-        .map(|change| {
-            let member = &change.occupant.member;
+fn rows<'a>(occupants: impl Iterator<Item = &'a Occupant>) -> Rows<'a> {
+    occupants
+        .map(|occupant| {
+            let member = &occupant.member;
             (&*member.real, member.affiliation, member.role)
         })
         .collect()
 }
 
-/// The removed and the regraded visits of an affiliation change.
+/// The banned and the regraded visits of an affiliation change.
 fn changes(outcome: &Outcome<A>) -> (Rows<'_>, Rows<'_>) {
     let Some(Event::Moderated {
-        kicked,
-        regraded,
-        removal: Removal::Banned,
-        ..
+        kicked, regraded, ..
     }) = &outcome.output.event
     else {
         panic!("expected an affiliation change");
     };
-    (rows(kicked), rows(regraded))
+    assert!(
+        kicked
+            .iter()
+            .all(|kicked| kicked.removal == Removal::Banned),
+        "every removed visit is banned"
+    );
+    (
+        rows(kicked.iter().map(|kicked| &kicked.occupant)),
+        rows(regraded.iter().map(|regraded| &regraded.occupant)),
+    )
 }
 
 /// Alice opens the room, bob and carol join, and alice makes erin an admin.
@@ -893,7 +898,7 @@ fn a_voice_decision_too_long_for_the_setting_drops_no_other() {
     );
 }
 
-fn forgotten(rig: &mut Rig, accounts: &[&str]) -> Output<A> {
+pub(super) fn forgotten(rig: &mut Rig, accounts: &[&str]) -> Output<A> {
     let accounts: Vec<Box<str>> = accounts.iter().map(|account| (*account).into()).collect();
     let output = rig.room.forget_accounts(&accounts);
     assert_invariants(&rig.room);
@@ -996,7 +1001,6 @@ fn forgetting_an_account_keeps_the_ban_of_its_domain() {
     let Some(Event::Moderated {
         kicked,
         regraded,
-        removal,
         actor,
         ..
     }) = &output.event
@@ -1005,11 +1009,16 @@ fn forgetting_an_account_keeps_the_ban_of_its_domain() {
     };
     let kicked: Vec<_> = kicked
         .iter()
-        .map(|kick| (&*kick.occupant.member.real, kick.reason.as_deref()))
+        .map(|kick| {
+            (
+                &*kick.occupant.member.real,
+                kick.reason.as_deref(),
+                kick.removal,
+            )
+        })
         .collect();
-    assert_eq!(kicked, [(BOB, None)]);
+    assert_eq!(kicked, [(BOB, None, Removal::Banned)]);
     assert!(regraded.is_empty());
-    assert_eq!(*removal, Removal::Banned);
     assert_eq!(*actor, None);
     assert_eq!(
         rig.room.affiliations.own("localhost"),

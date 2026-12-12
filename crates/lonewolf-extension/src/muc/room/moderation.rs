@@ -7,9 +7,9 @@ use lonewolf_util::arena::ChunkAllocator;
 use super::rows::{Listed, StoredAffiliation};
 use super::{
     Affiliation, AffiliationEntry, AffiliationItem, Change, Ctx, Event, Lapse, Lapsed, ListPage,
-    Member, Occupant, Outcome, Output, PageRequest, Phase, RefusedItem, Regrade, Removal, Reply,
-    Role, RoleItem, Room, RoomWrite, Selection, Target, VOICE_REQUEST_INTERVAL, VoiceRequest,
-    Whois, administers, bare_jid, default_role, domain_of, select,
+    Member, Occupant, Outcome, Output, PageRequest, Phase, RefusedItem, Regrade, Removal, Removed,
+    Reply, Role, RoleItem, Room, RoomWrite, Selection, Target, VOICE_REQUEST_INTERVAL,
+    VoiceRequest, Whois, administers, bare_jid, default_role, domain_of, select,
 };
 use crate::muc::Limits;
 use crate::muc::admin::{affiliation_item_len, role_item_len};
@@ -136,7 +136,7 @@ impl Room {
             }
         }
         let actor = self.visits.get(real).map(|visit| Arc::clone(&visit.nick));
-        let mut kicked: Vec<Regrade> = Vec::new();
+        let mut kicked: Vec<Removed> = Vec::new();
         let mut regraded: Vec<Regrade> = Vec::new();
         let mut withdrawn = Vec::new();
         for (step, item) in steps.into_iter().zip(items) {
@@ -153,7 +153,11 @@ impl Room {
                     if let Some(lapsed) = self.end_requests(occupant.visit) {
                         withdrawn.extend(lapsed.entries);
                     }
-                    kicked.push(Regrade { occupant, reason });
+                    kicked.push(Removed {
+                        occupant,
+                        reason,
+                        removal: Removal::Kicked,
+                    });
                 }
                 Some(role) if kept => self.remember(&real, role, ctx.limits),
                 Some(role) => {
@@ -178,7 +182,6 @@ impl Room {
         let event = Event::Moderated {
             kicked,
             regraded,
-            removal: Removal::Kicked,
             actor,
             targets: Arc::clone(&self.targets),
             whois: self.config.whois,
@@ -377,7 +380,6 @@ impl Room {
                 occupant,
                 reason: None,
             }],
-            removal: Removal::Kicked,
             actor: self.visits.get(real).map(|visit| Arc::clone(&visit.nick)),
             targets: Arc::clone(&self.targets),
             whois: self.config.whois,
@@ -387,7 +389,8 @@ impl Room {
 
     /// Applies every affiliation item or none. Each item is checked against the room as the earlier items leave it,
     /// with the requester's standing from before the request, and the limits against the entries the whole set leaves.
-    /// One pass over the occupants then updates every visit whose affiliation changed and removes the banned.
+    /// One pass over the occupants then updates every visit whose affiliation changed and removes those that may no
+    /// longer stay.
     pub(super) fn change_affiliations<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
@@ -492,7 +495,8 @@ impl Room {
 
     /// Removes the affiliations and remembered roles of `accounts`, bare JIDs of deleted local accounts, and tells the
     /// occupants what that changes, as a change of each affiliation to none without an actor or a reason would.
-    /// A domain ban stays, so a visit that only its own entry exempted from that ban is removed.
+    /// A domain ban stays, so a visit that only its own entry exempted from that ban is removed, and so is every visit
+    /// of those accounts in a members-only room.
     pub(super) fn forget_accounts<A: ChunkAllocator>(
         &mut self,
         accounts: &[Box<str>],
@@ -518,18 +522,19 @@ impl Room {
     }
 
     /// Gives every visit whose affiliation changed its new affiliation and role, and removes the visits that a ban now
-    /// covers. Returns the event that tells the occupants, or None when no visit changed. `items` give the reasons.
+    /// covers or that a members-only room no longer admits. Returns the event that tells the occupants, or None when no
+    /// visit changed. `items` give the reasons.
     fn regrade_affiliated<A: ChunkAllocator>(
         &mut self,
         items: &[AffiliationItem],
         actor: Option<Arc<str>>,
     ) -> Option<(Event<A>, Option<Lapsed>)> {
-        let (banned, regraded) = self.apply_affiliations(items);
-        let removed = self.remove_visits(banned.iter().map(|(real, _)| &**real));
+        let (leaving, regraded) = self.apply_affiliations(items);
+        let removed = self.remove_visits(leaving.iter().map(|(real, _)| &**real));
         let mut kicked = Vec::with_capacity(removed.len());
         let mut withdrawn = Vec::new();
         // Both lists are in join order, so one forward walk pairs each removed visit with its reason.
-        let mut reasons = banned.into_iter();
+        let mut reasons = leaving.into_iter();
         for occupant in removed {
             if let Some(lapsed) = self.end_requests(occupant.visit) {
                 withdrawn.extend(lapsed.entries);
@@ -537,7 +542,16 @@ impl Room {
             let reason = reasons
                 .find(|(real, _)| *real == occupant.member.real)
                 .and_then(|(_, reason)| reason);
-            kicked.push(Regrade { occupant, reason });
+            let removal = if occupant.member.affiliation == Some(Affiliation::Outcast) {
+                Removal::Banned
+            } else {
+                Removal::Unaffiliated
+            };
+            kicked.push(Removed {
+                occupant,
+                reason,
+                removal,
+            });
         }
         if kicked.is_empty() && regraded.is_empty() {
             return None;
@@ -545,7 +559,6 @@ impl Room {
         let event = Event::Moderated {
             kicked,
             regraded,
-            removal: Removal::Banned,
             actor,
             targets: Arc::clone(&self.targets),
             whois: self.config.whois,
@@ -554,18 +567,19 @@ impl Room {
     }
 
     /// Gives every visit whose affiliation `items` changed its new affiliation and role. Returns the visits that a ban
-    /// now covers, which keep their role until they are removed, and the regraded visits, each with the reason of the
-    /// item that decided its affiliation.
+    /// now covers or that lost every affiliation in a members-only room, which keep their role until they are removed,
+    /// and the regraded visits, each with the reason of the item that decided its affiliation.
     #[expect(
         clippy::type_complexity,
-        reason = "The banned visits are only named here and by the one caller that removes them."
+        reason = "The leaving visits are only named here and by the one caller that removes them."
     )]
     fn apply_affiliations(
         &mut self,
         items: &[AffiliationItem],
     ) -> (Vec<(Arc<str>, Option<Arc<str>>)>, Vec<Regrade>) {
         let (moderated, whois) = (self.config.moderated, self.config.whois);
-        let mut banned = Vec::new();
+        let membersonly = self.config.membersonly;
+        let mut leaving = Vec::new();
         let mut regraded = Vec::new();
         let members = Arc::make_mut(&mut self.members);
         let targets = Arc::make_mut(&mut self.targets);
@@ -579,8 +593,8 @@ impl Room {
                 .and_then(|item| item.reason.clone());
             let was_administering = administers(member.affiliation);
             member.affiliation = affiliation;
-            if affiliation == Some(Affiliation::Outcast) {
-                banned.push((Arc::clone(&member.real), reason));
+            if affiliation == Some(Affiliation::Outcast) || (membersonly && affiliation.is_none()) {
+                leaving.push((Arc::clone(&member.real), reason));
                 continue;
             }
             let stays_moderator = !was_administering && member.role == Role::Moderator;
@@ -602,7 +616,7 @@ impl Room {
                 reason,
             });
         }
-        (banned, regraded)
+        (leaving, regraded)
     }
 
     /// Whether the requester may read the list of `affiliation`. The ban list is for admins and owners; in a

@@ -66,10 +66,14 @@ fn boolean_values_accept_both_styles() {
         let submission = submitted(vec![field("muc#roomconfig_moderatedroom", &[value])]);
         assert_eq!(submission.moderated, Some(expected));
         assert!(!submission.refused);
+        let submission = submitted(vec![field("muc#roomconfig_membersonly", &[value])]);
+        assert_eq!(submission.membersonly, Some(expected));
+        assert!(!submission.refused);
     }
     for var in [
         "muc#roomconfig_persistentroom",
         "muc#roomconfig_moderatedroom",
+        "muc#roomconfig_membersonly",
     ] {
         let unreadable = submitted(vec![field(var, &["yes"])]);
         assert_eq!(unreadable, Submission::REFUSED, "{var}");
@@ -202,25 +206,18 @@ fn unreadable_values_and_repeated_fields_are_malformed() {
 #[test]
 fn pinned_fields_refuse_every_value_but_their_own() {
     type Values<'a> = &'a [&'a [&'a str]];
-    let cases: [(&str, Values<'_>, Values<'_>); 2] = [
-        (
-            "muc#roomconfig_membersonly",
-            &[&["0"], &["false"]],
-            &[&["1"], &["true"], &[], &["0", "0"]],
-        ),
-        (
-            "muc#roomconfig_presencebroadcast",
-            &[
-                &["moderator", "participant", "visitor"],
-                &["visitor", "moderator", "participant", "moderator"],
-            ],
-            &[
-                &["moderator", "participant"],
-                &["moderator", "participant", "visitor", "none"],
-                &[],
-            ],
-        ),
-    ];
+    let cases: [(&str, Values<'_>, Values<'_>); 1] = [(
+        "muc#roomconfig_presencebroadcast",
+        &[
+            &["moderator", "participant", "visitor"],
+            &["visitor", "moderator", "participant", "moderator"],
+        ],
+        &[
+            &["moderator", "participant"],
+            &["moderator", "participant", "visitor", "none"],
+            &[],
+        ],
+    )];
     for (var, kept, refused) in cases {
         for values in kept {
             assert!(

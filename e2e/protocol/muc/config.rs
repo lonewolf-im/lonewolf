@@ -2,12 +2,14 @@
 
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
+use super::affiliations::{affiliate, grant};
+use super::moderation::{changed, role, room_with_bob_and_carol, set_roles};
 use super::occupants::with_show;
 use super::{
     ALICE, ALICE_PHONE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_OWNER, MUC_USER, ROOM,
     SECONDWITCH, THIRDWITCH, alice, create, depart, enter_as_participant, expect_refusal,
     groupchat, item, join, open, presence, presence_refusal, refused_join, room_with_bob,
-    stanza_error, statuses, subject, user,
+    stanza_error, statuses, subject, unavailable, user,
 };
 
 const DATA: &str = "jabber:x:data";
@@ -22,6 +24,7 @@ pub(super) const LANG: &str = "muc#roomconfig_lang";
 pub(super) const PUBLICROOM: &str = "muc#roomconfig_publicroom";
 pub(super) const PERSISTENTROOM: &str = "muc#roomconfig_persistentroom";
 pub(super) const MODERATEDROOM: &str = "muc#roomconfig_moderatedroom";
+pub(super) const MEMBERSONLY: &str = "muc#roomconfig_membersonly";
 
 pub(super) struct Settings<'a> {
     pub(super) name: &'a str,
@@ -30,6 +33,7 @@ pub(super) struct Settings<'a> {
     pub(super) public: &'a str,
     pub(super) persistent: &'a str,
     pub(super) moderated: &'a str,
+    pub(super) membersonly: &'a str,
     pub(super) changesubject: &'a str,
     pub(super) allowpm: &'a str,
     pub(super) maxusers: &'a str,
@@ -46,6 +50,7 @@ pub(super) const DEFAULTS: Settings<'static> = Settings {
     public: "0",
     persistent: "0",
     moderated: "0",
+    membersonly: "0",
     changesubject: "0",
     allowpm: "anyone",
     maxusers: "none",
@@ -90,6 +95,7 @@ pub(super) fn form(room: &str, to: &str, id: &str, settings: &Settings<'_>) -> S
 <field label='Make Room Publicly Searchable?' type='boolean' var='{PUBLICROOM}'><value>{}</value></field>\
 <field label='Make Room Persistent?' type='boolean' var='{PERSISTENTROOM}'><value>{}</value></field>\
 <field label='Make Room Moderated?' type='boolean' var='{MODERATEDROOM}'><value>{}</value></field>\
+<field label='Make Room Members-Only?' type='boolean' var='{MEMBERSONLY}'><value>{}</value></field>\
 <field label='Password Required for Entry?' type='boolean' var='{PROTECTED}'><value>{}</value></field>\
 <field label='Password' type='text-private' var='{SECRET}'><value>{}</value></field>\
 <field label='Who May Discover Real JIDs?' type='list-single' var='{WHOIS}'><value>{}</value>{whois}</field>\
@@ -104,6 +110,7 @@ pub(super) fn form(room: &str, to: &str, id: &str, settings: &Settings<'_>) -> S
         settings.public,
         settings.persistent,
         settings.moderated,
+        settings.membersonly,
         settings.protected,
         settings.secret,
         settings.whois,
@@ -633,4 +640,83 @@ fn owner_set_capacity_refuses_a_participant() -> TestResult {
     ))?;
 
     Ok(())
+}
+
+#[test]
+fn room_that_becomes_members_only_removes_non_members() -> TestResult {
+    const FOURTHWITCH: &str = "room@conference.localhost/fourthwitch";
+    const DAVE: &str = "dave@localhost/cave";
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    affiliate(&mut alice, "member1", &grant("member", "bob@localhost"))?;
+    alice.expect_xml(&result(ALICE, "member1"))?;
+    let member = |jid| changed("member", "participant", jid, Some("firstwitch"), None);
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &member(Some(BOB)), &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &member(None), &[110]))?;
+    carol.expect_xml(&presence(THIRDWITCH, CAROL, &member(None), &[]))?;
+    set_roles(&mut alice, "mod1", &role("secondwitch", "moderator"))?;
+    alice.expect_xml(&result(ALICE, "mod1"))?;
+    let moderator = |jid| changed("none", "moderator", jid, Some("firstwitch"), None);
+    alice.expect_xml(&presence(SECONDWITCH, ALICE, &moderator(Some(CAROL)), &[]))?;
+    bob.expect_xml(&presence(SECONDWITCH, BOB, &moderator(None), &[]))?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &moderator(Some(CAROL)),
+        &[110],
+    ))?;
+    enter_as_participant(
+        &mut dave,
+        DAVE,
+        FOURTHWITCH,
+        &[
+            presence(FIRSTWITCH, DAVE, &item("owner", "moderator", None), &[]),
+            presence(THIRDWITCH, DAVE, &item("member", "participant", None), &[]),
+            presence(SECONDWITCH, DAVE, &item("none", "moderator", None), &[]),
+        ],
+    )?;
+    for (client, to, jid) in [
+        (&mut alice, ALICE, Some(DAVE)),
+        (&mut bob, BOB, None),
+        (&mut carol, CAROL, Some(DAVE)),
+    ] {
+        client.expect_xml(&presence(
+            FOURTHWITCH,
+            to,
+            &item("none", "participant", jid),
+            &[],
+        ))?;
+    }
+
+    submit(&mut alice, "closed", &[field(MEMBERSONLY, &["1"])])?;
+    let removed = |jid| item("none", "none", jid);
+    carol.expect_xml(&unavailable(
+        SECONDWITCH,
+        CAROL,
+        &removed(Some(CAROL)),
+        &[110, 322],
+    ))?;
+    dave.expect_xml(&unavailable(FOURTHWITCH, DAVE, &removed(None), &[110, 322]))?;
+    alice.expect_xml(&result(ALICE, "closed"))?;
+    for (client, to, carol_jid, dave_jid) in [
+        (&mut alice, ALICE, Some(CAROL), Some(DAVE)),
+        (&mut bob, BOB, None, None),
+    ] {
+        client.expect_xml(&unavailable(SECONDWITCH, to, &removed(carol_jid), &[322]))?;
+        client.expect_xml(&unavailable(FOURTHWITCH, to, &removed(dave_jid), &[322]))?;
+        client.expect_xml(&notice(to))?;
+    }
+
+    submit(&mut alice, "opened", &[field(MEMBERSONLY, &["0"])])?;
+    alice.expect_xml(&result(ALICE, "opened"))?;
+    alice.expect_xml(&notice(ALICE))?;
+    bob.expect_xml(&notice(BOB))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    dave.close()?;
+    bob.close()?;
+    alice.close()
 }

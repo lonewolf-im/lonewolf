@@ -67,6 +67,7 @@ impl StanzaErrorCondition {
             Self::PolicyViolation => {
                 "The request violates a server policy. Change the request before retrying."
             }
+            Self::RegistrationRequired => "The requested service admits only registered users.",
             Self::RemoteServerNotFound => {
                 "The server cannot deliver this request to a remote domain."
             }

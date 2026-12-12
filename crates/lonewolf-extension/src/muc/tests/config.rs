@@ -16,6 +16,7 @@ const PROTECTED: &str = "muc#roomconfig_passwordprotectedroom";
 const SECRET: &str = "muc#roomconfig_roomsecret";
 const WHOIS: &str = "muc#roomconfig_whois";
 pub(super) const MODERATED: &str = "muc#roomconfig_moderatedroom";
+const MEMBERSONLY: &str = "muc#roomconfig_membersonly";
 const MUC: &str = "http://jabber.org/protocol/muc";
 const INFO: &str = "http://jabber.org/protocol/disco#info";
 
@@ -141,20 +142,19 @@ fn assert_still_locked(h: &Harness) {
 }
 
 #[test]
-fn members_only_or_restricted_broadcast_is_not_acceptable() {
+fn restricted_broadcast_is_not_acceptable() {
     let h = Harness::new(None);
     create(&h);
-    for refused in [
-        field("muc#roomconfig_membersonly", &["1"]),
+    let fields = vec![
+        form_type(),
+        field(CHANGESUBJECT, &["1"]),
         field(
             "muc#roomconfig_presencebroadcast",
             &["moderator", "participant"],
         ),
-    ] {
-        let fields = vec![form_type(), field(CHANGESUBJECT, &["1"]), refused];
-        let result = configure(&h, ALICE, fields);
-        assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
-    }
+    ];
+    let result = configure(&h, ALICE, fields);
+    assert_refused(&h, result, ALICE, ("modify", "not-acceptable"));
     assert_eq!(form_value(&h, CHANGESUBJECT), "0");
     assert_still_locked(&h);
 }
@@ -165,7 +165,7 @@ fn moderation_is_offered_announced_and_advertised() {
     create(&h);
     let fields = vec![
         field(MODERATED, &["1"]),
-        field("muc#roomconfig_membersonly", &["true"]),
+        field("muc#roomconfig_presencebroadcast", &["moderator"]),
     ];
     let refused = configure(&h, ALICE, fields);
     assert_refused(&h, refused, ALICE, ("modify", "not-acceptable"));
@@ -194,6 +194,25 @@ fn moderation_is_offered_announced_and_advertised() {
     assert_eq!(form_value(&h, MODERATED), "0");
     assert!(has_feature(&h, "muc_unmoderated"));
     assert!(!has_feature(&h, "muc_moderated"));
+}
+
+#[test]
+fn members_only_is_offered_accepted_and_advertised() {
+    let h = Harness::new(None);
+    create(&h);
+    assert_eq!(form_value(&h, MEMBERSONLY), "0");
+    assert!(has_feature(&h, "muc_open"));
+
+    configure(&h, ALICE, vec![form_type(), field(MEMBERSONLY, &["1"])]).unwrap();
+    assert_eq!(
+        sent(&h),
+        pairs(&[(ALICE, result(ALICE)), (ALICE, notice(ALICE))])
+    );
+    assert_eq!(form_value(&h, MEMBERSONLY), "1");
+    assert!(has_feature(&h, "muc_membersonly"));
+    assert!(!has_feature(&h, "muc_open"));
+    let result = h.send(join(BOB, THIRDWITCH));
+    assert_refused(&h, result, BOB, ("auth", "registration-required"));
 }
 
 #[test]

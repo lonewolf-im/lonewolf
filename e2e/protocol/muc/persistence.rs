@@ -2,10 +2,12 @@
 
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
-use super::affiliations::{admin_result, affiliate, ban, forbidden_join, grant, list_affiliation};
+use super::affiliations::{
+    admin_result, affiliate, ban, forbidden_join, grant, list_affiliation, registration_required,
+};
 use super::config::{
-    DEFAULTS, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings,
-    field, form, notice_from, request_form_of, result_from, submit_to,
+    DEFAULTS, MEMBERSONLY, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET,
+    Settings, field, form, notice_from, request_form_of, result_from, submit_to,
 };
 use super::moderation::REASON;
 use super::{
@@ -320,6 +322,49 @@ fn deleting_an_account_destroys_its_room_on_another_hosts_conference_domain() ->
     create(&mut bob, BOB, THIRDWITCH)?;
     bob.close()?;
     Ok(())
+}
+
+#[test]
+fn persistent_members_only_room_admits_only_members_after_a_restart() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    for name in ["bob", "carol"] {
+        suite.create_account(name, PASSWORD)?;
+    }
+    persistent_room(&mut alice, &[field(MEMBERSONLY, &["1"])])?;
+    affiliate(&mut alice, "member1", &grant("member", "carol@localhost"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "member1"))?;
+    alice.close()?;
+
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    let features = features(&mut bob)?;
+    assert!(
+        features.iter().any(|var| var == "muc_membersonly"),
+        "{features:?}"
+    );
+    assert!(
+        !features.iter().any(|var| var == "muc_open"),
+        "{features:?}"
+    );
+    refused_join(&mut bob, "stranger1", THIRDWITCH)?;
+    expect_refusal(
+        &mut bob,
+        &registration_required("stranger1", THIRDWITCH, BOB),
+    )?;
+    let mut carol = suite.connect("carol", PASSWORD, "tablet")?;
+    join(&mut carol, SECONDWITCH)?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("member", "participant", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+
+    depart(&mut carol, SECONDWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()
 }
 
 #[test]

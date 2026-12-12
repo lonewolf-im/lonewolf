@@ -409,6 +409,53 @@ fn storage_failure_leaves_the_configuration_unchanged_and_answers_an_error() {
 }
 
 #[test]
+fn a_switch_to_members_only_is_stored_first_and_removes_nobody_when_the_write_fails() {
+    let world = World::new(16, 8);
+    dormant_room(&world);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.send(join(BOB, "bob")).unwrap();
+    world.step();
+    world.outputs();
+    world.store.take();
+    let members_only = || {
+        submit(
+            ALICE,
+            Submission {
+                membersonly: Some(true),
+                ..Submission::default()
+            },
+        )
+    };
+
+    world.store.failing.store(true, Ordering::Relaxed);
+    world.send(members_only()).unwrap();
+    world.send(info(ALICE, InfoTarget::Room)).unwrap();
+    world.step();
+    let outputs = world.outputs();
+    assert_eq!(outputs[0].reply, Some(Reply::StorageFailed));
+    assert!(outputs[0].event.is_none() && outputs[0].lapsed.is_none());
+    let Some(Reply::RoomInfo(room)) = &outputs[1].reply else {
+        panic!("expected the room information");
+    };
+    assert!(!room.membersonly);
+    assert_eq!(room.occupants, Some(2), "bob is still in the room");
+    assert!(world.store.take().is_empty());
+
+    world.store.failing.store(false, Ordering::Relaxed);
+    world.send(members_only()).unwrap();
+    world.step();
+    let Some(Stored::Put(_, record, _)) = world.store.take().pop() else {
+        panic!("the switch is stored");
+    };
+    assert!(record.config.membersonly);
+    let outputs = world.outputs();
+    let Some(Event::Configured { removed, .. }) = &outputs[0].event else {
+        panic!("expected a configuration change");
+    };
+    assert_eq!(removed.len(), 1);
+}
+
+#[test]
 fn result_is_sent_after_the_record_is_stored() {
     let world = World::new(16, 8);
     world.send(join(ALICE, "alice")).unwrap();

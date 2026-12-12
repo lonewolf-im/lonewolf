@@ -4,7 +4,6 @@ use std::fmt;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use lonewolf_xmpp::stanza::data_form::boolean;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -206,6 +205,8 @@ pub(in crate::muc) struct RoomConfig {
     pub(in crate::muc) whois: Whois,
     /// `muc#roomconfig_moderatedroom`: visitors have no voice.
     pub(in crate::muc) moderated: bool,
+    /// `muc#roomconfig_membersonly`: only owners, admins and members enter.
+    pub(in crate::muc) membersonly: bool,
 }
 
 /// What discovery shows of a room, which never includes its password or subject.
@@ -220,6 +221,7 @@ pub(in crate::muc) struct RoomInfo {
     pub(in crate::muc) whois: Whois,
     pub(in crate::muc) changesubject: bool,
     pub(in crate::muc) moderated: bool,
+    pub(in crate::muc) membersonly: bool,
     /// None for a hidden room, which keeps its occupant count private.
     pub(in crate::muc) occupants: Option<usize>,
 }
@@ -231,6 +233,8 @@ pub(in crate::muc) struct Changes {
     pub(in crate::muc) other: bool,
     /// `whois` changed to this value, which occupants learn from status 172 or 173.
     pub(in crate::muc) whois: Option<Whois>,
+    /// The room became members-only, which removes every occupant without an affiliation.
+    pub(in crate::muc) closed: bool,
 }
 
 impl Changes {
@@ -255,6 +259,7 @@ impl RoomConfig {
             whois: self.whois,
             changesubject: self.changesubject,
             moderated: self.moderated,
+            membersonly: self.membersonly,
             occupants: self.public.then_some(occupants),
         }
     }
@@ -322,6 +327,9 @@ impl RoomConfig {
         if let Some(moderated) = submission.moderated {
             next.moderated = moderated;
         }
+        if let Some(membersonly) = submission.membersonly {
+            next.membersonly = membersonly;
+        }
         if let Some(allowpm) = submission.allowpm {
             next.allowpm = allowpm;
         }
@@ -352,11 +360,19 @@ impl RoomConfig {
             return Err(Invalid);
         }
         let other = next != current;
+        let closed = next.membersonly && !current.membersonly;
         let whois = submission.whois.filter(|whois| *whois != current.whois);
         if let Some(whois) = whois {
             next.whois = whois;
         }
-        Ok((next, Changes { other, whois }))
+        Ok((
+            next,
+            Changes {
+                other,
+                whois,
+                closed,
+            },
+        ))
     }
 }
 
@@ -377,6 +393,7 @@ pub(in crate::muc) struct Submission {
     pub(in crate::muc) secret: Option<RoomSecret>,
     pub(in crate::muc) whois: Option<Whois>,
     pub(in crate::muc) moderated: Option<bool>,
+    pub(in crate::muc) membersonly: Option<bool>,
     /// The form cannot be read, or a field asks for a setting that no room provides.
     pub(in crate::muc) refused: bool,
 }
@@ -396,6 +413,7 @@ impl Submission {
         secret: None,
         whois: None,
         moderated: None,
+        membersonly: None,
         refused: true,
     };
 
@@ -412,7 +430,6 @@ impl Submission {
 /// The one value that every room has for a field it does not let owners change.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::muc) enum Pinned {
-    False,
     /// Presence goes to every role.
     AllRoles,
 }
@@ -420,11 +437,8 @@ pub(in crate::muc) enum Pinned {
 const ROLES: [&str; 3] = ["moderator", "participant", "visitor"];
 
 /// The fields that a submission may carry only with the value every room has. Ignoring them instead would confirm
-/// a room that is private, or that hides presence from some roles, when it is not.
-const PINNED: [(&str, Pinned); 2] = [
-    ("muc#roomconfig_membersonly", Pinned::False),
-    ("muc#roomconfig_presencebroadcast", Pinned::AllRoles),
-];
+/// a room that hides presence from some roles when it does not.
+const PINNED: [(&str, Pinned); 1] = [("muc#roomconfig_presencebroadcast", Pinned::AllRoles)];
 
 impl Pinned {
     pub(in crate::muc) fn of(var: &str) -> Option<Self> {
@@ -434,14 +448,13 @@ impl Pinned {
             .map(|(_, value)| *value)
     }
 
-    /// Whether `values` keep the field at its one value. Two values never keep a single-valued field.
+    /// Whether `values` keep the field at its one value.
     pub(in crate::muc) fn keeps(self, values: &[&str]) -> bool {
         match self {
             Self::AllRoles => {
                 values.iter().all(|value| ROLES.contains(value))
                     && ROLES.iter().all(|role| values.contains(role))
             }
-            Self::False => matches!(values, [value] if boolean(value) == Some(false)),
         }
     }
 }

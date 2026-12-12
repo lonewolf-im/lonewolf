@@ -8,9 +8,10 @@ use futures_executor::block_on;
 use lonewolf_storage::{RedbStorage, StorageError};
 use lonewolf_xmpp::stanza::{IqType, PresenceType};
 
+use super::affiliations::{item, query};
 use super::persistence::{create, destroy, listed, persistent_room, submit};
 use super::rooms::{
-    ALICE, BOB, CAROL, OWNER, SECONDWITCH, change_subject, enter, error_of, iq, join, leave,
+    ALICE, BOB, CAROL, OWNER, ROOM, SECONDWITCH, change_subject, enter, error_of, iq, join, leave,
     occupant, presence, room_with_bob,
 };
 use super::support::{G, Harness, Out, SERVICE, assert_destroy_notice, el, record};
@@ -46,17 +47,17 @@ fn rooms(h: &Harness, after: Option<&str>, count: usize) -> Vec<ServiceRoom> {
     rooms_of(h, SERVICE, after, count).unwrap()
 }
 
-fn facts(owner: &str, persistent: bool, public: bool, occupants: usize) -> RoomFacts {
+fn facts(owners: &[&str], persistent: bool, public: bool, occupants: usize) -> RoomFacts {
     RoomFacts {
-        owner: owner.into(),
+        owners: owners.iter().copied().map(Box::from).collect(),
         persistent,
         public,
         occupants,
     }
 }
 
-fn live(owner: &str, persistent: bool, public: bool, occupants: usize) -> ServiceRoomState {
-    ServiceRoomState::Live(facts(owner, persistent, public, occupants))
+fn live(owners: &[&str], persistent: bool, public: bool, occupants: usize) -> ServiceRoomState {
+    ServiceRoomState::Live(facts(owners, persistent, public, occupants))
 }
 
 fn row(room: &str, state: ServiceRoomState) -> ServiceRoom {
@@ -80,6 +81,18 @@ fn occupants(h: &Harness) -> usize {
         ] => facts.occupants,
         other => panic!("expected one live room, got {other:?}"),
     }
+}
+
+fn affiliate(h: &Harness, affiliation: &str, jid: &str) {
+    h.send(iq(
+        IqType::Set,
+        ALICE,
+        ROOM,
+        query(vec![item(affiliation, jid)]),
+    ))
+    .unwrap();
+    let answer = &h.sends_until_one_to(ALICE)[0].xml;
+    assert!(answer.contains("type=\"result\""), "{answer}");
 }
 
 fn dormant(h: &Harness, real: &str, room: &str) {
@@ -106,14 +119,60 @@ fn rooms_lists_running_dormant_stored_and_undecodable_rooms_in_byte_order() {
     assert_eq!(
         rooms(&h, None, 10),
         [
-            row("a", live("alice@localhost", true, true, 0)),
-            row("b", live("alice@localhost", false, false, 2)),
+            row("a", live(&["alice@localhost"], true, true, 0)),
+            row("b", live(&["alice@localhost"], false, false, 2)),
             row("c", ServiceRoomState::Undecodable),
             row(
                 "d",
-                ServiceRoomState::Stored(facts("carol@localhost", true, false, 0))
+                ServiceRoomState::Stored(facts(&["carol@localhost"], true, false, 0))
             ),
         ]
+    );
+}
+
+#[test]
+fn every_owner_is_listed_while_running_dormant_and_stored() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    affiliate(&h, "owner", "bob@localhost");
+    let owners = ["alice@localhost", "bob@localhost"];
+
+    assert_eq!(
+        rooms(&h, None, 10),
+        [row("room", live(&owners, true, false, 1))]
+    );
+    leave(&h, ALICE, "room", "owner");
+    assert!(h.registry().is_dormant("room"));
+    assert_eq!(
+        rooms(&h, None, 10),
+        [row("room", live(&owners, true, false, 0))]
+    );
+    assert_eq!(
+        block_on(stored_rooms(&h.storage, SERVICE, None, limit(10))).unwrap(),
+        [row(
+            "room",
+            ServiceRoomState::Stored(facts(&owners, true, false, 0))
+        )]
+    );
+}
+
+#[test]
+fn revoked_owner_leaves_the_listing() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    affiliate(&h, "owner", "bob@localhost");
+    assert_eq!(
+        rooms(&h, None, 10),
+        [row(
+            "room",
+            live(&["alice@localhost", "bob@localhost"], true, false, 1)
+        )]
+    );
+
+    affiliate(&h, "none", "bob@localhost");
+    assert_eq!(
+        rooms(&h, None, 10),
+        [row("room", live(&["alice@localhost"], true, false, 1))]
     );
 }
 
@@ -125,7 +184,7 @@ fn live_room_is_listed_once_over_its_record() {
 
     assert_eq!(
         rooms(&h, None, 10),
-        [row("room", live("alice@localhost", true, false, 1))]
+        [row("room", live(&["alice@localhost"], true, false, 1))]
     );
 }
 
@@ -174,7 +233,7 @@ fn locked_room_is_listed_and_destroyed_room_is_not() {
     assert!(create(&h, ALICE, "room"));
     assert_eq!(
         rooms(&h, None, 10),
-        [row("room", live("alice@localhost", false, false, 1))]
+        [row("room", live(&["alice@localhost"], false, false, 1))]
     );
 
     destroy(&h, ALICE, "room");
@@ -227,7 +286,7 @@ fn stored_rooms_lists_an_unconfigured_domain_from_storage() {
         [
             row(
                 "coven",
-                ServiceRoomState::Stored(facts("alice@localhost", true, false, 0))
+                ServiceRoomState::Stored(facts(&["alice@localhost"], true, false, 0))
             ),
             row("heath", ServiceRoomState::Undecodable),
         ]

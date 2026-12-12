@@ -10,16 +10,22 @@ use crate::service::RoomFacts;
 pub(in crate::muc) struct Facts(PlMutex<Option<RoomFacts>>);
 
 impl Facts {
-    /// Allocates only when the owner changed, because it runs after every room command.
+    /// Allocates only when the owners changed, because it runs after every room command.
     pub(in crate::muc) fn publish(&self, room: &Room) {
-        let owner = room.owner_jid().filter(|_| !room.is_absent());
+        let owners = room.owners();
         let mut published = self.0.lock();
-        let previous = published.take();
-        *published = owner.map(|owner| RoomFacts {
-            owner: match previous {
-                Some(facts) if *facts.owner == *owner => facts.owner,
-                _ => owner.into(),
-            },
+        if room.is_absent() || owners.clone().next().is_none() {
+            *published = None;
+            return;
+        }
+        let owners = match published.take() {
+            Some(facts) if facts.owners.iter().map(|owner| &**owner).eq(owners.clone()) => {
+                facts.owners
+            }
+            _ => owners.map(Box::from).collect(),
+        };
+        *published = Some(RoomFacts {
+            owners,
             persistent: room.is_persistent(),
             public: room.is_public(),
             occupants: room.occupants(),

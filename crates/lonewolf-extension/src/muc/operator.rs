@@ -162,7 +162,7 @@ async fn read_page<S: Storage>(
 fn stored_row(stored: &mut StoredMucRoom) -> ServiceRoom {
     let state = match RoomRecord::decode(&stored.record) {
         Ok(record) => ServiceRoomState::Stored(RoomFacts {
-            owner: record.owners.into_iter().next().unwrap_or_default(),
+            owners: record.owners.into_boxed_slice(),
             persistent: true,
             public: record.config.public,
             occupants: 0,
@@ -193,7 +193,7 @@ mod tests {
         };
         let mut records = Records(vec![stored("a"), stored("b"), stored("c")]);
         let facts = RoomFacts {
-            owner: "bob@localhost".into(),
+            owners: Box::new(["bob@localhost".into()]),
             persistent: false,
             public: false,
             occupants: 1,

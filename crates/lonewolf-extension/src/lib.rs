@@ -43,6 +43,8 @@ pub mod private;
 pub mod roster;
 pub mod service;
 mod slots;
+#[cfg(test)]
+mod test_allocator;
 pub mod vcard;
 pub mod version;
 

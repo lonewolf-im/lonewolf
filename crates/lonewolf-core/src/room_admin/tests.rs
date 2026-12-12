@@ -196,7 +196,7 @@ async fn put_room(storage: &RedbStorage, domain: &str, room: &str, record: &[u8]
 
 fn stored_summary() -> RoomSummary {
     RoomSummary {
-        owner: Box::from("alice@localhost"),
+        owners: Box::new([Box::from("alice@localhost")]),
         persistent: true,
         public: false,
         occupants: 0,
@@ -226,7 +226,10 @@ fn list_uses_the_domain_handler_and_reports_configured() -> TestResult {
                 ServiceRoom {
                     room: Box::from("coven"),
                     state: ServiceRoomState::Live(RoomFacts {
-                        owner: Box::from("bob@localhost"),
+                        owners: Box::new([
+                            Box::from("alice@localhost"),
+                            Box::from("bob@localhost"),
+                        ]),
                         persistent: false,
                         public: true,
                         occupants: 2,
@@ -235,7 +238,7 @@ fn list_uses_the_domain_handler_and_reports_configured() -> TestResult {
                 ServiceRoom {
                     room: Box::from("heath"),
                     state: ServiceRoomState::Stored(RoomFacts {
-                        owner: Box::from("alice@localhost"),
+                        owners: Box::new([Box::from("alice@localhost")]),
                         persistent: true,
                         public: false,
                         occupants: 0,
@@ -264,7 +267,10 @@ fn list_uses_the_domain_handler_and_reports_configured() -> TestResult {
                     conference_room(
                         "coven",
                         ConferenceRoomState::Live(RoomSummary {
-                            owner: Box::from("bob@localhost"),
+                            owners: Box::new([
+                                Box::from("alice@localhost"),
+                                Box::from("bob@localhost"),
+                            ]),
                             persistent: false,
                             public: true,
                             occupants: 2,

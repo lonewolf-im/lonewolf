@@ -6,12 +6,14 @@ use super::{
     ALICE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, join, leave, moderation, owner,
     persistence, role_of, submit, unlock,
 };
+use crate::muc::room::facts::Facts;
 use crate::muc::room::registry::Refusal;
 use crate::muc::room::rows::Listed;
 use crate::muc::room::{
     Affiliation, AffiliationItem, MAX_OWNER_BYTES, MAX_OWNERS, OwnerRequest, Phase, RefusedItem,
     Removal, Reply, Role, RoomConfig, RoomRecord, StoredLists,
 };
+use crate::test_allocator::allocations_during;
 
 const ERIN: &str = "erin@localhost/desk";
 const ROMEO: &str = "romeo@montague.lit/garden";
@@ -765,4 +767,33 @@ fn a_temporary_room_stores_no_owner_change() {
     world.step();
     assert_eq!(world.outputs()[0].reply, Some(Reply::Done));
     assert!(world.store.take().is_empty());
+}
+
+fn published_owners(facts: &Facts) -> Option<Vec<String>> {
+    facts
+        .get()
+        .map(|facts| facts.owners.iter().map(|owner| owner.to_string()).collect())
+}
+
+#[test]
+fn publishing_facts_again_without_an_owner_change_allocates_nothing() {
+    let mut rig = room_of_alice_and_bob();
+    let facts = Facts::default();
+    facts.publish(&rig.room);
+
+    assert_eq!(allocations_during(|| facts.publish(&rig.room)), 0);
+    assert_eq!(
+        published_owners(&facts),
+        Some(vec!["alice@localhost".into(), "bob@localhost".into()])
+    );
+
+    assert_eq!(
+        rig.reply(set(ALICE, vec![grant("bob@localhost", None)])),
+        Some(Reply::Done)
+    );
+    facts.publish(&rig.room);
+    assert_eq!(
+        published_owners(&facts),
+        Some(vec!["alice@localhost".into()])
+    );
 }

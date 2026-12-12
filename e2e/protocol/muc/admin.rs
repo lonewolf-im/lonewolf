@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 
 use crate::support::{C2sSuite, PASSWORD, TestResult};
 
+use super::affiliations::{affiliate, grant};
 use super::config::{PUBLICROOM, field, result_from, submit_to};
 use super::persistence::persistent_room;
 use super::{
@@ -53,8 +54,35 @@ fn reason_body(reason: &str) -> String {
     json!({ "reason": reason }).to_string()
 }
 
+fn unconfigure_muc(suite: &mut C2sSuite) -> TestResult {
+    suite.stop()?;
+    let config = suite.fixture_path().join("lonewolf.toml");
+    let settings = fs::read_to_string(&config)?;
+    assert_eq!(settings.matches("extensions = ['disco', 'muc']").count(), 1);
+    fs::write(
+        &config,
+        settings.replace("extensions = ['disco', 'muc']", "extensions = ['disco']"),
+    )?;
+    suite.restart()
+}
+
+fn owned_room(state: &str, owners: &[&str], occupants: usize) -> Value {
+    json!({
+        "jid": ROOM,
+        "state": state,
+        "owners": owners,
+        "persistent": true,
+        "public": false,
+        "occupants": occupants,
+    })
+}
+
+fn only(configured: bool, room: Value) -> Value {
+    json!({"configured": configured, "rooms": [room], "next_cursor": null})
+}
+
 #[test]
-fn operator_lists_rooms_with_owner_persistence_visibility_and_occupants() -> TestResult {
+fn operator_lists_rooms_with_owners_persistence_visibility_and_occupants() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let mut alice = alice(&suite)?;
     let mut bob = user(&suite, "bob", "phone")?;
@@ -85,7 +113,7 @@ fn operator_lists_rooms_with_owner_persistence_visibility_and_occupants() -> Tes
     let persistent = json!({
         "jid": ROOM,
         "state": "live",
-        "owner": "alice@localhost",
+        "owners": ["alice@localhost"],
         "persistent": true,
         "public": true,
         "occupants": 1,
@@ -93,7 +121,7 @@ fn operator_lists_rooms_with_owner_persistence_visibility_and_occupants() -> Tes
     let temporary = json!({
         "jid": TMP,
         "state": "live",
-        "owner": "alice@localhost",
+        "owners": ["alice@localhost"],
         "persistent": false,
         "public": false,
         "occupants": 2,
@@ -205,7 +233,7 @@ fn operator_destroy_reason_of_the_largest_size_reaches_occupants() -> TestResult
             "rooms": [{
                 "jid": ROOM,
                 "state": "live",
-                "owner": "alice@localhost",
+                "owners": ["alice@localhost"],
                 "persistent": true,
                 "public": false,
                 "occupants": 1,
@@ -260,7 +288,7 @@ fn operator_lists_and_deletes_an_undecodable_record() -> TestResult {
             "rooms": [{
                 "jid": "broken@conference.localhost",
                 "state": "undecodable",
-                "owner": null,
+                "owners": null,
                 "persistent": true,
                 "public": null,
                 "occupants": 0,
@@ -281,15 +309,7 @@ fn operator_reaches_rooms_of_an_unconfigured_conference_domain() -> TestResult {
     let mut alice = alice(&suite)?;
     persistent_room(&mut alice, &[field(PUBLICROOM, &["1"])])?;
     alice.close()?;
-    suite.stop()?;
-    let config = suite.fixture_path().join("lonewolf.toml");
-    let settings = fs::read_to_string(&config)?;
-    assert_eq!(settings.matches("extensions = ['disco', 'muc']").count(), 1);
-    fs::write(
-        &config,
-        settings.replace("extensions = ['disco', 'muc']", "extensions = ['disco']"),
-    )?;
-    suite.restart()?;
+    unconfigure_muc(&mut suite)?;
 
     assert_eq!(
         listed(&suite, ROOMS)?,
@@ -298,7 +318,7 @@ fn operator_reaches_rooms_of_an_unconfigured_conference_domain() -> TestResult {
             "rooms": [{
                 "jid": ROOM,
                 "state": "stored",
-                "owner": "alice@localhost",
+                "owners": ["alice@localhost"],
                 "persistent": true,
                 "public": true,
                 "occupants": 0,
@@ -308,6 +328,59 @@ fn operator_reaches_rooms_of_an_unconfigured_conference_domain() -> TestResult {
     );
     assert_eq!(suite.admin_delete(ROOM_PATH, None)?, (204, None));
     assert_eq!(listed(&suite, ROOMS)?, no_rooms(false));
+    Ok(())
+}
+
+#[test]
+fn operator_lists_every_owner_with_occupants_without_occupants_and_stored() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    persistent_room(&mut alice, &[])?;
+    affiliate(&mut alice, "owner1", &grant("owner", "bob@localhost"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "owner1"))?;
+    let owners = ["alice@localhost", "bob@localhost"];
+
+    assert_eq!(
+        listed(&suite, ROOMS)?,
+        only(true, owned_room("live", &owners, 1))
+    );
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    assert_eq!(
+        listed(&suite, ROOMS)?,
+        only(true, owned_room("live", &owners, 0))
+    );
+    alice.close()?;
+    unconfigure_muc(&mut suite)?;
+    assert_eq!(
+        listed(&suite, ROOMS)?,
+        only(false, owned_room("stored", &owners, 0))
+    );
+    Ok(())
+}
+
+#[test]
+fn operator_list_drops_a_revoked_owner() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    persistent_room(&mut alice, &[])?;
+    affiliate(&mut alice, "owner1", &grant("owner", "bob@localhost"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "owner1"))?;
+    assert_eq!(
+        listed(&suite, ROOMS)?,
+        only(
+            true,
+            owned_room("live", &["alice@localhost", "bob@localhost"], 1)
+        )
+    );
+
+    affiliate(&mut alice, "owner2", &grant("none", "bob@localhost"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "owner2"))?;
+    assert_eq!(
+        listed(&suite, ROOMS)?,
+        only(true, owned_room("live", &["alice@localhost"], 1))
+    );
+
+    alice.close()?;
     Ok(())
 }
 

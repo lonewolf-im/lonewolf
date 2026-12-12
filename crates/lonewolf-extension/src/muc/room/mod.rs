@@ -202,11 +202,6 @@ impl DormantRoom {
         }
     }
 
-    /// The first owner in byte order of the address.
-    pub(super) fn owner(&self) -> &str {
-        self.affiliations.first_owner().unwrap_or_default()
-    }
-
     /// The creator key the room counts against.
     pub(super) fn holder(&self) -> &str {
         self.holder.key()
@@ -221,7 +216,7 @@ impl DormantRoom {
 
     pub(in crate::muc) fn facts(&self) -> RoomFacts {
         RoomFacts {
-            owner: self.owner().into(),
+            owners: self.affiliations.owners().map(Box::from).collect(),
             persistent: true,
             public: self.config.public,
             occupants: 0,
@@ -1042,6 +1037,11 @@ impl Room {
     /// The first owner in byte order of the address.
     pub(super) fn owner_jid(&self) -> Option<&str> {
         self.affiliations.first_owner()
+    }
+
+    /// The owners in byte order of the address.
+    pub(super) fn owners(&self) -> impl Iterator<Item = &str> + Clone {
+        self.affiliations.owners()
     }
 
     /// The creator key the room counts against, empty while the room is absent.

@@ -167,7 +167,7 @@ fn woken_room_is_listed_before_its_first_command() {
         "the actor has not run"
     );
     let facts = RoomFacts {
-        owner: "alice@localhost".into(),
+        owners: Box::new(["alice@localhost".into()]),
         persistent: true,
         public: true,
         occupants: 0,

@@ -201,13 +201,13 @@ fn conference_room(room: ServiceRoom) -> ConferenceRoom {
 
 fn summary(facts: RoomFacts) -> RoomSummary {
     let RoomFacts {
-        owner,
+        owners,
         persistent,
         public,
         occupants,
     } = facts;
     RoomSummary {
-        owner,
+        owners,
         persistent,
         public,
         occupants,

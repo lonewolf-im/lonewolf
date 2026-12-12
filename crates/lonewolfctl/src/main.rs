@@ -381,7 +381,7 @@ fn write_s2s_table(output: &mut impl Write, connections: &[S2sConnection]) -> io
 struct RoomRow {
     jid: String,
     state: String,
-    owner: Option<String>,
+    owners: Option<Vec<String>>,
     persistent: bool,
     public: Option<bool>,
     occupants: u64,
@@ -473,7 +473,7 @@ fn write_room_table(output: &mut impl Write, rooms: &[RoomRow]) -> io::Result<()
         .map(|room| {
             [
                 table_value(&room.jid),
-                table_value(room.owner.as_deref().unwrap_or("-")),
+                table_list(room.owners.as_deref()),
                 Cow::Borrowed(yes_no(room.persistent)),
                 Cow::Borrowed(room.public.map_or("-", yes_no)),
                 Cow::Owned(room.occupants.to_string()),
@@ -483,7 +483,14 @@ fn write_room_table(output: &mut impl Write, rooms: &[RoomRow]) -> io::Result<()
         .collect();
     write_table(
         output,
-        ["JID", "OWNER", "PERSISTENT", "PUBLIC", "OCCUPANTS", "STATE"],
+        [
+            "JID",
+            "OWNERS",
+            "PERSISTENT",
+            "PUBLIC",
+            "OCCUPANTS",
+            "STATE",
+        ],
         rows,
     )
 }
@@ -558,6 +565,20 @@ fn write_table<'a, const N: usize>(
 
 fn yes_no(value: bool) -> &'static str {
     if value { "yes" } else { "no" }
+}
+
+fn table_list(values: Option<&[String]>) -> Cow<'_, str> {
+    match values {
+        None | Some([]) => Cow::Borrowed("-"),
+        Some([value]) => table_value(value),
+        Some(values) => Cow::Owned(
+            values
+                .iter()
+                .map(|value| table_value(value))
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+    }
 }
 
 fn table_value(value: &str) -> Cow<'_, str> {

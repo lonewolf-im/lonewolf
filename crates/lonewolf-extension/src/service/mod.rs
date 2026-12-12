@@ -101,8 +101,8 @@ pub enum ServiceRoomState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RoomFacts {
-    /// The owner's bare JID.
-    pub owner: Box<str>,
+    /// The owners' bare JIDs in byte order, at least one.
+    pub owners: Box<[Box<str>]>,
     pub persistent: bool,
     pub public: bool,
     pub occupants: usize,

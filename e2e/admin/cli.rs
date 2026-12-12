@@ -1204,9 +1204,9 @@ fn conference_room(room: &str, state: ConferenceRoomState) -> ConferenceRoom {
     }
 }
 
-fn room_summary(owner: &str, persistent: bool, public: bool, occupants: usize) -> RoomSummary {
+fn room_summary(owners: &[&str], persistent: bool, public: bool, occupants: usize) -> RoomSummary {
     RoomSummary {
-        owner: owner.into(),
+        owners: owners.iter().copied().map(Box::from).collect(),
         persistent,
         public,
         occupants,
@@ -1221,12 +1221,17 @@ fn room_list_prints_an_aligned_table_and_json() -> TestResult {
             conference_room("broken", ConferenceRoomState::Undecodable),
             conference_room(
                 "coven",
-                ConferenceRoomState::Live(room_summary("alice@localhost", false, true, 2)),
+                ConferenceRoomState::Live(room_summary(
+                    &["alice@localhost", "bob@localhost"],
+                    false,
+                    true,
+                    2,
+                )),
             ),
             conference_room(
                 "old",
                 ConferenceRoomState::Stored(room_summary(
-                    "bob\u{1b}[31m@localhost",
+                    &["bob\u{1b}[31m@localhost", "carol@localhost"],
                     true,
                     false,
                     0,
@@ -1245,10 +1250,10 @@ fn room_list_prints_an_aligned_table_and_json() -> TestResult {
         assert_eq!(
             std::str::from_utf8(&plain.stdout)?,
             concat!(
-                "JID                          OWNER               PERSISTENT  PUBLIC  OCCUPANTS  STATE\n",
-                "broken@conference.localhost  -                   yes         -       0          undecodable\n",
-                "coven@conference.localhost   alice@localhost     no          yes     2          live\n",
-                "old@conference.localhost     bob?[31m@localhost  yes         no      0          stored\n",
+                "JID                          OWNERS                              PERSISTENT  PUBLIC  OCCUPANTS  STATE\n",
+                "broken@conference.localhost  -                                   yes         -       0          undecodable\n",
+                "coven@conference.localhost   alice@localhost,bob@localhost       no          yes     2          live\n",
+                "old@conference.localhost     bob?[31m@localhost,carol@localhost  yes         no      0          stored\n",
             )
         );
         let output = ctl(
@@ -1262,9 +1267,9 @@ fn room_list_prints_an_aligned_table_and_json() -> TestResult {
             std::str::from_utf8(&output.stdout)?,
             concat!(
                 r#"{"configured":true,"rooms":["#,
-                r#"{"jid":"broken@conference.localhost","state":"undecodable","owner":null,"persistent":true,"public":null,"occupants":0},"#,
-                r#"{"jid":"coven@conference.localhost","state":"live","owner":"alice@localhost","persistent":false,"public":true,"occupants":2},"#,
-                r#"{"jid":"old@conference.localhost","state":"stored","owner":"bob\u001b[31m@localhost","persistent":true,"public":false,"occupants":0}"#,
+                r#"{"jid":"broken@conference.localhost","state":"undecodable","owners":null,"persistent":true,"public":null,"occupants":0},"#,
+                r#"{"jid":"coven@conference.localhost","state":"live","owners":["alice@localhost","bob@localhost"],"persistent":false,"public":true,"occupants":2},"#,
+                r#"{"jid":"old@conference.localhost","state":"stored","owners":["bob\u001b[31m@localhost","carol@localhost"],"persistent":true,"public":false,"occupants":0}"#,
                 "]}\n"
             )
         );
@@ -1274,7 +1279,7 @@ fn room_list_prints_an_aligned_table_and_json() -> TestResult {
 
 fn room_row(room: &str) -> Value {
     json!({
-        "jid":format!("{room}@conference.localhost"), "state":"live", "owner":"alice@localhost",
+        "jid":format!("{room}@conference.localhost"), "state":"live", "owners":["alice@localhost"],
         "persistent":true, "public":true, "occupants":1
     })
 }
@@ -1319,7 +1324,7 @@ fn room_list_notes_an_unconfigured_domain() -> TestResult {
         false,
         vec![conference_room(
             "old",
-            ConferenceRoomState::Stored(room_summary("bob@localhost", true, false, 0)),
+            ConferenceRoomState::Stored(room_summary(&["bob@localhost"], true, false, 0)),
         )],
     );
     with_rooms(&rooms, |directory| {
@@ -1332,7 +1337,7 @@ fn room_list_notes_an_unconfigured_domain() -> TestResult {
         assert_eq!(
             std::str::from_utf8(&plain.stdout)?,
             concat!(
-                "JID                       OWNER          PERSISTENT  PUBLIC  OCCUPANTS  STATE\n",
+                "JID                       OWNERS         PERSISTENT  PUBLIC  OCCUPANTS  STATE\n",
                 "old@conference.localhost  bob@localhost  yes         no      0          stored\n",
             )
         );
@@ -1346,7 +1351,7 @@ fn room_list_notes_an_unconfigured_domain() -> TestResult {
         assert_eq!(
             serde_json::from_slice::<Value>(&output.stdout)?,
             json!({"configured":false,"rooms":[{
-                "jid":"old@conference.localhost", "state":"stored", "owner":"bob@localhost",
+                "jid":"old@conference.localhost", "state":"stored", "owners":["bob@localhost"],
                 "persistent":true, "public":false, "occupants":0
             }]})
         );

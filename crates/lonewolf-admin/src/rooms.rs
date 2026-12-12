@@ -65,7 +65,8 @@ pub enum ConferenceRoomState {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RoomSummary {
-    pub owner: Box<str>,
+    /// The owners' bare JIDs in byte order, at least one.
+    pub owners: Box<[Box<str>]>,
     pub persistent: bool,
     pub public: bool,
     pub occupants: usize,
@@ -220,7 +221,7 @@ impl Serialize for RoomsView<'_> {
 struct RoomView<'a> {
     jid: RoomJid<'a>,
     state: &'static str,
-    owner: Option<&'a str>,
+    owners: Option<&'a [Box<str>]>,
     persistent: bool,
     public: Option<bool>,
     occupants: usize,
@@ -239,7 +240,7 @@ impl<'a> RoomView<'a> {
                 return Self {
                     jid,
                     state: "undecodable",
-                    owner: None,
+                    owners: None,
                     persistent: true,
                     public: None,
                     occupants: 0,
@@ -249,7 +250,7 @@ impl<'a> RoomView<'a> {
         Self {
             jid,
             state,
-            owner: Some(&summary.owner),
+            owners: Some(&summary.owners),
             persistent: summary.persistent,
             public: Some(summary.public),
             occupants: summary.occupants,
@@ -360,9 +361,9 @@ pub(crate) mod tests {
         }
     }
 
-    fn summary(owner: &str, public: bool, occupants: usize) -> RoomSummary {
+    fn summary(owners: &[&str], public: bool, occupants: usize) -> RoomSummary {
         RoomSummary {
-            owner: owner.into(),
+            owners: owners.iter().copied().map(Box::from).collect(),
             persistent: true,
             public,
             occupants,
@@ -490,11 +491,15 @@ pub(crate) mod tests {
                 room("broken", ConferenceRoomState::Undecodable),
                 room(
                     "coven",
-                    ConferenceRoomState::Live(summary("alice@example.com", true, 2)),
+                    ConferenceRoomState::Live(summary(
+                        &["alice@example.com", "bob@example.com"],
+                        true,
+                        2,
+                    )),
                 ),
                 room(
                     "old",
-                    ConferenceRoomState::Stored(summary("bob@example.com", false, 0)),
+                    ConferenceRoomState::Stored(summary(&["bob@example.com"], false, 0)),
                 ),
             ],
         }));
@@ -505,9 +510,10 @@ pub(crate) mod tests {
             json!({
                 "configured": true,
                 "rooms": [
-                    {"jid": "broken@conference.example.com", "state": "undecodable", "owner": null,
+                    {"jid": "broken@conference.example.com", "state": "undecodable", "owners": null,
                      "persistent": true, "public": null, "occupants": 0},
-                    {"jid": "coven@conference.example.com", "state": "live", "owner": "alice@example.com",
+                    {"jid": "coven@conference.example.com", "state": "live",
+                     "owners": ["alice@example.com", "bob@example.com"],
                      "persistent": true, "public": true, "occupants": 2},
                 ],
                 "next_cursor": "coven",
@@ -553,7 +559,7 @@ pub(crate) mod tests {
             configured: false,
             rooms: vec![room(
                 "old",
-                ConferenceRoomState::Stored(summary("bob@example.com", false, 0)),
+                ConferenceRoomState::Stored(summary(&["bob@example.com"], false, 0)),
             )],
         }));
         let (status, body) = get(&source, Some("domain=gone.example.com"));
@@ -563,7 +569,7 @@ pub(crate) mod tests {
             json!({
                 "configured": false,
                 "rooms": [
-                    {"jid": "old@gone.example.com", "state": "stored", "owner": "bob@example.com",
+                    {"jid": "old@gone.example.com", "state": "stored", "owners": ["bob@example.com"],
                      "persistent": true, "public": false, "occupants": 0},
                 ],
                 "next_cursor": null,

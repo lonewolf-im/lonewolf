@@ -20,7 +20,7 @@ use crate::muc::room::{Affiliation, AffiliationItem, PagePosition, PageRequest};
 const TREASON: &str = "Treason";
 const BUDGET: usize = 9_000;
 
-fn item(affiliation: &str, jid: &str) -> El {
+pub(super) fn item(affiliation: &str, jid: &str) -> El {
     el("item", ADMIN_NAMESPACE)
         .attr("affiliation", affiliation)
         .attr("jid", jid)
@@ -30,7 +30,7 @@ fn because(item: El, reason: &str) -> El {
     item.child(el("reason", ADMIN_NAMESPACE).text(reason))
 }
 
-fn query(items: Vec<El>) -> El {
+pub(super) fn query(items: Vec<El>) -> El {
     items
         .into_iter()
         .fold(el("query", ADMIN_NAMESPACE), El::child)

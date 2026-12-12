@@ -12,6 +12,7 @@ use super::rooms::{
 };
 use super::support::{Harness, SERVICE, assert_destroy_notice, el, record};
 use crate::muc::ADMIN_NAMESPACE;
+use crate::muc::room::RoomRecord;
 
 const OTHER_SERVICE: &str = "conference.other.localhost";
 const UNCONFIGURED: &str = "conference.gone.localhost";
@@ -238,7 +239,7 @@ fn a_deleted_admin_in_the_room_is_shown_without_an_affiliation() {
     }
 }
 
-fn affiliate(h: &Harness, room: &str, items: &[(&str, &str)]) {
+pub(super) fn affiliate(h: &Harness, room: &str, items: &[(&str, &str)]) {
     let query = items
         .iter()
         .fold(el("query", ADMIN_NAMESPACE), |query, (affiliation, jid)| {
@@ -328,4 +329,120 @@ fn an_entry_write_queued_behind_the_deletion_of_its_account_is_refused() {
             .contains("type=\"result\"")
     );
     assert_eq!(stored_jids(&h, "room"), ["carol@localhost"]);
+}
+
+fn raw(tag: u8, value: &str) -> Vec<u8> {
+    let mut field = vec![tag];
+    field.extend_from_slice(&u16::try_from(value.len()).unwrap().to_be_bytes());
+    field.extend_from_slice(value.as_bytes());
+    field
+}
+
+#[test]
+fn deletion_rewrites_the_records_of_rooms_the_account_owns_with_others_in_its_own_transaction() {
+    let h = Harness::new(None);
+    let bob = "bob@localhost";
+    let later = raw(200, "a later field");
+    let unreadable = [raw(1, OWNER), raw(1, OWNER)].concat();
+    for (room, record) in [
+        ("alone", record(OWNER)),
+        (
+            "co",
+            [raw(1, OWNER), raw(1, bob), raw(18, OWNER), later.clone()].concat(),
+        ),
+        (
+            "given",
+            [raw(1, bob), raw(18, OWNER), raw(2, "The Coven")].concat(),
+        ),
+        ("kept", [raw(1, bob), raw(1, OWNER), raw(18, bob)].concat()),
+        ("unreadable", unreadable.clone()),
+    ] {
+        h.store_record(SERVICE, room, &record);
+    }
+    h.store_rows(
+        SERVICE,
+        "given",
+        &[(OWNER, &[2]), ("carol@localhost", &[2])],
+    );
+
+    let mut write = h.begin_write();
+    let deliver = h.forget(&mut write, OWNER).unwrap();
+    block_on(write.commit()).unwrap();
+
+    let expected: Vec<(String, Vec<u8>)> = [
+        ("co", [raw(1, bob), raw(18, bob), later].concat()),
+        (
+            "given",
+            [raw(1, bob), raw(18, bob), raw(2, "The Coven")].concat(),
+        ),
+        ("kept", [raw(1, bob), raw(18, bob)].concat()),
+        ("unreadable", unreadable),
+    ]
+    .into_iter()
+    .map(|(room, record)| (room.to_owned(), record))
+    .collect();
+    assert_eq!(h.stored(SERVICE), expected);
+    assert_eq!(stored_jids(&h, "given"), ["carol@localhost"]);
+    h.deliver(deliver);
+}
+
+#[test]
+fn deleting_a_co_owner_keeps_the_room_under_its_other_owner_across_a_restart() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    affiliate(&h, "room", &[("owner", "bob@localhost")]);
+    assert!(
+        h.sends_until_one_to(ALICE)
+            .iter()
+            .any(|out| out.xml.contains("type=\"result\""))
+    );
+
+    h.delete_account(OWNER);
+    h.poll();
+
+    assert_eq!(h.registry().entries(), 1);
+    assert_eq!(h.registry().creator_rooms(OWNER), 0);
+    assert_eq!(h.registry().creator_rooms("bob@localhost"), 1);
+    let stored = h.stored(SERVICE);
+    let record = RoomRecord::decode(&stored[0].1).unwrap();
+    assert_eq!(
+        (&record.owners[..], &*record.holder),
+        (&["bob@localhost".into()][..], "bob@localhost")
+    );
+
+    let h = h.restarted(None).unwrap();
+    assert!(h.registry().is_dormant("room"));
+    assert_eq!(h.registry().creator_rooms("bob@localhost"), 1);
+    h.delete_account("bob@localhost");
+    assert_eq!(h.registry().entries(), 0);
+    assert!(h.stored(SERVICE).is_empty());
+}
+
+#[test]
+fn a_record_write_queued_behind_a_co_owners_deletion_is_refused_and_stored_again_without_it() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    affiliate(&h, "room", &[("owner", "bob@localhost")]);
+    h.sends_until_one_to(ALICE);
+    let mut write = h.begin_write();
+    change_subject(&h, ALICE, "room");
+    h.poll();
+    assert!(h.sends().is_empty(), "the store waits for the writer");
+
+    let deliver = h.forget(&mut write, "bob@localhost").unwrap();
+    block_on(write.commit()).unwrap();
+    let refused = h.sends_until_one_to(ALICE);
+    assert_eq!(
+        error_of(&refused[0].xml),
+        ("cancel".into(), "internal-server-error".into())
+    );
+    h.deliver(deliver);
+    change_subject(&h, ALICE, "room");
+    let sent = h.sends_until_one_to(ALICE);
+    assert!(sent[0].xml.contains("Fire Burn"), "{sent:?}");
+
+    let stored = h.stored(SERVICE);
+    let record = RoomRecord::decode(&stored[0].1).unwrap();
+    assert_eq!(record.owners, ["alice@localhost".into()]);
+    assert!(record.subject.is_some());
 }

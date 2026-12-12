@@ -4,12 +4,14 @@ use std::sync::Arc;
 
 use lonewolf_util::arena::ChunkAllocator;
 
+use super::affiliations::deciding_items;
 use super::rows::{Listed, StoredAffiliation};
 use super::{
     Affiliation, AffiliationEntry, AffiliationItem, Change, Ctx, Event, Lapse, Lapsed, ListPage,
-    Member, Occupant, Outcome, Output, PageRequest, Phase, RefusedItem, Regrade, Removal, Removed,
-    Reply, Role, RoleItem, Room, RoomWrite, Selection, Target, VOICE_REQUEST_INTERVAL,
-    VoiceRequest, Whois, administers, bare_jid, default_role, domain_of, select,
+    MAX_OWNER_BYTES, MAX_OWNERS, Member, Occupant, Outcome, Output, PageRequest, Phase,
+    RefusedItem, Regrade, Removal, Removed, Reply, Role, RoleItem, Room, Selection, Target,
+    VOICE_REQUEST_INTERVAL, VoiceRequest, Whois, administers, bare_jid, default_role, domain_of,
+    select,
 };
 use crate::muc::Limits;
 use crate::muc::admin::{affiliation_item_len, role_item_len};
@@ -36,12 +38,14 @@ impl Standing {
 }
 
 /// The refusal of one affiliation item checked against `current`, the affiliation that the item's address holds by
-/// its own entry as the earlier items leave it. A self-ban is refused before the rules that protect admins and owners.
+/// its own entry as the earlier items leave it. An owner makes any change but a self-ban, and gives a `persistent`
+/// room only local owners. An admin changes only members, outcasts and users without an affiliation.
 fn refusal(
     standing: Standing,
     requester: &str,
     current: Option<Affiliation>,
     item: &AffiliationItem,
+    persistent: bool,
 ) -> Option<Reply> {
     if !standing.administers() {
         return Some(Reply::Forbidden);
@@ -50,16 +54,16 @@ fn refusal(
     if bans && *item.jid == *requester {
         return Some(Reply::Conflict);
     }
+    let grants_owner = item.affiliation == Some(Affiliation::Owner);
+    if standing.owns() {
+        return (persistent && grants_owner && !item.local).then_some(Reply::NotAllowed);
+    }
+    if grants_owner {
+        return Some(Reply::Forbidden);
+    }
     let touches =
         |affiliation| current == Some(affiliation) || item.affiliation == Some(affiliation);
-    if touches(Affiliation::Owner) {
-        return Some(if standing.owns() || bans {
-            Reply::NotAllowed
-        } else {
-            Reply::Forbidden
-        });
-    }
-    if !standing.owns() && touches(Affiliation::Admin) {
+    if touches(Affiliation::Owner) || touches(Affiliation::Admin) {
         return Some(if bans {
             Reply::NotAllowed
         } else {
@@ -388,9 +392,9 @@ impl Room {
     }
 
     /// Applies every affiliation item or none. Each item is checked against the room as the earlier items leave it,
-    /// with the requester's standing from before the request, and the limits against the entries the whole set leaves.
-    /// One pass over the occupants then updates every visit whose affiliation changed and removes those that may no
-    /// longer stay.
+    /// with the requester's standing from before the request, and the last-owner rule and the limits against the
+    /// entries the whole set leaves. One pass over the occupants then updates every visit whose affiliation changed
+    /// and removes those that may no longer stay.
     pub(super) fn change_affiliations<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
@@ -404,18 +408,17 @@ impl Room {
                 .map(RefusedItem::Affiliation);
             return outcome;
         }
-        let changed: Vec<&str> = items
-            .iter()
-            .enumerate()
-            .filter(|(index, item)| {
-                !items[index + 1..].iter().any(|later| later.jid == item.jid)
-                    && self.affiliations.own(&item.jid) != item.affiliation
-            })
-            .map(|(_, item)| &*item.jid)
+        let changed: Vec<&str> = deciding_items(&items)
+            .filter(|item| self.affiliations.own(&item.jid) != item.affiliation)
+            .map(|item| &*item.jid)
             .collect();
         for item in &items {
-            self.affiliations
-                .set(&item.jid, item.affiliation, item.reason.as_ref());
+            self.affiliations.set(
+                &item.jid,
+                item.affiliation,
+                item.reason.as_ref(),
+                item.local,
+            );
         }
         let affiliations = &self.affiliations;
         self.remembered.forget_where(|bare| {
@@ -433,7 +436,7 @@ impl Room {
     }
 
     /// The refusal of the affiliation set `items` from `real`, with the index of the item that the refusal names, or None
-    /// when the set applies.
+    /// when the set applies. A set that leaves no owner, or too many, names no item.
     pub(super) fn affiliation_refusal(
         &self,
         real: &str,
@@ -454,9 +457,17 @@ impl Room {
                     || self.affiliations.own(&item.jid),
                     |earlier| earlier.affiliation,
                 );
-            if let Some(reply) = refusal(standing, requester, current, item) {
+            if let Some(reply) = refusal(standing, requester, current, item, self.config.persistent)
+            {
                 return Some((reply, Some(index)));
             }
+        }
+        let (owners, bytes) = self.affiliations.owners_after(items);
+        if owners == 0 {
+            return Some((Reply::Conflict, None));
+        }
+        if owners > MAX_OWNERS || bytes > MAX_OWNER_BYTES {
+            return Some((Reply::ResourceConstraint, None));
         }
         (!self
             .affiliations
@@ -465,47 +476,52 @@ impl Room {
     }
 
     /// The rows that the accepted set `items` changes: the entry each changed address ends with, the last item for an
-    /// address deciding it, and the addresses that lose their entry. None when no entry changes.
-    pub(super) fn affiliation_rows(&self, items: &[AffiliationItem]) -> Option<RoomWrite> {
+    /// address deciding it, and the addresses that lose their row, also those that become owners, because the record
+    /// keeps the owners.
+    pub(super) fn affiliation_rows(
+        &self,
+        items: &[AffiliationItem],
+    ) -> (Vec<StoredAffiliation>, Vec<Arc<str>>) {
         let mut put = Vec::new();
         let mut delete = Vec::new();
-        for (index, item) in items.iter().enumerate() {
+        for item in deciding_items(items) {
             let reason = item.reason.as_deref();
-            if items[index + 1..].iter().any(|later| later.jid == item.jid)
-                || self.affiliations.holds(&item.jid, item.affiliation, reason)
-            {
+            if self.affiliations.holds(&item.jid, item.affiliation, reason) {
                 continue;
             }
-            match item.affiliation {
-                None => delete.push(Arc::clone(&item.jid)),
-                Some(affiliation) => put.extend(Listed::of(affiliation).map(|affiliation| {
-                    StoredAffiliation {
-                        jid: Arc::clone(&item.jid),
-                        affiliation,
-                        reason: item
-                            .reason
-                            .clone()
-                            .filter(|_| affiliation == Listed::Outcast),
-                    }
-                })),
+            match item.affiliation.and_then(Listed::of) {
+                Some(affiliation) => put.push(StoredAffiliation {
+                    jid: Arc::clone(&item.jid),
+                    affiliation,
+                    reason: item
+                        .reason
+                        .clone()
+                        .filter(|_| affiliation == Listed::Outcast),
+                }),
+                None if self.lists(&item.jid) => delete.push(Arc::clone(&item.jid)),
+                None => {}
             }
         }
-        (!put.is_empty() || !delete.is_empty()).then_some(RoomWrite::Affiliations { put, delete })
+        (put, delete)
     }
 
-    /// Removes the affiliations and remembered roles of `accounts`, bare JIDs of deleted local accounts, and tells the
-    /// occupants what that changes, as a change of each affiliation to none without an actor or a reason would.
-    /// A domain ban stays, so a visit that only its own entry exempted from that ban is removed, and so is every visit
-    /// of those accounts in a members-only room.
+    /// Removes the affiliations and remembered roles of `accounts`, bare JIDs of deleted local accounts, moves the
+    /// room to its first remaining owner when one of them holds it, and tells the occupants what that changes, as a
+    /// change of each affiliation to none without an actor or a reason would. Keeps an owner that no other owner would
+    /// replace. A domain ban stays, so a visit that only its own entry exempted from that ban is removed, and so is
+    /// every visit of those accounts in a members-only room.
     pub(super) fn forget_accounts<A: ChunkAllocator>(
         &mut self,
         accounts: &[Box<str>],
     ) -> Output<A> {
         let mut changed = false;
         for account in accounts {
-            changed |= self.affiliations.remove_listed(account);
+            changed |= self.affiliations.forget(account);
             self.remembered.forget(account);
         }
+        self.holder.forget(&self.affiliations, |jid| {
+            accounts.iter().any(|account| **account == *jid)
+        });
         let mut output = Output {
             reply: None,
             refused: None,
@@ -522,7 +538,7 @@ impl Room {
     }
 
     /// Gives every visit whose affiliation changed its new affiliation and role, and removes the visits that a ban now
-    /// covers or that a members-only room no longer admits. Returns the event that tells the occupants, or None when no
+    /// covers or that a members-only or locked room no longer admits. Returns the event that tells the occupants, or None when no
     /// visit changed. `items` give the reasons.
     fn regrade_affiliated<A: ChunkAllocator>(
         &mut self,
@@ -567,7 +583,8 @@ impl Room {
     }
 
     /// Gives every visit whose affiliation `items` changed its new affiliation and role. Returns the visits that a ban
-    /// now covers or that lost every affiliation in a members-only room, which keep their role until they are removed,
+    /// now covers, that lost every affiliation in a members-only room or that lost owner status in a locked room, which
+    /// keep their role until they are removed,
     /// and the regraded visits, each with the reason of the item that decided its affiliation.
     #[expect(
         clippy::type_complexity,
@@ -579,6 +596,7 @@ impl Room {
     ) -> (Vec<(Arc<str>, Option<Arc<str>>)>, Vec<Regrade>) {
         let (moderated, whois) = (self.config.moderated, self.config.whois);
         let membersonly = self.config.membersonly;
+        let locked = self.phase == Phase::Locked;
         let mut leaving = Vec::new();
         let mut regraded = Vec::new();
         let members = Arc::make_mut(&mut self.members);
@@ -593,7 +611,10 @@ impl Room {
                 .and_then(|item| item.reason.clone());
             let was_administering = administers(member.affiliation);
             member.affiliation = affiliation;
-            if affiliation == Some(Affiliation::Outcast) || (membersonly && affiliation.is_none()) {
+            if affiliation == Some(Affiliation::Outcast)
+                || (membersonly && affiliation.is_none())
+                || (locked && affiliation != Some(Affiliation::Owner))
+            {
                 leaving.push((Arc::clone(&member.real), reason));
                 continue;
             }

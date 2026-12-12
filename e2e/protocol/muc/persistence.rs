@@ -526,3 +526,83 @@ fn deleted_account_stays_forgotten_after_a_restart() -> TestResult {
     alice.expect_xml(&admin_result("admins", ALICE, ""))?;
     alice.close()
 }
+
+fn expect_owners(client: &mut Client, real: &str, id: &str, owners: &[&str]) -> TestResult {
+    list_affiliation(client, id, "owner", None)?;
+    let owners: String = owners.iter().map(|jid| grant("owner", jid)).collect();
+    client.expect_xml(&admin_result(id, real, &owners))
+}
+
+#[test]
+fn co_owners_survive_a_restart() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    suite.create_account("bob", PASSWORD)?;
+    persistent_room(&mut alice, &[])?;
+    affiliate(&mut alice, "owner", &grant("owner", "bob@localhost"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "owner"))?;
+    alice.close()?;
+
+    suite.restart()?;
+    for (name, resource, real, occupant) in [
+        ("alice", "desk", ALICE, FIRSTWITCH),
+        ("bob", "phone", BOB, THIRDWITCH),
+    ] {
+        let mut client = suite.connect(name, PASSWORD, resource)?;
+        join(&mut client, occupant)?;
+        client.expect_xml(&presence(
+            occupant,
+            real,
+            &item("owner", "moderator", Some(real)),
+            &[110],
+        ))?;
+        client.expect_xml(&subject(ROOM, real))?;
+        submit_to(&mut client, ROOM, name, &[field(ROOMNAME, &[name])])?;
+        client.expect_xml(&result_from(ROOM, real, name))?;
+        client.expect_xml(&notice_from(ROOM, real))?;
+        expect_owners(
+            &mut client,
+            real,
+            "owners",
+            &["alice@localhost", "bob@localhost"],
+        )?;
+        depart(&mut client, occupant, &mut [])?;
+        client.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn deleting_a_co_owner_keeps_the_room() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    suite.create_account("bob", PASSWORD)?;
+    persistent_room(&mut alice, &[])?;
+    affiliate(&mut alice, "owner", &grant("owner", "bob@localhost"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "owner"))?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    alice.close()?;
+
+    suite.delete_account("alice")?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    expect_owners(&mut bob, BOB, "owners1", &["bob@localhost"])?;
+    bob.close()?;
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    expect_owners(&mut bob, BOB, "owners2", &["bob@localhost"])?;
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("owner", "moderator", Some(BOB)),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    bob.close()?;
+
+    suite.delete_account("bob")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    create(&mut carol, CAROL, SECONDWITCH)?;
+    carol.close()
+}

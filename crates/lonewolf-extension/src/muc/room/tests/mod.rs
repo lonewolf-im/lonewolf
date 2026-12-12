@@ -37,7 +37,8 @@ use super::{
     Outcome, Outgoing, Output, OwnerRequest, PagePosition, PageRequest, PendingIqs, Phase,
     QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, RefusedItem, Render, Reply, Request,
     RequestKind, Role, RoleItem, Room, RoomConfig, RoomSecret, RoomStore, Source,
-    StoredAffiliation, Subject, Submission, Target, VisitNumbers, VoiceRequest, Whois, bare_jid,
+    StoredAffiliation, StoredLists, Subject, Submission, Target, VisitNumbers, VoiceRequest, Whois,
+    bare_jid,
 };
 use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
@@ -79,7 +80,7 @@ fn join_with(real: &str, nick: &str, presence: &str) -> CommandKind<A> {
         real: real.into(),
         nick: nick.into(),
         presence: presence.into(),
-        remote: false,
+        remote: is_remote(real),
         password: None,
     }
 }
@@ -90,9 +91,14 @@ fn join_giving(real: &str, nick: &str, password: &str) -> CommandKind<A> {
         real: real.into(),
         nick: nick.into(),
         presence: KEPT.into(),
-        remote: false,
+        remote: is_remote(real),
         password: RoomSecret::new(password),
     }
+}
+
+/// As the service decides it for a sender, with `localhost` as the only host.
+fn is_remote(real: &str) -> bool {
+    domain_of(real) != "localhost"
 }
 
 fn presence(real: &str, nick: &str) -> CommandKind<A> {
@@ -119,7 +125,6 @@ fn owner(real: &str, request: OwnerRequest) -> CommandKind<A> {
     CommandKind::Owner {
         real: real.into(),
         request,
-        local_owner: domain_of(real) == "localhost",
     }
 }
 
@@ -387,8 +392,8 @@ impl ServiceOutbound<A> for TestOutbound {
 
 #[derive(Debug, Eq, PartialEq)]
 enum Stored {
-    /// A record, with the lists that replace every stored entry when the room becomes persistent.
-    Put(Box<str>, RoomRecord, Option<Vec<StoredAffiliation>>),
+    /// A record, with the entries the same write changes.
+    Put(Box<str>, RoomRecord, Option<StoredLists>),
     Affiliations(Box<str>, Vec<StoredAffiliation>, Vec<Arc<str>>),
     DeleteAffiliation(Box<str>, Box<str>),
     Delete(Box<str>),
@@ -425,13 +430,11 @@ impl RoomStore for FakeStore {
     fn put<'a>(
         &'a self,
         room: &'a str,
-        owner: &'a str,
         record: &'a [u8],
-        lists: Option<&'a [StoredAffiliation]>,
+        lists: Option<&'a StoredLists>,
     ) -> ExtensionFuture<'a, Result<(), StoreError>> {
         let record = RoomRecord::decode(record).unwrap();
-        assert_eq!(owner, &*record.owner, "the fence checks the record's owner");
-        let write = Stored::Put(room.into(), record, lists.map(<[_]>::to_vec));
+        let write = Stored::Put(room.into(), record, lists.cloned());
         Box::pin(async move { Ok(self.record(write)?) })
     }
 
@@ -3852,7 +3855,7 @@ fn join_asking(real: &str, nick: &str, history: HistoryRequest) -> CommandKind<A
         real: real.into(),
         nick: nick.into(),
         presence: KEPT.into(),
-        remote: false,
+        remote: is_remote(real),
         history,
         password: None,
     }
@@ -4572,6 +4575,7 @@ fn destroy_drops_forwarded_requests_without_answers() {
 
 mod affiliations;
 mod members_only;
+mod owners;
 mod persistence;
 
 type Rows<'a> = Vec<(&'a str, Role)>;

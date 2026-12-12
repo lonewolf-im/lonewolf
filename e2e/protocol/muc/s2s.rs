@@ -1664,6 +1664,107 @@ fn remote_user_is_banned_and_refused() -> TestResult {
 }
 
 #[test]
+fn remote_owner_keeps_a_room_temporary_until_demoted() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let remote_owner = "<item affiliation='owner' jid='bob@b.test'/>";
+    let refusal = |id: &str, to: &str, error: &str| {
+        format!("<iq xmlns='{CLIENT}' type='error' id='{id}' from='{room}' to='{to}'>{error}</iq>")
+    };
+    let not_acceptable =
+        format!("<error type='modify'><not-acceptable xmlns='{STANZAS}'/></error>");
+
+    affiliate_in(&mut alice, room, "owner1", remote_owner)?;
+    let owner = |jid| changed("owner", "moderator", jid, Some("firstwitch"), None);
+    alice.expect_xml(&result_from(room, ALICE, "owner1"))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &owner(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &owner(Some(BOB)),
+        &[110],
+    )))?;
+    submit_to(
+        &mut bob,
+        room,
+        "name1",
+        &[field(ROOMNAME, &["A Dark Cave"])],
+    )?;
+    bob.expect_xml(&remote(result_from(room, BOB, "name1")))?;
+    bob.expect_xml(&remote(notice_from(room, BOB)))?;
+    alice.expect_xml(&notice_from(room, ALICE))?;
+
+    submit_to(
+        &mut alice,
+        room,
+        "persist1",
+        &[field(PERSISTENTROOM, &["1"])],
+    )?;
+    assert_refusal(
+        alice.receive()?,
+        &refusal("persist1", ALICE, &not_acceptable),
+    )?;
+    submit_to(&mut bob, room, "persist2", &[field(PERSISTENTROOM, &["1"])])?;
+    assert_refusal(
+        bob.receive()?,
+        &remote(refusal("persist2", BOB, &not_acceptable)),
+    )?;
+
+    affiliate_in(
+        &mut alice,
+        room,
+        "admin1",
+        "<item affiliation='admin' jid='bob@b.test'/>",
+    )?;
+    let admin = |jid| changed("admin", "moderator", jid, Some("firstwitch"), None);
+    alice.expect_xml(&result_from(room, ALICE, "admin1"))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &admin(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &admin(Some(BOB)),
+        &[110],
+    )))?;
+    submit_to(
+        &mut alice,
+        room,
+        "persist3",
+        &[field(PERSISTENTROOM, &["1"])],
+    )?;
+    alice.expect_xml(&result_from(room, ALICE, "persist3"))?;
+    alice.expect_xml(&notice_from(room, ALICE))?;
+    bob.expect_xml(&remote(notice_from(room, BOB)))?;
+
+    affiliate_in(&mut alice, room, "owner2", remote_owner)?;
+    assert_refusal(
+        alice.receive()?,
+        &refusal(
+            "owner2",
+            ALICE,
+            &format!("<error type='cancel'><not-allowed xmlns='{STANZAS}'/></error>"),
+        ),
+    )?;
+
+    bob.send(&format!("<presence type='unavailable' to='{thirdwitch}'/>"))?;
+    let left = |jid| item("admin", "none", jid);
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &left(Some(BOB)),
+        &[110],
+    )))?;
+    alice.expect_xml(&unavailable(thirdwitch, ALICE, &left(Some(BOB)), &[]))?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
 fn remote_member_enters_a_members_only_room_and_leaves_when_revoked() -> TestResult {
     let mut pair = start_federated_muc(true)?;
     pair.b.create_account("dave", PASSWORD)?;

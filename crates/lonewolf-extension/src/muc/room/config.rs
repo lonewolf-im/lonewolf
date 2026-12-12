@@ -294,14 +294,14 @@ impl RoomConfig {
     }
 
     /// The configuration that `submission` asks for and what it changes, both within the service limits.
-    /// Only a `local_owner` may make the room persistent.
+    /// The room becomes or stays persistent only when `may_persist`.
     pub(in crate::muc) fn apply(
         &self,
         submission: &Submission,
         limits: &Limits,
-        local_owner: bool,
+        may_persist: bool,
     ) -> Result<(Self, Changes), Invalid> {
-        if submission.refused || (submission.persistent == Some(true) && !local_owner) {
+        if submission.refused || (submission.persistent == Some(true) && !may_persist) {
             return Err(Invalid);
         }
         let current = self.effective(limits);

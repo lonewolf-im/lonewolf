@@ -5,13 +5,14 @@ use std::sync::Arc;
 use lonewolf_storage::muc::{MAX_MUC_AFFILIATION_BYTES, MucRoomError, MucRoomWrites};
 use lonewolf_storage::{Storage, StorageError, WriteTransaction};
 
+use super::RoomRecord;
 use super::forgotten::Forgotten;
 use super::rows::StoredAffiliation;
 use crate::ExtensionFuture;
 
 #[derive(Debug)]
 pub(in crate::muc) enum StoreError {
-    /// The owner or a stored entry names an account whose deletion is in progress, so nothing was written.
+    /// The record or a stored entry names an account whose deletion is in progress, so nothing was written.
     AccountForgotten,
     /// The operator is destroying the room, so nothing was written.
     RoomDestroyed,
@@ -30,16 +31,26 @@ impl From<StorageError> for StoreError {
     }
 }
 
+/// The stored entries that a record write changes in the same transaction.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(in crate::muc) enum StoredLists {
+    /// Replaces every stored entry of the room.
+    Replace(Vec<StoredAffiliation>),
+    /// Stores the entries `put` and removes the entries of the addresses `delete`.
+    Change {
+        put: Vec<StoredAffiliation>,
+        delete: Vec<Arc<str>>,
+    },
+}
+
 /// Writes the room records and stored lists of one conference domain, each change in its own write transaction.
 pub(in crate::muc) trait RoomStore: Send + Sync + 'static {
-    /// Stores the record of a room that `owner`, a bare JID, owns. `lists`, when given, replaces every stored entry of
-    /// the room.
+    /// Stores `record` and the entries that `lists` changes.
     fn put<'a>(
         &'a self,
         room: &'a str,
-        owner: &'a str,
         record: &'a [u8],
-        lists: Option<&'a [StoredAffiliation]>,
+        lists: Option<&'a StoredLists>,
     ) -> ExtensionFuture<'a, Result<(), StoreError>>;
 
     /// Stores the entries `put` and removes the entries of the addresses `delete`.
@@ -113,17 +124,33 @@ impl<S: Storage> RoomStore for StoredRooms<S> {
     fn put<'a>(
         &'a self,
         room: &'a str,
-        owner: &'a str,
         record: &'a [u8],
-        lists: Option<&'a [StoredAffiliation]>,
+        lists: Option<&'a StoredLists>,
     ) -> ExtensionFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             let mut write = self.storage.begin_write().await?;
-            let listed = lists.unwrap_or_default().iter().map(|row| &*row.jid);
-            self.admit(room, std::iter::once(owner).chain(listed))?;
-            if let Some(lists) = lists {
-                write.delete_muc_room(&self.domain, room).await?;
-                self.put_rows(&mut write, room, lists).await?;
+            let rows = match lists {
+                Some(StoredLists::Replace(rows) | StoredLists::Change { put: rows, .. }) => {
+                    &rows[..]
+                }
+                None => &[],
+            };
+            let listed = rows.iter().map(|row| &*row.jid);
+            self.admit(room, RoomRecord::names(record).chain(listed))?;
+            match lists {
+                Some(StoredLists::Replace(rows)) => {
+                    write.delete_muc_room(&self.domain, room).await?;
+                    self.put_rows(&mut write, room, rows).await?;
+                }
+                Some(StoredLists::Change { put, delete }) => {
+                    self.put_rows(&mut write, room, put).await?;
+                    for jid in delete {
+                        write
+                            .delete_muc_affiliation(&self.domain, room, jid)
+                            .await?;
+                    }
+                }
+                None => {}
             }
             write.put_muc_room(&self.domain, room, record).await?;
             Ok(write.commit().await?)

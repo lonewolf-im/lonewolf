@@ -200,7 +200,6 @@ impl Rig {
         let kind = CommandKind::Owner {
             real: real.into(),
             request,
-            local_owner: true,
         };
         self.run(Some(self::request(real, None, RequestKind::Iq)), kind)
     }
@@ -2925,6 +2924,7 @@ fn affiliations(real: &str, items: &[(&str, Option<Affiliation>, Option<&str>)])
                 jid: (*jid).into(),
                 affiliation: *affiliation,
                 reason: reason.map(Into::into),
+                local: true,
             })
             .collect(),
     }
@@ -3163,6 +3163,52 @@ fn revoked_membership_tells_the_removed_with_321_then_the_requester_then_everyon
         [
             (BOB, removed(BOB, None).as_str()),
             (ALICE, iq_result(ALICE).as_str()),
+            (ALICE, removed(ALICE, Some(BOB)).as_str()),
+            (CAROL, removed(CAROL, None).as_str()),
+        ]
+    );
+}
+
+#[test]
+fn an_owner_who_steps_down_in_a_members_only_room_gets_its_removal_then_the_result() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.owner(ALICE, members_only(true));
+    rig.run(
+        Some(request(ALICE, None, RequestKind::Iq)),
+        affiliations(
+            ALICE,
+            &[
+                ("bob@localhost", Some(Affiliation::Owner), None),
+                ("carol@localhost", Some(Affiliation::Member), None),
+            ],
+        ),
+    );
+    rig.join(BOB, "bob");
+    rig.join(CAROL, "carol");
+
+    let out = rig.run(
+        Some(request(BOB, None, RequestKind::Iq)),
+        affiliations(BOB, &[("bob@localhost", None, None)]),
+    );
+    let removed = |to, jid| {
+        presence(
+            &occupant("bob"),
+            to,
+            " type=\"unavailable\"",
+            &item("none", "none", jid).replace("/>", "><actor nick=\"bob\"/></item>"),
+            if to == BOB {
+                "<status code=\"110\"/><status code=\"321\"/>"
+            } else {
+                "<status code=\"321\"/>"
+            },
+        )
+    };
+    assert_eq!(
+        sent(&out),
+        [
+            (BOB, removed(BOB, Some(BOB)).as_str()),
+            (BOB, iq_result(BOB).as_str()),
             (ALICE, removed(ALICE, Some(BOB)).as_str()),
             (CAROL, removed(CAROL, None).as_str()),
         ]

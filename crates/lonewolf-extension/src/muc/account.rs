@@ -14,10 +14,10 @@ use crate::account::AccountHandler;
 use crate::delivery::{Failure, FailureKind, HandlerError, HostLookup};
 use crate::{Deliver, Effects, ExtensionFuture};
 
-/// Changes no room and sends nothing while the deletion's write transaction is open. Deletes the account's records and
-/// its stored entries in every other room, and refuses writes that name the account until the returned delivery has
-/// ended the account's rooms in memory. That delivery also removes the account's affiliations and remembered roles from
-/// every other room.
+/// Changes no room and sends nothing while the deletion's write transaction is open. Deletes the records of the rooms
+/// the account owns alone, removes it from the records of the rooms it owns with others, deletes its stored entries in
+/// every other room, and refuses writes that name the account until the returned delivery has done the same to the
+/// rooms in memory. That delivery also removes the account's affiliations and remembered roles from every other room.
 impl<A: ChunkAllocator, S: Storage> AccountHandler<A, S> for Muc<A> {
     fn forget_account<'a>(
         &'a self,
@@ -47,8 +47,9 @@ impl<A: ChunkAllocator, S: Storage> AccountHandler<A, S> for Muc<A> {
     }
 }
 
-/// Deletes the stored rooms of `domain` that `account` owns, as `read` shows them, and the account's stored entry in
-/// every other one. Takes a room whose owner is unreadable as owned by another account.
+/// Deletes the stored rooms of `domain` whose only owner is `account`, as `read` shows them, rewrites those that name
+/// the account with other owners or as holder, and deletes the account's stored entry in every other one. Leaves a
+/// record whose owners are unreadable as it is.
 async fn forget_stored<R: MucRoomReads, W: MucRoomWrites>(
     read: &R,
     write: &mut W,
@@ -62,13 +63,22 @@ async fn forget_stored<R: MucRoomReads, W: MucRoomWrites>(
             .await?;
         let last = page.len() < STORED_PAGE.get();
         for stored in &page {
-            if RoomRecord::owner(&stored.record) == Some(account) {
+            let named = RoomRecord::owners(&stored.record)
+                .is_some_and(|mut owners| owners.any(|owner| owner == account))
+                || RoomRecord::holder(&stored.record) == Some(account);
+            let rewritten = named
+                .then(|| RoomRecord::without_owner(&stored.record, account))
+                .flatten();
+            if named && rewritten.is_none() {
                 write.delete_muc_room(domain, &stored.room).await?;
-            } else {
-                write
-                    .delete_muc_affiliation(domain, &stored.room, account)
-                    .await?;
+                continue;
             }
+            if let Some(record) = rewritten {
+                write.put_muc_room(domain, &stored.room, &record).await?;
+            }
+            write
+                .delete_muc_affiliation(domain, &stored.room, account)
+                .await?;
         }
         after = page.into_iter().last().map(|stored| stored.room);
         if last {

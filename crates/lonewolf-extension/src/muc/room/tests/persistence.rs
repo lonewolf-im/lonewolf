@@ -23,7 +23,7 @@ use super::{
 use crate::muc::admin::{MAX_ADMIN_REASON_BYTES, MAX_BARE_JID_BYTES};
 use crate::muc::room::{
     Affiliation, Command, Event, InfoTarget, Output, OwnerRequest, Reply, Role, RoomConfig,
-    RoomRecord, RoomStore, RoomWrite, StoredAffiliation, StoredRooms, Submission,
+    RoomRecord, RoomStore, RoomWrite, StoredAffiliation, StoredLists, StoredRooms, Submission,
 };
 use crate::service::RoomFacts;
 
@@ -86,7 +86,11 @@ fn persistent_room_becomes_dormant_after_the_last_leave_and_keeps_its_slot() {
     let Some(Stored::Put(room, record, _)) = world.store.take().pop() else {
         panic!("making the room persistent stores it");
     };
-    assert_eq!((&*room, &*record.owner), (ROOM, "alice@localhost"));
+    assert_eq!(
+        (&*room, &record.owners[..]),
+        (ROOM, &["alice@localhost".into()][..])
+    );
+    assert_eq!(&*record.holder, "alice@localhost");
     world.outputs();
 
     world.send(leave(ALICE)).unwrap();
@@ -663,7 +667,8 @@ fn subject_change_is_stored_with_its_setter_and_time() {
 fn restored_limits_apply_within_the_service_limits_and_the_next_submission_stores_them() {
     let world = World::new(16, 8);
     let record = RoomRecord {
-        owner: "alice@localhost".into(),
+        owners: vec!["alice@localhost".into()],
+        holder: "alice@localhost".into(),
         config: RoomConfig {
             persistent: true,
             maxusers: std::num::NonZeroUsize::new(500),
@@ -720,7 +725,8 @@ fn record_never_contains_occupants_history_or_pending_iqs() {
         panic!("a subject change in a persistent room is stored");
     };
     let record = RoomRecord::decode(&bytes).unwrap();
-    assert_eq!(&*record.owner, "alice@localhost");
+    assert_eq!(record.owners, ["alice@localhost".into()]);
+    assert_eq!(&*record.holder, "alice@localhost");
     assert_eq!(record.config, rig.room.config);
     assert_eq!(
         record.subject.map(|subject| subject.nick),
@@ -852,10 +858,19 @@ fn a_set_is_stored_in_one_transaction_or_not_at_all() -> TestResult {
     Ok(())
 }
 
+fn alice_record() -> Vec<u8> {
+    super::super::record::encode(
+        ["alice@localhost"].into_iter(),
+        "alice@localhost",
+        &RoomConfig::default(),
+        None,
+    )
+}
+
 #[test]
 fn a_write_that_names_an_account_being_deleted_is_refused_and_changes_nothing() -> TestResult {
     let (_directory, storage, forgotten, store) = store()?;
-    let record = super::super::record::encode("alice@localhost", &RoomConfig::default(), None);
+    let record = alice_record();
     let bob = StoredAffiliation {
         jid: "bob@localhost".into(),
         affiliation: Listed::Member,
@@ -867,10 +882,11 @@ fn a_write_that_names_an_account_being_deleted_is_refused_and_changes_nothing() 
     };
 
     let guard = forgotten.insert("bob@localhost");
-    let lists = [carol.clone(), bob.clone()];
+    let rows = [carol.clone(), bob.clone()];
+    let lists = StoredLists::Replace(rows.to_vec());
     for refused in [
-        block_on(store.put_affiliations(ROOM, &lists, &[])),
-        block_on(store.put(ROOM, "alice@localhost", &record, Some(&lists))),
+        block_on(store.put_affiliations(ROOM, &rows, &[])),
+        block_on(store.put(ROOM, &record, Some(&lists))),
     ] {
         assert!(matches!(refused, Err(StoreError::AccountForgotten)));
     }
@@ -890,29 +906,61 @@ fn a_write_that_names_an_account_being_deleted_is_refused_and_changes_nothing() 
         Err(StoreError::RoomDestroyed)
     ));
     drop(fence);
-    block_on(store.put(ROOM, "alice@localhost", &record, Some(&lists)))
-        .map_err(|error| format!("{error:?}"))?;
+    block_on(store.put(ROOM, &record, Some(&lists))).map_err(|error| format!("{error:?}"))?;
     assert_eq!(stored_records(&storage)?, 1);
     assert_eq!(stored_rows(&storage)?.len(), 2);
     Ok(())
 }
 
 #[test]
+fn a_record_that_names_a_co_owner_or_holder_being_deleted_is_refused() -> TestResult {
+    let (_directory, storage, forgotten, store) = store()?;
+    let config = RoomConfig::default();
+    let co_owned = super::super::record::encode(
+        ["alice@localhost", "bob@localhost"].into_iter(),
+        "alice@localhost",
+        &config,
+        None,
+    );
+    let held = super::super::record::encode(
+        ["alice@localhost"].into_iter(),
+        "bob@localhost",
+        &config,
+        None,
+    );
+
+    let guard = forgotten.insert("bob@localhost");
+    for record in [&co_owned, &held] {
+        assert!(matches!(
+            block_on(store.put(ROOM, record, None)),
+            Err(StoreError::AccountForgotten)
+        ));
+    }
+    let change = StoredLists::Change {
+        put: Vec::new(),
+        delete: vec!["bob@localhost".into()],
+    };
+    block_on(store.put(ROOM, &alice_record(), Some(&change)))
+        .map_err(|error| format!("{error:?}"))?;
+    drop(guard);
+    assert_eq!(stored_records(&storage)?, 1);
+    Ok(())
+}
+
+#[test]
 fn becoming_persistent_replaces_every_entry_left_under_the_room() -> TestResult {
     let (_directory, storage, _, store) = store()?;
-    let record = super::super::record::encode("alice@localhost", &RoomConfig::default(), None);
+    let record = alice_record();
     let left: Vec<_> = (0..3).map(|index| ban_of(index, "left")).collect();
     block_on(store.put_affiliations(ROOM, &left, &[])).map_err(|error| format!("{error:?}"))?;
 
-    let lists = [ban_of(1, TREASON), ban_of(7, TREASON)];
-    block_on(store.put(ROOM, "alice@localhost", &record, Some(&lists)))
-        .map_err(|error| format!("{error:?}"))?;
+    let lists = StoredLists::Replace(vec![ban_of(1, TREASON), ban_of(7, TREASON)]);
+    block_on(store.put(ROOM, &record, Some(&lists))).map_err(|error| format!("{error:?}"))?;
     let rows = stored_rows(&storage)?;
     let jids: Vec<&str> = rows.iter().map(|row| &*row.jid).collect();
     assert_eq!(jids, ["m01@localhost", "m07@localhost"]);
 
-    block_on(store.put(ROOM, "alice@localhost", &record, None))
-        .map_err(|error| format!("{error:?}"))?;
+    block_on(store.put(ROOM, &record, None)).map_err(|error| format!("{error:?}"))?;
     assert_eq!(
         stored_rows(&storage)?.len(),
         2,

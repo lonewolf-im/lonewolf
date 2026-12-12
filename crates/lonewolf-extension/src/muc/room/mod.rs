@@ -22,7 +22,7 @@ mod tests;
 mod visitors;
 
 pub(super) use affiliations::AFFILIATION_BYTES_PER_ENTRY;
-use affiliations::Affiliations;
+use affiliations::{Affiliations, Holder};
 pub(super) use budget::{Charge, Payload, QueueBudgets};
 pub(super) use config::{
     AllowPm, Changes, MAX_ROOM_DESCRIPTION_BYTES, MAX_ROOM_NAME_BYTES, MAXUSERS_SIZES, MaxUsers,
@@ -42,7 +42,7 @@ pub(super) use registry::Ended;
 pub(super) use registry::{Refusal, Refused, Registry};
 use remembered::RememberedRoles;
 pub(super) use rows::StoredAffiliation;
-pub(super) use store::{RoomStore, StoredRooms};
+pub(super) use store::{RoomStore, StoredLists, StoredRooms};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
 
@@ -72,6 +72,9 @@ pub(in crate::muc) const MAX_DESTROY_REASON_BYTES: usize = 1_024;
 pub(super) const NO_VISIT: u64 = u64::MAX;
 /// The least time between two voice requests that one visit gets forwarded.
 pub(super) const VOICE_REQUEST_INTERVAL: Duration = Duration::from_secs(60);
+pub(super) const MAX_OWNERS: usize = 16;
+/// The address bytes of all owners of one room.
+pub(super) const MAX_OWNER_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Phase {
@@ -151,6 +154,7 @@ pub(super) struct Subject {
 /// What a persistent room keeps while it has no visits and no actor.
 pub(super) struct DormantRoom {
     affiliations: Affiliations,
+    holder: Holder,
     config: RoomConfig,
     subject: Option<Arc<Subject>>,
     history: History,
@@ -158,25 +162,39 @@ pub(super) struct DormantRoom {
 }
 
 impl DormantRoom {
-    /// Removes the affiliation and remembered role of `account`, the bare JID of a deleted local account.
+    /// Removes the affiliation and remembered role of `account`, the bare JID of a deleted local account, and moves
+    /// the room to the first remaining owner when the account holds it.
     fn forget(&mut self, account: &str) {
-        self.affiliations.remove_listed(account);
+        self.affiliations.forget(account);
+        self.holder
+            .forget(&self.affiliations, |jid| *jid == *account);
         self.remembered.forget(account);
     }
 
-    /// A stored room with its owner and the stored entries of its lists, which a limit lowered since does not cut,
-    /// without history and without remembered roles.
+    /// Whether the deleted local account `account` is the only owner.
+    fn is_owned_only_by(&self, account: &str) -> bool {
+        self.affiliations.is_owned_only_by(|jid| *jid == *account)
+    }
+
+    /// A stored room with its owners, its holder and the stored entries of its lists, which a limit lowered since does
+    /// not cut, without history and without remembered roles. Its owners are local accounts, because only those may
+    /// own a persistent room.
     pub(super) fn restored(record: RoomRecord, lists: Vec<StoredAffiliation>) -> Self {
-        let mut affiliations = Affiliations::with_owner(record.owner.into());
+        let mut affiliations = Affiliations::default();
+        for owner in record.owners {
+            affiliations.set(&owner.into(), Some(Affiliation::Owner), None, true);
+        }
         for entry in lists {
             affiliations.set(
                 &entry.jid,
                 Some(entry.affiliation.into()),
                 entry.reason.as_ref(),
+                false,
             );
         }
         Self {
             affiliations,
+            holder: Holder::stored(record.holder),
             config: record.config,
             subject: record.subject.map(Arc::new),
             history: History::default(),
@@ -184,8 +202,14 @@ impl DormantRoom {
         }
     }
 
+    /// The first owner in byte order of the address.
     pub(super) fn owner(&self) -> &str {
-        self.affiliations.owner().unwrap_or_default()
+        self.affiliations.first_owner().unwrap_or_default()
+    }
+
+    /// The creator key the room counts against.
+    pub(super) fn holder(&self) -> &str {
+        self.holder.key()
     }
 
     /// The name under which the room is listed, or None for a hidden room.
@@ -210,8 +234,9 @@ pub(super) enum RoomWrite {
     Put {
         /// Holds the room password, so its bytes are wiped when dropped and have no `Debug` output.
         record: Zeroizing<Vec<u8>>,
-        /// Set when the room becomes persistent, and then replaces every stored entry of the room.
-        lists: Option<Vec<StoredAffiliation>>,
+        /// The entries the same command changes: all of them when the room becomes persistent, and those of an
+        /// affiliation set that changes an owner.
+        lists: Option<StoredLists>,
     },
     Affiliations {
         put: Vec<StoredAffiliation>,
@@ -227,6 +252,8 @@ pub(super) struct Room {
     id: Box<str>,
     phase: Phase,
     affiliations: Affiliations,
+    /// Set by the creating join and kept until the room ends, whoever owns the room meanwhile.
+    holder: Holder,
     visits: HashMap<Box<str>, Visit>,
     nicks: HashMap<Arc<str>, Box<str>>,
     members: Arc<Vec<Member>>,
@@ -302,8 +329,6 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     Owner {
         real: Arc<str>,
         request: OwnerRequest,
-        /// The sender's domain is a host this server serves.
-        local_owner: bool,
     },
     Groupchat {
         real: Arc<str>,
@@ -408,6 +433,8 @@ pub(super) struct AffiliationItem {
     /// None removes the affiliation.
     pub(super) affiliation: Option<Affiliation>,
     pub(super) reason: Option<Arc<str>>,
+    /// Whether the address is an account of this server.
+    pub(super) local: bool,
 }
 
 /// One entry of an affiliation list.
@@ -942,6 +969,7 @@ impl Room {
             id: id.into(),
             phase: Phase::Absent,
             affiliations: Affiliations::default(),
+            holder: Holder::default(),
             visits: HashMap::new(),
             nicks: HashMap::new(),
             members: Arc::default(),
@@ -968,6 +996,7 @@ impl Room {
     ) -> Self {
         let DormantRoom {
             affiliations,
+            holder,
             config,
             subject,
             history,
@@ -976,6 +1005,7 @@ impl Room {
         Self {
             phase: Phase::Open,
             affiliations,
+            holder,
             config,
             subject,
             history,
@@ -1001,6 +1031,7 @@ impl Room {
         self.phase = Phase::Absent;
         Some(DormantRoom {
             affiliations: std::mem::take(&mut self.affiliations),
+            holder: std::mem::take(&mut self.holder),
             config: std::mem::take(&mut self.config),
             subject: self.subject.take(),
             history: std::mem::take(&mut self.history),
@@ -1008,8 +1039,19 @@ impl Room {
         })
     }
 
+    /// The first owner in byte order of the address.
     pub(super) fn owner_jid(&self) -> Option<&str> {
-        self.affiliations.owner()
+        self.affiliations.first_owner()
+    }
+
+    /// The creator key the room counts against, empty while the room is absent.
+    pub(super) fn holder(&self) -> &str {
+        self.holder.key()
+    }
+
+    /// Whether the room may become persistent: every owner is a local account, and a local account holds it.
+    fn may_persist(&self) -> bool {
+        self.holder.is_local() && self.affiliations.owners_are_local()
     }
 
     fn is_listed(&self) -> bool {
@@ -1072,11 +1114,7 @@ impl Room {
                     visible,
                 } => self.presence(ctx, &real, nick, presence, visible),
                 CommandKind::Leave { real, status } => self.leave(ctx, &real, status),
-                CommandKind::Owner {
-                    real,
-                    request,
-                    local_owner,
-                } => self.owner(ctx, &real, request, local_owner),
+                CommandKind::Owner { real, request } => self.owner(ctx, &real, request),
                 CommandKind::Groupchat {
                     real,
                     message,
@@ -1121,9 +1159,9 @@ impl Room {
     }
 
     /// The stored change that `command` needs before it applies at wall-clock time `wall`: a persistent room stores
-    /// every accepted change of its settings, subject or lists, stores its lists whole when it becomes persistent, and
-    /// deletes its record and lists when it ends or stops being persistent. Runs the checks that applying runs, so a
-    /// command that would be refused needs no write.
+    /// every accepted change of its settings, subject, owners or lists, stores its lists whole when it becomes
+    /// persistent, and deletes its record and lists when it ends or stops being persistent. Runs the checks that
+    /// applying runs, so a command that would be refused needs no write.
     pub(super) fn pending_write<A: ChunkAllocator>(
         &self,
         command: &Command<A>,
@@ -1134,28 +1172,31 @@ impl Room {
             return None;
         }
         match &command.kind {
-            CommandKind::Owner {
-                real,
-                request,
-                local_owner,
-            } if self.is_owner(bare_jid(real)) => match request {
-                OwnerRequest::Submit(submission)
-                    if self.config.persistent || submission.persistent == Some(true) =>
-                {
-                    let (config, _) = self.config.apply(submission, limits, *local_owner).ok()?;
-                    if !config.persistent {
-                        return Some(RoomWrite::Delete);
+            CommandKind::Owner { real, request } if self.is_owner(bare_jid(real)) => {
+                match request {
+                    OwnerRequest::Submit(submission)
+                        if self.config.persistent || submission.persistent == Some(true) =>
+                    {
+                        let (config, _) = self
+                            .config
+                            .apply(submission, limits, self.may_persist())
+                            .ok()?;
+                        if !config.persistent {
+                            return Some(RoomWrite::Delete);
+                        }
+                        if config == self.config {
+                            return None;
+                        }
+                        let lists = (!self.config.persistent)
+                            .then(|| StoredLists::Replace(self.affiliations.rows().collect()));
+                        self.record(&config, self.subject.as_deref(), lists)
                     }
-                    if config == self.config {
-                        return None;
+                    OwnerRequest::Destroy { .. } if self.config.persistent => {
+                        Some(RoomWrite::Delete)
                     }
-                    let lists =
-                        (!self.config.persistent).then(|| self.affiliations.rows().collect());
-                    self.record(&config, self.subject.as_deref(), lists)
+                    _ => None,
                 }
-                OwnerRequest::Destroy { .. } if self.config.persistent => Some(RoomWrite::Delete),
-                _ => None,
-            },
+            }
             CommandKind::Subject { real, subject, .. } if self.config.persistent => {
                 let changer = self.subject_changer(real).ok()?;
                 let subject = Subject {
@@ -1169,21 +1210,47 @@ impl Room {
                 if self.affiliation_refusal(real, items, limits).is_some() {
                     return None;
                 }
-                self.affiliation_rows(items)
+                let (put, delete) = self.affiliation_rows(items);
+                match self.affiliations.next_owners(items) {
+                    Some(owners) => Some(RoomWrite::Put {
+                        record: Zeroizing::new(record::encode(
+                            owners.into_iter(),
+                            self.holder.key(),
+                            &self.config,
+                            self.subject.as_deref(),
+                        )),
+                        lists: Some(StoredLists::Change { put, delete }),
+                    }),
+                    None if put.is_empty() && delete.is_empty() => None,
+                    None => Some(RoomWrite::Affiliations { put, delete }),
+                }
             }
             _ => None,
         }
+    }
+
+    /// The write that stores the record of a persistent room as it is, or None for any other room.
+    pub(super) fn record_write(&self) -> Option<RoomWrite> {
+        if !self.config.persistent {
+            return None;
+        }
+        self.record(&self.config, self.subject.as_deref(), None)
     }
 
     fn record(
         &self,
         config: &RoomConfig,
         subject: Option<&Subject>,
-        lists: Option<Vec<StoredAffiliation>>,
+        lists: Option<StoredLists>,
     ) -> Option<RoomWrite> {
-        let owner = self.owner_jid()?;
+        self.owner_jid()?;
         Some(RoomWrite::Put {
-            record: Zeroizing::new(record::encode(owner, config, subject)),
+            record: Zeroizing::new(record::encode(
+                self.affiliations.owners(),
+                self.holder.key(),
+                config,
+                subject,
+            )),
             lists,
         })
     }
@@ -1294,7 +1361,8 @@ impl Room {
         let targets = Arc::clone(&self.targets);
         if created {
             self.phase = Phase::Locked;
-            self.affiliations = Affiliations::with_owner(bare_jid(&real).into());
+            self.affiliations = Affiliations::with_owner(bare_jid(&real).into(), !remote);
+            self.holder = Holder::of(&real, remote);
         }
         let joiner = self.add_visit(real, nick, presence, visit_hold);
         let change = if created {
@@ -1538,6 +1606,7 @@ impl Room {
         self.unlist();
         self.phase = Phase::Absent;
         self.affiliations.clear();
+        self.holder = Holder::default();
         self.config = RoomConfig::default();
         self.subject = None;
         self.history = History::default();
@@ -1636,7 +1705,6 @@ impl Room {
         ctx: Ctx<'_>,
         real: &str,
         request: OwnerRequest,
-        local_owner: bool,
     ) -> Outcome<A> {
         if !self.is_owner(bare_jid(real)) {
             return ctx.answer(if self.phase == Phase::Open {
@@ -1653,7 +1721,7 @@ impl Room {
                     limits,
                 })
             }
-            OwnerRequest::Submit(submission) => self.configure(ctx, &submission, local_owner),
+            OwnerRequest::Submit(submission) => self.configure(ctx, &submission),
             OwnerRequest::Cancel if self.phase == Phase::Locked => {
                 self.destroy(ctx, Change::Cancelled, None, None)
             }
@@ -1672,9 +1740,9 @@ impl Room {
         &mut self,
         ctx: Ctx<'_>,
         submission: &Submission,
-        local_owner: bool,
     ) -> Outcome<A> {
-        let Ok((config, changes)) = self.config.apply(submission, ctx.limits, local_owner) else {
+        let may_persist = self.may_persist();
+        let Ok((config, changes)) = self.config.apply(submission, ctx.limits, may_persist) else {
             return ctx.answer(Reply::NotAcceptable);
         };
         let unlocked = self.phase == Phase::Locked;
@@ -1769,10 +1837,17 @@ impl Room {
         ctx.changed(change, event, Reply::Done)
     }
 
-    /// Whether the room exists and one of `owners`, bare JIDs, owns it.
-    pub(super) fn is_owned_by_any(&self, owners: &[Box<str>]) -> bool {
-        self.owner_jid()
-            .is_some_and(|owner| owners.iter().any(|listed| **listed == *owner))
+    /// Whether the room exists and every owner is one of `accounts`, bare JIDs of deleted local accounts.
+    pub(super) fn is_owned_only_by_any(&self, accounts: &[Box<str>]) -> bool {
+        self.affiliations
+            .is_owned_only_by(|jid| accounts.iter().any(|account| **account == *jid))
+    }
+
+    /// Whether the record of the room names one of `accounts`, bare JIDs of deleted local accounts, as an owner or as
+    /// its holder.
+    pub(super) fn names_any(&self, accounts: &[Box<str>]) -> bool {
+        let deleted = |jid: &str| accounts.iter().any(|account| **account == *jid);
+        self.affiliations.is_owned_by(deleted) || self.holder.is_deleted(deleted)
     }
 
     /// Whether `jid` holds an admin, member or ban entry of its own.

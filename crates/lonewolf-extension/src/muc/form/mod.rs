@@ -20,6 +20,7 @@ pub(super) const LANG: &str = "muc#roomconfig_lang";
 pub(super) const PUBLICROOM: &str = "muc#roomconfig_publicroom";
 pub(super) const PERSISTENTROOM: &str = "muc#roomconfig_persistentroom";
 pub(super) const MODERATEDROOM: &str = "muc#roomconfig_moderatedroom";
+pub(super) const MEMBERSONLY: &str = "muc#roomconfig_membersonly";
 pub(super) const CHANGESUBJECT: &str = "muc#roomconfig_changesubject";
 pub(super) const ALLOWPM: &str = "muc#roomconfig_allowpm";
 pub(super) const MAXUSERS: &str = "muc#roomconfig_maxusers";
@@ -154,6 +155,14 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         &[],
         arena,
     )?;
+    let membersonly = field_in(
+        MEMBERSONLY,
+        Some(FieldType::Boolean),
+        "Make Room Members-Only?",
+        boolean_value(config.membersonly),
+        &[],
+        arena,
+    )?;
     let protected = field_in(
         PASSWORDPROTECTEDROOM,
         Some(FieldType::Boolean),
@@ -205,6 +214,7 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         .child(public)?
         .child(persistent)?
         .child(moderated)?
+        .child(membersonly)?
         .child(protected)?
         .child(secret)?
         .child(whois)?

@@ -31,6 +31,7 @@ fn configured() -> RoomConfig {
         secret: RoomSecret::new("cauldronburn").unwrap(),
         whois: Whois::Anyone,
         moderated: true,
+        membersonly: true,
     }
 }
 
@@ -112,6 +113,20 @@ fn a_record_without_the_moderation_tag_decodes_as_unmoderated() {
 }
 
 #[test]
+fn a_record_without_the_members_only_tag_decodes_as_open() {
+    let owner = field(1, b"crone@shakespeare.lit");
+    let decoded = RoomRecord::decode(&owner).unwrap();
+    assert!(!decoded.config.membersonly);
+    for membersonly in [false, true] {
+        let bytes = [owner.clone(), field(17, &[u8::from(membersonly)])].concat();
+        assert_eq!(
+            RoomRecord::decode(&bytes).map(|record| record.config.membersonly),
+            Ok(membersonly)
+        );
+    }
+}
+
+#[test]
 fn record_decoder_skips_unknown_tags() {
     let original = record(configured(), Some(subject()));
     let bytes = encoded(&original);
@@ -119,8 +134,8 @@ fn record_decoder_skips_unknown_tags() {
     extended.extend_from_slice(&bytes[..3 + original.owner.len()]);
     extended.extend(field(99, &[]));
     extended.extend_from_slice(&bytes[3 + original.owner.len()..]);
-    extended.extend(field(17, &[0xff; 300]));
-    for unknown in [0, 17, 31, 200] {
+    extended.extend(field(18, &[0xff; 300]));
+    for unknown in [0, 18, 31, 200] {
         extended.extend(field(unknown, b"again"));
     }
     extended.extend(field(0, b"once more"));
@@ -131,7 +146,7 @@ fn record_decoder_skips_unknown_tags() {
 fn record_decoder_refuses_what_it_did_not_write() {
     let bytes = encoded(&record(configured(), Some(subject())));
     let with = |extra: &[u8]| [&bytes[..], extra].concat();
-    let cases: [(&str, Vec<u8>); 11] = [
+    let cases: [(&str, Vec<u8>); 13] = [
         ("truncated", bytes[..bytes.len() - 1].to_vec()),
         ("cut header", with(&[1, 0])),
         ("repeated owner", with(&field(1, b"other@shakespeare.lit"))),
@@ -168,6 +183,11 @@ fn record_decoder_refuses_what_it_did_not_write() {
         (
             "moderation of two",
             [field(1, b"crone@shakespeare.lit"), field(16, &[2])].concat(),
+        ),
+        ("repeated members-only", with(&field(17, &[0]))),
+        (
+            "members-only of two",
+            [field(1, b"crone@shakespeare.lit"), field(17, &[2])].concat(),
         ),
     ];
     for (case, bytes) in cases {

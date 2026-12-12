@@ -3,19 +3,20 @@
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
 use super::config::{
-    MODERATEDROOM, PROTECTED, SECRET, WHOIS, field, notice_from, result_from, status_notice_from,
-    submit_to,
+    MEMBERSONLY, MODERATEDROOM, PROTECTED, SECRET, WHOIS, field, notice_from, result_from,
+    status_notice_from, submit_to,
 };
 use super::moderation::{
     ADMIN, REASON, changed, expect_item_refusal, iq_refusal, item_refusal, leave_all, list_roles,
     listed, role, role_because, room_with_bob_and_carol, say, set_roles,
 };
 use super::paging::{count_only, page_set};
-use super::persistence::persistent_room;
+use super::persistence::{features, persistent_room};
 use super::{
-    ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC, ROOM, RSM, SECONDWITCH, THIRDWITCH, alice, create,
-    depart, enter_as_participant, expect_refusal, groupchat, item, join, open, presence,
-    presence_refusal, refused_join, room_with_bob, stanza_error, subject, unavailable, user,
+    ALICE, ALICE_PHONE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC, ROOM, RSM, SECONDWITCH, THIRDWITCH,
+    alice, create, depart, enter_as_participant, expect_refusal, groupchat, item, join, open,
+    presence, presence_refusal, refused_join, room_with_bob, stanza_error, subject, unavailable,
+    user,
 };
 
 const FOURTHWITCH: &str = "room@conference.localhost/fourthwitch";
@@ -56,6 +57,27 @@ pub(super) fn admin_result(id: &str, to: &str, content: &str) -> String {
 
 pub(super) fn forbidden_join(id: &str, occupant: &str, to: &str) -> String {
     presence_refusal(id, occupant, to, &stanza_error("auth", "forbidden"))
+}
+
+pub(super) fn registration_required(id: &str, occupant: &str, to: &str) -> String {
+    presence_refusal(
+        id,
+        occupant,
+        to,
+        &stanza_error("auth", "registration-required"),
+    )
+}
+
+/// Creates a members-only room as alice, who stays in it, and gives `items` their affiliations.
+fn members_only_room(alice: &mut Client, fields: &[String], items: &str) -> TestResult {
+    create(alice, ALICE, FIRSTWITCH)?;
+    let mut fields = fields.to_vec();
+    fields.push(field(MEMBERSONLY, &["1"]));
+    submit_to(alice, ROOM, "create2", &fields)?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "create2"))?;
+    alice.expect_xml(&notice_from(ROOM, ALICE))?;
+    affiliate(alice, "entries", items)?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "entries"))
 }
 
 fn by_firstwitch(affiliation: &str, role: &str, jid: Option<&str>, reason: Option<&str>) -> String {
@@ -1203,5 +1225,341 @@ fn deleting_an_account_reaches_a_room_without_occupants() -> TestResult {
     alice.expect_xml(&admin_result("after", ALICE, ""))?;
 
     depart(&mut alice, FIRSTWITCH, &mut [])?;
+    alice.close()
+}
+
+#[test]
+fn members_only_room_admits_only_affiliated_users() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    let mut erin = user(&suite, "erin", "loom")?;
+    members_only_room(
+        &mut alice,
+        &[field(PROTECTED, &["1"]), field(SECRET, &["cauldronburn"])],
+        &[
+            grant("member", "bob@localhost"),
+            grant("admin", "carol@localhost"),
+            ban("dave@localhost", REASON),
+        ]
+        .concat(),
+    )?;
+    let erin_real = "erin@localhost/loom";
+
+    refused_join(&mut erin, "stranger1", FOURTHWITCH)?;
+    expect_refusal(
+        &mut erin,
+        &registration_required("stranger1", FOURTHWITCH, erin_real),
+    )?;
+    for (id, occupant) in [("stranger2", FOURTHWITCH), ("stranger3", FIRSTWITCH)] {
+        join_protected(&mut erin, occupant, id)?;
+        expect_refusal(&mut erin, &registration_required(id, occupant, erin_real))?;
+    }
+    join_protected(&mut dave, FOURTHWITCH, "banned1")?;
+    expect_refusal(&mut dave, &forbidden_join("banned1", FOURTHWITCH, DAVE))?;
+    let features = features(&mut erin)?;
+    assert!(
+        features.iter().any(|var| var == "muc_membersonly"),
+        "{features:?}"
+    );
+    assert!(
+        !features.iter().any(|var| var == "muc_open"),
+        "{features:?}"
+    );
+
+    enter_protected(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("member", "participant", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("member", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    enter_protected(&mut carol, SECONDWITCH)?;
+    for (occupant, item) in [
+        (FIRSTWITCH, item("owner", "moderator", Some(ALICE))),
+        (THIRDWITCH, item("member", "participant", Some(BOB))),
+    ] {
+        carol.expect_xml(&presence(occupant, CAROL, &item, &[]))?;
+    }
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("admin", "moderator", Some(CAROL)),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("admin", "moderator", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        SECONDWITCH,
+        BOB,
+        &item("admin", "moderator", None),
+        &[],
+    ))?;
+
+    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
+    enter_protected(&mut phone, FOURTHWITCH)?;
+    for (occupant, item) in [
+        (FIRSTWITCH, item("owner", "moderator", Some(ALICE))),
+        (THIRDWITCH, item("member", "participant", Some(BOB))),
+        (SECONDWITCH, item("admin", "moderator", Some(CAROL))),
+    ] {
+        phone.expect_xml(&presence(occupant, ALICE_PHONE, &item, &[]))?;
+    }
+    phone.expect_xml(&presence(
+        FOURTHWITCH,
+        ALICE_PHONE,
+        &item("owner", "moderator", Some(ALICE_PHONE)),
+        &[110],
+    ))?;
+    phone.expect_xml(&subject(ROOM, ALICE_PHONE))?;
+    let joined = |to, jid| presence(FOURTHWITCH, to, &item("owner", "moderator", jid), &[]);
+    alice.expect_xml(&joined(ALICE, Some(ALICE_PHONE)))?;
+    bob.expect_xml(&joined(BOB, None))?;
+    carol.expect_xml(&joined(CAROL, Some(ALICE_PHONE)))?;
+
+    depart(
+        &mut phone,
+        FOURTHWITCH,
+        &mut [&mut alice, &mut bob, &mut carol],
+    )?;
+    phone.close()?;
+    dave.close()?;
+    erin.close()?;
+    leave_all(alice, bob, carol)
+}
+
+#[test]
+fn revoked_member_is_removed_and_refused() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut phone = user(&suite, "bob", "phone")?;
+    let mut laptop = suite.connect("bob", PASSWORD, "laptop")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    members_only_room(
+        &mut alice,
+        &[],
+        &[
+            grant("member", "bob@localhost"),
+            grant("admin", "carol@localhost"),
+        ]
+        .concat(),
+    )?;
+    join(&mut carol, SECONDWITCH)?;
+    carol.expect_xml(&presence(
+        FIRSTWITCH,
+        CAROL,
+        &item("owner", "moderator", Some(ALICE)),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("admin", "moderator", Some(CAROL)),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("admin", "moderator", Some(CAROL)),
+        &[],
+    ))?;
+    join(&mut phone, THIRDWITCH)?;
+    for (occupant, item) in [
+        (FIRSTWITCH, item("owner", "moderator", None)),
+        (SECONDWITCH, item("admin", "moderator", None)),
+    ] {
+        phone.expect_xml(&presence(occupant, BOB, &item, &[]))?;
+    }
+    phone.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("member", "participant", None),
+        &[110],
+    ))?;
+    phone.expect_xml(&subject(ROOM, BOB))?;
+    for (client, to) in [(&mut alice, ALICE), (&mut carol, CAROL)] {
+        client.expect_xml(&presence(
+            THIRDWITCH,
+            to,
+            &item("member", "participant", Some(BOB)),
+            &[],
+        ))?;
+    }
+    join(&mut laptop, FOURTHWITCH)?;
+    for (occupant, item) in [
+        (FIRSTWITCH, item("owner", "moderator", None)),
+        (SECONDWITCH, item("admin", "moderator", None)),
+        (THIRDWITCH, item("member", "participant", None)),
+    ] {
+        laptop.expect_xml(&presence(occupant, BOB_LAPTOP, &item, &[]))?;
+    }
+    laptop.expect_xml(&presence(
+        FOURTHWITCH,
+        BOB_LAPTOP,
+        &item("member", "participant", None),
+        &[110],
+    ))?;
+    laptop.expect_xml(&subject(ROOM, BOB_LAPTOP))?;
+    for (client, to, jid) in [
+        (&mut alice, ALICE, Some(BOB_LAPTOP)),
+        (&mut carol, CAROL, Some(BOB_LAPTOP)),
+        (&mut phone, BOB, None),
+    ] {
+        client.expect_xml(&presence(
+            FOURTHWITCH,
+            to,
+            &item("member", "participant", jid),
+            &[],
+        ))?;
+    }
+
+    affiliate(
+        &mut carol,
+        "revoke1",
+        &format!("<item affiliation='none' jid='bob@localhost'><reason>{REASON}</reason></item>"),
+    )?;
+    let revoked = |jid| changed("none", "none", jid, Some("secondwitch"), Some(REASON));
+    phone.expect_xml(&unavailable(THIRDWITCH, BOB, &revoked(None), &[110, 321]))?;
+    laptop.expect_xml(&unavailable(
+        FOURTHWITCH,
+        BOB_LAPTOP,
+        &revoked(None),
+        &[110, 321],
+    ))?;
+    carol.expect_xml(&result_from(ROOM, CAROL, "revoke1"))?;
+    for (client, to) in [(&mut carol, CAROL), (&mut alice, ALICE)] {
+        client.expect_xml(&unavailable(THIRDWITCH, to, &revoked(Some(BOB)), &[321]))?;
+        client.expect_xml(&unavailable(
+            FOURTHWITCH,
+            to,
+            &revoked(Some(BOB_LAPTOP)),
+            &[321],
+        ))?;
+    }
+
+    refused_join(&mut phone, "again1", THIRDWITCH)?;
+    expect_refusal(
+        &mut phone,
+        &registration_required("again1", THIRDWITCH, BOB),
+    )?;
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    laptop.close()?;
+    phone.close()?;
+    carol.close()?;
+    alice.close()
+}
+
+#[test]
+fn admin_demoted_to_none_in_a_members_only_room_is_removed() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    members_only_room(
+        &mut alice,
+        &[],
+        &[
+            grant("admin", "bob@localhost"),
+            grant("admin", "carol@localhost"),
+        ]
+        .concat(),
+    )?;
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", Some(ALICE)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("admin", "moderator", Some(BOB)),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("admin", "moderator", Some(BOB)),
+        &[],
+    ))?;
+    join(&mut carol, SECONDWITCH)?;
+    for (occupant, item) in [
+        (FIRSTWITCH, item("owner", "moderator", Some(ALICE))),
+        (THIRDWITCH, item("admin", "moderator", Some(BOB))),
+    ] {
+        carol.expect_xml(&presence(occupant, CAROL, &item, &[]))?;
+    }
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("admin", "moderator", Some(CAROL)),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB)] {
+        client.expect_xml(&presence(
+            SECONDWITCH,
+            to,
+            &item("admin", "moderator", Some(CAROL)),
+            &[],
+        ))?;
+    }
+
+    affiliate(
+        &mut alice,
+        "demote1",
+        &[
+            grant("none", "bob@localhost"),
+            grant("member", "carol@localhost"),
+        ]
+        .concat(),
+    )?;
+    let removed = |jid| by_firstwitch("none", "none", jid, None);
+    let member = |jid| by_firstwitch("member", "participant", jid, None);
+    bob.expect_xml(&unavailable(
+        THIRDWITCH,
+        BOB,
+        &removed(Some(BOB)),
+        &[110, 321],
+    ))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "demote1"))?;
+    alice.expect_xml(&unavailable(THIRDWITCH, ALICE, &removed(Some(BOB)), &[321]))?;
+    alice.expect_xml(&presence(SECONDWITCH, ALICE, &member(Some(CAROL)), &[]))?;
+    carol.expect_xml(&unavailable(THIRDWITCH, CAROL, &removed(None), &[321]))?;
+    carol.expect_xml(&presence(SECONDWITCH, CAROL, &member(None), &[110]))?;
+
+    refused_join(&mut bob, "again1", THIRDWITCH)?;
+    expect_refusal(&mut bob, &registration_required("again1", THIRDWITCH, BOB))?;
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    carol.close()?;
     alice.close()
 }

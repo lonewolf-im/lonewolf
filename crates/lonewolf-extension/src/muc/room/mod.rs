@@ -424,11 +424,15 @@ pub(super) enum RefusedItem {
     Affiliation(AffiliationItem),
 }
 
-/// Why a `muc#admin` request removed occupants.
+/// Why the room removed an occupant.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Removal {
     Kicked,
     Banned,
+    /// The occupant lost its affiliation in a members-only room.
+    Unaffiliated,
+    /// The room became members-only and the occupant has no affiliation.
+    MembersOnly,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -605,6 +609,8 @@ pub(super) enum Reply {
     NotAcceptable,
     /// The join to a protected room gave no password or a wrong one.
     NotAuthorized,
+    /// The join to a members-only room came from a user without an affiliation.
+    RegistrationRequired,
     /// A private message from a sender that holds no visit.
     NotOccupant,
     Forbidden,
@@ -668,6 +674,14 @@ pub(super) struct Regrade {
     pub(super) reason: Option<Arc<str>>,
 }
 
+/// One occupant that the room removed, with the reason the request gave.
+#[derive(Clone, Debug)]
+pub(super) struct Removed {
+    pub(super) occupant: Occupant,
+    pub(super) reason: Option<Arc<str>>,
+    pub(super) removal: Removal,
+}
+
 /// What the room tells its occupants. Membership lists are the ones the event applies to.
 pub(super) enum Event<A: ChunkAllocator> {
     /// To the joiner: the presence of every row in `members`, the joiner's own, each of `history` oldest first and the
@@ -724,18 +738,24 @@ pub(super) enum Event<A: ChunkAllocator> {
     },
     /// To each of `kicked` before the reply: its own unavailable presence, from its row as it was before the removal.
     /// After the reply, to each of `targets`, which no longer holds the kicked: every unavailable presence of
-    /// `kicked`, then the current presence of each of `regraded`. `removal` is why every one of `kicked` left. `actor`
-    /// is the requester's nick when it is in the room. `whois` decides whether a kicked occupant sees its own real JID.
+    /// `kicked`, then the current presence of each of `regraded`. `actor` is the requester's nick when it is in the
+    /// room. `whois` decides whether a kicked occupant sees its own real JID.
     Moderated {
-        kicked: Vec<Regrade>,
+        kicked: Vec<Removed>,
         regraded: Vec<Regrade>,
-        removal: Removal,
         actor: Option<Arc<str>>,
         targets: Targets,
         whois: Whois,
     },
-    /// After the reply, to every visit in `targets`: the status-only notice of `changes`.
-    Configured { changes: Changes, targets: Targets },
+    /// To each of `removed` before the reply: its own unavailable presence. After the reply, to every visit in
+    /// `targets`, which no longer holds the removed: every unavailable presence of `removed`, then the status-only
+    /// notice of `changes`. `targets` and `whois` show real JIDs as the room did before the change.
+    Configured {
+        changes: Changes,
+        removed: Vec<Removed>,
+        targets: Targets,
+        whois: Whois,
+    },
     /// To every visit in `targets`, from its own row in `members`, with the alternate venue and reason when given.
     Destroyed {
         members: Arc<Vec<Member>>,
@@ -1187,8 +1207,8 @@ impl Room {
         self.affiliations.own(bare) == Some(Affiliation::Owner)
     }
 
-    /// Refuses a banned user before the password, and checks the password of a new visit before any check whose
-    /// answer shows who is in the room.
+    /// Refuses a banned user, then a user without an affiliation in a members-only room, before the password, and
+    /// checks the password of a new visit before any check whose answer shows who is in the room.
     #[expect(
         clippy::too_many_arguments,
         reason = "Each part of a join command feeds a different entry check."
@@ -1219,6 +1239,9 @@ impl Room {
         }
         if affiliation == Some(Affiliation::Outcast) {
             return ctx.answer(Reply::Forbidden);
+        }
+        if self.config.membersonly && affiliation.is_none() {
+            return ctx.answer(Reply::RegistrationRequired);
         }
         if self.config.password_protected
             && !password.is_some_and(|offered| self.config.secret.matches(offered))
@@ -1641,9 +1664,10 @@ impl Room {
         }
     }
 
-    /// Applies a submission as a whole and opens a locked room. Removes nobody, because a lower capacity applies only
-    /// to later joins. A new password applies only to later joins, and new JID visibility only to later events.
-    /// A room without visits that stops being persistent ends.
+    /// Applies a submission as a whole and opens a locked room. A room that becomes members-only removes its occupants
+    /// without an affiliation, and nobody else leaves, because a lower capacity applies only to later joins. A new
+    /// password applies only to later joins, and new JID visibility only to later events. A room left without visits
+    /// that is not persistent ends.
     fn configure<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
@@ -1656,6 +1680,7 @@ impl Room {
         let unlocked = self.phase == Phase::Locked;
         let listed = self.is_listed();
         let renamed = config.name != self.config.name;
+        let whois = self.config.whois;
         self.phase = Phase::Open;
         self.history
             .trim(config.max_history(ctx.limits.max_history_messages));
@@ -1671,6 +1696,12 @@ impl Room {
         } else if listed {
             self.listing.remove(&self.id);
         }
+        let (removed, lapsed) = if changes.closed {
+            self.remove_unaffiliated()
+        } else {
+            (Vec::new(), None)
+        };
+        let targets = Arc::clone(&self.targets);
         if let Some(whois) = changes.whois {
             let targets = Arc::make_mut(&mut self.targets);
             for (target, member) in targets.iter_mut().zip(self.members.iter()) {
@@ -1685,9 +1716,11 @@ impl Room {
         } else {
             Change::None
         };
-        let event = changes.any().then(|| Event::Configured {
+        let event = changes.any().then_some(Event::Configured {
             changes,
-            targets: Arc::clone(&self.targets),
+            removed,
+            targets,
+            whois,
         });
         if self.visits.is_empty() && !self.config.persistent {
             self.reset();
@@ -1696,6 +1729,33 @@ impl Room {
             change,
             ..Ctx::outcome(Some(Reply::Done), event)
         }
+        .lapsing(lapsed)
+    }
+
+    /// Removes every visit without an affiliation in one pass and ends the forwarded requests of those visits.
+    fn remove_unaffiliated(&mut self) -> (Vec<Removed>, Option<Lapsed>) {
+        let unaffiliated: Vec<Arc<str>> = self
+            .members
+            .iter()
+            .filter(|member| member.affiliation.is_none())
+            .map(|member| Arc::clone(&member.real))
+            .collect();
+        let mut withdrawn = Vec::new();
+        let removed = self
+            .remove_visits(unaffiliated.iter().map(|real| &**real))
+            .into_iter()
+            .map(|occupant| {
+                if let Some(lapsed) = self.end_requests(occupant.visit) {
+                    withdrawn.extend(lapsed.entries);
+                }
+                Removed {
+                    occupant,
+                    reason: None,
+                    removal: Removal::MembersOnly,
+                }
+            })
+            .collect();
+        (removed, Lapsed::new(Lapse::Withdrawn, withdrawn))
     }
 
     fn destroy<A: ChunkAllocator>(

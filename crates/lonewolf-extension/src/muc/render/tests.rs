@@ -1775,6 +1775,7 @@ struct Shown<'a> {
     public: &'a str,
     persistent: &'a str,
     moderated: &'a str,
+    membersonly: &'a str,
     changesubject: &'a str,
     allowpm: &'a str,
     maxusers: &'a str,
@@ -1791,6 +1792,7 @@ const DEFAULT_FORM: Shown<'static> = Shown {
     public: "0",
     persistent: "0",
     moderated: "0",
+    membersonly: "0",
     changesubject: "0",
     allowpm: "anyone",
     maxusers: "none",
@@ -1827,7 +1829,7 @@ fn configuration_form(shown: &Shown<'_>) -> String {
     let maxusers_options = options(&[("10", "10"), ("None", "none")]);
     let whois_options = options(&[("Moderators Only", "moderators"), ("Anyone", "anyone")]);
     format!(
-        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}{}{}{}{}{}{}</x></query></iq>",
+        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}{}{}{}{}{}{}{}</x></query></iq>",
         field(
             "Natural-Language Room Name",
             "text-single",
@@ -1892,6 +1894,13 @@ fn configuration_form(shown: &Shown<'_>) -> String {
             ""
         ),
         field(
+            "Make Room Members-Only?",
+            "boolean",
+            "muc#roomconfig_membersonly",
+            shown.membersonly,
+            ""
+        ),
+        field(
             "Password Required for Entry?",
             "boolean",
             "muc#roomconfig_passwordprotectedroom",
@@ -1944,6 +1953,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             maxhistoryfetch: Some(5),
             whois: Some(Whois::Anyone),
             moderated: Some(true),
+            membersonly: Some(true),
             ..Submission::default()
         }),
     );
@@ -1957,6 +1967,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             public: "1",
             persistent: "1",
             moderated: "1",
+            membersonly: "1",
             changesubject: "1",
             allowpm: "moderators",
             maxusers: "10",
@@ -3071,4 +3082,139 @@ fn affiliation_list_shows_bare_addresses_and_kept_reasons_only() {
         );
         assert_eq!(to(&out, ALICE), [result(&content)], "{affiliation:?}");
     }
+}
+
+fn members_only(membersonly: bool) -> OwnerRequest {
+    OwnerRequest::Submit(Submission {
+        membersonly: Some(membersonly),
+        ..Submission::default()
+    })
+}
+
+fn iq_result(to: &str) -> String {
+    format!("<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" id=\"id1\" type=\"result\"/>")
+}
+
+fn notice_104(to: &str) -> String {
+    format!(
+        "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" type=\"groupchat\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><status code=\"104\"/></x></message>"
+    )
+}
+
+fn sent(out: &[Out]) -> Vec<(&str, &str)> {
+    out.iter()
+        .map(|out| (out.to.as_str(), out.xml.as_str()))
+        .collect()
+}
+
+#[test]
+fn members_only_join_refusal_is_registration_required_of_type_auth() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.owner(ALICE, members_only(true));
+    let out = rig.join(BOB, "bob");
+    assert_eq!(
+        to(&out, BOB),
+        [format!(
+            "<presence xmlns=\"jabber:client\" from=\"{}\" to=\"{BOB}\" id=\"id1\" type=\"error\"><x xmlns=\"http://jabber.org/protocol/muc\"/><error type=\"auth\"><registration-required xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The requested service admits only registered users.</text></error></presence>",
+            occupant("bob")
+        )]
+    );
+    assert_eq!(out.len(), 1);
+}
+
+#[test]
+fn revoked_membership_tells_the_removed_with_321_then_the_requester_then_everyone_else() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.owner(ALICE, members_only(true));
+    rig.run(
+        Some(request(ALICE, None, RequestKind::Iq)),
+        affiliations(
+            ALICE,
+            &[
+                ("bob@localhost", Some(Affiliation::Member), None),
+                ("carol@localhost", Some(Affiliation::Member), None),
+            ],
+        ),
+    );
+    rig.join(BOB, "bob");
+    rig.join(CAROL, "carol");
+
+    let out = rig.run(
+        Some(request(ALICE, None, RequestKind::Iq)),
+        affiliations(ALICE, &[("bob@localhost", None, Some("Not so worthy"))]),
+    );
+    let removed = |to, jid| {
+        presence(
+            &occupant("bob"),
+            to,
+            " type=\"unavailable\"",
+            &moderated_item("none", "none", jid, "Not so worthy"),
+            if to == BOB {
+                "<status code=\"110\"/><status code=\"321\"/>"
+            } else {
+                "<status code=\"321\"/>"
+            },
+        )
+    };
+    assert_eq!(
+        sent(&out),
+        [
+            (BOB, removed(BOB, None).as_str()),
+            (ALICE, iq_result(ALICE).as_str()),
+            (ALICE, removed(ALICE, Some(BOB)).as_str()),
+            (CAROL, removed(CAROL, None).as_str()),
+        ]
+    );
+}
+
+#[test]
+fn switch_to_members_only_tells_every_removed_occupant_before_the_result() {
+    let mut rig = Rig::new();
+    rig.limits.max_occupants_per_room = 64.try_into().unwrap();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let guests: Vec<(String, String)> = (0..40)
+        .map(|index| (format!("guest{index}@localhost/desk"), format!("g{index}")))
+        .collect();
+    for (real, nick) in &guests {
+        rig.join(real, nick);
+    }
+
+    let out = rig.owner(ALICE, members_only(true));
+    let removed = |nick: &str, to: &str, jid: Option<&str>, codes: &str| {
+        presence(
+            &occupant(nick),
+            to,
+            " type=\"unavailable\"",
+            &item("none", "none", jid),
+            codes,
+        )
+    };
+    let own = "<status code=\"110\"/><status code=\"322\"/>";
+    let mut expected: Vec<(String, String)> = guests
+        .iter()
+        .map(|(real, nick)| (real.clone(), removed(nick, real, None, own)))
+        .collect();
+    expected.push((ALICE.to_owned(), iq_result(ALICE)));
+    for (real, nick) in &guests {
+        let departure = removed(nick, ALICE, Some(real), "<status code=\"322\"/>");
+        expected.push((ALICE.to_owned(), departure));
+    }
+    expected.push((ALICE.to_owned(), notice_104(ALICE)));
+    let expected: Vec<(&str, &str)> = expected
+        .iter()
+        .map(|(to, xml)| (to.as_str(), xml.as_str()))
+        .collect();
+    assert_eq!(sent(&out), expected);
+
+    let out = rig.owner(ALICE, members_only(false));
+    assert_eq!(
+        sent(&out),
+        [
+            (ALICE, iq_result(ALICE).as_str()),
+            (ALICE, notice_104(ALICE).as_str())
+        ]
+    );
 }

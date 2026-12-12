@@ -1384,7 +1384,10 @@ fn whois_change_rewrites_the_targets_of_later_events_only() {
 
     let changed = rig.apply(submit(ALICE, whois(Whois::Anyone)));
     assert_eq!(changed.change, Change::Configured);
-    let Some(Event::Configured { changes, targets }) = &changed.output.event else {
+    let Some(Event::Configured {
+        changes, targets, ..
+    }) = &changed.output.event
+    else {
         panic!("expected a configuration notice");
     };
     assert_eq!(
@@ -1392,9 +1395,15 @@ fn whois_change_rewrites_the_targets_of_later_events_only() {
         Changes {
             other: false,
             whois: Some(Whois::Anyone),
+            closed: false,
         }
     );
-    assert_eq!(sees(targets), [true, true]);
+    assert_eq!(
+        sees(targets),
+        [true, false],
+        "the change's own event shows real JIDs as before it"
+    );
+    assert_eq!(sees(&rig.room.targets), [true, true]);
     assert_eq!(sees(kept), [true, false], "an earlier event keeps its view");
     rig.apply(join(CAROL, "carol"));
     assert_eq!(sees(&rig.room.targets), [true, true, true]);
@@ -4245,14 +4254,18 @@ fn switching_moderation_changes_no_role() {
     let before = rig.snapshot();
     let changed = rig.apply(submit(ALICE, moderation(true)));
     assert_eq!(changed.change, Change::Configured);
-    let Some(Event::Configured { changes, targets }) = &changed.output.event else {
+    let Some(Event::Configured {
+        changes, targets, ..
+    }) = &changed.output.event
+    else {
         panic!("expected a configuration notice");
     };
     assert_eq!(
         *changes,
         Changes {
             other: true,
-            whois: None
+            whois: None,
+            closed: false,
         }
     );
     assert_eq!(reals(targets), [ALICE, BOB]);
@@ -4558,14 +4571,14 @@ fn destroy_drops_forwarded_requests_without_answers() {
 }
 
 mod affiliations;
+mod members_only;
 mod persistence;
 
 type Rows<'a> = Vec<(&'a str, Role)>;
 
-fn rows(changes: &[super::Regrade]) -> Rows<'_> {
-    changes
-        .iter()
-        .map(|change| (&*change.occupant.member.nick, change.occupant.member.role))
+fn rows<'a>(occupants: impl Iterator<Item = &'a Occupant>) -> Rows<'a> {
+    occupants
+        .map(|occupant| (&*occupant.member.nick, occupant.member.role))
         .collect()
 }
 
@@ -4579,7 +4592,11 @@ fn moderated(outcome: &Outcome<A>) -> (Rows<'_>, Rows<'_>, Option<&str>) {
     else {
         panic!("expected a role change");
     };
-    (rows(kicked), rows(regraded), actor.as_deref())
+    (
+        rows(kicked.iter().map(|kicked| &kicked.occupant)),
+        rows(regraded.iter().map(|regraded| &regraded.occupant)),
+        actor.as_deref(),
+    )
 }
 
 fn room_with_bob_and_carol() -> Rig {

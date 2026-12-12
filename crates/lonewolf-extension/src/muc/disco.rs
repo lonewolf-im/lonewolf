@@ -252,7 +252,6 @@ fn set_reserve((first, last): (&str, &str), count: usize) -> usize {
     .written_len()
 }
 
-/// Rooms are always open, so that feature never changes.
 pub(super) fn room_info<A: ChunkAllocator>(
     info: &RoomInfo,
     arena: &mut Arena<A>,
@@ -288,6 +287,11 @@ pub(super) fn room_info<A: ChunkAllocator>(
     } else {
         "muc_unmoderated"
     };
+    let admission = if info.membersonly {
+        "muc_membersonly"
+    } else {
+        "muc_open"
+    };
     let features = [
         NAMESPACE,
         STABLE_ID,
@@ -296,7 +300,7 @@ pub(super) fn room_info<A: ChunkAllocator>(
         lifetime,
         security,
         anonymity,
-        "muc_open",
+        admission,
         moderation,
     ];
     let mut children = Vec::with_capacity(features.len() + 2);

@@ -11,8 +11,9 @@ use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{Client, PASSWORD, TestResult};
 
 use super::config::{
-    DEFAULTS, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET, Settings,
-    WHOIS, field, form, notice_from, request_form_of, result_from, status_notice_from, submit_to,
+    DEFAULTS, MEMBERSONLY, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET,
+    Settings, WHOIS, field, form, notice_from, request_form_of, result_from, status_notice_from,
+    submit_to,
 };
 use super::moderation::{
     ADMIN, REASON, approval_form, ask_for_voice, changed, decide_voice, listed,
@@ -1658,6 +1659,102 @@ fn remote_user_is_banned_and_refused() -> TestResult {
     depart(&mut alice, firstwitch, &mut [])?;
     alice.close()?;
     bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_member_enters_a_members_only_room_and_leaves_when_revoked() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    pair.b.create_account("dave", PASSWORD)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let mut dave = pair.b.connect("dave", PASSWORD, "cave")?;
+    let dave_real = "dave@b.test/cave";
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let fourthwitch = "room@conference.a.test/fourthwitch";
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    submit_to(&mut alice, room, "create1", &[field(MEMBERSONLY, &["1"])])?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+    alice.expect_xml(&notice_from(room, ALICE))?;
+    let member = "<item affiliation='member' jid='bob@b.test'/>";
+    affiliate_in(&mut alice, room, "member1", member)?;
+    alice.expect_xml(&result_from(room, ALICE, "member1"))?;
+
+    let registration_required = |id: &str, occupant: &str, to: &str| {
+        remote(format!(
+            "<presence xmlns='{CLIENT}' type='error' id='{id}' from='{occupant}' to='{to}'><x xmlns='{MUC}'/><error type='auth'><registration-required xmlns='{STANZAS}'/></error></presence>"
+        ))
+    };
+    dave.send(&format!(
+        "<presence to='{fourthwitch}' id='stranger1'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    assert_refusal(
+        dave.receive()?,
+        &registration_required("stranger1", fourthwitch, dave_real),
+    )?;
+
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("member", "participant", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("member", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    affiliate_in(
+        &mut alice,
+        room,
+        "revoke1",
+        &format!("<item affiliation='none' jid='bob@b.test'><reason>{REASON}</reason></item>"),
+    )?;
+    let revoked = |jid| changed("none", "none", jid, Some("firstwitch"), Some(REASON));
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &revoked(None),
+        &[110, 321],
+    )))?;
+    alice.expect_xml(&result_from(room, ALICE, "revoke1"))?;
+    alice.expect_xml(&unavailable(thirdwitch, ALICE, &revoked(Some(BOB)), &[321]))?;
+    bob.send(&format!(
+        "<presence to='{thirdwitch}' id='again1'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    assert_refusal(
+        bob.receive()?,
+        &registration_required("again1", thirdwitch, BOB),
+    )?;
+
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
+    dave.close()?;
     pair.stop()?;
     Ok(())
 }

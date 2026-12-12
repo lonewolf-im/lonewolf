@@ -21,8 +21,8 @@ use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, Skip, ro
 use super::room::{
     Affiliation, AffiliationEntry, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry,
     Lapse, Lapsed, ListPage, Member, NO_VISIT, Occupant, Outgoing, Output, Payload, PendingIq,
-    RefusedItem, Regrade, Removal, Render, Reply, Request, RequestKind, Role, Source, Subject,
-    Target, Targets, Whois, bare_jid,
+    RefusedItem, Regrade, Removal, Removed, Render, Reply, Request, RequestKind, Role, Source,
+    Subject, Target, Targets, Whois, bare_jid,
 };
 use super::{
     ADMIN_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained,
@@ -113,6 +113,10 @@ fn removal_codes(removal: Removal, own: bool) -> &'static [&'static str] {
         (Removal::Kicked, false) => &["307"],
         (Removal::Banned, true) => &["110", "301"],
         (Removal::Banned, false) => &["301"],
+        (Removal::Unaffiliated, true) => &["110", "321"],
+        (Removal::Unaffiliated, false) => &["321"],
+        (Removal::MembersOnly, true) => &["110", "322"],
+        (Removal::MembersOnly, false) => &["322"],
     }
 }
 
@@ -342,13 +346,13 @@ fn available_presence<A: ChunkAllocator>(
     Ok(presence_stanza(from, to, &spec, arena)?)
 }
 
-/// The unavailable presence of an occupant that a moderator removed, with status `codes`.
+/// The unavailable presence of an occupant that the room removed, with status 110 when `own`.
 fn kicked_presence<A: ChunkAllocator>(
     env: &Env,
-    kicked: &Regrade,
+    kicked: &Removed,
     actor: Option<&str>,
     sees_jids: bool,
-    codes: &[&str],
+    own: bool,
     to: Jid,
     arena: &mut Arena<A>,
 ) -> Result<Stanza, DeliveryError> {
@@ -361,7 +365,7 @@ fn kicked_presence<A: ChunkAllocator>(
         status: None,
         seen: Seen::left(member, sees_jids).moderated(actor, kicked.reason.as_deref()),
         destroy: None,
-        codes,
+        codes: removal_codes(kicked.removal, own),
     };
     Ok(presence_stanza(from, to, &spec, arena)?)
 }
@@ -666,6 +670,7 @@ fn refusal_of(reply: &Reply) -> Option<(StanzaErrorCondition, Option<StanzaError
         Reply::JidMalformed => (StanzaErrorCondition::JidMalformed, None),
         Reply::NotAcceptable => (StanzaErrorCondition::NotAcceptable, None),
         Reply::NotAuthorized => (StanzaErrorCondition::NotAuthorized, None),
+        Reply::RegistrationRequired => (StanzaErrorCondition::RegistrationRequired, None),
         Reply::NotOccupant => (
             StanzaErrorCondition::NotAcceptable,
             Some(StanzaErrorClass::Cancel),
@@ -1063,21 +1068,19 @@ impl<A: ChunkAllocator> Source<A> for VoiceApproval<A> {
 struct Kicked<A: ChunkAllocator> {
     env: Env,
     sender: Arc<dyn ServiceSender<A>>,
-    kicked: std::vec::IntoIter<Regrade>,
-    removal: Removal,
+    kicked: std::vec::IntoIter<Removed>,
     actor: Option<Arc<str>>,
     whois: Whois,
 }
 
 impl<A: ChunkAllocator> Kicked<A> {
-    fn emit(&self, kicked: &Regrade) -> Result<Outgoing<A>, DeliveryError> {
+    fn emit(&self, kicked: &Removed) -> Result<Outgoing<A>, DeliveryError> {
         let mut arena = self.sender.arena()?;
         let occupant = &kicked.occupant;
         let to = trusted(&occupant.member.real, &mut arena)?;
         let sees_jids = self.whois.reveals_to(occupant.member.role);
         let actor = self.actor.as_deref();
-        let codes = removal_codes(self.removal, true);
-        let stanza = kicked_presence(&self.env, kicked, actor, sees_jids, codes, to, &mut arena)?;
+        let stanza = kicked_presence(&self.env, kicked, actor, sees_jids, true, to, &mut arena)?;
         Ok(Env::outgoing(
             stanza,
             arena,
@@ -1254,8 +1257,7 @@ enum Cast<A: ChunkAllocator> {
     Configured(Changes),
     /// A removed occupant's unavailable presence with the code of its removal.
     Kicked {
-        kicked: Regrade,
-        removal: Removal,
+        kicked: Removed,
         actor: Option<Arc<str>>,
     },
     /// The presence of an occupant with the role a request gave it, with status 110 to the occupant itself.
@@ -1442,16 +1444,12 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 let from = self.env.room_jid(arena)?;
                 Ok(notice(from, to, notice_codes(*changes), arena)?)
             }
-            Cast::Kicked {
-                kicked,
-                removal,
-                actor,
-            } => kicked_presence(
+            Cast::Kicked { kicked, actor } => kicked_presence(
                 &self.env,
                 kicked,
                 actor.as_deref(),
                 target.sees_jids,
-                removal_codes(*removal, false),
+                false,
                 to,
                 arena,
             ),
@@ -1561,6 +1559,8 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             })
         };
         let mut renamed_welcome = None;
+        let mut removals = None;
+        let mut regrades = Vec::new();
         let mut notice = None;
         let cast = match event {
             None => None,
@@ -1667,45 +1667,25 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 };
                 Some((cast, targets, false))
             }
-            Some(Event::Configured { changes, targets }) => {
+            Some(Event::Configured {
+                changes,
+                removed,
+                targets,
+                whois,
+            }) => {
+                removals = Some((removed, None, whois, Arc::clone(&targets)));
                 notice = Some((changes, targets));
                 None
             }
             Some(Event::Moderated {
                 kicked,
                 regraded,
-                removal,
                 actor,
                 targets,
                 whois,
             }) => {
-                if !kicked.is_empty() {
-                    into.push(Box::new(Kicked {
-                        env: env.clone(),
-                        sender: Arc::clone(sender),
-                        kicked: kicked.clone().into_iter(),
-                        removal,
-                        actor: actor.clone(),
-                        whois,
-                    }));
-                }
-                if let (Some(reply), Some(request)) = (reply.take(), request.take()) {
-                    into.push(reply_source(reply, request, refused.take()));
-                }
-                if !targets.is_empty() {
-                    let kicked = kicked.into_iter().map(|kicked| Cast::Kicked {
-                        kicked,
-                        removal,
-                        actor: actor.clone(),
-                    });
-                    let regraded = regraded.into_iter().map(|regraded| Cast::Regraded {
-                        regraded,
-                        actor: actor.clone(),
-                    });
-                    for cast in kicked.chain(regraded) {
-                        into.push(broadcast(cast, Arc::clone(&targets), false));
-                    }
-                }
+                removals = Some((kicked, actor, whois, targets));
+                regrades = regraded;
                 None
             }
             Some(Event::Message {
@@ -1762,6 +1742,33 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 None
             }
         };
+        if let Some((kicked, actor, whois, targets)) = removals {
+            if !kicked.is_empty() {
+                into.push(Box::new(Kicked {
+                    env: env.clone(),
+                    sender: Arc::clone(sender),
+                    kicked: kicked.clone().into_iter(),
+                    actor: actor.clone(),
+                    whois,
+                }));
+            }
+            if let (Some(reply), Some(request)) = (reply.take(), request.take()) {
+                into.push(reply_source(reply, request, refused.take()));
+            }
+            if !targets.is_empty() {
+                let kicked = kicked.into_iter().map(|kicked| Cast::Kicked {
+                    kicked,
+                    actor: actor.clone(),
+                });
+                let regraded = regrades.into_iter().map(|regraded| Cast::Regraded {
+                    regraded,
+                    actor: actor.clone(),
+                });
+                for cast in kicked.chain(regraded) {
+                    into.push(broadcast(cast, Arc::clone(&targets), false));
+                }
+            }
+        }
         if let Some((cast, targets, leaver_pending)) = cast
             && (!targets.is_empty() || leaver_pending)
         {

@@ -101,6 +101,7 @@ These are documented behaviors, not findings. A change that widens one of them i
 - The metrics endpoint has no authentication. It is off by default and binds to the loopback address.
 - With downloaded CRLs, a peer whose revocation status is unknown is accepted. A local CRL file makes the check strict.
 - Stored vCards are public to authenticated local users and to users of federated domains.
+- A room counts against the share of `muc.max_rooms` of the account or remote domain that created it until the room ends, even after the creator stops owning it. A creator can lose a room only after granting owner status to someone else. Counting the room against a remaining owner instead would let one account fill another's share, since owner status needs no consent. When the creator's account is deleted, the room counts against an owner that remains, even beyond that owner's share.
 - The software version extension tells peers which Lonewolf release runs. The operating system is hidden unless the operator turns it on.
 
 ## Out of scope

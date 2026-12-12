@@ -15,7 +15,8 @@ use crate::muc::room::rows::Listed;
 use crate::muc::room::{
     AFFILIATION_BYTES_PER_ENTRY, Affiliation, AffiliationEntry, AffiliationItem, Command,
     CommandKind, Event, Occupant, Outcome, Output, PagePosition, PageRequest, Phase, RefusedItem,
-    Removal, Reply, Role, RoomRecord, RoomSecret, StoredAffiliation, Submission, Whois,
+    Removal, Reply, Role, RoomRecord, RoomSecret, StoredAffiliation, StoredLists, Submission,
+    Whois,
 };
 
 const DAVE: &str = "dave@localhost/desk";
@@ -29,6 +30,7 @@ pub(super) fn grant(jid: &str, affiliation: Option<Affiliation>) -> AffiliationI
         jid: jid.into(),
         affiliation,
         reason: None,
+        local: jid.rsplit('@').next() == Some("localhost"),
     }
 }
 
@@ -68,11 +70,15 @@ fn list(
     }
 }
 
-fn whole_list(real: &str, affiliation: Affiliation) -> CommandKind<A> {
+pub(super) fn whole_list(real: &str, affiliation: Affiliation) -> CommandKind<A> {
     list(real, affiliation, 256, PagePosition::Start)
 }
 
-fn listed(rig: &mut Rig, real: &str, affiliation: Affiliation) -> Vec<(String, Option<String>)> {
+pub(super) fn listed(
+    rig: &mut Rig,
+    real: &str,
+    affiliation: Affiliation,
+) -> Vec<(String, Option<String>)> {
     let Some(Reply::AffiliationList { page, .. }) = rig.reply(whole_list(real, affiliation)) else {
         panic!("expected an affiliation list");
     };
@@ -149,39 +155,6 @@ fn an_affiliation_set_with_a_refused_item_changes_nothing() {
     assert!(refused.output.event.is_none());
     assert_eq!(rig.snapshot(), before);
     assert_eq!(rig.room.affiliations.totals(), totals);
-}
-
-#[test]
-fn an_owner_cannot_grant_or_change_owner_status_yet() {
-    let mut rig = room_with_bob_carol_and_an_admin();
-    for (item, reply) in [
-        (
-            grant("bob@localhost", Some(Affiliation::Owner)),
-            Reply::NotAllowed,
-        ),
-        (
-            grant("alice@localhost", Some(Affiliation::Member)),
-            Reply::NotAllowed,
-        ),
-        (grant("alice@localhost", None), Reply::NotAllowed),
-        (ban("alice@localhost", TREASON), Reply::Conflict),
-    ] {
-        let refused = rig.apply(set(ALICE, vec![item.clone()]));
-        assert_eq!(refused.output.reply, Some(reply), "{item:?}");
-        assert_eq!(refused.output.refused, Some(RefusedItem::Affiliation(item)));
-    }
-    rig.apply(set(
-        ALICE,
-        vec![
-            grant("aaron@localhost", Some(Affiliation::Member)),
-            ban("zed@localhost", TREASON),
-        ],
-    ));
-    assert_eq!(
-        rig.room.affiliations.own("alice@localhost"),
-        Some(Affiliation::Owner)
-    );
-    assert_eq!(rig.room.owner_jid(), Some("alice@localhost"));
 }
 
 #[test]
@@ -1047,7 +1020,7 @@ fn running_room(world: &World, items: Vec<AffiliationItem>) {
     world.outputs();
 }
 
-fn listed_in(output: &Output<A>) -> Vec<String> {
+pub(super) fn listed_in(output: &Output<A>) -> Vec<String> {
     let Some(Reply::AffiliationList { page, .. }) = &output.reply else {
         panic!("expected an affiliation list");
     };
@@ -1189,7 +1162,7 @@ fn a_room_without_occupants_forgets_a_deleted_account_at_once() {
     assert!(listed_in(&outputs[1]).is_empty());
 }
 
-fn stored(jid: &str, affiliation: Listed, reason: Option<&str>) -> StoredAffiliation {
+pub(super) fn stored(jid: &str, affiliation: Listed, reason: Option<&str>) -> StoredAffiliation {
     StoredAffiliation {
         jid: jid.into(),
         affiliation,
@@ -1358,7 +1331,7 @@ fn a_refused_set_calls_the_store_not_at_all() {
         .map(|output| output.reply.clone())
         .collect();
     assert_eq!(replies[0], Some(Reply::Forbidden));
-    assert_eq!(replies[1], Some(Reply::NotAllowed));
+    assert_eq!(replies[1], Some(Reply::Conflict));
     assert_eq!(replies[17], Some(Reply::ResourceConstraint));
     let stored = world.store.take();
     assert!(
@@ -1391,7 +1364,7 @@ fn a_temporary_room_stores_nothing_and_stores_its_whole_lists_once_it_becomes_pe
 
     let writes = world.store.take();
     let [
-        Stored::Put(_, _, Some(lists)),
+        Stored::Put(_, _, Some(StoredLists::Replace(lists))),
         Stored::Put(
             _,
             RoomRecord {
@@ -1405,7 +1378,7 @@ fn a_temporary_room_stores_nothing_and_stores_its_whole_lists_once_it_becomes_pe
     };
     assert_eq!(
         lists,
-        &[
+        &vec![
             stored("bob@localhost", Listed::Outcast, Some(TREASON)),
             stored("carol@localhost", Listed::Member, None),
             stored("erin@localhost", Listed::Admin, None),

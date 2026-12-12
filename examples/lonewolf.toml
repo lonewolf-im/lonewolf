@@ -85,7 +85,7 @@
 
 # Choose the domain and limits of the chat room service for this host.
 # Keep muc in this host's extension list when configuring these settings.
-# Deleting an account removes the rooms it owns, and removes the account from the admins, members, and bans of other rooms.
+# Deleting an account removes the rooms it owns alone, and removes the account from the owners, admins, members, and bans of other rooms.
 # The operator can also list and remove rooms with lonewolfctl room list and lonewolfctl room destroy.
 # [hosts."example.com".muc]
 # Choose the domain that serves chat rooms. The default adds the conference. prefix to the host name.
@@ -95,6 +95,7 @@
 # domain = "conference.example.com"
 # Limit how many rooms this domain keeps at once. Use a positive integer.
 # Each account, or each remote domain, may create at most a sixteenth of this number, and at least one.
+# A room counts against its creator while it exists, even after the creator stops owning it.
 # max_rooms = 1_024
 # Limit how many people one room holds at once. Use a positive integer.
 # The users of one remote domain may hold at most a sixteenth of max_rooms times this number of places across all rooms, and at least one. One account may hold at most 1,024.

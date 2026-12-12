@@ -3,8 +3,8 @@
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
 use super::config::{
-    MEMBERSONLY, MODERATEDROOM, PROTECTED, SECRET, WHOIS, field, notice_from, result_from,
-    status_notice_from, submit_to,
+    MEMBERSONLY, MODERATEDROOM, PROTECTED, ROOMNAME, SECRET, WHOIS, field, notice_from,
+    request_form_of, result_from, status_notice_from, submit_to,
 };
 use super::moderation::{
     ADMIN, REASON, changed, expect_item_refusal, iq_refusal, item_refusal, leave_all, list_roles,
@@ -1561,5 +1561,358 @@ fn admin_demoted_to_none_in_a_members_only_room_is_removed() -> TestResult {
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     carol.close()?;
+    alice.close()
+}
+
+fn owners(jids: &[&str]) -> String {
+    jids.iter().map(|jid| grant("owner", jid)).collect()
+}
+
+fn expect_owners(client: &mut Client, real: &str, id: &str, jids: &[&str]) -> TestResult {
+    list_affiliation(client, id, "owner", None)?;
+    client.expect_xml(&admin_result(id, real, &owners(jids)))
+}
+
+/// Alice makes bob, who is in the room as `thirdwitch`, an owner.
+fn bob_becomes_owner(alice: &mut Client, bob: &mut Client, carol: &mut Client) -> TestResult {
+    affiliate(alice, "bob-owner", &grant("owner", "bob@localhost"))?;
+    let owner = |jid| by_firstwitch("owner", "moderator", jid, None);
+    alice.expect_xml(&result_from(ROOM, ALICE, "bob-owner"))?;
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &owner(Some(BOB)), &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &owner(Some(BOB)), &[110]))?;
+    carol.expect_xml(&presence(THIRDWITCH, CAROL, &owner(None), &[]))
+}
+
+#[test]
+fn owner_grants_owner_status() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+
+    affiliate(
+        &mut alice,
+        "owner1",
+        &format!("<item affiliation='owner' jid='bob@localhost'><reason>{REASON}</reason></item>"),
+    )?;
+    let owner = |jid| by_firstwitch("owner", "moderator", jid, Some(REASON));
+    alice.expect_xml(&result_from(ROOM, ALICE, "owner1"))?;
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &owner(Some(BOB)), &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &owner(Some(BOB)), &[110]))?;
+    carol.expect_xml(&presence(THIRDWITCH, CAROL, &owner(None), &[]))?;
+
+    submit_to(
+        &mut bob,
+        ROOM,
+        "name1",
+        &[field(ROOMNAME, &["A Dark Cave"])],
+    )?;
+    bob.expect_xml(&result_from(ROOM, BOB, "name1"))?;
+    for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB), (&mut carol, CAROL)] {
+        client.expect_xml(&notice_from(ROOM, to))?;
+    }
+    expect_owners(
+        &mut bob,
+        BOB,
+        "owners1",
+        &["alice@localhost", "bob@localhost"],
+    )?;
+
+    leave_all(alice, bob, carol)
+}
+
+#[test]
+fn owner_revokes_another_owner() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+    bob_becomes_owner(&mut alice, &mut bob, &mut carol)?;
+
+    affiliate(&mut bob, "revoke1", &grant("admin", "alice@localhost"))?;
+    let admin = |jid| changed("admin", "moderator", jid, Some("thirdwitch"), None);
+    bob.expect_xml(&result_from(ROOM, BOB, "revoke1"))?;
+    alice.expect_xml(&presence(FIRSTWITCH, ALICE, &admin(Some(ALICE)), &[110]))?;
+    bob.expect_xml(&presence(FIRSTWITCH, BOB, &admin(Some(ALICE)), &[]))?;
+    carol.expect_xml(&presence(FIRSTWITCH, CAROL, &admin(None), &[]))?;
+
+    request_form_of(&mut alice, ROOM, "config1")?;
+    expect_refusal(
+        &mut alice,
+        &iq_refusal("config1", ALICE, "auth", "forbidden"),
+    )?;
+    expect_owners(&mut bob, BOB, "owners1", &["bob@localhost"])?;
+
+    leave_all(alice, bob, carol)
+}
+
+#[test]
+fn last_owner_cannot_step_down() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+
+    for affiliation in ["admin", "member", "none"] {
+        affiliate(
+            &mut alice,
+            affiliation,
+            &grant(affiliation, "alice@localhost"),
+        )?;
+        expect_refusal(
+            &mut alice,
+            &iq_refusal(affiliation, ALICE, "cancel", "conflict"),
+        )?;
+    }
+    expect_owners(&mut alice, ALICE, "owners1", &["alice@localhost"])?;
+
+    bob_becomes_owner(&mut alice, &mut bob, &mut carol)?;
+    affiliate(&mut alice, "step1", &grant("member", "alice@localhost"))?;
+    let member = |jid| by_firstwitch("member", "participant", jid, None);
+    alice.expect_xml(&result_from(ROOM, ALICE, "step1"))?;
+    alice.expect_xml(&presence(FIRSTWITCH, ALICE, &member(None), &[110]))?;
+    bob.expect_xml(&presence(FIRSTWITCH, BOB, &member(Some(ALICE)), &[]))?;
+    carol.expect_xml(&presence(FIRSTWITCH, CAROL, &member(None), &[]))?;
+    expect_owners(&mut bob, BOB, "owners2", &["bob@localhost"])?;
+
+    leave_all(alice, bob, carol)
+}
+
+#[test]
+fn room_is_handed_over_in_one_request() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+    let former = |actor, jid| changed("none", "participant", jid, Some(actor), None);
+    let owner = |actor, jid| changed("owner", "moderator", jid, Some(actor), None);
+
+    let handover = [
+        grant("owner", "bob@localhost"),
+        grant("none", "alice@localhost"),
+    ];
+    affiliate(&mut alice, "handover1", &handover.concat())?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "handover1"))?;
+    for (client, to, jids) in [
+        (&mut alice, ALICE, None),
+        (&mut bob, BOB, Some((ALICE, BOB))),
+        (&mut carol, CAROL, None),
+    ] {
+        let (alice_jid, bob_jid) = jids.unzip();
+        let own = |occupant| {
+            if to == occupant {
+                vec![110]
+            } else {
+                Vec::new()
+            }
+        };
+        client.expect_xml(&presence(
+            FIRSTWITCH,
+            to,
+            &former("firstwitch", alice_jid),
+            &own(ALICE),
+        ))?;
+        client.expect_xml(&presence(
+            THIRDWITCH,
+            to,
+            &owner("firstwitch", bob_jid),
+            &own(BOB),
+        ))?;
+    }
+
+    let handback = [
+        grant("none", "bob@localhost"),
+        grant("owner", "alice@localhost"),
+    ];
+    affiliate(&mut bob, "handback1", &handback.concat())?;
+    bob.expect_xml(&result_from(ROOM, BOB, "handback1"))?;
+    for (client, to, jids) in [
+        (&mut alice, ALICE, Some((ALICE, BOB))),
+        (&mut bob, BOB, None),
+        (&mut carol, CAROL, None),
+    ] {
+        let (alice_jid, bob_jid) = jids.unzip();
+        let own = |occupant| {
+            if to == occupant {
+                vec![110]
+            } else {
+                Vec::new()
+            }
+        };
+        client.expect_xml(&presence(
+            FIRSTWITCH,
+            to,
+            &owner("thirdwitch", alice_jid),
+            &own(ALICE),
+        ))?;
+        client.expect_xml(&presence(
+            THIRDWITCH,
+            to,
+            &former("thirdwitch", bob_jid),
+            &own(BOB),
+        ))?;
+    }
+    expect_owners(&mut alice, ALICE, "owners1", &["alice@localhost"])?;
+
+    bob_becomes_owner(&mut alice, &mut bob, &mut carol)?;
+    let both = [
+        grant("admin", "bob@localhost"),
+        grant("admin", "alice@localhost"),
+    ];
+    affiliate(&mut alice, "both1", &both.concat())?;
+    expect_refusal(
+        &mut alice,
+        &iq_refusal("both1", ALICE, "cancel", "conflict"),
+    )?;
+    expect_owners(
+        &mut alice,
+        ALICE,
+        "owners2",
+        &["alice@localhost", "bob@localhost"],
+    )?;
+
+    leave_all(alice, bob, carol)
+}
+
+#[test]
+fn owners_revoking_each_other_leave_one_owner() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+    bob_becomes_owner(&mut alice, &mut bob, &mut carol)?;
+
+    affiliate(&mut alice, "revoke1", &grant("admin", "bob@localhost"))?;
+    let admin = |jid| by_firstwitch("admin", "moderator", jid, None);
+    alice.expect_xml(&result_from(ROOM, ALICE, "revoke1"))?;
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &admin(Some(BOB)), &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &admin(Some(BOB)), &[110]))?;
+    carol.expect_xml(&presence(THIRDWITCH, CAROL, &admin(None), &[]))?;
+    let refused = grant("admin", "alice@localhost");
+    affiliate(&mut bob, "revoke2", &refused)?;
+    expect_item_refusal(
+        &mut bob,
+        &item_refusal("revoke2", BOB, &refused, "auth", "forbidden"),
+    )?;
+    expect_owners(&mut alice, ALICE, "owners1", &["alice@localhost"])?;
+
+    leave_all(alice, bob, carol)
+}
+
+#[test]
+fn owners_stepping_down_together_leave_one_owner() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+    bob_becomes_owner(&mut alice, &mut bob, &mut carol)?;
+
+    affiliate(&mut alice, "down1", &grant("admin", "alice@localhost"))?;
+    let admin = |jid| by_firstwitch("admin", "moderator", jid, None);
+    alice.expect_xml(&result_from(ROOM, ALICE, "down1"))?;
+    alice.expect_xml(&presence(FIRSTWITCH, ALICE, &admin(Some(ALICE)), &[110]))?;
+    bob.expect_xml(&presence(FIRSTWITCH, BOB, &admin(Some(ALICE)), &[]))?;
+    carol.expect_xml(&presence(FIRSTWITCH, CAROL, &admin(None), &[]))?;
+    affiliate(&mut bob, "down2", &grant("admin", "bob@localhost"))?;
+    expect_refusal(&mut bob, &iq_refusal("down2", BOB, "cancel", "conflict"))?;
+    expect_owners(&mut bob, BOB, "owners1", &["bob@localhost"])?;
+
+    leave_all(alice, bob, carol)
+}
+
+#[test]
+fn admin_cannot_touch_owners() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+    let entries = [
+        grant("owner", "dave@localhost"),
+        grant("admin", "bob@localhost"),
+    ];
+    affiliate(&mut alice, "entries", &entries.concat())?;
+    let admin = |jid| by_firstwitch("admin", "moderator", jid, None);
+    alice.expect_xml(&result_from(ROOM, ALICE, "entries"))?;
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &admin(Some(BOB)), &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &admin(Some(BOB)), &[110]))?;
+    carol.expect_xml(&presence(THIRDWITCH, CAROL, &admin(None), &[]))?;
+
+    for (id, refused, error_type, condition) in [
+        (
+            "grant-owner",
+            grant("owner", "carol@localhost"),
+            "auth",
+            "forbidden",
+        ),
+        (
+            "demote-owner",
+            grant("admin", "dave@localhost"),
+            "auth",
+            "forbidden",
+        ),
+        (
+            "revoke-owner",
+            grant("none", "alice@localhost"),
+            "auth",
+            "forbidden",
+        ),
+        (
+            "ban-owner",
+            grant("outcast", "dave@localhost"),
+            "cancel",
+            "not-allowed",
+        ),
+    ] {
+        affiliate(&mut bob, id, &refused)?;
+        expect_item_refusal(
+            &mut bob,
+            &item_refusal(id, BOB, &refused, error_type, condition),
+        )?;
+    }
+    expect_owners(
+        &mut alice,
+        ALICE,
+        "owners1",
+        &["alice@localhost", "dave@localhost"],
+    )?;
+
+    leave_all(alice, bob, carol)
+}
+
+#[test]
+fn seventeenth_owner_is_refused() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let others: Vec<String> = (1..16)
+        .map(|index| format!("owner{index:02}@localhost"))
+        .collect();
+    let mut all: Vec<&str> = vec!["alice@localhost"];
+    all.extend(others.iter().map(String::as_str));
+
+    affiliate(&mut alice, "owners1", &owners(&all[1..]))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "owners1"))?;
+    affiliate(&mut alice, "owners2", &grant("owner", "bob@localhost"))?;
+    expect_refusal(
+        &mut alice,
+        &iq_refusal("owners2", ALICE, "wait", "resource-constraint"),
+    )?;
+    expect_owners(&mut alice, ALICE, "list", &all)?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    alice.close()
+}
+
+#[test]
+fn owner_banned_by_another_owner_is_removed() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+    bob_becomes_owner(&mut alice, &mut bob, &mut carol)?;
+
+    affiliate(&mut alice, "ban1", &ban("bob@localhost", REASON))?;
+    let banned = |jid| by_firstwitch("outcast", "none", jid, Some(REASON));
+    bob.expect_xml(&unavailable(
+        THIRDWITCH,
+        BOB,
+        &banned(Some(BOB)),
+        &[110, 301],
+    ))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "ban1"))?;
+    alice.expect_xml(&unavailable(THIRDWITCH, ALICE, &banned(Some(BOB)), &[301]))?;
+    carol.expect_xml(&unavailable(THIRDWITCH, CAROL, &banned(None), &[301]))?;
+    refused_join(&mut bob, "again1", THIRDWITCH)?;
+    expect_refusal(&mut bob, &forbidden_join("again1", THIRDWITCH, BOB))?;
+    expect_owners(&mut alice, ALICE, "owners1", &["alice@localhost"])?;
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()?;
     alice.close()
 }

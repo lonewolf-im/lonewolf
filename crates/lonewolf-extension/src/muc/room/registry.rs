@@ -244,11 +244,11 @@ impl<A: ChunkAllocator> Registry<A> {
         }
     }
 
-    /// Ends every room that `account`, the bare JID of a deleted local account, owns on this domain, and removes the
-    /// account's affiliations and remembered roles from every other room, without waiting. Holds one shard lock at a
-    /// time. Changes a dormant room at once, without starting its actor. Marks a running room so that its actor acts
-    /// before its next command, and queues a command unless the mailbox is full, because a full mailbox already holds
-    /// a next command.
+    /// Ends every room on this domain whose only owner is `account`, the bare JID of a deleted local account, and
+    /// removes the account's affiliations and remembered roles from every other room, moving a room it holds to the
+    /// room's first remaining owner without a quota check, without waiting. Holds one shard lock at a time. Changes a
+    /// dormant room at once, without starting its actor. Marks a running room so that its actor acts before its next
+    /// command, and queues a command unless the mailbox is full, because a full mailbox already holds a next command.
     pub(in crate::muc) fn forget(&self, account: &str) {
         for shard in &self.shared.shards {
             shard.lock().retain(|room, entry| match entry {
@@ -259,7 +259,7 @@ impl<A: ChunkAllocator> Registry<A> {
                     }
                     true
                 }
-                Entry::Dormant(dormant) if dormant.room.owner() == account => {
+                Entry::Dormant(dormant) if dormant.room.is_owned_only_by(account) => {
                     if dormant.room.listed_name().is_some() {
                         self.shared.listing.remove(room);
                     }
@@ -273,6 +273,7 @@ impl<A: ChunkAllocator> Registry<A> {
                 }
                 Entry::Dormant(dormant) => {
                     dormant.room.forget(account);
+                    dormant.slot.move_to(dormant.room.holder());
                     true
                 }
             });
@@ -379,8 +380,8 @@ impl<A: ChunkAllocator> Registry<A> {
         pending.lock().claim(id, nick, from)
     }
 
-    /// Adds a stored room with its stored `lists` as a dormant entry, counted under its owner beyond `max_rooms` and the
-    /// creator quota, and lists it when it is public. A room ID that already has an entry keeps it.
+    /// Adds a stored room with its stored `lists` as a dormant entry, counted under its stored holder beyond `max_rooms`
+    /// and the creator quota, and lists it when it is public. A room ID that already has an entry keeps it.
     pub(in crate::muc) fn restore(
         &self,
         room: &str,
@@ -395,7 +396,7 @@ impl<A: ChunkAllocator> Registry<A> {
         if let Some(name) = dormant.listed_name() {
             self.shared.listing.set(room, name);
         }
-        let slot = Rooms::hold(&self.shared.rooms, dormant.owner().into(), room.into());
+        let slot = Rooms::hold(&self.shared.rooms, dormant.holder().into(), room.into());
         shard.insert(
             room.into(),
             Entry::Dormant(Box::new(Dormant {
@@ -844,6 +845,15 @@ impl Slot {
 
     /// Counts the room under `creator` instead, unless `creator` already holds `quota` rooms.
     fn rekey(&mut self, creator: &str, quota: usize) -> bool {
+        self.shift(creator, Some(quota))
+    }
+
+    /// Counts the room under `creator` whatever `creator` already holds.
+    fn move_to(&mut self, creator: &str) {
+        self.shift(creator, None);
+    }
+
+    fn shift(&mut self, creator: &str, quota: Option<usize>) -> bool {
         let Some(held) = &mut self.0 else {
             return true;
         };
@@ -851,7 +861,7 @@ impl Slot {
             return true;
         }
         let mut creators = held.rooms.per_creator.lock();
-        if creators.get(creator).map_or(0, HashSet::len) >= quota {
+        if quota.is_some_and(|quota| creators.get(creator).map_or(0, HashSet::len) >= quota) {
             return false;
         }
         unindex(&mut creators, &held.creator, &held.room);
@@ -862,12 +872,6 @@ impl Slot {
         drop(creators);
         held.creator = creator.into();
         true
-    }
-
-    fn is_held_by_any(&self, creators: &[Box<str>]) -> bool {
-        self.0
-            .as_ref()
-            .is_some_and(|held| creators.iter().any(|creator| **creator == *held.creator))
     }
 
     fn release(&mut self) {
@@ -900,9 +904,9 @@ impl<A: ChunkAllocator> Retirement<A> {
         self.slot.rekey(creator, quota)
     }
 
-    /// Whether the room is counted under one of `creators`.
-    pub(in crate::muc) fn is_held_by_any(&self, creators: &[Box<str>]) -> bool {
-        self.slot.is_held_by_any(creators)
+    /// Counts the room under `creator`, the room's new holder, whatever `creator` already holds.
+    pub(in crate::muc) fn move_to(&mut self, creator: &str) {
+        self.slot.move_to(creator);
     }
 
     /// Under the shard lock that senders use, and only while the mailbox is empty, replaces the entry of a persistent

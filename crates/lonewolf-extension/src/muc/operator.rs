@@ -162,7 +162,7 @@ async fn read_page<S: Storage>(
 fn stored_row(stored: &mut StoredMucRoom) -> ServiceRoom {
     let state = match RoomRecord::decode(&stored.record) {
         Ok(record) => ServiceRoomState::Stored(RoomFacts {
-            owner: record.owner,
+            owner: record.owners.into_iter().next().unwrap_or_default(),
             persistent: true,
             public: record.config.public,
             occupants: 0,

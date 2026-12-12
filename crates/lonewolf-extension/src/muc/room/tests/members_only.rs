@@ -15,7 +15,7 @@ const DAVE: &str = "dave@localhost/desk";
 const TREASON: &str = "Treason";
 const NOT_WORTHY: &str = "Not so worthy";
 
-fn members_only(membersonly: bool) -> Submission {
+pub(super) fn members_only(membersonly: bool) -> Submission {
     Submission {
         membersonly: Some(membersonly),
         ..Submission::default()
@@ -29,9 +29,9 @@ fn revoke(jid: &str, reason: &str) -> AffiliationItem {
     }
 }
 
-type Removals<'a> = Vec<(&'a str, Removal, Option<&'a str>)>;
+pub(super) type Removals<'a> = Vec<(&'a str, Removal, Option<&'a str>)>;
 
-fn removals(removed: &[Removed]) -> Removals<'_> {
+pub(super) fn removals(removed: &[Removed]) -> Removals<'_> {
     removed
         .iter()
         .map(|removed| {
@@ -45,7 +45,7 @@ fn removals(removed: &[Removed]) -> Removals<'_> {
 }
 
 /// The removed visits, the regraded visits and the actor of an affiliation change.
-fn moderated(event: Option<&Event<A>>) -> (Removals<'_>, Vec<&str>, Option<&str>) {
+pub(super) fn moderated(event: Option<&Event<A>>) -> (Removals<'_>, Vec<&str>, Option<&str>) {
     let Some(Event::Moderated {
         kicked,
         regraded,

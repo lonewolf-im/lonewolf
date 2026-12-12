@@ -6,7 +6,7 @@ use lonewolf_xmpp::stanza::{IqType, RoutedStanza, StanzaErrorCondition, StanzaTy
 use super::moderation::scratch;
 use super::persistence::persistent_room;
 use super::rooms::{
-    ALICE, BOB, FIRSTWITCH, ROOM, assert_refused, iq, join, room_with_bob, unlock_request,
+    ALICE, BOB, FIRSTWITCH, ROOM, assert_refused, error_of, iq, join, room_with_bob, unlock_request,
 };
 use super::support::{El, G, Harness, SERVICE, el, record, stanza};
 use crate::muc::ADMIN_NAMESPACE;
@@ -91,6 +91,7 @@ fn read(jid: &str, affiliation: Option<Affiliation>, reason: Option<&str>) -> Af
         jid: jid.into(),
         affiliation,
         reason: reason.map(Into::into),
+        local: false,
     }
 }
 
@@ -724,4 +725,60 @@ fn a_record_without_entries_restores_as_a_room_without_lists() {
     }
     let owners = affiliation_list(&h, ALICE, "owners", "owner", None);
     assert_eq!(addresses(&owners), ["alice@localhost"]);
+}
+
+#[test]
+fn restore_skips_entries_that_name_any_owner() {
+    let h = Harness::new(None);
+    let owners = [record("alice@localhost"), record("bob@localhost")].concat();
+    h.store_record(SERVICE, "room", &owners);
+    h.store_rows(
+        SERVICE,
+        "room",
+        &[("bob@localhost", b"\x01"), ("carol@localhost", b"\x02")],
+    );
+    h.start().unwrap();
+
+    let owners = affiliation_list(&h, BOB, "owners", "owner", None);
+    assert_eq!(addresses(&owners), ["alice@localhost", "bob@localhost"]);
+    let admins = affiliation_list(&h, BOB, "admins", "admin", None);
+    assert!(addresses(&admins).is_empty(), "{}", admins.xml);
+    let members = affiliation_list(&h, BOB, "members", "member", None);
+    assert_eq!(addresses(&members), ["carol@localhost"]);
+}
+
+#[test]
+fn an_owner_item_for_another_server_is_refused_in_a_persistent_room() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    let room = format!("room@{SERVICE}");
+
+    let remote = item("owner", "romeo@montague.lit/garden");
+    h.send(iq(IqType::Set, ALICE, &room, query(vec![remote])))
+        .unwrap();
+    let refused = h.sends_until_one_to(ALICE);
+    assert_eq!(
+        error_of(&refused[0].xml),
+        ("cancel".into(), "not-allowed".into())
+    );
+    assert!(
+        refused[0].xml.contains("jid=\"romeo@montague.lit\""),
+        "{}",
+        refused[0].xml
+    );
+
+    h.send(iq(
+        IqType::Set,
+        ALICE,
+        &room,
+        query(vec![item("owner", "bob@localhost")]),
+    ))
+    .unwrap();
+    assert!(
+        h.sends_until_one_to(ALICE)[0]
+            .xml
+            .contains("type=\"result\"")
+    );
+    let owners = affiliation_list(&h, ALICE, "owners", "owner", None);
+    assert_eq!(addresses(&owners), ["alice@localhost", "bob@localhost"]);
 }

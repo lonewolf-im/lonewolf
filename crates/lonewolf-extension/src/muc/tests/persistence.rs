@@ -2,6 +2,7 @@
 
 use lonewolf_xmpp::stanza::{IqType, MessageType, StanzaType};
 
+use super::account::affiliate;
 use super::rooms::{ALICE, BOB, CAROL, HEATH, OWNER, assert_refused, iq, join};
 use super::support::{El, Harness, SERVICE, el, stanza};
 
@@ -215,6 +216,26 @@ fn restored_room_slot_is_held_under_the_record_owner() {
     assert_eq!(h.registry().creator_rooms("alice@localhost"), 0);
     assert!(h.stored(SERVICE).iter().all(|(room, _)| room != "room"));
     assert!(create(&h, ALICE, "heath"));
+}
+
+#[test]
+fn restored_room_slot_stays_with_its_creator_after_the_creator_gave_it_away() {
+    let options = Some("max_rooms = 16");
+    let h = Harness::new(options);
+    persistent_room(&h, ALICE, "room");
+    affiliate(
+        &h,
+        "room",
+        &[("owner", "bob@localhost"), ("none", "alice@localhost")],
+    );
+    h.poll();
+    let h = h.restarted(options).unwrap();
+
+    assert_eq!(h.registry().creator_rooms("alice@localhost"), 1);
+    assert_eq!(h.registry().creator_rooms("bob@localhost"), 0);
+    let result = h.send(join(ALICE, &format!("coven@{SERVICE}/owner")));
+    assert_refused(&h, result, ALICE, ("wait", "resource-constraint"));
+    assert!(create(&h, BOB, "coven"));
 }
 
 #[test]

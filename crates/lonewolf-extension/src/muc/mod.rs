@@ -629,7 +629,6 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             CommandKind::Owner {
                 real: Arc::clone(&real),
                 request: owner::parse(kind, &child, || outbound.arena())?,
-                local_owner: outbound.is_local_host(domain_of(&real)),
             }
         } else if namespace == ADMIN_NAMESPACE {
             let outbound = self.context.outbound;
@@ -652,10 +651,15 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                     role,
                     page: page_request(paging, budget()?),
                 },
-                AdminRequest::Affiliations(items) => CommandKind::Affiliations {
-                    real: Arc::clone(&real),
-                    items,
-                },
+                AdminRequest::Affiliations(mut items) => {
+                    for item in &mut items {
+                        item.local = outbound.is_local_host(domain_of(&item.jid));
+                    }
+                    CommandKind::Affiliations {
+                        real: Arc::clone(&real),
+                        items,
+                    }
+                }
                 AdminRequest::AffiliationList {
                     affiliation,
                     paging,
@@ -988,7 +992,7 @@ impl<A: ChunkAllocator> Muc<A> {
                 match RoomRecord::decode(&stored.record) {
                     Ok(record) => {
                         let lists =
-                            stored_lists(&read, domain, &stored.room, &record.owner).await?;
+                            stored_lists(&read, domain, &stored.room, &record.owners).await?;
                         registry.restore(&stored.room, record, lists);
                         restored += 1;
                     }
@@ -1019,12 +1023,12 @@ impl<A: ChunkAllocator> Muc<A> {
 }
 
 /// The stored admins, members and bans of `room`, within what any configuration lets one room hold. Skips an entry
-/// that cannot be read or that names the owner, and stops at the first entry past either bound.
+/// that cannot be read or that names an owner, and stops at the first entry past either bound.
 async fn stored_lists<R: MucRoomReads>(
     read: &R,
     domain: &str,
     room: &str,
-    owner: &str,
+    owners: &[Box<str>],
 ) -> Result<Vec<StoredAffiliation>, StorageError> {
     let mut lists = Vec::new();
     let (mut bytes, mut skipped, mut cut) = (0_usize, 0_usize, false);
@@ -1037,7 +1041,7 @@ async fn stored_lists<R: MucRoomReads>(
         let last = page.len() < STORED_PAGE.get();
         for stored in &page {
             let Some(entry) = StoredAffiliation::decode(&stored.jid, &stored.value)
-                .filter(|entry| *entry.jid != *owner)
+                .filter(|entry| !owners.iter().any(|owner| **owner == *entry.jid))
             else {
                 skipped += 1;
                 continue;

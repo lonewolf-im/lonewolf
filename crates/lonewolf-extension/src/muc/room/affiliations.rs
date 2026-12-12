@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
+use super::registry::creator_key_of;
 use super::rows::{Listed, StoredAffiliation};
 use super::{Affiliation, AffiliationItem};
 
@@ -26,12 +27,66 @@ fn cost(jid: &str, affiliation: Affiliation, reason: Option<&str>) -> Option<usi
     }
 }
 
+/// An owner's entry, with whether its address is an account of this server.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Owner {
+    jid: Arc<str>,
+    local: bool,
+}
+
+/// The creator key that a room counts against: the bare JID of a local account, or the domain of a remote server.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Holder {
+    key: Box<str>,
+    local: bool,
+}
+
+impl Holder {
+    /// The key of `jid`, a full or bare JID, which `remote` places on another server.
+    pub(super) fn of(jid: &str, remote: bool) -> Self {
+        Self {
+            key: creator_key_of(jid, remote).into(),
+            local: !remote,
+        }
+    }
+
+    /// A stored holder, which is a local account because only one may hold a persistent room.
+    pub(super) fn stored(key: Box<str>) -> Self {
+        Self { key, local: true }
+    }
+
+    pub(super) fn key(&self) -> &str {
+        &self.key
+    }
+
+    pub(super) fn is_local(&self) -> bool {
+        self.local
+    }
+
+    /// Whether the holder is one of the deleted local accounts that `deleted` picks.
+    pub(super) fn is_deleted(&self, deleted: impl Fn(&str) -> bool) -> bool {
+        self.local && deleted(&self.key)
+    }
+
+    /// Moves the room to the first owner of `affiliations` when the holder is one of the deleted accounts that
+    /// `deleted` picks.
+    pub(super) fn forget(&mut self, affiliations: &Affiliations, deleted: impl Fn(&str) -> bool) {
+        if !self.is_deleted(deleted) {
+            return;
+        }
+        if let Some(first) = affiliations.owners.first() {
+            *self = Self::of(&first.jid, !first.local);
+        }
+    }
+}
+
 /// The affiliations of one room by normalized bare JID or bare domain, in byte order of the address.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Affiliations {
     entries: BTreeMap<Arc<str>, Held>,
-    /// The owner's entry, also kept here because every room command reads it.
-    owner: Option<Arc<str>>,
+    /// The owners' entries with whether each is local, in byte order of the address, also kept apart because every
+    /// room command reads the first.
+    owners: Vec<Owner>,
     /// The admins, members and outcasts.
     listed: usize,
     /// The address and reason bytes of the admins, members and outcasts.
@@ -39,9 +94,10 @@ pub(super) struct Affiliations {
 }
 
 impl Affiliations {
-    pub(super) fn with_owner(owner: Arc<str>) -> Self {
+    /// `local` tells whether `owner` is an account of this server.
+    pub(super) fn with_owner(owner: Arc<str>, local: bool) -> Self {
         let mut affiliations = Self::default();
-        affiliations.set(&owner, Some(Affiliation::Owner), None);
+        affiliations.set(&owner, Some(Affiliation::Owner), None, local);
         affiliations
     }
 
@@ -95,21 +151,58 @@ impl Affiliations {
         })
     }
 
-    pub(super) fn owner(&self) -> Option<&str> {
-        self.owner.as_deref()
+    /// The first owner in byte order of the address.
+    pub(super) fn first_owner(&self) -> Option<&str> {
+        self.owners.first().map(|owner| &*owner.jid)
     }
 
-    /// Gives `jid` `affiliation`, keeping `reason` only for an outcast, or removes its entry when `affiliation` is None.
+    /// The owners in byte order of the address.
+    pub(super) fn owners(&self) -> impl Iterator<Item = &str> + Clone {
+        self.owners.iter().map(|owner| &*owner.jid)
+    }
+
+    pub(super) fn owners_are_local(&self) -> bool {
+        self.owners.iter().all(|owner| owner.local)
+    }
+
+    /// Whether every owner is one of the deleted local accounts that `deleted` picks, so no owner would remain.
+    pub(super) fn is_owned_only_by(&self, deleted: impl Fn(&str) -> bool) -> bool {
+        !self.owners.is_empty()
+            && self
+                .owners
+                .iter()
+                .all(|owner| owner.local && deleted(&owner.jid))
+    }
+
+    /// Whether an owner is one of the deleted local accounts that `deleted` picks.
+    pub(super) fn is_owned_by(&self, deleted: impl Fn(&str) -> bool) -> bool {
+        self.owners
+            .iter()
+            .any(|owner| owner.local && deleted(&owner.jid))
+    }
+
+    /// Gives `jid` `affiliation`, keeping `reason` only for an outcast and `local` only for an owner, or removes its
+    /// entry when `affiliation` is None.
     pub(super) fn set(
         &mut self,
         jid: &Arc<str>,
         affiliation: Option<Affiliation>,
         reason: Option<&Arc<str>>,
+        local: bool,
     ) {
-        if affiliation == Some(Affiliation::Owner) {
-            self.owner = Some(Arc::clone(jid));
-        } else if self.owner.as_ref() == Some(jid) {
-            self.owner = None;
+        let owns = affiliation == Some(Affiliation::Owner);
+        match self.owners.binary_search_by(|owner| owner.jid.cmp(jid)) {
+            Ok(index) if !owns => {
+                self.owners.remove(index);
+            }
+            Err(index) if owns => self.owners.insert(
+                index,
+                Owner {
+                    jid: Arc::clone(jid),
+                    local,
+                },
+            ),
+            Ok(_) | Err(_) => {}
         }
         let old = match affiliation {
             Some(affiliation) => {
@@ -134,29 +227,84 @@ impl Affiliations {
         }
     }
 
-    /// Removes the entry of `jid` unless it is the owner's. Returns whether an entry went.
-    pub(super) fn remove_listed(&mut self, jid: &str) -> bool {
+    /// Removes the entry of `account`, the bare JID of a deleted local account: an admin, member or ban entry, or an
+    /// owner's entry while another owner remains. Returns whether an entry went.
+    pub(super) fn forget(&mut self, account: &str) -> bool {
+        if let Ok(index) = self
+            .owners
+            .binary_search_by(|owner| (*owner.jid).cmp(account))
+        {
+            if !self.owners[index].local || self.owners.len() == 1 {
+                return false;
+            }
+            self.owners.remove(index);
+            self.entries.remove(account);
+            return true;
+        }
         let Some(cost) = self
             .entries
-            .get(jid)
-            .and_then(|held| cost(jid, held.affiliation, held.reason.as_deref()))
+            .get(account)
+            .and_then(|held| cost(account, held.affiliation, held.reason.as_deref()))
         else {
             return false;
         };
-        self.entries.remove(jid);
+        self.entries.remove(account);
         self.listed -= 1;
         self.bytes -= cost;
         true
+    }
+
+    /// The owners and their address bytes once every item of `items` applies, the last item for an address deciding
+    /// its entry.
+    pub(super) fn owners_after(&self, items: &[AffiliationItem]) -> (usize, usize) {
+        let mut owners = self.owners.len();
+        let mut bytes: usize = self.owners().map(str::len).sum();
+        for item in deciding_items(items) {
+            let was = self.own(&item.jid) == Some(Affiliation::Owner);
+            let is = item.affiliation == Some(Affiliation::Owner);
+            if is && !was {
+                owners += 1;
+                bytes += item.jid.len();
+            } else if was && !is {
+                owners -= 1;
+                bytes -= item.jid.len();
+            }
+        }
+        (owners, bytes)
+    }
+
+    /// The owners once every item of `items` applies, in byte order of the address, or None when the items change no
+    /// owner.
+    pub(super) fn next_owners<'a>(&'a self, items: &'a [AffiliationItem]) -> Option<Vec<&'a str>> {
+        let changes = |item: &AffiliationItem| {
+            (self.own(&item.jid) == Some(Affiliation::Owner))
+                != (item.affiliation == Some(Affiliation::Owner))
+        };
+        if !deciding_items(items).any(changes) {
+            return None;
+        }
+        let mut owners: Vec<&str> = self
+            .owners()
+            .filter(|owner| {
+                !deciding_items(items).any(|item| {
+                    *item.jid == **owner && item.affiliation != Some(Affiliation::Owner)
+                })
+            })
+            .collect();
+        owners.extend(
+            deciding_items(items)
+                .filter(|item| item.affiliation == Some(Affiliation::Owner) && changes(item))
+                .map(|item| &*item.jid),
+        );
+        owners.sort_unstable();
+        Some(owners)
     }
 
     /// Whether the entries stay within `max_entries` and its byte budget once every item of `items` applies, the last
     /// item for an address deciding its entry. Entries restored beyond a limit lowered since only refuse growth.
     pub(super) fn admits(&self, items: &[AffiliationItem], max_entries: NonZeroUsize) -> bool {
         let (mut listed, mut bytes) = (self.listed, self.bytes);
-        for (index, item) in items.iter().enumerate() {
-            if items[index + 1..].iter().any(|later| later.jid == item.jid) {
-                continue;
-            }
+        for item in deciding_items(items) {
             let added = item
                 .affiliation
                 .and_then(|affiliation| cost(&item.jid, affiliation, item.reason.as_deref()));
@@ -193,6 +341,14 @@ impl Affiliations {
     }
 
     #[cfg(test)]
+    pub(super) fn owner_flags(&self) -> Vec<(Box<str>, bool)> {
+        self.owners
+            .iter()
+            .map(|owner| ((&*owner.jid).into(), owner.local))
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(super) fn entries(&self) -> Vec<(Box<str>, Affiliation)> {
         self.entries
             .iter()
@@ -204,4 +360,13 @@ impl Affiliations {
     pub(super) fn totals(&self) -> (usize, usize) {
         (self.listed, self.bytes)
     }
+}
+
+/// The items of `items` that decide an entry: the last one for each address.
+pub(super) fn deciding_items(items: &[AffiliationItem]) -> impl Iterator<Item = &AffiliationItem> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(index, item)| !items[index + 1..].iter().any(|later| later.jid == item.jid))
+        .map(|(_, item)| item)
 }

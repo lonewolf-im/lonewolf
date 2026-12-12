@@ -120,15 +120,10 @@ impl<A: ChunkAllocator> Actor<A> {
         if let Some(write) = self.room.pending_write(&command, &self.limits, wall)
             && let Err(error) = self.write(write).await
         {
-            let error_kind = match &error {
-                StoreError::AccountForgotten => "account_forgotten",
-                StoreError::RoomDestroyed => "room_destroyed",
-                StoreError::Room(error) => room_error_kind(error),
-            };
             tracing::error!(
                 service_domain = &*self.domain,
                 room_jid = &*self.room_jid,
-                error_kind,
+                error_kind = store_error_kind(&error),
                 "room storage write failed"
             );
             let output = self.room.refuse(command, Reply::StorageFailed);
@@ -142,10 +137,7 @@ impl<A: ChunkAllocator> Actor<A> {
     async fn write(&self, write: RoomWrite) -> Result<(), StoreError> {
         let room = self.room.id();
         match write {
-            RoomWrite::Put { record, lists } => {
-                let owner = self.room.owner_jid().unwrap_or_default();
-                self.store.put(room, owner, &record, lists.as_deref()).await
-            }
+            RoomWrite::Put { record, lists } => self.store.put(room, &record, lists.as_ref()).await,
             RoomWrite::Affiliations { put, delete } => {
                 self.store.put_affiliations(room, &put, &delete).await
             }
@@ -153,10 +145,11 @@ impl<A: ChunkAllocator> Actor<A> {
         }
     }
 
-    /// Ends the room when the operator condemned it or a deleted account owns it, with the first reason an operator
-    /// gave and no reply, and otherwise removes the affiliations and remembered roles of deleted accounts. A failed
-    /// delete does not keep the room or an affiliation, because the deletion that asked for it already committed.
-    /// Operators are answered only after the notices are handed over.
+    /// Ends the room when the operator condemned it or deleted accounts are all its owners, with the first reason an
+    /// operator gave and no reply, and otherwise removes the affiliations and remembered roles of deleted accounts and
+    /// moves the room off a deleted holder. A failed delete or store does not keep the room, an owner or an
+    /// affiliation, because the deletion that asked for it already committed. Operators are answered only after the
+    /// notices are handed over.
     async fn end_if_condemned(&mut self) {
         let Condemnations {
             accounts,
@@ -166,9 +159,7 @@ impl<A: ChunkAllocator> Actor<A> {
             return;
         }
         let by_operator = !operators.is_empty() && !self.room.is_absent();
-        // A remote owner's room is counted under the owner's domain, so no deleted account of the same address ends it.
-        let by_owner =
-            self.room.is_owned_by_any(&accounts) && self.retirement.is_held_by_any(&accounts);
+        let by_owner = self.room.is_owned_only_by_any(&accounts);
         if by_operator || by_owner {
             // Repeats an earlier delete on purpose: a store that committed after its fence dropped wrote the record
             // back.
@@ -205,29 +196,52 @@ impl<A: ChunkAllocator> Actor<A> {
             }
             self.deliver(output).await;
         } else if !accounts.is_empty() {
-            for account in &accounts {
-                // Repeats the deletion's own removal on purpose: a store that committed after its fence dropped wrote
-                // the entry back.
-                if self.room.is_persistent()
-                    && self.room.lists(account)
-                    && let Err(error) = self.store.delete_affiliation(self.room.id(), account).await
-                {
-                    tracing::error!(
-                        service_domain = &*self.domain,
-                        room = self.room.id(),
-                        outcome = "delete_failed",
-                        error_kind = room_error_kind(&error),
-                        "room affiliation not unstored"
-                    );
-                }
-            }
-            let output = self.room.forget_accounts(&accounts);
-            self.facts.publish(&self.room);
-            self.deliver(output).await;
+            self.forget_accounts(&accounts).await;
         }
         for verdict in operators {
             verdict.done.try_send(by_operator).ok();
         }
+    }
+
+    /// Removes deleted accounts that do not own the room alone, and moves the room off a deleted holder.
+    async fn forget_accounts(&mut self, accounts: &[Box<str>]) {
+        let named = self.room.names_any(accounts);
+        for account in accounts {
+            // Repeats the deletion's own removal on purpose: a store that committed after its fence dropped wrote
+            // the entry back.
+            if self.room.is_persistent()
+                && self.room.lists(account)
+                && let Err(error) = self.store.delete_affiliation(self.room.id(), account).await
+            {
+                tracing::error!(
+                    service_domain = &*self.domain,
+                    room = self.room.id(),
+                    outcome = "delete_failed",
+                    error_kind = room_error_kind(&error),
+                    "room affiliation not unstored"
+                );
+            }
+        }
+        let output = self.room.forget_accounts(accounts);
+        if named {
+            self.retirement.move_to(self.room.holder());
+        }
+        // Stores the record again on purpose: a store that committed after its fence dropped wrote the old owners
+        // back.
+        if named
+            && let Some(write) = self.room.record_write()
+            && let Err(error) = self.write(write).await
+        {
+            tracing::error!(
+                service_domain = &*self.domain,
+                room = self.room.id(),
+                outcome = "store_failed",
+                error_kind = store_error_kind(&error),
+                "room record not stored"
+            );
+        }
+        self.facts.publish(&self.room);
+        self.deliver(output).await;
     }
 
     async fn expire(&mut self) {
@@ -337,6 +351,14 @@ impl<A: ChunkAllocator> Actor<A> {
             }
         }
         self.buffer = buffer;
+    }
+}
+
+fn store_error_kind(error: &StoreError) -> &'static str {
+    match error {
+        StoreError::AccountForgotten => "account_forgotten",
+        StoreError::RoomDestroyed => "room_destroyed",
+        StoreError::Room(error) => room_error_kind(error),
     }
 }
 

@@ -5,6 +5,7 @@ use lonewolf_xmpp::stanza::PresenceType;
 use prometheus_client::encoding::text::encode;
 use prometheus_client::registry::Registry;
 
+use super::persistence::{destroy, persistent_room};
 use super::rooms::{ALICE, BOB, CLIENT, FIRSTWITCH, groupchat_with, join, presence};
 use super::support::{G, Harness, el};
 use crate::muc::Muc;
@@ -71,6 +72,18 @@ fn a_creation_beyond_max_rooms_counts_a_room_limit_refusal() {
     let metrics = &h.muc.metrics;
     assert_eq!(metrics.refusals(RefusalReason::RoomLimit), 1);
     assert_eq!(metrics.rooms(), 1);
+}
+
+#[test]
+fn a_persistent_room_restored_at_startup_counts_until_it_is_destroyed() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "coven");
+
+    let h = h.restarted(None).unwrap();
+    assert_eq!((h.muc.metrics.rooms(), h.muc.metrics.occupants()), (1, 0));
+
+    destroy(&h, ALICE, "coven");
+    assert_eq!((h.muc.metrics.rooms(), h.muc.metrics.occupants()), (0, 0));
 }
 
 #[test]

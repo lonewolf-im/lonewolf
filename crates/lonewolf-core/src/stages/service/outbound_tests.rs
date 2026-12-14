@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::error::Error;
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,7 +15,7 @@ use lonewolf_auth::scram::{
 };
 use lonewolf_extension::blocking::Blocking;
 use lonewolf_extension::delivery::HandlerError;
-use lonewolf_extension::offline::Offline;
+use lonewolf_extension::offline::{Offline, OfflineLimits};
 use lonewolf_extension::service::ServiceHandler;
 use lonewolf_extension::vcard::VCard;
 use lonewolf_extension::{ExtensionFuture, Extensions};
@@ -405,21 +405,32 @@ struct Conference {
 
 impl Conference {
     async fn new(send_once: Option<SendOnce>) -> TestResult<Self> {
-        Self::with_enabled(send_once, &["vcard", "blocking"]).await
+        Self::with_enabled(send_once, &["vcard", "blocking"], OfflineLimits::default()).await
     }
 
     async fn with_offline() -> TestResult<Self> {
-        Self::with_enabled(None, &["vcard", "blocking", "offline"]).await
+        Self::with_offline_limits(OfflineLimits::default()).await
     }
 
-    async fn with_enabled(send_once: Option<SendOnce>, enabled: &[&str]) -> TestResult<Self> {
+    async fn with_offline_limits(limits: OfflineLimits) -> TestResult<Self> {
+        Self::with_enabled(None, &["vcard", "blocking", "offline"], limits).await
+    }
+
+    async fn with_enabled(
+        send_once: Option<SendOnce>,
+        enabled: &[&str],
+        offline: OfflineLimits,
+    ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
         let config = Config::default();
         let mut catalog = Extensions::default();
         catalog.register(Arc::new(VCard::default()))?;
         catalog.register(Arc::new(Blocking))?;
-        catalog.register(Arc::new(Offline::new(BTreeMap::new())))?;
+        catalog.register(Arc::new(Offline::new(BTreeMap::from([(
+            "localhost".into(),
+            offline,
+        )]))))?;
         let (record, answers) = async_channel::unbounded();
         let recorder = Recorder {
             answers: record,
@@ -775,6 +786,44 @@ fn a_service_normal_message_to_an_offline_account_is_stored_for_its_next_session
         assert_eq!(stored.len(), 1);
         let replayed = parsed(std::str::from_utf8(&stored[0].stanza)?).await?;
         assert_from_the_room(&replayed, "invite")?;
+        assert!(conference.answers.is_empty());
+        drop(sender);
+        conference.router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+#[test]
+fn a_service_normal_message_beyond_the_offline_quota_is_failed() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+        let conference = Conference::with_offline_limits(OfflineLimits {
+            max_messages_per_account: NonZeroU32::MIN,
+        })
+        .await?;
+        let sender = conference.sender()?;
+        assert_sent(
+            &conference.handle,
+            &*sender,
+            NORMAL_TO_ALICE,
+            Sent::Delivered,
+            ServiceStanzaOutcome::Delivered,
+        )
+        .await?;
+        assert_sent(
+            &conference.handle,
+            &*sender,
+            NORMAL_TO_ALICE,
+            Sent::Failed,
+            ServiceStanzaOutcome::Failed,
+        )
+        .await?;
+        let stored = conference
+            .storage
+            .begin_read()
+            .await?
+            .offline_count(&conference.alice)
+            .await?;
+        assert_eq!(stored, 1);
         assert!(conference.answers.is_empty());
         drop(sender);
         conference.router.shutdown().await?;

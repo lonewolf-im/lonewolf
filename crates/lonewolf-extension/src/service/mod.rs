@@ -31,12 +31,13 @@ pub enum Sent {
     /// The recipient's queue, or the queue to its server, is full. The stanza is dropped.
     /// Other senders' traffic can cause this, so it says nothing about the recipient's membership.
     Busy,
-    /// The recipient's session does not exist. For a message to a bare JID, the account does not exist or cannot
-    /// store the message while offline.
+    /// The recipient's session does not exist. For a message to a bare JID, the account does not exist or has no
+    /// offline storage.
     Gone,
     /// The recipient's server cannot be reached, or a service may not send to this address.
     Unroutable,
-    /// The stanza was not valid for a service to send, or the server is stopping or failed internally.
+    /// The stanza was not valid for a service to send, the recipient's offline storage refused it, or the server is
+    /// stopping or failed internally.
     Failed,
 }
 

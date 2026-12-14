@@ -126,7 +126,7 @@ impl Fixture {
     }
 }
 
-async fn assert_sent(
+pub(super) async fn assert_sent(
     router: &RouterHandle<GlobalChunkAllocator>,
     sender: &dyn ServiceSender<GlobalChunkAllocator>,
     xml: &str,

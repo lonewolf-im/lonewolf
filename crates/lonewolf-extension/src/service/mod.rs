@@ -23,14 +23,16 @@ pub struct ServiceContext<'a, A: ChunkAllocator, S: Storage> {
 /// What happened to one stanza a service sent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Sent {
-    /// Queued for the recipient or for the recipient's server, or answered for a local account.
+    /// Queued for the recipient or for the recipient's server, stored for an offline account, or answered for a local
+    /// account.
     Delivered,
     /// The recipient's policy dropped it.
     Filtered,
     /// The recipient's queue, or the queue to its server, is full. The stanza is dropped.
     /// Other senders' traffic can cause this, so it says nothing about the recipient's membership.
     Busy,
-    /// The recipient's session does not exist.
+    /// The recipient's session does not exist. For a message to a bare JID, the account does not exist or cannot
+    /// store the message while offline.
     Gone,
     /// The recipient's server cannot be reached, or a service may not send to this address.
     Unroutable,
@@ -46,7 +48,9 @@ pub trait ServiceSender<A: ChunkAllocator>: Send + Sync {
     fn arena(&self) -> Result<Arena<A>, DeliveryError>;
 
     /// Sends one stanza from the service domain and never waits for the recipient.
-    /// A presence, message or IQ request must be addressed to a full JID, except that an IQ request may be addressed to an account's bare JID, which the account's server answers to the sending service address.
+    /// A presence, message or IQ request must be addressed to a full JID, except that an IQ request, or a message of type `normal`, may be addressed to an account's bare JID.
+    /// The account's server answers such an IQ request to the sending service address.
+    /// Such a message follows client delivery rules, and an error it causes is not returned to the service.
     /// An IQ result or error may be addressed to a bare or domain JID.
     /// For a local account, the service's handler receives the answer before this returns, so that handler call must not wait for the caller.
     fn send<'a>(&'a self, stanza: RoutedStanza<A>) -> ExtensionFuture<'a, Sent>;

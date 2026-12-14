@@ -370,7 +370,8 @@ pub(crate) async fn route_from_service<A: ChunkAllocator + Clone + 'static>(
         to.is_full()
             || match view.stanza_type() {
                 StanzaType::Iq(IqType::Result | IqType::Error) => true,
-                StanzaType::Iq(IqType::Get | IqType::Set) => to.localpart().is_some(),
+                StanzaType::Iq(IqType::Get | IqType::Set)
+                | StanzaType::Message(MessageType::Normal) => to.localpart().is_some(),
                 StanzaType::Message(_) | StanzaType::Presence(_) => false,
             }
     });

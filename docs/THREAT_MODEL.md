@@ -62,7 +62,7 @@ Anyone who can open the admin socket is the operator: access to it relies only o
 
 - An account reads and changes only its own roster, private XML storage, blocklist, offline messages, and vCard. Other people may read vCards, as described in the trade-offs below.
 - Presence follows subscriptions. Carbons and offline messages reach only the resources of the account they belong to.
-- The blocklist is enforced on every path that delivers to or from the blocking account.
+- The blocklist is enforced on every path that delivers to or from the blocking account. A chat room's mediated invitation is a message from the room, as the trade-offs below describe.
 - In chat rooms, only owners configure or destroy a room, a password-protected room checks the password, and occupants see real addresses only when the room allows it.
 - An error reply reveals no more than the specification allows, for example to a sender whom the recipient has blocked.
 - When an account is deleted, every store and every piece of in-memory state that holds its data forgets it.
@@ -102,6 +102,8 @@ These are documented behaviors, not findings. A change that widens one of them i
 - With downloaded CRLs, a peer whose revocation status is unknown is accepted. A local CRL file makes the check strict.
 - Stored vCards are public to authenticated local users and to users of federated domains.
 - A room counts against the share of `muc.max_rooms` of the account or remote domain that created it until the room ends, even after the creator stops owning it. A creator can lose a room only after granting owner status to someone else. Counting the room against a remaining owner instead would let one account fill another's share, since owner status needs no consent. When the creator's account is deleted, the room counts against the account, or the remote domain, of the first remaining owner, even beyond that share. Only the operator deletes accounts, through the admin API, so no user can move a room onto another's share this way.
+- A mediated invitation comes from the room's address and names the inviter only inside it, as XEP-0045 defines it. Blocking the inviter does not stop the inviter's invitations; blocking the room or the conference domain does, and blocking the domain also removes the user from every room there.
+- An occupant who may invite in a members-only room can learn a little about its lists. When the member list has one place left, whether a later invitation is refused shows whether an earlier invitee already held an affiliation. In a non-anonymous room, where occupants can read the member, admin and owner lists, an invitee who appears in none of them after an invitation is banned. Closing either would need entries that hold no affiliation.
 - The software version extension tells peers which Lonewolf release runs. The operating system is hidden unless the operator turns it on.
 
 ## Out of scope

@@ -270,11 +270,24 @@ pub(super) fn internal<E>(_: E) -> StanzaErrorCondition {
     StanzaErrorCondition::InternalServerError
 }
 
-/// Whether the stanza may carry a room password, valid or not: a presence with a `<password/>`, or any `muc#owner`
-/// set, since both a form and a destruction can carry one.
+/// Whether the stanza may carry a room password, valid or not: a presence with a `<password/>`, a message whose
+/// `muc#user` element holds one, such as an invitation returned with an error, or any `muc#owner` set, since both a
+/// form and a destruction can carry one.
 fn may_hold_room_secret<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
     match view.stanza_type() {
         StanzaType::Presence(_) => presence::carries_password(view),
+        StanzaType::Message(_) => {
+            for child in view.children()? {
+                let child = child?;
+                if child.name() == "x"
+                    && child.namespace() == USER_NAMESPACE
+                    && child.child("password", USER_NAMESPACE)?.is_some()
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
         StanzaType::Iq(IqType::Set) => {
             for child in view.children()? {
                 if child?.namespace() == OWNER_NAMESPACE {

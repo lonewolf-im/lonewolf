@@ -327,8 +327,14 @@ fn a_banned_invitee_gets_nothing_and_the_inviter_no_error() {
     assert_eq!(all_banned.output.reply, None);
     assert!(all_banned.output.event.is_none());
     assert_eq!(rig.snapshot(), before);
-    assert!(rig.room.invitations.remembered().is_empty());
     assert_eq!(rig.metrics.invited(InvitationOutcome::Sent), 0);
+    for real in ["dave@localhost/desk", "hecate@shakespeare.lit/torch"] {
+        assert_eq!(
+            rig.reply(decline(real, "alice@localhost")),
+            Some(Reply::ItemNotFound),
+            "{real} was sent nothing to decline"
+        );
+    }
 
     let mixed = rig.apply(invite(ALICE, &[DAVE, ERIN, "witch@shakespeare.lit"]));
     assert_eq!(mixed.output.reply, None);
@@ -447,6 +453,38 @@ fn a_later_invitation_replaces_the_earlier_one_and_the_oldest_is_forgotten_beyon
     assert_eq!(
         rig.reply(decline("dave@localhost/desk", "bob@localhost")),
         Some(Reply::ItemNotFound)
+    );
+}
+
+#[test]
+fn a_banned_invitee_pushes_out_an_older_invitation_like_any_other() {
+    let helper = "witch@shakespeare.lit";
+    let invitees: Vec<String> = (1..MAX_REMEMBERED_INVITATIONS)
+        .map(|index| format!("guest{index}@localhost"))
+        .collect();
+    let mut replies = Vec::new();
+    for banned in [false, true] {
+        let mut rig = room_with_bob();
+        rig.apply(submit(ALICE, invites_allowed(true)));
+        if banned {
+            rig.apply(set(ALICE, vec![ban(DAVE, TREASON)]));
+        }
+        rig.apply(invite(BOB, &[helper]));
+        for batch in invitees.chunks(16) {
+            rig.now += INVITATION_REFILL * INVITATION_BUDGET;
+            let batch: Vec<&str> = batch.iter().map(String::as_str).collect();
+            rig.apply(invite(BOB, &batch));
+        }
+        rig.apply(invite(BOB, &[DAVE]));
+        assert_eq!(
+            rig.room.invitations.remembered().len(),
+            MAX_REMEMBERED_INVITATIONS
+        );
+        replies.push(rig.reply(decline("witch@shakespeare.lit/broom", "bob@localhost")));
+    }
+    assert_eq!(
+        replies,
+        [Some(Reply::ItemNotFound), Some(Reply::ItemNotFound)]
     );
 }
 

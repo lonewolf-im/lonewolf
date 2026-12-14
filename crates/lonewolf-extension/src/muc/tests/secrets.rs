@@ -391,3 +391,28 @@ fn an_invitation_that_carries_the_password_leaves_no_copy_in_the_pool() {
     );
     assert!(!h.pool.holds(PASSWORD));
 }
+
+#[test]
+fn an_invitation_returned_with_an_error_leaves_no_copy_in_the_pool() {
+    let h = PooledHarness::new();
+    let returned = [
+        el("x", muc::USER_NAMESPACE)
+            .child(el("invite", muc::USER_NAMESPACE).attr("from", "alice@localhost"))
+            .child(el("password", muc::USER_NAMESPACE).text(PASSWORD)),
+        el("error", "jabber:client")
+            .attr("type", "cancel")
+            .child(el(
+                "service-unavailable",
+                "urn:ietf:params:xml:ns:xmpp-stanzas",
+            )),
+    ];
+    h.send(h.stanza(
+        StanzaType::Message(MessageType::Error),
+        StanzaNamespace::Client,
+        "hecate@localhost",
+        ROOM,
+        &returned,
+    ))
+    .unwrap();
+    assert!(!h.pool.holds(PASSWORD));
+}

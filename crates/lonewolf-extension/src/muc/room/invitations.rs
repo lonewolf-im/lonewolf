@@ -28,10 +28,19 @@ pub(super) struct Invitations {
     spent: u32,
     /// When the period of the next regained invitation began, None while nothing is spent.
     since: Option<Instant>,
-    /// The inviter's bare JID by the invitee's, oldest first.
-    remembered: VecDeque<(Arc<str>, Arc<str>)>,
+    /// Oldest first.
+    remembered: VecDeque<Remembered>,
     /// The address bytes of `remembered`.
     bytes: usize,
+}
+
+#[derive(Debug)]
+struct Remembered {
+    invitee: Arc<str>,
+    inviter: Arc<str>,
+    /// False for a banned invitee, who was sent nothing. Its entry still takes a place, so that which invitations a
+    /// later one pushes out does not depend on the ban list, but no decline matches it.
+    sent: bool,
 }
 
 impl Invitations {
@@ -66,7 +75,7 @@ impl Invitations {
 
     /// Remembers that `inviter` invited `invitee`, in place of an earlier invitation of `invitee`, and forgets the
     /// oldest invitations beyond either bound.
-    fn remember(&mut self, invitee: Arc<str>, inviter: Arc<str>) {
+    fn remember(&mut self, invitee: Arc<str>, inviter: Arc<str>, sent: bool) {
         if let Some(position) = self.position(&invitee) {
             self.remove(position);
         }
@@ -78,13 +87,20 @@ impl Invitations {
             self.remove(0);
         }
         self.bytes += added;
-        self.remembered.push_back((invitee, inviter));
+        self.remembered.push_back(Remembered {
+            invitee,
+            inviter,
+            sent,
+        });
     }
 
     /// Forgets the invitation of `invitee` by `inviter`, and returns whether the room remembered it.
     fn withdraw(&mut self, invitee: &str, inviter: &str) -> bool {
         match self.position(invitee) {
-            Some(position) if *self.remembered[position].1 == *inviter => {
+            Some(position)
+                if self.remembered[position].sent
+                    && *self.remembered[position].inviter == *inviter =>
+            {
                 self.remove(position);
                 true
             }
@@ -95,25 +111,25 @@ impl Invitations {
     /// Forgets every invitation to or from `account`.
     pub(super) fn forget(&mut self, account: &str) {
         let bytes = &mut self.bytes;
-        self.remembered.retain(|(invitee, inviter)| {
-            let kept = **invitee != *account && **inviter != *account;
+        self.remembered.retain(|entry| {
+            let kept = *entry.invitee != *account && *entry.inviter != *account;
             if !kept {
-                *bytes -= invitee.len() + inviter.len();
+                *bytes -= entry.invitee.len() + entry.inviter.len();
             }
             kept
         });
     }
 
     fn remove(&mut self, position: usize) {
-        if let Some((invitee, inviter)) = self.remembered.remove(position) {
-            self.bytes -= invitee.len() + inviter.len();
+        if let Some(entry) = self.remembered.remove(position) {
+            self.bytes -= entry.invitee.len() + entry.inviter.len();
         }
     }
 
     fn position(&self, invitee: &str) -> Option<usize> {
         self.remembered
             .iter()
-            .position(|(remembered, _)| **remembered == *invitee)
+            .position(|entry| *entry.invitee == *invitee)
     }
 
     #[cfg(test)]
@@ -125,7 +141,7 @@ impl Invitations {
     pub(super) fn remembered(&self) -> Vec<(&str, &str)> {
         self.remembered
             .iter()
-            .map(|(invitee, inviter)| (&**invitee, &**inviter))
+            .map(|entry| (&*entry.invitee, &*entry.inviter))
             .collect()
     }
 }
@@ -215,10 +231,17 @@ impl Room {
             }
         };
         self.invitations.spend(invites.len(), ctx.now);
-        let invites: Vec<Invitation> = invites
-            .into_iter()
-            .filter(|invite| !self.is_banned(&invite.to))
-            .collect();
+        let inviter: Arc<str> = Arc::from(bare_jid(real));
+        let mut sent = Vec::with_capacity(invites.len());
+        for invite in invites {
+            let banned = self.is_banned(&invite.to);
+            self.invitations
+                .remember(Arc::clone(&invite.to), Arc::clone(&inviter), !banned);
+            if !banned {
+                sent.push(invite);
+            }
+        }
+        let invites = sent;
         for member in members {
             self.affiliations
                 .set(&member.jid, member.affiliation, None, member.local);
@@ -226,11 +249,6 @@ impl Room {
         }
         if invites.is_empty() {
             return ctx.quiet();
-        }
-        let inviter: Arc<str> = Arc::from(bare_jid(real));
-        for invite in &invites {
-            self.invitations
-                .remember(Arc::clone(&invite.to), Arc::clone(&inviter));
         }
         self.metrics
             .invitations(InvitationOutcome::Sent, invites.len());

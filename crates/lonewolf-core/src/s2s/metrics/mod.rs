@@ -154,6 +154,7 @@ impl AuthOutcome {
 pub(crate) enum StreamClose {
     StreamEnd,
     Idle,
+    Evicted,
     CertificateExpired,
     CertificateRevoked,
     RevocationUnknown,
@@ -186,9 +187,10 @@ impl StreamClose {
         )
     }
 
-    const ALL: [Self; 20] = [
+    const ALL: [Self; 21] = [
         Self::StreamEnd,
         Self::Idle,
+        Self::Evicted,
         Self::CertificateExpired,
         Self::CertificateRevoked,
         Self::RevocationUnknown,
@@ -213,6 +215,7 @@ impl StreamClose {
         match self {
             Self::StreamEnd => "stream_end",
             Self::Idle => "idle",
+            Self::Evicted => "evicted",
             Self::CertificateExpired => "certificate_expired",
             Self::CertificateRevoked => "certificate_revoked",
             Self::RevocationUnknown => "revocation_unknown",
@@ -416,6 +419,25 @@ impl BidiOutcome {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LinkEviction {
+    CachedFailure,
+    Attempt,
+    Established,
+}
+
+impl LinkEviction {
+    const ALL: [Self; 3] = [Self::CachedFailure, Self::Attempt, Self::Established];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::CachedFailure => "cached_failure",
+            Self::Attempt => "attempt",
+            Self::Established => "established",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BidiHandoff {
     InboundStream,
     DialedLink,
@@ -542,6 +564,7 @@ pub(crate) struct S2sMetrics {
     rate_limited: [AtomicU64; InboundLimit::ALL.len()],
     dns: [AtomicU64; DnsOutcome::ALL.len()],
     admission_rejected: [AtomicU64; AdmissionReason::ALL.len()],
+    link_evictions: [AtomicU64; LinkEviction::ALL.len()],
     peer_size_rejections: AtomicU64,
     bounces: [AtomicU64; BounceCondition::ALL.len()],
     dropped: [AtomicU64; DropReason::ALL.len()],
@@ -584,6 +607,7 @@ impl S2sMetrics {
             rate_limited: Default::default(),
             dns: Default::default(),
             admission_rejected: Default::default(),
+            link_evictions: Default::default(),
             peer_size_rejections: AtomicU64::new(0),
             bounces: Default::default(),
             dropped: Default::default(),
@@ -745,6 +769,10 @@ impl S2sMetrics {
 
     pub(crate) fn admission_rejected(&self, reason: AdmissionReason) {
         self.admission_rejected[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn link_evicted(&self, entry: LinkEviction) {
+        self.link_evictions[entry as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn peer_size_rejected(&self) {
@@ -1370,6 +1398,17 @@ impl S2sMetrics {
                 (
                     [("reason", value.as_str())],
                     self.admission_rejected[value as usize].load(Ordering::Relaxed),
+                )
+            }),
+        )?;
+        encode_counter(
+            encoder,
+            "s2s_outbound_evictions",
+            "Outbound link table entries removed to admit a new domain pair.",
+            LinkEviction::ALL.map(|entry| {
+                (
+                    [("entry", entry.as_str())],
+                    self.link_evictions[entry as usize].load(Ordering::Relaxed),
                 )
             }),
         )?;

@@ -512,6 +512,46 @@ fn peer_closing_tag_lets_the_current_write_finish_and_keeps_the_rest_queued() ->
 }
 
 #[test]
+fn eviction_lets_the_current_write_finish_and_keeps_the_rest_queued() -> TestResult {
+    test(async {
+        let f = Fixture::new(GlobalChunkAllocator)?;
+        let mut queue = f.queue(3).await?;
+        let pair = queue.pair.clone();
+        let counters = Arc::clone(&queue.counters);
+        let (_input, mut reader) = f.reader().await?;
+        let output = Output::default();
+        output.pause_write();
+        let mut writer = S2sWriter::opened(output.clone());
+        let p = peer();
+        let v = valid();
+        let end = {
+            let mut running = pin!(run_outbound(
+                &f.remote.inner,
+                &mut queue,
+                &mut reader,
+                &mut writer,
+                parameters(&p, &f.context, &v),
+                dispatch
+            ));
+            assert!(poll!(running.as_mut()).is_pending());
+            assert!(output.0.borrow().blocked_write);
+            f.remote.inner.state.lock().entries.remove(&pair);
+            counters.evict(Eviction::Close);
+            assert!(poll!(running.as_mut()).is_pending());
+            output.resume();
+            running.await
+        };
+        assert!(matches!(end.reason, StreamClose::Evicted));
+        assert!(!end.abort);
+        writer.flush().await.map_err(|error| format!("{error:?}"))?;
+        assert_eq!(output.text()?.matches("<message").count(), 1);
+        assert_eq!(queue.receiver.len(), 2);
+        f.cleanup(queue);
+        f.finish().await
+    })
+}
+
+#[test]
 fn address_violation_stops_sending_at_a_boundary() -> TestResult {
     test(async {
         let f = Fixture::new(GlobalChunkAllocator)?;

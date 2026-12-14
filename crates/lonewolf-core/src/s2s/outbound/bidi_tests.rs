@@ -693,7 +693,7 @@ fn a_queue_handed_to_an_inbound_stream_is_never_evicted() -> TestResult {
                 .inner
                 .state
                 .lock()
-                .eviction_victim(Instant::now()),
+                .eviction_victim(Instant::now(), TableLimits::of(&S2sLimits::default())),
             None
         );
         fixture.remote.stop();

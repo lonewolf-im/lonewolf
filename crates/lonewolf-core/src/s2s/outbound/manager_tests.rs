@@ -31,6 +31,13 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Manager = RemoteRouter<GlobalChunkAllocator>;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
+fn table(capacity: usize) -> TableLimits {
+    TableLimits {
+        capacity,
+        connect_timeout: Duration::from_secs(10),
+    }
+}
+
 pub(super) fn run(test: impl Future<Output = TestResult>) -> TestResult {
     Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, test))?
 }
@@ -354,9 +361,15 @@ fn retained_pairs_keep_their_slot_and_evict_failures_by_expiry_before_attempts()
                 pair("b.test"),
                 failure(earlier, Duration::from_secs(5), 7, RemoteFailure::Timeout),
             );
-            assert_eq!(state.retry_count("localhost", "a.test", now, 3), Ok(4));
+            assert_eq!(
+                state.retry_count("localhost", "a.test", now, table(3)),
+                Ok((4, None))
+            );
             assert_eq!(state.entries.len(), 3);
-            assert_eq!(state.retry_count("localhost", "new.test", now, 3), Ok(0));
+            assert_eq!(
+                state.retry_count("localhost", "new.test", now, table(3)),
+                Ok((0, Some(LinkEviction::CachedFailure)))
+            );
             assert!(!state.entries.contains_key(&pair("a.test")));
             assert!(state.entries.contains_key(&pair("b.test")));
             state.entries.insert(
@@ -364,16 +377,22 @@ fn retained_pairs_keep_their_slot_and_evict_failures_by_expiry_before_attempts()
                 failure(now, TIMEOUT, 1, RemoteFailure::Timeout),
             );
             assert_eq!(
-                state.retry_count("localhost", "new.test", now, 3),
+                state.retry_count("localhost", "new.test", now, table(3)),
                 Err(RemoteError::Backoff(RemoteFailure::Timeout))
             );
-            assert_eq!(state.retry_count("localhost", "next.test", now, 3), Ok(0));
+            assert_eq!(
+                state.retry_count("localhost", "next.test", now, table(3)),
+                Ok((0, Some(LinkEviction::CachedFailure)))
+            );
             assert!(!state.entries.contains_key(&pair("b.test")));
             state.entries.insert(
                 pair("next.test"),
                 failure(now, TIMEOUT * 2, 1, RemoteFailure::NotFound),
             );
-            assert_eq!(state.retry_count("localhost", "third.test", now, 3), Ok(0));
+            assert_eq!(
+                state.retry_count("localhost", "third.test", now, table(3)),
+                Ok((0, Some(LinkEviction::CachedFailure)))
+            );
             assert!(!state.entries.contains_key(&pair("new.test")));
             assert!(state.entries.contains_key(&pair("next.test")));
             assert!(state.entries.contains_key(&pair("live.test")));
@@ -537,7 +556,7 @@ fn jitter_is_capped_with_extreme_counts_and_elapsed_expiry() -> TestResult {
         failure(now, delay, u32::MAX, RemoteFailure::Timeout),
     );
     assert_eq!(
-        state.retry_count("localhost", "remote.test", now, 1),
+        state.retry_count("localhost", "remote.test", now, table(1)),
         Err(RemoteError::Backoff(RemoteFailure::Timeout))
     );
     Ok(())
@@ -803,7 +822,10 @@ fn eviction_uses_logical_expiry_instead_of_failure_start_time() -> TestResult {
             RemoteFailure::NotFound,
         ),
     );
-    assert_eq!(state.retry_count("localhost", "new.test", now, 2), Ok(0));
+    assert_eq!(
+        state.retry_count("localhost", "new.test", now, table(2)),
+        Ok((0, Some(LinkEviction::CachedFailure)))
+    );
     assert!(!state.entries.contains_key(&pair("earlier-expiry.test")));
     assert!(state.entries.contains_key(&pair("earlier-start.test")));
     Ok(())
@@ -1016,9 +1038,13 @@ fn a_full_table_without_failures_ends_the_longest_attempt() -> TestResult {
                 .entries
                 .contains_key(&pair("older.test"))
         );
-        assert!(older.queue.counters.evicted.load(Ordering::Acquire));
-        assert!(!younger.queue.counters.evicted.load(Ordering::Acquire));
-        assert!(!manager.inner.established(&older.queue));
+        assert_eq!(older.queue.counters.eviction(), Some(Eviction::Abort));
+        assert_eq!(younger.queue.counters.eviction(), None);
+        assert!(
+            !manager
+                .inner
+                .established(&older.queue, Ipv4Addr::LOCALHOST.into())
+        );
         let FailureDisposition::Bounce(older_queue) =
             manager
                 .inner
@@ -1041,8 +1067,247 @@ fn a_full_table_without_failures_ends_the_longest_attempt() -> TestResult {
     })
 }
 
+fn insert_link(
+    state: &mut State<GlobalChunkAllocator>,
+    remote: &str,
+    phase: Phase,
+    last_used: Instant,
+) -> LinkQueue<GlobalChunkAllocator> {
+    let (mut handle, queue) = new_link(pair(remote), 4, last_used);
+    handle.phase = phase;
+    state.entries.insert(pair(remote), Entry::Link(handle));
+    queue
+}
+
+fn established(address: [u8; 4]) -> Phase {
+    Phase::Established(IpAddr::from(address))
+}
+
+fn evict_victim(
+    state: &mut State<GlobalChunkAllocator>,
+    now: Instant,
+    table: TableLimits,
+) -> Option<String> {
+    let victim = state.eviction_victim(now, table)?;
+    state.entries.remove(&victim);
+    Some(victim.1.into())
+}
+
 #[test]
-fn an_established_link_keeps_its_slot_until_it_dials_again() -> TestResult {
+fn a_full_table_gives_way_in_tier_order() -> TestResult {
+    let manager = manager(S2sLimits::default())?;
+    let mut state = manager.inner.state.lock();
+    let limits = table(32);
+    let now = Instant::now();
+    let ago = |seconds| now.checked_sub(Duration::from_secs(seconds)).ok_or("clock");
+    let mut queues = vec![
+        insert_link(
+            &mut state,
+            "crowded-1.test",
+            established([10, 0, 0, 1]),
+            ago(3)?,
+        ),
+        insert_link(
+            &mut state,
+            "crowded-2.test",
+            established([10, 0, 0, 1]),
+            ago(2)?,
+        ),
+        insert_link(
+            &mut state,
+            "crowded-3.test",
+            established([10, 0, 0, 1]),
+            ago(1)?,
+        ),
+        insert_link(
+            &mut state,
+            "quiet.test",
+            established([10, 0, 0, 2]),
+            ago(100)?,
+        ),
+        insert_link(&mut state, "young.test", Phase::Dialing(ago(1)?), ago(1)?),
+        insert_link(
+            &mut state,
+            "stalled.test",
+            Phase::Dialing(ago(11)?),
+            ago(11)?,
+        ),
+        insert_link(&mut state, "inbound.test", Phase::Inbound, ago(500)?),
+    ];
+    state.entries.insert(
+        pair("failure.test"),
+        failure(now, Duration::from_secs(5), 1, RemoteFailure::Timeout),
+    );
+    for expected in [
+        "failure.test",
+        "stalled.test",
+        "crowded-1.test",
+        "quiet.test",
+        "crowded-2.test",
+    ] {
+        assert_eq!(
+            evict_victim(&mut state, now, limits).as_deref(),
+            Some(expected)
+        );
+    }
+    queues.push(insert_link(
+        &mut state,
+        "second-young.test",
+        Phase::Dialing(now),
+        now,
+    ));
+    assert_eq!(
+        evict_victim(&mut state, now, limits).as_deref(),
+        Some("young.test"),
+        "established links stopped giving way once attempts filled their share"
+    );
+    assert_eq!(
+        evict_victim(&mut state, now, limits).as_deref(),
+        Some("crowded-3.test")
+    );
+    assert_eq!(
+        evict_victim(&mut state, now, limits).as_deref(),
+        Some("second-young.test")
+    );
+    assert_eq!(evict_victim(&mut state, now, limits), None);
+    assert!(state.entries.contains_key(&pair("inbound.test")));
+    drop(queues);
+    Ok(())
+}
+
+#[test]
+fn crowded_groups_give_way_by_size_then_queue_then_last_use() -> TestResult {
+    let manager = manager(S2sLimits::default())?;
+    let mut state = manager.inner.state.lock();
+    let limits = table(16);
+    let now = Instant::now();
+    let ago = |seconds| now.checked_sub(Duration::from_secs(seconds)).ok_or("clock");
+    let queues = [
+        insert_link(&mut state, "a1.test", established([10, 0, 0, 1]), ago(50)?),
+        insert_link(&mut state, "a2.test", established([10, 0, 0, 1]), ago(10)?),
+        insert_link(&mut state, "a3.test", established([10, 0, 0, 1]), ago(20)?),
+        insert_link(&mut state, "b1.test", established([10, 0, 0, 2]), ago(100)?),
+        insert_link(&mut state, "b2.test", established([10, 0, 0, 2]), ago(200)?),
+    ];
+    queues[0].counters.count.store(1, Ordering::Relaxed);
+    assert_eq!(
+        evict_victim(&mut state, now, limits).as_deref(),
+        Some("a3.test")
+    );
+    assert_eq!(
+        evict_victim(&mut state, now, limits).as_deref(),
+        Some("b2.test")
+    );
+    assert_eq!(
+        evict_victim(&mut state, now, limits).as_deref(),
+        Some("a2.test")
+    );
+    assert_eq!(
+        evict_victim(&mut state, now, limits).as_deref(),
+        Some("b1.test"),
+        "a link with queued stanzas gave way before an idle one"
+    );
+    drop(queues);
+    Ok(())
+}
+
+#[test]
+fn address_groups_follow_ipv4_mapped_nat64_and_ipv6_prefixes() {
+    let group = |address: &str| address.parse().map(address_group);
+    let ipv4 = group("192.0.2.1");
+    assert_eq!(group("::ffff:192.0.2.1"), ipv4);
+    assert_eq!(group("64:ff9b::c000:201"), ipv4);
+    assert_ne!(group("192.0.2.2"), ipv4);
+    assert_eq!(group("2001:db8:1:2:3:4:5:6"), group("2001:db8:1:2:ffff::1"));
+    assert_ne!(group("2001:db8:1:2::1"), group("2001:db8:1:3::1"));
+    assert_eq!(group("64:ff9b:1::c000:201"), group("64:ff9b:1::1"));
+    assert_ne!(group("64:ff9b:1::c000:201"), ipv4);
+}
+
+#[test]
+fn evicted_established_links_close_in_order_only_within_their_share() -> TestResult {
+    let manager = manager(S2sLimits::default())?;
+    let mut state = manager.inner.state.lock();
+    let now = Instant::now();
+    let first = insert_link(&mut state, "first.test", established([10, 0, 0, 1]), now);
+    assert_eq!(
+        state.retry_count("localhost", "a.test", now, table(1)),
+        Ok((0, Some(LinkEviction::Established)))
+    );
+    assert_eq!(first.counters.eviction(), Some(Eviction::Close));
+    let share = ClosingShare {
+        closing: Arc::clone(&state.closing),
+        counters: Arc::clone(&first.counters),
+    };
+    let second = insert_link(&mut state, "second.test", established([10, 0, 0, 2]), now);
+    assert_eq!(
+        state.retry_count("localhost", "b.test", now, table(1)),
+        Ok((0, Some(LinkEviction::Established)))
+    );
+    assert_eq!(second.counters.eviction(), Some(Eviction::Abort));
+    drop(share);
+    assert_eq!(state.closing.load(Ordering::Acquire), 0);
+    let third = insert_link(&mut state, "third.test", established([10, 0, 0, 3]), now);
+    assert_eq!(
+        state.retry_count("localhost", "c.test", now, table(1)),
+        Ok((0, Some(LinkEviction::Established)))
+    );
+    assert_eq!(third.counters.eviction(), Some(Eviction::Close));
+    Ok(())
+}
+
+#[test]
+fn admitting_a_stanza_marks_its_link_as_used() -> TestResult {
+    run(async {
+        let limits = S2sLimits {
+            max_outbound_links: NonZeroUsize::new(16).ok_or("capacity")?,
+            ..Default::default()
+        };
+        let manager = manager(limits)?;
+        let clock = crate::clock::FrozenClock::start();
+        let older = manager
+            .admit("localhost", "older.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("older launch")?;
+        clock.advance(Duration::from_secs(1));
+        let newer = manager
+            .admit("localhost", "newer.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("newer launch")?;
+        for task in [&older, &newer] {
+            assert!(
+                manager
+                    .inner
+                    .established(&task.queue, Ipv4Addr::LOCALHOST.into())
+            );
+            while task.queue.receiver.try_recv().is_ok() {}
+        }
+        clock.advance(Duration::from_secs(1));
+        assert!(
+            manager
+                .admit("localhost", "older.test", message().await?)
+                .map_err(|error| format!("{error:?}"))?
+                .is_none()
+        );
+        while older.queue.receiver.try_recv().is_ok() {}
+        assert_eq!(
+            manager
+                .inner
+                .state
+                .lock()
+                .eviction_victim(clock.now(), table(16))
+                .map(|pair| pair.1),
+            Some("newer.test".into())
+        );
+        drop((older.queue, newer.queue));
+        drop((older.guard, newer.guard));
+        manager.join(clock.now() + TIMEOUT).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_stanza_for_an_evicted_pair_starts_a_new_attempt() -> TestResult {
     run(async {
         let limits = S2sLimits {
             max_outbound_links: NonZeroUsize::MIN,
@@ -1053,30 +1318,32 @@ fn an_established_link_keeps_its_slot_until_it_dials_again() -> TestResult {
             .admit("localhost", "live.test", message().await?)
             .map_err(|error| format!("{error:?}"))?
             .ok_or("live launch")?;
-        assert!(manager.inner.established(&live.queue));
-        assert!(matches!(
-            manager.admit("localhost", "other.test", message().await?),
-            Err(RemoteError::Busy)
-        ));
         assert!(
-            render(&manager.inner.metrics)?
-                .contains("s2s_admission_rejections_total{reason=\"link_limit\"} 1")
+            manager
+                .inner
+                .established(&live.queue, Ipv4Addr::LOCALHOST.into())
         );
-        manager.inner.dialing(&live.queue);
         let other = manager
             .admit("localhost", "other.test", message().await?)
             .map_err(|error| format!("{error:?}"))?
             .ok_or("other launch")?;
+        assert_eq!(live.queue.counters.eviction(), Some(Eviction::Close));
         assert!(
-            !manager
-                .inner
-                .state
-                .lock()
-                .entries
-                .contains_key(&pair("live.test"))
+            render(&manager.inner.metrics)?
+                .contains("s2s_outbound_evictions_total{entry=\"established\"} 1")
         );
-        drop((live.queue, other.queue));
-        drop((live.guard, other.guard));
+        let again = manager
+            .admit("localhost", "live.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("a stanza for the evicted pair did not start a new attempt")?;
+        assert!(!Arc::ptr_eq(&again.queue.counters, &live.queue.counters));
+        assert_eq!(other.queue.counters.eviction(), Some(Eviction::Abort));
+        assert!(
+            render(&manager.inner.metrics)?
+                .contains("s2s_outbound_evictions_total{entry=\"attempt\"} 1")
+        );
+        drop((live.queue, other.queue, again.queue));
+        drop((live.guard, other.guard, again.guard));
         manager.join(Instant::now() + TIMEOUT).await?;
         Ok(())
     })

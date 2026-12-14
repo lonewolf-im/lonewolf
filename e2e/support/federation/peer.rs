@@ -341,6 +341,19 @@ impl RawS2sPeer {
         super::phase("receive XML footer", self.stream.expect_footer())?;
         self.complete_tls_close()
     }
+    /// Reads the stanzas still in flight until the footer arrives, answers it, and returns how many were read.
+    pub fn drain_and_answer_close(&mut self) -> TestResult<usize> {
+        let mut received = 0;
+        while super::phase("drain until XML footer", self.stream.receive_or_footer())?.is_some() {
+            received += 1;
+        }
+        super::phase(
+            "send reciprocal XML footer",
+            self.stream.send("</stream:stream>"),
+        )?;
+        self.complete_tls_close()?;
+        Ok(received)
+    }
     pub fn answer_close(&mut self) -> TestResult {
         super::phase("receive XML footer", self.stream.expect_footer())?;
         super::phase(

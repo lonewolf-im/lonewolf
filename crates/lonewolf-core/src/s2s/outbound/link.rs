@@ -294,8 +294,7 @@ async fn serve<
     reader: &mut S2sReader<A, R>,
     writer: &mut S2sWriter<W>,
     validity: &LinkValidity,
-    receiver: &Receiver<Queued<A>>,
-    current: &mut Option<Queued<A>>,
+    queue: (&Receiver<Queued<A>>, &mut Option<Queued<A>>, &QueueCounters),
     router: &RouterHandle<A>,
 ) -> Closed {
     serve_with_clock(
@@ -303,7 +302,7 @@ async fn serve<
         reader,
         writer,
         validity,
-        (receiver, current),
+        queue,
         router,
         &SystemIdleClock,
     )
@@ -319,11 +318,11 @@ async fn serve_with_clock<
     reader: &mut S2sReader<A, R>,
     writer: &mut S2sWriter<W>,
     validity: &LinkValidity,
-    queue: (&Receiver<Queued<A>>, &mut Option<Queued<A>>),
+    queue: (&Receiver<Queued<A>>, &mut Option<Queued<A>>, &QueueCounters),
     router: &RouterHandle<A>,
     clock: &impl IdleClock,
 ) -> Closed {
-    let (receiver, current) = queue;
+    let (receiver, current, counters) = queue;
     let mut last_written = clock.now();
     let physical = reader.activity();
     let mut buffered = false;
@@ -352,6 +351,13 @@ async fn serve_with_clock<
                     S2sError::Timeout => StreamClose::StalledWrite,
                     _ => StreamClose::TransportError,
                 }),
+            }
+        };
+        // An evicted link loses its sender, so eviction is checked before the closed queue reads as a failed transport.
+        let next = async {
+            match race(counters.evicted(), next).await {
+                Either::Left(_) => Err(StreamClose::Evicted),
+                Either::Right(result) => result,
             }
         };
         let next = watch_control(Some(inner.stopped.clone()), Some(validity), pin!(next)).await;
@@ -469,6 +475,7 @@ where
         monitor,
         connection_id,
     } = live;
+    let counters = Arc::clone(&queue.counters);
     let write_timeout = Duration::from_secs(inner.limits.stalled_write_timeout_secs.get());
     let timeout = Duration::from_secs(inner.limits.negotiation_timeout_secs.get());
     let (reason, pending_ingress) = if bidi {
@@ -486,7 +493,7 @@ where
                 remote: queue.pair.1.clone(),
                 connection_id,
             };
-            let work = async {
+            let work = unless_aborted(&counters, async {
                 let end = duplex::run_outbound(
                     inner,
                     queue,
@@ -519,7 +526,7 @@ where
                         Err(reason) => reason,
                     }
                 }
-            };
+            });
             let reason = supervise(
                 monitor,
                 MonitorLog {
@@ -543,8 +550,16 @@ where
             current,
             ..
         } = queue;
-        let work = async {
-            let closed = serve(inner, reader, writer, validity, receiver, current, router).await;
+        let work = unless_aborted(&counters, async {
+            let closed = serve(
+                inner,
+                reader,
+                writer,
+                validity,
+                (receiver, current, &counters),
+                router,
+            )
+            .await;
             if closed.abort {
                 closed.reason
             } else {
@@ -563,7 +578,7 @@ where
                     Err(reason) => reason,
                 }
             }
-        };
+        });
         let reason = supervise(
             monitor,
             MonitorLog {
@@ -586,6 +601,17 @@ where
     reason
 }
 
+/// An evicted link that has no closing share left drops its transport at once, wherever it is.
+async fn unless_aborted(
+    counters: &QueueCounters,
+    work: impl Future<Output = StreamClose>,
+) -> StreamClose {
+    match race(counters.aborted(), work).await {
+        Either::Left(_) => StreamClose::Evicted,
+        Either::Right(reason) => reason,
+    }
+}
+
 /// The link state is boxed so spawning moves only a pointer. Unoptimized builds copy a spawned
 /// future through many frames, and the inline state overflows a worker stack.
 pub(super) fn task<A: ChunkAllocator + Clone + 'static>(
@@ -604,6 +630,7 @@ async fn run<A: ChunkAllocator + Clone + 'static>(
     mut queue: LinkQueue<A>,
     mut failures: u32,
 ) {
+    let _closing = inner.closing_share(&queue);
     loop {
         if inner.state.lock().stopped {
             break;
@@ -661,7 +688,7 @@ async fn run<A: ChunkAllocator + Clone + 'static>(
                 break;
             }
             Some(Either::Right(Ok(stream))) => {
-                if !inner.established(&queue) {
+                if !inner.established(&queue, stream.remote_address.ip()) {
                     drop(stream);
                     evicted(&inner, &router, &mut queue).await;
                     break;
@@ -727,14 +754,22 @@ async fn run<A: ChunkAllocator + Clone + 'static>(
         drop(listed);
         drop(gauge);
         queue.counters.ready.store(false, Ordering::Relaxed);
-        let mut state = inner.state.lock();
-        if state.stopped || queue.is_drained() || !state.owns(&queue.pair, &queue.counters) {
-            if state.owns(&queue.pair, &queue.counters) {
+        let finished = {
+            let mut state = inner.state.lock();
+            let owns = state.owns(&queue.pair, &queue.counters);
+            let finished = state.stopped || queue.is_drained() || !owns;
+            if finished && owns {
                 state.entries.remove(&queue.pair);
+            }
+            finished
+        };
+        if finished {
+            if queue.counters.eviction().is_some() {
+                discard_started(&inner, &mut queue.current);
+                evicted(&inner, &router, &mut queue).await;
             }
             break;
         }
-        drop(state);
     }
     queue.receiver.close();
     shutdown_queue(&inner, &queue.receiver, &queue.pair, &mut queue.current);
@@ -772,7 +807,7 @@ async fn evicted<A: ChunkAllocator + Clone + 'static>(
     tracing::debug!(
         local_domain = %log_domain(&queue.pair.0),
         remote_domain = %log_domain(&queue.pair.1),
-        "s2s link attempt evicted"
+        "s2s link evicted"
     );
     bounce_queue(
         inner,
@@ -781,6 +816,18 @@ async fn evicted<A: ChunkAllocator + Clone + 'static>(
         StanzaErrorCondition::RemoteServerTimeout,
     )
     .await;
+}
+
+/// Drops a stanza whose write had started, since the transport that carried part of it is gone.
+pub(super) fn discard_started<A: ChunkAllocator>(
+    inner: &Inner<A>,
+    current: &mut Option<Queued<A>>,
+) {
+    if let Some(head) = current.take_if(|head| head.reservation.is_none())
+        && !head.write_outcome_recorded
+    {
+        inner.metrics.dropped(DropReason::ConnectionLost, 1);
+    }
 }
 
 pub(super) fn shutdown_queue<A: ChunkAllocator>(
@@ -1526,8 +1573,7 @@ mod tests {
                         &mut reader,
                         &mut writer,
                         &LinkValidity::fixed(SystemTime::now() + Duration::from_secs(60)),
-                        &task.queue.receiver,
-                        &mut current,
+                        (&task.queue.receiver, &mut current, &task.queue.counters),
                         &crate::router::Router::new(
                             manager.inner.hosts.clone(),
                             crate::router::local::LocalRouter::new(GlobalChunkAllocator),
@@ -1980,7 +2026,7 @@ mod tests {
                     &mut reader,
                     &mut writer,
                     &validity,
-                    (&task.queue.receiver, &mut current),
+                    (&task.queue.receiver, &mut current, &task.queue.counters),
                     &router,
                     &clock
                 ));
@@ -2098,6 +2144,154 @@ mod tests {
                     .join(Instant::now() + Duration::from_secs(5))
                     .await?;
             }
+            Ok(())
+        })
+    }
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    async fn silent_reader(
+        manager: &RemoteRouter<GlobalChunkAllocator>,
+    ) -> TestResult<(
+        tokio::io::DuplexStream,
+        S2sReader<GlobalChunkAllocator, tokio::io::BufReader<tokio::io::DuplexStream>>,
+    )> {
+        use tokio::io::AsyncWriteExt as _;
+        let (mut input, output) = tokio::io::duplex(1024);
+        input
+            .write_all(b"<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server' version='1.0'>")
+            .await?;
+        let limits = &manager.inner.limits;
+        let mut reader = S2sReader::new(
+            tokio::io::BufReader::new(output),
+            &S2sReaderLimits {
+                max_stanza_bytes: limits.max_stanza_bytes,
+                stanzas: limits.incoming_stanzas_per_connection.clone(),
+                xml: limits.incoming_xml_per_connection.clone(),
+            },
+            GlobalChunkAllocator,
+            None,
+        );
+        assert!(matches!(
+            reader.next_event().await,
+            Ok(Some(StreamEvent::StreamStart { .. }))
+        ));
+        Ok((input, reader))
+    }
+
+    #[test]
+    fn an_evicted_link_stops_taking_stanzas_before_its_closed_queue_reads_as_a_failure()
+    -> TestResult {
+        run(async {
+            let manager = manager(S2sLimits::default())?;
+            let task = manager
+                .admit("localhost", "remote.test", message().await?)
+                .map_err(|error| format!("{error:?}"))?
+                .ok_or("launch")?;
+            manager
+                .admit("localhost", "remote.test", message().await?)
+                .map_err(|error| format!("{error:?}"))?;
+            let (_input, mut reader) = silent_reader(&manager).await?;
+            manager.inner.state.lock().entries.remove(&task.queue.pair);
+            task.queue.counters.evict(Eviction::Close);
+            let calls = Arc::new(PlMutex::new(Calls {
+                accepts: true,
+                ..Calls::default()
+            }));
+            let mut writer = S2sWriter::opened(ControlledWriter(Arc::clone(&calls)));
+            let router = crate::router::Router::new(
+                manager.inner.hosts.clone(),
+                crate::router::local::LocalRouter::new(GlobalChunkAllocator),
+            )
+            .handle();
+            let mut current = None;
+            let closed = serve(
+                &manager.inner,
+                &mut reader,
+                &mut writer,
+                &LinkValidity::fixed(SystemTime::now() + Duration::from_secs(60)),
+                (&task.queue.receiver, &mut current, &task.queue.counters),
+                &router,
+            )
+            .await;
+            assert_eq!(closed.reason.as_str(), StreamClose::Evicted.as_str());
+            assert!(!closed.abort);
+            assert_eq!(calls.lock().writes, 0);
+            assert_eq!(task.queue.counters.count.load(Ordering::Relaxed), 2);
+            manager.stop();
+            shutdown_queue(
+                &manager.inner,
+                &task.queue.receiver,
+                &task.queue.pair,
+                &mut current,
+            );
+            drop(task);
+            manager
+                .join(Instant::now() + Duration::from_secs(5))
+                .await?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_evicted_link_without_a_closing_share_drops_a_blocked_write() -> TestResult {
+        run(async {
+            let manager = manager(S2sLimits::default())?;
+            let body = "x".repeat(8192);
+            let task = manager
+                .admit(
+                    "localhost",
+                    "remote.test",
+                    stanza(&format!(
+                        "<message from='alice@localhost' to='bob@remote.test'><body>{body}</body></message>"
+                    ))
+                    .await?,
+                )
+                .map_err(|error| format!("{error:?}"))?
+                .ok_or("launch")?;
+            let (_input, mut reader) = silent_reader(&manager).await?;
+            let calls = Arc::new(PlMutex::new(Calls::default()));
+            let mut writer = S2sWriter::opened(ControlledWriter(Arc::clone(&calls)));
+            let router = crate::router::Router::new(
+                manager.inner.hosts.clone(),
+                crate::router::local::LocalRouter::new(GlobalChunkAllocator),
+            )
+            .handle();
+            let validity = LinkValidity::fixed(SystemTime::now() + Duration::from_secs(60));
+            let mut current = None;
+            let reason = {
+                let mut running = pin!(unless_aborted(&task.queue.counters, async {
+                    serve(
+                        &manager.inner,
+                        &mut reader,
+                        &mut writer,
+                        &validity,
+                        (&task.queue.receiver, &mut current, &task.queue.counters),
+                        &router,
+                    )
+                    .await
+                    .reason
+                }));
+                assert!(poll!(running.as_mut()).is_pending());
+                assert!(calls.lock().writes > 0);
+                manager.inner.state.lock().entries.remove(&task.queue.pair);
+                task.queue.counters.evict(Eviction::Abort);
+                compio::time::timeout(Duration::from_secs(5), running)
+                    .await
+                    .map_err(|_| "an aborted eviction waited for the blocked write")?
+            };
+            assert_eq!(reason.as_str(), StreamClose::Evicted.as_str());
+            discard_started(&manager.inner, &mut current);
+            assert!(current.is_none());
+            assert!(
+                render(&manager.inner.metrics)?
+                    .contains("s2s_dropped_stanzas_total{reason=\"connection_lost\"} 1")
+            );
+            manager.stop();
+            drop(task);
+            manager
+                .join(Instant::now() + Duration::from_secs(5))
+                .await?;
             Ok(())
         })
     }

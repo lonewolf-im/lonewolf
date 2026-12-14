@@ -3,10 +3,10 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use async_channel::{Receiver, Sender};
@@ -31,7 +31,7 @@ use super::ConnectionSocket;
 use super::connections::{ConnectionRegistry, ConnectionTraffic, TlsSummary};
 use super::dns::Resolver;
 use super::metrics::{
-    AdmissionReason, ConnectionGauge, DropReason, LinkSnapshot, LinkStats, S2sMetrics,
+    AdmissionReason, ConnectionGauge, DropReason, LinkEviction, LinkSnapshot, LinkStats, S2sMetrics,
 };
 use super::revocation::{PeerRevocation, PeerVerification, RevocationVerdict};
 use super::stream::traffic::{ConnectionActivity, S2sByteObserver};
@@ -163,6 +163,8 @@ impl<A: ChunkAllocator> LinkQueue<A> {
 struct State<A: ChunkAllocator> {
     entries: HashMap<Pair, Entry<A>>,
     standby: HashMap<Pair, Vec<Standby<A>>>,
+    /// Evicted established links that are still closing their stream in order.
+    closing: Arc<AtomicUsize>,
     stopped: bool,
     stop: Option<oneshot::Sender<()>>,
 }
@@ -185,7 +187,16 @@ enum Entry<A: ChunkAllocator> {
 struct LinkHandle<A: ChunkAllocator> {
     sender: Sender<Queued<A>>,
     counters: Arc<QueueCounters>,
-    establishing_since: Option<Instant>,
+    phase: Phase,
+    /// When a stanza was last admitted for the pair; nothing the peer sends counts.
+    last_used: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Phase {
+    Dialing(Instant),
+    Established(IpAddr),
+    Inbound,
 }
 
 fn new_link<A: ChunkAllocator>(
@@ -199,7 +210,8 @@ fn new_link<A: ChunkAllocator>(
         LinkHandle {
             sender,
             counters: Arc::clone(&counters),
-            establishing_since: Some(now),
+            phase: Phase::Dialing(now),
+            last_used: now,
         },
         LinkQueue {
             pair,
@@ -210,39 +222,131 @@ fn new_link<A: ChunkAllocator>(
     )
 }
 
-/// Variant order is the eviction priority: cached failures by expiry, then connection attempts by age.
+/// Variant order is the eviction priority: expired failures, most overdue first, then the failure that expires first.
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
-enum EvictionOrder {
-    ExpiredFailure(Reverse<Duration>),
-    CachedFailure(Duration),
-    Attempt(Instant),
+enum FailureOrder {
+    Expired(Reverse<Duration>),
+    Cached(Duration),
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Eviction {
+    Close,
+    Abort,
+}
+
+#[derive(Clone, Copy)]
+struct TableLimits {
+    capacity: usize,
+    connect_timeout: Duration,
+}
+
+impl TableLimits {
+    fn of(limits: &S2sLimits) -> Self {
+        Self {
+            capacity: limits.max_outbound_links.get(),
+            connect_timeout: Duration::from_secs(limits.connect_timeout_secs.get()),
+        }
+    }
+
+    /// The share of the table one remote address may hold, that connection attempts may hold
+    /// before established links stop giving way to them, and that evicted links may spend closing.
+    fn share(self) -> usize {
+        (self.capacity / 16).max(1)
+    }
+}
+
+/// Groups links by the operator behind their remote address: an IPv6 host usually holds a whole /64,
+/// and IPv4-mapped and well-known NAT64 addresses carry the IPv4 address of the real peer.
+fn address_group(address: IpAddr) -> IpAddr {
+    const NAT64_PREFIX: u128 = 0x0064_ff9b_0000_0000_0000_0000;
+    match address {
+        IpAddr::V4(address) => IpAddr::V4(address),
+        IpAddr::V6(address) => {
+            if let Some(mapped) = address.to_ipv4_mapped() {
+                return IpAddr::V4(mapped);
+            }
+            let bits = u128::from(address);
+            if bits >> 32 == NAT64_PREFIX {
+                return IpAddr::V4(Ipv4Addr::from(bits as u32));
+            }
+            IpAddr::V6(Ipv6Addr::from(bits & !u128::from(u64::MAX)))
+        }
+    }
+}
+
+fn keep_min<T: Ord>(slot: &mut Option<T>, candidate: T) {
+    if slot.as_ref().is_none_or(|current| candidate < *current) {
+        *slot = Some(candidate);
+    }
+}
+
+const KEPT: u8 = 0;
+const CLOSE: u8 = 1;
+const ABORT: u8 = 2;
 
 #[derive(Default)]
 struct QueueCounters {
     count: AtomicUsize,
     bytes: AtomicUsize,
     ready: AtomicBool,
-    evicted: AtomicBool,
-    eviction: AtomicWaker,
+    eviction: AtomicU8,
+    eviction_waker: AtomicWaker,
 }
 
 impl QueueCounters {
-    fn evict(&self) {
-        self.evicted.store(true, Ordering::Release);
-        self.eviction.wake();
+    fn evict(&self, eviction: Eviction) {
+        let value = match eviction {
+            Eviction::Close => CLOSE,
+            Eviction::Abort => ABORT,
+        };
+        self.eviction.store(value, Ordering::Release);
+        self.eviction_waker.wake();
+    }
+
+    fn eviction(&self) -> Option<Eviction> {
+        match self.eviction.load(Ordering::Acquire) {
+            KEPT => None,
+            CLOSE => Some(Eviction::Close),
+            _ => Some(Eviction::Abort),
+        }
     }
 
     /// Resolves once the link has left the table to make room for another pair.
-    fn evicted(&self) -> impl std::future::Future<Output = ()> + '_ {
-        std::future::poll_fn(|cx| {
-            self.eviction.register(cx.waker());
-            if self.evicted.load(Ordering::Acquire) {
-                std::task::Poll::Ready(())
-            } else {
-                std::task::Poll::Pending
+    fn evicted(&self) -> impl std::future::Future<Output = Eviction> + '_ {
+        self.evicted_when(|_| true)
+    }
+
+    /// Resolves once the link has left the table and must drop its transport without closing it.
+    fn aborted(&self) -> impl std::future::Future<Output = Eviction> + '_ {
+        self.evicted_when(|eviction| eviction == Eviction::Abort)
+    }
+
+    fn evicted_when(
+        &self,
+        wanted: fn(Eviction) -> bool,
+    ) -> impl std::future::Future<Output = Eviction> + '_ {
+        std::future::poll_fn(move |cx| {
+            self.eviction_waker.register(cx.waker());
+            match self.eviction().filter(|eviction| wanted(*eviction)) {
+                Some(eviction) => std::task::Poll::Ready(eviction),
+                None => std::task::Poll::Pending,
             }
         })
+    }
+}
+
+/// Releases the closing share an evicted established link took, once its task ends.
+struct ClosingShare {
+    closing: Arc<AtomicUsize>,
+    counters: Arc<QueueCounters>,
+}
+
+impl Drop for ClosingShare {
+    fn drop(&mut self) {
+        if self.counters.eviction() == Some(Eviction::Close) {
+            self.closing.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -337,6 +441,13 @@ impl<A: ChunkAllocator> State<A> {
             .map(|(_, entry)| entry)
     }
 
+    fn find_mut(&mut self, local: &str, remote: &str) -> Option<&mut Entry<A>> {
+        self.entries
+            .iter_mut()
+            .find(|((l, r), _)| l.as_ref() == local && r.as_ref() == remote)
+            .map(|(_, entry)| entry)
+    }
+
     fn active_backoff(&self, local: &str, remote: &str, now: Instant) -> Option<RemoteFailure> {
         match self.find(local, remote) {
             Some(Entry::Backoff {
@@ -349,52 +460,130 @@ impl<A: ChunkAllocator> State<A> {
         }
     }
 
+    /// Returns the failures recorded for the pair, and the kind of entry that left the table to make room for it.
     fn retry_count(
         &mut self,
         local: &str,
         remote: &str,
         now: Instant,
-        capacity: usize,
-    ) -> Result<u32, RemoteError> {
+        table: TableLimits,
+    ) -> Result<(u32, Option<LinkEviction>), RemoteError> {
         if let Some(condition) = self.active_backoff(local, remote, now) {
             return Err(RemoteError::Backoff(condition));
         }
         match self.find(local, remote) {
-            Some(Entry::Backoff { failures, .. }) => return Ok(*failures),
-            Some(Entry::Link(_)) => return Ok(0),
+            Some(Entry::Backoff { failures, .. }) => return Ok((*failures, None)),
+            Some(Entry::Link(_)) => return Ok((0, None)),
             None => {}
         }
-        if self.entries.len() >= capacity {
-            let Some(victim) = self.eviction_victim(now) else {
-                return Err(RemoteError::Busy);
-            };
-            if let Some(Entry::Link(link)) = self.entries.remove(&victim) {
-                link.counters.evict();
-            }
+        if self.entries.len() < table.capacity {
+            return Ok((0, None));
         }
-        Ok(0)
+        let Some(victim) = self.eviction_victim(now, table) else {
+            return Err(RemoteError::Busy);
+        };
+        let evicted = match self.entries.remove(&victim) {
+            Some(Entry::Link(link)) => match link.phase {
+                Phase::Established(_) => {
+                    let eviction = if self.closing.load(Ordering::Acquire) < table.share() {
+                        self.closing.fetch_add(1, Ordering::AcqRel);
+                        Eviction::Close
+                    } else {
+                        Eviction::Abort
+                    };
+                    link.counters.evict(eviction);
+                    LinkEviction::Established
+                }
+                Phase::Dialing(_) | Phase::Inbound => {
+                    link.counters.evict(Eviction::Abort);
+                    LinkEviction::Attempt
+                }
+            },
+            _ => LinkEviction::CachedFailure,
+        };
+        Ok((0, Some(evicted)))
     }
 
-    fn eviction_victim(&self, now: Instant) -> Option<Pair> {
-        self.entries
-            .iter()
-            .filter_map(|(pair, entry)| {
-                let order = match entry {
-                    Entry::Backoff {
-                        started_at, delay, ..
-                    } => {
-                        let elapsed = now.saturating_duration_since(*started_at);
-                        match elapsed.checked_sub(*delay) {
-                            Some(overdue) => EvictionOrder::ExpiredFailure(Reverse(overdue)),
-                            None => EvictionOrder::CachedFailure(delay.saturating_sub(elapsed)),
+    /// Picks the entry that gives way to a new pair when the table is full, or none when every
+    /// entry must keep its place.
+    ///
+    /// Cached failures go first, then attempts older than the connect timeout, then established
+    /// links of a remote address above its share. Established links within their share go next,
+    /// but only while attempts hold less than their share, so a flood of attempts cannot push
+    /// out live links. The oldest attempt goes last. A queue carried by an inbound stream never
+    /// gives way.
+    fn eviction_victim(&self, now: Instant, table: TableLimits) -> Option<Pair> {
+        let mut failure = None;
+        let mut stalled = None;
+        let mut oldest = None;
+        let mut attempts = 0;
+        let mut established = false;
+        for (pair, entry) in &self.entries {
+            match entry {
+                Entry::Backoff {
+                    started_at, delay, ..
+                } => {
+                    let elapsed = now.saturating_duration_since(*started_at);
+                    let order = match elapsed.checked_sub(*delay) {
+                        Some(overdue) => FailureOrder::Expired(Reverse(overdue)),
+                        None => FailureOrder::Cached(delay.saturating_sub(elapsed)),
+                    };
+                    keep_min(&mut failure, (order, pair));
+                }
+                Entry::Link(link) => match link.phase {
+                    Phase::Dialing(since) => {
+                        attempts += 1;
+                        if now.saturating_duration_since(since) > table.connect_timeout {
+                            keep_min(&mut stalled, (since, pair));
                         }
+                        keep_min(&mut oldest, (since, pair));
                     }
-                    Entry::Link(link) => EvictionOrder::Attempt(link.establishing_since?),
+                    Phase::Established(_) => established = true,
+                    Phase::Inbound => {}
+                },
+            }
+        }
+        if let Some((_, pair)) = failure {
+            return Some(pair.clone());
+        }
+        if let Some((_, pair)) = stalled {
+            return Some(pair.clone());
+        }
+        if established {
+            let share = table.share();
+            let mut groups: HashMap<IpAddr, usize> = HashMap::new();
+            for entry in self.entries.values() {
+                if let Entry::Link(LinkHandle {
+                    phase: Phase::Established(group),
+                    ..
+                }) = entry
+                {
+                    *groups.entry(*group).or_default() += 1;
+                }
+            }
+            let mut crowded = None;
+            let mut quiet = None;
+            for (pair, entry) in &self.entries {
+                let Entry::Link(link) = entry else { continue };
+                let Phase::Established(group) = link.phase else {
+                    continue;
                 };
-                Some((order, pair))
-            })
-            .min()
-            .map(|(_, pair)| pair.clone())
+                let size = groups.get(&group).copied().unwrap_or_default();
+                let queued = link.counters.count.load(Ordering::Relaxed) > 0;
+                if size > share {
+                    keep_min(&mut crowded, (Reverse(size), queued, link.last_used, pair));
+                } else if attempts < share {
+                    keep_min(&mut quiet, (queued, link.last_used, pair));
+                }
+            }
+            if let Some((.., pair)) = crowded {
+                return Some(pair.clone());
+            }
+            if let Some((.., pair)) = quiet {
+                return Some(pair.clone());
+            }
+        }
+        oldest.map(|(_, pair)| pair.clone())
     }
 
     fn owns(&self, pair: &Pair, counters: &Arc<QueueCounters>) -> bool {
@@ -402,15 +591,10 @@ impl<A: ChunkAllocator> State<A> {
     }
 
     /// Returns whether the link still holds its slot.
-    fn set_establishing(
-        &mut self,
-        pair: &Pair,
-        counters: &Arc<QueueCounters>,
-        since: Option<Instant>,
-    ) -> bool {
+    fn set_phase(&mut self, pair: &Pair, counters: &Arc<QueueCounters>, phase: Phase) -> bool {
         match self.entries.get_mut(pair) {
             Some(Entry::Link(link)) if Arc::ptr_eq(&link.counters, counters) => {
-                link.establishing_since = since;
+                link.phase = phase;
                 true
             }
             _ => false,
@@ -450,6 +634,7 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
             state: PlMutex::new(State {
                 entries: HashMap::new(),
                 standby: HashMap::new(),
+                closing: Arc::default(),
                 stopped: false,
                 stop: Some(stop),
             }),
@@ -565,33 +750,34 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
             return Err(RemoteError::Busy);
         };
         let now = crate::clock::now();
-        let failures = match state.retry_count(
-            local,
-            remote,
-            now,
-            self.inner.limits.max_outbound_links.get(),
-        ) {
-            Ok(failures) => failures,
-            Err(error) => {
-                self.inner.metrics.admission_rejected(
-                    if matches!(error, RemoteError::Backoff(_)) {
-                        AdmissionReason::Backoff
-                    } else {
-                        AdmissionReason::LinkLimit
-                    },
-                );
+        let failures =
+            match state.retry_count(local, remote, now, TableLimits::of(&self.inner.limits)) {
+                Ok((failures, evicted)) => {
+                    if let Some(evicted) = evicted {
+                        self.inner.metrics.link_evicted(evicted);
+                    }
+                    failures
+                }
+                Err(error) => {
+                    self.inner.metrics.admission_rejected(
+                        if matches!(error, RemoteError::Backoff(_)) {
+                            AdmissionReason::Backoff
+                        } else {
+                            AdmissionReason::LinkLimit
+                        },
+                    );
+                    return Err(error);
+                }
+            };
+        if let Some(Entry::Link(handle)) = state.find_mut(local, remote) {
+            if let Err(error) = handle.enqueue(stanza, bytes, &self.inner.limits) {
+                self.inner
+                    .metrics
+                    .admission_rejected(AdmissionReason::QueueFull);
                 return Err(error);
             }
-        };
-        if let Some(Entry::Link(handle)) = state.find(local, remote) {
-            return handle
-                .enqueue(stanza, bytes, &self.inner.limits)
-                .inspect_err(|_| {
-                    self.inner
-                        .metrics
-                        .admission_rejected(AdmissionReason::QueueFull);
-                })
-                .map(|()| None);
+            handle.last_used = now;
+            return Ok(None);
         }
         let (handle, queue) = new_link(
             (local.into(), remote.into()),
@@ -744,16 +930,27 @@ impl<A: ChunkAllocator> Inner<A> {
     }
 
     fn dialing(&self, queue: &LinkQueue<A>) {
-        self.state
-            .lock()
-            .set_establishing(&queue.pair, &queue.counters, Some(crate::clock::now()));
+        self.state.lock().set_phase(
+            &queue.pair,
+            &queue.counters,
+            Phase::Dialing(crate::clock::now()),
+        );
     }
 
     /// Returns false when the attempt lost its slot before it could be marked established.
-    fn established(&self, queue: &LinkQueue<A>) -> bool {
-        self.state
-            .lock()
-            .set_establishing(&queue.pair, &queue.counters, None)
+    fn established(&self, queue: &LinkQueue<A>, remote_address: IpAddr) -> bool {
+        self.state.lock().set_phase(
+            &queue.pair,
+            &queue.counters,
+            Phase::Established(address_group(remote_address)),
+        )
+    }
+
+    fn closing_share(&self, queue: &LinkQueue<A>) -> ClosingShare {
+        ClosingShare {
+            closing: Arc::clone(&self.state.lock().closing),
+            counters: Arc::clone(&queue.counters),
+        }
     }
 
     fn failed(

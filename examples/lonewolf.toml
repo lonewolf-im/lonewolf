@@ -307,10 +307,12 @@
 # Use bytes_per_second for the sustained byte rate and burst_bytes for the bucket capacity.
 # incoming_xml_per_connection = { bytes_per_second = 1_048_576, burst_bytes = 4_194_304 }
 
-# Limit retained outbound domain pairs, including cached failures and connection attempts.
+# Limit retained outbound domain pairs, including cached failures, connection attempts and established links.
 # Raise it when the server keeps links to many remote domains at once.
-# At capacity, a new pair replaces the cached failure that expires first, or else the oldest connection attempt, whose stanzas bounce.
-# New pairs fail with resource-constraint only when every pair has an established link.
+# At capacity, a new pair replaces the first of: the cached failure that expires first, an attempt older than
+# connect_timeout_secs, a link to a remote address that holds more than a sixteenth of the table, an idle or least
+# recently used link while attempts hold less than a sixteenth, or the oldest attempt. Their unsent stanzas bounce.
+# New pairs fail with resource-constraint only when every pair is carried by a peer's inbound stream.
 # max_outbound_links = 1_024
 
 # Limit queued stanzas per link; a full queue rejects new stanzas with resource-constraint.

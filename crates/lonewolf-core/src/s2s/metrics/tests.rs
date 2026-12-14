@@ -57,9 +57,10 @@ const AUTH_OUTCOME_LABELS: [&str; 23] = [
     "protocol",
 ];
 
-const STREAM_CLOSE_LABELS: [&str; 20] = [
+const STREAM_CLOSE_LABELS: [&str; 21] = [
     "stream_end",
     "idle",
+    "evicted",
     "certificate_expired",
     "certificate_revoked",
     "revocation_unknown",
@@ -106,6 +107,8 @@ const ADMISSION_REASON_LABELS: [&str; 6] = [
     "namespace_limit",
     "stopped",
 ];
+
+const LINK_EVICTION_LABELS: [&str; 3] = ["cached_failure", "attempt", "established"];
 
 const BOUNCE_CONDITION_LABELS: [&str; 4] = [
     "remote_server_not_found",
@@ -158,6 +161,10 @@ fn label_values_and_indexes_are_fixed() {
     for (index, value) in AdmissionReason::ALL.into_iter().enumerate() {
         assert_eq!(value as usize, index);
         assert_eq!(value.as_str(), ADMISSION_REASON_LABELS[index]);
+    }
+    for (index, value) in LinkEviction::ALL.into_iter().enumerate() {
+        assert_eq!(value as usize, index);
+        assert_eq!(value.as_str(), LINK_EVICTION_LABELS[index]);
     }
     for (index, value) in BounceCondition::ALL.into_iter().enumerate() {
         assert_eq!(value as usize, index);
@@ -235,6 +242,9 @@ fn record_all(metrics: &Arc<S2sMetrics>) -> Vec<ConnectionGauge> {
     }
     for reason in AdmissionReason::ALL {
         metrics.admission_rejected(reason);
+    }
+    for entry in LinkEviction::ALL {
+        metrics.link_evicted(entry);
     }
     metrics.peer_size_rejected();
     for condition in BounceCondition::ALL {
@@ -383,6 +393,12 @@ fn every_recorder_encodes_exact_samples() -> Result<(), fmt::Error> {
         assert_sample(
             &output,
             &format!("lonewolf_s2s_admission_rejections_total{{reason=\"{value}\"}} 1"),
+        );
+    }
+    for value in LINK_EVICTION_LABELS {
+        assert_sample(
+            &output,
+            &format!("lonewolf_s2s_outbound_evictions_total{{entry=\"{value}\"}} 1"),
         );
     }
     assert_sample(&output, "lonewolf_s2s_peer_size_rejections_total 1");
@@ -586,6 +602,7 @@ fn every_family_has_only_its_bounded_labels() -> Result<(), fmt::Error> {
                 &["reason"]
             }
             "lonewolf_s2s_bounces_total" => &["condition"],
+            "lonewolf_s2s_outbound_evictions_total" => &["entry"],
             "lonewolf_s2s_bidi_handoffs_total" => &["target"],
             "lonewolf_s2s_outbound_links" => &["state"],
             "lonewolf_s2s_outbound_queued_stanzas" | "lonewolf_s2s_outbound_queued_bytes" => &[],
@@ -599,7 +616,7 @@ fn every_family_has_only_its_bounded_labels() -> Result<(), fmt::Error> {
             .collect::<Result<_, _>>()?;
         assert_eq!(actual, expected, "{line}");
     }
-    assert_eq!(families.len(), 38);
+    assert_eq!(families.len(), 39);
     Ok(())
 }
 

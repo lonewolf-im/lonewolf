@@ -366,6 +366,7 @@ enum FirstEvent {
     Sent(SendEnd),
     Invalid(StreamClose),
     Shutdown,
+    Evicted,
     Idle,
 }
 
@@ -393,6 +394,10 @@ where
         mut source,
         outbound,
     } = session;
+    let counters = match &source {
+        QueueSource::Owned(queue) => Some(Arc::clone(&queue.counters)),
+        QueueSource::Assigned(..) => None,
+    };
     let activity = Activity {
         at: Cell::new(clock.now()),
         receiving: Cell::new(false),
@@ -426,6 +431,14 @@ where
         )));
         let mut invalid = pin!(parameters.validity.wait());
         let mut shutdown = pin!(shutdown);
+        let mut evicted = pin!(async {
+            match &counters {
+                Some(counters) => {
+                    counters.evicted().await;
+                }
+                None => std::future::pending().await,
+            }
+        });
         let mut deadline = last_activity() + parameters.idle_timeout;
         loop {
             let Some(receiver) = receiving.as_mut().as_pin_mut() else {
@@ -449,7 +462,14 @@ where
                         Either::Right((event, _)) => event,
                     }
                 };
-                match select(shutdown.as_mut(), pin!(authenticated)).await {
+                // An evicted link loses its sender, so eviction is checked before the closed queue reads as a failed transport.
+                let kept = async {
+                    match select(evicted.as_mut(), pin!(authenticated)).await {
+                        Either::Left(_) => FirstEvent::Evicted,
+                        Either::Right((event, _)) => event,
+                    }
+                };
+                match select(shutdown.as_mut(), pin!(kept)).await {
                     Either::Left(_) => FirstEvent::Shutdown,
                     Either::Right((event, _)) => event,
                 }
@@ -468,6 +488,7 @@ where
                     DuplexEnd::new(StreamClose::Shutdown)
                 }
                 FirstEvent::Invalid(reason) => DuplexEnd::new(reason),
+                FirstEvent::Evicted => DuplexEnd::new(StreamClose::Evicted),
                 FirstEvent::Idle => {
                     let now = clock.now();
                     let idle_at = last_activity() + parameters.idle_timeout;
@@ -493,20 +514,8 @@ where
             break end.finish(&activity.stop, sender).await;
         }
     };
-    if let Some(queue) = source.queue_mut()
-        && queue
-            .current
-            .as_ref()
-            .is_some_and(|head| head.reservation.is_none())
-    {
-        if queue
-            .current
-            .as_ref()
-            .is_some_and(|head| !head.write_outcome_recorded)
-        {
-            inner.metrics.dropped(DropReason::ConnectionLost, 1);
-        }
-        queue.current = None;
+    if let Some(queue) = source.queue_mut() {
+        link::discard_started(inner, &mut queue.current);
     }
     end
 }

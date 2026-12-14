@@ -9,6 +9,7 @@ use std::time::{Instant, SystemTime};
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::stanza::RoutedStanza;
+use prometheus_client::collector::Collector;
 
 use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HandlerError, HostLookup};
@@ -162,6 +163,12 @@ pub trait ServiceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         _room: &'a str,
         _reason: Option<&'a str>,
     ) -> Option<ExtensionFuture<'a, Result<RoomDestruction, StorageError>>> {
+        None
+    }
+
+    /// The metrics of every domain the handler serves. Each handler's collector is registered once, however many
+    /// domains share the handler.
+    fn collector(&self) -> Option<Box<dyn Collector>> {
         None
     }
 }

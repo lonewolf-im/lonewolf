@@ -6,6 +6,7 @@ use std::sync::Arc;
 use parking_lot::Mutex as PlMutex;
 
 use super::{bare_jid, domain_of};
+use crate::muc::metrics::MucMetrics;
 
 pub(in crate::muc) const MAX_VISITS_PER_ACCOUNT: usize = 1_024;
 pub(in crate::muc) const VISITS_PER_DOMAIN_DIVISOR: usize = 16;
@@ -15,6 +16,7 @@ pub(in crate::muc) struct Visitors {
     per_account: usize,
     per_domain: usize,
     counts: PlMutex<Counts>,
+    metrics: Arc<MucMetrics>,
 }
 
 /// Separate maps keep a bare JID without a local part from colliding with a domain.
@@ -25,11 +27,16 @@ struct Counts {
 }
 
 impl Visitors {
-    pub(in crate::muc) fn new(per_account: usize, per_domain: usize) -> Self {
+    pub(in crate::muc) fn new(
+        per_account: usize,
+        per_domain: usize,
+        metrics: Arc<MucMetrics>,
+    ) -> Self {
         Self {
             per_account,
             per_domain,
             counts: PlMutex::default(),
+            metrics,
         }
     }
 
@@ -47,6 +54,7 @@ impl Visitors {
         if remote {
             increment(&mut counts.domains, domain);
         }
+        self.metrics.occupant_admitted();
         Some(VisitorHold {
             visitors: Arc::clone(self),
             real: Arc::clone(real),
@@ -85,6 +93,7 @@ impl Drop for VisitorHold {
         if self.remote {
             decrement(&mut counts.domains, domain_of(&self.real));
         }
+        self.visitors.metrics.occupant_gone();
     }
 }
 

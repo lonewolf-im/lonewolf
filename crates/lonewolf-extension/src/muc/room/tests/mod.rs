@@ -43,6 +43,7 @@ use super::{
 use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
+use crate::muc::metrics::MucMetrics;
 use crate::muc::presence::is_visible;
 use crate::muc::tests::support::RecordingSender;
 use crate::service::{RoomDestruction, ServiceOutbound, ServiceSender};
@@ -472,6 +473,7 @@ struct World {
     outbound: TestOutbound,
     registry: Arc<Registry<A>>,
     store: Arc<FakeStore>,
+    metrics: Arc<MucMetrics>,
 }
 
 impl World {
@@ -482,11 +484,13 @@ impl World {
     fn with_budgets(max_rooms: usize, max_occupants: usize, budgets: QueueBudgets) -> Self {
         let sender = Arc::new(RecordingSender::default());
         let render = Arc::new(RecordingRender::default());
+        let metrics = Arc::<MucMetrics>::default();
         let registry = Arc::new(Registry::new(
             "conference.localhost".into(),
             limits(max_rooms, max_occupants),
             Arc::clone(&render) as Arc<dyn Render<A>>,
             budgets,
+            Arc::clone(&metrics),
         ));
         Self {
             outbound: TestOutbound::new(Some(Arc::clone(&sender))),
@@ -494,6 +498,7 @@ impl World {
             render,
             registry,
             store: Arc::default(),
+            metrics,
         }
     }
 
@@ -535,6 +540,7 @@ struct Rig {
     visitors: Arc<Visitors>,
     pending: Arc<PlMutex<PendingIqs>>,
     listing: Arc<Listing>,
+    metrics: Arc<MucMetrics>,
 }
 
 impl Rig {
@@ -543,12 +549,13 @@ impl Rig {
     }
 
     fn with(max_occupants: usize) -> Self {
-        Self::with_visitors(max_occupants, Visitors::new(usize::MAX, usize::MAX))
+        Self::with_visitors(max_occupants, usize::MAX, usize::MAX)
     }
 
-    fn with_visitors(max_occupants: usize, visitors: Visitors) -> Self {
+    fn with_visitors(max_occupants: usize, per_account: usize, per_domain: usize) -> Self {
+        let metrics = Arc::<MucMetrics>::default();
         let numbers = Arc::new(VisitNumbers::default());
-        let visitors = Arc::new(visitors);
+        let visitors = Arc::new(Visitors::new(per_account, per_domain, Arc::clone(&metrics)));
         let pending = Arc::<PlMutex<PendingIqs>>::default();
         let listing = Arc::<Listing>::default();
         Self {
@@ -558,6 +565,7 @@ impl Rig {
                 Arc::clone(&visitors),
                 Arc::clone(&pending),
                 Arc::clone(&listing),
+                Arc::clone(&metrics),
             ),
             limits: limits(16, max_occupants),
             wall: UNIX_EPOCH,
@@ -566,6 +574,7 @@ impl Rig {
             visitors,
             pending,
             listing,
+            metrics,
         }
     }
 
@@ -592,6 +601,7 @@ impl Rig {
             Arc::clone(&self.visitors),
             Arc::clone(&self.pending),
             Arc::clone(&self.listing),
+            Arc::clone(&self.metrics),
         );
         true
     }
@@ -828,6 +838,7 @@ fn racing_creates_yield_one_owner_across_threads() {
             limits(8, 8),
             Arc::clone(&render) as Arc<dyn Render<A>>,
             QueueBudgets::PRODUCTION,
+            Arc::default(),
         );
         let (started, queued, checked) = (Barrier::new(2), Barrier::new(3), Barrier::new(3));
         let room = format!("room{round}");
@@ -2384,7 +2395,7 @@ fn detach_rejection_refuses_creation_and_releases_the_slot() {
 
 #[test]
 fn refused_admission_changes_nothing() {
-    let mut rig = Rig::with_visitors(256, Visitors::new(0, 0));
+    let mut rig = Rig::with_visitors(256, 0, 0);
     let refused = rig.apply(join(ALICE, "alice"));
     assert_eq!(refused.output.reply, Some(Reply::ResourceConstraint));
     assert_eq!(refused.change, Change::None);
@@ -2393,7 +2404,7 @@ fn refused_admission_changes_nothing() {
     assert!(rig.room.affiliations.is_empty());
     assert_eq!(rig.numbers.issued(), 0, "no visit number was consumed");
 
-    let mut rig = Rig::with_visitors(256, Visitors::new(1, 1));
+    let mut rig = Rig::with_visitors(256, 1, 1);
     let kept = rig.apply(join(ALICE, "alice"));
     assert!(kept.output.event.is_some());
     let before = rig.snapshot();
@@ -3550,7 +3561,7 @@ fn every_charge_returns_after_every_room_is_destroyed() {
 
 #[test]
 fn an_account_at_its_visit_cap_is_refused_and_keeps_its_visits() {
-    let mut rig = Rig::with_visitors(256, Visitors::new(2, 100));
+    let mut rig = Rig::with_visitors(256, 2, 100);
     rig.apply(join(ALICE, "alice"));
     rig.apply(join(ALICE_PHONE, "phone"));
     let before = rig.snapshot();
@@ -3576,7 +3587,7 @@ fn an_account_at_its_visit_cap_is_refused_and_keeps_its_visits() {
 
 #[test]
 fn a_remote_domain_at_its_visit_cap_is_refused() {
-    let mut rig = Rig::with_visitors(256, Visitors::new(100, 2));
+    let mut rig = Rig::with_visitors(256, 100, 2);
     rig.open_room();
     assert!(was_admitted(&rig.apply(join_from(WITCH, "witch", true))));
     assert!(was_admitted(&rig.apply(join_from(HAG, "hag", true))));
@@ -3594,7 +3605,7 @@ fn a_remote_domain_at_its_visit_cap_is_refused() {
 
 #[test]
 fn local_accounts_are_not_counted_per_domain() {
-    let mut rig = Rig::with_visitors(256, Visitors::new(100, 2));
+    let mut rig = Rig::with_visitors(256, 100, 2);
     rig.open_room();
     for (real, nick) in [
         (BOB, "bob"),
@@ -3613,7 +3624,7 @@ fn local_accounts_are_not_counted_per_domain() {
 
 #[test]
 fn a_visit_cap_slot_returns_when_the_visit_ends() {
-    let mut rig = Rig::with_visitors(256, Visitors::new(1, 1));
+    let mut rig = Rig::with_visitors(256, 1, 1);
     rig.open_room();
     let outcome = rig.apply(join_from(WITCH, "witch", true));
     assert_eq!(held(&rig, WITCH), (1, 1));
@@ -3633,7 +3644,7 @@ fn a_visit_cap_slot_returns_when_the_visit_ends() {
 
 #[test]
 fn cancelling_a_locked_room_returns_its_visit_cap_slots() {
-    let mut rig = Rig::with_visitors(256, Visitors::new(4, 4));
+    let mut rig = Rig::with_visitors(256, 4, 4);
     rig.apply(join_from(WITCH, "witch", true));
     rig.apply(join_from("witch@remote.example/second", "second", true));
     assert_eq!(held(&rig, WITCH), (2, 2));
@@ -3647,7 +3658,7 @@ fn cancelling_a_locked_room_returns_its_visit_cap_slots() {
 
 #[test]
 fn dropping_a_room_returns_its_visit_cap_slots() {
-    let mut rig = Rig::with_visitors(256, Visitors::new(4, 4));
+    let mut rig = Rig::with_visitors(256, 4, 4);
     rig.open_room();
     rig.apply(join_from(WITCH, "witch", true));
     rig.apply(join_from(BOB, "bob", false));
@@ -3660,7 +3671,7 @@ fn dropping_a_room_returns_its_visit_cap_slots() {
 
 #[test]
 fn a_resync_is_not_refused_at_the_cap() {
-    let mut rig = Rig::with_visitors(256, Visitors::new(1, 1));
+    let mut rig = Rig::with_visitors(256, 1, 1);
     rig.open_room();
     assert!(was_admitted(&rig.apply(join_from(WITCH, "witch", true))));
     assert_eq!(held(&rig, WITCH), (1, 1));
@@ -3693,7 +3704,7 @@ fn a_killed_actor_returns_its_visit_cap_slots() {
 
 #[test]
 fn visitor_holds_are_all_or_nothing_and_leave_no_entry_at_zero() {
-    let visitors = Arc::new(Visitors::new(2, 1));
+    let visitors = Arc::new(Visitors::new(2, 1, Arc::default()));
     let witch = visitors.acquire(&Arc::from(WITCH), true).unwrap();
     assert!(visitors.acquire(&Arc::from(HAG), true).is_none());
     assert_eq!(
@@ -3721,7 +3732,7 @@ fn visitor_holds_are_all_or_nothing_and_leave_no_entry_at_zero() {
 
 #[test]
 fn a_server_jid_counts_once_toward_its_domain() {
-    let visitors = Arc::new(Visitors::new(4, 4));
+    let visitors = Arc::new(Visitors::new(4, 4, Arc::default()));
     let hold = visitors
         .acquire(&Arc::from("remote.example/relay"), true)
         .unwrap();
@@ -4575,6 +4586,7 @@ fn destroy_drops_forwarded_requests_without_answers() {
 
 mod affiliations;
 mod members_only;
+mod metrics;
 mod owners;
 mod persistence;
 

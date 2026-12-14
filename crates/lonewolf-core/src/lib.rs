@@ -273,6 +273,16 @@ fn run_internal(
                     }
                 }
                 let mut server_metrics = metrics::ServerMetrics::new(&build, dropped_logs);
+                let mut collected = Vec::new();
+                for (_, handler) in enabled_extensions.values().flat_map(|registry| registry.services()) {
+                    if collected.iter().any(|seen| Arc::ptr_eq(*seen, handler)) {
+                        continue;
+                    }
+                    collected.push(handler);
+                    if let Some(collector) = handler.collector() {
+                        server_metrics.registry().register_collector(collector);
+                    }
+                }
                 server_metrics.registry().register_collector(Box::new(
                     metrics::StorageCollector::new(
                         stores

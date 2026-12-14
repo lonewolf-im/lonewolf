@@ -14,6 +14,7 @@ lonewolf-storage.workspace = true
 lonewolf-util.workspace = true
 lonewolf-xmpp.workspace = true
 parking_lot.workspace = true
+prometheus-client.workspace = true
 serde.workspace = true
 subtle = { version = "2.6.1", default-features = false }
 time = { workspace = true, features = ["parsing"] }

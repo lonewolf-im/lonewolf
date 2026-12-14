@@ -1621,6 +1621,7 @@ dependencies = [
  "lonewolf-util",
  "lonewolf-xmpp",
  "parking_lot 0.13.0",
+ "prometheus-client",
  "proptest",
  "serde",
  "subtle",

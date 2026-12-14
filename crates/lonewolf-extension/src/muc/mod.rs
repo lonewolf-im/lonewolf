@@ -6,6 +6,7 @@ mod admin;
 mod disco;
 mod form;
 mod message;
+mod metrics;
 mod operator;
 mod options;
 mod owner;
@@ -32,6 +33,7 @@ use lonewolf_xmpp::stanza::{
     IqType, MessageType, NodeRef, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
     StanzaErrorCondition, StanzaRef, StanzaType,
 };
+use prometheus_client::collector::Collector;
 
 use crate::delivery::{Failure, FailureKind, HandlerError};
 use crate::discovery::{Query, QueryKind};
@@ -44,6 +46,7 @@ use address::{Address, classify};
 use admin::{AdminRequest, MAX_ADMIN_LIST_REPLY_BYTES, admin_envelope_len, page_request};
 use disco::ServiceQuery;
 use message::{CopyRefusal, groupchat_copy};
+use metrics::{MucCollector, MucMetrics, RefusalReason};
 use operator::{operator_destroy, operator_rooms, storage_error};
 use options::{MAX_AFFILIATIONS_PER_ROOM, MucOptions};
 use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza, relayed_answer};
@@ -143,6 +146,7 @@ pub struct Muc<A: ChunkAllocator> {
     services: Box<[Service]>,
     registries: Box<[Registry<A>]>,
     forgotten: Arc<Forgotten>,
+    metrics: Arc<MucMetrics>,
 }
 
 impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for MucFactory {
@@ -203,6 +207,7 @@ impl<A: ChunkAllocator> Muc<A> {
             });
         }
         let renderer: Arc<dyn Render<A>> = Arc::new(Renderer);
+        let metrics = Arc::<MucMetrics>::default();
         let registries = services
             .iter()
             .map(|service| {
@@ -211,6 +216,7 @@ impl<A: ChunkAllocator> Muc<A> {
                     service.limits,
                     Arc::clone(&renderer),
                     budgets,
+                    Arc::clone(&metrics),
                 )
             })
             .collect();
@@ -218,6 +224,7 @@ impl<A: ChunkAllocator> Muc<A> {
             services: services.into(),
             registries,
             forgotten: Arc::default(),
+            metrics,
         })
     }
 
@@ -324,6 +331,7 @@ struct Call<'a, A: ChunkAllocator, S: Storage> {
     service: &'a Service,
     registry: &'a Registry<A>,
     forgotten: &'a Arc<Forgotten>,
+    metrics: &'a MucMetrics,
     context: &'a ServiceContext<'a, A, S>,
 }
 
@@ -884,20 +892,33 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 Arc::clone(self.forgotten),
             ))
         };
-        match self
+        let reason = match self
             .registry
             .enqueue(room, command, self.context.outbound, &store)
         {
-            Ok(()) => Ok(()),
+            Ok(()) => return Ok(()),
             Err(Refused {
                 refusal: Refusal::Absent,
                 command,
             }) => {
                 self.answer_absent(room, &command).await;
-                Ok(())
+                return Ok(());
             }
-            Err(Refused { .. }) => Err(StanzaErrorCondition::ResourceConstraint),
-        }
+            Err(Refused {
+                refusal: Refusal::Full,
+                ..
+            }) => RefusalReason::RoomQueue,
+            Err(Refused {
+                refusal: Refusal::Exhausted,
+                ..
+            }) => RefusalReason::RoomLimit,
+            Err(Refused {
+                refusal: Refusal::Unavailable,
+                ..
+            }) => RefusalReason::Unavailable,
+        };
+        self.metrics.command_refused(reason);
+        Err(StanzaErrorCondition::ResourceConstraint)
     }
 
     async fn answer_absent(&self, room: &str, command: &Command<A>) {
@@ -1103,6 +1124,7 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
                 service,
                 registry,
                 forgotten: &self.forgotten,
+                metrics: &self.metrics,
                 context: &context,
             }
             .handle(&stanza)
@@ -1138,5 +1160,9 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
             room,
             reason,
         )))
+    }
+
+    fn collector(&self) -> Option<Box<dyn Collector>> {
+        Some(Box::new(MucCollector(Arc::clone(&self.metrics))))
     }
 }

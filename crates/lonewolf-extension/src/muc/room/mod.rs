@@ -60,6 +60,7 @@ use zeroize::Zeroizing;
 use budget::COMMAND_BYTES;
 
 use super::Limits;
+use super::metrics::{DepartureReason, JoinOutcome, MucMetrics};
 use crate::delivery::DeliveryError;
 use crate::service::{RoomFacts, ServiceSender};
 
@@ -261,6 +262,7 @@ pub(super) struct Room {
     visitors: Arc<Visitors>,
     pending: Arc<PlMutex<PendingIqs>>,
     listing: Arc<Listing>,
+    metrics: Arc<MucMetrics>,
 }
 
 /// What the renderer needs to answer the stanza behind a command. Holds no stanza and no arena.
@@ -455,6 +457,17 @@ pub(super) enum Removal {
     Unaffiliated,
     /// The room became members-only and the occupant has no affiliation.
     MembersOnly,
+}
+
+impl From<Removal> for DepartureReason {
+    fn from(removal: Removal) -> Self {
+        match removal {
+            Removal::Kicked => Self::Kicked,
+            Removal::Banned => Self::Banned,
+            Removal::Unaffiliated => Self::Unaffiliated,
+            Removal::MembersOnly => Self::MembersOnly,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -959,6 +972,7 @@ impl Room {
         visitors: Arc<Visitors>,
         pending: Arc<PlMutex<PendingIqs>>,
         listing: Arc<Listing>,
+        metrics: Arc<MucMetrics>,
     ) -> Self {
         Self {
             id: id.into(),
@@ -977,6 +991,7 @@ impl Room {
             visitors,
             pending,
             listing,
+            metrics,
         }
     }
 
@@ -988,6 +1003,7 @@ impl Room {
         visitors: Arc<Visitors>,
         pending: Arc<PlMutex<PendingIqs>>,
         listing: Arc<Listing>,
+        metrics: Arc<MucMetrics>,
     ) -> Self {
         let DormantRoom {
             affiliations,
@@ -1005,7 +1021,7 @@ impl Room {
             subject,
             history,
             remembered,
-            ..Self::new(id, numbers, visitors, pending, listing)
+            ..Self::new(id, numbers, visitors, pending, listing, metrics)
         }
     }
 
@@ -1295,7 +1311,7 @@ impl Room {
         }
         let affiliation = self.affiliations.of(bare_jid(&real));
         if self.phase == Phase::Locked && affiliation != Some(Affiliation::Owner) {
-            return ctx.answer(Reply::ItemNotFound);
+            return self.refuse_join(ctx, JoinOutcome::Locked, Reply::ItemNotFound);
         }
         if let Some(visit) = self.visits.get(&*real) {
             return if visit.nick == nick {
@@ -1305,18 +1321,18 @@ impl Room {
             };
         }
         if affiliation == Some(Affiliation::Outcast) {
-            return ctx.answer(Reply::Forbidden);
+            return self.refuse_join(ctx, JoinOutcome::Banned, Reply::Forbidden);
         }
         if self.config.membersonly && affiliation.is_none() {
-            return ctx.answer(Reply::RegistrationRequired);
+            return self.refuse_join(ctx, JoinOutcome::MembersOnly, Reply::RegistrationRequired);
         }
         if self.config.password_protected
             && !password.is_some_and(|offered| self.config.secret.matches(offered))
         {
-            return ctx.answer(Reply::NotAuthorized);
+            return self.refuse_join(ctx, JoinOutcome::Password, Reply::NotAuthorized);
         }
         if self.nicks.contains_key(&*nick) {
-            return ctx.answer(Reply::Conflict);
+            return self.refuse_join(ctx, JoinOutcome::NicknameConflict, Reply::Conflict);
         }
         let headroom = if administers(affiliation) {
             OWNER_HEADROOM
@@ -1325,9 +1341,19 @@ impl Room {
         };
         let capacity = self.config.capacity(ctx.limits.max_occupants_per_room);
         if self.visits.len() >= capacity + headroom {
-            return ctx.answer(Reply::RoomFull);
+            return self.refuse_join(ctx, JoinOutcome::RoomFull, Reply::RoomFull);
         }
         self.admit(ctx, real, nick, presence, remote, history)
+    }
+
+    fn refuse_join<A: ChunkAllocator>(
+        &self,
+        ctx: Ctx<'_>,
+        outcome: JoinOutcome,
+        reply: Reply,
+    ) -> Outcome<A> {
+        self.metrics.join(outcome);
+        ctx.answer(reply)
     }
 
     /// The history that `real` gets when it joins now, as the join's `request` and the room limit allow.
@@ -1352,7 +1378,7 @@ impl Room {
         history: &HistoryRequest,
     ) -> Outcome<A> {
         let Some(visit_hold) = self.visitors.acquire(&real, remote) else {
-            return ctx.answer(Reply::ResourceConstraint);
+            return self.refuse_join(ctx, JoinOutcome::VisitLimit, Reply::ResourceConstraint);
         };
         let created = self.phase == Phase::Absent;
         let members = Arc::clone(&self.members);
@@ -1365,6 +1391,7 @@ impl Room {
             self.holder = Holder::of(&real, remote);
         }
         let joiner = self.add_visit(real, nick, presence, visit_hold);
+        self.metrics.join(JoinOutcome::Admitted);
         let change = if created {
             Change::Created
         } else {
@@ -1644,6 +1671,7 @@ impl Room {
         let destroyed = self.phase == Phase::Locked && self.visits.len() == 1;
         match self.remove_visit(real) {
             Some(leaver) => {
+                self.metrics.departed(DepartureReason::Left, 1);
                 let lapsed = self.end_requests(leaver.visit);
                 let event = self.departed(leaver, status, true, destroyed);
                 ctx.told(Change::Left, event).lapsing(lapsed)
@@ -1668,6 +1696,7 @@ impl Room {
         let destroyed = self.phase == Phase::Locked && self.visits.len() == 1;
         match self.remove_visit(real) {
             Some(leaver) => {
+                self.metrics.departed(DepartureReason::Undeliverable, 1);
                 let lapsed = self.end_requests(leaver.visit);
                 let event = self.departed(leaver, None, false, destroyed);
                 ctx.told(Change::Removed, event).lapsing(lapsed)
@@ -1809,7 +1838,7 @@ impl Room {
             .map(|member| Arc::clone(&member.real))
             .collect();
         let mut withdrawn = Vec::new();
-        let removed = self
+        let removed: Vec<Removed> = self
             .remove_visits(unaffiliated.iter().map(|real| &**real))
             .into_iter()
             .map(|occupant| {
@@ -1823,6 +1852,8 @@ impl Room {
                 }
             })
             .collect();
+        self.metrics
+            .departed(DepartureReason::MembersOnly, removed.len());
         (removed, Lapsed::new(Lapse::Withdrawn, withdrawn))
     }
 
@@ -1896,6 +1927,8 @@ impl Room {
     ) -> Event<A> {
         let members = std::mem::take(&mut self.members);
         let targets = std::mem::take(&mut self.targets);
+        self.metrics
+            .departed(DepartureReason::Destroyed, self.visits.len());
         self.visits.clear();
         self.nicks.clear();
         self.pending.lock().clear();

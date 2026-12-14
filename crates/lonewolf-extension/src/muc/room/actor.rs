@@ -22,6 +22,7 @@ use super::{
 };
 use crate::ExtensionFuture;
 use crate::muc::Limits;
+use crate::muc::metrics::{MucMetrics, RefusalReason};
 use crate::service::{Sent, ServiceSender};
 
 pub(super) const YIELD_EVERY: usize = 32;
@@ -35,6 +36,7 @@ pub(super) struct Actor<A: ChunkAllocator> {
     pub(super) store: Arc<dyn RoomStore>,
     pub(super) limits: Limits,
     pub(super) render: Arc<dyn Render<A>>,
+    pub(super) metrics: Arc<MucMetrics>,
     pub(super) retirement: Retirement<A>,
     /// What this actor handles before its next command.
     pub(super) condemned: Arc<Condemned>,
@@ -289,6 +291,7 @@ impl<A: ChunkAllocator> Actor<A> {
                 outcome = "quota_exhausted",
                 "room command refused"
             );
+            self.metrics.command_refused(RefusalReason::RoomLimit);
             let output = self.room.refuse(command, Reply::ResourceConstraint);
             self.deliver(output).await;
             return;

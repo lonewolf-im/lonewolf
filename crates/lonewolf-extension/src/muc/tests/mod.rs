@@ -10,6 +10,7 @@ mod handler;
 mod history;
 mod iq;
 mod message;
+mod metrics;
 mod moderation;
 mod operator;
 mod options;

@@ -86,7 +86,8 @@ impl Rig {
             room: Room::new(
                 "room",
                 Arc::new(VisitNumbers::default()),
-                Arc::new(Visitors::new(usize::MAX, usize::MAX)),
+                Arc::new(Visitors::new(usize::MAX, usize::MAX, Arc::default())),
+                Arc::default(),
                 Arc::default(),
                 Arc::default(),
             ),

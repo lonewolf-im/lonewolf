@@ -25,6 +25,7 @@ use super::{
     domain_of,
 };
 use crate::muc::Limits;
+use crate::muc::metrics::MucMetrics;
 use crate::service::{RoomFacts, ServiceOutbound, ServiceSender};
 
 const SHARDS: usize = 16;
@@ -101,6 +102,7 @@ struct Shared<A: ChunkAllocator> {
     service_bytes: Arc<QueueBytes>,
     render: Arc<dyn Render<A>>,
     listing: Arc<Listing>,
+    metrics: Arc<MucMetrics>,
 }
 
 impl<A: ChunkAllocator> Shared<A> {
@@ -132,6 +134,7 @@ impl<A: ChunkAllocator> Registry<A> {
         limits: Limits,
         render: Arc<dyn Render<A>>,
         budgets: QueueBudgets,
+        metrics: Arc<MucMetrics>,
     ) -> Self {
         let per_domain = (limits
             .max_rooms
@@ -145,13 +148,18 @@ impl<A: ChunkAllocator> Registry<A> {
                 limits,
                 hasher: RandomState::new(),
                 shards: (0..SHARDS).map(|_| PlMutex::default()).collect(),
-                rooms: Arc::default(),
+                rooms: Arc::new(Rooms::new(Arc::clone(&metrics))),
                 numbers: Arc::default(),
-                visitors: Arc::new(Visitors::new(MAX_VISITS_PER_ACCOUNT, per_domain)),
+                visitors: Arc::new(Visitors::new(
+                    MAX_VISITS_PER_ACCOUNT,
+                    per_domain,
+                    Arc::clone(&metrics),
+                )),
                 budgets,
                 service_bytes: Arc::default(),
                 render,
                 listing: Arc::default(),
+                metrics,
             }),
         }
     }
@@ -442,6 +450,7 @@ impl<A: ChunkAllocator> Registry<A> {
             Arc::clone(&self.shared.visitors),
             Arc::clone(&pending),
             Arc::clone(&self.shared.listing),
+            Arc::clone(&self.shared.metrics),
         );
         let start = Start {
             state,
@@ -489,6 +498,7 @@ impl<A: ChunkAllocator> Registry<A> {
             Arc::clone(&self.shared.visitors),
             Arc::clone(&pending),
             Arc::clone(&self.shared.listing),
+            Arc::clone(&self.shared.metrics),
         );
         let start = Start {
             state,
@@ -542,6 +552,7 @@ impl<A: ChunkAllocator> Registry<A> {
             store,
             limits: self.shared.limits,
             render: Arc::clone(&self.shared.render),
+            metrics: Arc::clone(&self.shared.metrics),
             retirement: Retirement {
                 shared: Arc::downgrade(&self.shared),
                 room: room.into(),
@@ -739,13 +750,21 @@ fn refused<A: ChunkAllocator>(refusal: Refusal, command: Command<A>) -> Refused<
 }
 
 /// Rooms in use, in total and per creator, with the IDs of the rooms each creator holds.
-#[derive(Default)]
 struct Rooms {
     held: AtomicUsize,
     per_creator: PlMutex<HashMap<Box<str>, HashSet<Box<str>>>>,
+    metrics: Arc<MucMetrics>,
 }
 
 impl Rooms {
+    fn new(metrics: Arc<MucMetrics>) -> Self {
+        Self {
+            held: AtomicUsize::new(0),
+            per_creator: PlMutex::default(),
+            metrics,
+        }
+    }
+
     fn acquire(
         rooms: &Arc<Self>,
         creator: Box<str>,
@@ -763,6 +782,7 @@ impl Rooms {
                 (held < max).then_some(held + 1)
             })
             .ok()?;
+        rooms.metrics.room_opened();
         let room: Box<str> = room.into();
         creators
             .entry(creator.clone())
@@ -779,6 +799,7 @@ impl Rooms {
     fn hold(rooms: &Arc<Self>, creator: Box<str>, room: Box<str>) -> Slot {
         let mut creators = rooms.per_creator.lock();
         rooms.held.fetch_add(1, Ordering::Relaxed);
+        rooms.metrics.room_opened();
         creators
             .entry(creator.clone())
             .or_default()
@@ -880,6 +901,7 @@ impl Slot {
         };
         let mut creators = held.rooms.per_creator.lock();
         held.rooms.held.fetch_sub(1, Ordering::Relaxed);
+        held.rooms.metrics.room_closed();
         unindex(&mut creators, &held.creator, &held.room);
     }
 }

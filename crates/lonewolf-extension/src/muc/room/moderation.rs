@@ -15,6 +15,7 @@ use super::{
 };
 use crate::muc::Limits;
 use crate::muc::admin::{affiliation_item_len, role_item_len};
+use crate::muc::metrics::DepartureReason;
 
 /// What the requester may do, taken from before its request.
 #[derive(Clone, Copy)]
@@ -157,6 +158,7 @@ impl Room {
                     if let Some(lapsed) = self.end_requests(occupant.visit) {
                         withdrawn.extend(lapsed.entries);
                     }
+                    self.metrics.departed(DepartureReason::Kicked, 1);
                     kicked.push(Removed {
                         occupant,
                         reason,
@@ -563,6 +565,7 @@ impl Room {
             } else {
                 Removal::Unaffiliated
             };
+            self.metrics.departed(removal.into(), 1);
             kicked.push(Removed {
                 occupant,
                 reason,

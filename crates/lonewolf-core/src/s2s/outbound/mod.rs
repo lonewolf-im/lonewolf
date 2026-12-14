@@ -340,13 +340,22 @@ impl QueueCounters {
 struct ClosingShare {
     closing: Arc<AtomicUsize>,
     counters: Arc<QueueCounters>,
+    released: bool,
+}
+
+impl ClosingShare {
+    /// Gives the share back once the link's transport is gone; later calls and the drop do nothing.
+    fn release(&mut self) {
+        if !self.released && self.counters.eviction() == Some(Eviction::Close) {
+            self.released = true;
+            self.closing.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
 }
 
 impl Drop for ClosingShare {
     fn drop(&mut self) {
-        if self.counters.eviction() == Some(Eviction::Close) {
-            self.closing.fetch_sub(1, Ordering::AcqRel);
-        }
+        self.release();
     }
 }
 
@@ -950,6 +959,7 @@ impl<A: ChunkAllocator> Inner<A> {
         ClosingShare {
             closing: Arc::clone(&self.state.lock().closing),
             counters: Arc::clone(&queue.counters),
+            released: false,
         }
     }
 

@@ -17,8 +17,8 @@ use tokio::io::AsyncBufRead;
 use super::duplex::{self, DuplexParameters};
 use super::*;
 use crate::s2s::connections::ConnectionFacts;
-use crate::s2s::ingress::{self, InboundPeer, IngressContext};
-use crate::s2s::metrics::{Direction, StreamClose};
+use crate::s2s::ingress::{self, InboundPeer, IngressContext, receive};
+use crate::s2s::metrics::{ConnectionGauge, Direction, StreamClose};
 use crate::s2s::revocation::CheckPhase;
 use crate::s2s::stream::S2sError;
 use crate::s2s::stream::traffic::{IdleClock, SystemIdleClock};
@@ -234,11 +234,12 @@ async fn graceful<
     writer: &mut S2sWriter<W>,
     reason: StreamClose,
     condition: Option<StreamErrorCondition>,
-    stop: Stop,
+    inner: &Inner<A>,
     validity: &LinkValidity,
-    write_timeout: Duration,
+    mut received: impl AsyncFnMut(StreamEvent<A>) -> bool,
 ) -> Result<(), StreamClose> {
-    let stopped = (!matches!(reason, StreamClose::Shutdown)).then_some(stop);
+    let write_timeout = Duration::from_secs(inner.limits.stalled_write_timeout_secs.get());
+    let stopped = (!matches!(reason, StreamClose::Shutdown)).then(|| inner.stopped.clone());
     let validity = (!reason.certificate_invalid()).then_some(validity);
     watch(
         stopped,
@@ -257,6 +258,9 @@ async fn graceful<
                         while let Ok(Some(event)) = reader.next_event().await {
                             if matches!(event, StreamEvent::StreamEnd) {
                                 peer_footer = true;
+                                break;
+                            }
+                            if !received(event).await {
                                 break;
                             }
                         }
@@ -456,6 +460,10 @@ struct LiveValidity<'a> {
     connection_id: u64,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The task that owns the transport, queue and closing share lends each of them separately."
+)]
 async fn connected<A, R, W>(
     inner: &Inner<A>,
     router: &RouterHandle<A>,
@@ -464,7 +472,8 @@ async fn connected<A, R, W>(
     live: LiveValidity<'_>,
     queue: &mut LinkQueue<A>,
     bidi: bool,
-) -> StreamClose
+    closing: &mut ClosingShare,
+) -> (StreamClose, Option<PendingIngress<A>>)
 where
     A: ChunkAllocator + Clone + 'static,
     R: AsyncBufRead + Unpin + 'static,
@@ -476,7 +485,6 @@ where
         connection_id,
     } = live;
     let counters = Arc::clone(&queue.counters);
-    let write_timeout = Duration::from_secs(inner.limits.stalled_write_timeout_secs.get());
     let timeout = Duration::from_secs(inner.limits.negotiation_timeout_secs.get());
     let (reason, pending_ingress) = if bidi {
         if let Some(ingress) = &inner.bidi {
@@ -511,14 +519,33 @@ where
                 if end.abort {
                     end.reason
                 } else {
+                    // An evicted link is healthy, so what the peer sent before it saw our closing tag
+                    // is still processed, as RFC 6120 section 4.4 requires of the side that closes.
+                    let evicted = matches!(end.reason, StreamClose::Evicted);
                     match graceful(
                         reader,
                         writer,
                         end.reason,
                         end.violation.or_else(|| close_condition(end.reason)),
-                        inner.stopped.clone(),
+                        inner,
                         validity,
-                        write_timeout,
+                        async |event| {
+                            !evicted
+                                || receive::process(
+                                    event,
+                                    &peer,
+                                    &inner.metrics,
+                                    &context,
+                                    true,
+                                    async |stanza| {
+                                        ingress::dispatch(&context, &peer, stanza)
+                                            .await
+                                            .map_err(|_| StreamErrorCondition::InternalServerError)
+                                    },
+                                )
+                                .await
+                                .is_ok()
+                        },
                     )
                     .await
                     {
@@ -539,7 +566,14 @@ where
                 work,
             )
             .await;
-            (reason, Some((context, group, gauge)))
+            (
+                reason,
+                Some(PendingIngress {
+                    context,
+                    group,
+                    _gauge: gauge,
+                }),
+            )
         } else {
             (StreamClose::InternalError, None)
         }
@@ -568,9 +602,9 @@ where
                     writer,
                     closed.reason,
                     close_condition(closed.reason),
-                    inner.stopped.clone(),
+                    inner,
                     validity,
-                    write_timeout,
+                    async |_| true,
                 )
                 .await
                 {
@@ -593,12 +627,26 @@ where
         .await;
         (reason, None)
     };
+    closing.release();
     inner.metrics.stream_closed(Direction::Outbound, reason);
-    if let Some((context, mut group, _gauge)) = pending_ingress {
+    (reason, pending_ingress)
+}
+
+/// Stanzas a bidirectional link received that are still being handled once its stream has closed.
+struct PendingIngress<A: ChunkAllocator + Clone + 'static> {
+    context: IngressContext<A>,
+    group: WorkGroup,
+    _gauge: ConnectionGauge,
+}
+
+impl<A: ChunkAllocator + Clone + 'static> PendingIngress<A> {
+    async fn drain(self) {
+        let Self {
+            context, mut group, ..
+        } = self;
         drop(context);
         group.drain().await;
     }
-    reason
 }
 
 /// An evicted link that has no closing share left drops its transport at once, wherever it is.
@@ -630,7 +678,7 @@ async fn run<A: ChunkAllocator + Clone + 'static>(
     mut queue: LinkQueue<A>,
     mut failures: u32,
 ) {
-    let _closing = inner.closing_share(&queue);
+    let mut closing = inner.closing_share(&queue);
     loop {
         if inner.state.lock().stopped {
             break;
@@ -736,7 +784,7 @@ async fn run<A: ChunkAllocator + Clone + 'static>(
             },
             stream.bidi,
         );
-        connected(
+        let (_, ingress) = connected(
             &inner,
             &router,
             &mut stream.reader,
@@ -748,9 +796,15 @@ async fn run<A: ChunkAllocator + Clone + 'static>(
             },
             &mut queue,
             stream.bidi,
+            &mut closing,
         )
         .await;
+        // The transport goes before stanzas already received are drained, so an evicted link
+        // releases its socket at once.
         drop(stream);
+        if let Some(ingress) = ingress {
+            ingress.drain().await;
+        }
         drop(listed);
         drop(gauge);
         queue.counters.ready.store(false, Ordering::Relaxed);
@@ -1675,9 +1729,9 @@ mod tests {
                         &mut writer,
                         StreamClose::StreamEnd,
                         close_condition(StreamClose::StreamEnd),
-                        manager.inner.stopped.clone(),
+                        &manager.inner,
                         &validity,
-                        Duration::from_secs(60)
+                        async |_| true
                     ));
                     assert!(poll!(closing.as_mut()).is_pending());
                     assert!(calls.lock().writes > 0);
@@ -1806,6 +1860,7 @@ mod tests {
                 Duration::from_secs(60),
                 revalidate,
             );
+            let mut closing = manager.inner.closing_share(&task.queue);
             let mut serving = Box::pin(connected(
                 &manager.inner,
                 &router,
@@ -1818,6 +1873,7 @@ mod tests {
                 },
                 &mut task.queue,
                 false,
+                &mut closing,
             ));
             assert!(poll!(serving.as_mut()).is_pending());
             assert!(matches!(
@@ -1830,7 +1886,7 @@ mod tests {
                     .map_err(|error| format!("{error:?}"))?
                     .is_none()
             );
-            assert!(matches!(serving.await, StreamClose::CertificateRevoked));
+            assert!(matches!(serving.await.0, StreamClose::CertificateRevoked));
             assert!(task.queue.current.is_none());
             assert_eq!(task.queue.receiver.len(), 1);
             assert_eq!(task.queue.counters.count.load(Ordering::Relaxed), 1);

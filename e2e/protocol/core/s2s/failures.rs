@@ -667,7 +667,8 @@ fn an_evicted_link_bounces_its_unsent_stanzas_with_remote_server_timeout() -> Te
         "<message to='dave@third.test' type='chat' id='third'><body>third</body></message>",
     )?;
     expect_error_reply(&mut carol, "third", "remote-server-not-found")?;
-    peer.drain_and_answer_close()?;
+    peer.drain_until_footer()?;
+    peer.send_footer()?;
     set_client_deadline(&mut alice, Instant::now() + Duration::from_secs(10))?;
     for _ in 0..2 {
         let reply = alice.receive()?;
@@ -686,5 +687,96 @@ fn an_evicted_link_bounces_its_unsent_stanzas_with_remote_server_timeout() -> Te
         .wait_for_metric("lonewolf_s2s_outbound_queued_stanzas 0")?;
     alice.close()?;
     carol.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn an_evicted_bidirectional_link_delivers_what_the_peer_sends_before_its_closing_tag() -> TestResult
+{
+    let mut fixture = SingleServer::start_bidirectional("[limits.s2s]\nmax_outbound_links=1")?;
+    let (listener, config) = super::bidi::outbound_listener(&fixture)?;
+    fixture.suite.create_account("alice", PASSWORD)?;
+    fixture.suite.create_account("carol", PASSWORD)?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+    let mut carol = fixture.suite.connect("carol", PASSWORD, "desk")?;
+    alice.send("<message type='chat' to='bob@b.test/phone'><body>open link</body></message>")?;
+    let (mut peer, requested) = listener.accept_offering_bidi("b.test", "a.test", config)?;
+    assert!(requested, "the link did not ask for a bidirectional stream");
+    peer.receive()?.assert_name("jabber:server", "message");
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_s2s_outbound_links{state=\"ready\"} 1")?;
+    carol.send(
+        "<message to='dave@third.test' type='chat' id='third'><body>third</body></message>",
+    )?;
+    expect_error_reply(&mut carol, "third", "remote-server-not-found")?;
+    assert_eq!(peer.drain_until_footer()?, 0);
+    peer.send("<message from='bob@b.test/phone' to='alice@a.test/desk' type='chat'><body>in flight</body></message>")?;
+    peer.send_footer()?;
+    alice.expect_xml("<message xmlns='jabber:client' from='bob@b.test/phone' to='alice@a.test/desk' type='chat'><body>in flight</body></message>")?;
+    fixture.suite.wait_for_metric(
+        "lonewolf_s2s_streams_closed_total{direction=\"outbound\",outcome=\"evicted\"} 1",
+    )?;
+    alice.close()?;
+    carol.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn an_evicted_link_gives_back_its_closing_share_once_its_stream_is_closed() -> TestResult {
+    let mut fixture = SingleServer::start("[limits.s2s]\nmax_outbound_links=2")?;
+    let listener = RawS2sListener::bind()?;
+    let domains = [
+        "x1.evil.test",
+        "x2.evil.test",
+        "x3.evil.test",
+        "x4.evil.test",
+    ];
+    for domain in domains {
+        fixture.dns.srv(
+            domain,
+            &[(0, 0, listener.address()?.port(), "server.evil.test")],
+        );
+    }
+    fixture.dns.a("server.evil.test", Ipv4Addr::LOCALHOST);
+    let config = peer::server_config(
+        &fixture.ca,
+        fixture
+            .ca
+            .server(fixture.directory.path(), "peer", &["*.evil.test"])?,
+        "a.test",
+    )?;
+    fixture.suite.create_account("alice", PASSWORD)?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+    let mut peers = Vec::new();
+    for domain in domains {
+        alice.send(&format!(
+            "<message to='u@{domain}' type='chat'><body>hold</body></message>"
+        ))?;
+        let mut peer = listener.accept(domain, "a.test", config.clone(), true)?;
+        peer.receive()?.assert_name("jabber:server", "message");
+        peers.push(peer);
+        match domain {
+            "x2.evil.test" => {
+                fixture
+                    .suite
+                    .wait_for_metric("lonewolf_s2s_outbound_links{state=\"ready\"} 2")?;
+            }
+            "x3.evil.test" => {
+                peers[0].answer_close()?;
+                fixture.suite.wait_for_metric(
+                    "lonewolf_s2s_streams_closed_total{direction=\"outbound\",outcome=\"evicted\"} 1",
+                )?;
+            }
+            _ => {}
+        }
+    }
+    peers[1].answer_close()?;
+    fixture.suite.wait_for_metric(
+        "lonewolf_s2s_streams_closed_total{direction=\"outbound\",outcome=\"evicted\"} 2",
+    )?;
+    peers[2].close()?;
+    peers[3].close()?;
+    alice.close()?;
     fixture.stop()
 }

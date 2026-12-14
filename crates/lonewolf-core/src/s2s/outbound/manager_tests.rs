@@ -1235,9 +1235,10 @@ fn evicted_established_links_close_in_order_only_within_their_share() -> TestRes
         Ok((0, Some(LinkEviction::Established)))
     );
     assert_eq!(first.counters.eviction(), Some(Eviction::Close));
-    let share = ClosingShare {
+    let mut share = ClosingShare {
         closing: Arc::clone(&state.closing),
         counters: Arc::clone(&first.counters),
+        released: false,
     };
     let second = insert_link(&mut state, "second.test", established([10, 0, 0, 2]), now);
     assert_eq!(
@@ -1245,6 +1246,8 @@ fn evicted_established_links_close_in_order_only_within_their_share() -> TestRes
         Ok((0, Some(LinkEviction::Established)))
     );
     assert_eq!(second.counters.eviction(), Some(Eviction::Abort));
+    share.release();
+    assert_eq!(state.closing.load(Ordering::Acquire), 0);
     drop(share);
     assert_eq!(state.closing.load(Ordering::Acquire), 0);
     let third = insert_link(&mut state, "third.test", established([10, 0, 0, 3]), now);

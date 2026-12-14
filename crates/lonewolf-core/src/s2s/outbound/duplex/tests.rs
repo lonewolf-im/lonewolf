@@ -552,6 +552,53 @@ fn eviction_lets_the_current_write_finish_and_keeps_the_rest_queued() -> TestRes
 }
 
 #[test]
+fn eviction_lets_a_stanza_being_handled_finish() -> TestResult {
+    test(async {
+        let f = Fixture::new(GlobalChunkAllocator)?;
+        let mut queue = f.queue(0).await?;
+        let pair = queue.pair.clone();
+        let counters = Arc::clone(&queue.counters);
+        let (input, mut reader) = f.reader().await?;
+        input.unbounded_send(INPUT.as_bytes().to_vec())?;
+        let output = Output::default();
+        let mut writer = S2sWriter::opened(output.clone());
+        let (release, wait) = oneshot::channel();
+        let mut wait = Some(wait);
+        let handled = Cell::new(false);
+        let p = peer();
+        let v = valid();
+        let end = {
+            let mut running = pin!(run_outbound(
+                &f.remote.inner,
+                &mut queue,
+                &mut reader,
+                &mut writer,
+                parameters(&p, &f.context, &v),
+                async |_, _, _| {
+                    if let Some(wait) = wait.take() {
+                        wait.await.map_err(|_| IngressFailure)?;
+                    }
+                    handled.set(true);
+                    Ok(())
+                }
+            ));
+            assert!(poll!(running.as_mut()).is_pending());
+            f.remote.inner.state.lock().entries.remove(&pair);
+            counters.evict(Eviction::Close);
+            assert!(poll!(running.as_mut()).is_pending());
+            assert!(!handled.get());
+            release.send(()).map_err(|_| "dispatch release")?;
+            running.await
+        };
+        assert!(handled.get(), "the stanza being handled was cancelled");
+        assert!(matches!(end.reason, StreamClose::Evicted));
+        assert!(!end.abort);
+        f.cleanup(queue);
+        f.finish().await
+    })
+}
+
+#[test]
 fn address_violation_stops_sending_at_a_boundary() -> TestResult {
     test(async {
         let f = Fixture::new(GlobalChunkAllocator)?;

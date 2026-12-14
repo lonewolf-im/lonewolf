@@ -486,6 +486,11 @@ impl<A: ChunkAllocator> Arena<A> {
         unsafe { self.inner.as_ref() }.request_wipe();
     }
 
+    /// Whether an owner asked for [`Self::wipe_on_release`].
+    pub fn wipes_on_release(&self) -> bool {
+        unsafe { self.inner.as_ref() }.wipe.load(Ordering::Relaxed)
+    }
+
     fn reserve_slice<T>(&mut self, length: usize) -> Result<NonNull<[T]>, ArenaError> {
         let layout = Layout::array::<T>(length).map_err(|_| ArenaError::CapacityOverflow)?;
         let pointer = if layout.size() == 0 {

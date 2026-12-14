@@ -384,6 +384,10 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
         let received_at = crate::clock::wall_now();
         let prepared = {
             let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
+            // The prepared record copies the stanza, so it holds whatever secret made the stanza ask for a wipe.
+            if routed.wipes_on_release() {
+                scratch.wipe_on_release();
+            }
             handler.prepare(
                 &UndeliverableMessage {
                     recipient: &recipient,
@@ -450,6 +454,9 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
             return Ok(StorePreparation::Retired);
         }
         let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
+        if routed.wipes_on_release() {
+            scratch.wipe_on_release();
+        }
         let outcome = handler
             .store(
                 UndeliverableMessage {

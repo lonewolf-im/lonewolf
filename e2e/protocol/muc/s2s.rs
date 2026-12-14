@@ -14,8 +14,8 @@ use crate::support::{Client, PASSWORD, TestResult};
 
 use super::config::{
     DEFAULTS, MEMBERSONLY, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET,
-    Settings, WHOIS, field, form, notice_from, request_form_of, result_from, status_notice_from,
-    submit_to,
+    Settings, WHOIS, field, form, join_with_password, notice_from, request_form_of, result_from,
+    status_notice_from, submit_to,
 };
 use super::invitations::{decline_in, from_room, invite_in};
 use super::moderation::{
@@ -2659,7 +2659,7 @@ fn deleting_the_owner_account_destroys_its_rooms_across_a_restart() -> TestResul
 }
 
 #[test]
-fn remote_invitee_receives_the_invitation_and_enters_a_members_only_room() -> TestResult {
+fn remote_invitee_receives_the_password_and_enters_a_protected_members_only_room() -> TestResult {
     let mut pair = start_federated_muc(true)?;
     let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
     let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
@@ -2677,7 +2677,16 @@ fn remote_invitee_receives_the_invitation_and_enters_a_members_only_room() -> Te
         &[110, 201],
     ))?;
     alice.expect_xml(&subject(room, ALICE))?;
-    submit_to(&mut alice, room, "create1", &[field(MEMBERSONLY, &["1"])])?;
+    submit_to(
+        &mut alice,
+        room,
+        "create1",
+        &[
+            field(MEMBERSONLY, &["1"]),
+            field(PROTECTED, &["1"]),
+            field(SECRET, &["cauldronburn"]),
+        ],
+    )?;
     alice.expect_xml(&result_from(room, ALICE, "create1"))?;
     alice.expect_xml(&notice_from(room, ALICE))?;
 
@@ -2692,12 +2701,12 @@ fn remote_invitee_receives_the_invitation_and_enters_a_members_only_room() -> Te
         room,
         "bob@b.test",
         "inv1",
-        &format!("<invite from='alice@a.test'><reason>{reason}</reason></invite>"),
+        &format!(
+            "<invite from='alice@a.test'><reason>{reason}</reason></invite><password>cauldronburn</password>"
+        ),
     )))?;
 
-    bob.send(&format!(
-        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
-    ))?;
+    join_with_password(&mut bob, thirdwitch, "enter1", "cauldronburn")?;
     bob.expect_xml(&remote(presence(
         firstwitch,
         BOB,
@@ -2739,14 +2748,17 @@ fn remote_invitee_receives_the_invitation_and_enters_a_members_only_room() -> Te
 }
 
 #[test]
-fn remote_owner_invites_a_local_user_who_declines() -> TestResult {
+fn remote_owner_invites_local_users_who_enter_or_decline() -> TestResult {
     let mut pair = start_federated_muc(true)?;
     let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
     let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
     available(&mut bob, "bob@b.test", "phone")?;
     available(&mut carol, "carol@a.test", "tablet")?;
+    available(&mut alice, "alice@a.test", "desk")?;
     let cauldron = "cauldron@conference.a.test";
     let remote_owner = "cauldron@conference.a.test/thirdwitch";
+    let secondwitch = "cauldron@conference.a.test/secondwitch";
     bob.send(&format!(
         "<presence to='{remote_owner}'><x xmlns='{MUC}'/></presence>"
     ))?;
@@ -2757,34 +2769,65 @@ fn remote_owner_invites_a_local_user_who_declines() -> TestResult {
         &[110, 201],
     )))?;
     bob.expect_xml(&remote(subject(cauldron, BOB)))?;
-    bob.send(&format!(
-        "<iq type='set' to='{cauldron}' id='create1'>{INSTANT}</iq>"
-    ))?;
+    submit_to(
+        &mut bob,
+        cauldron,
+        "create1",
+        &[
+            field(MEMBERSONLY, &["1"]),
+            field(PROTECTED, &["1"]),
+            field(SECRET, &["cauldronburn"]),
+        ],
+    )?;
     bob.expect_xml(&remote(result_from(cauldron, BOB, "create1")))?;
+    bob.expect_xml(&remote(notice_from(cauldron, BOB)))?;
 
+    let invite = |to: &str| format!("<invite to='{to}'><continue thread='{THREAD}'/></invite>");
     invite_in(
         &mut bob,
         cauldron,
         "inv1",
-        &format!("<invite to='carol@a.test'><continue thread='{THREAD}'/></invite>"),
+        &(invite("carol@a.test") + &invite("alice@a.test")),
     )?;
-    carol.expect_xml(&from_room(
-        cauldron,
-        "carol@a.test",
-        "inv1",
-        &format!("<invite from='bob@b.test'><continue thread='{THREAD}'/></invite>"),
+    let received = format!(
+        "<invite from='bob@b.test'><continue thread='{THREAD}'/></invite><password>cauldronburn</password>"
+    );
+    carol.expect_xml(&from_room(cauldron, "carol@a.test", "inv1", &received))?;
+    alice.expect_xml(&from_room(cauldron, "alice@a.test", "inv1", &received))?;
+
+    join_with_password(&mut carol, secondwitch, "enter1", "cauldronburn")?;
+    carol.expect_xml(&presence(
+        remote_owner,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
     ))?;
+    carol.expect_xml(&presence(
+        secondwitch,
+        CAROL,
+        &item("member", "participant", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(cauldron, CAROL))?;
+    bob.expect_xml(&remote(presence(
+        secondwitch,
+        BOB,
+        &item("member", "participant", Some(CAROL)),
+        &[],
+    )))?;
 
     let busy = "Sorry, too busy right now.";
-    decline_in(&mut carol, cauldron, "dec1", "bob@b.test", busy)?;
+    decline_in(&mut alice, cauldron, "dec1", "bob@b.test", busy)?;
     bob.expect_xml(&remote(from_room(
         cauldron,
         "bob@b.test",
         "dec1",
-        &format!("<decline from='carol@a.test'><reason>{busy}</reason></decline>"),
+        &format!("<decline from='alice@a.test'><reason>{busy}</reason></decline>"),
     )))?;
 
+    depart(&mut carol, secondwitch, &mut [&mut bob])?;
     depart(&mut bob, remote_owner, &mut [])?;
+    alice.close()?;
     bob.close()?;
     carol.close()?;
     pair.stop()?;

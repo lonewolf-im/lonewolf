@@ -794,6 +794,8 @@ struct PreparingOffline {
     prepared: AtomicBool,
     stored: AtomicBool,
     stored_with_prepared: AtomicBool,
+    prepared_in_wiped_scratch: AtomicBool,
+    stored_in_wiped_scratch: AtomicBool,
 }
 
 impl Extension<GlobalChunkAllocator, RedbStorage> for PreparingOffline {
@@ -814,8 +816,10 @@ impl MessageHandler<GlobalChunkAllocator, RedbStorage> for PreparingOffline {
     fn prepare(
         &self,
         _: &UndeliverableMessage<'_, GlobalChunkAllocator>,
-        _: &mut Arena<GlobalChunkAllocator>,
+        scratch: &mut Arena<GlobalChunkAllocator>,
     ) -> Result<Option<PreparedMessage>, HandlerError> {
+        self.prepared_in_wiped_scratch
+            .store(scratch.wipes_on_release(), Ordering::SeqCst);
         if self.fail {
             return Err(StanzaErrorCondition::ResourceConstraint.into());
         }
@@ -830,8 +834,10 @@ impl MessageHandler<GlobalChunkAllocator, RedbStorage> for PreparingOffline {
         &'a self,
         message: UndeliverableMessage<'a, GlobalChunkAllocator>,
         _: &'a mut RedbWrite,
-        _: &'a mut Arena<GlobalChunkAllocator>,
+        scratch: &'a mut Arena<GlobalChunkAllocator>,
     ) -> StoreFuture<'a> {
+        self.stored_in_wiped_scratch
+            .store(scratch.wipes_on_release(), Ordering::SeqCst);
         let seen = self.prepared.load(Ordering::SeqCst) && message.prepared.is_some();
         self.stored.store(true, Ordering::SeqCst);
         self.stored_with_prepared.store(seen, Ordering::SeqCst);
@@ -882,6 +888,36 @@ fn offline_records_are_prepared_before_the_handler_stores_them() -> TestResult {
         assert!(handler.prepared.load(Ordering::SeqCst));
         assert!(handler.stored_with_prepared.load(Ordering::SeqCst));
         fixture.router.shutdown().await?;
+        Ok(())
+    }))?
+}
+
+#[test]
+fn offline_scratch_arenas_wipe_when_the_stanza_does() -> TestResult {
+    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+        for wipe in [false, true] {
+            let (fixture, handler, stanza) = offline_chat(false).await?;
+            if wipe {
+                stanza.wipe_on_release();
+            }
+            assert!(matches!(
+                deliver(
+                    &fixture.stage(),
+                    stanza,
+                    MessageType::Chat,
+                    MissingRecipientPolicy::Discard
+                )
+                .await,
+                Ok(DeliveryOutcome::Discarded)
+            ));
+            assert!(handler.stored.load(Ordering::SeqCst));
+            assert_eq!(
+                handler.prepared_in_wiped_scratch.load(Ordering::SeqCst),
+                wipe
+            );
+            assert_eq!(handler.stored_in_wiped_scratch.load(Ordering::SeqCst), wipe);
+            fixture.router.shutdown().await?;
+        }
         Ok(())
     }))?
 }

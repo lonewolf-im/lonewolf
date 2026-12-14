@@ -17,6 +17,9 @@ use crate::muc::metrics::InvitationOutcome;
 pub(super) const INVITATION_BUDGET: u32 = 32;
 pub(super) const INVITATION_REFILL: Duration = Duration::from_secs(30);
 pub(super) const MAX_REMEMBERED_INVITATIONS: usize = 64;
+/// The address bytes of the remembered invitations together, two addresses of 64 bytes for each on average. One
+/// invitation between two of the longest bare JIDs still fits.
+pub(super) const MAX_REMEMBERED_INVITATION_BYTES: usize = MAX_REMEMBERED_INVITATIONS * 128;
 
 /// A room's invitation budget and the invitations it remembers for declines, which only its actor keeps.
 #[derive(Debug, Default)]
@@ -27,6 +30,8 @@ pub(super) struct Invitations {
     since: Option<Instant>,
     /// The inviter's bare JID by the invitee's, oldest first.
     remembered: VecDeque<(Arc<str>, Arc<str>)>,
+    /// The address bytes of `remembered`.
+    bytes: usize,
 }
 
 impl Invitations {
@@ -60,14 +65,19 @@ impl Invitations {
     }
 
     /// Remembers that `inviter` invited `invitee`, in place of an earlier invitation of `invitee`, and forgets the
-    /// oldest invitation beyond the bound.
+    /// oldest invitations beyond either bound.
     fn remember(&mut self, invitee: Arc<str>, inviter: Arc<str>) {
         if let Some(position) = self.position(&invitee) {
-            self.remembered.remove(position);
+            self.remove(position);
         }
-        if self.remembered.len() == MAX_REMEMBERED_INVITATIONS {
-            self.remembered.pop_front();
+        let added = invitee.len() + inviter.len();
+        while !self.remembered.is_empty()
+            && (self.remembered.len() == MAX_REMEMBERED_INVITATIONS
+                || self.bytes + added > MAX_REMEMBERED_INVITATION_BYTES)
+        {
+            self.remove(0);
         }
+        self.bytes += added;
         self.remembered.push_back((invitee, inviter));
     }
 
@@ -75,10 +85,28 @@ impl Invitations {
     fn withdraw(&mut self, invitee: &str, inviter: &str) -> bool {
         match self.position(invitee) {
             Some(position) if *self.remembered[position].1 == *inviter => {
-                self.remembered.remove(position);
+                self.remove(position);
                 true
             }
             Some(_) | None => false,
+        }
+    }
+
+    /// Forgets every invitation to or from `account`.
+    pub(super) fn forget(&mut self, account: &str) {
+        let bytes = &mut self.bytes;
+        self.remembered.retain(|(invitee, inviter)| {
+            let kept = **invitee != *account && **inviter != *account;
+            if !kept {
+                *bytes -= invitee.len() + inviter.len();
+            }
+            kept
+        });
+    }
+
+    fn remove(&mut self, position: usize) {
+        if let Some((invitee, inviter)) = self.remembered.remove(position) {
+            self.bytes -= invitee.len() + inviter.len();
         }
     }
 
@@ -86,6 +114,11 @@ impl Invitations {
         self.remembered
             .iter()
             .position(|(remembered, _)| **remembered == *invitee)
+    }
+
+    #[cfg(test)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
     }
 
     #[cfg(test)]
@@ -100,7 +133,7 @@ impl Invitations {
 /// Why the room refuses an invitation request.
 pub(super) enum Refusal {
     Reply(Reply),
-    /// The budget holds fewer invitations than the request's invitees outside the ban list.
+    /// The budget holds fewer invitations than the request's invitees.
     RateLimited(usize),
 }
 
@@ -110,7 +143,9 @@ impl Room {
     }
 
     /// Checks an invitation request from `real` at `now` in the order a refusal must follow, and returns the members it
-    /// adds, as items of a member-list change. Banned invitees take no budget and become no member.
+    /// adds, as items of a member-list change. A banned invitee becomes no member, but the budget and the member-list
+    /// limit count it like any other, and the limit counts an invitee that already holds an affiliation as a new
+    /// member, so that no refusal tells the inviter who is banned or affiliated.
     #[expect(
         clippy::result_large_err,
         reason = "Only the configuration reply is large, and this returns refusals."
@@ -131,36 +166,35 @@ impl Room {
         if !self.config.allowinvites && !administers(self.affiliations.of(bare_jid(real))) {
             return Err(Refusal::Reply(Reply::Forbidden));
         }
-        let invitees = invites
-            .iter()
-            .filter(|invite| !self.is_banned(&invite.to))
-            .count();
-        if self.invitations.left(now) < invitees {
-            return Err(Refusal::RateLimited(invitees));
+        if self.invitations.left(now) < invites.len() {
+            return Err(Refusal::RateLimited(invites.len()));
         }
-        let mut members: Vec<AffiliationItem> = Vec::new();
-        if self.config.membersonly {
-            for invite in invites {
-                if self.affiliations.of(&invite.to).is_some()
-                    || members.iter().any(|member| member.jid == invite.to)
-                {
-                    continue;
-                }
-                members.push(AffiliationItem {
-                    jid: Arc::clone(&invite.to),
-                    affiliation: Some(Affiliation::Member),
-                    reason: None,
-                    local: invite.local,
-                });
+        if !self.config.membersonly {
+            return Ok(Vec::new());
+        }
+        let mut distinct: Vec<&Invitation> = Vec::with_capacity(invites.len());
+        for invite in invites {
+            if !distinct.iter().any(|seen| seen.to == invite.to) {
+                distinct.push(invite);
             }
         }
+        let jids: Vec<&str> = distinct.iter().map(|invite| &*invite.to).collect();
         if !self
             .affiliations
-            .admits(&members, limits.max_affiliations_per_room)
+            .admits_new_members(&jids, limits.max_affiliations_per_room)
         {
             return Err(Refusal::Reply(Reply::ResourceConstraint));
         }
-        Ok(members)
+        Ok(distinct
+            .into_iter()
+            .filter(|invite| self.affiliations.of(&invite.to).is_none())
+            .map(|invite| AffiliationItem {
+                jid: Arc::clone(&invite.to),
+                affiliation: Some(Affiliation::Member),
+                reason: None,
+                local: invite.local,
+            })
+            .collect())
     }
 
     /// Makes the members a members-only room adds, remembers each invitation, takes it from the budget and sends it.
@@ -180,6 +214,7 @@ impl Room {
                 return ctx.answer(Reply::ResourceConstraint);
             }
         };
+        self.invitations.spend(invites.len(), ctx.now);
         let invites: Vec<Invitation> = invites
             .into_iter()
             .filter(|invite| !self.is_banned(&invite.to))
@@ -197,7 +232,6 @@ impl Room {
             self.invitations
                 .remember(Arc::clone(&invite.to), Arc::clone(&inviter));
         }
-        self.invitations.spend(invites.len(), ctx.now);
         self.metrics
             .invitations(InvitationOutcome::Sent, invites.len());
         let password = self

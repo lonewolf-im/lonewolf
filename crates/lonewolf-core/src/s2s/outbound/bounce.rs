@@ -29,6 +29,10 @@ fn reply<A: ChunkAllocator + Clone>(
     allocator: A,
 ) -> Option<RoutedStanza<A>> {
     let mut arena = Arena::try_new_in(Default::default(), allocator).ok()?;
+    // The reply copies the payload, so it holds whatever secret made the source ask for a wipe.
+    if stanza.wipes_on_release() {
+        arena.wipe_on_release();
+    }
     let reply = stanza
         .resolve()
         .ok()?
@@ -155,6 +159,27 @@ mod tests {
                     assert!(output.contains(name), "{output}");
                     assert!(!output.contains(" by="), "{output}");
                 }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_reply_to_a_stanza_that_wipes_its_arena_wipes_its_own()
+    -> Result<(), Box<dyn std::error::Error>> {
+        compio::runtime::Runtime::new()?.block_on(async {
+            for wipe in [false, true] {
+                let source = stanza("<message from='room@conference.localhost' to='bob@remote.test'><x xmlns='http://jabber.org/protocol/muc#user'><password>cauldronburn</password></x></message>").await?;
+                if wipe {
+                    source.wipe_on_release();
+                }
+                let reply = reply(
+                    &source,
+                    StanzaErrorCondition::RemoteServerNotFound,
+                    lonewolf_util::arena::GlobalChunkAllocator,
+                )
+                .ok_or("reply")?;
+                assert_eq!(reply.wipes_on_release(), wipe);
             }
             Ok(())
         })

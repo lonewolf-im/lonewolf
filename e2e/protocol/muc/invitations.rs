@@ -7,10 +7,13 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
 use super::super::offline::receive_stored;
 use super::affiliations::registration_required;
-use super::config::{MEMBERSONLY, PROTECTED, SECRET, field, notice_from, result_from, submit_to};
+use super::config::{
+    MEMBERSONLY, PROTECTED, SECRET, field, join_with_password, notice_from, result_from, submit_to,
+};
 use super::{
-    ALICE, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH, alice, assert_refusal,
-    create, depart, item, open, presence, stanza_error, subject, user,
+    ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC_USER, ROOM, SECONDWITCH, THIRDWITCH, alice,
+    assert_refusal, create, depart, item, open, presence, room_with_bob, stanza_error, subject,
+    user,
 };
 
 const DAVE: &str = "dave@localhost/cave";
@@ -42,12 +45,6 @@ pub(super) fn from_room(room: &str, to: &str, id: &str, content: &str) -> String
     format!(
         "<message xmlns='{CLIENT}' from='{room}' to='{to}' id='{id}'><x xmlns='{MUC_USER}'>{content}</x></message>"
     )
-}
-
-fn join_with_password(client: &mut Client, occupant: &str, id: &str, password: &str) -> TestResult {
-    client.send(&format!(
-        "<presence to='{occupant}' id='{id}'><x xmlns='{MUC}'><password>{password}</password></x></presence>"
-    ))
 }
 
 #[test]
@@ -117,6 +114,45 @@ fn an_invitee_enters_a_protected_members_only_room_that_refuses_others() -> Test
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     carol.close()?;
     dave.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_participant_invites_only_once_the_owner_allows_it() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    available(&mut dave, "dave@localhost", "cave")?;
+    invite_in(&mut bob, ROOM, "inv1", "<invite to='dave@localhost'/>")?;
+    assert_refusal(
+        bob.receive()?,
+        &format!(
+            "<message xmlns='{CLIENT}' type='error' id='inv1' from='{ROOM}' to='{BOB}'>{}</message>",
+            stanza_error("auth", "forbidden")
+        ),
+    )?;
+
+    submit_to(
+        &mut alice,
+        ROOM,
+        "allow1",
+        &[field("muc#roomconfig_allowinvites", &["1"])],
+    )?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "allow1"))?;
+    alice.expect_xml(&notice_from(ROOM, ALICE))?;
+    bob.expect_xml(&notice_from(ROOM, BOB))?;
+    invite_in(&mut bob, ROOM, "inv2", "<invite to='dave@localhost'/>")?;
+    dave.expect_xml(&from_room(
+        ROOM,
+        "dave@localhost",
+        "inv2",
+        "<invite from='bob@localhost'/>",
+    ))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    dave.close()?;
+    bob.close()?;
     alice.close()
 }
 

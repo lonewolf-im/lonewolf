@@ -39,6 +39,10 @@ pub fn build<A: ChunkAllocator>(
     if view.namespace() != StanzaNamespace::Client {
         return Err(DeliveryError);
     }
+    // The copies carry the original, so they hold whatever secret made it ask for a wipe.
+    if original.stanza.wipes_on_release() {
+        arena.wipe_on_release();
+    }
     let stanzas = (|| -> Result<Vec<Stanza>, BuildError> {
         let inner = match original.role {
             MessageRole::Received => view.to_element_in(&mut arena)?,

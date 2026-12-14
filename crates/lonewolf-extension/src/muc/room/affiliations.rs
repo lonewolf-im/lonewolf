@@ -329,6 +329,21 @@ impl Affiliations {
         within || (listed <= self.listed && bytes <= self.bytes)
     }
 
+    /// Whether the entries stay within `max_entries` and its byte budget once each of `jids`, distinct addresses, is
+    /// added as a member, counting each as new even when it already holds an affiliation, so that the answer reveals
+    /// nothing about who does.
+    pub(super) fn admits_new_members(&self, jids: &[&str], max_entries: NonZeroUsize) -> bool {
+        let listed = self.listed.saturating_add(jids.len());
+        let bytes = jids
+            .iter()
+            .fold(self.bytes, |bytes, jid| bytes.saturating_add(jid.len()));
+        listed <= max_entries.get()
+            && bytes
+                <= max_entries
+                    .get()
+                    .saturating_mul(AFFILIATION_BYTES_PER_ENTRY)
+    }
+
     /// The addresses that hold `affiliation` with their kept reasons, in byte order of the address.
     pub(super) fn holding(
         &self,

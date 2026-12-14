@@ -179,7 +179,12 @@ pub(super) fn status_notice_from(room: &str, to: &str, codes: &[u16]) -> String 
     )
 }
 
-fn join_with_password(client: &mut Client, occupant: &str, id: &str, password: &str) -> TestResult {
+pub(super) fn join_with_password(
+    client: &mut Client,
+    occupant: &str,
+    id: &str,
+    password: &str,
+) -> TestResult {
     client.send(&format!(
         "<presence to='{occupant}' id='{id}'><x xmlns='{MUC}'><password>{password}</password></x></presence>"
     ))

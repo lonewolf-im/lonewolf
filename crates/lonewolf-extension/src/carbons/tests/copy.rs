@@ -334,3 +334,24 @@ fn non_message_or_server_namespace_originals_are_rejected() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn copies_of_an_original_that_wipes_its_arena_wipe_their_own() -> TestResult {
+    for wipe in [false, true] {
+        let original = parse(
+            "<message from='room@conference.localhost' to='alice@localhost'><x xmlns='http://jabber.org/protocol/muc#user'><invite from='bob@localhost'/><password>cauldronburn</password></x></message>",
+        )?;
+        if wipe {
+            original.wipe_on_release();
+        }
+        for role in [MessageRole::Received, MessageRole::Sent] {
+            let copies = copies(&original, role, None)?;
+            assert_eq!(copies.len(), 2);
+            assert!(
+                copies.iter().all(|copy| copy.wipes_on_release() == wipe),
+                "{role:?} with wipe {wipe}"
+            );
+        }
+    }
+    Ok(())
+}

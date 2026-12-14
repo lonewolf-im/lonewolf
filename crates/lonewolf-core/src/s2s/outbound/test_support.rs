@@ -65,24 +65,20 @@ impl Fixture {
             Arc::default(),
             None,
         );
-        let counters = Arc::new(QueueCounters::default());
+        let (handle, queue) = new_link(
+            pair.clone(),
+            limits.max_queued_stanzas_per_link.get(),
+            Instant::now(),
+        );
+        let LinkQueue {
+            counters, receiver, ..
+        } = queue;
         let (receiver, guard) = {
             let mut state = remote.inner.state.lock();
             match initial {
                 AdmissionState::Link => {
-                    let (sender, receiver) =
-                        async_channel::bounded(limits.max_queued_stanzas_per_link.get());
-                    state.entries.insert(
-                        pair.clone(),
-                        Entry::Link(LinkHandle {
-                            sender,
-                            counters: Arc::clone(&counters),
-                        }),
-                    );
-                    (
-                        Some(QueueReceiver(receiver)),
-                        Some(remote.inner.work.start()),
-                    )
+                    state.entries.insert(pair.clone(), Entry::Link(handle));
+                    (Some(receiver), Some(remote.inner.work.start()))
                 }
                 AdmissionState::Backoff(condition) => {
                     state.entries.insert(

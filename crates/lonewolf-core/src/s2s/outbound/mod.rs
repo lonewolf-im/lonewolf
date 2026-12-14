@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
@@ -15,6 +16,7 @@ use futures_channel::oneshot;
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Either, Shared};
 use futures_util::io::{ReadHalf, WriteHalf};
+use futures_util::task::AtomicWaker;
 use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::race::race;
@@ -183,6 +185,37 @@ enum Entry<A: ChunkAllocator> {
 struct LinkHandle<A: ChunkAllocator> {
     sender: Sender<Queued<A>>,
     counters: Arc<QueueCounters>,
+    establishing_since: Option<Instant>,
+}
+
+fn new_link<A: ChunkAllocator>(
+    pair: Pair,
+    capacity: usize,
+    now: Instant,
+) -> (LinkHandle<A>, LinkQueue<A>) {
+    let (sender, receiver) = async_channel::bounded(capacity);
+    let counters = Arc::new(QueueCounters::default());
+    (
+        LinkHandle {
+            sender,
+            counters: Arc::clone(&counters),
+            establishing_since: Some(now),
+        },
+        LinkQueue {
+            pair,
+            counters,
+            receiver: QueueReceiver(receiver),
+            current: None,
+        },
+    )
+}
+
+/// Variant order is the eviction priority: cached failures by expiry, then connection attempts by age.
+#[derive(Eq, Ord, PartialEq, PartialOrd)]
+enum EvictionOrder {
+    ExpiredFailure(Reverse<Duration>),
+    CachedFailure(Duration),
+    Attempt(Instant),
 }
 
 #[derive(Default)]
@@ -190,6 +223,27 @@ struct QueueCounters {
     count: AtomicUsize,
     bytes: AtomicUsize,
     ready: AtomicBool,
+    evicted: AtomicBool,
+    eviction: AtomicWaker,
+}
+
+impl QueueCounters {
+    fn evict(&self) {
+        self.evicted.store(true, Ordering::Release);
+        self.eviction.wake();
+    }
+
+    /// Resolves once the link has left the table to make room for another pair.
+    fn evicted(&self) -> impl std::future::Future<Output = ()> + '_ {
+        std::future::poll_fn(|cx| {
+            self.eviction.register(cx.waker());
+            if self.evicted.load(Ordering::Acquire) {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        })
+    }
 }
 
 struct QueueReceiver<A: ChunkAllocator>(Receiver<Queued<A>>);
@@ -311,35 +365,56 @@ impl<A: ChunkAllocator> State<A> {
             None => {}
         }
         if self.entries.len() >= capacity {
-            let candidate = self
-                .entries
-                .iter()
-                .filter_map(|(pair, entry)| {
-                    if let Entry::Backoff {
-                        started_at, delay, ..
-                    } = entry
-                    {
-                        now.saturating_duration_since(*started_at)
-                            .checked_sub(*delay)
-                            .map(|overdue| (pair, overdue))
-                    } else {
-                        None
-                    }
-                })
-                .max_by(|(a, overdue_a), (b, overdue_b)| {
-                    overdue_a.cmp(overdue_b).then_with(|| b.cmp(a))
-                })
-                .map(|(pair, _)| pair.clone());
-            let Some(candidate) = candidate else {
+            let Some(victim) = self.eviction_victim(now) else {
                 return Err(RemoteError::Busy);
             };
-            self.entries.remove(&candidate);
+            if let Some(Entry::Link(link)) = self.entries.remove(&victim) {
+                link.counters.evict();
+            }
         }
         Ok(0)
     }
 
+    fn eviction_victim(&self, now: Instant) -> Option<Pair> {
+        self.entries
+            .iter()
+            .filter_map(|(pair, entry)| {
+                let order = match entry {
+                    Entry::Backoff {
+                        started_at, delay, ..
+                    } => {
+                        let elapsed = now.saturating_duration_since(*started_at);
+                        match elapsed.checked_sub(*delay) {
+                            Some(overdue) => EvictionOrder::ExpiredFailure(Reverse(overdue)),
+                            None => EvictionOrder::CachedFailure(delay.saturating_sub(elapsed)),
+                        }
+                    }
+                    Entry::Link(link) => EvictionOrder::Attempt(link.establishing_since?),
+                };
+                Some((order, pair))
+            })
+            .min()
+            .map(|(_, pair)| pair.clone())
+    }
+
     fn owns(&self, pair: &Pair, counters: &Arc<QueueCounters>) -> bool {
         matches!(self.entries.get(pair), Some(Entry::Link(link)) if Arc::ptr_eq(&link.counters, counters))
+    }
+
+    /// Returns whether the link still holds its slot.
+    fn set_establishing(
+        &mut self,
+        pair: &Pair,
+        counters: &Arc<QueueCounters>,
+        since: Option<Instant>,
+    ) -> bool {
+        match self.entries.get_mut(pair) {
+            Some(Entry::Link(link)) if Arc::ptr_eq(&link.counters, counters) => {
+                link.establishing_since = since;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -489,10 +564,11 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
                 .admission_rejected(AdmissionReason::QueueFull);
             return Err(RemoteError::Busy);
         };
+        let now = crate::clock::now();
         let failures = match state.retry_count(
             local,
             remote,
-            crate::clock::now(),
+            now,
             self.inner.limits.max_outbound_links.get(),
         ) {
             Ok(failures) => failures,
@@ -517,30 +593,24 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
                 })
                 .map(|()| None);
         }
-        let (sender, receiver) =
-            async_channel::bounded(self.inner.limits.max_queued_stanzas_per_link.get());
-        let counters = Arc::new(QueueCounters::default());
-        let handle = LinkHandle {
-            sender,
-            counters: Arc::clone(&counters),
-        };
+        let (handle, queue) = new_link(
+            (local.into(), remote.into()),
+            self.inner.limits.max_queued_stanzas_per_link.get(),
+            now,
+        );
         if let Err(error) = handle.enqueue(stanza, bytes, &self.inner.limits) {
             self.inner
                 .metrics
                 .admission_rejected(AdmissionReason::QueueFull);
             return Err(error);
         }
-        let pair: Pair = (local.into(), remote.into());
-        state.entries.insert(pair.clone(), Entry::Link(handle));
+        state
+            .entries
+            .insert(queue.pair.clone(), Entry::Link(handle));
         let guard = self.inner.work.start();
         Ok(Some(Launch {
             guard,
-            queue: LinkQueue {
-                pair,
-                counters,
-                receiver: QueueReceiver(receiver),
-                current: None,
-            },
+            queue,
             failures,
         }))
     }
@@ -673,6 +743,19 @@ impl<A: ChunkAllocator> Inner<A> {
         }
     }
 
+    fn dialing(&self, queue: &LinkQueue<A>) {
+        self.state
+            .lock()
+            .set_establishing(&queue.pair, &queue.counters, Some(crate::clock::now()));
+    }
+
+    /// Returns false when the attempt lost its slot before it could be marked established.
+    fn established(&self, queue: &LinkQueue<A>) -> bool {
+        self.state
+            .lock()
+            .set_establishing(&queue.pair, &queue.counters, None)
+    }
+
     fn failed(
         &self,
         queue: LinkQueue<A>,
@@ -682,12 +765,16 @@ impl<A: ChunkAllocator> Inner<A> {
         jitter: u16,
     ) -> FailureDisposition<A> {
         let mut state = self.state.lock();
-        if !state.owns(&queue.pair, &queue.counters) {
+        let owns = state.owns(&queue.pair, &queue.counters);
+        if state.stopped {
+            if owns {
+                state.entries.remove(&queue.pair);
+            }
             return FailureDisposition::Shutdown(queue);
         }
-        if state.stopped {
-            state.entries.remove(&queue.pair);
-            return FailureDisposition::Shutdown(queue);
+        if !owns {
+            // Another pair took the slot, so the failure is not remembered.
+            return FailureDisposition::Bounce(queue);
         }
         let queue = match state.offer_standby(queue, &self.metrics) {
             Ok(()) => return FailureDisposition::HandedOff,

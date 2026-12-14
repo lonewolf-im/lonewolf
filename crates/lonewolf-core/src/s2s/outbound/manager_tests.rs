@@ -331,7 +331,7 @@ fn count_and_byte_refusals_release_only_their_own_reservations() -> TestResult {
 }
 
 #[test]
-fn retained_pairs_enforce_cached_precedence_and_expired_only_eviction() -> TestResult {
+fn retained_pairs_keep_their_slot_and_evict_failures_by_expiry_before_attempts() -> TestResult {
     run(async {
         let limits = S2sLimits {
             max_outbound_links: NonZeroUsize::new(3).ok_or("capacity")?,
@@ -368,27 +368,20 @@ fn retained_pairs_enforce_cached_precedence_and_expired_only_eviction() -> TestR
                 Err(RemoteError::Backoff(RemoteFailure::Timeout))
             );
             assert_eq!(state.retry_count("localhost", "next.test", now, 3), Ok(0));
+            assert!(!state.entries.contains_key(&pair("b.test")));
             state.entries.insert(
                 pair("next.test"),
-                failure(now, TIMEOUT, 1, RemoteFailure::NotFound),
+                failure(now, TIMEOUT * 2, 1, RemoteFailure::NotFound),
             );
-            assert_eq!(
-                state.retry_count("localhost", "blocked.test", now, 3),
-                Err(RemoteError::Busy)
-            );
+            assert_eq!(state.retry_count("localhost", "third.test", now, 3), Ok(0));
+            assert!(!state.entries.contains_key(&pair("new.test")));
+            assert!(state.entries.contains_key(&pair("next.test")));
+            assert!(state.entries.contains_key(&pair("live.test")));
         }
         assert!(matches!(
-            manager.admit("localhost", "blocked.test", message().await?),
-            Err(RemoteError::Busy)
+            manager.admit("localhost", "next.test", message().await?),
+            Err(RemoteError::Backoff(RemoteFailure::NotFound))
         ));
-        assert!(matches!(
-            manager.admit("localhost", "new.test", message().await?),
-            Err(RemoteError::Backoff(RemoteFailure::Timeout))
-        ));
-        assert!(
-            render(&manager.inner.metrics)?
-                .contains("s2s_admission_rejections_total{reason=\"link_limit\"} 1")
-        );
         assert!(
             manager
                 .admit("localhost", "live.test", message().await?)
@@ -446,12 +439,12 @@ fn failure_retention_identity_and_expired_retry_use_one_slot() -> TestResult {
         manager
             .inner
             .remove(&first_queue.pair, &first_queue.counters);
-        let FailureDisposition::Shutdown(first_queue) =
+        let FailureDisposition::Bounce(first_queue) =
             manager
                 .inner
                 .failed(first_queue, 0, RemoteFailure::NotFound, now, 1000)
         else {
-            return Err("stale failure did not preserve the replacement".into());
+            return Err("stale failure did not bounce its queue".into());
         };
         assert!(
             manager
@@ -825,17 +818,16 @@ fn spawned_link_tasks_keep_link_state_off_the_stack() -> TestResult {
             LocalRouter::new(GlobalChunkAllocator),
         )
         .with_remote(remote.clone());
-        let (_sender, receiver) = async_channel::bounded(1);
+        let (_handle, queue) = new_link(
+            ("localhost".into(), "remote.test".into()),
+            1,
+            Instant::now(),
+        );
         let task = link::task(
             remote.inner.work.start(),
             Arc::clone(&remote.inner),
             router.handle(),
-            LinkQueue {
-                pair: ("localhost".into(), "remote.test".into()),
-                counters: Arc::new(QueueCounters::default()),
-                receiver: QueueReceiver(receiver),
-                current: None,
-            },
+            queue,
             0,
         );
         let size = std::mem::size_of_val(&task);
@@ -989,6 +981,103 @@ fn connected_link_is_listed_until_the_stream_closes() -> TestResult {
         }
         remote.join(Instant::now() + TIMEOUT).await?;
         router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_full_table_without_failures_ends_the_longest_attempt() -> TestResult {
+    run(async {
+        let clock = crate::clock::FrozenClock::start();
+        let limits = S2sLimits {
+            max_outbound_links: NonZeroUsize::new(2).ok_or("capacity")?,
+            ..Default::default()
+        };
+        let manager = manager(limits)?;
+        let older = manager
+            .admit("localhost", "older.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("older launch")?;
+        clock.advance(Duration::from_secs(1));
+        let younger = manager
+            .admit("localhost", "younger.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("younger launch")?;
+        clock.advance(Duration::from_secs(1));
+        let newest = manager
+            .admit("localhost", "newest.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("newest launch")?;
+        assert!(
+            !manager
+                .inner
+                .state
+                .lock()
+                .entries
+                .contains_key(&pair("older.test"))
+        );
+        assert!(older.queue.counters.evicted.load(Ordering::Acquire));
+        assert!(!younger.queue.counters.evicted.load(Ordering::Acquire));
+        assert!(!manager.inner.established(&older.queue));
+        let FailureDisposition::Bounce(older_queue) =
+            manager
+                .inner
+                .failed(older.queue, 0, RemoteFailure::Timeout, clock.now(), 1000)
+        else {
+            return Err("an evicted attempt did not bounce its queue".into());
+        };
+        assert!(
+            !manager
+                .inner
+                .state
+                .lock()
+                .entries
+                .contains_key(&older_queue.pair)
+        );
+        drop((older_queue, younger.queue, newest.queue));
+        drop((older.guard, younger.guard, newest.guard));
+        manager.join(clock.now() + TIMEOUT).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn an_established_link_keeps_its_slot_until_it_dials_again() -> TestResult {
+    run(async {
+        let limits = S2sLimits {
+            max_outbound_links: NonZeroUsize::MIN,
+            ..Default::default()
+        };
+        let manager = manager(limits)?;
+        let live = manager
+            .admit("localhost", "live.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("live launch")?;
+        assert!(manager.inner.established(&live.queue));
+        assert!(matches!(
+            manager.admit("localhost", "other.test", message().await?),
+            Err(RemoteError::Busy)
+        ));
+        assert!(
+            render(&manager.inner.metrics)?
+                .contains("s2s_admission_rejections_total{reason=\"link_limit\"} 1")
+        );
+        manager.inner.dialing(&live.queue);
+        let other = manager
+            .admit("localhost", "other.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("other launch")?;
+        assert!(
+            !manager
+                .inner
+                .state
+                .lock()
+                .entries
+                .contains_key(&pair("live.test"))
+        );
+        drop((live.queue, other.queue));
+        drop((live.guard, other.guard));
+        manager.join(Instant::now() + TIMEOUT).await?;
         Ok(())
     })
 }

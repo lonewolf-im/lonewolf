@@ -241,12 +241,8 @@ impl<A: ChunkAllocator + Clone + 'static> Fixture<A> {
         count: usize,
         invalid_tail: bool,
     ) -> TestResult<LinkQueue<A>> {
-        let (sender, receiver) = async_channel::bounded(count.max(1));
-        let counters = Arc::new(QueueCounters::default());
-        let handle = LinkHandle {
-            sender,
-            counters: Arc::clone(&counters),
-        };
+        let pair: Pair = ("localhost".into(), "remote.test".into());
+        let (handle, queue) = new_link(pair, count.max(1), Instant::now());
         // The payload must exceed the writer buffer to pause stanza serialization.
         let body = "x".repeat(8192);
         for index in 0..count {
@@ -276,19 +272,13 @@ impl<A: ChunkAllocator + Clone + 'static> Fixture<A> {
                 .enqueue(source, bytes, &self.remote.inner.limits)
                 .map_err(|error| format!("{error:?}"))?;
         }
-        let pair: Pair = ("localhost".into(), "remote.test".into());
         self.remote
             .inner
             .state
             .lock()
             .entries
-            .insert(pair.clone(), Entry::Link(handle));
-        Ok(LinkQueue {
-            pair,
-            counters,
-            receiver: QueueReceiver(receiver),
-            current: None,
-        })
+            .insert(queue.pair.clone(), Entry::Link(handle));
+        Ok(queue)
     }
     async fn reader(&self) -> TestResult<(InputSender, S2sReader<A, Input>)> {
         let (sender, receiver) = mpsc::unbounded();

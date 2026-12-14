@@ -486,3 +486,86 @@ fn stanza_received_on_outbound_stream_gets_not_authorized() -> TestResult {
     alice.close()?;
     fixture.stop()
 }
+
+fn expect_error_reply(
+    client: &mut crate::support::Client,
+    id: &str,
+    condition: &str,
+) -> TestResult {
+    let reply = client.receive()?;
+    reply.assert_name("jabber:client", "message");
+    assert_eq!(reply.attribute("type"), Some("error"), "{reply:?}");
+    assert_eq!(reply.attribute("id"), Some(id), "{reply:?}");
+    reply
+        .child("jabber:client", "error")?
+        .child("urn:ietf:params:xml:ns:xmpp-stanzas", condition)?;
+    Ok(())
+}
+
+#[test]
+fn full_link_table_bounces_the_longest_connection_attempt_with_remote_server_timeout() -> TestResult
+{
+    let mut fixture =
+        SingleServer::start("[limits.s2s]\nmax_outbound_links=2\nnegotiation_timeout_secs=300")?;
+    let silent = RawS2sListener::bind()?;
+    let port = silent.address()?.port();
+    fixture
+        .dns
+        .srv("first.test", &[(0, 0, port, "server.silent.test")]);
+    fixture
+        .dns
+        .srv("second.test", &[(0, 0, port, "server.silent.test")]);
+    fixture.dns.a("server.silent.test", Ipv4Addr::LOCALHOST);
+    fixture.suite.create_account("alice", PASSWORD)?;
+    fixture.suite.create_account("carol", PASSWORD)?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+    let mut carol = fixture.suite.connect("carol", PASSWORD, "desk")?;
+    alice
+        .send("<message to='bob@first.test' type='chat' id='first'><body>first</body></message>")?;
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_s2s_outbound_links{state=\"connecting\"} 1")?;
+    alice.send(
+        "<message to='bob@second.test' type='chat' id='second'><body>second</body></message>",
+    )?;
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_s2s_outbound_links{state=\"connecting\"} 2")?;
+    carol.send(
+        "<message to='dave@third.test' type='chat' id='third'><body>third</body></message>",
+    )?;
+    expect_error_reply(&mut alice, "first", "remote-server-timeout")?;
+    expect_error_reply(&mut carol, "third", "remote-server-not-found")?;
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_s2s_outbound_links{state=\"connecting\"} 1")?;
+    alice.close()?;
+    carol.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn cached_failures_of_one_account_give_way_to_a_new_domain_of_another() -> TestResult {
+    let mut fixture = SingleServer::start("[limits.s2s]\nmax_outbound_links=2")?;
+    fixture.suite.create_account("alice", PASSWORD)?;
+    fixture.suite.create_account("carol", PASSWORD)?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+    for domain in ["x1.test", "x2.test"] {
+        alice.send(&format!(
+            "<message to='bob@{domain}' type='chat' id='{domain}'><body>fill</body></message>"
+        ))?;
+        expect_error_reply(&mut alice, domain, "remote-server-not-found")?;
+    }
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_s2s_outbound_links{state=\"backoff\"} 2")?;
+    let mut carol = fixture.suite.connect("carol", PASSWORD, "desk")?;
+    carol.send("<message to='dave@y.test' type='chat' id='new'><body>new</body></message>")?;
+    expect_error_reply(&mut carol, "new", "remote-server-not-found")?;
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_s2s_outbound_links{state=\"backoff\"} 2")?;
+    alice.close()?;
+    carol.close()?;
+    fixture.stop()
+}

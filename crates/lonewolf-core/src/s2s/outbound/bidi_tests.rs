@@ -676,3 +676,28 @@ fn handoff_rechecks_an_unwritten_head_against_only_the_destination_writer() -> T
         Ok(())
     })
 }
+
+#[test]
+fn a_queue_handed_to_an_inbound_stream_is_never_evicted() -> TestResult {
+    run(async {
+        let fixture = Fixture::new()?;
+        let registration = fixture.register()?;
+        fixture.route().await?;
+        let queue = registration
+            .assigned()
+            .await
+            .ok_or("missing assigned queue")?;
+        assert_eq!(
+            fixture
+                .remote
+                .inner
+                .state
+                .lock()
+                .eviction_victim(Instant::now()),
+            None
+        );
+        fixture.remote.stop();
+        registration.release(Some(queue));
+        fixture.finish().await
+    })
+}

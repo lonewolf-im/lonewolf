@@ -58,7 +58,7 @@ impl<A: ChunkAllocator + Clone + 'static> RemoteRouter<A> {
 
 impl<A: ChunkAllocator> State<A> {
     pub(super) fn offer_standby(
-        &self,
+        &mut self,
         mut queue: LinkQueue<A>,
         metrics: &S2sMetrics,
     ) -> Result<(), LinkQueue<A>> {
@@ -69,6 +69,9 @@ impl<A: ChunkAllocator> State<A> {
             for standby in standbys.iter().rev() {
                 match standby.sender.try_send(queue) {
                     Ok(()) => {
+                        if let Some(Entry::Link(link)) = self.entries.get_mut(pair) {
+                            link.establishing_since = None;
+                        }
                         metrics.bidi_handoff(BidiHandoff::InboundStream);
                         tracing::debug!(local_domain = %log_domain(&pair.0), remote_domain = %log_domain(&pair.1), target = "inbound_stream", "s2s link queue handed off");
                         return Ok(());

@@ -612,6 +612,7 @@ async fn run<A: ChunkAllocator + Clone + 'static>(
             Ok(()) => return,
             Err(queue) => queue,
         };
+        inner.dialing(&queue);
         let context = connect::ConnectContext {
             bidirectional: inner.bidi.is_some(),
             hosts: &inner.hosts,
@@ -623,17 +624,24 @@ async fn run<A: ChunkAllocator + Clone + 'static>(
         };
         let result = stopping(
             inner.stopped.clone(),
-            connect::establish(
-                &queue.pair.0,
-                &queue.pair.1,
-                &context,
-                inner.allocator.clone(),
+            race(
+                queue.counters.evicted(),
+                connect::establish(
+                    &queue.pair.0,
+                    &queue.pair.1,
+                    &context,
+                    inner.allocator.clone(),
+                ),
             ),
         )
         .await;
         let mut stream = match result {
             None => break,
-            Some(Err(error)) => {
+            Some(Either::Left(_)) => {
+                evicted(&inner, &router, &mut queue).await;
+                break;
+            }
+            Some(Either::Right(Err(error))) => {
                 let condition = match error.condition() {
                     lonewolf_xmpp::stanza::StanzaErrorCondition::RemoteServerNotFound => {
                         RemoteFailure::NotFound
@@ -649,27 +657,17 @@ async fn run<A: ChunkAllocator + Clone + 'static>(
                             break;
                         }
                     };
-                queue.receiver.close();
-                while let Some(queued) = queue
-                    .current
-                    .take()
-                    .or_else(|| queue.receiver.try_recv().ok())
-                {
-                    let stanza = queued.into_stanza();
-                    if stopping(
-                        inner.stopped.clone(),
-                        bounce(&router, &stanza, error.condition()),
-                    )
-                    .await
-                    .is_none()
-                    {
-                        inner.metrics.dropped(DropReason::Shutdown, 1);
-                        break;
-                    }
-                }
+                bounce_queue(&inner, &router, &mut queue, error.condition()).await;
                 break;
             }
-            Some(Ok(stream)) => stream,
+            Some(Either::Right(Ok(stream))) => {
+                if !inner.established(&queue) {
+                    drop(stream);
+                    evicted(&inner, &router, &mut queue).await;
+                    break;
+                }
+                stream
+            }
         };
         let (validity, monitor) = match stream.revocation.take() {
             Some(verdict) if verdict.needs_rechecks() => {
@@ -741,6 +739,48 @@ async fn run<A: ChunkAllocator + Clone + 'static>(
     queue.receiver.close();
     shutdown_queue(&inner, &queue.receiver, &queue.pair, &mut queue.current);
     inner.remove(&queue.pair, &queue.counters);
+}
+
+async fn bounce_queue<A: ChunkAllocator + Clone + 'static>(
+    inner: &Inner<A>,
+    router: &RouterHandle<A>,
+    queue: &mut LinkQueue<A>,
+    condition: StanzaErrorCondition,
+) {
+    queue.receiver.close();
+    while let Some(queued) = queue
+        .current
+        .take()
+        .or_else(|| queue.receiver.try_recv().ok())
+    {
+        let stanza = queued.into_stanza();
+        if stopping(inner.stopped.clone(), bounce(router, &stanza, condition))
+            .await
+            .is_none()
+        {
+            inner.metrics.dropped(DropReason::Shutdown, 1);
+            break;
+        }
+    }
+}
+
+async fn evicted<A: ChunkAllocator + Clone + 'static>(
+    inner: &Inner<A>,
+    router: &RouterHandle<A>,
+    queue: &mut LinkQueue<A>,
+) {
+    tracing::debug!(
+        local_domain = %log_domain(&queue.pair.0),
+        remote_domain = %log_domain(&queue.pair.1),
+        "s2s link attempt evicted"
+    );
+    bounce_queue(
+        inner,
+        router,
+        queue,
+        StanzaErrorCondition::RemoteServerTimeout,
+    )
+    .await;
 }
 
 pub(super) fn shutdown_queue<A: ChunkAllocator>(

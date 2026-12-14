@@ -4,6 +4,7 @@ use crate::support::{C2sSuite, TestResult};
 
 use super::affiliations::{affiliate, ban, forbidden_join, registration_required};
 use super::config::{MEMBERSONLY, PROTECTED, SECRET, field, notice_from, result_from, submit_to};
+use super::invitations::invite_in;
 use super::moderation::{REASON, changed, role, room_with_bob_and_carol, set_roles};
 use super::{
     ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_OWNER, MUC_USER, OTHER_HOST, ROOM, SECONDWITCH,
@@ -225,5 +226,37 @@ fn two_hosts_with_conference_services_export_each_family_once() -> TestResult {
     );
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn invitations_count_what_rooms_sent_and_what_their_budget_refused() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let invites = |first: usize, count: usize| -> String {
+        (first..first + count)
+            .map(|index| format!("<invite to='guest{index}@localhost'/>"))
+            .collect()
+    };
+    for (id, first) in [("inv1", 0), ("inv2", 16)] {
+        invite_in(&mut alice, ROOM, id, &invites(first, 16))?;
+    }
+    invite_in(&mut alice, ROOM, "inv3", &invites(32, 2))?;
+    expect_refusal(
+        &mut alice,
+        &format!(
+            "<message xmlns='{CLIENT}' type='error' id='inv3' from='{ROOM}' to='{ALICE}'>{}</message>",
+            stanza_error("wait", "resource-constraint")
+        ),
+    )?;
+    wait_for_samples(
+        &suite,
+        &[
+            "lonewolf_muc_invitations_total{outcome=\"sent\"} 32",
+            "lonewolf_muc_invitations_total{outcome=\"rate_limited\"} 2",
+        ],
+    )?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
     alice.close()
 }

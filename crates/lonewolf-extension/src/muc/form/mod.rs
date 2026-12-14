@@ -22,6 +22,7 @@ pub(super) const PERSISTENTROOM: &str = "muc#roomconfig_persistentroom";
 pub(super) const MODERATEDROOM: &str = "muc#roomconfig_moderatedroom";
 pub(super) const MEMBERSONLY: &str = "muc#roomconfig_membersonly";
 pub(super) const CHANGESUBJECT: &str = "muc#roomconfig_changesubject";
+pub(super) const ALLOWINVITES: &str = "muc#roomconfig_allowinvites";
 pub(super) const ALLOWPM: &str = "muc#roomconfig_allowpm";
 pub(super) const MAXUSERS: &str = "muc#roomconfig_maxusers";
 pub(super) const MAXHISTORYFETCH: &str = "muc#maxhistoryfetch";
@@ -97,6 +98,14 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         Some(FieldType::Boolean),
         "Allow Occupants to Change Subject?",
         boolean_value(config.changesubject),
+        &[],
+        arena,
+    )?;
+    let allowinvites = field_in(
+        ALLOWINVITES,
+        Some(FieldType::Boolean),
+        "Allow Occupants to Invite Others?",
+        boolean_value(config.allowinvites),
         &[],
         arena,
     )?;
@@ -209,6 +218,7 @@ pub(super) fn configuration_form<A: ChunkAllocator>(
         .child(description)?
         .child(lang)?
         .child(changesubject)?
+        .child(allowinvites)?
         .child(allowpm)?
         .child(maxusers)?
         .child(public)?

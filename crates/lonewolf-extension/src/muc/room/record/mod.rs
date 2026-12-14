@@ -34,6 +34,7 @@ const SUBJECT_STAMP: u8 = 15;
 const MODERATED: u8 = 16;
 const MEMBERSONLY: u8 = 17;
 const HOLDER: u8 = 18;
+const ALLOWINVITES: u8 = 19;
 
 /// A tag byte and a big-endian length of two bytes.
 const HEADER_BYTES: usize = 3;
@@ -41,7 +42,9 @@ const FLAG_BYTES: usize = 1;
 const NUMBER_BYTES: usize = 8;
 const STAMP_BYTES: usize = 12;
 /// Every field but the owners, each at most once.
-const OTHER_FIELDS: usize = 17;
+const OTHER_FIELDS: usize = 18;
+/// The one-byte fields.
+const FLAGS: usize = 8;
 
 /// The longest record, with every field at its bound.
 const MAX_RECORD_BYTES: usize = (MAX_OWNERS + OTHER_FIELDS) * HEADER_BYTES
@@ -50,7 +53,7 @@ const MAX_RECORD_BYTES: usize = (MAX_OWNERS + OTHER_FIELDS) * HEADER_BYTES
     + MAX_ROOM_NAME_BYTES
     + MAX_ROOM_DESCRIPTION_BYTES
     + MAX_LANG_BYTES
-    + 7 * FLAG_BYTES
+    + FLAGS * FLAG_BYTES
     + 2 * NUMBER_BYTES
     + MAX_ROOM_SECRET_BYTES
     + MAX_SUBJECT_BYTES
@@ -210,7 +213,7 @@ pub(in crate::muc) fn encode<'a>(
     let mut out = Vec::with_capacity(
         (count + OTHER_FIELDS) * HEADER_BYTES
             + texts
-            + 7 * FLAG_BYTES
+            + FLAGS * FLAG_BYTES
             + 2 * NUMBER_BYTES
             + STAMP_BYTES,
     );
@@ -223,6 +226,7 @@ pub(in crate::muc) fn encode<'a>(
     field(&mut out, LANG, config.lang.as_bytes());
     field(&mut out, PUBLIC, &[u8::from(config.public)]);
     field(&mut out, CHANGESUBJECT, &[u8::from(config.changesubject)]);
+    field(&mut out, ALLOWINVITES, &[u8::from(config.allowinvites)]);
     if let Some(fetch) = config.maxhistoryfetch {
         field(&mut out, MAXHISTORYFETCH, &wide(fetch).to_be_bytes());
     }
@@ -304,7 +308,7 @@ struct Fields {
 
 impl Fields {
     fn set(&mut self, tag: u8, value: &[u8]) -> Result<(), RecordError> {
-        if (NAME..=HOLDER).contains(&tag) {
+        if (NAME..=ALLOWINVITES).contains(&tag) {
             let bit = 1 << tag;
             if self.seen & bit != 0 {
                 return Err(RecordError);
@@ -326,6 +330,7 @@ impl Fields {
             LANG => config.lang = room_lang(utf8(value)?).ok_or(RecordError)?,
             PUBLIC => config.public = flag(value)?,
             CHANGESUBJECT => config.changesubject = flag(value)?,
+            ALLOWINVITES => config.allowinvites = flag(value)?,
             MAXHISTORYFETCH => {
                 config.maxhistoryfetch =
                     Some(usize::try_from(number(value)?).map_err(|_| RecordError)?);

@@ -8,6 +8,7 @@ mod config;
 mod destroy;
 mod handler;
 mod history;
+mod invitations;
 mod iq;
 mod message;
 mod metrics;

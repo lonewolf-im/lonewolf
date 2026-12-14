@@ -17,12 +17,13 @@ use lonewolf_xmpp::stanza::{
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
+use super::invite::Invitation;
 use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, Skip, room_claims};
 use super::room::{
     Affiliation, AffiliationEntry, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry,
     Lapse, Lapsed, ListPage, Member, NO_VISIT, Occupant, Outgoing, Output, Payload, PendingIq,
-    RefusedItem, Regrade, Removal, Removed, Render, Reply, Request, RequestKind, Role, Source,
-    Subject, Target, Targets, Whois, bare_jid,
+    RefusedItem, Regrade, Removal, Removed, Render, Reply, Request, RequestKind, Role, RoomSecret,
+    Source, Subject, Target, Targets, Whois, bare_jid,
 };
 use super::{
     ADMIN_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained,
@@ -1064,6 +1065,136 @@ impl<A: ChunkAllocator> Source<A> for VoiceApproval<A> {
     }
 }
 
+/// The `muc#user` payload of one invitation from `inviter`, with the room password when given.
+fn invitation<A: ChunkAllocator>(
+    inviter: &str,
+    invite: &Invitation,
+    password: Option<&RoomSecret>,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    let reason = reason_element(invite.reason.as_deref(), arena)?;
+    let continues = match &invite.continues {
+        Some(thread) => {
+            let mut element = Element::builder_in("continue", USER_NAMESPACE, arena)?;
+            if let Some(thread) = thread {
+                element = element.attribute("thread", "", thread)?;
+            }
+            Some(element.build()?)
+        }
+        None => None,
+    };
+    let mut element =
+        Element::builder_in("invite", USER_NAMESPACE, arena)?.attribute("from", "", inviter)?;
+    for child in [reason, continues].into_iter().flatten() {
+        element = element.child(child)?;
+    }
+    let invite = element.build()?;
+    let password = match password {
+        Some(password) => {
+            arena.wipe_on_release();
+            Some(
+                Element::builder_in("password", USER_NAMESPACE, arena)?
+                    .text(password.as_str())?
+                    .build()?,
+            )
+        }
+        None => None,
+    };
+    let mut payload = Element::builder_in("x", USER_NAMESPACE, arena)?.child(invite)?;
+    if let Some(password) = password {
+        payload = payload.child(password)?;
+    }
+    payload.build()
+}
+
+/// One invitation to each invitee's bare JID in turn, from the room with the request's `id`. A failed send concerns
+/// no visit.
+struct Invites<A: ChunkAllocator> {
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
+    id: Option<Box<str>>,
+    inviter: Arc<str>,
+    invites: std::vec::IntoIter<Invitation>,
+    password: Option<RoomSecret>,
+}
+
+impl<A: ChunkAllocator> Invites<A> {
+    fn emit(&self, invite: &Invitation) -> Result<Outgoing<A>, DeliveryError> {
+        let mut arena = self.sender.arena()?;
+        let from = self.env.room_jid(&mut arena)?;
+        let to = trusted(&invite.to, &mut arena)?;
+        let payload = invitation(&self.inviter, invite, self.password.as_ref(), &mut arena)?;
+        let stanza =
+            Stanza::builder_in(StanzaType::Message(MessageType::Normal), CLIENT, &mut arena)
+                .id(self.id.as_deref())?
+                .from(Some(from))?
+                .to(Some(to))?
+                .child(payload)?
+                .build()?;
+        Ok(Env::outgoing(stanza, arena, &invite.to, NO_VISIT))
+    }
+}
+
+impl<A: ChunkAllocator> Source<A> for Invites<A> {
+    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        let invite = self.invites.next()?;
+        Some(self.emit(&invite))
+    }
+}
+
+/// A decline, from the room to the inviter's bare JID with the decline's `id`.
+struct Declined<A: ChunkAllocator> {
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
+    id: Option<Box<str>>,
+    invitee: Arc<str>,
+    inviter: Arc<str>,
+    reason: Option<Arc<str>>,
+    done: bool,
+}
+
+impl<A: ChunkAllocator> Declined<A> {
+    fn emit(&self) -> Result<Outgoing<A>, DeliveryError> {
+        let mut arena = self.sender.arena()?;
+        let from = self.env.room_jid(&mut arena)?;
+        let to = trusted(&self.inviter, &mut arena)?;
+        let reason = reason_element(self.reason.as_deref(), &mut arena)?;
+        let mut decline = Element::builder_in("decline", USER_NAMESPACE, &mut arena)?.attribute(
+            "from",
+            "",
+            &self.invitee,
+        )?;
+        if let Some(reason) = reason {
+            decline = decline.child(reason)?;
+        }
+        let decline = decline.build()?;
+        let payload = Element::builder_in("x", USER_NAMESPACE, &mut arena)?
+            .child(decline)?
+            .build()?;
+        let stanza =
+            Stanza::builder_in(StanzaType::Message(MessageType::Normal), CLIENT, &mut arena)
+                .id(self.id.as_deref())?
+                .from(Some(from))?
+                .to(Some(to))?
+                .child(payload)?
+                .build()?;
+        Ok(Env::outgoing(stanza, arena, &self.inviter, NO_VISIT))
+    }
+}
+
+impl<A: ChunkAllocator> Source<A> for Declined<A> {
+    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        if std::mem::replace(&mut self.done, true) {
+            return None;
+        }
+        Some(self.emit())
+    }
+
+    fn single_recipient(&self) -> bool {
+        true
+    }
+}
+
 /// Each removed occupant's own unavailable presence, with status 110 and the code of its removal.
 struct Kicked<A: ChunkAllocator> {
     env: Env,
@@ -1738,6 +1869,37 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     nick,
                     real,
                     moderators: moderators.into_iter(),
+                }));
+                None
+            }
+            Some(Event::Invited {
+                inviter,
+                invites,
+                password,
+            }) => {
+                into.push(Box::new(Invites {
+                    env: env.clone(),
+                    sender: Arc::clone(sender),
+                    id: request.as_mut().and_then(|request| request.id.take()),
+                    inviter,
+                    invites: invites.into_iter(),
+                    password,
+                }));
+                None
+            }
+            Some(Event::Declined {
+                invitee,
+                inviter,
+                reason,
+            }) => {
+                into.push(Box::new(Declined {
+                    env: env.clone(),
+                    sender: Arc::clone(sender),
+                    id: request.as_mut().and_then(|request| request.id.take()),
+                    invitee,
+                    inviter,
+                    reason,
+                    done: false,
                 }));
                 None
             }

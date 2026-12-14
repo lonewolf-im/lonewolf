@@ -193,6 +193,8 @@ pub(in crate::muc) struct RoomConfig {
     pub(in crate::muc) persistent: bool,
     /// `muc#roomconfig_changesubject`: occupants with voice may change the subject, not only moderators.
     pub(in crate::muc) changesubject: bool,
+    /// `muc#roomconfig_allowinvites`: every occupant may invite, not only owners and admins.
+    pub(in crate::muc) allowinvites: bool,
     /// `muc#maxhistoryfetch`: the most history messages the room keeps and sends, or the service limit when None.
     pub(in crate::muc) maxhistoryfetch: Option<usize>,
     pub(in crate::muc) allowpm: AllowPm,
@@ -324,6 +326,9 @@ impl RoomConfig {
         if let Some(changesubject) = submission.changesubject {
             next.changesubject = changesubject;
         }
+        if let Some(allowinvites) = submission.allowinvites {
+            next.allowinvites = allowinvites;
+        }
         if let Some(moderated) = submission.moderated {
             next.moderated = moderated;
         }
@@ -386,6 +391,7 @@ pub(in crate::muc) struct Submission {
     pub(in crate::muc) public: Option<bool>,
     pub(in crate::muc) persistent: Option<bool>,
     pub(in crate::muc) changesubject: Option<bool>,
+    pub(in crate::muc) allowinvites: Option<bool>,
     pub(in crate::muc) allowpm: Option<AllowPm>,
     pub(in crate::muc) maxusers: Option<MaxUsers>,
     pub(in crate::muc) maxhistoryfetch: Option<usize>,
@@ -406,6 +412,7 @@ impl Submission {
         public: None,
         persistent: None,
         changesubject: None,
+        allowinvites: None,
         allowpm: None,
         maxusers: None,
         maxhistoryfetch: None,

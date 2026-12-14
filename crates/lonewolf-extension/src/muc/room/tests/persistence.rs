@@ -720,7 +720,9 @@ fn record_never_contains_occupants_history_or_pending_iqs() {
     let Some(RoomWrite::Put {
         record: bytes,
         lists: None,
-    }) = rig.room.pending_write(&command, &rig.limits, rig.wall)
+    }) = rig
+        .room
+        .pending_write(&command, &rig.limits, rig.wall, rig.now)
     else {
         panic!("a subject change in a persistent room is stored");
     };

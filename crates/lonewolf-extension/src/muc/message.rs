@@ -78,16 +78,12 @@ impl From<HandleError> for CopyRefusal {
     }
 }
 
-/// Copies a groupchat into `arena` so that what a queue keeps alive follows the message, not the
-/// buffer it arrived in.
-///
 /// Refuses a message that is longer than `max` bytes, has more than one element per 32 bytes of `max`,
 /// or declares more namespaces than a client may send once the next hop adds its stream header.
-pub(super) fn groupchat_copy<A: ChunkAllocator, R: ArenaRead>(
+pub(super) fn check_limits<R: ArenaRead>(
     view: &StanzaRef<'_, R>,
     max: usize,
-    mut arena: Arena<A>,
-) -> Result<RoutedStanza<A>, CopyRefusal> {
+) -> Result<(), CopyRefusal> {
     let extent = view
         .written_extent_as(view.namespace(), max)
         .map_err(|_| CopyRefusal::Internal)?;
@@ -97,6 +93,17 @@ pub(super) fn groupchat_copy<A: ChunkAllocator, R: ArenaRead>(
     {
         return Err(CopyRefusal::TooLarge);
     }
+    Ok(())
+}
+
+/// Copies a groupchat into `arena` so that what a queue keeps alive follows the message, not the
+/// buffer it arrived in. Refuses a message beyond the limits that `check_limits` applies.
+pub(super) fn groupchat_copy<A: ChunkAllocator, R: ArenaRead>(
+    view: &StanzaRef<'_, R>,
+    max: usize,
+    mut arena: Arena<A>,
+) -> Result<RoutedStanza<A>, CopyRefusal> {
+    check_limits(view, max)?;
     let copy = view.compact_in(&mut arena)?;
     let copy = RoutedStanza::from_parts(copy, arena).settled();
     if copy.reserved_bytes() > copy_cap(max) {

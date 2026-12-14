@@ -104,6 +104,24 @@ impl RefusalReason {
     }
 }
 
+/// What a room did with one invitee of an invitation request.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::muc) enum InvitationOutcome {
+    Sent,
+    RateLimited,
+}
+
+impl InvitationOutcome {
+    pub(in crate::muc) const ALL: [Self; 2] = [Self::Sent, Self::RateLimited];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::RateLimited => "rate_limited",
+        }
+    }
+}
+
 /// The samples of every conference domain of the server together.
 #[derive(Default)]
 pub(in crate::muc) struct MucMetrics {
@@ -112,6 +130,7 @@ pub(in crate::muc) struct MucMetrics {
     joins: [AtomicU64; JoinOutcome::ALL.len()],
     departures: [AtomicU64; DepartureReason::ALL.len()],
     refusals: [AtomicU64; RefusalReason::ALL.len()],
+    invitations: [AtomicU64; InvitationOutcome::ALL.len()],
 }
 
 impl MucMetrics {
@@ -143,6 +162,10 @@ impl MucMetrics {
         self.refusals[reason as usize].fetch_add(1, Ordering::Relaxed);
     }
 
+    pub(in crate::muc) fn invitations(&self, outcome: InvitationOutcome, invitees: usize) {
+        self.invitations[outcome as usize].fetch_add(invitees as u64, Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(in crate::muc) fn rooms(&self) -> u64 {
         self.rooms.load(Ordering::Relaxed)
@@ -166,6 +189,11 @@ impl MucMetrics {
     #[cfg(test)]
     pub(in crate::muc) fn refusals(&self, reason: RefusalReason) -> u64 {
         self.refusals[reason as usize].load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(in crate::muc) fn invited(&self, outcome: InvitationOutcome) -> u64 {
+        self.invitations[outcome as usize].load(Ordering::Relaxed)
     }
 }
 
@@ -233,6 +261,17 @@ impl Collector for MucCollector {
                     metrics.refusals[reason as usize].load(Ordering::Relaxed),
                 )
             }),
+        )?;
+        encode_counter(
+            &mut encoder,
+            "muc_invitations",
+            "Invitees of mediated invitations that rooms sent or refused for their invitation budget, by outcome.",
+            InvitationOutcome::ALL.map(|outcome| {
+                (
+                    [("outcome", outcome.as_str())],
+                    metrics.invitations[outcome as usize].load(Ordering::Relaxed),
+                )
+            }),
         )
     }
 }
@@ -284,6 +323,10 @@ mod tests {
         "# HELP lonewolf_muc_command_refusals Room commands that the conference service refused before a room saw them, by reason.\n",
         "# TYPE lonewolf_muc_command_refusals counter\n",
     );
+    const INVITATIONS_HEAD: &str = concat!(
+        "# HELP lonewolf_muc_invitations Invitees of mediated invitations that rooms sent or refused for their invitation budget, by outcome.\n",
+        "# TYPE lonewolf_muc_invitations counter\n",
+    );
 
     fn render(metrics: &Arc<MucMetrics>) -> String {
         let mut root = Registry::default();
@@ -327,6 +370,8 @@ mod tests {
         for reason in RefusalReason::ALL {
             metrics.command_refused(reason);
         }
+        metrics.invitations(InvitationOutcome::Sent, 3);
+        metrics.invitations(InvitationOutcome::RateLimited, 2);
 
         assert_eq!(
             render(&metrics),
@@ -356,6 +401,9 @@ mod tests {
                 "lonewolf_muc_command_refusals_total{reason=\"room_queue\"} 1\n",
                 "lonewolf_muc_command_refusals_total{reason=\"room_limit\"} 1\n",
                 "lonewolf_muc_command_refusals_total{reason=\"unavailable\"} 1\n",
+                INVITATIONS_HEAD,
+                "lonewolf_muc_invitations_total{outcome=\"sent\"} 3\n",
+                "lonewolf_muc_invitations_total{outcome=\"rate_limited\"} 2\n",
                 "# EOF\n",
             ]
             .concat()

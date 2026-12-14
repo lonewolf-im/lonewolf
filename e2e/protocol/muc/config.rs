@@ -35,6 +35,7 @@ pub(super) struct Settings<'a> {
     pub(super) moderated: &'a str,
     pub(super) membersonly: &'a str,
     pub(super) changesubject: &'a str,
+    pub(super) allowinvites: &'a str,
     pub(super) allowpm: &'a str,
     pub(super) maxusers: &'a str,
     pub(super) protected: &'a str,
@@ -52,6 +53,7 @@ pub(super) const DEFAULTS: Settings<'static> = Settings {
     moderated: "0",
     membersonly: "0",
     changesubject: "0",
+    allowinvites: "0",
     allowpm: "anyone",
     maxusers: "none",
     protected: "0",
@@ -90,6 +92,7 @@ pub(super) fn form(room: &str, to: &str, id: &str, settings: &Settings<'_>) -> S
 <field label='Short Description of Room' type='text-single' var='{ROOMDESC}'><value>{}</value></field>\
 <field label='Natural Language for Room Discussions' type='text-single' var='{LANG}'><value>{}</value></field>\
 <field label='Allow Occupants to Change Subject?' type='boolean' var='muc#roomconfig_changesubject'><value>{}</value></field>\
+<field label='Allow Occupants to Invite Others?' type='boolean' var='muc#roomconfig_allowinvites'><value>{}</value></field>\
 <field label='Who Can Send Private Messages?' type='list-single' var='muc#roomconfig_allowpm'><value>{}</value>{allowpm}</field>\
 <field label='Maximum Number of Occupants' type='list-single' var='muc#roomconfig_maxusers'><value>{}</value>{maxusers}</field>\
 <field label='Make Room Publicly Searchable?' type='boolean' var='{PUBLICROOM}'><value>{}</value></field>\
@@ -105,6 +108,7 @@ pub(super) fn form(room: &str, to: &str, id: &str, settings: &Settings<'_>) -> S
         settings.description,
         settings.lang,
         settings.changesubject,
+        settings.allowinvites,
         settings.allowpm,
         settings.maxusers,
         settings.public,
@@ -345,7 +349,7 @@ fn submission_with_unknown_fields_and_a_password_is_accepted() -> TestResult {
             field("muc#roomconfig_enablelogging", &["0"]),
             field("muc#roomconfig_enablearchiving", &["1"]),
             field("muc#roomconfig_changesubject", &["1"]),
-            field("muc#roomconfig_allowinvites", &["0"]),
+            field("muc#roomconfig_allowinvites", &["1"]),
             field("muc#roomconfig_allowpm", &["anyone"]),
             field("muc#roomconfig_maxusers", &["10"]),
             field("muc#roomconfig_publicroom", &["0"]),
@@ -373,6 +377,7 @@ fn submission_with_unknown_fields_and_a_password_is_accepted() -> TestResult {
             name: "A Dark Cave",
             description: "The place for all good witches!",
             changesubject: "1",
+            allowinvites: "1",
             allowpm: "anyone",
             maxusers: "10",
             protected: "1",

@@ -1,0 +1,238 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use lonewolf_util::arena::ChunkAllocator;
+
+use super::{
+    Affiliation, AffiliationItem, Change, Ctx, Event, Outcome, Phase, Reply, Room, administers,
+    bare_jid,
+};
+use crate::muc::Limits;
+use crate::muc::invite::Invitation;
+use crate::muc::metrics::InvitationOutcome;
+
+pub(super) const INVITATION_BUDGET: u32 = 32;
+pub(super) const INVITATION_REFILL: Duration = Duration::from_secs(30);
+pub(super) const MAX_REMEMBERED_INVITATIONS: usize = 64;
+
+/// A room's invitation budget and the invitations it remembers for declines, which only its actor keeps.
+#[derive(Debug, Default)]
+pub(super) struct Invitations {
+    /// Invitations taken from the budget and not yet regained.
+    spent: u32,
+    /// When the period of the next regained invitation began, None while nothing is spent.
+    since: Option<Instant>,
+    /// The inviter's bare JID by the invitee's, oldest first.
+    remembered: VecDeque<(Arc<str>, Arc<str>)>,
+}
+
+impl Invitations {
+    /// The spent invitations and the start of the next period at `now`, once whole periods are regained.
+    fn regained(&self, now: Instant) -> (u32, Option<Instant>) {
+        let Some(since) = self.since else {
+            return (0, None);
+        };
+        let periods =
+            now.saturating_duration_since(since).as_nanos() / INVITATION_REFILL.as_nanos();
+        let regained = u32::try_from(periods).unwrap_or(u32::MAX).min(self.spent);
+        let spent = self.spent - regained;
+        if spent == 0 {
+            return (0, None);
+        }
+        (spent, Some(since + INVITATION_REFILL * regained))
+    }
+
+    /// The invitations the budget holds at `now`.
+    pub(super) fn left(&self, now: Instant) -> usize {
+        let (spent, _) = self.regained(now);
+        (INVITATION_BUDGET - spent) as usize
+    }
+
+    /// Takes `count` invitations at `now`, at most what `left` allows.
+    fn spend(&mut self, count: usize, now: Instant) {
+        let (spent, since) = self.regained(now);
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        self.spent = spent.saturating_add(count).min(INVITATION_BUDGET);
+        self.since = (self.spent > 0).then(|| since.unwrap_or(now));
+    }
+
+    /// Remembers that `inviter` invited `invitee`, in place of an earlier invitation of `invitee`, and forgets the
+    /// oldest invitation beyond the bound.
+    fn remember(&mut self, invitee: Arc<str>, inviter: Arc<str>) {
+        if let Some(position) = self.position(&invitee) {
+            self.remembered.remove(position);
+        }
+        if self.remembered.len() == MAX_REMEMBERED_INVITATIONS {
+            self.remembered.pop_front();
+        }
+        self.remembered.push_back((invitee, inviter));
+    }
+
+    /// Forgets the invitation of `invitee` by `inviter`, and returns whether the room remembered it.
+    fn withdraw(&mut self, invitee: &str, inviter: &str) -> bool {
+        match self.position(invitee) {
+            Some(position) if *self.remembered[position].1 == *inviter => {
+                self.remembered.remove(position);
+                true
+            }
+            Some(_) | None => false,
+        }
+    }
+
+    fn position(&self, invitee: &str) -> Option<usize> {
+        self.remembered
+            .iter()
+            .position(|(remembered, _)| **remembered == *invitee)
+    }
+
+    #[cfg(test)]
+    pub(super) fn remembered(&self) -> Vec<(&str, &str)> {
+        self.remembered
+            .iter()
+            .map(|(invitee, inviter)| (&**invitee, &**inviter))
+            .collect()
+    }
+}
+
+/// Why the room refuses an invitation request.
+pub(super) enum Refusal {
+    Reply(Reply),
+    /// The budget holds fewer invitations than the request's invitees outside the ban list.
+    RateLimited(usize),
+}
+
+impl Room {
+    fn is_banned(&self, bare: &str) -> bool {
+        self.affiliations.of(bare) == Some(Affiliation::Outcast)
+    }
+
+    /// Checks an invitation request from `real` at `now` in the order a refusal must follow, and returns the members it
+    /// adds, as items of a member-list change. Banned invitees take no budget and become no member.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Only the configuration reply is large, and this returns refusals."
+    )]
+    pub(super) fn invitation_check(
+        &self,
+        real: &str,
+        invites: &[Invitation],
+        limits: &Limits,
+        now: Instant,
+    ) -> Result<Vec<AffiliationItem>, Refusal> {
+        if self.phase != Phase::Open {
+            return Err(Refusal::Reply(Reply::ItemNotFound));
+        }
+        if !self.visits.contains_key(real) {
+            return Err(Refusal::Reply(Reply::NotOccupant));
+        }
+        if !self.config.allowinvites && !administers(self.affiliations.of(bare_jid(real))) {
+            return Err(Refusal::Reply(Reply::Forbidden));
+        }
+        let invitees = invites
+            .iter()
+            .filter(|invite| !self.is_banned(&invite.to))
+            .count();
+        if self.invitations.left(now) < invitees {
+            return Err(Refusal::RateLimited(invitees));
+        }
+        let mut members: Vec<AffiliationItem> = Vec::new();
+        if self.config.membersonly {
+            for invite in invites {
+                if self.affiliations.of(&invite.to).is_some()
+                    || members.iter().any(|member| member.jid == invite.to)
+                {
+                    continue;
+                }
+                members.push(AffiliationItem {
+                    jid: Arc::clone(&invite.to),
+                    affiliation: Some(Affiliation::Member),
+                    reason: None,
+                    local: invite.local,
+                });
+            }
+        }
+        if !self
+            .affiliations
+            .admits(&members, limits.max_affiliations_per_room)
+        {
+            return Err(Refusal::Reply(Reply::ResourceConstraint));
+        }
+        Ok(members)
+    }
+
+    /// Makes the members a members-only room adds, remembers each invitation, takes it from the budget and sends it.
+    /// The inviter gets no answer when the room accepts, so that it learns nothing about the invitees.
+    pub(super) fn invite<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        invites: Vec<Invitation>,
+    ) -> Outcome<A> {
+        let members = match self.invitation_check(real, &invites, ctx.limits, ctx.now) {
+            Ok(members) => members,
+            Err(Refusal::Reply(reply)) => return ctx.answer(reply),
+            Err(Refusal::RateLimited(invitees)) => {
+                self.metrics
+                    .invitations(InvitationOutcome::RateLimited, invitees);
+                return ctx.answer(Reply::ResourceConstraint);
+            }
+        };
+        let invites: Vec<Invitation> = invites
+            .into_iter()
+            .filter(|invite| !self.is_banned(&invite.to))
+            .collect();
+        for member in members {
+            self.affiliations
+                .set(&member.jid, member.affiliation, None, member.local);
+            self.remembered.forget(&member.jid);
+        }
+        if invites.is_empty() {
+            return ctx.quiet();
+        }
+        let inviter: Arc<str> = Arc::from(bare_jid(real));
+        for invite in &invites {
+            self.invitations
+                .remember(Arc::clone(&invite.to), Arc::clone(&inviter));
+        }
+        self.invitations.spend(invites.len(), ctx.now);
+        self.metrics
+            .invitations(InvitationOutcome::Sent, invites.len());
+        let password = self
+            .config
+            .password_protected
+            .then(|| self.config.secret.clone());
+        ctx.told(
+            Change::None,
+            Event::Invited {
+                inviter,
+                invites,
+                password,
+            },
+        )
+    }
+
+    /// Relays the decline of `real` once to `inviter`, only for an invitation the room remembers.
+    pub(super) fn decline<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        inviter: Arc<str>,
+        reason: Option<Arc<str>>,
+    ) -> Outcome<A> {
+        let invitee = bare_jid(real);
+        if !self.invitations.withdraw(invitee, &inviter) {
+            return ctx.answer(Reply::ItemNotFound);
+        }
+        ctx.told(
+            Change::None,
+            Event::Declined {
+                invitee: Arc::from(invitee),
+                inviter,
+                reason,
+            },
+        )
+    }
+}

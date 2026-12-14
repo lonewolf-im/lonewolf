@@ -7,6 +7,7 @@ mod config;
 mod facts;
 mod forgotten;
 mod history;
+mod invitations;
 mod listing;
 mod moderation;
 pub(super) mod operator;
@@ -32,6 +33,7 @@ pub(super) use config::{
 pub(super) use forgotten::Forgotten;
 use history::History;
 pub(super) use history::{HistoryCopy, HistoryEntry, HistoryRequest, MAX_HISTORY_BYTES};
+use invitations::Invitations;
 pub(super) use listing::{ListedRooms, Listing};
 pub(super) use paging::{ListPage, PagePosition, PageRequest, Selection, select};
 use pending::PENDING_IQ_TIMEOUT;
@@ -60,6 +62,7 @@ use zeroize::Zeroizing;
 use budget::COMMAND_BYTES;
 
 use super::Limits;
+use super::invite::Invitation;
 use super::metrics::{DepartureReason, JoinOutcome, MucMetrics};
 use crate::delivery::DeliveryError;
 use crate::service::{RoomFacts, ServiceSender};
@@ -258,6 +261,7 @@ pub(super) struct Room {
     subject: Option<Arc<Subject>>,
     history: History,
     remembered: RememberedRoles,
+    invitations: Invitations,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
     pending: Arc<PlMutex<PendingIqs>>,
@@ -384,6 +388,17 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     Voice {
         real: Arc<str>,
         request: VoiceRequest,
+    },
+    /// A mediated invitation of at most 16 invitees.
+    Invite {
+        real: Arc<str>,
+        invites: Vec<Invitation>,
+    },
+    /// A decline of the invitation that the inviter `to`, a normalized bare JID, sent.
+    Decline {
+        real: Arc<str>,
+        to: Arc<str>,
+        reason: Option<Arc<str>>,
     },
     /// Carries nothing; the actor handles its condemnations before every command.
     Wake,
@@ -573,6 +588,21 @@ impl<A: ChunkAllocator> Command<A> {
                 real,
                 request: VoiceRequest::Decide { nick, jid, .. },
             } => real.len() + nick.len() + jid.len(),
+            CommandKind::Invite { real, invites } => {
+                real.len()
+                    + invites
+                        .iter()
+                        .map(|invite| {
+                            size_of::<Invitation>()
+                                + invite.to.len()
+                                + len(invite.reason.as_deref())
+                                + len(invite.continues.as_ref().and_then(Option::as_deref))
+                        })
+                        .sum::<usize>()
+            }
+            CommandKind::Decline { real, to, reason } => {
+                real.len() + to.len() + len(reason.as_deref())
+            }
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. }
@@ -605,7 +635,9 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::RoleList { real, .. }
             | Self::Affiliations { real, .. }
             | Self::AffiliationList { real, .. }
-            | Self::Voice { real, .. } => real,
+            | Self::Voice { real, .. }
+            | Self::Invite { real, .. }
+            | Self::Decline { real, .. } => real,
             Self::Wake => "",
         }
     }
@@ -625,7 +657,9 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::RoleList { .. }
             | Self::Affiliations { .. }
             | Self::AffiliationList { .. }
-            | Self::Voice { .. } => Some(Reply::ItemNotFound),
+            | Self::Voice { .. }
+            | Self::Invite { .. }
+            | Self::Decline { .. } => Some(Reply::ItemNotFound),
             Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } | Self::Wake => {
                 None
             }
@@ -825,6 +859,19 @@ pub(super) enum Event<A: ChunkAllocator> {
         real: Arc<str>,
         moderators: Vec<Target>,
     },
+    /// To the bare JID of each of `invites` in turn, from the room: an invitation from `inviter`, a bare JID, with
+    /// `password` when the room is protected.
+    Invited {
+        inviter: Arc<str>,
+        invites: Vec<Invitation>,
+        password: Option<RoomSecret>,
+    },
+    /// To `inviter`, a bare JID, from the room: the decline of `invitee`, a bare JID.
+    Declined {
+        invitee: Arc<str>,
+        inviter: Arc<str>,
+        reason: Option<Arc<str>>,
+    },
 }
 
 /// What one command asks the renderer to deliver.
@@ -987,6 +1034,7 @@ impl Room {
             subject: None,
             history: History::default(),
             remembered: RememberedRoles::default(),
+            invitations: Invitations::default(),
             numbers,
             visitors,
             pending,
@@ -1165,6 +1213,8 @@ impl Room {
                     page,
                 } => self.affiliation_list(ctx, &real, affiliation, &page),
                 CommandKind::Voice { real, request } => self.voice(ctx, &real, request),
+                CommandKind::Invite { real, invites } => self.invite(ctx, &real, invites),
+                CommandKind::Decline { real, to, reason } => self.decline(ctx, &real, to, reason),
                 CommandKind::Wake => ctx.quiet(),
             }
         };
@@ -1174,15 +1224,16 @@ impl Room {
         outcome
     }
 
-    /// The stored change that `command` needs before it applies at wall-clock time `wall`: a persistent room stores
-    /// every accepted change of its settings, subject, owners or lists, stores its lists whole when it becomes
-    /// persistent, and deletes its record and lists when it ends or stops being persistent. Runs the checks that
-    /// applying runs, so a command that would be refused needs no write.
+    /// The stored change that `command` needs before it applies at wall-clock time `wall` and monotonic time `now`: a
+    /// persistent room stores every accepted change of its settings, subject, owners or lists, stores its lists whole
+    /// when it becomes persistent, and deletes its record and lists when it ends or stops being persistent. Runs the
+    /// checks that applying at the same times runs, so a command that would be refused needs no write.
     pub(super) fn pending_write<A: ChunkAllocator>(
         &self,
         command: &Command<A>,
         limits: &Limits,
         wall: SystemTime,
+        now: Instant,
     ) -> Option<RoomWrite> {
         if self.phase == Phase::Absent {
             return None;
@@ -1240,6 +1291,12 @@ impl Room {
                     None if put.is_empty() && delete.is_empty() => None,
                     None => Some(RoomWrite::Affiliations { put, delete }),
                 }
+            }
+            CommandKind::Invite { real, invites } if self.config.persistent => {
+                let members = self.invitation_check(real, invites, limits, now).ok()?;
+                let (put, delete) = self.affiliation_rows(&members);
+                (!put.is_empty() || !delete.is_empty())
+                    .then_some(RoomWrite::Affiliations { put, delete })
             }
             _ => None,
         }
@@ -1638,6 +1695,7 @@ impl Room {
         self.subject = None;
         self.history = History::default();
         self.remembered.clear();
+        self.invitations = Invitations::default();
     }
 
     fn presence<A: ChunkAllocator>(

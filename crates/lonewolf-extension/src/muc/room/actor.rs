@@ -115,11 +115,12 @@ async fn yield_to_runtime() {
 
 impl<A: ChunkAllocator> Actor<A> {
     /// Stores the change a command makes before it applies, so that the room confirms only what a restart restores.
-    /// A failed write leaves the room unchanged.
+    /// A failed write leaves the room unchanged. The write and the command read the same clocks, so that they agree on
+    /// what the command changes.
     async fn step(&mut self, command: Command<A>) {
         self.end_if_condemned().await;
-        let wall = self.sender.wall_now();
-        if let Some(write) = self.room.pending_write(&command, &self.limits, wall)
+        let (wall, now) = (self.sender.wall_now(), self.sender.now());
+        if let Some(write) = self.room.pending_write(&command, &self.limits, wall, now)
             && let Err(error) = self.write(write).await
         {
             tracing::error!(
@@ -131,7 +132,7 @@ impl<A: ChunkAllocator> Actor<A> {
             let output = self.room.refuse(command, Reply::StorageFailed);
             self.deliver(output).await;
         } else {
-            self.apply(command, wall).await;
+            self.apply(command, wall, now).await;
         }
         self.settle().await;
     }
@@ -269,13 +270,13 @@ impl<A: ChunkAllocator> Actor<A> {
                 kind: CommandKind::Undeliverable { real, visit },
                 charge: None,
             };
-            let wall = self.sender.wall_now();
-            self.apply(removal, wall).await;
+            self.apply(removal, self.sender.wall_now(), self.sender.now())
+                .await;
         }
         self.gone.clear();
     }
 
-    async fn apply(&mut self, command: Command<A>, wall: SystemTime) {
+    async fn apply(&mut self, command: Command<A>, wall: SystemTime, now: Instant) {
         // A join that recreates a room in a running actor takes the room's place from the previous creator, under its
         // own quota, as a creating join through the registry does. Otherwise the previous creator would pay for a room
         // it no longer owns.
@@ -300,9 +301,7 @@ impl<A: ChunkAllocator> Actor<A> {
             change,
             occupants,
             output,
-        } = self
-            .room
-            .apply(command, &self.limits, wall, self.sender.now());
+        } = self.room.apply(command, &self.limits, wall, now);
         self.facts.publish(&self.room);
         tracing::debug!(
             service_domain = &*self.domain,

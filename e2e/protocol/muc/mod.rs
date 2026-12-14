@@ -5,6 +5,7 @@ mod affiliations;
 mod config;
 mod discovery;
 mod history;
+mod invitations;
 mod metrics;
 mod moderation;
 mod occupants;

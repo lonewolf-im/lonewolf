@@ -24,6 +24,7 @@ fn configured() -> RoomConfig {
         public: true,
         persistent: true,
         changesubject: true,
+        allowinvites: true,
         maxhistoryfetch: Some(7),
         allowpm: AllowPm::Moderators,
         maxusers: NonZeroUsize::new(50),
@@ -137,6 +138,20 @@ fn a_record_without_the_members_only_tag_decodes_as_open() {
 }
 
 #[test]
+fn a_record_without_the_invitation_tag_lets_only_owners_and_admins_invite() {
+    let owner = field(1, b"crone@shakespeare.lit");
+    let decoded = RoomRecord::decode(&owner).unwrap();
+    assert!(!decoded.config.allowinvites);
+    for allowinvites in [false, true] {
+        let bytes = [owner.clone(), field(19, &[u8::from(allowinvites)])].concat();
+        assert_eq!(
+            RoomRecord::decode(&bytes).map(|record| record.config.allowinvites),
+            Ok(allowinvites)
+        );
+    }
+}
+
+#[test]
 fn record_decoder_skips_unknown_tags() {
     let original = record(configured(), Some(subject()));
     let bytes = encoded(&original);
@@ -144,8 +159,8 @@ fn record_decoder_skips_unknown_tags() {
     extended.extend_from_slice(&bytes[..3 + CRONE.len()]);
     extended.extend(field(99, &[]));
     extended.extend_from_slice(&bytes[3 + CRONE.len()..]);
-    extended.extend(field(19, &[0xff; 300]));
-    for unknown in [0, 19, 31, 200] {
+    extended.extend(field(20, &[0xff; 300]));
+    for unknown in [0, 20, 31, 200] {
         extended.extend(field(unknown, b"again"));
     }
     extended.extend(field(0, b"once more"));
@@ -167,7 +182,7 @@ fn record_decoder_refuses_what_it_did_not_write() {
             )
         })
         .collect();
-    let cases: [(&str, Vec<u8>); 18] = [
+    let cases: [(&str, Vec<u8>); 20] = [
         ("truncated", bytes[..bytes.len() - 1].to_vec()),
         ("cut header", with(&[1, 0])),
         ("repeated owner", with(&field(1, CRONE.as_bytes()))),
@@ -214,6 +229,11 @@ fn record_decoder_refuses_what_it_did_not_write() {
         (
             "members-only of two",
             [field(1, b"crone@shakespeare.lit"), field(17, &[2])].concat(),
+        ),
+        ("repeated invitation setting", with(&field(19, &[0]))),
+        (
+            "invitation setting of two",
+            [field(1, b"crone@shakespeare.lit"), field(19, &[2])].concat(),
         ),
     ];
     for (case, bytes) in cases {

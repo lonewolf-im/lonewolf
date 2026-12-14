@@ -69,11 +69,15 @@ fn boolean_values_accept_both_styles() {
         let submission = submitted(vec![field("muc#roomconfig_membersonly", &[value])]);
         assert_eq!(submission.membersonly, Some(expected));
         assert!(!submission.refused);
+        let submission = submitted(vec![field("muc#roomconfig_allowinvites", &[value])]);
+        assert_eq!(submission.allowinvites, Some(expected));
+        assert!(!submission.refused);
     }
     for var in [
         "muc#roomconfig_persistentroom",
         "muc#roomconfig_moderatedroom",
         "muc#roomconfig_membersonly",
+        "muc#roomconfig_allowinvites",
     ] {
         let unreadable = submitted(vec![field(var, &["yes"])]);
         assert_eq!(unreadable, Submission::REFUSED, "{var}");
@@ -90,6 +94,7 @@ fn single_valued_field_with_two_values_is_invalid() {
         ("muc#roomconfig_maxusers", "10"),
         ("muc#maxhistoryfetch", "0"),
         ("muc#roomconfig_membersonly", "0"),
+        ("muc#roomconfig_allowinvites", "1"),
         ("muc#roomconfig_roomname", ""),
     ] {
         assert!(!submitted(vec![field(var, &[value])]).refused, "{var}");
@@ -156,7 +161,6 @@ fn unknown_fields_are_ignored() {
         form_type(),
         field("muc#roomconfig_enablelogging", &["0"]),
         field("muc#roomconfig_enablearchiving", &["1"]),
-        field("muc#roomconfig_allowinvites", &["0"]),
         field(
             "muc#roomconfig_roomadmins",
             &["wiccarocks@shakespeare.lit", "hecate@shakespeare.lit"],

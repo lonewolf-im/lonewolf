@@ -11,6 +11,7 @@ use lonewolf_xmpp::stanza::{MessageType, StanzaNamespace, StanzaType};
 
 use super::*;
 use crate::muc::Limits;
+use crate::muc::invite::Invitation;
 use crate::muc::message::history_copy;
 use crate::muc::room::{
     AffiliationItem, AllowPm, Command, CommandKind, Forward, HistoryCopy, HistoryRequest,
@@ -1777,6 +1778,7 @@ struct Shown<'a> {
     moderated: &'a str,
     membersonly: &'a str,
     changesubject: &'a str,
+    allowinvites: &'a str,
     allowpm: &'a str,
     maxusers: &'a str,
     protected: &'a str,
@@ -1794,6 +1796,7 @@ const DEFAULT_FORM: Shown<'static> = Shown {
     moderated: "0",
     membersonly: "0",
     changesubject: "0",
+    allowinvites: "0",
     allowpm: "anyone",
     maxusers: "none",
     protected: "0",
@@ -1829,7 +1832,7 @@ fn configuration_form(shown: &Shown<'_>) -> String {
     let maxusers_options = options(&[("10", "10"), ("None", "none")]);
     let whois_options = options(&[("Moderators Only", "moderators"), ("Anyone", "anyone")]);
     format!(
-        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}{}{}{}{}{}{}{}</x></query></iq>",
+        "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"id1\" type=\"result\"><query xmlns=\"http://jabber.org/protocol/muc#owner\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Configuration for \"room\" Room</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#roomconfig</value></field>{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}</x></query></iq>",
         field(
             "Natural-Language Room Name",
             "text-single",
@@ -1856,6 +1859,13 @@ fn configuration_form(shown: &Shown<'_>) -> String {
             "boolean",
             "muc#roomconfig_changesubject",
             shown.changesubject,
+            ""
+        ),
+        field(
+            "Allow Occupants to Invite Others?",
+            "boolean",
+            "muc#roomconfig_allowinvites",
+            shown.allowinvites,
             ""
         ),
         field(
@@ -1948,6 +1958,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             public: Some(true),
             persistent: Some(true),
             changesubject: Some(true),
+            allowinvites: Some(true),
             allowpm: Some(AllowPm::Moderators),
             maxusers: Some(MaxUsers::Size(10)),
             maxhistoryfetch: Some(5),
@@ -1969,6 +1980,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             moderated: "1",
             membersonly: "1",
             changesubject: "1",
+            allowinvites: "1",
             allowpm: "moderators",
             maxusers: "10",
             whois: "anyone",
@@ -3264,4 +3276,142 @@ fn switch_to_members_only_tells_every_removed_occupant_before_the_result() {
             (ALICE, notice_104(ALICE).as_str())
         ]
     );
+}
+
+fn invitee(to: &str, reason: Option<&str>, continues: Option<Option<&str>>) -> Invitation {
+    Invitation {
+        to: to.into(),
+        local: false,
+        reason: reason.map(Into::into),
+        continues: continues.map(|thread| thread.map(Into::into)),
+    }
+}
+
+fn invite(rig: &mut Rig, real: &str, invites: Vec<Invitation>) -> Vec<Out> {
+    rig.run(
+        Some(request(real, None, RequestKind::Message)),
+        CommandKind::Invite {
+            real: real.into(),
+            invites,
+        },
+    )
+}
+
+const THREAD: &str = "e0ffe42b28561960c6b12b944a092794b9683a38";
+
+#[test]
+fn each_invitee_gets_an_invitation_from_the_room_naming_the_inviters_bare_jid() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let out = invite(
+        &mut rig,
+        ALICE,
+        vec![
+            invitee(
+                "hecate@shakespeare.lit",
+                Some("Hey Hecate, this is the place for all good witches!"),
+                None,
+            ),
+            invitee("wiccarocks@shakespeare.lit", None, Some(Some(THREAD))),
+            invitee("hag66@shakespeare.lit", None, Some(None)),
+        ],
+    );
+    let invitation = |to: &str, inside: &str| {
+        format!(
+            "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" id=\"id1\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><invite from=\"alice@localhost\">{inside}</invite></x></message>"
+        )
+    };
+    let expected = [
+        invitation(
+            "hecate@shakespeare.lit",
+            "<reason>Hey Hecate, this is the place for all good witches!</reason>",
+        ),
+        invitation(
+            "wiccarocks@shakespeare.lit",
+            &format!("<continue thread=\"{THREAD}\"/>"),
+        ),
+        invitation("hag66@shakespeare.lit", "<continue/>"),
+    ];
+    let expected: Vec<(&str, &str)> = [
+        "hecate@shakespeare.lit",
+        "wiccarocks@shakespeare.lit",
+        "hag66@shakespeare.lit",
+    ]
+    .into_iter()
+    .zip(expected.iter().map(String::as_str))
+    .collect();
+    assert_eq!(sent(&out), expected);
+    assert!(
+        out.iter().all(|out| out.visit == NO_VISIT && !out.declared),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn a_protected_room_adds_its_password_to_each_invitation() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.owner(
+        ALICE,
+        OwnerRequest::Submit(Submission {
+            password_protected: Some(true),
+            secret: RoomSecret::new("cauldronburn"),
+            ..Submission::default()
+        }),
+    );
+    let out = invite(
+        &mut rig,
+        ALICE,
+        vec![invitee(
+            "hecate@shakespeare.lit",
+            Some("Join us"),
+            Some(Some(THREAD)),
+        )],
+    );
+    assert_eq!(
+        sent(&out),
+        [(
+            "hecate@shakespeare.lit",
+            format!(
+                "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"hecate@shakespeare.lit\" id=\"id1\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><invite from=\"alice@localhost\"><reason>Join us</reason><continue thread=\"{THREAD}\"/></invite><password>cauldronburn</password></x></message>"
+            )
+            .as_str()
+        )]
+    );
+}
+
+#[test]
+fn a_decline_goes_from_the_room_to_the_inviters_bare_jid() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    invite(
+        &mut rig,
+        ALICE,
+        vec![invitee("hecate@shakespeare.lit", None, None)],
+    );
+    let out = rig.run(
+        Some(request(
+            "hecate@shakespeare.lit/broom",
+            None,
+            RequestKind::Message,
+        )),
+        CommandKind::Decline {
+            real: "hecate@shakespeare.lit/broom".into(),
+            to: "alice@localhost".into(),
+            reason: Some("Sorry, too busy right now.".into()),
+        },
+    );
+    assert_eq!(
+        sent(&out),
+        [(
+            "alice@localhost",
+            format!(
+                "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"alice@localhost\" id=\"id1\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><decline from=\"hecate@shakespeare.lit\"><reason>Sorry, too busy right now.</reason></decline></x></message>"
+            )
+            .as_str()
+        )]
+    );
+    assert!(out[0].declared && out[0].visit == NO_VISIT);
 }

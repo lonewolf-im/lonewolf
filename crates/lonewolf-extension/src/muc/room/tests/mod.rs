@@ -1057,6 +1057,16 @@ fn omitted_fields_keep_their_values() {
         ),
         (
             Submission {
+                allowinvites: Some(true),
+                ..Submission::default()
+            },
+            RoomConfig {
+                allowinvites: true,
+                ..config.clone()
+            },
+        ),
+        (
+            Submission {
                 maxusers: Some(MaxUsers::Ceiling),
                 ..Submission::default()
             },
@@ -4585,6 +4595,7 @@ fn destroy_drops_forwarded_requests_without_answers() {
 }
 
 mod affiliations;
+mod invitations;
 mod members_only;
 mod metrics;
 mod owners;

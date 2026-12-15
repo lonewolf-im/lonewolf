@@ -156,7 +156,10 @@ fn addressed_policy_matrix_uses_authenticated_sender() -> TestResult {
                             | StanzaType::Message(MessageType::Error)
                             | StanzaType::Presence(PresenceType::Error),
                         )
-                        | (Direction::Inbound, StanzaType::Presence(_)) => actual == Verdict::Drop,
+                        | (
+                            Direction::Inbound,
+                            StanzaType::Presence(_) | StanzaType::Message(MessageType::Groupchat),
+                        ) => actual == Verdict::Drop,
                         (Direction::Outbound, _) => actual == Verdict::OutboundBlocked,
                         (Direction::Inbound, _) => matches!(
                             actual,

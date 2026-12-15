@@ -8,7 +8,9 @@ use lonewolf_storage::blocking::{
 };
 use lonewolf_storage::{Storage, StorageErrorKind};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
-use lonewolf_xmpp::stanza::{BuildError, Element, IqType, StanzaErrorCondition, StanzaType};
+use lonewolf_xmpp::stanza::{
+    BuildError, Element, IqType, MessageType, StanzaErrorCondition, StanzaType,
+};
 
 use crate::delivery::{Failure, FailureKind, HandlerError, HostLookup, SessionTag};
 use crate::discovery::DiscoScope;
@@ -125,6 +127,12 @@ async fn check_blocklist(
     Ok(match (request.direction, request.kind) {
         (Direction::Outbound, _) => Verdict::OutboundBlocked,
         (Direction::Inbound, kind) if kind.is_error() => Verdict::Drop,
+        // A room can take the error for a lost session and remove the user whenever the blocked occupant speaks.
+        (Direction::Inbound, StanzaType::Message(kind))
+            if kind == MessageType::Groupchat || request.muc_user =>
+        {
+            Verdict::Drop
+        }
         (
             Direction::Inbound,
             StanzaType::Message(_) | StanzaType::Iq(IqType::Get | IqType::Set),

@@ -23,6 +23,9 @@ pub struct PolicyRequest<'a> {
     /// The addressed recipient for outbound checks and sender for inbound checks.
     pub peer: JidRef<'a>,
     pub kind: StanzaType,
+    /// Whether a message has a direct `muc#user` child.
+    /// The sender controls it and some checks leave it false, so it must never decide whether a stanza is allowed.
+    pub muc_user: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

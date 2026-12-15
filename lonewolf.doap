@@ -197,7 +197,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0191.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:version>1.3</xmpp:version>
-        <xmpp:note xml:lang="en">Account blocking applies to client, federation and component traffic. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Account blocking applies to client, federation and component traffic. A blocked groupchat message, or a blocked message with the muc#user element, gets no error, so that a room does not take it for a lost session and remove the user. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

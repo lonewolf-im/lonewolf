@@ -250,3 +250,71 @@ fn block_takes_effect_for_a_message_pipelined_after_it() -> TestResult {
     }
     suite.stop()
 }
+
+#[test]
+fn blocked_message_with_a_muc_user_element_is_dropped_without_an_error() -> TestResult {
+    const CONTENT: &str =
+        "<body>hello</body><x xmlns='http://jabber.org/protocol/muc#user'><invite/></x></message>";
+    let mut suite = C2sSuite::with_extensions(
+        "'blocking', 'carbons', 'offline', 'roster', 'test-offline-inspect'",
+    )?;
+    for name in ["alice", "bob", "carol"] {
+        suite.create_account(name, PASSWORD)?;
+    }
+    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
+    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
+    let mut bob = suite.connect("bob", PASSWORD, "desk")?;
+    let mut carol = suite.connect("carol", PASSWORD, "desk")?;
+    available(&mut desk, "alice@localhost/desk")?;
+    enable(&mut phone, "alice@localhost/phone")?;
+    change_rule(&mut desk, "block", "bob@localhost")?;
+
+    for to in ["alice@localhost", "alice@localhost/desk"] {
+        bob.send(&format!(
+            "<message type='chat' to='{to}' id='attempt'>{CONTENT}"
+        ))?;
+        barrier(&mut bob)?;
+    }
+    carol.send(&format!(
+        "<message type='chat' to='alice@localhost' id='allowed'>{CONTENT}"
+    ))?;
+    let allowed = format!(
+        "<message xmlns='jabber:client' type='chat' from='carol@localhost/desk' to='alice@localhost' id='allowed'>{CONTENT}"
+    );
+    desk.expect_xml(&allowed)?;
+    copy(
+        &mut phone,
+        "alice@localhost/phone",
+        "received",
+        " type='chat'",
+        &allowed,
+    )?;
+    barrier(&mut desk)?;
+    barrier(&mut phone)?;
+    phone.close()?;
+    desk.close()?;
+    suite.wait_for_closed("stream_end", 2)?;
+
+    bob.send(&format!(
+        "<message type='chat' to='alice@localhost' id='attempt'>{CONTENT}"
+    ))?;
+    barrier(&mut bob)?;
+    carol.send(&format!(
+        "<message type='chat' to='alice@localhost' id='keep'>{CONTENT}"
+    ))?;
+    barrier(&mut carol)?;
+    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
+    expect_backlog(&mut desk, "1")?;
+    available(&mut desk, "alice@localhost/desk")?;
+    receive_stored(
+        &mut desk,
+        &format!(
+            "<message xmlns='jabber:client' type='chat' from='carol@localhost/desk' to='alice@localhost' id='keep'>{CONTENT}"
+        ),
+    )?;
+    await_empty(&mut desk, "alice@localhost/desk")?;
+    for mut client in [desk, bob, carol] {
+        client.close()?;
+    }
+    suite.stop()
+}

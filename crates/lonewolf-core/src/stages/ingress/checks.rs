@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lonewolf_extension::archive::ArchiveId;
+use lonewolf_extension::carbons::rules::MUC_USER_NAMESPACE;
 use lonewolf_extension::observer::{MessageEvent, MessageOutcome, MessageRole};
 use lonewolf_extension::policy::{Direction, Verdict};
 use lonewolf_storage::account::AccountKey;
@@ -274,12 +275,15 @@ pub(crate) async fn check_selected_flagged<A: ChunkAllocator + Clone, R: ArenaRe
         },
     ];
     let checks = &checks[usize::from(source.is_none())..if recipient.is_some() { 2 } else { 1 }];
+    let muc_user =
+        view.kind() == StanzaKind::Message && view.child("x", MUC_USER_NAMESPACE)?.is_some();
     match snapshot {
         Snapshot::Fresh => {
             policy::evaluate_selected_flagged(
                 router,
                 storage,
                 view.stanza_type(),
+                muc_user,
                 checks,
                 selection,
             )
@@ -290,6 +294,7 @@ pub(crate) async fn check_selected_flagged<A: ChunkAllocator + Clone, R: ArenaRe
                 router,
                 transaction,
                 view.stanza_type(),
+                muc_user,
                 checks,
                 selection,
             )

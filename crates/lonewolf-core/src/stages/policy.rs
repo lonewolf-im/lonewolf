@@ -85,7 +85,7 @@ pub(crate) async fn evaluate_selected<A: ChunkAllocator + Clone>(
     checks: &[Check<'_>],
     selection: Selection,
 ) -> Result<Verdict, StageFailure> {
-    evaluate_selected_flagged(router, storage, kind, checks, selection)
+    evaluate_selected_flagged(router, storage, kind, false, checks, selection)
         .await
         .map(|evaluated| evaluated.verdict)
 }
@@ -94,6 +94,7 @@ pub(crate) async fn evaluate_selected_flagged<A: ChunkAllocator + Clone>(
     router: &RouterHandle<A>,
     storage: &RedbStorage,
     kind: StanzaType,
+    muc_user: bool,
     checks: &[Check<'_>],
     selection: Selection,
 ) -> Result<Evaluated, StageFailure> {
@@ -110,7 +111,7 @@ pub(crate) async fn evaluate_selected_flagged<A: ChunkAllocator + Clone>(
         );
         StageFailure
     })?;
-    evaluate_selected_in_flagged(router, &transaction, kind, checks, selection).await
+    evaluate_selected_in_flagged(router, &transaction, kind, muc_user, checks, selection).await
 }
 
 pub(crate) async fn evaluate_in<A: ChunkAllocator + Clone>(
@@ -129,7 +130,7 @@ pub(crate) async fn evaluate_selected_in<A: ChunkAllocator + Clone>(
     checks: &[Check<'_>],
     selection: Selection,
 ) -> Result<Verdict, StageFailure> {
-    evaluate_selected_in_flagged(router, transaction, kind, checks, selection)
+    evaluate_selected_in_flagged(router, transaction, kind, false, checks, selection)
         .await
         .map(|evaluated| evaluated.verdict)
 }
@@ -138,12 +139,19 @@ pub(crate) async fn evaluate_selected_in_flagged<A: ChunkAllocator + Clone>(
     router: &RouterHandle<A>,
     transaction: &RedbRead,
     kind: StanzaType,
+    muc_user: bool,
     checks: &[Check<'_>],
     selection: Selection,
 ) -> Result<Evaluated, StageFailure> {
-    evaluate_checks(router, transaction, kind, checks, false, |_, handler| {
-        selection.includes(handler)
-    })
+    evaluate_checks(
+        router,
+        transaction,
+        kind,
+        muc_user,
+        checks,
+        false,
+        |_, handler| selection.includes(handler),
+    )
     .await
 }
 
@@ -151,6 +159,7 @@ async fn evaluate_checks<A: ChunkAllocator + Clone>(
     router: &RouterHandle<A>,
     transaction: &RedbRead,
     kind: StanzaType,
+    muc_user: bool,
     checks: &[Check<'_>],
     fail_on_error: bool,
     includes: impl Fn(&str, &dyn PolicyHandler<RedbStorage>) -> bool,
@@ -170,6 +179,7 @@ async fn evaluate_checks<A: ChunkAllocator + Clone>(
                         direction: check.direction,
                         peer: check.peer,
                         kind,
+                        muc_user,
                     },
                     transaction,
                 )
@@ -240,9 +250,15 @@ pub(crate) async fn check_offline_replay<A: ChunkAllocator + Clone>(
     }
     let selection = Selection::Explicit;
     let check = async |check| {
-        evaluate_checks(router, snapshot, kind, &[check], true, |_, handler| {
-            selection.includes(handler)
-        })
+        evaluate_checks(
+            router,
+            snapshot,
+            kind,
+            false,
+            &[check],
+            true,
+            |_, handler| selection.includes(handler),
+        )
         .await
         .map(|evaluated| evaluated.verdict)
     };
@@ -290,6 +306,7 @@ pub(crate) async fn allows_block_transition<A: ChunkAllocator + Clone>(
         router,
         before,
         StanzaType::Presence(transition),
+        false,
         &checks,
         true,
         |name, _| {

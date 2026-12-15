@@ -1036,6 +1036,7 @@ struct PolicyCall {
     account: String,
     direction: lonewolf_extension::policy::Direction,
     snapshot: usize,
+    muc_user: bool,
 }
 
 struct RecordingPolicy {
@@ -1072,6 +1073,7 @@ impl lonewolf_extension::policy::PolicyHandler<RedbStorage> for RecordingPolicy 
                 account: request.account.as_str().into(),
                 direction: request.direction,
                 snapshot: std::ptr::from_ref(transaction) as usize,
+                muc_user: request.muc_user,
             });
             if self.fail {
                 Err(lonewolf_extension::delivery::HandlerError::Internal {
@@ -1175,29 +1177,89 @@ fn evaluate_keeps_registration_and_check_order_on_one_snapshot() -> TestResult {
                         extension: "z-first",
                         account: "alice@localhost".into(),
                         direction: Direction::Outbound,
-                        snapshot
+                        snapshot,
+                        muc_user: false,
                     },
                     PolicyCall {
                         extension: "a-second",
                         account: "alice@localhost".into(),
                         direction: Direction::Outbound,
-                        snapshot
+                        snapshot,
+                        muc_user: false,
                     },
                     PolicyCall {
                         extension: "a-second",
                         account: "bob@other.localhost".into(),
                         direction: Direction::Inbound,
-                        snapshot
+                        snapshot,
+                        muc_user: false,
                     },
                     PolicyCall {
                         extension: "z-first",
                         account: "bob@other.localhost".into(),
                         direction: Direction::Inbound,
-                        snapshot
+                        snapshot,
+                        muc_user: false,
                     },
                 ]
             );
         }
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn only_a_message_with_a_direct_muc_user_child_is_marked() -> TestResult {
+    Runtime::new()?.block_on(async {
+        use crate::stages::ingress::checks::{Snapshot, check_from};
+        use lonewolf_extension::policy::Verdict;
+
+        let mut fixture = Fixture::new()?;
+        let calls = Arc::new(PlMutex::new(Vec::new()));
+        let mut extensions = Extensions::default();
+        extensions.register(Arc::new(RecordingPolicy {
+            name: "recorder",
+            verdict: Verdict::Allow,
+            fail: false,
+            calls: Arc::clone(&calls),
+        }))?;
+        fixture.router = fixture.router.with_extensions(BTreeMap::from([(
+            "localhost".into(),
+            extensions.enable_host("localhost", ["recorder"])?,
+        )]));
+        fixture.handle = fixture.router.handle();
+        let recipient = account("alice@localhost")?;
+        let transaction = fixture.storage.begin_read().await?;
+        let addresses = "from='room@rooms.example/nick' to='alice@localhost/desk'";
+        let marker = "<x xmlns='http://jabber.org/protocol/muc#user'/>";
+        for (xml, marked) in [
+            (format!("<message type='chat' {addresses}>{marker}</message>"), true),
+            (format!("<message {addresses}><x xmlns='jabber:x:conference'/><x xmlns='http://jabber.org/protocol/muc#user'><invite/></x></message>"), true),
+            (format!("<message type='chat' {addresses}/>"), false),
+            (format!("<message type='chat' {addresses}><forwarded xmlns='urn:xmpp:forward:0'>{marker}</forwarded></message>"), false),
+            (format!("<message type='chat' {addresses}><x xmlns='http://jabber.org/protocol/muc'/></message>"), false),
+            (format!("<iq type='get' id='q' {addresses}>{marker}</iq>"), false),
+            (format!("<presence {addresses}>{marker}</presence>"), false),
+        ] {
+            let stanza = parsed(&xml).await?;
+            for snapshot in [Snapshot::Fresh, Snapshot::Ordered(&transaction)] {
+                check_from(
+                    &fixture.handle,
+                    &fixture.storage,
+                    None,
+                    Some(&recipient),
+                    &stanza.resolve()?,
+                    None,
+                    snapshot,
+                )
+                .await
+                .map_err(|_| "policy check failed")?;
+                let call = calls.lock().pop().ok_or("the policy was not asked")?;
+                assert_eq!(call.muc_user, marked, "{xml}");
+            }
+        }
+        drop(transaction);
         fixture.router.shutdown().await?;
         Ok(())
     })

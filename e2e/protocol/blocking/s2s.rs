@@ -15,6 +15,7 @@ const DESK: &str = "alice@a.test/desk";
 const BOB: &str = "bob@b.test";
 const PHONE: &str = "bob@b.test/phone";
 const SERVER: &str = "jabber:server";
+const MUC_USER: &str = "http://jabber.org/protocol/muc#user";
 
 fn peer_barrier(peer: &mut RawS2sPeer) -> TestResult {
     peer.send(
@@ -252,4 +253,60 @@ fn federated_subscriber_receives_committed_block_presence_transitions() -> TestR
     )?;
     bob.close()?;
     pair.stop()
+}
+
+#[test]
+fn blocked_occupant_of_a_remote_room_is_silenced_without_an_error() -> TestResult {
+    const OCCUPANT: &str = "room@b.test/secondwitch";
+    const OTHER: &str = "room@b.test/thirdwitch";
+    let private = |from: &str, id: &str| {
+        format!(
+            "<message from='{from}' to='{DESK}' type='chat' id='{id}'><body>I'll give thee a wind.</body><x xmlns='{MUC_USER}'/></message>"
+        )
+    };
+    let mut fixture = SingleServer::start_bidirectional_with_extensions("", "'blocking','ping'")?;
+    let mut peer = authenticated(&fixture)?;
+    fixture.suite.create_account("alice", PASSWORD)?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+    change_rule(&mut alice, "block", OCCUPANT)?;
+
+    peer.send(&format!("<message from='{OCCUPANT}' to='{DESK}' type='groupchat' id='hysf1v37'><body>Harpier cries: 'tis time, 'tis time.</body></message>"))?;
+    peer_barrier(&mut peer)?;
+    peer.send(&private(OCCUPANT, "hgn27af1"))?;
+    peer_barrier(&mut peer)?;
+    barrier(&mut alice)?;
+    external::chats(&mut alice, &mut peer, DESK, OCCUPANT, false)?;
+
+    peer.send(&private(OTHER, "allowed"))?;
+    alice.expect_xml(&format!("<message xmlns='jabber:client' from='{OTHER}' to='{DESK}' type='chat' id='allowed'><body>I'll give thee a wind.</body><x xmlns='{MUC_USER}'/></message>"))?;
+    peer_barrier(&mut peer)?;
+    peer.close()?;
+    alice.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn invitation_from_a_blocked_remote_room_is_dropped_without_an_error() -> TestResult {
+    const ROOM: &str = "room@b.test";
+    let content = format!(
+        "from='{ROOM}' to='{ALICE}' id='invitation'><x xmlns='{MUC_USER}'><invite from='crone1@b.test'/></x></message>"
+    );
+    let mut fixture = SingleServer::start_bidirectional_with_extensions("", "'blocking','ping'")?;
+    let mut peer = authenticated(&fixture)?;
+    fixture.suite.create_account("alice", PASSWORD)?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+    available(&mut alice, ALICE, "desk")?;
+    change_rule(&mut alice, "block", ROOM)?;
+
+    peer.send(&format!("<message {content}"))?;
+    peer_barrier(&mut peer)?;
+    barrier(&mut alice)?;
+
+    change_rule(&mut alice, "unblock", ROOM)?;
+    peer.send(&format!("<message {content}"))?;
+    alice.expect_xml(&format!("<message xmlns='jabber:client' {content}"))?;
+    peer_barrier(&mut peer)?;
+    peer.close()?;
+    alice.close()?;
+    fixture.stop()
 }

@@ -74,6 +74,7 @@ fn policy_read_failure_refuses_admission_without_a_blocked_condition() -> Result
                 direction,
                 peer: peer.resolve(&arena)?,
                 kind,
+                muc_user: false,
             };
             assert!(matches!(
                 check_blocklist(request, &FailingMatch).await,
@@ -90,6 +91,7 @@ fn policy_read_failure_refuses_admission_without_a_blocked_condition() -> Result
                 direction,
                 peer: own_resource.resolve(&arena)?,
                 kind,
+                muc_user: false,
             };
             assert_eq!(
                 check_blocklist(request, &FailingMatch).await,
@@ -98,6 +100,112 @@ fn policy_read_failure_refuses_admission_without_a_blocked_condition() -> Result
         }
         Ok(())
     })
+}
+
+struct Match(bool);
+
+impl BlockingReads for Match {
+    async fn blocklist(&self, _: &AccountKey) -> Result<Vec<RosterJid>, BlockError> {
+        panic!("policy must look up only the addressed peer");
+    }
+
+    async fn is_blocked(&self, _: &AccountKey, _: JidRef<'_>) -> Result<bool, BlockError> {
+        Ok(self.0)
+    }
+}
+
+fn verdict(
+    blocked: bool,
+    direction: Direction,
+    kind: StanzaType,
+    muc_user: bool,
+) -> Result<Verdict, Box<dyn Error>> {
+    let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+    let owner = Jid::parse_in("alice@example.test", &mut arena)?;
+    let occupant = Jid::parse_in("room@rooms.example/nick", &mut arena)?;
+    let account = AccountKey::try_from(owner.resolve(&arena)?)?;
+    let request = PolicyRequest {
+        account: &account,
+        direction,
+        peer: occupant.resolve(&arena)?,
+        kind,
+        muc_user,
+    };
+    block_on(check_blocklist(request, &Match(blocked))).map_err(|_| "policy check failed".into())
+}
+
+const MESSAGES: [StanzaType; 5] = [
+    StanzaType::Message(MessageType::Normal),
+    StanzaType::Message(MessageType::Chat),
+    StanzaType::Message(MessageType::Headline),
+    StanzaType::Message(MessageType::Groupchat),
+    StanzaType::Message(MessageType::Error),
+];
+const IQ_REQUESTS: [StanzaType; 2] = [StanzaType::Iq(IqType::Get), StanzaType::Iq(IqType::Set)];
+const SERVICE_UNAVAILABLE: Verdict = Verdict::Reject {
+    condition: StanzaErrorCondition::ServiceUnavailable,
+    application: None,
+    text: None,
+};
+
+#[test]
+fn blocked_room_messages_are_dropped_and_other_messages_are_answered() -> Result<(), Box<dyn Error>>
+{
+    for (kind, marked, unmarked) in [
+        (MessageType::Normal, Verdict::Drop, SERVICE_UNAVAILABLE),
+        (MessageType::Chat, Verdict::Drop, SERVICE_UNAVAILABLE),
+        (MessageType::Headline, Verdict::Drop, SERVICE_UNAVAILABLE),
+        (MessageType::Groupchat, Verdict::Drop, Verdict::Drop),
+        (MessageType::Error, Verdict::Drop, Verdict::Drop),
+    ] {
+        for (muc_user, expected) in [(true, marked), (false, unmarked)] {
+            assert_eq!(
+                verdict(
+                    true,
+                    Direction::Inbound,
+                    StanzaType::Message(kind),
+                    muc_user
+                )?,
+                expected,
+                "{kind:?} {muc_user}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn blocked_iq_requests_are_answered_with_or_without_the_room_marker() -> Result<(), Box<dyn Error>>
+{
+    for kind in IQ_REQUESTS {
+        for muc_user in [false, true] {
+            assert_eq!(
+                verdict(true, Direction::Inbound, kind, muc_user)?,
+                SERVICE_UNAVAILABLE,
+                "{kind:?} {muc_user}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_room_marker_changes_neither_allowed_nor_outbound_stanzas() -> Result<(), Box<dyn Error>> {
+    for kind in MESSAGES.into_iter().chain(IQ_REQUESTS) {
+        for muc_user in [false, true] {
+            assert_eq!(
+                verdict(false, Direction::Inbound, kind, muc_user)?,
+                Verdict::Allow,
+                "{kind:?} {muc_user}"
+            );
+            assert_eq!(
+                verdict(true, Direction::Outbound, kind, muc_user)?,
+                Verdict::OutboundBlocked,
+                "{kind:?} {muc_user}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Default)]

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::crypto::CertificateSigner;
 use rustls::pki_types::Der;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -485,7 +486,7 @@ impl Installer for TestInstaller {
 fn setup() -> (Memory, Challenges, FakeClock, Script, TestInstaller) {
     let memory = Memory::default();
     let challenges = Challenges::new(&[host()]).unwrap();
-    let key = CertificateSigner::generate().unwrap().pkcs8().unwrap();
+    let key = AccountKey::generate().unwrap().pkcs8().unwrap();
     memory.records.lock().account = Some(StoredAccount {
         credentials_json: Some(credential_bytes(&key, DIRECTORY)),
         key_pkcs8: key,
@@ -1021,7 +1022,7 @@ fn corrupt_credentials_namespace_or_key_never_reaches_network() {
         {
             let mut records = memory.records.lock();
             let account = records.account.as_mut().unwrap();
-            let other_key = CertificateSigner::generate().unwrap().pkcs8().unwrap();
+            let other_key = AccountKey::generate().unwrap().pkcs8().unwrap();
             account.credentials_json = Some(credential_bytes(
                 if bad_namespace {
                     &account.key_pkcs8
@@ -2811,7 +2812,7 @@ fn upstream_ari_uses_renewal_get_and_default_retry_after_without_fetching_explan
     for supported in [false, true] {
         let material = ari_material();
         let identifier = replacement_id(&material).unwrap();
-        let signer = CertificateSigner::generate().unwrap();
+        let signer = AccountKey::generate().unwrap();
         let key = signer.pkcs8().unwrap();
         let stored = StoredAccount {
             key_pkcs8: key.clone(),
@@ -2886,7 +2887,7 @@ fn ari_directory_response() -> http::Response<Full<Bytes>> {
 }
 
 fn restored_credentials() -> AccountCredentials {
-    let key = CertificateSigner::generate().unwrap().pkcs8().unwrap();
+    let key = AccountKey::generate().unwrap().pkcs8().unwrap();
     serde_json::from_slice(&credential_bytes(&key, DIRECTORY)).unwrap()
 }
 

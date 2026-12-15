@@ -21,7 +21,7 @@ use x509_cert::Certificate;
 use x509_cert::der::Decode;
 use zeroize::Zeroizing;
 
-use crate::crypto::CertificateSigner;
+use crate::crypto::AccountKey;
 use crate::time::Time;
 use crate::types::{validate_url, *};
 use crate::{
@@ -404,7 +404,7 @@ async fn ensure_account(
     let mut account = match store.account().await? {
         Some(account) => account,
         None => StoredAccount {
-            key_pkcs8: CertificateSigner::generate()
+            key_pkcs8: AccountKey::generate()
                 .and_then(|key| key.pkcs8())
                 .map_err(|_| failure(FailureKind::Material))?,
             credentials_json: None,

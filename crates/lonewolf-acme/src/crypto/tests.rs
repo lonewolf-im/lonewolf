@@ -104,11 +104,11 @@ fn account_keys_roundtrip_and_verify_with_independent_rustcrypto() {
 
 #[test]
 fn csr_has_one_dns_san_and_independent_signature_and_key() {
-    let (account, _) = crypto_provider().key_provider.generate_key().unwrap();
     let (key, csr) = new_certificate_request("xmpp.example.com").unwrap();
     let csr = x509_cert::request::CertReq::from_der(&csr).unwrap();
-    let secret = p256::SecretKey::from_pkcs8_der(&key).unwrap();
-    let verifier = VerifyingKey::from(secret.public_key());
+    assert_eq!(csr.algorithm.oid.to_string(), "1.2.840.10045.4.3.3");
+    let secret = p384::SecretKey::from_pkcs8_der(&key).unwrap();
+    let verifier = p384::ecdsa::VerifyingKey::from(secret.public_key());
     assert_eq!(
         verifier.to_sec1_point(false).as_bytes(),
         csr.info.public_key.subject_public_key.as_bytes().unwrap()
@@ -116,7 +116,7 @@ fn csr_has_one_dns_san_and_independent_signature_and_key() {
     verifier
         .verify(
             &csr.info.to_der().unwrap(),
-            &Signature::from_der(csr.signature.as_bytes().unwrap()).unwrap(),
+            &p384::ecdsa::Signature::from_der(csr.signature.as_bytes().unwrap()).unwrap(),
         )
         .unwrap();
     let attribute = csr.info.attributes.iter().next().unwrap();
@@ -134,13 +134,11 @@ fn csr_has_one_dns_san_and_independent_signature_and_key() {
     assert!(
         matches!(&names.0[0], x509_cert::ext::pkix::name::GeneralName::DnsName(name) if name.as_str() == "xmpp.example.com")
     );
-    let certificate_key = crypto_provider()
-        .key_provider
-        .load_key(PrivatePkcs8KeyDer::from(key.to_vec()))
-        .unwrap();
-    assert_ne!(
-        serde_json::to_vec(&account.as_jwk()).unwrap(),
-        serde_json::to_vec(&certificate_key.as_jwk()).unwrap()
+    assert!(
+        crypto_provider()
+            .key_provider
+            .load_key(PrivatePkcs8KeyDer::from(key.to_vec()))
+            .is_err()
     );
     for invalid in ["*.example.com", "127.0.0.1", "", "bad name"] {
         assert!(new_certificate_request(invalid).is_err());

@@ -4,7 +4,7 @@ use crate::CertificateMaterial;
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair,
+    ECDSA_P256_SHA256_FIXED_SIGNING, ECDSA_P384_SHA384_ASN1_SIGNING, EcdsaKeyPair,
     EcdsaSigningAlgorithm, KeyPair,
 };
 use hmac::{KeyInit, Mac};
@@ -30,12 +30,12 @@ pub fn crypto_provider() -> &'static CryptoProvider {
     &PROVIDER
 }
 
-struct P256Key {
+struct EcdsaKey<const PUBLIC_KEY_LEN: usize> {
     key: EcdsaKeyPair,
-    public_key: [u8; 65],
+    public_key: [u8; PUBLIC_KEY_LEN],
 }
 
-impl P256Key {
+impl<const PUBLIC_KEY_LEN: usize> EcdsaKey<PUBLIC_KEY_LEN> {
     fn generate(algorithm: &'static EcdsaSigningAlgorithm) -> Result<Self, AcmeError> {
         EcdsaKeyPair::generate(algorithm)
             .map_err(|_| AcmeError::new(AcmeErrorKind::Crypto))
@@ -75,13 +75,24 @@ impl P256Key {
     }
 }
 
-struct AccountKey(P256Key);
+pub(crate) struct AccountKey(EcdsaKey<65>);
 
-pub(crate) struct CertificateSigner(P256Key);
+impl AccountKey {
+    pub(crate) fn generate() -> Result<Self, AcmeError> {
+        EcdsaKey::generate(&ECDSA_P256_SHA256_FIXED_SIGNING).map(Self)
+    }
+
+    pub(crate) fn pkcs8(&self) -> Result<Zeroizing<Vec<u8>>, AcmeError> {
+        self.0.pkcs8()
+    }
+}
+
+pub(crate) struct CertificateSigner(EcdsaKey<97>);
 
 impl CertificateSigner {
+    /// Let's Encrypt recommends P-384 for ECDSA certificate keys.
     pub(crate) fn generate() -> Result<Self, AcmeError> {
-        P256Key::generate(&ECDSA_P256_SHA256_ASN1_SIGNING).map(Self)
+        EcdsaKey::generate(&ECDSA_P384_SHA384_ASN1_SIGNING).map(Self)
     }
 
     pub(crate) fn pkcs8(&self) -> Result<Zeroizing<Vec<u8>>, AcmeError> {
@@ -94,7 +105,7 @@ impl instant_acme::SigningKeyProvider for Provider {
         &self,
         pkcs8: PrivatePkcs8KeyDer<'static>,
     ) -> Result<Box<dyn instant_acme::SigningKey>, instant_acme::Error> {
-        let key = P256Key::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.secret_pkcs8_der())
+        let key = EcdsaKey::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.secret_pkcs8_der())
             .map_err(|_| instant_acme::Error::Crypto)?;
         Ok(Box::new(AccountKey(key)))
     }
@@ -108,11 +119,10 @@ impl instant_acme::SigningKeyProvider for Provider {
         ),
         instant_acme::Error,
     > {
-        let key = P256Key::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
-            .map_err(|_| instant_acme::Error::Crypto)?;
+        let key = AccountKey::generate().map_err(|_| instant_acme::Error::Crypto)?;
         let mut der = key.pkcs8().map_err(|_| instant_acme::Error::Crypto)?;
         Ok((
-            Box::new(AccountKey(key)),
+            Box::new(key),
             PrivatePkcs8KeyDer::from(std::mem::take(&mut *der)),
         ))
     }
@@ -175,7 +185,7 @@ impl PublicKeyData for CertificateSigner {
         &self.0.public_key
     }
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        &rcgen::PKCS_ECDSA_P256_SHA256
+        &rcgen::PKCS_ECDSA_P384_SHA384
     }
 }
 

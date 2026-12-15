@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::rand::SystemRandom;
 use aws_lc_rs::signature::{
-    ECDSA_P256_SHA256_ASN1, ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED, EcdsaKeyPair,
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED, ECDSA_P384_SHA384_ASN1, EcdsaKeyPair,
     KeyPair, UnparsedPublicKey,
 };
 use base64::Engine as _;
@@ -667,7 +667,7 @@ fn sign_csr(
     issuer: &rcgen::CertifiedIssuer<'_, Signer>,
 ) -> TestResult<String> {
     let csr = x509_cert::request::CertReq::from_der(bytes)?;
-    if csr.algorithm.oid.to_string() != "1.2.840.10045.4.3.2" {
+    if csr.algorithm.oid.to_string() != "1.2.840.10045.4.3.3" {
         return Err("CSR algorithm".into());
     }
     let key = csr
@@ -676,7 +676,7 @@ fn sign_csr(
         .subject_public_key
         .as_bytes()
         .ok_or("CSR key")?;
-    UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, key).verify(
+    UnparsedPublicKey::new(&ECDSA_P384_SHA384_ASN1, key).verify(
         &csr.info.to_der()?,
         csr.signature.as_bytes().ok_or("CSR signature")?,
     )?;
@@ -737,7 +737,7 @@ impl PublicKeyData for CsrKey<'_> {
         self.0
     }
     fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
-        &rcgen::PKCS_ECDSA_P256_SHA256
+        &rcgen::PKCS_ECDSA_P384_SHA384
     }
 }
 struct Signer {

@@ -9,7 +9,7 @@ use lonewolf_xmpp::stream::StreamErrorCondition;
 use super::ingress::Context;
 use super::metrics::{ComponentMetrics, StreamClose};
 use crate::router::RoutedStanza;
-use crate::stages::ingress::delay;
+use crate::stages::ingress::peer::conversion;
 
 pub(crate) fn violation_close(condition: StreamErrorCondition) -> StreamClose {
     match condition {
@@ -69,15 +69,19 @@ where
                 metrics.stanza_received(view.kind());
             }
             let (stanza, mut arena) = parsed.into_parts();
-            let stanza = stanza
-                .rescope_derive_in(StanzaNamespace::Client, &mut arena)
-                .and_then(|stanza| {
-                    delay::discard_forged(stanza, &mut arena, |served| {
-                        served != domain && context.router.serves_domain(served)
-                    })
-                })
+            let converted = conversion::convert(&stanza, &mut arena, |served| {
+                served != domain && context.router.serves_domain(served)
+            })
+            .map_err(|_| StreamErrorCondition::InternalServerError)?;
+            if let Some(converted) = converted {
+                return deliver(RoutedStanza::from_parts(converted, arena)).await;
+            }
+            let reply = conversion::refusal(&stanza, &arena, &context.allocator)
                 .map_err(|_| StreamErrorCondition::InternalServerError)?;
-            deliver(RoutedStanza::from_parts(stanza, arena)).await
+            if let Some(reply) = reply {
+                let _ = context.registry.reply(domain, context.connection_id, reply);
+            }
+            Ok(())
         }
         StreamEvent::RejectedStanza(parsed) => {
             let rejected = parsed.value();

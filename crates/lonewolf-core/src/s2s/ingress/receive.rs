@@ -9,7 +9,7 @@ use lonewolf_xmpp::stream::StreamErrorCondition;
 use super::{InboundPeer, IngressContext};
 use crate::router::RoutedStanza;
 use crate::s2s::metrics::{S2sMetrics, StreamClose};
-use crate::stages::ingress::delay;
+use crate::stages::ingress::peer::conversion;
 
 pub(crate) fn violation_close(condition: StreamErrorCondition) -> StreamClose {
     match condition {
@@ -101,15 +101,19 @@ where
                 }
             }
             let (stanza, mut arena) = parsed.into_parts();
-            let stanza = stanza
-                .rescope_derive_in(StanzaNamespace::Client, &mut arena)
-                .and_then(|stanza| {
-                    delay::discard_forged(stanza, &mut arena, |domain| {
-                        context.router.serves_domain(domain)
-                    })
-                })
+            let converted = conversion::convert(&stanza, &mut arena, |domain| {
+                context.router.serves_domain(domain)
+            })
+            .map_err(|_| StreamErrorCondition::InternalServerError)?;
+            if let Some(converted) = converted {
+                return deliver(RoutedStanza::from_parts(converted, arena)).await;
+            }
+            let reply = conversion::refusal(&stanza, &arena, &context.allocator)
                 .map_err(|_| StreamErrorCondition::InternalServerError)?;
-            deliver(RoutedStanza::from_parts(stanza, arena)).await
+            if let Some(reply) = reply {
+                let _ = context.router.route_remote(reply);
+            }
+            Ok(())
         }
         StreamEvent::RejectedStanza(parsed) => {
             let rejected = parsed.value();
@@ -207,8 +211,9 @@ mod tests {
     use crate::delivery::WorkGroup;
     use crate::hosts::Hosts;
     use crate::router::{Router, local::LocalRouter};
+    use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
     use crate::s2s::stream::{S2sReader, S2sReaderLimits};
-    use crate::test_allocator::ReservedBytes;
+    use crate::test_allocator::{FailingOnce, ReservedBytes};
 
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
     const HEADER: &str = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server' version='1.0'>";
@@ -426,6 +431,14 @@ mod tests {
                     "<message xmlns='jabber:client' from='u@peer.test/r' to='v@local.test'/>",
                     StreamErrorCondition::InvalidNamespace,
                 ),
+                (
+                    "<message from='u@foreign.test/r' to='v@local.test'><error xmlns='jabber:client'/></message>",
+                    StreamErrorCondition::InvalidFrom,
+                ),
+                (
+                    "<message from='u@peer.test/r' to='v@foreign.test'><error xmlns='jabber:client'/></message>",
+                    StreamErrorCondition::HostUnknown,
+                ),
             ] {
                 let event = fixture.event(xml).await?;
                 let mut delivered = false;
@@ -498,6 +511,143 @@ mod tests {
             .await;
             assert_eq!(result, Err(StreamErrorCondition::SystemShutdown));
             assert!(delivered);
+            Ok(())
+        })
+    }
+
+    struct Answering {
+        fixture: Fixture,
+        remote: RemoteFixture,
+    }
+
+    impl Answering {
+        fn new() -> TestResult<Self> {
+            let mut fixture = Fixture::new()?;
+            let remote = RemoteFixture::new(AdmissionState::Link)?;
+            fixture.context.router =
+                Router::new(remote.hosts(), LocalRouter::new(GlobalChunkAllocator))
+                    .with_remote(remote.remote())
+                    .handle();
+            Ok(Self { fixture, remote })
+        }
+
+        async fn refused(&self, xml: &str) -> TestResult<Option<String>> {
+            let event = self.fixture.event(xml).await?;
+            let peer = InboundPeer {
+                local: "example.com".into(),
+                remote: "remote.test".into(),
+                connection_id: 1,
+            };
+            let mut delivered = false;
+            let result = process(
+                event,
+                &peer,
+                &self.fixture.metrics,
+                &self.fixture.context,
+                true,
+                async |_| {
+                    delivered = true;
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result, Ok(()), "{:.120}", xml);
+            assert!(!delivered, "{:.120}", xml);
+            self.remote
+                .receive()?
+                .map(|reply| {
+                    let mut xml = String::new();
+                    reply.resolve()?.write_xml(&mut xml)?;
+                    Ok(xml)
+                })
+                .transpose()
+        }
+    }
+
+    fn bad_request(kind: &str) -> String {
+        format!(
+            "<{kind} xmlns=\"jabber:client\" from=\"v@example.com/desk\" to=\"u@remote.test/r\" id=\"refused\" type=\"error\" xml:lang=\"es\"><error type=\"modify\"><bad-request xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The request has an invalid structure or value. Check the request format.</text></error></{kind}>"
+        )
+    }
+
+    #[test]
+    fn stanzas_with_unconvertible_content_are_counted_and_refused_without_delivery() -> TestResult {
+        Runtime::new()?.block_on(async {
+            for (kind, stanza_type, replies) in [
+                ("message", "", true),
+                ("message", "type='chat'", true),
+                ("message", "type='groupchat'", true),
+                ("presence", "", true),
+                ("presence", "type='subscribe'", true),
+                ("iq", "type='get'", true),
+                ("iq", "type='set'", true),
+                ("iq", "type='result'", false),
+            ] {
+                let answering = Answering::new()?;
+                let reply = answering
+                    .refused(&format!(
+                        "<{kind} from='u@remote.test/r' to='v@example.com/desk' id='refused' xml:lang='es' {stanza_type}><error xmlns='jabber:client'/></{kind}>"
+                    ))
+                    .await?;
+                assert_eq!(reply, replies.then(|| bad_request(kind)), "{kind} {stanza_type}");
+                let metrics = answering.fixture.render()?;
+                for name in ["stanzas_received", "bidi_stanzas_received"] {
+                    let sample = format!("lonewolf_s2s_{name}_total{{kind=\"{kind}\"}} 1");
+                    assert!(metrics.lines().any(|line| line == sample), "{sample}");
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn error_stanzas_with_a_second_error_after_conversion_are_dropped_without_a_reply() -> TestResult
+    {
+        Runtime::new()?.block_on(async {
+            let answering = Answering::new()?;
+            for kind in ["message", "presence", "iq"] {
+                let reply = answering
+                    .refused(&format!(
+                        "<{kind} from='u@remote.test/r' to='v@example.com/desk' id='refused' type='error'><error xmlns='jabber:client'/><error type='cancel'/></{kind}>"
+                    ))
+                    .await?;
+                assert_eq!(reply, None, "{kind}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn an_allocator_failure_in_conversion_or_refusal_ends_the_stream() -> TestResult {
+        Runtime::new()?.block_on(async {
+            for content in [
+                format!("<body>{}</body>", "<a/>".repeat(100)),
+                "<error xmlns='jabber:client'/>".to_owned(),
+            ] {
+                let allocator = Arc::new(FailingOnce::default());
+                let fixture = Fixture::with_allocator(allocator.clone())?;
+                let event = fixture
+                    .event(&format!(
+                        "<message from='u@peer.test/r' to='v@local.test'>{content}</message>"
+                    ))
+                    .await?;
+                allocator.fail_next();
+                let mut delivered = false;
+                let result = process(
+                    event,
+                    &peer(),
+                    &fixture.metrics,
+                    &fixture.context,
+                    false,
+                    async |_| {
+                        delivered = true;
+                        Ok(())
+                    },
+                )
+                .await;
+                assert_eq!(result, Err(StreamErrorCondition::InternalServerError));
+                assert!(!delivered);
+            }
             Ok(())
         })
     }

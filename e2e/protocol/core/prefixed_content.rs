@@ -59,3 +59,47 @@ fn component_stanzas_with_prefixed_content_get_bad_request_and_the_link_keeps_de
     alice.close()?;
     fixture.stop()
 }
+
+#[test]
+fn peer_stanzas_that_are_invalid_for_clients_get_bad_request_and_the_link_keeps_delivering()
+-> TestResult {
+    let (mut fixture, mut peer, mut component) = start()?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+
+    peer.send("<message from='bob@b.test/phone' to='alice@a.test/desk' type='chat' id='message'><error xmlns='jabber:client'/></message>")?;
+    peer.receive()?.assert_xml(&format!("<message xmlns='jabber:server' from='alice@a.test/desk' to='bob@b.test/phone' type='error' id='message'>{BAD_REQUEST}</message>"))?;
+    peer.send("<iq from='bob@b.test/phone' to='alice@a.test/desk' type='get' id='request'><error xmlns='jabber:client'/></iq>")?;
+    peer.receive()?.assert_xml(&format!("<iq xmlns='jabber:server' from='alice@a.test/desk' to='bob@b.test/phone' type='error' id='request'>{BAD_REQUEST}</iq>"))?;
+    peer.send("<iq from='bob@b.test/phone' to='alice@a.test/desk' type='result' id='answer'><error xmlns='jabber:client'/></iq>")?;
+    peer.send("<message from='bob@b.test/phone' to='alice@a.test/desk' type='error' id='error'><error xmlns='jabber:client'/><error type='cancel'/></message>")?;
+
+    peer.send("<message from='bob@b.test/phone' to='alice@a.test/desk' type='chat' id='after'><body>later</body></message>")?;
+    alice.expect_xml("<message xmlns='jabber:client' from='bob@b.test/phone' to='alice@a.test/desk' type='chat' id='after'><body>later</body></message>")?;
+    barrier(&mut alice)?;
+    peer.close()?;
+    component.close()?;
+    alice.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn component_stanzas_that_are_invalid_for_clients_get_bad_request_and_the_link_keeps_delivering()
+-> TestResult {
+    let (mut fixture, mut peer, mut component) = start()?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+
+    component.send("<message from='room@rooms.a.test/nick' to='alice@a.test/desk' type='chat' id='message'><error xmlns='jabber:client'/></message>")?;
+    component.expect_xml(&format!("<message xmlns='jabber:component:accept' from='alice@a.test/desk' to='room@rooms.a.test/nick' type='error' id='message'>{BAD_REQUEST}</message>"))?;
+    component.send("<iq from='room@rooms.a.test/nick' to='alice@a.test/desk' type='get' id='request'><error xmlns='jabber:client'/></iq>")?;
+    component.expect_xml(&format!("<iq xmlns='jabber:component:accept' from='alice@a.test/desk' to='room@rooms.a.test/nick' type='error' id='request'>{BAD_REQUEST}</iq>"))?;
+    component.send("<iq from='room@rooms.a.test/nick' to='alice@a.test/desk' type='result' id='answer'><error xmlns='jabber:client'/></iq>")?;
+    component.send("<message from='room@rooms.a.test/nick' to='alice@a.test/desk' type='error' id='error'><error xmlns='jabber:client'/><error type='cancel'/></message>")?;
+
+    component.send("<message from='room@rooms.a.test/nick' to='alice@a.test/desk' type='chat' id='after'><body>later</body></message>")?;
+    alice.expect_xml("<message xmlns='jabber:client' from='room@rooms.a.test/nick' to='alice@a.test/desk' type='chat' id='after'><body>later</body></message>")?;
+    barrier(&mut alice)?;
+    peer.close()?;
+    component.close()?;
+    alice.close()?;
+    fixture.stop()
+}

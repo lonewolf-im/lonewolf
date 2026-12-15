@@ -2,7 +2,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use lonewolf_util::arena::{AllocationError, Chunk, ChunkAllocator, GlobalChunkAllocator};
 
@@ -73,6 +73,29 @@ unsafe impl ChunkAllocator for ReservedBytes {
 
     unsafe fn deallocate(&self, chunk: Chunk) {
         self.0.fetch_sub(chunk.capacity(), Ordering::SeqCst);
+        unsafe { GlobalChunkAllocator.deallocate(chunk) };
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct FailingOnce(AtomicBool);
+
+impl FailingOnce {
+    pub(crate) fn fail_next(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+// Each block keeps the global allocator's layout and ownership contract.
+unsafe impl ChunkAllocator for FailingOnce {
+    fn allocate(&self, layout: std::alloc::Layout) -> Result<Chunk, AllocationError> {
+        if self.0.swap(false, Ordering::SeqCst) {
+            return Err(AllocationError::Exhausted);
+        }
+        GlobalChunkAllocator.allocate(layout)
+    }
+
+    unsafe fn deallocate(&self, chunk: Chunk) {
         unsafe { GlobalChunkAllocator.deallocate(chunk) };
     }
 }

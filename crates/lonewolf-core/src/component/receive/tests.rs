@@ -1,11 +1,131 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::{Arena, GlobalChunkAllocator};
+use std::io::Cursor;
+use std::sync::Arc;
+
+use compio::runtime::Runtime;
+use lonewolf_storage::RedbStorage;
+use lonewolf_util::arena::GlobalChunkAllocator;
 use lonewolf_xmpp::jid::Jid;
+use prometheus_client::registry::Registry;
 
 use super::*;
+use crate::component::credentials;
+use crate::component::registry::{ComponentLink, ComponentRegistry};
+use crate::component::stream::ComponentReader;
+use crate::config::{ComponentLimits, Config};
+use crate::delivery::WorkGroup;
+use crate::hosts::Hosts;
+use crate::router::{Router, local::LocalRouter};
+use crate::test_allocator::FailingOnce;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const DOMAIN: &str = "muc.localhost";
+const HEADER: &str = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:component:accept'>";
+
+struct Fixture<A: ChunkAllocator = GlobalChunkAllocator> {
+    context: Context<A>,
+    link: ComponentLink<A>,
+    metrics: Arc<ComponentMetrics>,
+    limits: ComponentLimits,
+    _directory: tempfile::TempDir,
+}
+
+impl<A: ChunkAllocator + Clone + 'static> Fixture<A> {
+    fn new(allocator: A) -> TestResult<Self> {
+        let config = Config::default();
+        let components =
+            toml::from_str("[domains.'muc.localhost']\nsecret='component-test-secret-0001'")?;
+        let metrics = ComponentMetrics::new(1, 1);
+        let registry = ComponentRegistry::new(
+            &components,
+            credentials::load(&components)?,
+            &config.limits.components,
+            Arc::clone(&metrics),
+        );
+        let link = registry.attach(DOMAIN).map_err(|_| "attachment")?;
+        let router = Router::new(
+            Hosts::new(&config.hosts, None)?,
+            LocalRouter::new(allocator.clone()),
+        );
+        let directory = tempfile::tempdir()?;
+        Ok(Self {
+            context: Context {
+                router: router.handle(),
+                storage: RedbStorage::open(directory.path().join("state.redb"))?,
+                allocator,
+                work: WorkGroup::new().handle(),
+                connection_id: link.id(),
+                registry,
+            },
+            link,
+            metrics,
+            limits: config.limits.components,
+            _directory: directory,
+        })
+    }
+
+    async fn event(&self, xml: &str) -> TestResult<StreamEvent<A>> {
+        let mut reader = ComponentReader::new(
+            Cursor::new(format!("{HEADER}{xml}").into_bytes()),
+            &self.limits,
+            self.context.allocator.clone(),
+            Arc::clone(&self.metrics),
+        );
+        assert!(matches!(
+            reader
+                .next_event()
+                .await
+                .map_err(|error| format!("{error:?}"))?,
+            Some(StreamEvent::StreamStart { .. })
+        ));
+        reader
+            .next_event()
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or_else(|| "missing component event".into())
+    }
+
+    /// Returns the result and whether the stanza reached delivery.
+    async fn process(&self, event: StreamEvent<A>) -> (Result<(), StreamErrorCondition>, bool) {
+        let mut delivered = false;
+        let result = process(event, DOMAIN, &self.metrics, &self.context, async |_| {
+            delivered = true;
+            Ok(())
+        })
+        .await;
+        (result, delivered)
+    }
+
+    async fn refused(&mut self, xml: &str) -> TestResult<Option<String>> {
+        let event = self.event(xml).await?;
+        assert_eq!(self.process(event).await, (Ok(()), false), "{xml:.120}");
+        self.link
+            .try_next()
+            .map(|reply| {
+                let mut xml = String::new();
+                reply.resolve()?.write_xml(&mut xml)?;
+                Ok(xml)
+            })
+            .transpose()
+    }
+
+    fn render(&self) -> Result<String, std::fmt::Error> {
+        let mut registry = Registry::default();
+        self.metrics
+            .register(registry.sub_registry_with_prefix("lonewolf"));
+        let mut output = String::new();
+        prometheus_client::encoding::text::encode(&mut output, &registry)?;
+        Ok(output)
+    }
+}
+
+fn bad_request(kind: &str) -> String {
+    format!(
+        "<{kind} xmlns=\"jabber:client\" from=\"alice@localhost/desk\" to=\"room@muc.localhost/a\" id=\"refused\" type=\"error\" xml:lang=\"es\"><error type=\"modify\"><bad-request xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The request has an invalid structure or value. Check the request format.</text></error></{kind}>"
+    )
+}
 
 #[test]
 fn validation_checks_namespace_then_required_addresses_then_sender_domain() -> TestResult {
@@ -94,4 +214,95 @@ fn violation_outcomes_preserve_parser_conditions_as_protocol_errors() {
     ] {
         assert_eq!(violation_close(condition).as_str(), expected.as_str());
     }
+}
+
+#[test]
+fn stanzas_with_unconvertible_content_are_counted_and_refused_without_delivery() -> TestResult {
+    Runtime::new()?.block_on(async {
+        for (kind, stanza_type, replies) in [
+            ("message", "", true),
+            ("message", "type='chat'", true),
+            ("message", "type='groupchat'", true),
+            ("presence", "", true),
+            ("presence", "type='subscribe'", true),
+            ("iq", "type='get'", true),
+            ("iq", "type='set'", true),
+            ("iq", "type='result'", false),
+        ] {
+            let mut fixture = Fixture::new(GlobalChunkAllocator)?;
+            let reply = fixture
+                .refused(&format!(
+                    "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' xml:lang='es' {stanza_type}><error xmlns='jabber:client'/></{kind}>"
+                ))
+                .await?;
+            assert_eq!(
+                reply,
+                replies.then(|| bad_request(kind)),
+                "{kind} {stanza_type}"
+            );
+            let sample =
+                format!("lonewolf_component_stanzas_received_total{{kind=\"{kind}\"}} 1");
+            assert!(fixture.render()?.lines().any(|line| line == sample));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn error_stanzas_with_a_second_error_after_conversion_are_dropped_without_a_reply() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let mut fixture = Fixture::new(GlobalChunkAllocator)?;
+        for kind in ["message", "presence", "iq"] {
+            let reply = fixture
+                .refused(&format!(
+                    "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' type='error'><error xmlns='jabber:client'/><error type='cancel'/></{kind}>"
+                ))
+                .await?;
+            assert_eq!(reply, None, "{kind}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn address_violations_end_the_stream_before_content_is_refused() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let mut fixture = Fixture::new(GlobalChunkAllocator)?;
+        let event = fixture
+            .event(
+                "<message from='room@other.localhost/a' to='alice@localhost/desk'><error xmlns='jabber:client'/></message>",
+            )
+            .await?;
+        assert_eq!(
+            fixture.process(event).await,
+            (Err(StreamErrorCondition::InvalidFrom), false)
+        );
+        assert!(fixture.link.try_next().is_none());
+        assert!(!fixture.render()?.contains("component_stanzas_received_total"));
+        Ok(())
+    })
+}
+
+#[test]
+fn an_allocator_failure_in_conversion_or_refusal_ends_the_stream() -> TestResult {
+    Runtime::new()?.block_on(async {
+        for content in [
+            format!("<body>{}</body>", "<a/>".repeat(100)),
+            "<error xmlns='jabber:client'/>".to_owned(),
+        ] {
+            let allocator = Arc::new(FailingOnce::default());
+            let fixture = Fixture::new(allocator.clone())?;
+            let event = fixture
+                .event(&format!(
+                    "<message from='room@muc.localhost/a' to='alice@localhost/desk'>{content}</message>"
+                ))
+                .await?;
+            allocator.fail_next();
+            assert_eq!(
+                fixture.process(event).await,
+                (Err(StreamErrorCondition::InternalServerError), false)
+            );
+        }
+        Ok(())
+    })
 }

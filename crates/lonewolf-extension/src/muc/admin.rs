@@ -224,8 +224,7 @@ fn role_item<R: ArenaRead>(
 }
 
 /// Reads an item that gives its `jid` an affiliation, reduced to the bare JID. Only a ban, or its removal, may name a
-/// bare domain. Such an item ends every reservation, so its `nick` is ignored. The caller decides whether the address
-/// is local.
+/// bare domain. The caller decides whether the address is local.
 fn affiliation_item<A: ChunkAllocator, R: ArenaRead>(
     item: &ElementRef<'_, R>,
     affiliation: &str,

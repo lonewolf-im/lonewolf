@@ -260,7 +260,7 @@ impl<A: ChunkAllocator> Registry<A> {
     /// room's first remaining owner without a quota check, without waiting. Holds one shard lock at a time. Changes a
     /// dormant room at once, without starting its actor. Marks a running room so that its actor acts before its next
     /// command, and queues a command unless the mailbox is full, because a full mailbox already holds a next command.
-    /// Also forgets the account's invitation budget.
+    /// Also forgets the account's invitation budget, which a command that the account left queued can start again.
     pub(in crate::muc) fn forget(&self, account: &str) {
         for shard in &self.shared.shards {
             shard.lock().retain(|room, entry| match entry {
@@ -672,7 +672,7 @@ impl<A: ChunkAllocator> Registry<A> {
         self.shared.visitors.held(account, domain)
     }
 
-    /// The local accounts and the remote domains whose invitation budget is not full, sorted.
+    /// The local accounts and the remote domains that have an invitation budget here, sorted.
     #[cfg(test)]
     pub(in crate::muc) fn invitation_senders(&self) -> (Vec<Box<str>>, Vec<Box<str>>) {
         self.shared.invitation_senders.held()

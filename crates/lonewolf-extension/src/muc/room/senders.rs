@@ -54,14 +54,14 @@ impl InvitationSenders {
         self.accounts.lock().forget(account);
     }
 
-    /// The local accounts and the remote domains in the table, sorted.
+    /// The local accounts and the remote domains that have a budget here, sorted.
     #[cfg(test)]
     pub(super) fn held(&self) -> (Vec<Box<str>>, Vec<Box<str>>) {
         (self.accounts.lock().held(), self.domains.lock().held())
     }
 }
 
-/// The senders of one kind whose budget is not full.
+/// The budgets of the senders of one kind. A budget that is full again stays until a new sender arrives.
 #[derive(Debug, Default)]
 struct Senders {
     budgets: HashMap<Box<str>, InvitationBudget>,

@@ -7,6 +7,7 @@ use lonewolf_xmpp::stanza::{IqType, MessageType, RoutedStanza, StanzaErrorCondit
 
 use super::affiliations::{because, item, query};
 use super::config::{configure, field};
+use super::register::decision;
 use super::rooms::{
     ALICE, BOB, CLIENT, ROOM, SMALL_LIMIT, assert_policy_violation, assert_refused, iq, join,
     open_room, room_with_bob,
@@ -410,6 +411,41 @@ fn a_user_outside_the_room_cannot_invite_but_may_decline() {
     );
     let result = h.send(again);
     assert_refused(&h, result, BOB, ("cancel", "item-not-found"));
+}
+
+#[test]
+fn each_way_to_invite_takes_from_the_budget_of_the_remote_domain_or_the_local_account() {
+    type Request = fn(&str) -> RoutedStanza<G>;
+    const REMOTE: &str = "crone1@shakespeare.lit/desktop";
+    let ways: [(&str, Request); 3] = [
+        ("a request", |real| invitation(real, "inv1", &[HECATE])),
+        ("a member-list change", |real| {
+            iq(IqType::Set, real, ROOM, query(vec![item("member", HECATE)]))
+        }),
+        ("an approval", |real| {
+            message(real, "dec1", &[decision(HECATE, "hecate", "1")])
+        }),
+    ];
+    for (way, request) in ways {
+        for (real, accounts, domains) in [
+            (REMOTE, vec![], vec!["shakespeare.lit".into()]),
+            (ALICE, vec!["alice@localhost".into()], vec![]),
+        ] {
+            let h = Harness::new(None);
+            h.send(join(real, "room@conference.localhost/firstwitch"))
+                .unwrap();
+            let members_only = field("muc#roomconfig_membersonly", &["1"]);
+            configure(&h, real, vec![members_only]).unwrap();
+            h.delivered();
+            h.send(request(real)).unwrap();
+            h.delivered();
+            assert_eq!(
+                h.registry().invitation_senders(),
+                (accounts, domains),
+                "{way} from {real}"
+            );
+        }
+    }
 }
 
 #[test]

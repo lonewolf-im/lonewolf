@@ -44,7 +44,7 @@ fn releasing() -> El {
     registering(vec![el("remove", REGISTER)])
 }
 
-fn decision(jid: &str, nick: &str, allow: &str) -> El {
+pub(super) fn decision(jid: &str, nick: &str, allow: &str) -> El {
     submitted(vec![
         form_type(),
         field(ROOMNICK, &[nick]),

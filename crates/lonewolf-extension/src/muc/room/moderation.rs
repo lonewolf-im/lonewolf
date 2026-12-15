@@ -408,11 +408,8 @@ impl Room {
             .filter(|item| self.affiliations.own(&item.jid) != item.affiliation)
             .map(|item| &*item.jid)
             .collect();
-        let new_members = deciding_items(&items)
-            .filter(|item| {
-                item.affiliation == Some(Affiliation::Member)
-                    && self.affiliations.own(&item.jid).is_none()
-            })
+        let new_members = self
+            .new_members(&items)
             .map(|item| Invitation {
                 to: Arc::clone(&item.jid),
                 local: item.local,
@@ -439,7 +436,7 @@ impl Room {
         });
         let actor = self.visits.get(real).map(|visit| Arc::clone(&visit.nick));
         let regraded = self.regrade_affiliated(&items, actor);
-        let invited = self.invite_members(real, new_members, ctx.now);
+        let invited = self.invite_members(real, new_members, ctx.granted, ctx.now);
         match regraded {
             Some((event, lapsed)) => ctx
                 .changed(Change::Moderated, event, Reply::Done)
@@ -447,6 +444,17 @@ impl Room {
             None => ctx.answer(Reply::Done),
         }
         .inviting(invited)
+    }
+
+    /// The items of `items` that make a user without an entry of their own a member.
+    pub(super) fn new_members<'a>(
+        &self,
+        items: &'a [AffiliationItem],
+    ) -> impl Iterator<Item = &'a AffiliationItem> {
+        deciding_items(items).filter(|item| {
+            item.affiliation == Some(Affiliation::Member)
+                && self.affiliations.own(&item.jid).is_none()
+        })
     }
 
     /// The refusal of the affiliation set `items` from `real`, with the index of the item that the refusal names, or None

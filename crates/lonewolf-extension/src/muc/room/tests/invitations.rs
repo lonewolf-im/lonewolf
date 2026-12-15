@@ -7,8 +7,8 @@ use std::time::Duration;
 use super::affiliations::{affiliate, ban, forgotten, grant, set};
 use super::members_only::{members_only, moderated};
 use super::{
-    A, ALICE, BOB, CAROL, Rig, Stored, World, assert_invariants, join, leave, limits, persistence,
-    protect, submit, unlock,
+    A, ALICE, BOB, CAROL, Rig, Stored, World, assert_invariants, is_remote, join, leave, limits,
+    persistence, protect, submit, unlock,
 };
 use crate::muc::invite::Invitation;
 use crate::muc::metrics::InvitationOutcome;
@@ -23,7 +23,7 @@ use crate::muc::room::{
     Reply, StoredAffiliation, Submission,
 };
 
-const DAVE: &str = "dave@localhost";
+pub(super) const DAVE: &str = "dave@localhost";
 const ERIN: &str = "erin@localhost";
 const HECATE: &str = "hecate@shakespeare.lit";
 const TREASON: &str = "Treason";
@@ -37,9 +37,10 @@ fn invitee(to: &str) -> Invitation {
     }
 }
 
-fn invite(real: &str, to: &[&str]) -> CommandKind<A> {
+pub(super) fn invite(real: &str, to: &[&str]) -> CommandKind<A> {
     CommandKind::Invite {
         real: real.into(),
+        remote: is_remote(real),
         invites: to.iter().map(|to| invitee(to)).collect(),
     }
 }
@@ -52,7 +53,7 @@ fn decline(real: &str, to: &str) -> CommandKind<A> {
     }
 }
 
-fn invites_allowed(allowinvites: bool) -> Submission {
+pub(super) fn invites_allowed(allowinvites: bool) -> Submission {
     Submission {
         allowinvites: Some(allowinvites),
         ..Submission::default()
@@ -60,7 +61,7 @@ fn invites_allowed(allowinvites: bool) -> Submission {
 }
 
 /// The inviter, the invitees and the password of the invitations an outcome sends.
-fn invited(outcome: &Outcome<A>) -> Option<(&str, Vec<&str>, Option<&str>)> {
+pub(super) fn invited(outcome: &Outcome<A>) -> Option<(&str, Vec<&str>, Option<&str>)> {
     let Invited {
         inviter,
         invites,
@@ -359,18 +360,20 @@ fn a_banned_invitee_takes_from_the_budget_like_any_other() {
     let banned = rig.apply(invite(BOB, &[DAVE]));
     assert_eq!(banned.output.reply, None);
     assert_eq!(invited(&banned), None);
-    for invitee in [DAVE, ERIN] {
-        assert_eq!(
-            rig.reply(invite(BOB, &[invitee])),
-            Some(Reply::ResourceConstraint),
-            "{invitee}"
-        );
+    for inviter in [BOB, ALICE] {
+        for invitee in [DAVE, ERIN] {
+            assert_eq!(
+                rig.reply(invite(inviter, &[invitee])),
+                Some(Reply::ResourceConstraint),
+                "{inviter} {invitee}"
+            );
+        }
     }
     assert_eq!(
         rig.metrics.invited(InvitationOutcome::Sent),
         u64::from(INVITATION_BUDGET - 1)
     );
-    assert_eq!(rig.metrics.invited(InvitationOutcome::RateLimited), 2);
+    assert_eq!(rig.metrics.invited(InvitationOutcome::RateLimited), 4);
 }
 
 #[test]
@@ -528,7 +531,7 @@ fn a_deleted_account_takes_the_invitations_to_and_from_it_away() {
 }
 
 #[test]
-fn invitations_and_their_budget_end_with_the_room() {
+fn invitations_and_the_budget_of_the_room_end_with_it_but_not_the_budget_of_the_sender() {
     let mut rig = room_with_bob();
     let invitees: Vec<String> = (0..INVITATION_BUDGET)
         .map(|index| format!("guest{index}@localhost"))
@@ -540,15 +543,20 @@ fn invitations_and_their_budget_end_with_the_room() {
     rig.apply(leave(BOB));
     rig.apply(leave(ALICE));
     rig.open_room();
+    rig.apply(submit(ALICE, invites_allowed(true)));
+    rig.apply(join(BOB, "bob"));
     assert!(rig.room.invitations.remembered().is_empty());
-    assert!(invited(&rig.apply(invite(ALICE, &[DAVE]))).is_some());
+    let refused = rig.apply(invite(ALICE, &[DAVE]));
+    assert_eq!(refused.output.reply, Some(Reply::ResourceConstraint));
+    assert_eq!(invited(&refused), None);
+    assert!(invited(&rig.apply(invite(BOB, &[DAVE]))).is_some());
     assert_eq!(
         rig.reply(decline("guest0@localhost/desk", "alice@localhost")),
         Some(Reply::ItemNotFound)
     );
 }
 
-fn member(jid: &str, reason: Option<&str>) -> AffiliationItem {
+pub(super) fn member(jid: &str, reason: Option<&str>) -> AffiliationItem {
     AffiliationItem {
         reason: reason.map(Arc::from),
         ..grant(jid, Some(Affiliation::Member))
@@ -573,6 +581,11 @@ fn empty_members_only_room() -> Rig {
 #[test]
 fn a_dormant_room_keeps_its_invitations_and_their_budget() {
     let mut rig = empty_members_only_room();
+    rig.apply(affiliate(
+        ALICE,
+        "carol@localhost",
+        Some(Affiliation::Admin),
+    ));
     let invitees: Vec<String> = (1..INVITATION_BUDGET)
         .map(|index| format!("guest{index}@localhost"))
         .collect();
@@ -580,16 +593,16 @@ fn a_dormant_room_keeps_its_invitations_and_their_budget() {
     assert!(invited(&rig.apply(set(ALICE, items))).is_some());
     assert!(rig.sleep_and_wake());
 
-    let outcome = rig.apply(set(ALICE, vec![member(DAVE, None), member(ERIN, None)]));
+    let outcome = rig.apply(set(CAROL, vec![member(DAVE, None), member(ERIN, None)]));
     assert_eq!(
         invited(&outcome),
-        Some(("alice@localhost", vec![DAVE], None)),
+        Some(("carol@localhost", vec![DAVE], None)),
         "one invitation was left"
     );
     assert!(rig.sleep_and_wake());
     assert_eq!(
-        declined(&rig.apply(decline("dave@localhost/desk", "alice@localhost"))),
-        Some((DAVE, "alice@localhost"))
+        declined(&rig.apply(decline("dave@localhost/desk", "carol@localhost"))),
+        Some((DAVE, "carol@localhost"))
     );
 }
 
@@ -850,6 +863,7 @@ fn the_queued_bytes_of_an_invitation_and_a_decline_include_their_strings() {
     assert_eq!(
         command(CommandKind::Invite {
             real: ALICE.into(),
+            remote: false,
             invites,
         })
         .queued_bytes(),

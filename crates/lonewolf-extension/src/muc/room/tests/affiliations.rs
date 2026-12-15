@@ -7,8 +7,8 @@ use std::task::{Context, Waker};
 
 use super::{
     A, ALICE, BOB, CAROL, RELIABLE_HEADROOM, ROOM, ROOM_MAILBOX, Rig, Stored, World,
-    assert_invariants, decide_voice, join, join_giving, leave, moderated, moderated_room_with_bob,
-    persistence, role_item, role_of, roles, submit, unlock, whois,
+    assert_invariants, decide_voice, is_remote, join, join_giving, leave, moderated,
+    moderated_room_with_bob, persistence, role_item, role_of, roles, submit, unlock, whois,
 };
 use crate::muc::room::budget::COMMAND_BYTES;
 use crate::muc::room::rows::Listed;
@@ -45,6 +45,7 @@ pub(super) fn ban(jid: &str, reason: &str) -> AffiliationItem {
 pub(super) fn set(real: &str, items: Vec<AffiliationItem>) -> CommandKind<A> {
     CommandKind::Affiliations {
         real: real.into(),
+        remote: is_remote(real),
         items,
     }
 }

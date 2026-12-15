@@ -17,7 +17,7 @@ use super::config::{
     Settings, WHOIS, field, form, join_with_password, notice_from, request_form_of, result_from,
     status_notice_from, submit_to,
 };
-use super::invitations::{decline_in, direct_invitation, from_room, invite_in};
+use super::invitations::{budget_refusal, decline_in, direct_invitation, from_room, invite_in};
 use super::moderation::{
     ADMIN, REASON, approval_form, ask_for_voice, changed, decide_voice, listed,
 };
@@ -2884,6 +2884,52 @@ fn remote_owner_invites_local_users_who_enter_or_decline() -> TestResult {
     depart(&mut carol, secondwitch, &mut [&mut bob])?;
     depart(&mut bob, remote_owner, &mut [])?;
     alice.close()?;
+    bob.close()?;
+    carol.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_user_who_spends_the_invitation_budget_in_two_rooms_is_refused_in_both() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    available(&mut carol, "carol@a.test", "tablet")?;
+    let rooms = ["room@conference.a.test", "cauldron@conference.a.test"];
+    for room in rooms {
+        let occupant = format!("{room}/thirdwitch");
+        bob.send(&format!(
+            "<presence to='{occupant}'><x xmlns='{MUC}'/></presence>"
+        ))?;
+        bob.expect_xml(&remote(presence(
+            &occupant,
+            BOB,
+            &item("owner", "moderator", Some(BOB)),
+            &[110, 201],
+        )))?;
+        bob.expect_xml(&remote(subject(room, BOB)))?;
+        submit_to(&mut bob, room, "create1", &[])?;
+        bob.expect_xml(&remote(result_from(room, BOB, "create1")))?;
+    }
+
+    let sixteen = "<invite to='carol@a.test'/>".repeat(16);
+    for room in rooms {
+        invite_in(&mut bob, room, "inv1", &sixteen)?;
+        for _ in 0..16 {
+            carol.expect_xml(&from_room(
+                room,
+                "carol@a.test",
+                "inv1",
+                "<invite from='bob@b.test'/>",
+            ))?;
+        }
+    }
+    for room in rooms {
+        invite_in(&mut bob, room, "inv2", &sixteen)?;
+        assert_refusal(bob.receive()?, &remote(budget_refusal(room, BOB, "inv2")))?;
+    }
+
     bob.close()?;
     carol.close()?;
     pair.stop()?;

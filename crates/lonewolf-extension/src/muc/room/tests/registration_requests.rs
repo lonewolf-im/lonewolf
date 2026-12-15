@@ -8,8 +8,8 @@ use super::affiliations::{affiliate, ban, forgotten, grant, set};
 use super::members_only::{members_only, moderated};
 use super::nicknames::{done, named, nick_of, open, persistent_world, row};
 use super::{
-    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, join, leave,
-    persistence, protect, reals, role_of, submit,
+    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, is_remote,
+    join, leave, persistence, protect, reals, role_of, submit,
 };
 use crate::muc::metrics::RegistrationOutcome;
 use crate::muc::register::{Decision, RegisterRequest};
@@ -39,6 +39,7 @@ fn request(real: &str, nick: &str) -> CommandKind<A> {
 fn decide(real: &str, jid: &str, nick: &str, allow: bool) -> CommandKind<A> {
     CommandKind::RegisterDecision {
         real: real.into(),
+        remote: is_remote(real),
         decision: Decision {
             jid: jid.into(),
             nick: nick.into(),
@@ -48,7 +49,7 @@ fn decide(real: &str, jid: &str, nick: &str, allow: bool) -> CommandKind<A> {
     }
 }
 
-fn approve(real: &str, jid: &str, nick: &str) -> CommandKind<A> {
+pub(super) fn approve(real: &str, jid: &str, nick: &str) -> CommandKind<A> {
     decide(real, jid, nick, true)
 }
 

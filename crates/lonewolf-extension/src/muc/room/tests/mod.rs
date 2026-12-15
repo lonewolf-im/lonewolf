@@ -10,7 +10,7 @@ use std::sync::{Arc, Barrier};
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use async_channel::TryRecvError;
+use async_channel::{Receiver, TryRecvError};
 use futures_executor::block_on;
 use lonewolf_storage::muc::MucRoomError;
 use lonewolf_storage::{StorageError, StorageErrorKind};
@@ -31,6 +31,7 @@ use super::history::MAX_HISTORY_BYTES;
 use super::operator;
 use super::registry::{Ended, Entry, Refusal, Refused, Registry};
 use super::remembered::RememberedRoles;
+use super::senders::InvitationSenders;
 use super::store::StoreError;
 use super::visitors::Visitors;
 use super::{
@@ -402,12 +403,14 @@ enum Stored {
     Delete(Box<str>),
 }
 
-/// Keeps every write in order and fails each one while `failing` is set. `observe` runs on every write.
+/// Keeps every write in order and fails each one while `failing` is set. `observe` runs on every write. A write of list
+/// entries waits until the sender of `gate` is dropped.
 #[derive(Default)]
 struct FakeStore {
     writes: PlMutex<Vec<Stored>>,
     failing: AtomicBool,
     observe: PlMutex<Option<Box<dyn Fn() + Send>>>,
+    gate: PlMutex<Option<Receiver<()>>>,
 }
 
 impl FakeStore {
@@ -448,7 +451,13 @@ impl RoomStore for FakeStore {
         delete: &'a [Arc<str>],
     ) -> ExtensionFuture<'a, Result<(), StoreError>> {
         let write = Stored::Affiliations(room.into(), put.to_vec(), delete.to_vec());
-        Box::pin(async move { Ok(self.record(write)?) })
+        let gate = self.gate.lock().clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.recv().await.ok();
+            }
+            Ok(self.record(write)?)
+        })
     }
 
     fn delete_affiliation<'a>(
@@ -540,6 +549,7 @@ struct Rig {
     now: Instant,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
+    senders: InvitationSenders,
     pending: Arc<PlMutex<PendingIqs>>,
     listing: Arc<Listing>,
     metrics: Arc<MucMetrics>,
@@ -574,6 +584,7 @@ impl Rig {
             now: Instant::now(),
             numbers,
             visitors,
+            senders: InvitationSenders::default(),
             pending,
             listing,
             metrics,
@@ -586,7 +597,11 @@ impl Rig {
             kind,
             charge: None,
         };
-        self.room.apply(command, &self.limits, self.wall, self.now)
+        let granted = self
+            .room
+            .take_invitations(&command, &self.limits, &self.senders, self.now);
+        self.room
+            .apply(command, &self.limits, granted, self.wall, self.now)
     }
 
     /// Does what the actor and the registry do to a persistent room without visits: moves its state out, then starts
@@ -4700,6 +4715,7 @@ mod owners;
 mod persistence;
 mod registration;
 mod registration_requests;
+mod senders;
 
 type Rows<'a> = Vec<(&'a str, Role)>;
 

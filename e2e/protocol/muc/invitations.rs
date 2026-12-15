@@ -55,6 +55,14 @@ pub(super) fn from_room(room: &str, to: &str, id: &str, content: &str) -> String
     )
 }
 
+/// The answer to an invitation request that the budget of the room or of the sender does not cover.
+pub(super) fn budget_refusal(room: &str, to: &str, id: &str) -> String {
+    format!(
+        "<message xmlns='{CLIENT}' type='error' id='{id}' from='{room}' to='{to}'>{}</message>",
+        stanza_error("wait", "resource-constraint")
+    )
+}
+
 #[test]
 fn an_invitee_enters_a_protected_members_only_room_that_refuses_others() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
@@ -159,6 +167,56 @@ fn a_participant_invites_only_once_the_owner_allows_it() -> TestResult {
 
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
+    dave.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_user_who_spends_the_invitation_budget_in_two_rooms_is_refused_in_both() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let cauldron = "cauldron@conference.localhost";
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    available(&mut dave, "dave@localhost", "cave")?;
+    submit_to(
+        &mut alice,
+        ROOM,
+        "allow1",
+        &[field("muc#roomconfig_allowinvites", &["1"])],
+    )?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "allow1"))?;
+    alice.expect_xml(&notice_from(ROOM, ALICE))?;
+    bob.expect_xml(&notice_from(ROOM, BOB))?;
+    create(&mut alice, ALICE, &format!("{cauldron}/firstwitch"))?;
+    submit_to(&mut alice, cauldron, "create2", &[])?;
+    alice.expect_xml(&result_from(cauldron, ALICE, "create2"))?;
+
+    let sixteen = "<invite to='dave@localhost'/>".repeat(16);
+    for (room, id) in [(ROOM, "inv1"), (cauldron, "inv2")] {
+        invite_in(&mut alice, room, id, &sixteen)?;
+        for _ in 0..16 {
+            dave.expect_xml(&from_room(
+                room,
+                "dave@localhost",
+                id,
+                "<invite from='alice@localhost'/>",
+            ))?;
+        }
+    }
+    for (room, id) in [(ROOM, "inv3"), (cauldron, "inv4")] {
+        invite_in(&mut alice, room, id, &sixteen)?;
+        assert_refusal(alice.receive()?, &budget_refusal(room, ALICE, id))?;
+    }
+    invite_in(&mut bob, ROOM, "inv5", "<invite to='dave@localhost'/>")?;
+    dave.expect_xml(&from_room(
+        ROOM,
+        "dave@localhost",
+        "inv5",
+        "<invite from='bob@localhost'/>",
+    ))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     dave.close()?;
     bob.close()?;
     alice.close()

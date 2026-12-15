@@ -16,8 +16,8 @@ use crate::muc::message::history_copy;
 use crate::muc::register::{Decision, RegisterRequest};
 use crate::muc::room::{
     AffiliationItem, AllowPm, Command, CommandKind, Forward, HistoryCopy, HistoryRequest,
-    InfoTarget, MaxUsers, OwnerRequest, PagePosition, PageRequest, RoleItem, Room, RoomConfig,
-    RoomSecret, Submission, VisitNumbers, Visitors, VoiceRequest,
+    InfoTarget, InvitationSenders, MaxUsers, OwnerRequest, PagePosition, PageRequest, RoleItem,
+    Room, RoomConfig, RoomSecret, Submission, VisitNumbers, Visitors, VoiceRequest,
 };
 use crate::muc::tests::support::{
     El, RecordingSender, crowded, describe, el, stanza, stanza_scoped,
@@ -78,6 +78,7 @@ struct Rig {
     clock: Arc<RecordingSender>,
     sender: Arc<dyn ServiceSender<G>>,
     limits: Limits,
+    senders: InvitationSenders,
     jid: Arc<str>,
 }
 
@@ -102,6 +103,7 @@ impl Rig {
                 max_message_bytes: 8_192.try_into().unwrap(),
                 max_affiliations_per_room: 1_024.try_into().unwrap(),
             },
+            senders: InvitationSenders::default(),
             jid: ROOM.into(),
         }
     }
@@ -117,7 +119,10 @@ impl Rig {
             charge: None,
         };
         let (wall, now) = (self.sender.wall_now(), self.sender.now());
-        let outcome = self.room.apply(command, &self.limits, wall, now);
+        let granted = self
+            .room
+            .take_invitations(&command, &self.limits, &self.senders, now);
+        let outcome = self.room.apply(command, &self.limits, granted, wall, now);
         let mut sources = Vec::new();
         Renderer.sources(&self.jid, &self.sender, outcome.output, &mut sources);
         sources
@@ -2969,6 +2974,7 @@ fn the_invitation_of_an_approved_user_names_the_approver_without_the_id_of_the_a
         Some(request(ALICE, None, RequestKind::Message)),
         CommandKind::RegisterDecision {
             real: ALICE.into(),
+            remote: false,
             decision: Decision {
                 jid: "carol@localhost".into(),
                 nick: "thirdwitch".into(),
@@ -3035,6 +3041,7 @@ fn approved_voice_request_reaches_every_occupant_with_the_moderator_as_actor() {
 fn affiliations(real: &str, items: &[(&str, Option<Affiliation>, Option<&str>)]) -> CommandKind<G> {
     CommandKind::Affiliations {
         real: real.into(),
+        remote: false,
         items: items
             .iter()
             .map(|(jid, affiliation, reason)| AffiliationItem {
@@ -3397,6 +3404,7 @@ fn invite(rig: &mut Rig, real: &str, invites: Vec<Invitation>) -> Vec<Out> {
         Some(request(real, None, RequestKind::Message)),
         CommandKind::Invite {
             real: real.into(),
+            remote: false,
             invites,
         },
     )

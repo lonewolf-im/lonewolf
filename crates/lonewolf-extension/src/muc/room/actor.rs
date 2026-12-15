@@ -15,6 +15,7 @@ use lonewolf_util::race::race;
 use super::facts::Facts;
 use super::forgotten::{Condemnations, Condemned};
 use super::registry::{Retirement, creator_key_of, creator_quota};
+use super::senders::InvitationSenders;
 use super::store::StoreError;
 use super::{
     Command, CommandKind, NO_VISIT, Outcome, Output, Render, Reply, Room, RoomStore, RoomWrite,
@@ -35,6 +36,7 @@ pub(super) struct Actor<A: ChunkAllocator> {
     pub(super) sender: Arc<dyn ServiceSender<A>>,
     pub(super) store: Arc<dyn RoomStore>,
     pub(super) limits: Limits,
+    pub(super) invitation_senders: Arc<InvitationSenders>,
     pub(super) render: Arc<dyn Render<A>>,
     pub(super) metrics: Arc<MucMetrics>,
     pub(super) retirement: Retirement<A>,
@@ -120,7 +122,12 @@ impl<A: ChunkAllocator> Actor<A> {
     async fn step(&mut self, command: Command<A>) {
         self.end_if_condemned().await;
         let (wall, now) = (self.sender.wall_now(), self.sender.now());
-        if let Some(write) = self.room.pending_write(&command, &self.limits, wall, now)
+        let granted =
+            self.room
+                .take_invitations(&command, &self.limits, &self.invitation_senders, now);
+        if let Some(write) = self
+            .room
+            .pending_write(&command, &self.limits, granted, wall, now)
             && let Err(error) = self.write(write).await
         {
             tracing::error!(
@@ -132,7 +139,7 @@ impl<A: ChunkAllocator> Actor<A> {
             let output = self.room.refuse(command, Reply::StorageFailed);
             self.deliver(output).await;
         } else {
-            self.apply(command, wall, now).await;
+            self.apply(command, granted, wall, now).await;
         }
         self.settle().await;
     }
@@ -270,13 +277,13 @@ impl<A: ChunkAllocator> Actor<A> {
                 kind: CommandKind::Undeliverable { real, visit },
                 charge: None,
             };
-            self.apply(removal, self.sender.wall_now(), self.sender.now())
+            self.apply(removal, 0, self.sender.wall_now(), self.sender.now())
                 .await;
         }
         self.gone.clear();
     }
 
-    async fn apply(&mut self, command: Command<A>, wall: SystemTime, now: Instant) {
+    async fn apply(&mut self, command: Command<A>, granted: usize, wall: SystemTime, now: Instant) {
         // A join that recreates a room in a running actor takes the room's place from the previous creator, under its
         // own quota, as a creating join through the registry does. Otherwise the previous creator would pay for a room
         // it no longer owns.
@@ -301,7 +308,7 @@ impl<A: ChunkAllocator> Actor<A> {
             change,
             occupants,
             output,
-        } = self.room.apply(command, &self.limits, wall, now);
+        } = self.room.apply(command, &self.limits, granted, wall, now);
         self.facts.publish(&self.room);
         tracing::debug!(
             service_domain = &*self.domain,

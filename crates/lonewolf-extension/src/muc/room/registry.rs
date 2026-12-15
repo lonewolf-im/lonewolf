@@ -18,6 +18,7 @@ use super::actor::{self, Actor};
 use super::budget::{Charge, QueueBudgets, QueueBytes};
 use super::facts::Facts;
 use super::forgotten::Condemned;
+use super::senders::InvitationSenders;
 use super::visitors::{MAX_VISITS_PER_ACCOUNT, VISITS_PER_DOMAIN_DIVISOR, Visitors};
 use super::{
     Command, CommandKind, DormantRoom, Listing, PendingIq, PendingIqs, RELIABLE_HEADROOM,
@@ -98,6 +99,7 @@ struct Shared<A: ChunkAllocator> {
     rooms: Arc<Rooms>,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
+    invitation_senders: Arc<InvitationSenders>,
     budgets: QueueBudgets,
     service_bytes: Arc<QueueBytes>,
     render: Arc<dyn Render<A>>,
@@ -155,6 +157,7 @@ impl<A: ChunkAllocator> Registry<A> {
                     per_domain,
                     Arc::clone(&metrics),
                 )),
+                invitation_senders: Arc::default(),
                 budgets,
                 service_bytes: Arc::default(),
                 render,
@@ -257,6 +260,7 @@ impl<A: ChunkAllocator> Registry<A> {
     /// room's first remaining owner without a quota check, without waiting. Holds one shard lock at a time. Changes a
     /// dormant room at once, without starting its actor. Marks a running room so that its actor acts before its next
     /// command, and queues a command unless the mailbox is full, because a full mailbox already holds a next command.
+    /// Also forgets the account's invitation budget.
     pub(in crate::muc) fn forget(&self, account: &str) {
         for shard in &self.shared.shards {
             shard.lock().retain(|room, entry| match entry {
@@ -286,6 +290,7 @@ impl<A: ChunkAllocator> Registry<A> {
                 }
             });
         }
+        self.shared.invitation_senders.forget(account);
     }
 
     /// Ends `room` for the operator without waiting: removes a dormant room at once, and condemns a running room so that
@@ -551,6 +556,7 @@ impl<A: ChunkAllocator> Registry<A> {
             sender: outgoing,
             store,
             limits: self.shared.limits,
+            invitation_senders: Arc::clone(&self.shared.invitation_senders),
             render: Arc::clone(&self.shared.render),
             metrics: Arc::clone(&self.shared.metrics),
             retirement: Retirement {
@@ -664,6 +670,12 @@ impl<A: ChunkAllocator> Registry<A> {
     #[cfg(test)]
     pub(in crate::muc) fn visits_held(&self, account: &str, domain: &str) -> (usize, usize) {
         self.shared.visitors.held(account, domain)
+    }
+
+    /// The local accounts and the remote domains whose invitation budget is not full, sorted.
+    #[cfg(test)]
+    pub(in crate::muc) fn invitation_senders(&self) -> (Vec<Box<str>>, Vec<Box<str>>) {
+        self.shared.invitation_senders.held()
     }
 
     #[cfg(test)]

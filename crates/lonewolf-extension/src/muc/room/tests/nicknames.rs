@@ -465,6 +465,7 @@ fn a_queued_item_is_charged_its_nickname() {
             request: None,
             kind: CommandKind::Affiliations {
                 real: ALICE.into(),
+                remote: false,
                 items: vec![item],
             },
             charge: None,

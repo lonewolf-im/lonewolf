@@ -681,6 +681,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                     }
                     CommandKind::Affiliations {
                         real: Arc::clone(&real),
+                        remote: !outbound.is_local_host(domain_of(&real)),
                         items,
                     }
                 }
@@ -863,6 +864,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 }
                 CommandKind::Invite {
                     real: Arc::clone(&real),
+                    remote: !outbound.is_local_host(domain_of(&real)),
                     invites,
                 }
             }
@@ -897,6 +899,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             let decision = register::decision(&form, || outbound.arena())?;
             CommandKind::RegisterDecision {
                 real: Arc::clone(&real),
+                remote: !outbound.is_local_host(domain_of(&real)),
                 local: outbound.is_local_host(domain_of(&decision.jid)),
                 decision,
             }

@@ -724,7 +724,7 @@ fn record_never_contains_occupants_history_or_pending_iqs() {
         lists: None,
     }) = rig
         .room
-        .pending_write(&command, &rig.limits, rig.wall, rig.now)
+        .pending_write(&command, &rig.limits, 0, rig.wall, rig.now)
     else {
         panic!("a subject change in a persistent room is stored");
     };

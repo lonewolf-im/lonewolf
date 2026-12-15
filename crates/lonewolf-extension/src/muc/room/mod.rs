@@ -19,6 +19,7 @@ mod registry;
 mod remembered;
 mod requesters;
 mod rows;
+mod senders;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -47,6 +48,8 @@ pub(super) use registry::{Refusal, Refused, Registry};
 use remembered::RememberedRoles;
 use requesters::Requesters;
 pub(super) use rows::StoredAffiliation;
+#[cfg(test)]
+pub(super) use senders::InvitationSenders;
 pub(super) use store::{RoomStore, StoredLists, StoredRooms};
 use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
@@ -395,6 +398,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     /// A `muc#admin` set of affiliation items, at least one.
     Affiliations {
         real: Arc<str>,
+        /// The sender's domain is not a host this server serves.
+        remote: bool,
         items: Vec<AffiliationItem>,
     },
     /// A `muc#admin` request for the addresses that hold `affiliation`.
@@ -411,6 +416,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     /// A mediated invitation of at most 16 invitees.
     Invite {
         real: Arc<str>,
+        /// The sender's domain is not a host this server serves.
+        remote: bool,
         invites: Vec<Invitation>,
     },
     /// A decline of the invitation that the inviter `to`, a normalized bare JID, sent.
@@ -427,6 +434,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     /// The answer of an owner or admin to a request for membership.
     RegisterDecision {
         real: Arc<str>,
+        /// The sender's domain is not a host this server serves.
+        remote: bool,
         decision: Decision,
         /// The named user is an account of this server.
         local: bool,
@@ -619,7 +628,7 @@ impl<A: ChunkAllocator> Command<A> {
                         })
                         .sum::<usize>()
             }
-            CommandKind::Affiliations { real, items } => {
+            CommandKind::Affiliations { real, items, .. } => {
                 real.len()
                     + items
                         .iter()
@@ -642,7 +651,7 @@ impl<A: ChunkAllocator> Command<A> {
                 decision: Decision { nick, jid, .. },
                 ..
             } => real.len() + nick.len() + jid.len(),
-            CommandKind::Invite { real, invites } => {
+            CommandKind::Invite { real, invites, .. } => {
                 real.len()
                     + invites
                         .iter()
@@ -1028,6 +1037,9 @@ pub(super) trait Render<A: ChunkAllocator>: Send + Sync {
 
 struct Ctx<'a> {
     limits: &'a Limits,
+    /// The invitations that the budgets of the room and the sender both cover for this command, already taken from the
+    /// sender's.
+    granted: usize,
     wall: SystemTime,
     now: Instant,
 }
@@ -1247,12 +1259,14 @@ impl Room {
         }
     }
 
-    /// Applies one command at wall-clock time `wall` and monotonic time `now`.
+    /// Applies one command at wall-clock time `wall` and monotonic time `now`. `granted` is what
+    /// [`Self::take_invitations`] returned for it.
     /// A refused admission leaves the room and the visit numbers unchanged.
     pub(super) fn apply<A: ChunkAllocator>(
         &mut self,
         command: Command<A>,
         limits: &Limits,
+        granted: usize,
         wall: SystemTime,
         now: Instant,
     ) -> Outcome<A> {
@@ -1263,7 +1277,12 @@ impl Room {
         } = command;
         let visit = self.visits.get(kind.real()).map(|visit| visit.number);
         let id = request.as_ref().and_then(|request| request.id.as_deref());
-        let ctx = Ctx { limits, wall, now };
+        let ctx = Ctx {
+            limits,
+            granted,
+            wall,
+            now,
+        };
         let mut outcome = if self.phase == Phase::Absent
             && !matches!(kind, CommandKind::Join { .. })
         {
@@ -1322,7 +1341,7 @@ impl Room {
                 CommandKind::RoleList { real, role, page } => {
                     self.role_list(ctx, &real, role, &page)
                 }
-                CommandKind::Affiliations { real, items } => {
+                CommandKind::Affiliations { real, items, .. } => {
                     self.change_affiliations(ctx, &real, items)
                 }
                 CommandKind::AffiliationList {
@@ -1331,13 +1350,14 @@ impl Room {
                     page,
                 } => self.affiliation_list(ctx, &real, affiliation, &page),
                 CommandKind::Voice { real, request } => self.voice(ctx, &real, request),
-                CommandKind::Invite { real, invites } => self.invite(ctx, &real, invites),
+                CommandKind::Invite { real, invites, .. } => self.invite(ctx, &real, invites),
                 CommandKind::Decline { real, to, reason } => self.decline(ctx, &real, to, reason),
                 CommandKind::Register { real, request } => self.register(ctx, &real, &request),
                 CommandKind::RegisterDecision {
                     real,
                     decision,
                     local,
+                    ..
                 } => {
                     let outcome = self.decide_registration(ctx, &real, &decision, local);
                     if outcome.output.reply.is_none() {
@@ -1358,12 +1378,13 @@ impl Room {
     /// The stored change that `command` needs before it applies at wall-clock time `wall` and monotonic time `now`: a
     /// persistent room stores every accepted change of its settings, subject, owners, lists or reserved nicknames, stores
     /// its lists whole when it becomes persistent, and deletes its record and lists when it ends or stops being
-    /// persistent. Runs the checks that applying at the same times runs, so a command that would be refused needs no
-    /// write.
+    /// persistent. Runs the checks that applying with the same `granted` and times runs, so a command that would be
+    /// refused needs no write.
     pub(super) fn pending_write<A: ChunkAllocator>(
         &self,
         command: &Command<A>,
         limits: &Limits,
+        granted: usize,
         wall: SystemTime,
         now: Instant,
     ) -> Option<RoomWrite> {
@@ -1405,7 +1426,7 @@ impl Room {
                 };
                 self.record(&self.config, Some(&subject), None)
             }
-            CommandKind::Affiliations { real, items } if self.config.persistent => {
+            CommandKind::Affiliations { real, items, .. } if self.config.persistent => {
                 self.accepted_write(real, items, limits)
             }
             CommandKind::Register { real, request } if self.config.persistent => {
@@ -1415,11 +1436,14 @@ impl Room {
                 real,
                 decision,
                 local,
+                ..
             } if self.config.persistent => {
                 let member = self.approved_member(real, decision, *local).ok()?;
                 self.accepted_write(real, std::slice::from_ref(&member), limits)
             }
-            CommandKind::Invite { real, invites } if self.config.persistent => {
+            CommandKind::Invite { real, invites, .. }
+                if self.config.persistent && granted >= invites.len() =>
+            {
                 let members = self.invitation_check(real, invites, limits, now).ok()?;
                 let (put, delete) = self.affiliation_rows(&members);
                 (!put.is_empty() || !delete.is_empty())

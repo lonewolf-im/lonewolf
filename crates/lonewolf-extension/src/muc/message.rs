@@ -2,6 +2,7 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::{Jid, JidError};
@@ -10,6 +11,7 @@ use lonewolf_xmpp::stanza::{BuildError, CLIENT_NAMESPACE, RoutedStanza, StanzaRe
 
 use super::USER_NAMESPACE;
 use super::options::MAX_MESSAGE_BYTES;
+use super::presence::timestamp;
 use super::render;
 use super::retained::{self, RetainError};
 use super::room::{HistoryCopy, MAX_HISTORY_BYTES};
@@ -203,6 +205,34 @@ impl<'a> Skip<'a> {
     }
 }
 
+fn is_delay(name: &str, namespace: &str) -> bool {
+    name == "delay" && namespace == DELAY_NAMESPACE
+}
+
+/// The time in the one `<delay/>` that a reflection keeps. None when it keeps none or several, or when the time cannot
+/// be read or written back.
+fn carried_time<R: ArenaRead>(
+    view: &StanzaRef<'_, R>,
+    claims: &[usize],
+) -> Result<Option<SystemTime>, HandleError> {
+    let mut skip = Skip::new(claims);
+    let mut stamp = None;
+    for child in view.children()? {
+        let child = child?;
+        if !skip.keeps_next() || !is_delay(child.name(), child.namespace()) {
+            continue;
+        }
+        if stamp.is_some() {
+            return Ok(None);
+        }
+        stamp = Some(child.attribute("stamp", "")?);
+    }
+    Ok(stamp
+        .flatten()
+        .and_then(timestamp)
+        .filter(|&time| render::stamp(time, &mut [0; render::STAMP_BYTES]).is_ok()))
+}
+
 /// Keeps the children that a reflection keeps, without any `<delay/>`, because a history copy carries only the room's.
 /// `room` is the room's bare JID.
 pub(super) async fn history_copy<A: ChunkAllocator, R: ArenaRead>(
@@ -213,15 +243,17 @@ pub(super) async fn history_copy<A: ChunkAllocator, R: ArenaRead>(
 ) -> Result<HistoryCopy, DeliveryError> {
     let claims = room_claims(view, room, &arena)?;
     let mut skip = Skip::new(&claims);
-    let keep = |name: &str, namespace: &str| {
-        skip.keeps_next() && !(name == "delay" && namespace == DELAY_NAMESPACE)
-    };
+    let keep = |name: &str, namespace: &str| skip.keeps_next() && !is_delay(name, namespace);
     let (mut build, mut scratch) = (arena()?, arena()?);
     let xml = retained::retain(view, keep, HISTORY_CEILING, &mut build, &mut scratch)
         .await
         .map_err(|_| DeliveryError)?;
     let chars = render::history_chars(room, id, &xml, &mut scratch)?;
-    Ok(HistoryCopy { xml, chars })
+    Ok(HistoryCopy {
+        xml,
+        chars,
+        carried: carried_time(view, &claims)?,
+    })
 }
 
 #[cfg(test)]

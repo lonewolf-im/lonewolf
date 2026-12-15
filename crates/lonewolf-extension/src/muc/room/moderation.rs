@@ -15,6 +15,7 @@ use super::{
 };
 use crate::muc::Limits;
 use crate::muc::admin::{affiliation_item_len, role_item_len};
+use crate::muc::invite::Invitation;
 use crate::muc::metrics::DepartureReason;
 
 /// What the requester may do, taken from before its request.
@@ -396,7 +397,8 @@ impl Room {
     /// Applies every affiliation item or none. Each item is checked against the room as the earlier items leave it,
     /// with the requester's standing from before the request, and the last-owner rule and the limits against the
     /// entries the whole set leaves. One pass over the occupants then updates every visit whose affiliation changed
-    /// and removes those that may no longer stay.
+    /// and removes those that may no longer stay. A members-only room invites the users who became members without
+    /// having an entry of their own before.
     pub(super) fn change_affiliations<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
@@ -414,6 +416,18 @@ impl Room {
             .filter(|item| self.affiliations.own(&item.jid) != item.affiliation)
             .map(|item| &*item.jid)
             .collect();
+        let new_members = deciding_items(&items)
+            .filter(|item| {
+                item.affiliation == Some(Affiliation::Member)
+                    && self.affiliations.own(&item.jid).is_none()
+            })
+            .map(|item| Invitation {
+                to: Arc::clone(&item.jid),
+                local: item.local,
+                reason: item.reason.clone(),
+                continues: None,
+            })
+            .collect();
         for item in &items {
             self.affiliations.set(
                 &item.jid,
@@ -429,12 +443,15 @@ impl Room {
             })
         });
         let actor = self.visits.get(real).map(|visit| Arc::clone(&visit.nick));
-        match self.regrade_affiliated(&items, actor) {
+        let regraded = self.regrade_affiliated(&items, actor);
+        let invited = self.invite_members(real, new_members, ctx.now);
+        match regraded {
             Some((event, lapsed)) => ctx
                 .changed(Change::Moderated, event, Reply::Done)
                 .lapsing(lapsed),
             None => ctx.answer(Reply::Done),
         }
+        .inviting(invited)
     }
 
     /// The refusal of the affiliation set `items` from `real`, with the index of the item that the refusal names, or None
@@ -531,6 +548,7 @@ impl Room {
             request: None,
             visit: None,
             event: None,
+            invited: None,
             lapsed: None,
         };
         if changed && let Some((event, lapsed)) = self.regrade_affiliated(&[], None) {

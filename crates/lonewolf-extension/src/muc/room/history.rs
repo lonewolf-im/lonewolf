@@ -16,12 +16,14 @@ pub(in crate::muc) struct HistoryCopy {
     pub(in crate::muc) xml: Arc<str>,
     /// The characters of the history stanza sent from the room's bare JID, without `to`.
     pub(in crate::muc) chars: usize,
+    /// The time in the message's own `<delay/>`, which only an owner's message keeps in history.
+    pub(in crate::muc) carried: Option<SystemTime>,
 }
 
 /// One reflected message as the room keeps it.
 #[derive(Debug, Eq, PartialEq)]
 pub(in crate::muc) struct HistoryEntry {
-    /// When the room reflected the message.
+    /// When the room reflected the message, or the earlier time that an owner's message carried.
     pub(in crate::muc) stamp: SystemTime,
     /// The sender's nick when the room reflected the message.
     pub(in crate::muc) nick: Arc<str>,
@@ -95,9 +97,9 @@ impl History {
         }
     }
 
-    /// The newest entries that meet every limit at time `now`, oldest first. Counting from the newest, the selection
-    /// stops at the first entry that fails a limit, so it never skips a message. `recipient` is the full JID that
-    /// each stanza is addressed to, which `maxchars` counts.
+    /// The newest entries that meet every limit at time `now`, oldest first. `recipient` is the full JID that each
+    /// stanza is addressed to, which `maxchars` counts. An entry outside the time limits does not end the selection,
+    /// because it can carry an older time than the entries that arrived before it.
     pub(in crate::muc) fn select(
         &self,
         request: &HistoryRequest,
@@ -110,26 +112,27 @@ impl History {
             .map_or(max_entries, |maxstanzas| max_entries.min(count(maxstanzas)));
         let to_chars = TO_ATTRIBUTE_CHARS + escaped_attribute_chars(recipient);
         let mut chars = 0_usize;
-        let taken = self
+        let mut selected: Vec<Arc<HistoryEntry>> = self
             .entries
             .iter()
             .rev()
-            .take(max_entries)
-            .take_while(|entry| {
-                chars = chars.saturating_add(entry.chars + to_chars);
+            .filter(|entry| {
                 request.seconds.is_none_or(|seconds| {
                     now.duration_since(entry.stamp).unwrap_or_default()
                         <= Duration::from_secs(seconds.into())
                 }) && request.since.is_none_or(|since| entry.stamp >= since)
-                    && request
-                        .maxchars
-                        .is_none_or(|maxchars| chars <= count(maxchars))
             })
-            .count();
-        self.entries
-            .range(self.entries.len() - taken..)
+            .take(max_entries)
+            .take_while(|entry| {
+                chars = chars.saturating_add(entry.chars + to_chars);
+                request
+                    .maxchars
+                    .is_none_or(|maxchars| chars <= count(maxchars))
+            })
             .cloned()
-            .collect()
+            .collect();
+        selected.reverse();
+        selected
     }
 
     #[cfg(test)]

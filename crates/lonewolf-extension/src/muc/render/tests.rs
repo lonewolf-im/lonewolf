@@ -1428,6 +1428,7 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
                 request: None,
                 visit: None,
                 event: Some(event),
+                invited: None,
                 lapsed: None,
             },
             &mut sources,

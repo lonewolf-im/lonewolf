@@ -22,6 +22,8 @@ use parking_lot::Mutex as PlMutex;
 
 use super::RoomRecord;
 use super::actor::YIELD_EVERY;
+use affiliations::affiliate;
+
 use super::budget::{COMMAND_BYTES, Charge, QueueBytes};
 use super::config::{AllowPm, Invalid, MAX_ROOM_SECRET_BYTES};
 use super::forgotten::Forgotten;
@@ -3861,12 +3863,17 @@ fn every_welcome_carries_the_stored_subject() {
 const COPY_CHARS: usize = 100;
 
 fn kept(real: &str, xml: &str) -> CommandKind<A> {
+    carrying(real, xml, None)
+}
+
+fn carrying(real: &str, xml: &str, carried: Option<SystemTime>) -> CommandKind<A> {
     CommandKind::Groupchat {
         real: real.into(),
         message: groupchat(),
         history: Some(HistoryCopy {
             xml: xml.into(),
             chars: COPY_CHARS,
+            carried,
         }),
     }
 }
@@ -4083,6 +4090,88 @@ fn history_keeps_the_senders_nick_and_the_time_of_the_reflection() {
         (&*entry.nick, entry.stamp, entry.chars),
         ("a&b", reflected_at, COPY_CHARS + "/a&amp;b".len())
     );
+}
+
+#[test]
+fn only_an_owner_carries_an_earlier_time_into_history() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(affiliate(ALICE, "bob@localhost", Some(Affiliation::Admin)));
+    let now = UNIX_EPOCH + Duration::from_secs(1_796_638_830);
+    let second = Duration::from_secs(1);
+    rig.wall = now;
+
+    for (real, carried, expected) in [
+        (ALICE, now - second, now - second),
+        (ALICE, UNIX_EPOCH - second, UNIX_EPOCH - second),
+        (ALICE, now, now),
+        (ALICE, now + second, now),
+        (BOB, now - second, now),
+    ] {
+        rig.apply(carrying(real, "<m/>", Some(carried)));
+        let entry = rig.room.history.entries().last().unwrap();
+        assert_eq!(entry.stamp, expected, "{real} carries {carried:?}");
+    }
+
+    rig.apply(affiliate(ALICE, "bob@localhost", Some(Affiliation::Owner)));
+    rig.apply(affiliate(BOB, "alice@localhost", Some(Affiliation::Admin)));
+    for (real, expected) in [(BOB, now - second), (ALICE, now)] {
+        rig.apply(carrying(real, "<m/>", Some(now - second)));
+        let entry = rig.room.history.entries().last().unwrap();
+        assert_eq!(entry.stamp, expected, "{real} after the owners changed");
+    }
+}
+
+#[test]
+fn a_carried_time_keeps_its_place_and_hides_no_message_around_it() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    let start = UNIX_EPOCH + Duration::from_secs(1_796_638_830);
+    let long_ago = start - Duration::from_secs(1_000);
+    rig.wall = start;
+    rig.apply(kept(ALICE, "<m1/>"));
+    rig.apply(carrying(ALICE, "<old1/>", Some(long_ago)));
+    rig.apply(kept(ALICE, "<m2/>"));
+    rig.apply(carrying(ALICE, "<old2/>", Some(long_ago)));
+    let all = HistoryRequest::default();
+
+    for (request, expected) in [
+        (all, &["<m1/>", "<old1/>", "<m2/>", "<old2/>"][..]),
+        (
+            HistoryRequest {
+                since: Some(start),
+                ..all
+            },
+            &["<m1/>", "<m2/>"],
+        ),
+        (
+            HistoryRequest {
+                seconds: Some(999),
+                ..all
+            },
+            &["<m1/>", "<m2/>"],
+        ),
+        (
+            HistoryRequest {
+                since: Some(long_ago),
+                ..all
+            },
+            &["<m1/>", "<old1/>", "<m2/>", "<old2/>"],
+        ),
+        (
+            HistoryRequest {
+                since: Some(start),
+                maxstanzas: Some(1),
+                ..all
+            },
+            &["<m2/>"],
+        ),
+    ] {
+        let joined = rig.apply(join_asking(BOB, "bob", request));
+        assert_eq!(history_of(&joined), expected, "{request:?}");
+        rig.apply(leave(BOB));
+    }
 }
 
 #[test]

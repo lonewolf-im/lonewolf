@@ -21,9 +21,9 @@ use super::invite::Invitation;
 use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, Skip, room_claims};
 use super::room::{
     Affiliation, AffiliationEntry, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry,
-    Lapse, Lapsed, ListPage, Member, NO_VISIT, Occupant, Outgoing, Output, Payload, PendingIq,
-    RefusedItem, Regrade, Removal, Removed, Render, Reply, Request, RequestKind, Role, RoomSecret,
-    Source, Subject, Target, Targets, Whois, bare_jid,
+    Invited, Lapse, Lapsed, ListPage, Member, NO_VISIT, Occupant, Outgoing, Output, Payload,
+    PendingIq, RefusedItem, Regrade, Removal, Removed, Render, Reply, Request, RequestKind, Role,
+    RoomSecret, Source, Subject, Target, Targets, Whois, bare_jid,
 };
 use super::{
     ADMIN_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained,
@@ -34,7 +34,7 @@ use crate::service::ServiceSender;
 
 const CLIENT: StanzaNamespace = StanzaNamespace::Client;
 /// The length of an XEP-0082 UTC date and time with whole seconds: `YYYY-MM-DDThh:mm:ssZ`.
-const STAMP_BYTES: usize = 20;
+pub(super) const STAMP_BYTES: usize = 20;
 /// Stands in for the stamp of a history stanza that is only counted, which is formatted later but has the same length.
 const COUNTED_STAMP: &str = "1970-01-01T00:00:00Z";
 const _: () = assert!(COUNTED_STAMP.len() == STAMP_BYTES);
@@ -423,12 +423,12 @@ fn notice<A: ChunkAllocator>(
         .build()
 }
 
-fn stamp(time: SystemTime, into: &mut [u8; STAMP_BYTES]) -> Result<&str, DeliveryError> {
-    let seconds = time
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| DeliveryError)?
-        .as_secs();
-    let seconds = i64::try_from(seconds).map_err(|_| DeliveryError)?;
+pub(super) fn stamp(time: SystemTime, into: &mut [u8; STAMP_BYTES]) -> Result<&str, DeliveryError> {
+    let seconds = match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => i64::try_from(after.as_secs()),
+        Err(before) => i64::try_from(before.duration().as_secs()).map(|seconds| -seconds),
+    }
+    .map_err(|_| DeliveryError)?;
     let time = OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| DeliveryError)?;
     let written = time
         .format_into(&mut into.as_mut_slice(), &Rfc3339)
@@ -1107,11 +1107,11 @@ fn invitation<A: ChunkAllocator>(
     payload.build()
 }
 
-/// One invitation to each invitee's bare JID in turn, from the room with the request's `id`. A failed send concerns
-/// no visit.
+/// One invitation to each invitee's bare JID in turn, from the room. A failed send concerns no visit.
 struct Invites<A: ChunkAllocator> {
     env: Env,
     sender: Arc<dyn ServiceSender<A>>,
+    /// The ID of an invitation request. None when the inviter changed the member list, because the result has that ID.
     id: Option<Box<str>>,
     inviter: Arc<str>,
     invites: std::vec::IntoIter<Invitation>,
@@ -1648,6 +1648,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             mut request,
             visit,
             event,
+            invited,
             lapsed,
         } = output;
         let welcome = |joiner, created, whois, members, history, subject| -> Box<dyn Source<A>> {
@@ -1872,21 +1873,6 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 }));
                 None
             }
-            Some(Event::Invited {
-                inviter,
-                invites,
-                password,
-            }) => {
-                into.push(Box::new(Invites {
-                    env: env.clone(),
-                    sender: Arc::clone(sender),
-                    id: request.as_mut().and_then(|request| request.id.take()),
-                    inviter,
-                    invites: invites.into_iter(),
-                    password,
-                }));
-                None
-            }
             Some(Event::Declined {
                 invitee,
                 inviter,
@@ -1949,11 +1935,28 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 entries: entries.into_iter(),
             }));
         }
-        if let (Some(reply), Some(request)) = (reply, request) {
+        if let Some(reply) = reply
+            && let Some(request) = request.take()
+        {
             into.push(reply_source(reply, request, refused));
         }
         if let Some((changes, targets)) = notice.filter(|(_, targets)| !targets.is_empty()) {
             into.push(broadcast(Cast::Configured(changes), targets, false));
+        }
+        if let Some(Invited {
+            inviter,
+            invites,
+            password,
+        }) = invited
+        {
+            into.push(Box::new(Invites {
+                env: env.clone(),
+                sender: Arc::clone(sender),
+                id: request.and_then(|request| request.id),
+                inviter,
+                invites: invites.into_iter(),
+                password,
+            }));
         }
     }
 }

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use lonewolf_util::arena::ChunkAllocator;
 
 use super::{
-    Affiliation, AffiliationItem, Change, Ctx, Event, Outcome, Phase, Reply, Room, administers,
-    bare_jid,
+    Affiliation, AffiliationItem, Change, Ctx, Event, Invited, Outcome, Phase, Reply, Room,
+    administers, bare_jid,
 };
 use crate::muc::Limits;
 use crate::muc::invite::Invitation;
@@ -241,14 +241,45 @@ impl Room {
                 sent.push(invite);
             }
         }
-        let invites = sent;
         for member in members {
             self.affiliations
                 .set(&member.jid, member.affiliation, None, member.local);
             self.remembered.forget(&member.jid);
         }
+        ctx.quiet().inviting(self.invited(inviter, sent))
+    }
+
+    /// Invites `members`, whom `real` just gave their first affiliation, as far as the budget lasts. None of them is in
+    /// the room, because a members-only room keeps no occupant without an affiliation.
+    pub(super) fn invite_members(
+        &mut self,
+        real: &str,
+        mut members: Vec<Invitation>,
+        now: Instant,
+    ) -> Option<Invited> {
+        // Also covers a temporary room that the same change emptied, because its end reset its settings.
+        if members.is_empty() || !self.config.membersonly {
+            return None;
+        }
+        let left = self.invitations.left(now);
+        self.metrics.invitations(
+            InvitationOutcome::RateLimited,
+            members.len().saturating_sub(left),
+        );
+        members.truncate(left);
+        self.invitations.spend(members.len(), now);
+        let inviter: Arc<str> = Arc::from(bare_jid(real));
+        for member in &members {
+            self.invitations
+                .remember(Arc::clone(&member.to), Arc::clone(&inviter), true);
+        }
+        self.invited(inviter, members)
+    }
+
+    /// Counts `invites` as sent and gives them the room password. None when there are none.
+    fn invited(&self, inviter: Arc<str>, invites: Vec<Invitation>) -> Option<Invited> {
         if invites.is_empty() {
-            return ctx.quiet();
+            return None;
         }
         self.metrics
             .invitations(InvitationOutcome::Sent, invites.len());
@@ -256,14 +287,11 @@ impl Room {
             .config
             .password_protected
             .then(|| self.config.secret.clone());
-        ctx.told(
-            Change::None,
-            Event::Invited {
-                inviter,
-                invites,
-                password,
-            },
-        )
+        Some(Invited {
+            inviter,
+            invites,
+            password,
+        })
     }
 
     /// Relays the decline of `real` once to `inviter`, only for an invitation the room remembers.

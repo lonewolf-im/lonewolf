@@ -5,7 +5,7 @@ use std::time::Duration;
 use lonewolf_xmpp::stanza::{MessageType, PresenceType, StanzaNamespace, StanzaType};
 
 use super::rooms::{
-    ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, HEATH, HEATHWITCH, ROOM, SECONDWITCH,
+    ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, HEATH, HEATHWITCH, ROOM, SECONDWITCH, THIRDWITCH,
     assert_reflected_to, assert_refused, groupchat_with, join, presence, room_with_bob,
     unlock_request,
 };
@@ -128,7 +128,7 @@ fn history_copy_has_one_room_delay_in_utc_and_keeps_id_and_extensions() {
     h.outbound.sender.set_wall(SAID_AT);
     let stamp = "2002-10-13T23:58:37Z";
     let message = groupchat_with(
-        ALICE,
+        BOB,
         "162BEBB1-F6DB-4D9A-9BD8-CFDCC801A0B2",
         &[
             el("stanza-id", "urn:xmpp:sid:0")
@@ -152,10 +152,112 @@ fn history_copy_has_one_room_delay_in_utc_and_keeps_id_and_extensions() {
     assert_eq!(
         history,
         [format!(
-            "<message xmlns=\"jabber:client\" from=\"{FIRSTWITCH}\" to=\"{CAROL}\" id=\"162BEBB1-F6DB-4D9A-9BD8-CFDCC801A0B2\" type=\"groupchat\"><body xmlns=\"jabber:client\">{BODY}</body><x xmlns=\"jabber:x:delay\" from=\"other.example\" stamp=\"{stamp}\"/><active xmlns=\"http://jabber.org/protocol/chatstates\"/><delay xmlns=\"urn:xmpp:delay\" from=\"{ROOM}\" stamp=\"2026-12-07T10:20:30Z\"/></message>"
+            "<message xmlns=\"jabber:client\" from=\"{THIRDWITCH}\" to=\"{CAROL}\" id=\"162BEBB1-F6DB-4D9A-9BD8-CFDCC801A0B2\" type=\"groupchat\"><body xmlns=\"jabber:client\">{BODY}</body><x xmlns=\"jabber:x:delay\" from=\"other.example\" stamp=\"{stamp}\"/><active xmlns=\"http://jabber.org/protocol/chatstates\"/><delay xmlns=\"urn:xmpp:delay\" from=\"{ROOM}\" stamp=\"2026-12-07T10:20:30Z\"/></message>"
         )]
     );
     assert_eq!(history[0].matches("<delay ").count(), 1);
+}
+
+#[test]
+fn an_owner_keeps_the_readable_past_time_of_its_one_delay() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    h.outbound.sender.set_wall(SAID_AT);
+    let delay = |stamp: &str| {
+        el("delay", "urn:xmpp:delay")
+            .attr("from", ALICE)
+            .attr("stamp", stamp)
+    };
+    let of_the_room = |stamp: &str| {
+        el("delay", "urn:xmpp:delay")
+            .attr("from", ROOM)
+            .attr("stamp", stamp)
+    };
+    let past = "2004-09-29T01:54:37Z";
+    let reflected = "2026-12-07T10:20:30Z";
+
+    for (id, from, delays, expected) in [
+        ("example-62", ALICE, vec![delay(past)], past),
+        (
+            "offset",
+            ALICE,
+            vec![delay("2004-09-29T03:54:37.5+02:00")],
+            past,
+        ),
+        (
+            "before-1970",
+            ALICE,
+            vec![delay("1602-07-26T00:00:00Z")],
+            "1602-07-26T00:00:00Z",
+        ),
+        (
+            "beside-a-claim",
+            ALICE,
+            vec![of_the_room("2001-01-01T00:00:00Z"), delay(past)],
+            past,
+        ),
+        ("only-a-claim", ALICE, vec![of_the_room(past)], reflected),
+        ("two", ALICE, vec![delay(past), delay(past)], reflected),
+        (
+            "future",
+            ALICE,
+            vec![delay("2026-12-07T10:20:31Z")],
+            reflected,
+        ),
+        ("unreadable", ALICE, vec![delay("yesterday")], reflected),
+        (
+            "before-year-0",
+            ALICE,
+            vec![delay("0000-01-01T00:00:00+01:00")],
+            reflected,
+        ),
+        (
+            "no-stamp",
+            ALICE,
+            vec![el("delay", "urn:xmpp:delay").attr("from", ALICE)],
+            reflected,
+        ),
+        ("participant", BOB, vec![delay(past)], reflected),
+    ] {
+        let children: Vec<El> = [body()].into_iter().chain(delays).collect();
+        h.send(groupchat_with(from, id, &children)).unwrap();
+        h.delivered();
+        let history = history_on_join(&h, Some("maxstanzas=1"));
+        assert_eq!(ids(&history), [id]);
+        assert!(
+            history[0].ends_with(&format!(
+                "</body><delay xmlns=\"urn:xmpp:delay\" from=\"{ROOM}\" stamp=\"{expected}\"/></message>"
+            )),
+            "{id}: {}",
+            history[0]
+        );
+        leave_carol(&h);
+    }
+}
+
+#[test]
+fn a_carried_time_leaves_the_reflection_as_it_was_sent() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    let delay = el("delay", "urn:xmpp:delay")
+        .attr("from", ALICE)
+        .attr("stamp", "2004-09-29T01:54:37Z");
+    h.send(groupchat_with(ALICE, "b4va73n0", &[body(), delay]))
+        .unwrap();
+    let reflected = |to: &str| {
+        (
+            to.to_owned(),
+            format!(
+                "<message xmlns=\"jabber:client\" from=\"{FIRSTWITCH}\" to=\"{to}\" id=\"b4va73n0\" type=\"groupchat\"><body>{BODY}</body><delay xmlns=\"urn:xmpp:delay\" from=\"{ALICE}\" stamp=\"2004-09-29T01:54:37Z\"/></message>"
+            ),
+        )
+    };
+    let delivered: Vec<(String, String)> = h
+        .delivered()
+        .into_iter()
+        .map(|out| (out.to, out.xml))
+        .collect();
+    assert_eq!(delivered, [reflected(ALICE), reflected(BOB)]);
 }
 
 #[test]

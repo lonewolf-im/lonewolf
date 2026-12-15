@@ -17,7 +17,7 @@ use super::config::{
     Settings, WHOIS, field, form, join_with_password, notice_from, request_form_of, result_from,
     status_notice_from, submit_to,
 };
-use super::invitations::{decline_in, from_room, invite_in};
+use super::invitations::{decline_in, direct_invitation, from_room, invite_in};
 use super::moderation::{
     ADMIN, REASON, approval_form, ask_for_voice, changed, decide_voice, listed,
 };
@@ -2830,6 +2830,143 @@ fn remote_owner_invites_local_users_who_enter_or_decline() -> TestResult {
     alice.close()?;
     bob.close()?;
     carol.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn an_admin_outside_the_room_adds_a_local_and_a_remote_member_who_are_invited_and_enter()
+-> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    pair.a.create_account("dave", PASSWORD)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let mut dave = pair.a.connect("dave", PASSWORD, "cave")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    available(&mut dave, "dave@a.test", "cave")?;
+    available(&mut bob, "bob@b.test", "phone")?;
+    let dave_real = "dave@a.test/cave";
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let fourthwitch = "room@conference.a.test/fourthwitch";
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    submit_to(&mut alice, room, "create1", &[field(MEMBERSONLY, &["1"])])?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+    alice.expect_xml(&notice_from(room, ALICE))?;
+    let admin = "<item affiliation='admin' jid='carol@a.test'/>";
+    affiliate_in(&mut alice, room, "admin1", admin)?;
+    alice.expect_xml(&result_from(room, ALICE, "admin1"))?;
+
+    affiliate_in(
+        &mut carol,
+        room,
+        "member1",
+        "<item affiliation='member' jid='dave@a.test'><reason>Invitation from the Bard.</reason></item><item affiliation='member' jid='bob@b.test'/>",
+    )?;
+    carol.expect_xml(&result_from(room, CAROL, "member1"))?;
+    let invitation = |to: &str, invite: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' from='{room}' to='{to}'><x xmlns='{MUC_USER}'>{invite}</x></message>"
+        )
+    };
+    dave.expect_xml(&invitation(
+        "dave@a.test",
+        "<invite from='carol@a.test'><reason>Invitation from the Bard.</reason></invite>",
+    ))?;
+    bob.expect_xml(&remote(invitation(
+        "bob@b.test",
+        "<invite from='carol@a.test'/>",
+    )))?;
+
+    dave.send(&format!(
+        "<presence to='{fourthwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    dave.expect_xml(&presence(
+        firstwitch,
+        dave_real,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    dave.expect_xml(&presence(
+        fourthwitch,
+        dave_real,
+        &item("member", "participant", None),
+        &[110],
+    ))?;
+    dave.expect_xml(&subject(room, dave_real))?;
+    alice.expect_xml(&presence(
+        fourthwitch,
+        ALICE,
+        &item("member", "participant", Some(dave_real)),
+        &[],
+    ))?;
+
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    for (occupant, row) in [
+        (firstwitch, item("owner", "moderator", None)),
+        (fourthwitch, item("member", "participant", None)),
+    ] {
+        bob.expect_xml(&remote(presence(occupant, BOB, &row, &[])))?;
+    }
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("member", "participant", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    let entered = |to, jid| presence(thirdwitch, to, &item("member", "participant", jid), &[]);
+    alice.expect_xml(&entered(ALICE, Some(BOB)))?;
+    dave.expect_xml(&entered(dave_real, None))?;
+
+    depart(&mut bob, thirdwitch, &mut [&mut alice, &mut dave])?;
+    depart(&mut dave, fourthwitch, &mut [&mut alice])?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
+    carol.close()?;
+    dave.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn direct_invitations_cross_a_federation_link_unchanged_in_both_directions() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    available(&mut alice, "alice@a.test", "desk")?;
+    available(&mut bob, "bob@b.test", "phone")?;
+    let invitation = direct_invitation("darkcave@conference.a.test");
+    let received = |from: &str, to: &str, id: &str| {
+        remote(format!(
+            "<message xmlns='{CLIENT}' from='{from}' to='{to}' id='{id}'>{invitation}</message>"
+        ))
+    };
+
+    alice.send(&format!(
+        "<message to='bob@b.test' id='direct1'>{invitation}</message>"
+    ))?;
+    bob.expect_xml(&received(ALICE, "bob@b.test", "direct1"))?;
+    bob.send(&format!(
+        "<message to='alice@a.test' id='direct2'>{invitation}</message>"
+    ))?;
+    alice.expect_xml(&received(BOB, "alice@a.test", "direct2"))?;
+
+    alice.close()?;
+    bob.close()?;
     pair.stop()?;
     Ok(())
 }

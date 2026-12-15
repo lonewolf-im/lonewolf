@@ -163,16 +163,20 @@ pub(super) struct DormantRoom {
     subject: Option<Arc<Subject>>,
     history: History,
     remembered: RememberedRoles,
+    /// Kept because an owner or admin outside an empty room can make it invite, which would otherwise start each time
+    /// with a full budget and forget the invitation at once.
+    invitations: Invitations,
 }
 
 impl DormantRoom {
-    /// Removes the affiliation and remembered role of `account`, the bare JID of a deleted local account, and moves
-    /// the room to the first remaining owner when the account holds it.
+    /// Removes the affiliation, remembered role and remembered invitations of `account`, the bare JID of a deleted
+    /// local account, and moves the room to the first remaining owner when the account holds it.
     fn forget(&mut self, account: &str) {
         self.affiliations.forget(account);
         self.holder
             .forget(&self.affiliations, |jid| *jid == *account);
         self.remembered.forget(account);
+        self.invitations.forget(account);
     }
 
     /// Whether the deleted local account `account` is the only owner.
@@ -181,7 +185,7 @@ impl DormantRoom {
     }
 
     /// A stored room with its owners, its holder and the stored entries of its lists, which a limit lowered since does
-    /// not cut, without history and without remembered roles. Its owners are local accounts, because only those may
+    /// not cut, without history, remembered roles or invitations. Its owners are local accounts, because only those may
     /// own a persistent room.
     pub(super) fn restored(record: RoomRecord, lists: Vec<StoredAffiliation>) -> Self {
         let mut affiliations = Affiliations::default();
@@ -203,6 +207,7 @@ impl DormantRoom {
             subject: record.subject.map(Arc::new),
             history: History::default(),
             remembered: RememberedRoles::default(),
+            invitations: Invitations::default(),
         }
     }
 
@@ -859,19 +864,20 @@ pub(super) enum Event<A: ChunkAllocator> {
         real: Arc<str>,
         moderators: Vec<Target>,
     },
-    /// To the bare JID of each of `invites` in turn, from the room: an invitation from `inviter`, a bare JID, with
-    /// `password` when the room is protected.
-    Invited {
-        inviter: Arc<str>,
-        invites: Vec<Invitation>,
-        password: Option<RoomSecret>,
-    },
     /// To `inviter`, a bare JID, from the room: the decline of `invitee`, a bare JID.
     Declined {
         invitee: Arc<str>,
         inviter: Arc<str>,
         reason: Option<Arc<str>>,
     },
+}
+
+/// To the bare JID of each of `invites` in turn, from the room: an invitation from `inviter`, a bare JID, with
+/// `password` when the room is protected.
+pub(super) struct Invited {
+    pub(super) inviter: Arc<str>,
+    pub(super) invites: Vec<Invitation>,
+    pub(super) password: Option<RoomSecret>,
 }
 
 /// What one command asks the renderer to deliver.
@@ -884,12 +890,17 @@ pub(super) struct Output<A: ChunkAllocator> {
     /// The sender's visit number before the command ran.
     pub(super) visit: Option<u64>,
     pub(super) event: Option<Event<A>>,
+    /// Apart from `event`, because one change of the lists can tell the occupants and invite new members.
+    pub(super) invited: Option<Invited>,
     pub(super) lapsed: Option<Lapsed>,
 }
 
 impl<A: ChunkAllocator> Output<A> {
     pub(super) fn is_empty(&self) -> bool {
-        self.reply.is_none() && self.event.is_none() && self.lapsed.is_none()
+        self.reply.is_none()
+            && self.event.is_none()
+            && self.invited.is_none()
+            && self.lapsed.is_none()
     }
 }
 
@@ -902,6 +913,11 @@ pub(super) struct Outcome<A: ChunkAllocator> {
 impl<A: ChunkAllocator> Outcome<A> {
     fn lapsing(mut self, lapsed: Option<Lapsed>) -> Self {
         self.output.lapsed = lapsed;
+        self
+    }
+
+    fn inviting(mut self, invited: Option<Invited>) -> Self {
+        self.output.invited = invited;
         self
     }
 }
@@ -955,6 +971,7 @@ impl Ctx<'_> {
                 request: None,
                 visit: None,
                 event,
+                invited: None,
                 lapsed: None,
             },
         }
@@ -1060,6 +1077,7 @@ impl Room {
             subject,
             history,
             remembered,
+            invitations,
         } = dormant;
         Self {
             phase: Phase::Open,
@@ -1069,6 +1087,7 @@ impl Room {
             subject,
             history,
             remembered,
+            invitations,
             ..Self::new(id, numbers, visitors, pending, listing, metrics)
         }
     }
@@ -1095,6 +1114,7 @@ impl Room {
             subject: self.subject.take(),
             history: std::mem::take(&mut self.history),
             remembered: std::mem::take(&mut self.remembered),
+            invitations: std::mem::take(&mut self.invitations),
         })
     }
 
@@ -1339,6 +1359,7 @@ impl Room {
                 .map(|visit| visit.number),
             request: command.request,
             event: None,
+            invited: None,
             lapsed: None,
         }
     }
@@ -1973,6 +1994,7 @@ impl Room {
             request: None,
             visit: None,
             event: Some(self.destroyed(None, reason)),
+            invited: None,
             lapsed: None,
         }
     }
@@ -1999,7 +2021,8 @@ impl Room {
         }
     }
 
-    /// Reflects the message to every occupant, the sender included, and keeps `history` with the time of the reflection.
+    /// Reflects the message to every occupant, the sender included, and keeps `history` with the time of the reflection,
+    /// or with the time it carries when an owner sent it and that time is not in the future.
     fn groupchat<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
@@ -2019,9 +2042,14 @@ impl Room {
             return ctx.answer(Reply::Forbidden);
         }
         let nick = Arc::clone(&sender.nick);
+        let owns = sender.affiliation == Some(Affiliation::Owner);
         if let Some(copy) = history {
             let max = self.config.max_history(ctx.limits.max_history_messages);
-            let entry = HistoryEntry::new(copy, Arc::clone(&nick), id, ctx.wall);
+            let stamp = copy
+                .carried
+                .filter(|&carried| owns && carried <= ctx.wall)
+                .unwrap_or(ctx.wall);
+            let entry = HistoryEntry::new(copy, Arc::clone(&nick), id, stamp);
             self.history.push(entry, max);
         }
         let targets = Arc::clone(&self.targets);
@@ -2207,6 +2235,7 @@ impl Room {
             request: None,
             visit: None,
             event: None,
+            invited: None,
             lapsed: Lapsed::new(Lapse::Expired, self.pending.lock().expired(now)),
         }
     }

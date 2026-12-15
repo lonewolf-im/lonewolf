@@ -104,7 +104,7 @@ impl RefusalReason {
     }
 }
 
-/// What a room did with one invitee of an invitation request.
+/// What a room did with one invitee of an invitation request, or one new member of a members-only room.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::muc) enum InvitationOutcome {
     Sent,
@@ -265,7 +265,7 @@ impl Collector for MucCollector {
         encode_counter(
             &mut encoder,
             "muc_invitations",
-            "Invitees of mediated invitations that rooms sent or refused for their invitation budget, by outcome.",
+            "Users whom rooms invited or did not invite for lack of invitation budget, by outcome.",
             InvitationOutcome::ALL.map(|outcome| {
                 (
                     [("outcome", outcome.as_str())],
@@ -324,7 +324,7 @@ mod tests {
         "# TYPE lonewolf_muc_command_refusals counter\n",
     );
     const INVITATIONS_HEAD: &str = concat!(
-        "# HELP lonewolf_muc_invitations Invitees of mediated invitations that rooms sent or refused for their invitation budget, by outcome.\n",
+        "# HELP lonewolf_muc_invitations Users whom rooms invited or did not invite for lack of invitation budget, by outcome.\n",
         "# TYPE lonewolf_muc_invitations counter\n",
     );
 

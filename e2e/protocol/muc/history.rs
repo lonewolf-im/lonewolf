@@ -141,6 +141,71 @@ fn join_receives_occupants_self_history_subject_then_live() -> TestResult {
 }
 
 #[test]
+fn a_chat_that_the_owner_carries_into_the_room_keeps_its_times() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let thread = "<thread>e0ffe42b28561960c6b12b944a092794b9683a38</thread>";
+    let chat = [
+        (
+            "b4va73n0",
+            ALICE,
+            "2004-09-29T01:54:37Z",
+            "<body>Thrice the brinded cat hath mew'd.</body>",
+        ),
+        (
+            "i4hs759k",
+            BOB,
+            "2004-09-29T01:55:21Z",
+            "<body>Thrice and once the hedge-pig whined.</body>",
+        ),
+    ];
+    for (id, said_by, stamp, body) in chat {
+        let delay = format!("<delay xmlns='{DELAY}' from='{said_by}' stamp='{stamp}'/>");
+        alice.send(&format!(
+            "<message type='groupchat' to='{ROOM}' id='{id}'>{thread}{body}{delay}</message>"
+        ))?;
+        alice.expect_xml(&format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='{id}' from='{FIRSTWITCH}' to='{ALICE}'>{thread}{body}{delay}</message>"
+        ))?;
+    }
+
+    let mut carol = user(&suite, "carol", "tablet")?;
+    carol.send(&format!(
+        "<presence to='{SECONDWITCH}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    carol.expect_xml(&presence(
+        FIRSTWITCH,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    for (id, _, stamp, body) in chat {
+        carol.expect_xml(&format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='{id}' from='{FIRSTWITCH}' to='{CAROL}'>{thread}{body}<delay xmlns='{DELAY}' from='{ROOM}' stamp='{stamp}'/></message>"
+        ))?;
+    }
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    alice.close()
+}
+
+#[test]
 fn history_limits_in_the_join_are_honored() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let mut alice = alice_says_three_messages(&suite)?;

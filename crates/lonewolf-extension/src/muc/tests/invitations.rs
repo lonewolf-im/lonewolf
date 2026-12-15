@@ -3,11 +3,12 @@
 use std::sync::Arc;
 
 use lonewolf_util::arena::{Arena, ArenaConfig};
-use lonewolf_xmpp::stanza::{MessageType, RoutedStanza, StanzaErrorCondition, StanzaType};
+use lonewolf_xmpp::stanza::{IqType, MessageType, RoutedStanza, StanzaErrorCondition, StanzaType};
 
+use super::affiliations::{because, item, query};
 use super::config::{configure, field};
 use super::rooms::{
-    ALICE, BOB, CLIENT, ROOM, SMALL_LIMIT, assert_policy_violation, assert_refused, join,
+    ALICE, BOB, CLIENT, ROOM, SMALL_LIMIT, assert_policy_violation, assert_refused, iq, join,
     open_room, room_with_bob,
 };
 use super::support::{El, G, Harness, el, stanza};
@@ -294,6 +295,59 @@ fn the_owner_invites_through_the_room_and_gets_no_answer() {
         ]
     );
     assert!(h.routed().is_empty());
+}
+
+#[test]
+fn new_members_of_a_members_only_room_are_invited_after_the_result() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    configure(
+        &h,
+        ALICE,
+        vec![
+            field("muc#roomconfig_membersonly", &["1"]),
+            field("muc#roomconfig_passwordprotectedroom", &["1"]),
+            field("muc#roomconfig_roomsecret", &["cauldronburn"]),
+        ],
+    )
+    .unwrap();
+    h.delivered();
+
+    let items = vec![
+        because(item("member", HECATE), "Invitation from the Bard."),
+        item("member", "hag66@remote.example/pda"),
+    ];
+    h.send(iq(IqType::Set, ALICE, ROOM, query(items))).unwrap();
+    let invitation = |to: &str, reason: &str| {
+        let invite = format!("<invite from=\"alice@localhost\"{reason}");
+        (
+            to.to_owned(),
+            format!(
+                "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\"><x xmlns=\"http://jabber.org/protocol/muc#user\">{invite}<password>cauldronburn</password></x></message>"
+            ),
+        )
+    };
+    let delivered: Vec<(String, String)> = h
+        .delivered()
+        .into_iter()
+        .map(|out| (out.to, out.xml))
+        .collect();
+    assert_eq!(
+        delivered,
+        [
+            (
+                ALICE.to_owned(),
+                format!(
+                    "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{ALICE}\" id=\"iq1\" type=\"result\"/>"
+                )
+            ),
+            invitation(
+                HECATE,
+                "><reason>Invitation from the Bard.</reason></invite>"
+            ),
+            invitation("hag66@remote.example", "/>"),
+        ]
+    );
 }
 
 #[test]

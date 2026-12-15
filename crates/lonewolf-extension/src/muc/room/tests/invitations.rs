@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use super::affiliations::{affiliate, ban, forgotten, grant, set};
-use super::members_only::members_only;
+use super::members_only::{members_only, moderated};
 use super::{
     A, ALICE, BOB, CAROL, Rig, Stored, World, assert_invariants, join, leave, limits, persistence,
     protect, submit, unlock,
@@ -19,7 +19,8 @@ use crate::muc::room::invitations::{
 };
 use crate::muc::room::rows::Listed;
 use crate::muc::room::{
-    Affiliation, Command, CommandKind, Event, Outcome, Reply, StoredAffiliation, Submission,
+    Affiliation, AffiliationItem, Command, CommandKind, Event, Invited, Outcome, Phase, Removal,
+    Reply, StoredAffiliation, Submission,
 };
 
 const DAVE: &str = "dave@localhost";
@@ -60,14 +61,11 @@ fn invites_allowed(allowinvites: bool) -> Submission {
 
 /// The inviter, the invitees and the password of the invitations an outcome sends.
 fn invited(outcome: &Outcome<A>) -> Option<(&str, Vec<&str>, Option<&str>)> {
-    let Some(Event::Invited {
+    let Invited {
         inviter,
         invites,
         password,
-    }) = &outcome.output.event
-    else {
-        return None;
-    };
+    } = outcome.output.invited.as_ref()?;
     Some((
         inviter,
         invites.iter().map(|invite| &*invite.to).collect(),
@@ -176,7 +174,7 @@ fn the_budget_refuses_a_request_it_cannot_cover_whole_and_regains_one_invitation
 
     let refused = rig.apply(invite(ALICE, extra));
     assert_eq!(refused.output.reply, Some(Reply::ResourceConstraint));
-    assert!(refused.output.event.is_none());
+    assert_eq!(invited(&refused), None);
     assert_eq!(rig.room.invitations.remembered().len(), remembered);
     assert_eq!(rig.metrics.invited(InvitationOutcome::Sent), 32);
     assert_eq!(rig.metrics.invited(InvitationOutcome::RateLimited), 1);
@@ -313,7 +311,6 @@ fn a_full_member_list_refuses_banned_and_affiliated_invitees_like_anyone_else() 
 #[test]
 fn a_banned_invitee_gets_nothing_and_the_inviter_no_error() {
     let mut rig = room_with_bob();
-    rig.apply(submit(ALICE, members_only(true)));
     rig.apply(set(
         ALICE,
         vec![
@@ -322,10 +319,11 @@ fn a_banned_invitee_gets_nothing_and_the_inviter_no_error() {
             grant("witch@shakespeare.lit", Some(Affiliation::Member)),
         ],
     ));
+    rig.apply(submit(ALICE, members_only(true)));
     let before = rig.snapshot();
     let all_banned = rig.apply(invite(ALICE, &[DAVE, HECATE]));
     assert_eq!(all_banned.output.reply, None);
-    assert!(all_banned.output.event.is_none());
+    assert_eq!(invited(&all_banned), None);
     assert_eq!(rig.snapshot(), before);
     assert_eq!(rig.metrics.invited(InvitationOutcome::Sent), 0);
     for real in ["dave@localhost/desk", "hecate@shakespeare.lit/torch"] {
@@ -360,7 +358,7 @@ fn a_banned_invitee_takes_from_the_budget_like_any_other() {
     }
     let banned = rig.apply(invite(BOB, &[DAVE]));
     assert_eq!(banned.output.reply, None);
-    assert!(banned.output.event.is_none());
+    assert_eq!(invited(&banned), None);
     for invitee in [DAVE, ERIN] {
         assert_eq!(
             rig.reply(invite(BOB, &[invitee])),
@@ -550,19 +548,222 @@ fn invitations_and_their_budget_end_with_the_room() {
     );
 }
 
-#[test]
-fn a_dormant_room_wakes_without_its_invitations() {
-    let mut rig = room_with_bob();
-    rig.apply(submit(ALICE, persistence(true)));
-    rig.apply(invite(ALICE, &[DAVE]));
-    rig.apply(leave(BOB));
+fn member(jid: &str, reason: Option<&str>) -> AffiliationItem {
+    AffiliationItem {
+        reason: reason.map(Arc::from),
+        ..grant(jid, Some(Affiliation::Member))
+    }
+}
+
+/// Alice owns the persistent members-only room, which is empty.
+fn empty_members_only_room() -> Rig {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(submit(
+        ALICE,
+        Submission {
+            membersonly: Some(true),
+            ..persistence(true)
+        },
+    ));
     rig.apply(leave(ALICE));
+    rig
+}
+
+#[test]
+fn a_dormant_room_keeps_its_invitations_and_their_budget() {
+    let mut rig = empty_members_only_room();
+    let invitees: Vec<String> = (1..INVITATION_BUDGET)
+        .map(|index| format!("guest{index}@localhost"))
+        .collect();
+    let items = invitees.iter().map(|jid| member(jid, None)).collect();
+    assert!(invited(&rig.apply(set(ALICE, items))).is_some());
     assert!(rig.sleep_and_wake());
-    rig.apply(join(ALICE, "alice"));
+
+    let outcome = rig.apply(set(ALICE, vec![member(DAVE, None), member(ERIN, None)]));
     assert_eq!(
-        rig.reply(decline("dave@localhost/desk", "alice@localhost")),
-        Some(Reply::ItemNotFound)
+        invited(&outcome),
+        Some(("alice@localhost", vec![DAVE], None)),
+        "one invitation was left"
     );
+    assert!(rig.sleep_and_wake());
+    assert_eq!(
+        declined(&rig.apply(decline("dave@localhost/desk", "alice@localhost"))),
+        Some((DAVE, "alice@localhost"))
+    );
+}
+
+#[test]
+fn a_deleted_account_takes_the_invitations_of_a_dormant_room_away() {
+    let mut rig = empty_members_only_room();
+    rig.apply(set(ALICE, vec![member(DAVE, None), member(ERIN, None)]));
+    let mut dormant = rig.room.take_dormant().unwrap();
+    dormant.forget(DAVE);
+    assert_eq!(
+        dormant.invitations.remembered(),
+        [(ERIN, "alice@localhost")]
+    );
+}
+
+#[test]
+fn a_members_only_room_invites_each_new_member_from_the_bare_address_of_the_requester() {
+    let mut rig = room_with_bob();
+    rig.apply(submit(
+        ALICE,
+        Submission {
+            membersonly: Some(true),
+            ..protect("cauldronburn")
+        },
+    ));
+    rig.apply(set(
+        ALICE,
+        vec![
+            grant("carol@localhost", Some(Affiliation::Admin)),
+            ban("shakespeare.lit", TREASON),
+        ],
+    ));
+
+    let outcome = rig.apply(set(
+        CAROL,
+        vec![
+            member(DAVE, Some("Invitation from the Bard.")),
+            member(HECATE, None),
+        ],
+    ));
+    assert_eq!(outcome.output.reply, Some(Reply::Done));
+    assert_eq!(
+        invited(&outcome),
+        Some(("carol@localhost", vec![DAVE, HECATE], Some("cauldronburn"))),
+        "a grant exempts hecate from the ban of its domain"
+    );
+    let invites = &outcome.output.invited.as_ref().unwrap().invites;
+    assert_eq!(
+        invites
+            .iter()
+            .map(|invite| invite.reason.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("Invitation from the Bard."), None]
+    );
+    assert_eq!(rig.metrics.invited(InvitationOutcome::Sent), 2);
+    assert_eq!(
+        declined(&rig.apply(decline("dave@localhost/desk", "carol@localhost"))),
+        Some((DAVE, "carol@localhost"))
+    );
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn only_a_first_affiliation_as_member_of_a_members_only_room_is_invited() {
+    let mut rig = room_with_bob();
+    assert_eq!(
+        invited(&rig.apply(set(ALICE, vec![member(DAVE, None)]))),
+        None,
+        "an open room"
+    );
+    rig.apply(submit(ALICE, members_only(true)));
+    for (case, items) in [
+        ("already a member", vec![member(DAVE, None)]),
+        (
+            "revoked and granted again",
+            vec![grant(DAVE, None), member(DAVE, None)],
+        ),
+        (
+            "granted and revoked",
+            vec![member(ERIN, None), grant(ERIN, None)],
+        ),
+        ("an admin", vec![grant(ERIN, Some(Affiliation::Admin))]),
+        ("no longer an admin", vec![member(ERIN, None)]),
+        ("an owner", vec![grant(HECATE, Some(Affiliation::Owner))]),
+        ("a ban", vec![ban(DAVE, TREASON)]),
+        ("no longer banned", vec![member(DAVE, None)]),
+        ("a revocation", vec![grant(DAVE, None)]),
+    ] {
+        let outcome = rig.apply(set(ALICE, items));
+        assert_eq!(outcome.output.reply, Some(Reply::Done), "{case}");
+        assert_eq!(invited(&outcome), None, "{case}");
+    }
+    assert!(rig.room.invitations.remembered().is_empty());
+    assert_eq!(rig.metrics.invited(InvitationOutcome::Sent), 0);
+
+    let last_item_decides = vec![
+        ban(DAVE, TREASON),
+        member(DAVE, Some("Forgiven")),
+        member("frank@localhost", None),
+    ];
+    let outcome = rig.apply(set(ALICE, last_item_decides));
+    assert_eq!(
+        invited(&outcome),
+        Some(("alice@localhost", vec![DAVE, "frank@localhost"], None))
+    );
+}
+
+#[test]
+fn a_member_list_change_beyond_the_budget_applies_and_invites_as_many_as_it_can() {
+    let mut rig = room_with_bob();
+    rig.apply(submit(ALICE, members_only(true)));
+    rig.apply(invite(ALICE, &[ERIN]));
+    let members: Vec<String> = (0..64)
+        .map(|index| format!("guest{index}@localhost"))
+        .collect();
+    let left = INVITATION_BUDGET as usize - 1;
+
+    let outcome = rig.apply(set(
+        ALICE,
+        members.iter().map(|jid| member(jid, None)).collect(),
+    ));
+    assert_eq!(outcome.output.reply, Some(Reply::Done));
+    let first: Vec<&str> = members[..left].iter().map(String::as_str).collect();
+    assert_eq!(invited(&outcome), Some(("alice@localhost", first, None)));
+    assert!(
+        members
+            .iter()
+            .all(|jid| rig.room.affiliations.of(jid) == Some(Affiliation::Member))
+    );
+    assert_eq!(rig.metrics.invited(InvitationOutcome::Sent), 32);
+    assert_eq!(rig.metrics.invited(InvitationOutcome::RateLimited), 33);
+    assert_eq!(
+        rig.reply(decline("guest31@localhost/desk", "alice@localhost")),
+        Some(Reply::ItemNotFound),
+        "a member who was not invited has nothing to decline"
+    );
+
+    let empty = rig.apply(set(ALICE, vec![member(DAVE, None)]));
+    assert_eq!(empty.output.reply, Some(Reply::Done));
+    assert_eq!(invited(&empty), None);
+    assert_eq!(rig.room.affiliations.of(DAVE), Some(Affiliation::Member));
+    assert_eq!(rig.metrics.invited(InvitationOutcome::RateLimited), 34);
+}
+
+#[test]
+fn one_change_removes_an_occupant_and_invites_a_member_unless_it_ends_the_room() {
+    let mut rig = room_with_bob();
+    rig.apply(set(
+        ALICE,
+        vec![
+            member("bob@localhost", None),
+            grant("carol@localhost", Some(Affiliation::Admin)),
+        ],
+    ));
+    rig.apply(submit(ALICE, members_only(true)));
+    let outcome = rig.apply(set(
+        CAROL,
+        vec![grant("bob@localhost", None), member(DAVE, None)],
+    ));
+    let (removed, _, _) = moderated(outcome.output.event.as_ref());
+    assert_eq!(removed, [(BOB, Removal::Unaffiliated, None)]);
+    assert_eq!(
+        invited(&outcome),
+        Some(("carol@localhost", vec![DAVE], None))
+    );
+
+    rig.apply(affiliate(ALICE, "erin@localhost", Some(Affiliation::Owner)));
+    let last = rig.apply(set(
+        "erin@localhost/desk",
+        vec![grant("alice@localhost", None), member(HECATE, None)],
+    ));
+    assert_eq!(last.output.reply, Some(Reply::Done));
+    assert_eq!(rig.room.phase, Phase::Absent);
+    assert_eq!(invited(&last), None);
 }
 
 #[test]
@@ -584,14 +785,15 @@ fn a_persistent_members_only_room_stores_new_members_before_it_sends() {
     world.step();
     world.outputs();
     world.store.take();
+    let sent = world.metrics.invited(InvitationOutcome::Sent);
 
     world.store.failing.store(true, Ordering::Relaxed);
     world.send(invite(ALICE, &[DAVE])).unwrap();
     world.step();
     let outputs = world.outputs();
     assert_eq!(outputs[0].reply, Some(Reply::StorageFailed));
-    assert!(outputs[0].event.is_none());
-    assert_eq!(world.metrics.invited(InvitationOutcome::Sent), 0);
+    assert!(outputs[0].invited.is_none());
+    assert_eq!(world.metrics.invited(InvitationOutcome::Sent), sent);
 
     world.store.failing.store(false, Ordering::Relaxed);
     world.send(invite(ALICE, &[DAVE, ERIN])).unwrap();
@@ -609,10 +811,12 @@ fn a_persistent_members_only_room_stores_new_members_before_it_sends() {
         )]
     );
     let outputs = world.outputs();
-    let Some(Event::Invited { invites, .. }) = &outputs[0].event else {
-        panic!("the invitations follow the stored members");
-    };
-    assert_eq!(invites.len(), 2);
+    let invited = outputs[0].invited.as_ref();
+    assert_eq!(
+        invited.map(|invited| invited.invites.len()),
+        Some(2),
+        "the invitations follow the stored members"
+    );
 
     world.send(invite(ALICE, &[ERIN])).unwrap();
     world.step();

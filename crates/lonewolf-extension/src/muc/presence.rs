@@ -38,10 +38,7 @@ pub(super) fn history_request<R: ArenaRead>(
             .attribute(name, "")?
             .and_then(|value| value.parse().ok()))
     };
-    let since = history
-        .attribute("since", "")?
-        .and_then(|value| OffsetDateTime::parse(value, &Rfc3339).ok())
-        .and_then(system_time);
+    let since = history.attribute("since", "")?.and_then(timestamp);
     Ok(HistoryRequest {
         maxchars: number("maxchars")?,
         maxstanzas: number("maxstanzas")?,
@@ -86,8 +83,9 @@ pub(super) fn carries_password<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<
     Ok(muc.child("password", NAMESPACE)?.is_some())
 }
 
-/// None for a time the platform clock cannot hold.
-fn system_time(time: OffsetDateTime) -> Option<SystemTime> {
+/// None for a malformed timestamp or a time the platform clock cannot hold.
+pub(super) fn timestamp(value: &str) -> Option<SystemTime> {
+    let time = OffsetDateTime::parse(value, &Rfc3339).ok()?;
     let seconds = time.unix_timestamp();
     let whole = match u64::try_from(seconds) {
         Ok(after) => UNIX_EPOCH.checked_add(Duration::from_secs(after)),

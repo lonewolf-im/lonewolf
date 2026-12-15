@@ -26,7 +26,7 @@ pub(super) fn item(affiliation: &str, jid: &str) -> El {
         .attr("jid", jid)
 }
 
-fn because(item: El, reason: &str) -> El {
+pub(super) fn because(item: El, reason: &str) -> El {
     item.child(el("reason", ADMIN_NAMESPACE).text(reason))
 }
 

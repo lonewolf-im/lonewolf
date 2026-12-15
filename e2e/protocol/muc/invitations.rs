@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crate::support::federation::workflow::available;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
+use super::super::carbons::{copy, enable};
 use super::super::offline::receive_stored;
 use super::affiliations::registration_required;
 use super::config::{
@@ -38,6 +39,13 @@ pub(super) fn decline_in(
     client.send(&format!(
         "<message to='{room}' id='{id}'><x xmlns='{MUC_USER}'><decline to='{inviter}'><reason>{reason}</reason></decline></x></message>"
     ))
+}
+
+/// The payload of a direct invitation with every attribute that XEP-0249 defines.
+pub(super) fn direct_invitation(room: &str) -> String {
+    format!(
+        "<x xmlns='jabber:x:conference' jid='{room}' password='cauldronburn' reason='{REASON}' continue='true' thread='{THREAD}'/>"
+    )
 }
 
 /// A message from `room` to a bare JID with the given `muc#user` content.
@@ -249,6 +257,74 @@ fn an_offline_invitee_receives_the_invitation_on_its_next_login() -> TestResult 
     )?;
 
     depart(&mut alice, FIRSTWITCH, &mut [])?;
+    dave.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_direct_invitation_reaches_a_local_contact_unchanged() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco'")?;
+    let mut alice = alice(&suite)?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    available(&mut dave, "dave@localhost", "cave")?;
+    let invitation = direct_invitation("darkcave@macbeth.shakespeare.lit");
+    alice.send(&format!(
+        "<message to='dave@localhost' id='direct1'>{invitation}</message>"
+    ))?;
+    dave.expect_xml(&format!(
+        "<message xmlns='{CLIENT}' from='{ALICE}' to='dave@localhost' id='direct1'>{invitation}</message>"
+    ))?;
+    dave.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_direct_invitation_is_copied_to_the_contacts_other_resource() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'carbons'")?;
+    let mut alice = alice(&suite)?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    let mut phone = suite.connect("dave", PASSWORD, "phone")?;
+    available(&mut dave, "dave@localhost", "cave")?;
+    enable(&mut phone, "dave@localhost/phone")?;
+    let invitation = direct_invitation("darkcave@macbeth.shakespeare.lit");
+    alice.send(&format!(
+        "<message to='{DAVE}' id='direct1'>{invitation}</message>"
+    ))?;
+    let received = format!(
+        "<message xmlns='{CLIENT}' from='{ALICE}' to='{DAVE}' id='direct1'>{invitation}</message>"
+    );
+    dave.expect_xml(&received)?;
+    copy(
+        &mut phone,
+        "dave@localhost/phone",
+        "received",
+        "",
+        &received,
+    )?;
+    phone.close()?;
+    dave.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_direct_invitation_waits_for_an_offline_contact() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'offline', 'test-offline-inspect'")?;
+    suite.create_account("dave", PASSWORD)?;
+    let mut alice = alice(&suite)?;
+    let invitation = direct_invitation("darkcave@macbeth.shakespeare.lit");
+    alice.send(&format!(
+        "<message to='dave@localhost' id='direct1'>{invitation}</message>"
+    ))?;
+
+    let mut dave = suite.connect("dave", PASSWORD, "cave")?;
+    await_stored(&mut dave, "1")?;
+    available(&mut dave, "dave@localhost", "cave")?;
+    receive_stored(
+        &mut dave,
+        &format!(
+            "<message xmlns='{CLIENT}' from='{ALICE}' to='dave@localhost' id='direct1'>{invitation}</message>"
+        ),
+    )?;
     dave.close()?;
     alice.close()
 }

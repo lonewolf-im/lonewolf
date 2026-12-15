@@ -15,6 +15,7 @@ use crate::muc::admin::{
     self, AdminRequest, MAX_ADMIN_ITEMS, MAX_ADMIN_ITEMS_PER_PAGE, MAX_ADMIN_REASON_BYTES,
     page_request,
 };
+use crate::muc::message::submitted_form;
 use crate::muc::room::{PagePosition, PageRequest, Role, RoleItem, VoiceRequest};
 use crate::muc::{ADMIN_NAMESPACE, voice};
 
@@ -686,7 +687,7 @@ fn submitted(fields: Vec<El>) -> El {
         .fold(el("x", DATA).attr("type", "submit"), El::child)
 }
 
-fn normal(from: &str, children: &[El]) -> RoutedStanza<G> {
+pub(super) fn normal(from: &str, children: &[El]) -> RoutedStanza<G> {
     stanza(
         StanzaType::Message(MessageType::Normal),
         from,
@@ -716,7 +717,7 @@ fn decision(nick: &str, jid: &str, allow: &str) -> El {
 fn parse_voice(form: El) -> Result<Option<VoiceRequest>, StanzaErrorCondition> {
     let message = normal(HAG, &[el("body", CLIENT).text("Let me speak"), form]);
     let view = message.resolve().unwrap();
-    let Some(form) = voice::request_form(&view).unwrap() else {
+    let Some(form) = submitted_form(&view, voice::REQUEST_FORM_TYPE).unwrap() else {
         return Ok(None);
     };
     let scratch = || Arena::try_new(ArenaConfig::default()).map_err(|_| DeliveryError);
@@ -835,10 +836,10 @@ fn other_normal_messages_to_the_room_stay_service_unavailable() {
         ("a body", el("body", CLIENT).text("Let me speak")),
         ("an unsubmitted form", unsubmitted),
         (
-            "a registration request",
+            "a form of another type",
             submitted(vec![form_field(
                 "FORM_TYPE",
-                &["http://jabber.org/protocol/muc#register"],
+                &["http://jabber.org/protocol/muc#roomconfig"],
             )]),
         ),
         (

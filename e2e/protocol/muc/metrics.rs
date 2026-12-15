@@ -6,7 +6,7 @@ use super::affiliations::{affiliate, ban, forbidden_join, grant, registration_re
 use super::config::{MEMBERSONLY, PROTECTED, SECRET, field, notice_from, result_from, submit_to};
 use super::invitations::invite_in;
 use super::moderation::{REASON, changed, role, room_with_bob_and_carol, set_roles};
-use super::nicknames::{register, unregister};
+use super::nicknames::{register, registration_approval_form, unregister};
 use super::{
     ALICE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_OWNER, MUC_USER, OTHER_HOST, ROOM, SECONDWITCH,
     THIRDWITCH, alice, create, depart, expect_refusal, item, open, presence_refusal, refused_join,
@@ -288,4 +288,39 @@ fn registrations_count_the_nicknames_that_users_reserved_and_released() -> TestR
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()
+}
+
+#[test]
+fn requests_for_a_membership_count_as_forwarded_dropped_or_rate_limited() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+
+    for id in ["forwarded", "repeated"] {
+        register(&mut bob, ROOM, id, "thirdwitch")?;
+        bob.expect_xml(&result_from(ROOM, BOB, id))?;
+    }
+    alice.expect_xml(&registration_approval_form(
+        ROOM,
+        ALICE,
+        "bob@localhost",
+        "thirdwitch",
+    ))?;
+    depart(&mut alice, FIRSTWITCH, &mut [&mut bob])?;
+    register(&mut carol, ROOM, "dropped", "secondwitch")?;
+    carol.expect_xml(&result_from(ROOM, CAROL, "dropped"))?;
+    wait_for_samples(
+        &suite,
+        &[
+            "lonewolf_muc_registrations_total{outcome=\"forwarded\"} 1",
+            "lonewolf_muc_registrations_total{outcome=\"dropped\"} 1",
+            "lonewolf_muc_registrations_total{outcome=\"rate_limited\"} 1",
+        ],
+    )?;
+
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    for mut client in [alice, bob, carol] {
+        client.close()?;
+    }
+    Ok(())
 }

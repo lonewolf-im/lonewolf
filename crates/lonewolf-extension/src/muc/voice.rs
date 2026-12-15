@@ -2,14 +2,14 @@
 
 use std::sync::Arc;
 
-use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
+use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::normalize_resourcepart;
 use lonewolf_xmpp::stanza::data_form::{
-    self, FieldType, FormError, boolean, field_in, form_type, form_type_in, read_submit, single,
+    self, FieldType, boolean, field_in, form_type_in, read_submit, single,
 };
-use lonewolf_xmpp::stanza::{Element, ElementRef, StanzaErrorCondition, StanzaRef};
+use lonewolf_xmpp::stanza::{Element, ElementRef, StanzaErrorCondition};
 
-use super::owner::{normalized, set};
+use super::owner::{form_refusal, normalized, set};
 use super::room::{VoiceRequest, bare_jid};
 use crate::delivery::DeliveryError;
 
@@ -19,27 +19,6 @@ const JID: &str = "muc#jid";
 const ROOMNICK: &str = "muc#roomnick";
 const REQUEST_ALLOW: &str = "muc#request_allow";
 const PARTICIPANT: &str = "participant";
-
-/// The first submitted `muc#request` form of a message, None when it has none.
-pub(super) fn request_form<'a, R: ArenaRead>(
-    message: &StanzaRef<'a, R>,
-) -> Result<Option<ElementRef<'a, R>>, HandleError> {
-    for child in message.children()? {
-        let form = child?;
-        if form.name() != "x"
-            || form.namespace() != data_form::NAMESPACE
-            || form.attribute("type", "")? != Some("submit")
-        {
-            continue;
-        }
-        match form_type(&form) {
-            Ok(Some(REQUEST_FORM_TYPE)) => return Ok(Some(form)),
-            Ok(_) | Err(FormError::Malformed) => {}
-            Err(FormError::Access(error)) => return Err(error),
-        }
-    }
-    Ok(None)
-}
 
 #[derive(Default)]
 struct Fields<'a> {
@@ -64,10 +43,7 @@ pub(super) fn parse<A: ChunkAllocator, R: ArenaRead>(
         REQUEST_ALLOW => set(&mut fields.allow, boolean(single(values)?)),
         _ => Ok(()),
     })
-    .map_err(|error| match error {
-        FormError::Malformed => StanzaErrorCondition::BadRequest,
-        FormError::Access(_) => StanzaErrorCondition::InternalServerError,
-    })?;
+    .map_err(form_refusal)?;
     if fields.role != Some(PARTICIPANT) {
         return Err(StanzaErrorCondition::BadRequest);
     }

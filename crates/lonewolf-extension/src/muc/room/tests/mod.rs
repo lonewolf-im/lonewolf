@@ -4699,6 +4699,7 @@ mod nicknames;
 mod owners;
 mod persistence;
 mod registration;
+mod registration_requests;
 
 type Rows<'a> = Vec<(&'a str, Role)>;
 

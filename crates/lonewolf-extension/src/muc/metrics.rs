@@ -122,20 +122,34 @@ impl InvitationOutcome {
     }
 }
 
-/// What a registration request changed. Requests that change nothing are not counted.
+/// What a registration request changed, or what the room did with a request for membership. Other requests that change
+/// nothing are not counted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in crate::muc) enum RegistrationOutcome {
     Reserved,
     Released,
+    Forwarded,
+    /// No owner or admin was in the room.
+    Dropped,
+    RateLimited,
 }
 
 impl RegistrationOutcome {
-    pub(in crate::muc) const ALL: [Self; 2] = [Self::Reserved, Self::Released];
+    pub(in crate::muc) const ALL: [Self; 5] = [
+        Self::Reserved,
+        Self::Released,
+        Self::Forwarded,
+        Self::Dropped,
+        Self::RateLimited,
+    ];
 
     fn as_str(self) -> &'static str {
         match self {
             Self::Reserved => "reserved",
             Self::Released => "released",
+            Self::Forwarded => "forwarded",
+            Self::Dropped => "dropped",
+            Self::RateLimited => "rate_limited",
         }
     }
 }
@@ -304,7 +318,7 @@ impl Collector for MucCollector {
         encode_counter(
             &mut encoder,
             "muc_registrations",
-            "Nicknames that users reserved or released by registering with a room, by outcome.",
+            "Registrations that changed a reserved nickname or asked for a membership, by outcome.",
             RegistrationOutcome::ALL.map(|outcome| {
                 (
                     [("outcome", outcome.as_str())],
@@ -367,7 +381,7 @@ mod tests {
         "# TYPE lonewolf_muc_invitations counter\n",
     );
     const REGISTRATIONS_HEAD: &str = concat!(
-        "# HELP lonewolf_muc_registrations Nicknames that users reserved or released by registering with a room, by outcome.\n",
+        "# HELP lonewolf_muc_registrations Registrations that changed a reserved nickname or asked for a membership, by outcome.\n",
         "# TYPE lonewolf_muc_registrations counter\n",
     );
 
@@ -454,6 +468,9 @@ mod tests {
                 REGISTRATIONS_HEAD,
                 "lonewolf_muc_registrations_total{outcome=\"reserved\"} 2\n",
                 "lonewolf_muc_registrations_total{outcome=\"released\"} 1\n",
+                "lonewolf_muc_registrations_total{outcome=\"forwarded\"} 1\n",
+                "lonewolf_muc_registrations_total{outcome=\"dropped\"} 1\n",
+                "lonewolf_muc_registrations_total{outcome=\"rate_limited\"} 1\n",
                 "# EOF\n",
             ]
             .concat()

@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::support::federation::workflow::available;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
-use super::affiliations::{admin_result, affiliate, ban, forbidden_join, grant, list_affiliation};
-use super::config::result_from;
-use super::moderation::{REASON, expect_item_refusal, iq_refusal, item_refusal};
+use super::affiliations::{
+    admin_result, affiliate, ban, forbidden_join, grant, list_affiliation, registration_required,
+};
+use super::config::{MEMBERSONLY, field, notice_from, result_from, submit_to};
+use super::moderation::{REASON, changed, expect_item_refusal, iq_refusal, item_refusal};
 use super::occupants::expect_rename;
 use super::{
-    ALICE, BOB, CAROL, CLIENT, DATA, DISCO_INFO, FIRSTWITCH, ROOM, SECONDWITCH, THIRDWITCH, alice,
-    depart, enter_as_participant, expect_refusal, item, join, open, presence, presence_refusal,
-    refused_join, room_with_bob, stanza_error, subject, user,
+    ALICE, BOB, CAROL, CLIENT, DATA, DISCO_INFO, FIRSTWITCH, MUC_USER, ROOM, SECONDWITCH,
+    THIRDWITCH, alice, create, depart, enter_as_participant, expect_refusal, item, join, open,
+    presence, presence_refusal, refused_join, room_with_bob, stanza_error, subject, user,
 };
 
 pub(super) fn named(affiliation: &str, jid: &str, nick: &str) -> String {
@@ -319,8 +322,56 @@ fn a_member_registers_a_nickname_finds_it_in_a_later_session_and_releases_it() -
     Ok(())
 }
 
+const REGISTER_FORM: &str = "http://jabber.org/protocol/muc#register";
+
+/// Example 151 with the address of the requester in a custom field.
+pub(super) fn registration_approval_form(
+    room: &str,
+    to: &str,
+    requester: &str,
+    nick: &str,
+) -> String {
+    format!(
+        "<message xmlns='{CLIENT}' from='{room}' to='{to}'><x xmlns='{DATA}' type='form'><title>Registration request</title><field var='FORM_TYPE' type='hidden'><value>{REGISTER_FORM}</value></field><field var='muc#register_roomnick' type='text-single' label='Desired Nickname'><value>{nick}</value></field><field var='{{urn:lonewolf:muc}}jid' type='jid-single' label='User ID'><value>{requester}</value></field><field var='muc#register_allow' type='boolean' label='Allow this person to register with the room?'><value>false</value></field></x></message>"
+    )
+}
+
+pub(super) fn decide_registration(
+    client: &mut Client,
+    room: &str,
+    id: &str,
+    [requester, nick, allow]: [&str; 3],
+) -> TestResult {
+    client.send(&format!(
+        "<message to='{room}' id='{id}'><x xmlns='{DATA}' type='submit'><field var='FORM_TYPE'><value>{REGISTER_FORM}</value></field><field var='muc#register_roomnick'><value>{nick}</value></field><field var='{{urn:lonewolf:muc}}jid'><value>{requester}</value></field><field var='muc#register_allow'><value>{allow}</value></field></x></message>"
+    ))
+}
+
+/// The invitation to the new member `to` of a members-only room whose request `approver` approved.
+pub(super) fn approved_invitation(room: &str, to: &str, approver: &str) -> String {
+    format!(
+        "<message xmlns='{CLIENT}' from='{room}' to='{to}'><x xmlns='{MUC_USER}'><invite from='{approver}'/></x></message>"
+    )
+}
+
+fn decision_refusal(id: &str, to: &str, error_type: &str, condition: &str) -> String {
+    format!(
+        "<message xmlns='{CLIENT}' type='error' id='{id}' from='{ROOM}' to='{to}'>{}</message>",
+        stanza_error(error_type, condition)
+    )
+}
+
+fn members_only_room(suite: &C2sSuite) -> TestResult<Client> {
+    let mut alice = alice(suite)?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+    submit_to(&mut alice, ROOM, "create2", &[field(MEMBERSONLY, &["1"])])?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "create2"))?;
+    alice.expect_xml(&notice_from(ROOM, ALICE))?;
+    Ok(alice)
+}
+
 #[test]
-fn a_user_without_an_affiliation_and_a_banned_user_cannot_register() -> TestResult {
+fn a_banned_user_cannot_ask_to_register_and_any_other_user_gets_the_form() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let mut alice = alice(&suite)?;
     let mut bob = user(&suite, "bob", "phone")?;
@@ -328,18 +379,184 @@ fn a_user_without_an_affiliation_and_a_banned_user_cannot_register() -> TestResu
     open(&mut alice, ALICE, FIRSTWITCH)?;
     reserve(&mut alice, "ban", &ban("carol@localhost", REASON))?;
 
+    ask_registration(&mut carol, ROOM, "ask")?;
+    register(&mut carol, ROOM, "register", "thirdwitch")?;
+    for id in ["ask", "register"] {
+        expect_refusal(&mut carol, &iq_refusal(id, CAROL, "cancel", "not-allowed"))?;
+    }
+    ask_registration(&mut bob, ROOM, "ask")?;
+    bob.expect_xml(&registration(ROOM, BOB, "ask", None))?;
+    register(&mut bob, ROOM, "used", "firstwitch")?;
+    expect_refusal(&mut bob, &iq_refusal("used", BOB, "cancel", "conflict"))?;
+    unregister(&mut bob, ROOM, "release")?;
+    expect_refusal(
+        &mut bob,
+        &iq_refusal("release", BOB, "auth", "registration-required"),
+    )?;
     for (client, real) in [(&mut bob, BOB), (&mut carol, CAROL)] {
-        ask_registration(client, ROOM, "ask")?;
-        expect_refusal(client, &iq_refusal("ask", real, "cancel", "not-allowed"))?;
-        register(client, ROOM, "register", "thirdwitch")?;
-        expect_refusal(
-            client,
-            &iq_refusal("register", real, "cancel", "not-allowed"),
-        )?;
         ask_reserved(client, ROOM, "none")?;
         client.expect_xml(&reserved(ROOM, real, "none", None))?;
     }
 
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    for mut client in [alice, bob, carol] {
+        client.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn an_owner_approves_a_request_and_the_new_member_is_invited_and_enters_a_members_only_room()
+-> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = members_only_room(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    available(&mut bob, "bob@localhost", "phone")?;
+    refused_join(&mut bob, "early", THIRDWITCH)?;
+    expect_refusal(&mut bob, &registration_required("early", THIRDWITCH, BOB))?;
+
+    ask_registration(&mut bob, ROOM, "form")?;
+    bob.expect_xml(&registration(ROOM, BOB, "form", None))?;
+    for id in ["register", "repeated"] {
+        register(&mut bob, ROOM, id, "thirdwitch")?;
+        bob.expect_xml(&result_from(ROOM, BOB, id))?;
+    }
+    alice.expect_xml(&registration_approval_form(
+        ROOM,
+        ALICE,
+        "bob@localhost",
+        "thirdwitch",
+    ))?;
+    refused_join(&mut bob, "undecided", THIRDWITCH)?;
+    expect_refusal(
+        &mut bob,
+        &registration_required("undecided", THIRDWITCH, BOB),
+    )?;
+
+    for id in ["approve", "approved-again"] {
+        decide_registration(
+            &mut alice,
+            ROOM,
+            id,
+            ["bob@localhost", "thirdwitch", "true"],
+        )?;
+    }
+    list_affiliation(&mut alice, "members", "member", None)?;
+    alice.expect_xml(&admin_result(
+        "members",
+        ALICE,
+        &named("member", "bob@localhost", "thirdwitch"),
+    ))?;
+    bob.expect_xml(&approved_invitation(
+        ROOM,
+        "bob@localhost",
+        "alice@localhost",
+    ))?;
+    ask_reserved(&mut bob, ROOM, "node")?;
+    bob.expect_xml(&reserved(ROOM, BOB, "node", Some("thirdwitch")))?;
+
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("member", "participant", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("member", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_denied_user_is_told_nothing_and_stays_without_an_affiliation() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = members_only_room(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    available(&mut bob, "bob@localhost", "phone")?;
+    register(&mut bob, ROOM, "register", "thirdwitch")?;
+    bob.expect_xml(&result_from(ROOM, BOB, "register"))?;
+    alice.expect_xml(&registration_approval_form(
+        ROOM,
+        ALICE,
+        "bob@localhost",
+        "thirdwitch",
+    ))?;
+
+    decide_registration(
+        &mut alice,
+        ROOM,
+        "deny",
+        ["bob@localhost", "thirdwitch", "false"],
+    )?;
+    list_affiliation(&mut alice, "members", "member", None)?;
+    alice.expect_xml(&admin_result("members", ALICE, ""))?;
+    refused_join(&mut bob, "denied", THIRDWITCH)?;
+    expect_refusal(&mut bob, &registration_required("denied", THIRDWITCH, BOB))?;
+    ask_registration(&mut bob, ROOM, "form")?;
+    bob.expect_xml(&registration(ROOM, BOB, "form", None))?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn an_admin_outside_the_room_approves_an_occupant_and_nobody_below_an_admin_can() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    register(&mut bob, ROOM, "register", "thirdwitch")?;
+    bob.expect_xml(&result_from(ROOM, BOB, "register"))?;
+    alice.expect_xml(&registration_approval_form(
+        ROOM,
+        ALICE,
+        "bob@localhost",
+        "thirdwitch",
+    ))?;
+
+    let approval = ["bob@localhost", "thirdwitch", "true"];
+    for (client, real) in [(&mut bob, BOB), (&mut carol, CAROL)] {
+        decide_registration(client, ROOM, "approve", approval)?;
+        expect_refusal(
+            client,
+            &decision_refusal("approve", real, "auth", "forbidden"),
+        )?;
+    }
+    reserve(&mut alice, "admin", &grant("admin", "carol@localhost"))?;
+    decide_registration(
+        &mut carol,
+        ROOM,
+        "used",
+        ["bob@localhost", "firstwitch", "true"],
+    )?;
+    expect_refusal(
+        &mut carol,
+        &decision_refusal("used", CAROL, "cancel", "conflict"),
+    )?;
+
+    decide_registration(&mut carol, ROOM, "approve", approval)?;
+    let granted = |jid| changed("member", "participant", jid, None, None);
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &granted(Some(BOB)), &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &granted(None), &[110]))?;
+    ask_registration(&mut carol, ROOM, "last")?;
+    carol.expect_xml(&registration(ROOM, CAROL, "last", None))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     for mut client in [alice, bob, carol] {
         client.close()?;

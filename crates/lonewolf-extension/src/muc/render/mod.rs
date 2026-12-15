@@ -1035,42 +1035,54 @@ impl<A: ChunkAllocator> Source<A> for Lapses<A> {
     }
 }
 
-/// The voice approval form, from the room to each moderator in turn.
-struct VoiceApproval<A: ChunkAllocator> {
-    env: Env,
-    sender: Arc<dyn ServiceSender<A>>,
-    nick: Arc<str>,
-    real: Arc<str>,
-    moderators: std::vec::IntoIter<Target>,
+enum ApprovalForm {
+    /// Gives voice to the visitor `nick`, whose real JID is `real`.
+    Voice { nick: Arc<str>, real: Arc<str> },
+    /// Makes `requester`, a bare JID, a member with the nickname `nick`.
+    Registration { nick: Arc<str>, requester: Arc<str> },
 }
 
-impl<A: ChunkAllocator> VoiceApproval<A> {
-    fn emit(&self, moderator: &Target) -> Result<Outgoing<A>, DeliveryError> {
+impl ApprovalForm {
+    fn build<A: ChunkAllocator>(&self, arena: &mut Arena<A>) -> Result<Element, DeliveryError> {
+        match self {
+            Self::Voice { nick, real } => voice::approval_form(nick, real, arena),
+            Self::Registration { nick, requester } => {
+                register::approval_form(nick, requester, arena)
+            }
+        }
+    }
+}
+
+/// An approval form, from the room to each occupant who can answer it in turn.
+struct Approval<A: ChunkAllocator> {
+    env: Env,
+    sender: Arc<dyn ServiceSender<A>>,
+    form: ApprovalForm,
+    approvers: std::vec::IntoIter<Target>,
+}
+
+impl<A: ChunkAllocator> Approval<A> {
+    fn emit(&self, approver: &Target) -> Result<Outgoing<A>, DeliveryError> {
         let mut arena = self.sender.arena()?;
         let from = self.env.room_jid(&mut arena)?;
-        let to = trusted(&moderator.real, &mut arena)?;
-        let form = voice::approval_form(&self.nick, &self.real, &mut arena)?;
+        let to = trusted(&approver.real, &mut arena)?;
+        let form = self.form.build(&mut arena)?;
         let stanza =
             Stanza::builder_in(StanzaType::Message(MessageType::Normal), CLIENT, &mut arena)
                 .from(Some(from))?
                 .to(Some(to))?
                 .child(form)?
                 .build()?;
-        Ok(Env::outgoing(
-            stanza,
-            arena,
-            &moderator.real,
-            moderator.visit,
-        ))
+        Ok(Env::outgoing(stanza, arena, &approver.real, approver.visit))
     }
 }
 
-impl<A: ChunkAllocator> Source<A> for VoiceApproval<A> {
+impl<A: ChunkAllocator> Source<A> for Approval<A> {
     fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        let moderator = self
-            .moderators
-            .find(|moderator| !gone.contains(&moderator.visit))?;
-        Some(self.emit(&moderator))
+        let approver = self
+            .approvers
+            .find(|approver| !gone.contains(&approver.visit))?;
+        Some(self.emit(&approver))
     }
 }
 
@@ -1699,6 +1711,14 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 done: false,
             })
         };
+        let approval = |form, approvers: Vec<Target>| -> Box<dyn Source<A>> {
+            Box::new(Approval {
+                env: env.clone(),
+                sender: Arc::clone(sender),
+                form,
+                approvers: approvers.into_iter(),
+            })
+        };
         let mut renamed_welcome = None;
         let mut removals = None;
         let mut regrades = Vec::new();
@@ -1873,13 +1893,18 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 real,
                 moderators,
             }) => {
-                into.push(Box::new(VoiceApproval {
-                    env: env.clone(),
-                    sender: Arc::clone(sender),
-                    nick,
-                    real,
-                    moderators: moderators.into_iter(),
-                }));
+                into.push(approval(ApprovalForm::Voice { nick, real }, moderators));
+                None
+            }
+            Some(Event::RegistrationAsked {
+                nick,
+                requester,
+                approvers,
+            }) => {
+                into.push(approval(
+                    ApprovalForm::Registration { nick, requester },
+                    approvers,
+                ));
                 None
             }
             Some(Event::Declined {

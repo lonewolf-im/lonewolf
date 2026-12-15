@@ -22,7 +22,8 @@ use super::moderation::{
     ADMIN, REASON, approval_form, ask_for_voice, changed, decide_voice, listed,
 };
 use super::nicknames::{
-    ask_registration, ask_reserved, named, register, registration, reserved, taken, unregister,
+    approved_invitation, ask_registration, ask_reserved, decide_registration, named, register,
+    registration, registration_approval_form, reserved, taken, unregister,
 };
 use super::occupants::{forwarded, with_show};
 use super::paging::{count_only, items, list, occupant, open_public, page, page_set};
@@ -3035,17 +3036,7 @@ fn remote_member_registers_and_releases_a_nickname() -> TestResult {
     let firstwitch = "room@conference.a.test/firstwitch";
     let thirdwitch = "room@conference.a.test/thirdwitch";
     let oldhag = "room@conference.a.test/oldhag";
-    let refused = |id: &str, error_type: &str, condition: &str| {
-        remote(format!(
-            "<iq xmlns='{CLIENT}' type='error' id='{id}' from='{room}' to='{BOB}'><error type='{error_type}'><{condition} xmlns='{STANZAS}'/></error></iq>"
-        ))
-    };
 
-    ask_registration(&mut bob, room, "stranger1")?;
-    assert_refusal(
-        bob.receive()?,
-        &refused("stranger1", "cancel", "not-allowed"),
-    )?;
     affiliate_in(
         &mut alice,
         room,
@@ -3083,6 +3074,84 @@ fn remote_member_registers_and_releases_a_nickname() -> TestResult {
     for client in [&mut alice, &mut bob, &mut carol] {
         client.close()?;
     }
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_user_asks_for_a_membership_and_enters_after_a_local_owner_approves() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    available(&mut bob, "bob@b.test", "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    submit_to(&mut alice, room, "create1", &[field(MEMBERSONLY, &["1"])])?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+    alice.expect_xml(&notice_from(room, ALICE))?;
+
+    ask_registration(&mut bob, room, "form1")?;
+    bob.expect_xml(&remote(registration(room, BOB, "form1", None)))?;
+    register(&mut bob, room, "register1", "thirdwitch")?;
+    bob.expect_xml(&remote(result_from(room, BOB, "register1")))?;
+    alice.expect_xml(&registration_approval_form(
+        room,
+        ALICE,
+        "bob@b.test",
+        "thirdwitch",
+    ))?;
+    decide_registration(
+        &mut alice,
+        room,
+        "approve1",
+        ["bob@b.test", "thirdwitch", "1"],
+    )?;
+    bob.expect_xml(&remote(approved_invitation(
+        room,
+        "bob@b.test",
+        "alice@a.test",
+    )))?;
+    ask_reserved(&mut bob, room, "node1")?;
+    bob.expect_xml(&remote(reserved(room, BOB, "node1", Some("thirdwitch"))))?;
+
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("member", "participant", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("member", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    depart(&mut bob, thirdwitch, &mut [&mut alice])?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
     pair.stop()?;
     Ok(())
 }

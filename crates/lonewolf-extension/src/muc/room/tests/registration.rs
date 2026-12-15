@@ -21,6 +21,7 @@ use crate::muc::room::{
 const BOB_BARE: &str = "bob@localhost";
 const CAROL_BARE: &str = "carol@localhost";
 const DAVE: &str = "dave@localhost/desk";
+const ERIN: &str = "erin@localhost/desk";
 const HAG: &str = "hag66@x.lit/pda";
 const OWNER: Option<Affiliation> = Some(Affiliation::Owner);
 const ADMIN: Option<Affiliation> = Some(Affiliation::Admin);
@@ -77,22 +78,24 @@ fn counted(rig: &Rig) -> (u64, u64) {
 }
 
 #[test]
-fn the_requirements_are_a_form_or_the_registered_nickname_and_only_for_the_affiliated() {
+fn the_requirements_are_a_form_or_the_registered_nickname_but_not_for_the_banned_or_a_domain() {
     let mut rig = open_with(vec![
         grant(BOB_BARE, MEMBER),
         named(CAROL_BARE, ADMIN, "thirdwitch"),
         ban("dave@localhost", "Treason"),
         ban("x.lit", "Treason"),
     ]);
-    for real in [ALICE, ALICE_PHONE, BOB, BOB_BARE] {
+    for real in [ALICE, ALICE_PHONE, BOB, BOB_BARE, ERIN] {
         assert_refused(&mut rig, ask(real), Reply::RegistrationForm);
     }
     for real in [CAROL, CAROL_BARE] {
         assert_refused(&mut rig, ask(real), Reply::Registered("thirdwitch".into()));
     }
-    for real in [DAVE, HAG, "erin@localhost/desk", "x.lit", "remote.example"] {
+    for real in [DAVE, HAG, "x.lit", "remote.example"] {
         assert_refused(&mut rig, ask(real), Reply::NotAllowed);
         assert_refused(&mut rig, reserve(real, "hag"), Reply::NotAllowed);
+    }
+    for real in [DAVE, HAG, ERIN, "x.lit", "remote.example"] {
         assert_refused(&mut rig, release(real), Reply::RegistrationRequired);
     }
     assert_eq!(counted(&rig), (0, 0));
@@ -218,7 +221,6 @@ fn a_persistent_room_stores_a_registration_before_it_answers() {
         (reserve(BOB, "thirdwitch"), Reply::Done),
         (ask(BOB), Reply::Registered("thirdwitch".into())),
         (reserve(BOB, "alice"), Reply::Conflict),
-        (reserve(CAROL, "hag"), Reply::NotAllowed),
     ] {
         assert_eq!(register(request, reply), [], "nothing changed");
     }

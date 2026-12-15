@@ -13,6 +13,7 @@ use super::*;
 use crate::muc::Limits;
 use crate::muc::invite::Invitation;
 use crate::muc::message::history_copy;
+use crate::muc::register::{Decision, RegisterRequest};
 use crate::muc::room::{
     AffiliationItem, AllowPm, Command, CommandKind, Forward, HistoryCopy, HistoryRequest,
     InfoTarget, MaxUsers, OwnerRequest, PagePosition, PageRequest, RoleItem, Room, RoomConfig,
@@ -2886,6 +2887,106 @@ fn voice_approval_skips_moderators_already_gone() {
         }
     }
     assert_eq!(recipients, [ALICE]);
+}
+
+fn ask_registration(real: &str, nick: &str) -> CommandKind<G> {
+    CommandKind::Register {
+        real: real.into(),
+        request: RegisterRequest::Reserve { nick: nick.into() },
+    }
+}
+
+fn registration_approval(to: &str, nick: &str, requester: &str) -> String {
+    format!(
+        "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Registration request</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#register</value></field><field label=\"Desired Nickname\" type=\"text-single\" var=\"muc#register_roomnick\"><value>{nick}</value></field><field label=\"User ID\" type=\"jid-single\" var=\"{{urn:lonewolf:muc}}jid\"><value>{requester}</value></field><field label=\"Allow this person to register with the room?\" type=\"boolean\" var=\"muc#register_allow\"><value>false</value></field></x></message>"
+    )
+}
+
+#[test]
+fn registration_request_sends_each_owner_the_approval_form_and_the_requester_an_empty_result() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(ALICE_PHONE, "phone");
+    rig.join(BOB, "bob");
+
+    let out = rig.run(
+        Some(request(CAROL, None, RequestKind::Iq)),
+        ask_registration(CAROL, "<third & witch>"),
+    );
+    let sent: Vec<(&str, &str)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.xml.as_str()))
+        .collect();
+    let form = |to| registration_approval(to, "&lt;third &amp; witch&gt;", "carol@localhost");
+    let expected = [
+        (ALICE, form(ALICE)),
+        (ALICE_PHONE, form(ALICE_PHONE)),
+        (
+            CAROL,
+            format!(
+                "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{CAROL}\" id=\"id1\" type=\"result\"/>"
+            ),
+        ),
+    ];
+    let expected: Vec<(&str, &str)> = expected
+        .iter()
+        .map(|(to, xml)| (*to, xml.as_str()))
+        .collect();
+    assert_eq!(sent, expected);
+}
+
+#[test]
+fn registration_approval_skips_owners_already_gone() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    let phone_visit = rig.join(ALICE_PHONE, "phone")[0].visit;
+
+    let gone = HashSet::from([phone_visit]);
+    let mut recipients = Vec::new();
+    let request = request(CAROL, None, RequestKind::Iq);
+    for mut source in rig.sources(Some(request), ask_registration(CAROL, "thirdwitch")) {
+        while let Some(item) = source.next(&gone) {
+            recipients.push(item.unwrap().recipient.to_string());
+        }
+    }
+    assert_eq!(recipients, [ALICE, CAROL]);
+}
+
+#[test]
+fn the_invitation_of_an_approved_user_names_the_approver_without_the_id_of_the_approval() {
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.owner(
+        ALICE,
+        OwnerRequest::Submit(Submission {
+            membersonly: Some(true),
+            ..Submission::default()
+        }),
+    );
+    let out = rig.run(
+        Some(request(ALICE, None, RequestKind::Message)),
+        CommandKind::RegisterDecision {
+            real: ALICE.into(),
+            decision: Decision {
+                jid: "carol@localhost".into(),
+                nick: "thirdwitch".into(),
+                allow: true,
+            },
+            local: true,
+        },
+    );
+    assert_eq!(
+        sent(&out),
+        [(
+            "carol@localhost",
+            format!(
+                "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"carol@localhost\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><invite from=\"alice@localhost\"/></x></message>"
+            )
+            .as_str()
+        )]
+    );
 }
 
 #[test]

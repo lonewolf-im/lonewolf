@@ -9,9 +9,9 @@ use super::rows::{Listed, StoredAffiliation};
 use super::{
     Affiliation, AffiliationEntry, AffiliationItem, Change, Ctx, Event, Lapse, Lapsed, ListPage,
     MAX_OWNER_BYTES, MAX_OWNERS, Member, Occupant, Outcome, Output, PageRequest, Phase,
-    RefusedItem, Regrade, Removal, Removed, Reply, Role, RoleItem, Room, Selection, Target,
+    RefusedItem, Regrade, Removal, Removed, Reply, Role, RoleItem, Room, Selection,
     VOICE_REQUEST_INTERVAL, VoiceRequest, Whois, administers, bare_jid, default_role, domain_of,
-    select,
+    select, targets_of,
 };
 use crate::muc::Limits;
 use crate::muc::admin::{affiliation_item_len, role_item_len};
@@ -328,17 +328,9 @@ impl Room {
         {
             return ctx.answer(Reply::ResourceConstraint);
         }
-        let moderators: Vec<Target> = self
-            .members
-            .iter()
-            .filter(|member| member.role == Role::Moderator)
-            .filter_map(|member| {
-                self.targets
-                    .iter()
-                    .find(|target| target.real == member.real)
-                    .cloned()
-            })
-            .collect();
+        let moderators = targets_of(&self.members, &self.targets, |member| {
+            member.role == Role::Moderator
+        });
         if moderators.is_empty() {
             return ctx.quiet();
         }
@@ -563,11 +555,11 @@ impl Room {
         (put, delete)
     }
 
-    /// Removes the affiliations, remembered roles and remembered invitations of `accounts`, bare JIDs of deleted local
-    /// accounts, moves the room to its first remaining owner when one of them holds it, and tells the occupants what
-    /// that changes, as a change of each affiliation to none without an actor or a reason would. Keeps an owner that no
-    /// other owner would replace. A domain ban stays, so a visit that only its own entry exempted from that ban is
-    /// removed, and so is every visit of those accounts in a members-only room.
+    /// Removes the affiliations, remembered roles, remembered invitations and recent registration requests of
+    /// `accounts`, bare JIDs of deleted local accounts, moves the room to its first remaining owner when one of them
+    /// holds it, and tells the occupants what that changes, as a change of each affiliation to none without an actor or
+    /// a reason would. Keeps an owner that no other owner would replace. A domain ban stays, so a visit that only its
+    /// own entry exempted from that ban is removed, and so is every visit of those accounts in a members-only room.
     pub(super) fn forget_accounts<A: ChunkAllocator>(
         &mut self,
         accounts: &[Box<str>],
@@ -577,6 +569,7 @@ impl Room {
             changed |= self.affiliations.forget(account);
             self.remembered.forget(account);
             self.invitations.forget(account);
+            self.requesters.forget(account);
         }
         self.holder.forget(&self.affiliations, |jid| {
             accounts.iter().any(|account| **account == *jid)

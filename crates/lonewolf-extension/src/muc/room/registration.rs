@@ -5,12 +5,14 @@ use std::sync::Arc;
 
 use lonewolf_util::arena::ChunkAllocator;
 
+use super::requesters::Admission;
 use super::{
-    AffiliationItem, Ctx, Outcome, Phase, Reply, Room, RoomWrite, bare_jid, may_reserve_nick,
+    Affiliation, AffiliationItem, Change, Ctx, Event, Outcome, Phase, Reply, Room, RoomWrite,
+    administers, bare_jid, may_reserve_nick, targets_of,
 };
 use crate::muc::Limits;
 use crate::muc::metrics::RegistrationOutcome;
-use crate::muc::register::RegisterRequest;
+use crate::muc::register::{Decision, RegisterRequest};
 
 /// What a registration request comes to.
 enum Registration {
@@ -18,24 +20,27 @@ enum Registration {
     Answer(Reply),
     /// A new reserved nickname for the sender, or none, and no other change.
     Change(AffiliationItem),
+    /// A request for membership under this nickname, which an owner or admin decides.
+    Ask(Arc<str>),
 }
 
 impl Room {
-    /// Judges `request` from `real`, who registers only for its own bare JID. A banned user and one without an
-    /// affiliation get the same answer, so that neither learns of a ban.
+    /// Judges `request` from `real`, who registers only for its own bare JID. A bare domain cannot ask for a
+    /// membership, because only a user can be a member.
     fn registration(&self, real: &str, request: &RegisterRequest, limits: &Limits) -> Registration {
         let bare = bare_jid(real);
         if self.phase == Phase::Locked && !self.is_owner(bare) {
             return Registration::Answer(Reply::ItemNotFound);
         }
-        let affiliation = self.affiliations.own(bare);
+        let affiliation = self.affiliations.of(bare);
+        let may_ask = affiliation.is_none() && bare.contains('@');
         let held = self.affiliations.nick_of(bare);
         let nick = match (request, held) {
             (RegisterRequest::Release, None) => {
                 return Registration::Answer(Reply::RegistrationRequired);
             }
             (RegisterRequest::Release, Some(_)) => None,
-            _ if !may_reserve_nick(affiliation) => {
+            _ if !may_ask && !may_reserve_nick(affiliation) => {
                 return Registration::Answer(Reply::NotAllowed);
             }
             (RegisterRequest::Requirements, Some(nick)) => {
@@ -49,6 +54,9 @@ impl Room {
             }
             (RegisterRequest::Reserve { nick }, _) if self.nick_conflicts(nick, bare, &[]) => {
                 return Registration::Answer(Reply::Conflict);
+            }
+            (RegisterRequest::Reserve { nick }, _) if may_ask => {
+                return Registration::Ask(Arc::clone(nick));
             }
             (RegisterRequest::Reserve { nick }, _) => Some(Arc::clone(nick)),
         };
@@ -66,8 +74,8 @@ impl Room {
         }
     }
 
-    /// Reserves or releases the nickname of `real`, or answers why not. Tells the occupants nothing, because no
-    /// nickname in the room changes.
+    /// Reserves or releases the nickname of `real`, passes its request for membership on, or answers why not. A change
+    /// tells the occupants nothing, because no nickname in the room changes.
     pub(super) fn register<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
@@ -76,6 +84,7 @@ impl Room {
     ) -> Outcome<A> {
         let item = match self.registration(real, request, ctx.limits) {
             Registration::Answer(reply) => return ctx.answer(reply),
+            Registration::Ask(nick) => return self.ask_registration(ctx, real, nick),
             Registration::Change(item) => item,
         };
         let nick = item.nick.as_ref().and_then(Option::as_ref);
@@ -88,6 +97,93 @@ impl Room {
         ctx.answer(Reply::Done)
     }
 
+    /// Sends the request to every owner and admin in the room. An accepted request takes a place among the recent ones
+    /// and gets the same answer whether or not one of them is there, so that the requester cannot tell.
+    fn ask_registration<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        nick: Arc<str>,
+    ) -> Outcome<A> {
+        let requester = bare_jid(real);
+        let refusal = match self.requesters.admit(requester, ctx.now) {
+            Admission::Admitted => None,
+            Admission::Repeated => Some(Reply::Done),
+            Admission::Full => Some(Reply::ResourceConstraint),
+        };
+        if let Some(reply) = refusal {
+            self.metrics.registration(RegistrationOutcome::RateLimited);
+            return ctx.answer(reply);
+        }
+        let approvers = targets_of(&self.members, &self.targets, |member| {
+            administers(member.affiliation)
+        });
+        if approvers.is_empty() {
+            self.metrics.registration(RegistrationOutcome::Dropped);
+            return ctx.answer(Reply::Done);
+        }
+        self.metrics.registration(RegistrationOutcome::Forwarded);
+        let event = Event::RegistrationAsked {
+            nick,
+            requester: Arc::from(requester),
+            approvers,
+        };
+        ctx.changed(Change::None, event, Reply::Done)
+    }
+
+    /// The member that `decision` from `real` adds, before the checks of a member-list change. None in place of a
+    /// refusal when the decision changes nothing: a denial, or an approval of a user who meanwhile got an affiliation
+    /// or is banned, also by a ban of the whole domain, which a member entry would lift for that user.
+    #[expect(
+        clippy::result_large_err,
+        reason = "Only the configuration reply is large, and this returns refusals."
+    )]
+    pub(super) fn approved_member(
+        &self,
+        real: &str,
+        decision: &Decision,
+        local: bool,
+    ) -> Result<AffiliationItem, Option<Reply>> {
+        let approver = bare_jid(real);
+        if self.phase == Phase::Locked && !self.is_owner(approver) {
+            return Err(Some(Reply::ItemNotFound));
+        }
+        if !administers(self.affiliations.own(approver)) {
+            return Err(Some(Reply::Forbidden));
+        }
+        if !decision.allow || self.affiliations.of(&decision.jid).is_some() {
+            return Err(None);
+        }
+        Ok(AffiliationItem {
+            jid: Arc::clone(&decision.jid),
+            affiliation: Some(Affiliation::Member),
+            nick: Some(Some(Arc::clone(&decision.nick))),
+            reason: None,
+            local,
+        })
+    }
+
+    /// Makes the user of an approved request a member with the requested nickname, as a member-list change from `real`
+    /// would. The approver gets an answer only when the room refuses that change.
+    pub(super) fn decide_registration<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        decision: &Decision,
+        local: bool,
+    ) -> Outcome<A> {
+        let member = match self.approved_member(real, decision, local) {
+            Ok(member) => member,
+            Err(Some(reply)) => return ctx.answer(reply),
+            Err(None) => return ctx.quiet(),
+        };
+        let mut outcome = self.change_affiliations(ctx, real, vec![member]);
+        outcome.output.reply.take_if(|reply| *reply == Reply::Done);
+        // The approver sent a form and no `muc#admin` item that an error could name.
+        outcome.output.refused = None;
+        outcome
+    }
+
     /// The write that stores the nickname change of an accepted registration, or None when nothing changes.
     pub(super) fn registration_write(
         &self,
@@ -96,7 +192,7 @@ impl Room {
         limits: &Limits,
     ) -> Option<RoomWrite> {
         match self.registration(real, request, limits) {
-            Registration::Answer(_) => None,
+            Registration::Answer(_) | Registration::Ask(_) => None,
             Registration::Change(item) => self.affiliation_write(slice::from_ref(&item)),
         }
     }

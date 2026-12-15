@@ -109,6 +109,13 @@ pub(super) fn set<T>(slot: &mut Option<T>, value: Option<T>) -> Result<(), FormE
     Ok(())
 }
 
+pub(super) fn form_refusal(error: FormError) -> StanzaErrorCondition {
+    match error {
+        FormError::Malformed => StanzaErrorCondition::BadRequest,
+        FormError::Access(_) => StanzaErrorCondition::InternalServerError,
+    }
+}
+
 /// Reads a destruction, accepting and dropping a `<password/>` for the alternate venue because the room never
 /// passes it on.
 fn destroy<A: ChunkAllocator, R: ArenaRead>(

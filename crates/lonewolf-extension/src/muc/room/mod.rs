@@ -17,6 +17,7 @@ mod record;
 mod registration;
 mod registry;
 mod remembered;
+mod requesters;
 mod rows;
 mod store;
 #[cfg(test)]
@@ -44,6 +45,7 @@ pub(super) use record::{RecordOwner, RoomRecord};
 pub(super) use registry::Ended;
 pub(super) use registry::{Refusal, Refused, Registry};
 use remembered::RememberedRoles;
+use requesters::Requesters;
 pub(super) use rows::StoredAffiliation;
 pub(super) use store::{RoomStore, StoredLists, StoredRooms};
 use visitors::VisitorHold;
@@ -65,7 +67,7 @@ use budget::COMMAND_BYTES;
 use super::Limits;
 use super::invite::Invitation;
 use super::metrics::{DepartureReason, JoinOutcome, MucMetrics};
-use super::register::RegisterRequest;
+use super::register::{Decision, RegisterRequest};
 use crate::delivery::DeliveryError;
 use crate::service::{RoomFacts, ServiceSender};
 
@@ -168,17 +170,22 @@ pub(super) struct DormantRoom {
     /// Kept because an owner or admin outside an empty room can make it invite, which would otherwise start each time
     /// with a full budget and forget the invitation at once.
     invitations: Invitations,
+    /// Kept because a user can ask an empty room for a membership, and a table that started anew each time would tell
+    /// from its refusals that the room is empty.
+    requesters: Requesters,
 }
 
 impl DormantRoom {
-    /// Removes the affiliation, remembered role and remembered invitations of `account`, the bare JID of a deleted
-    /// local account, and moves the room to the first remaining owner when the account holds it.
+    /// Removes the affiliation, remembered role, remembered invitations and recent registration request of `account`,
+    /// the bare JID of a deleted local account, and moves the room to the first remaining owner when the account holds
+    /// it.
     fn forget(&mut self, account: &str) {
         self.affiliations.forget(account);
         self.holder
             .forget(&self.affiliations, |jid| *jid == *account);
         self.remembered.forget(account);
         self.invitations.forget(account);
+        self.requesters.forget(account);
     }
 
     /// Whether the deleted local account `account` is the only owner.
@@ -187,8 +194,8 @@ impl DormantRoom {
     }
 
     /// A stored room with its owners, its holder and the stored entries of its lists, which a limit lowered since does
-    /// not cut, without history, remembered roles or invitations. Its owners are local accounts, because only those may
-    /// own a persistent room.
+    /// not cut, without history, remembered roles, invitations or registration requests. Its owners are local accounts,
+    /// because only those may own a persistent room.
     pub(super) fn restored(record: RoomRecord, lists: Vec<StoredAffiliation>) -> Self {
         let mut affiliations = Affiliations::default();
         for owner in record.owners {
@@ -213,6 +220,7 @@ impl DormantRoom {
             history: History::default(),
             remembered: RememberedRoles::default(),
             invitations: Invitations::default(),
+            requesters: Requesters::default(),
         }
     }
 
@@ -272,6 +280,7 @@ pub(super) struct Room {
     history: History,
     remembered: RememberedRoles,
     invitations: Invitations,
+    requesters: Requesters,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
     pending: Arc<PlMutex<PendingIqs>>,
@@ -414,6 +423,13 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     Register {
         real: Arc<str>,
         request: RegisterRequest,
+    },
+    /// The answer of an owner or admin to a request for membership.
+    RegisterDecision {
+        real: Arc<str>,
+        decision: Decision,
+        /// The named user is an account of this server.
+        local: bool,
     },
     /// Carries nothing; the actor handles its condemnations before every command.
     Wake,
@@ -620,6 +636,11 @@ impl<A: ChunkAllocator> Command<A> {
             CommandKind::Voice {
                 real,
                 request: VoiceRequest::Decide { nick, jid, .. },
+            }
+            | CommandKind::RegisterDecision {
+                real,
+                decision: Decision { nick, jid, .. },
+                ..
             } => real.len() + nick.len() + jid.len(),
             CommandKind::Invite { real, invites } => {
                 real.len()
@@ -676,7 +697,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Voice { real, .. }
             | Self::Invite { real, .. }
             | Self::Decline { real, .. }
-            | Self::Register { real, .. } => real,
+            | Self::Register { real, .. }
+            | Self::RegisterDecision { real, .. } => real,
             Self::Wake => "",
         }
     }
@@ -699,7 +721,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::Voice { .. }
             | Self::Invite { .. }
             | Self::Decline { .. }
-            | Self::Register { .. } => Some(Reply::ItemNotFound),
+            | Self::Register { .. }
+            | Self::RegisterDecision { .. } => Some(Reply::ItemNotFound),
             Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } | Self::Wake => {
                 None
             }
@@ -906,6 +929,13 @@ pub(super) enum Event<A: ChunkAllocator> {
         real: Arc<str>,
         moderators: Vec<Target>,
     },
+    /// To each of `approvers`, from the room: the form that makes `requester`, a bare JID, a member with the reserved
+    /// nickname `nick`.
+    RegistrationAsked {
+        nick: Arc<str>,
+        requester: Arc<str>,
+        approvers: Vec<Target>,
+    },
     /// To `inviter`, a bare JID, from the room: the decline of `invitee`, a bare JID.
     Declined {
         invitee: Arc<str>,
@@ -1070,6 +1100,20 @@ pub(super) fn may_reserve_nick(affiliation: Option<Affiliation>) -> bool {
     )
 }
 
+/// The targets of the visits whose member `wanted` picks, in join order.
+fn targets_of(
+    members: &[Member],
+    targets: &[Target],
+    wanted: impl Fn(&Member) -> bool,
+) -> Vec<Target> {
+    members
+        .iter()
+        .zip(targets)
+        .filter(|(member, target)| member.real == target.real && wanted(member))
+        .map(|(_, target)| target.clone())
+        .collect()
+}
+
 pub(super) fn bare_jid(full: &str) -> &str {
     full.split_once('/').map_or(full, |(bare, _)| bare)
 }
@@ -1102,6 +1146,7 @@ impl Room {
             history: History::default(),
             remembered: RememberedRoles::default(),
             invitations: Invitations::default(),
+            requesters: Requesters::default(),
             numbers,
             visitors,
             pending,
@@ -1128,6 +1173,7 @@ impl Room {
             history,
             remembered,
             invitations,
+            requesters,
         } = dormant;
         Self {
             phase: Phase::Open,
@@ -1138,6 +1184,7 @@ impl Room {
             history,
             remembered,
             invitations,
+            requesters,
             ..Self::new(id, numbers, visitors, pending, listing, metrics)
         }
     }
@@ -1165,6 +1212,7 @@ impl Room {
             history: std::mem::take(&mut self.history),
             remembered: std::mem::take(&mut self.remembered),
             invitations: std::mem::take(&mut self.invitations),
+            requesters: std::mem::take(&mut self.requesters),
         })
     }
 
@@ -1286,6 +1334,18 @@ impl Room {
                 CommandKind::Invite { real, invites } => self.invite(ctx, &real, invites),
                 CommandKind::Decline { real, to, reason } => self.decline(ctx, &real, to, reason),
                 CommandKind::Register { real, request } => self.register(ctx, &real, &request),
+                CommandKind::RegisterDecision {
+                    real,
+                    decision,
+                    local,
+                } => {
+                    let outcome = self.decide_registration(ctx, &real, &decision, local);
+                    if outcome.output.reply.is_none() {
+                        // The invitation that an approval sends must not carry the ID of the approver's message.
+                        request = None;
+                    }
+                    outcome
+                }
                 CommandKind::Wake => ctx.quiet(),
             }
         };
@@ -1346,13 +1406,18 @@ impl Room {
                 self.record(&self.config, Some(&subject), None)
             }
             CommandKind::Affiliations { real, items } if self.config.persistent => {
-                if self.affiliation_refusal(real, items, limits).is_some() {
-                    return None;
-                }
-                self.affiliation_write(items)
+                self.accepted_write(real, items, limits)
             }
             CommandKind::Register { real, request } if self.config.persistent => {
                 self.registration_write(real, request, limits)
+            }
+            CommandKind::RegisterDecision {
+                real,
+                decision,
+                local,
+            } if self.config.persistent => {
+                let member = self.approved_member(real, decision, *local).ok()?;
+                self.accepted_write(real, std::slice::from_ref(&member), limits)
             }
             CommandKind::Invite { real, invites } if self.config.persistent => {
                 let members = self.invitation_check(real, invites, limits, now).ok()?;
@@ -1362,6 +1427,20 @@ impl Room {
             }
             _ => None,
         }
+    }
+
+    /// The write that stores the affiliation set `items` from `real`, or None when the room refuses it or it changes
+    /// nothing.
+    fn accepted_write(
+        &self,
+        real: &str,
+        items: &[AffiliationItem],
+        limits: &Limits,
+    ) -> Option<RoomWrite> {
+        if self.affiliation_refusal(real, items, limits).is_some() {
+            return None;
+        }
+        self.affiliation_write(items)
     }
 
     /// The write that stores what the accepted set `items` changes, or None when it changes nothing.
@@ -1786,6 +1865,7 @@ impl Room {
         self.history = History::default();
         self.remembered.clear();
         self.invitations = Invitations::default();
+        self.requesters = Requesters::default();
     }
 
     fn presence<A: ChunkAllocator>(

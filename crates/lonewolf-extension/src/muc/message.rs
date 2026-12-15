@@ -7,7 +7,8 @@ use std::time::SystemTime;
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::{Jid, JidError};
 use lonewolf_xmpp::parser::{INGRESS_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
-use lonewolf_xmpp::stanza::{BuildError, CLIENT_NAMESPACE, RoutedStanza, StanzaRef};
+use lonewolf_xmpp::stanza::data_form::{self, FormError, form_type};
+use lonewolf_xmpp::stanza::{BuildError, CLIENT_NAMESPACE, ElementRef, RoutedStanza, StanzaRef};
 
 use super::USER_NAMESPACE;
 use super::options::MAX_MESSAGE_BYTES;
@@ -46,6 +47,28 @@ pub(super) fn changes_subject<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<b
 
 pub(super) fn has_body<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
     Ok(view.child("body", view.namespace().as_str())?.is_some())
+}
+
+/// The first submitted form of type `wanted` in a message, None when it has none.
+pub(super) fn submitted_form<'a, R: ArenaRead>(
+    message: &StanzaRef<'a, R>,
+    wanted: &str,
+) -> Result<Option<ElementRef<'a, R>>, HandleError> {
+    for child in message.children()? {
+        let form = child?;
+        if form.name() != "x"
+            || form.namespace() != data_form::NAMESPACE
+            || form.attribute("type", "")? != Some("submit")
+        {
+            continue;
+        }
+        match form_type(&form) {
+            Ok(Some(named)) if named == wanted => return Ok(Some(form)),
+            Ok(_) | Err(FormError::Malformed) => {}
+            Err(FormError::Access(error)) => return Err(error),
+        }
+    }
+    Ok(None)
 }
 
 /// Encodes every `<subject/>` child, with its language, as the document the room stores.

@@ -48,7 +48,7 @@ use address::{Address, classify};
 use admin::{AdminRequest, MAX_ADMIN_LIST_REPLY_BYTES, admin_envelope_len, page_request};
 use disco::ServiceQuery;
 use invite::UserMessage;
-use message::{CopyRefusal, check_limits, groupchat_copy};
+use message::{CopyRefusal, check_limits, groupchat_copy, submitted_form};
 use metrics::{MucCollector, MucMetrics, RefusalReason};
 use operator::{operator_destroy, operator_rooms, storage_error};
 use options::{MAX_AFFILIATIONS_PER_ROOM, MucOptions};
@@ -843,7 +843,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
     }
 
     /// Queues an invitation request or a decline within the room message limits, and hands any other normal message to
-    /// the room to the voice path.
+    /// the room to the form path.
     async fn user_message<R: ArenaRead>(
         &self,
         view: &StanzaRef<'_, R>,
@@ -853,7 +853,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
     ) -> Result<(), RoomRefusal> {
         let outbound = self.context.outbound;
         let Some(message) = invite::parse(view, || outbound.arena())? else {
-            return self.voice(view, room, real, id).await;
+            return self.submitted(view, room, real, id).await;
         };
         check_limits(view, self.service.limits.max_message_bytes.get())?;
         let command = match message {
@@ -882,22 +882,31 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         Ok(self.enqueue(room, request, command).await?)
     }
 
-    /// Queues a voice request or a moderator's decision. Any other normal message to the room is
-    /// `service-unavailable`.
-    async fn voice<R: ArenaRead>(
+    /// Queues the decision on a registration request, a voice request or a moderator's decision on one. Any other
+    /// normal message to the room is `service-unavailable`.
+    async fn submitted<R: ArenaRead>(
         &self,
         view: &StanzaRef<'_, R>,
         room: &str,
         real: Arc<str>,
         id: Option<Box<str>>,
     ) -> Result<(), RoomRefusal> {
-        let form = voice::request_form(view)
-            .map_err(internal)?
-            .ok_or(StanzaErrorCondition::ServiceUnavailable)?;
-        let request = voice::parse(&form, || self.context.outbound.arena())?;
-        let command = CommandKind::Voice {
-            real: Arc::clone(&real),
-            request,
+        let outbound = self.context.outbound;
+        let form = |form_type| submitted_form(view, form_type).map_err(internal);
+        let command = if let Some(form) = form(register::REGISTER_FORM_TYPE)? {
+            let decision = register::decision(&form, || outbound.arena())?;
+            CommandKind::RegisterDecision {
+                real: Arc::clone(&real),
+                local: outbound.is_local_host(domain_of(&decision.jid)),
+                decision,
+            }
+        } else if let Some(form) = form(voice::REQUEST_FORM_TYPE)? {
+            CommandKind::Voice {
+                real: Arc::clone(&real),
+                request: voice::parse(&form, || outbound.arena())?,
+            }
+        } else {
+            return Err(StanzaErrorCondition::ServiceUnavailable.into());
         };
         let request = Request {
             id,

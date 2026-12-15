@@ -12,7 +12,7 @@ use crate::delivery::HandlerError;
 use crate::muc::ADMIN_NAMESPACE;
 use crate::service::Sent;
 
-const MUC: &str = "http://jabber.org/protocol/muc";
+pub(super) const MUC: &str = "http://jabber.org/protocol/muc";
 const USER: &str = "http://jabber.org/protocol/muc#user";
 const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
 pub(super) const OWNER: &str = "http://jabber.org/protocol/muc#owner";

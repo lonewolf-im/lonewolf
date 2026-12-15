@@ -8,12 +8,12 @@ use lonewolf_xmpp::stanza::{
 
 use super::budget::unlock;
 use super::rooms::{
-    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, HEATH, HEATHWITCH, ROOM, SECONDWITCH, THIRDWITCH,
-    assert_reflected_to, groupchat_with, iq, join, open_room, presence, room_with_bob,
+    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, HEATH, HEATHWITCH, MUC, ROOM, SECONDWITCH,
+    THIRDWITCH, assert_reflected_to, groupchat_with, iq, join, open_room, presence, room_with_bob,
 };
 use super::support::{El, G, Harness, Out, SERVICE, el, stanza, stanza_scoped};
 use crate::muc::metrics::{DepartureReason, RefusalReason};
-use crate::muc::room::{PRIVATE_BOUNCE_GRACE, ROOM_MAILBOX};
+use crate::muc::room::{BOUNCE_GRACE, ROOM_MAILBOX};
 use crate::service::Sent;
 
 const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
@@ -81,6 +81,28 @@ fn say(h: &Harness, from: &str, id: &str) {
         .unwrap();
 }
 
+fn set_subject(h: &Harness, id: &str, text: &str) {
+    h.send(groupchat_with(
+        ALICE,
+        id,
+        &[el("subject", CLIENT).text(text)],
+    ))
+    .unwrap();
+}
+
+fn join_without_history(from: &str, to: &str) -> RoutedStanza<G> {
+    let history = el("history", MUC).attr("maxstanzas", "0");
+    let muc = el("x", MUC).child(history);
+    presence(from, to, "join2", PresenceType::Available, &[muc])
+}
+
+fn groupchat_to_bob(sent: &[Out]) -> Vec<&str> {
+    sent.iter()
+        .filter(|out| out.to == BOB && out.xml.contains("type=\"groupchat\""))
+        .map(|out| out.from.as_str())
+        .collect()
+}
+
 fn whisper(h: &Harness, from: &str, to: &str) {
     h.send(stanza(
         StanzaType::Message(MessageType::Chat),
@@ -108,6 +130,31 @@ fn assert_ignored(h: &Harness, occupants: &[&str], what: &str) {
     assert_eq!(error_replies(h), 0, "{what}");
 }
 
+/// An error from Bob is ignored until the grace that starts now ends, and then removes him.
+fn assert_grace_starts_now(h: &Harness, what: &str) {
+    let instant = Duration::from_nanos(1);
+    let removals = error_replies(h);
+    for wait in [Duration::ZERO, BOUNCE_GRACE.saturating_sub(instant)] {
+        h.outbound.sender.advance(wait);
+        h.send(bounce(MESSAGE, BOB, SECONDWITCH, "service-unavailable"))
+            .unwrap();
+        let sent = h.sends();
+        assert!(sent.is_empty(), "{what} after {wait:?}: {sent:?}");
+    }
+    assert_eq!(error_replies(h), removals, "{what}");
+
+    h.outbound.sender.advance(instant);
+    assert_removable(h, what);
+}
+
+fn assert_removable(h: &Harness, what: &str) {
+    let removals = error_replies(h);
+    h.send(bounce(MESSAGE, BOB, SECONDWITCH, "service-unavailable"))
+        .unwrap();
+    assert!(!h.sends().is_empty(), "{what}");
+    assert_eq!(error_replies(h), removals + 1, "{what}");
+}
+
 #[test]
 fn each_delivery_error_ends_the_senders_visit_with_status_333() {
     let h = Harness::new(None);
@@ -129,7 +176,7 @@ fn each_delivery_error_ends_the_senders_visit_with_status_333() {
                 );
                 assert!(h.routed().is_empty());
 
-                h.send(join(BOB, THIRDWITCH)).unwrap();
+                h.send(join_without_history(BOB, THIRDWITCH)).unwrap();
                 h.delivered();
                 say(&h, ALICE, "back");
                 assert_reflected_to(&h, "back", &[ALICE, BOB, CAROL]);
@@ -434,7 +481,7 @@ fn an_error_within_a_minute_of_a_private_message_removes_nobody() {
     let instant = Duration::from_nanos(1);
     for (writer, occupant) in [(CAROL, SECONDWITCH), (ALICE, FIRSTWITCH)] {
         whisper(&h, writer, THIRDWITCH);
-        for wait in [Duration::ZERO, PRIVATE_BOUNCE_GRACE.saturating_sub(instant)] {
+        for wait in [Duration::ZERO, BOUNCE_GRACE.saturating_sub(instant)] {
             h.outbound.sender.advance(wait);
             for kind in [MESSAGE, PRESENCE] {
                 for to in [occupant, ROOM, FIRSTWITCH, SECONDWITCH, GHOST] {
@@ -472,14 +519,19 @@ fn a_later_private_message_from_anyone_restarts_the_minute() {
 }
 
 #[test]
-fn only_a_private_message_forwarded_to_the_occupant_protects_it() {
+fn live_messages_and_private_messages_to_or_from_others_do_not_protect_an_occupant() {
     let h = Harness::new(None);
     room_with_carol(&h);
     whisper(&h, BOB, SECONDWITCH);
     whisper(&h, HEATH, THIRDWITCH);
     whisper(&h, ALICE, SECONDWITCH);
     say(&h, ALICE, "aloud");
-    h.delivered();
+    set_subject(&h, "subject1", BODY);
+    assert_eq!(
+        groupchat_to_bob(&h.delivered()),
+        [FIRSTWITCH, FIRSTWITCH],
+        "both reach Bob live"
+    );
 
     h.send(bounce(MESSAGE, BOB, SECONDWITCH, "service-unavailable"))
         .unwrap();
@@ -506,4 +558,104 @@ fn a_nickname_change_keeps_the_protection_of_a_private_message() {
         .unwrap();
 
     assert_ignored(&h, &[ALICE, BOB, CAROL], "renamed");
+}
+
+#[test]
+fn a_user_removed_by_an_error_joins_again_whatever_the_room_replays() {
+    let h = Harness::new(None);
+    room_with_carol(&h);
+    say(&h, CAROL, "once");
+    h.delivered();
+    assert_removable(&h, "live message");
+
+    for attempt in 0..3 {
+        h.outbound.sender.advance(BOUNCE_GRACE * 2);
+        h.send(join(BOB, THIRDWITCH)).unwrap();
+        assert_eq!(
+            groupchat_to_bob(&h.delivered()),
+            [SECONDWITCH, ROOM],
+            "history, then the empty subject"
+        );
+        assert_grace_starts_now(&h, &format!("history, join {attempt}"));
+    }
+}
+
+#[test]
+fn a_stored_subject_replayed_on_join_protects_the_visit() {
+    for text in [BODY, ""] {
+        let h = Harness::new(None);
+        room_with_carol(&h);
+        set_subject(&h, "subject1", text);
+        h.delivered();
+        assert_removable(&h, "live subject");
+
+        h.send(join_without_history(BOB, THIRDWITCH)).unwrap();
+        assert_eq!(groupchat_to_bob(&h.delivered()), [FIRSTWITCH]);
+        assert_grace_starts_now(&h, "stored subject");
+    }
+}
+
+#[test]
+fn a_join_by_an_occupant_protects_the_visit_only_when_it_replays_something() {
+    for (what, nick) in [("resync", THIRDWITCH), ("rename", GHOST)] {
+        let h = Harness::new(None);
+        room_with_carol(&h);
+        say(&h, CAROL, "once");
+        h.delivered();
+        h.send(join(BOB, nick)).unwrap();
+        assert_eq!(groupchat_to_bob(&h.delivered()), [SECONDWITCH, ROOM]);
+        assert_grace_starts_now(&h, &format!("{what} with history"));
+
+        let h = Harness::new(None);
+        room_with_carol(&h);
+        set_subject(&h, "subject1", BODY);
+        h.delivered();
+        h.send(join_without_history(BOB, nick)).unwrap();
+        assert_eq!(groupchat_to_bob(&h.delivered()), [FIRSTWITCH]);
+        assert_grace_starts_now(&h, &format!("{what} with a stored subject"));
+
+        let h = Harness::new(None);
+        room_with_carol(&h);
+        say(&h, CAROL, "once");
+        h.delivered();
+        h.send(join_without_history(BOB, nick)).unwrap();
+        assert_eq!(groupchat_to_bob(&h.delivered()), [ROOM]);
+        assert_removable(&h, &format!("{what} without a replay"));
+    }
+}
+
+#[test]
+fn a_join_that_replays_nothing_does_not_protect_the_visit() {
+    let h = Harness::new(None);
+    room_with_carol(&h);
+    say(&h, CAROL, "once");
+    h.delivered();
+    assert_removable(&h, "live message");
+
+    h.send(join_without_history(BOB, THIRDWITCH)).unwrap();
+    assert_eq!(groupchat_to_bob(&h.delivered()), [ROOM]);
+    assert_removable(&h, "no history and no stored subject");
+}
+
+#[test]
+fn a_presence_change_without_a_join_does_not_protect_the_visit() {
+    for nick in [THIRDWITCH, GHOST] {
+        let h = Harness::new(None);
+        room_with_carol(&h);
+        say(&h, CAROL, "once");
+        set_subject(&h, "subject1", BODY);
+        h.delivered();
+
+        let show = el("show", CLIENT).text("away");
+        h.send(presence(
+            BOB,
+            nick,
+            "away1",
+            PresenceType::Available,
+            &[show],
+        ))
+        .unwrap();
+        assert!(groupchat_to_bob(&h.delivered()).is_empty());
+        assert_removable(&h, nick);
+    }
 }

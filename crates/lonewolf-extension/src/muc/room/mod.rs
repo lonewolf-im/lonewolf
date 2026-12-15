@@ -83,9 +83,9 @@ pub(in crate::muc) const MAX_DESTROY_REASON_BYTES: usize = 1_024;
 pub(super) const NO_VISIT: u64 = u64::MAX;
 /// The least time between two voice requests that one visit gets forwarded.
 pub(super) const VOICE_REQUEST_INTERVAL: Duration = Duration::from_secs(60);
-/// How long a private message keeps error replies from ending its recipient's visit, because a user who blocked the
-/// sender can send the same error as a session that is gone.
-pub(super) const PRIVATE_BOUNCE_GRACE: Duration = Duration::from_secs(60);
+/// How long a private message or a replay keeps error replies from ending its recipient's visit, because the server of
+/// a user who blocked the author can send the same error as for a session that is gone.
+pub(super) const BOUNCE_GRACE: Duration = Duration::from_secs(60);
 pub(super) const MAX_OWNERS: usize = 16;
 /// The address and reserved nickname bytes of all owners of one room.
 pub(super) const MAX_OWNER_BYTES: usize = 4_096;
@@ -132,8 +132,8 @@ struct Visit {
     nick: Arc<str>,
     /// When the room last forwarded a voice request of this visit.
     voice_asked: Option<Instant>,
-    /// When the room last forwarded a private message to this visit, whoever sent it.
-    private_sent: Option<Instant>,
+    /// When the room last sent this visit a private message, a history or a stored subject, whoever wrote it.
+    grace_from: Option<Instant>,
     /// Releases the visitor slot, so every path that removes a visit returns it.
     _hold: VisitorHold,
 }
@@ -1622,15 +1622,24 @@ impl Room {
         ctx.answer(reply)
     }
 
-    /// The history that `real` gets when it joins now, as the join's `request` and the room limit allow.
-    fn recent(
-        &self,
+    /// The history that the visit of `real` gets when it joins now, as the join's `request` and the room limit allow,
+    /// and the stored subject. Starts the grace of the visit when there is either: an error that answers a replay would
+    /// otherwise end every new visit of a user who blocked an author.
+    fn replay(
+        &mut self,
         ctx: &Ctx<'_>,
         real: &str,
         request: &HistoryRequest,
-    ) -> Vec<Arc<HistoryEntry>> {
+    ) -> (Vec<Arc<HistoryEntry>>, Option<Arc<Subject>>) {
         let max = self.config.max_history(ctx.limits.max_history_messages);
-        self.history.select(request, max, ctx.wall, real)
+        let history = self.history.select(request, max, ctx.wall, real);
+        let subject = self.subject.clone();
+        if (!history.is_empty() || subject.is_some())
+            && let Some(visit) = self.visits.get_mut(real)
+        {
+            visit.grace_from = Some(ctx.now);
+        }
+        (history, subject)
     }
 
     /// Adds a visit, which creates the room when it is absent.
@@ -1648,8 +1657,6 @@ impl Room {
         };
         let created = self.phase == Phase::Absent;
         let members = Arc::clone(&self.members);
-        let history = self.recent(&ctx, &real, history);
-        let subject = self.subject.clone();
         let targets = Arc::clone(&self.targets);
         if created {
             self.phase = Phase::Locked;
@@ -1657,6 +1664,7 @@ impl Room {
             self.holder = Holder::of(&real, remote);
         }
         let joiner = self.add_visit(real, nick, presence, visit_hold);
+        let (history, subject) = self.replay(&ctx, &joiner.member.real, history);
         self.metrics.join(JoinOutcome::Admitted);
         let change = if created {
             Change::Created
@@ -1696,14 +1704,14 @@ impl Room {
             (Change::Updated, joiner, Some(Arc::clone(&self.targets)))
         };
         let members = Arc::clone(&self.members);
-        let history = self.recent(&ctx, real, history);
+        let (history, subject) = self.replay(&ctx, real, history);
         ctx.told(
             change,
             Event::Resynced {
                 joiner,
                 members,
                 history,
-                subject: self.subject.clone(),
+                subject,
                 update,
                 whois: self.config.whois,
             },
@@ -1762,13 +1770,12 @@ impl Room {
             visit: number,
         };
         let lapsed = Lapsed::new(Lapse::Withdrawn, self.pending.lock().for_target(number));
-        let (welcome, history, subject) = match join {
+        let (welcome, (history, subject)) = match join {
             Some(request) => (
                 Some(Arc::clone(&self.members)),
-                self.recent(&ctx, real, request),
-                self.subject.clone(),
+                self.replay(&ctx, real, request),
             ),
-            None => (None, Vec::new(), None),
+            None => (None, (Vec::new(), None)),
         };
         ctx.told(
             Change::Renamed,
@@ -1802,7 +1809,7 @@ impl Room {
                 number,
                 nick: Arc::clone(&nick),
                 voice_asked: None,
-                private_sent: None,
+                grace_from: None,
                 _hold: hold,
             },
         );
@@ -1959,8 +1966,8 @@ impl Room {
     fn bounced<A: ChunkAllocator>(&mut self, ctx: Ctx<'_>, real: &str) -> Outcome<A> {
         let blamed = self.visits.get(real).is_some_and(|visit| {
             visit
-                .private_sent
-                .is_none_or(|sent| ctx.now.saturating_duration_since(sent) >= PRIVATE_BOUNCE_GRACE)
+                .grace_from
+                .is_none_or(|from| ctx.now.saturating_duration_since(from) >= BOUNCE_GRACE)
         });
         if !blamed {
             return ctx.quiet();
@@ -2345,7 +2352,7 @@ impl Room {
         else {
             return ctx.quiet();
         };
-        visit.private_sent = Some(ctx.now);
+        visit.grace_from = Some(ctx.now);
         ctx.told(
             Change::None,
             Event::Private {

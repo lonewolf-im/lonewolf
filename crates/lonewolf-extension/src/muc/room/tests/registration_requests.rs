@@ -227,17 +227,49 @@ fn the_recent_requesters_are_bounded_in_address_bytes() {
 }
 
 #[test]
-fn a_nickname_that_another_user_reserved_or_uses_is_a_conflict_and_takes_no_place() {
+fn a_nickname_reserved_for_another_user_is_a_conflict_and_takes_no_place() {
     let mut rig = attended();
-    rig.apply(set(ALICE, vec![named("erin@localhost", MEMBER, "hag")]));
-    for nick in ["hag", "alice", "carol", "dave"] {
+    rig.apply(set(
+        ALICE,
+        vec![
+            named("erin@localhost", MEMBER, "hag"),
+            named("carol@localhost", MEMBER, "carol"),
+        ],
+    ));
+    for nick in ["hag", "carol"] {
         let outcome = unchanged(&mut rig, request(HAG, nick));
         assert_eq!(outcome.output.reply, Some(Reply::Conflict), "{nick}");
         assert!(outcome.output.event.is_none(), "{nick}");
     }
     assert!(rig.room.requesters.held().is_empty());
     assert_eq!(counted(&rig), [0, 0, 0]);
-    assert!(forwards(&mut rig, DAVE, "dave"), "the nickname dave uses");
+}
+
+#[test]
+fn a_nickname_in_use_is_forwarded_like_a_free_one_and_refused_only_to_the_approver() {
+    let mut rig = attended();
+    rig.apply(submit(ALICE, members_only(true)));
+    assert!(role_of(&rig.room, CAROL).is_some());
+    for (real, nick) in [(HAG, "carol"), (ERIN, "free")] {
+        let outcome = unchanged(&mut rig, request(real, nick));
+        assert_eq!(outcome.output.reply, Some(Reply::Done), "{nick}");
+        assert!(asked(&outcome).is_some(), "{nick}");
+    }
+    assert_eq!(counted(&rig), [2, 0, 0]);
+    assert_eq!(
+        unchanged(&mut rig, approve(ALICE, HAG_BARE, "carol"))
+            .output
+            .reply,
+        Some(Reply::Conflict)
+    );
+    rig.apply(leave(CAROL));
+    assert!(
+        rig.apply(approve(ALICE, HAG_BARE, "carol"))
+            .output
+            .reply
+            .is_none()
+    );
+    assert_eq!(nick_of(&rig, HAG_BARE), Some("carol"));
 }
 
 #[test]

@@ -26,7 +26,8 @@ enum Registration {
 
 impl Room {
     /// Judges `request` from `real`, who registers only for its own bare JID. A bare domain cannot ask for a
-    /// membership, because only a user can be a member.
+    /// membership, because only a user can be a member. A user who asks is refused a reserved nickname but not one in
+    /// use, so that the answer does not tell who is in the room.
     fn registration(&self, real: &str, request: &RegisterRequest, limits: &Limits) -> Registration {
         let bare = bare_jid(real);
         if self.phase == Phase::Locked && !self.is_owner(bare) {
@@ -52,11 +53,14 @@ impl Room {
             (RegisterRequest::Reserve { nick }, Some(held)) if nick == held => {
                 return Registration::Answer(Reply::Done);
             }
+            (RegisterRequest::Reserve { nick }, _) if may_ask => {
+                return match self.affiliations.reserved_after(nick, &[]) {
+                    Some(_) => Registration::Answer(Reply::Conflict),
+                    None => Registration::Ask(Arc::clone(nick)),
+                };
+            }
             (RegisterRequest::Reserve { nick }, _) if self.nick_conflicts(nick, bare, &[]) => {
                 return Registration::Answer(Reply::Conflict);
-            }
-            (RegisterRequest::Reserve { nick }, _) if may_ask => {
-                return Registration::Ask(Arc::clone(nick));
             }
             (RegisterRequest::Reserve { nick }, _) => Some(Arc::clone(nick)),
         };

@@ -371,7 +371,8 @@ fn members_only_room(suite: &C2sSuite) -> TestResult<Client> {
 }
 
 #[test]
-fn a_banned_user_cannot_ask_to_register_and_any_other_user_gets_the_form() -> TestResult {
+fn a_banned_user_cannot_ask_to_register_and_any_other_user_learns_only_of_reserved_nicknames()
+-> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let mut alice = alice(&suite)?;
     let mut bob = user(&suite, "bob", "phone")?;
@@ -386,8 +387,31 @@ fn a_banned_user_cannot_ask_to_register_and_any_other_user_gets_the_form() -> Te
     }
     ask_registration(&mut bob, ROOM, "ask")?;
     bob.expect_xml(&registration(ROOM, BOB, "ask", None))?;
+    reserve(
+        &mut alice,
+        "reserve",
+        &named("owner", "alice@localhost", "oldhag"),
+    )?;
+    register(&mut bob, ROOM, "reserved", "oldhag")?;
+    expect_refusal(&mut bob, &iq_refusal("reserved", BOB, "cancel", "conflict"))?;
     register(&mut bob, ROOM, "used", "firstwitch")?;
-    expect_refusal(&mut bob, &iq_refusal("used", BOB, "cancel", "conflict"))?;
+    bob.expect_xml(&result_from(ROOM, BOB, "used"))?;
+    alice.expect_xml(&registration_approval_form(
+        ROOM,
+        ALICE,
+        "bob@localhost",
+        "firstwitch",
+    ))?;
+    decide_registration(
+        &mut alice,
+        ROOM,
+        "approve",
+        ["bob@localhost", "firstwitch", "true"],
+    )?;
+    expect_refusal(
+        &mut alice,
+        &decision_refusal("approve", ALICE, "cancel", "conflict"),
+    )?;
     unregister(&mut bob, ROOM, "release")?;
     expect_refusal(
         &mut bob,

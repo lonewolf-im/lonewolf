@@ -29,6 +29,7 @@ pub(super) fn grant(jid: &str, affiliation: Option<Affiliation>) -> AffiliationI
     AffiliationItem {
         jid: jid.into(),
         affiliation,
+        nick: None,
         reason: None,
         local: jid.rsplit('@').next() == Some("localhost"),
     }
@@ -543,6 +544,7 @@ fn a_page_counts_and_positions_only_the_requested_affiliation() {
         page.items,
         [AffiliationEntry {
             jid: Arc::from("d@x"),
+            nick: None,
             reason: None
         }]
     );
@@ -1167,6 +1169,7 @@ pub(super) fn stored(jid: &str, affiliation: Listed, reason: Option<&str>) -> St
         jid: jid.into(),
         affiliation,
         reason: reason.map(Into::into),
+        nick: None,
     }
 }
 

@@ -8,6 +8,7 @@ mod history;
 mod invitations;
 mod metrics;
 mod moderation;
+mod nicknames;
 mod occupants;
 mod paging;
 mod persistence;

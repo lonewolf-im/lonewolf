@@ -22,7 +22,7 @@ mod store;
 mod tests;
 mod visitors;
 
-pub(super) use affiliations::AFFILIATION_BYTES_PER_ENTRY;
+pub(super) use affiliations::{AFFILIATION_BYTES_PER_ENTRY, MAX_RESERVED_NICK_BYTES};
 use affiliations::{Affiliations, Holder};
 pub(super) use budget::{Charge, Payload, QueueBudgets};
 pub(super) use config::{
@@ -38,7 +38,7 @@ pub(super) use listing::{ListedRooms, Listing};
 pub(super) use paging::{ListPage, PagePosition, PageRequest, Selection, select};
 use pending::PENDING_IQ_TIMEOUT;
 pub(super) use pending::{FORWARD_ID_CHARS, ForwardId, Lapse, Lapsed, PendingIq, PendingIqs};
-pub(super) use record::RoomRecord;
+pub(super) use record::{RecordOwner, RoomRecord};
 #[cfg(test)]
 pub(super) use registry::Ended;
 pub(super) use registry::{Refusal, Refused, Registry};
@@ -77,7 +77,7 @@ pub(super) const NO_VISIT: u64 = u64::MAX;
 /// The least time between two voice requests that one visit gets forwarded.
 pub(super) const VOICE_REQUEST_INTERVAL: Duration = Duration::from_secs(60);
 pub(super) const MAX_OWNERS: usize = 16;
-/// The address bytes of all owners of one room.
+/// The address and reserved nickname bytes of all owners of one room.
 pub(super) const MAX_OWNER_BYTES: usize = 4_096;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -190,7 +190,9 @@ impl DormantRoom {
     pub(super) fn restored(record: RoomRecord, lists: Vec<StoredAffiliation>) -> Self {
         let mut affiliations = Affiliations::default();
         for owner in record.owners {
-            affiliations.set(&owner.into(), Some(Affiliation::Owner), None, true);
+            let jid = owner.jid.into();
+            affiliations.set(&jid, Some(Affiliation::Owner), None, true);
+            affiliations.reserve(&jid, owner.nick.map(Arc::from).as_ref());
         }
         for entry in lists {
             affiliations.set(
@@ -199,6 +201,7 @@ impl DormantRoom {
                 entry.reason.as_ref(),
                 false,
             );
+            affiliations.reserve(&entry.jid, entry.nick.as_ref());
         }
         Self {
             affiliations,
@@ -449,15 +452,30 @@ pub(super) struct AffiliationItem {
     pub(super) jid: Arc<str>,
     /// None removes the affiliation.
     pub(super) affiliation: Option<Affiliation>,
+    /// The reserved nickname that an owner, admin or member gets, Some(None) to release it, or None to keep it.
+    pub(super) nick: Option<Option<Arc<str>>>,
     pub(super) reason: Option<Arc<str>>,
     /// Whether the address is an account of this server.
     pub(super) local: bool,
+}
+
+impl AffiliationItem {
+    /// The reserved nickname that the item leaves its address with, or None when the item keeps the one it has. An
+    /// affiliation that cannot hold a nickname leaves none.
+    fn reservation(&self) -> Option<Option<&Arc<str>>> {
+        if may_reserve_nick(self.affiliation) {
+            self.nick.as_ref().map(Option::as_ref)
+        } else {
+            Some(None)
+        }
+    }
 }
 
 /// One entry of an affiliation list.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct AffiliationEntry {
     pub(super) jid: Arc<str>,
+    pub(super) nick: Option<Arc<str>>,
     pub(super) reason: Option<Arc<str>>,
 }
 
@@ -494,6 +512,8 @@ impl From<Removal> for DepartureReason {
 pub(super) enum InfoTarget {
     Room,
     RoomItems,
+    /// The sender's own reserved nickname.
+    ReservedNick,
 }
 
 /// An IQ request to the occupant `nick`, which the room forwards with `id`.
@@ -583,6 +603,7 @@ impl<A: ChunkAllocator> Command<A> {
                         .map(|item| {
                             size_of::<AffiliationItem>()
                                 + item.jid.len()
+                                + len(item.nick.as_ref().and_then(Option::as_deref))
                                 + len(item.reason.as_deref())
                         })
                         .sum::<usize>()
@@ -708,6 +729,8 @@ pub(super) enum Reply {
     RoomInfo(RoomInfo),
     /// An empty `disco#items` result for the room.
     RoomItems,
+    /// A `disco#info` result with the sender's reserved nickname, if any.
+    ReservedNick(Option<Arc<str>>),
     /// A `muc#admin` result with one page of a role list.
     RoleList(ListPage<Member>),
     /// A `muc#admin` result with one page of the addresses that hold `affiliation`.
@@ -1018,6 +1041,14 @@ fn default_role(affiliation: Option<Affiliation>, moderated: bool) -> Role {
 /// Whether `affiliation` is admin or owner, which administers the room.
 fn administers(affiliation: Option<Affiliation>) -> bool {
     matches!(affiliation, Some(Affiliation::Owner | Affiliation::Admin))
+}
+
+/// Whether a user with `affiliation` can hold a reserved nickname.
+pub(super) fn may_reserve_nick(affiliation: Option<Affiliation>) -> bool {
+    matches!(
+        affiliation,
+        Some(Affiliation::Owner | Affiliation::Admin | Affiliation::Member)
+    )
 }
 
 pub(super) fn bare_jid(full: &str) -> &str {
@@ -1339,7 +1370,7 @@ impl Room {
         self.owner_jid()?;
         Some(RoomWrite::Put {
             record: Zeroizing::new(record::encode(
-                self.affiliations.owners(),
+                self.affiliations.owners_with_nicks(),
                 self.holder.key(),
                 config,
                 subject,
@@ -1366,6 +1397,15 @@ impl Room {
 
     fn is_owner(&self, bare: &str) -> bool {
         self.affiliations.own(bare) == Some(Affiliation::Owner)
+    }
+
+    /// Whether a visit holds `nick`, or a user other than that of `real` reserved it.
+    fn is_nick_taken(&self, nick: &str, real: &str) -> bool {
+        self.nicks.contains_key(nick)
+            || self
+                .affiliations
+                .reserved_by(nick)
+                .is_some_and(|holder| holder != bare_jid(real))
     }
 
     /// Refuses a banned user, then a user without an affiliation in a members-only room, before the password, and
@@ -1409,7 +1449,7 @@ impl Room {
         {
             return self.refuse_join(ctx, JoinOutcome::Password, Reply::NotAuthorized);
         }
-        if self.nicks.contains_key(&*nick) {
+        if self.is_nick_taken(&nick, &real) {
             return self.refuse_join(ctx, JoinOutcome::NicknameConflict, Reply::Conflict);
         }
         let headroom = if administers(affiliation) {
@@ -1553,7 +1593,7 @@ impl Room {
         presence: Arc<str>,
         join: Option<&HistoryRequest>,
     ) -> Outcome<A> {
-        if self.nicks.contains_key(&*nick) {
+        if self.is_nick_taken(&nick, real) {
             return ctx.answer(Reply::Conflict);
         }
         let Some(position) = self.members.iter().position(|member| &*member.real == real) else {
@@ -2164,6 +2204,9 @@ impl Room {
         ctx.answer(match target {
             InfoTarget::Room => Reply::RoomInfo(self.config.info(self.visits.len())),
             InfoTarget::RoomItems => Reply::RoomItems,
+            InfoTarget::ReservedNick => {
+                Reply::ReservedNick(self.affiliations.nick_of(bare_jid(real)).cloned())
+            }
         })
     }
 

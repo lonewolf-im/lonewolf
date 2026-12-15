@@ -693,6 +693,7 @@ fn refusal_of(reply: &Reply) -> Option<(StanzaErrorCondition, Option<StanzaError
         | Reply::Configuration { .. }
         | Reply::RoomInfo(_)
         | Reply::RoomItems
+        | Reply::ReservedNick(_)
         | Reply::RoleList(_)
         | Reply::AffiliationList { .. } => return None,
     })
@@ -755,6 +756,7 @@ fn reply_stanza<A: ChunkAllocator>(
         }
         Reply::RoomInfo(info) => Some(disco::room_info(info, arena)?),
         Reply::RoomItems => Some(disco::room_items(arena)?),
+        Reply::ReservedNick(nick) => Some(disco::reserved_nick(nick.as_deref(), arena)?),
         Reply::RoleList(page) => Some(role_list(page, arena)?),
         Reply::AffiliationList { affiliation, page } => {
             Some(affiliation_list(*affiliation, page, arena)?)
@@ -809,7 +811,7 @@ fn role_list<A: ChunkAllocator>(
     query.build()
 }
 
-/// Each item shows the bare address and, for a ban that kept one, its reason.
+/// Each item shows the bare address, the reserved nickname and, for a ban that kept one, its reason.
 fn affiliation_list<A: ChunkAllocator>(
     affiliation: Affiliation,
     page: &ListPage<AffiliationEntry>,
@@ -829,6 +831,9 @@ fn affiliation_list<A: ChunkAllocator>(
         let mut item = Element::builder_in("item", ADMIN_NAMESPACE, arena)?
             .attribute("affiliation", "", affiliation_text(Some(affiliation)))?
             .attribute("jid", "", &entry.jid)?;
+        if let Some(nick) = &entry.nick {
+            item = item.attribute("nick", "", nick)?;
+        }
         if let Some(reason) = reason {
             item = item.child(reason)?;
         }

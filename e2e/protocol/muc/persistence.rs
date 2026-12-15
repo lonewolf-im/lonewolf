@@ -10,6 +10,7 @@ use super::config::{
     Settings, field, form, notice_from, request_form_of, result_from, submit_to,
 };
 use super::moderation::REASON;
+use super::nicknames::{ask_reserved, named, reserved, taken};
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, DISCO_ITEMS, FIRSTWITCH, MUC, MUC_OWNER,
     OTHER_HOST, ROOM, SECONDWITCH, SERVICE, THIRDWITCH, alice, create, depart, expect_delayed,
@@ -525,6 +526,49 @@ fn deleted_account_stays_forgotten_after_a_restart() -> TestResult {
     list_affiliation(&mut alice, "admins", "admin", None)?;
     alice.expect_xml(&admin_result("admins", ALICE, ""))?;
     alice.close()
+}
+
+#[test]
+fn reserved_nicknames_of_a_member_and_an_owner_survive_a_restart() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    for name in ["bob", "carol"] {
+        suite.create_account(name, PASSWORD)?;
+    }
+    persistent_room(&mut alice, &[])?;
+    let owner = named("owner", "alice@localhost", "firstwitch");
+    let member = named("member", "bob@localhost", "thirdwitch");
+    affiliate(&mut alice, "reserve", &format!("{owner}{member}"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "reserve"))?;
+    alice.close()?;
+
+    suite.restart()?;
+    let mut carol = suite.connect("carol", PASSWORD, "tablet")?;
+    for (id, occupant) in [("owner", FIRSTWITCH), ("member", THIRDWITCH)] {
+        refused_join(&mut carol, id, occupant)?;
+        expect_refusal(&mut carol, &taken(id, occupant, CAROL))?;
+    }
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    ask_reserved(&mut bob, ROOM, "mine")?;
+    bob.expect_xml(&reserved(ROOM, BOB, "mine", Some("thirdwitch")))?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    for (affiliation, content) in [("owner", owner), ("member", member)] {
+        list_affiliation(&mut alice, affiliation, affiliation, None)?;
+        alice.expect_xml(&admin_result(affiliation, ALICE, &content))?;
+    }
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("member", "participant", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    for mut client in [alice, bob, carol] {
+        client.close()?;
+    }
+    Ok(())
 }
 
 fn expect_owners(client: &mut Client, real: &str, id: &str, owners: &[&str]) -> TestResult {

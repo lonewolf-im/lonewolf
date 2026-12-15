@@ -55,8 +55,8 @@ use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza, relayed
 use retained::RetainError;
 use room::{
     AFFILIATION_BYTES_PER_ENTRY, Command, CommandKind, Forgotten, Forward, ForwardId, HistoryCopy,
-    InfoTarget, MAX_REQUEST_ID_BYTES, QueueBudgets, Refusal, Refused, Registry, Render, Request,
-    RequestKind, RoomRecord, RoomStore, StoredAffiliation, StoredRooms, domain_of,
+    InfoTarget, MAX_REQUEST_ID_BYTES, QueueBudgets, RecordOwner, Refusal, Refused, Registry,
+    Render, Request, RequestKind, RoomRecord, RoomStore, StoredAffiliation, StoredRooms, domain_of,
 };
 
 pub const NAME: &str = "muc";
@@ -67,7 +67,7 @@ const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
 const ADMIN_NAMESPACE: &str = "http://jabber.org/protocol/muc#admin";
 /// The stored rooms, or stored entries of one room, that one read returns.
 const STORED_PAGE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
-/// The most address and reason bytes of admins, members and bans that any configuration lets one room hold.
+/// The most address, nickname and reason bytes of admins, members and bans that any configuration lets one room hold.
 const MAX_STORED_AFFILIATION_BYTES: usize = MAX_AFFILIATIONS_PER_ROOM * AFFILIATION_BYTES_PER_ENTRY;
 
 /// The nickname that an occupant's presence names with status 303. An unavailable presence that carries it ends
@@ -696,12 +696,13 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             .map_err(internal)?
             .filter(|_| kind == IqType::Get)
         {
-            if query.node.is_some() {
-                return Err(StanzaErrorCondition::ItemNotFound.into());
-            }
-            let target = match query.kind {
-                QueryKind::Info => InfoTarget::Room,
-                QueryKind::Items => InfoTarget::RoomItems,
+            let target = match (query.kind, query.node) {
+                (QueryKind::Info, None) => InfoTarget::Room,
+                (QueryKind::Info, Some(disco::RESERVED_NICK_NODE)) => InfoTarget::ReservedNick,
+                (QueryKind::Items, None) => InfoTarget::RoomItems,
+                (QueryKind::Info | QueryKind::Items, Some(_)) => {
+                    return Err(StanzaErrorCondition::ItemNotFound.into());
+                }
             };
             CommandKind::Info {
                 real: Arc::clone(&real),
@@ -1104,7 +1105,7 @@ async fn stored_lists<R: MucRoomReads>(
     read: &R,
     domain: &str,
     room: &str,
-    owners: &[Box<str>],
+    owners: &[RecordOwner],
 ) -> Result<Vec<StoredAffiliation>, StorageError> {
     let mut lists = Vec::new();
     let (mut bytes, mut skipped, mut cut) = (0_usize, 0_usize, false);
@@ -1117,7 +1118,7 @@ async fn stored_lists<R: MucRoomReads>(
         let last = page.len() < STORED_PAGE.get();
         for stored in &page {
             let Some(entry) = StoredAffiliation::decode(&stored.jid, &stored.value)
-                .filter(|entry| !owners.iter().any(|owner| **owner == *entry.jid))
+                .filter(|entry| !owners.iter().any(|owner| *owner.jid == *entry.jid))
             else {
                 skipped += 1;
                 continue;

@@ -41,7 +41,7 @@ pub(super) fn with_show(from: &str, to: &str, show: &str, item: &str, codes: &[u
 }
 
 /// Expects the 303 exchange of a participant that sent no presence data with its nick change.
-fn expect_rename(
+pub(super) fn expect_rename(
     client: &mut Client,
     [from, into]: [&str; 2],
     to: &str,

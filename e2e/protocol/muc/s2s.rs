@@ -21,6 +21,7 @@ use super::invitations::{decline_in, direct_invitation, from_room, invite_in};
 use super::moderation::{
     ADMIN, REASON, approval_form, ask_for_voice, changed, decide_voice, listed,
 };
+use super::nicknames::{ask_reserved, named, reserved, taken};
 use super::occupants::{forwarded, with_show};
 use super::paging::{count_only, items, list, occupant, open_public, page, page_set};
 use super::{
@@ -1860,6 +1861,58 @@ fn remote_member_enters_a_members_only_room_and_leaves_when_revoked() -> TestRes
     alice.close()?;
     bob.close()?;
     dave.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_member_holds_and_finds_a_reserved_nickname() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let oldhag = "room@conference.a.test/oldhag";
+
+    ask_reserved(&mut bob, room, "none1")?;
+    bob.expect_xml(&remote(reserved(room, BOB, "none1", None)))?;
+    affiliate_in(
+        &mut alice,
+        room,
+        "reserve1",
+        &named("member", "bob@b.test", "oldhag"),
+    )?;
+    alice.expect_xml(&result_from(room, ALICE, "reserve1"))?;
+    let granted = |jid| changed("member", "participant", jid, Some("firstwitch"), None);
+    alice.expect_xml(&presence(thirdwitch, ALICE, &granted(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(thirdwitch, BOB, &granted(None), &[110])))?;
+    ask_reserved(&mut bob, room, "mine1")?;
+    bob.expect_xml(&remote(reserved(room, BOB, "mine1", Some("oldhag"))))?;
+
+    carol.send(&format!(
+        "<presence to='{oldhag}' id='taken1'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    assert_refusal(carol.receive()?, &taken("taken1", oldhag, CAROL))?;
+
+    bob.send(&format!("<presence to='{oldhag}'/>"))?;
+    let member = |jid| item("member", "participant", jid);
+    let renamed = |jid| renamed_item("member", "participant", jid, "oldhag");
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &renamed(None),
+        &[303, 110],
+    )))?;
+    bob.expect_xml(&remote(presence(oldhag, BOB, &member(None), &[110])))?;
+    alice.expect_xml(&unavailable(thirdwitch, ALICE, &renamed(Some(BOB)), &[303]))?;
+    alice.expect_xml(&presence(oldhag, ALICE, &member(Some(BOB)), &[]))?;
+
+    depart(&mut bob, oldhag, &mut [&mut alice])?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    for client in [&mut alice, &mut bob, &mut carol] {
+        client.close()?;
+    }
     pair.stop()?;
     Ok(())
 }

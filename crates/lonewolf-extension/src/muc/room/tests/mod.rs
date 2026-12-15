@@ -47,7 +47,7 @@ use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
 use crate::muc::metrics::MucMetrics;
 use crate::muc::presence::is_visible;
-use crate::muc::tests::support::RecordingSender;
+use crate::muc::tests::support::{RecordingSender, record_owner};
 use crate::service::{RoomDestruction, ServiceOutbound, ServiceSender};
 
 type A = GlobalChunkAllocator;
@@ -672,6 +672,14 @@ fn assert_invariants(room: &Room) {
         room.phase == Phase::Absent,
         "affiliations outlive the room"
     );
+    room.affiliations.assert_consistent();
+    for (real, visit) in &room.visits {
+        let holder = room.affiliations.reserved_by(&visit.nick);
+        assert!(
+            holder.is_none_or(|holder| holder == bare_jid(real)),
+            "{real} visits under a nickname that {holder:?} reserved"
+        );
+    }
     if room.phase == Phase::Locked {
         for real in room.visits.keys() {
             assert!(
@@ -4687,6 +4695,7 @@ mod affiliations;
 mod invitations;
 mod members_only;
 mod metrics;
+mod nicknames;
 mod owners;
 mod persistence;
 

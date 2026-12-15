@@ -10,9 +10,11 @@ use lonewolf_xmpp::stanza::{ElementRef, IqType, NodeRef, StanzaErrorCondition, e
 use super::ADMIN_NAMESPACE;
 use super::disco::check_paging;
 use super::owner::reason;
+use super::presence::is_visible;
 use super::render::{affiliation_text, role_text};
 use super::room::{
-    Affiliation, AffiliationItem, Member, PagePosition, PageRequest, Role, RoleItem,
+    Affiliation, AffiliationItem, MAX_RESERVED_NICK_BYTES, Member, PagePosition, PageRequest, Role,
+    RoleItem, may_reserve_nick,
 };
 use crate::delivery::DeliveryError;
 
@@ -30,6 +32,8 @@ const ENVELOPE_SYNTAX_BYTES: usize = 125;
 const ITEM_SYNTAX_BYTES: usize = 45;
 /// `<item affiliation='' jid=''/>`.
 const AFFILIATION_ITEM_SYNTAX_BYTES: usize = 29;
+/// ` nick=''`.
+const NICK_SYNTAX_BYTES: usize = 8;
 /// What a `<reason/>` child adds to an affiliation item: `<reason></reason>`, and `></item>` in place of `/>`.
 const REASON_SYNTAX_BYTES: usize = 23;
 
@@ -220,7 +224,8 @@ fn role_item<R: ArenaRead>(
 }
 
 /// Reads an item that gives its `jid` an affiliation, reduced to the bare JID. Only a ban, or its removal, may name a
-/// bare domain. A `nick` is ignored. The caller decides whether the address is local.
+/// bare domain. Such an item ends every reservation, so its `nick` is ignored. The caller decides whether the address
+/// is local.
 fn affiliation_item<A: ChunkAllocator, R: ArenaRead>(
     item: &ElementRef<'_, R>,
     affiliation: &str,
@@ -241,12 +246,40 @@ fn affiliation_item<A: ChunkAllocator, R: ArenaRead>(
     if jid.localpart().is_none() && !matches!(affiliation, None | Some(Affiliation::Outcast)) {
         return Err(StanzaErrorCondition::NotAcceptable);
     }
+    let nick = if may_reserve_nick(affiliation) {
+        reserved_nick(item)?
+    } else {
+        None
+    };
     Ok(AffiliationItem {
         jid: Arc::from(jid.as_str()),
         affiliation,
+        nick,
         reason: reason(item, ADMIN_NAMESPACE, MAX_ADMIN_REASON_BYTES)?.map(Arc::from),
         local: false,
     })
+}
+
+/// The reserved nickname that an item sets, Some(None) when its empty `nick` releases one. Refuses a nickname that no
+/// occupant could use.
+fn reserved_nick<R: ArenaRead>(
+    item: &ElementRef<'_, R>,
+) -> Result<Option<Option<Arc<str>>>, StanzaErrorCondition> {
+    let nick = match item.attribute("nick", "").map_err(internal)? {
+        None => return Ok(None),
+        Some("") => return Ok(Some(None)),
+        Some(nick) => normalize_resourcepart(nick).map_err(|error| match error {
+            JidError::PartTooLong(_) => StanzaErrorCondition::NotAcceptable,
+            _ => StanzaErrorCondition::BadRequest,
+        })?,
+    };
+    if nick.len() > MAX_RESERVED_NICK_BYTES {
+        return Err(StanzaErrorCondition::NotAcceptable);
+    }
+    if !is_visible(&nick) {
+        return Err(StanzaErrorCondition::BadRequest);
+    }
+    Ok(Some(Some(Arc::from(&*nick))))
 }
 
 /// The page that `paging` asks for, with `budget` bytes left for its items and `<set/>`.
@@ -300,10 +333,12 @@ pub(super) fn role_item_len(member: &Member) -> usize {
 pub(super) fn affiliation_item_len(
     affiliation: Affiliation,
     jid: &str,
+    nick: Option<&str>,
     reason: Option<&str>,
 ) -> usize {
     AFFILIATION_ITEM_SYNTAX_BYTES
         + affiliation_text(Some(affiliation)).len()
         + escaped_len(jid, true)
+        + nick.map_or(0, |nick| NICK_SYNTAX_BYTES + escaped_len(nick, true))
         + reason.map_or(0, |reason| REASON_SYNTAX_BYTES + escaped_len(reason, false))
 }

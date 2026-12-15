@@ -10,7 +10,7 @@ use super::rooms::{
     ALICE, BOB, CAROL, ROOM, THIRDWITCH, change_subject, enter, error_of, iq, leave, occupant,
     room_with_bob,
 };
-use super::support::{Harness, SERVICE, assert_destroy_notice, el, record};
+use super::support::{Harness, SERVICE, assert_destroy_notice, el, record, record_owner};
 use crate::muc::ADMIN_NAMESPACE;
 use crate::muc::room::RoomRecord;
 
@@ -407,7 +407,7 @@ fn deleting_a_co_owner_keeps_the_room_under_its_other_owner_across_a_restart() {
     let record = RoomRecord::decode(&stored[0].1).unwrap();
     assert_eq!(
         (&record.owners[..], &*record.holder),
-        (&["bob@localhost".into()][..], "bob@localhost")
+        (&[record_owner("bob@localhost", None)][..], "bob@localhost")
     );
 
     let h = h.restarted(None).unwrap();
@@ -443,6 +443,6 @@ fn a_record_write_queued_behind_a_co_owners_deletion_is_refused_and_stored_again
 
     let stored = h.stored(SERVICE);
     let record = RoomRecord::decode(&stored[0].1).unwrap();
-    assert_eq!(record.owners, ["alice@localhost".into()]);
+    assert_eq!(record.owners, [record_owner("alice@localhost", None)]);
     assert!(record.subject.is_some());
 }

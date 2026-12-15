@@ -2937,6 +2937,7 @@ fn affiliations(real: &str, items: &[(&str, Option<Affiliation>, Option<&str>)])
             .map(|(jid, affiliation, reason)| AffiliationItem {
                 jid: (*jid).into(),
                 affiliation: *affiliation,
+                nick: None,
                 reason: reason.map(Into::into),
                 local: true,
             })

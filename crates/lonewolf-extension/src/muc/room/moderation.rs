@@ -435,6 +435,9 @@ impl Room {
                 item.reason.as_ref(),
                 item.local,
             );
+            if let Some(nick) = item.reservation() {
+                self.affiliations.reserve(&item.jid, nick);
+            }
         }
         let affiliations = &self.affiliations;
         self.remembered.forget_where(|bare| {
@@ -480,6 +483,11 @@ impl Room {
             {
                 return Some((reply, Some(index)));
             }
+            if let Some(Some(nick)) = item.reservation()
+                && self.nick_conflicts(nick, &item.jid, &items[..index])
+            {
+                return Some((Reply::Conflict, Some(index)));
+            }
         }
         let (owners, bytes) = self.affiliations.owners_after(items);
         if owners == 0 {
@@ -494,6 +502,18 @@ impl Room {
         .then_some((Reply::ResourceConstraint, None))
     }
 
+    /// Whether `jid` cannot reserve `nick` once `earlier` apply, because another user reserved it or uses it in the
+    /// room right now.
+    fn nick_conflicts(&self, nick: &str, jid: &str, earlier: &[AffiliationItem]) -> bool {
+        self.affiliations
+            .reserved_after(nick, earlier)
+            .is_some_and(|holder| holder != jid)
+            || self
+                .nicks
+                .get(nick)
+                .is_some_and(|occupant| bare_jid(occupant) != jid)
+    }
+
     /// The rows that the accepted set `items` changes: the entry each changed address ends with, the last item for an
     /// address deciding it, and the addresses that lose their row, also those that become owners, because the record
     /// keeps the owners.
@@ -505,7 +525,11 @@ impl Room {
         let mut delete = Vec::new();
         for item in deciding_items(items) {
             let reason = item.reason.as_deref();
-            if self.affiliations.holds(&item.jid, item.affiliation, reason) {
+            let nick = self.affiliations.nick_after(&item.jid, items);
+            if self
+                .affiliations
+                .holds(&item.jid, item.affiliation, reason, nick)
+            {
                 continue;
             }
             match item.affiliation.and_then(Listed::of) {
@@ -516,6 +540,7 @@ impl Room {
                         .reason
                         .clone()
                         .filter(|_| affiliation == Listed::Outcast),
+                    nick: nick.cloned(),
                 }),
                 None if self.lists(&item.jid) => delete.push(Arc::clone(&item.jid)),
                 None => {}
@@ -698,14 +723,22 @@ impl Room {
         let holders: Vec<_> = self.affiliations.holding(affiliation).collect();
         let Selection { range, set } = select(
             &holders,
-            |(jid, _)| jid,
-            |(jid, reason)| affiliation_item_len(affiliation, jid, reason.map(|reason| &**reason)),
+            |(jid, ..)| jid,
+            |(jid, reason, nick)| {
+                affiliation_item_len(
+                    affiliation,
+                    jid,
+                    nick.map(|nick| &**nick),
+                    reason.map(|reason| &**reason),
+                )
+            },
             page,
         );
         let items = holders[range]
             .iter()
-            .map(|(jid, reason)| AffiliationEntry {
+            .map(|(jid, reason, nick)| AffiliationEntry {
                 jid: Arc::clone(jid),
+                nick: nick.cloned(),
                 reason: reason.cloned(),
             })
             .collect();

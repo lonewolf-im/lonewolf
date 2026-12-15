@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use lonewolf_storage::muc::MAX_MUC_AFFILIATION_BYTES;
 
-use super::Affiliation;
+use super::{Affiliation, MAX_RESERVED_NICK_BYTES};
 use crate::muc::admin::{MAX_ADMIN_REASON_BYTES, MAX_BARE_JID_BYTES};
 
 const ADMIN: u8 = 1;
@@ -12,6 +12,7 @@ const MEMBER: u8 = 2;
 const OUTCAST: u8 = 3;
 
 const _: () = assert!(MAX_ADMIN_REASON_BYTES < MAX_MUC_AFFILIATION_BYTES);
+const _: () = assert!(MAX_RESERVED_NICK_BYTES < MAX_MUC_AFFILIATION_BYTES);
 
 /// An affiliation that a stored row holds. A room keeps its owner in its record instead.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -50,10 +51,13 @@ pub(in crate::muc) struct StoredAffiliation {
     pub(in crate::muc) affiliation: Listed,
     /// Kept only for an outcast.
     pub(in crate::muc) reason: Option<Arc<str>>,
+    /// The reserved nickname, which an outcast never holds.
+    pub(in crate::muc) nick: Option<Arc<str>>,
 }
 
 impl StoredAffiliation {
-    /// Replaces the contents of `out` with the stored value: the affiliation byte, then the reason.
+    /// Replaces the contents of `out` with the stored value: the affiliation byte, then the reason of an
+    /// outcast or the reserved nickname of an admin or member.
     pub(in crate::muc) fn encode(&self, out: &mut Vec<u8>) {
         out.clear();
         out.push(match self.affiliation {
@@ -61,14 +65,20 @@ impl StoredAffiliation {
             Listed::Member => MEMBER,
             Listed::Outcast => OUTCAST,
         });
-        if let Some(reason) = &self.reason {
-            out.extend_from_slice(reason.as_bytes());
+        let text = match self.affiliation {
+            Listed::Admin | Listed::Member => &self.nick,
+            Listed::Outcast => &self.reason,
+        };
+        if let Some(text) = text {
+            out.extend_from_slice(text.as_bytes());
         }
     }
 
-    /// The address and reason bytes that the entry counts against the room's limit.
+    /// The address, nickname and reason bytes that the entry counts against the room's limit.
     pub(in crate::muc) fn bytes(&self) -> usize {
-        self.jid.len() + self.reason.as_deref().map_or(0, str::len)
+        self.jid.len()
+            + self.nick.as_deref().map_or(0, str::len)
+            + self.reason.as_deref().map_or(0, str::len)
     }
 
     /// None for a value that this codec did not write, or for an address that no affiliation can name.
@@ -76,24 +86,32 @@ impl StoredAffiliation {
         if jid.is_empty() || jid.len() > MAX_BARE_JID_BYTES {
             return None;
         }
-        let (&code, reason) = value.split_first()?;
+        let (&code, text) = value.split_first()?;
         let affiliation = match code {
             ADMIN => Listed::Admin,
             MEMBER => Listed::Member,
             OUTCAST => Listed::Outcast,
             _ => return None,
         };
-        let reason = match affiliation {
-            Listed::Outcast if reason.len() <= MAX_ADMIN_REASON_BYTES => {
-                Some(std::str::from_utf8(reason).ok()?).filter(|reason| !reason.is_empty())
-            }
-            Listed::Admin | Listed::Member if reason.is_empty() => None,
-            Listed::Admin | Listed::Member | Listed::Outcast => return None,
+        let max = match affiliation {
+            Listed::Admin | Listed::Member => MAX_RESERVED_NICK_BYTES,
+            Listed::Outcast => MAX_ADMIN_REASON_BYTES,
+        };
+        if text.len() > max {
+            return None;
+        }
+        let text = Some(std::str::from_utf8(text).ok()?)
+            .filter(|text| !text.is_empty())
+            .map(Arc::from);
+        let (reason, nick) = match affiliation {
+            Listed::Admin | Listed::Member => (None, text),
+            Listed::Outcast => (text, None),
         };
         Some(Self {
             jid: jid.into(),
             affiliation,
-            reason: reason.map(Arc::from),
+            reason,
+            nick,
         })
     }
 }

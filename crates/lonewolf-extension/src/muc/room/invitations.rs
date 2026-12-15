@@ -207,6 +207,7 @@ impl Room {
             .map(|invite| AffiliationItem {
                 jid: Arc::clone(&invite.to),
                 affiliation: Some(Affiliation::Member),
+                nick: None,
                 reason: None,
                 local: invite.local,
             })

@@ -806,6 +806,7 @@ fn a_persistent_members_only_room_stores_new_members_before_it_sends() {
                 jid: DAVE.into(),
                 affiliation: Listed::Member,
                 reason: None,
+                nick: None,
             }],
             vec![],
         )]

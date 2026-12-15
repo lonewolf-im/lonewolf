@@ -15,7 +15,9 @@ use crate::muc::admin::{
     MAX_BARE_JID_BYTES, admin_envelope_len, affiliation_item_len, page_request,
 };
 use crate::muc::options::MAX_AFFILIATIONS_PER_ROOM;
-use crate::muc::room::{Affiliation, AffiliationItem, PagePosition, PageRequest};
+use crate::muc::room::{
+    Affiliation, AffiliationItem, MAX_RESERVED_NICK_BYTES, PagePosition, PageRequest,
+};
 
 const TREASON: &str = "Treason";
 const BUDGET: usize = 9_000;
@@ -90,8 +92,17 @@ fn read(jid: &str, affiliation: Option<Affiliation>, reason: Option<&str>) -> Af
     AffiliationItem {
         jid: jid.into(),
         affiliation,
+        nick: None,
         reason: reason.map(Into::into),
         local: false,
+    }
+}
+
+/// A member item that sets the nickname, or releases it when `nick` is None.
+fn read_nick(jid: &str, nick: Option<&str>) -> AffiliationItem {
+    AffiliationItem {
+        nick: Some(nick.map(Into::into)),
+        ..read(jid, Some(Affiliation::Member), None)
     }
 }
 
@@ -130,7 +141,7 @@ fn affiliation_sets_of_the_specification_are_read() {
         (
             "Example 120",
             vec![item("member", hag).attr("nick", "thirdwitch")],
-            vec![read(hag, Some(Affiliation::Member), None)],
+            vec![read_nick(hag, Some("thirdwitch"))],
         ),
         (
             "Example 124",
@@ -211,6 +222,47 @@ fn an_address_is_normalized_to_its_bare_jid_or_its_domain() {
             read("shakespeare.lit", None, None),
         ])
     );
+}
+
+#[test]
+fn a_nickname_is_normalized_bounded_and_read_only_for_an_affiliation_that_holds_one() {
+    let hag = "hag66@shakespeare.lit";
+    let named = |affiliation, nick: &str| vec![item(affiliation, hag).attr("nick", nick)];
+    let longest = "n".repeat(MAX_RESERVED_NICK_BYTES);
+    for (nick, expected) in [
+        ("third\u{a0}witch", Some("third witch")),
+        (longest.as_str(), Some(longest.as_str())),
+        ("", None),
+    ] {
+        assert_eq!(
+            parse_set(named("member", nick)),
+            Ok(vec![read_nick(hag, expected)])
+        );
+    }
+    let unusable = "third\u{200d}witch";
+    for (nick, refusal) in [
+        (
+            "n".repeat(MAX_RESERVED_NICK_BYTES + 1),
+            StanzaErrorCondition::NotAcceptable,
+        ),
+        ("n".repeat(8_000), StanzaErrorCondition::NotAcceptable),
+        (unusable.to_owned(), StanzaErrorCondition::BadRequest),
+        (" ".to_owned(), StanzaErrorCondition::BadRequest),
+    ] {
+        for affiliation in ["member", "admin", "owner"] {
+            assert_eq!(
+                parse_set(named(affiliation, &nick)),
+                Err(refusal),
+                "{affiliation} {nick:?}"
+            );
+        }
+    }
+    for (affiliation, expected) in [("none", None), ("outcast", Some(Affiliation::Outcast))] {
+        assert_eq!(
+            parse_set(named(affiliation, unusable)),
+            Ok(vec![read(hag, expected, None)])
+        );
+    }
 }
 
 #[test]
@@ -436,7 +488,7 @@ fn affiliation_item_lengths_follow_the_serializer_with_escaped_characters() {
     let id = "l\"i&s<t'1>\t";
     let envelope = admin_envelope_len(Some(id), ROOM, owner);
     let len = |(jid, reason): &(&str, Option<&str>)| {
-        affiliation_item_len(Affiliation::Outcast, jid, *reason)
+        affiliation_item_len(Affiliation::Outcast, jid, None, *reason)
     };
 
     let whole = affiliation_list(&h, owner, id, "outcast", None);
@@ -467,10 +519,93 @@ fn affiliation_item_lengths_follow_the_serializer_with_escaped_characters() {
     let members = affiliation_list(&h, owner, id, "member", None);
     assert_eq!(
         members.xml.len(),
-        envelope + affiliation_item_len(Affiliation::Member, "dave@localhost", None),
+        envelope + affiliation_item_len(Affiliation::Member, "dave@localhost", None, None),
         "{}",
         members.xml
     );
+}
+
+#[test]
+fn a_member_list_shows_nicknames_and_counts_them_at_a_page_boundary() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    let nick = |index: usize| format!("{index:02}{}", "&".repeat(MAX_RESERVED_NICK_BYTES - 2));
+    let jid = |index: usize| format!("m{index:02}@localhost");
+    let members = 12;
+    set_affiliations(
+        &h,
+        ALICE,
+        (0..members)
+            .map(|index| item("member", &jid(index)).attr("nick", &nick(index)))
+            .collect(),
+    );
+    let len =
+        |index| affiliation_item_len(Affiliation::Member, &jid(index), Some(&nick(index)), None);
+    let envelope = admin_envelope_len(Some("page"), ROOM, ALICE);
+
+    let first = affiliation_list(&h, ALICE, "page", "member", None);
+    let shown = first.items;
+    assert!(shown < members, "{shown}");
+    let used = |items: usize| {
+        envelope
+            + (0..items).map(len).sum::<usize>()
+            + written_set(&jid(0), 0, &jid(items - 1), members)
+    };
+    assert_eq!(first.xml.len(), used(shown), "{}", first.xml);
+    assert!(used(shown) <= MAX_ADMIN_LIST_REPLY_BYTES);
+    assert!(used(shown + 1) > MAX_ADMIN_LIST_REPLY_BYTES);
+    assert!(
+        first.xml.contains(&format!(
+            "<item affiliation=\"member\" jid=\"m00@localhost\" nick=\"00{}\"/>",
+            "&amp;".repeat(MAX_RESERVED_NICK_BYTES - 2)
+        )),
+        "{}",
+        first.xml
+    );
+
+    set_affiliations(
+        &h,
+        ALICE,
+        vec![
+            item("member", &jid(0)).attr("nick", ""),
+            item("none", &jid(1)),
+        ],
+    );
+    let page = affiliation_list(&h, ALICE, "page", "member", Some(&[("max", "1")]));
+    assert!(
+        page.xml
+            .contains("<item affiliation=\"member\" jid=\"m00@localhost\"/>"),
+        "{}",
+        page.xml
+    );
+}
+
+#[test]
+fn a_persistent_room_keeps_its_nicknames_across_a_restart() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    let items = vec![
+        item("owner", "alice@localhost").attr("nick", "firstwitch"),
+        item("member", "bob@localhost").attr("nick", "thirdwitch"),
+    ];
+    h.send(iq(IqType::Set, ALICE, ROOM, query(items))).unwrap();
+    h.sends_until_one_to(ALICE);
+    assert_eq!(
+        h.stored_rows(SERVICE, "room"),
+        [("bob@localhost".to_owned(), b"\x02thirdwitch".to_vec())]
+    );
+    let stored = h.stored(SERVICE);
+
+    let h = h.restarted(None).unwrap();
+    assert_eq!(h.stored(SERVICE), stored, "startup writes nothing");
+    for (affiliation, jid, nick) in [
+        ("owner", "alice@localhost", "firstwitch"),
+        ("member", "bob@localhost", "thirdwitch"),
+    ] {
+        let list = affiliation_list(&h, ALICE, "list", affiliation, None);
+        let expected = format!("jid=\"{jid}\" nick=\"{nick}\"");
+        assert!(list.xml.contains(&expected), "{}", list.xml);
+    }
 }
 
 fn long_domain() -> String {
@@ -497,7 +632,7 @@ fn ban_list_pages_stay_within_the_bound_with_the_longest_addresses_and_reasons()
     for ban in &bans {
         set_affiliations(&h, ALICE, vec![because(item("outcast", ban), &reason)]);
     }
-    let len = |jid: &str| affiliation_item_len(Affiliation::Outcast, jid, Some(&reason));
+    let len = |jid: &str| affiliation_item_len(Affiliation::Outcast, jid, None, Some(&reason));
     let envelope = admin_envelope_len(Some("page"), ROOM, ALICE);
     let mut seen = 0;
     let mut after: Option<String> = None;
@@ -611,7 +746,7 @@ fn restore_skips_entries_it_cannot_read_and_keeps_the_others() {
             ("bob@localhost", b"\x03Treason"),
             ("carol@localhost", b"\x09"),
             ("dave@localhost", b"\x02"),
-            ("erin@localhost", b"\x01reason"),
+            ("erin@localhost", b"\x01\xff"),
             ("heath@localhost", &longest_reason),
             ("", b"\x02"),
         ],

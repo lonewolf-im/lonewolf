@@ -4,7 +4,7 @@ use super::affiliations::{ban, forgotten, grant, listed_in, set, stored, whole_l
 use super::members_only::{members_only, moderated};
 use super::{
     ALICE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, join, leave, moderation, owner,
-    persistence, role_of, submit, unlock,
+    persistence, record_owner, role_of, submit, unlock,
 };
 use crate::muc::room::facts::Facts;
 use crate::muc::room::registry::Refusal;
@@ -556,7 +556,10 @@ fn a_room_counts_against_its_creator_after_the_creator_stops_owning_it() {
 fn a_restored_room_counts_against_its_stored_holder() {
     let world = World::new(16, 8);
     let record = RoomRecord {
-        owners: vec!["bob@localhost".into(), "carol@localhost".into()],
+        owners: vec![
+            record_owner("bob@localhost", None),
+            record_owner("carol@localhost", None),
+        ],
         holder: "alice@localhost".into(),
         config: RoomConfig {
             persistent: true,
@@ -600,7 +603,7 @@ fn a_deleted_holder_moves_a_running_room_to_the_first_remaining_owner_beyond_its
     assert_eq!(
         (&record.owners[..], &*record.holder),
         (
-            &["bob@localhost".into(), "carol@localhost".into()][..],
+            &["bob@localhost", "carol@localhost"].map(|jid| record_owner(jid, None))[..],
             "bob@localhost"
         )
     );
@@ -622,7 +625,7 @@ fn a_running_persistent_room_stores_its_record_again_without_a_deleted_co_owner(
     assert_eq!(
         (&record.owners[..], &*record.holder),
         (
-            &["alice@localhost".into(), "bob@localhost".into()][..],
+            &["alice@localhost", "bob@localhost"].map(|jid| record_owner(jid, None))[..],
             "alice@localhost"
         )
     );
@@ -719,7 +722,10 @@ fn an_owner_change_in_a_persistent_room_is_one_write_of_record_and_rows() {
     };
     assert_eq!(
         (&record.owners[..], &*record.holder),
-        (&["erin@localhost".into()][..], "alice@localhost")
+        (
+            &[record_owner("erin@localhost", None)][..],
+            "alice@localhost"
+        )
     );
     assert_eq!(
         lists,

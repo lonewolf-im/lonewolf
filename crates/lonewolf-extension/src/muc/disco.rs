@@ -19,6 +19,8 @@ const IDENTITY: Identity = Identity {
     kind: "text",
     name: None,
 };
+/// The node that a user asks a room for their own reserved nickname.
+pub(super) const RESERVED_NICK_NODE: &str = "x-roomuser-item";
 /// History copies keep the sender's `id`, which `muc#stable_id` promises.
 const STABLE_ID: &str = "http://jabber.org/protocol/muc#stable_id";
 const FEATURES: [&str; 5] = [
@@ -318,6 +320,31 @@ pub(super) fn room_info<A: ChunkAllocator>(
         query = query.child(child)?;
     }
     Ok(query.build()?)
+}
+
+/// The reserved nickname of the user who asks, or an empty `<query/>` when they have none.
+pub(super) fn reserved_nick<A: ChunkAllocator>(
+    nick: Option<&str>,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    let identity = nick
+        .map(|nick| {
+            Element::builder_in("identity", INFO_NAMESPACE, arena)?
+                .attribute("category", "", IDENTITY.category)?
+                .attribute("type", "", IDENTITY.kind)?
+                .attribute("name", "", nick)?
+                .build()
+        })
+        .transpose()?;
+    let mut query = Element::builder_in("query", INFO_NAMESPACE, arena)?.attribute(
+        "node",
+        "",
+        RESERVED_NICK_NODE,
+    )?;
+    if let Some(identity) = identity {
+        query = query.child(identity)?;
+    }
+    query.build()
 }
 
 /// Rooms never list items.

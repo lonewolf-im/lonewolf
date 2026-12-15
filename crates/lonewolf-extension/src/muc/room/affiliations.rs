@@ -1,30 +1,50 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use super::registry::creator_key_of;
 use super::rows::{Listed, StoredAffiliation};
-use super::{Affiliation, AffiliationItem};
+use super::{Affiliation, AffiliationItem, may_reserve_nick};
 
-/// The address and reason bytes a room may keep for each entry it may hold.
+/// The address, nickname and reason bytes a room may keep for each entry it may hold.
 pub(in crate::muc) const AFFILIATION_BYTES_PER_ENTRY: usize = 64;
+pub(in crate::muc) const MAX_RESERVED_NICK_BYTES: usize = 256;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Held {
     affiliation: Affiliation,
     /// Kept only for an outcast.
     reason: Option<Arc<str>>,
+    /// The reserved nickname, which an outcast never holds.
+    nick: Option<Arc<str>>,
+}
+
+impl Held {
+    fn cost(&self, jid: &str) -> Option<usize> {
+        cost(
+            jid,
+            self.affiliation,
+            self.reason.as_deref(),
+            self.nick.as_deref(),
+        )
+    }
 }
 
 /// The bytes an entry counts against the room's limit, or None for an owner, which the limit does not count.
-fn cost(jid: &str, affiliation: Affiliation, reason: Option<&str>) -> Option<usize> {
-    match affiliation {
-        Affiliation::Owner => None,
-        Affiliation::Admin | Affiliation::Member => Some(jid.len()),
-        Affiliation::Outcast => Some(jid.len() + reason.map_or(0, str::len)),
-    }
+fn cost(
+    jid: &str,
+    affiliation: Affiliation,
+    reason: Option<&str>,
+    nick: Option<&str>,
+) -> Option<usize> {
+    let kept = match affiliation {
+        Affiliation::Owner => return None,
+        Affiliation::Admin | Affiliation::Member => nick,
+        Affiliation::Outcast => reason,
+    };
+    Some(jid.len() + kept.map_or(0, str::len))
 }
 
 /// An owner's entry, with whether its address is an account of this server.
@@ -87,9 +107,11 @@ pub(super) struct Affiliations {
     /// The owners' entries with whether each is local, in byte order of the address, also kept apart because every
     /// room command reads the first.
     owners: Vec<Owner>,
+    /// The bare JID that holds each reserved nickname.
+    nicks: HashMap<Arc<str>, Arc<str>>,
     /// The admins, members and outcasts.
     listed: usize,
-    /// The address and reason bytes of the admins, members and outcasts.
+    /// The address, nickname and reason bytes of the admins, members and outcasts.
     bytes: usize,
 }
 
@@ -115,17 +137,58 @@ impl Affiliations {
         self.entries.get(jid).map(|held| held.affiliation)
     }
 
-    /// Whether `jid` holds an own entry with `affiliation` and `reason`, which an outcast alone keeps.
+    /// The bare JID that holds the reserved nickname `nick`.
+    pub(super) fn reserved_by(&self, nick: &str) -> Option<&str> {
+        self.nicks.get(nick).map(|holder| &**holder)
+    }
+
+    pub(super) fn nick_of(&self, bare: &str) -> Option<&Arc<str>> {
+        self.entries.get(bare)?.nick.as_ref()
+    }
+
+    /// The bare JID that holds the reserved nickname `nick` once `items` apply in order.
+    pub(super) fn reserved_after<'a>(
+        &'a self,
+        nick: &str,
+        items: &'a [AffiliationItem],
+    ) -> Option<&'a str> {
+        items.iter().fold(self.reserved_by(nick), |holder, item| {
+            match item.reservation() {
+                Some(Some(given)) if **given == *nick => Some(&item.jid),
+                Some(_) if holder == Some(&*item.jid) => None,
+                Some(_) | None => holder,
+            }
+        })
+    }
+
+    /// The reserved nickname of `jid` once `items` apply in order.
+    pub(super) fn nick_after<'a>(
+        &'a self,
+        jid: &str,
+        items: &'a [AffiliationItem],
+    ) -> Option<&'a Arc<str>> {
+        items
+            .iter()
+            .rev()
+            .filter(|item| *item.jid == *jid)
+            .find_map(AffiliationItem::reservation)
+            .unwrap_or_else(|| self.nick_of(jid))
+    }
+
+    /// Whether `jid` holds an own entry with `affiliation`, `reason`, which an outcast alone keeps, and `nick`.
     pub(super) fn holds(
         &self,
         jid: &str,
         affiliation: Option<Affiliation>,
         reason: Option<&str>,
+        nick: Option<&Arc<str>>,
     ) -> bool {
         let reason = reason.filter(|_| affiliation == Some(Affiliation::Outcast));
         match (self.entries.get(jid), affiliation) {
             (Some(held), Some(affiliation)) => {
-                held.affiliation == affiliation && held.reason.as_deref() == reason
+                held.affiliation == affiliation
+                    && held.reason.as_deref() == reason
+                    && held.nick.as_ref() == nick
             }
             (None, None) => true,
             (Some(_), None) | (None, Some(_)) => false,
@@ -139,6 +202,7 @@ impl Affiliations {
                 jid: Arc::clone(jid),
                 affiliation: Listed::of(held.affiliation)?,
                 reason: held.reason.clone(),
+                nick: held.nick.clone(),
             })
         })
     }
@@ -159,6 +223,12 @@ impl Affiliations {
     /// The owners in byte order of the address.
     pub(super) fn owners(&self) -> impl Iterator<Item = &str> + Clone {
         self.owners.iter().map(|owner| &*owner.jid)
+    }
+
+    /// The owners with their reserved nicknames, in byte order of the address.
+    pub(super) fn owners_with_nicks(&self) -> impl Iterator<Item = (&str, Option<&str>)> + Clone {
+        self.owners()
+            .map(|owner| (owner, self.nick_of(owner).map(|nick| &**nick)))
     }
 
     pub(super) fn owners_are_local(&self) -> bool {
@@ -182,7 +252,7 @@ impl Affiliations {
     }
 
     /// Gives `jid` `affiliation`, keeping `reason` only for an outcast and `local` only for an owner, or removes its
-    /// entry when `affiliation` is None.
+    /// entry when `affiliation` is None. A reserved nickname stays unless the new affiliation cannot hold one.
     pub(super) fn set(
         &mut self,
         jid: &Arc<str>,
@@ -204,26 +274,62 @@ impl Affiliations {
             ),
             Ok(_) | Err(_) => {}
         }
+        let keeps_nick = may_reserve_nick(affiliation);
         let old = match affiliation {
             Some(affiliation) => {
-                let reason = reason.filter(|_| affiliation == Affiliation::Outcast);
-                if let Some(cost) = cost(jid, affiliation, reason.map(|reason| &**reason)) {
+                let held = Held {
+                    affiliation,
+                    reason: reason
+                        .filter(|_| affiliation == Affiliation::Outcast)
+                        .cloned(),
+                    nick: self.nick_of(jid).filter(|_| keeps_nick).cloned(),
+                };
+                if let Some(cost) = held.cost(jid) {
                     self.listed += 1;
                     self.bytes += cost;
                 }
-                let held = Held {
-                    affiliation,
-                    reason: reason.cloned(),
-                };
                 self.entries.insert(Arc::clone(jid), held)
             }
             None => self.entries.remove(&**jid),
         };
-        if let Some(old) = old
-            && let Some(cost) = cost(jid, old.affiliation, old.reason.as_deref())
-        {
+        let Some(old) = old else {
+            return;
+        };
+        if let Some(cost) = old.cost(jid) {
             self.listed -= 1;
             self.bytes -= cost;
+        }
+        if let Some(nick) = old.nick.filter(|_| !keeps_nick) {
+            self.nicks.remove(&nick);
+        }
+    }
+
+    /// Reserves `nick` for `jid` in place of an earlier nickname, or releases that one when `nick` is None. Does
+    /// nothing when `jid` is no owner, admin or member, or when another address holds `nick`.
+    pub(super) fn reserve(&mut self, jid: &Arc<str>, nick: Option<&Arc<str>>) {
+        if nick
+            .and_then(|nick| self.reserved_by(nick))
+            .is_some_and(|holder| *holder != **jid)
+        {
+            return;
+        }
+        let Some(held) = self
+            .entries
+            .get_mut(&**jid)
+            .filter(|held| may_reserve_nick(Some(held.affiliation)))
+        else {
+            return;
+        };
+        let old = std::mem::replace(&mut held.nick, nick.cloned());
+        if held.affiliation != Affiliation::Owner {
+            self.bytes += nick.map_or(0, |nick| nick.len());
+            self.bytes -= old.as_ref().map_or(0, |old| old.len());
+        }
+        if let Some(old) = old {
+            self.nicks.remove(&old);
+        }
+        if let Some(nick) = nick {
+            self.nicks.insert(Arc::clone(nick), Arc::clone(jid));
         }
     }
 
@@ -238,76 +344,89 @@ impl Affiliations {
                 return false;
             }
             self.owners.remove(index);
-            self.entries.remove(account);
-            return true;
         }
-        let Some(cost) = self
-            .entries
-            .get(account)
-            .and_then(|held| cost(account, held.affiliation, held.reason.as_deref()))
-        else {
+        let Some(held) = self.entries.remove(account) else {
             return false;
         };
-        self.entries.remove(account);
-        self.listed -= 1;
-        self.bytes -= cost;
+        if let Some(cost) = held.cost(account) {
+            self.listed -= 1;
+            self.bytes -= cost;
+        }
+        if let Some(nick) = held.nick {
+            self.nicks.remove(&nick);
+        }
         true
     }
 
-    /// The owners and their address bytes once every item of `items` applies, the last item for an address deciding
-    /// its entry.
+    /// The owners and their address and nickname bytes once every item of `items` applies, the last item for an
+    /// address deciding its affiliation.
     pub(super) fn owners_after(&self, items: &[AffiliationItem]) -> (usize, usize) {
         let mut owners = self.owners.len();
-        let mut bytes: usize = self.owners().map(str::len).sum();
+        let mut bytes: usize = self
+            .owners_with_nicks()
+            .map(|(owner, nick)| owner.len() + nick.map_or(0, str::len))
+            .sum();
         for item in deciding_items(items) {
-            let was = self.own(&item.jid) == Some(Affiliation::Owner);
-            let is = item.affiliation == Some(Affiliation::Owner);
-            if is && !was {
+            if item.affiliation == Some(Affiliation::Owner) {
                 owners += 1;
                 bytes += item.jid.len();
-            } else if was && !is {
+                bytes += self
+                    .nick_after(&item.jid, items)
+                    .map_or(0, |nick| nick.len());
+            }
+            if self.own(&item.jid) == Some(Affiliation::Owner) {
                 owners -= 1;
                 bytes -= item.jid.len();
+                bytes -= self.nick_of(&item.jid).map_or(0, |nick| nick.len());
             }
         }
         (owners, bytes)
     }
 
-    /// The owners once every item of `items` applies, in byte order of the address, or None when the items change no
-    /// owner.
-    pub(super) fn next_owners<'a>(&'a self, items: &'a [AffiliationItem]) -> Option<Vec<&'a str>> {
+    /// The owners with their reserved nicknames once every item of `items` applies, in byte order of the address, or
+    /// None when the items change neither.
+    pub(super) fn next_owners<'a>(
+        &'a self,
+        items: &'a [AffiliationItem],
+    ) -> Option<Vec<(&'a str, Option<&'a str>)>> {
         let changes = |item: &AffiliationItem| {
-            (self.own(&item.jid) == Some(Affiliation::Owner))
-                != (item.affiliation == Some(Affiliation::Owner))
+            let was = self.own(&item.jid) == Some(Affiliation::Owner);
+            let is = item.affiliation == Some(Affiliation::Owner);
+            was != is || (is && self.nick_of(&item.jid) != self.nick_after(&item.jid, items))
         };
         if !deciding_items(items).any(changes) {
             return None;
         }
-        let mut owners: Vec<&str> = self
-            .owners()
-            .filter(|owner| {
-                !deciding_items(items).any(|item| {
-                    *item.jid == **owner && item.affiliation != Some(Affiliation::Owner)
-                })
-            })
+        let mut owners: Vec<_> = self
+            .owners_with_nicks()
+            .filter(|(owner, _)| !items.iter().any(|item| *item.jid == **owner))
             .collect();
         owners.extend(
             deciding_items(items)
-                .filter(|item| item.affiliation == Some(Affiliation::Owner) && changes(item))
-                .map(|item| &*item.jid),
+                .filter(|item| item.affiliation == Some(Affiliation::Owner))
+                .map(|item| {
+                    let nick = self.nick_after(&item.jid, items);
+                    (&*item.jid, nick.map(|nick| &**nick))
+                }),
         );
         owners.sort_unstable();
         Some(owners)
     }
 
     /// Whether the entries stay within `max_entries` and its byte budget once every item of `items` applies, the last
-    /// item for an address deciding its entry. Entries restored beyond a limit lowered since only refuse growth.
+    /// item for an address deciding its affiliation. Entries restored beyond a limit lowered since only refuse growth.
     pub(super) fn admits(&self, items: &[AffiliationItem], max_entries: NonZeroUsize) -> bool {
         let (mut listed, mut bytes) = (self.listed, self.bytes);
         for item in deciding_items(items) {
-            let added = item
-                .affiliation
-                .and_then(|affiliation| cost(&item.jid, affiliation, item.reason.as_deref()));
+            let added = item.affiliation.and_then(|affiliation| {
+                let nick = self.nick_after(&item.jid, items);
+                cost(
+                    &item.jid,
+                    affiliation,
+                    item.reason.as_deref(),
+                    nick.map(|nick| &**nick),
+                )
+            });
             if let Some(added) = added {
                 listed += 1;
                 bytes += added;
@@ -315,7 +434,7 @@ impl Affiliations {
             let removed = self
                 .entries
                 .get(&*item.jid)
-                .and_then(|held| cost(&item.jid, held.affiliation, held.reason.as_deref()));
+                .and_then(|held| held.cost(&item.jid));
             if let Some(removed) = removed {
                 listed -= 1;
                 bytes -= removed;
@@ -344,15 +463,16 @@ impl Affiliations {
                     .saturating_mul(AFFILIATION_BYTES_PER_ENTRY)
     }
 
-    /// The addresses that hold `affiliation` with their kept reasons, in byte order of the address.
+    /// The addresses that hold `affiliation` with their kept reasons and reserved nicknames, in byte order of the
+    /// address.
     pub(super) fn holding(
         &self,
         affiliation: Affiliation,
-    ) -> impl Iterator<Item = (&Arc<str>, Option<&Arc<str>>)> {
+    ) -> impl Iterator<Item = (&Arc<str>, Option<&Arc<str>>, Option<&Arc<str>>)> {
         self.entries
             .iter()
             .filter(move |(_, held)| held.affiliation == affiliation)
-            .map(|(jid, held)| (jid, held.reason.as_ref()))
+            .map(|(jid, held)| (jid, held.reason.as_ref(), held.nick.as_ref()))
     }
 
     #[cfg(test)]
@@ -374,6 +494,22 @@ impl Affiliations {
     #[cfg(test)]
     pub(super) fn totals(&self) -> (usize, usize) {
         (self.listed, self.bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_consistent(&self) {
+        let held: HashMap<_, _> = self
+            .entries
+            .iter()
+            .filter_map(|(jid, held)| Some((held.nick.clone()?, Arc::clone(jid))))
+            .collect();
+        assert_eq!(held, self.nicks, "the nickname index and the entries agree");
+        let costs = self.entries.iter().filter_map(|(jid, held)| held.cost(jid));
+        assert_eq!(
+            (costs.clone().count(), costs.sum()),
+            (self.listed, self.bytes),
+            "the totals and the entries agree"
+        );
     }
 }
 

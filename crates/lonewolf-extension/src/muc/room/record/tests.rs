@@ -7,14 +7,15 @@ use std::time::{Duration, UNIX_EPOCH};
 use lonewolf_storage::muc::MAX_MUC_ROOM_BYTES;
 use lonewolf_xmpp::jid::MAX_PART_LEN;
 
-use super::{RecordError, RoomRecord, encode};
+use super::{RecordError, RecordOwner, RoomRecord, encode};
 use crate::muc::MAX_LANG_BYTES;
 use crate::muc::message::MAX_SUBJECT_BYTES;
 use crate::muc::room::config::{
     AllowPm, MAX_ROOM_DESCRIPTION_BYTES, MAX_ROOM_NAME_BYTES, MAX_ROOM_SECRET_BYTES, RoomConfig,
     RoomSecret, Whois,
 };
-use crate::muc::room::{MAX_OWNER_BYTES, MAX_OWNERS, Subject};
+use crate::muc::room::{MAX_OWNER_BYTES, MAX_OWNERS, MAX_RESERVED_NICK_BYTES, Subject};
+use crate::muc::tests::support::record_owner;
 
 fn configured() -> RoomConfig {
     RoomConfig {
@@ -50,7 +51,7 @@ const WITCH: &str = "witch@shakespeare.lit";
 
 fn record(config: RoomConfig, subject: Option<Subject>) -> RoomRecord {
     RoomRecord {
-        owners: vec![CRONE.into()],
+        owners: vec![record_owner(CRONE, None)],
         holder: CRONE.into(),
         config,
         subject,
@@ -59,7 +60,10 @@ fn record(config: RoomConfig, subject: Option<Subject>) -> RoomRecord {
 
 fn encoded(record: &RoomRecord) -> Vec<u8> {
     encode(
-        record.owners.iter().map(|owner| &**owner),
+        record
+            .owners
+            .iter()
+            .map(|owner| (&*owner.jid, owner.nick.as_deref())),
         &record.holder,
         &record.config,
         record.subject.as_ref(),
@@ -159,8 +163,8 @@ fn record_decoder_skips_unknown_tags() {
     extended.extend_from_slice(&bytes[..3 + CRONE.len()]);
     extended.extend(field(99, &[]));
     extended.extend_from_slice(&bytes[3 + CRONE.len()..]);
-    extended.extend(field(20, &[0xff; 300]));
-    for unknown in [0, 20, 31, 200] {
+    extended.extend(field(21, &[0xff; 300]));
+    for unknown in [0, 21, 31, 200] {
         extended.extend(field(unknown, b"again"));
     }
     extended.extend(field(0, b"once more"));
@@ -182,12 +186,45 @@ fn record_decoder_refuses_what_it_did_not_write() {
             )
         })
         .collect();
-    let cases: [(&str, Vec<u8>); 20] = [
+    let crone = field(1, CRONE.as_bytes());
+    let full = |index: usize, nick: &[u8]| {
+        let jid = format!("{index}{}", "o".repeat(MAX_OWNER_BYTES / 2 - 9));
+        [field(1, jid.as_bytes()), field(20, nick)].concat()
+    };
+    let fitting = [full(0, b"nickname"), full(1, b"nickname")].concat();
+    assert!(RoomRecord::decode(&fitting).is_ok());
+    let past = [full(0, b"nickname"), full(1, b"nicknames")].concat();
+    let cases: [(&str, Vec<u8>); 26] = [
         ("truncated", bytes[..bytes.len() - 1].to_vec()),
         ("cut header", with(&[1, 0])),
         ("repeated owner", with(&field(1, CRONE.as_bytes()))),
         ("no owner", bytes[3 + CRONE.len()..].to_vec()),
         ("only a holder", field(18, CRONE.as_bytes())),
+        (
+            "a nickname before any owner",
+            [field(20, b"firstwitch"), crone.clone()].concat(),
+        ),
+        (
+            "two nicknames of one owner",
+            [crone.clone(), field(20, b"first"), field(20, b"second")].concat(),
+        ),
+        (
+            "an empty nickname",
+            [crone.clone(), field(20, b"")].concat(),
+        ),
+        (
+            "a nickname past its bytes",
+            [
+                crone.clone(),
+                field(20, &b"n".repeat(MAX_RESERVED_NICK_BYTES + 1)),
+            ]
+            .concat(),
+        ),
+        (
+            "a nickname that is not UTF-8",
+            [crone, field(20, &[0xff])].concat(),
+        ),
+        ("owners and nicknames past their bytes", past),
         ("seventeen owners", seventeen),
         ("owners past their bytes", oversized),
         ("two holders", with(&field(18, HECATE.as_bytes()))),
@@ -248,14 +285,13 @@ fn record_decoder_refuses_what_it_did_not_write() {
 
 #[test]
 fn record_at_every_bound_fits_storage() {
-    let mut owners: Vec<Box<str>> = (0..MAX_OWNERS)
-        .map(|index| format!("{index:02}{}", "o".repeat(MAX_OWNER_BYTES / MAX_OWNERS - 2)).into())
+    let half = MAX_OWNER_BYTES / MAX_OWNERS / 2;
+    let owners: Vec<RecordOwner> = (0..MAX_OWNERS)
+        .map(|index| {
+            let named = |fill: &str| format!("{index:02}{}", fill.repeat(half - 2));
+            record_owner(&named("o"), Some(&named("n")))
+        })
         .collect();
-    owners.sort_unstable();
-    assert_eq!(
-        owners.iter().map(|owner| owner.len()).sum::<usize>(),
-        MAX_OWNER_BYTES
-    );
     let largest = RoomRecord {
         owners,
         holder: format!("{}@{}", "h".repeat(MAX_PART_LEN), "d".repeat(MAX_PART_LEN)).into(),
@@ -288,7 +324,7 @@ fn record_at_every_bound_fits_storage() {
 fn a_record_with_one_owner_and_no_holder_counts_against_that_owner() {
     let legacy = field(1, CRONE.as_bytes());
     let decoded = RoomRecord::decode(&legacy).unwrap();
-    assert_eq!(decoded.owners, [Box::from(CRONE)]);
+    assert_eq!(decoded.owners, [record_owner(CRONE, None)]);
     assert_eq!(&*decoded.holder, CRONE);
     assert_eq!(RoomRecord::holder(&legacy), Some(CRONE));
 }
@@ -302,7 +338,10 @@ fn owners_decode_in_byte_order_and_the_first_holds_a_record_without_a_holder() {
     ]
     .concat();
     let decoded = RoomRecord::decode(&bytes).unwrap();
-    assert_eq!(decoded.owners, [CRONE, HECATE, WITCH].map(Box::from));
+    assert_eq!(
+        decoded.owners,
+        [CRONE, HECATE, WITCH].map(|jid| record_owner(jid, None))
+    );
     assert_eq!(&*decoded.holder, CRONE);
     let read: Vec<&str> = RoomRecord::owners(&bytes).unwrap().collect();
     assert_eq!(read, [WITCH, CRONE, HECATE]);
@@ -348,12 +387,70 @@ fn the_owner_readers_refuse_owners_and_holders_the_decoder_refuses() {
 }
 
 fn owned(owners: &[&str], holder: &str) -> Vec<u8> {
+    let owners: Vec<_> = owners.iter().map(|owner| (*owner, None)).collect();
+    owned_under(&owners, holder)
+}
+
+fn owned_under(owners: &[(&str, Option<&str>)], holder: &str) -> Vec<u8> {
     encode(
         owners.iter().copied(),
         holder,
         &configured(),
         Some(&subject()),
     )
+}
+
+#[test]
+fn owner_nicknames_round_trip_and_stay_with_their_owners_in_any_order() {
+    let named = RoomRecord {
+        owners: vec![
+            record_owner(CRONE, Some("firstwitch")),
+            record_owner(HECATE, None),
+            record_owner(WITCH, Some("third/witch")),
+        ],
+        ..record(configured(), Some(subject()))
+    };
+    assert_eq!(RoomRecord::decode(&encoded(&named)), Ok(named));
+
+    let shuffled = [
+        field(1, WITCH.as_bytes()),
+        field(20, b"thirdwitch"),
+        field(1, HECATE.as_bytes()),
+        field(1, CRONE.as_bytes()),
+        field(20, b"firstwitch"),
+    ]
+    .concat();
+    assert_eq!(
+        RoomRecord::decode(&shuffled).unwrap().owners,
+        [
+            record_owner(CRONE, Some("firstwitch")),
+            record_owner(HECATE, None),
+            record_owner(WITCH, Some("thirdwitch")),
+        ]
+    );
+    let names: Vec<&str> = RoomRecord::names(&shuffled).collect();
+    assert_eq!(names, [WITCH, HECATE, CRONE], "a nickname names no account");
+}
+
+#[test]
+fn removing_an_owner_removes_its_nickname_and_no_other() {
+    let (crone, hecate, witch) = (
+        (CRONE, Some("firstwitch")),
+        (HECATE, None),
+        (WITCH, Some("thirdwitch")),
+    );
+    let bytes = owned_under(&[crone, hecate, witch], WITCH);
+    for (removed, kept) in [(CRONE, [hecate, witch]), (HECATE, [crone, witch])] {
+        assert_eq!(
+            RoomRecord::without_owner(&bytes, removed).map(|record| record.to_vec()),
+            Some(owned_under(&kept, WITCH)),
+            "{removed}"
+        );
+    }
+    assert_eq!(
+        RoomRecord::without_owner(&bytes, WITCH).map(|record| record.to_vec()),
+        Some(owned_under(&[crone, hecate], CRONE))
+    );
 }
 
 #[test]

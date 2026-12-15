@@ -12,7 +12,7 @@ use super::config::{
     AllowPm, MAX_ROOM_DESCRIPTION_BYTES, MAX_ROOM_NAME_BYTES, MAX_ROOM_SECRET_BYTES, RoomConfig,
     RoomSecret, Whois, bounded_text, room_lang,
 };
-use super::{MAX_OWNER_BYTES, MAX_OWNERS, Subject};
+use super::{MAX_OWNER_BYTES, MAX_OWNERS, MAX_RESERVED_NICK_BYTES, Subject};
 use crate::muc::MAX_LANG_BYTES;
 use crate::muc::message::MAX_SUBJECT_BYTES;
 
@@ -35,19 +35,21 @@ const MODERATED: u8 = 16;
 const MEMBERSONLY: u8 = 17;
 const HOLDER: u8 = 18;
 const ALLOWINVITES: u8 = 19;
+/// The reserved nickname of the owner whose field comes last before it.
+const OWNER_NICK: u8 = 20;
 
 /// A tag byte and a big-endian length of two bytes.
 const HEADER_BYTES: usize = 3;
 const FLAG_BYTES: usize = 1;
 const NUMBER_BYTES: usize = 8;
 const STAMP_BYTES: usize = 12;
-/// Every field but the owners, each at most once.
+/// Every field but the owners and their nicknames, each at most once.
 const OTHER_FIELDS: usize = 18;
 /// The one-byte fields.
 const FLAGS: usize = 8;
 
 /// The longest record, with every field at its bound.
-const MAX_RECORD_BYTES: usize = (MAX_OWNERS + OTHER_FIELDS) * HEADER_BYTES
+const MAX_RECORD_BYTES: usize = (2 * MAX_OWNERS + OTHER_FIELDS) * HEADER_BYTES
     + MAX_OWNER_BYTES
     + MAX_JID_LEN
     + MAX_ROOM_NAME_BYTES
@@ -65,12 +67,19 @@ const _: () = assert!(MAX_RECORD_BYTES <= MAX_MUC_ROOM_BYTES);
 /// What storage keeps of a persistent room. A stored room is persistent, so the record does not carry that setting.
 #[derive(Debug, Eq, PartialEq)]
 pub(in crate::muc) struct RoomRecord {
-    /// The owners' bare JIDs, at least one and at most `MAX_OWNERS`, in byte order.
-    pub(in crate::muc) owners: Vec<Box<str>>,
+    /// At least one and at most `MAX_OWNERS`, in byte order of the address.
+    pub(in crate::muc) owners: Vec<RecordOwner>,
     /// The creator key the room counts against. A record without one counts against its first owner.
     pub(in crate::muc) holder: Box<str>,
     pub(in crate::muc) config: RoomConfig,
     pub(in crate::muc) subject: Option<Subject>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+pub(in crate::muc) struct RecordOwner {
+    /// A bare JID.
+    pub(in crate::muc) jid: Box<str>,
+    pub(in crate::muc) nick: Option<Box<str>>,
 }
 
 /// A record that this codec did not write.
@@ -124,18 +133,22 @@ impl RoomRecord {
             .filter_map(|(_, value)| utf8(value).ok())
     }
 
-    /// The record without the owner field of `owner`, and with the first remaining owner as holder when `owner` holds
-    /// the room. Keeps every other field byte for byte, unknown ones included. None for a record that `owners` does not
-    /// read or that names no other owner.
+    /// The record without the owner field of `owner` and its nickname, and with the first remaining owner as holder
+    /// when `owner` holds the room. Keeps every other field byte for byte, unknown ones included. None for a record
+    /// that `owners` does not read or that names no other owner.
     pub(in crate::muc) fn without_owner(bytes: &[u8], owner: &str) -> Option<Zeroizing<Vec<u8>>> {
         let successor = Self::owners(bytes)?.filter(|kept| *kept != owner).min()?;
         let holder = Self::holder(bytes)?;
         let holder = if holder == owner { successor } else { holder };
         // Room for the longer holder up front, so that growing never leaves an unwiped copy of the password behind.
         let mut out = Zeroizing::new(Vec::with_capacity(bytes.len() + holder.len()));
+        let mut removing = false;
         for (tag, value) in framed(bytes).map_while(Result::ok) {
+            if tag == OWNER {
+                removing = value == owner.as_bytes();
+            }
             match tag {
-                OWNER if value == owner.as_bytes() => {}
+                OWNER | OWNER_NICK if removing => {}
                 HOLDER => field(&mut out, HOLDER, holder.as_bytes()),
                 _ => field(&mut out, tag, value),
             }
@@ -189,19 +202,23 @@ fn framed(bytes: &[u8]) -> impl Iterator<Item = Result<(u8, &[u8]), RecordError>
     })
 }
 
-/// Encodes the record of a room owned by `owners`, bare JIDs in byte order, and counted against `holder`, without
-/// checking any bound.
+/// Encodes the record of a room owned by `owners`, bare JIDs in byte order with their reserved nicknames, and counted
+/// against `holder`, without checking any bound.
 pub(in crate::muc) fn encode<'a>(
-    owners: impl Iterator<Item = &'a str> + Clone,
+    owners: impl Iterator<Item = (&'a str, Option<&'a str>)> + Clone,
     holder: &str,
     config: &RoomConfig,
     subject: Option<&Subject>,
 ) -> Vec<u8> {
-    let (count, owner_bytes) = owners
-        .clone()
-        .fold((0_usize, 0_usize), |(count, bytes), owner| {
-            (count + 1, bytes + owner.len())
-        });
+    let (owner_fields, owner_bytes) =
+        owners
+            .clone()
+            .fold((0_usize, 0_usize), |(fields, bytes), (owner, nick)| {
+                (
+                    fields + 1 + usize::from(nick.is_some()),
+                    bytes + owner.len() + nick.map_or(0, str::len),
+                )
+            });
     let texts = owner_bytes
         + holder.len()
         + config.name.len()
@@ -211,14 +228,17 @@ pub(in crate::muc) fn encode<'a>(
         + subject.map_or(0, |subject| subject.xml.len() + subject.nick.len());
     // Room for every field up front, so that growing never leaves an unwiped copy of the password behind.
     let mut out = Vec::with_capacity(
-        (count + OTHER_FIELDS) * HEADER_BYTES
+        (owner_fields + OTHER_FIELDS) * HEADER_BYTES
             + texts
             + FLAGS * FLAG_BYTES
             + 2 * NUMBER_BYTES
             + STAMP_BYTES,
     );
-    for owner in owners {
+    for (owner, nick) in owners {
         field(&mut out, OWNER, owner.as_bytes());
+        if let Some(nick) = nick {
+            field(&mut out, OWNER_NICK, nick.as_bytes());
+        }
     }
     field(&mut out, HOLDER, holder.as_bytes());
     field(&mut out, NAME, config.name.as_bytes());
@@ -298,7 +318,7 @@ fn whois_of(code: u8) -> Option<Whois> {
 #[derive(Default)]
 struct Fields {
     seen: u32,
-    owners: Vec<Box<str>>,
+    owners: Vec<RecordOwner>,
     holder: Option<Box<str>>,
     config: RoomConfig,
     subject: Option<Arc<str>>,
@@ -317,8 +337,18 @@ impl Fields {
         }
         let config = &mut self.config;
         match tag {
-            OWNER if self.owners.len() < MAX_OWNERS => self.owners.push(name(value)?.into()),
+            OWNER if self.owners.len() < MAX_OWNERS => self.owners.push(RecordOwner {
+                jid: name(value)?.into(),
+                nick: None,
+            }),
             OWNER => return Err(RecordError),
+            OWNER_NICK => {
+                let nick = text(value, MAX_RESERVED_NICK_BYTES)?;
+                let owner = self.owners.last_mut().ok_or(RecordError)?;
+                if nick.is_empty() || owner.nick.replace(nick.into()).is_some() {
+                    return Err(RecordError);
+                }
+            }
             HOLDER => self.holder = Some(name(value)?.into()),
             NAME => {
                 config.name = bounded_text(utf8(value)?, MAX_ROOM_NAME_BYTES).ok_or(RecordError)?
@@ -366,13 +396,17 @@ impl Fields {
 
     fn record(self) -> Result<RoomRecord, RecordError> {
         let mut owners = self.owners;
-        if !valid_owners(owners.iter().map(|owner| &**owner)) {
+        let bytes: usize = owners
+            .iter()
+            .map(|owner| owner.jid.len() + owner.nick.as_deref().map_or(0, str::len))
+            .sum();
+        if !valid_owners(owners.iter().map(|owner| &*owner.jid)) || bytes > MAX_OWNER_BYTES {
             return Err(RecordError);
         }
-        owners.sort_unstable();
+        owners.sort_unstable_by(|a, b| a.jid.cmp(&b.jid));
         let holder = match self.holder {
             Some(holder) => holder,
-            None => owners.first().ok_or(RecordError)?.clone(),
+            None => owners.first().ok_or(RecordError)?.jid.clone(),
         };
         let mut config = self.config;
         if config.password_protected && config.secret.is_empty() {

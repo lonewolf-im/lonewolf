@@ -9,6 +9,7 @@ use super::support::{
     El, G, Harness, Out, SERVICE, crowded, describe, el, stanza, stanza_in, stanza_scoped,
 };
 use crate::delivery::HandlerError;
+use crate::muc::ADMIN_NAMESPACE;
 use crate::service::Sent;
 
 const MUC: &str = "http://jabber.org/protocol/muc";
@@ -1000,6 +1001,67 @@ fn room_discovery_answers_senders_without_a_resource() {
             );
             assert!(delivered[0].xml.contains(expected), "{}", delivered[0].xml);
         }
+    }
+}
+
+#[test]
+fn reserved_nickname_discovery_answers_the_sender_and_refuses_every_other_node() {
+    let h = harness();
+    let node = "x-roomuser-item";
+    let ask = |sender, namespace, node: &str| {
+        iq(
+            IqType::Get,
+            sender,
+            ROOM,
+            el("query", namespace).attr("node", node),
+        )
+    };
+    h.send(ask(BOB, INFO, node)).unwrap();
+    let absent = h.routed();
+    assert_eq!(absent.len(), 1, "{absent:?}");
+    assert_eq!(
+        error_of(&absent[0]),
+        ("cancel".into(), "item-not-found".into())
+    );
+
+    open_room(&h);
+    let member = el("item", ADMIN_NAMESPACE)
+        .attr("affiliation", "member")
+        .attr("jid", "bob@localhost")
+        .attr("nick", "<third & witch>");
+    h.send(iq(
+        IqType::Set,
+        ALICE,
+        ROOM,
+        el("query", ADMIN_NAMESPACE).child(member),
+    ))
+    .unwrap();
+    h.delivered();
+    let reply = |to: &str, query: &str| {
+        format!(
+            "<iq xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" id=\"iq1\" type=\"result\"><query xmlns=\"{INFO}\" node=\"{node}\"{query}</iq>"
+        )
+    };
+    let reserved = "><identity category=\"conference\" type=\"text\" name=\"&lt;third &amp; witch&gt;\"/></query>";
+    for (sender, query) in [
+        (BOB, reserved),
+        ("bob@localhost", reserved),
+        (ALICE, "/>"),
+        ("romeo@remote.example/garden", "/>"),
+    ] {
+        h.send(ask(sender, INFO, node)).unwrap();
+        let delivered = h.delivered();
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        assert_eq!(delivered[0].xml, reply(sender, query));
+    }
+
+    for (namespace, node) in [
+        (INFO, "x-roomuser-items"),
+        (INFO, ""),
+        ("http://jabber.org/protocol/disco#items", node),
+    ] {
+        let refused = h.send(ask(BOB, namespace, node));
+        assert_refused(&h, refused, BOB, ("cancel", "item-not-found"));
     }
 }
 

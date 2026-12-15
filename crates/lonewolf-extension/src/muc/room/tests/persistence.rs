@@ -18,12 +18,14 @@ use super::super::rows::Listed;
 use super::super::store::StoreError;
 use super::{
     ALICE, BOB, CAROL, DOMAIN, ROOM, Rig, Stored, World, change_subject, destroy, forward_as, info,
-    join, joined, kept, leave, listed_in, named, owner, persistence, public, roles, submit,
+    join, joined, kept, leave, listed_in, named, owner, persistence, public, record_owner, roles,
+    submit,
 };
 use crate::muc::admin::{MAX_ADMIN_REASON_BYTES, MAX_BARE_JID_BYTES};
 use crate::muc::room::{
-    Affiliation, Command, Event, InfoTarget, Output, OwnerRequest, Reply, Role, RoomConfig,
-    RoomRecord, RoomStore, RoomWrite, StoredAffiliation, StoredLists, StoredRooms, Submission,
+    Affiliation, Command, Event, InfoTarget, MAX_RESERVED_NICK_BYTES, Output, OwnerRequest, Reply,
+    Role, RoomConfig, RoomRecord, RoomStore, RoomWrite, StoredAffiliation, StoredLists,
+    StoredRooms, Submission,
 };
 use crate::service::RoomFacts;
 
@@ -88,7 +90,7 @@ fn persistent_room_becomes_dormant_after_the_last_leave_and_keeps_its_slot() {
     };
     assert_eq!(
         (&*room, &record.owners[..]),
-        (ROOM, &["alice@localhost".into()][..])
+        (ROOM, &[record_owner("alice@localhost", None)][..])
     );
     assert_eq!(&*record.holder, "alice@localhost");
     world.outputs();
@@ -667,7 +669,7 @@ fn subject_change_is_stored_with_its_setter_and_time() {
 fn restored_limits_apply_within_the_service_limits_and_the_next_submission_stores_them() {
     let world = World::new(16, 8);
     let record = RoomRecord {
-        owners: vec!["alice@localhost".into()],
+        owners: vec![record_owner("alice@localhost", None)],
         holder: "alice@localhost".into(),
         config: RoomConfig {
             persistent: true,
@@ -727,7 +729,7 @@ fn record_never_contains_occupants_history_or_pending_iqs() {
         panic!("a subject change in a persistent room is stored");
     };
     let record = RoomRecord::decode(&bytes).unwrap();
-    assert_eq!(record.owners, ["alice@localhost".into()]);
+    assert_eq!(record.owners, [record_owner("alice@localhost", None)]);
     assert_eq!(&*record.holder, "alice@localhost");
     assert_eq!(record.config, rig.room.config);
     assert_eq!(
@@ -746,23 +748,33 @@ fn record_never_contains_occupants_history_or_pending_iqs() {
 }
 
 #[test]
-fn an_entry_value_round_trips_each_affiliation_with_and_without_a_reason() {
+fn an_entry_value_round_trips_each_affiliation_with_its_nickname_or_reason() {
     let longest = "&".repeat(MAX_ADMIN_REASON_BYTES);
+    let longest_nick = "n".repeat(MAX_RESERVED_NICK_BYTES);
     let entries = [
-        (Listed::Admin, None),
-        (Listed::Member, None),
-        (Listed::Outcast, None),
-        (Listed::Outcast, Some(TREASON)),
-        (Listed::Outcast, Some(longest.as_str())),
+        (Listed::Admin, None, None),
+        (Listed::Admin, None, Some("firstwitch")),
+        (Listed::Member, None, None),
+        (Listed::Member, None, Some("thirdwitch")),
+        (Listed::Member, None, Some(longest_nick.as_str())),
+        (Listed::Outcast, None, None),
+        (Listed::Outcast, Some(TREASON), None),
+        (Listed::Outcast, Some(longest.as_str()), None),
     ];
     let mut value = Vec::new();
-    for (affiliation, reason) in entries {
+    for (affiliation, reason, nick) in entries {
         let entry = StoredAffiliation {
             jid: "witch@shakespeare.lit".into(),
             affiliation,
             reason: reason.map(Into::into),
+            nick: nick.map(Into::into),
         };
         entry.encode(&mut value);
+        assert_eq!(
+            entry.bytes(),
+            entry.jid.len() + value.len() - 1,
+            "{value:?}"
+        );
         assert!(value.len() <= MAX_MUC_AFFILIATION_BYTES);
         assert_eq!(
             StoredAffiliation::decode(&entry.jid, &value),
@@ -775,17 +787,29 @@ fn an_entry_value_round_trips_each_affiliation_with_and_without_a_reason() {
 }
 
 #[test]
+fn an_admin_or_member_value_of_one_byte_decodes_without_a_nickname() {
+    for (value, affiliation) in [(b"\x01", Listed::Admin), (b"\x02", Listed::Member)] {
+        let entry = StoredAffiliation::decode("witch@shakespeare.lit", value).unwrap();
+        assert_eq!((entry.affiliation, entry.nick), (affiliation, None));
+    }
+}
+
+#[test]
 fn an_entry_value_this_codec_did_not_write_is_refused() {
     let jid = "witch@shakespeare.lit";
-    let too_long = [&[3][..], "r".repeat(MAX_ADMIN_REASON_BYTES + 1).as_bytes()].concat();
+    let [long_reason, long_nick] = [
+        (3, MAX_ADMIN_REASON_BYTES + 1),
+        (2, MAX_RESERVED_NICK_BYTES + 1),
+    ]
+    .map(|(code, length)| [&[code][..], &b"r".repeat(length)].concat());
     for value in [
         &b""[..],
         b"\x00",
         b"\x04",
-        b"\x01reason",
-        b"\x02reason",
+        b"\x02\xff",
         b"\x03\xff",
-        &too_long,
+        &long_reason,
+        &long_nick,
     ] {
         assert_eq!(StoredAffiliation::decode(jid, value), None, "{value:?}");
     }
@@ -835,6 +859,7 @@ fn ban_of(index: usize, reason: &str) -> StoredAffiliation {
         jid: format!("m{index:02}@localhost").into(),
         affiliation: Listed::Outcast,
         reason: Some(reason.into()),
+        nick: None,
     }
 }
 
@@ -862,7 +887,7 @@ fn a_set_is_stored_in_one_transaction_or_not_at_all() -> TestResult {
 
 fn alice_record() -> Vec<u8> {
     super::super::record::encode(
-        ["alice@localhost"].into_iter(),
+        [("alice@localhost", None)].into_iter(),
         "alice@localhost",
         &RoomConfig::default(),
         None,
@@ -877,6 +902,7 @@ fn a_write_that_names_an_account_being_deleted_is_refused_and_changes_nothing() 
         jid: "bob@localhost".into(),
         affiliation: Listed::Member,
         reason: None,
+        nick: None,
     };
     let carol = StoredAffiliation {
         jid: "carol@localhost".into(),
@@ -919,13 +945,13 @@ fn a_record_that_names_a_co_owner_or_holder_being_deleted_is_refused() -> TestRe
     let (_directory, storage, forgotten, store) = store()?;
     let config = RoomConfig::default();
     let co_owned = super::super::record::encode(
-        ["alice@localhost", "bob@localhost"].into_iter(),
+        [("alice@localhost", None), ("bob@localhost", None)].into_iter(),
         "alice@localhost",
         &config,
         None,
     );
     let held = super::super::record::encode(
-        ["alice@localhost"].into_iter(),
+        [("alice@localhost", None)].into_iter(),
         "bob@localhost",
         &config,
         None,

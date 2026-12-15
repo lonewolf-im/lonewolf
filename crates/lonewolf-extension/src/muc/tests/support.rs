@@ -26,7 +26,7 @@ use crate::delivery::{
     StanzaFactory,
 };
 use crate::muc::Muc;
-use crate::muc::room::{QueueBudgets, Registry};
+use crate::muc::room::{QueueBudgets, RecordOwner, Registry};
 use crate::service::{Sent, ServiceContext, ServiceHandler, ServiceOutbound, ServiceSender};
 use crate::{Deliver, ExtensionFuture};
 use crate::{HostOptions, OptionsError};
@@ -553,6 +553,13 @@ pub(crate) fn assert_destroy_notice(out: &Out, to: &str, from: &str, reason: Opt
         "{}",
         out.xml
     );
+}
+
+pub(crate) fn record_owner(jid: &str, nick: Option<&str>) -> RecordOwner {
+    RecordOwner {
+        jid: jid.into(),
+        nick: nick.map(Into::into),
+    }
 }
 
 /// A record that names `owner` and keeps every setting at its default.

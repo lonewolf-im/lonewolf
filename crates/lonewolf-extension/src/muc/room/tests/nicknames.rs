@@ -27,20 +27,20 @@ const OWNER: Option<Affiliation> = Some(Affiliation::Owner);
 const ADMIN: Option<Affiliation> = Some(Affiliation::Admin);
 const MEMBER: Option<Affiliation> = Some(Affiliation::Member);
 
-fn named(jid: &str, affiliation: Option<Affiliation>, nick: &str) -> AffiliationItem {
+pub(super) fn named(jid: &str, affiliation: Option<Affiliation>, nick: &str) -> AffiliationItem {
     AffiliationItem {
         nick: Some(Some(Arc::from(nick)).filter(|nick: &Arc<str>| !nick.is_empty())),
         ..grant(jid, affiliation)
     }
 }
 
-fn open() -> Rig {
+pub(super) fn open() -> Rig {
     let mut rig = Rig::new();
     rig.open_room();
     rig
 }
 
-fn nick_of<'a>(rig: &'a Rig, jid: &str) -> Option<&'a str> {
+pub(super) fn nick_of<'a>(rig: &'a Rig, jid: &str) -> Option<&'a str> {
     rig.room.affiliations.nick_of(jid).map(|nick| &**nick)
 }
 
@@ -478,14 +478,14 @@ fn a_queued_item_is_charged_its_nickname() {
     assert_eq!(queued(named(bob, MEMBER, "thirdwitch")), bare + 10);
 }
 
-fn row(jid: &str, affiliation: Listed, nick: Option<&str>) -> StoredAffiliation {
+pub(super) fn row(jid: &str, affiliation: Listed, nick: Option<&str>) -> StoredAffiliation {
     StoredAffiliation {
         nick: nick.map(Into::into),
         ..stored(jid, affiliation, None)
     }
 }
 
-fn persistent_world() -> World {
+pub(super) fn persistent_world() -> World {
     let world = World::new(16, 8);
     world.send(join(ALICE, "alice")).unwrap();
     world.send(submit(ALICE, persistence(true))).unwrap();
@@ -495,7 +495,7 @@ fn persistent_world() -> World {
     world
 }
 
-fn done(world: &World, items: Vec<AffiliationItem>) {
+pub(super) fn done(world: &World, items: Vec<AffiliationItem>) {
     world.send(set(ALICE, items)).unwrap();
     world.step();
     assert_eq!(world.outputs()[0].reply, Some(Reply::Done));

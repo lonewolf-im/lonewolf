@@ -18,6 +18,7 @@ mod options;
 mod paging;
 mod persistence;
 mod private;
+mod register;
 mod reply;
 mod rooms;
 mod secrets;

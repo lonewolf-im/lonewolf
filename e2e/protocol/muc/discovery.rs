@@ -180,8 +180,10 @@ fn room_info_reports_configured_features_and_roominfo() -> TestResult {
     ))?;
     let features: String = [
         "http://jabber.org/protocol/muc",
+        "http://jabber.org/protocol/muc#register",
         "http://jabber.org/protocol/muc#stable_id",
         "http://jabber.org/protocol/rsm",
+        "jabber:iq:register",
         "muc_public",
         "muc_temporary",
         "muc_passwordprotected",

@@ -489,22 +489,36 @@ impl Room {
                 return Some((Reply::Conflict, Some(index)));
             }
         }
+        self.limit_refusal(items, limits).map(|reply| (reply, None))
+    }
+
+    /// The refusal of `items` because of the owners and entries that the whole set would leave.
+    pub(super) fn limit_refusal(
+        &self,
+        items: &[AffiliationItem],
+        limits: &Limits,
+    ) -> Option<Reply> {
         let (owners, bytes) = self.affiliations.owners_after(items);
         if owners == 0 {
-            return Some((Reply::Conflict, None));
+            return Some(Reply::Conflict);
         }
         if owners > MAX_OWNERS || bytes > MAX_OWNER_BYTES {
-            return Some((Reply::ResourceConstraint, None));
+            return Some(Reply::ResourceConstraint);
         }
         (!self
             .affiliations
             .admits(items, limits.max_affiliations_per_room))
-        .then_some((Reply::ResourceConstraint, None))
+        .then_some(Reply::ResourceConstraint)
     }
 
     /// Whether `jid` cannot reserve `nick` once `earlier` apply, because another user reserved it or uses it in the
     /// room right now.
-    fn nick_conflicts(&self, nick: &str, jid: &str, earlier: &[AffiliationItem]) -> bool {
+    pub(super) fn nick_conflicts(
+        &self,
+        nick: &str,
+        jid: &str,
+        earlier: &[AffiliationItem],
+    ) -> bool {
         self.affiliations
             .reserved_after(nick, earlier)
             .is_some_and(|holder| holder != jid)

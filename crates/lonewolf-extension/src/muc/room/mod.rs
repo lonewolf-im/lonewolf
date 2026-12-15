@@ -14,6 +14,7 @@ pub(super) mod operator;
 mod paging;
 mod pending;
 mod record;
+mod registration;
 mod registry;
 mod remembered;
 mod rows;
@@ -64,6 +65,7 @@ use budget::COMMAND_BYTES;
 use super::Limits;
 use super::invite::Invitation;
 use super::metrics::{DepartureReason, JoinOutcome, MucMetrics};
+use super::register::RegisterRequest;
 use crate::delivery::DeliveryError;
 use crate::service::{RoomFacts, ServiceSender};
 
@@ -408,6 +410,11 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         to: Arc<str>,
         reason: Option<Arc<str>>,
     },
+    /// A `jabber:iq:register` request, whose `real` may be a bare JID.
+    Register {
+        real: Arc<str>,
+        request: RegisterRequest,
+    },
     /// Carries nothing; the actor handles its condemnations before every command.
     Wake,
 }
@@ -629,10 +636,15 @@ impl<A: ChunkAllocator> Command<A> {
             CommandKind::Decline { real, to, reason } => {
                 real.len() + to.len() + len(reason.as_deref())
             }
+            CommandKind::Register {
+                real,
+                request: RegisterRequest::Reserve { nick },
+            } => real.len() + nick.len(),
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
             | CommandKind::Undeliverable { real, .. }
-            | CommandKind::Voice { real, .. } => real.len(),
+            | CommandKind::Voice { real, .. }
+            | CommandKind::Register { real, .. } => real.len(),
             CommandKind::Wake => 0,
         };
         COMMAND_BYTES + request + kind
@@ -663,7 +675,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::AffiliationList { real, .. }
             | Self::Voice { real, .. }
             | Self::Invite { real, .. }
-            | Self::Decline { real, .. } => real,
+            | Self::Decline { real, .. }
+            | Self::Register { real, .. } => real,
             Self::Wake => "",
         }
     }
@@ -685,7 +698,8 @@ impl<A: ChunkAllocator> CommandKind<A> {
             | Self::AffiliationList { .. }
             | Self::Voice { .. }
             | Self::Invite { .. }
-            | Self::Decline { .. } => Some(Reply::ItemNotFound),
+            | Self::Decline { .. }
+            | Self::Register { .. } => Some(Reply::ItemNotFound),
             Self::Join { .. } | Self::Leave { .. } | Self::Undeliverable { .. } | Self::Wake => {
                 None
             }
@@ -704,7 +718,8 @@ pub(super) enum Reply {
     NotAcceptable,
     /// The join to a protected room gave no password or a wrong one.
     NotAuthorized,
-    /// The join to a members-only room came from a user without an affiliation.
+    /// The join to a members-only room came from a user without an affiliation, or a user without a reserved nickname
+    /// asked to release it.
     RegistrationRequired,
     /// A private message from a sender that holds no visit.
     NotOccupant,
@@ -731,6 +746,10 @@ pub(super) enum Reply {
     RoomItems,
     /// A `disco#info` result with the sender's reserved nickname, if any.
     ReservedNick(Option<Arc<str>>),
+    /// A `jabber:iq:register` result with the form that asks for a nickname.
+    RegistrationForm,
+    /// A `jabber:iq:register` result with the sender's reserved nickname.
+    Registered(Arc<str>),
     /// A `muc#admin` result with one page of a role list.
     RoleList(ListPage<Member>),
     /// A `muc#admin` result with one page of the addresses that hold `affiliation`.
@@ -1266,6 +1285,7 @@ impl Room {
                 CommandKind::Voice { real, request } => self.voice(ctx, &real, request),
                 CommandKind::Invite { real, invites } => self.invite(ctx, &real, invites),
                 CommandKind::Decline { real, to, reason } => self.decline(ctx, &real, to, reason),
+                CommandKind::Register { real, request } => self.register(ctx, &real, &request),
                 CommandKind::Wake => ctx.quiet(),
             }
         };
@@ -1276,9 +1296,10 @@ impl Room {
     }
 
     /// The stored change that `command` needs before it applies at wall-clock time `wall` and monotonic time `now`: a
-    /// persistent room stores every accepted change of its settings, subject, owners or lists, stores its lists whole
-    /// when it becomes persistent, and deletes its record and lists when it ends or stops being persistent. Runs the
-    /// checks that applying at the same times runs, so a command that would be refused needs no write.
+    /// persistent room stores every accepted change of its settings, subject, owners, lists or reserved nicknames, stores
+    /// its lists whole when it becomes persistent, and deletes its record and lists when it ends or stops being
+    /// persistent. Runs the checks that applying at the same times runs, so a command that would be refused needs no
+    /// write.
     pub(super) fn pending_write<A: ChunkAllocator>(
         &self,
         command: &Command<A>,
@@ -1328,20 +1349,10 @@ impl Room {
                 if self.affiliation_refusal(real, items, limits).is_some() {
                     return None;
                 }
-                let (put, delete) = self.affiliation_rows(items);
-                match self.affiliations.next_owners(items) {
-                    Some(owners) => Some(RoomWrite::Put {
-                        record: Zeroizing::new(record::encode(
-                            owners.into_iter(),
-                            self.holder.key(),
-                            &self.config,
-                            self.subject.as_deref(),
-                        )),
-                        lists: Some(StoredLists::Change { put, delete }),
-                    }),
-                    None if put.is_empty() && delete.is_empty() => None,
-                    None => Some(RoomWrite::Affiliations { put, delete }),
-                }
+                self.affiliation_write(items)
+            }
+            CommandKind::Register { real, request } if self.config.persistent => {
+                self.registration_write(real, request, limits)
             }
             CommandKind::Invite { real, invites } if self.config.persistent => {
                 let members = self.invitation_check(real, invites, limits, now).ok()?;
@@ -1350,6 +1361,24 @@ impl Room {
                     .then_some(RoomWrite::Affiliations { put, delete })
             }
             _ => None,
+        }
+    }
+
+    /// The write that stores what the accepted set `items` changes, or None when it changes nothing.
+    fn affiliation_write(&self, items: &[AffiliationItem]) -> Option<RoomWrite> {
+        let (put, delete) = self.affiliation_rows(items);
+        match self.affiliations.next_owners(items) {
+            Some(owners) => Some(RoomWrite::Put {
+                record: Zeroizing::new(record::encode(
+                    owners.into_iter(),
+                    self.holder.key(),
+                    &self.config,
+                    self.subject.as_deref(),
+                )),
+                lists: Some(StoredLists::Change { put, delete }),
+            }),
+            None if put.is_empty() && delete.is_empty() => None,
+            None => Some(RoomWrite::Affiliations { put, delete }),
         }
     }
 

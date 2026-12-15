@@ -122,6 +122,24 @@ impl InvitationOutcome {
     }
 }
 
+/// What a registration request changed. Requests that change nothing are not counted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::muc) enum RegistrationOutcome {
+    Reserved,
+    Released,
+}
+
+impl RegistrationOutcome {
+    pub(in crate::muc) const ALL: [Self; 2] = [Self::Reserved, Self::Released];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Reserved => "reserved",
+            Self::Released => "released",
+        }
+    }
+}
+
 /// The samples of every conference domain of the server together.
 #[derive(Default)]
 pub(in crate::muc) struct MucMetrics {
@@ -131,6 +149,7 @@ pub(in crate::muc) struct MucMetrics {
     departures: [AtomicU64; DepartureReason::ALL.len()],
     refusals: [AtomicU64; RefusalReason::ALL.len()],
     invitations: [AtomicU64; InvitationOutcome::ALL.len()],
+    registrations: [AtomicU64; RegistrationOutcome::ALL.len()],
 }
 
 impl MucMetrics {
@@ -166,6 +185,10 @@ impl MucMetrics {
         self.invitations[outcome as usize].fetch_add(invitees as u64, Ordering::Relaxed);
     }
 
+    pub(in crate::muc) fn registration(&self, outcome: RegistrationOutcome) {
+        self.registrations[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(in crate::muc) fn rooms(&self) -> u64 {
         self.rooms.load(Ordering::Relaxed)
@@ -194,6 +217,11 @@ impl MucMetrics {
     #[cfg(test)]
     pub(in crate::muc) fn invited(&self, outcome: InvitationOutcome) -> u64 {
         self.invitations[outcome as usize].load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(in crate::muc) fn registrations(&self, outcome: RegistrationOutcome) -> u64 {
+        self.registrations[outcome as usize].load(Ordering::Relaxed)
     }
 }
 
@@ -272,6 +300,17 @@ impl Collector for MucCollector {
                     metrics.invitations[outcome as usize].load(Ordering::Relaxed),
                 )
             }),
+        )?;
+        encode_counter(
+            &mut encoder,
+            "muc_registrations",
+            "Nicknames that users reserved or released by registering with a room, by outcome.",
+            RegistrationOutcome::ALL.map(|outcome| {
+                (
+                    [("outcome", outcome.as_str())],
+                    metrics.registrations[outcome as usize].load(Ordering::Relaxed),
+                )
+            }),
         )
     }
 }
@@ -327,6 +366,10 @@ mod tests {
         "# HELP lonewolf_muc_invitations Users whom rooms invited or did not invite for lack of invitation budget, by outcome.\n",
         "# TYPE lonewolf_muc_invitations counter\n",
     );
+    const REGISTRATIONS_HEAD: &str = concat!(
+        "# HELP lonewolf_muc_registrations Nicknames that users reserved or released by registering with a room, by outcome.\n",
+        "# TYPE lonewolf_muc_registrations counter\n",
+    );
 
     fn render(metrics: &Arc<MucMetrics>) -> String {
         let mut root = Registry::default();
@@ -372,6 +415,10 @@ mod tests {
         }
         metrics.invitations(InvitationOutcome::Sent, 3);
         metrics.invitations(InvitationOutcome::RateLimited, 2);
+        for outcome in RegistrationOutcome::ALL {
+            metrics.registration(outcome);
+        }
+        metrics.registration(RegistrationOutcome::Reserved);
 
         assert_eq!(
             render(&metrics),
@@ -404,6 +451,9 @@ mod tests {
                 INVITATIONS_HEAD,
                 "lonewolf_muc_invitations_total{outcome=\"sent\"} 3\n",
                 "lonewolf_muc_invitations_total{outcome=\"rate_limited\"} 2\n",
+                REGISTRATIONS_HEAD,
+                "lonewolf_muc_registrations_total{outcome=\"reserved\"} 2\n",
+                "lonewolf_muc_registrations_total{outcome=\"released\"} 1\n",
                 "# EOF\n",
             ]
             .concat()

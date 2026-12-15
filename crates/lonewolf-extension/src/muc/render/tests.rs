@@ -656,8 +656,10 @@ fn room_info_features_follow_the_configuration() {
     let expected = |listing: &str, security: &str, anonymity: &str, moderation: &str| {
         [
             "http://jabber.org/protocol/muc",
+            "http://jabber.org/protocol/muc#register",
             "http://jabber.org/protocol/muc#stable_id",
             "http://jabber.org/protocol/rsm",
+            "jabber:iq:register",
             listing,
             "muc_temporary",
             security,

@@ -26,8 +26,8 @@ use super::room::{
     RoomSecret, Source, Subject, Target, Targets, Whois, bare_jid,
 };
 use super::{
-    ADMIN_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, retained,
-    voice,
+    ADMIN_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, register,
+    retained, voice,
 };
 use crate::delivery::DeliveryError;
 use crate::service::ServiceSender;
@@ -694,6 +694,8 @@ fn refusal_of(reply: &Reply) -> Option<(StanzaErrorCondition, Option<StanzaError
         | Reply::RoomInfo(_)
         | Reply::RoomItems
         | Reply::ReservedNick(_)
+        | Reply::RegistrationForm
+        | Reply::Registered(_)
         | Reply::RoleList(_)
         | Reply::AffiliationList { .. } => return None,
     })
@@ -757,6 +759,8 @@ fn reply_stanza<A: ChunkAllocator>(
         Reply::RoomInfo(info) => Some(disco::room_info(info, arena)?),
         Reply::RoomItems => Some(disco::room_items(arena)?),
         Reply::ReservedNick(nick) => Some(disco::reserved_nick(nick.as_deref(), arena)?),
+        Reply::RegistrationForm => Some(register::registration_form(arena)?),
+        Reply::Registered(nick) => Some(register::registered(nick, arena)?),
         Reply::RoleList(page) => Some(role_list(page, arena)?),
         Reply::AffiliationList { affiliation, page } => {
             Some(affiliation_list(*affiliation, page, arena)?)

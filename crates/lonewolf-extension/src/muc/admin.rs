@@ -259,26 +259,30 @@ fn affiliation_item<A: ChunkAllocator, R: ArenaRead>(
     })
 }
 
-/// The reserved nickname that an item sets, Some(None) when its empty `nick` releases one. Refuses a nickname that no
-/// occupant could use.
+/// The reserved nickname that an item sets, Some(None) when its empty `nick` releases one.
 fn reserved_nick<R: ArenaRead>(
     item: &ElementRef<'_, R>,
 ) -> Result<Option<Option<Arc<str>>>, StanzaErrorCondition> {
-    let nick = match item.attribute("nick", "").map_err(internal)? {
-        None => return Ok(None),
-        Some("") => return Ok(Some(None)),
-        Some(nick) => normalize_resourcepart(nick).map_err(|error| match error {
-            JidError::PartTooLong(_) => StanzaErrorCondition::NotAcceptable,
-            _ => StanzaErrorCondition::BadRequest,
-        })?,
-    };
+    Ok(match item.attribute("nick", "").map_err(internal)? {
+        None => None,
+        Some("") => Some(None),
+        Some(nick) => Some(Some(reservable_nick(nick)?)),
+    })
+}
+
+/// The normalized form of `nick`. Refuses a nickname that no occupant could use or that is too long to reserve.
+pub(super) fn reservable_nick(nick: &str) -> Result<Arc<str>, StanzaErrorCondition> {
+    let nick = normalize_resourcepart(nick).map_err(|error| match error {
+        JidError::PartTooLong(_) => StanzaErrorCondition::NotAcceptable,
+        _ => StanzaErrorCondition::BadRequest,
+    })?;
     if nick.len() > MAX_RESERVED_NICK_BYTES {
         return Err(StanzaErrorCondition::NotAcceptable);
     }
     if !is_visible(&nick) {
         return Err(StanzaErrorCondition::BadRequest);
     }
-    Ok(Some(Some(Arc::from(&*nick))))
+    Ok(Arc::from(&*nick))
 }
 
 /// The page that `paging` asks for, with `budget` bytes left for its items and `<set/>`.

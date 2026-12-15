@@ -10,7 +10,9 @@ use super::config::{
     Settings, field, form, notice_from, request_form_of, result_from, submit_to,
 };
 use super::moderation::REASON;
-use super::nicknames::{ask_reserved, named, reserved, taken};
+use super::nicknames::{
+    ask_registration, ask_reserved, named, register, registration, reserved, taken, unregister,
+};
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, DISCO_ITEMS, FIRSTWITCH, MUC, MUC_OWNER,
     OTHER_HOST, ROOM, SECONDWITCH, SERVICE, THIRDWITCH, alice, create, depart, expect_delayed,
@@ -649,4 +651,51 @@ fn deleting_a_co_owner_keeps_the_room() -> TestResult {
     let mut carol = user(&suite, "carol", "tablet")?;
     create(&mut carol, CAROL, SECONDWITCH)?;
     carol.close()
+}
+
+#[test]
+fn a_registration_and_a_release_survive_a_restart() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    suite.create_account("carol", PASSWORD)?;
+    persistent_room(&mut alice, &[])?;
+    affiliate(&mut alice, "member", &grant("member", "bob@localhost"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "member"))?;
+    for (client, real, nick) in [
+        (&mut alice, ALICE, "firstwitch"),
+        (&mut bob, BOB, "thirdwitch"),
+    ] {
+        register(client, ROOM, "register", nick)?;
+        client.expect_xml(&result_from(ROOM, real, "register"))?;
+        client.close()?;
+    }
+
+    suite.restart()?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    let mut carol = suite.connect("carol", PASSWORD, "tablet")?;
+    for (client, real, nick) in [
+        (&mut alice, ALICE, "firstwitch"),
+        (&mut bob, BOB, "thirdwitch"),
+    ] {
+        ask_registration(client, ROOM, "registered")?;
+        client.expect_xml(&registration(ROOM, real, "registered", Some(nick)))?;
+        unregister(client, ROOM, "release")?;
+        client.expect_xml(&result_from(ROOM, real, "release"))?;
+    }
+    for client in [&mut alice, &mut bob, &mut carol] {
+        client.close()?;
+    }
+
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    ask_registration(&mut bob, ROOM, "released")?;
+    bob.expect_xml(&registration(ROOM, BOB, "released", None))?;
+    let mut carol = suite.connect("carol", PASSWORD, "tablet")?;
+    enter_alone(&mut carol, CAROL, FIRSTWITCH)?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    depart(&mut carol, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()
 }

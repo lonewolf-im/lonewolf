@@ -21,7 +21,9 @@ use super::invitations::{decline_in, direct_invitation, from_room, invite_in};
 use super::moderation::{
     ADMIN, REASON, approval_form, ask_for_voice, changed, decide_voice, listed,
 };
-use super::nicknames::{ask_reserved, named, reserved, taken};
+use super::nicknames::{
+    ask_registration, ask_reserved, named, register, registration, reserved, taken, unregister,
+};
 use super::occupants::{forwarded, with_show};
 use super::paging::{count_only, items, list, occupant, open_public, page, page_set};
 use super::{
@@ -3020,6 +3022,67 @@ fn direct_invitations_cross_a_federation_link_unchanged_in_both_directions() -> 
 
     alice.close()?;
     bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_member_registers_and_releases_a_nickname() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let oldhag = "room@conference.a.test/oldhag";
+    let refused = |id: &str, error_type: &str, condition: &str| {
+        remote(format!(
+            "<iq xmlns='{CLIENT}' type='error' id='{id}' from='{room}' to='{BOB}'><error type='{error_type}'><{condition} xmlns='{STANZAS}'/></error></iq>"
+        ))
+    };
+
+    ask_registration(&mut bob, room, "stranger1")?;
+    assert_refusal(
+        bob.receive()?,
+        &refused("stranger1", "cancel", "not-allowed"),
+    )?;
+    affiliate_in(
+        &mut alice,
+        room,
+        "member1",
+        "<item affiliation='member' jid='bob@b.test'/>",
+    )?;
+    alice.expect_xml(&result_from(room, ALICE, "member1"))?;
+    let granted = |jid| changed("member", "participant", jid, Some("firstwitch"), None);
+    alice.expect_xml(&presence(thirdwitch, ALICE, &granted(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(thirdwitch, BOB, &granted(None), &[110])))?;
+
+    ask_registration(&mut bob, room, "form1")?;
+    bob.expect_xml(&remote(registration(room, BOB, "form1", None)))?;
+    register(&mut bob, room, "register1", "oldhag")?;
+    bob.expect_xml(&remote(result_from(room, BOB, "register1")))?;
+    ask_registration(&mut bob, room, "registered1")?;
+    bob.expect_xml(&remote(registration(
+        room,
+        BOB,
+        "registered1",
+        Some("oldhag"),
+    )))?;
+    carol.send(&format!(
+        "<presence to='{oldhag}' id='taken1'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    assert_refusal(carol.receive()?, &taken("taken1", oldhag, CAROL))?;
+
+    unregister(&mut bob, room, "release1")?;
+    bob.expect_xml(&remote(result_from(room, BOB, "release1")))?;
+    ask_registration(&mut bob, room, "form2")?;
+    bob.expect_xml(&remote(registration(room, BOB, "form2", None)))?;
+
+    depart(&mut bob, thirdwitch, &mut [&mut alice])?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    for client in [&mut alice, &mut bob, &mut carol] {
+        client.close()?;
+    }
     pair.stop()?;
     Ok(())
 }

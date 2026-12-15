@@ -7,7 +7,7 @@ use super::config::result_from;
 use super::moderation::{REASON, expect_item_refusal, iq_refusal, item_refusal};
 use super::occupants::expect_rename;
 use super::{
-    ALICE, BOB, CAROL, CLIENT, DISCO_INFO, FIRSTWITCH, ROOM, SECONDWITCH, THIRDWITCH, alice,
+    ALICE, BOB, CAROL, CLIENT, DATA, DISCO_INFO, FIRSTWITCH, ROOM, SECONDWITCH, THIRDWITCH, alice,
     depart, enter_as_participant, expect_refusal, item, join, open, presence, presence_refusal,
     refused_join, room_with_bob, stanza_error, subject, user,
 };
@@ -232,4 +232,117 @@ fn deleting_the_holders_account_releases_the_nickname() -> TestResult {
     carol.close()?;
     bob.close()?;
     alice.close()
+}
+
+const REGISTER: &str = "jabber:iq:register";
+
+pub(super) fn ask_registration(client: &mut Client, room: &str, id: &str) -> TestResult {
+    client.send(&format!(
+        "<iq type='get' to='{room}' id='{id}'><query xmlns='{REGISTER}'/></iq>"
+    ))
+}
+
+pub(super) fn register(client: &mut Client, room: &str, id: &str, nick: &str) -> TestResult {
+    client.send(&format!(
+        "<iq type='set' to='{room}' id='{id}'><query xmlns='{REGISTER}'><x xmlns='{DATA}' type='submit'><field var='FORM_TYPE'><value>http://jabber.org/protocol/muc#register</value></field><field var='muc#register_roomnick'><value>{nick}</value></field></x></query></iq>"
+    ))
+}
+
+pub(super) fn unregister(client: &mut Client, room: &str, id: &str) -> TestResult {
+    client.send(&format!(
+        "<iq type='set' to='{room}' id='{id}'><query xmlns='{REGISTER}'><remove/></query></iq>"
+    ))
+}
+
+/// The answer to a registration request: the nickname that the user registered, or the form.
+pub(super) fn registration(room: &str, to: &str, id: &str, nick: Option<&str>) -> String {
+    let content = match nick {
+        Some(nick) => format!("<registered/><username>{nick}</username>"),
+        None => format!(
+            "<x xmlns='{DATA}' type='form'><title>Nickname registration</title><field type='hidden' var='FORM_TYPE'><value>http://jabber.org/protocol/muc#register</value></field><field label='Desired nickname' type='text-single' var='muc#register_roomnick'><required/></field></x>"
+        ),
+    };
+    format!(
+        "<iq xmlns='{CLIENT}' type='result' id='{id}' from='{room}' to='{to}'><query xmlns='{REGISTER}'>{content}</query></iq>"
+    )
+}
+
+#[test]
+fn a_member_registers_a_nickname_finds_it_in_a_later_session_and_releases_it() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    ask_registration(&mut bob, ROOM, "absent1")?;
+    register(&mut bob, ROOM, "absent2", "thirdwitch")?;
+    unregister(&mut bob, ROOM, "absent3")?;
+    for id in ["absent1", "absent2", "absent3"] {
+        expect_refusal(&mut bob, &iq_refusal(id, BOB, "cancel", "item-not-found"))?;
+    }
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    reserve(&mut alice, "member", &grant("member", "bob@localhost"))?;
+
+    ask_registration(&mut bob, ROOM, "form")?;
+    bob.expect_xml(&registration(ROOM, BOB, "form", None))?;
+    register(&mut bob, ROOM, "register", "thirdwitch")?;
+    bob.expect_xml(&result_from(ROOM, BOB, "register"))?;
+    ask_registration(&mut bob, ROOM, "registered1")?;
+    bob.expect_xml(&registration(ROOM, BOB, "registered1", Some("thirdwitch")))?;
+    ask_reserved(&mut bob, ROOM, "node1")?;
+    bob.expect_xml(&reserved(ROOM, BOB, "node1", Some("thirdwitch")))?;
+    bob.close()?;
+
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    ask_registration(&mut bob, ROOM, "registered2")?;
+    bob.expect_xml(&registration(ROOM, BOB, "registered2", Some("thirdwitch")))?;
+    ask_reserved(&mut bob, ROOM, "node2")?;
+    bob.expect_xml(&reserved(ROOM, BOB, "node2", Some("thirdwitch")))?;
+    refused_join(&mut carol, "taken", THIRDWITCH)?;
+    expect_refusal(&mut carol, &taken("taken", THIRDWITCH, CAROL))?;
+
+    unregister(&mut bob, ROOM, "release1")?;
+    bob.expect_xml(&result_from(ROOM, BOB, "release1"))?;
+    carol_enters(&mut carol, &mut alice, THIRDWITCH)?;
+    unregister(&mut bob, ROOM, "release2")?;
+    expect_refusal(
+        &mut bob,
+        &iq_refusal("release2", BOB, "auth", "registration-required"),
+    )?;
+    register(&mut bob, ROOM, "used", "thirdwitch")?;
+    expect_refusal(&mut bob, &iq_refusal("used", BOB, "cancel", "conflict"))?;
+
+    depart(&mut carol, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    for mut client in [alice, bob, carol] {
+        client.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_user_without_an_affiliation_and_a_banned_user_cannot_register() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    reserve(&mut alice, "ban", &ban("carol@localhost", REASON))?;
+
+    for (client, real) in [(&mut bob, BOB), (&mut carol, CAROL)] {
+        ask_registration(client, ROOM, "ask")?;
+        expect_refusal(client, &iq_refusal("ask", real, "cancel", "not-allowed"))?;
+        register(client, ROOM, "register", "thirdwitch")?;
+        expect_refusal(
+            client,
+            &iq_refusal("register", real, "cancel", "not-allowed"),
+        )?;
+        ask_reserved(client, ROOM, "none")?;
+        client.expect_xml(&reserved(ROOM, real, "none", None))?;
+    }
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    for mut client in [alice, bob, carol] {
+        client.close()?;
+    }
+    Ok(())
 }

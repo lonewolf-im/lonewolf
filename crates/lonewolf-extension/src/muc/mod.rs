@@ -12,6 +12,7 @@ mod operator;
 mod options;
 mod owner;
 mod presence;
+mod register;
 mod render;
 mod retained;
 mod room;
@@ -691,6 +692,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                     affiliation,
                     page: page_request(paging, budget()?),
                 },
+            }
+        } else if namespace == register::NAMESPACE {
+            CommandKind::Register {
+                real: Arc::clone(&real),
+                request: register::parse(kind, &child)?,
             }
         } else if let Some(query) = Query::parse(child)
             .map_err(internal)?

@@ -8,6 +8,7 @@ use lonewolf_xmpp::stanza::{
 
 use super::NAMESPACE;
 use super::form::room_information;
+use super::register::{self, REGISTER_FORM_TYPE};
 use super::room::{ListedRooms, Listing, RoomInfo, Whois};
 use crate::delivery::DeliveryError;
 use crate::discovery::{
@@ -296,8 +297,10 @@ pub(super) fn room_info<A: ChunkAllocator>(
     };
     let features = [
         NAMESPACE,
+        REGISTER_FORM_TYPE,
         STABLE_ID,
         rsm::NAMESPACE,
+        register::NAMESPACE,
         listing,
         lifetime,
         security,

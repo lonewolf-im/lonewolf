@@ -7,6 +7,7 @@ use lonewolf_xmpp::stanza::{
 };
 
 use super::budget::unlock;
+use super::operator::dormant;
 use super::rooms::{
     ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, HEATH, HEATHWITCH, MUC, ROOM, SECONDWITCH,
     THIRDWITCH, assert_reflected_to, groupchat_with, iq, join, open_room, presence, room_with_bob,
@@ -310,6 +311,28 @@ fn a_presence_probe_removes_nobody() {
     ))
     .unwrap();
     assert_ignored(&h, &[ALICE, BOB], "probe");
+}
+
+#[test]
+fn an_error_from_a_component_address_never_reaches_a_room() {
+    const COMPONENT: &str = "bot@component.localhost/desk";
+    let h = Harness::new(None);
+    dormant(&h, ALICE, "cave");
+    room_with_bob(&h);
+    h.routed();
+    let live = h.live_rooms();
+    let idle = h.queued_bytes("room");
+
+    for kind in [MESSAGE, PRESENCE] {
+        for to in [ROOM, THIRDWITCH, CAVE, "cave@conference.localhost/owner"] {
+            h.send(bounce(kind, COMPONENT, to, "service-unavailable"))
+                .unwrap();
+            assert_eq!(h.queued_bytes("room"), idle, "{to}");
+            assert!(h.registry().is_dormant("cave"), "{to}");
+            assert_eq!(h.live_rooms(), live, "{to}");
+        }
+    }
+    assert_ignored(&h, &[ALICE, BOB], "component");
 }
 
 #[test]

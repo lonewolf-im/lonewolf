@@ -95,7 +95,7 @@ fn affiliate(h: &Harness, affiliation: &str, jid: &str) {
     assert!(answer.contains("type=\"result\""), "{answer}");
 }
 
-fn dormant(h: &Harness, real: &str, room: &str) {
+pub(super) fn dormant(h: &Harness, real: &str, room: &str) {
     persistent_room(h, real, room);
     leave(h, real, room, "owner");
     assert!(h.registry().is_dormant(room));

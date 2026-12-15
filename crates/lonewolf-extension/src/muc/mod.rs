@@ -402,8 +402,9 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 return self.relay_answer(&view, address).await;
             }
             kind @ (StanzaType::Presence(_) | StanzaType::Message(MessageType::Error)) => {
-                let queued =
-                    kind.is_error() && self.bounce(&view, address, real).map_err(|_| INTERNAL)?;
+                let queued = kind.is_error()
+                    && !component_sender
+                    && self.bounce(&view, address, real).map_err(|_| INTERNAL)?;
                 if !queued {
                     tracing::debug!(
                         service_domain = self.service.domain(),

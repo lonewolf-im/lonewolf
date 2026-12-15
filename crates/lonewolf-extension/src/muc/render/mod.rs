@@ -1394,6 +1394,7 @@ enum Cast<A: ChunkAllocator> {
         status: Option<Arc<str>>,
         lang: Option<Arc<str>>,
         destroyed: bool,
+        failed: bool,
         whois: Whois,
     },
     Destroyed {
@@ -1445,6 +1446,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
             status,
             lang,
             destroyed,
+            failed,
             whois,
         } = &self.cast
         else {
@@ -1453,6 +1455,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
         let sees_jids = whois.reveals_to(leaver.member.role);
         let from = self.env.occupant(&leaver.member.nick, arena)?;
         let to = trusted(&leaver.member.real, arena)?;
+        let codes: &[&str] = if *failed { &["110", "333"] } else { &["110"] };
         let spec = if *destroyed {
             PresenceSpec {
                 unavailable: true,
@@ -1461,7 +1464,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 status: None,
                 seen: Seen::destroyed(&leaver.member, sees_jids),
                 destroy: Some(Destroy::default()),
-                codes: &["110"],
+                codes,
             }
         } else {
             PresenceSpec {
@@ -1471,7 +1474,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 status: status.as_deref(),
                 seen: Seen::left(&leaver.member, sees_jids),
                 destroy: None,
-                codes: &["110"],
+                codes,
             }
         };
         Ok((presence_stanza(from, to, &spec, arena)?, leaver))
@@ -1537,6 +1540,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 leaver,
                 status,
                 lang,
+                failed,
                 ..
             } => {
                 let from = self.env.occupant(&leaver.member.nick, arena)?;
@@ -1547,7 +1551,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                     status: status.as_deref(),
                     seen: Seen::left(&leaver.member, target.sees_jids),
                     destroy: None,
-                    codes: &[],
+                    codes: if *failed { &["333"] } else { &[] },
                 };
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
@@ -1798,6 +1802,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 status,
                 notify_leaver,
                 destroyed,
+                failed,
                 targets,
                 whois,
             }) => {
@@ -1811,6 +1816,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     status,
                     lang,
                     destroyed,
+                    failed,
                     whois,
                 };
                 Some((cast, targets, notify_leaver))

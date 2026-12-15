@@ -29,14 +29,16 @@ use super::occupants::{forwarded, with_show};
 use super::paging::{count_only, items, list, occupant, open_public, page, page_set};
 use super::{
     BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_OWNER, MUC_USER, RSM, STANZAS,
-    assert_refusal, assert_service_info, depart, expect_delayed, expect_owner_gone, groupchat,
-    item, presence, renamed_item, statuses, stored_subject, subject, unavailable,
+    assert_refusal, assert_service_info, create, depart, expect_delayed, expect_owner_gone,
+    groupchat, item, presence, renamed_item, statuses, stored_subject, subject, unavailable,
 };
 
 const SERVICE: &str = "conference.a.test";
 const ALICE: &str = "alice@a.test/desk";
 const CAROL: &str = "carol@a.test/tablet";
 const BOB: &str = "bob@b.test/phone";
+const CHARLIE: &str = "charlie@c.test/pda";
+const SERVER: &str = "jabber:server";
 const THREAD: &str = "e0ffe42b28561960c6b12b944a092794b9683a38";
 
 fn remote(xml: String) -> String {
@@ -2272,7 +2274,6 @@ fn authenticated_stream_cannot_carry_stanzas_to_an_uncovered_conference_domain()
 
 #[test]
 fn room_discovery_from_a_remote_domain_or_bare_jid_is_answered() -> TestResult {
-    const SERVER: &str = "jabber:server";
     let mut pair = start_federated_muc(true)?;
     let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
     let room = "room@conference.a.test";
@@ -2295,19 +2296,7 @@ fn room_discovery_from_a_remote_domain_or_bare_jid_is_answered() -> TestResult {
         "<iq xmlns='{CLIENT}' type='result' id='create1' from='{room}' to='{ALICE}'/>"
     ))?;
 
-    let directory = tempfile::tempdir()?;
-    let identity = pair.ca.server(directory.path(), "charlie", &["c.test"])?;
-    let listener = RawS2sListener::bind()?;
-    pair.dns
-        .srv("c.test", &[(0, 0, listener.address()?.port(), "c.c.test")]);
-    pair.dns.a("c.c.test", Ipv4Addr::LOCALHOST);
-    let mut peer = RawS2sPeer::connect(pair.a.s2s_addresses()?[0], "c.test", SERVICE)?;
-    peer.expect_starttls_features()?;
-    let mut peer = peer.start_tls(peer::client_config(&pair.ca, Arc::clone(&identity))?)?;
-    peer.expect_external_offered()?;
-    peer.auth_external(Some("c.test"))?;
-    peer.expect_sasl_success()?;
-    let mut peer = peer.restart("c.test", SERVICE)?;
+    let (mut peer, server) = ScriptedServer::start(&pair)?;
     for (id, from, to) in [
         ("domain", "c.test", room),
         ("bare", "charlie@c.test", room),
@@ -2317,12 +2306,7 @@ fn room_discovery_from_a_remote_domain_or_bare_jid_is_answered() -> TestResult {
             "<iq xmlns='{SERVER}' type='get' id='{id}' from='{from}' to='{to}'><query xmlns='{DISCO_INFO}'/></iq>"
         ))?;
     }
-    let mut replies = listener.accept(
-        "c.test",
-        SERVICE,
-        peer::server_config(&pair.ca, identity, SERVICE)?,
-        true,
-    )?;
+    let mut replies = server.accept()?;
     let mut answered = BTreeMap::new();
     for _ in 0..3 {
         let reply = replies.receive()?;
@@ -3198,6 +3182,168 @@ fn remote_user_asks_for_a_membership_and_enters_after_a_local_owner_approves() -
     depart(&mut alice, firstwitch, &mut [])?;
     alice.close()?;
     bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+/// A server for `c.test` that the test plays itself.
+struct ScriptedServer {
+    listener: RawS2sListener,
+    config: Arc<rustls::ServerConfig>,
+}
+
+impl ScriptedServer {
+    /// Also returns the stream on which `c.test` sends to the conference service.
+    fn start(pair: &FederatedPair) -> TestResult<(RawS2sPeer, Self)> {
+        let directory = tempfile::tempdir()?;
+        let identity = pair.ca.server(directory.path(), "charlie", &["c.test"])?;
+        let listener = RawS2sListener::bind()?;
+        pair.dns
+            .srv("c.test", &[(0, 0, listener.address()?.port(), "c.c.test")]);
+        pair.dns.a("c.c.test", Ipv4Addr::LOCALHOST);
+        let mut peer = RawS2sPeer::connect(pair.a.s2s_addresses()?[0], "c.test", SERVICE)?;
+        peer.expect_starttls_features()?;
+        let mut peer = peer.start_tls(peer::client_config(&pair.ca, Arc::clone(&identity))?)?;
+        peer.expect_external_offered()?;
+        peer.auth_external(Some("c.test"))?;
+        peer.expect_sasl_success()?;
+        let peer = peer.restart("c.test", SERVICE)?;
+        let config = peer::server_config(&pair.ca, identity, SERVICE)?;
+        Ok((peer, Self { listener, config }))
+    }
+
+    /// The stream on which the conference service sends to `c.test`, which it opens once it has a stanza to send.
+    fn accept(self) -> TestResult<RawS2sPeer> {
+        self.listener.accept("c.test", SERVICE, self.config, true)
+    }
+}
+
+fn on_the_wire(xml: String) -> String {
+    xml.replace(CLIENT, SERVER)
+}
+
+fn ask_to_enter_as_charlie(peer: &mut RawS2sPeer) -> TestResult {
+    peer.send(&format!(
+        "<presence from='{CHARLIE}' to='room@conference.a.test/secondwitch'><x xmlns='{MUC}'><history maxstanzas='0'/></x></presence>"
+    ))
+}
+
+fn expect_charlie_entered(alice: &mut Client, replies: &mut RawS2sPeer) -> TestResult {
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    for expected in [
+        presence(firstwitch, CHARLIE, &item("owner", "moderator", None), &[]),
+        presence(
+            secondwitch,
+            CHARLIE,
+            &item("none", "participant", None),
+            &[110],
+        ),
+        subject(room, CHARLIE),
+    ] {
+        replies.receive()?.assert_xml(&on_the_wire(expected))?;
+    }
+    alice.expect_xml(&presence(
+        secondwitch,
+        ALICE,
+        &item("none", "participant", Some(CHARLIE)),
+        &[],
+    ))
+}
+
+/// Alice, the stream on which Charlie's server sends, and the one on which it receives.
+fn room_with_scripted_charlie(
+    pair: &FederatedPair,
+) -> TestResult<(Client, RawS2sPeer, RawS2sPeer)> {
+    let room = "room@conference.a.test";
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    create(&mut alice, ALICE, "room@conference.a.test/firstwitch")?;
+    submit_to(&mut alice, room, "create1", &[])?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+    let (mut peer, server) = ScriptedServer::start(pair)?;
+    ask_to_enter_as_charlie(&mut peer)?;
+    let mut replies = server.accept()?;
+    expect_charlie_entered(&mut alice, &mut replies)?;
+    Ok((alice, peer, replies))
+}
+
+fn answer_as_charlie_with_service_unavailable(peer: &mut RawS2sPeer, id: &str) -> TestResult {
+    peer.send(&format!(
+        "<message type='error' from='{CHARLIE}' to='room@conference.a.test/firstwitch' id='{id}'><error type='cancel'><service-unavailable xmlns='{STANZAS}'/></error></message>"
+    ))
+}
+
+#[test]
+fn remote_user_whose_server_answers_a_room_message_with_an_error_is_removed_and_joins_again()
+-> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut peer, mut replies) = room_with_scripted_charlie(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+
+    alice.send(&format!(
+        "<message type='groupchat' to='{room}' id='unheard'><body>{BODY}</body></message>"
+    ))?;
+    alice.expect_xml(&groupchat(firstwitch, ALICE, "unheard"))?;
+    replies
+        .receive()?
+        .assert_xml(&on_the_wire(groupchat(firstwitch, CHARLIE, "unheard")))?;
+    answer_as_charlie_with_service_unavailable(&mut peer, "unheard")?;
+
+    alice.expect_xml(&unavailable(
+        secondwitch,
+        ALICE,
+        &item("none", "none", Some(CHARLIE)),
+        &[333],
+    ))?;
+    replies.receive()?.assert_xml(&on_the_wire(unavailable(
+        secondwitch,
+        CHARLIE,
+        &item("none", "none", None),
+        &[110, 333],
+    )))?;
+    pair.a
+        .wait_for_metric("lonewolf_muc_departures_total{reason=\"error_reply\"} 1")?;
+
+    ask_to_enter_as_charlie(&mut peer)?;
+    expect_charlie_entered(&mut alice, &mut replies)?;
+
+    peer.close()?;
+    replies.close()?;
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_user_whose_server_answers_a_private_message_with_an_error_stays() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut peer, mut replies) = room_with_scripted_charlie(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+
+    alice.send(&format!(
+        "<message type='chat' to='{secondwitch}' id='blocked'><body>{BODY}</body></message>"
+    ))?;
+    replies.receive()?.assert_xml(&format!(
+        "<message xmlns='{SERVER}' type='chat' id='blocked' from='{firstwitch}' to='{CHARLIE}'><body>{BODY}</body><x xmlns='{MUC_USER}'/></message>"
+    ))?;
+    answer_as_charlie_with_service_unavailable(&mut peer, "blocked")?;
+
+    peer.send(&format!(
+        "<message type='groupchat' from='{CHARLIE}' to='{room}' id='still-here'><body>{BODY}</body></message>"
+    ))?;
+    alice.expect_xml(&groupchat(secondwitch, ALICE, "still-here"))?;
+    replies
+        .receive()?
+        .assert_xml(&on_the_wire(groupchat(secondwitch, CHARLIE, "still-here")))?;
+
+    peer.close()?;
+    replies.close()?;
+    alice.close()?;
     pair.stop()?;
     Ok(())
 }

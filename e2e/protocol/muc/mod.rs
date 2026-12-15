@@ -4,6 +4,7 @@ mod admin;
 mod affiliations;
 mod config;
 mod discovery;
+mod failures;
 mod history;
 mod invitations;
 mod metrics;

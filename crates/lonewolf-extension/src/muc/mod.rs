@@ -32,8 +32,8 @@ use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::MAX_PART_LEN;
 use lonewolf_xmpp::stanza::rsm;
 use lonewolf_xmpp::stanza::{
-    IqType, MessageType, NodeRef, PresenceType, RoutedStanza, Stanza, StanzaErrorClass,
-    StanzaErrorCondition, StanzaRef, StanzaType,
+    IqType, MessageType, NodeRef, PresenceType, RoutedStanza, STANZA_ERROR_NAMESPACE, Stanza,
+    StanzaErrorClass, StanzaErrorCondition, StanzaRef, StanzaType,
 };
 use prometheus_client::collector::Collector;
 
@@ -301,6 +301,32 @@ fn may_hold_room_secret<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, H
     }
 }
 
+/// Whether the stanza's own `<error/>` names a condition that ends a visit: a delivery error of XEP-0045 section
+/// 18.1.2, or `service-unavailable`, which RFC 6121 gives for a session that is gone.
+fn ends_visit<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
+    let Some(error) = view.child("error", view.namespace().as_str())? else {
+        return Ok(false);
+    };
+    for node in error.children()? {
+        if let NodeRef::Element(condition) = node?
+            && condition.namespace() == STANZA_ERROR_NAMESPACE
+            && matches!(
+                condition.name(),
+                "gone"
+                    | "item-not-found"
+                    | "recipient-unavailable"
+                    | "redirect"
+                    | "remote-server-not-found"
+                    | "remote-server-timeout"
+                    | "service-unavailable"
+            )
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Refuses an `id` that a full mailbox would have to hold in every queued command.
 fn request_id<R: ArenaRead>(
     view: &StanzaRef<'_, R>,
@@ -375,12 +401,16 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             StanzaType::Iq(IqType::Result | IqType::Error) => {
                 return self.relay_answer(&view, address).await;
             }
-            StanzaType::Presence(_) | StanzaType::Message(MessageType::Error) => {
-                tracing::debug!(
-                    service_domain = self.service.domain(),
-                    outcome = "ignored",
-                    "conference stanza dropped"
-                );
+            kind @ (StanzaType::Presence(_) | StanzaType::Message(MessageType::Error)) => {
+                let queued =
+                    kind.is_error() && self.bounce(&view, address, real).map_err(|_| INTERNAL)?;
+                if !queued {
+                    tracing::debug!(
+                        service_domain = self.service.domain(),
+                        outcome = "ignored",
+                        "conference stanza dropped"
+                    );
+                }
                 return Ok(());
             }
             _ if component_sender && address.is_room_scoped() => {
@@ -424,6 +454,29 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let condition = StanzaErrorCondition::PolicyViolation;
         self.refuse(view, kind, condition, Some(StanzaErrorClass::Modify))
             .await
+    }
+
+    /// Queues the end of the sender's visit when its error names a condition that ends one. Returns whether the room
+    /// took it, because an error is never answered.
+    fn bounce<R: ArenaRead>(
+        &self,
+        view: &StanzaRef<'_, R>,
+        address: Address<'_>,
+        real: Option<Arc<str>>,
+    ) -> Result<bool, HandleError> {
+        let (Address::Room(room) | Address::Occupant { room, .. }, Some(real)) = (address, real)
+        else {
+            return Ok(false);
+        };
+        if !ends_visit(view)? {
+            return Ok(false);
+        }
+        let command = Command {
+            request: None,
+            kind: CommandKind::Bounced { real },
+            charge: None,
+        };
+        Ok(self.offer(room, command).is_ok())
     }
 
     /// Relays the answer to a forwarded request to its requester and drops any other IQ result or error.
@@ -958,6 +1011,21 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             kind,
             charge: None,
         };
+        match self.offer(room, command) {
+            Ok(()) => Ok(()),
+            Err(Refused {
+                refusal: Refusal::Absent,
+                command,
+            }) => {
+                self.answer_absent(room, &command).await;
+                Ok(())
+            }
+            Err(_) => Err(StanzaErrorCondition::ResourceConstraint),
+        }
+    }
+
+    /// Enqueues without waiting or answering. An absent room does not count as a refusal.
+    fn offer(&self, room: &str, command: Command<A>) -> Result<(), Refused<A>> {
         let storage = self.context.storage;
         let store = |domain: &Arc<str>| -> Arc<dyn RoomStore> {
             Arc::new(StoredRooms::new(
@@ -966,33 +1034,17 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 Arc::clone(self.forgotten),
             ))
         };
-        let reason = match self
-            .registry
+        self.registry
             .enqueue(room, command, self.context.outbound, &store)
-        {
-            Ok(()) => return Ok(()),
-            Err(Refused {
-                refusal: Refusal::Absent,
-                command,
-            }) => {
-                self.answer_absent(room, &command).await;
-                return Ok(());
-            }
-            Err(Refused {
-                refusal: Refusal::Full,
-                ..
-            }) => RefusalReason::RoomQueue,
-            Err(Refused {
-                refusal: Refusal::Exhausted,
-                ..
-            }) => RefusalReason::RoomLimit,
-            Err(Refused {
-                refusal: Refusal::Unavailable,
-                ..
-            }) => RefusalReason::Unavailable,
-        };
-        self.metrics.command_refused(reason);
-        Err(StanzaErrorCondition::ResourceConstraint)
+            .inspect_err(|refused| {
+                let reason = match refused.refusal {
+                    Refusal::Absent => return,
+                    Refusal::Full => RefusalReason::RoomQueue,
+                    Refusal::Exhausted => RefusalReason::RoomLimit,
+                    Refusal::Unavailable => RefusalReason::Unavailable,
+                };
+                self.metrics.command_refused(reason);
+            })
     }
 
     async fn answer_absent(&self, room: &str, command: &Command<A>) {

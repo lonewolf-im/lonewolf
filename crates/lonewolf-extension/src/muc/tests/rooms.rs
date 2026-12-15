@@ -431,7 +431,7 @@ fn presence_of_other_types_is_neither_join_nor_leave() {
                     children.push(el("x", MUC));
                 }
                 if kind == PresenceType::Error {
-                    let condition = el("item-not-found", STANZAS);
+                    let condition = el("not-acceptable", STANZAS);
                     children.push(el("error", CLIENT).attr("type", "cancel").child(condition));
                 }
                 h.send(presence(from, to, "p1", kind, &children)).unwrap();

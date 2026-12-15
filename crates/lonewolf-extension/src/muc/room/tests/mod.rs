@@ -190,6 +190,10 @@ fn undeliverable(real: &str, visit: u64) -> CommandKind<A> {
     }
 }
 
+fn bounced(real: &str) -> CommandKind<A> {
+    CommandKind::Bounced { real: real.into() }
+}
+
 fn groupchat() -> RoutedStanza<A> {
     let mut arena: Arena<A> = Arena::try_new(ArenaConfig::default()).unwrap();
     let stanza = Stanza::builder_in(
@@ -2609,6 +2613,7 @@ fn absent_phase_answers_like_a_missing_entry() {
             (info(ALICE, InfoTarget::Room), Some(Reply::ItemNotFound)),
             (forward(ALICE, "alice"), Some(Reply::ItemNotFound)),
             (undeliverable(ALICE, 0), None),
+            (bounced(ALICE), None),
         ]
     };
     let world = World::new(64, 8);
@@ -3268,6 +3273,12 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
         request: None,
         kind: undeliverable(ALICE, 7),
         ..leave
+    };
+    assert_eq!(report.queued_bytes(), COMMAND_BYTES + ALICE.len());
+
+    let report = Command {
+        kind: bounced(ALICE),
+        ..report
     };
     assert_eq!(report.queued_bytes(), COMMAND_BYTES + ALICE.len());
 

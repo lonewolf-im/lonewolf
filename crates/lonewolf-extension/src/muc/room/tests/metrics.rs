@@ -3,8 +3,9 @@
 use super::affiliations::{affiliate, ban, forgotten, set};
 use super::members_only::members_only;
 use super::{
-    ALICE, ALICE_PHONE, BOB, CAROL, Ended, HAG, ROOM, Rig, WITCH, World, destroy, join, join_from,
-    join_giving, joined, leave, persistence, protect, roles, submit, undeliverable, unlock,
+    ALICE, ALICE_PHONE, BOB, CAROL, Ended, HAG, ROOM, Rig, WITCH, World, bounced, destroy, join,
+    join_from, join_giving, joined, leave, persistence, protect, roles, submit, undeliverable,
+    unlock,
 };
 use crate::muc::metrics::{DepartureReason, JoinOutcome, MucMetrics, RefusalReason};
 use crate::muc::room::Affiliation;
@@ -122,6 +123,8 @@ fn each_ended_visit_counts_its_reason_and_leaves_the_occupant_gauge() {
 
     rig.apply(leave(BOB));
     rig.apply(undeliverable(CAROL, visits[1]));
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(bounced(CAROL));
     rig.apply(roles(ALICE, &[("dave", None)]));
     rig.apply(set(ALICE, vec![ban("erin@localhost", TREASON)]));
     rig.apply(join(BOB, "bob"));
@@ -142,6 +145,7 @@ fn each_ended_visit_counts_its_reason_and_leaves_the_occupant_gauge() {
             (DepartureReason::MembersOnly, 1),
             (DepartureReason::Destroyed, 1),
             (DepartureReason::Undeliverable, 1),
+            (DepartureReason::ErrorReply, 1),
         ]
     );
     assert_eq!(rig.metrics.occupants(), 0);

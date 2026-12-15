@@ -3,6 +3,7 @@
 mod account;
 mod address;
 mod affiliations;
+mod bounces;
 mod budget;
 mod config;
 mod destroy;

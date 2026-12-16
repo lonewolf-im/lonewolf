@@ -14,6 +14,7 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier, declaratio
 const ALICE: &str = "alice@a.test/desk";
 const COMPONENT: &str = "rooms.a.test";
 const SECRET: &str = "component-test-secret-0001";
+const INVALID: &str = "\u{2665}@a.test";
 const POLICY_VIOLATION: &str = "<error type='wait'><policy-violation xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The request violates a server policy. Change the request before retrying.</text></error>";
 const JID_MALFORMED: &str = "<error type='modify'><jid-malformed xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>An address is invalid. Use a valid XMPP address.</text></error>";
 
@@ -166,26 +167,27 @@ fn accept_link(
     Ok(link)
 }
 
+/// Opens a stream from `c.test` that carries stanzas only to the server.
+fn one_way(fixture: &SingleServer) -> TestResult<RawS2sPeer> {
+    let mut stream = RawS2sPeer::connect(fixture.suite.s2s_addresses()?[0], "c.test", "a.test")?;
+    stream.expect_starttls_features()?;
+    let identity = fixture
+        .ca
+        .server(fixture.directory.path(), "c-client", &["c.test"])?;
+    let mut stream = stream.start_tls(peer::client_config(&fixture.ca, identity)?)?;
+    stream.expect_external_and_bidi_offered()?;
+    stream.auth_external(Some("c.test"))?;
+    stream.expect_sasl_success()?;
+    stream.restart("c.test", "a.test")
+}
+
 /// Opens every kind of stream that many users share.
 fn shared_streams(fixture: &SingleServer, alice: &mut Client) -> TestResult<[SharedStream; 4]> {
-    let one_way = {
-        let mut stream =
-            RawS2sPeer::connect(fixture.suite.s2s_addresses()?[0], "c.test", "a.test")?;
-        stream.expect_starttls_features()?;
-        let identity = fixture
-            .ca
-            .server(fixture.directory.path(), "c-client", &["c.test"])?;
-        let mut stream = stream.start_tls(peer::client_config(&fixture.ca, identity)?)?;
-        stream.expect_external_and_bidi_offered()?;
-        stream.auth_external(Some("c.test"))?;
-        stream.expect_sasl_success()?;
-        stream.restart("c.test", "a.test")?
-    };
     Ok([
         SharedStream::server("b.test", authenticated(fixture)?, None),
         SharedStream::server(
             "c.test",
-            one_way,
+            one_way(fixture)?,
             Some(accept_link(fixture, alice, "c.test", false)?),
         ),
         SharedStream::server("d.test", accept_link(fixture, alice, "d.test", true)?, None),
@@ -268,33 +270,102 @@ fn stanzas_over_a_limit_get_a_policy_violation_and_the_stream_keeps_delivering()
 }
 
 #[test]
-fn stanzas_with_an_invalid_address_never_close_the_stream() -> TestResult {
+fn a_component_stanza_with_an_invalid_address_never_closes_the_stream() -> TestResult {
     let (mut fixture, mut alice) = start("")?;
-    for mut stream in shared_streams(&fixture, &mut alice)? {
-        let domain = stream.domain;
-        for root in ["", &attributes(257)] {
-            for (kind, stanza_type, from, to) in [
-                ("message", "chat", "bob", "\u{2665}@a.test"),
-                ("message", "chat", "\u{2665}", ALICE),
-                ("iq", "get", "\u{2665}", "\u{2665}@a.test"),
-                ("message", "error", "bob", "\u{2665}@a.test"),
-                ("iq", "result", "bob", "\u{2665}@a.test"),
-                ("presence", "unavailable", "bob", "\u{2665}@a.test"),
-                ("iq", "get", "bob", "\u{2665}@a.test"),
-            ] {
-                stream.send(&format!(
-                    "<{kind} type='{stanza_type}' from='{from}@{domain}/phone' to='{to}' id='address'{root}><x xmlns='urn:x'/></{kind}>"
-                ))?;
-            }
-            stream.expect_refusal("message", "a.test", "address", JID_MALFORMED)?;
-            stream.expect_refusal("iq", "a.test", "address", JID_MALFORMED)?;
-            stream.expect_the_next_stanza_to_arrive(&mut alice)?;
+    let mut stream = component(&fixture)?;
+    for root in ["", &attributes(257)] {
+        for (kind, stanza_type, from, to) in [
+            ("message", "chat", "bob", INVALID),
+            ("message", "chat", "\u{2665}", ALICE),
+            ("iq", "get", "\u{2665}", INVALID),
+            ("message", "error", "bob", INVALID),
+            ("iq", "result", "bob", INVALID),
+            ("presence", "unavailable", "bob", INVALID),
+            ("iq", "get", "bob", INVALID),
+        ] {
+            stream.send(&format!(
+                "<{kind} type='{stanza_type}' from='{from}@{COMPONENT}/phone' to='{to}' id='address'{root}><x xmlns='urn:x'/></{kind}>"
+            ))?;
         }
-        stream.close()?;
+        stream.expect_refusal("message", "a.test", "address", JID_MALFORMED)?;
+        stream.expect_refusal("iq", "a.test", "address", JID_MALFORMED)?;
+        stream.expect_the_next_stanza_to_arrive(&mut alice)?;
     }
+    stream.close()?;
     barrier(&mut alice)?;
     alice.close()?;
     fixture.stop()
+}
+
+#[test]
+fn an_invalid_address_closes_the_stream_of_another_server() -> TestResult {
+    let (mut fixture, mut alice) =
+        start("[limits.s2s]\nconnection_attempts_per_ip={per_second=1000,burst=1000}")?;
+    let root = attributes(257);
+    let mut closed = 0;
+    for (root, content) in [("", ""), ("", "text"), (root.as_str(), "")] {
+        for (kind, stanza_type) in [
+            ("message", "type='chat'"),
+            ("message", "type='error'"),
+            ("presence", ""),
+            ("presence", "type='unavailable'"),
+            ("iq", "type='get'"),
+            ("iq", "type='result'"),
+        ] {
+            for (from, to) in [("bob", INVALID), ("\u{2665}", ALICE), ("\u{2665}", INVALID)] {
+                for domain in ["b.test", "c.test"] {
+                    let mut peer = if domain == "b.test" {
+                        authenticated(&fixture)?
+                    } else {
+                        one_way(&fixture)?
+                    };
+                    peer.send(&format!(
+                        "<{kind} {stanza_type} from='{from}@{domain}/phone' to='{to}' id='address'{root}>{content}</{kind}>"
+                    ))?;
+                    peer.expect_stream_error("improper-addressing")?;
+                    closed += 1;
+                }
+            }
+        }
+    }
+    let metrics = fixture.suite.wait_for_metric(&format!(
+        "lonewolf_s2s_streams_closed_total{{direction=\"inbound\",outcome=\"improper_addressing\"}} {closed}"
+    ))?;
+    assert_no_stanza_was_received(&metrics);
+    barrier(&mut alice)?;
+    alice.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn an_invalid_address_closes_a_bidirectional_stream_that_the_server_opened() -> TestResult {
+    let (mut fixture, mut alice) = start("")?;
+    let root = attributes(257);
+    for (domain, kind, from, to, root) in [
+        ("b.test", "message", "bob", INVALID, ""),
+        ("c.test", "presence", "\u{2665}", ALICE, ""),
+        ("d.test", "iq", "\u{2665}", INVALID, root.as_str()),
+    ] {
+        let mut peer = accept_link(&fixture, &mut alice, domain, true)?;
+        peer.send(&format!(
+            "<{kind} from='{from}@{domain}/phone' to='{to}' id='address' type='error'{root}/>"
+        ))?;
+        peer.expect_stream_error("improper-addressing")?;
+    }
+    let metrics = fixture.suite.wait_for_metric(
+        "lonewolf_s2s_streams_closed_total{direction=\"outbound\",outcome=\"improper_addressing\"} 3",
+    )?;
+    assert_no_stanza_was_received(&metrics);
+    barrier(&mut alice)?;
+    alice.close()?;
+    fixture.stop()
+}
+
+fn assert_no_stanza_was_received(metrics: &str) {
+    for name in ["stanzas_received", "bidi_stanzas_received"] {
+        let series = format!("lonewolf_s2s_{name}_total{{");
+        assert!(!metrics.contains(&series), "{metrics}");
+    }
 }
 
 fn expect_refused_presence_to_get_no_reply(
@@ -329,9 +400,10 @@ fn expect_refused_presence_to_get_no_reply(
             ))?;
         }
         stream.send(&format!(
-            "<iq type='get' from='{from}' to='\u{2665}@a.test' id='{name}'><x xmlns='urn:x'/></iq>"
+            "<iq type='get' from='{from}' to='{ALICE}' id='{name}'{}/>",
+            attributes(257)
         ))?;
-        stream.expect_refusal("iq", "a.test", name, JID_MALFORMED)?;
+        stream.expect_refusal("iq", ALICE, name, POLICY_VIOLATION)?;
         stream.expect_the_next_stanza_to_arrive(alice)?;
     }
     barrier(alice)
@@ -392,16 +464,16 @@ fn address_violations_close_the_stream_even_in_a_stanza_over_a_limit() -> TestRe
     let root = attributes(257);
     let depth = format!("{}{}", "<a>".repeat(130), "</a>".repeat(130));
     for (root, content) in [(root.as_str(), ""), ("", depth.as_str())] {
-        for to in [ALICE, "\u{2665}@a.test"] {
-            for mut stream in [
-                SharedStream::server("b.test", authenticated(&fixture)?, None),
-                component(&fixture)?,
-            ] {
-                stream.send(&format!(
-                    "<message from='bob@e.test/phone' to='{to}'{root}>{content}</message>"
-                ))?;
-                stream.expect_stream_error("invalid-from")?;
-            }
+        for (domain, to) in [("b.test", ALICE), (COMPONENT, ALICE), (COMPONENT, INVALID)] {
+            let mut stream = if domain == COMPONENT {
+                component(&fixture)?
+            } else {
+                SharedStream::server(domain, authenticated(&fixture)?, None)
+            };
+            stream.send(&format!(
+                "<message from='bob@e.test/phone' to='{to}'{root}>{content}</message>"
+            ))?;
+            stream.expect_stream_error("invalid-from")?;
         }
         let mut peer = authenticated(&fixture)?;
         peer.send(&format!(

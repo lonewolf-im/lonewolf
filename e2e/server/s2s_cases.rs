@@ -69,12 +69,12 @@ fn authenticated_ingress_enforces_namespaces_addresses_and_rejected_envelopes() 
             "unsupported-stanza-type",
         ),
         (
-            "<message to='bad@@local.test' from='a@third.test'/>",
-            "invalid-from",
+            "<message to='bad@@local.test' from='a@peer.test'/>",
+            "improper-addressing",
         ),
         (
-            "<message to='b@third.test' from='bad@@peer.test'/>",
-            "host-unknown",
+            "<message to='b@local.test' from='bad@@peer.test'/>",
+            "improper-addressing",
         ),
         (
             "<message to='b@local.test' from='a@third.test'>text</message>",

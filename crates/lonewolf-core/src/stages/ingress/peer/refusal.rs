@@ -10,31 +10,6 @@ use lonewolf_xmpp::stream::StreamErrorCondition;
 
 use crate::stages::ingress::delay;
 
-/// An address attribute of a stanza from a server or component.
-#[derive(Clone, Copy)]
-pub(crate) enum PeerAddress<'a> {
-    Missing,
-    Invalid,
-    Valid(JidRef<'a>),
-}
-
-impl<'a> From<Option<JidRef<'a>>> for PeerAddress<'a> {
-    fn from(address: Option<JidRef<'a>>) -> Self {
-        address.map_or(Self::Missing, Self::Valid)
-    }
-}
-
-impl PeerAddress<'_> {
-    pub(crate) fn is_missing(self) -> bool {
-        matches!(self, Self::Missing)
-    }
-
-    /// Reports an address known to be outside `domain`, which an invalid one never is.
-    pub(crate) fn is_outside(self, domain: &str) -> bool {
-        matches!(self, Self::Valid(address) if address.domainpart() != domain)
-    }
-}
-
 pub(crate) enum Converted<A: ChunkAllocator> {
     Stanza(RoutedStanza<A>),
     Refused(Refused<A>),
@@ -87,24 +62,22 @@ impl<A: ChunkAllocator + Clone> Refused<A> {
         self.stanza.namespace()
     }
 
-    pub(crate) fn sender(&self) -> Result<PeerAddress<'_>, StreamErrorCondition> {
-        if self.stanza.invalid_from() {
-            return Ok(PeerAddress::Invalid);
-        }
+    pub(crate) fn sender(&self) -> Result<Option<JidRef<'_>>, StreamErrorCondition> {
         self.stanza
             .from(&self.arena)
-            .map(PeerAddress::from)
             .map_err(|_| StreamErrorCondition::InternalServerError)
     }
 
-    pub(crate) fn recipient(&self) -> Result<PeerAddress<'_>, StreamErrorCondition> {
-        if self.stanza.invalid_to() {
-            return Ok(PeerAddress::Invalid);
-        }
+    pub(crate) fn recipient(&self) -> Result<Option<JidRef<'_>>, StreamErrorCondition> {
         self.stanza
             .to(&self.arena)
-            .map(PeerAddress::from)
             .map_err(|_| StreamErrorCondition::InternalServerError)
+    }
+
+    /// Reports an absent address, which an invalid one is not.
+    pub(crate) fn lacks_address(&self) -> Result<bool, StreamErrorCondition> {
+        Ok((self.sender()?.is_none() && !self.stanza.invalid_from())
+            || (self.recipient()?.is_none() && !self.stanza.invalid_to()))
     }
 
     /// Returns the error for the sender, which comes from `server` if the recipient's address is invalid.

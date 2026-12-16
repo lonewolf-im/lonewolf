@@ -146,19 +146,22 @@ fn validation_checks_namespace_then_required_addresses_then_sender_domain() -> T
     let mut arena = Arena::try_new_in(Default::default(), GlobalChunkAllocator)?;
     let from = Jid::parse_in("room@muc.localhost/a", &mut arena)?;
     let foreign = Jid::parse_in("room@other.localhost/a", &mut arena)?;
-    let to = Jid::parse_in("alice@localhost/desk", &mut arena)?;
     let from = from.resolve(&arena)?;
     let foreign = foreign.resolve(&arena)?;
-    let to = to.resolve(&arena)?;
     for namespace in [StanzaNamespace::Client, StanzaNamespace::Server] {
         assert_eq!(
-            validate(namespace, None, None, "muc.localhost"),
+            validate(namespace, None, true, "muc.localhost"),
             Err(StreamErrorCondition::InvalidNamespace)
         );
     }
-    for (from, to) in [(None, Some(to)), (Some(from), None), (None, None)] {
+    for from in [None, Some(from), Some(foreign)] {
         assert_eq!(
-            validate(StanzaNamespace::ComponentAccept, from, to, "muc.localhost"),
+            validate(
+                StanzaNamespace::ComponentAccept,
+                from,
+                true,
+                "muc.localhost"
+            ),
             Err(StreamErrorCondition::ImproperAddressing)
         );
     }
@@ -166,20 +169,22 @@ fn validation_checks_namespace_then_required_addresses_then_sender_domain() -> T
         validate(
             StanzaNamespace::ComponentAccept,
             Some(foreign),
-            Some(to),
+            false,
             "muc.localhost"
         ),
         Err(StreamErrorCondition::InvalidFrom)
     );
-    assert_eq!(
-        validate(
-            StanzaNamespace::ComponentAccept,
-            Some(from),
-            Some(to),
-            "muc.localhost"
-        ),
-        Ok(())
-    );
+    for from in [None, Some(from)] {
+        assert_eq!(
+            validate(
+                StanzaNamespace::ComponentAccept,
+                from,
+                false,
+                "muc.localhost"
+            ),
+            Ok(())
+        );
+    }
     Ok(())
 }
 

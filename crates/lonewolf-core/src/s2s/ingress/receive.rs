@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lonewolf_util::arena::ChunkAllocator;
+use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::parser::StreamEvent;
 use lonewolf_xmpp::stanza::StanzaNamespace;
 use lonewolf_xmpp::stream::StreamErrorCondition;
@@ -8,7 +9,7 @@ use lonewolf_xmpp::stream::StreamErrorCondition;
 use super::{InboundPeer, IngressContext};
 use crate::router::RoutedStanza;
 use crate::s2s::metrics::{S2sMetrics, StreamClose};
-use crate::stages::ingress::peer::refusal::{Converted, PeerAddress, Refused, convert};
+use crate::stages::ingress::peer::refusal::{Converted, Refused, convert};
 
 pub(crate) fn violation_close(condition: StreamErrorCondition) -> StreamClose {
     match condition {
@@ -33,23 +34,22 @@ pub(crate) fn reader_violation_close(condition: StreamErrorCondition) -> StreamC
     }
 }
 
-pub(crate) fn validate<'a>(
+pub(crate) fn validate(
     namespace: StanzaNamespace,
-    from: impl Into<PeerAddress<'a>>,
-    to: impl Into<PeerAddress<'a>>,
+    from: Option<JidRef<'_>>,
+    to: Option<JidRef<'_>>,
     peer: &InboundPeer,
 ) -> Result<(), StreamErrorCondition> {
-    let (from, to) = (from.into(), to.into());
     if namespace != StanzaNamespace::Server {
         return Err(StreamErrorCondition::InvalidNamespace);
     }
-    if from.is_missing() || to.is_missing() {
+    let (Some(from), Some(to)) = (from, to) else {
         return Err(StreamErrorCondition::ImproperAddressing);
-    }
-    if to.is_outside(&peer.local) {
+    };
+    if to.domainpart() != peer.local.as_ref() {
         return Err(StreamErrorCondition::HostUnknown);
     }
-    if from.is_outside(&peer.remote) {
+    if from.domainpart() != peer.remote.as_ref() {
         return Err(StreamErrorCondition::InvalidFrom);
     }
     Ok(())
@@ -400,22 +400,6 @@ mod tests {
                     "<message from='u@peer.test/r' to='v@foreign.test'><error xmlns='jabber:client'/></message>",
                     StreamErrorCondition::HostUnknown,
                 ),
-                (
-                    "<message from='u@foreign.test/r' to='\u{2665}@local.test'/>",
-                    StreamErrorCondition::InvalidFrom,
-                ),
-                (
-                    "<message from='\u{2665}@peer.test' to='v@foreign.test'/>",
-                    StreamErrorCondition::HostUnknown,
-                ),
-                (
-                    "<message from='\u{2665}@peer.test'/>",
-                    StreamErrorCondition::ImproperAddressing,
-                ),
-                (
-                    "<message to='\u{2665}@local.test'/>",
-                    StreamErrorCondition::ImproperAddressing,
-                ),
             ] {
                 let event = fixture.event(xml).await?;
                 let mut delivered = false;
@@ -509,6 +493,15 @@ mod tests {
         }
 
         async fn refused(&self, xml: &str) -> TestResult<Option<String>> {
+            let (result, reply) = self.process(xml).await?;
+            assert_eq!(result, Ok(()), "{:.120}", xml);
+            Ok(reply)
+        }
+
+        async fn process(
+            &self,
+            xml: &str,
+        ) -> TestResult<(Result<(), StreamErrorCondition>, Option<String>)> {
             let event = self.fixture.event(xml).await?;
             let peer = InboundPeer {
                 local: "example.com".into(),
@@ -528,16 +521,17 @@ mod tests {
                 },
             )
             .await;
-            assert_eq!(result, Ok(()), "{:.120}", xml);
             assert!(!delivered, "{:.120}", xml);
-            self.remote
+            let reply = self
+                .remote
                 .receive()?
                 .map(|reply| {
                     let mut xml = String::new();
                     reply.resolve()?.write_xml(&mut xml)?;
-                    Ok(xml)
+                    TestResult::Ok(xml)
                 })
-                .transpose()
+                .transpose()?;
+            Ok((result, reply))
         }
     }
 
@@ -703,35 +697,46 @@ mod tests {
     }
 
     #[test]
-    fn stanzas_with_an_invalid_address_are_refused_from_the_domain_of_the_link_or_dropped()
-    -> TestResult {
+    fn an_invalid_address_ends_the_stream_whatever_the_stanza_is_and_holds() -> TestResult {
         Runtime::new()?.block_on(async {
-            for (kind, stanza_type, replies) in refusal::test_support::REFUSED_TYPES {
-                for (excess, attributes, content) in refusal::test_support::excesses()
-                    .into_iter()
-                    .chain([("none", String::new(), String::new())])
-                {
-                    for (from, to, valid_from) in [
-                        ("u@remote.test/r", "\u{2665}@example.com", true),
-                        ("\u{2665}@remote.test", "v@example.com/desk", false),
-                        ("\u{2665}@remote.test", "\u{2665}@example.com", false),
+            let answering = Answering::new()?;
+            let contents = refusal::test_support::excesses().into_iter().chain([
+                ("nothing", String::new(), String::new()),
+                ("text", String::new(), "text".to_owned()),
+                (
+                    "foreign child",
+                    String::new(),
+                    REFUSED_CHILDREN[0].to_owned(),
+                ),
+            ]);
+            for (name, attributes, content) in contents {
+                for (kind, stanza_type, _) in refusal::test_support::REFUSED_TYPES {
+                    for (from, to) in [
+                        ("u@remote.test/r", "\u{2665}@example.com"),
+                        ("\u{2665}@remote.test", "v@example.com/desk"),
+                        ("\u{2665}@remote.test", "\u{2665}@example.com"),
+                        ("u@foreign.test/r", "\u{2665}@example.com"),
+                        ("\u{2665}@remote.test", "v@foreign.test"),
                     ] {
-                        let answering = Answering::new()?;
-                        let reply = answering
-                            .refused(&format!(
-                                "<{kind} from='{from}' to='{to}' id='refused' xml:lang='es' {stanza_type}{attributes}>{content}</{kind}>"
+                        let (result, reply) = answering
+                            .process(&format!(
+                                "<{kind} from='{from}' to='{to}' id='refused' {stanza_type}{attributes}>{content}</{kind}>"
                             ))
                             .await?;
                         assert_eq!(
-                            reply,
-                            (replies && valid_from).then(|| error(kind, "example.com", refusal::test_support::JID_MALFORMED)),
-                            "{kind} {stanza_type} {excess} from {from} to {to}"
+                            (result, reply),
+                            (Err(StreamErrorCondition::ImproperAddressing), None),
+                            "{kind} {stanza_type} {name} from {from} to {to}"
                         );
-                        let sample = format!("lonewolf_s2s_stanzas_received_total{{kind=\"{kind}\"}} 1");
-                        assert!(answering.fixture.render()?.lines().any(|line| line == sample));
                     }
                 }
             }
+            assert!(
+                !answering
+                    .fixture
+                    .render()?
+                    .contains("stanzas_received_total")
+            );
             Ok(())
         })
     }

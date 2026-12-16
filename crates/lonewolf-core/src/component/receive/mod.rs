@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lonewolf_util::arena::ChunkAllocator;
+use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::parser::StreamEvent;
 use lonewolf_xmpp::stanza::StanzaNamespace;
 use lonewolf_xmpp::stream::StreamErrorCondition;
@@ -8,7 +9,7 @@ use lonewolf_xmpp::stream::StreamErrorCondition;
 use super::ingress::Context;
 use super::metrics::{ComponentMetrics, StreamClose};
 use crate::router::RoutedStanza;
-use crate::stages::ingress::peer::refusal::{Converted, PeerAddress, Refused, convert};
+use crate::stages::ingress::peer::refusal::{Converted, Refused, convert};
 
 pub(crate) fn violation_close(condition: StreamErrorCondition) -> StreamClose {
     match condition {
@@ -21,20 +22,19 @@ pub(crate) fn violation_close(condition: StreamErrorCondition) -> StreamClose {
     }
 }
 
-pub(crate) fn validate<'a>(
+pub(crate) fn validate(
     namespace: StanzaNamespace,
-    from: impl Into<PeerAddress<'a>>,
-    to: impl Into<PeerAddress<'a>>,
+    from: Option<JidRef<'_>>,
+    lacks_address: bool,
     domain: &str,
 ) -> Result<(), StreamErrorCondition> {
-    let (from, to) = (from.into(), to.into());
     if namespace != StanzaNamespace::ComponentAccept {
         return Err(StreamErrorCondition::InvalidNamespace);
     }
-    if from.is_missing() || to.is_missing() {
+    if lacks_address {
         return Err(StreamErrorCondition::ImproperAddressing);
     }
-    if from.is_outside(domain) {
+    if from.is_some_and(|from| from.domainpart() != domain) {
         return Err(StreamErrorCondition::InvalidFrom);
     }
     Ok(())
@@ -58,12 +58,16 @@ where
                     .value()
                     .resolve(parsed.arena())
                     .map_err(|_| StreamErrorCondition::InternalServerError)?;
+                let from = view
+                    .from()
+                    .map_err(|_| StreamErrorCondition::InternalServerError)?;
+                let to = view
+                    .to()
+                    .map_err(|_| StreamErrorCondition::InternalServerError)?;
                 validate(
                     view.namespace(),
-                    view.from()
-                        .map_err(|_| StreamErrorCondition::InternalServerError)?,
-                    view.to()
-                        .map_err(|_| StreamErrorCondition::InternalServerError)?,
+                    from,
+                    from.is_none() || to.is_none(),
                     domain,
                 )?;
                 metrics.stanza_received(view.kind());
@@ -80,7 +84,7 @@ where
             validate(
                 refused.namespace(),
                 refused.sender()?,
-                refused.recipient()?,
+                refused.lacks_address()?,
                 domain,
             )?;
             metrics.stanza_received(refused.kind());

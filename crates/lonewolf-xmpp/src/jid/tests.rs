@@ -140,6 +140,37 @@ fn prepared_parts_prepare_to_themselves() -> TestResult {
 }
 
 #[test]
+fn a_stored_address_keeps_only_a_localpart_that_is_not_valid() -> TestResult {
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    for (input, expected) in [
+        ("Alice@EXAMPLE.com", "alice@example.com"),
+        ("example.com", "example.com"),
+        ("\u{ab70}@example.com", "\u{ab70}@example.com"),
+        ("\u{13a0}@example.com", "\u{13a0}@example.com"),
+        ("l\u{b7}\u{1e37}@example.com", "l\u{b7}\u{1e37}@example.com"),
+    ] {
+        let jid = Jid::parse_stored_in(input, &mut arena)?;
+        let jid = jid.resolve(&arena)?;
+        assert_eq!(jid.as_str(), expected, "{input:?}");
+        assert!(jid.resourcepart().is_none(), "{input:?}");
+    }
+    for (input, part) in [
+        ("\u{ab70}@EXAMPLE.com", JidPart::Localpart),
+        ("\u{ab70}@example.com.", JidPart::Localpart),
+        ("\u{ab70}@a@example.com", JidPart::Domainpart),
+        ("\u{ab70}@example.com/desk", JidPart::Domainpart),
+        ("alice@example.com/\u{387}", JidPart::Resourcepart),
+    ] {
+        assert_eq!(
+            Jid::parse_stored_in(input, &mut arena).err(),
+            Some(JidError::InvalidPart(part)),
+            "{input:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn normalizes_domains_and_ip_literals() -> TestResult {
     let mut arena = Arena::try_new(ArenaConfig::default())?;
     for (input, expected) in [

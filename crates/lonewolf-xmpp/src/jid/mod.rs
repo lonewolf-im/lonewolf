@@ -91,6 +91,30 @@ impl Jid {
         Self::from_parts_in(localpart, domainpart, resourcepart, arena)
     }
 
+    /// Like [`Self::parse_in`], but keeps the text of a bare address whose localpart is not valid.
+    ///
+    /// An earlier version may have stored such an address. Use this only to name a stored record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors from [`Self::parse_in`], also for an invalid localpart if the domainpart is not normalized.
+    pub fn parse_stored_in<A: ChunkAllocator>(
+        input: &str,
+        arena: &mut Arena<A>,
+    ) -> Result<Self, JidError> {
+        match Self::parse_in(input, arena) {
+            Err(error @ JidError::InvalidPart(JidPart::Localpart)) => {
+                let (localpart, domainpart) = input.split_once('@').ok_or(error)?;
+                let mut ip_buffer = [0; MAX_PART_LEN];
+                if prepare_domainpart(domainpart, &mut ip_buffer)? != domainpart {
+                    return Err(error);
+                }
+                Self::from_trusted_parts_in(Some(localpart), domainpart, None, arena)
+            }
+            parsed => parsed,
+        }
+    }
+
     /// Normalizes components without applying localpart escaping.
     ///
     /// # Errors

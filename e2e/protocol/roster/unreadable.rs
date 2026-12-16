@@ -12,6 +12,7 @@ use lonewolf_storage::roster::{
 use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
 use lonewolf_util::arena::Arena;
 use lonewolf_xmpp::jid::Jid;
+use serde_json::json;
 
 use super::{ROSTER_NAMESPACE, seed_accounts, subscription};
 use crate::support::federation::single::{SingleServer, authenticated};
@@ -69,6 +70,49 @@ fn stored_contacts_with_an_unreadable_address_do_not_stop_their_owner() -> TestR
     alice.expect_stream_error("not-authorized")?;
     bob.close()?;
     suite.stop()
+}
+
+#[test]
+fn the_operator_can_delete_a_stored_account_whose_username_is_no_longer_valid() -> TestResult {
+    let suite = C2sSuite::with_extensions_and_setup("'roster', 'blocking'", |directory| {
+        fs::create_dir(directory.join("data"))?;
+        let storage = RedbStorage::open(directory.join("data/lonewolf.dat"))?;
+        let mut arena = Arena::try_new(Default::default())?;
+        let mut account = |name| -> TestResult<AccountKey> {
+            let jid = Jid::from_trusted_parts_in(Some(name), "localhost", None, &mut arena)?;
+            Ok(AccountKey::try_from(jid.resolve(&arena)?)?)
+        };
+        let (alice, invalid) = (account("alice")?, account("\u{ab70}")?);
+        Runtime::new()?.block_on(async {
+            let mut writer = storage.begin_write().await?;
+            seed_accounts(&mut writer, &[&alice, &invalid]).await?;
+            writer.commit().await?;
+            TestResult::Ok(())
+        })
+    })?;
+    let alice = json!({"jid": "alice@localhost"});
+    let invalid = json!({"jid": "\u{ab70}@localhost"});
+    assert_eq!(
+        suite.admin_get("/v1/accounts")?,
+        (
+            200,
+            json!({"accounts": [&alice, &invalid], "next_cursor": null})
+        )
+    );
+    assert_eq!(
+        suite.admin_get("/v1/accounts?after=%EA%AD%B0%40localhost")?,
+        (200, json!({"accounts": [], "next_cursor": null}))
+    );
+
+    suite.delete_account("%EA%AD%B0")?;
+    assert_eq!(
+        suite.admin_get("/v1/accounts")?,
+        (200, json!({"accounts": [&alice], "next_cursor": null}))
+    );
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    available(&mut alice, "alice@localhost", "desk")?;
+    alice.close()?;
+    Ok(())
 }
 
 fn seed_unreadable_contacts(directory: &Path) -> TestResult {

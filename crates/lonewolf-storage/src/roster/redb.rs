@@ -13,9 +13,13 @@ use super::{
 };
 use crate::account::AccountKey;
 use crate::account::redb::account_exists;
-use crate::redb::{RedbBackendRead, RedbBackendWrite, decode_contact, storage_error};
+use crate::redb::{
+    RedbBackendRead, RedbBackendWrite, decode_contact, report_skipped, storage_error,
+};
 use crate::{StorageError, StorageErrorKind};
 
+const ROSTER_LIST: &str = "roster";
+const PENDING_LIST: &str = "pending_requests";
 pub(crate) const ITEMS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("lonewolf_roster_items");
 pub(crate) const VERSIONS: TableDefinition<&str, u64> =
@@ -83,13 +87,18 @@ macro_rules! roster_reads {
                     let table = transaction.open_table(ITEMS).map_err(storage_error)?;
                     let (start,end)=owner_range(&owner);
                     let lower=after.as_deref().map_or(std::ops::Bound::Included(start.as_ref()),std::ops::Bound::Excluded);
+                    let mut skipped=0;
+                    let mut next=None;
                     for entry in table.range((lower,std::ops::Bound::Excluded(end.as_ref()))).map_err(storage_error)? {
                         let (key,value)=entry.map_err(storage_error)?;
                         if let Some(jid)=decode_key(&owner,key.value())? {
-                            return Ok(Some((jid,decode_subscription(value.value())?)));
+                            next=Some((jid,decode_subscription(value.value())?));
+                            break;
                         }
+                        skipped+=1;
                     }
-                    Ok(None)
+                    report_skipped(&owner,ROSTER_LIST,skipped);
+                    Ok(next)
                 })
             }
 
@@ -100,13 +109,18 @@ macro_rules! roster_reads {
                     let table = transaction.open_table(PENDING).map_err(storage_error)?;
                     let (start,end)=owner_range(&owner);
                     let lower=after.as_deref().map_or(std::ops::Bound::Included(start.as_ref()),std::ops::Bound::Excluded);
+                    let mut skipped=0;
+                    let mut next=None;
                     for entry in table.range((lower,std::ops::Bound::Excluded(end.as_ref()))).map_err(storage_error)? {
                         let (key,_)=entry.map_err(storage_error)?;
-                        if let Some(jid)=decode_key(&owner,key.value())? {
-                            return Ok(Some(jid));
+                        next=decode_key(&owner,key.value())?;
+                        if next.is_some() {
+                            break;
                         }
+                        skipped+=1;
                     }
-                    Ok(None)
+                    report_skipped(&owner,PENDING_LIST,skipped);
+                    Ok(next)
                 })
             }
 
@@ -283,18 +297,7 @@ impl RosterWrites for RedbBackendWrite {
             }
             let mut table = transaction.open_table(PENDING).map_err(storage_error)?;
             if table.get(key.as_ref()).map_err(storage_error)?.is_none() {
-                let (start, end) = owner_range(&owner);
-                for (index, entry) in table
-                    .range(start.as_ref()..end.as_ref())
-                    .map_err(storage_error)?
-                    .take(max_pending_subscription_requests.get())
-                    .enumerate()
-                {
-                    entry.map_err(storage_error)?;
-                    if index + 1 == max_pending_subscription_requests.get() {
-                        return Err(RosterError::PendingLimitExceeded);
-                    }
-                }
+                check_pending_limit(&table, &owner, max_pending_subscription_requests.get())?;
             }
             table
                 .insert(key.as_ref(), request.stanza.as_ref())
@@ -346,6 +349,7 @@ where
     let (start, end) = owner_range(owner);
     let mut roster = Vec::new();
     let mut bytes = 0usize;
+    let mut skipped = 0;
     for entry in items
         .range(start.as_ref()..end.as_ref())
         .map_err(storage_error)?
@@ -359,11 +363,13 @@ where
             return Err(RosterError::QuotaExceeded);
         }
         let Some(jid) = decode_key(owner, key.value())? else {
+            skipped += 1;
             continue;
         };
         check_item(value.value(), quota)?;
         roster.push(decode_item(jid, value.value())?);
     }
+    report_skipped(owner, ROSTER_LIST, skipped);
     Ok(RosterSnapshot {
         version: RosterVersion(version),
         items: roster,
@@ -399,22 +405,26 @@ fn read_pending_page<T: ReadableTable<&'static str, &'static [u8]>>(
     page.start_read();
     let (start, end) = owner_range(owner);
     let lower = after.map_or(Bound::Included(start.as_ref()), Bound::Excluded);
+    let mut skipped = 0;
+    let mut complete = true;
     for entry in table
         .range((lower, Bound::Excluded(end.as_ref())))
         .map_err(storage_error)?
     {
         let (key, stanza) = entry.map_err(storage_error)?;
         let Some(sender) = decode_key(owner, key.value())? else {
+            skipped += 1;
             continue;
         };
         let stanza = stanza.value();
         if !page.admits(stanza.len(), max_bytes) {
-            page.finish_read(false);
-            return Ok(page);
+            complete = false;
+            break;
         }
         page.push(sender, stanza);
     }
-    page.finish_read(true);
+    report_skipped(owner, PENDING_LIST, skipped);
+    page.finish_read(complete);
     Ok(page)
 }
 
@@ -424,12 +434,14 @@ fn read_pending_requests<T: ReadableTable<&'static str, &'static [u8]>>(
 ) -> Result<Vec<PendingSubscription>, RosterError> {
     let (start, end) = owner_range(owner);
     let mut pending = Vec::new();
+    let mut skipped = 0;
     for entry in table
         .range(start.as_ref()..end.as_ref())
         .map_err(storage_error)?
     {
         let (key, stanza) = entry.map_err(storage_error)?;
         let Some(sender) = decode_key(owner, key.value())? else {
+            skipped += 1;
             continue;
         };
         pending.push(PendingSubscription {
@@ -437,7 +449,34 @@ fn read_pending_requests<T: ReadableTable<&'static str, &'static [u8]>>(
             stanza: Box::from(stanza.value()),
         });
     }
+    report_skipped(owner, PENDING_LIST, skipped);
     Ok(pending)
+}
+
+/// Leaves out requests that cannot be read, because their recipient can neither see nor answer them.
+fn check_pending_limit<T: ReadableTable<&'static str, &'static [u8]>>(
+    table: &T,
+    owner: &str,
+    limit: usize,
+) -> Result<(), RosterError> {
+    let (start, end) = owner_range(owner);
+    let range = || {
+        table
+            .range(start.as_ref()..end.as_ref())
+            .map_err(storage_error)
+    };
+    if range()?.take(limit).count() < limit {
+        return Ok(());
+    }
+    let mut readable = 0;
+    for entry in range()? {
+        let (key, _) = entry.map_err(storage_error)?;
+        readable += usize::from(decode_key(owner, key.value())?.is_some());
+        if readable == limit {
+            return Err(RosterError::PendingLimitExceeded);
+        }
+    }
+    Ok(())
 }
 
 fn read_pending_request<T: ReadableTable<&'static str, &'static [u8]>>(
@@ -535,7 +574,7 @@ fn decode_key(owner: &str, key: &str) -> Result<Option<RosterJid>, StorageError>
         .strip_prefix(owner)
         .and_then(|suffix| suffix.strip_prefix('\0'))
         .ok_or_else(|| StorageError::new(StorageErrorKind::CorruptData))?;
-    decode_contact(owner, jid)
+    decode_contact(jid)
 }
 
 fn copy_subscription(

@@ -229,7 +229,7 @@ impl<S: Send + Sync> FromRequestParts<S> for AccountPath {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
-        account_key(&path_jid(parts, state).await?).map(Self)
+        stored_account_key(&path_jid(parts, state).await?).map(Self)
     }
 }
 
@@ -494,24 +494,37 @@ async fn read_body(mut body: Body) -> Result<Zeroizing<Vec<u8>>, ApiError> {
 }
 
 fn account_key(text: &str) -> Result<AccountKey, ApiError> {
-    parse_jid(text, |jid| AccountKey::try_from(jid).ok())
+    parse_jid(text, Jid::parse_in, |jid| AccountKey::try_from(jid).ok())
 }
 
-/// Returns the prepared domainpart and localpart of a bare room address.
-fn room_address(text: &str) -> Result<(Box<str>, Box<str>), ApiError> {
-    parse_jid(text, |jid| match (jid.localpart(), jid.resourcepart()) {
-        (Some(room), None) => Some((jid.domainpart().into(), room.into())),
-        _ => None,
+/// Accepts an account as it is stored, so that the operator can delete one whose username is no longer valid.
+fn stored_account_key(text: &str) -> Result<AccountKey, ApiError> {
+    parse_jid(text, Jid::parse_stored_in, |jid| {
+        AccountKey::try_from(jid).ok()
     })
 }
 
-fn parse_jid<T>(text: &str, accept: impl FnOnce(JidRef<'_>) -> Option<T>) -> Result<T, ApiError> {
+/// Returns the domainpart and localpart of a bare room address, prepared or as stored.
+fn room_address(text: &str) -> Result<(Box<str>, Box<str>), ApiError> {
+    parse_jid(text, Jid::parse_stored_in, |jid| {
+        match (jid.localpart(), jid.resourcepart()) {
+            (Some(room), None) => Some((jid.domainpart().into(), room.into())),
+            _ => None,
+        }
+    })
+}
+
+fn parse_jid<T>(
+    text: &str,
+    parse: impl FnOnce(&str, &mut Arena) -> Result<Jid, JidError>,
+    accept: impl FnOnce(JidRef<'_>) -> Option<T>,
+) -> Result<T, ApiError> {
     let invalid = || ApiError::new(StatusCode::BAD_REQUEST, "invalid_jid");
     if text.len() > MAX_PART_LEN * 2 + 1 {
         return Err(invalid());
     }
     let mut arena = Arena::try_new(ArenaConfig::default()).map_err(|_| ApiError::internal())?;
-    let jid = Jid::parse_in(text, &mut arena).map_err(|error| match error {
+    let jid = parse(text, &mut arena).map_err(|error| match error {
         JidError::AllocationFailed(_) | JidError::AccessFailed(_) => ApiError::internal(),
         _ => invalid(),
     })?;
@@ -550,7 +563,7 @@ fn list_parameters(query: Option<&str>) -> Result<(Option<AccountKey>, usize), A
                 .split_once('=')
                 .ok_or_else(ApiError::bad_request)?;
             match name {
-                "after" if after.is_none() => after = Some(account_key(&decode(value)?)?),
+                "after" if after.is_none() => after = Some(stored_account_key(&decode(value)?)?),
                 "limit" if limit.is_none() => {
                     let value = value
                         .parse::<usize>()

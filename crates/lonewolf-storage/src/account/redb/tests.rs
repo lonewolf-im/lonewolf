@@ -212,7 +212,8 @@ fn accounts_after_rejects_invalid_or_noncanonical_stored_keys() -> TestResult {
         "alice@EXAMPLE.COM",
         "alice@xn--bcher-kva.example",
         "alice@@example.com",
-        "a b@example.com",
+        "a b@EXAMPLE.com",
+        "a b@example.com/desktop",
         &long_key,
     ] {
         insert_record(&storage, invalid, &record)?;
@@ -231,6 +232,45 @@ fn accounts_after_rejects_invalid_or_noncanonical_stored_keys() -> TestResult {
     }))?;
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].key, alice);
+    Ok(())
+}
+
+#[test]
+fn an_account_whose_username_is_not_valid_is_listed_as_stored_and_can_be_deleted() -> TestResult {
+    const INVALID: &str = "l\u{b7}\u{1e37}@example.com";
+    let storage = storage()?;
+    let alice = key("alice@example.com")?;
+    let zoe = key("zoe@example.com")?;
+    block_on(write(&storage, async |tx| {
+        tx.create_account(new_account(alice.as_str(), 10)?).await?;
+        tx.create_account(new_account(zoe.as_str(), 10)?).await?;
+        Ok::<(), Box<dyn Error>>(())
+    }))?;
+    let record = stored_record(&storage, alice.as_str())?.ok_or("missing record")?;
+    insert_record(&storage, INVALID, &record)?;
+
+    let list = async |tx: &<RedbStorage as Storage>::Read| {
+        tx.accounts_after(None, NonZeroUsize::MAX).await
+    };
+    let accounts = block_on(read(&storage, list))?;
+    let keys: Vec<&str> = accounts
+        .iter()
+        .map(|account| account.key.as_str())
+        .collect();
+    assert_eq!(keys, [alice.as_str(), INVALID, zoe.as_str()]);
+
+    let invalid = accounts[1].key.clone();
+    let rest = block_on(read(&storage, async |tx| {
+        tx.accounts_after(Some(&invalid), NonZeroUsize::MAX).await
+    }))?;
+    assert_eq!(rest.len(), 1);
+    assert_eq!(rest[0].key, zoe);
+
+    block_on(write(&storage, async |tx| {
+        tx.delete_account(&invalid).await
+    }))?;
+    assert!(stored_record(&storage, INVALID)?.is_none());
+    assert_eq!(block_on(read(&storage, list))?.len(), 2);
     Ok(())
 }
 

@@ -207,6 +207,48 @@ fn unreadable_senders_do_not_hide_the_other_pending_requests() -> TestResult {
     })
 }
 
+#[test]
+fn unreadable_senders_do_not_use_up_the_pending_limit() -> TestResult {
+    const LIMIT: NonZeroUsize = NonZeroUsize::new(2).unwrap();
+    let storage = storage()?;
+    let alice = key("alice@example.com")?;
+    let account = new_account(alice.as_str(), 10)?;
+    block_on(write(&storage, async |tx| tx.create_account(account).await))?;
+    let transaction = storage.as_ref().begin_write()?;
+    for sender in UNREADABLE {
+        transaction.open_table(PENDING)?.insert(
+            format!("alice@example.com\0{sender}").as_str(),
+            &b"request"[..],
+        )?;
+    }
+    transaction.commit()?;
+    storage.forget_shared_snapshot();
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        for (sender, accepted) in [
+            ("bob@example.com", true),
+            ("zoe@example.com", true),
+            ("carol@example.com", false),
+            ("bob@example.com", true),
+        ] {
+            let request = PendingSubscription {
+                sender: jid(sender)?,
+                stanza: Box::from(&b"request"[..]),
+            };
+            let result = writer.put_pending_request(&alice, request, LIMIT).await;
+            if accepted {
+                result?;
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(super::RosterError::PendingLimitExceeded)
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
 fn quota(items: usize, bytes: usize) -> super::RosterQuota {
     super::RosterQuota {
         max_items: std::num::NonZeroUsize::new(items).unwrap(),

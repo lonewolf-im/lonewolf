@@ -62,10 +62,11 @@ pub trait AccountReads {
     /// Returns up to `limit` accounts in canonical key order, starting after `after`.
     ///
     /// A missing `after` key is a valid cursor: listing resumes at the next stored key.
+    /// A key whose username is no longer valid is listed as stored, so that the account can be deleted.
     ///
     /// # Errors
     ///
-    /// Returns [`AccountError::Storage`] if storage fails or a stored record or key is
+    /// Returns [`AccountError::Storage`] if storage fails or a stored record or any other key is
     /// invalid.
     fn accounts_after(
         &self,

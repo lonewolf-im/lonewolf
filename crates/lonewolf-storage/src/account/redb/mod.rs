@@ -12,11 +12,11 @@ use lonewolf_auth::scram::{
     ScramSha512Verifier, ScramVerifier, ScramVerifierData,
 };
 use lonewolf_auth::server::ScramDecoy;
-use lonewolf_xmpp::jid::MAX_PART_LEN;
+use lonewolf_xmpp::jid::{Jid, MAX_PART_LEN};
 use zeroize::Zeroizing;
 
 use crate::account::{Account, AccountError, AccountKey, AccountReads, AccountWrites, NewAccount};
-use crate::redb::{RedbBackendRead, RedbBackendWrite, storage_error, with_canonical_jid};
+use crate::redb::{RedbBackendRead, RedbBackendWrite, storage_error, with_stored_jid};
 use crate::{StorageError, StorageErrorKind};
 
 pub(crate) const ACCOUNTS: TableDefinition<&str, &[u8]> = TableDefinition::new("lonewolf_accounts");
@@ -202,7 +202,7 @@ fn list_accounts<T: ReadableTable<&'static str, &'static [u8]>>(
 }
 
 fn decode_account_key(text: &str) -> Result<AccountKey, StorageError> {
-    with_canonical_jid(text, MAX_PART_LEN * 2 + 1, |jid| {
+    with_stored_jid(text, MAX_PART_LEN * 2 + 1, Jid::parse_stored_in, |jid| {
         AccountKey::try_from(jid)
             .map_err(|error| StorageError::with_source(StorageErrorKind::CorruptData, error))
     })

@@ -12,7 +12,9 @@ use super::{
 use crate::StorageError;
 use crate::account::AccountKey;
 use crate::account::redb::account_exists;
-use crate::redb::{RedbBackendRead, RedbBackendWrite, decode_contact, storage_error};
+use crate::redb::{
+    RedbBackendRead, RedbBackendWrite, decode_contact, report_skipped, storage_error,
+};
 use crate::roster::RosterJid;
 
 pub(crate) const ITEMS: TableDefinition<(&str, &str), ()> =
@@ -138,16 +140,20 @@ fn load_rules(
     owner: &str,
 ) -> Result<Vec<RosterJid>, StorageError> {
     let end = owner_end(owner);
-    table
+    let mut rules = Vec::new();
+    let mut skipped = 0;
+    for entry in table
         .range((owner, "")..(end.as_str(), ""))
         .map_err(storage_error)?
-        .filter_map(|entry| {
-            entry
-                .map_err(storage_error)
-                .and_then(|(key, _)| decode_contact(owner, key.value().1))
-                .transpose()
-        })
-        .collect()
+    {
+        let (key, _) = entry.map_err(storage_error)?;
+        match decode_contact(key.value().1)? {
+            Some(rule) => rules.push(rule),
+            None => skipped += 1,
+        }
+    }
+    report_skipped(owner, "blocklist", skipped);
+    Ok(rules)
 }
 
 fn erase_rules(table: &mut Table<'_, (&str, &str), ()>, owner: &str) -> Result<(), StorageError> {

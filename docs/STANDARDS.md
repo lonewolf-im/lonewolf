@@ -577,7 +577,7 @@ A registered hosted service, such as a component domain, can talk to other serve
 
 To add a contact on another server, use a full account address such as `user@example.com`. A bare domain does not work.
 
-If a delivery fails, the sender may get an error back. Lonewolf does not resend a transmission that was already under way when a connection broke. Messages still waiting to be sent are dropped at shutdown.
+If a delivery fails, the sender may get an error back. Lonewolf does not resend a transmission that was already under way when a connection broke. When the server stops, it has at most 2 seconds to send the messages that wait on an established connection. It drops the rest, and messages that wait for a new connection are dropped at once.
 
 ## External components
 

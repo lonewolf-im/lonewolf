@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::future::{Future, poll_fn};
+use std::mem;
 use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
@@ -44,6 +45,7 @@ struct Progress {
     failure: Option<CloseOutcome>,
     stopped: bool,
     accepted: u64,
+    awaiting_room: bool,
 }
 
 /// Each waker belongs to one half; only futures that run in that half may wait on it.
@@ -87,6 +89,7 @@ pub(super) fn link<A: ChunkAllocator>() -> (
             failure: None,
             stopped: false,
             accepted: 0,
+            awaiting_room: false,
         }),
         session: AtomicWaker::new(),
         transport: AtomicWaker::new(),
@@ -148,6 +151,24 @@ impl<A: ChunkAllocator> Drop for LinkWriter<A> {
 }
 
 impl<A: ChunkAllocator> OutboxWriter<A> for LinkWriter<A> {
+    async fn ready(&mut self) -> Result<(), CloseOutcome> {
+        poll_fn(|context| {
+            self.state.session.register(context.waker());
+            let mut progress = self.state.progress.lock();
+            if let Some(outcome) = progress.failure {
+                Poll::Ready(Err(outcome))
+            } else if self.commands.is_closed() {
+                Poll::Ready(Err(CloseOutcome::InternalError))
+            } else if self.commands.is_full() {
+                progress.awaiting_room = true;
+                Poll::Pending
+            } else {
+                Poll::Ready(Ok(()))
+            }
+        })
+        .await
+    }
+
     async fn write(&mut self, output: Outgoing<A>) -> Result<(), CloseOutcome> {
         if let Some(outcome) = self.failure() {
             return Err(outcome);
@@ -215,11 +236,18 @@ impl<A: ChunkAllocator> LinkTransport<A> {
             if let Command::Close(outcome) = command {
                 return outcome;
             }
-            {
-                let progress = self.state.progress.lock();
-                if progress.stopped || progress.failure.is_some() {
-                    continue;
-                }
+            let (closed, awaited) = {
+                let mut progress = self.state.progress.lock();
+                (
+                    progress.stopped || progress.failure.is_some(),
+                    mem::take(&mut progress.awaiting_room),
+                )
+            };
+            if awaited {
+                self.state.session.wake();
+            }
+            if closed {
+                continue;
             }
             if let Err(outcome) = certificate.map_or(Ok(()), CertificateMonitor::check) {
                 self.fail(outcome);

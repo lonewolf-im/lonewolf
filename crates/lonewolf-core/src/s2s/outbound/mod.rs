@@ -85,7 +85,8 @@ pub(crate) mod test_support;
 pub(crate) use bounce::bounce;
 
 type Pair = (Box<str>, Box<str>);
-type Stop = Shared<BoxFuture<'static, ()>>;
+/// Resolves when the router stops, to the instant when links must stop writing.
+type Stop = Shared<BoxFuture<'static, Instant>>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RemoteFailure {
@@ -166,7 +167,8 @@ struct State<A: ChunkAllocator> {
     /// Evicted established links that are still closing their stream in order.
     closing: Arc<AtomicUsize>,
     stopped: bool,
-    stop: Option<oneshot::Sender<()>>,
+    flush_until: Option<Instant>,
+    stop: Option<oneshot::Sender<Instant>>,
 }
 
 struct Standby<A: ChunkAllocator> {
@@ -599,6 +601,12 @@ impl<A: ChunkAllocator> State<A> {
         matches!(self.entries.get(pair), Some(Entry::Link(link)) if Arc::ptr_eq(&link.counters, counters))
     }
 
+    /// Returns whether the router stopped and its links have no time left to write.
+    fn flush_expired(&self) -> bool {
+        self.flush_until
+            .is_some_and(|until| crate::clock::now() >= until)
+    }
+
     /// Returns whether the link still holds its slot.
     fn set_phase(&mut self, pair: &Pair, counters: &Arc<QueueCounters>, phase: Phase) -> bool {
         match self.entries.get_mut(pair) {
@@ -645,15 +653,14 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
                 standby: HashMap::new(),
                 closing: Arc::default(),
                 stopped: false,
+                flush_until: None,
                 stop: Some(stop),
             }),
             work,
             group: async_lock::Mutex::new(group),
-            stopped: async move {
-                let _ = stopped.await;
-            }
-            .boxed()
-            .shared(),
+            stopped: async move { stopped.await.unwrap_or_else(|_| crate::clock::now()) }
+                .boxed()
+                .shared(),
         });
         let source: Arc<dyn LinkStats> = inner.clone();
         inner.metrics.set_link_source(Arc::downgrade(&source));
@@ -818,7 +825,9 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
             .entries
             .retain(|_, entry| matches!(entry, Entry::Link(_)));
         if let Some(stop) = state.stop.take() {
-            let _ = stop.send(());
+            let flush_until = crate::clock::now() + crate::STOP_FLUSH_GRACE;
+            state.flush_until = Some(flush_until);
+            let _ = stop.send(flush_until);
         }
     }
 
@@ -921,7 +930,7 @@ fn draw_jitter(mut fill: impl FnMut(&mut [u8]) -> bool) -> u16 {
 }
 
 fn stopping<F: std::future::Future>(
-    stop: Stop,
+    stop: impl std::future::Future,
     work: F,
 ) -> impl std::future::Future<Output = Option<F::Output>> {
     race(stop, work).map(|result| match result {

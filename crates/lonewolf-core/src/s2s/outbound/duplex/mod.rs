@@ -74,6 +74,8 @@ struct Activity {
     receiving: Cell<bool>,
     sending: Cell<bool>,
     stop: StopRequest,
+    /// Makes a requested stop wait until the queue is written.
+    draining: Cell<bool>,
 }
 
 enum QueueSource<'a, A: ChunkAllocator + Clone + 'static> {
@@ -106,7 +108,7 @@ pub(in crate::s2s) async fn run_inbound<A, R, W, D>(
     reader: &mut S2sReader<A, R>,
     writer: &mut S2sWriter<W>,
     parameters: DuplexParameters<'_, A>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = impl Sized>,
     dispatch: D,
 ) -> DuplexEnd
 where
@@ -270,6 +272,12 @@ where
         QueueSource::Assigned(registration, queue) => {
             if queue.is_none() {
                 match select(pin!(activity.stop.wait()), pin!(registration.assigned())).await {
+                    Either::Left(_) if activity.draining.get() => {
+                        **queue = registration.assigned().now_or_never().flatten();
+                        if queue.is_none() {
+                            return SendEnd::Stopped;
+                        }
+                    }
                     Either::Left(_) => return SendEnd::Stopped,
                     Either::Right((Some(assigned), _)) => **queue = Some(assigned),
                     Either::Right((None, _)) => {
@@ -292,6 +300,12 @@ where
     loop {
         if queue.current.is_none() {
             match select(pin!(activity.stop.wait()), pin!(queue.receiver.recv())).await {
+                Either::Left(_) if activity.draining.get() => {
+                    queue.current = queue.receiver.try_recv().ok();
+                    if queue.current.is_none() {
+                        return SendEnd::Stopped;
+                    }
+                }
                 Either::Left(_) => return SendEnd::Stopped,
                 Either::Right((Ok(head), _)) => queue.current = Some(head),
                 Either::Right((Err(_), _)) => {
@@ -302,7 +316,7 @@ where
                 }
             }
         }
-        if activity.stop.is_requested() {
+        if activity.stop.is_requested() && !activity.draining.get() {
             return SendEnd::Stopped;
         }
         let Some(head) = queue.current.as_mut() else {
@@ -402,7 +416,7 @@ async fn run<A, R, W, D>(
     reader: &mut S2sReader<A, R>,
     writer: &mut S2sWriter<W>,
     parameters: DuplexParameters<'_, A>,
-    shutdown: impl Future<Output = ()>,
+    shutdown: impl Future<Output = impl Sized>,
     dispatch: D,
     clock: &impl IdleClock,
 ) -> DuplexEnd
@@ -430,6 +444,7 @@ where
         receiving: Cell::new(false),
         sending: Cell::new(false),
         stop: StopRequest::default(),
+        draining: Cell::new(false),
     };
     let physical = reader.activity();
     let last_activity = || {
@@ -511,7 +526,12 @@ where
                         ..DuplexEnd::new(reason)
                     };
                 }
-                FirstEvent::Sent(SendEnd::Stopped) | FirstEvent::Shutdown => {
+                FirstEvent::Sent(SendEnd::Stopped) => DuplexEnd::new(StreamClose::Shutdown),
+                FirstEvent::Shutdown => {
+                    // Only a stopped router admits no more stanzas and limits the time to write.
+                    let draining = inner.state.lock().stopped
+                        && parameters.validity.check(crate::clock::wall_now()).is_ok();
+                    activity.draining.set(draining);
                     DuplexEnd::new(StreamClose::Shutdown)
                 }
                 FirstEvent::Invalid(reason) => DuplexEnd::new(reason),

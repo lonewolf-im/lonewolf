@@ -14,6 +14,8 @@ use lonewolf_xmpp::stanza::StanzaNamespace;
 use tokio::io::{AsyncRead, ReadBuf};
 
 use super::*;
+use crate::STOP_FLUSH_GRACE;
+use crate::clock::FrozenClock;
 use crate::config::Config;
 use crate::retention_fixtures::charged_len;
 use crate::router::{Router, local::LocalRouter};
@@ -23,6 +25,7 @@ use crate::s2s::stream::S2sReaderLimits;
 use crate::s2s::validity::ValidityMonitor;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+const TICK: Duration = Duration::from_millis(1);
 const HEADER: &str = "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:server' version='1.0'>";
 const INPUT: &str = "<message from='u@remote.test/r' to='v@localhost'><body>in</body></message>";
 
@@ -961,6 +964,72 @@ fn assigned_queue_starts_sending_and_marks_the_link_ready() -> TestResult {
 }
 
 #[test]
+fn a_stopped_inbound_stream_writes_the_queue_assigned_to_it() -> TestResult {
+    test(async {
+        let _clock = FrozenClock::start();
+        for taken in [false, true] {
+            let f = Fixture::new(GlobalChunkAllocator)?;
+            let registration = f
+                .remote
+                .register_bidi(&f.router.handle(), "localhost", "remote.test")
+                .ok_or("registration")?;
+            let (_input, mut reader) = f.reader().await?;
+            let output = Output::default();
+            let mut writer = S2sWriter::opened(output.clone());
+            let mut launch = None;
+            for id in ["first", "second", "third"] {
+                let source = stanza_in(
+                    &format!("<message from='v@localhost' to='u@remote.test/r' id='{id}'/>"),
+                    GlobalChunkAllocator,
+                )
+                .await?;
+                let launched = f
+                    .remote
+                    .admit("localhost", "remote.test", source)
+                    .map_err(|error| format!("{error:?}"))?;
+                launch = launch.or(launched);
+            }
+            let launch = launch.ok_or("launch")?;
+            assert!(f.remote.inner.offer_standby(launch.queue).is_ok());
+            drop(launch.guard);
+            let mut queue = None;
+            if taken {
+                queue = registration.assigned().await;
+            }
+            f.remote.stop();
+            let p = peer();
+            let v = valid();
+            let end = run_inbound(
+                &registration,
+                &mut queue,
+                &mut reader,
+                &mut writer,
+                parameters(&p, &f.context, &v),
+                f.remote.inner.stopped.clone(),
+                dispatch,
+            )
+            .await;
+            assert!(matches!(end.reason, StreamClose::Shutdown));
+            assert!(!end.abort);
+            assert!(output.0.borrow().flushes > 0);
+            let written = output.text()?;
+            let positions = ["first", "second", "third"].map(|id| written.find(id));
+            assert!(positions.iter().all(Option::is_some));
+            assert!(positions.is_sorted());
+            registration.release(queue.take());
+            let metrics = f.metrics()?;
+            sample(
+                &metrics,
+                "lonewolf_s2s_bidi_stanzas_sent_total{kind=\"message\"} 3",
+            );
+            assert!(!metrics.contains("lonewolf_s2s_dropped_stanzas_total{"));
+            f.finish().await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn bidirectional_stanza_counters_follow_the_direction() -> TestResult {
     test(async {
         for inbound in [false, true] {
@@ -1233,32 +1302,34 @@ fn ready_batches_cooperate_with_shutdown_and_invalidation() -> TestResult {
                 );
                 if invalidate {
                     v.record_invalidation(StreamClose::CertificateExpired);
+                    drop(monitor);
+                    running.await
                 } else {
                     f.remote.stop();
+                    running.await
                 }
-                drop(monitor);
-                running.await
             };
             if invalidate {
                 assert!(matches!(end.reason, StreamClose::CertificateExpired));
             } else {
                 assert!(matches!(end.reason, StreamClose::Shutdown));
             }
+            let (sent, queued) = if invalidate { (1, 2) } else { (3, 0) };
             assert!(!end.abort);
             assert_eq!(received.get(), 1);
-            assert_eq!(queue.receiver.len(), 2);
+            assert_eq!(queue.receiver.len(), queued);
             assert!(queue.current.is_none());
-            assert_eq!(counters.count.load(Ordering::Relaxed), 2);
+            assert_eq!(counters.count.load(Ordering::Relaxed), queued);
             sample(
                 &f.metrics()?,
-                "lonewolf_s2s_stanzas_sent_total{kind=\"message\"} 1",
+                &format!("lonewolf_s2s_stanzas_sent_total{{kind=\"message\"}} {sent}"),
             );
             sample(
                 &f.metrics()?,
                 "lonewolf_s2s_stanzas_received_total{kind=\"message\"} 1",
             );
             writer.flush().await.map_err(|error| format!("{error:?}"))?;
-            assert_eq!(output.text()?.matches("<message").count(), 1);
+            assert_eq!(output.text()?.matches("<message").count(), sent);
             f.cleanup(queue);
             f.finish().await?;
         }
@@ -1438,6 +1509,7 @@ fn peer_size_rejection_transfers_ownership_before_prior_flush_can_be_aborted() -
     use crate::s2s::stream::limits::StreamLimits;
     test(async {
         for shutdown in [false, true] {
+            let clock = FrozenClock::start();
             let f = Fixture::new(GlobalChunkAllocator)?;
             let mut queue = f.queue(0).await?;
             let first = stanza_in("<message from='v@localhost' to='u@remote.test/r' id='first'><body>ok</body></message>", GlobalChunkAllocator).await?;
@@ -1482,6 +1554,9 @@ fn peer_size_rejection_transfers_ownership_before_prior_flush_can_be_aborted() -
                 sample(&f.metrics()?, "lonewolf_s2s_outbound_queued_stanzas 0");
                 if shutdown {
                     f.remote.stop();
+                    clock.advance(STOP_FLUSH_GRACE.saturating_sub(TICK));
+                    assert!(poll!(running.as_mut()).is_pending());
+                    clock.advance(TICK);
                 } else {
                     input.fail()?;
                 }

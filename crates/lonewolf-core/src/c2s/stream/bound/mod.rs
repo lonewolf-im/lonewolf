@@ -242,6 +242,11 @@ fn close_storage_failure(
 }
 
 trait OutboxWriter<A: ChunkAllocator> {
+    /// Waits until the writer's own queue has room, so the next `write` does not wait for it.
+    async fn ready(&mut self) -> Result<(), CloseOutcome> {
+        Ok(())
+    }
+
     /// The caller must flush buffered output.
     async fn write(&mut self, output: Outgoing<A>) -> Result<(), CloseOutcome>;
 
@@ -333,15 +338,15 @@ pub(super) async fn bound_stream<A: ChunkAllocator + Clone>(
                 incoming,
                 outbox,
             };
+            // Retirement takes precedence over shutdown, link failure, and session completion.
+            let mut retired = pin!(
+                session
+                    .registration
+                    .wait_retired()
+                    .map(|retired| retired.map(|retired| retired.cause))
+            );
+            let mut shutdown = pin!(shutdown);
             let stopped = {
-                // Retirement takes precedence over shutdown, link failure, and session completion.
-                let mut retired = pin!(
-                    session
-                        .registration
-                        .wait_retired()
-                        .map(|retired| retired.map(|retired| retired.cause))
-                );
-                let mut shutdown = pin!(shutdown);
                 let failed = pin!(watch.failed());
                 let running = pin!(session.run());
                 match select(
@@ -350,13 +355,21 @@ pub(super) async fn bound_stream<A: ChunkAllocator + Clone>(
                 )
                 .await
                 {
-                    Either::Left((retired, _)) => Either::Left(retired),
-                    Either::Right((Either::Left(_), _)) => {
-                        Either::Right(CloseOutcome::SystemShutdown)
-                    }
+                    Either::Left((retired, _)) => Some(Either::Left(retired)),
+                    Either::Right((Either::Left(_), _)) => None,
                     Either::Right((Either::Right((Either::Left((outcome, _)), _)), _))
-                    | Either::Right((Either::Right((Either::Right((outcome, _)), _)), _)) => {
-                        prefer_retirement(outcome, retired, shutdown)
+                    | Either::Right((Either::Right((Either::Right((outcome, _)), _)), _)) => Some(
+                        prefer_retirement(outcome, retired.as_mut(), shutdown.as_mut()),
+                    ),
+                }
+            };
+            let stopped = match stopped {
+                Some(stopped) => stopped,
+                None => {
+                    let flushed = pin!(session.flush_before_stop());
+                    match select(retired, flushed).await {
+                        Either::Left((retired, _)) => Either::Left(retired),
+                        Either::Right(_) => Either::Right(CloseOutcome::SystemShutdown),
                     }
                 }
             };
@@ -537,6 +550,20 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                 )),
             )
             .await
+    }
+
+    /// Writes what the mailbox and the output queue hold now. Later deliveries are not written.
+    async fn flush_before_stop(&mut self) {
+        let deadline = crate::clock::now() + crate::STOP_FLUSH_GRACE;
+        let queued = self.registration.take_queued();
+        self.outbox.delivered(queued);
+        // The stream closes in the same way whether or not the client took everything.
+        let _ = crate::clock::timeout_at(deadline, async {
+            if self.outbox.flush_written().await.is_ok() {
+                self.outbox.settle_releases().await;
+            }
+        })
+        .await;
     }
 
     async fn end(&mut self) -> Result<(), CloseOutcome> {
@@ -1849,6 +1876,14 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
     }
 
     async fn flush(&mut self) -> Result<(), CloseOutcome> {
+        if self.queue.is_empty() {
+            return Ok(());
+        }
+        self.flush_written().await
+    }
+
+    /// Writes the queue and flushes it with everything that the writer took before.
+    async fn flush_written(&mut self) -> Result<(), CloseOutcome> {
         let flushed = self.write_queue().await;
         if flushed.is_err() {
             // Failed writes may not have reached the client, so their copies stay stored.
@@ -1858,14 +1893,16 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
     }
 
     async fn write_queue(&mut self) -> Result<(), CloseOutcome> {
-        if self.queue.is_empty() {
-            return Ok(());
-        }
         let mut offline_replay = false;
         let mut messages_written = 0usize;
         let mut messages_skipped = 0usize;
         let mut pending_count = 0usize;
-        while let Some(output) = self.queue.pop_front() {
+        while !self.queue.is_empty() {
+            // A stop can cancel this method and call it again, so an output leaves the queue only when the writer has room.
+            self.writer.ready().await?;
+            let Some(output) = self.queue.pop_front() else {
+                break;
+            };
             match output {
                 Output::Delivered(entry) => {
                     self.written = self.written.next();
@@ -2081,6 +2118,19 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
         }
         if let Some(handler) = message_handler {
             self.release_messages(handler, messages);
+        }
+    }
+
+    /// Waits until the stored copies of delivered stanzas are removed, which an ended session cannot do.
+    async fn settle_releases(&mut self) {
+        if let Some(acknowledgement) = &mut self.acknowledgement {
+            let _ = (&mut acknowledgement.task).await;
+        }
+        if let Some(task) = &mut self.selective_acknowledgement {
+            let _ = task.await;
+        }
+        if let Some(messages) = &mut self.messages {
+            let _ = (&mut messages.task).await;
         }
     }
 

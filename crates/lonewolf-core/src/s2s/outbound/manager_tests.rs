@@ -1008,6 +1008,56 @@ fn connected_link_is_listed_until_the_stream_closes() -> TestResult {
 }
 
 #[test]
+fn a_stop_drops_the_queue_of_a_connecting_link_at_once() -> TestResult {
+    run(async {
+        let _clock = crate::clock::FrozenClock::start();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut config = Config::default();
+        config.s2s.routes.insert(
+            "remote.test".into(),
+            vec![S2sRouteEndpoint {
+                address: listener.local_addr()?,
+                tls_mode: TlsMode::Direct,
+            }],
+        );
+        let hosts = Hosts::new(&config.hosts, config.xmpp.default_host.as_deref())?;
+        let remote = RemoteRouter::new(
+            hosts.clone(),
+            PeerVerification {
+                trust: PeerTrust::load(&config.s2s.tls, hosts.crypto_provider())?,
+                revocation: PeerRevocation::disabled(),
+            },
+            Arc::new(Resolver::new(&config.s2s)?),
+            &config.limits.s2s,
+            GlobalChunkAllocator,
+            S2sMetrics::new(0),
+            Arc::default(),
+            None,
+        );
+        let router =
+            Router::new(hosts, LocalRouter::new(GlobalChunkAllocator)).with_remote(remote.clone());
+        for _ in 0..2 {
+            remote
+                .route(
+                    &router.handle(),
+                    "localhost",
+                    "remote.test",
+                    message().await?,
+                )
+                .map_err(|error| format!("{error:?}"))?;
+        }
+        let _silent_peer = listener.accept().await?;
+        remote.join(Instant::now() + TIMEOUT).await?;
+        let metrics = render(&remote.inner.metrics)?;
+        assert!(metrics.contains("s2s_dropped_stanzas_total{reason=\"shutdown\"} 2"));
+        assert!(!metrics.contains("s2s_stanzas_sent_total{"));
+        assert!(remote.inner.state.lock().entries.is_empty());
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
 fn a_full_table_without_failures_ends_the_longest_attempt() -> TestResult {
     run(async {
         let clock = crate::clock::FrozenClock::start();

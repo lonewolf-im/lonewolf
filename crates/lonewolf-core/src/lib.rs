@@ -78,6 +78,8 @@ use storage::StoreRegistry;
 
 const DISPATCH_QUEUE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+/// Bounds the time each stream has to write its queued stanzas when the server stops.
+const STOP_FLUSH_GRACE: Duration = Duration::from_secs(2);
 
 pub struct BuildInfo {
     pub version: &'static str,

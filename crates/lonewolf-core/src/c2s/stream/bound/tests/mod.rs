@@ -42,6 +42,7 @@ mod remote;
 mod replay_budget;
 mod replay_policy;
 mod session_iq;
+mod stop;
 mod vcard;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;

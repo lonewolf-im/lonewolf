@@ -29,7 +29,7 @@ const FOOTER_GRACE: Duration = Duration::from_secs(5);
 
 /// Takes the work pinned so its future is not stored twice.
 async fn watch<T>(
-    stop: Option<Stop>,
+    stop: impl Future<Output = impl Sized>,
     validity: Option<&LinkValidity>,
     timeout: Duration,
     timeout_reason: StreamClose,
@@ -50,16 +50,10 @@ async fn watch<T>(
 
 /// Takes the work pinned so its future is not stored twice.
 async fn watch_control<T>(
-    stop: Option<Stop>,
+    stop: impl Future<Output = impl Sized>,
     validity: Option<&LinkValidity>,
     work: Pin<&mut impl Future<Output = Result<T, StreamClose>>>,
 ) -> Result<T, StreamClose> {
-    let stop = async {
-        match stop {
-            Some(stop) => stop.await,
-            None => std::future::pending().await,
-        }
-    };
     let expiry = async {
         match validity {
             Some(validity) => validity.wait().await,
@@ -71,6 +65,10 @@ async fn watch_control<T>(
         Either::Right((Either::Left((reason, _)), _)) => Err(reason),
         Either::Right((Either::Right((result, _)), _)) => result,
     }
+}
+
+async fn flush_expired<A: ChunkAllocator>(inner: &Inner<A>) {
+    crate::clock::sleep_until(inner.stopped.clone().await).await;
 }
 
 pub(super) enum WriteOutcome {
@@ -85,7 +83,7 @@ fn discard<A: ChunkAllocator>(
     validity: &LinkValidity,
 ) -> Result<WriteOutcome, StreamClose> {
     let state = inner.state.lock();
-    if state.stopped {
+    if state.flush_expired() {
         return Err(StreamClose::Shutdown);
     }
     if let Err(reason) = validity.check(crate::clock::wall_now()) {
@@ -121,7 +119,7 @@ pub(super) async fn write<A: ChunkAllocator + Clone, W: AsyncWrite + Unpin>(
         match crate::s2s::stream::limits::stanza_fits(&view, maximum).await {
             Ok(false) => {
                 let state = inner.state.lock();
-                if state.stopped {
+                if state.flush_expired() {
                     return Err(StreamClose::Shutdown);
                 }
                 if let Err(reason) = validity.check(crate::clock::wall_now()) {
@@ -147,7 +145,7 @@ pub(super) async fn write<A: ChunkAllocator + Clone, W: AsyncWrite + Unpin>(
     let result = {
         let mut operation = pin!(writer.write_stanza(&view));
         watch(
-            Some(inner.stopped.clone()),
+            flush_expired(inner),
             Some(validity),
             timeout,
             StreamClose::StalledWrite,
@@ -205,7 +203,7 @@ pub(super) async fn flush_buffered<A: ChunkAllocator, W: AsyncWrite + Unpin>(
 ) -> Result<(), StreamClose> {
     if *buffered {
         watch(
-            Some(inner.stopped.clone()),
+            flush_expired(inner),
             Some(validity),
             Duration::from_secs(inner.limits.stalled_write_timeout_secs.get()),
             StreamClose::StalledWrite,
@@ -239,7 +237,13 @@ async fn graceful<
     mut received: impl AsyncFnMut(StreamEvent<A>) -> bool,
 ) -> Result<(), StreamClose> {
     let write_timeout = Duration::from_secs(inner.limits.stalled_write_timeout_secs.get());
-    let stopped = (!matches!(reason, StreamClose::Shutdown)).then(|| inner.stopped.clone());
+    let stopped = async {
+        if matches!(reason, StreamClose::Shutdown) {
+            std::future::pending().await
+        } else {
+            inner.stopped.clone().await
+        }
+    };
     let validity = (!reason.certificate_invalid()).then_some(validity);
     watch(
         stopped,
@@ -330,41 +334,54 @@ async fn serve_with_clock<
     let mut last_written = clock.now();
     let physical = reader.activity();
     let mut buffered = false;
+    let mut draining = false;
     loop {
-        let next = async {
-            let queued = async {
-                if current.is_none() {
-                    *current = Some(receiver.recv().await.map_err(|_| S2sError::Internal)?);
-                }
+        let next = if draining {
+            if current.is_none() {
+                *current = receiver.try_recv().ok();
+            }
+            if current.is_some() {
                 Ok(Next::Queued)
+            } else {
+                Err(StreamClose::Shutdown)
+            }
+        } else {
+            let next = async {
+                let queued = async {
+                    if current.is_none() {
+                        *current = Some(receiver.recv().await.map_err(|_| S2sError::Internal)?);
+                    }
+                    Ok(Next::Queued)
+                };
+                match select(pin!(reader.next_event()), pin!(queued)).await {
+                    Either::Left((result, _)) => result.map(Next::Peer),
+                    Either::Right((result, _)) => result,
+                }
             };
-            match select(pin!(reader.next_event()), pin!(queued)).await {
-                Either::Left((result, _)) => result.map(Next::Peer),
-                Either::Right((result, _)) => result,
-            }
+            let last_activity = physical
+                .as_ref()
+                .map_or(last_written, |physical| physical.last().max(last_written));
+            let deadline =
+                last_activity + Duration::from_secs(inner.limits.idle_timeout_secs.get());
+            let next = async {
+                match select(pin!(clock.sleep_until(deadline)), pin!(next)).await {
+                    Either::Left(_) => Err(StreamClose::Idle),
+                    Either::Right((result, _)) => result.map_err(|error| match error {
+                        S2sError::PeerError(_) => StreamClose::PeerError,
+                        S2sError::Timeout => StreamClose::StalledWrite,
+                        _ => StreamClose::TransportError,
+                    }),
+                }
+            };
+            // An evicted link loses its sender, so eviction is checked before the closed queue reads as a failed transport.
+            let next = async {
+                match race(counters.evicted(), next).await {
+                    Either::Left(_) => Err(StreamClose::Evicted),
+                    Either::Right(result) => result,
+                }
+            };
+            watch_control(inner.stopped.clone(), Some(validity), pin!(next)).await
         };
-        let last_activity = physical
-            .as_ref()
-            .map_or(last_written, |physical| physical.last().max(last_written));
-        let deadline = last_activity + Duration::from_secs(inner.limits.idle_timeout_secs.get());
-        let next = async {
-            match select(pin!(clock.sleep_until(deadline)), pin!(next)).await {
-                Either::Left(_) => Err(StreamClose::Idle),
-                Either::Right((result, _)) => result.map_err(|error| match error {
-                    S2sError::PeerError(_) => StreamClose::PeerError,
-                    S2sError::Timeout => StreamClose::StalledWrite,
-                    _ => StreamClose::TransportError,
-                }),
-            }
-        };
-        // An evicted link loses its sender, so eviction is checked before the closed queue reads as a failed transport.
-        let next = async {
-            match race(counters.evicted(), next).await {
-                Either::Left(_) => Err(StreamClose::Evicted),
-                Either::Right(result) => result,
-            }
-        };
-        let next = watch_control(Some(inner.stopped.clone()), Some(validity), pin!(next)).await;
         match next {
             Ok(Next::Queued) => {
                 let Some(queued) = current.as_mut() else {
@@ -440,6 +457,11 @@ async fn serve_with_clock<
                 }) =>
             {
                 continue;
+            }
+            Err(StreamClose::Shutdown)
+                if !draining && validity.check(crate::clock::wall_now()).is_ok() =>
+            {
+                draining = true;
             }
             Err(reason) => {
                 let abort = matches!(
@@ -925,7 +947,9 @@ fn log_domain(domain: &str) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::pin::Pin;
+    use std::rc::Rc;
     use std::task::{Context, Poll};
 
     use futures_util::poll;
@@ -933,7 +957,11 @@ mod tests {
 
     use super::super::manager_tests::{manager, message, render, run, stanza};
     use super::*;
+    use crate::STOP_FLUSH_GRACE;
+    use crate::clock::FrozenClock;
     use crate::s2s::stream::S2sReaderLimits;
+
+    const TICK: Duration = Duration::from_millis(1);
 
     #[derive(Default)]
     struct Calls {
@@ -975,6 +1003,7 @@ mod tests {
     fn interrupted_write_drops_only_in_flight_and_shutdown_releases_the_tail()
     -> Result<(), Box<dyn std::error::Error>> {
         run(async {
+            let clock = FrozenClock::start();
             let manager = manager(S2sLimits::default())?;
             let source = stanza(&format!("<message from='alice@localhost/desk' to='bob@remote.test'><body>{}</body></message>", "x".repeat(8192))).await?;
             let task = manager
@@ -1008,6 +1037,9 @@ mod tests {
                 assert!(poll!(writing.as_mut()).is_pending());
                 assert!(calls.lock().writes > 0);
                 manager.stop();
+                clock.advance(STOP_FLUSH_GRACE.saturating_sub(TICK));
+                assert!(poll!(writing.as_mut()).is_pending());
+                clock.advance(TICK);
                 assert!(matches!(writing.await, Err(StreamClose::Shutdown)));
             }
             let output = render(&manager.inner.metrics)?;
@@ -1043,6 +1075,7 @@ mod tests {
     fn successful_write_then_interrupted_flush_keeps_sent_count_without_a_drop()
     -> Result<(), Box<dyn std::error::Error>> {
         run(async {
+            let clock = FrozenClock::start();
             let manager = manager(S2sLimits::default())?;
             let calls = Arc::new(PlMutex::new(Calls::default()));
             let mut writer = S2sWriter::opened(ControlledWriter(Arc::clone(&calls)));
@@ -1069,6 +1102,9 @@ mod tests {
                         .contains("s2s_stanzas_sent_total{kind=\"message\"} 1")
                 );
                 manager.stop();
+                clock.advance(STOP_FLUSH_GRACE.saturating_sub(TICK));
+                assert!(poll!(writing.as_mut()).is_pending());
+                clock.advance(TICK);
                 assert!(matches!(writing.await, Err(StreamClose::Shutdown)));
             }
             drop(writer);
@@ -1090,7 +1126,8 @@ mod tests {
     fn output_not_polled_keeps_the_head_reserved_without_a_connection_loss()
     -> Result<(), Box<dyn std::error::Error>> {
         run(async {
-            for stopped in [false, true] {
+            for since_stop in [None, Some(Duration::ZERO), Some(STOP_FLUSH_GRACE)] {
+                let clock = FrozenClock::start();
                 let manager = manager(S2sLimits {
                     max_queued_stanzas_per_link: std::num::NonZeroUsize::new(2).ok_or("count")?,
                     ..Default::default()
@@ -1105,8 +1142,9 @@ mod tests {
                 let mut current = Some(task.queue.receiver.recv().await?);
                 let calls = Arc::new(PlMutex::new(Calls::default()));
                 let mut writer = S2sWriter::opened(ControlledWriter(Arc::clone(&calls)));
-                if stopped {
+                if let Some(elapsed) = since_stop {
                     manager.stop();
+                    clock.advance(elapsed);
                 }
                 let mut buffered = false;
                 let outcome = write(
@@ -1118,10 +1156,12 @@ mod tests {
                     &mut buffered,
                 )
                 .await;
-                if stopped {
+                if since_stop == Some(STOP_FLUSH_GRACE) {
                     assert!(matches!(outcome, Err(StreamClose::Shutdown)));
                 } else {
                     assert!(matches!(outcome, Err(StreamClose::CertificateExpired)));
+                }
+                if since_stop.is_none() {
                     assert!(matches!(
                         manager.admit("localhost", "remote.test", message().await?),
                         Err(RemoteError::Busy)
@@ -1481,9 +1521,15 @@ mod tests {
     fn stop_and_expiry_at_preparation_discard_assign_each_head_once()
     -> Result<(), Box<dyn std::error::Error>> {
         run(async {
-            for (stopped_first, expired) in
-                [(false, false), (true, false), (false, true), (true, true)]
-            {
+            for (since_stop, expired) in [
+                (None, false),
+                (Some(Duration::ZERO), false),
+                (Some(STOP_FLUSH_GRACE), false),
+                (None, true),
+                (Some(Duration::ZERO), true),
+                (Some(STOP_FLUSH_GRACE), true),
+            ] {
+                let clock = FrozenClock::start();
                 let allocator = ControlledAllocator::default();
                 let manager = super::super::manager_tests::manager_with_allocator(
                     S2sLimits::default(),
@@ -1509,8 +1555,9 @@ mod tests {
                 let mut writer = S2sWriter::opened(ControlledWriter(Arc::clone(&calls)));
                 let mut buffered = false;
                 allocator.exhausted.store(true, Ordering::Relaxed);
-                if stopped_first {
+                if let Some(elapsed) = since_stop {
                     manager.stop();
+                    clock.advance(elapsed);
                 }
                 let outcome = write(
                     &mut writer,
@@ -1525,7 +1572,8 @@ mod tests {
                     &mut buffered,
                 )
                 .await;
-                if stopped_first {
+                let out_of_time = since_stop == Some(STOP_FLUSH_GRACE);
+                if out_of_time {
                     assert!(matches!(outcome, Err(StreamClose::Shutdown)));
                 } else if expired {
                     assert!(matches!(outcome, Err(StreamClose::CertificateExpired)));
@@ -1541,7 +1589,7 @@ mod tests {
                     &mut current,
                 );
                 let output = render(&manager.inner.metrics)?;
-                let committed = !stopped_first && !expired;
+                let committed = !out_of_time && !expired;
                 let shutdown = if committed { 1 } else { 2 };
                 assert!(output.contains(&format!(
                     "s2s_dropped_stanzas_total{{reason=\"shutdown\"}} {shutdown}"
@@ -2119,12 +2167,15 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::s2s::stream::limits::StreamLimits;
         run(async {
-            for (fits, stopped, expired) in [
-                (true, false, false),
-                (false, false, false),
-                (false, true, false),
-                (false, false, true),
+            for (fits, since_stop, expired) in [
+                (true, None, false),
+                (false, None, false),
+                (true, Some(Duration::ZERO), false),
+                (false, Some(Duration::ZERO), false),
+                (false, Some(STOP_FLUSH_GRACE), false),
+                (false, None, true),
             ] {
+                let clock = FrozenClock::start();
                 let manager = manager(S2sLimits::default())?;
                 let task = manager
                     .admit("localhost", "remote.test", message().await?)
@@ -2147,9 +2198,11 @@ mod tests {
                     max_bytes: Some(maximum),
                     idle_seconds: None,
                 }));
-                if stopped {
+                if let Some(elapsed) = since_stop {
                     manager.stop();
+                    clock.advance(elapsed);
                 }
+                let out_of_time = since_stop == Some(STOP_FLUSH_GRACE);
                 let valid_until = if expired {
                     SystemTime::now() - Duration::from_secs(1)
                 } else {
@@ -2166,7 +2219,7 @@ mod tests {
                     &mut buffered,
                 )
                 .await;
-                if stopped {
+                if out_of_time {
                     assert!(matches!(result, Err(StreamClose::Shutdown)));
                 } else if expired {
                     assert!(matches!(result, Err(StreamClose::CertificateExpired)));
@@ -2180,15 +2233,15 @@ mod tests {
                 if !fits {
                     assert_eq!(calls.lock().writes, 0);
                 }
-                assert_eq!(head.reservation.is_some(), stopped || expired);
+                assert_eq!(head.reservation.is_some(), out_of_time || expired);
                 assert_eq!(
                     task.queue.counters.count.load(Ordering::Relaxed),
-                    usize::from(stopped || expired)
+                    usize::from(out_of_time || expired)
                 );
                 let metrics = render(&manager.inner.metrics)?;
                 assert_eq!(
                     metrics.contains("s2s_peer_size_rejections_total 1"),
-                    !fits && !stopped && !expired
+                    !fits && !out_of_time && !expired
                 );
                 assert!(!metrics.contains("reason=\"connection_lost\""));
                 assert!(!metrics.contains("reason=\"internal_error\""));
@@ -2344,6 +2397,197 @@ mod tests {
                     .contains("s2s_dropped_stanzas_total{reason=\"connection_lost\"} 1")
             );
             manager.stop();
+            drop(task);
+            manager
+                .join(Instant::now() + Duration::from_secs(5))
+                .await?;
+            Ok(())
+        })
+    }
+
+    #[derive(Default)]
+    struct Metered {
+        output: Vec<u8>,
+        allowance: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct MeteredWriter(Rc<RefCell<Metered>>);
+
+    impl MeteredWriter {
+        fn text(&self) -> TestResult<String> {
+            Ok(String::from_utf8(self.0.borrow().output.clone())?)
+        }
+    }
+
+    impl AsyncWrite for MeteredWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut metered = self.0.borrow_mut();
+            let count = bytes.len().min(metered.allowance);
+            if count == 0 {
+                return Poll::Pending;
+            }
+            metered.allowance -= count;
+            metered.output.extend_from_slice(&bytes[..count]);
+            Poll::Ready(Ok(count))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn queued_link(
+        manager: &RemoteRouter<GlobalChunkAllocator>,
+        ids: &[&str],
+    ) -> TestResult<Launch<GlobalChunkAllocator>> {
+        let body = "x".repeat(8192);
+        let mut launch = None;
+        for id in ids {
+            let queued = stanza(&format!(
+                "<message from='alice@localhost' to='bob@remote.test' id='{id}'><body>{body}</body></message>"
+            ))
+            .await?;
+            let launched = manager
+                .admit("localhost", "remote.test", queued)
+                .map_err(|error| format!("{error:?}"))?;
+            launch = launch.or(launched);
+        }
+        launch.ok_or_else(|| "launch".into())
+    }
+
+    #[test]
+    fn a_stopped_link_writes_its_queue_in_order_before_it_closes() -> TestResult {
+        use tokio::io::AsyncWriteExt as _;
+        run(async {
+            for expired in [false, true] {
+                let _clock = FrozenClock::start();
+                let manager = manager(S2sLimits::default())?;
+                let router = crate::router::Router::new(
+                    manager.inner.hosts.clone(),
+                    crate::router::local::LocalRouter::new(GlobalChunkAllocator),
+                )
+                .handle();
+                let mut task = queued_link(&manager, &["first", "second", "third"]).await?;
+                let (mut input, mut reader) = silent_reader(&manager).await?;
+                input.write_all(b"</stream:stream>").await?;
+                drop(input);
+                let peer = MeteredWriter::default();
+                peer.0.borrow_mut().allowance = usize::MAX;
+                let mut writer = S2sWriter::opened(peer.clone());
+                let validity = LinkValidity::fixed(if expired {
+                    SystemTime::UNIX_EPOCH
+                } else {
+                    SystemTime::now() + Duration::from_secs(60)
+                });
+                let mut closing = manager.inner.closing_share(&task.queue);
+                manager.stop();
+                let (reason, _) = Box::pin(connected(
+                    &manager.inner,
+                    &router,
+                    &mut reader,
+                    &mut writer,
+                    LiveValidity {
+                        validity: &validity,
+                        monitor: None,
+                        connection_id: 1,
+                    },
+                    &mut task.queue,
+                    false,
+                    &mut closing,
+                ))
+                .await;
+                shutdown_queue(
+                    &manager.inner,
+                    &task.queue.receiver,
+                    &task.queue.pair,
+                    &mut task.queue.current,
+                );
+                let output = peer.text()?;
+                let metrics = render(&manager.inner.metrics)?;
+                if expired {
+                    assert_eq!(reason.as_str(), StreamClose::CertificateExpired.as_str());
+                    assert!(output.is_empty());
+                    assert!(metrics.contains("s2s_dropped_stanzas_total{reason=\"shutdown\"} 3"));
+                } else {
+                    assert_eq!(reason.as_str(), StreamClose::Shutdown.as_str());
+                    let positions = ["first", "second", "third", "</stream:stream>"]
+                        .map(|marker| output.find(marker));
+                    assert!(positions.iter().all(Option::is_some));
+                    assert!(positions.is_sorted());
+                    assert!(output.ends_with("</message></stream:stream>"));
+                    assert!(metrics.contains("s2s_stanzas_sent_total{kind=\"message\"} 3"));
+                    assert!(!metrics.contains("s2s_dropped_stanzas_total{"));
+                }
+                drop(task);
+                manager
+                    .join(Instant::now() + Duration::from_secs(5))
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_stopped_link_whose_peer_does_not_read_closes_after_one_grace() -> TestResult {
+        run(async {
+            let clock = FrozenClock::start();
+            let manager = manager(S2sLimits::default())?;
+            let router = crate::router::Router::new(
+                manager.inner.hosts.clone(),
+                crate::router::local::LocalRouter::new(GlobalChunkAllocator),
+            )
+            .handle();
+            let mut task = queued_link(&manager, &["first", "second", "third", "fourth"]).await?;
+            let (_input, mut reader) = silent_reader(&manager).await?;
+            let peer = MeteredWriter::default();
+            let mut writer = S2sWriter::opened(peer.clone());
+            let validity = LinkValidity::fixed(SystemTime::now() + Duration::from_secs(60));
+            let mut closing = manager.inner.closing_share(&task.queue);
+            let reason = {
+                let mut running = pin!(connected(
+                    &manager.inner,
+                    &router,
+                    &mut reader,
+                    &mut writer,
+                    LiveValidity {
+                        validity: &validity,
+                        monitor: None,
+                        connection_id: 1,
+                    },
+                    &mut task.queue,
+                    false,
+                    &mut closing,
+                ));
+                assert!(poll!(running.as_mut()).is_pending());
+                manager.stop();
+                clock.advance(STOP_FLUSH_GRACE.saturating_sub(TICK));
+                peer.0.borrow_mut().allowance = 12 * 1024;
+                assert!(poll!(running.as_mut()).is_pending());
+                clock.advance(TICK);
+                running.await.0
+            };
+            shutdown_queue(
+                &manager.inner,
+                &task.queue.receiver,
+                &task.queue.pair,
+                &mut task.queue.current,
+            );
+            assert_eq!(reason.as_str(), StreamClose::Shutdown.as_str());
+            let output = peer.text()?;
+            assert_eq!(output.len(), 12 * 1024);
+            assert!(output.contains("second"));
+            assert!(!output.contains("</stream:stream>"));
+            let metrics = render(&manager.inner.metrics)?;
+            assert!(metrics.contains("s2s_stanzas_sent_total{kind=\"message\"} 1"));
+            assert!(metrics.contains("s2s_dropped_stanzas_total{reason=\"connection_lost\"} 1"));
+            assert!(metrics.contains("s2s_dropped_stanzas_total{reason=\"shutdown\"} 2"));
             drop(task);
             manager
                 .join(Instant::now() + Duration::from_secs(5))

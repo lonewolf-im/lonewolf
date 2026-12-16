@@ -8,6 +8,7 @@ use lonewolf_xmpp::stanza::{
 };
 use lonewolf_xmpp::stream::StreamErrorCondition;
 
+use crate::router::RouterHandle;
 use crate::stages::ingress::delay;
 
 pub(crate) enum Converted<A: ChunkAllocator> {
@@ -80,30 +81,39 @@ impl<A: ChunkAllocator + Clone> Refused<A> {
             || (self.recipient()?.is_none() && !self.stanza.invalid_to()))
     }
 
-    /// Returns the error for the sender, which comes from `server` if the recipient's address is invalid.
+    /// Returns the error for the sender, which comes from the default host if the recipient's address is invalid.
     pub(crate) fn reply(
         &self,
-        server: &str,
+        router: &RouterHandle<A>,
         allocator: &A,
     ) -> Result<Option<RoutedStanza<A>>, StreamErrorCondition> {
-        if !self.is_answered() {
+        if !self.is_answered(router)? {
             return Ok(None);
         }
         let mut output = Arena::try_new_in(Default::default(), allocator.clone())
             .map_err(|_| StreamErrorCondition::InternalServerError)?;
         let reply = self
             .stanza
-            .error_copied_in(&self.arena, server, StanzaNamespace::Client, &mut output)
+            .error_copied_in(
+                &self.arena,
+                router.default_host(),
+                StanzaNamespace::Client,
+                &mut output,
+            )
             .map_err(|_| StreamErrorCondition::InternalServerError)?;
         Ok(Some(RoutedStanza::from_parts(reply, output)))
     }
 
-    /// A refused presence gets no reply, because a room on another server can take a presence error as a
-    /// sign that the occupant is gone and remove them.
-    fn is_answered(&self) -> bool {
-        self.stanza.kind() != StanzaKind::Presence
-            && self.stanza.can_reply()
-            && !self.stanza.invalid_from()
+    /// Only a service of this server answers a refused presence, because a room on another server can take
+    /// an error from anyone else as a sign that the occupant is gone and remove them.
+    fn is_answered(&self, router: &RouterHandle<A>) -> Result<bool, StreamErrorCondition> {
+        if !self.stanza.can_reply() || self.stanza.invalid_from() {
+            return Ok(false);
+        }
+        Ok(self.kind() != StanzaKind::Presence
+            || self
+                .recipient()?
+                .is_some_and(|to| router.is_built_in_service(to.domainpart())))
     }
 }
 
@@ -197,6 +207,7 @@ pub(crate) mod test_support {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::num::NonZeroUsize;
     use std::sync::Arc;
 
@@ -205,13 +216,191 @@ mod tests {
     use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
 
     use super::*;
+    use crate::component::credentials;
+    use crate::component::metrics::ComponentMetrics;
+    use crate::component::registry::ComponentRegistry;
+    use crate::config::Config;
+    use crate::hosts::Hosts;
+    use crate::router::{Router, ServiceRoute, local::LocalRouter};
     use crate::stages::ingress::peer::PEER_ARENA;
     use crate::test_allocator::ReservedBytes;
+
+    fn router<A: ChunkAllocator + Clone + 'static>(
+        allocator: A,
+        services: BTreeMap<String, ServiceRoute<A>>,
+    ) -> Result<RouterHandle<A>, Box<dyn std::error::Error>> {
+        let hosts = Hosts::new(&Config::default().hosts, None)?;
+        Ok(Router::new(hosts, LocalRouter::new(allocator))
+            .with_services(services)
+            .handle())
+    }
+
+    /// Serves `localhost`, with a service of its own at `conference.localhost` and a component at `muc.localhost`.
+    fn router_with_services()
+    -> Result<RouterHandle<GlobalChunkAllocator>, Box<dyn std::error::Error>> {
+        let config = Config::default();
+        let components =
+            toml::from_str("[domains.'muc.localhost']\nsecret='component-test-secret-0001'")?;
+        let registry = ComponentRegistry::new(
+            &components,
+            credentials::load(&components)?,
+            &config.limits.components,
+            ComponentMetrics::new(1, 1),
+        );
+        let component = ServiceRoute::component("muc.localhost".into(), registry);
+        let built_in = ServiceRoute::extension(
+            "conference.localhost".into(),
+            Arc::clone(&component.handler),
+        );
+        router(
+            GlobalChunkAllocator,
+            [built_in, component]
+                .map(|route| (route.domain.to_string(), route))
+                .into(),
+        )
+    }
+
+    async fn refused(
+        xml: &str,
+    ) -> Result<Refused<GlobalChunkAllocator>, Box<dyn std::error::Error>> {
+        let input = format!(
+            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:component:accept'>{xml}"
+        );
+        let mut parser = XmppParser::new(
+            input.as_bytes(),
+            ParserConfig {
+                max_stanza_bytes: NonZeroUsize::new(524_288).ok_or("limit")?,
+                arena: PEER_ARENA,
+            },
+            GlobalChunkAllocator,
+        )
+        .refuse_excess_per_stanza();
+        parser.next_event().await?;
+        match parser.next_event().await? {
+            Some(StreamEvent::RejectedStanza(parsed)) => Ok(parsed.into()),
+            Some(StreamEvent::Stanza(parsed)) => {
+                match convert(parsed, &GlobalChunkAllocator, |_| false) {
+                    Ok(Converted::Refused(refused)) => Ok(refused),
+                    _ => Err("expected a refusal".into()),
+                }
+            }
+            _ => Err("expected a stanza".into()),
+        }
+    }
+
+    const PRESENCE_TYPES: [&str; 7] = [
+        "",
+        "type='unavailable'",
+        "type='subscribe'",
+        "type='subscribed'",
+        "type='unsubscribe'",
+        "type='unsubscribed'",
+        "type='probe'",
+    ];
+
+    fn refusals() -> impl Iterator<Item = (String, String, &'static str)> {
+        test_support::excesses()
+            .into_iter()
+            .map(|(_, attributes, content)| (attributes, content, test_support::POLICY_VIOLATION))
+            .chain([(
+                String::new(),
+                "text".to_owned(),
+                "<error type=\"modify\"><bad-request xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The request has an invalid structure or value. Check the request format.</text></error>",
+            )])
+    }
+
+    #[test]
+    fn a_refused_presence_to_a_service_of_this_server_is_answered()
+    -> Result<(), Box<dyn std::error::Error>> {
+        Runtime::new()?.block_on(async {
+            let router = router_with_services()?;
+            for (attributes, content, error) in refusals() {
+                for stanza_type in PRESENCE_TYPES {
+                    for to in [
+                        "conference.localhost",
+                        "room@conference.localhost",
+                        "room@conference.localhost/nick",
+                    ] {
+                        let reply = refused(&format!(
+                            "<presence from='u@peer.test/r' to='{to}' id='refused' {stanza_type}{attributes}>{content}</presence>"
+                        ))
+                        .await?
+                        .reply(&router, &GlobalChunkAllocator)
+                        .map_err(|_| "reply failed")?
+                        .ok_or("missing reply")?;
+                        let mut xml = String::new();
+                        reply.resolve()?.write_xml(&mut xml)?;
+                        assert_eq!(
+                            xml,
+                            format!("<presence xmlns=\"jabber:client\" from=\"{to}\" to=\"u@peer.test/r\" id=\"refused\" type=\"error\">{error}</presence>"),
+                            "{stanza_type}"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_refused_presence_to_anyone_else_gets_no_reply() -> Result<(), Box<dyn std::error::Error>> {
+        Runtime::new()?.block_on(async {
+            let router = router_with_services()?;
+            for (attributes, content, _) in refusals() {
+                for stanza_type in PRESENCE_TYPES {
+                    for to in [
+                        "localhost",
+                        "localhost/nick",
+                        "alice@localhost",
+                        "alice@localhost/desk",
+                        "muc.localhost",
+                        "room@muc.localhost/nick",
+                        "room@conference.peer.test/nick",
+                        "\u{2665}@conference.localhost",
+                    ] {
+                        let reply = refused(&format!(
+                            "<presence from='u@peer.test/r' to='{to}' id='refused' {stanza_type}{attributes}>{content}</presence>"
+                        ))
+                        .await?
+                        .reply(&router, &GlobalChunkAllocator)
+                        .map_err(|_| "reply failed")?;
+                        assert!(reply.is_none(), "{stanza_type} to {to}");
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn a_refused_presence_error_or_one_from_an_invalid_sender_gets_no_reply_from_a_service()
+    -> Result<(), Box<dyn std::error::Error>> {
+        Runtime::new()?.block_on(async {
+            let router = router_with_services()?;
+            for (from, stanza_type) in [
+                ("u@peer.test/r", "type='error'"),
+                ("\u{2665}@peer.test/r", ""),
+                ("\u{2665}@peer.test/r", "type='error'"),
+            ] {
+                for (attributes, content, _) in refusals() {
+                    let reply = refused(&format!(
+                        "<presence from='{from}' to='room@conference.localhost/nick' {stanza_type}{attributes}>{content}</presence>"
+                    ))
+                    .await?
+                    .reply(&router, &GlobalChunkAllocator)
+                    .map_err(|_| "reply failed")?;
+                    assert!(reply.is_none(), "{stanza_type} from {from}");
+                }
+            }
+            Ok(())
+        })
+    }
 
     #[test]
     fn a_refusal_is_answered_whatever_the_length_of_the_id_that_it_keeps()
     -> Result<(), Box<dyn std::error::Error>> {
         Runtime::new()?.block_on(async {
+            let router = router(GlobalChunkAllocator, BTreeMap::new())?;
             let mut outcomes = [0, 0];
             let full = PEER_ARENA.max_reserved_bytes.get();
             for spare in [0, 4, 8, 16, 32, 64].map(|kib| kib * 1024) {
@@ -235,7 +424,7 @@ mod tests {
                 };
                 let answerable = parsed.value().can_reply();
                 let reply = Refused::from(parsed)
-                    .reply("local.test", &GlobalChunkAllocator)
+                    .reply(&router, &GlobalChunkAllocator)
                     .map_err(|_| "reply failed")?;
                 assert_eq!(reply.is_some(), answerable, "{spare}");
                 outcomes[usize::from(answerable)] += 1;
@@ -272,7 +461,7 @@ mod tests {
             };
             assert!(allocator.live() < 64 * 1024, "{}", allocator.live());
             let reply = refused
-                .reply("local.test", &allocator)
+                .reply(&router(Arc::clone(&allocator), BTreeMap::new())?, &allocator)
                 .map_err(|_| "reply failed")?
                 .ok_or("missing reply")?;
             assert_eq!(reply.resolve()?.id()?, Some("refused"));

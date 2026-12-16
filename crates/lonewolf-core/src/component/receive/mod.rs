@@ -112,7 +112,7 @@ fn refuse<A: ChunkAllocator + Clone + 'static>(
     domain: &str,
     context: &Context<A>,
 ) -> Result<(), StreamErrorCondition> {
-    if let Some(reply) = refused.reply(context.router.default_host(), &context.allocator)? {
+    if let Some(reply) = refused.reply(&context.router, &context.allocator)? {
         let _ = context.registry.reply(domain, context.connection_id, reply);
     }
     Ok(())

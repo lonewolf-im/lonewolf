@@ -104,7 +104,7 @@ where
                 context.router.serves_domain(domain)
             })? {
                 Converted::Stanza(stanza) => deliver(stanza).await,
-                Converted::Refused(refused) => refuse(&refused, peer, context),
+                Converted::Refused(refused) => refuse(&refused, context),
             }
         }
         StreamEvent::RejectedStanza(parsed) => {
@@ -119,7 +119,7 @@ where
             if count_bidi {
                 metrics.bidi_stanza_received(refused.kind());
             }
-            refuse(&refused, peer, context)
+            refuse(&refused, context)
         }
         StreamEvent::Element(parsed) => {
             let element = parsed
@@ -140,10 +140,9 @@ where
 
 fn refuse<A: ChunkAllocator + Clone + 'static>(
     refused: &Refused<A>,
-    peer: &InboundPeer,
     context: &IngressContext<A>,
 ) -> Result<(), StreamErrorCondition> {
-    if let Some(reply) = refused.reply(&peer.local, &context.allocator)? {
+    if let Some(reply) = refused.reply(&context.router, &context.allocator)? {
         let _ = context.router.route_remote(reply);
     }
     Ok(())

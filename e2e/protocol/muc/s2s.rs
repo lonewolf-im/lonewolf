@@ -3318,6 +3318,64 @@ fn remote_user_whose_server_answers_a_room_message_with_an_error_is_removed_and_
 }
 
 #[test]
+fn remote_user_learns_of_a_refused_join_then_enters_and_stays_after_a_refused_presence()
+-> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    create(&mut alice, ALICE, firstwitch)?;
+    submit_to(&mut alice, room, "create1", &[])?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+    let (mut peer, server) = ScriptedServer::start(&pair)?;
+    let deep = format!("{}{}", "<a>".repeat(130), "</a>".repeat(130));
+    let refusal = |kind: &str, condition: &str| {
+        format!(
+            "<presence xmlns='{SERVER}' type='error' id='refused' from='{secondwitch}' to='{CHARLIE}'>{}</presence>",
+            super::stanza_error(kind, condition)
+        )
+    };
+    let malformed = refusal("modify", "bad-request");
+    let excessive = refusal("wait", "policy-violation");
+
+    peer.send(&format!(
+        "<presence from='{CHARLIE}' to='{secondwitch}' id='refused'><x xmlns='{MUC}'/><error/></presence>"
+    ))?;
+    let mut replies = server.accept()?;
+    assert_refusal(replies.receive()?, &malformed)?;
+    peer.send(&format!(
+        "<presence from='{CHARLIE}' to='{secondwitch}' id='refused'><x xmlns='{MUC}'/>{deep}</presence>"
+    ))?;
+    assert_refusal(replies.receive()?, &excessive)?;
+
+    ask_to_enter_as_charlie(&mut peer)?;
+    expect_charlie_entered(&mut alice, &mut replies)?;
+
+    peer.send(&format!(
+        "<presence from='{CHARLIE}' to='{secondwitch}' id='refused'><show>away</show><error/></presence>"
+    ))?;
+    assert_refusal(replies.receive()?, &malformed)?;
+    peer.send(&format!(
+        "<presence type='unavailable' from='{CHARLIE}' to='{secondwitch}' id='refused'>{deep}</presence>"
+    ))?;
+    assert_refusal(replies.receive()?, &excessive)?;
+    peer.send(&format!(
+        "<message type='groupchat' from='{CHARLIE}' to='{room}' id='still-here'><body>{BODY}</body></message>"
+    ))?;
+    alice.expect_xml(&groupchat(secondwitch, ALICE, "still-here"))?;
+    replies
+        .receive()?
+        .assert_xml(&on_the_wire(groupchat(secondwitch, CHARLIE, "still-here")))?;
+
+    peer.close()?;
+    replies.close()?;
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
 fn remote_user_whose_server_answers_a_private_message_with_an_error_stays() -> TestResult {
     let mut pair = start_federated_muc(true)?;
     let (mut alice, mut peer, mut replies) = room_with_scripted_charlie(&pair)?;

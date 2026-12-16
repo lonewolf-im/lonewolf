@@ -16,19 +16,28 @@ pub(crate) struct SingleServer {
 
 impl SingleServer {
     pub fn start(extra: &str) -> TestResult<Self> {
-        Self::start_with(extra, Default::default(), Some(false), "")
+        Self::start_with(extra, Default::default(), Some(false), "", &[])
     }
 
     pub fn start_with_revocation(extra: &str, revocation: HostRevocation) -> TestResult<Self> {
-        Self::start_with(extra, revocation, Some(false), "")
+        Self::start_with(extra, revocation, Some(false), "", &[])
     }
 
     pub fn start_bidirectional(extra: &str) -> TestResult<Self> {
-        Self::start_with(extra, Default::default(), None, "")
+        Self::start_with(extra, Default::default(), None, "", &[])
     }
 
     pub fn start_bidirectional_with_extensions(extra: &str, extensions: &str) -> TestResult<Self> {
-        Self::start_with(extra, Default::default(), None, extensions)
+        Self::start_with(extra, Default::default(), None, extensions, &[])
+    }
+
+    /// Covers `services` with the certificate of the host, so that other servers can reach them.
+    pub fn start_bidirectional_with_services(
+        extra: &str,
+        extensions: &str,
+        services: &[&str],
+    ) -> TestResult<Self> {
+        Self::start_with(extra, Default::default(), None, extensions, services)
     }
 
     fn start_with(
@@ -36,13 +45,14 @@ impl SingleServer {
         revocation: HostRevocation,
         bidirectional: Option<bool>,
         extensions: &str,
+        services: &[&str],
     ) -> TestResult<Self> {
         let directory = tempfile::tempdir()?;
         let ca = Arc::new(FederationCa::new(directory.path())?);
         let dns = FakeDns::start()?;
         let suite = C2sSuite::federated(FederatedHost {
             domain: "a.test".into(),
-            certificate_names: Vec::new(),
+            certificate_names: services.iter().copied().map(Into::into).collect(),
             revocation,
             enabled: None,
             bidirectional,

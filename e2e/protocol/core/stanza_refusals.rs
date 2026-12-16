@@ -13,9 +13,11 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier, declaratio
 
 const ALICE: &str = "alice@a.test/desk";
 const COMPONENT: &str = "rooms.a.test";
+const CONFERENCE: &str = "conference.a.test";
 const SECRET: &str = "component-test-secret-0001";
 const INVALID: &str = "\u{2665}@a.test";
 const POLICY_VIOLATION: &str = "<error type='wait'><policy-violation xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The request violates a server policy. Change the request before retrying.</text></error>";
+const BAD_REQUEST: &str = "<error type='modify'><bad-request xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The request has an invalid structure or value. Check the request format.</text></error>";
 const JID_MALFORMED: &str = "<error type='modify'><jid-malformed xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>An address is invalid. Use a valid XMPP address.</text></error>";
 
 enum Stream {
@@ -111,11 +113,12 @@ fn expect_component_error(component: &mut ComponentClient, condition: &str) -> T
 }
 
 fn start(limits: &str) -> TestResult<(SingleServer, Client)> {
-    let mut fixture = SingleServer::start_bidirectional_with_extensions(
+    let mut fixture = SingleServer::start_bidirectional_with_services(
         &format!(
             "[[components.listeners]]\naddress='127.0.0.1:0'\n[components.domains.'{COMPONENT}']\nsecret='{SECRET}'\n{limits}"
         ),
-        "'ping'",
+        "'ping', 'muc'",
+        &[COMPONENT, CONFERENCE],
     )?;
     fixture.suite.use_default_stanza_pool()?;
     fixture.suite.create_account("alice", PASSWORD)?;
@@ -123,7 +126,11 @@ fn start(limits: &str) -> TestResult<(SingleServer, Client)> {
     Ok((fixture, alice))
 }
 
+/// Connects the component once the server has released its previous connection.
 fn component(fixture: &SingleServer) -> TestResult<SharedStream> {
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_component_connections 0")?;
     Ok(SharedStream {
         domain: COMPONENT,
         namespace: "jabber:component:accept",
@@ -169,16 +176,24 @@ fn accept_link(
 
 /// Opens a stream from `c.test` that carries stanzas only to the server.
 fn one_way(fixture: &SingleServer) -> TestResult<RawS2sPeer> {
-    let mut stream = RawS2sPeer::connect(fixture.suite.s2s_addresses()?[0], "c.test", "a.test")?;
+    connect(fixture, "a.test", false)
+}
+
+/// Opens a stream from `c.test` to a domain of the server.
+fn connect(fixture: &SingleServer, to: &str, bidirectional: bool) -> TestResult<RawS2sPeer> {
+    let mut stream = RawS2sPeer::connect(fixture.suite.s2s_addresses()?[0], "c.test", to)?;
     stream.expect_starttls_features()?;
     let identity = fixture
         .ca
         .server(fixture.directory.path(), "c-client", &["c.test"])?;
     let mut stream = stream.start_tls(peer::client_config(&fixture.ca, identity)?)?;
     stream.expect_external_and_bidi_offered()?;
+    if bidirectional {
+        stream.request_bidi()?;
+    }
     stream.auth_external(Some("c.test"))?;
     stream.expect_sasl_success()?;
-    stream.restart("c.test", "a.test")
+    stream.restart("c.test", to)
 }
 
 /// Opens every kind of stream that many users share.
@@ -368,63 +383,130 @@ fn assert_no_stanza_was_received(metrics: &str) {
     }
 }
 
-fn expect_refused_presence_to_get_no_reply(
-    stream: &mut SharedStream,
-    alice: &mut Client,
-) -> TestResult {
-    let from = format!("bob@{}/phone", stream.domain);
-    let foreign = if stream.namespace == "jabber:server" {
-        "jabber:component:accept"
-    } else {
-        "jabber:server"
-    };
-    let mut refusals = Vec::from(excesses());
-    refusals.extend([
-        ("text", String::new(), "text".to_owned()),
-        ("error", String::new(), "<error/>".to_owned()),
-        (
-            "foreign namespace",
-            String::new(),
-            format!("<show xmlns='{foreign}'>away</show>"),
-        ),
-        (
-            "prefix",
-            String::new(),
-            "<c:show xmlns:c='jabber:client'>away</c:show>".to_owned(),
-        ),
-    ]);
-    for (name, root, content) in &refusals {
-        for stanza_type in ["", "type='unavailable'", "type='subscribe'", "type='probe'"] {
-            stream.send(&format!(
-                "<presence {stanza_type} from='{from}' to='{ALICE}' id='presence'{root}>{content}</presence>"
-            ))?;
-        }
-        stream.send(&format!(
-            "<iq type='get' from='{from}' to='{ALICE}' id='{name}'{}/>",
-            attributes(257)
-        ))?;
-        stream.expect_refusal("iq", ALICE, name, POLICY_VIOLATION)?;
-        stream.expect_the_next_stanza_to_arrive(alice)?;
-    }
-    barrier(alice)
+/// Attributes of the root and content, for a stanza that gets `error`.
+struct Refusal {
+    name: &'static str,
+    root: String,
+    content: String,
+    error: &'static str,
 }
 
+impl SharedStream {
+    fn refusals(&self) -> Vec<Refusal> {
+        let foreign = if self.namespace == "jabber:server" {
+            "jabber:component:accept"
+        } else {
+            "jabber:server"
+        };
+        excesses()
+            .into_iter()
+            .filter(|(name, ..)| ["root attributes", "depth"].contains(name))
+            .map(|(name, root, content)| Refusal {
+                name,
+                root,
+                content,
+                error: POLICY_VIOLATION,
+            })
+            .chain(
+                [
+                    ("text", "text".to_owned()),
+                    ("error", "<error/>".to_owned()),
+                    (
+                        "foreign namespace",
+                        format!("<show xmlns='{foreign}'>away</show>"),
+                    ),
+                    (
+                        "prefix",
+                        "<c:show xmlns:c='jabber:client'>away</c:show>".to_owned(),
+                    ),
+                ]
+                .map(|(name, content)| Refusal {
+                    name,
+                    root: String::new(),
+                    content,
+                    error: BAD_REQUEST,
+                }),
+            )
+            .collect()
+    }
+
+    fn send_refused_presence(&mut self, to: &str, refusal: &Refusal) -> TestResult {
+        let Refusal {
+            name,
+            root,
+            content,
+            ..
+        } = refusal;
+        for stanza_type in PRESENCE_TYPES {
+            self.send(&format!(
+                "<presence {stanza_type} from='bob@{}/phone' to='{to}' id='{name}'{root}>{content}</presence>",
+                self.domain
+            ))?;
+        }
+        self.send(&format!(
+            "<presence type='error' from='bob@{}/phone' to='{to}' id='{name}'>text</presence>",
+            self.domain
+        ))
+    }
+
+    /// Expects the error for an IQ request as the only answer so far.
+    fn expect_no_other_reply(&mut self, to: &str) -> TestResult {
+        self.send(&format!(
+            "<iq type='get' from='bob@{}/phone' to='{to}' id='marker'{}/>",
+            self.domain,
+            attributes(257)
+        ))?;
+        self.expect_refusal("iq", to, "marker", POLICY_VIOLATION)
+    }
+}
+
+const PRESENCE_TYPES: [&str; 4] = ["", "type='unavailable'", "type='subscribe'", "type='probe'"];
+
 #[test]
-fn a_refused_presence_from_another_server_gets_no_reply() -> TestResult {
+fn a_refused_presence_to_anyone_but_a_service_of_the_server_gets_no_reply() -> TestResult {
     let (mut fixture, mut alice) = start("")?;
-    let mut stream = SharedStream::server("b.test", authenticated(&fixture)?, None);
-    expect_refused_presence_to_get_no_reply(&mut stream, &mut alice)?;
-    stream.close()?;
+    let in_component = format!("room@{COMPONENT}/nick");
+    let server = SharedStream::server("c.test", connect(&fixture, "a.test", true)?, None);
+    let to_component = SharedStream::server("c.test", connect(&fixture, COMPONENT, true)?, None);
+    for (mut stream, recipients) in [
+        (server, &[ALICE, "a.test"][..]),
+        (to_component, &[in_component.as_str()]),
+        (
+            component(&fixture)?,
+            &[ALICE, "a.test", in_component.as_str()],
+        ),
+    ] {
+        for to in recipients {
+            for refusal in stream.refusals() {
+                stream.send_refused_presence(to, &refusal)?;
+                stream.expect_no_other_reply(to)?;
+            }
+        }
+        barrier(&mut alice)?;
+        stream.close()?;
+    }
     alice.close()?;
     fixture.stop()
 }
 
 #[test]
-fn a_refused_presence_from_a_component_gets_no_reply() -> TestResult {
+fn a_refused_presence_to_a_room_of_the_server_gets_an_error() -> TestResult {
     let (mut fixture, mut alice) = start("")?;
-    let mut stream = component(&fixture)?;
-    expect_refused_presence_to_get_no_reply(&mut stream, &mut alice)?;
-    stream.close()?;
+    let room = format!("room@{CONFERENCE}/nick");
+    for mut stream in [
+        SharedStream::server("c.test", connect(&fixture, CONFERENCE, true)?, None),
+        component(&fixture)?,
+    ] {
+        for refusal in stream.refusals() {
+            stream.send_refused_presence(&room, &refusal)?;
+            for _ in PRESENCE_TYPES {
+                stream.expect_refusal("presence", &room, refusal.name, refusal.error)?;
+            }
+            stream.expect_no_other_reply(&room)?;
+        }
+        stream.close()?;
+    }
+    barrier(&mut alice)?;
     alice.close()?;
     fixture.stop()
 }

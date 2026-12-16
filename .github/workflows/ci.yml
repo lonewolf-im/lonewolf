@@ -19,6 +19,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
   RUSTFLAGS: -D warnings
   RUSTDOCFLAGS: -D warnings
 
@@ -67,14 +68,59 @@ jobs:
       - name: Build documentation
         run: cargo doc --workspace --all-features --no-deps --locked
 
+  clippy:
+    name: Clippy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Run Clippy
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
   test:
-    name: Test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    name: Test (ubuntu-latest, ${{ matrix.partition }}/3)
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        partition: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6
+        with:
+          tool: nextest@0.9.149
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' && matrix.partition == 1 }}
+      - name: Test all targets and features
+        run: |
+          cargo nextest run --workspace --all-targets --all-features --locked \
+            --profile ci --partition slice:${{ matrix.partition }}/3
+      - name: Test documentation with all features
+        if: ${{ matrix.partition == 1 }}
+        run: cargo test --workspace --doc --all-features --locked
+
+  # Hosted macOS runners are scarce, so a pull request does not wait for one.
+  macos:
+    name: Test (macos-latest)
+    if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -96,7 +142,24 @@ jobs:
       - name: Test documentation with all features
         run: cargo test --workspace --doc --all-features --locked
       - name: Build release binaries
-        if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'schedule' }}
+        run: cargo build --workspace --all-features --release --locked
+
+  release:
+    name: Release build
+    if: ${{ github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build release binaries
         run: cargo build --workspace --all-features --release --locked
 
   dependencies:
@@ -144,17 +207,21 @@ jobs:
   ci:
     name: CI
     if: ${{ always() }}
-    needs: [quality, test, dependencies, workflows]
+    needs: [quality, clippy, test, macos, release, dependencies, workflows]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Require all checks to pass
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          NEEDS: ${{ toJSON(needs) }}
         run: |
-          for result in $RESULTS; do
-            if [[ "$result" != success ]]; then
-              printf 'A required check did not pass: %s\n' "$result" >&2
-              exit 1
-            fi
-          done
+          failed=$(jq -r '
+            to_entries[]
+            | select(.value.result != "success")
+            | select((.value.result == "skipped" and (.key == "macos" or .key == "release")) | not)
+            | "\(.key): \(.value.result)"
+          ' <<< "$NEEDS")
+          if [[ -n "$failed" ]]; then
+            printf 'Required checks did not pass:\n%s\n' "$failed" >&2
+            exit 1
+          fi

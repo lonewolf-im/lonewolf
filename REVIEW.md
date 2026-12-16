@@ -25,7 +25,7 @@ Do not report anything CI checks. If CI has finished and failed, report "CI fail
 - SPDX license headers.
 - Added comment style and obviously sensitive logging fields: `scripts/check-comments.sh`.
 - Doc builds and doc line links.
-- Tests on Linux and macOS: `cargo nextest run --workspace --all-targets --all-features`, plus doc tests.
+- Tests on Linux: `cargo nextest run --workspace --all-targets --all-features`, plus doc tests. CI tests macOS only after the merge to `main`, so report problems specific to macOS.
 - Unused dependencies, native C or C++ dependencies on supported targets, and `cargo-deny`.
 - Workflow and shell script lint.
 

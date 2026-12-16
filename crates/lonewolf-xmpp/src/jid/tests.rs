@@ -9,10 +9,13 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use parking_lot::Mutex as PlMutex;
+use precis_profiles::precis_core::profile::PrecisFastInvocation;
+use precis_profiles::precis_core::{DerivedPropertyValue, FreeformClass, StringClass as _};
+use precis_profiles::{OpaqueString, UsernameCaseMapped};
 use proptest::prelude::*;
 
 use crate::jid::{
-    Jid, JidError, JidPart, JidRef, MAX_JID_LEN, MAX_PART_LEN, normalize_resourcepart,
+    Jid, JidError, JidPart, JidRef, MAX_JID_LEN, MAX_PART_LEN, StringClass, normalize_resourcepart,
 };
 use lonewolf_util::arena::{
     AllocationError, Arena, ArenaConfig, ArenaError, Chunk, ChunkAllocator, GlobalChunkAllocator,
@@ -93,13 +96,7 @@ fn normalizes_localparts_and_preserves_resource_case() -> TestResult {
 
 #[test]
 fn rejects_parts_whose_prepared_form_is_not_valid() {
-    for input in [
-        "\u{13a0}",
-        "\u{13f0}",
-        "a\u{13a0}b",
-        "l\u{b7}l\u{323}",
-        "l\u{b7}l\u{301}",
-    ] {
+    for input in ["l\u{b7}l\u{323}", "l\u{b7}l\u{301}", "Ol\u{b7}l\u{30c}a"] {
         assert_eq!(
             super::prepare_localpart(input),
             Err(JidError::InvalidPart(JidPart::Localpart)),
@@ -145,8 +142,8 @@ fn a_stored_address_keeps_only_a_localpart_that_is_not_valid() -> TestResult {
     for (input, expected) in [
         ("Alice@EXAMPLE.com", "alice@example.com"),
         ("example.com", "example.com"),
-        ("\u{ab70}@example.com", "\u{ab70}@example.com"),
-        ("\u{13a0}@example.com", "\u{13a0}@example.com"),
+        ("a\u{b7}b@example.com", "a\u{b7}b@example.com"),
+        ("l\u{b7}l\u{323}@example.com", "l\u{b7}l\u{323}@example.com"),
         ("l\u{b7}\u{1e37}@example.com", "l\u{b7}\u{1e37}@example.com"),
     ] {
         let jid = Jid::parse_stored_in(input, &mut arena)?;
@@ -155,10 +152,10 @@ fn a_stored_address_keeps_only_a_localpart_that_is_not_valid() -> TestResult {
         assert!(jid.resourcepart().is_none(), "{input:?}");
     }
     for (input, part) in [
-        ("\u{ab70}@EXAMPLE.com", JidPart::Localpart),
-        ("\u{ab70}@example.com.", JidPart::Localpart),
-        ("\u{ab70}@a@example.com", JidPart::Domainpart),
-        ("\u{ab70}@example.com/desk", JidPart::Domainpart),
+        ("a\u{b7}b@EXAMPLE.com", JidPart::Localpart),
+        ("a\u{b7}b@example.com.", JidPart::Localpart),
+        ("a\u{b7}b@a@example.com", JidPart::Domainpart),
+        ("a\u{b7}b@example.com/desk", JidPart::Domainpart),
         ("alice@example.com/\u{387}", JidPart::Resourcepart),
     ] {
         assert_eq!(
@@ -338,6 +335,7 @@ fn rejects_invalid_domains() -> TestResult {
         "xn--n3h.example",
         "🦀.example",
         "a\u{20d0}.example",
+        "\u{1100}.example",
         "a\u{1d242}.example",
         "a\u{0345}.example",
         "a\u{ad}b.example",
@@ -379,6 +377,8 @@ fn applies_context_and_bidirectional_rules() -> TestResult {
     }
     for local in [
         "a·b",
+        "a·l",
+        "l·a",
         "abcאב",
         "אבa",
         "אב1١",
@@ -426,6 +426,149 @@ fn applies_context_and_bidirectional_rules() -> TestResult {
         Some("aאב")
     );
     Ok(())
+}
+
+#[test]
+fn accepts_characters_newer_than_unicode_6_3() -> TestResult {
+    for (input, expected) in [
+        ("\u{13a0}", "\u{ab70}"),
+        ("\u{13f8}", "\u{13f8}"),
+        ("\u{1c90}\u{10d0}", "\u{10d0}\u{10d0}"),
+        ("\u{1e900}", "\u{1e922}"),
+        ("\u{8a1}", "\u{8a1}"),
+        ("\u{11f04}\u{1df00}", "\u{11f04}\u{1df00}"),
+        ("\u{2b820}\u{323b0}", "\u{2b820}\u{323b0}"),
+    ] {
+        assert_eq!(super::prepare_localpart(input)?, expected, "{input:?}");
+        assert_eq!(normalize_resourcepart(input)?, input, "{input:?}");
+    }
+    for resource in [
+        "\u{1f642}",
+        "desk \u{1f914}",
+        "\u{1fac6}",
+        "\u{1faea}",
+        "\u{1f44d}\u{1f3fd}",
+        "\u{1f1ea}\u{1f1fa}",
+    ] {
+        assert_eq!(normalize_resourcepart(resource)?, resource);
+        assert_eq!(
+            super::prepare_localpart(resource),
+            Err(JidError::InvalidPart(JidPart::Localpart)),
+            "{resource:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rejects_unassigned_characters_and_invisible_parts_of_emoji() {
+    for text in [
+        "\u{378}",
+        "\u{558}",
+        "\u{1facc}",
+        "\u{3d000}",
+        "\u{10ffff}",
+        "\u{2764}\u{fe0f}",
+        "1\u{fe0f}\u{20e3}",
+        "\u{1f469}\u{200d}\u{1f4bb}",
+        "\u{1f3f4}\u{e0067}\u{e007f}",
+    ] {
+        assert_eq!(
+            super::prepare_localpart(text),
+            Err(JidError::InvalidPart(JidPart::Localpart)),
+            "{text:?}"
+        );
+        assert_eq!(
+            normalize_resourcepart(text),
+            Err(JidError::InvalidPart(JidPart::Resourcepart)),
+            "{text:?}"
+        );
+    }
+}
+
+#[test]
+fn contextual_rules_cover_newer_characters() {
+    for (text, valid) in [
+        ("\u{11f04}\u{11f42}\u{200d}", true),
+        ("\u{11f04}\u{200d}", false),
+        ("\u{11f04}\u{11f42}\u{200c}", true),
+        ("\u{10ec4}\u{200c}\u{10ec4}", true),
+        ("\u{a872}\u{200c}\u{10ec4}", true),
+        ("\u{10ec4}\u{200c}\u{a872}", false),
+        ("\u{10ec4}\u{200c}\u{11f04}", false),
+        ("\u{627}\u{10ec4}\u{200c}\u{10ec4}", true),
+        ("\u{10ec4}\u{627}\u{200c}\u{10ec4}", false),
+        ("\u{10ec4}\u{200c}", false),
+        ("\u{200c}\u{10ec4}", false),
+        ("\u{628}\u{8e3}\u{200c}\u{8e3}\u{627}", true),
+        ("\u{627}\u{8e3}\u{200c}\u{8e3}\u{627}", false),
+        ("\u{5ef}\u{5f3}", true),
+        ("\u{5ef}\u{5f4}", true),
+        ("\u{10d0}\u{5f3}", false),
+        ("\u{375}\u{ab65}", true),
+        ("\u{375}\u{ab64}", false),
+        ("\u{30fb}\u{1b132}", true),
+        ("\u{30fb}\u{1b155}", true),
+        ("\u{323b0}\u{30fb}", true),
+        ("\u{30fb}\u{11f04}", false),
+        ("\u{10ec4}\u{660}\u{661}", true),
+        ("\u{10ec4}\u{6f0}\u{6f1}", true),
+        ("\u{10ec4}\u{660}\u{6f0}", false),
+        ("\u{10ec4}\u{6f0}\u{660}", false),
+    ] {
+        assert_eq!(normalize_resourcepart(text).is_ok(), valid, "{text:?}");
+    }
+}
+
+#[test]
+fn valid_characters_are_those_of_unicode_17() {
+    assert_eq!(precis_profiles::UNICODE_VERSION, (17, 0, 0));
+    assert_eq!(unicode_normalization::UNICODE_VERSION, (17, 0, 0));
+    for (class, count) in [
+        (StringClass::Identifier, 144_742),
+        (StringClass::Freeform, 158_999),
+    ] {
+        assert_eq!(
+            ('\0'..=char::MAX)
+                .filter(|c| super::valid_precis_character(*c, class))
+                .count(),
+            count
+        );
+    }
+}
+
+#[test]
+fn characters_of_unicode_6_3_keep_their_prepared_form() {
+    let registry = FreeformClass::default();
+    let mut buffer = [0; 4];
+    for c in '\0'..=char::MAX {
+        if registry.get_value_from_char(c) == DerivedPropertyValue::Unassigned {
+            continue;
+        }
+        let text: &str = c.encode_utf8(&mut buffer);
+        assert_eq!(
+            super::prepare_localpart(text).ok(),
+            UsernameCaseMapped::enforce(text)
+                .ok()
+                .filter(|output| !output.contains(['"', '&', '\'', '/', ':', '<', '>', '@'])),
+            "{c:?}"
+        );
+        assert_eq!(
+            normalize_resourcepart(text).ok(),
+            OpaqueString::enforce(text)
+                .ok()
+                .filter(|output| OpaqueString::enforce(output.as_ref()).is_ok()),
+            "{c:?}"
+        );
+    }
+}
+
+#[test]
+fn lower_case_of_a_valid_localpart_character_is_valid() {
+    let valid = |c| super::valid_precis_character(c, StringClass::Identifier);
+    for c in ('\0'..=char::MAX).filter(|c| valid(*c)) {
+        assert!(c.to_lowercase().all(valid), "{c:?}");
+    }
 }
 
 #[test]

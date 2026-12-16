@@ -7,7 +7,8 @@ use std::net::Ipv6Addr;
 use std::num::NonZeroU16;
 
 use icu_properties::props::{
-    ChangesWhenNfkcCasefolded, GeneralCategory, HangulSyllableType, Script,
+    CanonicalCombiningClass, ChangesWhenNfkcCasefolded, DefaultIgnorableCodePoint, GeneralCategory,
+    GeneralCategoryGroup, HangulSyllableType, JoiningType, Script,
 };
 use icu_properties::{CodePointMapData, CodePointSetData};
 use idna::uts46::{
@@ -15,8 +16,9 @@ use idna::uts46::{
 };
 use lonewolf_util::arena::{Arena, ArenaError, ArenaRead, ChunkAllocator, Handle, HandleError};
 use precis_profiles::precis_core::Error as PrecisError;
-use precis_profiles::precis_core::profile::{PrecisFastInvocation, Rules};
+use precis_profiles::precis_core::profile::Rules;
 use precis_profiles::{OpaqueString, UsernameCaseMapped};
+use unicode_normalization::{IsNormalized, is_nfkc_quick};
 
 /// Maximum UTF-8 bytes in a component after normalization.
 pub const MAX_PART_LEN: usize = 1023;
@@ -424,27 +426,43 @@ fn check_length(text: &str, part: JidPart) -> Result<(), JidError> {
 
 fn prepare_localpart(input: &str) -> Result<Cow<'_, str>, JidError> {
     check_input_length(input, JidPart::Localpart)?;
-    let output = UsernameCaseMapped::enforce(input)
-        .map_err(|_| JidError::InvalidPart(JidPart::Localpart))?;
+    let output = enforce_localpart(input).map_err(|_| JidError::InvalidPart(JidPart::Localpart))?;
     if output.contains(['"', '&', '\'', '/', ':', '<', '>', '@']) {
         return Err(JidError::InvalidPart(JidPart::Localpart));
     }
     check_length(&output, JidPart::Localpart)?;
-    if output != input && !is_stable(&output, UsernameCaseMapped::enforce) {
+    if output != input && !is_stable(&output, enforce_localpart) {
         return Err(JidError::InvalidPart(JidPart::Localpart));
     }
     Ok(output)
 }
 
+fn enforce_localpart(input: &str) -> Result<Cow<'_, str>, PrecisError> {
+    let profile = UsernameCaseMapped::new();
+    profile
+        .width_mapping_rule(input)
+        .and_then(|text| check_class(text, StringClass::Identifier))
+        .and_then(|text| profile.case_mapping_rule(text))
+        .and_then(|text| profile.normalization_rule(text))
+        .and_then(|text| profile.directionality_rule(text))
+}
+
 fn prepare_resourcepart(input: &str) -> Result<Cow<'_, str>, JidError> {
     check_input_length(input, JidPart::Resourcepart)?;
     let output =
-        OpaqueString::enforce(input).map_err(|_| JidError::InvalidPart(JidPart::Resourcepart))?;
+        enforce_resourcepart(input).map_err(|_| JidError::InvalidPart(JidPart::Resourcepart))?;
     check_length(&output, JidPart::Resourcepart)?;
-    if output != input && !is_stable(&output, OpaqueString::enforce) {
+    if output != input && !is_stable(&output, enforce_resourcepart) {
         return Err(JidError::InvalidPart(JidPart::Resourcepart));
     }
     Ok(output)
+}
+
+fn enforce_resourcepart(input: &str) -> Result<Cow<'_, str>, PrecisError> {
+    let profile = OpaqueString::new();
+    check_class(Cow::Borrowed(input), StringClass::Freeform)
+        .and_then(|text| profile.additional_mapping_rule(text))
+        .and_then(|text| profile.normalization_rule(text))
 }
 
 /// Tells whether prepared text prepares to itself, which RFC 8264, section 7, does not guarantee.
@@ -564,19 +582,78 @@ fn ip_literal<'buffer>(
     std::str::from_utf8(&buffer[..length]).map_err(|_| JidError::InvalidPart(JidPart::Domainpart))
 }
 
+#[derive(Clone, Copy)]
+enum StringClass {
+    Identifier,
+    Freeform,
+}
+
+// The classes in `precis_core` accept only the characters of Unicode 6.3.
+fn check_class(text: Cow<'_, str>, class: StringClass) -> Result<Cow<'_, str>, PrecisError> {
+    if text.chars().all(|c| valid_precis_character(c, class)) && valid_context(&text) {
+        Ok(text)
+    } else {
+        Err(PrecisError::Invalid)
+    }
+}
+
+/// Derives the validity of a character as RFC 8264, section 8, describes.
+fn valid_precis_character(c: char, class: StringClass) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_graphic() || (c == ' ' && matches!(class, StringClass::Freeform));
+    }
+    if let Some(valid) = exception(c) {
+        return valid;
+    }
+    let category = CodePointMapData::<GeneralCategory>::new().get(c);
+    let in_class = match class {
+        StringClass::Identifier => {
+            LETTER_DIGITS.contains(category) && !has_compatibility_mapping(c)
+        }
+        StringClass::Freeform => !FREEFORM_DISALLOWED.contains(category),
+    };
+    in_class
+        && !is_old_hangul_jamo(c)
+        && !CodePointSetData::new::<DefaultIgnorableCodePoint>().contains(c)
+}
+
 // UTS #46 alone permits symbols and omits CONTEXTO checks required by RFC 5892.
 fn valid_idna_label(label: &str) -> bool {
-    label
-        .char_indices()
-        .all(|(offset, c)| valid_idna_character(c) && valid_context(label, offset, c))
+    label.chars().all(valid_idna_character) && valid_context(label)
 }
 
 fn valid_idna_character(c: char) -> bool {
     match c {
-        'a'..='z'
-        | '0'..='9'
-        | '-'
-        | '\u{00df}'
+        'a'..='z' | '0'..='9' | '-' => return true,
+        '\u{20d0}'..='\u{20ff}' | '\u{1d100}'..='\u{1d24f}' => return false,
+        _ => {}
+    }
+    if let Some(valid) = exception(c) {
+        return valid;
+    }
+    LETTER_DIGITS.contains(CodePointMapData::<GeneralCategory>::new().get(c))
+        && !is_old_hangul_jamo(c)
+        && !CodePointSetData::new::<ChangesWhenNfkcCasefolded>().contains(c)
+}
+
+const LETTER_DIGITS: GeneralCategoryGroup = GeneralCategoryGroup::LowercaseLetter
+    .union(GeneralCategoryGroup::UppercaseLetter)
+    .union(GeneralCategoryGroup::OtherLetter)
+    .union(GeneralCategoryGroup::DecimalNumber)
+    .union(GeneralCategoryGroup::ModifierLetter)
+    .union(GeneralCategoryGroup::NonspacingMark)
+    .union(GeneralCategoryGroup::SpacingMark);
+
+const FREEFORM_DISALLOWED: GeneralCategoryGroup = GeneralCategoryGroup::Other
+    .union(GeneralCategoryGroup::LineSeparator)
+    .union(GeneralCategoryGroup::ParagraphSeparator);
+
+/// Returns the fixed validity of the characters in RFC 5892, sections 2.6 and 2.8.
+///
+/// Those that need a contextual rule are valid here, so the caller must also check the context.
+fn exception(c: char) -> Option<bool> {
+    match c {
+        '\u{00df}'
         | '\u{03c2}'
         | '\u{06fd}'
         | '\u{06fe}'
@@ -590,63 +667,98 @@ fn valid_idna_character(c: char) -> bool {
         | '\u{06f0}'..='\u{06f9}'
         | '\u{30fb}'
         | '\u{200c}'
-        | '\u{200d}' => return true,
+        | '\u{200d}' => Some(true),
         '\u{0640}'
         | '\u{07fa}'
         | '\u{302e}'
         | '\u{302f}'
         | '\u{3031}'..='\u{3035}'
-        | '\u{303b}'
-        | '\u{20d0}'..='\u{20ff}'
-        | '\u{1d100}'..='\u{1d24f}' => return false,
-        _ => {}
+        | '\u{303b}' => Some(false),
+        _ => None,
     }
-    if CodePointSetData::new::<ChangesWhenNfkcCasefolded>().contains(c)
-        || matches!(
-            CodePointMapData::<HangulSyllableType>::new().get(c),
-            HangulSyllableType::LeadingJamo
-                | HangulSyllableType::VowelJamo
-                | HangulSyllableType::TrailingJamo
-        )
-    {
-        return false;
-    }
+}
+
+fn has_compatibility_mapping(c: char) -> bool {
+    is_nfkc_quick(std::iter::once(c)) == IsNormalized::No
+}
+
+fn is_old_hangul_jamo(c: char) -> bool {
     matches!(
-        CodePointMapData::<GeneralCategory>::new().get(c),
-        GeneralCategory::LowercaseLetter
-            | GeneralCategory::UppercaseLetter
-            | GeneralCategory::OtherLetter
-            | GeneralCategory::DecimalNumber
-            | GeneralCategory::ModifierLetter
-            | GeneralCategory::NonspacingMark
-            | GeneralCategory::SpacingMark
+        CodePointMapData::<HangulSyllableType>::new().get(c),
+        HangulSyllableType::LeadingJamo
+            | HangulSyllableType::VowelJamo
+            | HangulSyllableType::TrailingJamo
     )
 }
 
-fn valid_context(label: &str, offset: usize, c: char) -> bool {
+/// Checks the contextual rules of RFC 5892, appendix A.
+fn valid_context(text: &str) -> bool {
     let scripts = CodePointMapData::<Script>::new();
-    match c {
-        '\u{00b7}' => {
-            label[..offset].ends_with('l') && label[offset + c.len_utf8()..].starts_with('l')
+    let mut katakana_middle_dot = false;
+    let mut arabic_indic_digit = false;
+    let mut extended_arabic_indic_digit = false;
+    for (offset, c) in text.char_indices() {
+        let before = || &text[..offset];
+        let after = || &text[offset + c.len_utf8()..];
+        let valid = match c {
+            '\u{00b7}' => before().ends_with('l') && after().starts_with('l'),
+            '\u{0375}' => after()
+                .chars()
+                .next()
+                .is_some_and(|next| scripts.get(next) == Script::Greek),
+            '\u{05f3}' | '\u{05f4}' => before()
+                .chars()
+                .next_back()
+                .is_some_and(|previous| scripts.get(previous) == Script::Hebrew),
+            '\u{200c}' => ends_with_virama(before()) || joins(before(), after()),
+            '\u{200d}' => ends_with_virama(before()),
+            '\u{30fb}' => {
+                katakana_middle_dot = true;
+                true
+            }
+            '\u{0660}'..='\u{0669}' => {
+                arabic_indic_digit = true;
+                true
+            }
+            '\u{06f0}'..='\u{06f9}' => {
+                extended_arabic_indic_digit = true;
+                true
+            }
+            _ => true,
+        };
+        if !valid {
+            return false;
         }
-        '\u{0375}' => label[offset + c.len_utf8()..]
-            .chars()
-            .next()
-            .is_some_and(|next| scripts.get(next) == Script::Greek),
-        '\u{05f3}' | '\u{05f4}' => label[..offset]
-            .chars()
-            .next_back()
-            .is_some_and(|previous| scripts.get(previous) == Script::Hebrew),
-        '\u{30fb}' => label.chars().any(|c| {
-            matches!(
-                scripts.get(c),
-                Script::Hiragana | Script::Katakana | Script::Han
-            )
-        }),
-        '\u{0660}'..='\u{0669}' => !label.contains(|c| matches!(c, '\u{06f0}'..='\u{06f9}')),
-        '\u{06f0}'..='\u{06f9}' => !label.contains(|c| matches!(c, '\u{0660}'..='\u{0669}')),
-        _ => true,
     }
+    !(arabic_indic_digit && extended_arabic_indic_digit)
+        && (!katakana_middle_dot
+            || text.contains(|c| {
+                matches!(
+                    scripts.get(c),
+                    Script::Hiragana | Script::Katakana | Script::Han
+                )
+            }))
+}
+
+fn ends_with_virama(text: &str) -> bool {
+    text.chars().next_back().is_some_and(|c| {
+        CodePointMapData::<CanonicalCombiningClass>::new().get(c) == CanonicalCombiningClass::Virama
+    })
+}
+
+fn joins(before: &str, after: &str) -> bool {
+    matches!(
+        joining_type(before.chars().rev()),
+        Some(JoiningType::LeftJoining | JoiningType::DualJoining)
+    ) && matches!(
+        joining_type(after.chars()),
+        Some(JoiningType::RightJoining | JoiningType::DualJoining)
+    )
+}
+
+fn joining_type(mut chars: impl Iterator<Item = char>) -> Option<JoiningType> {
+    let types = CodePointMapData::<JoiningType>::new();
+    chars.find_map(|c| Some(types.get(c)).filter(|found| *found != JoiningType::Transparent))
 }
 
 fn check_input_length(input: &str, part: JidPart) -> Result<(), JidError> {

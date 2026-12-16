@@ -17,6 +17,7 @@ quick-xml.workspace = true
 smallvec.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+unicode-normalization.workspace = true
 
 [dev-dependencies]
 futures-executor.workspace = true

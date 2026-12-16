@@ -400,7 +400,7 @@ fn operator_destroys_a_stored_room_whose_id_is_no_longer_valid() -> TestResult {
                 .muc_rooms_after(SERVICE, None, NonZeroUsize::MIN)
                 .await?;
             writer
-                .put_muc_room(SERVICE, "\u{ab70}", &rooms[0].record)
+                .put_muc_room(SERVICE, "l\u{b7}\u{1e37}", &rooms[0].record)
                 .await?;
             writer.commit().await?;
             TestResult::Ok(())
@@ -409,9 +409,12 @@ fn operator_destroys_a_stored_room_whose_id_is_no_longer_valid() -> TestResult {
     suite.restart()?;
     let rooms = listed(&suite, ROOMS)?;
     assert_eq!(rooms["rooms"].as_array().map(Vec::len), Some(2));
-    assert_eq!(rooms["rooms"][1]["jid"], "\u{ab70}@conference.localhost");
+    assert_eq!(
+        rooms["rooms"][0]["jid"],
+        "l\u{b7}\u{1e37}@conference.localhost"
+    );
 
-    let invalid = "/v1/rooms/%EA%AD%B0%40conference.localhost";
+    let invalid = "/v1/rooms/l%C2%B7%E1%B8%B7%40conference.localhost";
     assert_eq!(suite.admin_delete(invalid, None)?, (204, None));
     assert_eq!(suite.admin_delete(invalid, None)?, (404, Some(not_found())));
     let room = || only(true, owned_room("live", &["alice@localhost"], 0));

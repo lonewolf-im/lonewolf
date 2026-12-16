@@ -1718,6 +1718,7 @@ dependencies = [
  "smallvec",
  "tokio",
  "tokio-util",
+ "unicode-normalization",
 ]
 
 [[package]]

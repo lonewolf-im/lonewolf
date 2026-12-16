@@ -23,7 +23,7 @@ use crate::support::{C2sSuite, PASSWORD, TestResult, barrier};
 fn a_request_from_an_address_with_an_invalid_prepared_form_does_not_reach_the_user() -> TestResult {
     let mut fixture = SingleServer::start_bidirectional_with_extensions("", "'roster'")?;
     fixture.suite.create_account("alice", PASSWORD)?;
-    for sender in ["\u{13a0}", "l\u{b7}l\u{323}"] {
+    for sender in ["l\u{b7}l\u{323}", "L\u{b7}l\u{301}"] {
         let mut peer = authenticated(&fixture)?;
         peer.send(&format!(
             "<presence type='subscribe' from='{sender}@b.test' to='alice@a.test'/>"
@@ -82,7 +82,7 @@ fn the_operator_can_delete_a_stored_account_whose_username_is_no_longer_valid() 
             let jid = Jid::from_trusted_parts_in(Some(name), "localhost", None, &mut arena)?;
             Ok(AccountKey::try_from(jid.resolve(&arena)?)?)
         };
-        let (alice, invalid) = (account("alice")?, account("\u{ab70}")?);
+        let (alice, invalid) = (account("alice")?, account("l\u{b7}\u{1e37}")?);
         Runtime::new()?.block_on(async {
             let mut writer = storage.begin_write().await?;
             seed_accounts(&mut writer, &[&alice, &invalid]).await?;
@@ -91,7 +91,7 @@ fn the_operator_can_delete_a_stored_account_whose_username_is_no_longer_valid() 
         })
     })?;
     let alice = json!({"jid": "alice@localhost"});
-    let invalid = json!({"jid": "\u{ab70}@localhost"});
+    let invalid = json!({"jid": "l\u{b7}\u{1e37}@localhost"});
     assert_eq!(
         suite.admin_get("/v1/accounts")?,
         (
@@ -100,11 +100,11 @@ fn the_operator_can_delete_a_stored_account_whose_username_is_no_longer_valid() 
         )
     );
     assert_eq!(
-        suite.admin_get("/v1/accounts?after=%EA%AD%B0%40localhost")?,
+        suite.admin_get("/v1/accounts?after=l%C2%B7%E1%B8%B7%40localhost")?,
         (200, json!({"accounts": [], "next_cursor": null}))
     );
 
-    suite.delete_account("%EA%AD%B0")?;
+    suite.delete_account("l%C2%B7%E1%B8%B7")?;
     assert_eq!(
         suite.admin_get("/v1/accounts")?,
         (200, json!({"accounts": [&alice], "next_cursor": null}))

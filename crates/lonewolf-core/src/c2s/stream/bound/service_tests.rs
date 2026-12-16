@@ -42,6 +42,7 @@ struct TestService {
     unavailable: PlMutex<Vec<RoutedStanza<GlobalChunkAllocator>>>,
     joined: AtomicBool,
     offline: bool,
+    answers_from: Option<&'static str>,
 }
 
 impl TestService {
@@ -116,6 +117,12 @@ impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for TestService {
             .await;
             result.map_err(|_: DeliveryError| StanzaErrorCondition::InternalServerError.into())
         })
+    }
+
+    fn answering_address(&self, to: JidRef<'_>) -> Option<String> {
+        self.answers_from
+            .filter(|address| *address != to.as_str())
+            .map(str::to_owned)
     }
 }
 
@@ -324,6 +331,54 @@ fn session_end_reaches_a_blocked_service() -> TestResult {
             fixture.finish().await?;
         }
         Ok(())
+    })
+}
+
+#[test]
+fn a_late_answer_to_a_leave_keeps_the_presence_sent_to_the_answering_address() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let service = Arc::new(TestService {
+            answers_from: Some("room@echo.localhost/prepared"),
+            ..TestService::default()
+        });
+        let mut fixture = fixture(service.clone()).await?;
+        let mut client = session(&fixture).await?;
+        for presence in [
+            "<presence to='room@echo.localhost/asked'/>",
+            "<presence type='unavailable' to='room@echo.localhost/asked'/>",
+            "<presence to='room@echo.localhost/prepared'/>",
+        ] {
+            handle(&mut client, presence).await?;
+        }
+        let (answer, arena) = parsed(
+            "<presence type='unavailable' from='room@echo.localhost/prepared' to='bob@localhost/desk'/>",
+        )
+        .await?
+        .into_parts();
+        fixture
+            .router
+            .handle()
+            .route_full(RoutedStanza::from_parts(answer, arena))
+            .await?;
+
+        client.end().await.map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            *service.events.lock(),
+            [
+                PresenceType::Available,
+                PresenceType::Unavailable,
+                PresenceType::Available,
+                PresenceType::Unavailable,
+            ],
+            "the session end reaches the service"
+        );
+        assert_eq!(
+            service.withdrawn.lock().last().map(RosterJid::as_str),
+            Some("room@echo.localhost/prepared")
+        );
+        drop(client);
+        fixture.work.drain().await;
+        fixture.finish().await
     })
 }
 

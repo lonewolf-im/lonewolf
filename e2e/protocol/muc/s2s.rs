@@ -10,7 +10,7 @@ use crate::support::federation::workflow::{
     ACCOUNTS, available, iq_reply, stanza_error, workflow_options,
 };
 use crate::support::federation::{FederatedPair, PairOptions};
-use crate::support::{Client, PASSWORD, TestResult};
+use crate::support::{Client, PASSWORD, TestResult, declarations};
 
 use super::config::{
     DEFAULTS, MEMBERSONLY, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET,
@@ -3679,6 +3679,247 @@ fn remote_participant_cannot_change_the_subject_from_any_stanza_namespace() -> T
 
     peer.close()?;
     replies.close()?;
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+/// The most namespaces that a client may declare in a stanza.
+const CLIENT_DECLARATIONS: usize = 54;
+
+fn away(declared: usize) -> String {
+    format!("<show{}>away</show>", declarations(declared))
+}
+
+#[test]
+fn presence_at_the_declaration_limit_reaches_a_second_server_and_one_past_it_is_refused()
+-> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    pair.b.create_account("hecate", PASSWORD)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let oldhag = "room@conference.a.test/oldhag";
+    let hecate_jid = "hecate@b.test/laptop";
+    let hecatewitch = "room@conference.a.test/hecate";
+    submit_to(&mut alice, room, "config1", &[field(WHOIS, &["anyone"])])?;
+    alice.expect_xml(&result_from(room, ALICE, "config1"))?;
+    alice.expect_xml(&status_notice_from(room, ALICE, &[172]))?;
+    bob.expect_xml(&remote(status_notice_from(room, BOB, &[172])))?;
+
+    let (mut peer, server) = ScriptedServer::start(&pair)?;
+    let at_limit = away(CLIENT_DECLARATIONS);
+    let past_limit = away(CLIENT_DECLARATIONS + 1);
+    let history = format!("<x xmlns='{MUC}'><history maxstanzas='0'/></x>");
+    let no_echo = format!("<x xmlns='{MUC}'/>");
+    let refusal = |occupant: &str| {
+        on_the_wire(super::presence_refusal(
+            "refused",
+            occupant,
+            CHARLIE,
+            &super::stanza_error("modify", "not-acceptable"),
+        ))
+    };
+    let charlie = item("none", "participant", Some(CHARLIE));
+
+    peer.send(&format!(
+        "<presence from='{CHARLIE}' to='{secondwitch}' id='refused'>{history}{past_limit}</presence>"
+    ))?;
+    let mut replies = server.accept()?;
+    assert_refusal(replies.receive()?, &refusal(secondwitch))?;
+    peer.send(&format!(
+        "<message type='groupchat' from='{CHARLIE}' to='{room}' id='refused'><body>{BODY}</body></message>"
+    ))?;
+    assert_refusal(
+        replies.receive()?,
+        &format!(
+            "<message xmlns='{SERVER}' type='error' id='refused' from='{room}' to='{CHARLIE}'>{}</message>",
+            super::stanza_error("modify", "not-acceptable")
+        ),
+    )?;
+
+    peer.send(&format!(
+        "<presence from='{CHARLIE}' to='{secondwitch}'>{history}{at_limit}</presence>"
+    ))?;
+    for expected in [
+        presence(
+            firstwitch,
+            CHARLIE,
+            &item("owner", "moderator", Some(ALICE)),
+            &[],
+        ),
+        presence(
+            thirdwitch,
+            CHARLIE,
+            &item("none", "participant", Some(BOB)),
+            &[],
+        ),
+        with_show(secondwitch, CHARLIE, "away", &charlie, &[100, 110]),
+        subject(room, CHARLIE),
+    ] {
+        replies.receive()?.assert_xml(&on_the_wire(expected))?;
+    }
+    bob.expect_xml(&remote(with_show(secondwitch, BOB, "away", &charlie, &[])))?;
+    alice.expect_xml(&with_show(secondwitch, ALICE, "away", &charlie, &[]))?;
+
+    for occupant in [secondwitch, oldhag] {
+        peer.send(&format!(
+            "<presence from='{CHARLIE}' to='{occupant}' id='refused'>{past_limit}</presence>"
+        ))?;
+        assert_refusal(
+            replies.receive()?,
+            &refusal(occupant).replacen(&no_echo, "", 1),
+        )?;
+    }
+    peer.send(&format!(
+        "<message type='groupchat' from='{CHARLIE}' to='{room}' id='same-nick'><body>{BODY}</body></message>"
+    ))?;
+    replies
+        .receive()?
+        .assert_xml(&on_the_wire(groupchat(secondwitch, CHARLIE, "same-nick")))?;
+    bob.expect_xml(&remote(groupchat(secondwitch, BOB, "same-nick")))?;
+    alice.expect_xml(&groupchat(secondwitch, ALICE, "same-nick"))?;
+
+    let levels: String = (0..CLIENT_DECLARATIONS)
+        .map(|level| format!("<a xmlns='urn:test:{}'>", level % 2))
+        .collect();
+    for content in [
+        format!(
+            "<crowd xmlns='urn:test:crowd'{}/>",
+            declarations(CLIENT_DECLARATIONS - 1)
+        ),
+        levels + &"</a>".repeat(CLIENT_DECLARATIONS),
+        at_limit.clone(),
+    ] {
+        peer.send(&format!(
+            "<presence from='{CHARLIE}' to='{secondwitch}'>{content}</presence>"
+        ))?;
+        let carrying = |to: &str, codes: &[u16]| {
+            presence(secondwitch, to, &charlie, codes).replacen("<x ", &format!("{content}<x "), 1)
+        };
+        replies
+            .receive()?
+            .assert_xml(&on_the_wire(carrying(CHARLIE, &[110])))?;
+        bob.expect_xml(&remote(carrying(BOB, &[])))?;
+        alice.expect_xml(&carrying(ALICE, &[]))?;
+    }
+
+    peer.send(&format!(
+        "<presence from='{CHARLIE}' to='{oldhag}'>{at_limit}</presence>"
+    ))?;
+    let renamed = renamed_item("none", "participant", Some(CHARLIE), "oldhag");
+    for expected in [
+        unavailable(secondwitch, CHARLIE, &renamed, &[303, 110]),
+        with_show(oldhag, CHARLIE, "away", &charlie, &[110]),
+    ] {
+        replies.receive()?.assert_xml(&on_the_wire(expected))?;
+    }
+    bob.expect_xml(&remote(unavailable(secondwitch, BOB, &renamed, &[303])))?;
+    bob.expect_xml(&remote(with_show(oldhag, BOB, "away", &charlie, &[])))?;
+    alice.expect_xml(&unavailable(secondwitch, ALICE, &renamed, &[303]))?;
+    alice.expect_xml(&with_show(oldhag, ALICE, "away", &charlie, &[]))?;
+
+    let mut hecate = pair.b.connect("hecate", PASSWORD, "laptop")?;
+    hecate.send(&format!(
+        "<presence to='{hecatewitch}'>{history}</presence>"
+    ))?;
+    let newcomer = item("none", "participant", Some(hecate_jid));
+    for expected in [
+        presence(
+            firstwitch,
+            hecate_jid,
+            &item("owner", "moderator", Some(ALICE)),
+            &[],
+        ),
+        presence(
+            thirdwitch,
+            hecate_jid,
+            &item("none", "participant", Some(BOB)),
+            &[],
+        ),
+        with_show(oldhag, hecate_jid, "away", &charlie, &[]),
+        presence(hecatewitch, hecate_jid, &newcomer, &[100, 110]),
+        subject(room, hecate_jid),
+    ] {
+        hecate.expect_xml(&remote(expected))?;
+    }
+    replies
+        .receive()?
+        .assert_xml(&on_the_wire(presence(hecatewitch, CHARLIE, &newcomer, &[])))?;
+    bob.expect_xml(&remote(presence(hecatewitch, BOB, &newcomer, &[])))?;
+    alice.expect_xml(&presence(hecatewitch, ALICE, &newcomer, &[]))?;
+
+    peer.send(&format!(
+        "<presence type='unavailable' from='{CHARLIE}' to='{oldhag}'><status>Au revoir</status>{past_limit}</presence>"
+    ))?;
+    let gone = item("none", "none", Some(CHARLIE));
+    let left = |to: &str, codes: &[u16]| {
+        unavailable(oldhag, to, &gone, codes).replacen("<x ", "<status>Au revoir</status><x ", 1)
+    };
+    replies
+        .receive()?
+        .assert_xml(&on_the_wire(left(CHARLIE, &[110])))?;
+    bob.expect_xml(&remote(left(BOB, &[])))?;
+    hecate.expect_xml(&remote(left(hecate_jid, &[])))?;
+    alice.expect_xml(&left(ALICE, &[]))?;
+
+    depart(&mut hecate, hecatewitch, &mut [&mut alice, &mut bob])?;
+    depart(&mut bob, thirdwitch, &mut [&mut alice])?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    peer.close()?;
+    replies.close()?;
+    hecate.close()?;
+    bob.close()?;
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn every_declaration_that_a_client_may_send_in_presence_reaches_another_server() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let content = away(CLIENT_DECLARATIONS);
+    let participant = item("none", "participant", None);
+
+    carol.send(&format!(
+        "<presence to='{secondwitch}'><x xmlns='{MUC}'/>{content}</presence>"
+    ))?;
+    for expected in [
+        presence(firstwitch, CAROL, &item("owner", "moderator", None), &[]),
+        presence(thirdwitch, CAROL, &participant, &[]),
+        with_show(secondwitch, CAROL, "away", &participant, &[110]),
+        subject(room, CAROL),
+    ] {
+        carol.expect_xml(&expected)?;
+    }
+    bob.expect_xml(&remote(with_show(
+        secondwitch,
+        BOB,
+        "away",
+        &participant,
+        &[],
+    )))?;
+    alice.expect_xml(&with_show(
+        secondwitch,
+        ALICE,
+        "away",
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+
+    depart(&mut carol, secondwitch, &mut [&mut alice, &mut bob])?;
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    carol.close()?;
+    bob.close()?;
     alice.close()?;
     pair.stop()?;
     Ok(())

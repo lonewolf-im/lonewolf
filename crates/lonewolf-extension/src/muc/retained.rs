@@ -42,16 +42,15 @@ fn internal<E>(_: E) -> RetainError {
     RetainError::Internal
 }
 
-/// Encodes the top-level children that `keep` accepts by name and namespace, or an empty string when it accepts none.
+/// Copies the top-level children that `keep` accepts by name and namespace into `build`.
 /// `keep` sees every child once, in order and in the client namespace, whatever namespace the stanza arrived in.
-pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
+pub(super) fn kept_children<A: ChunkAllocator, R: ArenaRead>(
     view: &StanzaRef<'_, R>,
     keep: impl FnMut(&str, &str) -> bool,
-    limit: NonZeroUsize,
     build: &mut Arena<A>,
     scratch: &mut Arena<A>,
-) -> Result<Arc<str>, RetainError> {
-    let children = if view.namespace() == StanzaNamespace::Client {
+) -> Result<Vec<Element>, RetainError> {
+    if view.namespace() == StanzaNamespace::Client {
         copy_children(view, keep, build)
     } else {
         let rescoped = view
@@ -60,7 +59,29 @@ pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
         let rescoped = rescoped.resolve(&*scratch).map_err(internal)?;
         copy_children(&rescoped, keep, build)
     }
-    .map_err(internal)?;
+    .map_err(internal)
+}
+
+/// Encodes what [`kept_children`] copies, or an empty string when it copies nothing.
+pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
+    view: &StanzaRef<'_, R>,
+    keep: impl FnMut(&str, &str) -> bool,
+    limit: NonZeroUsize,
+    build: &mut Arena<A>,
+    scratch: &mut Arena<A>,
+) -> Result<Arc<str>, RetainError> {
+    let children = kept_children(view, keep, build, scratch)?;
+    encode(view, children, limit, build, scratch).await
+}
+
+/// Encodes `children` from `build` with the language of `view`, or an empty string when there are none.
+pub(super) async fn encode<A: ChunkAllocator, R: ArenaRead>(
+    view: &StanzaRef<'_, R>,
+    children: Vec<Element>,
+    limit: NonZeroUsize,
+    build: &mut Arena<A>,
+    scratch: &mut Arena<A>,
+) -> Result<Arc<str>, RetainError> {
     if children.is_empty() {
         return Ok(Arc::default());
     }
@@ -109,31 +130,10 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
-    use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
     use lonewolf_xmpp::stanza::RoutedStanza;
 
     use super::retain;
-
-    fn from_stream(namespace: &str, xml: &str) -> RoutedStanza<GlobalChunkAllocator> {
-        futures_executor::block_on(async {
-            let input = format!(
-                "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='{namespace}'>{xml}"
-            );
-            let config = ParserConfig {
-                max_stanza_bytes: NonZeroUsize::new(4_096).unwrap(),
-                arena: ArenaConfig::default(),
-            };
-            let mut parser = XmppParser::new(input.as_bytes(), config, GlobalChunkAllocator);
-            assert!(matches!(
-                parser.next_event().await.unwrap(),
-                Some(StreamEvent::StreamStart { .. })
-            ));
-            let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await.unwrap() else {
-                panic!("expected a stanza");
-            };
-            RoutedStanza::from_parsed(parsed)
-        })
-    }
+    use crate::muc::tests::support::from_stream;
 
     fn retained(stanza: &RoutedStanza<GlobalChunkAllocator>) -> String {
         let view = stanza.resolve().unwrap();

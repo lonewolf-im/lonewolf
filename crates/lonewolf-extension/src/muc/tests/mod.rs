@@ -6,6 +6,7 @@ mod affiliations;
 mod bounces;
 mod budget;
 mod config;
+mod declarations;
 mod destroy;
 mod handler;
 mod history;

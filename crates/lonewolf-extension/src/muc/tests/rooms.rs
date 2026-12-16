@@ -82,7 +82,7 @@ fn message(kind: MessageType, from: &str, to: &str, children: &[El]) -> RoutedSt
     stanza(StanzaType::Message(kind), from, to, Some("msg1"), children)
 }
 
-fn groupchat(from: &str, to: &str) -> RoutedStanza<G> {
+pub(super) fn groupchat(from: &str, to: &str) -> RoutedStanza<G> {
     message(
         MessageType::Groupchat,
         from,

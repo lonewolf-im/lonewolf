@@ -3924,3 +3924,215 @@ fn every_declaration_that_a_client_may_send_in_presence_reaches_another_server()
     pair.stop()?;
     Ok(())
 }
+
+/// Nests 11 elements with an attribute in the stream's namespace, each at another position, so that a copy declares 11
+/// more namespaces than the `declared` ones.
+fn with_stream_attributes(declared: usize) -> String {
+    let nested: String = (0..11)
+        .map(|level| {
+            let plain: String = (0..level).map(|index| format!(" a{index}=''")).collect();
+            format!("<a{plain} stream:a=''>")
+        })
+        .collect();
+    format!(
+        "<crowd xmlns='urn:test:crowd'{}>{nested}{}</crowd>",
+        declarations(declared - 1),
+        "</a>".repeat(11)
+    )
+}
+
+#[test]
+fn messages_at_the_declaration_limit_reach_every_server_and_one_past_it_is_refused() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    pair.b.create_account("hecate", PASSWORD)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let mut hecate = pair.b.connect("hecate", PASSWORD, "laptop")?;
+    available(&mut hecate, "hecate@b.test", "laptop")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let hecate_jid = "hecate@b.test/laptop";
+    let hecatewitch = "room@conference.a.test/hecate";
+    let participant = item("none", "participant", None);
+    submit_to(
+        &mut alice,
+        room,
+        "config1",
+        &[field("muc#roomconfig_changesubject", &["1"])],
+    )?;
+    alice.expect_xml(&result_from(room, ALICE, "config1"))?;
+    alice.expect_xml(&notice_from(room, ALICE))?;
+    bob.expect_xml(&remote(notice_from(room, BOB)))?;
+
+    let (mut peer, server) = ScriptedServer::start(&pair)?;
+    ask_to_enter_as_charlie(&mut peer)?;
+    let mut replies = server.accept()?;
+    for expected in [
+        presence(firstwitch, CHARLIE, &item("owner", "moderator", None), &[]),
+        presence(thirdwitch, CHARLIE, &participant, &[]),
+        presence(secondwitch, CHARLIE, &participant, &[110]),
+        subject(room, CHARLIE),
+    ] {
+        replies.receive()?.assert_xml(&on_the_wire(expected))?;
+    }
+    bob.expect_xml(&remote(presence(secondwitch, BOB, &participant, &[])))?;
+    alice.expect_xml(&presence(
+        secondwitch,
+        ALICE,
+        &item("none", "participant", Some(CHARLIE)),
+        &[],
+    ))?;
+
+    let crowd = |declared: usize| {
+        format!(
+            "<crowd xmlns='urn:test:crowd'{}/>",
+            declarations(declared - 1)
+        )
+    };
+    let body = |extension: &str| format!("<body>{BODY}</body>{extension}");
+    let topic = |extension: &str| format!("<subject>Fire Burn{extension}</subject>");
+    let at_limit = crowd(CLIENT_DECLARATIONS);
+    let past_limit = crowd(CLIENT_DECLARATIONS + 1);
+    // The copy of a message with these is at the limit. The copy of a subject declares one more.
+    let with_attributes = with_stream_attributes(44);
+    let past_limit_with_attributes = with_stream_attributes(45);
+    let message = |from: &str, to: &str, id: &str, content: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='{id}' from='{from}' to='{to}'>{content}</message>"
+        )
+    };
+    let refusal = |to: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' type='error' id='over' from='{room}' to='{to}'>{}</message>",
+            super::stanza_error("modify", "policy-violation")
+        )
+    };
+
+    for content in [body(&past_limit), topic(&past_limit)] {
+        peer.send(&format!(
+            "<message type='groupchat' from='{CHARLIE}' to='{room}' id='over'>{content}</message>"
+        ))?;
+        assert_refusal(replies.receive()?, &on_the_wire(refusal(CHARLIE)))?;
+    }
+    for content in [body(&past_limit_with_attributes), topic(&with_attributes)] {
+        alice.send(&format!(
+            "<message type='groupchat' to='{room}' id='over'>{content}</message>"
+        ))?;
+        assert_refusal(alice.receive()?, &refusal(ALICE))?;
+    }
+
+    for content in [body(&at_limit), topic(&at_limit)] {
+        peer.send(&format!(
+            "<message type='groupchat' from='{CHARLIE}' to='{room}' id='remote'>{content}</message>"
+        ))?;
+        replies.receive()?.assert_xml(&on_the_wire(message(
+            secondwitch,
+            CHARLIE,
+            "remote",
+            &content,
+        )))?;
+        bob.expect_xml(&remote(message(secondwitch, BOB, "remote", &content)))?;
+        alice.expect_xml(&message(secondwitch, ALICE, "remote", &content))?;
+
+        alice.send(&format!(
+            "<message type='groupchat' to='{room}' id='local'>{content}</message>"
+        ))?;
+        replies.receive()?.assert_xml(&on_the_wire(message(
+            firstwitch, CHARLIE, "local", &content,
+        )))?;
+        bob.expect_xml(&remote(message(firstwitch, BOB, "local", &content)))?;
+        alice.expect_xml(&message(firstwitch, ALICE, "local", &content))?;
+    }
+    alice.send(&format!(
+        "<message type='groupchat' to='{room}' id='attributes'>{}</message>",
+        body(&with_attributes)
+    ))?;
+    for reflected in [replies.receive()?, bob.receive()?, alice.receive()?] {
+        assert_eq!(reflected.attribute("id"), Some("attributes"));
+        reflected.child("urn:test:crowd", "crowd")?;
+    }
+
+    alice.send(&format!(
+        "<message type='chat' to='{thirdwitch}' id='private'>{}</message>",
+        body(&at_limit)
+    ))?;
+    bob.expect_xml(&remote(format!(
+        "<message xmlns='{CLIENT}' type='chat' id='private' from='{firstwitch}' to='{BOB}'>{}<x xmlns='{MUC_USER}'/></message>",
+        body(&at_limit)
+    )))?;
+    alice.send(&format!(
+        "<message to='{room}' id='invite'><x xmlns='{MUC_USER}'><invite to='hecate@b.test'/></x>{at_limit}</message>"
+    ))?;
+    hecate.expect_xml(&remote(from_room(
+        room,
+        "hecate@b.test",
+        "invite",
+        "<invite from='alice@a.test'/>",
+    )))?;
+
+    hecate.send(&format!(
+        "<presence to='{hecatewitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    for expected in [
+        presence(
+            firstwitch,
+            hecate_jid,
+            &item("owner", "moderator", None),
+            &[],
+        ),
+        presence(thirdwitch, hecate_jid, &participant, &[]),
+        presence(secondwitch, hecate_jid, &participant, &[]),
+        presence(hecatewitch, hecate_jid, &participant, &[110]),
+    ] {
+        hecate.expect_xml(&remote(expected))?;
+    }
+    for (from, id) in [(secondwitch, "remote"), (firstwitch, "local")] {
+        let kept = message(from, hecate_jid, id, &body(&at_limit));
+        expect_delayed(&mut hecate, room, &remote(kept))?;
+    }
+    let kept = hecate.receive()?;
+    assert_eq!(kept.attribute("id"), Some("attributes"));
+    kept.child("urn:test:crowd", "crowd")?;
+    expect_delayed(
+        &mut hecate,
+        room,
+        &remote(stored_subject(firstwitch, hecate_jid, &topic(&at_limit))),
+    )?;
+    replies.receive()?.assert_xml(&on_the_wire(presence(
+        hecatewitch,
+        CHARLIE,
+        &participant,
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(hecatewitch, BOB, &participant, &[])))?;
+    alice.expect_xml(&presence(
+        hecatewitch,
+        ALICE,
+        &item("none", "participant", Some(hecate_jid)),
+        &[],
+    ))?;
+
+    peer.send(&format!(
+        "<presence type='unavailable' from='{CHARLIE}' to='{secondwitch}'/>"
+    ))?;
+    replies.receive()?.assert_xml(&on_the_wire(unavailable(
+        secondwitch,
+        CHARLIE,
+        &item("none", "none", None),
+        &[110],
+    )))?;
+    for client in [&mut hecate, &mut bob, &mut alice] {
+        super::assert_departure(&client.receive()?, secondwitch);
+    }
+    depart(&mut hecate, hecatewitch, &mut [&mut alice, &mut bob])?;
+    depart(&mut bob, thirdwitch, &mut [&mut alice])?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    peer.close()?;
+    replies.close()?;
+    hecate.close()?;
+    bob.close()?;
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
+}

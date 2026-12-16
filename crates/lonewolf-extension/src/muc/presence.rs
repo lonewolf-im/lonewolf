@@ -5,17 +5,14 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator, HandleError};
-use lonewolf_xmpp::parser::{INGRESS_NAMESPACE_BINDINGS, Parsed};
-use lonewolf_xmpp::stanza::{
-    Element, NodeRef, PresenceType, Stanza, StanzaErrorCondition, StanzaNamespace, StanzaRef,
-    StanzaType,
-};
+use lonewolf_xmpp::parser::Parsed;
+use lonewolf_xmpp::stanza::{Element, NodeRef, StanzaErrorCondition, StanzaRef};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::retained::{self, RetainError};
 use super::room::{HistoryRequest, RoomSecret};
-use super::{NAMESPACE, USER_NAMESPACE, internal};
+use super::{NAMESPACE, USER_NAMESPACE};
 use crate::delivery::DeliveryError;
 
 pub(super) const MAX_RETAINED_PRESENCE_BYTES: usize = 2_048;
@@ -127,35 +124,6 @@ pub(super) fn status_text<R: ArenaRead>(
         .map(Arc::from))
 }
 
-fn condition(error: RetainError) -> StanzaErrorCondition {
-    match error {
-        RetainError::TooLarge => StanzaErrorCondition::NotAcceptable,
-        RetainError::BadRequest => StanzaErrorCondition::BadRequest,
-        RetainError::Internal => StanzaErrorCondition::InternalServerError,
-    }
-}
-
-/// Whether a presence with `children` is within the limits once it is written for another server.
-/// Measures the copy rather than the stanza that arrived, because the next hop checks the copy.
-fn fits_next_hop<A: ChunkAllocator>(
-    children: &[Element],
-    arena: &mut Arena<A>,
-) -> Result<bool, StanzaErrorCondition> {
-    let kind = StanzaType::Presence(PresenceType::Available);
-    let mut copy = Stanza::builder_in(kind, StanzaNamespace::Client, arena);
-    for child in children {
-        copy = copy.child(*child).map_err(internal)?;
-    }
-    let copy = copy.build().map_err(internal)?;
-    let extent = copy
-        .resolve(&*arena)
-        .map_err(internal)?
-        .written_extent_as(StanzaNamespace::Server, MAX_RETAINED_PRESENCE_BYTES)
-        .map_err(internal)?;
-    Ok(extent.len <= MAX_RETAINED_PRESENCE_BYTES
-        && extent.declarations <= INGRESS_NAMESPACE_BINDINGS)
-}
-
 /// Encodes the presence without its `muc` and `muc#user` children, or an empty string when nothing remains.
 /// The server never retains client-supplied `muc#user` content, so no occupant can forge an item or status.
 pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
@@ -164,17 +132,19 @@ pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
     scratch: &mut Arena<A>,
 ) -> Result<Arc<str>, StanzaErrorCondition> {
     // A presence from another server is rescoped whole into `scratch`, password included.
-    if carries_password(view).map_err(internal)? {
+    if carries_password(view).map_err(|_| StanzaErrorCondition::InternalServerError)? {
         scratch.wipe_on_release();
     }
     let keep = |_: &str, namespace: &str| namespace != NAMESPACE && namespace != USER_NAMESPACE;
-    let children = retained::kept_children(view, keep, build, scratch).map_err(condition)?;
-    if !fits_next_hop(&children, build)? {
-        return Err(StanzaErrorCondition::NotAcceptable);
-    }
-    retained::encode(view, children, CEILING, build, scratch)
+    retained::retain(view, keep, CEILING, build, scratch)
         .await
-        .map_err(condition)
+        .map_err(|error| match error {
+            RetainError::TooLarge | RetainError::TooManyDeclarations => {
+                StanzaErrorCondition::NotAcceptable
+            }
+            RetainError::BadRequest => StanzaErrorCondition::BadRequest,
+            RetainError::Internal => StanzaErrorCondition::InternalServerError,
+        })
 }
 
 pub(super) fn parse(

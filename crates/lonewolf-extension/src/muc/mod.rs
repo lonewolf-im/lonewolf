@@ -352,7 +352,7 @@ impl From<StanzaErrorCondition> for RoomRefusal {
 impl From<RetainError> for RoomRefusal {
     fn from(error: RetainError) -> Self {
         match error {
-            RetainError::TooLarge => Self::TooLarge,
+            RetainError::TooLarge | RetainError::TooManyDeclarations => Self::TooLarge,
             RetainError::BadRequest => StanzaErrorCondition::BadRequest.into(),
             RetainError::Internal => StanzaErrorCondition::InternalServerError.into(),
         }
@@ -850,7 +850,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 message,
             }
         } else {
-            let history = self.history_copy(view, room, id.as_deref()).await;
+            let history = self.history_copy(view, room, id.as_deref()).await?;
             CommandKind::Groupchat {
                 real: Arc::clone(&real),
                 message,
@@ -975,29 +975,33 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         Ok(self.enqueue(room, request, command).await?)
     }
 
-    /// The copy of a groupchat that the room keeps for history. None when the room keeps no history, the message has
-    /// no body, or the copy fails, which never stops the reflection.
+    /// The copy of a groupchat that the room keeps for history. None when the service keeps no history, the message has
+    /// no body, or the copy fails, which never stops the reflection. A copy with too many declarations refuses the
+    /// message instead.
     async fn history_copy<R: ArenaRead>(
         &self,
         view: &StanzaRef<'_, R>,
         room: &str,
         id: Option<&str>,
-    ) -> Option<HistoryCopy> {
+    ) -> Result<Option<HistoryCopy>, RoomRefusal> {
         let limits = self.service.limits;
-        if limits.max_history_messages == 0 || !message::has_body(view).ok()? {
-            return None;
+        if limits.max_history_messages == 0 || !message::has_body(view).map_err(internal)? {
+            return Ok(None);
         }
         let room_jid = format!("{room}@{}", self.service.domain);
         let outbound = self.context.outbound;
-        let copy = message::history_copy(view, &room_jid, id, || outbound.arena()).await;
-        if copy.is_err() {
-            tracing::debug!(
-                service_domain = self.service.domain(),
-                outcome = "not_kept",
-                "conference message kept out of history"
-            );
+        match message::history_copy(view, &room_jid, id, || outbound.arena()).await {
+            Ok(copy) => Ok(Some(copy)),
+            Err(error @ RetainError::TooManyDeclarations) => Err(error.into()),
+            Err(_) => {
+                tracing::debug!(
+                    service_domain = self.service.domain(),
+                    outcome = "not_kept",
+                    "conference message kept out of history"
+                );
+                Ok(None)
+            }
         }
-        copy.ok()
     }
 
     /// Enqueues without waiting, then answers here a room that does not exist.

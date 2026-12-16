@@ -6,7 +6,7 @@ use std::time::SystemTime;
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::{Jid, JidError};
-use lonewolf_xmpp::parser::{INGRESS_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
+use lonewolf_xmpp::parser::INGRESS_NAMESPACE_BINDINGS;
 use lonewolf_xmpp::stanza::data_form::{self, FormError, form_type};
 use lonewolf_xmpp::stanza::{BuildError, CLIENT_NAMESPACE, ElementRef, RoutedStanza, StanzaRef};
 
@@ -104,7 +104,7 @@ impl From<HandleError> for CopyRefusal {
 }
 
 /// Refuses a message that is longer than `max` bytes, has more than one element per 32 bytes of `max`,
-/// or declares more namespaces than a client may send once the next hop adds its stream header.
+/// or declares more namespaces than a client may send.
 pub(super) fn check_limits<R: ArenaRead>(
     view: &StanzaRef<'_, R>,
     max: usize,
@@ -113,7 +113,7 @@ pub(super) fn check_limits<R: ArenaRead>(
         .written_extent_as(view.namespace(), max)
         .map_err(|_| CopyRefusal::Internal)?;
     if extent.len > max
-        || extent.declarations + STREAM_HEADER_NAMESPACE_BINDINGS > INGRESS_NAMESPACE_BINDINGS
+        || extent.declarations > INGRESS_NAMESPACE_BINDINGS
         || !view.has_at_most_descendant_elements(max / MESSAGE_BYTES_PER_ELEMENT)?
     {
         return Err(CopyRefusal::TooLarge);
@@ -263,19 +263,17 @@ pub(super) async fn history_copy<A: ChunkAllocator, R: ArenaRead>(
     room: &str,
     id: Option<&str>,
     arena: impl Fn() -> Result<Arena<A>, DeliveryError>,
-) -> Result<HistoryCopy, DeliveryError> {
+) -> Result<HistoryCopy, RetainError> {
     let claims = room_claims(view, room, &arena)?;
     let mut skip = Skip::new(&claims);
     let keep = |name: &str, namespace: &str| skip.keeps_next() && !is_delay(name, namespace);
     let (mut build, mut scratch) = (arena()?, arena()?);
-    let xml = retained::retain(view, keep, HISTORY_CEILING, &mut build, &mut scratch)
-        .await
-        .map_err(|_| DeliveryError)?;
+    let xml = retained::retain(view, keep, HISTORY_CEILING, &mut build, &mut scratch).await?;
     let chars = render::history_chars(room, id, &xml, &mut scratch)?;
     Ok(HistoryCopy {
         xml,
         chars,
-        carried: carried_time(view, &claims)?,
+        carried: carried_time(view, &claims).map_err(DeliveryError::from)?,
     })
 }
 

@@ -3,16 +3,17 @@
 use lonewolf_xmpp::parser::{
     INGRESS_NAMESPACE_BINDINGS, MAX_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS,
 };
-use lonewolf_xmpp::stanza::{IqType, RoutedStanza, StanzaNamespace};
+use lonewolf_xmpp::stanza::{IqType, RoutedStanza, StanzaNamespace, StanzaType};
 
 use super::config::{WHOIS, configure, field};
+use super::persistence::persistent_room;
 use super::rooms::{
     ALICE, BODY, CAROL, CLIENT, HEATH, HEATHWITCH, MUC, ROOM, SECONDWITCH, THIRDWITCH,
-    assert_refused, groupchat, iq, join, open_room,
+    assert_policy_violation, assert_refused, groupchat, iq, join, open_room,
 };
-use super::support::{G, Harness, Out, el, from_stream};
+use super::support::{G, Harness, Out, SERVICE, el, from_stream};
 use crate::delivery::HandlerError;
-use crate::muc::ADMIN_NAMESPACE;
+use crate::muc::{ADMIN_NAMESPACE, USER_NAMESPACE};
 use crate::tests::declarations;
 
 const SERVER: &str = "jabber:server";
@@ -20,43 +21,78 @@ const BOB: &str = "bob@other.example/phone";
 const HECATE: &str = "hecate@other.example/desk";
 const HECATEWITCH: &str = "room@conference.localhost/hecate";
 const ALLOWED: usize = INGRESS_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS;
+/// What [`with_stream_attributes`] may declare. A copy adds 11 declarations to it and leaves out that of the stream.
+const COPY_ALLOWED: usize = ALLOWED - 10;
+/// The most that a copy declares on a link, with the stream header.
+const WIDEST: usize = INGRESS_NAMESPACE_BINDINGS + STREAM_HEADER_NAMESPACE_BINDINGS;
+const STREAM: &str = "http://etherx.jabber.org/streams";
 const REFUSAL: (&str, &str) = ("modify", "not-acceptable");
 
 struct Content {
-    /// Declarations on the presence itself.
+    /// Declarations on the stanza itself.
     inherited: String,
-    xml: String,
+    /// Declarations on a child in the namespace of the stanza.
+    child: String,
+    extension: String,
 }
 
-fn show(declared: usize) -> Content {
+fn on_a_child(declared: usize) -> Content {
     Content {
         inherited: String::new(),
-        xml: format!("<show{}>away</show>", declarations(declared)),
+        child: declarations(declared),
+        extension: String::new(),
     }
 }
 
-/// Puts `declared` namespace declarations in scope, each time in another place of the presence.
-fn every_shape(declared: usize) -> [Content; 5] {
-    let crowd = |namespace: &str| Content {
+fn in_an_extension(extension: String) -> Content {
+    Content {
         inherited: String::new(),
-        xml: format!("<crowd xmlns='{namespace}'{}/>", declarations(declared - 1)),
-    };
+        child: String::new(),
+        extension,
+    }
+}
+
+fn crowd_in(namespace: &str, declared: usize) -> Content {
+    in_an_extension(format!(
+        "<crowd xmlns='{namespace}'{}/>",
+        declarations(declared - 1)
+    ))
+}
+
+/// Puts `declared` namespace declarations in scope, each time in another place of the stanza.
+fn every_shape(declared: usize) -> [Content; 4] {
     let nested: String = (0..declared)
         .map(|level| format!("<a xmlns='urn:test:{}'>", level % 2))
         .collect();
     [
-        show(declared),
-        crowd("urn:test:crowd"),
-        crowd("http://etherx.jabber.org/streams"),
+        on_a_child(declared),
+        crowd_in("urn:test:crowd", declared),
         Content {
             inherited: declarations(declared - 1),
-            xml: "<crowd xmlns='urn:test:crowd'/>".to_owned(),
+            child: String::new(),
+            extension: "<crowd xmlns='urn:test:crowd'/>".to_owned(),
         },
-        Content {
-            inherited: String::new(),
-            xml: nested + &"</a>".repeat(declared),
-        },
+        in_an_extension(nested + &"</a>".repeat(declared)),
     ]
+}
+
+/// Nests 11 elements with an attribute in the stream's namespace, each at another position, so that a copy declares a
+/// prefix for every one.
+fn with_stream_attributes(declared: usize) -> Content {
+    const LEVELS: usize = 11;
+    let nested: String = (0..LEVELS)
+        .map(|level| {
+            let plain: String = (0..level).map(|index| format!(" a{index}=''")).collect();
+            format!("<a{plain} stream:a=''>")
+        })
+        .collect();
+    let short: String = (1..declared)
+        .map(|index| format!(" xmlns:p{index}='u'"))
+        .collect();
+    in_an_extension(format!(
+        "<crowd xmlns='urn:test:crowd'{short}>{nested}{}</crowd>",
+        "</a>".repeat(LEVELS)
+    ))
 }
 
 fn send_presence(
@@ -71,11 +107,82 @@ fn send_presence(
     } else {
         String::new()
     };
-    let Content { inherited, xml } = content;
+    let Content {
+        inherited,
+        child,
+        extension,
+    } = content;
+    // One child, because the copy repeats the inherited declarations on each, which takes it past its size limit.
+    let payload = if extension.is_empty() {
+        &format!("<show{child}>away</show>")
+    } else {
+        extension
+    };
     h.send(from_stream(
         namespace,
-        &format!("<presence from='{from}' to='{to}'{inherited}>{muc}{xml}</presence>"),
+        &format!("<presence from='{from}' to='{to}'{inherited}>{muc}{payload}</presence>"),
     ))
+}
+
+#[derive(Clone, Copy)]
+enum Text {
+    Groupchat,
+    WithoutBody,
+    /// Its content is inside the `<subject/>`, because the room keeps nothing else.
+    Subject,
+    Private,
+}
+
+impl Text {
+    /// What [`with_stream_attributes`] may declare in this message.
+    fn copy_allowed(self) -> usize {
+        // The copy of a `<subject/>` also declares the namespace of the stanza again.
+        COPY_ALLOWED - usize::from(matches!(self, Self::Subject))
+    }
+}
+
+fn send_text(
+    h: &Harness,
+    (namespace, from): (&str, &str),
+    text: Text,
+    id: &str,
+    content: &Content,
+) -> Result<(), HandlerError> {
+    let Content {
+        inherited,
+        child,
+        extension,
+    } = content;
+    let (kind, to) = match text {
+        Text::Groupchat | Text::WithoutBody | Text::Subject => ("groupchat", ROOM),
+        Text::Private => ("chat", THIRDWITCH),
+    };
+    let children = match text {
+        Text::WithoutBody => extension.clone(),
+        Text::Subject => format!("<subject{child}>{BODY}{extension}</subject>"),
+        Text::Groupchat | Text::Private => format!("<body{child}>{BODY}</body>{extension}"),
+    };
+    h.send(from_stream(
+        namespace,
+        &format!(
+            "<message type='{kind}' from='{from}' to='{to}' id='{id}'{inherited}>{children}</message>"
+        ),
+    ))
+}
+
+fn invite_hecate(h: &Harness, (namespace, from): (&str, &str), content: &Content) {
+    let Content {
+        inherited,
+        child,
+        extension,
+    } = content;
+    h.send(from_stream(
+        namespace,
+        &format!(
+            "<message from='{from}' to='{ROOM}' id='invite'{inherited}><x xmlns='{USER_NAMESPACE}'><invite to='{HECATE}'/></x><body{child}>{BODY}</body>{extension}</message>"
+        ),
+    ))
+    .unwrap();
 }
 
 fn leave(h: &Harness, (namespace, from): (&str, &str), content: &str) {
@@ -97,11 +204,18 @@ fn set_role(h: &Harness, nick: &str, role: &str) {
     h.send(iq(IqType::Set, ALICE, ROOM, query)).unwrap();
 }
 
-/// A room that shows real addresses, with Alice and an occupant from another server in it.
+/// A room that shows real addresses, where every occupant may change the subject and invite. Alice and an occupant from
+/// another server are in it.
 fn open_to_all() -> Harness {
     let h = Harness::new(None);
     open_room(&h);
-    configure(&h, ALICE, vec![field(WHOIS, &["anyone"])]).unwrap();
+    let settings = [
+        (WHOIS, "anyone"),
+        ("muc#roomconfig_changesubject", "1"),
+        ("muc#roomconfig_allowinvites", "1"),
+    ];
+    let settings = settings.map(|(name, value)| field(name, &[value]));
+    configure(&h, ALICE, settings.into()).unwrap();
     h.send(join(BOB, THIRDWITCH)).unwrap();
     h.delivered();
     h
@@ -123,10 +237,23 @@ fn to<'a>(sent: &'a [Out], recipient: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// What each message to `recipient` declares on a link.
+fn messages_to(sent: &[RoutedStanza<G>], recipient: &str) -> Vec<usize> {
+    sent.iter()
+        .filter(|stanza| {
+            let view = stanza.resolve().unwrap();
+            matches!(view.stanza_type(), StanzaType::Message(_))
+                && view.to().unwrap().unwrap().as_str() == recipient
+        })
+        .map(declared_on_a_link)
+        .collect()
+}
+
 #[test]
 fn every_copy_of_presence_with_all_that_a_client_may_declare_fits_the_next_hop() {
     for sender in [(SERVER, HEATH), (CLIENT, CAROL)] {
-        for content in every_shape(ALLOWED) {
+        let in_stream = crowd_in(STREAM, ALLOWED);
+        for content in every_shape(ALLOWED).into_iter().chain([in_stream]) {
             let h = open_to_all();
             send_presence(&h, sender, HEATHWITCH, true, &content).unwrap();
             send_presence(&h, sender, HEATHWITCH, false, &content).unwrap();
@@ -137,7 +264,8 @@ fn every_copy_of_presence_with_all_that_a_client_may_declare_fits_the_next_hop()
             set_role(&h, "heath", "none");
             h.poll();
 
-            assert!(h.routed().is_empty(), "{}", content.xml);
+            let routed = h.routed();
+            assert!(routed.is_empty(), "{routed:?}");
             let sent = h.outbound.sender.take_stanzas();
             let mut crowded = [0; 2];
             for stanza in &sent {
@@ -149,7 +277,7 @@ fn every_copy_of_presence_with_all_that_a_client_may_declare_fits_the_next_hop()
                     *count += usize::from(recipient.as_str() == reader && declared > ALLOWED);
                 }
             }
-            assert_eq!(crowded, [5, 2], "{}", content.xml);
+            assert_eq!(crowded, [5, 2], "{}", content.extension);
         }
     }
 }
@@ -158,11 +286,12 @@ fn every_copy_of_presence_with_all_that_a_client_may_declare_fits_the_next_hop()
 fn presence_past_the_declaration_limit_is_refused_and_changes_nothing() {
     let heath = (SERVER, HEATH);
     let h = open_to_all();
-    let over = show(ALLOWED + 1);
+    let over = on_a_child(ALLOWED + 1);
 
     let result = send_presence(&h, heath, HEATHWITCH, true, &over);
     assert_refused(&h, result, HEATH, REFUSAL);
-    for content in every_shape(ALLOWED + 2) {
+    let in_stream = crowd_in(STREAM, ALLOWED + 2);
+    for content in every_shape(ALLOWED + 2).into_iter().chain([in_stream]) {
         let result = send_presence(&h, heath, HEATHWITCH, true, &content);
         assert_refused(&h, result, HEATH, REFUSAL);
     }
@@ -172,7 +301,7 @@ fn presence_past_the_declaration_limit_is_refused_and_changes_nothing() {
     assert_eq!(sent[0].to, HEATH);
     assert!(sent[0].xml.contains("type=\"error\""), "{}", sent[0].xml);
 
-    send_presence(&h, heath, HEATHWITCH, true, &show(ALLOWED)).unwrap();
+    send_presence(&h, heath, HEATHWITCH, true, &on_a_child(ALLOWED)).unwrap();
     assert_eq!(to(&h.delivered(), BOB).len(), 1);
     for occupant in [HEATHWITCH, SECONDWITCH] {
         let result = send_presence(&h, heath, occupant, false, &over);
@@ -193,7 +322,7 @@ fn presence_past_the_declaration_limit_is_refused_and_changes_nothing() {
 fn a_leave_past_the_declaration_limit_is_accepted_and_keeps_only_its_status_text() {
     let heath = (SERVER, HEATH);
     let h = open_to_all();
-    send_presence(&h, heath, HEATHWITCH, true, &show(0)).unwrap();
+    send_presence(&h, heath, HEATHWITCH, true, &on_a_child(0)).unwrap();
     h.delivered();
 
     let declared = declarations(ALLOWED + 1);
@@ -203,7 +332,8 @@ fn a_leave_past_the_declaration_limit_is_accepted_and_keeps_only_its_status_text
         &format!("<status{declared}>Au revoir</status><crowd xmlns='urn:test:crowd'{declared}/>"),
     );
     let sent = h.delivered();
-    assert!(h.routed().is_empty());
+    let routed = h.routed();
+    assert!(routed.is_empty(), "{routed:?}");
     let left = to(&sent, BOB);
     assert_eq!(left.len(), 1, "{sent:?}");
     assert!(left[0].contains("type=\"unavailable\""), "{}", left[0]);
@@ -218,37 +348,162 @@ fn a_leave_past_the_declaration_limit_is_accepted_and_keeps_only_its_status_text
 #[test]
 fn the_limit_applies_to_the_copy_that_the_room_sends() {
     let heath = (SERVER, HEATH);
-    let crowd = |prefixes: usize| {
-        let prefixes: String = (0..prefixes)
-            .map(|index| format!(" xmlns:p{index}='u'"))
-            .collect();
-        let nested: String = (0..11)
-            .map(|level| {
-                let plain: String = (0..level).map(|index| format!(" a{index}=''")).collect();
-                format!("<a{plain} stream:a=''>")
-            })
-            .collect();
-        Content {
-            inherited: String::new(),
-            xml: format!(
-                "<crowd xmlns='urn:x'{prefixes}>{nested}{}</crowd>",
-                "</a>".repeat(11)
-            ),
-        }
-    };
     let h = open_to_all();
-    let result = send_presence(&h, heath, HEATHWITCH, true, &crowd(50));
+    let over = with_stream_attributes(COPY_ALLOWED + 1);
+    let result = send_presence(&h, heath, HEATHWITCH, true, &over);
     assert_refused(&h, result, HEATH, REFUSAL);
     let sent = h.sends();
     assert!(sent.is_empty(), "{sent:?}");
 
-    send_presence(&h, heath, HEATHWITCH, true, &crowd(40)).unwrap();
+    let content = with_stream_attributes(COPY_ALLOWED);
+    send_presence(&h, heath, HEATHWITCH, true, &content).unwrap();
     h.poll();
-    assert!(h.routed().is_empty());
+    let routed = h.routed();
+    assert!(routed.is_empty(), "{routed:?}");
     let sent = h.outbound.sender.take_stanzas();
-    let widest = sent.iter().map(declared_on_a_link).max();
-    assert!(
-        widest.is_some_and(|declared| (ALLOWED..=MAX_NAMESPACE_BINDINGS).contains(&declared)),
-        "{widest:?}"
-    );
+    assert_eq!(sent.iter().map(declared_on_a_link).max(), Some(WIDEST));
+}
+
+#[test]
+fn every_copy_of_a_message_with_all_that_a_client_may_declare_fits_the_next_hop() {
+    for sender in [(SERVER, HEATH), (CLIENT, CAROL)] {
+        // A copy can declare one more namespace for content in the namespace of the stream.
+        let in_stream = crowd_in(STREAM, ALLOWED - 1);
+        for content in every_shape(ALLOWED).into_iter().chain([in_stream]) {
+            let h = open_to_all();
+            h.send(join(sender.1, HEATHWITCH)).unwrap();
+            h.delivered();
+            for text in [Text::Groupchat, Text::Subject, Text::Private] {
+                send_text(&h, sender, text, "m1", &content).unwrap();
+            }
+            invite_hecate(&h, sender, &content);
+            h.send(join(HECATE, HECATEWITCH)).unwrap();
+            h.poll();
+
+            let routed = h.routed();
+            assert!(routed.is_empty(), "{routed:?}");
+            let sent = h.outbound.sender.take_stanzas();
+            let live = messages_to(&sent, BOB);
+            let kept = messages_to(&sent, HECATE);
+            let invited = messages_to(&sent, "hecate@other.example");
+            assert_eq!((live.len(), kept.len(), invited.len()), (3, 2, 1));
+            for declared in live.into_iter().chain(kept) {
+                assert!((ALLOWED..=WIDEST).contains(&declared), "{declared}");
+            }
+            assert!(invited[0] < ALLOWED, "{}", invited[0]);
+        }
+    }
+}
+
+#[test]
+fn a_message_past_the_declaration_limit_is_refused_and_changes_nothing() {
+    for sender in [(SERVER, HEATH), (CLIENT, CAROL)] {
+        let h = open_to_all();
+        h.send(join(sender.1, HEATHWITCH)).unwrap();
+        for text in [Text::Groupchat, Text::Subject] {
+            send_text(&h, sender, text, "kept", &on_a_child(0)).unwrap();
+        }
+        h.delivered();
+        let pending = h.service_queued_bytes();
+
+        for text in [Text::Groupchat, Text::Subject] {
+            let in_copy = with_stream_attributes(text.copy_allowed() + 1);
+            for content in every_shape(ALLOWED + 1).into_iter().chain([in_copy]) {
+                let result = send_text(&h, sender, text, "over", &content);
+                assert_eq!(h.service_queued_bytes(), pending);
+                assert_policy_violation(&h, result, sender.1, "over");
+                let sent = h.sends();
+                assert!(sent.is_empty(), "{sent:?}");
+            }
+        }
+
+        h.send(join(HECATE, HECATEWITCH)).unwrap();
+        let sent = h.delivered();
+        let kept: Vec<&str> = to(&sent, HECATE)
+            .into_iter()
+            .filter(|xml| xml.starts_with("<message"))
+            .collect();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(kept[0].contains("id=\"kept\""), "{}", kept[0]);
+        assert!(kept[1].contains("<subject"), "{}", kept[1]);
+        for xml in kept {
+            assert!(xml.contains(BODY), "{xml}");
+            assert!(!xml.contains("urn:test"), "{xml}");
+        }
+    }
+}
+
+#[test]
+fn the_limit_applies_to_the_copy_of_a_message_that_the_room_keeps() {
+    for sender in [(SERVER, HEATH), (CLIENT, CAROL)] {
+        let h = open_to_all();
+        h.send(join(sender.1, HEATHWITCH)).unwrap();
+        h.delivered();
+        for text in [Text::Groupchat, Text::Subject] {
+            let content = with_stream_attributes(text.copy_allowed());
+            send_text(&h, sender, text, "m1", &content).unwrap();
+        }
+        h.send(join(HECATE, HECATEWITCH)).unwrap();
+        h.poll();
+        let routed = h.routed();
+        assert!(routed.is_empty(), "{routed:?}");
+        let sent = h.outbound.sender.take_stanzas();
+        assert_eq!(messages_to(&sent, BOB).len(), 2);
+        assert_eq!(messages_to(&sent, HECATE), [WIDEST; 2]);
+    }
+}
+
+#[test]
+fn a_message_that_the_room_does_not_keep_is_limited_only_as_it_arrives() {
+    let heath = (SERVER, HEATH);
+    let content = with_stream_attributes(COPY_ALLOWED + 1);
+    let without_history = Harness::new(Some("max_history_messages = 0"));
+    open_room(&without_history);
+    without_history.send(join(BOB, THIRDWITCH)).unwrap();
+    for (h, text) in [
+        (open_to_all(), Text::Private),
+        (open_to_all(), Text::WithoutBody),
+        (without_history, Text::Groupchat),
+    ] {
+        h.send(join(HEATH, HEATHWITCH)).unwrap();
+        h.delivered();
+        send_text(&h, heath, text, "m1", &content).unwrap();
+        h.poll();
+        let routed = h.routed();
+        assert!(routed.is_empty(), "{routed:?}");
+        let sent = h.outbound.sender.take_stanzas();
+        let live = messages_to(&sent, BOB);
+        assert_eq!(live.len(), 1);
+        assert!(live[0] <= WIDEST, "{}", live[0]);
+    }
+}
+
+#[test]
+fn a_stored_subject_at_the_declaration_limit_fits_the_next_hop_after_a_restart() {
+    let alice = (CLIENT, ALICE);
+    for (content, over) in [
+        (on_a_child(ALLOWED), on_a_child(ALLOWED + 1)),
+        (
+            with_stream_attributes(Text::Subject.copy_allowed()),
+            with_stream_attributes(Text::Subject.copy_allowed() + 1),
+        ),
+    ] {
+        let h = Harness::new(None);
+        persistent_room(&h, ALICE, "room");
+        send_text(&h, alice, Text::Subject, "m1", &content).unwrap();
+        h.sends_until_one_to(ALICE);
+        let stored = h.stored(SERVICE);
+        let result = send_text(&h, alice, Text::Subject, "over", &over);
+        assert_policy_violation(&h, result, ALICE, "over");
+        h.poll();
+        assert_eq!(h.stored(SERVICE), stored);
+
+        let h = h.restarted(None).unwrap();
+        h.send(join(HECATE, HECATEWITCH)).unwrap();
+        h.poll();
+        let routed = h.routed();
+        assert!(routed.is_empty(), "{routed:?}");
+        let sent = h.outbound.sender.take_stanzas();
+        assert_eq!(messages_to(&sent, HECATE), [WIDEST]);
+    }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_xmpp::parser::{INGRESS_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
+use lonewolf_xmpp::parser::INGRESS_NAMESPACE_BINDINGS;
 use lonewolf_xmpp::stanza::{
     IqType, MessageType, PresenceType, RoutedStanza, StanzaNamespace, StanzaType,
 };
@@ -1152,7 +1152,7 @@ fn crowded_groupchat(namespace: StanzaNamespace, from: &str, in_scope: usize) ->
                 &[crowded(declarations)],
             )
         })
-        .find(|message| written_extent(message).1 + STREAM_HEADER_NAMESPACE_BINDINGS == in_scope)
+        .find(|message| written_extent(message).1 == in_scope)
         .expect("a message with that many declarations in scope")
 }
 

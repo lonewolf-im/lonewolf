@@ -164,6 +164,7 @@ pub(crate) struct StanzaFrame {
     lang: Option<Handle<str>>,
     invalid_text: bool,
     prefixed_content: bool,
+    foreign_error: bool,
     namespaces: NamespaceContext,
     attributes: AttributesBuilder,
     children: SliceBuilder<Element>,
@@ -198,6 +199,7 @@ impl Frame {
             lang: None,
             invalid_text: false,
             prefixed_content: false,
+            foreign_error: false,
             namespaces: NamespaceContext::default(),
             attributes: AttributesBuilder::new(),
             children: SliceBuilder::new(),
@@ -214,6 +216,13 @@ impl Frame {
     pub(crate) fn reject_prefixed_content(&mut self) {
         if let Self::Stanza(frame) = self {
             frame.prefixed_content = true;
+        }
+    }
+
+    /// Rejects the stanza if its `error` child in `namespace` would turn into a stanza error on another stream.
+    pub(crate) fn reject_foreign_error(&mut self, namespace: &str) {
+        if let Self::Stanza(frame) = self {
+            frame.foreign_error |= namespace != frame.namespace.as_str();
         }
     }
 
@@ -366,6 +375,8 @@ impl StanzaFrame {
             StanzaRejection::BadRequest
         } else if invalid_from || invalid_to {
             StanzaRejection::JidMalformed
+        } else if self.foreign_error {
+            StanzaRejection::BadRequest
         } else {
             return builder.build_validated().map(Completed::Stanza);
         };

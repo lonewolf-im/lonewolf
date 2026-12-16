@@ -3347,3 +3347,168 @@ fn remote_user_whose_server_answers_a_private_message_with_an_error_stays() -> T
     pair.stop()?;
     Ok(())
 }
+
+#[test]
+fn stanzas_with_an_error_child_never_hide_an_occupant_from_another_server() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let fourthwitch = "room@conference.a.test/fourthwitch";
+    let errors = [CLIENT, SERVER, "jabber:component:accept"]
+        .map(|namespace| format!("<error xmlns='{namespace}'/>"));
+    let refusal = |kind: &str, from: &str| {
+        format!(
+            "<{kind} xmlns='{CLIENT}' type='error' id='refused' from='{from}' to='{CAROL}'><error type='modify'><bad-request xmlns='{STANZAS}'/></error></{kind}>"
+        )
+    };
+    create(&mut alice, ALICE, firstwitch)?;
+    submit_to(&mut alice, room, "create1", &[])?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+
+    for error in &errors {
+        carol.send(&format!(
+            "<presence to='{secondwitch}' id='refused'><x xmlns='{MUC}'/>{error}</presence>"
+        ))?;
+        assert_refusal(carol.receive()?, &refusal("presence", secondwitch))?;
+    }
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    carol.send(&format!(
+        "<presence to='{secondwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    for (occupant, codes) in [
+        (firstwitch, &[][..]),
+        (thirdwitch, &[]),
+        (secondwitch, &[110]),
+    ] {
+        let affiliation = if occupant == firstwitch {
+            item("owner", "moderator", None)
+        } else {
+            item("none", "participant", None)
+        };
+        carol.expect_xml(&presence(occupant, CAROL, &affiliation, codes))?;
+    }
+    carol.expect_xml(&subject(room, CAROL))?;
+    alice.expect_xml(&presence(
+        secondwitch,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&remote(presence(
+        secondwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    )))?;
+
+    for error in &errors {
+        carol.send(&format!(
+            "<presence to='{secondwitch}' id='refused'><show>away</show>{error}</presence>"
+        ))?;
+        assert_refusal(carol.receive()?, &refusal("presence", secondwitch))?;
+        carol.send(&format!(
+            "<presence to='{fourthwitch}' id='refused'>{error}</presence>"
+        ))?;
+        assert_refusal(carol.receive()?, &refusal("presence", fourthwitch))?;
+        carol.send(&format!(
+            "<message type='groupchat' to='{room}' id='refused'><body>{BODY}</body>{error}</message>"
+        ))?;
+        assert_refusal(carol.receive()?, &refusal("message", room))?;
+        carol.send(&format!(
+            "<message type='chat' to='{thirdwitch}' id='refused'><body>{BODY}</body>{error}</message>"
+        ))?;
+        assert_refusal(carol.receive()?, &refusal("message", thirdwitch))?;
+    }
+    carol.send(&format!(
+        "<message type='groupchat' to='{room}' id='plain'><body>{BODY}</body></message>"
+    ))?;
+    carol.expect_xml(&groupchat(secondwitch, CAROL, "plain"))?;
+    alice.expect_xml(&groupchat(secondwitch, ALICE, "plain"))?;
+    bob.expect_xml(&remote(groupchat(secondwitch, BOB, "plain")))?;
+
+    bob.send(&format!("<presence type='unavailable' to='{thirdwitch}'/>"))?;
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &item("none", "none", None),
+        &[110],
+    )))?;
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        secondwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    )))?;
+    expect_delayed(
+        &mut bob,
+        room,
+        &remote(groupchat(secondwitch, BOB, "plain")),
+    )?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+
+    for (client, real, jid) in [(&mut alice, ALICE, Some(BOB)), (&mut carol, CAROL, None)] {
+        client.expect_xml(&unavailable(
+            thirdwitch,
+            real,
+            &item("none", "none", jid),
+            &[],
+        ))?;
+        client.expect_xml(&presence(
+            thirdwitch,
+            real,
+            &item("none", "participant", jid),
+            &[],
+        ))?;
+    }
+
+    depart(&mut carol, secondwitch, &mut [&mut alice, &mut bob])?;
+    depart(&mut bob, thirdwitch, &mut [&mut alice])?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    carol.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}

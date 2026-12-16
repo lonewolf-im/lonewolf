@@ -9,7 +9,7 @@ use lonewolf_xmpp::stream::StreamErrorCondition;
 use super::{InboundPeer, IngressContext};
 use crate::router::RoutedStanza;
 use crate::s2s::metrics::{S2sMetrics, StreamClose};
-use crate::stages::ingress::peer::conversion;
+use crate::stages::ingress::delay;
 
 pub(crate) fn violation_close(condition: StreamErrorCondition) -> StreamClose {
     match condition {
@@ -101,19 +101,15 @@ where
                 }
             }
             let (stanza, mut arena) = parsed.into_parts();
-            let converted = conversion::convert(&stanza, &mut arena, |domain| {
-                context.router.serves_domain(domain)
-            })
-            .map_err(|_| StreamErrorCondition::InternalServerError)?;
-            if let Some(converted) = converted {
-                return deliver(RoutedStanza::from_parts(converted, arena)).await;
-            }
-            let reply = conversion::refusal(&stanza, &arena, &context.allocator)
+            let stanza = stanza
+                .rescope_derive_in(StanzaNamespace::Client, &mut arena)
+                .and_then(|stanza| {
+                    delay::discard_forged(stanza, &mut arena, |domain| {
+                        context.router.serves_domain(domain)
+                    })
+                })
                 .map_err(|_| StreamErrorCondition::InternalServerError)?;
-            if let Some(reply) = reply {
-                let _ = context.router.route_remote(reply);
-            }
-            Ok(())
+            deliver(RoutedStanza::from_parts(stanza, arena)).await
         }
         StreamEvent::RejectedStanza(parsed) => {
             let rejected = parsed.value();
@@ -583,17 +579,19 @@ mod tests {
                 ("iq", "type='set'", true),
                 ("iq", "type='result'", false),
             ] {
-                let answering = Answering::new()?;
-                let reply = answering
-                    .refused(&format!(
-                        "<{kind} from='u@remote.test/r' to='v@example.com/desk' id='refused' xml:lang='es' {stanza_type}><error xmlns='jabber:client'/></{kind}>"
-                    ))
-                    .await?;
-                assert_eq!(reply, replies.then(|| bad_request(kind)), "{kind} {stanza_type}");
-                let metrics = answering.fixture.render()?;
-                for name in ["stanzas_received", "bidi_stanzas_received"] {
-                    let sample = format!("lonewolf_s2s_{name}_total{{kind=\"{kind}\"}} 1");
-                    assert!(metrics.lines().any(|line| line == sample), "{sample}");
+                for namespace in ["jabber:client", "jabber:component:accept"] {
+                    let answering = Answering::new()?;
+                    let reply = answering
+                        .refused(&format!(
+                            "<{kind} from='u@remote.test/r' to='v@example.com/desk' id='refused' xml:lang='es' {stanza_type}><error xmlns='{namespace}'/></{kind}>"
+                        ))
+                        .await?;
+                    assert_eq!(reply, replies.then(|| bad_request(kind)), "{kind} {stanza_type} {namespace}");
+                    let metrics = answering.fixture.render()?;
+                    for name in ["stanzas_received", "bidi_stanzas_received"] {
+                        let sample = format!("lonewolf_s2s_{name}_total{{kind=\"{kind}\"}} 1");
+                        assert!(metrics.lines().any(|line| line == sample), "{sample}");
+                    }
                 }
             }
             Ok(())
@@ -606,12 +604,14 @@ mod tests {
         Runtime::new()?.block_on(async {
             let answering = Answering::new()?;
             for kind in ["message", "presence", "iq"] {
-                let reply = answering
-                    .refused(&format!(
-                        "<{kind} from='u@remote.test/r' to='v@example.com/desk' id='refused' type='error'><error xmlns='jabber:client'/><error type='cancel'/></{kind}>"
-                    ))
-                    .await?;
-                assert_eq!(reply, None, "{kind}");
+                for namespace in ["jabber:client", "jabber:component:accept"] {
+                    let reply = answering
+                        .refused(&format!(
+                            "<{kind} from='u@remote.test/r' to='v@example.com/desk' id='refused' type='error'><error xmlns='{namespace}'/><error type='cancel'/></{kind}>"
+                        ))
+                        .await?;
+                    assert_eq!(reply, None, "{kind} {namespace}");
+                }
             }
             Ok(())
         })

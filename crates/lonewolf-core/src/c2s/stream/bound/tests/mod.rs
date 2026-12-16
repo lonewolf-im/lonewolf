@@ -817,6 +817,40 @@ fn corrupt_records_are_skipped_but_whitespace_and_original_full_targets_are_pres
 }
 
 #[test]
+fn stored_stanzas_with_an_error_child_in_another_stanza_namespace_still_replay() -> TestResult {
+    Runtime::new()?.block_on(async {
+        for namespace in ["jabber:server", "jabber:component:accept"] {
+            let content = format!("<body>hi</body><error xmlns=\"{namespace}\"/>");
+            let message = format!(
+                "<message xmlns='jabber:client' to='bob@localhost' id='stored'>{content}</message>"
+            );
+            let fixture = Fixture::new(&[message.as_bytes()]).await?;
+            let mut outbox = fixture.outbox(GlobalChunkAllocator, ControlledWriter::default());
+            flush_and_ack(&fixture, &mut outbox).await?;
+            assert_eq!(
+                outbox.writer.written,
+                [format!("<message xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:client\" to=\"bob@localhost\" id=\"stored\">{content}</message>")]
+            );
+
+            let request = format!(
+                "<presence xmlns='jabber:client' type='subscribe' from='alice@localhost' to='bob@localhost'>{content}</presence>"
+            );
+            let mut arena = Arena::try_new(Default::default())?;
+            let sender = Jid::parse_in("alice@localhost", &mut arena)?;
+            let sender = RosterJid::from(sender.resolve(&arena)?);
+            let request = outbox
+                .parse_stored(request.as_bytes(), StoredKind::Subscription(&sender))
+                .await
+                .map_err(|_| "invalid stored request")?;
+            assert_eq!(request.resolve()?.children()?.count(), 2);
+            drop(outbox);
+            fixture.finish().await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn invalid_backlogs_wait_for_transport_flush_before_releasing_stored_rows() -> TestResult {
     enum Completion {
         Success,

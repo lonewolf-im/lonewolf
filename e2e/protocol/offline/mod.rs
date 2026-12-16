@@ -988,3 +988,34 @@ fn stored_stanzas_preserve_local_and_stream_namespace_bindings() -> TestResult {
     alice.close()?;
     bob.close()
 }
+
+#[test]
+fn messages_refused_for_an_error_child_are_not_stored() -> TestResult {
+    let suite = C2sSuite::start()?;
+    accounts(&suite)?;
+    let mut alice = suite.connect("alice", ALTERNATE_PASSWORD, "desk")?;
+    for namespace in ["jabber:client", "jabber:server", "jabber:component:accept"] {
+        alice.send(&format!("<message to='bob@localhost' type='chat' id='refused'><body>Hello</body><error xmlns='{namespace}'/></message>"))?;
+        let refusal = alice.receive()?;
+        assert_eq!(refusal.attribute("id"), Some("refused"), "{refusal:?}");
+        refusal
+            .child("jabber:client", "error")?
+            .child("urn:ietf:params:xml:ns:xmpp-stanzas", "bad-request")?;
+    }
+    alice
+        .send("<message to='bob@localhost' type='chat' id='stored'><body>Hello</body></message>")?;
+    barrier(&mut alice, "alice@localhost/desk")?;
+
+    let mut bob = suite.connect("bob", OTHER_PASSWORD, "phone")?;
+    bob.send("<presence/>")?;
+    bob.expect_xml(
+        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'/>",
+    )?;
+    receive_stored(
+        &mut bob,
+        "<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='stored'><body>Hello</body></message>",
+    )?;
+    barrier(&mut bob, "bob@localhost/phone")?;
+    alice.close()?;
+    bob.close()
+}

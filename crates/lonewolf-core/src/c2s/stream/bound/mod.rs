@@ -2176,7 +2176,8 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
             },
             self.allocator.clone(),
         )
-        .with_namespace_limit(STORED_NAMESPACE_BINDINGS);
+        .with_namespace_limit(STORED_NAMESPACE_BINDINGS)
+        .accept_foreign_errors();
         if !matches!(
             parser.next_event().await?,
             Some(StreamEvent::StreamStart { .. })

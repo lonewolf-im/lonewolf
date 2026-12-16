@@ -229,20 +229,22 @@ fn stanzas_with_unconvertible_content_are_counted_and_refused_without_delivery()
             ("iq", "type='set'", true),
             ("iq", "type='result'", false),
         ] {
-            let mut fixture = Fixture::new(GlobalChunkAllocator)?;
-            let reply = fixture
-                .refused(&format!(
-                    "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' xml:lang='es' {stanza_type}><error xmlns='jabber:client'/></{kind}>"
-                ))
-                .await?;
-            assert_eq!(
-                reply,
-                replies.then(|| bad_request(kind)),
-                "{kind} {stanza_type}"
-            );
-            let sample =
-                format!("lonewolf_component_stanzas_received_total{{kind=\"{kind}\"}} 1");
-            assert!(fixture.render()?.lines().any(|line| line == sample));
+            for namespace in ["jabber:client", "jabber:server"] {
+                let mut fixture = Fixture::new(GlobalChunkAllocator)?;
+                let reply = fixture
+                    .refused(&format!(
+                        "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' xml:lang='es' {stanza_type}><error xmlns='{namespace}'/></{kind}>"
+                    ))
+                    .await?;
+                assert_eq!(
+                    reply,
+                    replies.then(|| bad_request(kind)),
+                    "{kind} {stanza_type} {namespace}"
+                );
+                let sample =
+                    format!("lonewolf_component_stanzas_received_total{{kind=\"{kind}\"}} 1");
+                assert!(fixture.render()?.lines().any(|line| line == sample));
+            }
         }
         Ok(())
     })
@@ -253,12 +255,14 @@ fn error_stanzas_with_a_second_error_after_conversion_are_dropped_without_a_repl
     Runtime::new()?.block_on(async {
         let mut fixture = Fixture::new(GlobalChunkAllocator)?;
         for kind in ["message", "presence", "iq"] {
-            let reply = fixture
-                .refused(&format!(
-                    "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' type='error'><error xmlns='jabber:client'/><error type='cancel'/></{kind}>"
-                ))
-                .await?;
-            assert_eq!(reply, None, "{kind}");
+            for namespace in ["jabber:client", "jabber:server"] {
+                let reply = fixture
+                    .refused(&format!(
+                        "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' type='error'><error xmlns='{namespace}'/><error type='cancel'/></{kind}>"
+                    ))
+                    .await?;
+                assert_eq!(reply, None, "{kind} {namespace}");
+            }
         }
         Ok(())
     })

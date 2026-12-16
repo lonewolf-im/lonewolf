@@ -272,7 +272,8 @@ fn parse_stream_with_header(
                 arena: ArenaConfig::default(),
             },
             GlobalChunkAllocator,
-        );
+        )
+        .accept_foreign_errors();
         assert!(matches!(
             parser.next_event().await?,
             Some(StreamEvent::StreamStart { .. })

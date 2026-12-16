@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::borrow::Cow;
+
 use lonewolf_util::arena::{Arena, ChunkAllocator, Handle};
 use quick_xml::XmlVersion;
 use quick_xml::events::{BytesStart, attributes::Attribute};
@@ -9,7 +11,7 @@ use quick_xml::name::{
 use smallvec::SmallVec;
 
 use super::{MAX_ATTRIBUTES_PER_ELEMENT, ParseError};
-use crate::stanza::incoming::Frame;
+use crate::stanza::incoming::{Frame, RawEnvelope};
 use crate::stanza::namespace::NamespaceContext;
 use crate::stanza::{
     BuildError, CLIENT_NAMESPACE, COMPONENT_ACCEPT_NAMESPACE, SERVER_NAMESPACE, STREAM_NAMESPACE,
@@ -102,6 +104,73 @@ pub(super) fn push(
     Ok(())
 }
 
+/// Checks the syntax of a whole tag in linear time, for any number of attributes.
+pub(super) fn validate_syntax(start: &BytesStart<'_>) -> Result<(), ParseError> {
+    validate_attribute_spacing(start)?;
+    validate_qname(start.name())?;
+    let validate = |attribute: Result<Attribute<'_>, _>| {
+        let attribute = attribute.map_err(quick_xml::Error::from)?;
+        validate_qname(attribute.key)?;
+        normalized(&attribute).map(drop)
+    };
+    start
+        .attributes()
+        .take(MAX_ATTRIBUTES_PER_ELEMENT)
+        .try_for_each(validate)?;
+    start
+        .attributes()
+        .with_checks(false)
+        .skip(MAX_ATTRIBUTES_PER_ELEMENT)
+        .try_for_each(validate)
+}
+
+/// Reads what a refusal needs from a root tag with any number of attributes.
+///
+/// Returns `None` if the element is not a stanza.
+pub(super) fn envelope<'a>(
+    start: &'a BytesStart<'_>,
+    content_namespace: &str,
+    stream_lang: &'a str,
+) -> Result<Option<RawEnvelope<Cow<'a, str>>>, ParseError> {
+    let Some(kind) = stanza_kind(start.name().into_inner()) else {
+        return Ok(None);
+    };
+    let mut namespace = None;
+    let mut envelope = RawEnvelope {
+        kind,
+        namespace: StanzaNamespace::Client,
+        stanza_type: None,
+        from: None,
+        to: None,
+        id: None,
+        lang: None,
+    };
+    for attribute in start.attributes().with_checks(false) {
+        let attribute = attribute.map_err(quick_xml::Error::from)?;
+        let slot = match attribute.key.into_inner() {
+            "xmlns" => &mut namespace,
+            "type" => &mut envelope.stanza_type,
+            "from" => &mut envelope.from,
+            "to" => &mut envelope.to,
+            "id" => &mut envelope.id,
+            "xml:lang" => &mut envelope.lang,
+            _ => continue,
+        };
+        if slot.replace(normalized(&attribute)?).is_some() {
+            return Err(ParseError::NotWellFormed);
+        }
+    }
+    let namespace = namespace.as_deref().unwrap_or(content_namespace);
+    let Some(namespace) = stanza_namespace(namespace) else {
+        return Ok(None);
+    };
+    envelope.namespace = namespace;
+    if envelope.lang.is_none() && !stream_lang.is_empty() {
+        envelope.lang = Some(Cow::Borrowed(stream_lang));
+    }
+    Ok(Some(envelope))
+}
+
 pub(super) fn element<'a, 'b>(
     resolver: &'a NamespaceResolver,
     start: &'b BytesStart<'_>,
@@ -111,10 +180,25 @@ pub(super) fn element<'a, 'b>(
 }
 
 pub(super) fn is_stanza_namespace(namespace: &str) -> bool {
-    matches!(
-        namespace,
-        CLIENT_NAMESPACE | SERVER_NAMESPACE | COMPONENT_ACCEPT_NAMESPACE
-    )
+    stanza_namespace(namespace).is_some()
+}
+
+fn stanza_namespace(namespace: &str) -> Option<StanzaNamespace> {
+    match namespace {
+        CLIENT_NAMESPACE => Some(StanzaNamespace::Client),
+        SERVER_NAMESPACE => Some(StanzaNamespace::Server),
+        COMPONENT_ACCEPT_NAMESPACE => Some(StanzaNamespace::ComponentAccept),
+        _ => None,
+    }
+}
+
+fn stanza_kind(name: &str) -> Option<StanzaKind> {
+    match name {
+        "message" => Some(StanzaKind::Message),
+        "presence" => Some(StanzaKind::Presence),
+        "iq" => Some(StanzaKind::Iq),
+        _ => None,
+    }
 }
 
 pub(super) fn content_namespace(resolver: &NamespaceResolver) -> Result<&str, ParseError> {
@@ -163,15 +247,12 @@ pub(super) fn frame<A: ChunkAllocator>(
         limit,
     } = context;
     let (name, namespace) = element(resolver, start)?;
-    let stanza_namespace = match namespace {
-        CLIENT_NAMESPACE => Some(StanzaNamespace::Client),
-        SERVER_NAMESPACE => Some(StanzaNamespace::Server),
-        COMPONENT_ACCEPT_NAMESPACE => Some(StanzaNamespace::ComponentAccept),
-        _ => None,
+    let stanza = if root {
+        stanza_namespace(namespace).zip(stanza_kind(name))
+    } else {
+        None
     };
-    let stanza_namespace =
-        stanza_namespace.filter(|_| root && matches!(name, "message" | "presence" | "iq"));
-    if stanza_namespace.is_some() && start.name().prefix().is_some() {
+    if stanza.is_some() && start.name().prefix().is_some() {
         return Err(ParseError::BadNamespacePrefix);
     }
     let (mut namespaces, mut stored) = parent.unwrap_or_default();
@@ -210,12 +291,7 @@ pub(super) fn frame<A: ChunkAllocator>(
             }
         }
     }
-    let mut frame = if let Some(namespace) = stanza_namespace {
-        let kind = match name {
-            "message" => StanzaKind::Message,
-            "presence" => StanzaKind::Presence,
-            _ => StanzaKind::Iq,
-        };
+    let mut frame = if let Some((namespace, kind)) = stanza {
         Frame::stanza(kind, namespace)
     } else {
         let prefix = start
@@ -311,7 +387,7 @@ thread_local! {
     pub(super) static COMPARED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn normalized<'a>(attribute: &Attribute<'a>) -> Result<std::borrow::Cow<'a, str>, ParseError> {
+fn normalized<'a>(attribute: &Attribute<'a>) -> Result<Cow<'a, str>, ParseError> {
     if attribute.value.contains('<') {
         return Err(ParseError::NotWellFormed);
     }

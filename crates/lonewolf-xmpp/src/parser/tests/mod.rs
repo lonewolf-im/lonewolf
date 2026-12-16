@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod properties;
+mod refusal;
 
 use std::alloc::Layout;
 use std::future::Future;
@@ -2325,6 +2326,7 @@ fn complete_stanza_rejections_preserve_ids_and_allow_the_next_stanza() -> TestRe
                 let condition = match reason {
                     StanzaRejection::BadRequest => "bad-request",
                     StanzaRejection::JidMalformed => "jid-malformed",
+                    StanzaRejection::PolicyViolation => "policy-violation",
                 };
                 assert!(
                     error

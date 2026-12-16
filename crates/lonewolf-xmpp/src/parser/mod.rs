@@ -9,22 +9,24 @@ use std::num::NonZeroUsize;
 use std::pin::Pin;
 
 use compio_io::compat::AsyncReadStream;
-use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator, Handle};
 use quick_xml::events::{BytesDecl, BytesStart, Event};
 use quick_xml::name::NamespaceResolver;
 use quick_xml::reader::Reader;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt};
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
-use crate::stanza::incoming::{Completed, Frame};
+use crate::stanza::incoming::{Completed, Frame, RawEnvelope};
 use crate::stanza::{
     BuildError, Element, MAX_ELEMENT_DEPTH, MAX_ELEMENT_NODES, RejectedStanza, STREAM_NAMESPACE,
     Stanza, XML_NAMESPACE, xml,
 };
 
+mod discard;
 mod input;
 mod names;
 
+use discard::Discard;
 use input::{InputLimit, LimitedReader};
 
 /// Applies separately to the XML declaration, stream header, and stream footer.
@@ -54,6 +56,15 @@ const _: () = assert!(
     COMPONENT_NAMESPACE_BINDINGS + NAMESPACE_BINDING_MARGIN <= STORED_NAMESPACE_BINDINGS,
     "every accepted stanza must read back from storage with what the server adds to it"
 );
+
+/// Counts the elements of a stanza that arrives on a server or component stream, with its root.
+pub const MAX_STANZA_ELEMENTS: usize = 16_384;
+/// Leaves room for the elements that servers add to an accepted stanza on its way.
+///
+/// A delay, a stanza ID, a room's extension or an error adds a few of them.
+pub const ELEMENT_MARGIN: usize = 64;
+/// The limit for stanzas that clients send, so that other servers accept them at [`MAX_STANZA_ELEMENTS`].
+pub const INGRESS_STANZA_ELEMENTS: usize = MAX_STANZA_ELEMENTS - ELEMENT_MARGIN;
 
 const MAX_RETAINED_BUFFER_BYTES: usize = 65_536;
 const RETAINED_BUFFER_RESERVE_BYTES: usize = 4_096;
@@ -161,6 +172,17 @@ impl ParseError {
         )
     }
 
+    /// Reports a stanza that exceeds its own limits, except its byte limit.
+    ///
+    /// A shortage of the memory that all stanzas share is not such an excess.
+    pub fn exceeds_stanza_limit(&self) -> bool {
+        match self {
+            Self::TooManyAttributes => true,
+            Self::Build(error) => error.exceeds_stanza_limit(),
+            error => error.exceeds_namespace_limit(),
+        }
+    }
+
     pub fn is_transport_error(&self) -> bool {
         matches!(self, Self::Xml(quick_xml::Error::Io(_)))
     }
@@ -176,21 +198,46 @@ pub struct XmppParser<R, A: ChunkAllocator> {
     reader: Reader<LimitedReader<R>>,
     namespaces: NamespaceResolver,
     max_namespace_bindings: usize,
+    max_elements: usize,
     config: ParserConfig,
     allocator: A,
     scratch: Vec<u8>,
     text: String,
     frames: Vec<Frame>,
-    chain_lengths: Vec<usize>,
+    open: Vec<OpenElement>,
     /// Counts the open frames, from the root down, that form the stanza's run of stanza-namespace elements.
     run_depth: usize,
     reject_prefixed_content: bool,
     accept_foreign_children: bool,
+    refuse_excess: bool,
     stream_lang: String,
     stream_space: Option<String>,
     root_explicit_attributes: bool,
     phase: Phase,
     failed: bool,
+}
+
+/// What the parser needs of an element whose end tag is still to come, also after its stanza is refused.
+struct OpenElement {
+    name_length: usize,
+    bindings: usize,
+}
+
+impl OpenElement {
+    fn new(start: &BytesStart<'_>, bindings: usize) -> Self {
+        Self {
+            name_length: start.name().into_inner().len(),
+            bindings,
+        }
+    }
+}
+
+/// The parts of a top-level element whose end tag is still to come.
+struct Partial<A: ChunkAllocator> {
+    arena: Option<Arena<A>>,
+    envelope: Option<RawEnvelope<Handle<str>>>,
+    elements: usize,
+    nodes: usize,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -269,15 +316,17 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
             reader: Reader::from_reader(LimitedReader::new(reader, MAX_STREAM_HEADER_BYTES)),
             namespaces: namespace_resolver(MAX_NAMESPACE_BINDINGS),
             max_namespace_bindings: MAX_NAMESPACE_BINDINGS,
+            max_elements: MAX_ELEMENT_NODES,
             config,
             allocator,
             scratch: Vec::new(),
             text: String::new(),
             frames: Vec::new(),
-            chain_lengths: Vec::new(),
+            open: Vec::new(),
             run_depth: 0,
             reject_prefixed_content: false,
             accept_foreign_children: false,
+            refuse_excess: false,
             stream_lang: String::new(),
             stream_space: None,
             root_explicit_attributes: false,
@@ -290,6 +339,23 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
     #[must_use]
     pub fn with_namespace_limit(self, limit: usize) -> Self {
         self.with_binding_limit(limit.min(STORED_NAMESPACE_BINDINGS))
+    }
+
+    /// Limits the elements of a stanza to `limit`, which cannot exceed the limit for stored records.
+    #[must_use]
+    pub fn with_element_limit(mut self, limit: usize) -> Self {
+        self.max_elements = limit.min(MAX_ELEMENT_NODES);
+        self
+    }
+
+    /// Refuses a stanza that exceeds a limit other than its size, instead of failing the stream.
+    ///
+    /// The rest of the stanza must still be well-formed, and the byte limit still covers it. Use this only
+    /// on an authenticated stream, because the other side can go on after the excess.
+    #[must_use]
+    pub fn refuse_excess_per_stanza(mut self) -> Self {
+        self.refuse_excess = true;
+        self
     }
 
     /// Rejects a stanza whose content uses a prefixed stanza namespace instead of failing the stream.
@@ -372,7 +438,8 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
     ///
     /// Completed stanza-envelope errors yield [`StreamEvent::RejectedStanza`]. So does a child in another
     /// stanza namespace, unless that is `jabber:client` and the child is not an `error`, and so does
-    /// prefixed stanza-namespace content when it is rejected per stanza.
+    /// prefixed stanza-namespace content when it is rejected per stanza, and a stanza that exceeds a limit
+    /// when that is refused per stanza.
     /// An error or cancellation after the first poll makes the parser unusable.
     /// The incomplete event's arena is dropped in either case.
     ///
@@ -398,7 +465,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
         self.scratch = scratch;
         self.text.clear();
         self.frames.clear();
-        self.chain_lengths.clear();
+        self.open.clear();
         self.run_depth = 0;
         if result.is_ok() {
             if self.scratch.capacity() > MAX_RETAINED_BUFFER_BYTES {
@@ -413,8 +480,12 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
     }
 
     async fn read_next(&mut self, scratch: &mut Vec<u8>) -> Result<StreamEvent<A>, ParseError> {
-        let mut arena = None;
-        let mut nodes = 0;
+        let mut partial = Partial {
+            arena: None,
+            envelope: None,
+            elements: 0,
+            nodes: 0,
+        };
         let mut declaration_seen = false;
         let mut declaration_allowed = false;
         if self.phase == Phase::Initial {
@@ -422,7 +493,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
             validate_stream_start(input).await?;
             declaration_allowed = !input.whitespace_skipped;
         }
-        loop {
+        let refused = loop {
             scratch.clear();
             let event = self.reader.read_event_into_async(scratch).await?;
             match event {
@@ -436,132 +507,26 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                 }
                 Event::Start(ref start) | Event::Empty(ref start) => {
                     let empty = matches!(event, Event::Empty(_));
-                    self.flush_text(arena.as_mut(), &mut nodes)?;
-                    if self.frames.len() == MAX_ELEMENT_DEPTH {
-                        return Err(BuildError::TreeLimitExceeded.into());
-                    }
-                    count_node(&mut nodes)?;
-                    names::push(&mut self.namespaces, start)?;
                     if self.phase == Phase::Initial {
-                        let (name, namespace) = names::element(&self.namespaces, start)?;
-                        if namespace != STREAM_NAMESPACE {
-                            return Err(ParseError::InvalidNamespace);
-                        }
-                        if empty || name != "stream" {
-                            return Err(ParseError::UnexpectedEvent);
-                        }
-                        let mut header_arena =
-                            Arena::try_new_in(self.config.arena, self.allocator.clone())
-                                .map_err(BuildError::from)?;
-                        let (header, _) = names::frame(
-                            &self.namespaces,
-                            start,
-                            &mut header_arena,
-                            names::FrameContext {
-                                root: false,
-                                stream_lang: "",
-                                stream_space: None,
-                                parent: None,
-                                limit: self.max_namespace_bindings,
-                            },
-                        )?;
-                        let header = header.finish(&mut header_arena, &mut self.text)?;
-                        let Completed::Element(value) = header else {
-                            return Err(ParseError::UnexpectedEvent);
-                        };
-                        let content_namespace = names::content_namespace(&self.namespaces)?.into();
-                        let explicit_attributes = has_explicit_attributes(start)?;
-                        if let Some(lang) = value
-                            .resolve(&header_arena)
-                            .map_err(BuildError::from)?
-                            .attribute("lang", XML_NAMESPACE)
-                            .map_err(BuildError::from)?
-                        {
-                            self.stream_lang.push_str(lang);
-                        }
-                        self.stream_space = value
-                            .resolve(&header_arena)
-                            .map_err(BuildError::from)?
-                            .attribute("space", XML_NAMESPACE)
-                            .map_err(BuildError::from)?
-                            .map(str::to_owned);
-                        self.phase = Phase::Open;
-                        self.reader
-                            .get_mut()
-                            .reset(self.config.max_stanza_bytes.get());
-                        return Ok(StreamEvent::StreamStart {
-                            header: Parsed {
-                                value,
-                                arena: header_arena,
-                                explicit_attributes,
-                            },
-                            content_namespace,
-                            extra_header_namespaces: names::has_extra_header_namespaces(
-                                &self.namespaces,
-                            ),
-                        });
+                        return self.stream_header(start, empty);
                     }
-                    let continues_run = self.continues_run(start)?;
-                    if self.frames.is_empty() {
-                        let (name, namespace) = names::element(&self.namespaces, start)?;
-                        if name == "stream" && namespace == STREAM_NAMESPACE {
-                            return Err(ParseError::UnexpectedEvent);
+                    match self.start_element(start, empty, &mut partial) {
+                        Ok(None) => {}
+                        Ok(Some(event)) => return Ok(event),
+                        Err(error) => {
+                            let refused = self.refuse(error, Some(start), &mut partial)?;
+                            if !empty {
+                                self.open.push(OpenElement::new(start, 0));
+                            }
+                            break refused;
                         }
-                        self.root_explicit_attributes = has_explicit_attributes(start)?;
-                    }
-                    if arena.is_none() {
-                        arena = Some(
-                            Arena::try_new_in(self.config.arena, self.allocator.clone())
-                                .map_err(BuildError::from)?,
-                        );
-                    }
-                    let current = arena.as_mut().ok_or(ParseError::UnexpectedEvent)?;
-                    let parent = self
-                        .frames
-                        .last()
-                        .zip(self.chain_lengths.last())
-                        .map(|(frame, length)| (frame.namespaces(), *length));
-                    let (frame, length) = names::frame(
-                        &self.namespaces,
-                        start,
-                        current,
-                        names::FrameContext {
-                            root: self.frames.is_empty(),
-                            stream_lang: &self.stream_lang,
-                            stream_space: self.stream_space.as_deref(),
-                            parent,
-                            limit: self.max_namespace_bindings,
-                        },
-                    )?;
-                    if empty {
-                        self.namespaces.pop();
-                        if let Some(event) = self.finish_frame(frame, &mut arena)? {
-                            return Ok(event);
-                        }
-                    } else {
-                        if continues_run || matches!(frame, Frame::Stanza(_)) {
-                            self.run_depth += 1;
-                        }
-                        self.frames.push(frame);
-                        self.chain_lengths.push(length);
                     }
                 }
-                Event::End(_) => {
-                    self.flush_text(arena.as_mut(), &mut nodes)?;
-                    self.namespaces.pop();
-                    self.chain_lengths.pop();
-                    if let Some(frame) = self.frames.pop() {
-                        self.run_depth = self.run_depth.min(self.frames.len());
-                        if let Some(event) = self.finish_frame(frame, &mut arena)? {
-                            return Ok(event);
-                        }
-                    } else if self.phase == Phase::Open {
-                        self.phase = Phase::Closed;
-                        return Ok(StreamEvent::StreamEnd);
-                    } else {
-                        return Err(ParseError::UnexpectedEvent);
-                    }
-                }
+                Event::End(_) => match self.end_element(&mut partial) {
+                    Ok(None) => {}
+                    Ok(Some(event)) => return Ok(event),
+                    Err(error) => break self.refuse(error, None, &mut partial)?,
+                },
                 Event::Text(text) => {
                     if text.contains("]]>") {
                         return Err(ParseError::NotWellFormed);
@@ -608,28 +573,261 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                 }
                 Event::Eof => return Err(ParseError::UnexpectedEof),
             }
+        };
+        *scratch = Vec::new();
+        self.discard(scratch).await?;
+        Ok(StreamEvent::RejectedStanza(refused))
+    }
+
+    fn stream_header(
+        &mut self,
+        start: &BytesStart<'_>,
+        empty: bool,
+    ) -> Result<StreamEvent<A>, ParseError> {
+        names::push(&mut self.namespaces, start)?;
+        let (name, namespace) = names::element(&self.namespaces, start)?;
+        if namespace != STREAM_NAMESPACE {
+            return Err(ParseError::InvalidNamespace);
+        }
+        if empty || name != "stream" {
+            return Err(ParseError::UnexpectedEvent);
+        }
+        let mut arena = self.new_arena()?;
+        let (header, _) = names::frame(
+            &self.namespaces,
+            start,
+            &mut arena,
+            names::FrameContext {
+                root: false,
+                stream_lang: "",
+                stream_space: None,
+                parent: None,
+                limit: self.max_namespace_bindings,
+            },
+        )?;
+        let Completed::Element(value) = header.finish(&mut arena, &mut self.text)? else {
+            return Err(ParseError::UnexpectedEvent);
+        };
+        let content_namespace = names::content_namespace(&self.namespaces)?.into();
+        let explicit_attributes = has_explicit_attributes(start)?;
+        if let Some(lang) = value
+            .resolve(&arena)
+            .map_err(BuildError::from)?
+            .attribute("lang", XML_NAMESPACE)
+            .map_err(BuildError::from)?
+        {
+            self.stream_lang.push_str(lang);
+        }
+        self.stream_space = value
+            .resolve(&arena)
+            .map_err(BuildError::from)?
+            .attribute("space", XML_NAMESPACE)
+            .map_err(BuildError::from)?
+            .map(str::to_owned);
+        self.phase = Phase::Open;
+        self.reader
+            .get_mut()
+            .reset(self.config.max_stanza_bytes.get());
+        Ok(StreamEvent::StreamStart {
+            header: Parsed {
+                value,
+                arena,
+                explicit_attributes,
+            },
+            content_namespace,
+            extra_header_namespaces: names::has_extra_header_namespaces(&self.namespaces),
+        })
+    }
+
+    /// Always inlined, because a call for each event measurably slows the parser.
+    #[inline(always)]
+    fn start_element(
+        &mut self,
+        start: &BytesStart<'_>,
+        empty: bool,
+        partial: &mut Partial<A>,
+    ) -> Result<Option<StreamEvent<A>>, ParseError> {
+        self.flush_text(partial)?;
+        if self.frames.len() == MAX_ELEMENT_DEPTH || partial.elements == self.max_elements {
+            return Err(BuildError::TreeLimitExceeded.into());
+        }
+        partial.elements += 1;
+        count_node(&mut partial.nodes)?;
+        names::push(&mut self.namespaces, start)?;
+        let continues_run = self.continues_run(start)?;
+        if self.frames.is_empty() {
+            let (name, namespace) = names::element(&self.namespaces, start)?;
+            if name == "stream" && namespace == STREAM_NAMESPACE {
+                return Err(ParseError::UnexpectedEvent);
+            }
+            self.root_explicit_attributes = has_explicit_attributes(start)?;
+        }
+        if partial.arena.is_none() {
+            partial.arena = Some(self.new_arena()?);
+        }
+        let current = partial.arena.as_mut().ok_or(ParseError::UnexpectedEvent)?;
+        let parent = self
+            .frames
+            .last()
+            .zip(self.open.last())
+            .map(|(frame, element)| (frame.namespaces(), element.bindings));
+        let root = self.frames.is_empty();
+        let (frame, bindings) = names::frame(
+            &self.namespaces,
+            start,
+            current,
+            names::FrameContext {
+                root,
+                stream_lang: &self.stream_lang,
+                stream_space: self.stream_space.as_deref(),
+                parent,
+                limit: self.max_namespace_bindings,
+            },
+        )?;
+        if root {
+            partial.envelope = frame.envelope();
+        }
+        if empty {
+            self.namespaces.pop();
+            return self.finish_frame(frame, partial);
+        }
+        if continues_run || matches!(frame, Frame::Stanza(_)) {
+            self.run_depth += 1;
+        }
+        self.frames.push(frame);
+        self.open.push(OpenElement::new(start, bindings));
+        Ok(None)
+    }
+
+    /// Always inlined, because a call for each event measurably slows the parser.
+    #[inline(always)]
+    fn end_element(
+        &mut self,
+        partial: &mut Partial<A>,
+    ) -> Result<Option<StreamEvent<A>>, ParseError> {
+        self.open.pop();
+        self.flush_text(partial)?;
+        self.namespaces.pop();
+        if let Some(frame) = self.frames.pop() {
+            self.run_depth = self.run_depth.min(self.frames.len());
+            self.finish_frame(frame, partial)
+        } else if self.phase == Phase::Open {
+            self.phase = Phase::Closed;
+            Ok(Some(StreamEvent::StreamEnd))
+        } else {
+            Err(ParseError::UnexpectedEvent)
         }
     }
 
-    fn flush_text(
+    /// Turns an exceeded limit into a refusal and releases the memory of the partial stanza.
+    ///
+    /// Returns `error` if it is another error, or if the element is not a stanza.
+    fn refuse(
         &mut self,
-        arena: Option<&mut Arena<A>>,
-        nodes: &mut usize,
-    ) -> Result<(), ParseError> {
+        error: ParseError,
+        tag: Option<&BytesStart<'_>>,
+        partial: &mut Partial<A>,
+    ) -> Result<Parsed<RejectedStanza, A>, ParseError> {
+        if !self.refuse_excess || !error.exceeds_stanza_limit() {
+            return Err(error);
+        }
+        self.release_namespaces()?;
+        let mut arena = self.new_arena()?;
+        let value = if let Some(envelope) = &partial.envelope {
+            let source = partial.arena.as_ref().ok_or(ParseError::UnexpectedEvent)?;
+            let envelope = envelope.resolve(source).map_err(BuildError::from)?;
+            RejectedStanza::over_limit_in(envelope, &mut arena)?
+        } else {
+            let content_namespace = names::content_namespace(&self.namespaces)?;
+            let Some(envelope) = tag
+                .filter(|_| self.frames.is_empty())
+                .map(|tag| names::envelope(tag, content_namespace, &self.stream_lang))
+                .transpose()?
+                .flatten()
+            else {
+                return Err(error);
+            };
+            RejectedStanza::over_limit_in(envelope.as_deref(), &mut arena)?
+        };
+        // The excess can stop the checks of the text and the tag before they are complete.
+        xml::validate_text(&self.text).map_err(|_| ParseError::NotWellFormed)?;
+        if let Some(tag) = tag {
+            names::validate_syntax(tag)?;
+        }
+        partial.arena = None;
+        self.frames = Vec::new();
+        self.text = String::new();
+        Ok(Parsed {
+            value,
+            arena,
+            explicit_attributes: true,
+        })
+    }
+
+    /// Keeps only the declarations of the stream header.
+    fn release_namespaces(&mut self) -> Result<(), ParseError> {
+        self.namespaces.set_level(1);
+        let mut stream = namespace_resolver(self.max_namespace_bindings);
+        stream
+            .push(&BytesStart::new(""))
+            .map_err(quick_xml::Error::from)?;
+        for (prefix, namespace) in self.namespaces.bindings() {
+            stream
+                .add(prefix, namespace)
+                .map_err(quick_xml::Error::from)?;
+        }
+        self.namespaces = stream;
+        Ok(())
+    }
+
+    /// Discards the rest of a refused stanza, up to the last end tag of its open elements.
+    async fn discard(&mut self, scratch: &mut Vec<u8>) -> Result<(), ParseError> {
+        let mut rest = Discard::new();
+        while let Some(element) = self.open.pop() {
+            rest.expect_end_tag(element.name_length);
+            loop {
+                let input = self.reader.get_mut();
+                let available = input.fill_buf().await.map_err(quick_xml::Error::from)?;
+                if available.is_empty() {
+                    return Err(rest.unexpected_end());
+                }
+                let (used, end_tag) = rest.feed(available)?;
+                input.consume(used);
+                if let Some(end_tag) = end_tag {
+                    input.replay(end_tag);
+                    break;
+                }
+            }
+            scratch.clear();
+            let Event::End(_) = self.reader.read_event_into_async(scratch).await? else {
+                return Err(ParseError::NotWellFormed);
+            };
+        }
+        let input = self.reader.get_mut();
+        input.release_replay();
+        input.reset(self.config.max_stanza_bytes.get());
+        Ok(())
+    }
+
+    fn new_arena(&self) -> Result<Arena<A>, ParseError> {
+        Arena::try_new_in(self.config.arena, self.allocator.clone())
+            .map_err(|error| BuildError::from(error).into())
+    }
+
+    fn flush_text(&mut self, partial: &mut Partial<A>) -> Result<(), ParseError> {
         if self.text.is_empty() {
             return Ok(());
         }
-        count_node(nodes)?;
+        count_node(&mut partial.nodes)?;
         let frame = self.frames.last_mut().ok_or(ParseError::UnexpectedEvent)?;
-        frame
-            .text(&self.text, arena.ok_or(ParseError::UnexpectedEvent)?)
-            .map_err(|error| {
-                if matches!(error, BuildError::InvalidText) {
-                    ParseError::NotWellFormed
-                } else {
-                    error.into()
-                }
-            })?;
+        let arena = partial.arena.as_mut().ok_or(ParseError::UnexpectedEvent)?;
+        frame.text(&self.text, arena).map_err(|error| {
+            if matches!(error, BuildError::InvalidText) {
+                ParseError::NotWellFormed
+            } else {
+                error.into()
+            }
+        })?;
         self.text.clear();
         Ok(())
     }
@@ -662,9 +860,9 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
     fn finish_frame(
         &mut self,
         frame: Frame,
-        arena: &mut Option<Arena<A>>,
+        partial: &mut Partial<A>,
     ) -> Result<Option<StreamEvent<A>>, ParseError> {
-        let current = arena.as_mut().ok_or(ParseError::UnexpectedEvent)?;
+        let current = partial.arena.as_mut().ok_or(ParseError::UnexpectedEvent)?;
         let completed = frame.finish(current, &mut self.text)?;
         if let Some(parent) = self.frames.last_mut() {
             let Completed::Element(element) = completed else {
@@ -673,7 +871,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
             parent.child(element, current)?;
             Ok(None)
         } else {
-            let arena = arena.take().ok_or(ParseError::UnexpectedEvent)?;
+            let arena = partial.arena.take().ok_or(ParseError::UnexpectedEvent)?;
             self.reader
                 .get_mut()
                 .reset(self.config.max_stanza_bytes.get());

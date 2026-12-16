@@ -9,13 +9,25 @@ use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 
+/// Where the next bytes come from.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Source {
+    /// The input, after any whitespace.
+    Trimmed,
+    Input,
+    Replay,
+}
+
 pub(super) struct LimitedReader<R> {
     pub(super) inner: R,
     remaining: usize,
     limit: usize,
-    skip_whitespace: bool,
+    source: Source,
     pub(super) whitespace_skipped: bool,
     opening_bracket: bool,
+    /// Read before the input, and not charged to the limit again.
+    replay: Vec<u8>,
+    replayed: usize,
 }
 
 #[derive(Debug)]
@@ -35,16 +47,30 @@ impl<R> LimitedReader<R> {
             inner,
             remaining: limit,
             limit,
-            skip_whitespace: true,
+            source: Source::Trimmed,
             whitespace_skipped: false,
             opening_bracket: false,
+            replay: Vec::new(),
+            replayed: 0,
         }
+    }
+
+    pub(super) fn replay(&mut self, bytes: &[u8]) {
+        self.replay.clear();
+        self.replay.extend_from_slice(bytes);
+        self.replayed = 0;
+        self.source = Source::Replay;
+    }
+
+    pub(super) fn release_replay(&mut self) {
+        self.replay = Vec::new();
+        self.replayed = 0;
     }
 
     pub(super) fn reset(&mut self, limit: usize) {
         self.remaining = limit;
         self.limit = limit;
-        self.skip_whitespace = true;
+        self.source = Source::Trimmed;
         self.whitespace_skipped = false;
         self.opening_bracket = false;
     }
@@ -54,14 +80,17 @@ impl<R: AsyncBufRead + Unpin> AsyncBufRead for LimitedReader<R> {
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
         let this = self.get_mut();
         let mut skipped = 0;
-        while this.skip_whitespace {
+        while this.source != Source::Input {
+            if this.source == Source::Replay {
+                return Poll::Ready(Ok(&this.replay[this.replayed..]));
+            }
             let available = ready!(Pin::new(&mut this.inner).poll_fill_buf(cx))?;
             let whitespace = available
                 .iter()
                 .take_while(|byte| is_whitespace(**byte))
                 .count();
             if whitespace == 0 {
-                this.skip_whitespace = false;
+                this.source = Source::Input;
                 break;
             }
             Pin::new(&mut this.inner).consume(whitespace);
@@ -96,6 +125,13 @@ impl<R: AsyncBufRead + Unpin> AsyncBufRead for LimitedReader<R> {
 
     fn consume(self: Pin<&mut Self>, amount: usize) {
         let this = self.get_mut();
+        if this.source == Source::Replay {
+            this.replayed += amount;
+            if this.replayed >= this.replay.len() {
+                this.source = Source::Input;
+            }
+            return;
+        }
         this.remaining -= amount;
         Pin::new(&mut this.inner).consume(amount);
     }

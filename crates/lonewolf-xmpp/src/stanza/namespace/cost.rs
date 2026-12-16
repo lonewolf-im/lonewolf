@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
 use std::fmt;
 
 use lonewolf_util::arena::{Arena, ArenaConfig};
@@ -13,31 +11,7 @@ use crate::stanza::element::ElementFrame;
 use crate::stanza::{
     CLIENT_NAMESPACE, Element, MessageType, SERVER_NAMESPACE, Stanza, StanzaNamespace, StanzaType,
 };
-
-struct CountingAllocator;
-
-thread_local! {
-    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
-}
-
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.with(|total| total.set(total.get() + 1));
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(pointer, layout) }
-    }
-
-    unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        ALLOCATIONS.with(|total| total.set(total.get() + 1));
-        unsafe { System.realloc(pointer, layout, size) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+use crate::test_support::heap;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -277,9 +251,9 @@ fn measure(shape: &Shape) -> TestResult<Work> {
     OPERATIONS.with(|operations| operations.set(0));
     COMPARED_BYTES.with(|bytes| bytes.set(0));
     let mut counter = Counter(0);
-    ALLOCATIONS.with(|total| total.set(0));
+    let before = heap::allocations();
     view.write_xml_as(shape.target, &mut counter)?;
-    let allocations = ALLOCATIONS.with(Cell::get);
+    let allocations = heap::allocations() - before;
     let mut asynchronous = Vec::new();
     futures_executor::block_on(view.write_xml_async_as(shape.target, &mut asynchronous))?;
     assert_eq!(asynchronous.len(), counter.0);

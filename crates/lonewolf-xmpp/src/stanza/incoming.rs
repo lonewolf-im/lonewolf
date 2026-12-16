@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, Handle, HandleError};
+use lonewolf_util::arena::{Arena, ArenaError, ArenaRead, ChunkAllocator, Handle, HandleError};
 
 use super::element::ElementFrame;
 use super::namespace::NamespaceContext;
 use super::{
     AttributesBuilder, BuildError, CLIENT_NAMESPACE, Element, Header, IqType, MessageType,
     PresenceType, SliceBuilder, Stanza, StanzaBuilder, StanzaErrorCondition, StanzaKind,
-    StanzaNamespace, StanzaType, XML_NAMESPACE, error_element_in, store_text, xml,
+    StanzaNamespace, StanzaRef, StanzaType, XML_NAMESPACE, error_element_in, store_text, xml,
 };
 use crate::jid::{Jid, JidError, JidRef};
 
@@ -26,6 +26,18 @@ pub(crate) enum Completed {
 pub enum StanzaRejection {
     BadRequest,
     JidMalformed,
+    /// The stanza exceeds a limit, so its content is not kept.
+    PolicyViolation,
+}
+
+impl StanzaRejection {
+    fn condition(self) -> StanzaErrorCondition {
+        match self {
+            Self::BadRequest => StanzaErrorCondition::BadRequest,
+            Self::JidMalformed => StanzaErrorCondition::JidMalformed,
+            Self::PolicyViolation => StanzaErrorCondition::PolicyViolation,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -47,7 +59,130 @@ struct RejectedEnvelope {
     lang: Option<Handle<str>>,
 }
 
+/// The attributes of a stanza root that a refusal needs, as received.
+#[derive(Clone, Copy)]
+pub(crate) struct RawEnvelope<T> {
+    pub(crate) kind: StanzaKind,
+    pub(crate) namespace: StanzaNamespace,
+    pub(crate) stanza_type: Option<T>,
+    pub(crate) from: Option<T>,
+    pub(crate) to: Option<T>,
+    pub(crate) id: Option<T>,
+    pub(crate) lang: Option<T>,
+}
+
+impl RawEnvelope<Handle<str>> {
+    pub(crate) fn resolve<'a>(
+        &self,
+        arena: &'a impl ArenaRead,
+    ) -> Result<RawEnvelope<&'a str>, HandleError> {
+        let text = |value: Option<Handle<str>>| value.map(|value| arena.get(value)).transpose();
+        Ok(RawEnvelope {
+            kind: self.kind,
+            namespace: self.namespace,
+            stanza_type: text(self.stanza_type)?,
+            from: text(self.from)?,
+            to: text(self.to)?,
+            id: text(self.id)?,
+            lang: text(self.lang)?,
+        })
+    }
+}
+
+impl<T: std::ops::Deref<Target = str>> RawEnvelope<T> {
+    pub(crate) fn as_deref(&self) -> RawEnvelope<&str> {
+        RawEnvelope {
+            kind: self.kind,
+            namespace: self.namespace,
+            stanza_type: self.stanza_type.as_deref(),
+            from: self.from.as_deref(),
+            to: self.to.as_deref(),
+            id: self.id.as_deref(),
+            lang: self.lang.as_deref(),
+        }
+    }
+}
+
 impl RejectedStanza {
+    /// Refuses a stanza that exceeds a limit while it is parsed, and copies only what a reply needs.
+    pub(crate) fn over_limit_in<A: ChunkAllocator>(
+        raw: RawEnvelope<&str>,
+        arena: &mut Arena<A>,
+    ) -> Result<Self, BuildError> {
+        let mut parse = |raw: Option<&str>| {
+            raw.map_or(Ok((None, false)), |raw| {
+                parsed_address(Jid::parse_in(raw, arena))
+            })
+        };
+        let (from, invalid_from) = parse(raw.from)?;
+        let (to, invalid_to) = parse(raw.to)?;
+        Self {
+            kind: raw.kind,
+            namespace: raw.namespace,
+            reason: if invalid_from || invalid_to {
+                StanzaRejection::JidMalformed
+            } else {
+                StanzaRejection::PolicyViolation
+            },
+            can_reply: allows_reply(raw.kind, raw.stanza_type),
+            invalid_from,
+            invalid_to,
+            envelope: arena.try_alloc(RejectedEnvelope {
+                from,
+                to,
+                id: None,
+                lang: None,
+            })?,
+        }
+        .with_labels(raw.id, raw.lang, arena)
+    }
+
+    /// Refuses a parsed stanza that exceeds a limit later, and copies only what a reply needs.
+    pub fn exceeding_limit_in<A: ChunkAllocator>(
+        stanza: &StanzaRef<'_, impl ArenaRead>,
+        arena: &mut Arena<A>,
+    ) -> Result<Self, BuildError> {
+        let from = stanza.from()?.map(|jid| jid.clone_in(arena)).transpose()?;
+        let to = stanza.to()?.map(|jid| jid.clone_in(arena)).transpose()?;
+        let stanza_type = stanza.stanza_type();
+        Self {
+            kind: stanza.kind(),
+            namespace: stanza.namespace(),
+            reason: StanzaRejection::PolicyViolation,
+            can_reply: !stanza_type.is_error() && stanza_type != StanzaType::Iq(IqType::Result),
+            invalid_from: false,
+            invalid_to: false,
+            envelope: arena.try_alloc(RejectedEnvelope {
+                from,
+                to,
+                id: None,
+                lang: None,
+            })?,
+        }
+        .with_labels(stanza.id()?, stanza.lang()?, arena)
+    }
+
+    /// Keeps the ID and language, or gives up the reply if they alone exceed the memory limit.
+    fn with_labels<A: ChunkAllocator>(
+        mut self,
+        id: Option<&str>,
+        lang: Option<&str>,
+        arena: &mut Arena<A>,
+    ) -> Result<Self, BuildError> {
+        let mut store = |text: Option<&str>| text.map(|text| arena.try_alloc_str(text)).transpose();
+        let labels = store(id).and_then(|id| Ok((id, store(lang)?)));
+        match labels {
+            Ok((id, lang)) => {
+                let envelope = arena.get_mut(self.envelope)?;
+                envelope.id = id;
+                envelope.lang = lang;
+            }
+            Err(ArenaError::ArenaLimitExceeded) => self.can_reply = false,
+            Err(error) => return Err(error.into()),
+        }
+        Ok(self)
+    }
+
     pub fn kind(&self) -> StanzaKind {
         self.kind
     }
@@ -110,23 +245,70 @@ impl RejectedStanza {
         if !self.can_reply {
             return Err(BuildError::InvalidErrorSource);
         }
-        let condition = match self.reason {
-            StanzaRejection::BadRequest => StanzaErrorCondition::BadRequest,
-            StanzaRejection::JidMalformed => StanzaErrorCondition::JidMalformed,
+        let from = if self.invalid_to {
+            Some(server)
+        } else {
+            envelope.to
         };
-        let error = error_element_in(
+        self.error_from_parts(
             self.namespace,
-            condition,
-            None,
-            condition.default_text(),
+            RejectedEnvelope {
+                from,
+                to: Some(authenticated),
+                ..envelope
+            },
             arena,
-        )?;
+        )
+    }
+
+    /// Builds the error for a peer in `output`, so a full `source` arena cannot prevent it.
+    ///
+    /// The reply comes from `server` if the recipient's address is invalid.
+    /// Returns [`BuildError::InvalidErrorSource`] for IQ responses, error stanzas and invalid senders.
+    pub fn error_copied_in<A: ChunkAllocator>(
+        &self,
+        source: &impl ArenaRead,
+        server: &str,
+        namespace: StanzaNamespace,
+        output: &mut Arena<A>,
+    ) -> Result<Stanza, BuildError> {
+        let sender = self.from(source)?.ok_or(BuildError::InvalidErrorSource)?;
+        if !self.can_reply {
+            return Err(BuildError::InvalidErrorSource);
+        }
+        let envelope = source.get(self.envelope)?;
+        let from = match self.to(source)? {
+            Some(to) => Some(to.clone_in(output)?),
+            None if self.invalid_to => {
+                Some(Jid::from_trusted_parts_in(None, server, None, output)?)
+            }
+            None => None,
+        };
+        let to = Some(sender.clone_in(output)?);
+        let mut text = |value: Option<Handle<str>>| -> Result<_, BuildError> {
+            value
+                .map(|value| Ok(output.try_alloc_str(source.get(value)?)?))
+                .transpose()
+        };
+        let id = text(envelope.id)?;
+        let lang = text(envelope.lang)?;
+        self.error_from_parts(namespace, RejectedEnvelope { from, to, id, lang }, output)
+    }
+
+    fn error_from_parts<A: ChunkAllocator>(
+        &self,
+        namespace: StanzaNamespace,
+        reply: RejectedEnvelope,
+        arena: &mut Arena<A>,
+    ) -> Result<Stanza, BuildError> {
+        let condition = self.reason.condition();
+        let error = error_element_in(namespace, condition, None, condition.default_text(), arena)?;
         let stanza_type = match self.kind {
             StanzaKind::Message => StanzaType::Message(MessageType::Error),
             StanzaKind::Presence => StanzaType::Presence(PresenceType::Error),
             StanzaKind::Iq => StanzaType::Iq(IqType::Error),
         };
-        let id = match (envelope.id, self.kind) {
+        let id = match (reply.id, self.kind) {
             (None, StanzaKind::Iq) => Some(arena.try_alloc_str("")?),
             (id, _) => id,
         };
@@ -135,15 +317,11 @@ impl RejectedStanza {
             header: Header {
                 stanza_type,
                 original_message_type: None,
-                namespace: self.namespace,
-                from: if self.invalid_to() {
-                    Some(server)
-                } else {
-                    envelope.to
-                },
-                to: Some(authenticated),
+                namespace,
+                from: reply.from,
+                to: reply.to,
                 id,
-                lang: envelope.lang,
+                lang: reply.lang,
             },
             namespaces: NamespaceContext::default(),
             attributes: AttributesBuilder::new(),
@@ -210,6 +388,21 @@ impl Frame {
         match self {
             Self::Element(frame) => frame.namespaces(),
             Self::Stanza(frame) => frame.namespaces,
+        }
+    }
+
+    pub(crate) fn envelope(&self) -> Option<RawEnvelope<Handle<str>>> {
+        match self {
+            Self::Element(_) => None,
+            Self::Stanza(frame) => Some(RawEnvelope {
+                kind: frame.kind,
+                namespace: frame.namespace,
+                stanza_type: frame.raw_type,
+                from: frame.from,
+                to: frame.to,
+                id: frame.id,
+                lang: frame.lang,
+            }),
         }
     }
 
@@ -338,8 +531,7 @@ impl StanzaFrame {
         scratch: &mut String,
     ) -> Result<Completed, BuildError> {
         let raw_type = self.raw_type.map(|value| arena.get(value)).transpose()?;
-        let can_reply = raw_type != Some("error")
-            && !(self.kind == StanzaKind::Iq && raw_type == Some("result"));
+        let can_reply = allows_reply(self.kind, raw_type);
         let stanza_type = stanza_type(self.kind, raw_type);
         let (from, invalid_from) = address(self.from, arena, scratch)?;
         let (to, invalid_to) = address(self.to, arena, scratch)?;
@@ -367,6 +559,7 @@ impl StanzaFrame {
         };
         let invalid_structure = match builder.validate() {
             Ok(()) => self.invalid_text || self.prefixed_content || stanza_type.is_none(),
+            Err(BuildError::MissingServerAddresses) if invalid_from || invalid_to => false,
             Err(
                 BuildError::MissingIqId
                 | BuildError::InvalidIqPayload
@@ -414,6 +607,10 @@ fn address<A: ChunkAllocator>(
     scratch.push_str(arena.get(raw)?);
     let result = Jid::parse_in(scratch, arena);
     scratch.clear();
+    parsed_address(result)
+}
+
+fn parsed_address(result: Result<Jid, JidError>) -> Result<(Option<Jid>, bool), BuildError> {
     match result {
         Ok(jid) => Ok((Some(jid), false)),
         Err(JidError::EmptyPart(_) | JidError::PartTooLong(_) | JidError::InvalidPart(_)) => {
@@ -421,6 +618,11 @@ fn address<A: ChunkAllocator>(
         }
         Err(error) => Err(error.into()),
     }
+}
+
+/// RFC 6120 section 8.3.1 forbids an error in reply to an error, and section 8.2.3 in reply to an IQ result.
+fn allows_reply(kind: StanzaKind, stanza_type: Option<&str>) -> bool {
+    stanza_type != Some("error") && !(kind == StanzaKind::Iq && stanza_type == Some("result"))
 }
 
 fn stanza_type(kind: StanzaKind, value: Option<&str>) -> Option<StanzaType> {

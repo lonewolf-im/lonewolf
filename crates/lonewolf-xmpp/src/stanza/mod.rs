@@ -265,6 +265,18 @@ pub enum BuildError {
     TreeLimitExceeded,
 }
 
+impl BuildError {
+    /// Reports a stanza that exceeds its own limits, not a shortage of the memory that all stanzas share.
+    pub fn exceeds_stanza_limit(&self) -> bool {
+        matches!(
+            self,
+            Self::TreeLimitExceeded
+                | Self::Allocation(ArenaError::ArenaLimitExceeded)
+                | Self::Jid(JidError::AllocationFailed(ArenaError::ArenaLimitExceeded))
+        )
+    }
+}
+
 /// The size of a serialized stanza.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct WrittenExtent {

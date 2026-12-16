@@ -31,12 +31,14 @@ pub(crate) fn validate_name(
     validate_text(namespace)
 }
 
-fn name_char(ch: char) -> bool {
+#[inline]
+pub(crate) fn name_char(ch: char) -> bool {
     name_start(ch)
         || matches!(ch, '-' | '.' | '0'..='9' | '\u{b7}' | '\u{300}'..='\u{36f}' | '\u{203f}'..='\u{2040}')
 }
 
-fn name_start(ch: char) -> bool {
+#[inline]
+pub(crate) fn name_start(ch: char) -> bool {
     matches!(ch, 'A'..='Z' | '_' | 'a'..='z' | '\u{c0}'..='\u{d6}' | '\u{d8}'..='\u{f6}'
         | '\u{f8}'..='\u{2ff}' | '\u{370}'..='\u{37d}' | '\u{37f}'..='\u{1fff}'
         | '\u{200c}'..='\u{200d}' | '\u{2070}'..='\u{218f}' | '\u{2c00}'..='\u{2fef}'
@@ -54,9 +56,11 @@ pub(crate) fn validate_text(text: &str) -> Result<(), BuildError> {
 
 /// True when every character may appear in XML 1.0 character data.
 pub fn is_xml_text(text: &str) -> bool {
-    text.chars().all(|ch| {
-        matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
-    })
+    text.chars().all(text_char)
+}
+
+pub(crate) fn text_char(ch: char) -> bool {
+    matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
 }
 
 pub(super) fn escape(output: &mut impl fmt::Write, text: &str, attribute: bool) -> fmt::Result {

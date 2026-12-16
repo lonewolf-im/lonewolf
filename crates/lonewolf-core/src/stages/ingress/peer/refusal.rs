@@ -4,7 +4,8 @@ use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{
-    BuildError, RejectedStanza, RoutedStanza, Stanza, StanzaKind, StanzaNamespace,
+    BuildError, RejectedStanza, RoutedStanza, Stanza, StanzaErrorCondition, StanzaKind,
+    StanzaNamespace,
 };
 use lonewolf_xmpp::stream::StreamErrorCondition;
 
@@ -61,6 +62,10 @@ impl<A: ChunkAllocator + Clone> Refused<A> {
 
     pub(crate) fn namespace(&self) -> StanzaNamespace {
         self.stanza.namespace()
+    }
+
+    pub(crate) fn reason(&self) -> StanzaErrorCondition {
+        self.stanza.reason().condition()
     }
 
     pub(crate) fn sender(&self) -> Result<Option<JidRef<'_>>, StreamErrorCondition> {

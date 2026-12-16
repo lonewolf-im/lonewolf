@@ -31,7 +31,7 @@ pub enum StanzaRejection {
 }
 
 impl StanzaRejection {
-    fn condition(self) -> StanzaErrorCondition {
+    pub fn condition(self) -> StanzaErrorCondition {
         match self {
             Self::BadRequest => StanzaErrorCondition::BadRequest,
             Self::JidMalformed => StanzaErrorCondition::JidMalformed,

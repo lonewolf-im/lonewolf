@@ -8,6 +8,7 @@ use lonewolf_xmpp::stream::StreamErrorCondition;
 
 use super::{InboundPeer, IngressContext};
 use crate::router::RoutedStanza;
+use crate::s2s::log_domain;
 use crate::s2s::metrics::{S2sMetrics, StreamClose};
 use crate::stages::ingress::peer::refusal::{Converted, Refused, convert};
 
@@ -104,7 +105,7 @@ where
                 context.router.serves_domain(domain)
             })? {
                 Converted::Stanza(stanza) => deliver(stanza).await,
-                Converted::Refused(refused) => refuse(&refused, context),
+                Converted::Refused(refused) => refuse(&refused, peer, context),
             }
         }
         StreamEvent::RejectedStanza(parsed) => {
@@ -119,7 +120,7 @@ where
             if count_bidi {
                 metrics.bidi_stanza_received(refused.kind());
             }
-            refuse(&refused, context)
+            refuse(&refused, peer, context)
         }
         StreamEvent::Element(parsed) => {
             let element = parsed
@@ -140,11 +141,19 @@ where
 
 fn refuse<A: ChunkAllocator + Clone + 'static>(
     refused: &Refused<A>,
+    peer: &InboundPeer,
     context: &IngressContext<A>,
 ) -> Result<(), StreamErrorCondition> {
-    if let Some(reply) = refused.reply(&context.router, &context.allocator)? {
-        let _ = context.router.route_remote(reply);
-    }
+    let answered = refused
+        .reply(&context.router, &context.allocator)?
+        .is_some_and(|reply| context.router.route_remote(reply).is_ok());
+    tracing::debug!(
+        remote_domain = %log_domain(&peer.remote),
+        stanza_kind = refused.kind().as_str(),
+        reason = refused.reason().as_str(),
+        answered,
+        "s2s stanza refused"
+    );
     Ok(())
 }
 

@@ -112,9 +112,21 @@ fn refuse<A: ChunkAllocator + Clone + 'static>(
     domain: &str,
     context: &Context<A>,
 ) -> Result<(), StreamErrorCondition> {
-    if let Some(reply) = refused.reply(&context.router, &context.allocator)? {
-        let _ = context.registry.reply(domain, context.connection_id, reply);
-    }
+    let answered = refused
+        .reply(&context.router, &context.allocator)?
+        .is_some_and(|reply| {
+            context
+                .registry
+                .reply(domain, context.connection_id, reply)
+                .is_ok()
+        });
+    tracing::debug!(
+        component_domain = %domain,
+        stanza_kind = refused.kind().as_str(),
+        reason = refused.reason().as_str(),
+        answered,
+        "component stanza refused"
+    );
     Ok(())
 }
 

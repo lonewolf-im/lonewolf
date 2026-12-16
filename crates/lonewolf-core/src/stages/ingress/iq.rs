@@ -326,30 +326,30 @@ async fn handle_resource<A: ChunkAllocator + Clone + 'static>(
     request_type: Option<IqRequestType>,
 ) -> Result<IqDisposition<A>, StageFailure> {
     // Every error for a resource comes from the routed form, so each repeats the payload under the same limit.
-    let input = IqInput::Routed(input.into_routed()?);
+    let stanza = input.into_routed()?;
     if destination == Destination::ServerResource
         && let Some(source) = origin.sender()
         && Selection::Explicit.configured(stage.router, source.domain())
     {
-        let verdict = input
-            .check_policy(
-                stage.router,
-                stage.storage,
-                Some(source),
-                None,
-                Snapshot::Fresh,
-                Selection::Explicit,
-            )
-            .await?;
+        let verdict = checks::check_selected(
+            (stage.router, stage.storage),
+            Some(source),
+            None,
+            &stanza.resolve()?,
+            None,
+            Snapshot::Fresh,
+            Selection::Explicit,
+        )
+        .await?;
         if verdict != Verdict::Allow {
-            return Ok(policy_disposition(input, verdict));
+            return Ok(policy_disposition(IqInput::Routed(stanza), verdict));
         }
     }
-    let to = input.addressed_to()?.ok_or(StageFailure)?;
+    let to = stanza.resolve()?.to()?.ok_or(StageFailure)?;
     if to.localpart().is_none() {
         return Ok(if request_type.is_some() {
             IqDisposition::Unavailable {
-                input,
+                input: IqInput::Routed(stanza),
                 condition: StanzaErrorCondition::ServiceUnavailable,
                 response: None,
                 kind: UnavailableKind::Resource,
@@ -372,7 +372,7 @@ async fn handle_resource<A: ChunkAllocator + Clone + 'static>(
                 storage: &storage,
                 target,
                 request: request_type.is_some(),
-                input,
+                input: stanza,
             }
             .run()
             .await
@@ -388,7 +388,7 @@ async fn handle_resource<A: ChunkAllocator + Clone + 'static>(
             storage: stage.storage,
             target,
             request: request_type.is_some(),
-            input,
+            input: stanza,
         }
         .run()
         .await?
@@ -557,7 +557,7 @@ pub(crate) struct ResourceIqWork<'a, A: ChunkAllocator> {
     pub(crate) storage: &'a RedbStorage,
     pub(crate) target: AccountKey,
     pub(crate) request: bool,
-    pub(crate) input: IqInput<A>,
+    pub(crate) input: RoutedStanza<A>,
 }
 
 pub(crate) enum ResourceAuthorization<'a, A: ChunkAllocator> {
@@ -594,12 +594,7 @@ impl<'a, A: ChunkAllocator + Clone> ResourceIqWork<'a, A> {
                 subscribed,
                 ticket,
             } => {
-                let routed = work.input.into_routed()?;
-                let retained = routed.clone();
-                let work = Self {
-                    input: IqInput::Routed(routed),
-                    ..work
-                };
+                let retained = work.input.clone();
                 let result = work.admit(subscribed, ticket).await;
                 Ok(ResourceOutcome::Admitted {
                     input: IqInput::Routed(retained),
@@ -609,7 +604,7 @@ impl<'a, A: ChunkAllocator + Clone> ResourceIqWork<'a, A> {
         }
     }
 
-    pub(crate) async fn authorize(mut self) -> Result<ResourceAuthorization<'a, A>, RouterError> {
+    pub(crate) async fn authorize(self) -> Result<ResourceAuthorization<'a, A>, RouterError> {
         let mut accounts = match &self.source {
             Some(source) => vec![source.clone()],
             None => vec![self.target.clone()],
@@ -626,11 +621,6 @@ impl<'a, A: ChunkAllocator + Clone> ResourceIqWork<'a, A> {
                 .is_some_and(|source| !self.router.policies(source.domain()).is_empty())
                 || !self.router.policies(self.target.domain()).is_empty());
         if !self.request && !policies {
-            self.input = IqInput::Routed(
-                self.input
-                    .into_routed()
-                    .map_err(|_| RouterError::InvalidTarget)?,
-            );
             let ((), ticket) = self
                 .router
                 .order()
@@ -662,36 +652,28 @@ impl<'a, A: ChunkAllocator + Clone> ResourceIqWork<'a, A> {
                 RouterError::Unavailable
             })?;
         if policies {
-            let verdict = self
-                .input
-                .check_policy(
-                    self.router,
-                    self.storage,
-                    self.source.as_ref(),
-                    Some(&self.target),
-                    Snapshot::Ordered(&transaction),
-                    Selection::All,
-                )
-                .await
-                .map_err(|_| RouterError::Unavailable)?;
+            let verdict = checks::check_selected(
+                (self.router, self.storage),
+                self.source.as_ref(),
+                Some(&self.target),
+                &self.input.resolve().map_err(|_| RouterError::Unavailable)?,
+                None,
+                Snapshot::Ordered(&transaction),
+                Selection::All,
+            )
+            .await
+            .map_err(|_| RouterError::Unavailable)?;
             if verdict != Verdict::Allow {
                 drop(transaction);
                 return Ok(ResourceAuthorization::Policy {
-                    input: self.input,
+                    input: IqInput::Routed(self.input),
                     verdict,
                 });
             }
         }
-        self.input = IqInput::Routed(
-            self.input
-                .into_routed()
-                .map_err(|_| RouterError::InvalidTarget)?,
-        );
         let subscribed = if self.request {
-            let IqInput::Routed(stanza) = &self.input else {
-                return Err(RouterError::InvalidTarget);
-            };
-            let observer = stanza
+            let observer = self
+                .input
                 .resolve()
                 .map_err(|_| RouterError::InvalidTarget)?
                 .from()
@@ -727,10 +709,6 @@ impl<'a, A: ChunkAllocator + Clone> ResourceIqWork<'a, A> {
         subscribed: bool,
         mut ticket: Ticket,
     ) -> Result<(), RouterError> {
-        let stanza = self
-            .input
-            .into_routed()
-            .map_err(|_| RouterError::InvalidTarget)?;
         ticket.turn().await;
         if self
             .liveness
@@ -741,12 +719,12 @@ impl<'a, A: ChunkAllocator + Clone> ResourceIqWork<'a, A> {
         }
         let result = if self.request {
             self.router
-                .route_iq_request_guarded(stanza, subscribed, self.liveness)
+                .route_iq_request_guarded(self.input, subscribed, self.liveness)
                 .await
         } else {
             match self.liveness {
-                Some(liveness) => self.router.route_full_guarded(stanza, liveness).await,
-                None => self.router.route_full(stanza).await,
+                Some(liveness) => self.router.route_full_guarded(self.input, liveness).await,
+                None => self.router.route_full(self.input).await,
             }
         };
         drop(ticket);

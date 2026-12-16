@@ -1912,7 +1912,7 @@ fn iq_order_wait_rechecks_directed_grants_replacement_deletion_and_source_retire
                     storage: &storage,
                     target: worker_target,
                     request: true,
-                    input: IqInput::Routed(RoutedStanza::from_parts(stanza, arena)),
+                    input: RoutedStanza::from_parts(stanza, arena),
                 }
                 .admit(false, ticket)
                 .await
@@ -2036,7 +2036,7 @@ fn iq_visibility_reads_prior_roster_revocation_while_delivery_waits_on_order() -
             storage: &fixture.storage,
             target: owner.clone(),
             request: true,
-            input: IqInput::Routed(RoutedStanza::from_parts(stanza, arena)),
+            input: RoutedStanza::from_parts(stanza, arena),
         };
         let mut transaction = fixture.storage.begin_write().await?;
         transaction.remove_roster_item(&owner, &contact).await?;

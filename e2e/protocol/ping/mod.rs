@@ -117,13 +117,13 @@ fn ping_unsupported_requests_keep_generic_iq_errors() -> TestResult {
                 alice.send(&format!(
                     "<iq type='{kind}' to='{target}' id='unsupported'>{payload}</iq>"
                 ))?;
-                alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' id='unsupported'>{payload}<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+                alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='alice@localhost/desk' id='unsupported'>{payload}<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
             }
             if !enabled {
                 alice.send(&format!(
                     "<iq type='get' to='{target}' id='disabled'><ping xmlns='urn:xmpp:ping'/></iq>"
                 ))?;
-                alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' id='disabled'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+                alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='alice@localhost/desk' id='disabled'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
             }
         }
         alice.close()?;
@@ -210,7 +210,7 @@ fn ping_and_disco_are_independently_selectable() -> TestResult {
                         alice.expect_xml(&format!("<iq xmlns='jabber:client' type='result' from='{target}' to='alice@localhost/desk' id='disco'><query xmlns='http://jabber.org/protocol/disco#items'>{items}</query></iq>"))?;
                     }
                 } else {
-                    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' id='disco'><query xmlns='http://jabber.org/protocol/disco#{query}'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+                    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='alice@localhost/desk' id='disco'><query xmlns='http://jabber.org/protocol/disco#{query}'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
                     if ping {
                         alice.send(&format!("<iq type='get' to='{target}' id='after-disco'><ping xmlns='urn:xmpp:ping'/></iq>"))?;
                         alice.expect_xml(&format!("<iq xmlns='jabber:client' type='result' from='{target}' to='alice@localhost/desk' id='after-disco'/>"))?;
@@ -223,7 +223,7 @@ fn ping_and_disco_are_independently_selectable() -> TestResult {
             if ping {
                 alice.expect_xml(&format!("<iq xmlns='jabber:client' type='result' from='{target}' to='alice@localhost/desk' id='ping'/>"))?;
             } else {
-                alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' id='ping'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+                alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='alice@localhost/desk' id='ping'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
             }
         }
         if ping {
@@ -402,12 +402,7 @@ private_key_path = "private-key.pem"
             other.features()?;
             assert_eq!(other.bind(Some("desk"))?, "alice@other.localhost/desk");
             alice.send("<iq type='get' to='alice@other.localhost' id='not-owner'><ping xmlns='urn:xmpp:ping'/></iq>")?;
-            let to = if target_enabled {
-                " to='alice@localhost/desk'"
-            } else {
-                ""
-            };
-            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='alice@other.localhost'{to} id='not-owner'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+            alice.expect_xml("<iq xmlns='jabber:client' type='error' from='alice@other.localhost' to='alice@localhost/desk' id='not-owner'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
             other.send("<presence type='subscribed' to='alice@localhost'/>")?;
             barrier(&mut other)?;
             alice.send("<presence type='subscribe' to='alice@other.localhost'/>")?;
@@ -442,7 +437,7 @@ private_key_path = "private-key.pem"
                     if ping_enabled {
                         client.expect_xml(&format!("<iq xmlns='jabber:client' type='result' from='{target}' to='{source}' id='target'/>"))?;
                     } else {
-                        client.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' id='target'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+                        client.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='{source}' id='target'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
                     }
                     for query in ["info", "items"] {
                         client.send(&format!("<iq type='get' to='{target}' id='disco'><query xmlns='http://jabber.org/protocol/disco#{query}'/></iq>"))?;
@@ -463,7 +458,7 @@ private_key_path = "private-key.pem"
                                 client.expect_xml(&format!("<iq xmlns='jabber:client' type='result' from='{target}' to='{source}' id='disco'><query xmlns='http://jabber.org/protocol/disco#items'/></iq>"))?;
                             }
                         } else {
-                            client.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' id='disco'><query xmlns='http://jabber.org/protocol/disco#{query}'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+                            client.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='{source}' id='disco'><query xmlns='http://jabber.org/protocol/disco#{query}'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
                         }
                     }
                 }
@@ -476,7 +471,7 @@ private_key_path = "private-key.pem"
             client.send(&format!(
                 "<iq type='get' to='{target}' id='own-disabled'><ping xmlns='urn:xmpp:ping'/></iq>"
             ))?;
-            client.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' id='own-disabled'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+            client.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='{target}/desk' id='own-disabled'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
             other.close()?;
             alice.close()?;
         }
@@ -503,7 +498,7 @@ fn full_jid_ping_is_answered_by_the_client_even_when_extension_disabled() -> Tes
         alice.send(
             "<iq type='get' id='barrier' xml:lang=''><query xmlns='urn:test:barrier'/></iq>",
         )?;
-        alice.expect_xml("<iq xmlns='jabber:client' type='error' id='barrier' xml:lang=''><query xmlns='urn:test:barrier'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
+        alice.expect_xml("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='barrier' xml:lang=''><query xmlns='urn:test:barrier'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
         phone.send("<iq type='result' to='alice@localhost/desk' id='sibling'/>")?;
         alice.expect_xml("<iq xmlns='jabber:client' type='result' from='alice@localhost/phone' to='alice@localhost/desk' id='sibling'/>")?;
         let mut bob = suite.unauthenticated_client()?;
@@ -534,7 +529,7 @@ fn full_jid_ping_is_answered_by_the_client_even_when_extension_disabled() -> Tes
             alice.send(
                 "<iq type='get' id='barrier' xml:lang=''><query xmlns='urn:test:barrier'/></iq>",
             )?;
-            alice.expect_xml("<iq xmlns='jabber:client' type='error' id='barrier' xml:lang=''><query xmlns='urn:test:barrier'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
+            alice.expect_xml("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='barrier' xml:lang=''><query xmlns='urn:test:barrier'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
             if kind == "set" {
                 bob.send("<iq type='error' to='alice@localhost/desk' id='endpoint'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>")?;
                 alice.expect_xml("<iq xmlns='jabber:client' type='error' from='bob@localhost/phone' to='alice@localhost/desk' id='endpoint' xml:lang='fr'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>")?;
@@ -685,7 +680,7 @@ fn ping_policy_and_nonlocal_targets_keep_existing_routing() -> TestResult {
     alice.send(
         "<iq type='get' to='blocked@localhost' id='policy'><ping xmlns='urn:xmpp:ping'/></iq>",
     )?;
-    alice.expect_xml("<iq xmlns='jabber:client' type='error' from='blocked@localhost' id='policy'><ping xmlns='urn:xmpp:ping'/><error type='modify'><not-acceptable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>A request value exceeds an allowed limit or has an unsupported format.</text><blocked xmlns='urn:lonewolf:test:policy'/></error></iq>")?;
+    alice.expect_xml("<iq xmlns='jabber:client' type='error' from='blocked@localhost' to='alice@localhost/desk' id='policy'><ping xmlns='urn:xmpp:ping'/><error type='modify'><not-acceptable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>A request value exceeds an allowed limit or has an unsupported format.</text><blocked xmlns='urn:lonewolf:test:policy'/></error></iq>")?;
     toggle(&mut alice, false)?;
     alice.send(
         "<iq type='get' to='blocked@localhost' id='recovered'><ping xmlns='urn:xmpp:ping'/></iq>",
@@ -700,11 +695,6 @@ fn ping_policy_and_nonlocal_targets_keep_existing_routing() -> TestResult {
         alice.send(&format!(
             "<iq type='get' to='{target}' id='nonlocal'><ping xmlns='urn:xmpp:ping'/></iq>"
         ))?;
-        let to = if target == "localhost/resource" {
-            " to='alice@localhost/desk'"
-        } else {
-            ""
-        };
         let text = match condition {
             "remote-server-not-found" => {
                 "The server cannot deliver this request to a remote domain."
@@ -713,7 +703,7 @@ fn ping_policy_and_nonlocal_targets_keep_existing_routing() -> TestResult {
                 "The requested service or operation is unavailable for this target. Check the address and requested feature."
             }
         };
-        alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}'{to} id='nonlocal'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><{condition} xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>{text}</text></error></iq>"))?;
+        alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='alice@localhost/desk' id='nonlocal'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><{condition} xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>{text}</text></error></iq>"))?;
     }
     alice.send("<iq type='get' to='echo.localhost' id='service-ping'><ping xmlns='urn:xmpp:ping'/></iq><iq type='get' to='echo.localhost' id='service-control'><query xmlns='urn:lonewolf:test:service'/></iq>")?;
     alice.expect_xml("<iq xmlns='jabber:client' type='result' from='echo.localhost' to='alice@localhost/desk' id='service-control'><query xmlns='urn:lonewolf:test:service'><count>0</count></query></iq>")?;

@@ -515,12 +515,12 @@ fn remote_error_stanzas_and_iq_results_are_silent_in_a_mixed_sequence() -> TestR
         "remote.example/phone",
     ] {
         alice.send(&format!("<message type='error' to='{target}' id='silent'><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></message><presence type='error' to='{target}' id='silent'><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></presence><iq type='result' to='{target}' id='silent'/><iq type='error' to='{target}' id='silent'><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq><message type='chat' to='{target}' id='message'/><iq type='get' to='{target}' id='iq'><query xmlns='urn:test'/></iq><presence to='{target}' id='presence'/>"))?;
-        for (kind, id, payload, to) in [
-            ("message", "message", "", " to='alice@localhost/desk'"),
-            ("iq", "iq", "<query xmlns='urn:test'/>", ""),
-            ("presence", "presence", "", " to='alice@localhost/desk'"),
+        for (kind, id, payload) in [
+            ("message", "message", ""),
+            ("iq", "iq", "<query xmlns='urn:test'/>"),
+            ("presence", "presence", ""),
         ] {
-            alice.expect_xml(&format!("<{kind} xmlns='jabber:client' type='error' from='{target}' id='{id}'{to}>{payload}<error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error></{kind}>"))?;
+            alice.expect_xml(&format!("<{kind} xmlns='jabber:client' type='error' from='{target}' id='{id}' to='alice@localhost/desk'>{payload}<error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error></{kind}>"))?;
         }
     }
     alice.send("<message to='alice@localhost/desk' id='sentinel'/>")?;
@@ -1027,7 +1027,7 @@ fn unsupported_unaddressed_iq_get_returns_service_unavailable() -> TestResult {
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query>
      </iq>"#,
     )?;
-    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' id='unsupported'>
+    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='unsupported'>
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error>
      </iq>"#)?;
     alice.close()
@@ -1044,7 +1044,7 @@ fn unsupported_server_iq_get_returns_service_unavailable() -> TestResult {
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query>
      </iq>"#,
     )?;
-    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' id='unsupported' from='localhost'>
+    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='unsupported' from='localhost'>
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error>
      </iq>"#)?;
     alice.close()
@@ -1061,7 +1061,7 @@ fn unsupported_remote_server_iq_get_returns_remote_server_not_found() -> TestRes
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query>
      </iq>"#,
     )?;
-    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' id='unsupported' from='remote.example'>
+    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='unsupported' from='remote.example'>
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query><error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error>
      </iq>"#)?;
     alice.close()
@@ -1078,7 +1078,7 @@ fn unsupported_bare_jid_iq_get_returns_service_unavailable() -> TestResult {
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query>
      </iq>"#,
     )?;
-    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' id='unsupported' from='alice@localhost'>
+    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='unsupported' from='alice@localhost'>
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error>
      </iq>"#)?;
     alice.close()
@@ -1112,7 +1112,7 @@ fn unsupported_unaddressed_iq_set_returns_service_unavailable() -> TestResult {
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query>
      </iq>"#,
     )?;
-    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' id='unsupported'>
+    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='unsupported'>
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error>
      </iq>"#)?;
     alice.close()
@@ -1129,7 +1129,7 @@ fn unsupported_server_iq_set_returns_service_unavailable() -> TestResult {
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query>
      </iq>"#,
     )?;
-    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' id='unsupported' from='localhost'>
+    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='unsupported' from='localhost'>
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error>
      </iq>"#)?;
     alice.close()
@@ -1146,7 +1146,7 @@ fn unsupported_remote_server_iq_set_returns_remote_server_not_found() -> TestRes
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query>
      </iq>"#,
     )?;
-    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' id='unsupported' from='remote.example'>
+    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='unsupported' from='remote.example'>
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query><error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error>
      </iq>"#)?;
     alice.close()
@@ -1163,7 +1163,7 @@ fn unsupported_bare_jid_iq_set_returns_service_unavailable() -> TestResult {
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query>
      </iq>"#,
     )?;
-    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' id='unsupported' from='alice@localhost'>
+    alice.expect_xml(r#"<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='unsupported' from='alice@localhost'>
         <query xmlns='urn:test:outer'><child xmlns='urn:test:inner'/></query><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error>
      </iq>"#)?;
     alice.close()
@@ -1530,7 +1530,7 @@ fn unhandled_bare_jid_iq_is_answered_for_an_available_account() -> TestResult {
     let (_suite, mut alice, mut bob) = alice_and_available_bob(0)?;
     alice
         .send("<iq type='get' to='bob@localhost' id='u'><query xmlns='urn:test:unknown'/></iq>")?;
-    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='u' from='bob@localhost'><query xmlns='urn:test:unknown'/>{UNAVAILABLE}</iq>"))?;
+    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='u' from='bob@localhost'><query xmlns='urn:test:unknown'/>{UNAVAILABLE}</iq>"))?;
     barrier(&mut bob)?;
     alice.close()?;
     bob.close()
@@ -1544,7 +1544,7 @@ fn unhandled_bare_jid_iq_is_answered_for_an_offline_account() -> TestResult {
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
     alice
         .send("<iq type='get' to='bob@localhost' id='u'><query xmlns='urn:test:unknown'/></iq>")?;
-    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='u' from='bob@localhost'><query xmlns='urn:test:unknown'/>{UNAVAILABLE}</iq>"))?;
+    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='u' from='bob@localhost'><query xmlns='urn:test:unknown'/>{UNAVAILABLE}</iq>"))?;
     alice.close()
 }
 
@@ -1584,4 +1584,37 @@ fn client_delays_claiming_the_server_are_discarded_before_delivery() -> TestResu
     bob.expect_xml(&format!("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='d'><body>Hello</body>{KEPT_DELAYS}</message>"))?;
     alice.close()?;
     bob.close()
+}
+
+#[test]
+fn iq_errors_carry_the_full_client_address_for_every_destination() -> TestResult {
+    let suite = C2sSuite::start()?;
+    suite.create_account("alice", PASSWORD)?;
+    suite.create_account("bob", PASSWORD)?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    let unavailable = "<service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text>";
+    let unreachable = "<remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text>";
+    for (target, error) in [
+        (None, unavailable),
+        (Some("alice@localhost"), unavailable),
+        (Some("alice@localhost/missing"), unavailable),
+        (Some("bob@localhost"), unavailable),
+        (Some("bob@localhost/missing"), unavailable),
+        (Some("missing@localhost"), unavailable),
+        (Some("missing@localhost/desk"), unavailable),
+        (Some("localhost"), unavailable),
+        (Some("localhost/missing"), unavailable),
+        (Some("remote.example"), unreachable),
+        (Some("bob@remote.example/desk"), unreachable),
+    ] {
+        let to = target.map_or_else(String::new, |target| format!(" to='{target}'"));
+        let from = target.map_or_else(String::new, |target| format!(" from='{target}'"));
+        for kind in ["get", "set"] {
+            alice.send(&format!(
+                "<iq type='{kind}'{to} id='u'><query xmlns='urn:test'/></iq>"
+            ))?;
+            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='u'{from} to='alice@localhost/desk'><query xmlns='urn:test'/><error type='cancel'>{error}</error></iq>"))?;
+        }
+    }
+    alice.close()
 }

@@ -520,7 +520,7 @@ fn private_and_disco_are_independently_selectable() -> TestResult {
         if private {
             expect_result(&mut alice, "own", None, DESK, &own)?;
         } else {
-            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='own'>{own}<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>{UNAVAILABLE}</text></error></iq>"))?;
+            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='{DESK}' id='own'>{own}<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>{UNAVAILABLE}</text></error></iq>"))?;
         }
         if disco {
             let feature = if private {

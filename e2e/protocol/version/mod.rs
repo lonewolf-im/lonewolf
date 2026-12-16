@@ -84,7 +84,7 @@ fn software_version_follows_the_target_hosts_configuration() -> TestResult {
             if enabled {
                 alice.expect_xml(&format!("<iq xmlns='jabber:client' type='result' id='{id}' from='{target}' to='alice@localhost/desk'>{}</iq>", reply(os)))?;
             } else {
-                alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='{id}' from='{target}'>{QUERY}{UNAVAILABLE}</iq>"))?;
+                alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='{id}' from='{target}'>{QUERY}{UNAVAILABLE}</iq>"))?;
             }
         }
         alice.close()?;
@@ -104,17 +104,17 @@ fn software_version_is_not_answered_for_accounts() -> TestResult {
         alice.send(&format!(
             "<iq type='get' to='{target}' id='account'>{QUERY}</iq>"
         ))?;
-        alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='account' from='{target}'>{QUERY}{UNAVAILABLE}</iq>"))?;
+        alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='account' from='{target}'>{QUERY}{UNAVAILABLE}</iq>"))?;
     }
     alice.send(&format!("<iq type='get' id='account'>{QUERY}</iq>"))?;
     alice.expect_xml(&format!(
-        "<iq xmlns='jabber:client' type='error' id='account'>{QUERY}{UNAVAILABLE}</iq>"
+        "<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='account'>{QUERY}{UNAVAILABLE}</iq>"
     ))?;
     mutually_subscribe(&mut alice, "alice", &mut bob, "bob")?;
     alice.send(&format!(
         "<iq type='get' to='bob@localhost' id='account'>{QUERY}</iq>"
     ))?;
-    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='account' from='bob@localhost'>{QUERY}{UNAVAILABLE}</iq>"))?;
+    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='account' from='bob@localhost'>{QUERY}{UNAVAILABLE}</iq>"))?;
     alice.close()?;
     bob.close()
 }
@@ -128,7 +128,7 @@ fn software_version_sets_and_nonlocal_targets_keep_generic_errors() -> TestResul
         "<iq type='set' to='localhost' id='set'>{QUERY}</iq>"
     ))?;
     alice.expect_xml(&format!(
-        "<iq xmlns='jabber:client' type='error' id='set' from='localhost'>{QUERY}{UNAVAILABLE}</iq>"
+        "<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='set' from='localhost'>{QUERY}{UNAVAILABLE}</iq>"
     ))?;
     alice.send(&format!(
         "<iq type='get' to='localhost/console' id='nonlocal'>{QUERY}</iq>"
@@ -137,7 +137,7 @@ fn software_version_sets_and_nonlocal_targets_keep_generic_errors() -> TestResul
     alice.send(&format!(
         "<iq type='get' to='remote.example' id='nonlocal'>{QUERY}</iq>"
     ))?;
-    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='nonlocal' from='remote.example'>{QUERY}<error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error></iq>"))?;
+    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='nonlocal' from='remote.example'>{QUERY}<error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error></iq>"))?;
     alice.close()
 }
 
@@ -158,7 +158,7 @@ fn version_and_disco_are_independently_selectable() -> TestResult {
         if version {
             alice.expect_xml(&format!("<iq xmlns='jabber:client' type='result' id='version' from='localhost' to='alice@localhost/desk'>{}</iq>", reply(None)))?;
         } else {
-            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='version' from='localhost'>{QUERY}{UNAVAILABLE}</iq>"))?;
+            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='version' from='localhost'>{QUERY}{UNAVAILABLE}</iq>"))?;
         }
         alice.send("<iq type='get' to='localhost' id='info'><query xmlns='http://jabber.org/protocol/disco#info'/></iq>")?;
         if disco {
@@ -171,7 +171,7 @@ fn version_and_disco_are_independently_selectable() -> TestResult {
             alice.send("<iq type='get' to='alice@localhost' id='info'><query xmlns='http://jabber.org/protocol/disco#info'/></iq>")?;
             alice.expect_xml("<iq xmlns='jabber:client' type='result' id='info' from='alice@localhost' to='alice@localhost/desk'><query xmlns='http://jabber.org/protocol/disco#info'><identity category='account' type='registered'/><feature var='http://jabber.org/protocol/disco#info'/><feature var='http://jabber.org/protocol/disco#items'/></query></iq>")?;
         } else {
-            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='info' from='localhost'><query xmlns='http://jabber.org/protocol/disco#info'/>{UNAVAILABLE}</iq>"))?;
+            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='info' from='localhost'><query xmlns='http://jabber.org/protocol/disco#info'/>{UNAVAILABLE}</iq>"))?;
         }
         alice.close()?;
     }

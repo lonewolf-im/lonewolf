@@ -978,51 +978,53 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                 request,
                 arena,
                 sender,
-            }) => self.reply_iq_error(request, arena, Some(sender), ingress::OUTBOUND_BLOCKED),
+            }) => self.reply_iq_error(request, arena, sender, ingress::OUTBOUND_BLOCKED),
             IqDisposition::OutboundBlocked(IqInput::Routed(stanza)) => {
                 self.reply_outbound_blocked(&stanza)
             }
             IqDisposition::PolicyRejected {
-                input: IqInput::Owned { request, arena, .. },
+                input:
+                    IqInput::Owned {
+                        request,
+                        arena,
+                        sender,
+                    },
                 condition,
                 application,
                 text,
             } => self.reply_iq_error(
                 request,
                 arena,
-                None,
+                sender,
                 StanzaError::described(condition, application, text),
             ),
-            IqDisposition::PolicyRejected { .. } => Err(CloseOutcome::InternalError),
+            IqDisposition::PolicyRejected {
+                input: IqInput::Routed(stanza),
+                condition,
+                application,
+                text,
+            } => self.reply_rejection_with_text(&stanza, condition, application, text),
             IqDisposition::Unavailable {
-                input: IqInput::Owned { request, arena, .. },
+                input:
+                    IqInput::Owned {
+                        request,
+                        arena,
+                        sender,
+                    },
                 condition,
                 response,
                 ..
             } => {
-                self.reply_iq_error(request, arena, None, condition.into())?;
+                self.reply_iq_error(request, arena, sender, condition.into())?;
                 drop(response);
                 Ok(())
             }
             IqDisposition::Unavailable {
                 input: IqInput::Routed(stanza),
                 condition,
-                kind: ingress::iq::UnavailableKind::Resource,
+                kind: ingress::iq::UnavailableKind::Resource | ingress::iq::UnavailableKind::Remote,
                 ..
             } => self.reply_error(&stanza, condition),
-            IqDisposition::Unavailable {
-                input: IqInput::Routed(stanza),
-                condition,
-                kind: ingress::iq::UnavailableKind::Remote,
-                ..
-            } => {
-                let (stanza, arena) =
-                    stanza
-                        .resolve()?
-                        .error_reply(&self.allocator, None, condition.into())?;
-                self.outbox.push(Output::Owned { stanza, arena });
-                Ok(())
-            }
             IqDisposition::Unavailable { .. } => Err(CloseOutcome::InternalError),
             IqDisposition::SessionIq {
                 handler,
@@ -1053,10 +1055,11 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
         &mut self,
         request: Stanza,
         arena: Arena<A>,
-        to: Option<Jid>,
+        sender: Jid,
         error: StanzaError,
     ) -> Result<(), CloseOutcome> {
-        let (stanza, arena) = request.into_error_reply(arena, &self.allocator, to, error)?;
+        let (stanza, arena) =
+            request.into_error_reply(arena, &self.allocator, Some(sender), error)?;
         self.outbox.push(Output::Owned { stanza, arena });
         Ok(())
     }
@@ -1244,7 +1247,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
             IqErrorPayload::Include => self.reply_iq_error(
                 request,
                 arena,
-                Some(sender),
+                sender,
                 StanzaError::described(error.condition(), None, error.handler_error().text()),
             ),
             IqErrorPayload::Omit => {

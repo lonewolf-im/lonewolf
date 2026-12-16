@@ -73,7 +73,7 @@ fn discovery(
         };
         client.expect_xml(&format!("<iq xmlns='jabber:client' type='result' from='{target}' to='{full}' id='info'><query xmlns='http://jabber.org/protocol/disco#info'><identity category='{category}' type='{kind}'/><feature var='http://jabber.org/protocol/disco#info'/><feature var='http://jabber.org/protocol/disco#items'/>{extra}</query></iq>"))
     } else {
-        client.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' id='info'><query xmlns='http://jabber.org/protocol/disco#info'/>{UNAVAILABLE}</iq>"))
+        client.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='{full}' id='info'><query xmlns='http://jabber.org/protocol/disco#info'/>{UNAVAILABLE}</iq>"))
     }
 }
 
@@ -141,7 +141,7 @@ fn carbons_requests_for_other_targets_are_refused_or_routed() -> TestResult {
         desk.send(&format!(
             "<iq type='{kind}'{destination} id='unsupported'>{payload}</iq>"
         ))?;
-        desk.expect_xml(&format!("<iq xmlns='jabber:client' type='error'{source} id='unsupported'>{payload}{UNAVAILABLE}</iq>"))?;
+        desk.expect_xml(&format!("<iq xmlns='jabber:client' type='error'{source} to='alice@localhost/desk' id='unsupported'>{payload}{UNAVAILABLE}</iq>"))?;
     }
     desk.send("<iq type='set' to='alice@localhost/phone' id='routed'><enable xmlns='urn:xmpp:carbons:2'/></iq>")?;
     phone.expect_xml("<iq xmlns='jabber:client' type='set' from='alice@localhost/desk' to='alice@localhost/phone' id='routed'><enable xmlns='urn:xmpp:carbons:2'/></iq>")?;
@@ -883,7 +883,7 @@ fn hosts_without_carbons_neither_advertise_nor_copy() -> TestResult {
         sibling.send(&format!(
             "<iq type='set' id='{operation}'><{operation} xmlns='urn:xmpp:carbons:2'/></iq>"
         ))?;
-        sibling.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='{operation}'><{operation} xmlns='urn:xmpp:carbons:2'/>{UNAVAILABLE}</iq>"))?;
+        sibling.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='bob@other.localhost/phone' id='{operation}'><{operation} xmlns='urn:xmpp:carbons:2'/>{UNAVAILABLE}</iq>"))?;
     }
     desk.send("<message type='chat' to='bob@other.localhost/desk' id='cross-out'><body>one</body></message>")?;
     other.expect_xml("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@other.localhost/desk' type='chat' id='cross-out'><body>one</body></message>")?;
@@ -1123,7 +1123,7 @@ fn carbons_and_disco_are_independently_selectable() -> TestResult {
             enable(&mut phone, "alice@localhost/phone")?;
         } else {
             phone.send("<iq type='set' id='enable'><enable xmlns='urn:xmpp:carbons:2'/></iq>")?;
-            phone.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='enable'><enable xmlns='urn:xmpp:carbons:2'/>{UNAVAILABLE}</iq>"))?;
+            phone.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/phone' id='enable'><enable xmlns='urn:xmpp:carbons:2'/>{UNAVAILABLE}</iq>"))?;
         }
         for (id, enabled) in [("before-discovery", carbons), ("after-disable", false)] {
             if id == "after-disable" {
@@ -1147,7 +1147,7 @@ fn carbons_and_disco_are_independently_selectable() -> TestResult {
                     phone.send(
                         "<iq type='set' id='disable'><disable xmlns='urn:xmpp:carbons:2'/></iq>",
                     )?;
-                    phone.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='disable'><disable xmlns='urn:xmpp:carbons:2'/>{UNAVAILABLE}</iq>"))?;
+                    phone.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/phone' id='disable'><disable xmlns='urn:xmpp:carbons:2'/>{UNAVAILABLE}</iq>"))?;
                 }
             }
             desk.send(&format!("<message type='chat' to='bob@localhost/desk' id='{id}-out'><body>one</body></message>"))?;

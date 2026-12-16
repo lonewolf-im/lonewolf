@@ -224,6 +224,12 @@ pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
         IqType::Set => Some(IqRequestType::Set),
         _ => None,
     };
+    if matches!(
+        destination,
+        Destination::Resource | Destination::ServerResource
+    ) {
+        return handle_resource(stage, origin, input, destination, request_type).await;
+    }
     let policies = policy_needed(
         stage.router,
         origin.sender(),
@@ -231,12 +237,6 @@ pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
         destination,
         origin.session().is_some() && stage.router.federation_enabled(),
     )?;
-    if matches!(
-        destination,
-        Destination::Resource | Destination::ServerResource
-    ) {
-        return handle_resource(stage, origin, input, destination, policies, request_type).await;
-    }
     let target_account = if destination == Destination::Account
         && (matches!(&input, IqInput::Routed(_)) || policies)
     {
@@ -321,11 +321,12 @@ pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
 async fn handle_resource<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
     origin: &Origin<'_, A>,
-    mut input: IqInput<A>,
+    input: IqInput<A>,
     destination: Destination,
-    policies: bool,
     request_type: Option<IqRequestType>,
 ) -> Result<IqDisposition<A>, StageFailure> {
+    // Every error for a resource comes from the routed form, so each repeats the payload under the same limit.
+    let input = IqInput::Routed(input.into_routed()?);
     if destination == Destination::ServerResource
         && let Some(source) = origin.sender()
         && Selection::Explicit.configured(stage.router, source.domain())
@@ -343,9 +344,6 @@ async fn handle_resource<A: ChunkAllocator + Clone + 'static>(
         if verdict != Verdict::Allow {
             return Ok(policy_disposition(input, verdict));
         }
-    }
-    if !policies {
-        input = IqInput::Routed(input.into_routed()?);
     }
     let to = input.addressed_to()?.ok_or(StageFailure)?;
     if to.localpart().is_none() {
@@ -521,7 +519,7 @@ fn policy_needed<A: ChunkAllocator + Clone>(
     destination: Destination,
     remote_enabled: bool,
 ) -> Result<bool, StageFailure> {
-    let local = matches!(destination, Destination::Account | Destination::Resource);
+    let local = destination == Destination::Account;
     if !(local || destination == Destination::Remote && remote_enabled) {
         return Ok(false);
     }

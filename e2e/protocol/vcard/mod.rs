@@ -130,7 +130,7 @@ fn vcard_and_disco_are_independently_selectable() -> TestResult {
                         alice.expect_xml(&format!("<iq xmlns='jabber:client' type='result' from='{target}' to='alice@localhost/desk' id='disco'><query xmlns='http://jabber.org/protocol/disco#items'>{items}</query></iq>"))?;
                     }
                 } else {
-                    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' id='disco'><query xmlns='http://jabber.org/protocol/disco#{query}'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+                    alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='alice@localhost/desk' id='disco'><query xmlns='http://jabber.org/protocol/disco#{query}'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
                     if vcard {
                         publish(
                             &mut alice,
@@ -157,7 +157,7 @@ fn vcard_and_disco_are_independently_selectable() -> TestResult {
                 };
                 alice.expect_xml(&format!("<iq xmlns='jabber:client' type='result' from='alice@localhost' to='alice@localhost/desk' id='card'>{payload}</iq>"))?;
             } else {
-                alice.expect_xml("<iq xmlns='jabber:client' type='error' from='alice@localhost' id='card'><vCard xmlns='vcard-temp'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
+                alice.expect_xml("<iq xmlns='jabber:client' type='error' from='alice@localhost' to='alice@localhost/desk' id='card'><vCard xmlns='vcard-temp'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
             }
         }
         alice.close()?;

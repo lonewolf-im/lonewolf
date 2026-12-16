@@ -361,3 +361,24 @@ fn blocked_contact_gets_service_unavailable_from_bare_jid_services() -> TestResu
     bob.close()?;
     suite.stop()
 }
+
+#[test]
+fn refused_iq_requests_get_the_request_back_with_the_full_client_address() -> TestResult {
+    let suite = C2sSuite::with_extensions("'blocking'")?;
+    suite.create_account("alice", PASSWORD)?;
+    suite.create_account("bob", PASSWORD)?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    let mut bob = suite.connect("bob", PASSWORD, "desk")?;
+    change(&mut alice, "block", BLOCK_BOB)?;
+    for target in [ALICE, "alice@localhost/missing", "alice@localhost"] {
+        for kind in ["get", "set"] {
+            bob.send(&format!(
+                "<iq type='{kind}' to='{target}' id='attempt'><query xmlns='urn:test:peer'/></iq>"
+            ))?;
+            bob.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='{BOB}' id='attempt'><query xmlns='urn:test:peer'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+        }
+    }
+    barrier(&mut alice)?;
+    alice.close()?;
+    bob.close()
+}

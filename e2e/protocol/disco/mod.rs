@@ -65,7 +65,7 @@ fn discovery_and_vcard_quotas_follow_each_hosts_selection() -> TestResult {
                 if disco {
                     client.expect_xml(&format!("<iq xmlns='jabber:client' type='result' from='{target}' to='alice@{domain}/desk' id='info'><query xmlns='http://jabber.org/protocol/disco#info'><identity category='{category}' type='{kind}'/><feature var='http://jabber.org/protocol/disco#info'/><feature var='http://jabber.org/protocol/disco#items'/><feature var='vcard-temp'/></query></iq>"))?;
                 } else {
-                    client.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' id='info'><query xmlns='http://jabber.org/protocol/disco#info'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+                    client.expect_xml(&format!("<iq xmlns='jabber:client' type='error' from='{target}' to='alice@{domain}/desk' id='info'><query xmlns='http://jabber.org/protocol/disco#info'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
                 }
             }
             client.send("<iq type='set' id='write'><vCard xmlns='vcard-temp'/></iq>")?;
@@ -195,7 +195,7 @@ fn discovery_sets_are_not_routed() -> TestResult {
             alice.send(&format!(
                 "<iq type='set' to='{target}' id='set'><query xmlns='{namespace}'/></iq>"
             ))?;
-            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='set' from='{target}'><query xmlns='{namespace}'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='set' from='{target}'><query xmlns='{namespace}'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
         }
     }
     alice.close()
@@ -211,7 +211,7 @@ fn hosts_without_disco_do_not_answer_discovery() -> TestResult {
             alice.send(&format!(
                 "<iq type='get' to='{target}' id='disabled'><query xmlns='{namespace}'/></iq>"
             ))?;
-            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='disabled' from='{target}'><query xmlns='{namespace}'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
+            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='disabled' from='{target}'><query xmlns='{namespace}'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>"))?;
         }
     }
     alice.close()
@@ -443,7 +443,7 @@ fn policy_runs_before_account_discovery() -> TestResult {
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
     toggle(&mut alice, true)?;
     alice.send("<iq type='get' to='blocked@localhost' id='policy'><query xmlns='http://jabber.org/protocol/disco#info'/></iq>")?;
-    alice.expect_xml("<iq xmlns='jabber:client' type='error' id='policy' from='blocked@localhost'><query xmlns='http://jabber.org/protocol/disco#info'/><error type='modify'><not-acceptable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>A request value exceeds an allowed limit or has an unsupported format.</text><blocked xmlns='urn:lonewolf:test:policy'/></error></iq>")?;
+    alice.expect_xml("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='policy' from='blocked@localhost'><query xmlns='http://jabber.org/protocol/disco#info'/><error type='modify'><not-acceptable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>A request value exceeds an allowed limit or has an unsupported format.</text><blocked xmlns='urn:lonewolf:test:policy'/></error></iq>")?;
     toggle(&mut alice, false)?;
     alice.send("<iq type='get' to='blocked@localhost' id='disco'><query xmlns='http://jabber.org/protocol/disco#info'/></iq>")?;
     alice.expect_xml("<iq xmlns='jabber:client' type='error' id='disco' from='blocked@localhost' to='alice@localhost/desk'><query xmlns='http://jabber.org/protocol/disco#info'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
@@ -477,7 +477,7 @@ fn remote_discovery_targets_are_not_answered() -> TestResult {
             alice.send(&format!(
                 "<iq type='get' to='{target}' id='remote'><query xmlns='{namespace}'/></iq>"
             ))?;
-            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='remote' from='{target}'><query xmlns='{namespace}'/><error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error></iq>"))?;
+            alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='remote' from='{target}'><query xmlns='{namespace}'/><error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error></iq>"))?;
         }
     }
     alice.close()

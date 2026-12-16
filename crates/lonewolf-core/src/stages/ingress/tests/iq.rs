@@ -1182,19 +1182,24 @@ fn owned_policy_rejection_borrows_authenticated_sender_and_preserves_request_are
                 )
                 .await
                 .map_err(|_| "policy failed")?;
-                let IqDisposition::PolicyRejected {
-                    input: IqInput::Owned { request, arena, .. },
-                    ..
-                } = disposition
-                else {
-                    return Err("owned rejection lost".into());
+                let IqDisposition::PolicyRejected { input, .. } = disposition else {
+                    return Err("rejection lost".into());
                 };
                 assert_eq!(allocator.allocations(), before);
-                assert_eq!(arena.stats().used_bytes, used);
-                assert_eq!(
-                    request.resolve(&arena)?.from()?.map(|from| from.as_str()),
-                    raw_from
-                );
+                match (destination, input) {
+                    (Destination::Account, IqInput::Owned { request, arena, .. }) => {
+                        assert_eq!(arena.stats().used_bytes, used);
+                        assert_eq!(
+                            request.resolve(&arena)?.from()?.map(|from| from.as_str()),
+                            raw_from
+                        );
+                    }
+                    (Destination::Resource, IqInput::Routed(stanza)) => assert_eq!(
+                        stanza.resolve()?.from()?.map(|from| from.as_str()),
+                        Some("alice@localhost/desk")
+                    ),
+                    _ => return Err("unexpected form of a rejected request".into()),
+                }
                 let calls = policy.calls.lock();
                 assert_eq!(calls.len(), 2);
                 assert_eq!(calls[0].account, "alice@localhost");

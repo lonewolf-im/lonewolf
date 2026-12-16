@@ -512,7 +512,7 @@ fn disabled_muc_has_no_discovery_entry_and_no_route() -> TestResult {
         alice.send(&format!(
             "<iq type='get' to='{target}' id='unrouted'><query xmlns='{DISCO_INFO}'/></iq>"
         ))?;
-        alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' id='unrouted' from='{target}'><query xmlns='{DISCO_INFO}'/><error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error></iq>"))?;
+        alice.expect_xml(&format!("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='unrouted' from='{target}'><query xmlns='{DISCO_INFO}'/><error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error></iq>"))?;
     }
     alice.close()
 }

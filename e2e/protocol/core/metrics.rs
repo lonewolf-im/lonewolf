@@ -227,7 +227,7 @@ fn stanza_byte_and_rate_limit_counters_are_reported() -> TestResult {
     loop {
         let reply = alice.receive()?;
         if reply.attribute("id") == Some("metrics-barrier") {
-            reply.assert_xml("<iq xmlns='jabber:client' type='error' id='metrics-barrier'><query xmlns='urn:test:metrics-barrier'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
+            reply.assert_xml("<iq xmlns='jabber:client' type='error' to='alice@localhost/desk' id='metrics-barrier'><query xmlns='urn:test:metrics-barrier'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
             break;
         }
         reply.assert_name("jabber:client", "message");

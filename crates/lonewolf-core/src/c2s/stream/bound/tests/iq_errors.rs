@@ -590,6 +590,93 @@ fn included_iq_errors_keep_the_existing_builder_output() -> TestResult {
 }
 
 #[test]
+fn iq_errors_carry_the_full_client_address_in_every_form() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[]).await?;
+        let (router, mut session) = session(&fixture, GlobalChunkAllocator).await?;
+        let condition = StanzaErrorCondition::ServiceUnavailable;
+        let rejected = |input| IqDisposition::PolicyRejected {
+            input,
+            condition,
+            application: None,
+            text: condition.default_text(),
+        };
+        let unavailable = |kind| {
+            move |input| IqDisposition::Unavailable {
+                input,
+                condition,
+                response: None,
+                kind,
+            }
+        };
+        let not_acceptable = "<not-acceptable xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">You have blocked communication with this address.</text><blocked xmlns=\"urn:xmpp:blocking:errors\"/>";
+        let service_unavailable = "<service-unavailable xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The requested service or operation is unavailable for this target. Check the address and requested feature.</text>";
+        type Dispose<'a> = &'a dyn Fn(
+            IqInput<GlobalChunkAllocator>,
+        ) -> IqDisposition<GlobalChunkAllocator>;
+        let cases: [(bool, Dispose<'_>, &str); 7] = [
+            (false, &IqDisposition::OutboundBlocked, not_acceptable),
+            (true, &IqDisposition::OutboundBlocked, not_acceptable),
+            (false, &rejected, service_unavailable),
+            (true, &rejected, service_unavailable),
+            (
+                false,
+                &unavailable(ingress::iq::UnavailableKind::Handler),
+                service_unavailable,
+            ),
+            (
+                true,
+                &unavailable(ingress::iq::UnavailableKind::Resource),
+                service_unavailable,
+            ),
+            (
+                true,
+                &unavailable(ingress::iq::UnavailableKind::Remote),
+                service_unavailable,
+            ),
+        ];
+        for (index, (routed, dispose, error)) in cases.into_iter().enumerate() {
+            for kind in ["get", "set"] {
+                let (request, sender, arena) = request(
+                    GlobalChunkAllocator,
+                    kind,
+                    "id='a' from='mallory@localhost/spy' to='alice@localhost/phone'",
+                    "",
+                )
+                .await?;
+                let input = IqInput::Owned {
+                    request,
+                    arena,
+                    sender,
+                };
+                let input = if routed {
+                    IqInput::Routed(input.into_routed().map_err(|_| "routed form")?)
+                } else {
+                    input
+                };
+                session
+                    .complete_iq(dispose(input))
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                session
+                    .outbox
+                    .flush()
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                assert_eq!(
+                    session.outbox.writer.written.last(),
+                    Some(&format!("<iq xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:client\" from=\"alice@localhost/phone\" to=\"bob@localhost/desk\" id=\"a\" type=\"error\"><vCard xmlns=\"vcard-temp\">{PROFILE}</vCard><error type=\"cancel\">{error}</error></iq>")),
+                    "case {index}, {kind}"
+                );
+            }
+        }
+        drop(session);
+        router.shutdown().await?;
+        fixture.finish().await
+    })
+}
+
+#[test]
 fn iq_errors_leave_out_the_payload_that_does_not_fit() -> TestResult {
     Runtime::new()?.block_on(async {
         let fixture = Fixture::new(&[]).await?;
@@ -624,7 +711,7 @@ fn iq_errors_leave_out_the_payload_that_does_not_fit() -> TestResult {
                     }),
                     text: lonewolf_xmpp::stanza::StanzaErrorText::Static("Not now."),
                 },
-                "",
+                "to=\"bob@localhost/desk\" ",
                 "<error type=\"cancel\"><service-unavailable xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">Not now.</text><closed xmlns=\"urn:test:errors\"/></error>",
             ),
             (
@@ -634,7 +721,7 @@ fn iq_errors_leave_out_the_payload_that_does_not_fit() -> TestResult {
                     response: None,
                     kind: ingress::iq::UnavailableKind::Handler,
                 },
-                "",
+                "to=\"bob@localhost/desk\" ",
                 unavailable,
             ),
             (
@@ -644,7 +731,7 @@ fn iq_errors_leave_out_the_payload_that_does_not_fit() -> TestResult {
                     response: None,
                     kind: ingress::iq::UnavailableKind::Remote,
                 },
-                "from=\"carol@remote.test\" ",
+                "from=\"carol@remote.test\" to=\"bob@localhost/desk\" ",
                 unavailable,
             ),
         ] {

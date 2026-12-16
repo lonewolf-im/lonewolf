@@ -39,8 +39,8 @@ fn inbound_drop_replies_to_iq_and_discards_messages() -> TestResult {
     let mut bob = suite.connect("bob", PASSWORD, "res")?;
 
     spammer.send("<message type='chat' to='alice@localhost/res' id='drop'/><iq type='get' to='alice@localhost/res' id='drop-iq'><query xmlns='urn:test:iq'/></iq><iq type='get' id='barrier'><query xmlns='urn:test:barrier'/></iq>")?;
-    spammer.expect_xml("<iq xmlns='jabber:client' from='alice@localhost/res' type='error' id='drop-iq'><query xmlns='urn:test:iq'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
-    spammer.expect_xml("<iq xmlns='jabber:client' type='error' id='barrier'><query xmlns='urn:test:barrier'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
+    spammer.expect_xml("<iq xmlns='jabber:client' from='alice@localhost/res' type='error' to='spammer@localhost/res' id='drop-iq'><query xmlns='urn:test:iq'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
+    spammer.expect_xml("<iq xmlns='jabber:client' type='error' to='spammer@localhost/res' id='barrier'><query xmlns='urn:test:barrier'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
     alice.expect_no_tls_input()?;
     bob.send("<message type='chat' to='alice@localhost/res' id='first'/>")?;
     alice.expect_xml("<message xmlns='jabber:client' from='bob@localhost/res' to='alice@localhost/res' type='chat' id='first'/>")?;
@@ -106,7 +106,7 @@ fn iq_requests_follow_policy_and_rejected_responses_are_dropped() -> TestResult 
         " from='mallory@localhost/forged'",
     ] {
         alice.send(&format!("<iq type='get' to='blocked@localhost/res' id='reject'{from}><query xmlns='urn:test:iq'/></iq>"))?;
-        alice.expect_xml("<iq xmlns='jabber:client' from='blocked@localhost/res' type='error' id='reject'><query xmlns='urn:test:iq'/><error type='modify'><not-acceptable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>A request value exceeds an allowed limit or has an unsupported format.</text><blocked xmlns='urn:lonewolf:test:policy'/></error></iq>")?;
+        alice.expect_xml("<iq xmlns='jabber:client' from='blocked@localhost/res' type='error' to='alice@localhost/res' id='reject'><query xmlns='urn:test:iq'/><error type='modify'><not-acceptable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>A request value exceeds an allowed limit or has an unsupported format.</text><blocked xmlns='urn:lonewolf:test:policy'/></error></iq>")?;
     }
     toggle(&mut alice, false)?;
     alice.send("<presence to='blocked@localhost/res'/>")?;

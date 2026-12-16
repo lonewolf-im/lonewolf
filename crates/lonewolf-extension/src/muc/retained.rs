@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator};
-use lonewolf_xmpp::parser::{INGRESS_NAMESPACE_BINDINGS, Parsed};
+use lonewolf_xmpp::parser::{
+    INGRESS_NAMESPACE_BINDINGS, MAX_NAMESPACE_BINDINGS, Parsed, STREAM_HEADER_NAMESPACE_BINDINGS,
+};
 use lonewolf_xmpp::stanza::{BuildError, Element, Stanza, StanzaNamespace, StanzaRef};
 
 use crate::delivery::DeliveryError;
@@ -15,6 +17,16 @@ use crate::detached::{self, EncodeError, Inherited};
 
 /// A stanza element name would parse as a stanza, which a stored document cannot be.
 const RETAINED_NAMESPACE: &str = "urn:lonewolf:muc:retained";
+
+/// Besides what a client may declare, a copy can declare the default namespace three times: on the stanza, on its child
+/// and on a prefixed element inside that child.
+const MAX_COPY_DECLARATIONS: usize =
+    INGRESS_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS + 3;
+
+const _: () = assert!(
+    MAX_COPY_DECLARATIONS + STREAM_HEADER_NAMESPACE_BINDINGS <= MAX_NAMESPACE_BINDINGS,
+    "the next hop must accept every copy"
+);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RetainError {
@@ -70,7 +82,7 @@ fn check_next_hop<A: ChunkAllocator, R: ArenaRead>(
         .map_err(internal)?;
     if extent.len > limit {
         Err(RetainError::TooLarge)
-    } else if extent.declarations > INGRESS_NAMESPACE_BINDINGS {
+    } else if extent.declarations > MAX_COPY_DECLARATIONS {
         Err(RetainError::TooManyDeclarations)
     } else {
         Ok(())

@@ -3691,6 +3691,14 @@ fn away(declared: usize) -> String {
     format!("<show{}>away</show>", declarations(declared))
 }
 
+/// All that a client may declare on an element `name`, around one that leaves the namespace of the stanza by its prefix.
+fn around_a_prefixed_element(name: &str) -> String {
+    format!(
+        "<{name}{}>Fire Burn<p1:b/></{name}>",
+        declarations(CLIENT_DECLARATIONS)
+    )
+}
+
 #[test]
 fn presence_at_the_declaration_limit_reaches_a_second_server_and_one_past_it_is_refused()
 -> TestResult {
@@ -3710,8 +3718,9 @@ fn presence_at_the_declaration_limit_reaches_a_second_server_and_one_past_it_is_
     bob.expect_xml(&remote(status_notice_from(room, BOB, &[172])))?;
 
     let (mut peer, server) = ScriptedServer::start(&pair)?;
-    let at_limit = away(CLIENT_DECLARATIONS);
-    let past_limit = away(CLIENT_DECLARATIONS + 1);
+    // Another server can send one declaration more than a client, which takes this copy to its limit.
+    let at_limit = away(CLIENT_DECLARATIONS + 1);
+    let past_limit = away(CLIENT_DECLARATIONS + 2);
     let history = format!("<x xmlns='{MUC}'><history maxstanzas='0'/></x>");
     let no_echo = format!("<x xmlns='{MUC}'/>");
     let refusal = |occupant: &str| {
@@ -3915,6 +3924,19 @@ fn every_declaration_that_a_client_may_send_in_presence_reaches_another_server()
         &[],
     ))?;
 
+    let status = around_a_prefixed_element("status");
+    carol.send(&format!("<presence to='{secondwitch}'>{status}</presence>"))?;
+    let carrying = |to: &str, jid: Option<&str>, codes: &[u16]| {
+        presence(secondwitch, to, &item("none", "participant", jid), codes).replacen(
+            "<x ",
+            &format!("{status}<x "),
+            1,
+        )
+    };
+    carol.expect_xml(&carrying(CAROL, None, &[110]))?;
+    bob.expect_xml(&remote(carrying(BOB, None, &[])))?;
+    alice.expect_xml(&carrying(ALICE, Some(CAROL), &[]))?;
+
     depart(&mut carol, secondwitch, &mut [&mut alice, &mut bob])?;
     remote_bob_leaves(&mut alice, &mut bob)?;
     depart(&mut alice, firstwitch, &mut [])?;
@@ -3995,8 +4017,8 @@ fn messages_at_the_declaration_limit_reach_every_server_and_one_past_it_is_refus
     let at_limit = crowd(CLIENT_DECLARATIONS);
     let past_limit = crowd(CLIENT_DECLARATIONS + 1);
     // The copy of a message with these is at the limit. The copy of a subject declares one more.
-    let with_attributes = with_stream_attributes(44);
-    let past_limit_with_attributes = with_stream_attributes(45);
+    let with_attributes = with_stream_attributes(45);
+    let past_limit_with_attributes = with_stream_attributes(46);
     let message = |from: &str, to: &str, id: &str, content: &str| {
         format!(
             "<message xmlns='{CLIENT}' type='groupchat' id='{id}' from='{from}' to='{to}'>{content}</message>"
@@ -4022,7 +4044,12 @@ fn messages_at_the_declaration_limit_reach_every_server_and_one_past_it_is_refus
         assert_refusal(alice.receive()?, &refusal(ALICE))?;
     }
 
-    for content in [body(&at_limit), topic(&at_limit)] {
+    let local_body = around_a_prefixed_element("body");
+    let local_topic = around_a_prefixed_element("subject");
+    for (content, local) in [
+        (body(&at_limit), &local_body),
+        (topic(&at_limit), &local_topic),
+    ] {
         peer.send(&format!(
             "<message type='groupchat' from='{CHARLIE}' to='{room}' id='remote'>{content}</message>"
         ))?;
@@ -4036,13 +4063,13 @@ fn messages_at_the_declaration_limit_reach_every_server_and_one_past_it_is_refus
         alice.expect_xml(&message(secondwitch, ALICE, "remote", &content))?;
 
         alice.send(&format!(
-            "<message type='groupchat' to='{room}' id='local'>{content}</message>"
+            "<message type='groupchat' to='{room}' id='local'>{local}</message>"
         ))?;
-        replies.receive()?.assert_xml(&on_the_wire(message(
-            firstwitch, CHARLIE, "local", &content,
-        )))?;
-        bob.expect_xml(&remote(message(firstwitch, BOB, "local", &content)))?;
-        alice.expect_xml(&message(firstwitch, ALICE, "local", &content))?;
+        replies
+            .receive()?
+            .assert_xml(&on_the_wire(message(firstwitch, CHARLIE, "local", local)))?;
+        bob.expect_xml(&remote(message(firstwitch, BOB, "local", local)))?;
+        alice.expect_xml(&message(firstwitch, ALICE, "local", local))?;
     }
     alice.send(&format!(
         "<message type='groupchat' to='{room}' id='attributes'>{}</message>",
@@ -4087,8 +4114,11 @@ fn messages_at_the_declaration_limit_reach_every_server_and_one_past_it_is_refus
     ] {
         hecate.expect_xml(&remote(expected))?;
     }
-    for (from, id) in [(secondwitch, "remote"), (firstwitch, "local")] {
-        let kept = message(from, hecate_jid, id, &body(&at_limit));
+    for (from, id, content) in [
+        (secondwitch, "remote", &body(&at_limit)),
+        (firstwitch, "local", &local_body),
+    ] {
+        let kept = message(from, hecate_jid, id, content);
         expect_delayed(&mut hecate, room, &remote(kept))?;
     }
     let kept = hecate.receive()?;
@@ -4097,7 +4127,7 @@ fn messages_at_the_declaration_limit_reach_every_server_and_one_past_it_is_refus
     expect_delayed(
         &mut hecate,
         room,
-        &remote(stored_subject(firstwitch, hecate_jid, &topic(&at_limit))),
+        &remote(stored_subject(firstwitch, hecate_jid, &local_topic)),
     )?;
     replies.receive()?.assert_xml(&on_the_wire(presence(
         hecatewitch,

@@ -1,8 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_xmpp::parser::{
-    INGRESS_NAMESPACE_BINDINGS, MAX_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS,
-};
+use lonewolf_xmpp::parser::{INGRESS_NAMESPACE_BINDINGS, STREAM_HEADER_NAMESPACE_BINDINGS};
 use lonewolf_xmpp::stanza::{IqType, RoutedStanza, StanzaNamespace, StanzaType};
 
 use super::config::{WHOIS, configure, field};
@@ -21,58 +19,66 @@ const BOB: &str = "bob@other.example/phone";
 const HECATE: &str = "hecate@other.example/desk";
 const HECATEWITCH: &str = "room@conference.localhost/hecate";
 const ALLOWED: usize = INGRESS_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS;
-/// What [`with_stream_attributes`] may declare. A copy adds 11 declarations to it and leaves out that of the stream.
-const COPY_ALLOWED: usize = ALLOWED - 10;
-/// The most that a copy declares on a link, with the stream header.
-const WIDEST: usize = INGRESS_NAMESPACE_BINDINGS + STREAM_HEADER_NAMESPACE_BINDINGS;
-const STREAM: &str = "http://etherx.jabber.org/streams";
+/// What [`with_stream_attributes`] may declare. A copy adds 11 declarations to it.
+const COPY_ALLOWED: usize = ALLOWED - 9;
+/// The most that a copy declares on a link, with the stream header. It can declare the default namespace three times more
+/// than the client did.
+const WIDEST: usize = ALLOWED + 3 + STREAM_HEADER_NAMESPACE_BINDINGS;
 const REFUSAL: (&str, &str) = ("modify", "not-acceptable");
 
+#[derive(Default)]
 struct Content {
     /// Declarations on the stanza itself.
     inherited: String,
     /// Declarations on a child in the namespace of the stanza.
     child: String,
+    /// What that child has after its text.
+    inside: String,
     extension: String,
 }
 
 fn on_a_child(declared: usize) -> Content {
     Content {
-        inherited: String::new(),
         child: declarations(declared),
-        extension: String::new(),
+        ..Content::default()
     }
 }
 
-fn in_an_extension(extension: String) -> Content {
+/// An element that leaves the namespace of the stanza by its prefix, so that a copy declares the default namespace again.
+fn prefixed_in_a_child(declared: usize) -> Content {
     Content {
-        inherited: String::new(),
-        child: String::new(),
-        extension,
+        inside: "<p1:b/>".to_owned(),
+        ..on_a_child(declared)
     }
-}
-
-fn crowd_in(namespace: &str, declared: usize) -> Content {
-    in_an_extension(format!(
-        "<crowd xmlns='{namespace}'{}/>",
-        declarations(declared - 1)
-    ))
 }
 
 /// Puts `declared` namespace declarations in scope, each time in another place of the stanza.
-fn every_shape(declared: usize) -> [Content; 4] {
+fn every_shape(declared: usize) -> [Content; 7] {
+    let crowd_in = |namespace: &str| Content {
+        extension: format!("<crowd xmlns='{namespace}'{}/>", declarations(declared - 1)),
+        ..Content::default()
+    };
     let nested: String = (0..declared)
         .map(|level| format!("<a xmlns='urn:test:{}'>", level % 2))
         .collect();
     [
         on_a_child(declared),
-        crowd_in("urn:test:crowd", declared),
+        prefixed_in_a_child(declared),
+        crowd_in("urn:test:crowd"),
+        crowd_in("http://etherx.jabber.org/streams"),
         Content {
             inherited: declarations(declared - 1),
-            child: String::new(),
             extension: "<crowd xmlns='urn:test:crowd'/>".to_owned(),
+            ..Content::default()
         },
-        in_an_extension(nested + &"</a>".repeat(declared)),
+        Content {
+            extension: format!("<p1:crowd{}/>", declarations(declared)),
+            ..Content::default()
+        },
+        Content {
+            extension: nested + &"</a>".repeat(declared),
+            ..Content::default()
+        },
     ]
 }
 
@@ -89,10 +95,13 @@ fn with_stream_attributes(declared: usize) -> Content {
     let short: String = (1..declared)
         .map(|index| format!(" xmlns:p{index}='u'"))
         .collect();
-    in_an_extension(format!(
-        "<crowd xmlns='urn:test:crowd'{short}>{nested}{}</crowd>",
-        "</a>".repeat(LEVELS)
-    ))
+    Content {
+        extension: format!(
+            "<crowd xmlns='urn:test:crowd'{short}>{nested}{}</crowd>",
+            "</a>".repeat(LEVELS)
+        ),
+        ..Content::default()
+    }
 }
 
 fn send_presence(
@@ -110,11 +119,12 @@ fn send_presence(
     let Content {
         inherited,
         child,
+        inside,
         extension,
     } = content;
     // One child, because the copy repeats the inherited declarations on each, which takes it past its size limit.
     let payload = if extension.is_empty() {
-        &format!("<show{child}>away</show>")
+        &format!("<show{child}>away{inside}</show>")
     } else {
         extension
     };
@@ -151,6 +161,7 @@ fn send_text(
     let Content {
         inherited,
         child,
+        inside,
         extension,
     } = content;
     let (kind, to) = match text {
@@ -159,8 +170,8 @@ fn send_text(
     };
     let children = match text {
         Text::WithoutBody => extension.clone(),
-        Text::Subject => format!("<subject{child}>{BODY}{extension}</subject>"),
-        Text::Groupchat | Text::Private => format!("<body{child}>{BODY}</body>{extension}"),
+        Text::Subject => format!("<subject{child}>{BODY}{inside}{extension}</subject>"),
+        Text::Groupchat | Text::Private => format!("<body{child}>{BODY}{inside}</body>{extension}"),
     };
     h.send(from_stream(
         namespace,
@@ -174,12 +185,13 @@ fn invite_hecate(h: &Harness, (namespace, from): (&str, &str), content: &Content
     let Content {
         inherited,
         child,
+        inside,
         extension,
     } = content;
     h.send(from_stream(
         namespace,
         &format!(
-            "<message from='{from}' to='{ROOM}' id='invite'{inherited}><x xmlns='{USER_NAMESPACE}'><invite to='{HECATE}'/></x><body{child}>{BODY}</body>{extension}</message>"
+            "<message from='{from}' to='{ROOM}' id='invite'{inherited}><x xmlns='{USER_NAMESPACE}'><invite to='{HECATE}'/></x><body{child}>{BODY}{inside}</body>{extension}</message>"
         ),
     ))
     .unwrap();
@@ -252,8 +264,7 @@ fn messages_to(sent: &[RoutedStanza<G>], recipient: &str) -> Vec<usize> {
 #[test]
 fn every_copy_of_presence_with_all_that_a_client_may_declare_fits_the_next_hop() {
     for sender in [(SERVER, HEATH), (CLIENT, CAROL)] {
-        let in_stream = crowd_in(STREAM, ALLOWED);
-        for content in every_shape(ALLOWED).into_iter().chain([in_stream]) {
+        for content in every_shape(ALLOWED) {
             let h = open_to_all();
             send_presence(&h, sender, HEATHWITCH, true, &content).unwrap();
             send_presence(&h, sender, HEATHWITCH, false, &content).unwrap();
@@ -270,7 +281,7 @@ fn every_copy_of_presence_with_all_that_a_client_may_declare_fits_the_next_hop()
             let mut crowded = [0; 2];
             for stanza in &sent {
                 let declared = declared_on_a_link(stanza);
-                assert!(declared <= MAX_NAMESPACE_BINDINGS, "{declared}");
+                assert!(declared <= WIDEST, "{declared}");
                 let view = stanza.resolve().unwrap();
                 let recipient = view.to().unwrap().unwrap();
                 for (count, reader) in crowded.iter_mut().zip([BOB, HECATE]) {
@@ -286,12 +297,12 @@ fn every_copy_of_presence_with_all_that_a_client_may_declare_fits_the_next_hop()
 fn presence_past_the_declaration_limit_is_refused_and_changes_nothing() {
     let heath = (SERVER, HEATH);
     let h = open_to_all();
-    let over = on_a_child(ALLOWED + 1);
+    let at_limit = on_a_child(ALLOWED + 1);
+    let over = on_a_child(ALLOWED + 2);
 
     let result = send_presence(&h, heath, HEATHWITCH, true, &over);
     assert_refused(&h, result, HEATH, REFUSAL);
-    let in_stream = crowd_in(STREAM, ALLOWED + 2);
-    for content in every_shape(ALLOWED + 2).into_iter().chain([in_stream]) {
+    for content in every_shape(ALLOWED + 3) {
         let result = send_presence(&h, heath, HEATHWITCH, true, &content);
         assert_refused(&h, result, HEATH, REFUSAL);
     }
@@ -301,7 +312,7 @@ fn presence_past_the_declaration_limit_is_refused_and_changes_nothing() {
     assert_eq!(sent[0].to, HEATH);
     assert!(sent[0].xml.contains("type=\"error\""), "{}", sent[0].xml);
 
-    send_presence(&h, heath, HEATHWITCH, true, &on_a_child(ALLOWED)).unwrap();
+    send_presence(&h, heath, HEATHWITCH, true, &at_limit).unwrap();
     assert_eq!(to(&h.delivered(), BOB).len(), 1);
     for occupant in [HEATHWITCH, SECONDWITCH] {
         let result = send_presence(&h, heath, occupant, false, &over);
@@ -325,7 +336,7 @@ fn a_leave_past_the_declaration_limit_is_accepted_and_keeps_only_its_status_text
     send_presence(&h, heath, HEATHWITCH, true, &on_a_child(0)).unwrap();
     h.delivered();
 
-    let declared = declarations(ALLOWED + 1);
+    let declared = declarations(ALLOWED + 2);
     leave(
         &h,
         heath,
@@ -367,9 +378,7 @@ fn the_limit_applies_to_the_copy_that_the_room_sends() {
 #[test]
 fn every_copy_of_a_message_with_all_that_a_client_may_declare_fits_the_next_hop() {
     for sender in [(SERVER, HEATH), (CLIENT, CAROL)] {
-        // A copy can declare one more namespace for content in the namespace of the stream.
-        let in_stream = crowd_in(STREAM, ALLOWED - 1);
-        for content in every_shape(ALLOWED).into_iter().chain([in_stream]) {
+        for content in every_shape(ALLOWED) {
             let h = open_to_all();
             h.send(join(sender.1, HEATHWITCH)).unwrap();
             h.delivered();
@@ -482,7 +491,10 @@ fn a_message_that_the_room_does_not_keep_is_limited_only_as_it_arrives() {
 fn a_stored_subject_at_the_declaration_limit_fits_the_next_hop_after_a_restart() {
     let alice = (CLIENT, ALICE);
     for (content, over) in [
-        (on_a_child(ALLOWED), on_a_child(ALLOWED + 1)),
+        (
+            prefixed_in_a_child(ALLOWED),
+            prefixed_in_a_child(ALLOWED + 1),
+        ),
         (
             with_stream_attributes(Text::Subject.copy_allowed()),
             with_stream_attributes(Text::Subject.copy_allowed() + 1),

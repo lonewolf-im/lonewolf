@@ -2,6 +2,7 @@
 
 use crate::support::{C2sSuite, Client, TestResult};
 
+use super::nicknames::room_with_adapted_bob;
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH,
     STANZAS, THIRDWITCH, assert_departure, depart, enter_as_participant, enter_with_history,
@@ -339,9 +340,17 @@ fn session_close_after_a_nickname_change_and_back_in_one_write_ends_the_visit() 
     alice.close()
 }
 
-fn session_close_after_rejoining_in_one_write(leave: &str, own_unavailable: bool) -> TestResult {
+fn session_close_after_rejoining_in_one_write(
+    first_join: &str,
+    leave: &str,
+    own_unavailable: bool,
+) -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
-    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let (mut alice, mut bob) = if first_join == THIRDWITCH {
+        room_with_bob(&suite)?
+    } else {
+        room_with_adapted_bob(&suite, first_join, THIRDWITCH)?
+    };
     bob.send(&format!(
         "{leave}<presence to='{THIRDWITCH}'><x xmlns='{MUC}'/></presence>"
     ))?;
@@ -388,6 +397,7 @@ fn session_close_after_rejoining_in_one_write(leave: &str, own_unavailable: bool
 #[test]
 fn session_close_after_a_leave_and_rejoin_in_one_write_ends_the_visit() -> TestResult {
     session_close_after_rejoining_in_one_write(
+        THIRDWITCH,
         &format!("<presence type='unavailable' to='{THIRDWITCH}'/>"),
         false,
     )
@@ -395,7 +405,19 @@ fn session_close_after_a_leave_and_rejoin_in_one_write_ends_the_visit() -> TestR
 
 #[test]
 fn session_close_after_going_unavailable_and_rejoining_in_one_write_ends_the_visit() -> TestResult {
-    session_close_after_rejoining_in_one_write("<presence type='unavailable'/>", true)
+    session_close_after_rejoining_in_one_write(THIRDWITCH, "<presence type='unavailable'/>", true)
+}
+
+#[test]
+fn session_close_after_rejoining_in_one_write_with_the_adapted_nickname_ends_the_visit()
+-> TestResult {
+    let asked = format!("{ROOM}/\u{ff54}hirdwitch");
+    session_close_after_rejoining_in_one_write(
+        &asked,
+        &format!("<presence type='unavailable' to='{asked}'/>"),
+        false,
+    )?;
+    session_close_after_rejoining_in_one_write(&asked, "<presence type='unavailable'/>", true)
 }
 
 #[test]

@@ -2128,6 +2128,66 @@ fn remote_participant_stops_receiving_real_jids_after_173() -> TestResult {
 }
 
 #[test]
+fn a_remote_occupant_with_an_adapted_nickname_is_seen_until_its_session_ends() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let heath = "room@conference.a.test/Heath";
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='create1'>{INSTANT}</iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='create1' from='{room}' to='{ALICE}'/>"
+    ))?;
+
+    bob.send(&format!(
+        "<presence to='{room}/\u{210c}eath'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    bob.expect_xml(&remote(presence(
+        heath,
+        BOB,
+        &item("none", "participant", None),
+        &[110, 210],
+    )))?;
+    bob.expect_xml(&remote(subject(room, BOB)))?;
+    alice.expect_xml(&presence(
+        heath,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    bob.close()?;
+    alice.expect_xml(&unavailable(
+        heath,
+        ALICE,
+        &item("none", "none", Some(BOB)),
+        &[],
+    ))?;
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
 fn remote_occupant_iq_round_trip_hides_real_jids() -> TestResult {
     let mut pair = start_federated_muc(true)?;
     let (mut alice, mut bob) = room_with_remote_bob(&pair)?;

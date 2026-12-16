@@ -32,11 +32,11 @@ fn submitted(fields: Vec<El>) -> El {
         .fold(el("x", DATA).attr("type", "submit"), El::child)
 }
 
-fn registering(children: Vec<El>) -> El {
+pub(super) fn registering(children: Vec<El>) -> El {
     children.into_iter().fold(el("query", REGISTER), El::child)
 }
 
-fn reserving(nick: &str) -> El {
+pub(super) fn reserving(nick: &str) -> El {
     registering(vec![submitted(vec![form_type(), field(ROOMNICK, &[nick])])])
 }
 
@@ -121,6 +121,14 @@ fn a_nickname_is_normalized_and_bounded() {
         (&"n".repeat(8_000), Err(StanzaErrorCondition::NotAcceptable)),
         ("third\u{200d}witch", Err(StanzaErrorCondition::BadRequest)),
         (" ", Err(StanzaErrorCondition::BadRequest)),
+        ("\u{5d0}a", Err(StanzaErrorCondition::BadRequest)),
+        ("\u{1f600}", Err(StanzaErrorCondition::BadRequest)),
+        ("\u{210c}eath", Ok(reserve("Heath"))),
+        (
+            &"\u{fdfa}".repeat(8),
+            Err(StanzaErrorCondition::NotAcceptable),
+        ),
+        ("\u{5d0}\u{5d1}", Ok(reserve("\u{5d0}\u{5d1}"))),
         ("", Err(StanzaErrorCondition::BadRequest)),
     ] {
         assert_eq!(parse(IqType::Set, reserving(nick)), expected, "{nick:?}");
@@ -203,6 +211,10 @@ fn decisions_are_read_with_a_normalized_bare_jid_and_nickname() {
             Some(decided(HAG_BARE, "third witch", true)),
         ),
         (
+            decision(HAG_BARE, "\u{210c}eath", "1"),
+            Some(decided(HAG_BARE, "Heath", true)),
+        ),
+        (
             decision(HAG_BARE, "thirdwitch", "0"),
             Some(decided(HAG_BARE, "thirdwitch", false)),
         ),
@@ -274,6 +286,11 @@ fn malformed_decisions_are_refused_before_the_room_sees_them() {
         (
             "an empty nickname",
             decision(HAG_BARE, "", "1"),
+            "bad-request",
+        ),
+        (
+            "a nickname that older servers refuse",
+            decision(HAG_BARE, "\u{1f600}", "1"),
             "bad-request",
         ),
         (

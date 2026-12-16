@@ -232,6 +232,7 @@ fn a_nickname_is_normalized_bounded_and_read_only_for_an_affiliation_that_holds_
     for (nick, expected) in [
         ("third\u{a0}witch", Some("third witch")),
         (longest.as_str(), Some(longest.as_str())),
+        ("\u{210c}eath", Some("Heath")),
         ("", None),
     ] {
         assert_eq!(
@@ -248,6 +249,9 @@ fn a_nickname_is_normalized_bounded_and_read_only_for_an_affiliation_that_holds_
         ("n".repeat(8_000), StanzaErrorCondition::NotAcceptable),
         (unusable.to_owned(), StanzaErrorCondition::BadRequest),
         (" ".to_owned(), StanzaErrorCondition::BadRequest),
+        ("\u{5d0}a".to_owned(), StanzaErrorCondition::BadRequest),
+        ("\u{1f600}".to_owned(), StanzaErrorCondition::BadRequest),
+        ("\u{fdfa}".repeat(8), StanzaErrorCondition::NotAcceptable),
     ] {
         for affiliation in ["member", "admin", "owner"] {
             assert_eq!(

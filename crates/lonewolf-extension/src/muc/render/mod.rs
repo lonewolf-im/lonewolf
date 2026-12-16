@@ -251,7 +251,7 @@ fn user_payload<A: ChunkAllocator>(
     let destroy = destroy
         .map(|destroy| destroy_element(destroy, arena))
         .transpose()?;
-    let mut statuses = [None; 3];
+    let mut statuses = [None; 4];
     for (slot, code) in statuses.iter_mut().zip(codes) {
         *slot = Some(
             Element::builder_in("status", USER_NAMESPACE, arena)?
@@ -383,6 +383,20 @@ fn unset_subject<A: ChunkAllocator>(
         .to(Some(to))?
         .child(subject)?
         .build()
+}
+
+/// The status codes of an occupant's own presence. `adapted` tells it that the room changed the nick it asked for.
+fn own_codes(non_anonymous: bool, created: bool, adapted: bool) -> &'static [&'static str] {
+    match (non_anonymous, created, adapted) {
+        (false, false, false) => &["110"],
+        (false, false, true) => &["110", "210"],
+        (false, true, false) => &["110", "201"],
+        (false, true, true) => &["110", "201", "210"],
+        (true, false, false) => &["100", "110"],
+        (true, false, true) => &["100", "110", "210"],
+        (true, true, false) => &["100", "110", "201"],
+        (true, true, true) => &["100", "110", "201", "210"],
+    }
 }
 
 /// The status codes of a configuration notice, a change of JID visibility first.
@@ -1272,6 +1286,7 @@ struct Welcome<A: ChunkAllocator> {
     sender: Arc<dyn ServiceSender<A>>,
     joiner: Occupant,
     created: bool,
+    adapted: bool,
     whois: Whois,
     members: Arc<Vec<Member>>,
     history: Vec<Arc<HistoryEntry>>,
@@ -1289,12 +1304,10 @@ impl<A: ChunkAllocator> Welcome<A> {
     ) -> Result<Stanza, DeliveryError> {
         let sees_jids = self.whois.reveals_to(self.joiner.member.role);
         let to = trusted(&self.joiner.member.real, arena)?;
-        let codes: &[&str] = match (own, self.whois, self.created) {
-            (false, ..) => &[],
-            (true, Whois::Moderators, false) => &["110"],
-            (true, Whois::Moderators, true) => &["110", "201"],
-            (true, Whois::Anyone, false) => &["100", "110"],
-            (true, Whois::Anyone, true) => &["100", "110", "201"],
+        let codes = if own {
+            own_codes(self.whois == Whois::Anyone, self.created, self.adapted)
+        } else {
+            &[]
         };
         let seen = Seen::of(member, sees_jids);
         available_presence(&self.env, &mut None, member, seen, codes, to, arena)
@@ -1386,9 +1399,17 @@ impl<A: ChunkAllocator> Source<A> for Welcome<A> {
 
 enum Cast<A: ChunkAllocator> {
     /// The occupant's current presence. `echo` sends the occupant its own copy, with status 110.
-    Presence { occupant: Occupant, echo: bool },
+    Presence {
+        occupant: Occupant,
+        echo: bool,
+        adapted: bool,
+    },
     /// The unavailable presence of nick `old` to every target, then the new presence to every target.
-    Renamed { old: Arc<str>, occupant: Occupant },
+    Renamed {
+        old: Arc<str>,
+        occupant: Occupant,
+        adapted: bool,
+    },
     Departed {
         leaver: Occupant,
         status: Option<Arc<str>>,
@@ -1437,7 +1458,7 @@ struct Broadcast<A: ChunkAllocator> {
 
 impl<A: ChunkAllocator> Broadcast<A> {
     fn skips(&self, target: &Target) -> bool {
-        matches!(&self.cast, Cast::Presence { occupant, echo: false } if occupant.visit == target.visit)
+        matches!(&self.cast, Cast::Presence { occupant, echo: false, .. } if occupant.visit == target.visit)
     }
 
     fn leaver_stanza(&self, arena: &mut Arena<A>) -> Result<(Stanza, &Occupant), DeliveryError> {
@@ -1500,7 +1521,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
     fn build(&mut self, target: &Target, arena: &mut Arena<A>) -> Result<Stanza, DeliveryError> {
         let to = trusted(&target.real, arena)?;
         match &self.cast {
-            Cast::Renamed { old, occupant } if !self.second => {
+            Cast::Renamed { old, occupant, .. } if !self.second => {
                 let from = self.env.occupant(old, arena)?;
                 let codes: &[&str] = if occupant.visit == target.visit {
                     &["303", "110"]
@@ -1518,10 +1539,15 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 };
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
-            Cast::Presence { occupant, .. } | Cast::Renamed { occupant, .. } => {
+            Cast::Presence {
+                occupant, adapted, ..
+            }
+            | Cast::Renamed {
+                occupant, adapted, ..
+            } => {
                 let member = &occupant.member;
-                let codes: &[&str] = if occupant.visit == target.visit {
-                    &["110"]
+                let codes = if occupant.visit == target.visit {
+                    own_codes(false, false, *adapted)
                 } else {
                     &[]
                 };
@@ -1676,20 +1702,28 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             invited,
             lapsed,
         } = output;
-        let welcome = |joiner, created, whois, members, history, subject| -> Box<dyn Source<A>> {
-            Box::new(Welcome {
-                env: env.clone(),
-                sender: Arc::clone(sender),
-                joiner,
-                created,
-                whois,
-                members,
-                history,
-                subject,
-                cursor: 0,
-                stage: Stage::Others,
-            })
+        let asked = request.as_ref().and_then(|request| request.nick.clone());
+        let is_adapted = |occupant: &Occupant| {
+            asked
+                .as_ref()
+                .is_some_and(|asked| *asked != occupant.member.nick)
         };
+        let welcome =
+            |joiner: Occupant, created, whois, members, history, subject| -> Box<dyn Source<A>> {
+                Box::new(Welcome {
+                    adapted: is_adapted(&joiner),
+                    env: env.clone(),
+                    sender: Arc::clone(sender),
+                    joiner,
+                    created,
+                    whois,
+                    members,
+                    history,
+                    subject,
+                    cursor: 0,
+                    stage: Stage::Others,
+                })
+            };
         let broadcast = |cast, targets, leaver_pending| -> Box<dyn Source<A>> {
             Box::new(Broadcast {
                 env: env.clone(),
@@ -1749,6 +1783,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 let cast = Cast::Presence {
                     occupant: joiner,
                     echo: false,
+                    adapted: false,
                 };
                 Some((cast, targets, false))
             }
@@ -1772,12 +1807,14 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     let cast = Cast::Presence {
                         occupant: joiner,
                         echo: false,
+                        adapted: false,
                     };
                     (cast, targets, false)
                 })
             }
             Some(Event::Updated { occupant, targets }) => {
                 let cast = Cast::Presence {
+                    adapted: is_adapted(&occupant),
                     occupant,
                     echo: true,
                 };
@@ -1795,7 +1832,12 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 renamed_welcome = members.map(|members| {
                     welcome(occupant.clone(), false, whois, members, history, subject)
                 });
-                Some((Cast::Renamed { old, occupant }, targets, false))
+                let cast = Cast::Renamed {
+                    old,
+                    adapted: is_adapted(&occupant),
+                    occupant,
+                };
+                Some((cast, targets, false))
             }
             Some(Event::Departed {
                 leaver,

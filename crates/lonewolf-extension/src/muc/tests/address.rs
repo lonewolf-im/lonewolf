@@ -4,6 +4,7 @@ use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 
 use crate::muc::address::{Address, classify};
+use crate::muc::nick::Nick;
 
 fn classified(text: &str, expected: Address<'_>) {
     let mut arena: Arena<GlobalChunkAllocator> =
@@ -20,14 +21,14 @@ fn addresses_classify_service_room_and_occupant() {
         "room@conference.example.com/nick",
         Address::Occupant {
             room: "room",
-            nick: "nick",
+            nick: Nick::new("nick"),
         },
     );
     classified(
         "room@conference.example.com/a@b/c",
         Address::Occupant {
             room: "room",
-            nick: "a@b/c",
+            nick: Nick::new("a@b/c"),
         },
     );
     classified("conference.example.com/nick", Address::Invalid);

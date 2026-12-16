@@ -15,6 +15,7 @@ mod iq;
 mod message;
 mod metrics;
 mod moderation;
+mod nicknames;
 mod operator;
 mod options;
 mod paging;

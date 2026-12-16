@@ -2,11 +2,13 @@
 
 use lonewolf_xmpp::jid::JidRef;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+use super::nick::Nick;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum Address<'a> {
     Service,
     Room(&'a str),
-    Occupant { room: &'a str, nick: &'a str },
+    Occupant { room: &'a str, nick: Nick<'a> },
     Invalid,
 }
 
@@ -14,7 +16,10 @@ pub(super) fn classify(to: JidRef<'_>) -> Address<'_> {
     match (to.localpart(), to.resourcepart()) {
         (None, None) => Address::Service,
         (Some(room), None) => Address::Room(room),
-        (Some(room), Some(nick)) => Address::Occupant { room, nick },
+        (Some(room), Some(nick)) => Address::Occupant {
+            room,
+            nick: Nick::new(nick),
+        },
         (None, Some(_)) => Address::Invalid,
     }
 }

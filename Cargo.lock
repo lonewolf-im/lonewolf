@@ -1631,6 +1631,7 @@ dependencies = [
  "prometheus-client",
  "proptest",
  "serde",
+ "stringprep",
  "subtle",
  "tempfile",
  "time",

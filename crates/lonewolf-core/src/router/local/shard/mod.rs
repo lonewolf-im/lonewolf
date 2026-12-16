@@ -57,6 +57,12 @@ fn mailbox_retire_cause<T>(error: TrySendError<T>) -> RetireCause {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct DirectedRecipient(Box<str>);
 
+impl From<String> for DirectedRecipient {
+    fn from(address: String) -> Self {
+        Self(address.into())
+    }
+}
+
 impl DirectedRecipient {
     pub(crate) fn new(jid: JidRef<'_>) -> Self {
         Self(jid.as_str().into())

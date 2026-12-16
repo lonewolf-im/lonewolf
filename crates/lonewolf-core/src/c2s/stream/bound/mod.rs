@@ -2474,7 +2474,14 @@ impl<A: ChunkAllocator + Clone> DirectedServiceWork<A> {
         if !self.liveness.is_alive() {
             return Ok(DirectedServiceOutcome::Dispatched(ServiceOutcome::Handled));
         }
-        self.session.record_service_presence(to, available).await?;
+        let recipient = self
+            .route
+            .handler
+            .answering_address(to)
+            .map_or_else(|| DirectedRecipient::new(to), DirectedRecipient::from);
+        self.session
+            .record_directed_presence(recipient, available)
+            .await?;
         drop(admission);
         if !self.liveness.is_alive() {
             return Ok(DirectedServiceOutcome::Dispatched(ServiceOutcome::Handled));

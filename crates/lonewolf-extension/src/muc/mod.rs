@@ -8,6 +8,7 @@ mod form;
 mod invite;
 mod message;
 mod metrics;
+mod nick;
 mod operator;
 mod options;
 mod owner;
@@ -29,7 +30,7 @@ use std::sync::Arc;
 use lonewolf_storage::muc::MucRoomReads;
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
-use lonewolf_xmpp::jid::MAX_PART_LEN;
+use lonewolf_xmpp::jid::{JidRef, MAX_PART_LEN};
 use lonewolf_xmpp::stanza::rsm;
 use lonewolf_xmpp::stanza::{
     IqType, MessageType, NodeRef, PresenceType, RoutedStanza, STANZA_ERROR_NAMESPACE, Stanza,
@@ -50,6 +51,7 @@ use disco::ServiceQuery;
 use invite::UserMessage;
 use message::{CopyRefusal, check_limits, groupchat_copy, submitted_form};
 use metrics::{MucCollector, MucMetrics, RefusalReason};
+use nick::Nick;
 use operator::{operator_destroy, operator_rooms, storage_error};
 use options::{MAX_AFFILIATIONS_PER_ROOM, MucOptions};
 use render::{Refusal as ErrorSpec, Renderer, absent_reply, error_stanza, relayed_answer};
@@ -489,7 +491,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let claimed = match (address, view.id(), view.from()) {
             (Address::Occupant { room, nick }, Ok(Some(id)), Ok(Some(from))) => self
                 .registry
-                .claim(room, id, nick, from.as_str())
+                .claim(room, id, nick.known(), from.as_str())
                 .map(|entry| (room, entry)),
             _ => None,
         };
@@ -581,7 +583,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 Some(StanzaErrorCondition::JidMalformed)
             }
             (Address::Occupant { room, nick }, Some(real)) => self
-                .occupant_presence(view, room, nick, real, unavailable)
+                .occupant_presence(view, room, &nick, real, unavailable)
                 .await
                 .err(),
             _ => None,
@@ -607,19 +609,20 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         &self,
         view: &StanzaRef<'_, R>,
         room: &str,
-        nick: &str,
+        nick: &Nick<'_>,
         real: Arc<str>,
         unavailable: bool,
     ) -> Result<(), StanzaErrorCondition> {
         let has_muc = presence::has_muc_element(view).map_err(internal)?;
         let outbound = self.context.outbound;
-        let nick: Arc<str> = Arc::from(nick);
+        let usable = nick.is_usable();
+        let (asked, nick) = nick.shared();
         if unavailable {
             let status = presence::status_text(view).map_err(internal)?;
             let request = Request {
                 id: None,
                 kind: RequestKind::Presence { echo_muc: has_muc },
-                nick: Some(nick),
+                nick: Some(asked),
                 real: Arc::clone(&real),
                 lang: view
                     .lang()
@@ -638,11 +641,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let request = Request {
             id: request_id(view)?,
             kind: RequestKind::Presence { echo_muc: has_muc },
-            nick: Some(Arc::clone(&nick)),
+            nick: Some(asked),
             real: Arc::clone(&real),
             lang: None,
         };
-        if has_muc && !presence::is_visible(&nick) {
+        if has_muc && !usable {
             return Err(StanzaErrorCondition::JidMalformed);
         }
         let mut build = outbound.arena().map_err(internal)?;
@@ -659,12 +662,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 password: presence::password(view).map_err(internal)?,
             }
         } else {
-            let visible = presence::is_visible(&nick);
             CommandKind::Presence {
                 real,
                 nick,
                 presence: retained,
-                visible,
+                usable,
             }
         };
         self.enqueue(room, request, kind).await
@@ -696,7 +698,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             let bare = kind == IqType::Get
                 && child.name() == "vCard"
                 && child.namespace() == crate::vcard::NAMESPACE;
-            return self.forward(view, room, nick, real, id, bare).await;
+            return self.forward(view, room, &nick, real, id, bare).await;
         }
         let namespace = child.namespace();
         if (namespace == OWNER_NAMESPACE || namespace == ADMIN_NAMESPACE) && !full {
@@ -788,7 +790,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         &self,
         view: &StanzaRef<'_, R>,
         room: &str,
-        nick: &str,
+        nick: &Nick<'_>,
         real: Arc<str>,
         id: Option<Box<str>>,
         bare: bool,
@@ -799,11 +801,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             .arena()
             .map_err(|_| CopyRefusal::Unavailable)?;
         let copy = groupchat_copy(view, self.service.limits.max_message_bytes.get(), arena)?;
-        let nick: Arc<str> = Arc::from(nick);
+        let (asked, nick) = nick.shared();
         let request = Request {
             id,
             kind: RequestKind::Iq,
-            nick: Some(Arc::clone(&nick)),
+            nick: Some(asked),
             real: Arc::clone(&real),
             lang: None,
         };
@@ -830,7 +832,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             (MessageType::Groupchat, Address::Room(room)) => room,
             (MessageType::Groupchat, _) => return Err(StanzaErrorCondition::BadRequest.into()),
             (MessageType::Chat | MessageType::Normal, Address::Occupant { room, nick }) => {
-                return self.private(view, room, nick, real, id).await;
+                return self.private(view, room, &nick, real, id).await;
             }
             (MessageType::Normal, Address::Room(room)) => {
                 return self.user_message(view, room, real, id).await;
@@ -871,7 +873,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         &self,
         view: &StanzaRef<'_, R>,
         room: &str,
-        nick: &str,
+        nick: &Nick<'_>,
         real: Arc<str>,
         id: Option<Box<str>>,
     ) -> Result<(), RoomRefusal> {
@@ -881,11 +883,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             .arena()
             .map_err(|_| CopyRefusal::Unavailable)?;
         let message = groupchat_copy(view, self.service.limits.max_message_bytes.get(), arena)?;
-        let nick: Arc<str> = Arc::from(nick);
+        let (asked, nick) = nick.shared();
         let request = Request {
             id,
             kind: RequestKind::Message,
-            nick: Some(Arc::clone(&nick)),
+            nick: Some(asked),
             real: Arc::clone(&real),
             lang: None,
         };
@@ -1261,6 +1263,14 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
             .handle(&stanza)
             .await
         })
+    }
+
+    fn answering_address(&self, to: JidRef<'_>) -> Option<String> {
+        let Address::Occupant { nick, .. } = classify(to) else {
+            return None;
+        };
+        nick.adapted()
+            .map(|nick| format!("{}/{nick}", to.bare().as_str()))
     }
 
     fn rooms<'a>(

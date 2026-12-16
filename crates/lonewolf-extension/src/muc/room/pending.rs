@@ -62,7 +62,7 @@ pub(in crate::muc) struct PendingIq {
     pub(in crate::muc) requester_nick: Arc<str>,
     pub(in crate::muc) original_id: Option<Box<str>>,
     pub(in crate::muc) target_visit: u64,
-    /// The nick that the answer comes from.
+    /// The nick that the requester wrote, which the answer comes from.
     pub(in crate::muc) target_nick: Arc<str>,
     /// The target's real full JID.
     pub(in crate::muc) target: Arc<str>,

@@ -25,11 +25,11 @@ fn request(kind: IqType, from: &str, to: &str, id: &str, child: El) -> RoutedSta
     stanza(StanzaType::Iq(kind), from, to, Some(id), &[child])
 }
 
-fn version(from: &str, to: &str, id: &str) -> RoutedStanza<G> {
+pub(super) fn version(from: &str, to: &str, id: &str) -> RoutedStanza<G> {
     request(IqType::Get, from, to, id, el("query", VERSION))
 }
 
-fn answer(from: &str, to: &str, id: &str) -> RoutedStanza<G> {
+pub(super) fn answer(from: &str, to: &str, id: &str) -> RoutedStanza<G> {
     let payload = el("query", VERSION).child(el("name", VERSION).text("Lonewolf"));
     stanza(
         StanzaType::Iq(IqType::Result),
@@ -69,7 +69,7 @@ fn is_forwarded_id(id: &str) -> bool {
 }
 
 /// The one stanza the room sent, which must be a forwarded request, and its `id`.
-fn forwarded(h: &Harness) -> (Out, String) {
+pub(super) fn forwarded(h: &Harness) -> (Out, String) {
     let mut sent = h.delivered();
     assert_eq!(sent.len(), 1, "{sent:?}");
     let out = sent.remove(0);
@@ -79,7 +79,7 @@ fn forwarded(h: &Harness) -> (Out, String) {
 }
 
 /// The stanzas that the handler relayed, as `(to, from, xml)`.
-fn relayed(h: &Harness) -> Vec<(String, String, String)> {
+pub(super) fn relayed(h: &Harness) -> Vec<(String, String, String)> {
     h.outbound
         .routed
         .borrow_mut()
@@ -88,14 +88,14 @@ fn relayed(h: &Harness) -> Vec<(String, String, String)> {
         .collect()
 }
 
-fn relayed_answer(to: &str, from: &str, id: &str) -> String {
+pub(super) fn relayed_answer(to: &str, from: &str, id: &str) -> String {
     format!(
         "<iq xmlns=\"jabber:client\" from=\"{from}\" to=\"{to}\" id=\"{id}\" type=\"result\"><query xmlns=\"{VERSION}\"><name>Lonewolf</name></query></iq>"
     )
 }
 
 /// The error type and condition of each error the room sent to `to`, from `from`, with `id`.
-fn errors_to(sent: &[Out], to: &str, from: &str, id: &str) -> Vec<(String, String)> {
+pub(super) fn errors_to(sent: &[Out], to: &str, from: &str, id: &str) -> Vec<(String, String)> {
     sent.iter()
         .filter(|out| {
             out.to == to && out.xml.starts_with("<iq") && out.xml.contains("type=\"error\"")
@@ -108,7 +108,7 @@ fn errors_to(sent: &[Out], to: &str, from: &str, id: &str) -> Vec<(String, Strin
         .collect()
 }
 
-fn expected(error_type: &str, condition: &str) -> Vec<(String, String)> {
+pub(super) fn expected(error_type: &str, condition: &str) -> Vec<(String, String)> {
     vec![(error_type.to_owned(), condition.to_owned())]
 }
 

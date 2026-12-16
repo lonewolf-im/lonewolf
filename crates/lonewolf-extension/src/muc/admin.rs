@@ -9,8 +9,8 @@ use lonewolf_xmpp::stanza::{ElementRef, IqType, NodeRef, StanzaErrorCondition, e
 
 use super::ADMIN_NAMESPACE;
 use super::disco::check_paging;
+use super::nick::{looked_up, prepare};
 use super::owner::reason;
-use super::presence::is_visible;
 use super::render::{affiliation_text, role_text};
 use super::room::{
     Affiliation, AffiliationItem, MAX_RESERVED_NICK_BYTES, Member, PagePosition, PageRequest, Role,
@@ -215,9 +215,8 @@ fn role_item<R: ArenaRead>(
         .attribute("nick", "")
         .map_err(internal)?
         .ok_or(StanzaErrorCondition::BadRequest)?;
-    let nick = normalize_resourcepart(nick).map_err(|_| StanzaErrorCondition::BadRequest)?;
     Ok(RoleItem {
-        nick: Arc::from(&*nick),
+        nick: looked_up(nick).map_err(|_| StanzaErrorCondition::BadRequest)?,
         role,
         reason: reason(item, ADMIN_NAMESPACE, MAX_ADMIN_REASON_BYTES)?.map(Arc::from),
     })
@@ -270,17 +269,15 @@ fn reserved_nick<R: ArenaRead>(
     })
 }
 
-/// The normalized form of `nick`. Refuses a nickname that no occupant could use or that is too long to reserve.
+/// The form of `nick` that the room keeps. Refuses a nickname that no occupant could use or that is too long to reserve.
 pub(super) fn reservable_nick(nick: &str) -> Result<Arc<str>, StanzaErrorCondition> {
     let nick = normalize_resourcepart(nick).map_err(|error| match error {
         JidError::PartTooLong(_) => StanzaErrorCondition::NotAcceptable,
         _ => StanzaErrorCondition::BadRequest,
     })?;
+    let nick = prepare(&nick).ok_or(StanzaErrorCondition::BadRequest)?;
     if nick.len() > MAX_RESERVED_NICK_BYTES {
         return Err(StanzaErrorCondition::NotAcceptable);
-    }
-    if !is_visible(&nick) {
-        return Err(StanzaErrorCondition::BadRequest);
     }
     Ok(Arc::from(&*nick))
 }

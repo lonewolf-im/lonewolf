@@ -47,7 +47,7 @@ use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, DeliveryFuture, HostLookup};
 use crate::muc::Limits;
 use crate::muc::metrics::MucMetrics;
-use crate::muc::presence::is_visible;
+use crate::muc::nick::prepare;
 use crate::muc::tests::support::{RecordingSender, record_owner};
 use crate::service::{RoomDestruction, ServiceOutbound, ServiceSender};
 
@@ -114,7 +114,7 @@ fn update(real: &str, nick: &str, presence: &str) -> CommandKind<A> {
         real: real.into(),
         nick: nick.into(),
         presence: presence.into(),
-        visible: is_visible(nick),
+        usable: prepare(nick).is_some(),
     }
 }
 

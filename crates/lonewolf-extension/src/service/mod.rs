@@ -8,6 +8,7 @@ use std::time::{Instant, SystemTime};
 
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::stanza::RoutedStanza;
 use prometheus_client::collector::Collector;
 
@@ -143,6 +144,12 @@ pub trait ServiceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         stanza: RoutedStanza<A>,
         context: ServiceContext<'a, A, S>,
     ) -> ExtensionFuture<'a, Result<(), HandlerError>>;
+
+    /// The address that answers presence sent to `to`, when it is another resource of the same bare address. The session
+    /// of a local sender keeps its directed presence under it.
+    fn answering_address(&self, _to: JidRef<'_>) -> Option<String> {
+        None
+    }
 
     /// One page of the rooms of `domain` whose IDs sort after `after`, in byte order of the ID, at most `limit`.
     /// None when the handler holds no rooms on `domain`.

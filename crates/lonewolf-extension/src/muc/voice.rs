@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
-use lonewolf_xmpp::jid::normalize_resourcepart;
 use lonewolf_xmpp::stanza::data_form::{
     self, FieldType, boolean, field_in, form_type_in, read_submit, single,
 };
 use lonewolf_xmpp::stanza::{Element, ElementRef, StanzaErrorCondition};
 
+use super::nick::looked_up;
 use super::owner::{form_refusal, normalized, set};
 use super::room::{VoiceRequest, bare_jid};
 use crate::delivery::DeliveryError;
@@ -53,13 +53,13 @@ pub(super) fn parse<A: ChunkAllocator, R: ArenaRead>(
     let (Some(nick), Some(jid)) = (fields.nick, fields.jid) else {
         return Err(StanzaErrorCondition::BadRequest);
     };
-    let nick = normalize_resourcepart(nick).map_err(|_| StanzaErrorCondition::BadRequest)?;
+    let nick = looked_up(nick).map_err(|_| StanzaErrorCondition::BadRequest)?;
     let jid = normalized(jid, scratch)?;
     if bare_jid(&jid).len() == jid.len() {
         return Err(StanzaErrorCondition::BadRequest);
     }
     Ok(VoiceRequest::Decide {
-        nick: Arc::from(&*nick),
+        nick,
         jid: Arc::from(jid),
         allow,
     })

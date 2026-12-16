@@ -704,7 +704,7 @@ fn voice_request() -> El {
     ])
 }
 
-fn decision(nick: &str, jid: &str, allow: &str) -> El {
+pub(super) fn decision(nick: &str, jid: &str, allow: &str) -> El {
     submitted(vec![
         request_type(),
         form_field("muc#role", &["participant"]),

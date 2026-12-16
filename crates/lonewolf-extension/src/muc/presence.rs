@@ -94,22 +94,6 @@ pub(super) fn timestamp(value: &str) -> Option<SystemTime> {
     whole?.checked_add(Duration::from_nanos(time.nanosecond().into()))
 }
 
-/// A nick needs at least one character that is not whitespace, a control character or an invisible format mark.
-pub(super) fn is_visible(nick: &str) -> bool {
-    nick.chars().any(|character| {
-        !character.is_whitespace()
-            && !character.is_control()
-            && !matches!(
-                character,
-                '\u{ad}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{2064}'
-                    | '\u{feff}'
-            )
-    })
-}
-
 /// The leaver's status text, dropped when it exceeds the retention bound.
 pub(super) fn status_text<R: ArenaRead>(
     view: &StanzaRef<'_, R>,
@@ -280,14 +264,5 @@ mod tests {
         ] {
             assert_eq!(password(children).as_deref(), expected);
         }
-    }
-
-    #[test]
-    fn nicks_need_a_visible_character() {
-        assert!(is_visible("firstwitch"));
-        assert!(is_visible(" a "));
-        assert!(!is_visible(" "));
-        assert!(!is_visible("\u{200b}\u{a0}"));
-        assert!(!is_visible(""));
     }
 }

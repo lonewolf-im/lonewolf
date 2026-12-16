@@ -224,7 +224,7 @@ impl Rig {
                 real: real.into(),
                 nick: nick.into(),
                 presence: presence.into(),
-                visible: true,
+                usable: true,
             },
         )
     }
@@ -952,6 +952,79 @@ fn destroy_sends_one_unavailable_with_destroy_and_110_then_the_result() {
         rig.join(ALICE, "alice");
         rig.unlock(ALICE);
         rig.join(BOB, "bob");
+    }
+}
+
+#[test]
+fn own_presence_lists_every_code_that_applies() {
+    for (whois, created, asked, codes) in [
+        (Whois::Moderators, false, "carol", &["110"][..]),
+        (Whois::Moderators, false, "caro\u{217c}", &["110", "210"]),
+        (Whois::Moderators, true, "carol", &["110", "201"]),
+        (
+            Whois::Moderators,
+            true,
+            "caro\u{217c}",
+            &["110", "201", "210"],
+        ),
+        (Whois::Anyone, false, "carol", &["100", "110"]),
+        (Whois::Anyone, false, "caro\u{217c}", &["100", "110", "210"]),
+        (Whois::Anyone, true, "carol", &["100", "110", "201"]),
+        (
+            Whois::Anyone,
+            true,
+            "caro\u{217c}",
+            &["100", "110", "201", "210"],
+        ),
+    ] {
+        let mut sources = Vec::new();
+        Renderer.sources(
+            &ROOM.into(),
+            &sender(),
+            Output {
+                reply: None,
+                refused: None,
+                request: Some(request(
+                    CAROL,
+                    Some(asked),
+                    RequestKind::Presence { echo_muc: true },
+                )),
+                visit: None,
+                event: Some(Event::Joined {
+                    history: Vec::new(),
+                    joiner: Occupant {
+                        member: Member {
+                            nick: "carol".into(),
+                            real: CAROL.into(),
+                            affiliation: None,
+                            role: Role::Participant,
+                            presence: "".into(),
+                        },
+                        visit: 2,
+                    },
+                    created,
+                    members: Arc::default(),
+                    subject: None,
+                    targets: Arc::new(vec![Target {
+                        real: BOB.into(),
+                        visit: 1,
+                        sees_jids: false,
+                    }]),
+                    whois,
+                }),
+                invited: None,
+                lapsed: None,
+            },
+            &mut sources,
+        );
+        let out = drain(sources);
+        let statuses = |to: &str| -> Vec<String> {
+            let own = out.iter().find(|out| out.to == to).unwrap();
+            let codes = own.xml.split("<status code=\"").skip(1);
+            codes.map(|code| code[..3].to_owned()).collect()
+        };
+        assert_eq!(statuses(CAROL), codes);
+        assert_eq!(statuses(BOB), Vec::<String>::new());
     }
 }
 

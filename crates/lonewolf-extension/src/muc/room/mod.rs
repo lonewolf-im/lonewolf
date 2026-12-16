@@ -347,8 +347,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
         real: Arc<str>,
         nick: Arc<str>,
         presence: Arc<str>,
-        /// The addressed nick has a visible character, which a nick change needs.
-        visible: bool,
+        /// An occupant may change to `nick`.
+        usable: bool,
     },
     Leave {
         real: Arc<str>,
@@ -1327,8 +1327,8 @@ impl Room {
                     real,
                     nick,
                     presence,
-                    visible,
-                } => self.presence(ctx, &real, nick, presence, visible),
+                    usable,
+                } => self.presence(ctx, &real, nick, presence, usable),
                 CommandKind::Leave { real, status } => self.leave(ctx, &real, status),
                 CommandKind::Owner { real, request } => self.owner(ctx, &real, request),
                 CommandKind::Groupchat {
@@ -1348,8 +1348,7 @@ impl Room {
                 } => self.private(ctx, &real, &nick, message, charge),
                 CommandKind::Info { real, target } => self.info(ctx, &real, target),
                 CommandKind::Forward { real, forward } => {
-                    let original = request.as_mut().map(|request| &mut request.id);
-                    self.forward(ctx, real, forward, charge, original)
+                    self.forward(ctx, real, forward, charge, request.as_mut())
                 }
                 CommandKind::Undeliverable { real, visit } => self.undeliverable(ctx, &real, visit),
                 CommandKind::Bounced { real } => self.bounced(ctx, &real),
@@ -1922,7 +1921,7 @@ impl Room {
         real: &str,
         nick: Arc<str>,
         presence: Arc<str>,
-        visible: bool,
+        usable: bool,
     ) -> Outcome<A> {
         match self.visits.get(real).map(|visit| visit.nick == nick) {
             None => ctx.answer(Reply::NotJoined),
@@ -1933,7 +1932,7 @@ impl Room {
                 }
                 None => ctx.quiet(),
             },
-            Some(false) if !visible => ctx.answer(Reply::JidMalformed),
+            Some(false) if !usable => ctx.answer(Reply::JidMalformed),
             Some(false) => self.rename(ctx, real, nick, presence, None),
         }
     }
@@ -2377,14 +2376,14 @@ impl Room {
     }
 
     /// Checks occupancy before the nick, so that a sender outside the room cannot learn which nicks exist.
-    /// Takes the requester's `id` from `original` only once the request is forwarded, because a refusal answers with it.
+    /// Takes the `id` of `asked` only once the request is forwarded, because a refusal answers with it.
     fn forward<A: ChunkAllocator>(
         &self,
         ctx: Ctx<'_>,
         real: Arc<str>,
         forward: Forward<A>,
         charge: Option<Charge>,
-        original: Option<&mut Option<Box<str>>>,
+        asked: Option<&mut Request>,
     ) -> Outcome<A> {
         if self.phase != Phase::Open {
             return ctx.answer(Reply::ItemNotFound);
@@ -2409,15 +2408,17 @@ impl Room {
         let Forward {
             id, bare, request, ..
         } = forward;
+        let (original_id, asked_nick) =
+            asked.map_or((None, None), |asked| (asked.id.take(), asked.nick.clone()));
         pending.insert(
             id,
             PendingIq {
                 requester: real,
                 requester_visit: requester.number,
                 requester_nick: Arc::clone(&requester.nick),
-                original_id: original.and_then(Option::take),
+                original_id,
                 target_visit: target.number,
-                target_nick: Arc::clone(&target.nick),
+                target_nick: asked_nick.unwrap_or_else(|| Arc::clone(&target.nick)),
                 target: Arc::clone(&to.real),
                 bare,
                 deadline: ctx.now + PENDING_IQ_TIMEOUT,

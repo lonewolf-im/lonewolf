@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 
 use compio::io::compat::AsyncStream;
@@ -8,6 +9,9 @@ use compio::time::timeout;
 use futures_rustls::{TlsAcceptor, TlsConnector};
 use futures_util::future::{LocalBoxFuture, join_all};
 use futures_util::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use lonewolf_extension::Extensions;
+use lonewolf_extension::roster::Roster;
+use lonewolf_storage::roster::{PendingSubscription, RosterReads as _, RosterWrites as _};
 use lonewolf_util::rate_limited_reader::RateLimitedReader;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -26,6 +30,7 @@ use crate::{STOP_FLUSH_GRACE, WORKER_SHUTDOWN_GRACE};
 
 const TICK: Duration = Duration::from_millis(1);
 const STANZAS: usize = 40;
+const RECORDS: usize = 2 * STANZAS;
 const SOCKET_BUFFER: usize = 64 * 1024;
 /// Makes the queued stanzas larger than everything that the sockets can buffer.
 const LARGE_BODY: usize = 16 * 1024;
@@ -38,6 +43,22 @@ type Stream = LocalBoxFuture<'static, CloseOutcome>;
 struct Client(futures_rustls::client::TlsStream<Pin<Box<AsyncStream<TcpStream>>>>);
 
 impl Client {
+    async fn start_replay(&mut self, stream: &mut Stream) -> TestResult<String> {
+        self.0.write_all(b"<presence/>").await?;
+        self.0.flush().await?;
+        let mut output = Vec::new();
+        let mut buffer = [0; 4096];
+        while !String::from_utf8_lossy(&output).contains(" id=\"0\"") {
+            match select(&mut *stream, self.0.read(&mut buffer)).await {
+                Either::Left((outcome, _)) => {
+                    return Err(format!("the stream ended early: {outcome:?}").into());
+                }
+                Either::Right((count, _)) => output.extend_from_slice(&buffer[..count?]),
+            }
+        }
+        Ok(String::from_utf8(output)?)
+    }
+
     async fn read_available(&mut self) -> TestResult<String> {
         let mut output = Vec::new();
         let mut buffer = [0; 4096];
@@ -134,12 +155,50 @@ async fn deliver_stored(fixture: &Fixture, resource: &str, first_id: usize) -> T
     Ok(())
 }
 
+async fn replay_fixture(messages: usize, requests: usize, body: usize) -> TestResult<Fixture> {
+    let body = "x".repeat(body);
+    let messages: Vec<_> = (0..messages)
+        .map(|id| format!("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' id='{id}'><body>{body}</body></message>"))
+        .collect();
+    let messages: Vec<_> = messages.iter().map(String::as_bytes).collect();
+    let mut fixture = Fixture::new(&messages).await?;
+    let mut extensions = Extensions::default();
+    extensions.register(Arc::new(Offline::new(Default::default())))?;
+    extensions.register(Arc::new(Roster::new(BTreeMap::new())))?;
+    fixture.router = fixture.router.with_extensions(BTreeMap::from([(
+        "localhost".into(),
+        extensions.enable_host("localhost", ["offline", "roster"])?,
+    )]));
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    let mut transaction = fixture.storage.begin_write().await?;
+    for id in 0..requests {
+        let sender = format!("contact{id:02}@remote.test");
+        let stanza = format!(
+            "<presence xmlns='jabber:client' from='{sender}' to='bob@localhost' type='subscribe' id='{id}'><status>{body}</status></presence>"
+        );
+        let request = PendingSubscription {
+            sender: RosterJid::from(Jid::parse_in(&sender, &mut arena)?.resolve(&arena)?),
+            stanza: stanza.into_bytes().into(),
+        };
+        transaction
+            .put_pending_request(fixture.registration.account(), request, NonZeroUsize::MAX)
+            .await?;
+    }
+    transaction.commit().await?;
+    Ok(fixture)
+}
+
 fn written(output: &str) -> Vec<usize> {
+    written_as("<message", output)
+}
+
+fn written_as(tag: &str, output: &str) -> Vec<usize> {
     output
-        .split("<message")
+        .split(tag)
         .skip(1)
         .filter_map(|stanza| {
-            let (_, id) = stanza.split_once(" id=\"")?;
+            let (start, _) = stanza.split_once('>')?;
+            let (_, id) = start.split_once(" id=\"")?;
             id.split_once('"')?.0.parse().ok()
         })
         .collect()
@@ -393,6 +452,88 @@ fn a_retirement_during_the_last_flush_gives_the_outcome() -> TestResult {
         clock.advance(close::CLOSE_TIMEOUT);
         assert_eq!(stream.await, CloseOutcome::AccountDeleted);
         fixture.finish().await
+    })
+}
+
+async fn stop_behind_a_replay(
+    fixture: &Fixture,
+    live: std::ops::Range<usize>,
+    body: usize,
+) -> TestResult<String> {
+    let registration = register(fixture, "desk").await?;
+    let (stop, shutdown) = stop_signal();
+    let (mut stream, mut client) = start(fixture, registration, shutdown).await?;
+    let mut output = client.start_replay(&mut stream).await?;
+    assert_eq!(settle(&mut stream).await, None);
+    deliver(fixture, "desk", live, body).await?;
+    assert_eq!(settle(&mut stream).await, None);
+    request(stop)?;
+    assert!(poll!(stream.as_mut()).is_pending());
+    let (outcome, rest) = join(stream, client.read_until_closed()).await;
+    output.push_str(&rest?);
+    assert_eq!(outcome, CloseOutcome::SystemShutdown);
+    assert!(output.ends_with(&format!(">{STOPPED}")));
+    Ok(output)
+}
+
+#[test]
+fn a_stop_during_an_offline_replay_writes_nothing_behind_it() -> TestResult {
+    run(async {
+        let _clock = FrozenClock::start();
+        let fixture = replay_fixture(RECORDS, 0, LARGE_BODY).await?;
+        let output = stop_behind_a_replay(&fixture, 100..101, 0).await?;
+        let received = written(&output);
+        assert!(received.len() < RECORDS);
+        assert_eq!(received, Vec::from_iter(0..received.len()));
+        let kept = stored_sequences(&fixture).await?;
+        let removed = RECORDS - kept.len();
+        assert!(removed <= received.len());
+        assert_eq!(
+            kept,
+            Vec::from_iter((removed..RECORDS).map(|id| id as u64 + 1))
+        );
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn a_stop_during_a_replay_of_subscription_requests_writes_nothing_behind_it() -> TestResult {
+    run(async {
+        let _clock = FrozenClock::start();
+        let fixture = replay_fixture(2, RECORDS, LARGE_BODY).await?;
+        let output = stop_behind_a_replay(&fixture, 100..101, 0).await?;
+        let received = written_as("<presence", &output);
+        assert!(received.len() < RECORDS);
+        assert_eq!(received, Vec::from_iter(0..received.len()));
+        assert!(written(&output).is_empty());
+        assert_eq!(stored_sequences(&fixture).await?, [1, 2]);
+        let pending = fixture
+            .storage
+            .begin_read()
+            .await?
+            .pending_requests(fixture.registration.account())
+            .await?;
+        assert_eq!(pending.len(), RECORDS);
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn a_stop_after_a_replay_writes_what_is_behind_it() -> TestResult {
+    run(async {
+        let _clock = FrozenClock::start();
+        for (messages, requests) in [(3, 0), (0, 3)] {
+            let fixture = replay_fixture(messages, requests, 0).await?;
+            let output = stop_behind_a_replay(&fixture, messages..STANZAS, LARGE_BODY).await?;
+            assert_eq!(
+                written_as("<presence", &output),
+                Vec::from_iter(0..requests)
+            );
+            assert_eq!(written(&output), Vec::from_iter(0..STANZAS));
+            assert_eq!(fixture.count().await?, 0);
+            fixture.finish().await?;
+        }
+        Ok(())
     })
 }
 

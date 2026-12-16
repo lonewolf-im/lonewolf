@@ -237,6 +237,7 @@ impl Fixture {
     pub(super) fn outbox<A: ChunkAllocator, W>(&self, allocator: A, writer: W) -> Outbox<'_, A, W> {
         Outbox {
             queue: VecDeque::new(),
+            replaying: false,
             writer,
             written: OutputSequence::default(),
             releases: VecDeque::new(),

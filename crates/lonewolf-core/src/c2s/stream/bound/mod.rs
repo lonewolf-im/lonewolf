@@ -124,6 +124,8 @@ struct BoundSession<'w, A: ChunkAllocator, W = Writer> {
 
 struct Outbox<'w, A: ChunkAllocator, W = Writer> {
     queue: VecDeque<Output<A>>,
+    /// Stays set when a replay is cancelled, because its rest is no longer in the queue.
+    replaying: bool,
     writer: W,
     written: OutputSequence,
     releases: VecDeque<(OutputSequence, Release<A>)>,
@@ -314,6 +316,7 @@ pub(super) async fn bound_stream<A: ChunkAllocator + Clone>(
         let serve = async {
             let outbox = Outbox {
                 queue: VecDeque::new(),
+                replaying: false,
                 writer: link,
                 written: OutputSequence::default(),
                 releases: VecDeque::new(),
@@ -555,8 +558,13 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
     /// Writes what the mailbox and the output queue hold now. Later deliveries are not written.
     async fn flush_before_stop(&mut self) {
         let deadline = crate::clock::now() + crate::STOP_FLUSH_GRACE;
-        let queued = self.registration.take_queued();
-        self.outbox.delivered(queued);
+        if self.outbox.replaying {
+            // Stanzas behind a cut replay would reach the client before older ones that stay stored.
+            self.outbox.queue.clear();
+        } else {
+            let queued = self.registration.take_queued();
+            self.outbox.delivered(queued);
+        }
         // The stream closes in the same way whether or not the client took everything.
         let _ = crate::clock::timeout_at(deadline, async {
             if self.outbox.flush_written().await.is_ok() {
@@ -1942,9 +1950,11 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                     handler,
                     router,
                 } => {
+                    self.replaying = true;
                     pending_count += self
                         .write_pending_requests(page, resource, handler, router)
                         .await?;
+                    self.replaying = false;
                 }
                 Output::Offline {
                     backlog,
@@ -1952,7 +1962,9 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> Outbox<'_, A, W> {
                     policy,
                 } => {
                     offline_replay = true;
+                    self.replaying = true;
                     let counts = self.write_offline(backlog, handler, policy).await?;
+                    self.replaying = false;
                     messages_written += counts.written;
                     messages_skipped += counts.skipped;
                 }

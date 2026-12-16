@@ -268,6 +268,9 @@ pub trait ArenaRead: sealed::ArenaRead {
     ///
     /// Returns [`HandleError::WrongArena`] if another arena issued the handle.
     fn get<T: ?Sized + Send + Sync + 'static>(&self, handle: Handle<T>) -> Result<&T, HandleError>;
+
+    /// Whether an owner asked for the storage to be wiped on release.
+    fn wipes_on_release(&self) -> bool;
 }
 
 mod sealed {
@@ -522,6 +525,10 @@ impl<A: ChunkAllocator> ArenaRead for Arena<A> {
     fn get<T: ?Sized + Send + Sync + 'static>(&self, handle: Handle<T>) -> Result<&T, HandleError> {
         self.get(handle)
     }
+
+    fn wipes_on_release(&self) -> bool {
+        self.wipes_on_release()
+    }
 }
 
 /// Shares frozen storage until the final owner drops.
@@ -588,6 +595,10 @@ impl<A: ChunkAllocator> sealed::ArenaRead for SharedArena<A> {}
 impl<A: ChunkAllocator> ArenaRead for SharedArena<A> {
     fn get<T: ?Sized + Send + Sync + 'static>(&self, handle: Handle<T>) -> Result<&T, HandleError> {
         self.get(handle)
+    }
+
+    fn wipes_on_release(&self) -> bool {
+        self.wipes_on_release()
     }
 }
 

@@ -3,10 +3,10 @@
 use lonewolf_extension::delivery::Failure;
 use lonewolf_extension::presence::PresenceRequestType;
 use lonewolf_storage::account::AccountKey;
-use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::{
-    ApplicationCondition, BuildError, IqType, MessageType, RoutedStanza, Stanza, StanzaBuilder,
-    StanzaErrorClass, StanzaErrorCondition, StanzaErrorText, StanzaType,
+    ApplicationCondition, IqType, MessageType, RoutedStanza, StanzaError, StanzaErrorClass,
+    StanzaErrorCondition, StanzaErrorText, StanzaType,
 };
 
 use super::StageFailure;
@@ -74,15 +74,20 @@ pub(crate) fn rejection_reply<A: ChunkAllocator + Clone>(
     application: Option<ApplicationCondition>,
     text: StanzaErrorText,
 ) -> Result<RoutedStanza<A>, StageFailure> {
-    let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
-    // The reply copies the payload, so it holds whatever secret made the source ask for a wipe.
-    if source.wipes_on_release() {
-        arena.wipe_on_release();
-    }
-    let reply = source
-        .resolve()?
-        .error_reply_copied_in(&mut arena, condition, application, text)?
-        .build()?;
+    reply_to_sender(
+        allocator,
+        source,
+        StanzaError::described(condition, application, text),
+    )
+}
+
+fn reply_to_sender<A: ChunkAllocator + Clone>(
+    allocator: &A,
+    source: &RoutedStanza<A>,
+    error: StanzaError,
+) -> Result<RoutedStanza<A>, StageFailure> {
+    let view = source.resolve()?;
+    let (reply, arena) = view.error_reply(allocator, view.from()?, error)?;
     Ok(RoutedStanza::from_parts(reply, arena))
 }
 
@@ -92,11 +97,12 @@ pub(crate) fn rejection_reply_without_payload<A: ChunkAllocator + Clone>(
     condition: StanzaErrorCondition,
     text: StanzaErrorText,
 ) -> Result<RoutedStanza<A>, StageFailure> {
-    let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
-    let reply = source
-        .resolve()?
-        .error_reply_without_payload_in(&mut arena, condition, text)?
-        .build()?;
+    let view = source.resolve()?;
+    let (reply, arena) = view.error_reply_without_payload(
+        allocator,
+        view.from()?,
+        StanzaError::described(condition, None, text),
+    )?;
     Ok(RoutedStanza::from_parts(reply, arena))
 }
 
@@ -119,44 +125,21 @@ pub(crate) fn peer_rejection_reply<A: ChunkAllocator + Clone>(
     }
 }
 
-const OUTBOUND_BLOCKED_CONDITION: StanzaErrorCondition = StanzaErrorCondition::NotAcceptable;
-const OUTBOUND_BLOCKED_CLASS: StanzaErrorClass = StanzaErrorClass::Cancel;
-const OUTBOUND_BLOCKED_APPLICATION: ApplicationCondition = ApplicationCondition {
-    name: "blocked",
-    namespace: "urn:xmpp:blocking:errors",
+pub(crate) const OUTBOUND_BLOCKED: StanzaError = StanzaError {
+    condition: StanzaErrorCondition::NotAcceptable,
+    class: StanzaErrorClass::Cancel,
+    application: Some(ApplicationCondition {
+        name: "blocked",
+        namespace: "urn:xmpp:blocking:errors",
+    }),
+    text: StanzaErrorText::Static("You have blocked communication with this address."),
 };
-const OUTBOUND_BLOCKED_TEXT: StanzaErrorText =
-    StanzaErrorText::Static("You have blocked communication with this address.");
-
-pub(crate) fn outbound_blocked_reply_in<'a, A: ChunkAllocator>(
-    source: &Stanza,
-    arena: &'a mut Arena<A>,
-) -> Result<StanzaBuilder<'a, A>, BuildError> {
-    source.error_reply_with_class_in(
-        arena,
-        OUTBOUND_BLOCKED_CONDITION,
-        OUTBOUND_BLOCKED_CLASS,
-        Some(OUTBOUND_BLOCKED_APPLICATION),
-        OUTBOUND_BLOCKED_TEXT,
-    )
-}
 
 pub(crate) fn outbound_blocked_reply<A: ChunkAllocator + Clone>(
     allocator: &A,
     source: &RoutedStanza<A>,
 ) -> Result<RoutedStanza<A>, StageFailure> {
-    let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
-    let reply = source
-        .resolve()?
-        .error_reply_with_class_copied_in(
-            &mut arena,
-            OUTBOUND_BLOCKED_CONDITION,
-            OUTBOUND_BLOCKED_CLASS,
-            Some(OUTBOUND_BLOCKED_APPLICATION),
-            OUTBOUND_BLOCKED_TEXT,
-        )?
-        .build()?;
-    Ok(RoutedStanza::from_parts(reply, arena))
+    reply_to_sender(allocator, source, OUTBOUND_BLOCKED)
 }
 
 #[cfg(test)]

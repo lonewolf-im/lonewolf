@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::{
     IqType, MessageType, PresenceType, RoutedStanza, StanzaErrorCondition, StanzaKind, StanzaType,
 };
@@ -28,17 +28,9 @@ fn reply<A: ChunkAllocator + Clone>(
     condition: StanzaErrorCondition,
     allocator: A,
 ) -> Option<RoutedStanza<A>> {
-    let mut arena = Arena::try_new_in(Default::default(), allocator).ok()?;
-    // The reply copies the payload, so it holds whatever secret made the source ask for a wipe.
-    if stanza.wipes_on_release() {
-        arena.wipe_on_release();
-    }
-    let reply = stanza
-        .resolve()
-        .ok()?
-        .error_reply_copied_in(&mut arena, condition, None, condition.default_text())
-        .ok()?
-        .build()
+    let view = stanza.resolve().ok()?;
+    let (reply, arena) = view
+        .error_reply(&allocator, view.from().ok()?, condition.into())
         .ok()?;
     Some(RoutedStanza::from_parts(reply, arena))
 }
@@ -194,6 +186,24 @@ mod tests {
                 |allocator, source| {
                     Ok(reply(source, StanzaErrorCondition::RemoteServerTimeout, allocator.clone())
                         .ok_or("reply")?)
+                },
+            ),
+        )
+    }
+
+    #[test]
+    fn a_reply_leaves_out_an_oversized_payload() -> Result<(), Box<dyn std::error::Error>> {
+        compio::runtime::Runtime::new()?.block_on(
+            crate::retention_fixtures::assert_leaves_out_an_oversized_payload(
+                |text| format!("<message from='alice@localhost/desk' to='bob@remote.test' type='chat' id='m'><body>{text}</body></message>"),
+                "<message xmlns=\"jabber:client\" from=\"bob@remote.test\" to=\"alice@localhost/desk\" id=\"m\" type=\"error\"><error type=\"cancel\"><remote-server-not-found xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The server cannot deliver this request to a remote domain.</text></error></message>",
+                |source| {
+                    Ok(reply(
+                        source,
+                        StanzaErrorCondition::RemoteServerNotFound,
+                        lonewolf_util::arena::GlobalChunkAllocator,
+                    )
+                    .ok_or("reply")?)
                 },
             ),
         )

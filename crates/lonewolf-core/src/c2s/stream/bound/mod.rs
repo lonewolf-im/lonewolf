@@ -53,7 +53,8 @@ use lonewolf_xmpp::parser::{
 };
 use lonewolf_xmpp::stanza::{
     ApplicationCondition, BuildError, Element, IqType, MessageType, PresenceType, RejectedStanza,
-    Stanza, StanzaErrorCondition, StanzaNamespace, StanzaRef, StanzaType, XML_NAMESPACE,
+    Stanza, StanzaError, StanzaErrorCondition, StanzaNamespace, StanzaRef, StanzaType,
+    XML_NAMESPACE,
 };
 
 #[cfg(test)]
@@ -975,42 +976,31 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
             IqDisposition::Done => Ok(()),
             IqDisposition::OutboundBlocked(IqInput::Owned {
                 request,
-                mut arena,
+                arena,
                 sender,
-            }) => {
-                let stanza = iq::outbound_blocked_reply(&request, &mut arena, sender)?;
-                self.outbox.push(Output::Owned { stanza, arena });
-                Ok(())
-            }
+            }) => self.reply_iq_error(request, arena, Some(sender), ingress::OUTBOUND_BLOCKED),
             IqDisposition::OutboundBlocked(IqInput::Routed(stanza)) => {
                 self.reply_outbound_blocked(&stanza)
             }
             IqDisposition::PolicyRejected {
-                input: IqInput::Owned {
-                    request, mut arena, ..
-                },
+                input: IqInput::Owned { request, arena, .. },
                 condition,
                 application,
                 text,
-            } => {
-                let stanza = request
-                    .error_reply_described_in(&mut arena, condition, application, text)?
-                    .to(None)?
-                    .build()?;
-                self.outbox.push(Output::Owned { stanza, arena });
-                Ok(())
-            }
+            } => self.reply_iq_error(
+                request,
+                arena,
+                None,
+                StanzaError::described(condition, application, text),
+            ),
             IqDisposition::PolicyRejected { .. } => Err(CloseOutcome::InternalError),
             IqDisposition::Unavailable {
-                input: IqInput::Owned {
-                    request, mut arena, ..
-                },
+                input: IqInput::Owned { request, arena, .. },
                 condition,
                 response,
                 ..
             } => {
-                let stanza = iq::error_reply(&request, &mut arena, condition, None)?;
-                self.outbox.push(Output::Owned { stanza, arena });
+                self.reply_iq_error(request, arena, None, condition.into())?;
                 drop(response);
                 Ok(())
             }
@@ -1026,16 +1016,11 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                 kind: ingress::iq::UnavailableKind::Remote,
                 ..
             } => {
-                let mut arena = Arena::try_new_in(Default::default(), self.allocator.clone())?;
-                let reply = stanza
-                    .resolve()?
-                    .error_reply_copied_in(&mut arena, condition, None, condition.default_text())?
-                    .to(None)?
-                    .build()?;
-                self.outbox.push(Output::Owned {
-                    stanza: reply,
-                    arena,
-                });
+                let (stanza, arena) =
+                    stanza
+                        .resolve()?
+                        .error_reply(&self.allocator, None, condition.into())?;
+                self.outbox.push(Output::Owned { stanza, arena });
                 Ok(())
             }
             IqDisposition::Unavailable { .. } => Err(CloseOutcome::InternalError),
@@ -1062,6 +1047,18 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                 self.queue_iq_answer(completed.answer)
             }
         }
+    }
+
+    fn reply_iq_error(
+        &mut self,
+        request: Stanza,
+        arena: Arena<A>,
+        to: Option<Jid>,
+        error: StanzaError,
+    ) -> Result<(), CloseOutcome> {
+        let (stanza, arena) = request.into_error_reply(arena, &self.allocator, to, error)?;
+        self.outbox.push(Output::Owned { stanza, arena });
+        Ok(())
     }
 
     fn queue_iq_answer(&mut self, answer: IqAnswer<A>) -> Result<(), CloseOutcome> {
@@ -1240,22 +1237,16 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
         &mut self,
         request: Stanza,
         sender: Jid,
-        mut arena: Arena<A>,
+        arena: Arena<A>,
         error: IqError,
     ) -> Result<(), CloseOutcome> {
-        let (stanza, arena) = match error.payload() {
-            IqErrorPayload::Include => {
-                let stanza = request
-                    .error_reply_described_in(
-                        &mut arena,
-                        error.condition(),
-                        None,
-                        error.handler_error().text(),
-                    )?
-                    .to(Some(sender))?
-                    .build()?;
-                (stanza, arena)
-            }
+        match error.payload() {
+            IqErrorPayload::Include => self.reply_iq_error(
+                request,
+                arena,
+                Some(sender),
+                StanzaError::described(error.condition(), None, error.handler_error().text()),
+            ),
             IqErrorPayload::Omit => {
                 let mut response = Arena::try_new_in(Default::default(), self.allocator.clone())?;
                 let stanza = iq::error_reply_omitting_payload(
@@ -1265,11 +1256,13 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                     error.handler_error().text(),
                     &mut response,
                 )?;
-                (stanza, response)
+                self.outbox.push(Output::Owned {
+                    stanza,
+                    arena: response,
+                });
+                Ok(())
             }
-        };
-        self.outbox.push(Output::Owned { stanza, arena });
-        Ok(())
+        }
     }
 
     fn queue_iq_reply(

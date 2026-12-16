@@ -150,7 +150,7 @@ pub(crate) mod test_support {
         ("iq", "type='error'", false),
     ];
 
-    /// Whether the error reply that repeats `stanza` fits the memory limit.
+    /// Whether the error reply to `stanza` repeats its payload, which it does only within the memory limit.
     pub(crate) fn copy_with_an_error<A: ChunkAllocator + Clone + Default>(
         stanza: &RoutedStanza<A>,
     ) -> bool {
@@ -162,7 +162,13 @@ pub(crate) mod test_support {
             None,
             condition.default_text(),
         )
-        .is_ok()
+        .ok()
+        .flatten()
+        .is_some_and(|reply| {
+            reply
+                .resolve()
+                .is_ok_and(|view| view.children().is_ok_and(|children| children.count() > 1))
+        })
     }
 
     /// Content that only fits the memory limit until it is converted to `jabber:client`.

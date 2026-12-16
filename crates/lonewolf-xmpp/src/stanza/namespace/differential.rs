@@ -277,11 +277,9 @@ fn compare_copies(stanza: &Stanza, arena: &mut Arena, source: &str) -> TestResul
     let mut compacted = Arena::try_new(ArenaConfig::default())?;
     let compact = stanza.resolve(arena)?.compact_in(&mut compacted)?;
     let condition = StanzaErrorCondition::ServiceUnavailable;
-    let mut copied = Arena::try_new(ArenaConfig::default())?;
-    let copied_reply = stanza
-        .resolve(arena)?
-        .error_reply_copied_in(&mut copied, condition, None, condition.default_text())?
-        .build()?;
+    let view = stanza.resolve(arena)?;
+    let (copied_reply, copied) =
+        view.error_reply(&GlobalChunkAllocator, view.from()?, condition.into())?;
     let in_place_reply = stanza
         .error_reply_described_in(arena, condition, None, condition.default_text())?
         .build()?;

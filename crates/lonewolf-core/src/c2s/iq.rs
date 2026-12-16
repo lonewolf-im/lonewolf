@@ -2,9 +2,7 @@
 
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
-use lonewolf_xmpp::stanza::{
-    ApplicationCondition, BuildError, IqType, Stanza, StanzaErrorCondition, StanzaType,
-};
+use lonewolf_xmpp::stanza::{BuildError, IqType, Stanza, StanzaType};
 
 use super::stream::CloseOutcome;
 use crate::router::{Destination, Registration, RouterHandle};
@@ -48,38 +46,4 @@ pub(super) fn route<A: ChunkAllocator + Clone>(
         kind,
         destination,
     })
-}
-
-pub(super) fn error_reply<A: ChunkAllocator>(
-    request: &Stanza,
-    arena: &mut Arena<A>,
-    condition: StanzaErrorCondition,
-    to: Option<Jid>,
-) -> Result<Stanza, ReplyError> {
-    error_reply_with(request, arena, condition, None, to)
-}
-
-pub(super) fn error_reply_with<A: ChunkAllocator>(
-    request: &Stanza,
-    arena: &mut Arena<A>,
-    condition: StanzaErrorCondition,
-    application: Option<ApplicationCondition>,
-    to: Option<Jid>,
-) -> Result<Stanza, ReplyError> {
-    Ok(request
-        .error_reply_with_in(arena, condition, application)?
-        .to(to)?
-        .build()?)
-}
-
-pub(super) fn outbound_blocked_reply<A: ChunkAllocator>(
-    request: &Stanza,
-    arena: &mut Arena<A>,
-    sender: Jid,
-) -> Result<Stanza, ReplyError> {
-    Ok(
-        crate::stages::ingress::outbound_blocked_reply_in(request, arena)?
-            .to(Some(sender))?
-            .build()?,
-    )
 }

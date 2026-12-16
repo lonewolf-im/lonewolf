@@ -318,6 +318,26 @@ fn presence_error_reply_copies_only_serialized_parts() -> TestResult {
 }
 
 #[test]
+fn presence_error_reply_leaves_out_an_oversized_payload() -> TestResult {
+    run_test(retention_fixtures::assert_leaves_out_an_oversized_payload(
+        |text| {
+            format!(
+                "<presence from='alice@localhost/desk' to='room@muc.localhost' type='subscribe' id='s'><status>{text}</status></presence>"
+            )
+        },
+        "<presence xmlns=\"jabber:client\" from=\"room@muc.localhost\" to=\"alice@localhost\" id=\"s\" type=\"error\"><error type=\"wait\"><remote-server-timeout xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">Not connected.</text></error></presence>",
+        |source| {
+            Ok(presence_error_reply(
+                &source.resolve()?,
+                GlobalChunkAllocator,
+                StanzaErrorCondition::RemoteServerTimeout,
+                lonewolf_xmpp::stanza::StanzaErrorText::Static("Not connected."),
+            )?)
+        },
+    ))
+}
+
+#[test]
 fn component_bounce_reports_resource_constraint_when_the_queue_is_full() -> TestResult {
     run_test(async {
         let fixture = ComponentRouting::new(NonZeroUsize::MIN)?;

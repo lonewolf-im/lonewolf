@@ -9,7 +9,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use futures_util::poll;
-use lonewolf_util::arena::{AllocationError, ArenaConfig, Chunk, GlobalChunkAllocator};
+use lonewolf_util::arena::{AllocationError, Arena, ArenaConfig, Chunk, GlobalChunkAllocator};
 use lonewolf_xmpp::stanza::{Stanza, StanzaNamespace};
 
 use super::*;
@@ -106,6 +106,37 @@ fn replies_copy_only_serialized_parts() -> TestResult {
         "keep payload",
         |allocator, source| Ok(reply(source, allocator.clone()).ok_or("reply")?.1),
     ))
+}
+
+#[test]
+fn a_reply_leaves_out_an_oversized_payload() -> TestResult {
+    run(retention_fixtures::assert_leaves_out_an_oversized_payload(
+        |text| {
+            format!(
+                "<message type='chat' id='m' from='alice@localhost/desk' to='room@muc.localhost'><body>{text}</body></message>"
+            )
+        },
+        &format!(
+            "<message xmlns=\"jabber:client\" from=\"room@muc.localhost\" to=\"alice@localhost/desk\" id=\"m\" type=\"error\"><error type=\"wait\"><remote-server-timeout xmlns=\"{ERRORS}\"/><text xmlns=\"{ERRORS}\" xml:lang=\"en\">{NOT_CONNECTED_TEXT}</text></error></message>"
+        ),
+        |source| Ok(reply(source, GlobalChunkAllocator).ok_or("reply")?.1),
+    ))
+}
+
+#[test]
+fn a_reply_that_repeats_the_payload_is_wiped_only_if_its_source_is() -> TestResult {
+    run(async {
+        for wipes in [false, true] {
+            let source = chat("m").await?;
+            if wipes {
+                source.wipe_on_release();
+            }
+            let (_, reply) = reply(&source, GlobalChunkAllocator).ok_or("reply")?;
+            assert!(reply.resolve()?.child("body", "jabber:client")?.is_some());
+            assert_eq!(reply.wipes_on_release(), wipes);
+        }
+        Ok(())
+    })
 }
 
 async fn chat(id: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {

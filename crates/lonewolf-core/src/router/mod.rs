@@ -30,7 +30,7 @@ use lonewolf_xmpp::jid::{Jid, JidRef};
 use lonewolf_xmpp::stanza::{
     Element, MessageType, PresenceType, Stanza, StanzaNamespace, StanzaRef, StanzaType,
 };
-use lonewolf_xmpp::stanza::{StanzaErrorCondition, StanzaErrorText};
+use lonewolf_xmpp::stanza::{StanzaError, StanzaErrorCondition, StanzaErrorText};
 use prometheus_client::registry::Registry;
 
 use crate::component::registry::{ComponentRegistry, EnqueueError, NOT_CONNECTED_TEXT};
@@ -1772,13 +1772,16 @@ fn presence_error_reply<A: ChunkAllocator + Clone>(
     condition: StanzaErrorCondition,
     text: StanzaErrorText,
 ) -> Result<RoutedStanza<A>, RouterError> {
-    let mut arena =
-        Arena::try_new_in(Default::default(), allocator).map_err(|_| RouterError::Unavailable)?;
-    let reply = source
-        .error_reply_copied_in(&mut arena, condition, None, text)
+    let to = source
+        .from()
         .map_err(|_| RouterError::Unavailable)?
-        .bare_to()
-        .build()
+        .map(|from| from.bare());
+    let (reply, arena) = source
+        .error_reply(
+            &allocator,
+            to,
+            StanzaError::described(condition, None, text),
+        )
         .map_err(|_| RouterError::Unavailable)?;
     Ok(RoutedStanza::from_parts(reply, arena))
 }

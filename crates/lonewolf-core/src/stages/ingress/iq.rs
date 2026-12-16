@@ -16,8 +16,8 @@ use lonewolf_storage::{RedbRead, RedbStorage, Storage};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::{Jid, JidRef};
 use lonewolf_xmpp::stanza::{
-    ApplicationCondition, Element, IqType, Stanza, StanzaErrorCondition, StanzaErrorText,
-    StanzaRef, XML_NAMESPACE,
+    ApplicationCondition, Element, IqType, Stanza, StanzaError, StanzaErrorCondition,
+    StanzaErrorText, StanzaRef, XML_NAMESPACE,
 };
 
 use super::Origin;
@@ -1480,32 +1480,21 @@ pub(crate) fn render_answer<A: ChunkAllocator + Clone>(
 fn include_error_reply<A: ChunkAllocator + Clone>(
     allocator: &A,
     request: &Stanza,
-    mut arena: Arena<A>,
+    arena: Arena<A>,
     sender: Option<Jid>,
     condition: StanzaErrorCondition,
     text: StanzaErrorText,
 ) -> Result<AnswerStanzas<A>, ReplyError> {
-    match sender {
+    let error = StanzaError::described(condition, None, text);
+    let (stanza, arena) = match sender {
         // The session's own parse arena is reused because its reply is written before the session reads another stanza.
-        Some(sender) => {
-            let stanza = request
-                .error_reply_described_in(&mut arena, condition, None, text)?
-                .to(Some(sender))?
-                .build()?;
-            Ok(AnswerStanzas::One { stanza, arena })
-        }
+        Some(sender) => request.into_error_reply(arena, allocator, Some(sender), error)?,
         None => {
-            let mut response = Arena::try_new_in(Default::default(), allocator.clone())?;
-            let stanza = request
-                .resolve(&arena)?
-                .error_reply_copied_in(&mut response, condition, None, text)?
-                .build()?;
-            Ok(AnswerStanzas::One {
-                stanza,
-                arena: response,
-            })
+            let view = request.resolve(&arena)?;
+            view.error_reply(allocator, view.from()?, error)?
         }
-    }
+    };
+    Ok(AnswerStanzas::One { stanza, arena })
 }
 
 pub(crate) fn render_routed_omitted_error<A: ChunkAllocator + Clone>(

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod error_reply;
 mod rescope;
 
 use std::alloc::Layout;
@@ -1877,16 +1878,12 @@ fn copied_error_reply_copies_only_serialized_parts() -> TestResult {
                 .attribute(&"n".repeat(padding), "urn:example:pad", "v")?;
         }
         let request = builder.build()?;
-        let mut destination = Arena::try_new(ArenaConfig::default())?;
-        let reply = request
-            .resolve(&source)?
-            .error_reply_copied_in(
-                &mut destination,
-                StanzaErrorCondition::ServiceUnavailable,
-                None,
-                StanzaErrorCondition::ServiceUnavailable.default_text(),
-            )?
-            .build()?;
+        let view = request.resolve(&source)?;
+        let (reply, destination) = view.error_reply(
+            &GlobalChunkAllocator,
+            view.from()?,
+            StanzaErrorCondition::ServiceUnavailable.into(),
+        )?;
         let stats = destination.stats();
         retained.push((stats.used_bytes, stats.reserved_bytes));
         let xml = stanza_xml(reply, &destination)?;

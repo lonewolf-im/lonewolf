@@ -27,8 +27,8 @@ use lonewolf_util::arena::{
 };
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{
-    Element, IqType, RoutedStanza, STANZA_ERROR_NAMESPACE, Stanza, StanzaErrorCondition,
-    StanzaNamespace, StanzaType,
+    ApplicationCondition, Element, IqType, RoutedStanza, STANZA_ERROR_NAMESPACE, Stanza,
+    StanzaErrorCondition, StanzaErrorText, StanzaNamespace, StanzaType,
 };
 use parking_lot::Mutex as PlMutex;
 
@@ -631,11 +631,8 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
         view.write_xml(&mut actual)?;
 
         let before = allocator.allocations();
-        let mut fresh = Arena::try_new_in(Default::default(), allocator.clone())?;
-        routed
-            .resolve()?
-            .error_reply_copied_in(&mut fresh, condition, None, condition.default_text())?
-            .build()?;
+        let view = routed.resolve()?;
+        view.error_reply(&allocator, view.from()?, condition.into())?;
         let oracle_allocations = allocator.allocations() - before;
 
         let mut response = Arena::try_new_in(Default::default(), allocator.clone())?;
@@ -1440,6 +1437,52 @@ fn rejection_reply_copies_only_serialized_parts() -> TestResult {
     })
 }
 
+fn assert_reply_leaves_out_an_oversized_payload(
+    error: &str,
+    reply: impl Fn(
+        &RoutedStanza<GlobalChunkAllocator>,
+    ) -> TestResult<RoutedStanza<GlobalChunkAllocator>>,
+) -> TestResult {
+    Runtime::new()?.block_on(
+        crate::retention_fixtures::assert_leaves_out_an_oversized_payload(
+            |text| format!("<iq type='get' id='request' from='alice@remote.test/desk' to='bob@localhost' xml:lang='es'><query xmlns='urn:test:shared-iq'>{text}</query></iq>"),
+            &format!("<iq xmlns=\"jabber:client\" from=\"bob@localhost\" to=\"alice@remote.test/desk\" id=\"request\" type=\"error\" xml:lang=\"es\">{error}</iq>"),
+            reply,
+        ),
+    )
+}
+
+#[test]
+fn rejection_reply_leaves_out_an_oversized_payload() -> TestResult {
+    assert_reply_leaves_out_an_oversized_payload(
+        "<error type=\"auth\"><forbidden xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">Not now.</text><closed xmlns=\"urn:test:errors\"/></error>",
+        |source| {
+            crate::stages::ingress::rejection_reply(
+                &GlobalChunkAllocator,
+                source,
+                StanzaErrorCondition::Forbidden,
+                Some(ApplicationCondition {
+                    name: "closed",
+                    namespace: "urn:test:errors",
+                }),
+                StanzaErrorText::Static("Not now."),
+            )
+            .map_err(|_| "rejection failed".into())
+        },
+    )
+}
+
+#[test]
+fn outbound_blocked_reply_leaves_out_an_oversized_payload() -> TestResult {
+    assert_reply_leaves_out_an_oversized_payload(
+        "<error type=\"cancel\"><not-acceptable xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">You have blocked communication with this address.</text><blocked xmlns=\"urn:xmpp:blocking:errors\"/></error>",
+        |source| {
+            crate::stages::ingress::outbound_blocked_reply(&GlobalChunkAllocator, source)
+                .map_err(|_| "blocked reply failed".into())
+        },
+    )
+}
+
 #[test]
 fn rejection_reply_asks_for_a_wipe_only_when_its_source_does() -> TestResult {
     for wipe in [false, true] {
@@ -1488,8 +1531,17 @@ fn outbound_blocked_replies_have_equal_wire_output_in_place_and_copied() -> Test
     let routed = RoutedStanza::from_parts(request, arena);
     let mut scratch = Arena::try_new(ArenaConfig::default())?;
     let clone = routed.resolve()?.clone_in(&mut scratch)?;
-    let in_place =
-        crate::stages::ingress::outbound_blocked_reply_in(&clone, &mut scratch)?.build()?;
+    let to = routed
+        .resolve()?
+        .from()?
+        .ok_or("from")?
+        .clone_in(&mut scratch)?;
+    let (in_place, scratch) = clone.into_error_reply(
+        scratch,
+        &GlobalChunkAllocator,
+        Some(to),
+        crate::stages::ingress::OUTBOUND_BLOCKED,
+    )?;
     let mut expected = String::new();
     in_place.resolve(&scratch)?.write_xml(&mut expected)?;
     let copied = crate::stages::ingress::outbound_blocked_reply(&GlobalChunkAllocator, &routed)
@@ -1500,30 +1552,57 @@ fn outbound_blocked_replies_have_equal_wire_output_in_place_and_copied() -> Test
     Ok(())
 }
 
+fn routed_handler_error_reply<A: ChunkAllocator + Clone>(
+    allocator: &A,
+    request: Stanza,
+    arena: Arena<A>,
+) -> TestResult<RoutedStanza<A>> {
+    let condition = StanzaErrorCondition::Forbidden;
+    let answer = IqAnswer {
+        request,
+        arena,
+        sender: None,
+        response: Arena::try_new_in(Default::default(), allocator.clone())?,
+        reply: Err(IqError::from(HandlerError::from(condition))),
+        results: Vec::new(),
+    };
+    let origin: Origin<'_, A> = Origin::Remote {
+        local: "localhost",
+        remote: "remote.test",
+    };
+    let AnswerStanzas::One { stanza, arena } =
+        render_answer(&origin, allocator, answer).map_err(|_| "render failed")?
+    else {
+        return Err("unexpected results".into());
+    };
+    Ok(RoutedStanza::from_parts(stanza, arena))
+}
+
 #[test]
 fn routed_handler_error_reply_copies_only_serialized_parts() -> TestResult {
     assert_reply_copies_only_serialized_parts(|allocator, source| {
-        let (request, arena, sender) = IqInput::Routed(source.clone())
+        let (request, arena, _) = IqInput::Routed(source.clone())
             .into_owned(allocator)
             .map_err(|_| "conversion failed")?;
-        let condition = StanzaErrorCondition::Forbidden;
-        let answer = IqAnswer {
-            request,
-            arena,
-            sender,
-            response: Arena::try_new_in(Default::default(), allocator.clone())?,
-            reply: Err(IqError::from(HandlerError::from(condition))),
-            results: Vec::new(),
-        };
-        let origin: Origin<'_, Arc<ReservedBytes>> = Origin::Remote {
-            local: "localhost",
-            remote: "remote.test",
-        };
-        let AnswerStanzas::One { stanza, arena } =
-            render_answer(&origin, allocator, answer).map_err(|_| "render failed")?
-        else {
-            return Err("unexpected results".into());
-        };
-        Ok(RoutedStanza::from_parts(stanza, arena))
+        routed_handler_error_reply(allocator, request, arena)
     })
+}
+
+#[test]
+fn routed_handler_error_reply_leaves_out_an_oversized_payload() -> TestResult {
+    assert_reply_leaves_out_an_oversized_payload(
+        "<error type=\"auth\"><forbidden xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">You do not have permission to perform this operation.</text></error>",
+        |source| {
+            let mut arena = Arena::try_new(ArenaConfig {
+                max_reserved_bytes: NonZeroUsize::new(2 * source.reserved_bytes())
+                    .ok_or("limit")?,
+                ..ArenaConfig::default()
+            })?;
+            let request = source.resolve()?.clone_in(&mut arena)?;
+            if source.wipes_on_release() {
+                arena.wipe_on_release();
+            }
+            routed_handler_error_reply(&GlobalChunkAllocator, request, arena)
+        },
+    )
 }

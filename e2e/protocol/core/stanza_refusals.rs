@@ -721,3 +721,32 @@ fn the_largest_stanzas_of_a_client_cross_a_link_that_keeps_delivering() -> TestR
     }
     Ok(())
 }
+
+#[test]
+fn an_error_repeats_the_stanza_only_if_the_copy_fits_the_memory_limit() -> TestResult {
+    let (mut fixture, mut alice) = start("")?;
+    let unavailable = "<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error>";
+    for mut stream in shared_streams(&fixture, &mut alice)? {
+        for (id, children, repeated) in [
+            ("small", 1, "<a xmlns='urn:x' a='' b=''/>"),
+            ("large", INGRESS_STANZA_ELEMENTS - 1, ""),
+        ] {
+            stream.send(&format!(
+                "<message type='groupchat' from='bob@{}/phone' to='alice@a.test' id='{id}' xmlns:x='urn:x'>{}</message>",
+                stream.domain,
+                "<x:a a='' b=''/>".repeat(children)
+            ))?;
+            stream.expect_refusal(
+                "message",
+                "alice@a.test",
+                id,
+                &format!("{repeated}{unavailable}"),
+            )?;
+            stream.expect_the_next_stanza_to_arrive(&mut alice)?;
+        }
+        stream.close()?;
+    }
+    barrier(&mut alice)?;
+    alice.close()?;
+    fixture.stop()
+}

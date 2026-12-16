@@ -4,7 +4,9 @@ use std::error::Error;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
-use lonewolf_util::arena::{ArenaConfig, ChunkAllocator, GlobalChunkAllocator};
+use lonewolf_util::arena::{
+    ArenaConfig, ChunkAllocator, DEFAULT_MAX_RESERVED_BYTES, GlobalChunkAllocator,
+};
 use lonewolf_xmpp::parser::{
     MAX_NAMESPACE_BINDINGS, Parsed, ParserConfig, StreamEvent, XmppParser,
 };
@@ -60,19 +62,26 @@ pub(crate) async fn parse_from<A: ChunkAllocator + Clone>(
     xml: &str,
     allocator: A,
 ) -> TestResult<Parsed<Stanza, A>> {
+    let config = ParserConfig {
+        max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("limit")?,
+        arena: ArenaConfig::default(),
+    };
+    parse_with(config, namespace, namespace_limit, xml, allocator).await
+}
+
+async fn parse_with<A: ChunkAllocator + Clone>(
+    config: ParserConfig,
+    namespace: StanzaNamespace,
+    namespace_limit: usize,
+    xml: &str,
+    allocator: A,
+) -> TestResult<Parsed<Stanza, A>> {
     let input = format!(
         "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='{}'>{xml}",
         namespace.as_str()
     );
-    let mut parser = XmppParser::new(
-        input.as_bytes(),
-        ParserConfig {
-            max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("limit")?,
-            arena: ArenaConfig::default(),
-        },
-        allocator,
-    )
-    .with_namespace_limit(namespace_limit);
+    let mut parser =
+        XmppParser::new(input.as_bytes(), config, allocator).with_namespace_limit(namespace_limit);
     assert!(matches!(
         parser.next_event().await?,
         Some(StreamEvent::StreamStart { .. })
@@ -177,5 +186,50 @@ pub(crate) async fn assert_copies_only_serialized_parts(
         retained.iter().all(|bytes| *bytes == retained[0]),
         "{retained:?}"
     );
+    Ok(())
+}
+
+/// Parses the stanza that `source` builds around a text too long for a copy to fit the memory limit.
+pub(crate) async fn oversized(
+    source: impl Fn(&str) -> String,
+) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
+    let limit = NonZeroUsize::new(2 * DEFAULT_MAX_RESERVED_BYTES).ok_or("limit")?;
+    let config = ParserConfig {
+        max_stanza_bytes: limit,
+        arena: ArenaConfig {
+            max_reserved_bytes: limit,
+            ..ArenaConfig::default()
+        },
+    };
+    let parsed = parse_with(
+        config,
+        StanzaNamespace::Client,
+        MAX_NAMESPACE_BINDINGS,
+        &source(&"x".repeat(DEFAULT_MAX_RESERVED_BYTES)),
+        GlobalChunkAllocator,
+    )
+    .await?;
+    Ok(RoutedStanza::from_parsed(parsed))
+}
+
+/// Checks that the reply to an oversized stanza is exactly `expected`, and is wiped only if its source is.
+pub(crate) async fn assert_leaves_out_an_oversized_payload(
+    source: impl Fn(&str) -> String,
+    expected: &str,
+    reply: impl Fn(
+        &RoutedStanza<GlobalChunkAllocator>,
+    ) -> TestResult<RoutedStanza<GlobalChunkAllocator>>,
+) -> TestResult {
+    let source = oversized(source).await?;
+    for wipes in [false, true] {
+        if wipes {
+            source.wipe_on_release();
+        }
+        let reply = reply(&source)?;
+        let mut xml = String::new();
+        reply.resolve()?.write_xml(&mut xml)?;
+        assert_eq!(xml, expected);
+        assert_eq!(reply.wipes_on_release(), wipes);
+    }
     Ok(())
 }

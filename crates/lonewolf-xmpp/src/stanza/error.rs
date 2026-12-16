@@ -44,6 +44,36 @@ pub enum StanzaErrorText {
     },
 }
 
+/// What an error reply tells the sender.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StanzaError {
+    pub condition: StanzaErrorCondition,
+    pub class: StanzaErrorClass,
+    pub application: Option<ApplicationCondition>,
+    pub text: StanzaErrorText,
+}
+
+impl StanzaError {
+    pub const fn described(
+        condition: StanzaErrorCondition,
+        application: Option<ApplicationCondition>,
+        text: StanzaErrorText,
+    ) -> Self {
+        Self {
+            condition,
+            class: condition.error_class(),
+            application,
+            text,
+        }
+    }
+}
+
+impl From<StanzaErrorCondition> for StanzaError {
+    fn from(condition: StanzaErrorCondition) -> Self {
+        Self::described(condition, None, condition.default_text())
+    }
+}
+
 impl StanzaErrorCondition {
     pub const fn default_text(self) -> StanzaErrorText {
         StanzaErrorText::Static(match self {

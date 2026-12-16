@@ -549,13 +549,10 @@ fn included_iq_errors_keep_the_existing_builder_output() -> TestResult {
             ] {
                 let (request, sender, mut arena) =
                     request(GlobalChunkAllocator, kind, attributes, " xml:lang='en'").await?;
-                let reference = iq::error_reply(
-                    &request,
-                    &mut arena,
-                    StanzaErrorCondition::ServiceUnavailable,
-                    Some(sender),
-                )
-                .map_err(|_| "reference reply")?;
+                let reference = request
+                    .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable)?
+                    .to(Some(sender))?
+                    .build()?;
                 let mut expected = String::new();
                 reference.resolve(&arena)?.write_xml(&mut expected)?;
                 let (request, sender, arena) =
@@ -586,6 +583,107 @@ fn included_iq_errors_keep_the_existing_builder_output() -> TestResult {
             }
         }
         assert_eq!(session.outbox.writer.written.len(), 4);
+        drop(session);
+        router.shutdown().await?;
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn iq_errors_leave_out_the_payload_that_does_not_fit() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[]).await?;
+        let (router, mut session) = session(&fixture, GlobalChunkAllocator).await?;
+        let full = || {
+            let (request, sender, arena) = full_request(GlobalChunkAllocator)?;
+            TestResult::Ok(IqInput::Owned {
+                request,
+                arena,
+                sender,
+            })
+        };
+        let oversized = crate::retention_fixtures::oversized(|text| {
+            format!("<iq type='get' id='' from='bob@localhost/desk' to='carol@remote.test'><query xmlns='urn:test'>{text}</query></iq>")
+        })
+        .await?;
+        let condition = StanzaErrorCondition::ServiceUnavailable;
+        let unavailable = "<error type=\"cancel\"><service-unavailable xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error>";
+        for (disposition, addresses, error) in [
+            (
+                IqDisposition::OutboundBlocked(full()?),
+                "to=\"bob@localhost/desk\" ",
+                "<error type=\"cancel\"><not-acceptable xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">You have blocked communication with this address.</text><blocked xmlns=\"urn:xmpp:blocking:errors\"/></error>",
+            ),
+            (
+                IqDisposition::PolicyRejected {
+                    input: full()?,
+                    condition,
+                    application: Some(ApplicationCondition {
+                        name: "closed",
+                        namespace: "urn:test:errors",
+                    }),
+                    text: lonewolf_xmpp::stanza::StanzaErrorText::Static("Not now."),
+                },
+                "",
+                "<error type=\"cancel\"><service-unavailable xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">Not now.</text><closed xmlns=\"urn:test:errors\"/></error>",
+            ),
+            (
+                IqDisposition::Unavailable {
+                    input: full()?,
+                    condition,
+                    response: None,
+                    kind: ingress::iq::UnavailableKind::Handler,
+                },
+                "",
+                unavailable,
+            ),
+            (
+                IqDisposition::Unavailable {
+                    input: IqInput::Routed(oversized),
+                    condition,
+                    response: None,
+                    kind: ingress::iq::UnavailableKind::Remote,
+                },
+                "from=\"carol@remote.test\" ",
+                unavailable,
+            ),
+        ] {
+            session
+                .complete_iq(disposition)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            session
+                .outbox
+                .flush()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                session.outbox.writer.written.last(),
+                Some(&format!("<iq xmlns=\"jabber:client\" {addresses}id=\"\" type=\"error\">{error}</iq>"))
+            );
+        }
+        for answer in [false, true] {
+            let (request, sender, arena) = full_request(GlobalChunkAllocator)?;
+            if answer {
+                session.queue_iq_answer(IqAnswer {
+                    request,
+                    arena,
+                    sender: Some(sender),
+                    response: Arena::try_new(Default::default())?,
+                    reply: Err(condition.into()),
+                    results: Vec::new(),
+                })
+            } else {
+                session.queue_iq_error(request, sender, arena, condition.into())
+            }
+            .map_err(|error| format!("{error:?}"))?;
+            assert_omitted_reply(&session.outbox, Some(""), None, None, condition)?;
+            session
+                .outbox
+                .flush()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+        }
         drop(session);
         router.shutdown().await?;
         fixture.finish().await

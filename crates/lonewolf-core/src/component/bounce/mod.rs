@@ -5,10 +5,10 @@ use std::pin::pin;
 
 use futures_util::FutureExt as _;
 use futures_util::future::{Either, select};
-use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::{
-    IqType, MessageType, RoutedStanza, StanzaErrorCondition, StanzaErrorText, StanzaKind,
-    StanzaType,
+    IqType, MessageType, RoutedStanza, StanzaError, StanzaErrorCondition, StanzaErrorText,
+    StanzaKind, StanzaType,
 };
 
 use super::ingress::{self, Context, IngressFailure};
@@ -80,16 +80,13 @@ fn reply<A: ChunkAllocator + Clone>(
         return None;
     }
     let kind = source.kind();
-    let mut arena = Arena::try_new_in(Default::default(), allocator).ok()?;
-    let reply = source
-        .error_reply_copied_in(
-            &mut arena,
-            StanzaErrorCondition::RemoteServerTimeout,
-            None,
-            StanzaErrorText::Static(NOT_CONNECTED_TEXT),
-        )
-        .ok()?
-        .build()
+    let error = StanzaError::described(
+        StanzaErrorCondition::RemoteServerTimeout,
+        None,
+        StanzaErrorText::Static(NOT_CONNECTED_TEXT),
+    );
+    let (reply, arena) = source
+        .error_reply(&allocator, source.from().ok()?, error)
         .ok()?;
     Some((kind, RoutedStanza::from_parts(reply, arena)))
 }

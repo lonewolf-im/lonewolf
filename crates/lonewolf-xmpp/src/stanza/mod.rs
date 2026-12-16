@@ -22,7 +22,9 @@ mod storage;
 pub(crate) mod xml;
 
 pub use element::{AttributeRef, Element, ElementBuilder, ElementRef, NodeRef};
-pub use error::{StanzaErrorClass, StanzaErrorText, error_element_in, error_element_with_class_in};
+pub use error::{
+    StanzaError, StanzaErrorClass, StanzaErrorText, error_element_in, error_element_with_class_in,
+};
 pub use incoming::{RejectedStanza, StanzaRejection};
 pub use routed::{CopyError, RoutedStanza};
 pub use xml::{escaped_attribute_chars, escaped_len, is_xml_text};
@@ -548,6 +550,39 @@ impl Stanza {
         }
         .child(error)
     }
+
+    /// Builds an error reply to this stanza for `to` in `arena`, which owns both.
+    ///
+    /// A reply that exceeds the limits of a stanza there gets an arena of its own and leaves out the payload.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`StanzaRef::error_reply`], or [`BuildError::Access`] if `arena` does not own the source.
+    pub fn into_error_reply<A: ChunkAllocator + Clone>(
+        self,
+        mut arena: Arena<A>,
+        allocator: &A,
+        to: Option<Jid>,
+        error: StanzaError,
+    ) -> Result<(Stanza, Arena<A>), BuildError> {
+        let reply = self
+            .error_reply_with_class_in(
+                &mut arena,
+                error.condition,
+                error.class,
+                error.application,
+                error.text,
+            )
+            .and_then(|reply| reply.to(to)?.build());
+        match reply {
+            Err(excess) if excess.exceeds_stanza_limit() => {
+                let to = to.map(|to| to.resolve(&arena)).transpose()?;
+                self.resolve(&arena)?
+                    .error_reply_without_payload(allocator, to, error)
+            }
+            reply => Ok((reply?, arena)),
+        }
+    }
 }
 
 fn error_reply_type(stanza_type: StanzaType) -> Result<StanzaType, BuildError> {
@@ -924,64 +959,56 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         }
     }
 
-    /// Builds the reply of [`Stanza::error_reply_described_in`] in `arena`.
+    /// Builds an error reply to this stanza for `to` in an arena of its own, which is wiped if the source is.
     ///
-    /// Copies only the addresses, ID, language, payload and the namespace
-    /// declarations that the reply writes, so the source attributes are not retained.
-    pub fn error_reply_copied_in<'b, A: ChunkAllocator>(
+    /// The reply repeats the payload only if it stays within the limits of a stanza, and never the source attributes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::InvalidErrorSource`] for an IQ response or an error stanza, and the
+    /// errors of a copy that fails for another reason than the limits of a stanza.
+    pub fn error_reply<A: ChunkAllocator + Clone>(
         &self,
-        arena: &'b mut Arena<A>,
-        condition: StanzaErrorCondition,
-        application: Option<ApplicationCondition>,
-        text: StanzaErrorText,
-    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
-        self.error_reply_with_class_copied_in(
-            arena,
-            condition,
-            condition.error_class(),
-            application,
-            text,
-        )
+        allocator: &A,
+        to: Option<JidRef<'_>>,
+        error: StanzaError,
+    ) -> Result<(Stanza, Arena<A>), BuildError> {
+        match self.error_reply_in_new_arena(allocator, to, error, true) {
+            Err(excess) if excess.exceeds_stanza_limit() => {
+                self.error_reply_without_payload(allocator, to, error)
+            }
+            reply => reply,
+        }
     }
 
-    /// Like [`Self::error_reply_copied_in`] with an explicit error class.
-    pub fn error_reply_with_class_copied_in<'b, A: ChunkAllocator>(
+    /// Like [`Self::error_reply`], but never repeats the payload.
+    pub fn error_reply_without_payload<A: ChunkAllocator + Clone>(
         &self,
-        arena: &'b mut Arena<A>,
-        condition: StanzaErrorCondition,
-        class: StanzaErrorClass,
-        application: Option<ApplicationCondition>,
-        text: StanzaErrorText,
-    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
-        self.error_reply_parts_in(arena, condition, class, application, text, true)
+        allocator: &A,
+        to: Option<JidRef<'_>>,
+        error: StanzaError,
+    ) -> Result<(Stanza, Arena<A>), BuildError> {
+        self.error_reply_in_new_arena(allocator, to, error, false)
     }
 
-    /// Copies only the addresses, ID and language into an error reply, with the condition's class.
-    pub fn error_reply_without_payload_in<'b, A: ChunkAllocator>(
+    fn error_reply_in_new_arena<A: ChunkAllocator + Clone>(
         &self,
-        arena: &'b mut Arena<A>,
-        condition: StanzaErrorCondition,
-        text: StanzaErrorText,
-    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
-        self.error_reply_parts_in(arena, condition, condition.error_class(), None, text, false)
-    }
-
-    fn error_reply_parts_in<'b, A: ChunkAllocator>(
-        &self,
-        arena: &'b mut Arena<A>,
-        condition: StanzaErrorCondition,
-        class: StanzaErrorClass,
-        application: Option<ApplicationCondition>,
-        text: StanzaErrorText,
+        allocator: &A,
+        to: Option<JidRef<'_>>,
+        error: StanzaError,
         keep_payload: bool,
-    ) -> Result<StanzaBuilder<'b, A>, BuildError> {
+    ) -> Result<(Stanza, Arena<A>), BuildError> {
         let stanza_type = error_reply_type(self.stanza_type())?;
+        let mut arena = Arena::try_new_in(Default::default(), allocator.clone())?;
+        if self.arena.wipes_on_release() {
+            arena.wipe_on_release();
+        }
         let header = Header {
             stanza_type,
             original_message_type: None,
             namespace: self.namespace(),
-            from: self.to()?.map(|jid| jid.clone_in(arena)).transpose()?,
-            to: self.from()?.map(|jid| jid.clone_in(arena)).transpose()?,
+            from: self.to()?.map(|jid| jid.clone_in(&mut arena)).transpose()?,
+            to: to.map(|jid| jid.clone_in(&mut arena)).transpose()?,
             id: self.id()?.map(|id| arena.try_alloc_str(id)).transpose()?,
             lang: self
                 .lang()?
@@ -989,26 +1016,28 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
                 .transpose()?,
         };
         let (namespaces, children) = if keep_payload {
-            self.copy_content_in(arena, &mut NamespaceCopies::default())?
+            self.copy_content_in(&mut arena, &mut NamespaceCopies::default())?
         } else {
             (NamespaceContext::default(), SliceBuilder::new())
         };
         let error = error::error_element_with_class_in(
             header.namespace,
-            condition,
-            class,
-            application,
-            text,
-            arena,
+            error.condition,
+            error.class,
+            error.application,
+            error.text,
+            &mut arena,
         )?;
-        StanzaBuilder {
-            arena,
+        let reply = StanzaBuilder {
+            arena: &mut arena,
             header,
             namespaces,
             attributes: AttributesBuilder::new(),
             children,
         }
-        .child(error)
+        .child(error)?
+        .build()?;
+        Ok((reply, arena))
     }
 
     /// Copies the stanza into an element with its header written as attributes.

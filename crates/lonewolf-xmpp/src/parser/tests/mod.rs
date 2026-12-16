@@ -2486,11 +2486,9 @@ async fn copied_reply_for(
     open(&mut parser).await?;
     let (original, mut source) = stanza(&mut parser).await?.into_parts();
     let condition = StanzaErrorCondition::ServiceUnavailable;
-    let mut destination = Arena::try_new(Default::default())?;
-    let copied = original
-        .resolve(&source)?
-        .error_reply_copied_in(&mut destination, condition, None, condition.default_text())?
-        .build()?;
+    let view = original.resolve(&source)?;
+    let (copied, destination) =
+        view.error_reply(&GlobalChunkAllocator, view.from()?, condition.into())?;
     let mut copied_xml = String::new();
     copied.resolve(&destination)?.write_xml(&mut copied_xml)?;
     let in_place = original

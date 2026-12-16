@@ -1676,6 +1676,7 @@ dependencies = [
  "prometheus-client",
  "redb",
  "tempfile",
+ "tracing",
  "zeroize",
 ]
 

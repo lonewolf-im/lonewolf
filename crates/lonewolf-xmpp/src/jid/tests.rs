@@ -92,6 +92,85 @@ fn normalizes_localparts_and_preserves_resource_case() -> TestResult {
 }
 
 #[test]
+fn rejects_parts_whose_prepared_form_is_not_valid() {
+    for input in [
+        "\u{13a0}",
+        "\u{13f0}",
+        "a\u{13a0}b",
+        "l\u{b7}l\u{323}",
+        "l\u{b7}l\u{301}",
+    ] {
+        assert_eq!(
+            super::prepare_localpart(input),
+            Err(JidError::InvalidPart(JidPart::Localpart)),
+            "{input:?}"
+        );
+    }
+    for input in ["\u{387}", "a\u{387}b", "l\u{b7}l\u{323}"] {
+        assert_eq!(
+            normalize_resourcepart(input),
+            Err(JidError::InvalidPart(JidPart::Resourcepart)),
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
+fn prepared_parts_prepare_to_themselves() -> TestResult {
+    for (input, expected) in [
+        ("Ol\u{b7}lA\u{300}", "ol\u{b7}l\u{e0}"),
+        ("L\u{323}", "\u{1e37}"),
+        ("\u{130}", "i\u{307}"),
+    ] {
+        let prepared = super::prepare_localpart(input)?;
+        assert_eq!(prepared, expected, "{input:?}");
+        assert_eq!(super::prepare_localpart(&prepared)?, expected, "{input:?}");
+    }
+    for (input, expected) in [
+        ("l\u{387}l", "l\u{b7}l"),
+        ("\u{2000}desk", " desk"),
+        ("\u{212a}", "K"),
+        ("\u{13a0}", "\u{13a0}"),
+    ] {
+        let prepared = normalize_resourcepart(input)?;
+        assert_eq!(prepared, expected, "{input:?}");
+        assert_eq!(normalize_resourcepart(&prepared)?, expected, "{input:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stored_address_keeps_only_a_localpart_that_is_not_valid() -> TestResult {
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    for (input, expected) in [
+        ("Alice@EXAMPLE.com", "alice@example.com"),
+        ("example.com", "example.com"),
+        ("\u{ab70}@example.com", "\u{ab70}@example.com"),
+        ("\u{13a0}@example.com", "\u{13a0}@example.com"),
+        ("l\u{b7}\u{1e37}@example.com", "l\u{b7}\u{1e37}@example.com"),
+    ] {
+        let jid = Jid::parse_stored_in(input, &mut arena)?;
+        let jid = jid.resolve(&arena)?;
+        assert_eq!(jid.as_str(), expected, "{input:?}");
+        assert!(jid.resourcepart().is_none(), "{input:?}");
+    }
+    for (input, part) in [
+        ("\u{ab70}@EXAMPLE.com", JidPart::Localpart),
+        ("\u{ab70}@example.com.", JidPart::Localpart),
+        ("\u{ab70}@a@example.com", JidPart::Domainpart),
+        ("\u{ab70}@example.com/desk", JidPart::Domainpart),
+        ("alice@example.com/\u{387}", JidPart::Resourcepart),
+    ] {
+        assert_eq!(
+            Jid::parse_stored_in(input, &mut arena).err(),
+            Some(JidError::InvalidPart(part)),
+            "{input:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn normalizes_domains_and_ip_literals() -> TestResult {
     let mut arena = Arena::try_new(ArenaConfig::default())?;
     for (input, expected) in [

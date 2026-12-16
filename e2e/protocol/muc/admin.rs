@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs;
+use std::num::NonZeroUsize;
 
 use compio::runtime::Runtime;
-use lonewolf_storage::muc::MucRoomWrites;
+use lonewolf_storage::muc::{MucRoomReads, MucRoomWrites};
 use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
 use serde_json::{Value, json};
 
@@ -381,6 +382,42 @@ fn operator_list_drops_a_revoked_owner() -> TestResult {
     );
 
     alice.close()?;
+    Ok(())
+}
+
+#[test]
+fn operator_destroys_a_stored_room_whose_id_is_no_longer_valid() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    persistent_room(&mut alice, &[])?;
+    alice.close()?;
+    suite.stop()?;
+    {
+        let storage = RedbStorage::open(suite.fixture_path().join("data/lonewolf.dat"))?;
+        Runtime::new()?.block_on(async {
+            let mut writer = storage.begin_write().await?;
+            let rooms = writer
+                .muc_rooms_after(SERVICE, None, NonZeroUsize::MIN)
+                .await?;
+            writer
+                .put_muc_room(SERVICE, "\u{ab70}", &rooms[0].record)
+                .await?;
+            writer.commit().await?;
+            TestResult::Ok(())
+        })?;
+    }
+    suite.restart()?;
+    let rooms = listed(&suite, ROOMS)?;
+    assert_eq!(rooms["rooms"].as_array().map(Vec::len), Some(2));
+    assert_eq!(rooms["rooms"][1]["jid"], "\u{ab70}@conference.localhost");
+
+    let invalid = "/v1/rooms/%EA%AD%B0%40conference.localhost";
+    assert_eq!(suite.admin_delete(invalid, None)?, (204, None));
+    assert_eq!(suite.admin_delete(invalid, None)?, (404, Some(not_found())));
+    let room = || only(true, owned_room("live", &["alice@localhost"], 0));
+    assert_eq!(listed(&suite, ROOMS)?, room());
+    suite.restart()?;
+    assert_eq!(listed(&suite, ROOMS)?, room());
     Ok(())
 }
 

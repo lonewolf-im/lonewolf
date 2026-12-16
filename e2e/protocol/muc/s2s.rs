@@ -3512,3 +3512,116 @@ fn stanzas_with_an_error_child_never_hide_an_occupant_from_another_server() -> T
     pair.stop()?;
     Ok(())
 }
+
+#[test]
+fn subject_in_another_stanza_namespace_is_refused_before_it_reaches_another_server() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let refusal = |id: &str, kind: &str, condition: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' type='error' id='{id}' from='{room}' to='{CAROL}'>{}</message>",
+            super::stanza_error(kind, condition)
+        )
+    };
+    carol.send(&format!(
+        "<presence to='{secondwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    for (occupant, affiliation, role, codes) in [
+        (firstwitch, "owner", "moderator", &[][..]),
+        (thirdwitch, "none", "participant", &[]),
+        (secondwitch, "none", "participant", &[110]),
+    ] {
+        carol.expect_xml(&presence(
+            occupant,
+            CAROL,
+            &item(affiliation, role, None),
+            codes,
+        ))?;
+    }
+    carol.expect_xml(&subject(room, CAROL))?;
+    alice.expect_xml(&presence(
+        secondwitch,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&remote(presence(
+        secondwitch,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    )))?;
+
+    for namespace in [SERVER, "jabber:component:accept"] {
+        carol.send(&format!(
+            "<message type='groupchat' to='{room}' id='foreign'><subject xmlns='{namespace}'>{BODY}</subject></message>"
+        ))?;
+        assert_refusal(
+            carol.receive()?,
+            &refusal("foreign", "modify", "bad-request"),
+        )?;
+    }
+    carol.send(&format!(
+        "<message type='groupchat' to='{room}' id='plain'><subject>{BODY}</subject></message>"
+    ))?;
+    assert_refusal(carol.receive()?, &refusal("plain", "auth", "forbidden"))?;
+
+    carol.send(&format!(
+        "<message type='groupchat' to='{room}' id='after'><body>{BODY}</body></message>"
+    ))?;
+    carol.expect_xml(&groupchat(secondwitch, CAROL, "after"))?;
+    alice.expect_xml(&groupchat(secondwitch, ALICE, "after"))?;
+    bob.expect_xml(&remote(groupchat(secondwitch, BOB, "after")))?;
+
+    depart(&mut carol, secondwitch, &mut [&mut alice, &mut bob])?;
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    carol.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_participant_cannot_change_the_subject_from_any_stanza_namespace() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut peer, mut replies) = room_with_scripted_charlie(&pair)?;
+    let room = "room@conference.a.test";
+    let secondwitch = "room@conference.a.test/secondwitch";
+
+    for (namespace, kind, condition) in [
+        (SERVER, "auth", "forbidden"),
+        (CLIENT, "auth", "forbidden"),
+        ("jabber:component:accept", "modify", "bad-request"),
+    ] {
+        peer.send(&format!(
+            "<message type='groupchat' from='{CHARLIE}' to='{room}' id='subject'><subject xmlns='{namespace}'>{BODY}</subject></message>"
+        ))?;
+        assert_refusal(
+            replies.receive()?,
+            &on_the_wire(format!(
+                "<message xmlns='{CLIENT}' type='error' id='subject' from='{room}' to='{CHARLIE}'>{}</message>",
+                super::stanza_error(kind, condition)
+            )),
+        )?;
+    }
+    peer.send(&format!(
+        "<message type='groupchat' from='{CHARLIE}' to='{room}' id='after'><body xmlns='{CLIENT}'>{BODY}</body></message>"
+    ))?;
+    alice.expect_xml(&groupchat(secondwitch, ALICE, "after"))?;
+    replies
+        .receive()?
+        .assert_xml(&on_the_wire(groupchat(secondwitch, CHARLIE, "after")))?;
+
+    peer.close()?;
+    replies.close()?;
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
+}

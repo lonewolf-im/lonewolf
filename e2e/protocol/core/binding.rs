@@ -103,17 +103,20 @@ fn rejected_iq_child_counts_return_bad_request_and_allow_binding_retry() -> Test
 }
 
 #[test]
-fn iq_requests_with_only_an_error_child_in_another_stanza_namespace_return_bad_request_and_allow_binding()
+fn iq_requests_with_only_a_child_in_another_stanza_namespace_return_bad_request_and_allow_binding()
 -> TestResult {
     let suite = C2sSuite::start()?;
     suite.create_account("alice", ALTERNATE_PASSWORD)?;
-    for namespace in ["jabber:server", "jabber:component:accept"] {
+    for child in [
+        "<error xmlns='jabber:server'/>",
+        "<error xmlns='jabber:component:accept'/>",
+        "<x xmlns='jabber:server'/>",
+        "<x xmlns='jabber:component:accept'/>",
+    ] {
         for kind in ["get", "set"] {
             let mut client = suite.authenticated_client("alice", ALTERNATE_PASSWORD)?;
 
-            client.send(&format!(
-                "<iq type='{kind}' id='bad'><error xmlns='{namespace}'/></iq>"
-            ))?;
+            client.send(&format!("<iq type='{kind}' id='bad'>{child}</iq>"))?;
 
             client.expect_xml("<iq xmlns='jabber:client' type='error' id='bad'><error type='modify'><bad-request xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>Resource binding requires one bind element and a valid optional resource name.</text></error></iq>")?;
             assert_eq!(client.bind(Some("phone"))?, "alice@localhost/phone");

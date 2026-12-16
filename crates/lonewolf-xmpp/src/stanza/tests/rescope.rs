@@ -273,7 +273,7 @@ fn parse_stream_with_header(
             },
             GlobalChunkAllocator,
         )
-        .accept_foreign_errors();
+        .accept_foreign_children();
         assert!(matches!(
             parser.next_event().await?,
             Some(StreamEvent::StreamStart { .. })

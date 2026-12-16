@@ -990,12 +990,18 @@ fn stored_stanzas_preserve_local_and_stream_namespace_bindings() -> TestResult {
 }
 
 #[test]
-fn messages_refused_for_an_error_child_are_not_stored() -> TestResult {
+fn messages_refused_for_a_child_in_another_stanza_namespace_are_not_stored() -> TestResult {
     let suite = C2sSuite::start()?;
     accounts(&suite)?;
     let mut alice = suite.connect("alice", ALTERNATE_PASSWORD, "desk")?;
-    for namespace in ["jabber:client", "jabber:server", "jabber:component:accept"] {
-        alice.send(&format!("<message to='bob@localhost' type='chat' id='refused'><body>Hello</body><error xmlns='{namespace}'/></message>"))?;
+    for child in [
+        "<error xmlns='jabber:client'/>",
+        "<error xmlns='jabber:server'/>",
+        "<error xmlns='jabber:component:accept'/>",
+        "<subject xmlns='jabber:server'>News</subject>",
+        "<subject xmlns='jabber:component:accept'>News</subject>",
+    ] {
+        alice.send(&format!("<message to='bob@localhost' type='chat' id='refused'><body>Hello</body>{child}</message>"))?;
         let refusal = alice.receive()?;
         assert_eq!(refusal.attribute("id"), Some("refused"), "{refusal:?}");
         refusal

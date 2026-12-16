@@ -121,6 +121,13 @@ impl<A: ChunkAllocator + Clone + 'static> Fixture<A> {
     }
 }
 
+const REFUSED_CHILDREN: [&str; 4] = [
+    "<error xmlns='jabber:client'/>",
+    "<error xmlns='jabber:server'/>",
+    "<subject xmlns='jabber:server'>news</subject>",
+    "<x xmlns='jabber:server'/>",
+];
+
 fn bad_request(kind: &str) -> String {
     format!(
         "<{kind} xmlns=\"jabber:client\" from=\"alice@localhost/desk\" to=\"room@muc.localhost/a\" id=\"refused\" type=\"error\" xml:lang=\"es\"><error type=\"modify\"><bad-request xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The request has an invalid structure or value. Check the request format.</text></error></{kind}>"
@@ -217,7 +224,8 @@ fn violation_outcomes_preserve_parser_conditions_as_protocol_errors() {
 }
 
 #[test]
-fn stanzas_with_unconvertible_content_are_counted_and_refused_without_delivery() -> TestResult {
+fn stanzas_with_children_in_another_stanza_namespace_are_counted_and_refused_without_delivery()
+-> TestResult {
     Runtime::new()?.block_on(async {
         for (kind, stanza_type, replies) in [
             ("message", "", true),
@@ -229,17 +237,17 @@ fn stanzas_with_unconvertible_content_are_counted_and_refused_without_delivery()
             ("iq", "type='set'", true),
             ("iq", "type='result'", false),
         ] {
-            for namespace in ["jabber:client", "jabber:server"] {
+            for child in REFUSED_CHILDREN {
                 let mut fixture = Fixture::new(GlobalChunkAllocator)?;
                 let reply = fixture
                     .refused(&format!(
-                        "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' xml:lang='es' {stanza_type}><error xmlns='{namespace}'/></{kind}>"
+                        "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' xml:lang='es' {stanza_type}>{child}</{kind}>"
                     ))
                     .await?;
                 assert_eq!(
                     reply,
                     replies.then(|| bad_request(kind)),
-                    "{kind} {stanza_type} {namespace}"
+                    "{kind} {stanza_type} {child}"
                 );
                 let sample =
                     format!("lonewolf_component_stanzas_received_total{{kind=\"{kind}\"}} 1");
@@ -251,17 +259,18 @@ fn stanzas_with_unconvertible_content_are_counted_and_refused_without_delivery()
 }
 
 #[test]
-fn error_stanzas_with_a_second_error_after_conversion_are_dropped_without_a_reply() -> TestResult {
+fn error_stanzas_with_children_in_another_stanza_namespace_are_dropped_without_a_reply()
+-> TestResult {
     Runtime::new()?.block_on(async {
         let mut fixture = Fixture::new(GlobalChunkAllocator)?;
         for kind in ["message", "presence", "iq"] {
-            for namespace in ["jabber:client", "jabber:server"] {
+            for child in REFUSED_CHILDREN {
                 let reply = fixture
                     .refused(&format!(
-                        "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' type='error'><error xmlns='{namespace}'/><error type='cancel'/></{kind}>"
+                        "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' type='error'>{child}<error type='cancel'/></{kind}>"
                     ))
                     .await?;
-                assert_eq!(reply, None, "{kind} {namespace}");
+                assert_eq!(reply, None, "{kind} {child}");
             }
         }
         Ok(())

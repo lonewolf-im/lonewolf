@@ -185,7 +185,7 @@ pub struct XmppParser<R, A: ChunkAllocator> {
     /// Counts the open frames, from the root down, that form the stanza's run of stanza-namespace elements.
     run_depth: usize,
     reject_prefixed_content: bool,
-    accept_foreign_errors: bool,
+    accept_foreign_children: bool,
     stream_lang: String,
     stream_space: Option<String>,
     root_explicit_attributes: bool,
@@ -277,7 +277,7 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
             chain_lengths: Vec::new(),
             run_depth: 0,
             reject_prefixed_content: false,
-            accept_foreign_errors: false,
+            accept_foreign_children: false,
             stream_lang: String::new(),
             stream_space: None,
             root_explicit_attributes: false,
@@ -299,12 +299,12 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
         self
     }
 
-    /// Accepts a stanza with an `error` child in another stanza namespace, as earlier versions stored them.
+    /// Accepts a stanza with a child in another stanza namespace, as earlier versions stored them.
     ///
-    /// Such a stanza is not valid on every kind of stream, so peer input must not use this.
+    /// Such a child can gain a meaning on another stream after every check, so peer input must not use this.
     #[must_use]
-    pub fn accept_foreign_errors(mut self) -> Self {
-        self.accept_foreign_errors = true;
+    pub fn accept_foreign_children(mut self) -> Self {
+        self.accept_foreign_children = true;
         self
     }
 
@@ -370,8 +370,9 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
 impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
     /// Returns `None` only after [`StreamEvent::StreamEnd`].
     ///
-    /// Completed stanza-envelope errors yield [`StreamEvent::RejectedStanza`], and so do an `error`
-    /// child in another stanza namespace and prefixed stanza-namespace content when it is rejected per stanza.
+    /// Completed stanza-envelope errors yield [`StreamEvent::RejectedStanza`]. So does a child in another
+    /// stanza namespace, unless that is `jabber:client` and the child is not an `error`, and so does
+    /// prefixed stanza-namespace content when it is rejected per stanza.
     /// An error or cancellation after the first poll makes the parser unusable.
     /// The incomplete event's arena is dropped in either case.
     ///
@@ -644,11 +645,10 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
         if !names::is_stanza_namespace(namespace) {
             return Ok(false);
         }
-        if name == "error"
-            && !self.accept_foreign_errors
+        if !self.accept_foreign_children
             && let [stanza] = self.frames.as_mut_slice()
         {
-            stanza.reject_foreign_error(namespace);
+            stanza.reject_foreign_child(name, namespace);
         }
         if start.name().prefix().is_some() {
             match self.frames.first_mut() {

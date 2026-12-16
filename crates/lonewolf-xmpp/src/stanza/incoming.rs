@@ -5,9 +5,9 @@ use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, Handle, HandleError
 use super::element::ElementFrame;
 use super::namespace::NamespaceContext;
 use super::{
-    AttributesBuilder, BuildError, Element, Header, IqType, MessageType, PresenceType,
-    SliceBuilder, Stanza, StanzaBuilder, StanzaErrorCondition, StanzaKind, StanzaNamespace,
-    StanzaType, XML_NAMESPACE, error_element_in, store_text, xml,
+    AttributesBuilder, BuildError, CLIENT_NAMESPACE, Element, Header, IqType, MessageType,
+    PresenceType, SliceBuilder, Stanza, StanzaBuilder, StanzaErrorCondition, StanzaKind,
+    StanzaNamespace, StanzaType, XML_NAMESPACE, error_element_in, store_text, xml,
 };
 use crate::jid::{Jid, JidError, JidRef};
 
@@ -164,7 +164,7 @@ pub(crate) struct StanzaFrame {
     lang: Option<Handle<str>>,
     invalid_text: bool,
     prefixed_content: bool,
-    foreign_error: bool,
+    foreign_child: bool,
     namespaces: NamespaceContext,
     attributes: AttributesBuilder,
     children: SliceBuilder<Element>,
@@ -199,7 +199,7 @@ impl Frame {
             lang: None,
             invalid_text: false,
             prefixed_content: false,
-            foreign_error: false,
+            foreign_child: false,
             namespaces: NamespaceContext::default(),
             attributes: AttributesBuilder::new(),
             children: SliceBuilder::new(),
@@ -219,10 +219,14 @@ impl Frame {
         }
     }
 
-    /// Rejects the stanza if its `error` child in `namespace` would turn into a stanza error on another stream.
-    pub(crate) fn reject_foreign_error(&mut self, namespace: &str) {
+    /// Rejects the stanza if its child in `namespace` could gain a meaning on another stream after every check.
+    ///
+    /// Stanzas from servers and components are converted to `jabber:client` before anything reads their children,
+    /// so a child already in it is safe, but an `error` in it can make the converted stanza invalid.
+    pub(crate) fn reject_foreign_child(&mut self, name: &str, namespace: &str) {
         if let Self::Stanza(frame) = self {
-            frame.foreign_error |= namespace != frame.namespace.as_str();
+            frame.foreign_child |= namespace != frame.namespace.as_str()
+                && (namespace != CLIENT_NAMESPACE || name == "error");
         }
     }
 
@@ -375,7 +379,7 @@ impl StanzaFrame {
             StanzaRejection::BadRequest
         } else if invalid_from || invalid_to {
             StanzaRejection::JidMalformed
-        } else if self.foreign_error {
+        } else if self.foreign_child {
             StanzaRejection::BadRequest
         } else {
             return builder.build_validated().map(Completed::Stanza);

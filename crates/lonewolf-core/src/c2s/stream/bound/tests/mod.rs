@@ -817,10 +817,12 @@ fn corrupt_records_are_skipped_but_whitespace_and_original_full_targets_are_pres
 }
 
 #[test]
-fn stored_stanzas_with_an_error_child_in_another_stanza_namespace_still_replay() -> TestResult {
+fn stored_stanzas_with_children_in_another_stanza_namespace_still_replay() -> TestResult {
     Runtime::new()?.block_on(async {
         for namespace in ["jabber:server", "jabber:component:accept"] {
-            let content = format!("<body>hi</body><error xmlns=\"{namespace}\"/>");
+            let content = format!(
+                "<body>hi</body><subject xmlns=\"{namespace}\">news</subject><x xmlns=\"{namespace}\"/><error xmlns=\"{namespace}\"/>"
+            );
             let message = format!(
                 "<message xmlns='jabber:client' to='bob@localhost' id='stored'>{content}</message>"
             );
@@ -842,7 +844,7 @@ fn stored_stanzas_with_an_error_child_in_another_stanza_namespace_still_replay()
                 .parse_stored(request.as_bytes(), StoredKind::Subscription(&sender))
                 .await
                 .map_err(|_| "invalid stored request")?;
-            assert_eq!(request.resolve()?.children()?.count(), 2);
+            assert_eq!(request.resolve()?.children()?.count(), 4);
             drop(outbox);
             fixture.finish().await?;
         }

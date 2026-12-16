@@ -2207,6 +2207,18 @@ fn complete_stanza_rejections_preserve_ids_and_allow_the_next_stanza() -> TestRe
                 true,
             ),
             (
+                "<message id='foreign-child'><body xmlns='jabber:server'><span xmlns='jabber:component:accept'/></body></message>",
+                StanzaRejection::BadRequest,
+                Some("foreign-child"),
+                true,
+            ),
+            (
+                "<message to='bad@' id='to'><subject xmlns='jabber:server'/></message>",
+                StanzaRejection::JidMalformed,
+                Some("to"),
+                true,
+            ),
+            (
                 "<message to='bad@' id='to'><error xmlns='jabber:server'/></message>",
                 StanzaRejection::JidMalformed,
                 Some("to"),
@@ -3574,7 +3586,7 @@ fn prefixed_stanza_namespace_elements_outside_the_run_are_accepted() -> TestResu
                 "<message><forwarded xmlns='urn:xmpp:forward:0'><c:message xmlns:c='jabber:client'><c:body>kept</c:body></c:message></forwarded></message>",
                 "<message><x xmlns=''><c:body xmlns:c='jabber:client'/></x></message>",
                 "<message><x xmlns='urn:x'><body xmlns='jabber:client'><c:span xmlns:c='jabber:client'/></body></x></message>",
-                "<message><body xmlns='jabber:server'><span xmlns='jabber:component:accept'/></body></message>",
+                "<message><body><span xmlns='jabber:component:accept'/></body></message>",
                 "<message xmlns:c='jabber:client'><body c:flag='kept'/></message>",
             ] {
                 let input = format!("{OPEN}{input}{CLOSE}");
@@ -4571,7 +4583,8 @@ fn parsed_namespaces_agree_with_an_independent_resolution() -> TestResult {
 }
 
 #[test]
-fn stanzas_are_accepted_only_when_every_stanza_namespace_allows_them() -> TestResult {
+fn stanzas_with_error_children_are_accepted_only_when_every_stanza_namespace_allows_them()
+-> TestResult {
     const NAMESPACES: [StanzaNamespace; 3] = [
         StanzaNamespace::Client,
         StanzaNamespace::Server,
@@ -4607,7 +4620,7 @@ fn stanzas_are_accepted_only_when_every_stanza_namespace_allows_them() -> TestRe
                         );
                         let mut unchecked =
                             XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator)
-                                .accept_foreign_errors();
+                                .accept_foreign_children();
                         open(&mut unchecked).await?;
                         let valid = match unchecked.next_event().await? {
                             Some(StreamEvent::Stanza(parsed)) => {
@@ -4647,15 +4660,82 @@ fn stanzas_are_accepted_only_when_every_stanza_namespace_allows_them() -> TestRe
 }
 
 #[test]
-fn error_elements_below_a_stanza_child_are_accepted_in_every_stanza_namespace() -> TestResult {
+fn stanza_children_are_accepted_only_in_the_stream_and_client_namespaces() -> TestResult {
+    const ACCEPTED: [(&str, &[&str]); 3] = [
+        ("jabber:client", &["jabber:client"]),
+        ("jabber:server", &["jabber:server", "jabber:client"]),
+        (
+            "jabber:component:accept",
+            &["jabber:component:accept", "jabber:client"],
+        ),
+    ];
+    const STANZAS: [(&str, &str, &str, &str, bool); 8] = [
+        ("message", "type='groupchat'", "", "", true),
+        ("message", "", "<q xmlns='urn:q'/>", "", true),
+        ("message", "type='error'", "", "<error/>", false),
+        ("presence", "", "", "<q xmlns='urn:q'/>", true),
+        ("presence", "type='error'", "", "<error/>", false),
+        ("iq", "type='get'", "", "", true),
+        ("iq", "type='result'", "", "", false),
+        ("iq", "type='error'", "", "<error/>", false),
+    ];
+    const NAMES: [&str; 7] = [
+        "body", "subject", "thread", "show", "status", "priority", "x",
+    ];
+    block_on(async {
+        for (content, accepted) in ACCEPTED {
+            for (kind, stanza_type, before, after, can_reply) in STANZAS {
+                for name in NAMES {
+                    for namespace in STANZA_NAMESPACE_URIS {
+                        let input = format!(
+                            "{}<{kind} from='c@d' to='a@b' id='i' {stanza_type}>{before}<{name} xmlns='{namespace}'>text</{name}>{after}</{kind}><presence from='c@d' to='a@b' id='after'/>{CLOSE}",
+                            stream_open(content)
+                        );
+                        let mut parser =
+                            XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator);
+                        open(&mut parser).await?;
+                        match parser.next_event().await? {
+                            Some(StreamEvent::Stanza(_)) => {
+                                assert!(accepted.contains(&namespace), "{input}");
+                            }
+                            Some(StreamEvent::RejectedStanza(parsed)) => {
+                                assert!(!accepted.contains(&namespace), "{input}");
+                                let rejected = parsed.value();
+                                assert_eq!(rejected.reason(), StanzaRejection::BadRequest);
+                                assert_eq!(rejected.can_reply(), can_reply, "{input}");
+                            }
+                            _ => return Err(format!("expected a stanza: {input}").into()),
+                        }
+                        let next = stanza(&mut parser).await?;
+                        assert_eq!(next.value().resolve(next.arena())?.id()?, Some("after"));
+
+                        let mut stored =
+                            XmppParser::new(input.as_bytes(), config(4096)?, GlobalChunkAllocator)
+                                .accept_foreign_children();
+                        open(&mut stored).await?;
+                        stanza(&mut stored)
+                            .await
+                            .map_err(|error| format!("{input}: {error}"))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn elements_below_a_stanza_child_are_accepted_in_every_stanza_namespace() -> TestResult {
     block_on(async {
         for content in STANZA_NAMESPACE_URIS {
             for namespace in STANZA_NAMESPACE_URIS {
                 for child in [
                     format!(
-                        "<forwarded xmlns='urn:xmpp:forward:0'><message xmlns='{namespace}' type='error'><error/></message></forwarded>"
+                        "<forwarded xmlns='urn:xmpp:forward:0'><message xmlns='{namespace}' type='error'><subject/><error/></message></forwarded>"
                     ),
                     format!("<body><error xmlns='{namespace}'/></body>"),
+                    format!("<body><subject xmlns='{namespace}'/></body>"),
+                    format!("<x xmlns='urn:x'><subject xmlns='{namespace}'/></x>"),
                 ] {
                     let input = format!(
                         "{}<message from='c@d' to='a@b'>{child}</message>",

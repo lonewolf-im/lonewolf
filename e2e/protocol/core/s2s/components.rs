@@ -8,6 +8,7 @@ use crate::support::component::{ComponentClient, NAMESPACE};
 use crate::support::federation::{
     FederatedPair, HostRevocation, PairOptions,
     crl_server::{CrlResponse, CrlServer},
+    peer::{self, RawS2sPeer},
 };
 use crate::support::{C2sSuite, PASSWORD, TestResult};
 
@@ -611,5 +612,35 @@ fn covered_components_exchange_all_presence_types_and_a_remote_iq_request_and_re
     }
     a.close()?;
     b.close()?;
+    pair.stop()
+}
+
+#[test]
+fn client_namespace_children_reach_a_component_and_a_remote_user_as_content() -> TestResult {
+    let mut pair = start(options(true))?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let mut component = ComponentClient::authenticated(&pair.a, DOMAIN, SECRET)?;
+    let directory = tempfile::tempdir()?;
+    let identity = pair.ca.server(directory.path(), "charlie", &["c.test"])?;
+    let mut peer = RawS2sPeer::connect(pair.a.s2s_addresses()?[0], "c.test", DOMAIN)?;
+    peer.expect_starttls_features()?;
+    let mut peer = peer.start_tls(peer::client_config(&pair.ca, identity)?)?;
+    peer.expect_external_offered()?;
+    peer.auth_external(Some("c.test"))?;
+    peer.expect_sasl_success()?;
+    let mut peer = peer.restart("c.test", DOMAIN)?;
+
+    peer.send(&format!("<message from='charlie@c.test/pda' to='{ROOM}/nick' type='chat' id='message'><body xmlns='jabber:client'>Hello</body><subject xmlns='jabber:client'>News</subject><thread xmlns='jabber:client'>t1</thread><x xmlns='jabber:client'/></message>"))?;
+    component.expect_xml(&format!("<message xmlns='{NAMESPACE}' from='charlie@c.test/pda' to='{ROOM}/nick' type='chat' id='message'><body>Hello</body><subject>News</subject><thread>t1</thread><x/></message>"))?;
+    peer.send(&format!("<presence from='charlie@c.test/pda' to='{ROOM}/nick' id='presence'><show xmlns='jabber:client'>away</show><status xmlns='jabber:client'>Lunch</status><priority xmlns='jabber:client'>5</priority><x xmlns='jabber:client'/></presence>"))?;
+    component.expect_xml(&format!("<presence xmlns='{NAMESPACE}' from='charlie@c.test/pda' to='{ROOM}/nick' id='presence'><show>away</show><status>Lunch</status><priority>5</priority><x/></presence>"))?;
+    peer.send(&format!("<iq from='charlie@c.test/pda' to='{ROOM}/nick' type='get' id='request'><x xmlns='jabber:client'/></iq>"))?;
+    component.expect_xml(&format!("<iq xmlns='{NAMESPACE}' from='charlie@c.test/pda' to='{ROOM}/nick' type='get' id='request'><x/></iq>"))?;
+
+    component.send(&format!("<message xml:lang='en' from='{ROOM}/nick' to='{BOB}' type='chat' id='message'><body xmlns='jabber:client'>Hello</body><subject xmlns='jabber:client'>News</subject><thread xmlns='jabber:client'>t1</thread><x xmlns='jabber:client'/></message>"))?;
+    bob.expect_xml(&format!("<message xml:lang='en' xmlns='jabber:client' from='{ROOM}/nick' to='{BOB}' type='chat' id='message'><body>Hello</body><subject>News</subject><thread>t1</thread><x/></message>"))?;
+    peer.close()?;
+    component.close()?;
+    bob.close()?;
     pair.stop()
 }

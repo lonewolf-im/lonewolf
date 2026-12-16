@@ -68,6 +68,9 @@ const USER_NAMESPACE: &str = "http://jabber.org/protocol/muc#user";
 const MAX_LANG_BYTES: usize = 64;
 const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
 const ADMIN_NAMESPACE: &str = "http://jabber.org/protocol/muc#admin";
+/// The statuses of the answer to presence from a sender outside the room. XEP-0045 does not use them together when a
+/// visit ends.
+const NOT_JOINED_STATUSES: [&str; 3] = ["110", "307", "333"];
 /// The stored rooms, or stored entries of one room, that one read returns.
 const STORED_PAGE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 /// The most address, nickname and reason bytes of admins, members and bans that any configuration lets one room hold.
@@ -101,6 +104,32 @@ pub fn renamed_to<'a, R: ArenaRead>(
         }
     }
     Ok(nick.filter(|_| renamed))
+}
+
+/// Whether an unavailable presence from a room refuses an available one because its sender is not in the room. It ends
+/// no visit.
+///
+/// # Errors
+///
+/// Returns the arena error when the stanza cannot be read.
+pub fn is_not_joined<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
+    let Some(user) = view.child("x", USER_NAMESPACE)? else {
+        return Ok(false);
+    };
+    let mut present = [false; NOT_JOINED_STATUSES.len()];
+    for node in user.children()? {
+        let NodeRef::Element(child) = node? else {
+            continue;
+        };
+        if child.name() != "status" || child.namespace() != USER_NAMESPACE {
+            continue;
+        }
+        let code = child.attribute("code", "")?;
+        for (status, present) in NOT_JOINED_STATUSES.iter().zip(&mut present) {
+            *present |= code == Some(*status);
+        }
+    }
+    Ok(present.iter().all(|present| *present))
 }
 
 const INTERNAL: HandlerError = HandlerError::Stanza(StanzaErrorCondition::InternalServerError);

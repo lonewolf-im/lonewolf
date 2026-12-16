@@ -11,7 +11,7 @@ use async_channel::{Receiver, Sender, TrySendError};
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 use lonewolf_extension::delivery::{BoundResource, SessionId, SessionTag, SessionTags, TagChange};
-use lonewolf_extension::muc::renamed_to;
+use lonewolf_extension::muc::{is_not_joined, renamed_to};
 use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::{JidRef, normalize_resourcepart};
@@ -81,6 +81,19 @@ impl DirectedRecipient {
     }
 }
 
+#[derive(Clone)]
+struct DirectedGrant {
+    recipient: DirectedRecipient,
+    /// The available presences sent to the recipient since the grant was made, less those it refused.
+    sent: u32,
+}
+
+impl DirectedGrant {
+    fn as_str(&self) -> &str {
+        self.recipient.as_str()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct PresenceAccess {
     pub(crate) subscribed: bool,
@@ -97,11 +110,11 @@ pub(crate) struct PresenceSource<'a, A: ChunkAllocator> {
 /// new nickname. Removing it would break a client that changes back to a nickname before the room processes the
 /// change away from it: the renewed grant was still present, this unavailable removes it, and the session's end no
 /// longer reaches the room.
-fn move_grant(grants: &mut Vec<DirectedRecipient>, from: &str, room: &str, nick: &str) {
+fn move_grant(grants: &mut Vec<DirectedGrant>, from: &str, room: &str, nick: &str) {
     let Some(index) = grants.iter().position(|grant| grant.as_str() == from) else {
         return;
     };
-    let names_nick = |grant: &DirectedRecipient| {
+    let names_nick = |grant: &DirectedGrant| {
         grant
             .as_str()
             .strip_prefix(room)
@@ -114,12 +127,15 @@ fn move_grant(grants: &mut Vec<DirectedRecipient>, from: &str, room: &str, nick:
     if grants.iter().any(names_nick) {
         grants.swap_remove(index);
     } else {
-        grants[index] = DirectedRecipient(format!("{room}/{nick}").into());
+        grants[index].recipient = DirectedRecipient(format!("{room}/{nick}").into());
     }
 }
 
 fn take_directed<A: ChunkAllocator>(session: &mut Session<A>, token: u64) -> DirectedWithdrawal {
-    let mut recipients = mem::take(&mut session.directed);
+    let mut recipients: Vec<_> = mem::take(&mut session.directed)
+        .into_iter()
+        .map(|grant| grant.recipient)
+        .collect();
     recipients.append(&mut session.blocked.grants);
     DirectedWithdrawal {
         source_token: token,
@@ -163,21 +179,53 @@ pub(super) struct Session<A: ChunkAllocator> {
     tags: SessionTags,
     presence: Option<RoutedStanza<A>>,
     unavailable: Option<RoutedStanza<A>>,
-    directed: Vec<DirectedRecipient>,
-    /// Recipients of the client's own unavailable presences, oldest first, until each answers with one of its own.
-    /// That answer, such as a room's echo of a leave, must not remove a grant the client renewed before it arrived.
-    withdrawn: Vec<DirectedRecipient>,
+    directed: Vec<DirectedGrant>,
+    /// What the client's own unavailable presences withdrew, oldest first, until each recipient answers with one of its
+    /// own. That answer, such as a room's echo of a leave, must not remove a grant the client renewed before it arrived.
+    withdrawn: Vec<DirectedGrant>,
     blocked: BlockWithdrawals,
     retired: oneshot::Sender<Retired<A>>,
 }
 
 impl<A: ChunkAllocator> Session<A> {
     /// Bounded like the grants: past the limit, the oldest mark goes and its answer prunes as before.
-    fn mark_withdrawn(&mut self, recipient: DirectedRecipient, limit: NonZeroUsize) {
+    fn mark_withdrawn(&mut self, grant: DirectedGrant, limit: NonZeroUsize) {
         if self.withdrawn.len() >= limit.get() {
             self.withdrawn.remove(0);
         }
-        self.withdrawn.push(recipient);
+        self.withdrawn.push(grant);
+    }
+
+    /// Takes back the oldest available presence that `sender` can still refuse, because it answers in order. A grant
+    /// that a later presence made or renewed stays. A mark goes with its last presence, because a sender that refused
+    /// them all does not answer their withdrawal.
+    fn take_back_refused(&mut self, sender: &str) {
+        while let Some(index) = self
+            .withdrawn
+            .iter()
+            .position(|mark| mark.as_str() == sender)
+        {
+            let mark = &mut self.withdrawn[index];
+            if mark.sent > 1 {
+                mark.sent -= 1;
+                return;
+            }
+            if self.withdrawn.remove(index).sent == 1 {
+                return;
+            }
+        }
+        if let Some(index) = self
+            .directed
+            .iter()
+            .position(|grant| grant.as_str() == sender)
+        {
+            let grant = &mut self.directed[index];
+            if grant.sent > 1 {
+                grant.sent -= 1;
+            } else {
+                self.directed.swap_remove(index);
+            }
+        }
     }
 
     fn accepts_bare_message(&self) -> bool {
@@ -446,17 +494,21 @@ impl<A: ChunkAllocator> Shard<A> {
                 .get_mut(account.as_str())
                 .ok_or(RouterError::NotFound)?;
             let source = sessions.get_mut(resource).ok_or(RouterError::NotFound)?;
-            directed = if priority.is_none() {
-                let directed = take_directed(source, token);
-                for recipient in &directed.recipients {
-                    source.mark_withdrawn(recipient.clone(), limit);
+            let mut recipients = Vec::new();
+            if priority.is_none() {
+                recipients.reserve(source.directed.len() + source.blocked.grants.len());
+                for grant in mem::take(&mut source.directed) {
+                    recipients.push(grant.recipient.clone());
+                    source.mark_withdrawn(grant, limit);
                 }
-                directed
-            } else {
-                DirectedWithdrawal {
-                    source_token: token,
-                    recipients: Vec::new(),
+                for recipient in mem::take(&mut source.blocked.grants) {
+                    recipients.push(recipient.clone());
+                    source.mark_withdrawn(DirectedGrant { recipient, sent: 0 }, limit);
                 }
+            }
+            directed = DirectedWithdrawal {
+                source_token: token,
+                recipients,
             };
             source.priority = priority;
             source.unavailable = unavailable;
@@ -588,7 +640,10 @@ impl<A: ChunkAllocator> Shard<A> {
         if recipient.bare() == account.as_str() {
             return Ok(());
         }
-        let known = source.directed.iter().position(|grant| *grant == recipient);
+        let known = source
+            .directed
+            .iter()
+            .position(|grant| grant.recipient == recipient);
         match (available, known) {
             (true, None) => {
                 if source.directed.len() >= self.max_directed_presence_recipients_per_resource.get()
@@ -596,10 +651,12 @@ impl<A: ChunkAllocator> Shard<A> {
                     return Err(RouterError::DirectedPresenceLimit);
                 }
                 source.blocked.grants.retain(|grant| *grant != recipient);
-                source.directed.push(recipient);
+                source.directed.push(DirectedGrant { recipient, sent: 1 });
             }
-            (true, Some(_)) => {
+            (true, Some(index)) => {
                 source.blocked.grants.retain(|grant| *grant != recipient);
+                let grant = &mut source.directed[index];
+                grant.sent = grant.sent.saturating_add(1);
             }
             (false, Some(index)) => {
                 let grant = source.directed.swap_remove(index);
@@ -607,7 +664,7 @@ impl<A: ChunkAllocator> Shard<A> {
             }
             (false, None) => {
                 source.mark_withdrawn(
-                    recipient,
+                    DirectedGrant { recipient, sent: 0 },
                     self.max_directed_presence_recipients_per_resource,
                 );
             }
@@ -709,7 +766,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                     && session
                         .directed
                         .iter()
-                        .any(|grant| grant.matches_prepared(observer))
+                        .any(|grant| grant.recipient.matches_prepared(observer))
             })
     }
 
@@ -830,7 +887,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                 directed: session
                     .directed
                     .iter()
-                    .any(|grant| grant.matches_prepared(observer)),
+                    .any(|grant| grant.recipient.matches_prepared(observer)),
             };
             let ordinary_access = subscribed || account.as_str() == observer.bare();
             if !ordinary_access && !access.directed {
@@ -1020,11 +1077,14 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
         let Some(sessions) = self.accounts.get_mut(to.bare().as_str()) else {
             return Ok(());
         };
-        let renamed = match sender.resourcepart() {
-            Some(_) => renamed_to(&view)
-                .map_err(|_| RouterError::InvalidTarget)?
-                .and_then(|nick| normalize_resourcepart(nick).ok()),
-            None => None,
+        let (renamed, refused) = match sender.resourcepart() {
+            Some(_) => (
+                renamed_to(&view)
+                    .map_err(|_| RouterError::InvalidTarget)?
+                    .and_then(|nick| normalize_resourcepart(nick).ok()),
+                is_not_joined(&view).map_err(|_| RouterError::InvalidTarget)?,
+            ),
+            None => (None, false),
         };
         for (resource, session) in sessions {
             if to
@@ -1042,6 +1102,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                     sender.bare().as_str(),
                     nick,
                 ),
+                None if refused => session.take_back_refused(sender.as_str()),
                 None => {
                     let answered = match session
                         .withdrawn
@@ -1060,7 +1121,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                         } else if sender.resourcepart().is_some() {
                             grant.as_str() != sender.as_str()
                         } else {
-                            grant.bare() != sender.as_str()
+                            grant.recipient.bare() != sender.as_str()
                         }
                     });
                 }
@@ -1198,7 +1259,7 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             && !session
                 .directed
                 .iter()
-                .any(|grant| grant.bare() == observer.bare().as_str())
+                .any(|grant| grant.recipient.bare() == observer.bare().as_str())
         {
             return Err(RouterError::NotFound);
         }
@@ -1382,7 +1443,11 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
                         resource: resource.clone(),
                         current: session.presence.clone(),
                         published: session.presence.is_some(),
-                        directed: session.directed.clone(),
+                        directed: session
+                            .directed
+                            .iter()
+                            .map(|grant| grant.recipient.clone())
+                            .collect(),
                         liveness: Some(SessionLiveness(Arc::clone(&session.alive))),
                     },
                 )
@@ -1417,7 +1482,8 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             .get(owner.as_str())
             .into_iter()
             .flat_map(HashMap::values)
-            .flat_map(|session| &session.directed);
+            .flat_map(|session| &session.directed)
+            .map(|grant| &grant.recipient);
         let retiring = self
             .retiring
             .get(owner.as_str())
@@ -1446,7 +1512,8 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             session.blocked.grants.extend(
                 session
                     .directed
-                    .extract_if(.., |grant| matches(grant.as_str())),
+                    .extract_if(.., |grant| matches(grant.as_str()))
+                    .map(|grant| grant.recipient),
             );
             if session.blocked.grants.len() > before
                 && let Some(wake) = &session.blocked.wake

@@ -26,8 +26,8 @@ use super::room::{
     RoomSecret, Source, Subject, Target, Targets, Whois, bare_jid,
 };
 use super::{
-    ADMIN_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, USER_NAMESPACE, disco, form, presence, register,
-    retained, voice,
+    ADMIN_NAMESPACE, NAMESPACE, NOT_JOINED_STATUSES, OWNER_NAMESPACE, USER_NAMESPACE, disco, form,
+    presence, register, retained, voice,
 };
 use crate::delivery::DeliveryError;
 use crate::service::ServiceSender;
@@ -753,7 +753,7 @@ fn reply_stanza<A: ChunkAllocator>(
             status: None,
             seen,
             destroy: None,
-            codes: &["110", "307", "333"],
+            codes: &NOT_JOINED_STATUSES,
         };
         return Ok(presence_stanza(addressed, to, &spec, arena)?);
     }

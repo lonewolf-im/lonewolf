@@ -10,7 +10,6 @@ use lonewolf_xmpp::parser::{
 use lonewolf_xmpp::stanza::{MessageType, StanzaNamespace, StanzaType};
 
 use super::*;
-use crate::muc::Limits;
 use crate::muc::invite::Invitation;
 use crate::muc::message::history_copy;
 use crate::muc::register::{Decision, RegisterRequest};
@@ -22,6 +21,7 @@ use crate::muc::room::{
 use crate::muc::tests::support::{
     El, RecordingSender, crowded, describe, el, stanza, stanza_scoped,
 };
+use crate::muc::{Limits, is_not_joined};
 use crate::tests::declarations;
 
 use lonewolf_util::arena::ArenaConfig;
@@ -3602,4 +3602,60 @@ fn a_decline_goes_from_the_room_to_the_inviters_bare_jid() {
         )]
     );
     assert!(out[0].declared && out[0].visit == NO_VISIT);
+}
+
+#[test]
+fn only_the_answer_to_a_sender_outside_the_room_is_not_joined() {
+    let update = |real: &str, nick: &str| CommandKind::Presence {
+        real: real.into(),
+        nick: nick.into(),
+        presence: "".into(),
+        usable: true,
+    };
+    for (recipient, kind, expected) in [
+        (CAROL, update(CAROL, "carol"), true),
+        (BOB, update(BOB, "oldhag"), false),
+        (
+            BOB,
+            CommandKind::Leave {
+                real: BOB.into(),
+                status: None,
+            },
+            false,
+        ),
+        (BOB, CommandKind::Bounced { real: BOB.into() }, false),
+        (BOB, roles(ALICE, &[("bob", None, "Avaunt")]), false),
+        (
+            BOB,
+            affiliations(
+                ALICE,
+                &[("bob@localhost", Some(Affiliation::Outcast), None)],
+            ),
+            false,
+        ),
+    ] {
+        let mut rig = Rig::new();
+        rig.join(ALICE, "alice");
+        rig.unlock(ALICE);
+        rig.join(BOB, "bob");
+
+        let request = request(
+            recipient,
+            Some("carol"),
+            RequestKind::Presence { echo_muc: false },
+        );
+        let stanzas = rig.run_stanzas(Some(request), kind);
+        let answer = stanzas
+            .iter()
+            .find(|stanza| describe(stanza).0 == recipient)
+            .unwrap();
+        let view = answer.resolve().unwrap();
+        let xml = describe(answer).2;
+        assert_eq!(
+            view.stanza_type(),
+            StanzaType::Presence(PresenceType::Unavailable),
+            "{xml}"
+        );
+        assert_eq!(is_not_joined(&view).unwrap(), expected, "{xml}");
+    }
 }

@@ -5,9 +5,9 @@ use crate::support::{C2sSuite, Client, TestResult};
 use super::nicknames::room_with_adapted_bob;
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH,
-    STANZAS, THIRDWITCH, assert_departure, depart, enter_as_participant, enter_with_history,
-    expect_refusal, groupchat, item, presence, renamed_item, room_with_bob, stanza_error, statuses,
-    subject, unavailable, user,
+    STANZAS, THIRDWITCH, alice, assert_departure, depart, enter_as_participant, enter_with_history,
+    expect_refusal, groupchat, item, open, presence, renamed_item, room_with_bob, stanza_error,
+    statuses, subject, unavailable, user,
 };
 
 const OLDHAG: &str = "room@conference.localhost/oldhag";
@@ -358,6 +358,11 @@ fn session_close_after_rejoining_in_one_write(
         assert_departure(&bob.receive()?, BOB);
     }
     assert_departure(&bob.receive()?, THIRDWITCH);
+    assert_departure(&alice.receive()?, THIRDWITCH);
+    session_close_after_joining_ends_the_visit(alice, bob)
+}
+
+fn session_close_after_joining_ends_the_visit(mut alice: Client, mut bob: Client) -> TestResult {
     bob.expect_xml(&presence(
         FIRSTWITCH,
         BOB,
@@ -371,7 +376,6 @@ fn session_close_after_rejoining_in_one_write(
         &[110],
     ))?;
     bob.expect_xml(&subject(ROOM, BOB))?;
-    assert_departure(&alice.receive()?, THIRDWITCH);
     alice.expect_xml(&presence(
         THIRDWITCH,
         ALICE,
@@ -418,6 +422,25 @@ fn session_close_after_rejoining_in_one_write_with_the_adapted_nickname_ends_the
         false,
     )?;
     session_close_after_rejoining_in_one_write(&asked, "<presence type='unavailable'/>", true)
+}
+
+#[test]
+fn session_close_after_a_refused_presence_and_a_join_in_one_write_ends_the_visit() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+
+    bob.send(&format!(
+        "<presence to='{THIRDWITCH}'/><presence to='{THIRDWITCH}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&unavailable(
+        THIRDWITCH,
+        BOB,
+        &item("none", "none", None),
+        &[110, 307, 333],
+    ))?;
+    session_close_after_joining_ends_the_visit(alice, bob)
 }
 
 #[test]

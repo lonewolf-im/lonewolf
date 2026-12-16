@@ -1314,6 +1314,135 @@ fn broadcast_unavailable_marks_every_withdrawn_grant() -> Result<(), Box<dyn Err
     })
 }
 
+const REFUSED: &str = "<item affiliation='none' role='none'/>\
+     <status code='110'/><status code='307'/><status code='333'/>";
+
+#[test]
+fn a_refusal_takes_back_the_oldest_presence_and_keeps_a_grant_renewed_since()
+-> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        for (sent, answers, kept) in [
+            (&[true][..], &[REFUSED][..], false),
+            (&[true, true], &[REFUSED], true),
+            (&[true, true], &[REFUSED, REFUSED], false),
+            (&[true, true, true], &[REFUSED, REFUSED], true),
+            (&[true, false, true], &[REFUSED], true),
+            (&[true, false, true], &[REFUSED, KICKED], false),
+            (&[true, true, false, true], &[REFUSED, LEFT], true),
+            (&[true, true, false, true], &[REFUSED, LEFT, KICKED], false),
+            (&[true, true, false, true], &[REFUSED, REFUSED], true),
+            (
+                &[true, true, false, true],
+                &[REFUSED, REFUSED, KICKED],
+                false,
+            ),
+            (&[false, true], &[REFUSED], false),
+            (&[false, true, true], &[REFUSED, KICKED], false),
+        ] {
+            let alice = account()?;
+            let mut shard = Shard::<GlobalChunkAllocator>::new();
+            let router = test_router();
+            let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+            for available in sent {
+                grant(&mut shard, &alice, desk.token, "thirdwitch", *available)?;
+            }
+            for x in answers {
+                answer(&mut shard, "thirdwitch", x).await?;
+            }
+            let expected = if kept {
+                vec![format!("{ROOM}/thirdwitch")]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(grants(&shard, &alice), expected, "{sent:?} {answers:?}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_refusal_before_a_broadcast_unavailable_keeps_a_grant_renewed_since()
+-> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        let alice = account()?;
+        let mut shard = Shard::<GlobalChunkAllocator>::new();
+        let router = test_router();
+        let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+        for _ in 0..2 {
+            grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        }
+        shard.presence(
+            &alice,
+            "desk",
+            desk.token,
+            None,
+            routed("<presence from='alice@localhost/desk' type='unavailable'/>").await?,
+            None,
+        )?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        for x in [REFUSED, LEFT] {
+            answer(&mut shard, "thirdwitch", x).await?;
+            assert_eq!(
+                grants(&shard, &alice),
+                vec![format!("{ROOM}/thirdwitch")],
+                "{x}"
+            );
+        }
+        answer(&mut shard, "thirdwitch", KICKED).await?;
+        assert!(grants(&shard, &alice).is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_refusal_from_a_bare_address_removes_the_grants_of_its_resources() -> Result<(), Box<dyn Error>>
+{
+    Runtime::new()?.block_on(async {
+        let alice = account()?;
+        let mut shard = Shard::<GlobalChunkAllocator>::new();
+        let router = test_router();
+        let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+        for nick in ["thirdwitch", "thirdwitch", "oldhag"] {
+            grant(&mut shard, &alice, desk.token, nick, true)?;
+        }
+        let refusal = occupant_unavailable("", REFUSED).replace(&format!("{ROOM}/"), ROOM);
+        shard.prune_directed(&routed(&refusal).await?, None)?;
+        assert!(grants(&shard, &alice).is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_removal_from_the_room_ends_a_grant_renewed_before_it() -> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        for codes in [
+            &["110"][..],
+            &["110", "301"],
+            &["110", "307"],
+            &["110", "321"],
+            &["110", "322"],
+            &["110", "332"],
+            &["110", "333"],
+        ] {
+            let alice = account()?;
+            let mut shard = Shard::<GlobalChunkAllocator>::new();
+            let router = test_router();
+            let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+            for _ in 0..3 {
+                grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+            }
+            let statuses: String = codes
+                .iter()
+                .map(|code| format!("<status code='{code}'/>"))
+                .collect();
+            let x = format!("<item affiliation='none' role='none'/>{statuses}");
+            answer(&mut shard, "thirdwitch", &x).await?;
+            assert!(grants(&shard, &alice).is_empty(), "{x}");
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn occupant_unavailable_without_a_rename_removes_the_grant() -> Result<(), Box<dyn Error>> {
     Runtime::new()?.block_on(async {

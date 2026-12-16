@@ -29,7 +29,7 @@ mod error;
 mod jid;
 
 pub(crate) use error::{commit_error, storage_error};
-pub(crate) use jid::with_canonical_jid;
+pub(crate) use jid::{decode_contact, with_canonical_jid};
 
 #[derive(Clone)]
 pub struct RedbBackend {

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::error::Error;
 use std::pin::pin;
 
+use ::redb::{ReadableDatabase, ReadableTable};
 use futures_executor::block_on;
 use lonewolf_util::arena::Arena;
 use lonewolf_xmpp::jid::Jid;
@@ -12,7 +14,7 @@ use super::{BlockChange, BlockError, BlockingReads, BlockingWrites};
 use crate::account::{AccountKey, AccountWrites};
 use crate::roster::RosterJid;
 use crate::tests::{TestResult, jid, key, new_account, poll, write};
-use crate::{RedbStorage, Storage, StorageErrorKind, WriteTransaction};
+use crate::{RedbStorage, Storage, WriteTransaction};
 
 const ALICE: &str = "alice@example.test";
 const BOB: &str = "bob@example.test";
@@ -177,43 +179,82 @@ fn batch_is_atomic_persistent_and_owner_scoped() -> TestResult {
     })
 }
 
-#[test]
-fn deleting_a_blocklist_also_erases_rules_that_cannot_be_decoded() -> TestResult {
-    let storage = crate::redb::tests::storage()?;
-    let owner = key(BOB)?;
-    let adjacent = key(BOB_ADJACENT)?;
-    let adjacent_rule = jid(ALICE)?;
+fn insert_rules(storage: &RedbStorage, owner: &str, rules: &[&str]) -> TestResult {
     let raw = storage.as_ref().begin_write()?;
-    {
-        let mut items = raw.open_table(ITEMS)?;
-        items.insert((owner.as_str(), "invalid domain"), ())?;
-        items.insert((adjacent.as_str(), adjacent_rule.as_str()), ())?;
+    for rule in rules {
+        raw.open_table(ITEMS)?.insert((owner, *rule), ())?;
     }
     raw.commit()?;
     storage.forget_shared_snapshot();
+    Ok(())
+}
 
+fn stored_rules(storage: &RedbStorage, owner: &str) -> TestResult<usize> {
+    let raw = storage.as_ref().begin_read()?;
+    let end = format!("{owner}\0");
+    Ok(raw
+        .open_table(ITEMS)?
+        .range((owner, "")..(end.as_str(), ""))?
+        .count())
+}
+
+#[test]
+fn unreadable_rules_do_not_hide_the_rest_of_a_blocklist() -> TestResult {
+    let storage = crate::redb::tests::storage()?;
+    let owner = key(BOB)?;
+    let rules = [jid(ALICE)?, jid("zoe@example.com")?];
+    insert_rules(
+        &storage,
+        BOB,
+        &[
+            rules[0].as_str(),
+            "invalid domain",
+            "l\u{b7}\u{1e37}@example.com",
+            rules[1].as_str(),
+        ],
+    )?;
     block_on(async {
-        let before = storage.begin_read().await?;
-        assert!(matches!(
-            before.blocklist(&owner).await,
-            Err(BlockError::Storage(error)) if error.kind() == StorageErrorKind::CorruptData
-        ));
+        assert_eq!(storage.begin_read().await?.blocklist(&owner).await?, rules);
         let mut writer = storage.begin_write().await?;
-        writer.delete_blocklist(&owner).await?;
-        writer.delete_blocklist(&owner).await?;
-        assert!(writer.blocklist(&owner).await?.is_empty());
-        assert_eq!(writer.blocklist(&adjacent).await?, [adjacent_rule]);
+        let delta = writer
+            .change_blocklist(&owner, BlockChange::Unblock(&rules[..1]))
+            .await?;
+        assert_eq!(delta.removed, rules[..1]);
+        assert_eq!(writer.blocklist(&owner).await?, rules[1..]);
         writer.commit().await?;
-        assert!(
-            storage
-                .begin_read()
-                .await?
-                .blocklist(&owner)
-                .await?
-                .is_empty()
-        );
-        Ok(())
+        Ok::<(), Box<dyn Error>>(())
     })
+}
+
+#[test]
+fn clearing_or_deleting_a_blocklist_also_erases_unreadable_rules() -> TestResult {
+    let storage = crate::redb::tests::storage()?;
+    let owner = key(BOB)?;
+    let adjacent_rule = jid(ALICE)?;
+    insert_rules(&storage, BOB_ADJACENT, &[ALICE])?;
+    for clear in [true, false] {
+        insert_rules(&storage, BOB, &["invalid domain", ALICE])?;
+        assert_eq!(stored_rules(&storage, BOB)?, 2);
+        block_on(async {
+            let mut writer = storage.begin_write().await?;
+            if clear {
+                let delta = writer.change_blocklist(&owner, BlockChange::Clear).await?;
+                assert_eq!(delta.removed, [jid(ALICE)?]);
+            } else {
+                writer.delete_blocklist(&owner).await?;
+                writer.delete_blocklist(&owner).await?;
+            }
+            assert!(writer.blocklist(&owner).await?.is_empty());
+            assert_eq!(
+                writer.blocklist(&key(BOB_ADJACENT)?).await?,
+                std::slice::from_ref(&adjacent_rule)
+            );
+            writer.commit().await?;
+            Ok::<(), Box<dyn Error>>(())
+        })?;
+        assert_eq!(stored_rules(&storage, BOB)?, 0);
+    }
+    Ok(())
 }
 
 #[test]

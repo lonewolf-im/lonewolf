@@ -3,6 +3,7 @@
 pub(crate) mod component;
 mod pending_limits;
 mod s2s;
+mod unreadable;
 
 use std::fs;
 use std::path::Path;

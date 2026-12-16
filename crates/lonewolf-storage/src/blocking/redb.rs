@@ -2,8 +2,8 @@
 
 use std::collections::BTreeSet;
 
-use ::redb::{ReadableTable, TableDefinition, WriteTransaction};
-use lonewolf_xmpp::jid::{JidRef, MAX_JID_LEN};
+use ::redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
+use lonewolf_xmpp::jid::JidRef;
 
 use super::{
     BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites, MAX_BLOCKLIST_ITEM_BYTES,
@@ -12,7 +12,7 @@ use super::{
 use crate::StorageError;
 use crate::account::AccountKey;
 use crate::account::redb::account_exists;
-use crate::redb::{RedbBackendRead, RedbBackendWrite, storage_error, with_canonical_jid};
+use crate::redb::{RedbBackendRead, RedbBackendWrite, decode_contact, storage_error};
 use crate::roster::RosterJid;
 
 pub(crate) const ITEMS: TableDefinition<(&str, &str), ()> =
@@ -115,14 +115,8 @@ impl BlockingWrites for RedbBackendWrite {
     async fn delete_blocklist(&mut self, owner: &AccountKey) -> Result<(), StorageError> {
         let owner = owner.clone();
         self.run(move |transaction| {
-            let owner = owner.as_str();
-            let end = owner_end(owner);
-            transaction
-                .open_table(ITEMS)
-                .map_err(storage_error)?
-                .retain_in((owner, "")..(end.as_str(), ""), |_, _| false)
-                .map_err(storage_error)?;
-            Ok(())
+            let mut table = transaction.open_table(ITEMS).map_err(storage_error)?;
+            erase_rules(&mut table, owner.as_str())
         })
         .await
     }
@@ -147,12 +141,20 @@ fn load_rules(
     table
         .range((owner, "")..(end.as_str(), ""))
         .map_err(storage_error)?
-        .map(|entry| {
-            let (key, _) = entry.map_err(storage_error)?;
-            let (_, text) = key.value();
-            with_canonical_jid(text, MAX_JID_LEN, |jid| Ok(RosterJid::from(jid)))
+        .filter_map(|entry| {
+            entry
+                .map_err(storage_error)
+                .and_then(|(key, _)| decode_contact(owner, key.value().1))
+                .transpose()
         })
         .collect()
+}
+
+fn erase_rules(table: &mut Table<'_, (&str, &str), ()>, owner: &str) -> Result<(), StorageError> {
+    let end = owner_end(owner);
+    table
+        .retain_in((owner, "")..(end.as_str(), ""), |_, _| false)
+        .map_err(storage_error)
 }
 
 // Appending NUL gives the exclusive upper bound for a canonical owner.
@@ -186,6 +188,11 @@ fn update(
             {
                 return Err(BlockError::QuotaExceeded);
             }
+            for item in &items {
+                table
+                    .insert((owner, item.as_str()), ())
+                    .map_err(storage_error)?;
+            }
             delta.inserted = items;
         }
         OwnedChange::Unblock(mut items) => {
@@ -193,18 +200,17 @@ fn update(
             delta.removed = unchanged
                 .extract_if(.., |item| items.binary_search(item).is_ok())
                 .collect();
+            for item in &delta.removed {
+                table
+                    .remove((owner, item.as_str()))
+                    .map_err(storage_error)?;
+            }
         }
-        OwnedChange::Clear => delta.removed = std::mem::take(&mut unchanged),
-    }
-    for item in &delta.inserted {
-        table
-            .insert((owner, item.as_str()), ())
-            .map_err(storage_error)?;
-    }
-    for item in &delta.removed {
-        table
-            .remove((owner, item.as_str()))
-            .map_err(storage_error)?;
+        OwnedChange::Clear => {
+            // Rules that cannot be read are not in the list, but must not outlive it.
+            erase_rules(&mut table, owner)?;
+            delta.removed = std::mem::take(&mut unchanged);
+        }
     }
     delta.unchanged = unchanged;
     Ok(delta)

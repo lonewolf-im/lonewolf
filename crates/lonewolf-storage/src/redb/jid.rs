@@ -1,9 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use lonewolf_util::arena::{Arena, ArenaConfig};
-use lonewolf_xmpp::jid::{Jid, JidError, JidRef};
+use lonewolf_xmpp::jid::{Jid, JidError, JidRef, MAX_JID_LEN};
 
+use crate::roster::RosterJid;
 use crate::{StorageError, StorageErrorKind};
+
+/// Returns `None` for an address that is not canonical, so that one row cannot make the rest of a list unreadable.
+pub(crate) fn decode_contact(owner: &str, text: &str) -> Result<Option<RosterJid>, StorageError> {
+    match with_canonical_jid(text, MAX_JID_LEN, |jid| Ok(RosterJid::from(jid))) {
+        Ok(jid) => Ok(Some(jid)),
+        Err(error) if error.kind() == StorageErrorKind::CorruptData => {
+            tracing::warn!(
+                owner_jid = ?owner,
+                outcome = "undecodable",
+                "stored contact skipped"
+            );
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
+}
 
 pub(crate) fn with_canonical_jid<T>(
     text: &str,

@@ -40,7 +40,7 @@ Anyone who can open the admin socket is the operator: access to it relies only o
 - A client stream sends only as its bound full JID; Lonewolf stamps or checks `from`.
 - An s2s stream carries only stanzas from the domain it authenticated as. A bidirectional stream (XEP-0288) carries only traffic between the authenticated domain pair.
 - A component sends only from its own domain, and each component connection serves exactly one domain.
-- JIDs are compared in their normalized form (RFC 7622). Two strings that normalize to the same JID are the same entity for authorization, quotas, and limits.
+- JIDs are compared in their normalized form (RFC 7622). Two strings that normalize to the same JID are the same entity for authorization, quotas, and limits. An address is refused when its normalized form is not itself a valid, normalized address.
 - A hosted service federates only when a federating host's certificate covers its domain.
 
 ### Authentication
@@ -78,7 +78,7 @@ Anyone who can open the admin socket is the operator: access to it relies only o
 
 ### Storage
 
-- Stored data was written from peer input. Code that reads it does not assume it fits the current limits, because operators can lower a limit without removing stored data.
+- Stored data was written from peer input. Code that reads it does not assume it fits the current limits, because operators can lower a limit without removing stored data. A stored contact whose address cannot be read is skipped and logged, so that one entry does not block a user's roster, subscription requests, or blocklist.
 - Initialization does not rewrite or delete existing account records.
 - Files that hold secrets or certificate state stay private to the user running Lonewolf.
 

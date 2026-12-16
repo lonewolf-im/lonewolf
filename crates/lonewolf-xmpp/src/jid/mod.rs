@@ -14,6 +14,7 @@ use idna::uts46::{
     AsciiDenyList, ErrorPolicy, Hyphens, ProcessingSuccess, Uts46, verify_dns_length,
 };
 use lonewolf_util::arena::{Arena, ArenaError, ArenaRead, ChunkAllocator, Handle, HandleError};
+use precis_profiles::precis_core::Error as PrecisError;
 use precis_profiles::precis_core::profile::{PrecisFastInvocation, Rules};
 use precis_profiles::{OpaqueString, UsernameCaseMapped};
 
@@ -405,6 +406,9 @@ fn prepare_localpart(input: &str) -> Result<Cow<'_, str>, JidError> {
         return Err(JidError::InvalidPart(JidPart::Localpart));
     }
     check_length(&output, JidPart::Localpart)?;
+    if output != input && !is_stable(&output, UsernameCaseMapped::enforce) {
+        return Err(JidError::InvalidPart(JidPart::Localpart));
+    }
     Ok(output)
 }
 
@@ -413,7 +417,20 @@ fn prepare_resourcepart(input: &str) -> Result<Cow<'_, str>, JidError> {
     let output =
         OpaqueString::enforce(input).map_err(|_| JidError::InvalidPart(JidPart::Resourcepart))?;
     check_length(&output, JidPart::Resourcepart)?;
+    if output != input && !is_stable(&output, OpaqueString::enforce) {
+        return Err(JidError::InvalidPart(JidPart::Resourcepart));
+    }
     Ok(output)
+}
+
+/// Tells whether prepared text prepares to itself, which RFC 8264, section 7, does not guarantee.
+///
+/// Addresses are compared, stored and sent in their prepared form, so that form must itself be valid.
+fn is_stable<'a>(
+    prepared: &'a str,
+    enforce: impl FnOnce(&'a str) -> Result<Cow<'a, str>, PrecisError>,
+) -> bool {
+    enforce(prepared).is_ok_and(|again| again == prepared)
 }
 
 /// Normalizes a domainpart as JID parsing does, borrowing the input when it is already canonical.

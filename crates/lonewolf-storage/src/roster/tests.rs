@@ -3,14 +3,15 @@
 use crate::roster::RosterQuota;
 
 use std::error::Error;
+use std::num::NonZeroUsize;
 
 use ::redb::{ReadableDatabase, ReadableTable};
 use futures_executor::block_on;
 use lonewolf_util::arena::{Arena, ArenaConfig};
 use lonewolf_xmpp::jid::Jid;
 
-use super::redb::ITEMS;
-use super::{RosterJid, RosterReads, RosterWrites};
+use super::redb::{ITEMS, PENDING};
+use super::{PendingPage, PendingSubscription, RosterJid, RosterReads, RosterWrites};
 use crate::account::AccountWrites;
 use crate::redb::tests::storage;
 use crate::tests::{TestResult, assert_storage_error, item, jid, key, new_account, read, write};
@@ -21,14 +22,6 @@ const ITEM_KEY: &str = "alice@example.com\0bob@example.com";
 fn insert_item(storage: &RedbStorage, key: &str, bytes: &[u8]) -> TestResult {
     let transaction = storage.as_ref().begin_write()?;
     transaction.open_table(ITEMS)?.insert(key, bytes)?;
-    transaction.commit()?;
-    storage.forget_shared_snapshot();
-    Ok(())
-}
-
-fn remove_item(storage: &RedbStorage, key: &str) -> TestResult {
-    let transaction = storage.as_ref().begin_write()?;
-    transaction.open_table(ITEMS)?.remove(key)?;
     transaction.commit()?;
     storage.forget_shared_snapshot();
     Ok(())
@@ -118,40 +111,100 @@ fn malformed_item_records_fail_operations_and_stay_unchanged_when_the_transactio
     Ok(())
 }
 
+const UNREADABLE: [&str; 4] = [
+    "",
+    "BOB@example.com",
+    "bob@@example.com",
+    "l\u{b7}\u{1e37}@example.com",
+];
+
 #[test]
-fn noncanonical_item_keys_are_rejected_when_reading_a_roster() -> TestResult {
+fn unreadable_contacts_do_not_hide_the_rest_of_a_roster() -> TestResult {
     let storage = storage()?;
     let alice = key("alice@example.com")?;
     let account = new_account("alice@example.com", 10)?;
-    let update = item("bob@example.com", None, &[])?;
+    let contacts = [jid("bob@example.com")?, jid("zoe@example.com")?];
     block_on(write(&storage, async |tx| {
         tx.create_account(account).await?;
-        tx.put_roster_item(&alice, &update, RosterQuota::default())
+        for contact in &contacts {
+            tx.put_roster_item(
+                &alice,
+                &item(contact.as_str(), None, &[])?,
+                RosterQuota::default(),
+            )
             .await?;
+        }
         Ok::<(), Box<dyn Error>>(())
     }))?;
     let record = stored_item(&storage, ITEM_KEY)?.ok_or("missing item")?;
-    for invalid in [
-        "alice@example.com\0",
-        "alice@example.com\0BOB@example.com",
-        "alice@example.com\0bob@@example.com",
-    ] {
-        insert_item(&storage, invalid, &record)?;
-        block_on(async {
-            let reader = storage.begin_read().await?;
-            assert_storage_error(
-                reader.roster(&alice, RosterQuota::default()).await,
-                StorageErrorKind::CorruptData,
-            );
-            Ok::<(), Box<dyn Error>>(())
-        })?;
-        remove_item(&storage, invalid)?;
+    for contact in UNREADABLE {
+        insert_item(&storage, &format!("alice@example.com\0{contact}"), &record)?;
     }
-    let snapshot = block_on(read(&storage, async |tx| {
-        tx.roster(&alice, RosterQuota::default()).await
+    block_on(async {
+        let reader = storage.begin_read().await?;
+        let snapshot = reader.roster(&alice, RosterQuota::default()).await?;
+        assert!(snapshot.items.iter().map(|item| &item.jid).eq(&contacts));
+
+        let mut visited = Vec::new();
+        while let Some((contact, _)) = reader
+            .next_roster_subscription(&alice, visited.last())
+            .await?
+        {
+            visited.push(contact);
+        }
+        assert_eq!(visited, contacts);
+        Ok(())
+    })
+}
+
+#[test]
+fn unreadable_senders_do_not_hide_the_other_pending_requests() -> TestResult {
+    let storage = storage()?;
+    let alice = key("alice@example.com")?;
+    let account = new_account("alice@example.com", 10)?;
+    let senders = [jid("bob@example.com")?, jid("zoe@example.com")?];
+    block_on(write(&storage, async |tx| {
+        tx.create_account(account).await?;
+        for sender in &senders {
+            tx.put_pending_request(
+                &alice,
+                PendingSubscription {
+                    sender: sender.clone(),
+                    stanza: Box::from(&b"request"[..]),
+                },
+                NonZeroUsize::MAX,
+            )
+            .await?;
+        }
+        Ok::<(), Box<dyn Error>>(())
     }))?;
-    assert_eq!(snapshot.items.len(), 1);
-    Ok(())
+    let transaction = storage.as_ref().begin_write()?;
+    for sender in UNREADABLE {
+        transaction.open_table(PENDING)?.insert(
+            format!("alice@example.com\0{sender}").as_str(),
+            &b"request"[..],
+        )?;
+    }
+    transaction.commit()?;
+    storage.forget_shared_snapshot();
+    block_on(async {
+        let reader = storage.begin_read().await?;
+        let page = reader
+            .pending_page(&alice, None, NonZeroUsize::MAX, PendingPage::new())
+            .await?;
+        assert!(page.is_complete());
+        assert!(page.iter().map(|(sender, _)| sender).eq(&senders));
+
+        let requests = reader.pending_requests(&alice).await?;
+        assert!(requests.iter().map(|request| &request.sender).eq(&senders));
+
+        let mut visited = Vec::new();
+        while let Some(sender) = reader.next_pending_sender(&alice, visited.last()).await? {
+            visited.push(sender);
+        }
+        assert_eq!(visited, senders);
+        Ok(())
+    })
 }
 
 fn quota(items: usize, bytes: usize) -> super::RosterQuota {

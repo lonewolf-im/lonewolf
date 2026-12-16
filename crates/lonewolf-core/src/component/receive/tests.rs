@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use compio::runtime::Runtime;
 use lonewolf_storage::RedbStorage;
-use lonewolf_util::arena::GlobalChunkAllocator;
+use lonewolf_util::arena::{Arena, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
+use lonewolf_xmpp::parser::MAX_STANZA_ELEMENTS;
 use prometheus_client::registry::Registry;
 
 use super::*;
@@ -17,6 +18,7 @@ use crate::config::{ComponentLimits, Config};
 use crate::delivery::WorkGroup;
 use crate::hosts::Hosts;
 use crate::router::{Router, local::LocalRouter};
+use crate::stages::ingress::peer::refusal;
 use crate::test_allocator::FailingOnce;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
@@ -81,6 +83,9 @@ impl<A: ChunkAllocator + Clone + 'static> Fixture<A> {
             Some(StreamEvent::StreamStart { .. })
         ));
         reader
+            .refuse_excess_per_stanza()
+            .map_err(|error| format!("{error:?}"))?;
+        reader
             .next_event()
             .await
             .map_err(|error| format!("{error:?}"))?
@@ -128,9 +133,11 @@ const REFUSED_CHILDREN: [&str; 4] = [
     "<x xmlns='jabber:server'/>",
 ];
 
-fn bad_request(kind: &str) -> String {
+const BAD_REQUEST: &str = "<error type=\"modify\"><bad-request xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The request has an invalid structure or value. Check the request format.</text></error>";
+
+fn error(kind: &str, from: &str, content: &str) -> String {
     format!(
-        "<{kind} xmlns=\"jabber:client\" from=\"alice@localhost/desk\" to=\"room@muc.localhost/a\" id=\"refused\" type=\"error\" xml:lang=\"es\"><error type=\"modify\"><bad-request xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The request has an invalid structure or value. Check the request format.</text></error></{kind}>"
+        "<{kind} xmlns=\"jabber:client\" from=\"{from}\" to=\"room@muc.localhost/a\" id=\"refused\" type=\"error\" xml:lang=\"es\">{content}</{kind}>"
     )
 }
 
@@ -231,8 +238,8 @@ fn stanzas_with_children_in_another_stanza_namespace_are_counted_and_refused_wit
             ("message", "", true),
             ("message", "type='chat'", true),
             ("message", "type='groupchat'", true),
-            ("presence", "", true),
-            ("presence", "type='subscribe'", true),
+            ("presence", "", false),
+            ("presence", "type='subscribe'", false),
             ("iq", "type='get'", true),
             ("iq", "type='set'", true),
             ("iq", "type='result'", false),
@@ -246,7 +253,7 @@ fn stanzas_with_children_in_another_stanza_namespace_are_counted_and_refused_wit
                     .await?;
                 assert_eq!(
                     reply,
-                    replies.then(|| bad_request(kind)),
+                    replies.then(|| error(kind, "alice@localhost/desk", BAD_REQUEST)),
                     "{kind} {stanza_type} {child}"
                 );
                 let sample =
@@ -278,20 +285,168 @@ fn error_stanzas_with_children_in_another_stanza_namespace_are_dropped_without_a
 }
 
 #[test]
+fn stanzas_over_a_limit_are_counted_once_and_refused_without_delivery() -> TestResult {
+    Runtime::new()?.block_on(async {
+        for (kind, stanza_type, replies) in refusal::test_support::REFUSED_TYPES {
+            for (excess, attributes, content) in refusal::test_support::excesses() {
+                let mut fixture = Fixture::new(GlobalChunkAllocator)?;
+                let reply = fixture
+                    .refused(&format!(
+                        "<{kind} from='room@muc.localhost/a' to='alice@localhost/desk' id='refused' xml:lang='es' {stanza_type}{attributes}>{content}</{kind}>"
+                    ))
+                    .await?;
+                assert_eq!(
+                    reply,
+                    replies.then(|| error(kind, "alice@localhost/desk", refusal::test_support::POLICY_VIOLATION)),
+                    "{kind} {stanza_type} {excess}"
+                );
+                let sample =
+                    format!("lonewolf_component_stanzas_received_total{{kind=\"{kind}\"}} 1");
+                assert!(fixture.render()?.lines().any(|line| line == sample));
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn every_accepted_stanza_leaves_room_for_a_copy_with_an_error() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(GlobalChunkAllocator)?;
+        refusal::test_support::assert_accepted_stanzas_can_be_copied(async |content| {
+            let event = fixture
+                .event(&format!(
+                    "<iq type='get' from='room@muc.localhost/a' to='alice@localhost/desk' id='q'>{content}</iq>"
+                ))
+                .await?;
+            let mut copied = None;
+            let result = process(
+                event,
+                "muc.localhost",
+                &fixture.metrics,
+                &fixture.context,
+                async |stanza| {
+                    copied = Some(refusal::test_support::copy_with_an_error(&stanza));
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result, Ok(()));
+            TestResult::Ok(copied)
+        })
+        .await
+    })
+}
+
+#[test]
+fn a_stanza_is_accepted_up_to_the_element_limit() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(GlobalChunkAllocator)?;
+        for (elements, accepted) in [
+            (MAX_STANZA_ELEMENTS, true),
+            (MAX_STANZA_ELEMENTS + 1, false),
+        ] {
+            let event = fixture
+                .event(&format!(
+                    "<message from='room@muc.localhost/a' to='alice@localhost/desk'>{}</message>",
+                    refusal::test_support::counted(elements, "")
+                ))
+                .await?;
+            assert_eq!(
+                fixture.process(event).await,
+                (Ok(()), accepted),
+                "{elements}"
+            );
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn stanzas_with_an_invalid_address_are_refused_from_the_default_host_or_dropped() -> TestResult {
+    Runtime::new()?.block_on(async {
+        for (kind, stanza_type, replies) in refusal::test_support::REFUSED_TYPES {
+            for (excess, attributes, content) in refusal::test_support::excesses()
+                .into_iter()
+                .chain([("none", String::new(), String::new())])
+            {
+                for (from, to, valid_from) in [
+                    ("room@muc.localhost/a", "\u{2665}@localhost", true),
+                    ("\u{2665}@muc.localhost", "alice@localhost/desk", false),
+                    ("\u{2665}@muc.localhost", "\u{2665}@localhost", false),
+                ] {
+                    let mut fixture = Fixture::new(GlobalChunkAllocator)?;
+                    let reply = fixture
+                        .refused(&format!(
+                            "<{kind} from='{from}' to='{to}' id='refused' xml:lang='es' {stanza_type}{attributes}>{content}</{kind}>"
+                        ))
+                        .await?;
+                    assert_eq!(
+                        reply,
+                        (replies && valid_from).then(|| error(kind, "localhost", refusal::test_support::JID_MALFORMED)),
+                        "{kind} {stanza_type} {excess} from {from} to {to}"
+                    );
+                    let sample =
+                        format!("lonewolf_component_stanzas_received_total{{kind=\"{kind}\"}} 1");
+                    assert!(fixture.render()?.lines().any(|line| line == sample));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
 fn address_violations_end_the_stream_before_content_is_refused() -> TestResult {
     Runtime::new()?.block_on(async {
         let mut fixture = Fixture::new(GlobalChunkAllocator)?;
-        let event = fixture
-            .event(
-                "<message from='room@other.localhost/a' to='alice@localhost/desk'><error xmlns='jabber:client'/></message>",
-            )
-            .await?;
-        assert_eq!(
-            fixture.process(event).await,
-            (Err(StreamErrorCondition::InvalidFrom), false)
-        );
-        assert!(fixture.link.try_next().is_none());
-        assert!(!fixture.render()?.contains("component_stanzas_received_total"));
+        for (addresses, expected) in [
+            (
+                "from='room@other.localhost/a' to='alice@localhost/desk'",
+                StreamErrorCondition::InvalidFrom,
+            ),
+            (
+                "from='room@other.localhost/a' to='\u{2665}@localhost'",
+                StreamErrorCondition::InvalidFrom,
+            ),
+            (
+                "from='\u{2665}@muc.localhost'",
+                StreamErrorCondition::ImproperAddressing,
+            ),
+            (
+                "to='\u{2665}@localhost'",
+                StreamErrorCondition::ImproperAddressing,
+            ),
+            (
+                "xmlns='jabber:client' from='room@muc.localhost/a' to='alice@localhost/desk'",
+                StreamErrorCondition::InvalidNamespace,
+            ),
+        ] {
+            for (excess, attributes, content) in
+                refusal::test_support::excesses().into_iter().chain([(
+                    "foreign child",
+                    String::new(),
+                    "<error xmlns='jabber:server'/>".to_owned(),
+                )])
+            {
+                let event = fixture
+                    .event(&format!(
+                        "<message {addresses}{attributes}>{content}</message>"
+                    ))
+                    .await?;
+                assert_eq!(
+                    fixture.process(event).await,
+                    (Err(expected), false),
+                    "{addresses} {excess}"
+                );
+                assert!(fixture.link.try_next().is_none());
+                assert!(
+                    !fixture
+                        .render()?
+                        .contains("component_stanzas_received_total")
+                );
+            }
+        }
         Ok(())
     })
 }

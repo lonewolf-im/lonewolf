@@ -16,7 +16,9 @@ use futures_util::io::AsyncWrite;
 use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_util::rate_limited_reader::{RateLimitState, RateLimitedReader};
 use lonewolf_xmpp::jid::Jid;
-use lonewolf_xmpp::parser::{ParseError, Parsed, ParserConfig, StreamEvent, XmppParser};
+use lonewolf_xmpp::parser::{
+    MAX_STANZA_ELEMENTS, ParseError, Parsed, ParserConfig, StreamEvent, XmppParser,
+};
 use lonewolf_xmpp::stanza::{
     AsyncWriteError, Element, NodeRef, SERVER_NAMESPACE, StanzaNamespace, StanzaRef, XML_NAMESPACE,
 };
@@ -27,6 +29,7 @@ use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt as _};
 
 use super::metrics::{InboundLimit, S2sMetrics};
 use crate::config::limits::{ByteRate, EventRate};
+use crate::stages::ingress::peer::PEER_ARENA;
 use crate::xml_stream::limiter::StanzaLimiter;
 use crate::xml_stream::parse::{ParseFailure, classify_parse_error};
 use crate::xml_stream::reader::{ReadMode, ReadObserver, XmlReader};
@@ -439,10 +442,11 @@ impl<A: ChunkAllocator + Clone, R: AsyncBufRead + Unpin + 'static> S2sReader<A, 
             RateLimitedReader::from_state(input, state.xml),
             ParserConfig {
                 max_stanza_bytes: state.max_stanza_bytes,
-                arena: ArenaConfig::default(),
+                arena: PEER_ARENA,
             },
             allocator,
         )
+        .with_element_limit(MAX_STANZA_ELEMENTS)
         .reject_prefixed_content_per_stanza();
         Self {
             inner: XmlReader::new(
@@ -489,11 +493,14 @@ impl<A: ChunkAllocator + Clone, R: AsyncBufRead + Unpin + 'static> S2sReader<A, 
         Ok(event)
     }
 
+    /// Starts the stream that follows authentication, where an excess no longer fails the whole link.
     pub(crate) fn restart(&mut self) -> Result<(), S2sError> {
         if !self.inner.has_ready_state() {
             return Err(S2sError::Internal);
         }
-        self.inner.restart().map_err(S2sError::from)
+        self.inner.restart()?;
+        self.inner.refuse_excess_per_stanza()?;
+        Ok(())
     }
 
     /// Call once after a TLS reader returns `StreamEvent::StreamEnd`.

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use lonewolf_util::arena::ChunkAllocator;
+use std::num::NonZeroUsize;
+
+use lonewolf_util::arena::{
+    ArenaConfig, ChunkAllocator, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_RESERVED_BYTES,
+};
 use lonewolf_xmpp::stanza::{
     ApplicationCondition, IqType, MessageType, RoutedStanza, StanzaErrorCondition, StanzaErrorText,
 };
@@ -13,6 +17,13 @@ use crate::router::{Destination, RouterHandle};
 use crate::stages::{Stage, StageFailure};
 
 pub(crate) mod presence;
+pub(crate) mod refusal;
+
+/// Leaves room under the default limit for what the server adds when it copies an accepted stanza.
+pub(crate) const PEER_ARENA: ArenaConfig = ArenaConfig {
+    chunk_size: NonZeroUsize::new(DEFAULT_CHUNK_SIZE).unwrap(),
+    max_reserved_bytes: NonZeroUsize::new(DEFAULT_MAX_RESERVED_BYTES - 64 * 1024).unwrap(),
+};
 
 pub(crate) enum PeerReply<'a, A: ChunkAllocator> {
     Federation(&'a RouterHandle<A>),

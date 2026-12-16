@@ -60,16 +60,16 @@ fn accepted_and_rejected_stanza_kinds_enforce_address_and_namespace_priority() -
                     0,
                 ),
                 (
-                    "from='not a jid@@' to='alice@localhost/desk'",
+                    "from='not a jid@@'",
                     "improper-addressing",
                     "improper_addressing",
                     0,
                 ),
                 (
                     "from='room@other.localhost' to='not a jid@@'",
-                    "improper-addressing",
-                    "improper_addressing",
-                    0,
+                    "invalid-from",
+                    "invalid_from",
+                    1,
                 ),
                 (
                     "from='room@other.localhost' to='alice@localhost/desk'",

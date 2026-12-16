@@ -190,6 +190,19 @@ impl<A: ChunkAllocator + Clone, R: AsyncBufRead + Unpin + 'static, O: ReadObserv
         result
     }
 
+    /// Refuses a stanza that exceeds a limit from now on, instead of failing the stream.
+    pub(crate) fn refuse_excess_per_stanza(&mut self) -> Result<(), ParseError> {
+        if !self.has_ready_state() {
+            return Err(ParseError::ParserFailed);
+        }
+        let state = self.stop()?;
+        self.ready = Some(ReadState {
+            parser: state.parser.refuse_excess_per_stanza(),
+            ..state
+        });
+        Ok(())
+    }
+
     /// Dropped calls resume the same read without losing parser state.
     pub(crate) async fn read_event(&mut self) -> Result<Option<StreamEvent<A>>, ParseError> {
         if self.terminal {

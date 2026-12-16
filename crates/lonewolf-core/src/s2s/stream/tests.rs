@@ -10,8 +10,8 @@ use compio::runtime::Runtime;
 use compio::time::timeout;
 use futures_util::poll;
 use lonewolf_util::arena::{AllocationError, ArenaError, GlobalChunkAllocator};
-use lonewolf_xmpp::parser::parse_element;
-use lonewolf_xmpp::stanza::BuildError;
+use lonewolf_xmpp::parser::{MAX_ATTRIBUTES_PER_ELEMENT, parse_element};
+use lonewolf_xmpp::stanza::{BuildError, StanzaRejection};
 use tokio::io::{AsyncWriteExt as _, BufReader};
 
 use super::*;
@@ -700,6 +700,102 @@ fn byte_budget_delays_xml_before_event_delivery() -> TestResult {
             success(timeout(Duration::from_secs(5), reader.next_event()).await?)?,
             Some(StreamEvent::Stanza(_))
         ));
+        Ok(())
+    })
+}
+
+/// A stanza that exceeds a limit in its root tag, so the parser discards everything after it.
+fn over_limit(content: &str) -> String {
+    let attributes: String = (0..=MAX_ATTRIBUTES_PER_ELEMENT)
+        .map(|index| format!(" a{index}=''"))
+        .collect();
+    format!("<message from='u@peer.test' to='v@local.test'{attributes}>{content}</message>")
+}
+
+#[test]
+fn an_excess_ends_the_stream_before_authentication_and_refuses_one_stanza_after_it() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let stanza = over_limit("<body>discarded</body>");
+        for excess in [stanza.as_str(), &stanza.replace("message", "unknown")] {
+            let mut reader = reader(&format!("{HEADER}{excess}"), &limits());
+            success(reader.next_event().await)?;
+            assert!(matches!(
+                reader.next_event().await,
+                Err(S2sError::Stream(StreamErrorCondition::PolicyViolation))
+            ));
+        }
+        let mut reader = reader(
+            &format!(
+                "{HEADER}{HEADER}{stanza}<message from='peer.test' to='local.test'/>{}",
+                stanza.replace("message", "unknown")
+            ),
+            &limits(),
+        );
+        success(reader.next_event().await)?;
+        success(reader.restart())?;
+        success(reader.next_event().await)?;
+        let Some(StreamEvent::RejectedStanza(refused)) = success(reader.next_event().await)? else {
+            return Err("expected a refused stanza".into());
+        };
+        let (refused, _) = refused.into_parts();
+        assert_eq!(refused.reason(), StanzaRejection::PolicyViolation);
+        assert!(matches!(
+            success(reader.next_event().await)?,
+            Some(StreamEvent::Stanza(_))
+        ));
+        assert!(matches!(
+            reader.next_event().await,
+            Err(S2sError::Stream(StreamErrorCondition::PolicyViolation))
+        ));
+        Ok(())
+    })
+}
+
+#[test]
+fn discarded_content_stays_under_the_byte_limit_and_the_byte_and_stanza_rates() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let stanza = over_limit(&format!("<body>{}</body>", "x".repeat(4_096)));
+        let input = format!("{HEADER}{HEADER}{stanza}{stanza}");
+        let discarding = async |limits: &S2sReaderLimits| -> TestResult<TestReader> {
+            let mut reader = reader(&input, limits);
+            success(reader.next_event().await)?;
+            success(reader.restart())?;
+            success(reader.next_event().await)?;
+            Ok(reader)
+        };
+
+        let mut short = limits();
+        short.max_stanza_bytes = NonZeroUsize::new(stanza.len() - 1).ok_or("size")?;
+        assert!(matches!(
+            discarding(&short).await?.next_event().await,
+            Err(S2sError::Stream(StreamErrorCondition::PolicyViolation))
+        ));
+
+        let mut few_bytes = limits();
+        few_bytes.xml = ByteRate {
+            bytes_per_second: NonZeroUsize::MIN,
+            burst_bytes: NonZeroUsize::new(input.len() - 2 * stanza.len() + stanza.len() / 2)
+                .ok_or("burst")?,
+        };
+        let mut reader = discarding(&few_bytes).await?;
+        for _ in 0..3 {
+            assert!(poll!(pin!(reader.next_event())).is_pending());
+        }
+
+        let mut few_stanzas = limits();
+        few_stanzas.max_stanza_bytes = NonZeroUsize::new(stanza.len()).ok_or("size")?;
+        few_stanzas.stanzas = EventRate {
+            per_second: NonZeroUsize::MIN,
+            burst: NonZeroUsize::MIN,
+        };
+        let mut reader = discarding(&few_stanzas).await?;
+        assert!(matches!(
+            success(reader.next_event().await)?,
+            Some(StreamEvent::RejectedStanza(_))
+        ));
+        for _ in 0..3 {
+            assert!(poll!(pin!(reader.next_event())).is_pending());
+        }
         Ok(())
     })
 }

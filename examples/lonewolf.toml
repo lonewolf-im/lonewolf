@@ -225,7 +225,7 @@
 # Set the largest incoming stanza to suit client payloads, including XML markup.
 # Choose at least 10,000 bytes and no more than the platform allocation range.
 # Each stanza may also use up to 32 times this limit in server memory, at most 8 MiB,
-# so very element-dense stanzas can be refused below the limit.
+# and have up to 16,320 elements, so very element-dense stanzas can be refused below the limit.
 # max_stanza_bytes = 262_144
 
 # Limit the time from TCP accept through the TLS-protected stream opening.
@@ -296,6 +296,7 @@
 
 # Limit incoming stanza bytes, including XML markup, and announce this limit to peers.
 # Choose 10,000 through 4,294,967,295 bytes within the platform allocation range.
+# At any limit, a stanza over 16,384 elements or about 8 MiB of server memory is refused.
 # max_stanza_bytes = 524_288
 
 # Limit stanza traffic per connection; processing waits when the allowance is empty.
@@ -348,6 +349,7 @@
 # negotiation_timeout_secs = 10
 
 # Increase the stanza byte limit for larger payloads, within 10,000 through 4,294,967,295 bytes and the platform allocation range.
+# At any limit, a stanza over 16,384 elements or about 8 MiB of server memory is refused.
 # max_stanza_bytes = 524_288
 
 # Increase the sustained rate or burst for components that send more stanzas per connection.

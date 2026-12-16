@@ -130,7 +130,7 @@ fn component_violations_keep_exact_conditions_and_close_metrics() -> TestResult 
         (oversized.as_str(), "policy-violation", "protocol_error"),
         ("<message></wrong>", "not-well-formed", "protocol_error"),
         (
-            "<message from='room@muc.localhost' to='not a jid@@'/>",
+            "<message to='not a jid@@'/>",
             "improper-addressing",
             "improper_addressing",
         ),
@@ -672,12 +672,16 @@ fn component_stanzas_at_the_namespace_limit_and_echoes_of_our_largest_output_are
 }
 
 #[test]
-fn component_stanzas_over_the_namespace_limit_close_with_a_policy_violation() -> TestResult {
-    let suite = C2sSuite::with_components(CONFIG)?;
+fn component_stanzas_over_the_namespace_limit_get_a_policy_violation() -> TestResult {
+    let mut suite = C2sSuite::with_components(CONFIG)?;
     let mut component = ComponentClient::authenticated(&suite, DOMAIN, SECRET)?;
     component.send(&format!(
-        "<message from='room@muc.localhost' to='alice@localhost/desk'{}/>",
+        "<message from='room@muc.localhost' to='alice@localhost/desk' id='excess'{}/>",
         declarations(71)
     ))?;
-    close_error(&mut component, "policy-violation")
+    component.expect_xml("<message xmlns='jabber:component:accept' from='alice@localhost/desk' to='room@muc.localhost' type='error' id='excess'><error type='wait'><policy-violation xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The request violates a server policy. Change the request before retrying.</text></error></message>")?;
+    query(&mut component, "barrier")?;
+    assert_reply(&component.receive()?, "barrier")?;
+    component.close()?;
+    suite.stop()
 }

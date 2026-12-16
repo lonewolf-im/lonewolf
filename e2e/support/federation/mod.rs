@@ -220,6 +220,18 @@ impl FederatedPair {
         Ok(())
     }
 
+    pub fn use_default_stanza_pools(&mut self) -> TestResult {
+        for (prefix, suite) in [("a", &mut self.a), ("b", &mut self.b)] {
+            suite.use_default_stanza_pool()?;
+            let target = format!("{prefix}.{}", suite.domain);
+            self.dns.srv(
+                &suite.domain,
+                &[(0, 0, suite.s2s_addresses()?[0].port(), &target)],
+            );
+        }
+        Ok(())
+    }
+
     pub fn direct_tls(&mut self) -> TestResult {
         for (prefix, suite) in [("a", &mut self.a), ("b", &mut self.b)] {
             let path = suite.fixture_path().join("lonewolf.toml");

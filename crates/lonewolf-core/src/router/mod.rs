@@ -621,6 +621,10 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         self.hosts.is_local_host(domain)
     }
 
+    pub(crate) fn default_host(&self) -> &str {
+        self.hosts.default_host_name()
+    }
+
     pub(crate) fn serves_domain(&self, domain: &str) -> bool {
         self.hosts.is_local_host(domain) || self.services.contains_key(domain)
     }

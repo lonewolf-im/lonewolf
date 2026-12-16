@@ -468,6 +468,7 @@ async fn run<A: ChunkAllocator + Clone>(
             }
             AttachError::Unknown => Failure::from(ComponentError::Internal),
         })?;
+    reader.refuse_excess_per_stanza()?;
     writer.send("<handshake/>").await?;
     Ok(link)
 }

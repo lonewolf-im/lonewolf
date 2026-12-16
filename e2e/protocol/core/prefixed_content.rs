@@ -79,7 +79,7 @@ fn component_stanzas_with_prefixed_content_get_bad_request_and_the_link_keeps_de
 }
 
 #[test]
-fn peer_stanzas_with_a_child_in_another_stanza_namespace_get_bad_request_and_the_link_keeps_delivering()
+fn peer_stanzas_with_a_child_in_another_stanza_namespace_get_bad_request_except_presence()
 -> TestResult {
     let (mut fixture, mut peer, mut component) = start()?;
     let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
@@ -88,7 +88,6 @@ fn peer_stanzas_with_a_child_in_another_stanza_namespace_get_bad_request_and_the
         peer.send(&format!("<message from='bob@b.test/phone' to='alice@a.test/desk' type='chat' id='message'>{child}</message>"))?;
         peer.receive()?.assert_xml(&format!("<message xmlns='jabber:server' from='alice@a.test/desk' to='bob@b.test/phone' type='error' id='message'>{BAD_REQUEST}</message>"))?;
         peer.send(&format!("<presence from='bob@b.test/phone' to='alice@a.test/desk' id='presence'>{child}</presence>"))?;
-        peer.receive()?.assert_xml(&format!("<presence xmlns='jabber:server' from='alice@a.test/desk' to='bob@b.test/phone' type='error' id='presence'>{BAD_REQUEST}</presence>"))?;
         peer.send(&format!("<iq from='bob@b.test/phone' to='alice@a.test/desk' type='get' id='request'>{child}</iq>"))?;
         peer.receive()?.assert_xml(&format!("<iq xmlns='jabber:server' from='alice@a.test/desk' to='bob@b.test/phone' type='error' id='request'>{BAD_REQUEST}</iq>"))?;
         peer.send(&format!("<iq from='bob@b.test/phone' to='alice@a.test/desk' type='result' id='answer'>{child}</iq>"))?;
@@ -105,7 +104,7 @@ fn peer_stanzas_with_a_child_in_another_stanza_namespace_get_bad_request_and_the
 }
 
 #[test]
-fn component_stanzas_with_a_child_in_another_stanza_namespace_get_bad_request_and_the_link_keeps_delivering()
+fn component_stanzas_with_a_child_in_another_stanza_namespace_get_bad_request_except_presence()
 -> TestResult {
     let (mut fixture, mut peer, mut component) = start()?;
     let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
@@ -114,7 +113,6 @@ fn component_stanzas_with_a_child_in_another_stanza_namespace_get_bad_request_an
         component.send(&format!("<message from='room@rooms.a.test/nick' to='alice@a.test/desk' type='chat' id='message'>{child}</message>"))?;
         component.expect_xml(&format!("<message xmlns='jabber:component:accept' from='alice@a.test/desk' to='room@rooms.a.test/nick' type='error' id='message'>{BAD_REQUEST}</message>"))?;
         component.send(&format!("<presence from='room@rooms.a.test/nick' to='alice@a.test/desk' id='presence'>{child}</presence>"))?;
-        component.expect_xml(&format!("<presence xmlns='jabber:component:accept' from='alice@a.test/desk' to='room@rooms.a.test/nick' type='error' id='presence'>{BAD_REQUEST}</presence>"))?;
         component.send(&format!("<iq from='room@rooms.a.test/nick' to='alice@a.test/desk' type='get' id='request'>{child}</iq>"))?;
         component.expect_xml(&format!("<iq xmlns='jabber:component:accept' from='alice@a.test/desk' to='room@rooms.a.test/nick' type='error' id='request'>{BAD_REQUEST}</iq>"))?;
         component.send(&format!("<iq from='room@rooms.a.test/nick' to='alice@a.test/desk' type='result' id='answer'>{child}</iq>"))?;

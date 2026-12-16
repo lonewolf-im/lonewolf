@@ -767,6 +767,16 @@ timeout_secs = 1
         self.wait_until_ready()
     }
 
+    /// Restarts the server with the default pool, which holds several stanzas of the largest size.
+    pub fn use_default_stanza_pool(&mut self) -> TestResult {
+        let path = self.fixture_path().join("lonewolf.toml");
+        let config = fs::read_to_string(&path)?;
+        let pool = "stanza_pool_size_mib = 8\n";
+        assert!(config.contains(pool));
+        fs::write(path, config.replacen(pool, "", 1))?;
+        self.restart()
+    }
+
     pub fn tls_with_versions(
         &self,
         versions: &[&'static SupportedProtocolVersion],

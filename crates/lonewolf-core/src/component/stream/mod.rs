@@ -9,10 +9,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::io::AsyncWrite;
-use lonewolf_util::arena::{ArenaConfig, ArenaRead, ChunkAllocator, HandleError};
+use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_util::rate_limited_reader::RateLimitedReader;
 use lonewolf_xmpp::parser::{
-    COMPONENT_NAMESPACE_BINDINGS, ParseError, ParserConfig, StreamEvent, XmppParser,
+    COMPONENT_NAMESPACE_BINDINGS, MAX_STANZA_ELEMENTS, ParseError, ParserConfig, StreamEvent,
+    XmppParser,
 };
 use lonewolf_xmpp::stanza::{AsyncWriteError, StanzaNamespace, StanzaRef};
 use lonewolf_xmpp::stream::StreamErrorCondition;
@@ -20,6 +21,7 @@ use tokio::io::{AsyncBufRead, AsyncReadExt as _};
 
 use super::metrics::{ComponentMetrics, InboundLimit};
 use crate::config::limits::ComponentLimits;
+use crate::stages::ingress::peer::PEER_ARENA;
 use crate::xml_stream::limiter::StanzaLimiter;
 use crate::xml_stream::parse::{ParseFailure, classify_parse_error};
 use crate::xml_stream::reader::{ReadMode, ReadObserver, XmlReader};
@@ -84,11 +86,12 @@ impl<A: ChunkAllocator + Clone, R: AsyncBufRead + Unpin + 'static> ComponentRead
             input,
             ParserConfig {
                 max_stanza_bytes: limits.max_stanza_bytes,
-                arena: ArenaConfig::default(),
+                arena: PEER_ARENA,
             },
             allocator,
         )
         .with_namespace_limit(COMPONENT_NAMESPACE_BINDINGS)
+        .with_element_limit(MAX_STANZA_ELEMENTS)
         .reject_prefixed_content_per_stanza();
         let stanzas = &limits.incoming_stanzas_per_connection;
         Self {
@@ -99,6 +102,11 @@ impl<A: ChunkAllocator + Clone, R: AsyncBufRead + Unpin + 'static> ComponentRead
                 ComponentReadObserver(metrics),
             ),
         }
+    }
+
+    /// Stops an excess in one stanza from failing the stream, once the component is authenticated.
+    pub(crate) fn refuse_excess_per_stanza(&mut self) -> Result<(), ComponentError> {
+        Ok(self.inner.refuse_excess_per_stanza()?)
     }
 
     /// Consume the reader only after a peer footer.

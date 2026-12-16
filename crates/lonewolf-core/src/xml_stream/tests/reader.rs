@@ -12,7 +12,9 @@ use std::task::{Context, Poll, Waker};
 
 use lonewolf_util::arena::ArenaConfig;
 use lonewolf_util::pool::{PoolConfig, PooledChunkAllocator};
-use lonewolf_xmpp::parser::{ParseError, ParserConfig, StreamEvent, XmppParser};
+use lonewolf_xmpp::parser::{
+    MAX_ATTRIBUTES_PER_ELEMENT, ParseError, ParserConfig, StreamEvent, XmppParser,
+};
 
 use crate::test_allocator::allocations_during;
 use crate::xml_stream::limiter::StanzaLimiter;
@@ -184,6 +186,35 @@ fn pending_restart_preserves_failed_flag_and_resumes_the_same_read() {
     assert!(matches!(
         pin!(reader.read_event()).poll(&mut cx),
         Poll::Ready(Ok(Some(StreamEvent::Stanza(_))))
+    ));
+}
+
+#[test]
+fn refusing_an_excess_needs_an_idle_reader_and_keeps_a_pending_read() {
+    let open = Rc::new(Cell::new(false));
+    let attributes: String = (0..=MAX_ATTRIBUTES_PER_ELEMENT)
+        .map(|index| format!(" a{index}=''"))
+        .collect();
+    let mut reader = gated_reader(
+        &format!("{HEADER}<message{attributes}/><message/>"),
+        Rc::clone(&open),
+        Rc::new(Cell::new(0)),
+    );
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(pin!(reader.read_event()).poll(&mut cx).is_pending());
+    open.set(true);
+    assert!(matches!(
+        reader.refuse_excess_per_stanza(),
+        Err(ParseError::ParserFailed)
+    ));
+    assert!(matches!(
+        pin!(reader.read_event()).poll(&mut cx),
+        Poll::Ready(Ok(Some(StreamEvent::StreamStart { .. })))
+    ));
+    assert!(reader.refuse_excess_per_stanza().is_ok());
+    assert!(matches!(
+        pin!(reader.read_event()).poll(&mut cx),
+        Poll::Ready(Ok(Some(StreamEvent::RejectedStanza(_))))
     ));
 }
 

@@ -159,3 +159,42 @@ fn private_message_from_an_occupant_is_not_carbon_copied() -> TestResult {
     bob.close()?;
     alice.close()
 }
+
+#[test]
+fn carbons_copy_a_private_message_the_user_sends_but_no_groupchat_message() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'carbons', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut alice_phone = suite.connect("alice", PASSWORD, "phone")?;
+    enable(&mut alice, ALICE)?;
+    enable(&mut alice_phone, ALICE_PHONE)?;
+
+    say(&mut bob, "from-bob")?;
+    bob.expect_xml(&groupchat(THIRDWITCH, BOB, "from-bob"))?;
+    alice.expect_xml(&groupchat(THIRDWITCH, ALICE, "from-bob"))?;
+    say(&mut alice, "from-alice")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "from-alice"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "from-alice"))?;
+    sentinel(&mut alice_phone, ALICE_PHONE)?;
+
+    alice.send(&format!(
+        "<message type='chat' to='{THIRDWITCH}' id='kb3jh2b8'><body>{WIND}</body><x xmlns='{MUC_USER}'/></message>"
+    ))?;
+    bob.expect_xml(&private(FIRSTWITCH, BOB, " type='chat'", "kb3jh2b8"))?;
+    copy(
+        &mut alice_phone,
+        ALICE_PHONE,
+        "sent",
+        " type='chat'",
+        &format!(
+            "<message xmlns='{CLIENT}' type='chat' id='kb3jh2b8' from='{ALICE}' to='{THIRDWITCH}'><body>{WIND}</body><x xmlns='{MUC_USER}'/></message>"
+        ),
+    )?;
+    sentinel(&mut alice_phone, ALICE_PHONE)?;
+    sentinel(&mut alice, ALICE)?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    alice_phone.close()?;
+    bob.close()?;
+    alice.close()
+}

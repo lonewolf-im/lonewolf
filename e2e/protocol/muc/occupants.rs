@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::support::{C2sSuite, Client, TestResult};
+use crate::support::federation::workflow::available;
+use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier};
 
+use super::super::offline::inspect;
 use super::nicknames::room_with_adapted_bob;
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH,
@@ -532,6 +534,26 @@ fn occupant_vcard_request_is_answered_by_the_targets_server() -> TestResult {
     assert_eq!(name.text, "Third Witch");
 
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn an_occupant_whose_session_ended_finds_no_room_message_at_the_next_login() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc', 'offline', 'test-offline-inspect'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+
+    bob.close()?;
+    assert_departure(&alice.receive()?, THIRDWITCH);
+    say(&mut alice, "missed")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "missed"))?;
+
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    inspect(&mut bob, BOB, 0, 0, None)?;
+    available(&mut bob, "bob@localhost", "phone")?;
+    barrier(&mut bob)?;
+
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()

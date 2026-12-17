@@ -40,7 +40,7 @@ fn barrier(client: &mut Client, full: &str) -> TestResult {
     ))
 }
 
-fn inspect(
+pub(super) fn inspect(
     client: &mut Client,
     owner: &str,
     count: usize,

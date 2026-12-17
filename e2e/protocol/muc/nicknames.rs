@@ -1,21 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::support::federation::workflow::available;
-use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
+use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier};
 
+use super::super::offline::inspect;
 use super::affiliations::{
     admin_result, affiliate, ban, forbidden_join, grant, list_affiliation, registration_required,
 };
-use super::config::{MEMBERSONLY, field, notice_from, result_from, submit_to};
+use super::config::{MEMBERSONLY, MODERATEDROOM, field, notice_from, result_from, submit_to};
 use super::moderation::{
-    REASON, changed, expect_item_refusal, iq_refusal, item_refusal, role, set_roles,
+    REASON, approval_form, ask_for_voice, changed, expect_item_refusal, iq_refusal, item_refusal,
+    role, say, set_roles,
 };
 use super::occupants::{expect_rename, forwarded};
 use super::{
-    ALICE, BOB, CAROL, CLIENT, DATA, DISCO_INFO, FIRSTWITCH, MUC_USER, ROOM, SECONDWITCH,
+    ALICE, BOB, CAROL, CLIENT, DATA, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH,
     THIRDWITCH, alice, assert_departure, create, depart, enter_as_participant, expect_refusal,
-    item, join, open, presence, presence_refusal, refused_join, renamed_item, room_with_bob,
-    stanza_error, subject, unavailable, user,
+    groupchat, item, join, open, presence, presence_refusal, refused_join, renamed_item,
+    room_with_bob, stanza_error, subject, unavailable, user,
 };
 
 pub(super) fn named(affiliation: &str, jid: &str, nick: &str) -> String {
@@ -810,4 +812,108 @@ fn nicknames_that_older_servers_keep_are_accepted_in_any_script() -> TestResult 
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     carol.close()?;
     alice.close()
+}
+
+#[test]
+fn approval_forms_reach_only_sessions_in_the_room_and_are_never_stored() -> TestResult {
+    const DAVE: &str = "dave@localhost/cave";
+    const FOURTHWITCH: &str = "room@conference.localhost/fourthwitch";
+    let suite = C2sSuite::with_extensions("'disco', 'muc', 'offline', 'test-offline-inspect'")?;
+    let mut alice = alice(&suite)?;
+    let mut alice_phone = suite.connect("alice", PASSWORD, "phone")?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    let mut erin = user(&suite, "erin", "loom")?;
+    available(&mut alice_phone, "alice@localhost", "phone")?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+    submit_to(&mut alice, ROOM, "create2", &[field(MODERATEDROOM, &["1"])])?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "create2"))?;
+    alice.expect_xml(&notice_from(ROOM, ALICE))?;
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("none", "visitor", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "visitor", Some(BOB)),
+        &[],
+    ))?;
+
+    ask_for_voice(&mut bob, ROOM, "voice1")?;
+    alice.expect_xml(&approval_form(ROOM, ALICE, BOB, "thirdwitch"))?;
+    register(&mut carol, ROOM, "member1", "secondwitch")?;
+    carol.expect_xml(&result_from(ROOM, CAROL, "member1"))?;
+    alice.expect_xml(&registration_approval_form(
+        ROOM,
+        ALICE,
+        "carol@localhost",
+        "secondwitch",
+    ))?;
+    say(&mut alice, "after-forms")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-forms"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "after-forms"))?;
+    barrier(&mut alice_phone)?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [&mut bob])?;
+    alice.close()?;
+    alice_phone.close()?;
+    suite.wait_for_metric("lonewolf_router_sessions 4")?;
+    dave.send(&format!(
+        "<presence to='{FOURTHWITCH}'><x xmlns='{MUC}'><history maxstanzas='0'/></x></presence>"
+    ))?;
+    dave.expect_xml(&presence(
+        THIRDWITCH,
+        DAVE,
+        &item("none", "visitor", None),
+        &[],
+    ))?;
+    dave.expect_xml(&presence(
+        FOURTHWITCH,
+        DAVE,
+        &item("none", "visitor", None),
+        &[110],
+    ))?;
+    dave.expect_xml(&subject(ROOM, DAVE))?;
+    bob.expect_xml(&presence(
+        FOURTHWITCH,
+        BOB,
+        &item("none", "visitor", None),
+        &[],
+    ))?;
+    ask_for_voice(&mut dave, ROOM, "voice2")?;
+    say(&mut dave, "unheard")?;
+    expect_refusal(
+        &mut dave,
+        &format!(
+            "<message xmlns='{CLIENT}' type='error' id='unheard' from='{ROOM}' to='{DAVE}'>{}</message>",
+            stanza_error("auth", "forbidden")
+        ),
+    )?;
+    register(&mut erin, ROOM, "member2", "fifthwitch")?;
+    erin.expect_xml(&result_from(ROOM, "erin@localhost/loom", "member2"))?;
+    suite.wait_for_metric("lonewolf_muc_registrations_total{outcome=\"dropped\"} 1")?;
+
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    inspect(&mut alice, ALICE, 0, 0, None)?;
+    available(&mut alice, "alice@localhost", "desk")?;
+    barrier(&mut alice)?;
+
+    depart(&mut dave, FOURTHWITCH, &mut [&mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    for mut client in [alice, bob, carol, dave, erin] {
+        client.close()?;
+    }
+    Ok(())
 }

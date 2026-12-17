@@ -2,13 +2,14 @@
 
 use std::time::{Duration, Instant};
 
-use crate::support::{C2sSuite, Client, TestResult};
+use crate::support::{C2sSuite, Client, Signal, TestResult};
 
 use super::occupants::forwarded;
+use super::persistence::persistent_room;
 use super::{
-    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, ROOM, THIRDWITCH, alice, create, depart,
-    enter_with_history, expect_refusal, groupchat, item, open, presence, room_with_bob,
-    stanza_error, unavailable, user,
+    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, ROOM, SECONDWITCH, THIRDWITCH, alice,
+    assert_refusal, create, depart, enter_as_participant, enter_with_history, expect_refusal,
+    groupchat, item, join, open, presence, room_with_bob, stanza_error, unavailable, user,
 };
 
 const VERSION: &str = "<query xmlns='jabber:iq:version'/>";
@@ -209,4 +210,150 @@ fn server_with_rooms_stops_without_waiting_for_the_closing_bound() -> TestResult
     })?;
     assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
     Ok(())
+}
+
+#[test]
+fn occupants_keep_their_order_and_queues_stay_bounded_while_one_stops_reading() -> TestResult {
+    const BUSY: &str = "lonewolf_router_service_stanzas_total{outcome=\"busy\"}";
+    const REFUSED: &str = "lonewolf_muc_command_refusals_total{reason=\"room_queue\"}";
+    const HEAP: &str = "lonewolf_stanza_pool_heap_allocations_total 0";
+    const BATCH: usize = 32;
+    const LIMIT: usize = 2048;
+    const BURST: usize = 320;
+    const ROOM_QUEUE: usize = 256;
+    let mut suite = C2sSuite::with_extensions_limits_and_setup(
+        "'disco', 'muc', 'test-precommit-iq'",
+        "incoming_stanzas_per_connection = { per_second = 1_000_000, burst = 1_000_000 }\nincoming_xml_per_connection = { bytes_per_second = 1_073_741_824, burst_bytes = 1_073_741_824 }",
+        |_| Ok(()),
+    )?;
+    suite.use_default_stanza_pool()?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    persistent_room(&mut alice, &[])?;
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        THIRDWITCH,
+        &[presence(
+            FIRSTWITCH,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    join(&mut carol, SECONDWITCH)?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        SECONDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+
+    let padding = "x".repeat(4096);
+    let reflected = |index: usize, to: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='run{index}' from='{FIRSTWITCH}' to='{to}'><body>{padding}</body></message>"
+        )
+    };
+    let run = |first: usize, alice: &mut Client, bob: &mut Client| -> TestResult {
+        let batch: String = (first..first + BATCH)
+            .map(|index| {
+                format!(
+                    "<message type='groupchat' to='{ROOM}' id='run{index}'><body>{padding}</body></message>"
+                )
+            })
+            .collect();
+        alice.send(&batch)?;
+        for index in first..first + BATCH {
+            alice.expect_xml(&reflected(index, ALICE))?;
+        }
+        for index in first..first + BATCH {
+            bob.expect_xml(&reflected(index, BOB))?;
+        }
+        Ok(())
+    };
+    let mut sent = 0;
+    while sent < LIMIT && (sent == 0 || suite.metric_value(BUSY)? == 0) {
+        run(sent, &mut alice, &mut bob)?;
+        sent += BATCH;
+    }
+    assert!(
+        suite.metric_value(BUSY)? > 0,
+        "{sent} messages never filled the queue of the occupant who stopped reading"
+    );
+    run(sent, &mut alice, &mut bob)?;
+
+    // The held storage writer stalls the room on the subject change of its persistent record.
+    dave.send("<iq type='set' id='stalled'><stall xmlns='urn:lonewolf:test:precommit'/></iq>")?;
+    suite.wait_for_signal(Signal::PrecommitHandlerWaiting, 1)?;
+    let topic = "<subject>Fire Burn and Cauldron Bubble!</subject>";
+    let burst: String = (0..BURST)
+        .map(|index| {
+            format!(
+                "<message type='groupchat' to='{ROOM}' id='fast{index}'><body>{BODY}</body></message>"
+            )
+        })
+        .collect();
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='topic'>{topic}</message>{burst}"
+    ))?;
+    let refusal = |index: usize| {
+        format!(
+            "<message xmlns='{CLIENT}' type='error' id='fast{index}' from='{ROOM}' to='{ALICE}'>{}</message>",
+            stanza_error("wait", "resource-constraint")
+        )
+    };
+    let first = alice.receive()?;
+    let accepted = first
+        .attribute("id")
+        .and_then(|id| id.strip_prefix("fast"))
+        .and_then(|index| index.parse::<usize>().ok())
+        .ok_or_else(|| format!("{first:?}"))?;
+    assert!(
+        accepted <= ROOM_QUEUE,
+        "{accepted} messages waited for the room"
+    );
+    assert_refusal(first, &refusal(accepted))?;
+    for index in accepted + 1..BURST {
+        expect_refusal(&mut alice, &refusal(index))?;
+    }
+    let refused = BURST - accepted;
+    suite.wait_for_metric(&format!("{REFUSED} {refused}"))?;
+
+    bob.send("<iq type='get' to='localhost' id='release'><release xmlns='urn:lonewolf:test:precommit'/></iq>")?;
+    bob.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='release' from='localhost' to='{BOB}'/>"
+    ))?;
+    dave.expect_xml(
+        "<iq xmlns='jabber:client' type='result' id='stalled' to='dave@localhost/cave'/>",
+    )?;
+    for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB)] {
+        client.expect_xml(&format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='topic' from='{FIRSTWITCH}' to='{to}'>{topic}</message>"
+        ))?;
+        for index in 0..accepted {
+            client.expect_xml(&groupchat(FIRSTWITCH, to, &format!("fast{index}")))?;
+        }
+    }
+    suite.wait_for_metric(HEAP)?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    dave.close()?;
+    bob.close()?;
+    alice.close()
 }

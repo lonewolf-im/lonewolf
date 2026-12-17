@@ -51,10 +51,14 @@ fn remote(xml: String) -> String {
 
 fn start_federated_muc(covered: bool) -> TestResult<FederatedPair> {
     let mut options = workflow_options();
-    options.a_extensions.push_str(", 'muc'");
     if covered {
         options.a_certificate_names = vec![SERVICE.into()];
     }
+    start_federated_muc_with(options)
+}
+
+fn start_federated_muc_with(mut options: PairOptions) -> TestResult<FederatedPair> {
+    options.a_extensions.push_str(", 'muc'");
     let pair = FederatedPair::start("a.test", "b.test", options)?;
     let port = pair.a.s2s_addresses()?[0].port();
     pair.dns
@@ -4254,6 +4258,292 @@ fn remote_occupant_gets_its_own_shutdown_notice_before_the_link_closes() -> Test
         stopped.join().map_err(|_| "shutdown thread panicked")??;
         Ok(())
     })?;
+    pair.stop()?;
+    Ok(())
+}
+
+fn say_in(client: &mut Client, room: &str, id: &str) -> TestResult {
+    client.send(&format!(
+        "<message type='groupchat' to='{room}' id='{id}'><body>{BODY}</body></message>"
+    ))
+}
+
+fn carol_enters_after_charlie(pair: &FederatedPair, alice: &mut Client) -> TestResult<Client> {
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    carol.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    let mut occupants = [carol.receive()?, carol.receive()?];
+    occupants.sort_by(|left, right| left.attribute("from").cmp(&right.attribute("from")));
+    occupants[0].assert_xml(&presence(
+        firstwitch,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    occupants[1].assert_xml(&presence(
+        secondwitch,
+        CAROL,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        thirdwitch,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(room, CAROL))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    Ok(carol)
+}
+
+/// Reads the room's copy of Alice's message `id`, and returns whether Charlie's removal came before it.
+fn removed_before(client: &mut Client, to: &str, jid: Option<&str>, id: &str) -> TestResult<bool> {
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let mut stanza = client.receive()?;
+    let removed = stanza.name == "presence";
+    if removed {
+        stanza.assert_xml(&unavailable(
+            secondwitch,
+            to,
+            &item("none", "none", jid),
+            &[333],
+        ))?;
+        stanza = client.receive()?;
+    }
+    stanza.assert_xml(&groupchat("room@conference.a.test/firstwitch", to, id))?;
+    Ok(removed)
+}
+
+#[test]
+fn remote_user_whose_server_vanishes_is_removed_and_joins_again_when_it_returns() -> TestResult {
+    let mut pair = start_federated_muc_with(PairOptions {
+        a_certificate_names: vec![SERVICE.into()],
+        limits: "failure_backoff_initial_secs = 1".into(),
+        ..workflow_options()
+    })?;
+    let (mut alice, peer, replies) = room_with_scripted_charlie(&pair)?;
+    let mut carol = carol_enters_after_charlie(&pair, &mut alice)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+
+    drop(peer);
+    drop(replies);
+    for index in 0.. {
+        assert!(index < 64, "Charlie stayed after {index} messages");
+        let id = format!("lost{index}");
+        say_in(&mut alice, room, &id)?;
+        let removed = removed_before(&mut alice, ALICE, Some(CHARLIE), &id)?;
+        assert_eq!(removed_before(&mut carol, CAROL, None, &id)?, removed);
+        if removed {
+            break;
+        }
+    }
+    pair.a
+        .wait_for_metric("lonewolf_muc_departures_total{reason=\"undeliverable\"} 1")?;
+    say_in(&mut carol, room, "still-here")?;
+    carol.expect_xml(&groupchat(thirdwitch, CAROL, "still-here"))?;
+    alice.expect_xml(&groupchat(thirdwitch, ALICE, "still-here"))?;
+
+    let (mut peer, server) = ScriptedServer::start(&pair)?;
+    let mut back = String::new();
+    for attempt in 0.. {
+        assert!(
+            attempt < 50,
+            "Charlie could not join again in {attempt} attempts"
+        );
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        ask_to_enter_as_charlie(&mut peer)?;
+        alice.expect_xml(&presence(
+            secondwitch,
+            ALICE,
+            &item("none", "participant", Some(CHARLIE)),
+            &[],
+        ))?;
+        carol.expect_xml(&presence(
+            secondwitch,
+            CAROL,
+            &item("none", "participant", None),
+            &[],
+        ))?;
+        back = format!("back{attempt}");
+        say_in(&mut alice, room, &back)?;
+        let removed = removed_before(&mut alice, ALICE, Some(CHARLIE), &back)?;
+        assert_eq!(removed_before(&mut carol, CAROL, None, &back)?, removed);
+        if !removed {
+            break;
+        }
+    }
+    let mut replies = server.accept()?;
+    let mut occupants = [replies.receive()?, replies.receive()?];
+    occupants.sort_by(|left, right| left.attribute("from").cmp(&right.attribute("from")));
+    occupants[0].assert_xml(&on_the_wire(presence(
+        firstwitch,
+        CHARLIE,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    occupants[1].assert_xml(&on_the_wire(presence(
+        thirdwitch,
+        CHARLIE,
+        &item("none", "participant", None),
+        &[],
+    )))?;
+    for expected in [
+        presence(
+            secondwitch,
+            CHARLIE,
+            &item("none", "participant", None),
+            &[110],
+        ),
+        subject(room, CHARLIE),
+        groupchat(firstwitch, CHARLIE, &back),
+    ] {
+        replies.receive()?.assert_xml(&on_the_wire(expected))?;
+    }
+
+    peer.close()?;
+    replies.close()?;
+    depart(&mut carol, thirdwitch, &mut [&mut alice])?;
+    carol.close()?;
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn every_remote_user_of_a_vanished_server_is_removed_once() -> TestResult {
+    const DANA: &str = "dana@c.test/laptop";
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut peer, replies) = room_with_scripted_charlie(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let fourthwitch = "room@conference.a.test/fourthwitch";
+    peer.send(&format!(
+        "<presence from='{DANA}' to='{fourthwitch}'><x xmlns='{MUC}'><history maxstanzas='0'/></x></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        fourthwitch,
+        ALICE,
+        &item("none", "participant", Some(DANA)),
+        &[],
+    ))?;
+
+    drop(peer);
+    drop(replies);
+    let mut removed = Vec::new();
+    for index in 0.. {
+        assert!(index < 64, "{removed:?} left after {index} messages");
+        let id = format!("lost{index}");
+        say_in(&mut alice, room, &id)?;
+        let mut stanza = alice.receive()?;
+        while stanza.name == "presence" {
+            let from = stanza.attribute("from").unwrap_or_default().to_owned();
+            let real = match from.as_str() {
+                occupant if occupant == secondwitch => CHARLIE,
+                occupant if occupant == fourthwitch => DANA,
+                _ => return Err(format!("unexpected presence {stanza:?}").into()),
+            };
+            assert!(!removed.contains(&from), "{from} left twice");
+            stanza.assert_xml(&unavailable(
+                &from,
+                ALICE,
+                &item("none", "none", Some(real)),
+                &[333],
+            ))?;
+            removed.push(from);
+            stanza = alice.receive()?;
+        }
+        stanza.assert_xml(&groupchat(firstwitch, ALICE, &id))?;
+        if removed.len() == 2 {
+            break;
+        }
+    }
+    say_in(&mut alice, room, "alone")?;
+    alice.expect_xml(&groupchat(firstwitch, ALICE, "alone"))?;
+    pair.a
+        .wait_for_metric("lonewolf_muc_departures_total{reason=\"undeliverable\"} 2")?;
+
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_server_that_stops_reading_does_not_hold_up_local_occupants() -> TestResult {
+    const BUSY: &str = "lonewolf_router_service_stanzas_total{outcome=\"busy\"}";
+    const CHECK_EVERY: usize = 8;
+    const LIMIT: usize = 512;
+    let mut pair = start_federated_muc_with(PairOptions {
+        a_certificate_names: vec![SERVICE.into()],
+        limits: "max_queued_stanzas_per_link = 16".into(),
+        a_extra_toml: "[hosts.\"a.test\".muc]\nmax_message_bytes = 65_536\n[limits.c2s.profiles.default]\nincoming_stanzas_per_connection = { per_second = 1_000_000, burst = 1_000_000 }\nincoming_xml_per_connection = { bytes_per_second = 1_073_741_824, burst_bytes = 1_073_741_824 }".into(),
+        ..workflow_options()
+    })?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    create(&mut alice, ALICE, firstwitch)?;
+    submit_to(&mut alice, room, "create1", &[])?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+    let (mut peer, server) = ScriptedServer::start(&pair)?;
+    server.listener.set_receive_buffer_size(1024)?;
+    ask_to_enter_as_charlie(&mut peer)?;
+    let mut replies = server.accept()?;
+    expect_charlie_entered(&mut alice, &mut replies)?;
+    let mut carol = carol_enters_after_charlie(&pair, &mut alice)?;
+
+    let padding = "x".repeat(32_768);
+    let reflected = |index: usize, to: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='flood{index}' from='{firstwitch}' to='{to}'><body>{padding}</body></message>"
+        )
+    };
+    let flood = |index: usize, alice: &mut Client, carol: &mut Client| -> TestResult {
+        alice.send(&format!(
+            "<message type='groupchat' to='{room}' id='flood{index}'><body>{padding}</body></message>"
+        ))?;
+        alice.expect_xml(&reflected(index, ALICE))?;
+        carol.expect_xml(&reflected(index, CAROL))
+    };
+    let mut sent = 0;
+    while sent < LIMIT && (sent % CHECK_EVERY != 0 || pair.a.metric_value(BUSY)? == 0) {
+        flood(sent, &mut alice, &mut carol)?;
+        sent += 1;
+    }
+    assert!(
+        pair.a.metric_value(BUSY)? > 0,
+        "{sent} messages never filled the link to the remote server"
+    );
+    for index in sent..sent + CHECK_EVERY {
+        flood(index, &mut alice, &mut carol)?;
+    }
+    say_in(&mut carol, room, "still-here")?;
+    carol.expect_xml(&groupchat(thirdwitch, CAROL, "still-here"))?;
+    alice.expect_xml(&groupchat(thirdwitch, ALICE, "still-here"))?;
+
+    depart(&mut carol, thirdwitch, &mut [&mut alice])?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    drop(peer);
+    drop(replies);
+    carol.close()?;
+    alice.close()?;
     pair.stop()?;
     Ok(())
 }

@@ -3,8 +3,9 @@
 use lonewolf_util::arena::{Arena, ArenaConfig};
 use lonewolf_xmpp::stanza::{IqType, MessageType, PresenceType, RoutedStanza, StanzaType};
 
+use super::iq::version;
 use super::rooms::{
-    ALICE, BOB, CLIENT, OWNER, ROOM, THIRDWITCH, join, open_room, presence, room_with_bob,
+    ALICE, BOB, BODY, CLIENT, OWNER, ROOM, THIRDWITCH, join, open_room, presence, room_with_bob,
 };
 use super::support::{G, Harness, Out, el, stanza};
 use crate::delivery::HandlerError;
@@ -140,6 +141,44 @@ fn a_groupchat_keeps_its_queue_charge_until_every_occupant_was_sent_a_copy() {
     assert_eq!(h.queued_bytes("room"), Some(0));
     assert_eq!(h.service_queued_bytes(), 0);
     h.send(small_groupchat(ALICE, ROOM, "next")).unwrap();
+}
+
+fn assert_charged_until_sent_to_bob(h: &Harness, request: RoutedStanza<G>) {
+    h.outbound.sender.hold(BOB);
+    h.send(request).unwrap();
+    let sent = h.sends();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0].to, BOB, "{}", sent[0].xml);
+    assert!(
+        h.queued_bytes("room").unwrap() > 0,
+        "the stanza to Bob is still being sent"
+    );
+
+    h.outbound.sender.release();
+    h.poll();
+    assert_eq!(h.queued_bytes("room"), Some(0));
+    assert_eq!(h.service_queued_bytes(), 0);
+}
+
+#[test]
+fn a_private_message_keeps_its_queue_charge_until_it_was_sent() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    let message = stanza(
+        StanzaType::Message(MessageType::Chat),
+        ALICE,
+        THIRDWITCH,
+        Some("held"),
+        &[el("body", CLIENT).text(BODY)],
+    );
+    assert_charged_until_sent_to_bob(&h, message);
+}
+
+#[test]
+fn a_forwarded_iq_keeps_its_queue_charge_until_it_was_sent() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    assert_charged_until_sent_to_bob(&h, version(ALICE, THIRDWITCH, "held"));
 }
 
 #[test]

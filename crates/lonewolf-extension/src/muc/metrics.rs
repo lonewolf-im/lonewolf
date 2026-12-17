@@ -10,153 +10,82 @@ use prometheus_client::metrics::MetricType;
 use prometheus_client::metrics::counter::ConstCounter;
 use prometheus_client::metrics::gauge::ConstGauge;
 
-/// How a room answered a new join.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::muc) enum JoinOutcome {
-    Admitted,
-    Banned,
-    MembersOnly,
-    Password,
-    NicknameConflict,
-    RoomFull,
-    Locked,
-    VisitLimit,
+/// Declares a metric label enum whose `ALL` keeps declaration order, so a value's discriminant indexes its counter.
+macro_rules! label {
+    ($(#[$meta:meta])* $name:ident { $($(#[$note:meta])* $value:ident => $text:literal,)+ }) => {
+        $(#[$meta])*
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub(in crate::muc) enum $name {
+            $($(#[$note])* $value,)+
+        }
+
+        impl $name {
+            pub(in crate::muc) const ALL: [Self; [$($text),+].len()] = [$(Self::$value),+];
+
+            fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$value => $text,)+
+                }
+            }
+        }
+    };
 }
 
-impl JoinOutcome {
-    pub(in crate::muc) const ALL: [Self; 8] = [
-        Self::Admitted,
-        Self::Banned,
-        Self::MembersOnly,
-        Self::Password,
-        Self::NicknameConflict,
-        Self::RoomFull,
-        Self::Locked,
-        Self::VisitLimit,
-    ];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Admitted => "admitted",
-            Self::Banned => "banned",
-            Self::MembersOnly => "members_only",
-            Self::Password => "password",
-            Self::NicknameConflict => "nickname_conflict",
-            Self::RoomFull => "room_full",
-            Self::Locked => "locked",
-            Self::VisitLimit => "visit_limit",
-        }
+label! {
+    /// How a room answered a new join.
+    JoinOutcome {
+        Admitted => "admitted",
+        Banned => "banned",
+        MembersOnly => "members_only",
+        Password => "password",
+        NicknameConflict => "nickname_conflict",
+        RoomFull => "room_full",
+        Locked => "locked",
+        VisitLimit => "visit_limit",
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::muc) enum DepartureReason {
-    Left,
-    Kicked,
-    Banned,
-    Unaffiliated,
-    MembersOnly,
-    Destroyed,
-    Undeliverable,
-    ErrorReply,
-    Shutdown,
-}
-
-impl DepartureReason {
-    pub(in crate::muc) const ALL: [Self; 9] = [
-        Self::Left,
-        Self::Kicked,
-        Self::Banned,
-        Self::Unaffiliated,
-        Self::MembersOnly,
-        Self::Destroyed,
-        Self::Undeliverable,
-        Self::ErrorReply,
-        Self::Shutdown,
-    ];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Kicked => "kicked",
-            Self::Banned => "banned",
-            Self::Unaffiliated => "unaffiliated",
-            Self::MembersOnly => "members_only",
-            Self::Destroyed => "destroyed",
-            Self::Undeliverable => "undeliverable",
-            Self::ErrorReply => "error_reply",
-            Self::Shutdown => "shutdown",
-        }
+label! {
+    DepartureReason {
+        Left => "left",
+        Kicked => "kicked",
+        Banned => "banned",
+        Unaffiliated => "unaffiliated",
+        MembersOnly => "members_only",
+        Destroyed => "destroyed",
+        Undeliverable => "undeliverable",
+        ErrorReply => "error_reply",
+        Shutdown => "shutdown",
     }
 }
 
-/// Why the service refused a command before a room saw it.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::muc) enum RefusalReason {
-    RoomQueue,
-    RoomLimit,
-    Unavailable,
-}
-
-impl RefusalReason {
-    pub(in crate::muc) const ALL: [Self; 3] = [Self::RoomQueue, Self::RoomLimit, Self::Unavailable];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::RoomQueue => "room_queue",
-            Self::RoomLimit => "room_limit",
-            Self::Unavailable => "unavailable",
-        }
+label! {
+    /// Why the service refused a command before a room saw it.
+    RefusalReason {
+        RoomQueue => "room_queue",
+        RoomLimit => "room_limit",
+        Unavailable => "unavailable",
     }
 }
 
-/// What a room did with one invitee of an invitation request, or one new member of a members-only room.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::muc) enum InvitationOutcome {
-    Sent,
-    RateLimited,
-}
-
-impl InvitationOutcome {
-    pub(in crate::muc) const ALL: [Self; 2] = [Self::Sent, Self::RateLimited];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Sent => "sent",
-            Self::RateLimited => "rate_limited",
-        }
+label! {
+    /// What a room did with one invitee of an invitation request, or one new member of a members-only room.
+    InvitationOutcome {
+        Sent => "sent",
+        RateLimited => "rate_limited",
     }
 }
 
-/// What a registration request changed, or what the room did with a request for membership. Other requests that change
-/// nothing are not counted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::muc) enum RegistrationOutcome {
-    Reserved,
-    Released,
-    Forwarded,
-    /// No owner or admin was in the room.
-    Dropped,
-    RateLimited,
-}
-
-impl RegistrationOutcome {
-    pub(in crate::muc) const ALL: [Self; 5] = [
-        Self::Reserved,
-        Self::Released,
-        Self::Forwarded,
-        Self::Dropped,
-        Self::RateLimited,
-    ];
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Reserved => "reserved",
-            Self::Released => "released",
-            Self::Forwarded => "forwarded",
-            Self::Dropped => "dropped",
-            Self::RateLimited => "rate_limited",
-        }
+label! {
+    /// What a registration request changed, or what the room did with a request for membership. Other requests that change
+    /// nothing are not counted.
+    RegistrationOutcome {
+        Reserved => "reserved",
+        Released => "released",
+        Forwarded => "forwarded",
+        /// No owner or admin was in the room.
+        Dropped => "dropped",
+        RateLimited => "rate_limited",
     }
 }
 

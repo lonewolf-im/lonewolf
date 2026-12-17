@@ -9,7 +9,7 @@ use super::config::{
     DEFAULTS, MEMBERSONLY, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET,
     Settings, field, form, notice_from, request_form_of, result_from, submit_to,
 };
-use super::moderation::REASON;
+use super::moderation::{REASON, iq_refusal, message_refusal};
 use super::nicknames::{
     ask_registration, ask_reserved, named, register, registration, reserved, taken, unregister,
 };
@@ -816,4 +816,47 @@ fn a_registration_and_a_release_survive_a_restart() -> TestResult {
     depart(&mut carol, FIRSTWITCH, &mut [])?;
     carol.close()?;
     bob.close()
+}
+
+#[test]
+fn a_persistent_room_refuses_a_second_write_of_one_user_within_10_seconds() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    persistent_room(&mut alice, &[])?;
+    let members = grant("member", "bob@localhost") + &grant("member", "carol@localhost");
+    affiliate(&mut alice, "members", &members)?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "members"))?;
+
+    register(&mut bob, ROOM, "register1", "thirdwitch")?;
+    bob.expect_xml(&result_from(ROOM, BOB, "register1"))?;
+    register(&mut bob, ROOM, "register2", "hag")?;
+    expect_refusal(
+        &mut bob,
+        &iq_refusal("register2", BOB, "wait", "resource-constraint"),
+    )?;
+    ask_registration(&mut bob, ROOM, "registered")?;
+    bob.expect_xml(&registration(ROOM, BOB, "registered", Some("thirdwitch")))?;
+    register(&mut carol, ROOM, "register3", "secondwitch")?;
+    carol.expect_xml(&result_from(ROOM, CAROL, "register3"))?;
+
+    for id in ["subject1", "subject2"] {
+        alice.send(&format!(
+            "<message type='groupchat' to='{ROOM}' id='{id}'>{SUBJECT}</message>"
+        ))?;
+    }
+    alice.expect_xml(&format!(
+        "<message xmlns='{CLIENT}' type='groupchat' id='subject1' from='{FIRSTWITCH}' to='{ALICE}'>{SUBJECT}</message>"
+    ))?;
+    expect_refusal(
+        &mut alice,
+        &message_refusal("subject2", ALICE, "wait", "resource-constraint"),
+    )?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    for mut client in [alice, bob, carol] {
+        client.close()?;
+    }
+    Ok(())
 }

@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 use super::affiliations::{ban, grant, set};
 use super::nicknames::{done, named, nick_of, open, persistent_world, row};
 use super::{
-    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, join, leave,
-    persistence, record_owner, submit, unlock, was_admitted,
+    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, command, join,
+    leave, persistence, record_owner, submit, unlock, was_admitted,
 };
 use crate::muc::metrics::RegistrationOutcome;
 use crate::muc::register::RegisterRequest;
@@ -27,22 +27,19 @@ const OWNER: Option<Affiliation> = Some(Affiliation::Owner);
 const ADMIN: Option<Affiliation> = Some(Affiliation::Admin);
 const MEMBER: Option<Affiliation> = Some(Affiliation::Member);
 
-fn register(real: &str, request: RegisterRequest) -> CommandKind<A> {
-    CommandKind::Register {
-        real: real.into(),
-        request,
-    }
+fn register(real: &str, request: RegisterRequest) -> Command<A> {
+    command(real, CommandKind::Register(request))
 }
 
-fn ask(real: &str) -> CommandKind<A> {
+fn ask(real: &str) -> Command<A> {
     register(real, RegisterRequest::Requirements)
 }
 
-fn reserve(real: &str, nick: &str) -> CommandKind<A> {
+fn reserve(real: &str, nick: &str) -> Command<A> {
     register(real, RegisterRequest::Reserve { nick: nick.into() })
 }
 
-fn release(real: &str) -> CommandKind<A> {
+fn release(real: &str) -> Command<A> {
     register(real, RegisterRequest::Release)
 }
 
@@ -52,7 +49,7 @@ fn open_with(items: Vec<AffiliationItem>) -> Rig {
     rig
 }
 
-fn assert_accepted(rig: &mut Rig, request: CommandKind<A>) {
+fn assert_accepted(rig: &mut Rig, request: Command<A>) {
     let visits = rig.snapshot();
     let outcome = rig.apply(request);
     assert_eq!(outcome.output.reply, Some(Reply::Done));
@@ -61,7 +58,7 @@ fn assert_accepted(rig: &mut Rig, request: CommandKind<A>) {
     assert_invariants(&rig.room);
 }
 
-fn assert_refused(rig: &mut Rig, request: CommandKind<A>, reply: Reply) {
+fn assert_refused(rig: &mut Rig, request: Command<A>, reply: Reply) {
     let before = (rig.snapshot(), format!("{:?}", rig.room.affiliations));
     let outcome = rig.apply(request);
     assert_eq!(outcome.output.reply, Some(reply));
@@ -309,16 +306,8 @@ fn a_room_made_persistent_stores_the_registrations_made_before() {
 
 #[test]
 fn a_queued_registration_is_charged_its_nickname() {
-    let queued = |kind| {
-        Command::<A> {
-            request: None,
-            kind,
-            charge: None,
-        }
-        .queued_bytes()
-    };
     let bare = COMMAND_BYTES + BOB.len();
-    assert_eq!(queued(ask(BOB)), bare);
-    assert_eq!(queued(release(BOB)), bare);
-    assert_eq!(queued(reserve(BOB, "thirdwitch")), bare + 10);
+    assert_eq!(ask(BOB).queued_bytes(), bare);
+    assert_eq!(release(BOB).queued_bytes(), bare);
+    assert_eq!(reserve(BOB, "thirdwitch").queued_bytes(), bare + 10);
 }

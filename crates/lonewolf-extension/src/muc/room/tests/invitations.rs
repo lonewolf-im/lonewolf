@@ -7,8 +7,8 @@ use std::time::Duration;
 use super::affiliations::{affiliate, ban, forgotten, grant, set};
 use super::members_only::{members_only, moderated};
 use super::{
-    A, ALICE, BOB, CAROL, Rig, Stored, World, assert_invariants, is_remote, join, leave, limits,
-    persistence, protect, submit, unlock,
+    A, ALICE, BOB, CAROL, Rig, Stored, World, assert_invariants, command, is_remote, join, leave,
+    limits, persistence, protect, submit, unlock,
 };
 use crate::muc::invite::Invitation;
 use crate::muc::metrics::InvitationOutcome;
@@ -37,20 +37,20 @@ fn invitee(to: &str) -> Invitation {
     }
 }
 
-pub(super) fn invite(real: &str, to: &[&str]) -> CommandKind<A> {
-    CommandKind::Invite {
-        real: real.into(),
+pub(super) fn invite(real: &str, to: &[&str]) -> Command<A> {
+    let kind = CommandKind::Invite {
         remote: is_remote(real),
         invites: to.iter().map(|to| invitee(to)).collect(),
-    }
+    };
+    command(real, kind)
 }
 
-fn decline(real: &str, to: &str) -> CommandKind<A> {
-    CommandKind::Decline {
-        real: real.into(),
+fn decline(real: &str, to: &str) -> Command<A> {
+    let kind = CommandKind::Decline {
         to: to.into(),
         reason: None,
-    }
+    };
+    command(real, kind)
 }
 
 pub(super) fn invites_allowed(allowinvites: bool) -> Submission {
@@ -842,13 +842,6 @@ fn a_persistent_members_only_room_stores_new_members_before_it_sends() {
 
 #[test]
 fn the_queued_bytes_of_an_invitation_and_a_decline_include_their_strings() {
-    let command = |kind| -> Command<A> {
-        Command {
-            request: None,
-            kind,
-            charge: None,
-        }
-    };
     let invites = vec![
         Invitation {
             reason: Some(Arc::from("Join us")),
@@ -861,11 +854,13 @@ fn the_queued_bytes_of_an_invitation_and_a_decline_include_their_strings() {
         },
     ];
     assert_eq!(
-        command(CommandKind::Invite {
-            real: ALICE.into(),
-            remote: false,
-            invites,
-        })
+        command(
+            ALICE,
+            CommandKind::Invite {
+                remote: false,
+                invites,
+            }
+        )
         .queued_bytes(),
         COMMAND_BYTES
             + ALICE.len()
@@ -876,11 +871,13 @@ fn the_queued_bytes_of_an_invitation_and_a_decline_include_their_strings() {
             + HECATE.len()
     );
     assert_eq!(
-        command(CommandKind::Decline {
-            real: BOB.into(),
-            to: "alice@localhost".into(),
-            reason: Some("Sorry".into()),
-        })
+        command(
+            BOB,
+            CommandKind::Decline {
+                to: "alice@localhost".into(),
+                reason: Some("Sorry".into()),
+            }
+        )
         .queued_bytes(),
         COMMAND_BYTES + BOB.len() + "alice@localhost".len() + "Sorry".len()
     );

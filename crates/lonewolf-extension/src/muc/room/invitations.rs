@@ -197,28 +197,24 @@ impl Room {
         if self.phase == Phase::Absent {
             return 0;
         }
-        let (real, remote, least, wanted) = match &command.kind {
-            CommandKind::Invite {
-                real,
-                remote,
-                invites,
-            } if self.invitation_check(real, invites, limits, now).is_ok() => {
-                (real, *remote, invites.len(), invites.len())
+        let real = &*command.real;
+        let (remote, least, wanted) = match &command.kind {
+            CommandKind::Invite { remote, invites }
+                if self.invitation_check(real, invites, limits, now).is_ok() =>
+            {
+                (*remote, invites.len(), invites.len())
             }
-            CommandKind::Affiliations {
-                real,
-                remote,
-                items,
-            } => (real, *remote, 1, self.invitees_of(real, items, limits)),
+            CommandKind::Affiliations { remote, items } => {
+                (*remote, 1, self.invitees_of(real, items, limits))
+            }
             CommandKind::RegisterDecision {
-                real,
                 remote,
                 decision,
                 local,
             } => match self.approved_member(real, decision, *local) {
                 Ok(member) => {
                     let wanted = self.invitees_of(real, slice::from_ref(&member), limits);
-                    (real, *remote, 1, wanted)
+                    (*remote, 1, wanted)
                 }
                 Err(_) => return 0,
             },

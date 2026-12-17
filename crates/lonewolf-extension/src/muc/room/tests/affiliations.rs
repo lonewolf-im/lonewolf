@@ -7,7 +7,7 @@ use std::task::{Context, Waker};
 
 use super::{
     A, ALICE, BOB, CAROL, RELIABLE_HEADROOM, ROOM, ROOM_MAILBOX, Rig, Stored, World,
-    assert_invariants, decide_voice, is_remote, join, join_giving, leave, moderated,
+    assert_invariants, command, decide_voice, is_remote, join, join_giving, leave, moderated,
     moderated_room_with_bob, persistence, role_item, role_of, roles, submit, unlock, whois,
 };
 use crate::muc::room::budget::COMMAND_BYTES;
@@ -42,26 +42,20 @@ pub(super) fn ban(jid: &str, reason: &str) -> AffiliationItem {
     }
 }
 
-pub(super) fn set(real: &str, items: Vec<AffiliationItem>) -> CommandKind<A> {
-    CommandKind::Affiliations {
-        real: real.into(),
+pub(super) fn set(real: &str, items: Vec<AffiliationItem>) -> Command<A> {
+    let kind = CommandKind::Affiliations {
         remote: is_remote(real),
         items,
-    }
+    };
+    command(real, kind)
 }
 
-pub(super) fn affiliate(real: &str, jid: &str, affiliation: Option<Affiliation>) -> CommandKind<A> {
+pub(super) fn affiliate(real: &str, jid: &str, affiliation: Option<Affiliation>) -> Command<A> {
     set(real, vec![grant(jid, affiliation)])
 }
 
-fn list(
-    real: &str,
-    affiliation: Affiliation,
-    max: usize,
-    position: PagePosition,
-) -> CommandKind<A> {
-    CommandKind::AffiliationList {
-        real: real.into(),
+fn list(real: &str, affiliation: Affiliation, max: usize, position: PagePosition) -> Command<A> {
+    let kind = CommandKind::AffiliationList {
         affiliation,
         page: PageRequest {
             paged: position != PagePosition::Start || max < 256,
@@ -69,10 +63,11 @@ fn list(
             position,
             budget: 10_000,
         },
-    }
+    };
+    command(real, kind)
 }
 
-pub(super) fn whole_list(real: &str, affiliation: Affiliation) -> CommandKind<A> {
+pub(super) fn whole_list(real: &str, affiliation: Affiliation) -> Command<A> {
     list(real, affiliation, 256, PagePosition::Start)
 }
 
@@ -809,19 +804,12 @@ fn a_persistent_room_without_occupants_keeps_its_lists_and_enforces_a_ban() {
 
 #[test]
 fn the_queued_bytes_of_an_affiliation_request_include_its_addresses_and_reasons() {
-    let command = |kind| -> Command<A> {
-        Command {
-            request: None,
-            kind,
-            charge: None,
-        }
-    };
     let items = vec![
         ban("bob@localhost", TREASON),
         grant("carol@localhost", None),
     ];
     assert_eq!(
-        command(set(ALICE, items)).queued_bytes(),
+        set(ALICE, items).queued_bytes(),
         COMMAND_BYTES
             + ALICE.len()
             + 2 * size_of::<AffiliationItem>()
@@ -831,12 +819,12 @@ fn the_queued_bytes_of_an_affiliation_request_include_its_addresses_and_reasons(
     );
     let uid = "bob@localhost";
     assert_eq!(
-        command(list(
+        list(
             ALICE,
             Affiliation::Outcast,
             2,
             PagePosition::After(uid.into())
-        ))
+        )
         .queued_bytes(),
         COMMAND_BYTES + ALICE.len() + uid.len()
     );
@@ -1071,7 +1059,7 @@ fn a_full_mailbox_still_forgets_before_its_next_command() {
     }
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..RELIABLE_HEADROOM {
-        let command = world.command(whole_list(ALICE, Affiliation::Admin));
+        let command = whole_list(ALICE, Affiliation::Admin);
         let mut deliver = Box::pin(world.registry.deliver(ROOM, command));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }

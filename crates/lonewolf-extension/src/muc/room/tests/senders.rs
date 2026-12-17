@@ -16,7 +16,7 @@ use crate::muc::room::invitations::{INVITATION_BUDGET, INVITATION_REFILL};
 use crate::muc::room::senders::{
     InvitationSenders, MAX_INVITATION_SENDER_BYTES, MAX_INVITATION_SENDERS,
 };
-use crate::muc::room::{Affiliation, AffiliationItem, CommandKind, Phase, Reply, Submission};
+use crate::muc::room::{Affiliation, AffiliationItem, Command, Phase, Reply, Submission};
 
 const HAG: &str = "hag66@shakespeare.lit/pda";
 const WITCH: &str = "witch@shakespeare.lit/broom";
@@ -230,9 +230,9 @@ fn two_rooms() -> World {
     world
 }
 
-/// The reply to `kind` in `room` and how many invitations it sends.
-fn answered(world: &World, room: &str, kind: CommandKind<A>) -> (Option<Reply>, usize) {
-    world.send_to(room, kind).unwrap();
+/// The reply to `command` in `room` and how many invitations it sends.
+fn answered(world: &World, room: &str, command: Command<A>) -> (Option<Reply>, usize) {
+    world.send_to(room, command).unwrap();
     world.step();
     let outputs = world.outputs();
     assert_eq!(outputs.len(), 1);
@@ -251,13 +251,13 @@ fn stored_members_are_invited_when_another_room_spends_the_budget_during_the_sto
         let items: Vec<AffiliationItem> = guests.iter().map(|jid| member(jid, None)).collect();
         set(ALICE, items)
     };
-    let cases: [(CommandKind<A>, Option<Reply>); 2] =
+    let cases: [(Command<A>, Option<Reply>); 2] =
         [(invitation(), None), (change(), Some(Reply::Done))];
-    for (kind, reply) in cases {
+    for (command, reply) in cases {
         let world = two_rooms();
         let (release, gate) = async_channel::bounded(1);
         *world.store.gate.lock() = Some(gate);
-        world.send(kind).unwrap();
+        world.send(command).unwrap();
         world.step();
         assert!(world.outputs().is_empty(), "the store is pending");
         assert_eq!(answered(&world, CAULDRON, invitation()), (None, 16));

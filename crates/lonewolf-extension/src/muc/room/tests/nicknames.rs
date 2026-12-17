@@ -7,17 +7,17 @@ use std::sync::atomic::Ordering;
 use super::affiliations::{affiliate, ban, forgotten, grant, set, stored, whole_list};
 use super::members_only::members_only;
 use super::{
-    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, change_subject,
-    info, join, join_giving, joined, leave, persistence, presence, protect, record_owner, submit,
-    unlock, was_admitted,
+    ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, change_subject,
+    command, info, join, join_giving, joined, leave, persistence, presence, protect, record_owner,
+    submit, unlock, was_admitted,
 };
 use crate::muc::metrics::JoinOutcome;
 use crate::muc::room::budget::COMMAND_BYTES;
 use crate::muc::room::rows::Listed;
 use crate::muc::room::{
-    AFFILIATION_BYTES_PER_ENTRY, Affiliation, AffiliationItem, Command, CommandKind, Event,
-    InfoTarget, MAX_OWNER_BYTES, MAX_RESERVED_NICK_BYTES, RefusedItem, Reply, RoomConfig,
-    RoomRecord, StoredAffiliation, StoredLists, Submission,
+    AFFILIATION_BYTES_PER_ENTRY, Affiliation, AffiliationItem, CommandKind, Event, InfoTarget,
+    MAX_OWNER_BYTES, MAX_RESERVED_NICK_BYTES, RefusedItem, Reply, RoomConfig, RoomRecord,
+    StoredAffiliation, StoredLists, Submission,
 };
 
 const BOB_PHONE: &str = "bob@localhost/phone";
@@ -461,16 +461,11 @@ fn a_room_that_ends_releases_every_nickname() {
 #[test]
 fn a_queued_item_is_charged_its_nickname() {
     let queued = |item: AffiliationItem| {
-        Command::<A> {
-            request: None,
-            kind: CommandKind::Affiliations {
-                real: ALICE.into(),
-                remote: false,
-                items: vec![item],
-            },
-            charge: None,
-        }
-        .queued_bytes()
+        let kind = CommandKind::Affiliations {
+            remote: false,
+            items: vec![item],
+        };
+        command(ALICE, kind).queued_bytes()
     };
     let bob = "bob@localhost";
     let bare = COMMAND_BYTES + ALICE.len() + size_of::<AffiliationItem>() + bob.len();

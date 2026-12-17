@@ -313,7 +313,8 @@ impl<A: ChunkAllocator> Actor<A> {
         while let Some((real, visit)) = self.lost.pop() {
             let removal = Command {
                 request: None,
-                kind: CommandKind::Undeliverable { real, visit },
+                real,
+                kind: CommandKind::Undeliverable { visit },
                 charge: None,
             };
             self.apply(removal, 0, self.sender.wall_now(), self.sender.now())
@@ -327,10 +328,11 @@ impl<A: ChunkAllocator> Actor<A> {
         // own quota, as a creating join through the registry does. Otherwise the previous creator would pay for a room
         // it no longer owns.
         if self.room.is_absent()
-            && let CommandKind::Join { real, remote, .. } = &command.kind
-            && !self
-                .retirement
-                .rekey(creator_key_of(real, *remote), creator_quota(&self.limits))
+            && let CommandKind::Join { remote, .. } = &command.kind
+            && !self.retirement.rekey(
+                creator_key_of(&command.real, *remote),
+                creator_quota(&self.limits),
+            )
         {
             tracing::debug!(
                 service_domain = &*self.domain,

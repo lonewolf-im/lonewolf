@@ -23,9 +23,9 @@ use super::{
 };
 use crate::muc::admin::{MAX_ADMIN_REASON_BYTES, MAX_BARE_JID_BYTES};
 use crate::muc::room::{
-    Affiliation, Command, Event, InfoTarget, MAX_RESERVED_NICK_BYTES, Output, OwnerRequest, Reply,
-    Role, RoomConfig, RoomRecord, RoomStore, RoomWrite, StoredAffiliation, StoredLists,
-    StoredRooms, Submission,
+    Affiliation, Event, InfoTarget, MAX_RESERVED_NICK_BYTES, Output, OwnerRequest, Reply, Role,
+    RoomConfig, RoomRecord, RoomStore, RoomWrite, StoredAffiliation, StoredLists, StoredRooms,
+    Submission,
 };
 use crate::service::RoomFacts;
 
@@ -185,12 +185,8 @@ fn delivered_commands_leave_a_dormant_room_asleep() {
     let world = World::new(16, 8);
     dormant_room(&world);
     let detached = world.outbound.detached.get();
-    futures_executor::block_on(world.registry.deliver(ROOM, world.command(leave(BOB))));
-    futures_executor::block_on(
-        world
-            .registry
-            .deliver(ROOM, world.command(super::undeliverable(ALICE, 0))),
-    );
+    futures_executor::block_on(world.registry.deliver(ROOM, leave(BOB)));
+    futures_executor::block_on(world.registry.deliver(ROOM, super::undeliverable(ALICE, 0)));
     assert_eq!(world.outbound.detached.get(), detached);
     assert!(world.registry.is_dormant(ROOM));
     assert!(world.registry.claim(ROOM, "id", "alice", ALICE).is_none());
@@ -229,7 +225,7 @@ fn a_dormant_room_without_a_sender_stays_dormant() {
     let world = World::new(16, 8);
     dormant_room(&world);
     let unbound = TestOutbound::new(None);
-    let command = world.command(join(BOB, "bob"));
+    let command = join(BOB, "bob");
     let Err(refused) = world
         .registry
         .enqueue(ROOM, command, &unbound, &unused_store)
@@ -785,11 +781,7 @@ fn record_never_contains_occupants_history_or_pending_iqs() {
     rig.apply(forward_as(BOB, "alice", 0x5eed));
     assert_eq!(rig.pending.lock().requesters(), [BOB]);
 
-    let command = Command {
-        request: None,
-        kind: change_subject(ALICE, "<subject>Toil</subject>"),
-        charge: None,
-    };
+    let command = change_subject(ALICE, "<subject>Toil</subject>");
     let Some(RoomWrite::Put {
         record: bytes,
         lists: None,

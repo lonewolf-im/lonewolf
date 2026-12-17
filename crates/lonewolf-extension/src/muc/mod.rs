@@ -505,7 +505,8 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         }
         let command = Command {
             request: None,
-            kind: CommandKind::Bounced { real },
+            real,
+            kind: CommandKind::Bounced,
             charge: None,
         };
         Ok(self.offer(room, command).is_ok())
@@ -661,7 +662,8 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             };
             let command = Command {
                 request: Some(request),
-                kind: CommandKind::Leave { real, status },
+                real,
+                kind: CommandKind::Leave { status },
                 charge: None,
             };
             self.registry.deliver(room, command).await;
@@ -671,7 +673,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             id: request_id(view)?,
             kind: RequestKind::Presence { echo_muc: has_muc },
             nick: Some(asked),
-            real: Arc::clone(&real),
+            real,
             lang: None,
         };
         if has_muc && !usable {
@@ -681,9 +683,8 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let mut scratch = outbound.arena().map_err(internal)?;
         let retained = presence::retain(view, &mut build, &mut scratch).await?;
         let kind = if has_muc {
-            let remote = !outbound.is_local_host(domain_of(&real));
+            let remote = !outbound.is_local_host(domain_of(&request.real));
             CommandKind::Join {
-                real,
                 nick,
                 presence: retained,
                 remote,
@@ -692,7 +693,6 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             }
         } else {
             CommandKind::Presence {
-                real,
                 nick,
                 presence: retained,
                 usable,
@@ -735,10 +735,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         }
         let command = if namespace == OWNER_NAMESPACE {
             let outbound = self.context.outbound;
-            CommandKind::Owner {
-                real: Arc::clone(&real),
-                request: owner::parse(kind, &child, || outbound.arena())?,
-            }
+            CommandKind::Owner(owner::parse(kind, &child, || outbound.arena())?)
         } else if namespace == ADMIN_NAMESPACE {
             let outbound = self.context.outbound;
             let request = admin::parse(kind, &child, || outbound.arena())?;
@@ -751,12 +748,8 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 Ok(MAX_ADMIN_LIST_REPLY_BYTES.saturating_sub(envelope))
             };
             match request {
-                AdminRequest::Roles(items) => CommandKind::Roles {
-                    real: Arc::clone(&real),
-                    items,
-                },
+                AdminRequest::Roles(items) => CommandKind::Roles(items),
                 AdminRequest::RoleList { role, paging } => CommandKind::RoleList {
-                    real: Arc::clone(&real),
                     role,
                     page: page_request(paging, budget()?),
                 },
@@ -765,7 +758,6 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                         item.local = outbound.is_local_host(domain_of(&item.jid));
                     }
                     CommandKind::Affiliations {
-                        real: Arc::clone(&real),
                         remote: !outbound.is_local_host(domain_of(&real)),
                         items,
                     }
@@ -774,16 +766,12 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                     affiliation,
                     paging,
                 } => CommandKind::AffiliationList {
-                    real: Arc::clone(&real),
                     affiliation,
                     page: page_request(paging, budget()?),
                 },
             }
         } else if namespace == register::NAMESPACE {
-            CommandKind::Register {
-                real: Arc::clone(&real),
-                request: register::parse(kind, &child)?,
-            }
+            CommandKind::Register(register::parse(kind, &child)?)
         } else if let Some(query) = Query::parse(child)
             .map_err(internal)?
             .filter(|_| kind == IqType::Get)
@@ -796,10 +784,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                     return Err(StanzaErrorCondition::ItemNotFound.into());
                 }
             };
-            CommandKind::Info {
-                real: Arc::clone(&real),
-                target,
-            }
+            CommandKind::Info(target)
         } else {
             return Err(StanzaErrorCondition::ServiceUnavailable.into());
         };
@@ -835,7 +820,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             id,
             kind: RequestKind::Iq,
             nick: Some(asked),
-            real: Arc::clone(&real),
+            real,
             lang: None,
         };
         let forward = Forward {
@@ -844,7 +829,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             bare,
             request: copy,
         };
-        let command = CommandKind::Forward { real, forward };
+        let command = CommandKind::Forward(forward);
         Ok(self.enqueue(room, request, command).await?)
     }
 
@@ -875,18 +860,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let command = if changes_subject {
             let (mut build, mut scratch) = (arena()?, arena()?);
             let subject = message::retain_subject(view, &mut build, &mut scratch).await?;
-            CommandKind::Subject {
-                real: Arc::clone(&real),
-                subject,
-                message,
-            }
+            CommandKind::Subject { subject, message }
         } else {
             let history = self.history_copy(view, room, id.as_deref()).await?;
-            CommandKind::Groupchat {
-                real: Arc::clone(&real),
-                message,
-                history,
-            }
+            CommandKind::Groupchat { message, history }
         };
         let request = Request {
             id,
@@ -917,14 +894,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             id,
             kind: RequestKind::Message,
             nick: Some(asked),
-            real: Arc::clone(&real),
+            real,
             lang: None,
         };
-        let command = CommandKind::Private {
-            real,
-            nick,
-            message,
-        };
+        let command = CommandKind::Private { nick, message };
         Ok(self.enqueue(room, request, command).await?)
     }
 
@@ -948,16 +921,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                     invite.local = outbound.is_local_host(domain_of(&invite.to));
                 }
                 CommandKind::Invite {
-                    real: Arc::clone(&real),
                     remote: !outbound.is_local_host(domain_of(&real)),
                     invites,
                 }
             }
-            UserMessage::Decline { to, reason } => CommandKind::Decline {
-                real: Arc::clone(&real),
-                to,
-                reason,
-            },
+            UserMessage::Decline { to, reason } => CommandKind::Decline { to, reason },
         };
         let request = Request {
             id,
@@ -983,16 +951,12 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let command = if let Some(form) = form(register::REGISTER_FORM_TYPE)? {
             let decision = register::decision(&form, || outbound.arena())?;
             CommandKind::RegisterDecision {
-                real: Arc::clone(&real),
                 remote: !outbound.is_local_host(domain_of(&real)),
                 local: outbound.is_local_host(domain_of(&decision.jid)),
                 decision,
             }
         } else if let Some(form) = form(voice::REQUEST_FORM_TYPE)? {
-            CommandKind::Voice {
-                real: Arc::clone(&real),
-                request: voice::parse(&form, || outbound.arena())?,
-            }
+            CommandKind::Voice(voice::parse(&form, || outbound.arena())?)
         } else {
             return Err(StanzaErrorCondition::ServiceUnavailable.into());
         };
@@ -1043,6 +1007,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         kind: CommandKind<A>,
     ) -> Result<(), StanzaErrorCondition> {
         let command = Command {
+            real: Arc::clone(&request.real),
             request: Some(request),
             kind,
             charge: None,

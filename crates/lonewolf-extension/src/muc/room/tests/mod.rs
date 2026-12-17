@@ -74,30 +74,39 @@ fn limits(max_rooms: usize, max_occupants: usize) -> Limits {
 const KEPT: &str = "<presence/>";
 const AWAY: &str = "<away/>";
 
-fn join(real: &str, nick: &str) -> CommandKind<A> {
+fn command(real: &str, kind: CommandKind<A>) -> Command<A> {
+    Command {
+        request: None,
+        real: real.into(),
+        kind,
+        charge: None,
+    }
+}
+
+fn join(real: &str, nick: &str) -> Command<A> {
     join_with(real, nick, KEPT)
 }
 
-fn join_with(real: &str, nick: &str, presence: &str) -> CommandKind<A> {
-    CommandKind::Join {
+fn join_with(real: &str, nick: &str, presence: &str) -> Command<A> {
+    let kind = CommandKind::Join {
         history: HistoryRequest::default(),
-        real: real.into(),
         nick: nick.into(),
         presence: presence.into(),
         remote: is_remote(real),
         password: None,
-    }
+    };
+    command(real, kind)
 }
 
-fn join_giving(real: &str, nick: &str, password: &str) -> CommandKind<A> {
-    CommandKind::Join {
+fn join_giving(real: &str, nick: &str, password: &str) -> Command<A> {
+    let kind = CommandKind::Join {
         history: HistoryRequest::default(),
-        real: real.into(),
         nick: nick.into(),
         presence: KEPT.into(),
         remote: is_remote(real),
         password: RoomSecret::new(password),
-    }
+    };
+    command(real, kind)
 }
 
 /// As the service decides it for a sender, with `localhost` as the only host.
@@ -105,38 +114,32 @@ fn is_remote(real: &str) -> bool {
     domain_of(real) != "localhost"
 }
 
-fn presence(real: &str, nick: &str) -> CommandKind<A> {
+fn presence(real: &str, nick: &str) -> Command<A> {
     update(real, nick, KEPT)
 }
 
-fn update(real: &str, nick: &str, presence: &str) -> CommandKind<A> {
-    CommandKind::Presence {
-        real: real.into(),
+fn update(real: &str, nick: &str, presence: &str) -> Command<A> {
+    let kind = CommandKind::Presence {
         nick: nick.into(),
         presence: presence.into(),
         usable: prepare(nick).is_some(),
-    }
+    };
+    command(real, kind)
 }
 
-fn leave(real: &str) -> CommandKind<A> {
-    CommandKind::Leave {
-        real: real.into(),
-        status: None,
-    }
+fn leave(real: &str) -> Command<A> {
+    command(real, CommandKind::Leave { status: None })
 }
 
-fn owner(real: &str, request: OwnerRequest) -> CommandKind<A> {
-    CommandKind::Owner {
-        real: real.into(),
-        request,
-    }
+fn owner(real: &str, request: OwnerRequest) -> Command<A> {
+    command(real, CommandKind::Owner(request))
 }
 
-fn submit(real: &str, submission: Submission) -> CommandKind<A> {
+fn submit(real: &str, submission: Submission) -> Command<A> {
     owner(real, OwnerRequest::Submit(Some(submission)))
 }
 
-fn unlock(real: &str) -> CommandKind<A> {
+fn unlock(real: &str) -> Command<A> {
     submit(real, Submission::default())
 }
 
@@ -176,22 +179,16 @@ fn moderation(moderated: bool) -> Submission {
     }
 }
 
-fn info(real: &str, target: InfoTarget) -> CommandKind<A> {
-    CommandKind::Info {
-        real: real.into(),
-        target,
-    }
+fn info(real: &str, target: InfoTarget) -> Command<A> {
+    command(real, CommandKind::Info(target))
 }
 
-fn undeliverable(real: &str, visit: u64) -> CommandKind<A> {
-    CommandKind::Undeliverable {
-        real: real.into(),
-        visit,
-    }
+fn undeliverable(real: &str, visit: u64) -> Command<A> {
+    command(real, CommandKind::Undeliverable { visit })
 }
 
-fn bounced(real: &str) -> CommandKind<A> {
-    CommandKind::Bounced { real: real.into() }
+fn bounced(real: &str) -> Command<A> {
+    command(real, CommandKind::Bounced)
 }
 
 fn groupchat() -> RoutedStanza<A> {
@@ -206,19 +203,19 @@ fn groupchat() -> RoutedStanza<A> {
     RoutedStanza::from_parts(stanza, arena)
 }
 
-fn chat(real: &str) -> CommandKind<A> {
-    CommandKind::Groupchat {
+fn chat(real: &str) -> Command<A> {
+    let kind = CommandKind::Groupchat {
         history: None,
-        real: real.into(),
         message: groupchat(),
-    }
+    };
+    command(real, kind)
 }
 
-fn forward(real: &str, nick: &str) -> CommandKind<A> {
+fn forward(real: &str, nick: &str) -> Command<A> {
     forward_as(real, nick, 0)
 }
 
-fn forward_as(real: &str, nick: &str, id: u128) -> CommandKind<A> {
+fn forward_as(real: &str, nick: &str, id: u128) -> Command<A> {
     let mut arena: Arena<A> = Arena::try_new(ArenaConfig::default()).unwrap();
     let ping = Element::builder_in("ping", "urn:xmpp:ping", &mut arena)
         .unwrap()
@@ -235,15 +232,13 @@ fn forward_as(real: &str, nick: &str, id: u128) -> CommandKind<A> {
     .unwrap()
     .build()
     .unwrap();
-    CommandKind::Forward {
-        real: real.into(),
-        forward: Forward {
-            nick: nick.into(),
-            id: ForwardId::new(id),
-            bare: false,
-            request: RoutedStanza::from_parts(stanza, arena),
-        },
-    }
+    let forward = Forward {
+        nick: nick.into(),
+        id: ForwardId::new(id),
+        bare: false,
+        request: RoutedStanza::from_parts(stanza, arena),
+    };
+    command(real, CommandKind::Forward(forward))
 }
 
 fn role_item(nick: &str, role: Option<Role>) -> RoleItem {
@@ -254,30 +249,28 @@ fn role_item(nick: &str, role: Option<Role>) -> RoleItem {
     }
 }
 
-fn roles(real: &str, items: &[(&str, Option<Role>)]) -> CommandKind<A> {
-    CommandKind::Roles {
-        real: real.into(),
-        items: items
-            .iter()
-            .map(|(nick, role)| role_item(nick, *role))
-            .collect(),
-    }
+fn roles(real: &str, items: &[(&str, Option<Role>)]) -> Command<A> {
+    let items = items
+        .iter()
+        .map(|(nick, role)| role_item(nick, *role))
+        .collect();
+    command(real, CommandKind::Roles(items))
 }
 
-fn private(real: &str, nick: &str) -> CommandKind<A> {
-    CommandKind::Private {
-        real: real.into(),
+fn private(real: &str, nick: &str) -> Command<A> {
+    let kind = CommandKind::Private {
         nick: nick.into(),
         message: groupchat(),
-    }
+    };
+    command(real, kind)
 }
 
-fn change_subject(real: &str, subject: &str) -> CommandKind<A> {
-    CommandKind::Subject {
-        real: real.into(),
+fn change_subject(real: &str, subject: &str) -> Command<A> {
+    let kind = CommandKind::Subject {
         subject: subject.into(),
         message: groupchat(),
-    }
+    };
+    command(real, kind)
 }
 
 struct Held {
@@ -517,22 +510,13 @@ impl World {
         }
     }
 
-    fn command(&self, kind: CommandKind<A>) -> Command<A> {
-        Command {
-            request: None,
-            kind,
-            charge: None,
-        }
-    }
-
-    fn send_to(&self, room: &str, kind: CommandKind<A>) -> Result<(), Refused<A>> {
+    fn send_to(&self, room: &str, command: Command<A>) -> Result<(), Refused<A>> {
         let store = |_: &Arc<str>| Arc::clone(&self.store) as Arc<dyn RoomStore>;
-        self.registry
-            .enqueue(room, self.command(kind), &self.outbound, &store)
+        self.registry.enqueue(room, command, &self.outbound, &store)
     }
 
-    fn send(&self, kind: CommandKind<A>) -> Result<(), Refused<A>> {
-        self.send_to(ROOM, kind)
+    fn send(&self, command: Command<A>) -> Result<(), Refused<A>> {
+        self.send_to(ROOM, command)
     }
 
     fn step(&self) {
@@ -595,12 +579,7 @@ impl Rig {
         }
     }
 
-    fn apply(&mut self, kind: CommandKind<A>) -> Outcome<A> {
-        let command = Command {
-            request: None,
-            kind,
-            charge: None,
-        };
+    fn apply(&mut self, command: Command<A>) -> Outcome<A> {
         let granted = self
             .room
             .take_invitations(&command, &self.limits, &self.senders, self.now);
@@ -627,8 +606,8 @@ impl Rig {
         true
     }
 
-    fn reply(&mut self, kind: CommandKind<A>) -> Option<Reply> {
-        self.apply(kind).output.reply
+    fn reply(&mut self, command: Command<A>) -> Option<Reply> {
+        self.apply(command).output.reply
     }
 
     fn open_room(&mut self) {
@@ -876,11 +855,7 @@ fn racing_creates_yield_one_owner_across_threads() {
                 let (registry, outbound, room) = (&registry, &outbound, &room);
                 let (started, queued, checked) = (&started, &queued, &checked);
                 scope.spawn(move || {
-                    let command = Command {
-                        request: None,
-                        kind: join(real, nick),
-                        charge: None,
-                    };
+                    let command = join(real, nick);
                     started.wait();
                     assert!(
                         registry
@@ -1769,11 +1744,11 @@ fn leave_waits_for_mailbox_space() {
     fill_mailbox(&world);
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..RELIABLE_HEADROOM {
-        let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(BOB))));
+        let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(BOB)));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
 
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(ALICE))));
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
     assert!(deliver.as_mut().poll(&mut context).is_pending());
     assert_eq!(
         world.registry.queued(ROOM),
@@ -1802,13 +1777,13 @@ fn reliable_send_completes_while_refusable_commands_are_refused() {
     fill_mailbox(&world);
     let mut context = Context::from_waker(Waker::noop());
 
-    for kind in [join(BOB, "bob"), presence(ALICE, "alice"), chat(ALICE)] {
-        let Err(refused) = world.send(kind) else {
+    for command in [join(BOB, "bob"), presence(ALICE, "alice"), chat(ALICE)] {
+        let Err(refused) = world.send(command) else {
             panic!("a full mailbox accepted a refusable command");
         };
         assert_eq!(refused.refusal, Refusal::Full);
     }
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(ALICE))));
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
     assert!(
         deliver.as_mut().poll(&mut context).is_ready(),
         "the leave used the headroom"
@@ -1868,7 +1843,7 @@ fn room_with_a_full_mailbox(world: &World) {
     }
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..RELIABLE_HEADROOM {
-        let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(BOB))));
+        let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(BOB)));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
     assert_eq!(
@@ -2158,7 +2133,7 @@ fn forced_destroy_proceeds_when_the_record_delete_fails() {
 #[test]
 fn leave_for_an_absent_room_needs_nothing() {
     let world = World::new(64, 8);
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(ALICE))));
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
     let mut context = Context::from_waker(Waker::noop());
     assert!(deliver.as_mut().poll(&mut context).is_ready());
     assert_eq!(world.registry.entries(), 0);
@@ -2417,12 +2392,10 @@ fn detach_rejection_refuses_creation_and_releases_the_slot() {
     assert_eq!(world.registry.rooms(), 1);
 
     let unbound = TestOutbound::new(None);
-    let Err(refused) = world.registry.enqueue(
-        "other",
-        world.command(join(BOB, "bob")),
-        &unbound,
-        &unused_store,
-    ) else {
+    let Err(refused) = world
+        .registry
+        .enqueue("other", join(BOB, "bob"), &unbound, &unused_store)
+    else {
         panic!("a service without a sender created a room");
     };
     assert_eq!(refused.refusal, Refusal::Unavailable);
@@ -2591,7 +2564,7 @@ fn undeliverable_visit_is_removed_and_stale_number_is_ignored() {
 
 #[test]
 fn absent_phase_answers_like_a_missing_entry() {
-    let cases = || -> Vec<(CommandKind<A>, Option<Reply>)> {
+    let cases = || -> Vec<(Command<A>, Option<Reply>)> {
         vec![
             (presence(ALICE, "alice"), Some(Reply::NotJoined)),
             (leave(ALICE), None),
@@ -2614,11 +2587,11 @@ fn absent_phase_answers_like_a_missing_entry() {
         ]
     };
     let world = World::new(64, 8);
-    for ((kind, expected), (missing, _)) in cases().into_iter().zip(cases()) {
-        assert_eq!(missing.missing_reply(), expected);
+    for ((command, expected), (missing, _)) in cases().into_iter().zip(cases()) {
+        assert_eq!(missing.kind.missing_reply(), expected);
         let mut rig = Rig::new();
         let before = rig.snapshot();
-        let outcome = rig.apply(kind);
+        let outcome = rig.apply(command);
         assert_eq!(outcome.output.reply, expected);
         assert!(outcome.output.event.is_none());
         assert_eq!(rig.snapshot(), before);
@@ -2735,10 +2708,12 @@ fn leave_without_a_visit_is_ignored_and_status_is_passed_on() {
     assert!(ignored.output.event.is_none() && ignored.output.reply.is_none());
     assert_eq!(rig.snapshot(), before);
 
-    let left = rig.apply(CommandKind::Leave {
-        real: BOB.into(),
-        status: Some("gone".into()),
-    });
+    let left = rig.apply(command(
+        BOB,
+        CommandKind::Leave {
+            status: Some("gone".into()),
+        },
+    ));
     assert_eq!(left.change, Change::Left);
     let Some(Event::Departed { status, .. }) = &left.output.event else {
         panic!("expected a departure");
@@ -2852,8 +2827,8 @@ fn i5_nicks_and_visits_are_in_bijection() {
 fn i6_apply_and_delivery_share_one_actor_step() {
     let world = World::new(64, 8);
     world.render.stanzas.store(2, Ordering::Relaxed);
-    for kind in [join(ALICE, "alice"), unlock(ALICE), join(BOB, "bob")] {
-        world.send(kind).unwrap();
+    for command in [join(ALICE, "alice"), unlock(ALICE), join(BOB, "bob")] {
+        world.send(command).unwrap();
         world.outbound.poll();
         assert_eq!(world.registry.queued(ROOM), Some(0));
         assert_eq!(
@@ -2906,10 +2881,10 @@ fn i7_no_lock_is_held_while_waiting_and_exit_follows_an_empty_mailbox() {
     fill_mailbox(&world);
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..RELIABLE_HEADROOM {
-        let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(BOB))));
+        let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(BOB)));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(ALICE))));
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
     assert!(deliver.as_mut().poll(&mut context).is_pending());
     assert!(world.registry.is_unlocked(ROOM));
     world.step();
@@ -2922,7 +2897,7 @@ fn i7_no_lock_is_held_while_waiting_and_exit_follows_an_empty_mailbox() {
     world.send(join(ALICE, "alice")).unwrap();
     world.step();
     let registry = Arc::clone(&world.registry);
-    let late_join = world.command(join(BOB, "bob"));
+    let late_join = join(BOB, "bob");
     *world.render.hook.lock() = Some(Box::new(move || {
         let outbound = TestOutbound::new(None);
         assert!(
@@ -2947,7 +2922,7 @@ fn i7_no_lock_is_held_while_waiting_and_exit_follows_an_empty_mailbox() {
     world.send(join(ALICE, "alice")).unwrap();
     world.send(leave(ALICE)).unwrap();
     let barrier = Barrier::new(2);
-    let late_join = world.command(join(BOB, "bob"));
+    let late_join = join(BOB, "bob");
     std::thread::scope(|scope| {
         let (registry, barrier) = (&world.registry, &barrier);
         scope.spawn(move || {
@@ -3032,7 +3007,7 @@ impl Lcg {
     }
 }
 
-fn random_command(rng: &mut Lcg) -> CommandKind<A> {
+fn random_command(rng: &mut Lcg) -> Command<A> {
     const JIDS: [&str; 6] = [
         ALICE,
         ALICE_PHONE,
@@ -3168,15 +3143,15 @@ const HAG: &str = "hag@remote.example/cauldron";
 const IMP: &str = "imp@remote.example/pit";
 const HECATE: &str = "hecate@other.example/torch";
 
-fn join_from(real: &str, nick: &str, remote: bool) -> CommandKind<A> {
-    CommandKind::Join {
+fn join_from(real: &str, nick: &str, remote: bool) -> Command<A> {
+    let kind = CommandKind::Join {
         history: HistoryRequest::default(),
-        real: real.into(),
         nick: nick.into(),
         presence: "<presence/>".into(),
         remote,
         password: None,
-    }
+    };
+    command(real, kind)
 }
 
 fn was_admitted(outcome: &Outcome<A>) -> bool {
@@ -3255,65 +3230,51 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
     };
     let leave = Command {
         request: Some(request),
-        kind: CommandKind::Leave {
-            real: ALICE.into(),
-            status: Some("bye".into()),
-        },
-        charge: None,
+        ..command(
+            ALICE,
+            CommandKind::Leave {
+                status: Some("bye".into()),
+            },
+        )
     };
     assert_eq!(
         leave.queued_bytes(),
         COMMAND_BYTES + 3 + 4 + ALICE.len() + 2 + ALICE.len() + 3
     );
 
-    let report = Command {
-        request: None,
-        kind: undeliverable(ALICE, 7),
-        ..leave
-    };
+    let report = undeliverable(ALICE, 7);
     assert_eq!(report.queued_bytes(), COMMAND_BYTES + ALICE.len());
 
-    let report = Command {
-        kind: bounced(ALICE),
-        ..report
-    };
+    let report = bounced(ALICE);
     assert_eq!(report.queued_bytes(), COMMAND_BYTES + ALICE.len());
 
-    let kick: Command<A> = Command {
-        request: None,
-        kind: CommandKind::Roles {
-            real: ALICE.into(),
-            items: vec![
-                RoleItem {
-                    reason: Some("cullion".into()),
-                    ..role_item("pistol", None)
-                },
-                role_item("nym", Some(Role::Visitor)),
-            ],
-        },
-        charge: None,
-    };
+    let kick = command(
+        ALICE,
+        CommandKind::Roles(vec![
+            RoleItem {
+                reason: Some("cullion".into()),
+                ..role_item("pistol", None)
+            },
+            role_item("nym", Some(Role::Visitor)),
+        ]),
+    );
     let item = size_of::<RoleItem>();
     assert_eq!(
         kick.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + item + 6 + 7 + item + 3
     );
 
-    let list = |position| -> Command<A> {
-        Command {
-            request: None,
-            kind: CommandKind::RoleList {
-                real: ALICE.into(),
-                role: Role::Participant,
-                page: PageRequest {
-                    paged: true,
-                    max: 2,
-                    position,
-                    budget: 9_000,
-                },
+    let list = |position| {
+        let kind = CommandKind::RoleList {
+            role: Role::Participant,
+            page: PageRequest {
+                paged: true,
+                max: 2,
+                position,
+                budget: 9_000,
             },
-            charge: None,
-        }
+        };
+        command(ALICE, kind)
     };
     for (position, uid) in [
         (PagePosition::After("Guildenstern".into()), 12),
@@ -3327,93 +3288,65 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
         );
     }
 
-    let CommandKind::Groupchat { message, .. } = chat(ALICE) else {
+    let groupchat = chat(ALICE);
+    let CommandKind::Groupchat { message, .. } = &groupchat.kind else {
         unreachable!();
     };
     let reserved = message.reserved_bytes();
-    let groupchat = Command {
-        kind: CommandKind::Groupchat {
-            history: None,
-            real: ALICE.into(),
-            message,
-        },
-        ..report
-    };
     assert_eq!(
         groupchat.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + reserved
     );
 
-    let subject = Command {
-        kind: change_subject(ALICE, "<retained/>"),
-        ..groupchat
-    };
+    let subject = change_subject(ALICE, "<retained/>");
     assert_eq!(
         subject.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + "<retained/>".len() + reserved
     );
 
-    let kept = Command {
-        kind: kept(ALICE, "<retained/>"),
-        ..subject
-    };
+    let kept = kept(ALICE, "<retained/>");
     assert_eq!(
         kept.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + reserved + "<retained/>".len()
     );
 
-    let private = Command {
-        kind: private(ALICE, "bob"),
-        ..kept
-    };
+    let private = private(ALICE, "bob");
     assert_eq!(
         private.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + "bob".len() + reserved
     );
 
-    let join = Command {
-        kind: join_giving(ALICE, "bob", "cauldronburn"),
-        ..private
-    };
+    let join = join_giving(ALICE, "bob", "cauldronburn");
     assert_eq!(
         join.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + "bob".len() + KEPT.len() + "cauldronburn".len()
     );
 
-    let configure = Command {
-        kind: submit(ALICE, protect("cauldronburn")),
-        ..join
-    };
+    let configure = submit(ALICE, protect("cauldronburn"));
     assert_eq!(
         configure.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + "cauldronburn".len()
     );
 
-    let describe = Command {
-        kind: submit(
-            ALICE,
-            Submission {
-                name: Some("A Dark Cave".into()),
-                description: Some("Witches".into()),
-                lang: Some("en".into()),
-                ..protect("cauldronburn")
-            },
-        ),
-        ..configure
-    };
+    let describe = submit(
+        ALICE,
+        Submission {
+            name: Some("A Dark Cave".into()),
+            description: Some("Witches".into()),
+            lang: Some("en".into()),
+            ..protect("cauldronburn")
+        },
+    );
     assert_eq!(
         describe.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + "A Dark CaveWitchesencauldronburn".len()
     );
 
-    let destroy = Command {
-        kind: destroy(
-            ALICE,
-            Some("coven@chat.shakespeare.lit"),
-            Some("Macbeth doth come."),
-        ),
-        ..describe
-    };
+    let destroy = destroy(
+        ALICE,
+        Some("coven@chat.shakespeare.lit"),
+        Some("Macbeth doth come."),
+    );
     assert_eq!(
         destroy.queued_bytes(),
         COMMAND_BYTES
@@ -3425,9 +3358,8 @@ fn a_command_costs_its_fixed_bytes_its_request_and_its_strings() {
 
 #[test]
 fn a_refusal_after_the_room_charge_returns_it() {
-    let probe = World::new(8, 8);
-    let first = probe.command(join(ALICE, "alice")).queued_bytes();
-    let second = probe.command(join(BOB, "bob")).queued_bytes();
+    let first = join(ALICE, "alice").queued_bytes();
+    let second = join(BOB, "bob").queued_bytes();
     let world = World::with_budgets(8, 8, budgets(1 << 20, first + second));
     world.send_to("one", join(ALICE, "alice")).unwrap();
     world.send_to("two", join(BOB, "bob")).unwrap();
@@ -3459,7 +3391,7 @@ fn a_creating_join_over_the_domain_budget_creates_nothing() {
 #[test]
 fn the_creating_join_is_charged_to_its_room() {
     let world = World::new(8, 8);
-    let cost = world.command(join(ALICE, "alice")).queued_bytes();
+    let cost = join(ALICE, "alice").queued_bytes();
     world.send(join(ALICE, "alice")).unwrap();
     assert_eq!(world.registry.queued_bytes(ROOM), Some(cost));
     assert_eq!(world.registry.service_queued_bytes(), cost);
@@ -3470,8 +3402,7 @@ fn the_creating_join_is_charged_to_its_room() {
 
 #[test]
 fn leaves_are_charged_when_the_room_budget_is_full() {
-    let probe = World::new(8, 8);
-    let cost = probe.command(join(ALICE, "alice")).queued_bytes();
+    let cost = join(ALICE, "alice").queued_bytes();
     let world = World::with_budgets(8, 8, budgets(cost, 1 << 20));
     world.send(join(ALICE, "alice")).unwrap();
     let Err(refused) = world.send(presence(ALICE, "alice")) else {
@@ -3480,7 +3411,7 @@ fn leaves_are_charged_when_the_room_budget_is_full() {
     assert_eq!(refused.refusal, Refusal::Full);
 
     let mut context = Context::from_waker(Waker::noop());
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(ALICE))));
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
     assert!(deliver.as_mut().poll(&mut context).is_ready());
     assert!(
         world.registry.queued_bytes(ROOM).unwrap() > cost,
@@ -3498,7 +3429,7 @@ fn a_closed_mailbox_releases_a_delivered_command() {
     world.outbound.kill();
 
     let mut context = Context::from_waker(Waker::noop());
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(ALICE))));
+    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
     assert!(deliver.as_mut().poll(&mut context).is_ready());
     assert_eq!(world.registry.queued_bytes(ROOM), Some(0));
     assert_eq!(world.registry.service_queued_bytes(), 0);
@@ -3521,7 +3452,7 @@ fn a_cancelled_deliver_returns_its_charge() {
     fill_mailbox(&world);
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..RELIABLE_HEADROOM {
-        let mut deliver = Box::pin(world.registry.deliver(ROOM, world.command(leave(BOB))));
+        let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(BOB)));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
     let (room, service) = (
@@ -3529,7 +3460,7 @@ fn a_cancelled_deliver_returns_its_charge() {
         world.registry.service_queued_bytes(),
     );
 
-    let command = world.command(leave(ALICE));
+    let command = leave(ALICE);
     let cost = command.queued_bytes();
     let mut deliver = Box::pin(world.registry.deliver(ROOM, command));
     assert!(deliver.as_mut().poll(&mut context).is_pending());
@@ -3592,7 +3523,7 @@ fn every_charge_returns_after_every_room_is_destroyed() {
     for room in ["a", "b"] {
         let leaver = if room == "a" { ALICE } else { BOB };
         let mut context = Context::from_waker(Waker::noop());
-        let mut deliver = Box::pin(world.registry.deliver(room, world.command(leave(leaver))));
+        let mut deliver = Box::pin(world.registry.deliver(room, leave(leaver)));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
     world.send_to("c", leave(CAROL)).unwrap();
@@ -3893,31 +3824,31 @@ fn every_welcome_carries_the_stored_subject() {
 
 const COPY_CHARS: usize = 100;
 
-fn kept(real: &str, xml: &str) -> CommandKind<A> {
+fn kept(real: &str, xml: &str) -> Command<A> {
     carrying(real, xml, None)
 }
 
-fn carrying(real: &str, xml: &str, carried: Option<SystemTime>) -> CommandKind<A> {
-    CommandKind::Groupchat {
-        real: real.into(),
+fn carrying(real: &str, xml: &str, carried: Option<SystemTime>) -> Command<A> {
+    let kind = CommandKind::Groupchat {
         message: groupchat(),
         history: Some(HistoryCopy {
             xml: xml.into(),
             chars: COPY_CHARS,
             carried,
         }),
-    }
+    };
+    command(real, kind)
 }
 
-fn join_asking(real: &str, nick: &str, history: HistoryRequest) -> CommandKind<A> {
-    CommandKind::Join {
-        real: real.into(),
+fn join_asking(real: &str, nick: &str, history: HistoryRequest) -> Command<A> {
+    let kind = CommandKind::Join {
         nick: nick.into(),
         presence: KEPT.into(),
         remote: is_remote(real),
         history,
         password: None,
-    }
+    };
+    command(real, kind)
 }
 
 fn history_of(outcome: &Outcome<A>) -> Vec<&str> {
@@ -4529,7 +4460,7 @@ fn whois_change_reveals_real_jids_by_the_role_of_each_visit() {
     assert_eq!(seeing(&rig), [true, false, false, true]);
 }
 
-fn destroy(real: &str, alternate: Option<&str>, reason: Option<&str>) -> CommandKind<A> {
+fn destroy(real: &str, alternate: Option<&str>, reason: Option<&str>) -> Command<A> {
     owner(
         real,
         OwnerRequest::Destroy {
@@ -4858,11 +4789,11 @@ fn nobody_kicks_its_own_visit() {
 fn owner_outside_the_room_changes_moderator_status_only() {
     let mut rig = room_with_bob_and_carol();
     rig.apply(leave(ALICE));
-    for kind in [
+    for command in [
         roles(ALICE, &[("bob", None)]),
         roles(ALICE, &[("bob", Some(Role::Visitor))]),
     ] {
-        assert_eq!(rig.reply(kind), Some(Reply::Forbidden));
+        assert_eq!(rig.reply(command), Some(Reply::Forbidden));
     }
     let granted = rig.apply(roles(ALICE, &[("bob", Some(Role::Moderator))]));
     assert_eq!(
@@ -4935,22 +4866,17 @@ fn real_addresses_follow_the_role_each_visit_holds() {
     assert_invariants(&rig.room);
 }
 
-fn ask_voice(real: &str) -> CommandKind<A> {
-    CommandKind::Voice {
-        real: real.into(),
-        request: VoiceRequest::Ask,
-    }
+fn ask_voice(real: &str) -> Command<A> {
+    command(real, CommandKind::Voice(VoiceRequest::Ask))
 }
 
-fn decide_voice(real: &str, nick: &str, jid: &str, allow: bool) -> CommandKind<A> {
-    CommandKind::Voice {
-        real: real.into(),
-        request: VoiceRequest::Decide {
-            nick: nick.into(),
-            jid: jid.into(),
-            allow,
-        },
-    }
+fn decide_voice(real: &str, nick: &str, jid: &str, allow: bool) -> Command<A> {
+    let request = VoiceRequest::Decide {
+        nick: nick.into(),
+        jid: jid.into(),
+        allow,
+    };
+    command(real, CommandKind::Voice(request))
 }
 
 fn moderated_room_with_bob() -> Rig {
@@ -5315,19 +5241,9 @@ fn remembered_roles_drop_the_oldest_entry_at_either_limit() {
 
 #[test]
 fn the_queued_bytes_of_a_voice_decision_include_its_nick_and_jid() {
-    let command = |kind| -> Command<A> {
-        Command {
-            request: None,
-            kind,
-            charge: None,
-        }
-    };
+    assert_eq!(ask_voice(BOB).queued_bytes(), COMMAND_BYTES + BOB.len());
     assert_eq!(
-        command(ask_voice(BOB)).queued_bytes(),
-        COMMAND_BYTES + BOB.len()
-    );
-    assert_eq!(
-        command(decide_voice(ALICE, "bob", BOB, true)).queued_bytes(),
+        decide_voice(ALICE, "bob", BOB, true).queued_bytes(),
         COMMAND_BYTES + ALICE.len() + "bob".len() + BOB.len()
     );
 }

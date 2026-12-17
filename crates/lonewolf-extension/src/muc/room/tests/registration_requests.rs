@@ -8,8 +8,8 @@ use super::affiliations::{affiliate, ban, forgotten, grant, set};
 use super::members_only::{members_only, moderated};
 use super::nicknames::{done, named, nick_of, open, persistent_world, row};
 use super::{
-    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, is_remote,
-    join, leave, persistence, protect, reals, role_of, submit,
+    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, command,
+    is_remote, join, leave, persistence, protect, reals, role_of, submit,
 };
 use crate::muc::metrics::RegistrationOutcome;
 use crate::muc::register::{Decision, RegisterRequest};
@@ -29,16 +29,13 @@ const HAG_BARE: &str = "hag66@x.lit";
 const MEMBER: Option<Affiliation> = Some(Affiliation::Member);
 const ADMIN: Option<Affiliation> = Some(Affiliation::Admin);
 
-fn request(real: &str, nick: &str) -> CommandKind<A> {
-    CommandKind::Register {
-        real: real.into(),
-        request: RegisterRequest::Reserve { nick: nick.into() },
-    }
+fn request(real: &str, nick: &str) -> Command<A> {
+    let request = RegisterRequest::Reserve { nick: nick.into() };
+    command(real, CommandKind::Register(request))
 }
 
-fn decide(real: &str, jid: &str, nick: &str, allow: bool) -> CommandKind<A> {
-    CommandKind::RegisterDecision {
-        real: real.into(),
+fn decide(real: &str, jid: &str, nick: &str, allow: bool) -> Command<A> {
+    let kind = CommandKind::RegisterDecision {
         remote: is_remote(real),
         decision: Decision {
             jid: jid.into(),
@@ -46,10 +43,11 @@ fn decide(real: &str, jid: &str, nick: &str, allow: bool) -> CommandKind<A> {
             allow,
         },
         local: jid.ends_with("@localhost"),
-    }
+    };
+    command(real, kind)
 }
 
-pub(super) fn approve(real: &str, jid: &str, nick: &str) -> CommandKind<A> {
+pub(super) fn approve(real: &str, jid: &str, nick: &str) -> Command<A> {
     decide(real, jid, nick, true)
 }
 
@@ -92,10 +90,10 @@ fn fill(rig: &mut Rig) {
     }
 }
 
-/// Applies `kind`, which must change neither the visits nor the lists, and returns its outcome.
-fn unchanged(rig: &mut Rig, kind: CommandKind<A>) -> Outcome<A> {
+/// Applies `command`, which must change neither the visits nor the lists, and returns its outcome.
+fn unchanged(rig: &mut Rig, command: Command<A>) -> Outcome<A> {
     let before = (rig.snapshot(), format!("{:?}", rig.room.affiliations));
-    let outcome = rig.apply(kind);
+    let outcome = rig.apply(command);
     let after = (rig.snapshot(), format!("{:?}", rig.room.affiliations));
     assert_eq!(after, before);
     outcome
@@ -470,8 +468,8 @@ fn a_members_only_room_invites_the_approved_user_in_the_name_of_the_approver() {
     );
 }
 
-fn step(world: &World, kind: CommandKind<A>) -> (Option<Option<Reply>>, Vec<Stored>) {
-    world.send(kind).unwrap();
+fn step(world: &World, command: Command<A>) -> (Option<Option<Reply>>, Vec<Stored>) {
+    world.send(command).unwrap();
     world.step();
     let replies = world.outputs();
     (
@@ -485,7 +483,7 @@ fn a_persistent_room_stores_an_approved_member_and_nothing_else() {
     let world = persistent_world();
     done(&world, vec![named("bob@localhost", MEMBER, "hag")]);
     world.store.take();
-    for (case, kind, reply) in [
+    for (case, command, reply) in [
         (
             "a request",
             request(HAG, "thirdwitch"),
@@ -512,7 +510,7 @@ fn a_persistent_room_stores_an_approved_member_and_nothing_else() {
             None,
         ),
     ] {
-        assert_eq!(step(&world, kind), (reply, Vec::new()), "{case}");
+        assert_eq!(step(&world, command), (reply, Vec::new()), "{case}");
     }
 
     let approval = || approve(ALICE, HAG_BARE, "thirdwitch");
@@ -548,11 +546,7 @@ fn an_approval_that_could_not_be_stored_changes_nothing() {
 
 #[test]
 fn a_queued_decision_is_charged_its_nickname_and_address() {
-    let command = Command::<A> {
-        request: None,
-        kind: approve(ALICE, HAG_BARE, "thirdwitch"),
-        charge: None,
-    };
+    let command = approve(ALICE, HAG_BARE, "thirdwitch");
     assert_eq!(
         command.queued_bytes(),
         COMMAND_BYTES + ALICE.len() + HAG_BARE.len() + "thirdwitch".len()

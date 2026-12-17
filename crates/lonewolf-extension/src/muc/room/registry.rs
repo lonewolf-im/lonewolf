@@ -339,6 +339,7 @@ impl<A: ChunkAllocator> Registry<A> {
     fn wake_condemned(&self, mailbox: &Mailbox<A>) {
         let command = Command {
             request: None,
+            real: Arc::default(),
             kind: CommandKind::Wake,
             charge: None,
         };
@@ -466,7 +467,7 @@ impl<A: ChunkAllocator> Registry<A> {
             let Dormant { room: kept, slot } = *dormant;
             (Some(kept), slot)
         } else {
-            let creator = creator_key(command.kind.real(), outbound);
+            let creator = creator_key(&command.real, outbound);
             let max_rooms = self.shared.limits.max_rooms.get();
             let quota = creator_quota(&self.shared.limits);
             let Some(slot) = Rooms::acquire(&self.shared.rooms, creator, room, max_rooms, quota)

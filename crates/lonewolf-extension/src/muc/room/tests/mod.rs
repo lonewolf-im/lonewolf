@@ -615,15 +615,15 @@ impl Rig {
             return false;
         };
         assert_eq!(self.room.phase, Phase::Absent);
-        self.room = Room::woken(
+        self.room = Room::new(
             ROOM,
-            dormant,
             Arc::clone(&self.numbers),
             Arc::clone(&self.visitors),
             Arc::clone(&self.pending),
             Arc::clone(&self.listing),
             Arc::clone(&self.metrics),
         );
+        self.room.wake(dormant);
         true
     }
 

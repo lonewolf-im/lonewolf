@@ -1187,16 +1187,8 @@ impl Room {
         }
     }
 
-    /// The persistent room that `dormant` kept, open and without visits.
-    pub(super) fn woken(
-        id: &str,
-        dormant: DormantRoom,
-        numbers: Arc<VisitNumbers>,
-        visitors: Arc<Visitors>,
-        pending: Arc<PlMutex<PendingIqs>>,
-        listing: Arc<Listing>,
-        metrics: Arc<MucMetrics>,
-    ) -> Self {
+    /// Opens an absent room with the state that `dormant` kept, without visits.
+    pub(super) fn wake(&mut self, dormant: DormantRoom) {
         let DormantRoom {
             affiliations,
             holder,
@@ -1207,18 +1199,15 @@ impl Room {
             invitations,
             requesters,
         } = dormant;
-        Self {
-            phase: Phase::Open,
-            affiliations,
-            holder,
-            config,
-            subject,
-            history,
-            remembered,
-            invitations,
-            requesters,
-            ..Self::new(id, numbers, visitors, pending, listing, metrics)
-        }
+        self.phase = Phase::Open;
+        self.affiliations = affiliations;
+        self.holder = holder;
+        self.config = config;
+        self.subject = subject;
+        self.history = history;
+        self.remembered = remembered;
+        self.invitations = invitations;
+        self.requesters = requesters;
     }
 
     pub(super) fn id(&self) -> &str {

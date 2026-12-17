@@ -27,7 +27,7 @@ use super::{
 };
 use crate::muc::Limits;
 use crate::muc::metrics::MucMetrics;
-use crate::service::{RoomFacts, ServiceOutbound, ServiceSender};
+use crate::service::{RoomFacts, ServiceOutbound};
 
 const SHARDS: usize = 16;
 const ROOMS_PER_CREATOR_DIVISOR: usize = 16;
@@ -200,10 +200,7 @@ impl<A: ChunkAllocator> Registry<A> {
         let command = match shard.get(room) {
             None => command,
             Some(Entry::Dormant(_)) => {
-                let Some(Entry::Dormant(dormant)) = shard.remove(room) else {
-                    return Err(refused(Refusal::Unavailable, command));
-                };
-                return self.wake(&mut shard, room, dormant, command, outbound, store);
+                return self.start(&mut shard, room, command, outbound, store);
             }
             Some(Entry::Running(mailbox)) if mailbox.sender.is_closed() => {
                 shard.remove(room);
@@ -240,7 +237,7 @@ impl<A: ChunkAllocator> Registry<A> {
         if !matches!(command.kind, CommandKind::Join { .. }) {
             return Err(refused(Refusal::Absent, command));
         }
-        self.create(&mut shard, room, command, outbound, store)
+        self.start(&mut shard, room, command, outbound, store)
     }
 
     /// Waits for mailbox space outside the shard lock. An absent, closed or dormant room needs nothing.
@@ -443,7 +440,9 @@ impl<A: ChunkAllocator> Registry<A> {
         );
     }
 
-    fn create(
+    /// Starts the actor of a dormant room, or of the room that `command`, a join, creates, and queues `command` as its
+    /// first. A dormant room that is refused stays dormant.
+    fn start(
         &self,
         shard: &mut Shard<A>,
         room: &str,
@@ -454,10 +453,6 @@ impl<A: ChunkAllocator> Registry<A> {
         let Some(outgoing) = outbound.sender() else {
             return Err(refused(Refusal::Unavailable, command));
         };
-        let CommandKind::Join { real, .. } = &command.kind else {
-            return Err(refused(Refusal::Absent, command));
-        };
-        let creator = creator_key(real, outbound);
         let bytes = Arc::<QueueBytes>::default();
         let Some(charge) = Charge::try_new(
             command.queued_bytes(),
@@ -467,13 +462,21 @@ impl<A: ChunkAllocator> Registry<A> {
         ) else {
             return Err(refused(Refusal::Full, command));
         };
-        let max_rooms = self.shared.limits.max_rooms.get();
-        let quota = creator_quota(&self.shared.limits);
-        let Some(slot) = Rooms::acquire(&self.shared.rooms, creator, room, max_rooms, quota) else {
-            return Err(refused(Refusal::Exhausted, command));
+        let (kept, slot) = if let Some(Entry::Dormant(dormant)) = shard.remove(room) {
+            let Dormant { room: kept, slot } = *dormant;
+            (Some(kept), slot)
+        } else {
+            let creator = creator_key(command.kind.real(), outbound);
+            let max_rooms = self.shared.limits.max_rooms.get();
+            let quota = creator_quota(&self.shared.limits);
+            let Some(slot) = Rooms::acquire(&self.shared.rooms, creator, room, max_rooms, quota)
+            else {
+                return Err(refused(Refusal::Exhausted, command));
+            };
+            (None, slot)
         };
         let pending = Arc::<PlMutex<PendingIqs>>::default();
-        let state = Room::new(
+        let mut state = Room::new(
             room,
             Arc::clone(&self.shared.numbers),
             Arc::clone(&self.shared.visitors),
@@ -481,93 +484,10 @@ impl<A: ChunkAllocator> Registry<A> {
             Arc::clone(&self.shared.listing),
             Arc::clone(&self.shared.metrics),
         );
-        let start = Start {
-            state,
-            slot,
-            store: store(&self.shared.domain),
-            outgoing,
-            bytes,
-            pending,
-            charge,
-        };
-        self.launch(shard, room, start, command, outbound)
-            .map_err(|failed| failed.refused)
-    }
-
-    /// Starts the actor of a dormant room and queues `command` as its first. A refused room stays dormant.
-    fn wake(
-        &self,
-        shard: &mut Shard<A>,
-        room: &str,
-        dormant: Box<Dormant>,
-        command: Command<A>,
-        outbound: &dyn ServiceOutbound<A>,
-        store: StoreSource<'_>,
-    ) -> Result<(), Refused<A>> {
-        let Some(outgoing) = outbound.sender() else {
-            shard.insert(room.into(), Entry::Dormant(dormant));
-            return Err(refused(Refusal::Unavailable, command));
-        };
-        let bytes = Arc::<QueueBytes>::default();
-        let Some(charge) = Charge::try_new(
-            command.queued_bytes(),
-            &bytes,
-            &self.shared.service_bytes,
-            self.shared.budgets,
-        ) else {
-            shard.insert(room.into(), Entry::Dormant(dormant));
-            return Err(refused(Refusal::Full, command));
-        };
-        let Dormant { room: kept, slot } = *dormant;
-        let pending = Arc::<PlMutex<PendingIqs>>::default();
-        let state = Room::woken(
-            room,
-            kept,
-            Arc::clone(&self.shared.numbers),
-            Arc::clone(&self.shared.visitors),
-            Arc::clone(&pending),
-            Arc::clone(&self.shared.listing),
-            Arc::clone(&self.shared.metrics),
-        );
-        let start = Start {
-            state,
-            slot,
-            store: store(&self.shared.domain),
-            outgoing,
-            bytes,
-            pending,
-            charge,
-        };
-        self.launch(shard, room, start, command, outbound)
-            .map_err(|failed| {
-                if let Some(mut actor) = failed.actor
-                    && let Some(dormant) = dormant_of(&mut actor.room, &mut actor.retirement.slot)
-                {
-                    shard.insert(room.into(), Entry::Dormant(dormant));
-                }
-                failed.refused
-            })
-    }
-
-    /// Detaches the actor and queues `command` as its first. An actor that the runtime refuses never runs and is
-    /// returned, so a woken room can go back to sleep.
-    fn launch(
-        &self,
-        shard: &mut Shard<A>,
-        room: &str,
-        start: Start<A>,
-        command: Command<A>,
-        outbound: &dyn ServiceOutbound<A>,
-    ) -> Result<(), Unlaunched<A>> {
-        let Start {
-            state,
-            slot,
-            store,
-            outgoing,
-            bytes,
-            pending,
-            charge,
-        } = start;
+        if let Some(kept) = kept {
+            state.wake(kept);
+        }
+        let store = store(&self.shared.domain);
         let (sender, mailbox) = async_channel::bounded(ROOM_MAILBOX + RELIABLE_HEADROOM);
         let condemned = Arc::<Condemned>::default();
         let facts = Arc::<Facts>::default();
@@ -606,34 +526,31 @@ impl<A: ChunkAllocator> Registry<A> {
         };
         if let Err(task) = outbound.detach(Box::pin(task)) {
             drop(task);
-            return Err(Unlaunched {
-                refused: refused(Refusal::Unavailable, command),
-                actor: handle.take().map(Box::new),
-            });
+            if let Some(mut actor) = handle.take()
+                && let Some(dormant) = dormant_of(&mut actor.room, &mut actor.retirement.slot)
+            {
+                shard.insert(room.into(), Entry::Dormant(dormant));
+            }
+            return Err(refused(Refusal::Unavailable, command));
         }
         let command = Command {
             charge: Some(charge),
             ..command
         };
-        match sender.try_send(command) {
-            Ok(()) => {
-                shard.insert(
-                    room.into(),
-                    Entry::Running(Mailbox {
-                        sender,
-                        bytes,
-                        pending,
-                        condemned,
-                        facts,
-                    }),
-                );
-                Ok(())
-            }
-            Err(error) => Err(Unlaunched {
-                refused: refused(Refusal::Full, uncharged(error.into_inner())),
-                actor: None,
-            }),
+        if let Err(error) = sender.try_send(command) {
+            return Err(refused(Refusal::Full, uncharged(error.into_inner())));
         }
+        shard.insert(
+            room.into(),
+            Entry::Running(Mailbox {
+                sender,
+                bytes,
+                pending,
+                condemned,
+                facts,
+            }),
+        );
+        Ok(())
     }
 
     #[cfg(test)]
@@ -742,23 +659,6 @@ impl Ord for Censused {
     fn cmp(&self, other: &Self) -> CmpOrdering {
         self.room.cmp(&other.room)
     }
-}
-
-/// A start that the runtime or the mailbox refused, with the actor when it never ran.
-struct Unlaunched<A: ChunkAllocator> {
-    refused: Refused<A>,
-    actor: Option<Box<Actor<A>>>,
-}
-
-/// What a new actor starts with.
-struct Start<A: ChunkAllocator> {
-    state: Room,
-    slot: Slot,
-    store: Arc<dyn RoomStore>,
-    outgoing: Arc<dyn ServiceSender<A>>,
-    bytes: Arc<QueueBytes>,
-    pending: Arc<PlMutex<PendingIqs>>,
-    charge: Charge,
 }
 
 /// What a persistent room without visits keeps, with its slot. None for any other room, which keeps its slot.

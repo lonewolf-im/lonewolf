@@ -4728,6 +4728,7 @@ mod persistence;
 mod registration;
 mod registration_requests;
 mod senders;
+mod writers;
 
 type Rows<'a> = Vec<(&'a str, Role)>;
 

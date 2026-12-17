@@ -2,9 +2,11 @@
 
 use lonewolf_xmpp::stanza::{IqType, StanzaErrorCondition};
 
+use super::account::affiliate;
 use super::affiliations::{item, query};
 use super::config::field;
 use super::moderation::{normal, scratch};
+use super::persistence::persistent_room;
 use super::rooms::{
     ALICE, BOB, CAROL, HEATH, ROOM, SECONDWITCH, assert_refused, enter, error_of, iq, join,
     open_room,
@@ -12,7 +14,7 @@ use super::rooms::{
 use super::support::{El, Harness, SERVICE, el};
 use crate::muc::message::submitted_form;
 use crate::muc::register::{self, Decision, JID_FIELD, RegisterRequest};
-use crate::muc::room::MAX_RESERVED_NICK_BYTES;
+use crate::muc::room::{MAX_RESERVED_NICK_BYTES, OWN_WRITE_INTERVAL};
 
 const DATA: &str = "jabber:x:data";
 const REGISTER: &str = "jabber:iq:register";
@@ -594,4 +596,34 @@ fn a_registered_nickname_is_refused_to_everyone_else() {
             .iter()
             .any(|out| out.to == CAROL && out.xml.contains("code=\"110\""))
     );
+}
+
+#[test]
+fn a_persistent_room_makes_a_member_wait_before_registering_again() {
+    let h = Harness::new(None);
+    persistent_room(&h, ALICE, "room");
+    affiliate(&h, "room", &[("member", "bob@localhost")]);
+    h.sends_until_one_to(ALICE);
+    let send = |kind, query| {
+        h.send(iq(kind, BOB, ROOM, query)).unwrap();
+        let mut sent = h.sends_until_one_to(BOB);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        sent.remove(0).xml
+    };
+
+    assert_eq!(send(IqType::Set, reserving("thirdwitch")), result(BOB, ""));
+    for query in [reserving("hag"), releasing()] {
+        assert_eq!(
+            error_of(&send(IqType::Set, query)),
+            ("wait".into(), "resource-constraint".into())
+        );
+    }
+    let registered = "<registered/><username>thirdwitch</username>";
+    assert_eq!(
+        send(IqType::Get, registering(Vec::new())),
+        result(BOB, registered)
+    );
+
+    h.outbound.sender.advance(OWN_WRITE_INTERVAL);
+    assert_eq!(send(IqType::Set, reserving("hag")), result(BOB, ""));
 }

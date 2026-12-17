@@ -2,6 +2,7 @@
 
 use std::slice;
 use std::sync::Arc;
+use std::time::Instant;
 
 use lonewolf_util::arena::ChunkAllocator;
 
@@ -25,10 +26,16 @@ enum Registration {
 }
 
 impl Room {
-    /// Judges `request` from `real`, who registers only for its own bare JID. A bare domain cannot ask for a
+    /// Judges `request` from `real` at `now`, who registers only for its own bare JID. A bare domain cannot ask for a
     /// membership, because only a user can be a member. A user who asks is refused a reserved nickname but not one in
     /// use, so that the answer does not tell who is in the room.
-    fn registration(&self, real: &str, request: &RegisterRequest, limits: &Limits) -> Registration {
+    fn registration(
+        &self,
+        real: &str,
+        request: &RegisterRequest,
+        limits: &Limits,
+        now: Instant,
+    ) -> Registration {
         let bare = bare_jid(real);
         if self.phase == Phase::Locked && !self.is_owner(bare) {
             return Registration::Answer(Reply::ItemNotFound);
@@ -74,6 +81,7 @@ impl Room {
         };
         match self.limit_refusal(slice::from_ref(&item), limits) {
             Some(reply) => Registration::Answer(reply),
+            None if !self.may_write(real, now) => Registration::Answer(Reply::ResourceConstraint),
             None => Registration::Change(item),
         }
     }
@@ -86,11 +94,12 @@ impl Room {
         real: &str,
         request: &RegisterRequest,
     ) -> Outcome<A> {
-        let item = match self.registration(real, request, ctx.limits) {
+        let item = match self.registration(real, request, ctx.limits, ctx.now) {
             Registration::Answer(reply) => return ctx.answer(reply),
             Registration::Ask(nick) => return self.ask_registration(ctx, real, nick),
             Registration::Change(item) => item,
         };
+        self.note_write(real, ctx.now);
         let nick = item.nick.as_ref().and_then(Option::as_ref);
         self.affiliations.reserve(&item.jid, nick);
         self.metrics.registration(if nick.is_some() {
@@ -188,14 +197,15 @@ impl Room {
         outcome
     }
 
-    /// The write that stores the nickname change of an accepted registration, or None when nothing changes.
+    /// The write that stores the nickname change of an accepted registration at `now`, or None when nothing changes.
     pub(super) fn registration_write(
         &self,
         real: &str,
         request: &RegisterRequest,
         limits: &Limits,
+        now: Instant,
     ) -> Option<RoomWrite> {
-        match self.registration(real, request, limits) {
+        match self.registration(real, request, limits, now) {
             Registration::Answer(_) | Registration::Ask(_) => None,
             Registration::Change(item) => self.affiliation_write(slice::from_ref(&item)),
         }

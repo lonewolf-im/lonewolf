@@ -136,6 +136,14 @@ impl Fixture {
         self.remote.inner.snapshot()
     }
 
+    pub(crate) fn backoff(&self) -> Option<RemoteFailure> {
+        self.remote.inner.state.lock().active_backoff(
+            &self.pair.0,
+            &self.pair.1,
+            crate::clock::now(),
+        )
+    }
+
     fn cleanup(&mut self) {
         self.remote.stop();
         {

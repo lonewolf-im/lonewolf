@@ -30,6 +30,7 @@ use tokio_util::compat::Compat;
 use super::ConnectionSocket;
 use super::connections::{ConnectionRegistry, ConnectionTraffic, TlsSummary};
 use super::dns::Resolver;
+use super::log_domain;
 use super::metrics::{
     AdmissionReason, ConnectionGauge, DropReason, LinkEviction, LinkSnapshot, LinkStats, S2sMetrics,
 };
@@ -669,6 +670,21 @@ impl<A: ChunkAllocator + Clone> RemoteRouter<A> {
 
     pub(crate) fn bidirectional(&self) -> bool {
         self.inner.bidi.is_some()
+    }
+
+    /// Lets the next stanza for the pair connect at once, and keeps the failure count so that a further failure waits longer.
+    /// Call this once for each new stream that the peer authenticates for this domain pair.
+    pub(crate) fn end_backoff(&self, local: &str, remote: &str) {
+        let ended = match self.inner.state.lock().find_mut(local, remote) {
+            Some(Entry::Backoff { delay, .. }) => {
+                *delay = Duration::ZERO;
+                true
+            }
+            _ => false,
+        };
+        if ended {
+            tracing::debug!(local_domain = %log_domain(local), remote_domain = %log_domain(remote), "s2s retry wait ended");
+        }
     }
 
     /// Admits `stanza`, and an IQ answer that is refused for its namespaces is replaced by an error to the same peer.

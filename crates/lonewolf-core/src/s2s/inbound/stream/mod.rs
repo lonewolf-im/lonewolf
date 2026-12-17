@@ -283,6 +283,12 @@ where
     } else {
         None
     };
+    if permit.is_some()
+        && registration.is_none()
+        && let Some(remote) = settings.services.router.remote_router()
+    {
+        remote.end_backoff(&peer.local, &peer.remote);
+    }
     let listed = permit.as_ref().map(|_| {
         settings
             .connections

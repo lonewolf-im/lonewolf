@@ -1401,3 +1401,134 @@ fn a_stanza_for_an_evicted_pair_starts_a_new_attempt() -> TestResult {
         Ok(())
     })
 }
+
+fn wait(manager: &Manager, remote: &str) -> Option<Duration> {
+    match manager.inner.state.lock().entries.get(&pair(remote)) {
+        Some(Entry::Backoff { delay, .. }) => Some(*delay),
+        _ => None,
+    }
+}
+
+#[test]
+fn ending_the_backoff_lets_the_next_stanza_dial_and_keeps_the_failure_count() -> TestResult {
+    run(async {
+        let manager = manager(S2sLimits::default())?;
+        let clock = crate::clock::FrozenClock::start();
+        let first = manager
+            .admit("localhost", "remote.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("first launch")?;
+        let FailureDisposition::Bounce(first_queue) = manager.inner.failed(
+            first.queue,
+            first.failures,
+            RemoteFailure::Timeout,
+            clock.now(),
+            1000,
+        ) else {
+            return Err("the first failure did not start a backoff".into());
+        };
+        let first_wait = wait(&manager, "remote.test").ok_or("missing first backoff")?;
+        assert!(matches!(
+            manager.admit("localhost", "remote.test", message().await?),
+            Err(RemoteError::Backoff(RemoteFailure::Timeout))
+        ));
+
+        manager.end_backoff("localhost", "remote.test");
+        let retry = manager
+            .admit("localhost", "remote.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("the next stanza did not dial")?;
+        assert_eq!(retry.failures, 1);
+        let FailureDisposition::Bounce(retry_queue) = manager.inner.failed(
+            retry.queue,
+            retry.failures,
+            RemoteFailure::Timeout,
+            clock.now(),
+            1000,
+        ) else {
+            return Err("the second failure did not start a backoff".into());
+        };
+        assert!(matches!(
+            manager.inner.state.lock().entries.get(&pair("remote.test")),
+            Some(Entry::Backoff { failures: 2, .. })
+        ));
+        let second_wait = wait(&manager, "remote.test").ok_or("missing second backoff")?;
+        assert!(
+            second_wait > first_wait,
+            "{second_wait:?} after {first_wait:?}"
+        );
+        assert!(matches!(
+            manager.admit("localhost", "remote.test", message().await?),
+            Err(RemoteError::Backoff(RemoteFailure::Timeout))
+        ));
+        drop((first_queue, retry_queue));
+        drop((first.guard, retry.guard));
+        manager.join(clock.now() + TIMEOUT).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn ending_the_backoff_of_one_pair_leaves_other_pairs_and_live_links_alone() -> TestResult {
+    run(async {
+        let manager = manager(S2sLimits::default())?;
+        let clock = crate::clock::FrozenClock::start();
+        let other_local: Pair = ("conference.localhost".into(), "remote.test".into());
+        let live = {
+            let mut state = manager.inner.state.lock();
+            for (pair, condition) in [
+                (pair("remote.test"), RemoteFailure::Timeout),
+                (pair("other.test"), RemoteFailure::NotFound),
+                (other_local.clone(), RemoteFailure::Timeout),
+            ] {
+                state.entries.insert(
+                    pair,
+                    failure(clock.now(), Duration::from_secs(30), 3, condition),
+                );
+            }
+            insert_link(
+                &mut state,
+                "live.test",
+                established([192, 0, 2, 1]),
+                clock.now(),
+            )
+        };
+
+        manager.end_backoff("localhost", "remote.test");
+        manager.end_backoff("localhost", "live.test");
+        assert!(matches!(
+            manager.admit("localhost", "other.test", message().await?),
+            Err(RemoteError::Backoff(RemoteFailure::NotFound))
+        ));
+        assert!(matches!(
+            manager.admit(&other_local.0, &other_local.1, message().await?),
+            Err(RemoteError::Backoff(RemoteFailure::Timeout))
+        ));
+        assert!(
+            manager
+                .admit("localhost", "live.test", message().await?)
+                .map_err(|error| format!("{error:?}"))?
+                .is_none()
+        );
+        {
+            let state = manager.inner.state.lock();
+            assert!(state.owns(&pair("live.test"), &live.counters));
+            assert!(matches!(
+                state.entries.get(&pair("live.test")),
+                Some(Entry::Link(link)) if link.phase == established([192, 0, 2, 1])
+            ));
+            assert!(matches!(
+                state.entries.get(&other_local),
+                Some(Entry::Backoff { failures: 3, .. })
+            ));
+        }
+        let retry = manager
+            .admit("localhost", "remote.test", message().await?)
+            .map_err(|error| format!("{error:?}"))?
+            .ok_or("the stanza for the pair whose backoff ended did not dial")?;
+        assert_eq!(retry.failures, 3);
+        drop((live, retry.queue, retry.guard));
+        manager.join(clock.now() + TIMEOUT).await?;
+        Ok(())
+    })
+}

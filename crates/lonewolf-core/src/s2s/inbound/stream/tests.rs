@@ -24,6 +24,8 @@ use crate::hosts::{Hosts, peer_identity::PeerTrust};
 use crate::router::{Router, local::LocalRouter};
 use crate::s2s::connections::TlsSummary;
 use crate::s2s::ingress::IngressServices;
+use crate::s2s::outbound::RemoteFailure;
+use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
 use crate::s2s::revocation::PeerRevocation;
 use crate::s2s::stream::S2sReaderLimits;
 
@@ -1569,6 +1571,90 @@ fn admitted_unpolled_connection_counts_cancelled_once_and_releases_mode_gauges_a
             for tls_mode in TlsMode::ALL { assert!(output.contains(&format!("s2s_transport_connections{{direction=\"inbound\",tls_mode=\"{}\"}} 0", tls_mode.as_str()))); }
             listener.close().await?;
         }
+        Ok(())
+    })
+}
+
+fn router_in_backoff(
+    fixture: &mut Fixture,
+) -> TestResult<(RemoteFixture, Router<GlobalChunkAllocator>)> {
+    let peer = peer();
+    let remote = RemoteFixture::with_hosts_and_pair(
+        AdmissionState::Backoff(RemoteFailure::Timeout),
+        NonZeroUsize::MIN,
+        fixture.settings.hosts.clone(),
+        (peer.local, peer.remote),
+    )?;
+    let router = Router::new(
+        fixture.settings.hosts.clone(),
+        LocalRouter::new(GlobalChunkAllocator),
+    )
+    .with_remote(remote.remote());
+    fixture.settings.services.router = router.handle();
+    Ok((remote, router))
+}
+
+#[test]
+fn a_new_plain_stream_ends_the_backoff_of_its_pair() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let mut fixture = Fixture::new()?;
+        let (remote, _router) = router_in_backoff(&mut fixture)?;
+        assert_eq!(remote.backoff(), Some(RemoteFailure::Timeout));
+        let peer = peer();
+        let validity = LinkValidity::fixed(SystemTime::now() + Duration::from_secs(60));
+        let (stop, shutdown) = signal();
+        let mut reader = fixture
+            .reader("<message from='a@peer.test' to='b@local.test'/></stream:stream>")
+            .await?;
+        let mut writer = S2sWriter::opened(Output::default());
+        let mut running = std::pin::pin!(run(
+            &mut reader,
+            &mut writer,
+            fixture.parameters(&peer, shutdown, &validity),
+            || {},
+            hold_dispatch,
+        ));
+
+        assert!(poll!(running.as_mut()).is_pending());
+        assert_eq!(remote.backoff(), None);
+
+        stop.send(Instant::now() + Duration::from_secs(1))
+            .map_err(|_| "stop dropped")?;
+        assert!(matches!(running.await, StreamClose::Shutdown));
+        Ok(())
+    })
+}
+
+#[test]
+fn a_stream_refused_for_lack_of_a_permit_keeps_the_backoff() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let mut fixture = Fixture::new()?;
+        let (remote, _router) = router_in_backoff(&mut fixture)?;
+        let peer = peer();
+        let _held = fixture
+            .settings
+            .streams
+            .acquire(&peer.local, &peer.remote, fixture.settings.max_streams)
+            .ok_or("missing permit")?;
+        let validity = LinkValidity::fixed(SystemTime::now() + Duration::from_secs(60));
+        let (_stop, shutdown) = signal();
+        let mut reader = fixture
+            .reader("<message from='a@peer.test' to='b@local.test'/></stream:stream>")
+            .await?;
+        let output = Output::default();
+        let mut writer = S2sWriter::opened(output.clone());
+
+        let closed = run(
+            &mut reader,
+            &mut writer,
+            fixture.parameters(&peer, shutdown, &validity),
+            || {},
+            hold_dispatch,
+        )
+        .await;
+        assert!(matches!(closed, StreamClose::Conflict));
+        assert!(std::str::from_utf8(&output.0.borrow())?.contains("<conflict"));
+        assert_eq!(remote.backoff(), Some(RemoteFailure::Timeout));
         Ok(())
     })
 }

@@ -3261,6 +3261,7 @@ impl ScriptedServer {
     fn start(pair: &FederatedPair) -> TestResult<(RawS2sPeer, Self)> {
         let directory = tempfile::tempdir()?;
         let identity = pair.ca.server(directory.path(), "charlie", &["c.test"])?;
+        // A new inbound stream lets the room connect back at once, so the listener must exist first.
         let listener = RawS2sListener::bind()?;
         pair.dns
             .srv("c.test", &[(0, 0, listener.address()?.port(), "c.c.test")]);
@@ -4327,11 +4328,7 @@ fn removed_before(client: &mut Client, to: &str, jid: Option<&str>, id: &str) ->
 
 #[test]
 fn remote_user_whose_server_vanishes_is_removed_and_joins_again_when_it_returns() -> TestResult {
-    let mut pair = start_federated_muc_with(PairOptions {
-        a_certificate_names: vec![SERVICE.into()],
-        limits: "failure_backoff_initial_secs = 1".into(),
-        ..workflow_options()
-    })?;
+    let mut pair = start_federated_muc(true)?;
     let (mut alice, peer, replies) = room_with_scripted_charlie(&pair)?;
     let mut carol = carol_enters_after_charlie(&pair, &mut alice)?;
     let room = "room@conference.a.test";
@@ -4356,38 +4353,29 @@ fn remote_user_whose_server_vanishes_is_removed_and_joins_again_when_it_returns(
     say_in(&mut carol, room, "still-here")?;
     carol.expect_xml(&groupchat(thirdwitch, CAROL, "still-here"))?;
     alice.expect_xml(&groupchat(thirdwitch, ALICE, "still-here"))?;
+    pair.a
+        .wait_for_metric("lonewolf_s2s_outbound_links{state=\"backoff\"} 1")?;
 
     let (mut peer, server) = ScriptedServer::start(&pair)?;
-    let mut back = String::new();
-    for attempt in 0.. {
-        assert!(
-            attempt < 50,
-            "Charlie could not join again in {attempt} attempts"
-        );
-        if attempt > 0 {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        ask_to_enter_as_charlie(&mut peer)?;
-        alice.expect_xml(&presence(
-            secondwitch,
-            ALICE,
-            &item("none", "participant", Some(CHARLIE)),
-            &[],
-        ))?;
-        carol.expect_xml(&presence(
-            secondwitch,
-            CAROL,
-            &item("none", "participant", None),
-            &[],
-        ))?;
-        back = format!("back{attempt}");
-        say_in(&mut alice, room, &back)?;
-        let removed = removed_before(&mut alice, ALICE, Some(CHARLIE), &back)?;
-        assert_eq!(removed_before(&mut carol, CAROL, None, &back)?, removed);
-        if !removed {
-            break;
-        }
-    }
+    ask_to_enter_as_charlie(&mut peer)?;
+    alice.expect_xml(&presence(
+        secondwitch,
+        ALICE,
+        &item("none", "participant", Some(CHARLIE)),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        secondwitch,
+        CAROL,
+        &item("none", "participant", None),
+        &[],
+    ))?;
+    say_in(&mut alice, room, "back")?;
+    assert!(
+        !removed_before(&mut alice, ALICE, Some(CHARLIE), "back")?,
+        "Charlie was removed again after his first join"
+    );
+    assert!(!removed_before(&mut carol, CAROL, None, "back")?);
     let mut replies = server.accept()?;
     let mut occupants = [replies.receive()?, replies.receive()?];
     occupants.sort_by(|left, right| left.attribute("from").cmp(&right.attribute("from")));
@@ -4411,7 +4399,7 @@ fn remote_user_whose_server_vanishes_is_removed_and_joins_again_when_it_returns(
             &[110],
         ),
         subject(room, CHARLIE),
-        groupchat(firstwitch, CHARLIE, &back),
+        groupchat(firstwitch, CHARLIE, "back"),
     ] {
         replies.receive()?.assert_xml(&on_the_wire(expected))?;
     }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hickory_proto::rr::RecordType;
@@ -338,6 +339,70 @@ fn backoff_answers_without_new_attempts() -> TestResult {
             .query_count("_xmpp-server._tcp.b.test", RecordType::SRV),
         2
     );
+    alice.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn a_new_stream_from_the_peer_ends_the_wait_after_a_failed_connection() -> TestResult {
+    let refused = refused_endpoint()?;
+    let mut fixture = SingleServer::start("")?;
+    fixture.dns.srv(
+        "b.test",
+        &[(0, 0, refused.address().port(), "server.b.test")],
+    );
+    fixture.dns.a("server.b.test", Ipv4Addr::LOCALHOST);
+    fixture.suite.create_account("alice", PASSWORD)?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+    alice.send("<message to='bob@b.test/phone' type='chat' id='first'><body>first attempt</body></message>")?;
+    expect_bounce(&mut alice, "first", "remote-server-timeout")?;
+    alice.send("<message to='bob@b.test/phone' type='chat' id='cached'><body>cached failure</body></message>")?;
+    expect_bounce(&mut alice, "cached", "remote-server-timeout")?;
+    authentication(&fixture.suite, "outbound", "unreachable", 1)?;
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_s2s_admission_rejections_total{reason=\"backoff\"} 1")?;
+
+    let identity = fixture
+        .ca
+        .server(fixture.directory.path(), "peer", &["b.test"])?;
+    let listener = RawS2sListener::bind()?;
+    fixture.dns.srv(
+        "b.test",
+        &[(0, 0, listener.address()?.port(), "server.b.test")],
+    );
+    let mut inbound = fixture.connect()?;
+    inbound.expect_starttls_features()?;
+    let mut inbound =
+        inbound.start_tls(peer::client_config(&fixture.ca, Arc::clone(&identity))?)?;
+    inbound.expect_external_offered()?;
+    inbound.auth_external(Some("b.test"))?;
+    inbound.expect_sasl_success()?;
+    let mut inbound = inbound.restart("b.test", "a.test")?;
+    inbound.send("<message from='bob@b.test/phone' to='alice@a.test/desk' type='chat' id='back'><body>back again</body></message>")?;
+    alice.expect_xml("<message xmlns='jabber:client' from='bob@b.test/phone' to='alice@a.test/desk' type='chat' id='back'><body>back again</body></message>")?;
+    alice.send(
+        "<message to='bob@b.test/phone' type='chat' id='reply'><body>welcome back</body></message>",
+    )?;
+    let mut outbound = listener.accept(
+        "b.test",
+        "a.test",
+        peer::server_config(&fixture.ca, identity, "a.test")?,
+        true,
+    )?;
+    outbound.receive()?.assert_xml("<message xmlns='jabber:server' from='alice@a.test/desk' to='bob@b.test/phone' type='chat' id='reply'><body>welcome back</body></message>")?;
+    fixture.suite.wait_for_metric(
+        "lonewolf_s2s_authentications_total{direction=\"outbound\",outcome=\"success\"} 1",
+    )?;
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_s2s_admission_rejections_total{reason=\"backoff\"} 1")?;
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_s2s_outbound_links{state=\"backoff\"} 0")?;
+
+    inbound.close()?;
+    outbound.close()?;
     alice.close()?;
     fixture.stop()
 }

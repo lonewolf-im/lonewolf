@@ -349,7 +349,7 @@ fn own_resource_rule_preserves_local_sibling_delivery() -> TestResult {
 
 #[test]
 fn bare_original_honors_replacement_presence_at_admission() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = fixture().await?;
         let sender = account("alice@localhost")?;
         let owner = account("bob@localhost")?;

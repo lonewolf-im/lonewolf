@@ -157,7 +157,7 @@ impl compio::io::AsyncWrite for OwnedIo {
         }
         compio::BufResult(
             self.result
-                .map(|count| count.min(buf.buf_len()))
+                .map(|count| count.min(buf.as_init().len()))
                 .map_err(Into::into),
             buf,
         )

@@ -39,7 +39,7 @@ fn table(capacity: usize) -> TableLimits {
 }
 
 pub(super) fn run(test: impl Future<Output = TestResult>) -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, test))?
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, test))?
 }
 
 pub(super) fn manager(limits: S2sLimits) -> TestResult<Manager> {

@@ -238,7 +238,7 @@ impl Fixture {
 
 #[test]
 fn admitted_message_finishes_both_observers_after_sender_retirement() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::configured(Verdict::Allow, false, false, true)?;
         let sender = account("alice@localhost")?;
         let recipient = account("bob@localhost")?;
@@ -327,7 +327,7 @@ fn admitted_message_finishes_both_observers_after_sender_retirement() -> TestRes
 
 #[test]
 fn retired_sender_cannot_admit_message_with_its_replacement_address() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::configured(Verdict::Allow, false, false, true)?;
         let sender = account("alice@localhost")?;
         let recipient = account("bob@localhost")?;
@@ -414,7 +414,7 @@ fn retired_sender_cannot_admit_message_with_its_replacement_address() -> TestRes
 
 #[test]
 fn origins_share_policy_archive_delivery_and_observer_composition() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(Verdict::Allow, false, false)?;
         let sender = account("alice@localhost")?;
         let session = fixture
@@ -685,7 +685,7 @@ fn policy_and_archive_rejections_return_before_delivery_and_observers() -> TestR
 
 #[test]
 fn observer_failures_preserve_delivery_and_its_single_metric() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(Verdict::Allow, false, true)?;
         let recipient = fixture
             .handle
@@ -722,7 +722,7 @@ fn observer_failures_preserve_delivery_and_its_single_metric() -> TestResult {
 
 #[test]
 fn missing_recipient_rejections_depend_on_origin_and_record_one_delivery_outcome() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut fixture = Fixture::new(Verdict::Allow, false, false)?;
         let mut extensions = Extensions::default();
         extensions.register(Arc::new(lonewolf_extension::offline::Offline::new(

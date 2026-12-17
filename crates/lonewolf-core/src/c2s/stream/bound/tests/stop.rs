@@ -81,7 +81,7 @@ impl Client {
 }
 
 fn run(test: impl Future<Output = TestResult>) -> TestResult {
-    Runtime::new()?.block_on(timeout(Duration::from_secs(30), test))?
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(30), test))?
 }
 
 fn stop_signal() -> (oneshot::Sender<Instant>, close::ShutdownSignal) {

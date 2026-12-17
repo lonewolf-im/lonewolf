@@ -315,7 +315,7 @@ fn cross_host_iq_set_reports_own_block_before_the_recipient_policy() -> TestResu
     use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
     use lonewolf_storage::roster::RosterJid;
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let mut config = Config::default();
         config.hosts.insert(
@@ -482,7 +482,7 @@ fn iq_destination_host_matrix_uses_only_exact_normalized_domains() -> TestResult
 
 #[test]
 fn iq_destination_rejections_precede_target_work_and_never_deliver() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let fixture = Fixture::new(&[]).await?;
         let alice = account(&fixture.storage, "alice@localhost").await?;
         let unavailable = account(&fixture.storage, "offline@localhost").await?;

@@ -23,7 +23,7 @@ type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn run(test: impl Future<Output = TestResult>) -> TestResult {
     compio::runtime::Runtime::new()?
-        .block_on(compio::time::timeout(Duration::from_secs(5), test))?
+        .block_on(crate::test_time::timeout(Duration::from_secs(5), test))?
 }
 
 #[derive(Clone)]

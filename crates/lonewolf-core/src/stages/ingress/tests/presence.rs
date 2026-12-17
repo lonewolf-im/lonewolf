@@ -395,7 +395,7 @@ fn local_and_remote_probes_share_one_authorization() -> TestResult {
 
 #[test]
 fn probe_visibility_and_policy_keep_one_snapshot_while_waiting_for_turn() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         for (source, target, from, to, check_exists, owner) in [
             (
                 Some("alice@localhost"),

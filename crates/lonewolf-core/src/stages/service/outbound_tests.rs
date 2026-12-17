@@ -124,7 +124,7 @@ async fn alice_blocks_the_room(storage: &RedbStorage) -> TestResult<AccountKey> 
 
 #[test]
 fn handler_routing_keeps_reporting_success_for_a_missing_resource_of_a_blocker() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
         let router = blocking_router()?;
@@ -156,7 +156,7 @@ fn handler_routing_keeps_reporting_success_for_a_missing_resource_of_a_blocker()
 
 #[test]
 fn a_send_to_a_missing_resource_of_a_blocker_is_gone() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
         let router = blocking_router()?;
@@ -206,7 +206,7 @@ fn service_unavailable_presence_never_retires_a_resource() -> TestResult {
         RosterItem, RosterSubscription, RosterWrites, SubscriptionState,
     };
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
         let config = Config::default();
@@ -308,7 +308,7 @@ fn service_unavailable_presence_never_retires_a_resource() -> TestResult {
 
 #[test]
 fn drain_services_waits_for_a_send_in_flight() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
         let mut router = blocking_router()?;
@@ -578,7 +578,7 @@ fn assert_error_condition(
 
 #[test]
 fn a_service_iq_get_to_a_local_bare_jid_is_answered_to_the_service() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::new(None).await?;
         let sender = conference.sender()?;
         assert_eq!(sender.send(parsed(VCARD_GET).await?).await, Sent::Delivered);
@@ -603,7 +603,7 @@ fn a_service_iq_get_to_a_local_bare_jid_is_answered_to_the_service() -> TestResu
 
 #[test]
 fn a_service_iq_set_to_a_local_bare_jid_gets_the_iq_stage_error() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::new(None).await?;
         let sender = conference.sender()?;
         let set = concat!(
@@ -625,7 +625,7 @@ fn a_service_iq_set_to_a_local_bare_jid_gets_the_iq_stage_error() -> TestResult 
 #[test]
 fn a_service_iq_to_a_missing_local_account_is_answered_with_an_error_to_the_service() -> TestResult
 {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::new(None).await?;
         let sender = conference.sender()?;
         let get = "<iq type='get' id='missing' from='room@conference.localhost/nick' to='bob@localhost'><vCard xmlns='vcard-temp'/></iq>";
@@ -642,7 +642,7 @@ fn a_service_iq_to_a_missing_local_account_is_answered_with_an_error_to_the_serv
 
 #[test]
 fn a_service_iq_get_to_a_local_blocker_gets_the_policy_error() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::new(None).await?;
         let mut arena = Arena::try_new(ArenaConfig::default())?;
         let room = Jid::parse_in(ROOM_OCCUPANT, &mut arena)?;
@@ -668,7 +668,7 @@ fn a_service_iq_get_to_a_local_blocker_gets_the_policy_error() -> TestResult {
 
 #[test]
 fn a_service_iq_request_to_a_domain_jid_is_still_failed() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::new(None).await?;
         let sender = conference.sender()?;
         for xml in [
@@ -716,7 +716,7 @@ fn assert_from_the_room(stanza: &RoutedStanza<GlobalChunkAllocator>, id: &str) -
 #[test]
 fn a_service_normal_message_to_a_local_bare_jid_reaches_the_highest_priority_resource() -> TestResult
 {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::new(None).await?;
         let desk = conference.available("desk", 1).await?;
         let phone = conference.available("phone", 5).await?;
@@ -743,7 +743,7 @@ fn a_service_normal_message_to_a_local_bare_jid_reaches_the_highest_priority_res
 
 #[test]
 fn a_service_message_without_a_type_to_a_bare_jid_is_sent_as_normal() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::new(None).await?;
         let desk = conference.available("desk", 0).await?;
         let sender = conference.sender()?;
@@ -766,7 +766,7 @@ fn a_service_message_without_a_type_to_a_bare_jid_is_sent_as_normal() -> TestRes
 
 #[test]
 fn a_service_normal_message_to_an_offline_account_is_stored_for_its_next_session() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::with_offline().await?;
         let sender = conference.sender()?;
         assert_sent(
@@ -795,7 +795,7 @@ fn a_service_normal_message_to_an_offline_account_is_stored_for_its_next_session
 
 #[test]
 fn a_service_normal_message_beyond_the_offline_quota_is_failed() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::with_offline_limits(OfflineLimits {
             max_messages_per_account: NonZeroU32::MIN,
         })
@@ -834,7 +834,7 @@ fn a_service_normal_message_beyond_the_offline_quota_is_failed() -> TestResult {
 #[test]
 fn a_service_normal_message_to_a_missing_account_is_gone_without_an_error_to_the_service()
 -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::with_offline().await?;
         let sender = conference.sender()?;
         assert_sent(
@@ -854,7 +854,7 @@ fn a_service_normal_message_to_a_missing_account_is_gone_without_an_error_to_the
 
 #[test]
 fn a_service_normal_message_to_an_offline_account_without_offline_storage_is_gone() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::new(None).await?;
         let sender = conference.sender()?;
         assert_sent(
@@ -875,7 +875,7 @@ fn a_service_normal_message_to_an_offline_account_without_offline_storage_is_gon
 #[test]
 fn a_service_normal_message_to_a_blocker_is_filtered_without_an_error_to_the_service() -> TestResult
 {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::with_offline().await?;
         conference.block_the_room().await?;
         let desk = conference.available("desk", 0).await?;
@@ -898,7 +898,7 @@ fn a_service_normal_message_to_a_blocker_is_filtered_without_an_error_to_the_ser
 
 #[test]
 fn a_service_presence_or_other_message_to_a_bare_or_domain_jid_is_still_failed() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let conference = Conference::with_offline().await?;
         let desk = conference.available("desk", 0).await?;
         let sender = conference.sender()?;
@@ -960,7 +960,7 @@ fn a_service_presence_or_other_message_to_a_bare_or_domain_jid_is_still_failed()
 #[test]
 fn a_service_iq_request_to_a_remote_bare_jid_is_routed_remotely() -> TestResult {
     use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let directory = tempfile::tempdir()?;
         let hosts = federating_service_hosts(directory.path())?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
@@ -1009,7 +1009,7 @@ fn a_service_iq_request_to_a_remote_bare_jid_is_routed_remotely() -> TestResult 
 fn a_service_normal_message_to_a_remote_bare_jid_is_handed_to_federation() -> TestResult {
     use crate::s2s::outbound::RemoteFailure;
     use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let directory = tempfile::tempdir()?;
         let hosts = federating_service_hosts(directory.path())?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
@@ -1078,7 +1078,7 @@ fn a_service_normal_message_to_a_remote_bare_jid_is_handed_to_federation() -> Te
 
 #[test]
 fn the_answer_reaches_a_handler_that_sends_again_without_deadlock() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let (report, sent_again) = async_channel::unbounded();
         let conference = Conference::new(Some((parsed(VCARD_GET).await?, report))).await?;
         let sender = conference.sender()?;

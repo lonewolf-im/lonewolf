@@ -206,7 +206,7 @@ fn presence(id: &str, full: bool) -> TestResult<RoutedStanza<GlobalChunkAllocato
 
 #[test]
 fn session_iq_sets_never_open_storage() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(Handler {
             payload: true,
@@ -252,7 +252,7 @@ fn session_iq_sets_never_open_storage() -> TestResult {
 
 #[test]
 fn session_iq_tag_changes_apply_before_the_reply() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(Handler::default());
         let (router, mut session) = setup(&fixture, &handler).await?;
@@ -293,7 +293,7 @@ fn session_iq_tag_changes_apply_before_the_reply() -> TestResult {
 
 #[test]
 fn deliveries_admitted_before_a_session_iq_precede_its_reply() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(Handler {
             change: PlMutex::new(Some(TagChange::Insert(SessionTag::Carbons))),
@@ -331,7 +331,7 @@ fn deliveries_admitted_before_a_session_iq_precede_its_reply() -> TestResult {
 
 #[test]
 fn session_iq_errors_use_the_generic_error_reply() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(Handler::default());
         let (router, mut session) = setup(&fixture, &handler).await?;
@@ -371,7 +371,7 @@ fn session_iq_errors_use_the_generic_error_reply() -> TestResult {
 
 #[test]
 fn session_iq_policy_and_destinations_run_first() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         for guard in [false, true] {
             let handler = Arc::new(Handler {
@@ -403,7 +403,7 @@ fn session_iq_policy_and_destinations_run_first() -> TestResult {
 
 #[test]
 fn session_iq_lookup_excludes_gets_server_and_missing_handlers() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(Handler::default());
         let (router, mut session) = setup(&fixture, &handler).await?;
@@ -431,7 +431,7 @@ fn session_iq_lookup_excludes_gets_server_and_missing_handlers() -> TestResult {
 #[test]
 fn session_iq_retirement_returns_an_omitted_internal_error_and_stopped_router_closes() -> TestResult
 {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(Handler {
             change: PlMutex::new(Some(TagChange::Insert(SessionTag::Carbons))),

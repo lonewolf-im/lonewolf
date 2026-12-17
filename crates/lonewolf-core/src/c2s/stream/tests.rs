@@ -96,7 +96,7 @@ fn run_case_with_timeouts(
     establishment_timeout: Duration,
     authentication_timeout: Duration,
 ) -> Result<(CloseOutcome, Duration, String), Box<dyn Error>> {
-    Runtime::new()?.block_on(timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let listener = crate::connection::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let address = listener.local_addr()?;
         let mut client = StdTcpStream::connect(address)?;
@@ -311,7 +311,7 @@ fn run_starttls_restart_case_with_timeout(
     wait_for_timeout: bool,
 ) -> Result<(CloseOutcome, String, String), Box<dyn Error + Send + Sync>> {
     let restart_open = restart_open.to_owned();
-    Runtime::new()?.block_on(timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let listener = crate::connection::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let hosts = hosts()?;
         let mut roots = RootCertStore::empty();
@@ -425,7 +425,7 @@ fn blocked_certificate_preparation_cancels_without_losing_completed_tls()
     use compio::io::compat::AsyncStream;
     use futures_rustls::TlsAcceptor;
     use futures_util::FutureExt as _;
-    Runtime::new()?.block_on(timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let hosts = hosts()?;
         let mut roots = RootCertStore::empty();
         roots.add(
@@ -561,7 +561,7 @@ where
         + 'static,
 {
     let tls_open = tls_open.to_owned();
-    Runtime::new()?.block_on(timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let hosts = hosts()?;
         let mut roots = RootCertStore::empty();
         roots.add(

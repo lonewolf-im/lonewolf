@@ -55,7 +55,7 @@ const CHAT_TO_ALICE: &str =
     "<message from='alice@remote.test/desk' to='alice@localhost/desk' type='chat' id='m'>";
 
 fn run_test(test: impl Future<Output = TestResult>) -> TestResult {
-    Runtime::new()?.block_on(timeout(TIMEOUT, test))?
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, test))?
 }
 
 struct TestService;

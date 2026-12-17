@@ -168,7 +168,7 @@ impl PolicyHandler<RedbStorage> for OrdinaryCheck {
 
 #[test]
 fn addressed_iq_get_keeps_the_admitted_read_and_set_uses_the_writer_view() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(
+    Runtime::new()?.block_on(crate::test_time::timeout(
         std::time::Duration::from_secs(5),
         async {
             let directory = tempfile::tempdir()?;

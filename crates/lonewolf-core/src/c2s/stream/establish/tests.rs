@@ -43,7 +43,7 @@ impl Write for Wire {
 
 #[test]
 fn direct_client_hello_requires_known_sni_and_role_correct_optional_alpn() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT * 4, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT * 4, async {
         let config = Config::default();
         let hosts = Hosts::new(&config.hosts, None)?;
         for (name, protocols, success) in [
@@ -133,7 +133,7 @@ fn direct_client_hello_requires_known_sni_and_role_correct_optional_alpn() -> Te
 
 #[test]
 fn direct_first_header_uses_sni_host_and_rejects_another_configured_host() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT * 2, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT * 2, async {
         let hosts = crate::hosts::test_support::managed_hosts()?;
         let (certificate, key) = crate::hosts::test_support::material(
             rcgen::CertificateParams::new(vec!["example.com".into()])?,
@@ -195,7 +195,7 @@ fn direct_first_header_uses_sni_host_and_rejects_another_configured_host() -> Te
 
 #[test]
 fn direct_establishment_timeout_and_shutdown_abort_before_xml() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let hosts = Hosts::new(&Config::default().hosts, None)?;
         for shutdown in [false, true] {
             let listener = crate::connection::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;

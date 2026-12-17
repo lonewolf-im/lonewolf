@@ -25,7 +25,7 @@ const ERRORS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
 
 fn run(test: impl Future<Output = TestResult>) -> TestResult {
     compio::runtime::Runtime::new()?
-        .block_on(compio::time::timeout(Duration::from_secs(5), test))?
+        .block_on(crate::test_time::timeout(Duration::from_secs(5), test))?
 }
 
 struct Fixture<A: ChunkAllocator> {

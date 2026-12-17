@@ -439,7 +439,7 @@ impl MessageObserver<GlobalChunkAllocator, RedbStorage> for Messages {
 
 #[test]
 fn inbound_delivery_archives_and_observes_actual_holders_and_received_carbons() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let messages = Arc::new(Messages { verdict: Verdict::Allow, archive_reject: false, steps: PlMutex::new(Vec::new()) });
         let mut extensions = Extensions::default();
         extensions.register(messages.clone())?;
@@ -939,7 +939,7 @@ fn inbound_iq_answer_admission_is_best_effort_on_full_and_stopped_routes() -> Te
 
 #[test]
 fn inbound_iq_builtin_handlers_keep_remote_non_owner_rules() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let mut extensions = Extensions::default();
         extensions.register(Arc::new(lonewolf_extension::disco::Disco))?;
         extensions.register(Arc::new(lonewolf_extension::ping::Ping))?;
@@ -1001,7 +1001,7 @@ fn inbound_iq_builtin_handlers_keep_remote_non_owner_rules() -> TestResult {
 
 #[test]
 fn inbound_iq_normalizes_one_recipient_policy_for_every_type_and_target() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         for (verdict, condition, text, application) in [
             (Verdict::Drop, StanzaErrorCondition::ServiceUnavailable, default_text(StanzaErrorCondition::ServiceUnavailable), false),
             (Verdict::OutboundBlocked, StanzaErrorCondition::ServiceUnavailable, default_text(StanzaErrorCondition::ServiceUnavailable), false),
@@ -1035,7 +1035,7 @@ fn inbound_iq_normalizes_one_recipient_policy_for_every_type_and_target() -> Tes
 
 #[test]
 fn full_iq_policy_and_visibility_share_snapshot_and_wait_for_target_ticket() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         async {
             let handler = Arc::new(Iqs::new(Verdict::Allow, true));
@@ -1112,7 +1112,7 @@ fn full_iq_policy_and_visibility_share_snapshot_and_wait_for_target_ticket() -> 
 
 #[test]
 fn full_iq_requests_map_unknown_and_full_mailbox_and_responses_are_silent() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         async {
             let handler = Arc::new(Iqs::new(Verdict::Allow, true));
@@ -1198,7 +1198,7 @@ fn full_iq_requests_map_unknown_and_full_mailbox_and_responses_are_silent() -> T
 
 #[test]
 fn full_iq_responses_without_policies_need_no_visibility_and_ignore_stopped_router() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::with_mailbox(Extensions::default(), &[], COUNTED_MAILBOX)?;
         let phone = fixture.context.router.register(&account()?, Some("phone"), NonZeroUsize::MIN).await?;
         for _ in 0..65 { fixture.dispatch(&iq_xml("result", "bob@example.com/phone", "")).await?; }
@@ -1287,7 +1287,7 @@ fn invalid_tail_result_suppresses_valid_prefix_after_get_and_committed_set() -> 
 
 #[test]
 fn server_iq_set_waits_for_effects_and_keeps_committed_work_on_cancellation() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         for cancel in [false, true] {
             let handler = Arc::new(Iqs::new(Verdict::Allow, true));
             let (entered, reached) = oneshot::channel(); let (release, resume) = oneshot::channel();
@@ -1350,7 +1350,7 @@ fn server_iq_effect_failure_propagates_after_one_commit_without_account_sender()
 
 #[test]
 fn full_iq_response_policy_keeps_target_ticket_without_visibility() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         async {
             let handler = Arc::new(Iqs::new(Verdict::Allow, false));
@@ -1486,7 +1486,7 @@ fn additional_iq_results_keep_list_order_shared_arena_and_final_reply() -> TestR
 
 #[test]
 fn guarded_get_effects_finish_once_after_foreground_cancellation() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         async {
             let handler = Arc::new(Iqs::new(Verdict::Allow, false));
@@ -1820,7 +1820,7 @@ impl PresenceHandler<GlobalChunkAllocator, RedbStorage> for ProbeReplyPolicy {
 
 #[test]
 fn inbound_probe_skips_a_reply_whose_resource_retires_after_candidate_selection() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         async {
             let (entered, reached) = oneshot::channel();
@@ -1887,7 +1887,7 @@ fn inbound_probe_skips_a_reply_whose_resource_retires_after_candidate_selection(
 
 #[test]
 fn inbound_probe_visibility_and_policy_share_ordered_snapshot() -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         async {
             let handler = Arc::new(Iqs::new(Verdict::Allow, true));
@@ -2803,7 +2803,7 @@ fn inbound_subscription_waits_for_ordered_effects_and_survives_cancellation() ->
         fixture.finish().await
     };
     compio::runtime::Runtime::new()?
-        .block_on(compio::time::timeout(Duration::from_secs(5), scenario))?
+        .block_on(crate::test_time::timeout(Duration::from_secs(5), scenario))?
 }
 
 struct HostedService {
@@ -2836,7 +2836,7 @@ impl lonewolf_extension::service::ServiceHandler<GlobalChunkAllocator, RedbStora
 #[test]
 fn registered_service_dispatch_bypasses_account_stages_for_all_kinds_and_replies_only_when_eligible()
 -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let messages = Arc::new(Messages { verdict: Verdict::Drop, archive_reject: true, steps: PlMutex::new(Vec::new()) });
         let mut fixture = Fixture::new(Extensions::default(), &[])?;
         let service = Arc::new(HostedService { calls: PlMutex::new(Vec::new()) });

@@ -88,7 +88,7 @@ fn dispatcher() -> io::Result<CoreDispatcher> {
 
 #[test]
 fn port_zero_reports_each_listener_after_every_worker_binds() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let dispatcher = dispatcher()?;
         let (events, observed) = async_channel::bounded(8);
         let specs = (0..2)
@@ -132,7 +132,7 @@ fn port_zero_reports_each_listener_after_every_worker_binds() -> TestResult {
 
 #[test]
 fn rejection_callback_observes_the_peer_socket_already_closed() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let dispatcher = dispatcher()?;
         let (events, observed) = async_channel::bounded(1);
         let (release, gate) = async_channel::bounded(1);
@@ -171,7 +171,7 @@ fn rejection_callback_observes_the_peer_socket_already_closed() -> TestResult {
 
 #[test]
 fn fatal_accept_is_reported_before_a_pending_connection_drains() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let dispatcher = dispatcher()?;
         let (ready, readiness) = oneshot::channel();
         let (stop, stopped) = oneshot::channel();
@@ -356,7 +356,7 @@ fn bound_specs(
 #[test]
 fn bound_registrations_follow_worker_bind_close_and_startup_rollback() -> TestResult {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT * 2, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT * 2, async {
         for kind in [ListenerKind::C2s, ListenerKind::S2s] {
             let dispatcher = dispatcher()?;
             let counts = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
@@ -405,7 +405,7 @@ fn ordinary_timeouts_do_not_claim_listener_drain_exhaustion() {
 
 #[test]
 fn later_worker_deadline_survives_an_earlier_join_error() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let dispatcher = dispatcher()?;
         let (stop, _stopped) = oneshot::channel();
         let mut listeners = ListenerSet::with_test_channels(
@@ -460,7 +460,7 @@ fn later_worker_deadline_survives_an_earlier_join_error() -> TestResult {
 
 #[test]
 fn failure_consumption_preserves_deadline_metadata_for_join() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let dispatcher = dispatcher()?;
         for marked in [false, true] {
             let (stop, _stopped) = oneshot::channel();

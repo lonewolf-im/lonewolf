@@ -162,7 +162,7 @@ fn cancelled_authenticated_stream(closing: bool) -> Result<(), Box<dyn std::erro
     use crate::hosts::Hosts;
     use crate::router::{Router, local::LocalRouter};
 
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut config = crate::Config {
             components: toml::from_str("[domains.'muc.localhost']\nsecret='component-test-secret-0001'")?,
             ..crate::Config::default()
@@ -301,7 +301,7 @@ fn already_ready_shutdown_on_first_plaintext_serve_poll_sends_xml_and_releases_o
     use crate::hosts::Hosts;
     use crate::router::{Router, local::LocalRouter};
 
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let config = crate::Config {
             components: toml::from_str("[domains.'muc.localhost']\nsecret='component-test-secret-0001'")?,
             ..crate::Config::default()

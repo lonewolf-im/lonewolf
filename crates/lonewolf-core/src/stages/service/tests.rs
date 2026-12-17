@@ -27,7 +27,7 @@ use crate::router::{MailboxBudget, Registration, Router};
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn run(test: impl Future<Output = TestResult>) -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), test))?
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), test))?
 }
 
 struct RejectingService;
@@ -522,7 +522,7 @@ fn component_dispatch_consumes_one_full_queue_attempt_and_falls_back_after_detac
 
 #[test]
 fn dispatch_replies_only_to_iq_requests_and_non_error_messages() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new()?;
         let route = fixture.handle.service("echo.localhost").ok_or("missing service")?;
         for (xml, rejected) in [
@@ -552,7 +552,7 @@ fn dispatch_replies_only_to_iq_requests_and_non_error_messages() -> TestResult {
 
 #[test]
 fn outbound_requires_the_service_sender_domain_and_a_supported_destination() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new()?;
         let mut arena = Arena::try_new(ArenaConfig::default())?;
         let recipient =
@@ -697,7 +697,7 @@ fn service_remote_outbound_uses_real_admission_and_maps_each_failure() -> TestRe
         RemoteFailure,
         test_support::{AdmissionState, Fixture as RemoteFixture},
     };
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let directory = tempfile::tempdir()?;
         let hosts = federating_service_hosts(directory.path())?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;

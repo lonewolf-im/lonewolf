@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use compio::runtime::Runtime;
-use compio::time::timeout;
 use futures_channel::oneshot;
 use futures_util::future::join;
 use futures_util::poll;
@@ -36,6 +35,7 @@ use crate::config::Config;
 use crate::hosts::Hosts;
 use crate::router::local::LocalRouter;
 use crate::router::{Router, ServiceRoute};
+use crate::test_time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 

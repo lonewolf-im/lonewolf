@@ -249,7 +249,7 @@ fn event(
 
 #[test]
 fn sent_events_hold_only_the_sending_session() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (fixture, recorder) = fixture(false).await?;
         presence(&fixture.registration, 0).await?;
         let desk = register(&fixture, "alice@localhost", "desk").await?;
@@ -285,7 +285,7 @@ fn sent_events_hold_only_the_sending_session() -> TestResult {
 
 #[test]
 fn received_events_hold_the_bare_message_recipient() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (fixture, recorder) = fixture(false).await?;
         let laptop = register(&fixture, "bob@localhost", "laptop").await?;
         presence(&laptop, 1).await?;
@@ -326,7 +326,7 @@ fn received_events_hold_the_bare_message_recipient() -> TestResult {
 
 #[test]
 fn same_account_events_hold_the_sender_and_the_recipient() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (fixture, recorder) = fixture(false).await?;
         let desk = register(&fixture, "alice@localhost", "desk").await?;
         let phone = register(&fixture, "alice@localhost", "phone").await?;
@@ -362,7 +362,7 @@ fn same_account_events_hold_the_sender_and_the_recipient() -> TestResult {
 
 #[test]
 fn stored_events_hold_no_session() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (fixture, recorder) = fixture(true).await?;
         let desk = register(&fixture, "alice@localhost", "desk").await?;
         let sender = desk.session_id();
@@ -397,7 +397,7 @@ fn stored_events_hold_no_session() -> TestResult {
 
 #[test]
 fn rejected_sent_events_carry_the_queued_error() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (fixture, recorder) = fixture(false).await?;
         let desk = register(&fixture, "alice@localhost", "desk").await?;
         let sender = desk.session_id();
@@ -427,7 +427,7 @@ fn rejected_sent_events_carry_the_queued_error() -> TestResult {
 
 #[test]
 fn service_work_and_callback_progress_during_a_separate_client_flush() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         use lonewolf_extension::blocking::{Blocking, NAME};
 
         let (mut fixture, recorder) = fixture(false).await?;
@@ -496,7 +496,7 @@ fn service_work_and_callback_progress_during_a_separate_client_flush() -> TestRe
 
 #[test]
 fn service_events_report_holders_and_rejections() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (mut fixture, recorder) = fixture(false).await?;
         fixture.router = fixture.router.with_services(BTreeMap::from([(
             "echo.localhost".into(),
@@ -554,7 +554,7 @@ fn service_events_report_holders_and_rejections() -> TestResult {
 
 #[test]
 fn service_received_events_hold_the_admitted_session() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (mut fixture, recorder) = fixture(false).await?;
         let reply = RoutedStanza::from_parsed(
             parsed("<message from='echo.localhost' to='bob@localhost/phone' type='chat'/>").await?,

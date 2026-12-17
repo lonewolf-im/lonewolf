@@ -190,7 +190,7 @@ async fn request(target: &str) -> TestResult<Parsed<Stanza, GlobalChunkAllocator
 
 #[test]
 fn c2s_full_iq_policy_and_visibility_share_ordered_snapshot_and_target_ticket() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(PolicyVisibility::new(false));
         let (entered, reached) = oneshot::channel();
@@ -285,7 +285,7 @@ fn same_account_full_iq_calls_visibility_and_preserves_its_failure() -> TestResu
 
 #[test]
 fn full_iq_completion_drains_mailbox_in_order_until_resource_admission_finishes() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(PolicyVisibility::new(false));
         let (visible, visibility_done) = oneshot::channel();
@@ -341,7 +341,7 @@ fn full_iq_completion_drains_mailbox_in_order_until_resource_admission_finishes(
 
 #[test]
 fn detached_full_iq_rechecks_source_liveness_after_ticket_wait() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(PolicyVisibility::new(false));
         let (visible, visibility_done) = oneshot::channel();
@@ -397,7 +397,7 @@ async fn probe_request(target: &str) -> TestResult<Parsed<Stanza, GlobalChunkAll
 
 #[test]
 fn local_probe_shares_snapshot_waits_for_target_and_drains_until_delivery() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(PolicyVisibility::new(false));
         let (entered, reached) = oneshot::channel();

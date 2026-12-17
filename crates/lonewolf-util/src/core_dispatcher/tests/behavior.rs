@@ -25,7 +25,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const TWO: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 fn run_test(test: impl Future<Output = TestResult>) -> TestResult {
-    Runtime::new()?.block_on(timeout(TIMEOUT, test))?
+    Runtime::new()?.block_on(async { timeout(TIMEOUT, test).await })?
 }
 
 fn dispatcher() -> io::Result<CoreDispatcher> {

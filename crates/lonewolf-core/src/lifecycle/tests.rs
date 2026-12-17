@@ -492,7 +492,7 @@ fn ready_listener_deadline_overrides_cleanup_errors_but_preserves_primary() {
 
 #[test]
 fn listener_only_outer_deadline_maps_global_drain_after_backgrounds_finish() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let dispatcher =
             CoreDispatcher::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)?;
         for kind in [ListenerKind::C2s, ListenerKind::S2s, ListenerKind::Component] {
@@ -540,7 +540,7 @@ fn listener_only_outer_deadline_maps_global_drain_after_backgrounds_finish() -> 
 
 #[test]
 fn ready_listener_join_does_not_infer_exhaustion_from_the_clock() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, async {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
         let dispatcher =
             CoreDispatcher::new(std::num::NonZeroUsize::MIN, std::num::NonZeroUsize::MIN)?;
         for kind in [

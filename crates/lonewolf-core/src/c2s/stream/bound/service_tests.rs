@@ -229,7 +229,7 @@ async fn entered(
 
 #[test]
 fn service_withdrawal_releases_account_ticket_before_offline_reply() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         for terminal in [false, true] {
             let service = Arc::new(TestService {
                 offline: true,
@@ -511,7 +511,7 @@ async fn canceled_unavailable(directed: bool) -> TestResult {
 
 #[test]
 fn canceled_directed_service_unavailable_remains_tracked_until_completion() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(
+    Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         canceled_unavailable(true),
     ))?
@@ -519,7 +519,7 @@ fn canceled_directed_service_unavailable_remains_tracked_until_completion() -> T
 
 #[test]
 fn canceled_broadcast_service_unavailable_remains_tracked_until_completion() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(
+    Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         canceled_unavailable(false),
     ))?
@@ -528,7 +528,7 @@ fn canceled_broadcast_service_unavailable_remains_tracked_until_completion() -> 
 #[test]
 fn delayed_service_available_finishes_before_terminal_withdrawal_and_replacement_join() -> TestResult
 {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (service, notice, release) = TestService::delayed(PresenceType::Available);
         let mut fixture = fixture(service.clone()).await?;
         let mut old = session(&fixture).await?;
@@ -737,7 +737,7 @@ async fn run_terminal_component_broadcast(replace: bool) -> TestResult {
 
 #[test]
 fn terminal_component_broadcast_waits_for_in_flight_directed_service_presence() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(
+    Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         run_terminal_component_broadcast(false),
     ))?
@@ -745,7 +745,7 @@ fn terminal_component_broadcast_waits_for_in_flight_directed_service_presence() 
 
 #[test]
 fn replacement_roster_presence_waits_for_terminal_component_broadcast() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(
+    Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         run_terminal_component_broadcast(true),
     ))?

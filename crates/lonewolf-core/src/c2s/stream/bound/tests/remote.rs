@@ -134,7 +134,7 @@ fn assert_blocked<E: ArenaRead>(view: &StanzaRef<'_, E>) -> TestResult {
 
 #[test]
 fn outbound_block_uses_cancel_without_changing_generic_not_acceptable() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         for verdict in [
             Verdict::Reject {
@@ -182,7 +182,7 @@ fn outbound_block_uses_cancel_without_changing_generic_not_acceptable() -> TestR
 
 #[test]
 fn outbound_blocked_iq_and_directed_presence_keep_the_requesting_resource() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let mut remote = RemoteFixture::new(AdmissionState::Link)?;
         let policy = Arc::new(Policy {
@@ -290,7 +290,7 @@ fn outbound_block_hides_mutual_block() -> TestResult {
         }
     }
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let mut arena = Arena::try_new(Default::default())?;
         let alice = Jid::parse_in("alice@localhost", &mut arena)?.resolve(&arena)?;
@@ -381,7 +381,7 @@ fn outbound_block_hides_mutual_block() -> TestResult {
 
 #[test]
 fn remote_iq_policy_matrix_uses_authenticated_outbound_identity() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         for enabled in [true, false] {
             for kind in [IqType::Get, IqType::Set, IqType::Result, IqType::Error] {
@@ -441,7 +441,7 @@ fn remote_iq_policy_matrix_uses_authenticated_outbound_identity() -> TestResult 
 
 #[test]
 fn remote_iq_admission_failures_answer_only_requests() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         for kind in [IqType::Get, IqType::Set, IqType::Result, IqType::Error] {
             for mode in ["busy", "not_found", "timeout", "stopped"] {
@@ -568,7 +568,7 @@ fn remote_messages_keep_sender_policy_archive_sent_observers_and_carbons() -> Te
     use lonewolf_extension::archive::ArchiveDirection;
     use lonewolf_extension::delivery::SessionTag;
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         for kind in [MessageType::Chat, MessageType::Headline, MessageType::Error] {
             for verdict in [Verdict::Allow, rejection(true, true), Verdict::Drop] {
@@ -640,7 +640,7 @@ fn remote_messages_keep_sender_policy_archive_sent_observers_and_carbons() -> Te
 
 #[test]
 fn remote_client_probes_apply_normalized_owner_policy() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let fixture = Fixture::new(&[]).await?;
         for enabled in [false, true] {
             for mode in ["allow", "reject", "drop", "failure"] {
@@ -673,7 +673,7 @@ fn remote_client_probes_apply_normalized_owner_policy() -> TestResult {
 
 #[test]
 fn remote_client_probe_admission_failures_do_not_bounce() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let fixture = Fixture::new(&[]).await?;
         for mode in ["busy", "not_found", "timeout", "stopped"] {
             let mut remote = RemoteFixture::new(match mode {
@@ -785,7 +785,7 @@ impl PolicyHandler<RedbStorage> for ProbePolicy {
 fn initial_remote_probes_follow_broadcast_fifo_and_original_policy_snapshot() -> TestResult {
     use lonewolf_storage::roster::RosterJid;
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let fixture = Fixture::new(&[]).await?;
         for enabled in [false, true] {
             for mode in ["none", "reject", "handler"] {
@@ -1023,7 +1023,7 @@ fn initial_remote_probes_follow_broadcast_fifo_and_original_policy_snapshot() ->
 
 #[test]
 fn remote_directed_limits_explicit_and_terminal_withdrawals_use_real_queue() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let fixture = Fixture::new(&[]).await?;
         for terminal in [false, true] {
             let mut remote = RemoteFixture::with_capacity(
@@ -1198,7 +1198,7 @@ fn remote_directed_limits_explicit_and_terminal_withdrawals_use_real_queue() -> 
 
 #[test]
 fn remote_presence_errors_and_trusted_snapshots_do_not_apply_policy() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let fixture = Fixture::new(&[]).await?;
         let mut remote = RemoteFixture::with_capacity(AdmissionState::Link, NonZeroUsize::new(4).ok_or("capacity")?)?;
         let policy = Arc::new(Policy { verdict: Verdict::Drop, fail: true, checks: PlMutex::new(Vec::new()) });
@@ -1232,7 +1232,7 @@ fn remote_presence_errors_and_trusted_snapshots_do_not_apply_policy() -> TestRes
 fn stopped_initial_broadcast_or_probe_releases_ticket_and_completion() -> TestResult {
     use lonewolf_storage::roster::RosterJid;
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let fixture = Fixture::new(&[]).await?;
         for broadcast_fails in [false, true] {
             let mut remote = RemoteFixture::with_capacity(
@@ -1444,7 +1444,7 @@ async fn subscription_session<'a>(
 
 #[test]
 fn subscription_handoff_checks_the_original_session_after_sender_work() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let mut remote = RemoteFixture::new(AdmissionState::Link)?;
         let sender = Arc::new(SubscriptionSender::default());
@@ -1495,7 +1495,7 @@ fn subscription_handoff_checks_the_original_session_after_sender_work() -> TestR
 
 #[test]
 fn remote_subscription_direct_branches_keep_policy_and_admission_errors() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(15), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(15), async {
         let fixture = Fixture::new(&[]).await?;
         for branch in ["none", "continue"] {
             for mode in ["allow", "reject", "drop", "busy", "not_found", "timeout", "stopped", "disabled"] {
@@ -1561,7 +1561,7 @@ fn remote_subscription_direct_branches_keep_policy_and_admission_errors() -> Tes
 #[test]
 fn remote_subscription_commits_pending_out_and_pushes_after_queue_admission() -> TestResult {
     use lonewolf_storage::roster::{RosterReads, SubscriptionState};
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         for enabled in [true, false] {
             let fixture = Fixture::new(&[]).await?;
             let mut remote = RemoteFixture::new(AdmissionState::Link)?;
@@ -1840,7 +1840,7 @@ fn first_pending_page_is_counted_when_the_presence_echo_write_fails() -> TestRes
 fn retired_session_stops_pending_replay_before_the_next_page() -> TestResult {
     use lonewolf_storage::roster::{PendingSubscription, RosterReads, RosterWrites};
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let close = b"</status></presence>";
         let mut first = b"<presence xmlns='jabber:client' from='alice@localhost' to='bob@localhost' type='subscribe' id='pending'><status>".to_vec();
         first.resize(REPLAY_PAGE_BYTES.get() - close.len(), b'x');

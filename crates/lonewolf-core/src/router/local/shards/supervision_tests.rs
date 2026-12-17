@@ -21,7 +21,7 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 fn run(test: impl Future<Output = TestResult>) -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(TIMEOUT, test))?
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, test))?
 }
 
 fn account(value: &str) -> TestResult<AccountKey> {

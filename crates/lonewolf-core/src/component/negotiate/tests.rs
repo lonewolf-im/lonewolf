@@ -62,7 +62,7 @@ impl Fixture {
 }
 
 fn established_tls_without_application_bytes(shutdown: bool, cancel_close: bool) -> TestResult {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         async {
             let fixture = Fixture::new(ComponentTlsMode::Direct)?;
@@ -259,7 +259,7 @@ fn cancelled_post_tls_close_preserves_shutdown_and_releases_admission() -> TestR
 #[test]
 fn shutdown_during_a_held_header_write_finishes_that_header_without_opening_another() -> TestResult
 {
-    compio::runtime::Runtime::new()?.block_on(compio::time::timeout(
+    compio::runtime::Runtime::new()?.block_on(crate::test_time::timeout(
         Duration::from_secs(5),
         async {
             let fixture = Fixture::new(ComponentTlsMode::None)?;

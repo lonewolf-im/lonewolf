@@ -65,7 +65,7 @@ async fn parsed(xml: &str) -> TestResult<RoutedStanza<GlobalChunkAllocator>> {
 
 #[test]
 fn router_delivery_copies_preserve_holders_and_map_failures() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let config = Config::default();
         let hosts = Hosts::new(&config.hosts, None)?;
         let router = Router::new(hosts, LocalRouter::new(GlobalChunkAllocator));
@@ -163,7 +163,7 @@ fn router_delivery_copies_preserve_holders_and_map_failures() -> TestResult {
 
 #[test]
 fn stored_messages_report_the_rerouted_session() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         for (reroute, preceding_source) in [(false, false), (true, false), (true, true)] {
             let directory = tempfile::tempdir()?;
             let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
@@ -268,7 +268,7 @@ fn stored_messages_report_the_rerouted_session() -> TestResult {
 
 #[test]
 fn a_stored_message_reroutes_to_an_allowed_concrete_resource() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
         let mut extensions = Extensions::default();
@@ -387,7 +387,7 @@ fn a_stored_message_reroutes_to_an_allowed_concrete_resource() -> TestResult {
 #[test]
 fn stored_message_commits_and_reroutes_after_its_requester_drops_before_the_ticket_turns()
 -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
         let config = Config::default();

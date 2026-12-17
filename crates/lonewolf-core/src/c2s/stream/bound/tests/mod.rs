@@ -322,7 +322,7 @@ fn remote_presence_without_roster_rejects_before_writer_admission_and_keeps_stat
     };
     use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let router = fixture.router.handle();
         let owner = fixture.registration.account();

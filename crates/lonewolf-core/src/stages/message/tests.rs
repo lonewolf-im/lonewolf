@@ -158,7 +158,7 @@ fn late_direct_binding_preserves_checked_chat_fallback() -> TestResult {
 
     use super::{DeliveryAdmission, MessageRecipients, concrete_recipients, deliver_addressed};
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         for sibling in [true, false] {
             let (fixture, source, recipient) = blocking_message_fixture().await?;
             let limit = NonZeroUsize::new(2).ok_or("resource limit")?;
@@ -249,7 +249,7 @@ fn filtered_headline_reaches_each_approved_nonnegative_resource() -> TestResult 
 
     use super::{DeliveryAdmission, MessageRecipients, concrete_recipients, deliver_addressed};
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (fixture, source, recipient) = blocking_message_fixture().await?;
         let limit = NonZeroUsize::new(3).ok_or("resource limit")?;
         let high = fixture
@@ -351,7 +351,7 @@ fn filtered_headline_reaches_each_approved_nonnegative_resource() -> TestResult 
 
 #[test]
 fn deliver_routes_a_chat_message_to_a_bound_resource() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new()?;
         let recipient = account("bob@localhost")?;
         let registration = fixture
@@ -382,7 +382,7 @@ fn deliver_routes_a_chat_message_to_a_bound_resource() -> TestResult {
 fn deliver_records_each_completed_outcome_once() -> TestResult {
     use crate::router::metrics::MessageOutcome;
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new()?;
         let recipient = account("bob@localhost")?;
         let registration = fixture
@@ -434,7 +434,7 @@ fn deliver_records_each_completed_outcome_once() -> TestResult {
 
 #[test]
 fn deliver_rejects_a_bare_groupchat_message() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new()?;
         let stanza =
             parsed("<message from='alice@localhost/laptop' to='bob@localhost' type='groupchat'/>")
@@ -474,7 +474,7 @@ impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for UncalledService {
 
 #[test]
 fn deliver_keeps_service_fallback_errors_separate_from_remote_errors() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut fixture = Fixture::new()?;
         fixture.router = fixture.router.with_services(BTreeMap::from([(
             "echo.localhost".into(),
@@ -513,7 +513,7 @@ fn deliver_keeps_service_fallback_errors_separate_from_remote_errors() -> TestRe
 
 #[test]
 fn deliver_rejects_remote_bare_and_full_groupchat_messages() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new()?;
         for target in ["bob@remote.example", "bob@remote.example/phone"] {
             let stanza = parsed(&format!(
@@ -542,7 +542,7 @@ fn deliver_rejects_remote_bare_and_full_groupchat_messages() -> TestResult {
 
 #[test]
 fn deliver_discards_remote_bare_and_full_error_messages() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new()?;
         for target in ["bob@remote.example", "bob@remote.example/phone"] {
             let stanza = parsed(&format!("<message from='alice@localhost/laptop' to='{target}' type='error'><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></message>" )).await?;
@@ -555,7 +555,7 @@ fn deliver_discards_remote_bare_and_full_error_messages() -> TestResult {
 
 #[test]
 fn deliver_discards_an_error_message_to_an_absent_account() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new()?;
         let stanza = parsed(
             "<message from='alice@localhost/laptop' to='absent@localhost/phone' type='error'><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></message>",
@@ -572,7 +572,7 @@ fn deliver_discards_an_error_message_to_an_absent_account() -> TestResult {
 
 #[test]
 fn deliver_rejects_a_chat_message_without_an_offline_handler() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new()?;
         let recipient = account("bob@localhost")?;
         let registration = fixture
@@ -619,7 +619,7 @@ fn offline_message_policy_is_checked_in_the_final_writer() -> TestResult {
     use lonewolf_storage::roster::RosterJid;
     use lonewolf_storage::{Storage, WriteTransaction};
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut fixture = Fixture::new()?;
         let mut extensions = Extensions::default();
         extensions.register(Arc::new(Blocking))?;
@@ -691,7 +691,7 @@ fn offline_message_policy_is_checked_in_the_final_writer() -> TestResult {
 
 #[test]
 fn deliver_discards_messages_when_offline_storage_reports_no_recipient() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut fixture = Fixture::new()?;
         let mut extensions = lonewolf_extension::Extensions::default();
         extensions.register(Arc::new(lonewolf_extension::offline::Offline::new(BTreeMap::new())))?;
@@ -719,7 +719,7 @@ fn deliver_discards_messages_when_offline_storage_reports_no_recipient() -> Test
 
 #[test]
 fn deliver_rejects_messages_when_offline_storage_reports_no_recipient() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut fixture = Fixture::new()?;
         let mut extensions = Extensions::default();
         extensions.register(Arc::new(lonewolf_extension::offline::Offline::new(
@@ -873,7 +873,7 @@ async fn offline_chat(
 
 #[test]
 fn offline_records_are_prepared_before_the_handler_stores_them() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (fixture, handler, stanza) = offline_chat(false).await?;
         assert!(matches!(
             deliver(
@@ -894,7 +894,7 @@ fn offline_records_are_prepared_before_the_handler_stores_them() -> TestResult {
 
 #[test]
 fn offline_scratch_arenas_wipe_when_the_stanza_does() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         for wipe in [false, true] {
             let (fixture, handler, stanza) = offline_chat(false).await?;
             if wipe {
@@ -924,7 +924,7 @@ fn offline_scratch_arenas_wipe_when_the_stanza_does() -> TestResult {
 
 #[test]
 fn failed_preparation_answers_the_sender_without_beginning_a_write_transaction() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let (fixture, handler, stanza) = offline_chat(true).await?;
         let held = fixture.storage.begin_write().await?;
         let outcome = deliver(
@@ -950,7 +950,7 @@ fn failed_preparation_answers_the_sender_without_beginning_a_write_transaction()
 
 #[test]
 fn genuine_offline_discards_remain_silent_under_both_missing_recipient_policies() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut fixture = Fixture::new()?;
         let mut extensions = Extensions::default();
         extensions.register(Arc::new(DiscardingOffline))?;
@@ -1678,7 +1678,7 @@ fn remote_message_admission_preserves_error_and_headline_rules() -> TestResult {
     use crate::s2s::outbound::RemoteFailure;
     use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         for target in ["bob@remote.test", "bob@remote.test/phone"] {
             for kind in [MessageType::Chat, MessageType::Error, MessageType::Headline] {
                 for mode in ["success", "busy", "unsupported", "not_found", "timeout", "stopped", "disabled"] {

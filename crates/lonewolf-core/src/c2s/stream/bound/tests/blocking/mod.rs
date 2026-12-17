@@ -135,7 +135,7 @@ async fn route_tagged(router: &RouterHandle<GlobalChunkAllocator>, tag: SessionT
 
 #[test]
 fn get_lists_prepared_items_and_tags_only_fetcher() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let router = router()?;
         let handle = router.handle();
@@ -223,7 +223,7 @@ fn get_lists_prepared_items_and_tags_only_fetcher() -> TestResult {
 
 #[test]
 fn failed_or_foreign_get_never_marks_interest() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let router = router()?;
         let handle = router.handle();
@@ -476,7 +476,7 @@ fn reciprocal_exact_blocks_reserve_authorized_accounts_in_either_commit_order() 
     const UNGRANTED: &str = "carol@localhost";
     const OTHER_RESOURCE: &str = "dave@localhost/other";
     const DIRECTED_ADDRESS: &str = "dave@localhost/Desk/second";
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         for bob_first in [true, false] {
             let fixture = Fixture::new(&[]).await?;
             let router = blocking_router(Some(Arc::new(Roster::default())))?;
@@ -609,7 +609,7 @@ fn reciprocal_exact_blocks_reserve_authorized_accounts_in_either_commit_order() 
 #[test]
 fn blocking_a_directed_only_observer_never_retires_a_resource_whose_queue_is_at_the_plain_limit()
 -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let fixture = Fixture::new(&[]).await?;
         let router = blocking_router_with_mailbox(
             Some(Arc::new(Roster::default())),
@@ -693,7 +693,7 @@ fn blocking_a_directed_only_observer_never_retires_a_resource_whose_queue_is_at_
 
 #[test]
 fn domain_block_orders_queued_grants_and_finishes_with_an_undrained_component() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let component = "gateway.example.test";
         let config: ComponentsConfig = toml::from_str(
@@ -942,7 +942,7 @@ impl BlockedServiceFixture {
 
 #[test]
 fn blocking_a_service_address_sends_unavailable_once() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut blocked = BlockedServiceFixture::new(false).await?;
         let mut session = blocked
             .session("desk", &["echo.localhost", "room@echo.localhost/nick"])
@@ -991,7 +991,7 @@ fn blocking_a_service_address_sends_unavailable_once() -> TestResult {
 
 #[test]
 fn a_service_that_routes_back_to_the_blocker_completes_the_withdrawal() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut blocked = BlockedServiceFixture::new(true).await?;
         let mut session = blocked
             .session("desk", &["room@echo.localhost/nick"])
@@ -1021,7 +1021,7 @@ fn a_service_that_routes_back_to_the_blocker_completes_the_withdrawal() -> TestR
 
 #[test]
 fn block_wake_is_handled_while_deliveries_keep_arriving() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut blocked = BlockedServiceFixture::new(false).await?;
         let session = blocked
             .session("desk", &["room@echo.localhost/nick"])
@@ -1070,7 +1070,7 @@ fn block_wake_is_handled_while_deliveries_keep_arriving() -> TestResult {
 fn a_block_that_lands_before_a_budgeted_replay_still_wakes_the_session_after_it() -> TestResult {
     use super::replay_budget::{DENSE, NoPending, pending_page, subscription};
 
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
         let mut blocked = BlockedServiceFixture::new(false).await?;
         let mut session = blocked
             .session("desk", &["room@echo.localhost/nick"])
@@ -1117,7 +1117,7 @@ fn a_block_that_lands_before_a_budgeted_replay_still_wakes_the_session_after_it(
 
 #[test]
 fn a_retired_session_reports_its_retirement_cause_not_an_internal_error() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut blocked = BlockedServiceFixture::new(false).await?;
         let session = blocked.session("desk", &[]).await?;
         let handle = blocked.router.handle();
@@ -1201,7 +1201,7 @@ fn an_internal_error_yields_to_shutdown_and_otherwise_stands() {
 
 #[test]
 fn every_live_session_of_the_blocker_withdraws_its_own_grants() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let mut blocked = BlockedServiceFixture::new(false).await?;
         let mut desk = blocked.session("desk", &["room@echo.localhost/a"]).await?;
         let mut tablet = blocked
@@ -1255,7 +1255,7 @@ fn every_live_session_of_the_blocker_withdraws_its_own_grants() -> TestResult {
 
 #[test]
 fn roster_quota_failure_keeps_the_committed_blocklist_push() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let roster = Roster::new(BTreeMap::from([(
             "localhost".into(),
@@ -1328,7 +1328,7 @@ fn roster_quota_failure_keeps_the_committed_blocklist_push() -> TestResult {
 
 #[test]
 fn get_and_set_never_lose_a_delta() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         for snapshot_first in [true, false] {
             let fixture = Fixture::new(&[]).await?;
             let router = router()?;
@@ -1398,7 +1398,7 @@ fn get_and_set_never_lose_a_delta() -> TestResult {
 
 #[test]
 fn disappearing_fetcher_does_not_undo_a_committed_block() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let router = router()?;
         let handle = router.handle();
@@ -1450,7 +1450,7 @@ fn disappearing_fetcher_does_not_undo_a_committed_block() -> TestResult {
 
 #[test]
 fn failed_block_commit_returns_no_success_or_push() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let router = router()?;
         let handle = router.handle();

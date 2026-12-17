@@ -13,7 +13,7 @@ use super::*;
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 fn run(test: impl Future<Output = TestResult>) -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), test))?
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), test))?
 }
 
 fn account(value: &str) -> TestResult<AccountKey> {

@@ -8,7 +8,7 @@ use std::pin::pin;
 use std::rc::Rc;
 use std::time::Duration;
 
-use compio::buf::{BufResult, IntoInner, IoBuf};
+use compio::buf::{BufResult, IntoInner, IoBufExt};
 use compio::io::{AsyncReadExt, AsyncWriteExt};
 use compio::net::{TcpStream, UdpSocket};
 use futures_util::future::join;

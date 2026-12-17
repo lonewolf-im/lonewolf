@@ -1104,7 +1104,7 @@ fn close_validity() -> (LinkValidity, crate::s2s::validity::ValidityMonitor) {
 
 #[test]
 fn buffered_stanza_and_close_flush_before_queue_handoff_and_peer_footer() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::with_bidi(true)?;
         let router = &fixture.settings.services.router;
         let remote = router.remote_router().ok_or("missing remote")?;

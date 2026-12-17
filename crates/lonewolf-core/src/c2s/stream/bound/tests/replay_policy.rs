@@ -85,7 +85,7 @@ async fn await_empty(fixture: &Fixture) -> TestResult {
 
 #[test]
 fn replay_preserves_deferred_sequence_for_unblocked_sibling() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let records = [
             record("alice@localhost/sender", "deferred"),
             record("alice@localhost/sender", "also-deferred"),
@@ -140,7 +140,7 @@ fn replay_preserves_deferred_sequence_for_unblocked_sibling() -> TestResult {
 
 #[test]
 fn later_replay_page_observes_a_block_committed_during_previous_page_output() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let records = [
             record("alice@remote.test/desk", "first"),
             record("alice@remote.test/phone", "second"),
@@ -180,7 +180,7 @@ fn later_replay_page_observes_a_block_committed_during_previous_page_output() ->
 
 #[test]
 fn first_offline_page_observes_a_block_committed_before_each_record() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let records: [&[u8]; 3] = [
             b"<message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='first'/>",
             b"<message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='second'/>",
@@ -226,7 +226,7 @@ fn first_offline_page_observes_a_block_committed_before_each_record() -> TestRes
 
 #[test]
 fn replay_discards_when_no_recipient_resource_can_receive_the_record() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let records: [&[u8]; 3] = [
             b"<message from='alice@localhost/sender' to='bob@localhost' id='outbound'/>",
             b"<message from='carol@localhost/sender' to='bob@localhost' id='inbound'/>",
@@ -270,7 +270,7 @@ fn replay_discards_when_no_recipient_resource_can_receive_the_record() -> TestRe
 
 #[test]
 fn offline_replay_skips_a_record_already_acknowledged_after_preload() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let records: [&[u8]; 2] = [
             b"<message from='alice@remote.test' to='bob@localhost' id='acknowledged'/>",
             b"<message from='alice@remote.test' to='bob@localhost' id='still-stored'/>",
@@ -298,7 +298,7 @@ fn offline_replay_skips_a_record_already_acknowledged_after_preload() -> TestRes
 
 #[test]
 fn final_selective_acknowledgement_does_not_hold_live_output() -> TestResult {
-    Runtime::new()?.block_on(compio::time::timeout(Duration::from_secs(5), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let records: [&[u8]; 2] = [
             b"<message from='alice@localhost/phone' to='bob@localhost' id='deferred'/>",
             b"<message from='carol@remote.test' to='bob@localhost' id='delivered'/>",

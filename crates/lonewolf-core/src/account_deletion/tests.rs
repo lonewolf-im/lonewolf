@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use compio::runtime::Runtime;
-use compio::time::{sleep, timeout};
+use compio::time::sleep;
 use futures_util::{FutureExt, poll, select_biased};
 use lonewolf_admin::DeleterError;
 use lonewolf_auth::scram::{
@@ -45,6 +45,7 @@ use crate::config::{Config, HostConfig, HostTlsConfig, HostTlsSource};
 use crate::hosts::Hosts;
 use crate::router::Router;
 use crate::router::local::{LocalRouter, RetireCause, SessionLiveness};
+use crate::test_time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 

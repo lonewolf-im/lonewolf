@@ -9,7 +9,6 @@ use std::thread;
 
 use compio::io::AsyncRead;
 use compio::runtime::Runtime;
-use compio::time::timeout;
 use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::GlobalChunkAllocator;
 use lonewolf_util::core_dispatcher::CoreDispatcher;
@@ -23,6 +22,7 @@ use crate::hosts::HostsError;
 use crate::router::Router;
 use crate::router::local::LocalRouter;
 use crate::test_ports::{bind_released_listener, reserve_listener_address};
+use crate::test_time::timeout;
 use compio::net::TcpSocket;
 use futures_channel::oneshot;
 use futures_util::FutureExt as _;

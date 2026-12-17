@@ -65,6 +65,8 @@ mod test_ports;
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub mod test_support;
+#[cfg(test)]
+mod test_time;
 mod xml_stream;
 
 use config::Config;

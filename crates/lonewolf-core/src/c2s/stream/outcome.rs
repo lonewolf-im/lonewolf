@@ -162,7 +162,6 @@ impl CloseOutcome {
             ParseFailure::Allocation => Self::InternalError,
             ParseFailure::InvalidNamespace => Self::InvalidNamespace,
             ParseFailure::BadNamespacePrefix => Self::BadNamespacePrefix,
-            ParseFailure::InvalidXml => Self::InvalidXml,
             ParseFailure::NotWellFormed => Self::NotWellFormed,
             ParseFailure::RestrictedXml => Self::RestrictedXml,
             ParseFailure::UnsupportedEncoding => Self::UnsupportedEncoding,
@@ -403,7 +402,6 @@ mod tests {
                 ParseError::BadNamespacePrefix,
                 CloseOutcome::BadNamespacePrefix,
             ),
-            (ParseError::InvalidXml, CloseOutcome::InvalidXml),
             (ParseError::UnexpectedEvent, CloseOutcome::ParserError),
             (ParseError::UnexpectedEof, CloseOutcome::ParserError),
             (

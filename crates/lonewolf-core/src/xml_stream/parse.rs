@@ -16,7 +16,6 @@ pub(crate) enum ParseFailure<'a> {
     Allocation,
     InvalidNamespace,
     BadNamespacePrefix,
-    InvalidXml,
     NotWellFormed,
     RestrictedXml,
     UnsupportedEncoding,
@@ -45,7 +44,6 @@ pub(crate) fn classify_parse_error(error: &ParseError) -> ParseFailure<'_> {
         ParseError::Build(BuildError::Allocation(_)) => ParseFailure::Allocation,
         ParseError::InvalidNamespace => ParseFailure::InvalidNamespace,
         ParseError::BadNamespacePrefix => ParseFailure::BadNamespacePrefix,
-        ParseError::InvalidXml => ParseFailure::InvalidXml,
         ParseError::NotWellFormed | ParseError::UnboundNamespacePrefix => {
             ParseFailure::NotWellFormed
         }

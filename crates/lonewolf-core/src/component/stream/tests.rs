@@ -137,7 +137,6 @@ fn parser_errors_keep_the_federation_stream_conditions() {
             ParseError::BadNamespacePrefix,
             StreamErrorCondition::BadNamespacePrefix,
         ),
-        (ParseError::InvalidXml, StreamErrorCondition::InvalidXml),
         (
             ParseError::NotWellFormed,
             StreamErrorCondition::NotWellFormed,

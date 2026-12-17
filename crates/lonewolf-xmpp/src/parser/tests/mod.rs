@@ -1602,7 +1602,7 @@ fn distinguishes_transport_errors_from_invalid_xml() {
         "read failed",
     ))));
     assert!(transport.is_transport_error());
-    assert!(!ParseError::InvalidXml.is_transport_error());
+    assert!(!ParseError::NotWellFormed.is_transport_error());
 }
 
 #[test]

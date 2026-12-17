@@ -148,7 +148,6 @@ pub enum ParseError {
     Build(BuildError),
     SizeLimitExceeded { limit: usize },
     TooManyAttributes,
-    InvalidXml,
     NotWellFormed,
     InvalidNamespace,
     BadNamespacePrefix,
@@ -1069,7 +1068,7 @@ impl From<BuildError> for ParseError {
 impl fmt::Display for ParseError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
-            Self::Xml(_) | Self::InvalidXml => "invalid XML input",
+            Self::Xml(_) => "invalid XML input",
             Self::NotWellFormed => "XML input is not well-formed",
             Self::Build(_) => "cannot build incoming XML element",
             Self::SizeLimitExceeded { .. } => "XML input exceeds the byte limit",

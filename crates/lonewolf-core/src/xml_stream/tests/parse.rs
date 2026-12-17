@@ -36,7 +36,6 @@ fn classification_preserves_parser_limits_and_distinct_xml_failures() {
             ParseError::BadNamespacePrefix,
             ParseFailure::BadNamespacePrefix,
         ),
-        (ParseError::InvalidXml, ParseFailure::InvalidXml),
         (ParseError::NotWellFormed, ParseFailure::NotWellFormed),
         (
             ParseError::UnboundNamespacePrefix,

@@ -276,7 +276,6 @@ impl From<ParseError> for ComponentError {
             ParseFailure::Allocation => return Self::Internal,
             ParseFailure::InvalidNamespace => StreamErrorCondition::InvalidNamespace,
             ParseFailure::BadNamespacePrefix => StreamErrorCondition::BadNamespacePrefix,
-            ParseFailure::InvalidXml => StreamErrorCondition::InvalidXml,
             ParseFailure::NotWellFormed => StreamErrorCondition::NotWellFormed,
             ParseFailure::RestrictedXml => StreamErrorCondition::RestrictedXml,
             ParseFailure::UnsupportedEncoding => StreamErrorCondition::UnsupportedEncoding,

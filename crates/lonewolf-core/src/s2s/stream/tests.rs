@@ -906,10 +906,6 @@ fn parse_and_io_errors_match_c2s_conditions_and_preserve_timeout() {
             S2sError::Stream(StreamErrorCondition::BadNamespacePrefix),
         ),
         (
-            ParseError::InvalidXml,
-            S2sError::Stream(StreamErrorCondition::InvalidXml),
-        ),
-        (
             ParseError::UnexpectedEvent,
             S2sError::Stream(StreamErrorCondition::BadFormat),
         ),

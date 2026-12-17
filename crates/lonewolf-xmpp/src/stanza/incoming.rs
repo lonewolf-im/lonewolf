@@ -301,8 +301,7 @@ impl RejectedStanza {
         reply: RejectedEnvelope,
         arena: &mut Arena<A>,
     ) -> Result<Stanza, BuildError> {
-        let condition = self.reason.condition();
-        let error = error_element_in(namespace, condition, None, condition.default_text(), arena)?;
+        let error = error_element_in(namespace, self.reason.condition().into(), arena)?;
         let stanza_type = match self.kind {
             StanzaKind::Message => StanzaType::Message(MessageType::Error),
             StanzaKind::Presence => StanzaType::Presence(PresenceType::Error),

@@ -2453,7 +2453,7 @@ fn explicit_empty_ids_are_valid_for_every_stanza_kind() -> TestResult {
                 StanzaType::Iq(crate::stanza::IqType::Result)
             ) {
                 let reply = stanza
-                    .error_reply_in(&mut arena, StanzaErrorCondition::BadRequest)?
+                    .error_reply_in(&mut arena, StanzaErrorCondition::BadRequest.into())?
                     .build()?;
                 assert_eq!(reply.resolve(&arena)?.id()?, Some(""));
             }
@@ -2492,7 +2492,7 @@ async fn copied_reply_for(
     let mut copied_xml = String::new();
     copied.resolve(&destination)?.write_xml(&mut copied_xml)?;
     let in_place = original
-        .error_reply_described_in(&mut source, condition, None, condition.default_text())?
+        .error_reply_in(&mut source, condition.into())?
         .build()?;
     let mut in_place_xml = String::new();
     in_place.resolve(&source)?.write_xml(&mut in_place_xml)?;
@@ -2593,7 +2593,7 @@ fn original_message_type_survives_copying_and_is_cleared_for_new_types() -> Test
             changed.resolve(&arena)?.write_xml(&mut actual)?;
             assert!(actual.contains(" type=\"chat\""));
             let error = original
-                .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable)?
+                .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable.into())?
                 .build()?;
             actual.clear();
             error.resolve(&arena)?.write_xml(&mut actual)?;
@@ -3188,7 +3188,10 @@ fn opaque_qnames_keep_namespace_context_through_writers_and_copies() -> TestResu
                         .build()?;
                     let derived = original.derive_in(&mut arena)?.build()?;
                     let error = original
-                        .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable)?
+                        .error_reply_in(
+                            &mut arena,
+                            StanzaErrorCondition::ServiceUnavailable.into(),
+                        )?
                         .build()?;
                     for stanza in [derived, error] {
                         output.clear();

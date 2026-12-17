@@ -652,12 +652,7 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
             }
             Some(IqErrorPayload::Include) => (
                 request
-                    .error_reply_described_in(
-                        &mut original,
-                        condition,
-                        None,
-                        condition.default_text(),
-                    )?
+                    .error_reply_in(&mut original, condition.into())?
                     .build()?,
                 original,
             ),
@@ -1320,12 +1315,7 @@ fn unsupported_remote_iq_responses_are_silent() -> TestResult {
                     let target = Jid::parse_in("localhost/unsupported", &mut arena)?;
                     let condition = lonewolf_xmpp::stanza::StanzaErrorCondition::ServiceUnavailable;
                     stanza
-                        .error_reply_described_in(
-                            &mut arena,
-                            condition,
-                            None,
-                            condition.default_text(),
-                        )?
+                        .error_reply_in(&mut arena, condition.into())?
                         .from(Some(sender))?
                         .to(Some(target))?
                         .build()?

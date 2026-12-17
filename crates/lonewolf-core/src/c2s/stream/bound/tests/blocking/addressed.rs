@@ -100,12 +100,9 @@ fn addressed_policy_matrix_uses_authenticated_sender() -> TestResult {
                     StanzaType::Presence(PresenceType::Error),
                 ] {
                     let payload = if kind.is_error() {
-                        let condition = StanzaErrorCondition::ServiceUnavailable;
                         Some(error_element_in(
                             namespace,
-                            condition,
-                            None,
-                            condition.default_text(),
+                            StanzaErrorCondition::ServiceUnavailable.into(),
                             &mut arena,
                         )?)
                     } else if matches!(kind, StanzaType::Iq(IqType::Get | IqType::Set)) {

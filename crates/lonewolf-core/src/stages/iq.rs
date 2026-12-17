@@ -8,8 +8,8 @@ use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
 use lonewolf_util::arena::{Arena, ArenaError, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::{JidError, JidRef};
 use lonewolf_xmpp::stanza::{
-    BuildError, Element, IqType, Stanza, StanzaErrorCondition, StanzaErrorText, StanzaRef,
-    StanzaType, error_element_in,
+    BuildError, Element, IqType, Stanza, StanzaError, StanzaErrorCondition, StanzaErrorText,
+    StanzaRef, StanzaType, error_element_in,
 };
 
 use super::StageFailure;
@@ -189,7 +189,11 @@ pub(crate) fn error_reply_omitting_payload<A: ChunkAllocator>(
         .to()?
         .map(|from| from.clone_in(response))
         .transpose()?;
-    let error = error_element_in(request.namespace(), condition, None, text, response)?;
+    let error = error_element_in(
+        request.namespace(),
+        StanzaError::described(condition, None, text),
+        response,
+    )?;
     Ok(
         Stanza::builder_in(StanzaType::Iq(IqType::Error), request.namespace(), response)
             .id(request.id()?)?

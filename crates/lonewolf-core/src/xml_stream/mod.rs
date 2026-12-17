@@ -4,8 +4,8 @@ use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::StreamEvent;
 use lonewolf_xmpp::stanza::{
     CopyError, IqType, NodeRef, RoutedStanza, STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza,
-    StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaRef, StanzaType,
-    error_element_in, error_element_with_class_in,
+    StanzaError, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaRef, StanzaType,
+    error_element_in,
 };
 use lonewolf_xmpp::stream::{STREAM_ERROR_NAMESPACE, StreamError, StreamErrorCondition};
 
@@ -109,26 +109,13 @@ pub(crate) fn refusal_of_answer<A: ChunkAllocator + Clone>(
     let from = view.from().ok()??.clone_in(&mut arena).ok()?;
     let to = view.to().ok()??.clone_in(&mut arena).ok()?;
     let error = match kept {
-        Some(condition) => error_element_in(
-            view.namespace(),
-            condition,
-            None,
-            condition.default_text(),
-            &mut arena,
-        ),
-        None => {
-            let condition = StanzaErrorCondition::ResourceConstraint;
-            error_element_with_class_in(
-                view.namespace(),
-                condition,
-                StanzaErrorClass::Cancel,
-                None,
-                condition.default_text(),
-                &mut arena,
-            )
-        }
-    }
-    .ok()?;
+        Some(condition) => StanzaError::from(condition),
+        None => StanzaError {
+            class: StanzaErrorClass::Cancel,
+            ..StanzaErrorCondition::ResourceConstraint.into()
+        },
+    };
+    let error = error_element_in(view.namespace(), error, &mut arena).ok()?;
     let refusal = Stanza::builder_in(StanzaType::Iq(IqType::Error), view.namespace(), &mut arena)
         .id(Some(id))
         .ok()?

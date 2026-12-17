@@ -114,29 +114,15 @@ impl StanzaErrorCondition {
 
 pub fn error_element_in<A: ChunkAllocator>(
     namespace: StanzaNamespace,
-    condition: StanzaErrorCondition,
-    application: Option<ApplicationCondition>,
-    text: StanzaErrorText,
+    error: StanzaError,
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
-    error_element_with_class_in(
-        namespace,
+    let StanzaError {
         condition,
-        condition.error_class(),
+        class,
         application,
         text,
-        arena,
-    )
-}
-
-pub fn error_element_with_class_in<A: ChunkAllocator>(
-    namespace: StanzaNamespace,
-    condition: StanzaErrorCondition,
-    class: StanzaErrorClass,
-    application: Option<ApplicationCondition>,
-    text: StanzaErrorText,
-    arena: &mut Arena<A>,
-) -> Result<Element, BuildError> {
+    } = error;
     let defined =
         Element::builder_in(condition.as_str(), STANZA_ERROR_NAMESPACE, arena)?.build()?;
     let mut buffer = std::io::Cursor::new([0u8; 512]);
@@ -204,14 +190,16 @@ mod tests {
             }
             let source = source.build()?;
             let reply = source
-                .error_reply_described_in(
+                .error_reply_in(
                     &mut arena,
-                    StanzaErrorCondition::PolicyViolation,
-                    Some(ApplicationCondition {
-                        name: "blocked",
-                        namespace: "urn:test:policy",
-                    }),
-                    StanzaErrorText::Static("Use <allowed> values & try again."),
+                    StanzaError::described(
+                        StanzaErrorCondition::PolicyViolation,
+                        Some(ApplicationCondition {
+                            name: "blocked",
+                            namespace: "urn:test:policy",
+                        }),
+                        StanzaErrorText::Static("Use <allowed> values & try again."),
+                    ),
                 )?
                 .build()?;
             let view = reply.resolve(&arena)?;
@@ -253,13 +241,15 @@ mod tests {
         let mut arena = Arena::try_new(Default::default())?;
         let error = error_element_in(
             StanzaNamespace::Client,
-            StanzaErrorCondition::ResourceConstraint,
-            None,
-            StanzaErrorText::Limit {
-                prefix: "Limit: ",
-                max: usize::MAX,
-                suffix: " bytes.",
-            },
+            StanzaError::described(
+                StanzaErrorCondition::ResourceConstraint,
+                None,
+                StanzaErrorText::Limit {
+                    prefix: "Limit: ",
+                    max: usize::MAX,
+                    suffix: " bytes.",
+                },
+            ),
             &mut arena,
         )?;
         let view = error.resolve(&arena)?;
@@ -272,12 +262,14 @@ mod tests {
         );
         let error = error_element_in(
             StanzaNamespace::Client,
-            StanzaErrorCondition::ResourceConstraint,
-            None,
-            StanzaErrorText::TwoLimits {
-                parts: &["At most ", " items and ", " bytes."],
-                values: [42, 4096],
-            },
+            StanzaError::described(
+                StanzaErrorCondition::ResourceConstraint,
+                None,
+                StanzaErrorText::TwoLimits {
+                    parts: &["At most ", " items and ", " bytes."],
+                    values: [42, 4096],
+                },
+            ),
             &mut arena,
         )?;
         assert_eq!(
@@ -301,13 +293,15 @@ mod tests {
         assert!(matches!(
             error_element_in(
                 StanzaNamespace::Client,
-                StanzaErrorCondition::ResourceConstraint,
-                None,
-                StanzaErrorText::Limit {
-                    prefix: LONG,
-                    max: 1,
-                    suffix: " bytes"
-                },
+                StanzaError::described(
+                    StanzaErrorCondition::ResourceConstraint,
+                    None,
+                    StanzaErrorText::Limit {
+                        prefix: LONG,
+                        max: 1,
+                        suffix: " bytes"
+                    },
+                ),
                 &mut arena
             ),
             Err(BuildError::InvalidText)

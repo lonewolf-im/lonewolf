@@ -280,9 +280,7 @@ fn compare_copies(stanza: &Stanza, arena: &mut Arena, source: &str) -> TestResul
     let view = stanza.resolve(arena)?;
     let (copied_reply, copied) =
         view.error_reply(&GlobalChunkAllocator, view.from()?, condition.into())?;
-    let in_place_reply = stanza
-        .error_reply_described_in(arena, condition, None, condition.default_text())?
-        .build()?;
+    let in_place_reply = stanza.error_reply_in(arena, condition.into())?.build()?;
     for namespace in STANZA_NAMESPACES {
         let expected = written(stanza, arena, namespace)?;
         assert_eq!(

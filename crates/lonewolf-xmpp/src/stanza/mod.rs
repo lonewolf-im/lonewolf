@@ -22,9 +22,7 @@ mod storage;
 pub(crate) mod xml;
 
 pub use element::{AttributeRef, Element, ElementBuilder, ElementRef, NodeRef};
-pub use error::{
-    StanzaError, StanzaErrorClass, StanzaErrorText, error_element_in, error_element_with_class_in,
-};
+pub use error::{StanzaError, StanzaErrorClass, StanzaErrorText, error_element_in};
 pub use incoming::{RejectedStanza, StanzaRejection};
 pub use routed::{CopyError, RoutedStanza};
 pub use xml::{escaped_attribute_chars, escaped_len, is_xml_text};
@@ -491,38 +489,7 @@ impl Stanza {
     pub fn error_reply_in<'a, A: ChunkAllocator>(
         &self,
         arena: &'a mut Arena<A>,
-        condition: StanzaErrorCondition,
-    ) -> Result<StanzaBuilder<'a, A>, BuildError> {
-        self.error_reply_with_in(arena, condition, None)
-    }
-
-    pub fn error_reply_with_in<'a, A: ChunkAllocator>(
-        &self,
-        arena: &'a mut Arena<A>,
-        condition: StanzaErrorCondition,
-        application: Option<ApplicationCondition>,
-    ) -> Result<StanzaBuilder<'a, A>, BuildError> {
-        self.error_reply_described_in(arena, condition, application, condition.default_text())
-    }
-
-    pub fn error_reply_described_in<'a, A: ChunkAllocator>(
-        &self,
-        arena: &'a mut Arena<A>,
-        condition: StanzaErrorCondition,
-        application: Option<ApplicationCondition>,
-        text: StanzaErrorText,
-    ) -> Result<StanzaBuilder<'a, A>, BuildError> {
-        self.error_reply_with_class_in(arena, condition, condition.error_class(), application, text)
-    }
-
-    /// Keeps the reply envelope of [`Self::error_reply_in`] with an explicit error class.
-    pub fn error_reply_with_class_in<'a, A: ChunkAllocator>(
-        &self,
-        arena: &'a mut Arena<A>,
-        condition: StanzaErrorCondition,
-        class: StanzaErrorClass,
-        application: Option<ApplicationCondition>,
-        text: StanzaErrorText,
+        error: StanzaError,
     ) -> Result<StanzaBuilder<'a, A>, BuildError> {
         let mut header = arena.get(self.data)?.header;
         header.stanza_type = error_reply_type(header.stanza_type)?;
@@ -532,14 +499,7 @@ impl Stanza {
             namespaces,
             ..
         } = *arena.get(self.data)?;
-        let error = error::error_element_with_class_in(
-            header.namespace,
-            condition,
-            class,
-            application,
-            text,
-            arena,
-        )?;
+        let error = error::error_element_in(header.namespace, error, arena)?;
         std::mem::swap(&mut header.from, &mut header.to);
         StanzaBuilder {
             arena,
@@ -566,13 +526,7 @@ impl Stanza {
         error: StanzaError,
     ) -> Result<(Stanza, Arena<A>), BuildError> {
         let reply = self
-            .error_reply_with_class_in(
-                &mut arena,
-                error.condition,
-                error.class,
-                error.application,
-                error.text,
-            )
+            .error_reply_in(&mut arena, error)
             .and_then(|reply| reply.to(to)?.build());
         match reply {
             Err(excess) if excess.exceeds_stanza_limit() => {
@@ -1020,14 +974,7 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         } else {
             (NamespaceContext::default(), SliceBuilder::new())
         };
-        let error = error::error_element_with_class_in(
-            header.namespace,
-            error.condition,
-            error.class,
-            error.application,
-            error.text,
-            &mut arena,
-        )?;
+        let error = error::error_element_in(header.namespace, error, &mut arena)?;
         let reply = StanzaBuilder {
             arena: &mut arena,
             header,

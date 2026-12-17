@@ -200,12 +200,9 @@ fn component_presence_errors_follow_the_recipient_host_policy() -> Result<(), Bo
         write.commit().await?;
         let namespace = StanzaNamespace::ComponentAccept;
         let kind = StanzaType::Presence(PresenceType::Error);
-        let condition = StanzaErrorCondition::ServiceUnavailable;
         let error = error_element_in(
             namespace,
-            condition,
-            None,
-            condition.default_text(),
+            StanzaErrorCondition::ServiceUnavailable.into(),
             &mut arena,
         )?;
         let stanza = Stanza::builder_in(kind, namespace, &mut arena)

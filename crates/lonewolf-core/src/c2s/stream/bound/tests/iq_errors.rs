@@ -550,7 +550,7 @@ fn included_iq_errors_keep_the_existing_builder_output() -> TestResult {
                 let (request, sender, mut arena) =
                     request(GlobalChunkAllocator, kind, attributes, " xml:lang='en'").await?;
                 let reference = request
-                    .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable)?
+                    .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable.into())?
                     .to(Some(sender))?
                     .build()?;
                 let mut expected = String::new();

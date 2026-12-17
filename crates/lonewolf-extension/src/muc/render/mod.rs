@@ -11,8 +11,8 @@ use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::rsm;
 use lonewolf_xmpp::stanza::{
     BuildError, Element, ElementRef, IqType, MessageType, NodeRef, PresenceType, RoutedStanza,
-    Stanza, StanzaBuilder, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaRef,
-    StanzaType, XML_NAMESPACE,
+    Stanza, StanzaBuilder, StanzaError, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace,
+    StanzaRef, StanzaType, XML_NAMESPACE,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -660,16 +660,11 @@ pub(super) fn error_stanza<A: ChunkAllocator>(
         request = request.child(echo)?;
     }
     let request = request.build()?;
-    let reply = match refusal.class {
-        Some(class) => request.error_reply_with_class_in(
-            arena,
-            refusal.condition,
-            class,
-            None,
-            refusal.condition.default_text(),
-        )?,
-        None => request.error_reply_in(arena, refusal.condition)?,
-    };
+    let mut error = StanzaError::from(refusal.condition);
+    if let Some(class) = refusal.class {
+        error.class = class;
+    }
+    let reply = request.error_reply_in(arena, error)?;
     let stanza_type = match refusal.kind {
         RequestKind::Presence { .. } => StanzaType::Presence(PresenceType::Error),
         RequestKind::Iq => StanzaType::Iq(IqType::Error),

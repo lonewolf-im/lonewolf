@@ -17,9 +17,9 @@ use crate::parser::{ParserConfig, StreamEvent, XmppParser};
 use crate::stanza::{
     ApplicationCondition, AsyncWriteError, BuildError, CLIENT_NAMESPACE, Element, IqType,
     MAX_ELEMENT_DEPTH, MessageType, NodeRef, PresenceType, SERVER_NAMESPACE,
-    STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza, StanzaErrorCondition, StanzaKind,
-    StanzaNamespace, StanzaType, WriteError, XML_NAMESPACE, escaped_attribute_chars, escaped_len,
-    is_xml_text,
+    STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza, StanzaError, StanzaErrorCondition,
+    StanzaKind, StanzaNamespace, StanzaType, WriteError, XML_NAMESPACE, escaped_attribute_chars,
+    escaped_len, is_xml_text,
 };
 use crate::test_support::declarations;
 use futures_util::io::AsyncWrite;
@@ -628,7 +628,7 @@ fn rescope_changes_error_payload_namespace() -> TestResult {
 fn remote_server_timeout_reply_uses_wait_and_default_text() -> TestResult {
     let (stanza, mut arena) = parsed_stanza("<message from='example.org' to='example.net'/>")?;
     let reply = stanza
-        .error_reply_in(&mut arena, StanzaErrorCondition::RemoteServerTimeout)?
+        .error_reply_in(&mut arena, StanzaErrorCondition::RemoteServerTimeout.into())?
         .build()?;
     let error = reply
         .resolve(&arena)?
@@ -1816,7 +1816,7 @@ fn derives_stanza_errors_without_changing_the_source() -> TestResult {
     .child(query)?
     .build()?;
     let reply = request
-        .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable)?
+        .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable.into())?
         .build()?;
     let view = reply.resolve(&arena)?;
     assert_eq!(view.stanza_type(), StanzaType::Iq(IqType::Error));
@@ -1841,14 +1841,14 @@ fn derives_stanza_errors_without_changing_the_source() -> TestResult {
     assert_eq!(request.resolve(&arena)?.children()?.count(), 1);
     assert_eq!(
         reply
-            .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable)
+            .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable.into())
             .err(),
         Some(BuildError::InvalidErrorSource)
     );
     let result = request.reply_in(&mut arena)?.build()?;
     assert_eq!(
         result
-            .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable)
+            .error_reply_in(&mut arena, StanzaErrorCondition::ServiceUnavailable.into())
             .err(),
         Some(BuildError::InvalidErrorSource)
     );
@@ -1911,7 +1911,7 @@ fn derives_message_and_presence_errors() -> TestResult {
         let source =
             Stanza::builder_in(source_type, StanzaNamespace::Client, &mut arena).build()?;
         let reply = source
-            .error_reply_in(&mut arena, StanzaErrorCondition::InternalServerError)?
+            .error_reply_in(&mut arena, StanzaErrorCondition::InternalServerError.into())?
             .build()?;
         let view = reply.resolve(&arena)?;
         assert_eq!(view.stanza_type(), error_type);
@@ -2351,13 +2351,16 @@ fn error_reply_writes_the_application_condition_after_the_defined_condition() ->
     .build()?;
     let condition = StanzaErrorCondition::NotAcceptable;
     let reply = source
-        .error_reply_with_in(
+        .error_reply_in(
             &mut arena,
-            condition,
-            Some(ApplicationCondition {
-                name: "blocked",
-                namespace: "urn:xmpp:blocking:errors",
-            }),
+            StanzaError::described(
+                condition,
+                Some(ApplicationCondition {
+                    name: "blocked",
+                    namespace: "urn:xmpp:blocking:errors",
+                }),
+                condition.default_text(),
+            ),
         )?
         .build()?;
     let mut xml = String::new();

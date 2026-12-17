@@ -62,9 +62,13 @@ jobs:
 
   # Hosted macOS runners are scarce, so a pull request does not wait for one.
   macos:
-    name: Test (macos-latest)
+    name: Test (${{ matrix.os }})
     if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch' }}
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
       DIAG_TESTS: binary(e2e_protocol) & (test(/::diag_v/) | test(=muc::s2s::remote_server_that_stops_reading_does_not_hold_up_local_occupants))

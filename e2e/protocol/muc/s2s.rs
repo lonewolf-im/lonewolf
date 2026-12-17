@@ -4503,7 +4503,8 @@ fn remote_server_that_stops_reading_does_not_hold_up_local_occupants() -> TestRe
     submit_to(&mut alice, room, "create1", &[])?;
     alice.expect_xml(&result_from(room, ALICE, "create1"))?;
     let (mut peer, server) = ScriptedServer::start(&pair)?;
-    server.listener.set_receive_buffer_size(1024)?;
+    // A smaller buffer makes the reads of the negotiation below wait on TCP retransmission timers.
+    server.listener.set_receive_buffer_size(65_536)?;
     ask_to_enter_as_charlie(&mut peer)?;
     let mut replies = server.accept()?;
     expect_charlie_entered(&mut alice, &mut replies)?;

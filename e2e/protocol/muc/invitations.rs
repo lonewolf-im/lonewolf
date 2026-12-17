@@ -7,7 +7,7 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier};
 
 use super::super::carbons::{copy, enable};
 use super::super::offline::receive_stored;
-use super::affiliations::registration_required;
+use super::affiliations::{admin_result, list_affiliation, registration_required};
 use super::config::{
     MEMBERSONLY, PROTECTED, SECRET, field, join_with_password, notice_from, result_from, submit_to,
 };
@@ -164,6 +164,8 @@ fn a_participant_invites_only_once_the_owner_allows_it() -> TestResult {
         "inv2",
         "<invite from='bob@localhost'/>",
     ))?;
+    list_affiliation(&mut alice, "members", "member", None)?;
+    alice.expect_xml(&admin_result("members", ALICE, ""))?;
 
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
@@ -232,6 +234,15 @@ fn one_request_invites_two_users_and_a_decline_reaches_the_inviter_once() -> Tes
     available(&mut dave, "dave@localhost", "cave")?;
     available(&mut carol, "carol@localhost", "tablet")?;
     open(&mut alice, ALICE, FIRSTWITCH)?;
+    let busy = "Sorry, too busy right now.";
+    let not_found = |id: &str| {
+        format!(
+            "<message xmlns='{CLIENT}' type='error' id='{id}' from='{ROOM}' to='{DAVE}'>{}</message>",
+            stanza_error("cancel", "item-not-found")
+        )
+    };
+    decline_in(&mut dave, ROOM, "dec0", "alice@localhost", busy)?;
+    assert_refusal(dave.receive()?, &not_found("dec0"))?;
 
     let both = "This coven needs both dave and carol.";
     let invite = |to: &str| {
@@ -249,7 +260,6 @@ fn one_request_invites_two_users_and_a_decline_reaches_the_inviter_once() -> Tes
     dave.expect_xml(&from_room(ROOM, "dave@localhost", "inv1", &received))?;
     carol.expect_xml(&from_room(ROOM, "carol@localhost", "inv1", &received))?;
 
-    let busy = "Sorry, too busy right now.";
     decline_in(&mut dave, ROOM, "dec1", "alice@localhost", busy)?;
     alice.expect_xml(&from_room(
         ROOM,
@@ -258,13 +268,7 @@ fn one_request_invites_two_users_and_a_decline_reaches_the_inviter_once() -> Tes
         &format!("<decline from='dave@localhost'><reason>{busy}</reason></decline>"),
     ))?;
     decline_in(&mut dave, ROOM, "dec2", "alice@localhost", busy)?;
-    assert_refusal(
-        dave.receive()?,
-        &format!(
-            "<message xmlns='{CLIENT}' type='error' id='dec2' from='{ROOM}' to='{DAVE}'>{}</message>",
-            stanza_error("cancel", "item-not-found")
-        ),
-    )?;
+    assert_refusal(dave.receive()?, &not_found("dec2"))?;
 
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     carol.close()?;

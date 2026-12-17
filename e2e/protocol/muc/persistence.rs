@@ -775,6 +775,21 @@ fn a_registration_and_a_release_survive_a_restart() -> TestResult {
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
     let mut bob = suite.connect("bob", PASSWORD, "phone")?;
     let mut carol = suite.connect("carol", PASSWORD, "tablet")?;
+    ask_reserved(&mut bob, ROOM, "node")?;
+    bob.expect_xml(&reserved(ROOM, BOB, "node", Some("thirdwitch")))?;
+    refused_join(&mut carol, "taken1", THIRDWITCH)?;
+    expect_refusal(&mut carol, &taken("taken1", THIRDWITCH, CAROL))?;
+    enter_alone(&mut carol, CAROL, SECONDWITCH)?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    carol.send(&format!("<presence to='{THIRDWITCH}' id='taken2'/>"))?;
+    expect_refusal(
+        &mut carol,
+        &format!(
+            "<presence xmlns='{CLIENT}' type='error' id='taken2' from='{THIRDWITCH}' to='{CAROL}'>{}</presence>",
+            stanza_error("cancel", "conflict")
+        ),
+    )?;
+    depart(&mut carol, SECONDWITCH, &mut [])?;
     for (client, real, nick) in [
         (&mut alice, ALICE, "firstwitch"),
         (&mut bob, BOB, "thirdwitch"),
@@ -784,6 +799,9 @@ fn a_registration_and_a_release_survive_a_restart() -> TestResult {
         unregister(client, ROOM, "release")?;
         client.expect_xml(&result_from(ROOM, real, "release"))?;
     }
+    enter_alone(&mut carol, CAROL, THIRDWITCH)?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    depart(&mut carol, THIRDWITCH, &mut [])?;
     for client in [&mut alice, &mut bob, &mut carol] {
         client.close()?;
     }

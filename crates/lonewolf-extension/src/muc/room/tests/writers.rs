@@ -431,6 +431,29 @@ fn an_empty_persistent_room_keeps_its_recent_writers() {
 }
 
 #[test]
+fn a_room_that_goes_dormant_drops_the_writes_whose_interval_ended() {
+    let world = persistent_world();
+    done(
+        &world,
+        vec![grant(BOB_BARE, MEMBER), grant(CAROL_BARE, MEMBER)],
+    );
+    world.store.take();
+    assert_eq!(
+        sent(&world, reserve(BOB, "thirdwitch")).0,
+        Some(Reply::Done)
+    );
+    world.sender.advance(Duration::from_secs(5));
+    assert_eq!(sent(&world, reserve(CAROL, "hag")).0, Some(Reply::Done));
+    world.sender.advance(Duration::from_secs(5));
+
+    world.send(leave(ALICE)).unwrap();
+    world.step();
+    world.outputs();
+    assert!(world.registry.is_dormant(ROOM));
+    assert_eq!(world.registry.dormant_writers(ROOM), [CAROL_BARE.into()]);
+}
+
+#[test]
 fn a_room_forgets_its_recent_writers_when_it_ends_and_those_whose_account_is_deleted() {
     let mut rig = persistent();
     rig.apply(set(
@@ -454,7 +477,7 @@ fn a_room_forgets_its_recent_writers_when_it_ends_and_those_whose_account_is_del
         assert_eq!(applied(&mut rig, reserve(real, nick)), REGISTERED);
     }
     rig.apply(leave(ALICE));
-    let mut dormant = rig.room.take_dormant().unwrap();
+    let mut dormant = rig.room.take_dormant(rig.now).unwrap();
     dormant.forget(BOB_BARE);
     assert_eq!(dormant.writers.held(), [HAG_BARE]);
 }

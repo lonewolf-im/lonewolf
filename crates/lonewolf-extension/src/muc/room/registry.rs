@@ -9,6 +9,7 @@ use std::num::NonZeroUsize;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Instant;
 
 use async_channel::{Receiver, Sender, TrySendError};
 use lonewolf_util::arena::ChunkAllocator;
@@ -541,7 +542,11 @@ impl<A: ChunkAllocator> Registry<A> {
         self.launch(shard, room, start, command, outbound)
             .map_err(|failed| {
                 if let Some(mut actor) = failed.actor
-                    && let Some(dormant) = dormant_of(&mut actor.room, &mut actor.retirement.slot)
+                    && let Some(dormant) = dormant_of(
+                        &mut actor.room,
+                        &mut actor.retirement.slot,
+                        actor.sender.now(),
+                    )
                 {
                     shard.insert(room.into(), Entry::Dormant(dormant));
                 }
@@ -667,6 +672,20 @@ impl<A: ChunkAllocator> Registry<A> {
     }
 
     #[cfg(test)]
+    pub(in crate::muc) fn dormant_writers(&self, room: &str) -> Vec<Box<str>> {
+        match self.shared.shard(room).get(room) {
+            Some(Entry::Dormant(dormant)) => dormant
+                .room
+                .writers
+                .held()
+                .into_iter()
+                .map(Box::from)
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
     pub(in crate::muc) fn creator_rooms(&self, creator: &str) -> usize {
         self.shared.rooms.held_by(creator).len()
     }
@@ -761,9 +780,9 @@ struct Start<A: ChunkAllocator> {
     charge: Charge,
 }
 
-/// What a persistent room without visits keeps, with its slot. None for any other room, which keeps its slot.
-fn dormant_of(room: &mut Room, slot: &mut Slot) -> Option<Box<Dormant>> {
-    let room = room.take_dormant()?;
+/// What a persistent room without visits keeps at `now`, with its slot. None for any other room, which keeps its slot.
+fn dormant_of(room: &mut Room, slot: &mut Slot, now: Instant) -> Option<Box<Dormant>> {
+    let room = room.take_dormant(now)?;
     Some(Box::new(Dormant {
         room,
         slot: slot.take(),
@@ -974,6 +993,7 @@ impl<A: ChunkAllocator> Retirement<A> {
         &mut self,
         mailbox: &Receiver<Command<A>>,
         state: &mut Room,
+        now: Instant,
     ) -> bool {
         let Some(shared) = self.shared.upgrade() else {
             return true;
@@ -983,7 +1003,7 @@ impl<A: ChunkAllocator> Retirement<A> {
             return false;
         }
         mailbox.close();
-        match dormant_of(state, &mut self.slot) {
+        match dormant_of(state, &mut self.slot, now) {
             Some(dormant) => match shard.get_mut(&*self.room) {
                 Some(entry) => *entry = Entry::Dormant(dormant),
                 None => {

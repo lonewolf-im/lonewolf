@@ -612,7 +612,7 @@ impl Rig {
     /// Does what the actor and the registry do to a persistent room without visits: moves its state out, then starts
     /// a room from it. Returns whether the room slept.
     fn sleep_and_wake(&mut self) -> bool {
-        let Some(dormant) = self.room.take_dormant() else {
+        let Some(dormant) = self.room.take_dormant(self.now) else {
             return false;
         };
         assert_eq!(self.room.phase, Phase::Absent);

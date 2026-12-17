@@ -99,7 +99,11 @@ pub(super) async fn run<A: ChunkAllocator>(mut actor: Actor<A>) {
         if closed {
             return;
         }
-        if actor.room.is_vacant() && actor.retirement.retire(&actor.mailbox, &mut actor.room) {
+        if actor.room.is_vacant()
+            && actor
+                .retirement
+                .retire(&actor.mailbox, &mut actor.room, sender.now())
+        {
             return;
         }
     }
@@ -305,7 +309,10 @@ impl<A: ChunkAllocator> Actor<A> {
             "room closed for a server stop"
         );
         self.deliver(output).await;
-        while !self.retirement.retire(&self.mailbox, &mut self.room) {
+        while !self
+            .retirement
+            .retire(&self.mailbox, &mut self.room, self.sender.now())
+        {
             while self.mailbox.try_recv().is_ok() {}
         }
     }

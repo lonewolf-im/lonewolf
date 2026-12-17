@@ -305,7 +305,7 @@ fn a_room_forgets_its_recent_requesters_when_it_ends_and_those_whose_account_is_
         assert!(forwards(&mut rig, real, "hag"));
     }
     rig.apply(leave(ALICE));
-    let mut dormant = rig.room.take_dormant().unwrap();
+    let mut dormant = rig.room.take_dormant(rig.now).unwrap();
     dormant.forget("dave@localhost");
     assert_eq!(dormant.requesters.held(), [HAG_BARE]);
 }

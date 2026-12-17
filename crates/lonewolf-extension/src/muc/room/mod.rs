@@ -1247,13 +1247,14 @@ impl Room {
         self.visits.is_empty()
     }
 
-    /// Moves out what a persistent room without visits keeps, which leaves the room absent but still listed.
+    /// Moves out what a persistent room without visits keeps at `now`, which leaves the room absent but still listed.
     /// None for any other room.
-    pub(super) fn take_dormant(&mut self) -> Option<DormantRoom> {
+    pub(super) fn take_dormant(&mut self, now: Instant) -> Option<DormantRoom> {
         if !self.config.persistent || !self.visits.is_empty() || self.owner_jid().is_none() {
             return None;
         }
         self.phase = Phase::Absent;
+        self.writers.expire(now);
         Some(DormantRoom {
             affiliations: std::mem::take(&mut self.affiliations),
             holder: std::mem::take(&mut self.holder),

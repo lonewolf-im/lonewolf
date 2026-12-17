@@ -63,7 +63,6 @@ pub(super) fn parse_change<A: ChunkAllocator, R: ArenaRead>(
                 validate_empty(&item)?;
                 let jid = Jid::parse_in(attribute.value, arena).map_err(|error| match error {
                     JidError::AllocationFailed(_) => StanzaErrorCondition::ResourceConstraint,
-                    JidError::AccessFailed(_) => internal,
                     _ => StanzaErrorCondition::JidMalformed,
                 })?;
                 items.push(RosterJid::from(jid.resolve(arena).map_err(|_| internal)?));

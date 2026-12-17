@@ -829,7 +829,7 @@ pub(super) fn validate_resource<A: ChunkAllocator>(
         &mut arena,
     )
     .map_err(|error| match error {
-        JidError::AllocationFailed(_) | JidError::AccessFailed(_) => RouterError::Unavailable,
+        JidError::AllocationFailed(_) => RouterError::Unavailable,
         _ => RouterError::InvalidResource,
     })?;
     jid.resolve(&arena)

@@ -42,7 +42,7 @@ pub(crate) fn with_stored_jid<T>(
         .map_err(|error| StorageError::with_source(StorageErrorKind::Other, error))?;
     let jid = parse(text, &mut arena).map_err(|error| {
         let kind = match error {
-            JidError::AllocationFailed(_) | JidError::AccessFailed(_) => StorageErrorKind::Other,
+            JidError::AllocationFailed(_) => StorageErrorKind::Other,
             _ => StorageErrorKind::CorruptData,
         };
         StorageError::with_source(kind, error)

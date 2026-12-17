@@ -764,7 +764,6 @@ fn trusted_constructor_checks_structure_without_preparing_text() -> TestResult {
 fn storage_is_independent_of_input_and_source_arena() -> TestResult {
     let mut target = Arena::try_new(ArenaConfig::default())?;
     let copied;
-    let replaced;
     {
         let mut source = Arena::try_new(ArenaConfig::default())?;
         let jid;
@@ -775,17 +774,12 @@ fn storage_is_independent_of_input_and_source_arena() -> TestResult {
         let jid = jid.resolve(&source)?;
         assert_eq!(jid.as_str(), "alice@example.com/old");
         copied = jid.clone_in(&mut target)?;
-        replaced = jid.with_resource_in("e\u{301}@other/resource", &mut target)?;
         assert_ne!(
             copied.resolve(&target)?.as_str().as_ptr(),
             jid.as_str().as_ptr()
         );
     }
     assert_eq!(copied.resolve(&target)?.as_str(), "alice@example.com/old");
-    assert_eq!(
-        replaced.resolve(&target)?.as_str(),
-        "alice@example.com/é@other/resource"
-    );
     Ok(())
 }
 
@@ -892,38 +886,8 @@ fn propagates_arena_capacity_failures() -> TestResult {
     let jid = Jid::parse_in("example.com", &mut source)?;
     let view = jid.resolve(&source)?;
     assert_eq!(view.clone_in(&mut full).err(), Some(error));
-    assert_eq!(view.with_resource_in("new", &mut full).err(), Some(error));
-    assert_eq!(
-        view.with_resource_in("", &mut full).err(),
-        Some(JidError::EmptyPart(JidPart::Resourcepart))
-    );
     assert_eq!(full.stats(), before);
     assert!(std::error::Error::source(&error).is_some());
-    Ok(())
-}
-
-#[test]
-fn resource_replacement_in_the_same_arena_preserves_the_original() -> TestResult {
-    let mut arena = Arena::try_new(ArenaConfig::default())?;
-    let jid = Jid::parse_in("alice@example.com/old", &mut arena)?;
-    let replaced = jid.with_resource_in("e\u{301}@other/resource", &mut arena)?;
-    assert_eq!(jid.resolve(&arena)?.as_str(), "alice@example.com/old");
-    assert_eq!(
-        replaced.resolve(&arena)?.as_str(),
-        "alice@example.com/é@other/resource"
-    );
-    let bare = replaced.bare();
-    let replaced_again = bare.with_resource_in("last", &mut arena)?;
-    assert_eq!(
-        replaced_again.resolve(&arena)?.as_str(),
-        "alice@example.com/last"
-    );
-    let before = arena.stats();
-    assert_eq!(
-        jid.with_resource_in("", &mut arena).err(),
-        Some(JidError::EmptyPart(JidPart::Resourcepart))
-    );
-    assert_eq!(arena.stats(), before);
     Ok(())
 }
 
@@ -931,12 +895,8 @@ fn resource_replacement_in_the_same_arena_preserves_the_original() -> TestResult
 fn wrong_arena_and_expired_jids_are_rejected() -> TestResult {
     let mut source = Arena::try_new(ArenaConfig::default())?;
     let jid = Jid::parse_in("alice@example.com/resource", &mut source)?;
-    let mut other = Arena::try_new(ArenaConfig::default())?;
+    let other = Arena::try_new(ArenaConfig::default())?;
     assert_eq!(jid.resolve(&other), Err(HandleError::WrongArena));
-    assert_eq!(
-        jid.with_resource_in("new", &mut other).err(),
-        Some(JidError::AccessFailed(HandleError::WrongArena))
-    );
     drop(source);
     let shared = other.freeze();
     assert_eq!(jid.resolve(&shared), Err(HandleError::WrongArena));
@@ -1028,13 +988,13 @@ fn arena_backend_failure_preserves_jid_storage() -> TestResult {
     let resource = "r".repeat(MAX_PART_LEN);
     let error = JidError::AllocationFailed(ArenaError::Allocation(AllocationError::Exhausted));
     assert_eq!(
-        jid.with_resource_in(&resource, &mut arena).err(),
+        Jid::from_trusted_parts_in(None, "example.com", Some(&resource), &mut arena).err(),
         Some(error)
     );
     assert_eq!(arena.stats(), before);
     assert_eq!(jid.resolve(&arena)?.as_str(), "example.com");
     allocator.fail.store(false, Ordering::Relaxed);
-    let replaced = jid.with_resource_in(&resource, &mut arena)?;
+    let replaced = Jid::from_trusted_parts_in(None, "example.com", Some(&resource), &mut arena)?;
     assert_eq!(
         replaced.resolve(&arena)?.resourcepart(),
         Some(resource.as_str())

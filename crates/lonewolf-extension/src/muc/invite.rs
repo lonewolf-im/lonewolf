@@ -104,9 +104,7 @@ fn address<A: ChunkAllocator, R: ArenaRead>(
         .map_err(internal)?
         .ok_or(StanzaErrorCondition::JidMalformed)?;
     let jid = Jid::parse_in(to, arena).map_err(|error| match error {
-        JidError::AllocationFailed(_) | JidError::AccessFailed(_) => {
-            StanzaErrorCondition::InternalServerError
-        }
+        JidError::AllocationFailed(_) => StanzaErrorCondition::InternalServerError,
         _ => StanzaErrorCondition::JidMalformed,
     })?;
     let jid = jid.resolve(arena).map_err(internal)?.bare();

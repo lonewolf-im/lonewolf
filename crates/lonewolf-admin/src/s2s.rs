@@ -145,7 +145,7 @@ fn list_parameters(query: Option<&str>) -> Result<ListParameters<'_>, ApiError> 
 
 pub(crate) fn prepare_domain<'a>(domain: &str, arena: &'a mut Arena) -> Result<&'a str, ApiError> {
     let jid = Jid::parse_in(domain, arena).map_err(|error| match error {
-        JidError::AllocationFailed(_) | JidError::AccessFailed(_) => ApiError::internal(),
+        JidError::AllocationFailed(_) => ApiError::internal(),
         _ => invalid_domain(),
     })?;
     let jid = jid.resolve(arena).map_err(|_| ApiError::internal())?;

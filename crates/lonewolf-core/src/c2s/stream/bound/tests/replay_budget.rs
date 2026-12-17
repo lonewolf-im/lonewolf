@@ -264,9 +264,6 @@ fn only_invalid_stored_senders_are_skipped_and_storage_failures_are_not() {
     assert!(!is_invalid_address(&JidError::AllocationFailed(
         ArenaError::ArenaLimitExceeded
     )));
-    assert!(!is_invalid_address(&JidError::AccessFailed(
-        lonewolf_util::arena::HandleError::WrongArena
-    )));
 }
 
 #[test]

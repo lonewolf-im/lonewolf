@@ -153,7 +153,7 @@ fn names_room<A: ChunkAllocator>(
 ) -> Result<bool, DeliveryError> {
     let jid = match Jid::parse_in(value, scratch) {
         Ok(jid) => jid,
-        Err(JidError::AllocationFailed(_) | JidError::AccessFailed(_)) => {
+        Err(JidError::AllocationFailed(_)) => {
             return Err(DeliveryError);
         }
         Err(_) => return Ok(true),

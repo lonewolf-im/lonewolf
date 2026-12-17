@@ -205,9 +205,7 @@ impl From<ParseError> for StoredRecordError {
                 | BuildError::Jid(JidError::AllocationFailed(ArenaError::ArenaLimitExceeded)),
             ) => Self::InvalidContent,
             ParseError::Build(BuildError::Allocation(_) | BuildError::Access(_))
-            | ParseError::Build(BuildError::Jid(
-                JidError::AllocationFailed(_) | JidError::AccessFailed(_),
-            ))
+            | ParseError::Build(BuildError::Jid(JidError::AllocationFailed(_)))
             | ParseError::ParserFailed => Self::ReplayFailure,
             _ => Self::InvalidContent,
         }

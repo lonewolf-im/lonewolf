@@ -70,7 +70,6 @@ pub enum JidError {
     InvalidPart(JidPart),
     /// Covers arena allocation only, not temporary Unicode buffers.
     AllocationFailed(ArenaError),
-    AccessFailed(HandleError),
 }
 
 impl Jid {
@@ -196,30 +195,6 @@ impl Jid {
             ..*self
         }
     }
-
-    /// Normalizes the resourcepart and stores a new JID in the source arena.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`JidError::AccessFailed`] for a different arena, a component
-    /// error for an invalid resourcepart, or [`JidError::AllocationFailed`] if
-    /// arena allocation fails.
-    pub fn with_resource_in<A: ChunkAllocator>(
-        &self,
-        resourcepart: &str,
-        arena: &mut Arena<A>,
-    ) -> Result<Self, JidError> {
-        let resourcepart = prepare_resourcepart(resourcepart)?;
-        let current = self.resolve(arena).map_err(JidError::AccessFailed)?;
-        let mut buffer = [0; MAX_JID_LEN];
-        compose_parts(
-            current.localpart(),
-            current.domainpart(),
-            Some(&resourcepart),
-            &mut buffer,
-        )?
-        .clone_in(arena)
-    }
 }
 
 impl<'arena> JidRef<'arena> {
@@ -259,28 +234,6 @@ impl<'arena> JidRef<'arena> {
             localpart_end: self.localpart_end,
             resourcepart_start: None,
         }
-    }
-
-    /// Normalizes the resourcepart and copies the JID into `arena`.
-    ///
-    /// The destination can differ from the source arena.
-    ///
-    /// # Errors
-    ///
-    /// Returns a component error for an invalid resourcepart or
-    /// [`JidError::AllocationFailed`] if arena allocation fails.
-    pub fn with_resource_in<A: ChunkAllocator>(
-        &self,
-        resourcepart: &str,
-        arena: &mut Arena<A>,
-    ) -> Result<Jid, JidError> {
-        let resourcepart = prepare_resourcepart(resourcepart)?;
-        Jid::from_trusted_parts_in(
-            self.localpart(),
-            self.domainpart(),
-            Some(&resourcepart),
-            arena,
-        )
     }
 
     /// Copies normalized text without repeating Unicode preparation.
@@ -348,9 +301,6 @@ impl fmt::Display for JidError {
             Self::AllocationFailed(error) => {
                 return write!(formatter, "JID arena allocation failed: {error}");
             }
-            Self::AccessFailed(error) => {
-                return write!(formatter, "JID arena access failed: {error}");
-            }
         };
         let name = match part {
             JidPart::Localpart => "localpart",
@@ -365,7 +315,6 @@ impl std::error::Error for JidError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::AllocationFailed(error) => Some(error),
-            Self::AccessFailed(error) => Some(error),
             _ => None,
         }
     }

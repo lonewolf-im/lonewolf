@@ -298,9 +298,7 @@ const fn subscription_name(state: SubscriptionState) -> &'static str {
 
 const fn jid_error(error: JidError) -> StanzaErrorCondition {
     match error {
-        JidError::AllocationFailed(_) | JidError::AccessFailed(_) => {
-            StanzaErrorCondition::InternalServerError
-        }
+        JidError::AllocationFailed(_) => StanzaErrorCondition::InternalServerError,
         JidError::EmptyPart(_) | JidError::PartTooLong(_) | JidError::InvalidPart(_) => {
             StanzaErrorCondition::BadRequest
         }

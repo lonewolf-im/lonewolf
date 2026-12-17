@@ -525,7 +525,7 @@ fn parse_jid<T>(
     }
     let mut arena = Arena::try_new(ArenaConfig::default()).map_err(|_| ApiError::internal())?;
     let jid = parse(text, &mut arena).map_err(|error| match error {
-        JidError::AllocationFailed(_) | JidError::AccessFailed(_) => ApiError::internal(),
+        JidError::AllocationFailed(_) => ApiError::internal(),
         _ => invalid(),
     })?;
     let jid = jid.resolve(&arena).map_err(|_| ApiError::internal())?;

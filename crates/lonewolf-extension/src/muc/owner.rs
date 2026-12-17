@@ -170,9 +170,7 @@ pub(super) fn normalized<A: ChunkAllocator>(
 ) -> Result<Box<str>, StanzaErrorCondition> {
     let mut arena = scratch().map_err(|_| StanzaErrorCondition::InternalServerError)?;
     let jid = Jid::parse_in(venue, &mut arena).map_err(|error| match error {
-        JidError::AllocationFailed(_) | JidError::AccessFailed(_) => {
-            StanzaErrorCondition::InternalServerError
-        }
+        JidError::AllocationFailed(_) => StanzaErrorCondition::InternalServerError,
         _ => StanzaErrorCondition::BadRequest,
     })?;
     Ok(jid.resolve(&arena).map_err(internal)?.as_str().into())

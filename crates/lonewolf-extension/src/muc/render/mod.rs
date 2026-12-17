@@ -887,212 +887,163 @@ pub(super) fn absent_reply<A: ChunkAllocator>(
     reply_stanza(&env, &reply, request, None, arena)
 }
 
-struct ReplySource<A: ChunkAllocator> {
-    env: Env,
-    sender: Arc<dyn ServiceSender<A>>,
-    reply: Reply,
-    request: Request,
-    refused: Option<RefusedItem>,
-    visit: u64,
+/// One stanza for one recipient. It keeps `build` until the source is dropped after the send, so a payload that `build`
+/// captured stays charged while its stanza is sent. `build` must capture the whole payload, not only its stanza.
+struct Once<F> {
+    build: F,
     done: bool,
 }
 
-impl<A: ChunkAllocator> ReplySource<A> {
-    fn emit(&self) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.sender.arena()?;
-        let refused = self.refused.as_ref();
-        let stanza = reply_stanza(&self.env, &self.reply, &self.request, refused, &mut arena)?;
-        Ok(Env::outgoing(stanza, arena, &self.request.real, self.visit))
-    }
+fn once<A: ChunkAllocator>(
+    build: impl Fn() -> Result<Outgoing<A>, DeliveryError> + 'static,
+) -> Box<dyn Source<A>> {
+    Box::new(Once { build, done: false })
 }
 
-impl<A: ChunkAllocator> Source<A> for ReplySource<A> {
+impl<A: ChunkAllocator, F> Source<A> for Once<F>
+where
+    F: Fn() -> Result<Outgoing<A>, DeliveryError>,
+{
     fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        if std::mem::replace(&mut self.done, true) {
-            return None;
-        }
-        Some(self.emit())
+        (!std::mem::replace(&mut self.done, true)).then(|| (self.build)())
     }
 
     fn single_recipient(&self) -> bool {
         true
+    }
+}
+
+/// One stanza for each of `items` in turn, without those whose `visit` is gone.
+struct Each<T, F> {
+    items: std::vec::IntoIter<T>,
+    visit: fn(&T) -> u64,
+    build: F,
+}
+
+impl<A: ChunkAllocator, T, F> Source<A> for Each<T, F>
+where
+    F: Fn(&T) -> Result<Outgoing<A>, DeliveryError>,
+{
+    fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
+        let visit = self.visit;
+        let item = self.items.find(|item| !gone.contains(&visit(item)))?;
+        Some((self.build)(&item))
     }
 }
 
 /// One private message, which carries exactly one empty `muc#user` element so the recipient's server keeps Carbons
 /// copies from the recipient's other clients.
-struct Private<A: ChunkAllocator> {
-    env: Env,
-    sender: Arc<dyn ServiceSender<A>>,
-    from_nick: Arc<str>,
-    to: Target,
-    message: Payload<A>,
-    done: bool,
-}
-
-impl<A: ChunkAllocator> Private<A> {
-    fn emit(&self) -> Result<Outgoing<A>, DeliveryError> {
-        let view = self.message.message.resolve()?;
-        let claims = room_claims(&view, &self.env.room, || self.sender.arena())?;
-        let mut arena = self.sender.arena()?;
-        let from = self.env.occupant(&self.from_nick, &mut arena)?;
-        let to = trusted(&self.to.real, &mut arena)?;
-        let marker = Element::builder_in("x", USER_NAMESPACE, &mut arena)?.build()?;
-        let stanza = reflect(
-            &self.message.message,
-            &claims,
-            from,
-            to,
-            Some(marker),
-            &mut arena,
-        )?;
-        Ok(Env::outgoing(stanza, arena, &self.to.real, self.to.visit))
-    }
-}
-
-impl<A: ChunkAllocator> Source<A> for Private<A> {
-    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        if std::mem::replace(&mut self.done, true) {
-            return None;
-        }
-        Some(self.emit())
-    }
-
-    fn single_recipient(&self) -> bool {
-        true
-    }
+fn private<A: ChunkAllocator>(
+    env: &Env,
+    sender: &dyn ServiceSender<A>,
+    from_nick: &str,
+    to: &Target,
+    message: &Payload<A>,
+) -> Result<Outgoing<A>, DeliveryError> {
+    let claims = room_claims(&message.message.resolve()?, &env.room, || sender.arena())?;
+    let mut arena = sender.arena()?;
+    let from = env.occupant(from_nick, &mut arena)?;
+    let real = trusted(&to.real, &mut arena)?;
+    let marker = Element::builder_in("x", USER_NAMESPACE, &mut arena)?.build()?;
+    let stanza = reflect(
+        &message.message,
+        &claims,
+        from,
+        real,
+        Some(marker),
+        &mut arena,
+    )?;
+    Ok(Env::outgoing(stanza, arena, &to.real, to.visit))
 }
 
 /// One forwarded request, from the requester's occupant JID with the room's own `id`.
-struct Forwarded<A: ChunkAllocator> {
-    env: Env,
-    sender: Arc<dyn ServiceSender<A>>,
-    from_nick: Arc<str>,
-    to: Target,
+fn forwarded<A: ChunkAllocator>(
+    env: &Env,
+    sender: &dyn ServiceSender<A>,
+    from_nick: &str,
+    to: &Target,
     bare: bool,
     id: ForwardId,
-    request: Payload<A>,
-    done: bool,
+    request: &Payload<A>,
+) -> Result<Outgoing<A>, DeliveryError> {
+    let mut arena = sender.arena()?;
+    let from = env.occupant(from_nick, &mut arena)?;
+    let real = &*to.real;
+    let addressed = trusted(if bare { bare_jid(real) } else { real }, &mut arena)?;
+    let mut written = [0; FORWARD_ID_CHARS];
+    let id = id.write(&mut written).map_err(|_| DeliveryError)?;
+    let stanza = client_copy(&request.message, &[], &mut arena)?
+        .id(Some(id))?
+        .from(Some(from))?
+        .to(Some(addressed))?
+        .build()?;
+    Ok(Env::outgoing(stanza, arena, &to.real, to.visit))
 }
 
-impl<A: ChunkAllocator> Forwarded<A> {
-    fn emit(&self) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.sender.arena()?;
-        let from = self.env.occupant(&self.from_nick, &mut arena)?;
-        let real = &*self.to.real;
-        let to = trusted(if self.bare { bare_jid(real) } else { real }, &mut arena)?;
-        let mut written = [0; FORWARD_ID_CHARS];
-        let id = self.id.write(&mut written).map_err(|_| DeliveryError)?;
-        let stanza = client_copy(&self.request.message, &[], &mut arena)?
-            .id(Some(id))?
+/// The error of one lapsed request, from the target's occupant JID with the requester's `id`.
+fn lapse<A: ChunkAllocator>(
+    env: &Env,
+    sender: &dyn ServiceSender<A>,
+    condition: StanzaErrorCondition,
+    entry: &PendingIq,
+) -> Result<Outgoing<A>, DeliveryError> {
+    let mut arena = sender.arena()?;
+    let addressed = env.occupant(&entry.target_nick, &mut arena)?;
+    let to = trusted(&entry.requester, &mut arena)?;
+    let refusal = Refusal {
+        kind: RequestKind::Iq,
+        id: entry.original_id.as_deref(),
+        condition,
+        class: None,
+        item: None,
+    };
+    let stanza = error_stanza(&refusal, addressed, to, &mut arena)?;
+    Ok(Env::outgoing(
+        stanza,
+        arena,
+        &entry.requester,
+        entry.requester_visit,
+    ))
+}
+
+/// A normal message from the room to `to`, with one payload.
+fn room_message<A: ChunkAllocator>(
+    env: &Env,
+    id: Option<&str>,
+    to: &str,
+    payload: Element,
+    arena: &mut Arena<A>,
+) -> Result<Stanza, DeliveryError> {
+    let from = env.room_jid(arena)?;
+    let to = trusted(to, arena)?;
+    Ok(
+        Stanza::builder_in(StanzaType::Message(MessageType::Normal), CLIENT, arena)
+            .id(id)?
             .from(Some(from))?
             .to(Some(to))?
-            .build()?;
-        Ok(Env::outgoing(stanza, arena, &self.to.real, self.to.visit))
-    }
+            .child(payload)?
+            .build()?,
+    )
 }
 
-impl<A: ChunkAllocator> Source<A> for Forwarded<A> {
-    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        if std::mem::replace(&mut self.done, true) {
-            return None;
-        }
-        Some(self.emit())
-    }
-
-    fn single_recipient(&self) -> bool {
-        true
-    }
-}
-
-/// One error per lapsed request, from the target's occupant JID with the requester's `id`.
-struct Lapses<A: ChunkAllocator> {
-    env: Env,
-    sender: Arc<dyn ServiceSender<A>>,
-    condition: StanzaErrorCondition,
-    entries: std::vec::IntoIter<PendingIq>,
-}
-
-impl<A: ChunkAllocator> Lapses<A> {
-    fn emit(&self, entry: &PendingIq) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.sender.arena()?;
-        let addressed = self.env.occupant(&entry.target_nick, &mut arena)?;
-        let to = trusted(&entry.requester, &mut arena)?;
-        let refusal = Refusal {
-            kind: RequestKind::Iq,
-            id: entry.original_id.as_deref(),
-            condition: self.condition,
-            class: None,
-            item: None,
-        };
-        let stanza = error_stanza(&refusal, addressed, to, &mut arena)?;
-        Ok(Env::outgoing(
-            stanza,
-            arena,
-            &entry.requester,
-            entry.requester_visit,
-        ))
-    }
-}
-
-impl<A: ChunkAllocator> Source<A> for Lapses<A> {
-    fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        let entry = self
-            .entries
-            .find(|entry| !gone.contains(&entry.requester_visit))?;
-        Some(self.emit(&entry))
-    }
-}
-
-enum ApprovalForm {
-    /// Gives voice to the visitor `nick`, whose real JID is `real`.
-    Voice { nick: Arc<str>, real: Arc<str> },
-    /// Makes `requester`, a bare JID, a member with the nickname `nick`.
-    Registration { nick: Arc<str>, requester: Arc<str> },
-}
-
-impl ApprovalForm {
-    fn build<A: ChunkAllocator>(&self, arena: &mut Arena<A>) -> Result<Element, DeliveryError> {
-        match self {
-            Self::Voice { nick, real } => voice::approval_form(nick, real, arena),
-            Self::Registration { nick, requester } => {
-                register::approval_form(nick, requester, arena)
-            }
-        }
-    }
-}
-
-/// An approval form, from the room to each occupant who can answer it in turn.
-struct Approval<A: ChunkAllocator> {
-    env: Env,
-    sender: Arc<dyn ServiceSender<A>>,
-    form: ApprovalForm,
-    approvers: std::vec::IntoIter<Target>,
-}
-
-impl<A: ChunkAllocator> Approval<A> {
-    fn emit(&self, approver: &Target) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.sender.arena()?;
-        let from = self.env.room_jid(&mut arena)?;
-        let to = trusted(&approver.real, &mut arena)?;
-        let form = self.form.build(&mut arena)?;
-        let stanza =
-            Stanza::builder_in(StanzaType::Message(MessageType::Normal), CLIENT, &mut arena)
-                .from(Some(from))?
-                .to(Some(to))?
-                .child(form)?
-                .build()?;
-        Ok(Env::outgoing(stanza, arena, &approver.real, approver.visit))
-    }
-}
-
-impl<A: ChunkAllocator> Source<A> for Approval<A> {
-    fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        let approver = self
-            .approvers
-            .find(|approver| !gone.contains(&approver.visit))?;
-        Some(self.emit(&approver))
-    }
+/// The approval form that `form` builds, from the room to each of `approvers`, who can answer it.
+fn approval<A: ChunkAllocator>(
+    env: &Env,
+    sender: &Arc<dyn ServiceSender<A>>,
+    approvers: Vec<Target>,
+    form: impl Fn(&mut Arena<A>) -> Result<Element, DeliveryError> + 'static,
+) -> Box<dyn Source<A>> {
+    let (env, sender) = (env.clone(), Arc::clone(sender));
+    Box::new(Each {
+        items: approvers.into_iter(),
+        visit: |approver: &Target| approver.visit,
+        build: move |approver: &Target| {
+            let mut arena = sender.arena()?;
+            let form = form(&mut arena)?;
+            let stanza = room_message(&env, None, &approver.real, form, &mut arena)?;
+            Ok(Env::outgoing(stanza, arena, &approver.real, approver.visit))
+        },
+    })
 }
 
 /// The `muc#user` payload of one invitation from `inviter`, with the room password when given.
@@ -1137,127 +1088,22 @@ fn invitation<A: ChunkAllocator>(
     payload.build()
 }
 
-/// One invitation to each invitee's bare JID in turn, from the room. A failed send concerns no visit.
-struct Invites<A: ChunkAllocator> {
-    env: Env,
-    sender: Arc<dyn ServiceSender<A>>,
-    /// The ID of an invitation request. None when the inviter changed the member list, because the result has that ID.
-    id: Option<Box<str>>,
-    inviter: Arc<str>,
-    invites: std::vec::IntoIter<Invitation>,
-    password: Option<RoomSecret>,
-}
-
-impl<A: ChunkAllocator> Invites<A> {
-    fn emit(&self, invite: &Invitation) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.sender.arena()?;
-        let from = self.env.room_jid(&mut arena)?;
-        let to = trusted(&invite.to, &mut arena)?;
-        let payload = invitation(&self.inviter, invite, self.password.as_ref(), &mut arena)?;
-        let stanza =
-            Stanza::builder_in(StanzaType::Message(MessageType::Normal), CLIENT, &mut arena)
-                .id(self.id.as_deref())?
-                .from(Some(from))?
-                .to(Some(to))?
-                .child(payload)?
-                .build()?;
-        Ok(Env::outgoing(stanza, arena, &invite.to, NO_VISIT))
+/// The `muc#user` payload of a decline that `invitee` sent.
+fn decline<A: ChunkAllocator>(
+    invitee: &str,
+    reason: Option<&str>,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    let reason = reason_element(reason, arena)?;
+    let mut decline =
+        Element::builder_in("decline", USER_NAMESPACE, arena)?.attribute("from", "", invitee)?;
+    if let Some(reason) = reason {
+        decline = decline.child(reason)?;
     }
-}
-
-impl<A: ChunkAllocator> Source<A> for Invites<A> {
-    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        let invite = self.invites.next()?;
-        Some(self.emit(&invite))
-    }
-}
-
-/// A decline, from the room to the inviter's bare JID with the decline's `id`.
-struct Declined<A: ChunkAllocator> {
-    env: Env,
-    sender: Arc<dyn ServiceSender<A>>,
-    id: Option<Box<str>>,
-    invitee: Arc<str>,
-    inviter: Arc<str>,
-    reason: Option<Arc<str>>,
-    done: bool,
-}
-
-impl<A: ChunkAllocator> Declined<A> {
-    fn emit(&self) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.sender.arena()?;
-        let from = self.env.room_jid(&mut arena)?;
-        let to = trusted(&self.inviter, &mut arena)?;
-        let reason = reason_element(self.reason.as_deref(), &mut arena)?;
-        let mut decline = Element::builder_in("decline", USER_NAMESPACE, &mut arena)?.attribute(
-            "from",
-            "",
-            &self.invitee,
-        )?;
-        if let Some(reason) = reason {
-            decline = decline.child(reason)?;
-        }
-        let decline = decline.build()?;
-        let payload = Element::builder_in("x", USER_NAMESPACE, &mut arena)?
-            .child(decline)?
-            .build()?;
-        let stanza =
-            Stanza::builder_in(StanzaType::Message(MessageType::Normal), CLIENT, &mut arena)
-                .id(self.id.as_deref())?
-                .from(Some(from))?
-                .to(Some(to))?
-                .child(payload)?
-                .build()?;
-        Ok(Env::outgoing(stanza, arena, &self.inviter, NO_VISIT))
-    }
-}
-
-impl<A: ChunkAllocator> Source<A> for Declined<A> {
-    fn next(&mut self, _gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        if std::mem::replace(&mut self.done, true) {
-            return None;
-        }
-        Some(self.emit())
-    }
-
-    fn single_recipient(&self) -> bool {
-        true
-    }
-}
-
-/// Each removed occupant's own unavailable presence, with status 110 and the code of its removal.
-struct Kicked<A: ChunkAllocator> {
-    env: Env,
-    sender: Arc<dyn ServiceSender<A>>,
-    kicked: std::vec::IntoIter<Removed>,
-    actor: Option<Arc<str>>,
-    whois: Whois,
-}
-
-impl<A: ChunkAllocator> Kicked<A> {
-    fn emit(&self, kicked: &Removed) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.sender.arena()?;
-        let occupant = &kicked.occupant;
-        let to = trusted(&occupant.member.real, &mut arena)?;
-        let sees_jids = self.whois.reveals_to(occupant.member.role);
-        let actor = self.actor.as_deref();
-        let stanza = kicked_presence(&self.env, kicked, actor, sees_jids, true, to, &mut arena)?;
-        Ok(Env::outgoing(
-            stanza,
-            arena,
-            &occupant.member.real,
-            occupant.visit,
-        ))
-    }
-}
-
-impl<A: ChunkAllocator> Source<A> for Kicked<A> {
-    fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        let kicked = self
-            .kicked
-            .find(|kicked| !gone.contains(&kicked.occupant.visit))?;
-        Some(self.emit(&kicked))
-    }
+    let decline = decline.build()?;
+    Element::builder_in("x", USER_NAMESPACE, arena)?
+        .child(decline)?
+        .build()
 }
 
 enum Stage {
@@ -1759,25 +1605,17 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 claims: None,
             })
         };
-        let reply_source = |reply, request, refused| -> Box<dyn Source<A>> {
-            Box::new(ReplySource {
-                env: env.clone(),
-                sender: Arc::clone(sender),
-                reply,
-                request,
-                refused,
-                visit: visit.unwrap_or(NO_VISIT),
-                done: false,
-            })
-        };
-        let approval = |form, approvers: Vec<Target>| -> Box<dyn Source<A>> {
-            Box::new(Approval {
-                env: env.clone(),
-                sender: Arc::clone(sender),
-                form,
-                approvers: approvers.into_iter(),
-            })
-        };
+        let reply_source =
+            |reply, request: Request, refused: Option<RefusedItem>| -> Box<dyn Source<A>> {
+                let (env, sender) = (env.clone(), Arc::clone(sender));
+                let visit = visit.unwrap_or(NO_VISIT);
+                once(move || {
+                    let mut arena = sender.arena()?;
+                    let stanza =
+                        reply_stanza(&env, &reply, &request, refused.as_ref(), &mut arena)?;
+                    Ok(Env::outgoing(stanza, arena, &request.real, visit))
+                })
+            };
         let mut renamed_welcome = None;
         let mut removals = None;
         let mut regrades = Vec::new();
@@ -1931,13 +1769,9 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 to,
                 message,
             }) => {
-                into.push(Box::new(Private {
-                    env: env.clone(),
-                    sender: Arc::clone(sender),
-                    from_nick,
-                    to,
-                    message,
-                    done: false,
+                let (env, sender) = (env.clone(), Arc::clone(sender));
+                into.push(once(move || {
+                    private(&env, &*sender, &from_nick, &to, &message)
                 }));
                 None
             }
@@ -1948,15 +1782,9 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 id,
                 request,
             }) => {
-                into.push(Box::new(Forwarded {
-                    env: env.clone(),
-                    sender: Arc::clone(sender),
-                    from_nick,
-                    to,
-                    bare,
-                    id,
-                    request,
-                    done: false,
+                let (env, sender) = (env.clone(), Arc::clone(sender));
+                into.push(once(move || {
+                    forwarded(&env, &*sender, &from_nick, &to, bare, id, &request)
                 }));
                 None
             }
@@ -1965,7 +1793,9 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 real,
                 moderators,
             }) => {
-                into.push(approval(ApprovalForm::Voice { nick, real }, moderators));
+                into.push(approval(&env, sender, moderators, move |arena| {
+                    voice::approval_form(&nick, &real, arena)
+                }));
                 None
             }
             Some(Event::RegistrationAsked {
@@ -1973,10 +1803,9 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 requester,
                 approvers,
             }) => {
-                into.push(approval(
-                    ApprovalForm::Registration { nick, requester },
-                    approvers,
-                ));
+                into.push(approval(&env, sender, approvers, move |arena| {
+                    register::approval_form(&nick, &requester, arena)
+                }));
                 None
             }
             Some(Event::Declined {
@@ -1984,26 +1813,34 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 inviter,
                 reason,
             }) => {
-                into.push(Box::new(Declined {
-                    env: env.clone(),
-                    sender: Arc::clone(sender),
-                    id: request.as_mut().and_then(|request| request.id.take()),
-                    invitee,
-                    inviter,
-                    reason,
-                    done: false,
+                let (env, sender) = (env.clone(), Arc::clone(sender));
+                let id = request.as_mut().and_then(|request| request.id.take());
+                into.push(once(move || {
+                    let mut arena = sender.arena()?;
+                    let payload = decline(&invitee, reason.as_deref(), &mut arena)?;
+                    let stanza = room_message(&env, id.as_deref(), &inviter, payload, &mut arena)?;
+                    Ok(Env::outgoing(stanza, arena, &inviter, NO_VISIT))
                 }));
                 None
             }
         };
         if let Some((kicked, actor, whois, targets)) = removals {
             if !kicked.is_empty() {
-                into.push(Box::new(Kicked {
-                    env: env.clone(),
-                    sender: Arc::clone(sender),
-                    kicked: kicked.clone().into_iter(),
-                    actor: actor.clone(),
-                    whois,
+                let (env, sender) = (env.clone(), Arc::clone(sender));
+                let actor = actor.clone();
+                into.push(Box::new(Each {
+                    items: kicked.clone().into_iter(),
+                    visit: |kicked: &Removed| kicked.occupant.visit,
+                    build: move |kicked: &Removed| {
+                        let mut arena = sender.arena()?;
+                        let Occupant { member, visit } = &kicked.occupant;
+                        let to = trusted(&member.real, &mut arena)?;
+                        let sees_jids = whois.reveals_to(member.role);
+                        let actor = actor.as_deref();
+                        let stanza =
+                            kicked_presence(&env, kicked, actor, sees_jids, true, to, &mut arena)?;
+                        Ok(Env::outgoing(stanza, arena, &member.real, *visit))
+                    },
                 }));
             }
             if let (Some(reply), Some(request)) = (reply.take(), request.take()) {
@@ -2034,11 +1871,11 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 Lapse::Expired => StanzaErrorCondition::RemoteServerTimeout,
                 Lapse::Withdrawn => StanzaErrorCondition::ItemNotFound,
             };
-            into.push(Box::new(Lapses {
-                env: env.clone(),
-                sender: Arc::clone(sender),
-                condition,
-                entries: entries.into_iter(),
+            let (env, sender) = (env.clone(), Arc::clone(sender));
+            into.push(Box::new(Each {
+                items: entries.into_iter(),
+                visit: |entry: &PendingIq| entry.requester_visit,
+                build: move |entry: &PendingIq| lapse(&env, &*sender, condition, entry),
             }));
         }
         if let Some(reply) = reply
@@ -2055,13 +1892,19 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             password,
         }) = invited
         {
-            into.push(Box::new(Invites {
-                env: env.clone(),
-                sender: Arc::clone(sender),
-                id: request.and_then(|request| request.id),
-                inviter,
-                invites: invites.into_iter(),
-                password,
+            let (env, sender) = (env.clone(), Arc::clone(sender));
+            // None when the inviter changed the member list, because the result has that ID.
+            let id = request.and_then(|request| request.id);
+            into.push(Box::new(Each {
+                items: invites.into_iter(),
+                visit: |_: &Invitation| NO_VISIT,
+                build: move |invite: &Invitation| {
+                    let mut arena = sender.arena()?;
+                    let payload = invitation(&inviter, invite, password.as_ref(), &mut arena)?;
+                    let stanza =
+                        room_message(&env, id.as_deref(), &invite.to, payload, &mut arena)?;
+                    Ok(Env::outgoing(stanza, arena, &invite.to, NO_VISIT))
+                },
             }));
         }
     }

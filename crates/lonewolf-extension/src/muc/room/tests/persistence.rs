@@ -571,6 +571,21 @@ fn remote_owner_cannot_make_a_room_persistent() {
 }
 
 #[test]
+fn a_refused_form_stores_nothing_for_a_persistent_room() {
+    let world = World::new(16, 8);
+    world.send(join(ALICE, "alice")).unwrap();
+    world.send(submit(ALICE, persistence(true))).unwrap();
+    world.step();
+    world.outputs();
+    assert!(!world.store.take().is_empty());
+
+    world.send(submit(ALICE, Submission::REFUSED)).unwrap();
+    world.step();
+    assert_eq!(replies(&world.outputs()), [Some(Reply::NotAcceptable)]);
+    assert!(world.store.take().is_empty());
+}
+
+#[test]
 fn unpersisting_an_empty_room_removes_it_and_its_record() {
     let world = World::new(16, 8);
     dormant_room(&world);

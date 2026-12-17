@@ -60,7 +60,7 @@ impl AttemptLimiter {
         if !state.sources.contains_key(&source) && state.sources.len() >= MAX_TRACKED_SOURCES {
             if now >= state.next_cleanup {
                 state.sources.retain(|_, bucket| {
-                    bucket.replenish(self.per_second, self.burst, now);
+                    bucket.replenish(now);
                     bucket.available() < self.burst.get()
                 });
                 state.next_cleanup = now.checked_add(CLEANUP_INTERVAL).unwrap_or(now);
@@ -69,15 +69,14 @@ impl AttemptLimiter {
                 return state.deny(now, "source_tracking_full");
             }
         }
-        let bucket = state
-            .sources
-            .entry(source)
-            .or_insert(TokenBucket::new(self.burst, now));
-        bucket.replenish(self.per_second, self.burst, now);
-        if bucket.available() == 0 {
+        let bucket = state.sources.entry(source).or_insert(TokenBucket::new(
+            self.per_second,
+            self.burst,
+            now,
+        ));
+        if !bucket.try_take(now) {
             return state.deny(now, "rate_limited");
         }
-        bucket.consume(1);
         Admission::Allowed
     }
 }

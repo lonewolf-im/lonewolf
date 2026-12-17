@@ -25,8 +25,6 @@ pub struct RateLimitedReader<R> {
 
 /// Keeps one connection's XML rate allowance across transport upgrades.
 pub struct RateLimitState {
-    bytes_per_second: NonZeroUsize,
-    burst_bytes: NonZeroUsize,
     bucket: TokenBucket,
     observer: Option<Arc<dyn RateLimitObserver>>,
     wait_reported: bool,
@@ -40,9 +38,7 @@ impl<R> RateLimitedReader<R> {
         Self {
             inner,
             state: RateLimitState {
-                bytes_per_second,
-                burst_bytes,
-                bucket: TokenBucket::new(burst_bytes, Instant::now()),
+                bucket: TokenBucket::new(bytes_per_second, burst_bytes, Instant::now()),
                 refill_wait: None,
                 observer: None,
                 wait_reported: false,
@@ -92,11 +88,9 @@ impl<R: AsyncBufRead + Unpin> AsyncBufRead for RateLimitedReader<R> {
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
         let this = self.get_mut();
         let now = this.state.now();
-        this.state
-            .bucket
-            .replenish(this.state.bytes_per_second, this.state.burst_bytes, now);
+        this.state.bucket.replenish(now);
         while this.state.bucket.available() == 0 {
-            let wait = this.state.bucket.refill_delay(this.state.bytes_per_second);
+            let wait = this.state.bucket.refill_delay();
             let timer = this.state.refill_wait.get_or_insert_with(|| {
                 #[cfg(test)]
                 if let Some(clock) = &this.state.clock {
@@ -115,9 +109,7 @@ impl<R: AsyncBufRead + Unpin> AsyncBufRead for RateLimitedReader<R> {
             }
             this.state.refill_wait = None;
             let now = this.state.now();
-            this.state
-                .bucket
-                .replenish(this.state.bytes_per_second, this.state.burst_bytes, now);
+            this.state.bucket.replenish(now);
         }
         this.state.refill_wait = None;
         this.state.wait_reported = false;

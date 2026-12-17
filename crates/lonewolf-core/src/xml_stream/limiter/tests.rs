@@ -2,7 +2,7 @@
 
 use std::error::Error;
 use std::pin::pin;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use compio::runtime::Runtime;
 use compio::time::timeout;
@@ -27,17 +27,15 @@ fn acquisition_charges_the_configured_burst_and_refill_rate() -> TestResult {
     let burst = NonZeroUsize::new(2).ok_or("invalid burst")?;
     let start = Instant::now();
     let mut limiter = StanzaLimiter {
-        per_second,
-        burst,
-        bucket: TokenBucket::new(burst, start),
+        bucket: TokenBucket::new(per_second, burst, start),
     };
-    assert!(limiter.try_acquire(start));
-    assert!(limiter.try_acquire(start));
-    assert!(!limiter.try_acquire(start));
-    assert!(!limiter.try_acquire(start + Duration::from_millis(250)));
-    assert!(limiter.try_acquire(start + Duration::from_millis(500)));
-    assert!(!limiter.try_acquire(start + Duration::from_millis(500)));
-    assert!(limiter.try_acquire(start + Duration::from_secs(1)));
+    assert!(limiter.bucket.try_take(start));
+    assert!(limiter.bucket.try_take(start));
+    assert!(!limiter.bucket.try_take(start));
+    assert!(!limiter.bucket.try_take(start + Duration::from_millis(250)));
+    assert!(limiter.bucket.try_take(start + Duration::from_millis(500)));
+    assert!(!limiter.bucket.try_take(start + Duration::from_millis(500)));
+    assert!(limiter.bucket.try_take(start + Duration::from_secs(1)));
     Ok(())
 }
 

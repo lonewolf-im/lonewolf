@@ -64,7 +64,7 @@ impl Clock {
         let rate = NonZeroUsize::new(rate).ok_or("invalid rate")?;
         let burst = NonZeroUsize::new(burst).ok_or("invalid burst")?;
         let mut reader = RateLimitedReader::new(SliceReader { bytes }, rate, burst);
-        reader.state.bucket = TokenBucket::new(burst, self.now());
+        reader.state.bucket = TokenBucket::new(rate, burst, self.now());
         reader.state.clock = Some(self.clone());
         Ok(reader)
     }
@@ -191,21 +191,12 @@ fn transport_upgrade_keeps_an_already_pending_refill_timer() -> Result<(), Box<d
             .ok_or("missing pending timer")?
             .as_ref()
             .get_ref() as *const dyn Future<Output = ()>;
-        let delay = before
-            .state
-            .bucket
-            .refill_delay(before.state.bytes_per_second);
+        let delay = before.state.bucket.refill_delay();
         let state = before.into_state();
         assert_eq!(state.bucket.available(), 0);
         let mut after = RateLimitedReader::from_state(SliceReader { bytes: b"c" }, state);
         assert_eq!(after.state.bucket.available(), 0);
-        assert_eq!(
-            after
-                .state
-                .bucket
-                .refill_delay(after.state.bytes_per_second),
-            delay
-        );
+        assert_eq!(after.state.bucket.refill_delay(), delay);
         assert!(std::ptr::eq(
             timer,
             after

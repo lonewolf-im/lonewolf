@@ -1,8 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use parking_lot::Mutex as PlMutex;
 
 use crate::support::federation::peer::{self, RawS2sListener, RawS2sPeer};
 use crate::support::federation::single::{self, SingleServer};
@@ -10,6 +20,7 @@ use crate::support::federation::workflow::{
     ACCOUNTS, available, iq_reply, stanza_error, workflow_options,
 };
 use crate::support::federation::{FederatedPair, PairOptions};
+use crate::support::xml::Element;
 use crate::support::{Client, PASSWORD, TestResult, declarations};
 
 use super::config::{
@@ -4547,4 +4558,895 @@ fn remote_server_that_stops_reading_does_not_hold_up_local_occupants() -> TestRe
     alice.close()?;
     pair.stop()?;
     Ok(())
+}
+
+const DIAG_BUSY: &str = "lonewolf_router_service_stanzas_total{outcome=\"busy\"}";
+const DIAG_STALL: Duration = Duration::from_secs(2);
+const DIAG_AFTER_KICK: Duration = Duration::from_secs(3);
+const DIAG_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const DIAG_SAMPLES: usize = 2;
+const DIAG_EXTRA_AFTER_BUSY: usize = 8;
+const DIAG_FULL_LOG_LINES: usize = 4_000;
+const DIAG_CHECK_METRICS: [&str; 5] = [
+    "lonewolf_s2s_outbound_queued",
+    "lonewolf_s2s_sent_bytes_total",
+    "lonewolf_s2s_dropped_stanzas_total",
+    "lonewolf_stanza_pool_heap_allocations",
+    "lonewolf_router_service_stanzas_total",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiagRemote {
+    Absent,
+    Stalled,
+    Reading,
+}
+
+struct DiagPlan {
+    name: &'static str,
+    remote: DiagRemote,
+    body_bytes: usize,
+    limit: usize,
+    until_busy: bool,
+    check_every: Option<usize>,
+}
+
+struct Diag {
+    name: String,
+    started: Instant,
+    pid: u32,
+    metrics: SocketAddr,
+    log_path: PathBuf,
+    stall_log_lines: usize,
+    samples_dir: tempfile::TempDir,
+    ports: PlMutex<Vec<(u16, &'static str)>>,
+    current: PlMutex<Option<(String, Instant)>>,
+    kicker: PlMutex<Option<Client>>,
+    finished: AtomicBool,
+    stalls: AtomicUsize,
+    samples: AtomicUsize,
+    kicks: AtomicUsize,
+    delivered: AtomicUsize,
+    slowest: PlMutex<(Duration, String)>,
+}
+
+/// Raises its flag when dropped, so that helper threads stop even when the scenario fails or panics.
+struct RaiseOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for RaiseOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+impl Diag {
+    fn new(
+        name: String,
+        stall_log_lines: usize,
+        server: &crate::support::C2sSuite,
+    ) -> TestResult<Self> {
+        let metrics = server.metrics_address();
+        Ok(Self {
+            name,
+            started: Instant::now(),
+            pid: server.pid(),
+            metrics,
+            log_path: server.fixture_path().join("server.log"),
+            stall_log_lines,
+            samples_dir: tempfile::tempdir()?,
+            ports: PlMutex::new(vec![
+                (server.address.port(), "a.test c2s listener"),
+                (server.s2s_addresses()?[0].port(), "a.test s2s listener"),
+                (metrics.port(), "a.test metrics"),
+            ]),
+            current: PlMutex::new(None),
+            kicker: PlMutex::new(None),
+            finished: AtomicBool::new(false),
+            stalls: AtomicUsize::new(0),
+            samples: AtomicUsize::new(0),
+            kicks: AtomicUsize::new(0),
+            delivered: AtomicUsize::new(0),
+            slowest: PlMutex::new((Duration::ZERO, String::new())),
+        })
+    }
+
+    fn log(&self, message: std::fmt::Arguments<'_>) {
+        eprintln!(
+            "[diag:{}] +{:.1}ms {message}",
+            self.name,
+            diag_ms(self.started.elapsed())
+        );
+    }
+
+    fn block(&self, title: &str, text: &str) {
+        let mut out = String::with_capacity(text.len() * 2 + 128);
+        let _ = writeln!(
+            out,
+            "[diag:{}] +{:.1}ms >> {title}",
+            self.name,
+            diag_ms(self.started.elapsed())
+        );
+        for line in text.lines() {
+            let _ = writeln!(out, "[diag:{}] | {line}", self.name);
+        }
+        eprint!("{out}");
+    }
+
+    fn note_port(&self, port: u16, role: &'static str) {
+        self.ports.lock().push((port, role));
+    }
+
+    fn step<T>(
+        &self,
+        label: impl Into<String>,
+        op: impl FnOnce() -> TestResult<T>,
+    ) -> TestResult<(T, Duration)> {
+        let label = label.into();
+        let begun = Instant::now();
+        *self.current.lock() = Some((label.clone(), begun));
+        let result = op();
+        let took = begun.elapsed();
+        *self.current.lock() = None;
+        {
+            let mut slowest = self.slowest.lock();
+            if took > slowest.0 {
+                *slowest = (took, label.clone());
+            }
+        }
+        if took >= DIAG_STALL {
+            self.stalls.fetch_add(1, Ordering::Relaxed);
+            self.log(format_args!(
+                "SLOW step '{label}' ended after {:.1}ms ok={}",
+                diag_ms(took),
+                result.is_ok()
+            ));
+        }
+        match result {
+            Ok(value) => Ok((value, took)),
+            Err(error) => {
+                self.log(format_args!(
+                    "FAILED step '{label}' after {:.1}ms: {error:?}",
+                    diag_ms(took)
+                ));
+                Err(error)
+            }
+        }
+    }
+
+    fn watch(&self) {
+        let mut reported = None;
+        let mut kicked = None;
+        let mut followed = None;
+        while !self.finished.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(100));
+            let Some((label, since)) = self.current.lock().clone() else {
+                continue;
+            };
+            let waited = since.elapsed();
+            if waited >= DIAG_STALL && reported != Some(since) {
+                reported = Some(since);
+                self.report(
+                    &format!("STALL in step '{label}' after {:.1}ms", diag_ms(waited)),
+                    true,
+                );
+                if self.current.lock().as_ref().map(|(_, at)| *at) == Some(since) {
+                    let targets: &[&str] = if label.starts_with("alice") {
+                        &[ALICE]
+                    } else if label.starts_with("carol") {
+                        &[CAROL]
+                    } else {
+                        &[ALICE, CAROL]
+                    };
+                    self.kick(targets, "stall");
+                    kicked = Some((since, Instant::now()));
+                }
+            } else if let Some((stalled, at)) = kicked
+                && stalled == since
+                && followed != Some(since)
+                && at.elapsed() >= DIAG_AFTER_KICK
+            {
+                followed = Some(since);
+                self.report(
+                    &format!(
+                        "STILL STALLED in step '{label}' after {:.1}ms, {:.1}ms after the kick",
+                        diag_ms(waited),
+                        diag_ms(at.elapsed())
+                    ),
+                    false,
+                );
+            }
+        }
+    }
+
+    /// Sends dave's chat message to each target, which starts a new write on the target's socket in the server.
+    fn kick(&self, targets: &[&str], reason: &str) {
+        let mut kicker = self.kicker.lock();
+        let Some(dave) = kicker.as_mut() else {
+            self.log(format_args!("KICK skipped: no kicker connection"));
+            return;
+        };
+        for target in targets {
+            let index = self.kicks.fetch_add(1, Ordering::Relaxed);
+            let outcome = dave.send(&format!(
+                "<message type='chat' to='{target}' id='kick{index}'><body>kick</body></message>"
+            ));
+            self.log(format_args!(
+                "KICK kick{index} ({reason}) sent to {target}: {outcome:?}"
+            ));
+        }
+    }
+
+    fn report(&self, title: &str, sample: bool) {
+        self.log(format_args!("{title}"));
+        self.block("load", &diag_command("uptime", &[]));
+        self.block("server threads", &self.threads());
+        self.block("sockets", &self.sockets());
+        self.block("server metrics", &self.metrics_text());
+        self.block("server log tail", &self.log_tail(self.stall_log_lines));
+        if sample {
+            self.block("server stack sample", &self.sample());
+        }
+    }
+
+    fn threads(&self) -> String {
+        let pid = self.pid.to_string();
+        if cfg!(target_os = "macos") {
+            diag_command("ps", &["-M", "-p", &pid])
+        } else {
+            diag_command(
+                "ps",
+                &["-L", "-o", "tid,pcpu,stat,wchan:32,comm", "-p", &pid],
+            )
+        }
+    }
+
+    fn sockets(&self) -> String {
+        let table = if cfg!(target_os = "macos") {
+            diag_command("netstat", &["-anv", "-p", "tcp"])
+        } else {
+            diag_command("ss", &["-tanmi"])
+        };
+        let ports = self.ports.lock().clone();
+        let mut out = String::with_capacity(4096);
+        for (port, role) in &ports {
+            let _ = writeln!(out, "port {port}: {role}");
+        }
+        let mut keep = false;
+        for (index, line) in table.lines().enumerate() {
+            if line.starts_with([' ', '\t']) {
+                if keep {
+                    let _ = writeln!(out, "{line}");
+                }
+                continue;
+            }
+            keep = index < 2
+                || line.starts_with('[')
+                || ports
+                    .iter()
+                    .any(|(port, _)| diag_mentions_port(line, *port));
+            if keep {
+                let _ = writeln!(out, "{line}");
+            }
+        }
+        out
+    }
+
+    fn metrics_text(&self) -> String {
+        let begun = Instant::now();
+        match diag_scrape(self.metrics) {
+            Ok(body) => {
+                let mut out = format!("scrape answered in {:.1}ms\n", diag_ms(begun.elapsed()));
+                for line in body.lines().filter(|line| {
+                    !line.starts_with('#')
+                        && !line.contains("_bucket{")
+                        && !line.contains("_info{")
+                        && !line.ends_with(" 0")
+                }) {
+                    let _ = writeln!(out, "{line}");
+                }
+                out
+            }
+            Err(error) => format!(
+                "metrics scrape failed after {:.1}ms: {error}",
+                diag_ms(begun.elapsed())
+            ),
+        }
+    }
+
+    fn log_tail(&self, lines: usize) -> String {
+        match fs::read_to_string(&self.log_path) {
+            Ok(log) => {
+                let all: Vec<&str> = log.lines().collect();
+                let skipped = all.len().saturating_sub(lines);
+                let mut out = format!(
+                    "{} lines, showing the last {}\n",
+                    all.len(),
+                    all.len() - skipped
+                );
+                out.push_str(&all[skipped..].join("\n"));
+                out
+            }
+            Err(error) => format!("cannot read server log: {error}"),
+        }
+    }
+
+    fn sample(&self) -> String {
+        if !cfg!(target_os = "macos") {
+            return "stack samples need macOS sample(1)".into();
+        }
+        let index = self.samples.fetch_add(1, Ordering::Relaxed);
+        if index >= DIAG_SAMPLES {
+            return format!("skipped: already took {DIAG_SAMPLES} samples");
+        }
+        let file = self.samples_dir.path().join(format!("sample-{index}.txt"));
+        let file_arg = file.to_string_lossy().into_owned();
+        let pid = self.pid.to_string();
+        let mut attempts = String::new();
+        for program in [&["sample"][..], &["sudo", "-n", "sample"][..]] {
+            let mut args: Vec<&str> = program[1..].to_vec();
+            args.extend([pid.as_str(), "2", "-mayDie", "-file", file_arg.as_str()]);
+            let begun = Instant::now();
+            let output = diag_command(program[0], &args);
+            match fs::read_to_string(&file) {
+                Ok(text) if !text.is_empty() => {
+                    return format!(
+                        "{attempts}{} took {:.1}ms\n{output}{text}",
+                        program.join(" "),
+                        diag_ms(begun.elapsed())
+                    );
+                }
+                _ => {
+                    let _ = writeln!(
+                        attempts,
+                        "{} produced no sample: {output}",
+                        program.join(" ")
+                    );
+                }
+            }
+        }
+        attempts
+    }
+
+    fn final_report(&self, outcome: &TestResult) {
+        self.block("server metrics at the end", &self.metrics_text());
+        self.block("server log of a.test", &self.log_tail(DIAG_FULL_LOG_LINES));
+        let (slowest, label) = self.slowest.lock().clone();
+        self.log(format_args!(
+            "RESULT variant={} outcome={} delivered={} slow_steps={} kicks={} slowest_step='{label}' slowest_ms={:.1}",
+            self.name,
+            match outcome {
+                Ok(()) => "completed".to_owned(),
+                Err(error) => format!("error {error:?}"),
+            },
+            self.delivered.load(Ordering::Relaxed),
+            self.stalls.load(Ordering::Relaxed),
+            self.kicks.load(Ordering::Relaxed),
+            diag_ms(slowest),
+        ));
+    }
+
+    fn verdict(&self) -> TestResult {
+        match self.stalls.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            stalls => Err(format!("{stalls} steps took longer than {DIAG_STALL:?}").into()),
+        }
+    }
+}
+
+fn diag_ms(duration: Duration) -> f64 {
+    duration.as_secs_f64() * 1_000.0
+}
+
+fn diag_command(program: &str, args: &[&str]) -> String {
+    match Command::new(program).args(args).output() {
+        Ok(output) => {
+            let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+            if !output.status.success() || !output.stderr.is_empty() {
+                let _ = writeln!(
+                    text,
+                    "[{program} {}: {}]",
+                    output.status,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            text
+        }
+        Err(error) => format!("[cannot run {program}: {error}]\n"),
+    }
+}
+
+fn diag_mentions_port(line: &str, port: u16) -> bool {
+    let port = port.to_string();
+    line.match_indices(port.as_str()).any(|(at, _)| {
+        matches!(line[..at].chars().next_back(), Some('.' | ':'))
+            && !line[at + port.len()..]
+                .chars()
+                .next()
+                .is_some_and(|next| next.is_ascii_digit())
+    })
+}
+
+fn diag_scrape(address: SocketAddr) -> Result<String, std::io::Error> {
+    let timeout = Duration::from_secs(3);
+    let mut stream = TcpStream::connect_timeout(&address, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    stream.write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?;
+    let mut response = String::new();
+    stream.read_to_string(&mut response)?;
+    Ok(response
+        .split_once("\r\n\r\n")
+        .map_or(response.as_str(), |(_, body)| body)
+        .to_owned())
+}
+
+fn diag_system() -> String {
+    let mut text = diag_command("uptime", &[]);
+    if cfg!(target_os = "macos") {
+        text.push_str(&diag_command("sw_vers", &[]));
+        text.push_str(&diag_command(
+            "sysctl",
+            &[
+                "hw.ncpu",
+                "hw.memsize",
+                "kern.ipc.maxsockbuf",
+                "net.inet.tcp.sendspace",
+                "net.inet.tcp.recvspace",
+                "net.inet.tcp.autorcvbufmax",
+                "net.inet.tcp.autosndbufmax",
+                "net.inet.tcp.doautorcvbuf",
+                "net.inet.tcp.doautosndbuf",
+            ],
+        ));
+    } else {
+        text.push_str(&diag_command(
+            "sysctl",
+            &[
+                "net.ipv4.tcp_rmem",
+                "net.ipv4.tcp_wmem",
+                "net.core.rmem_max",
+                "net.core.wmem_max",
+            ],
+        ));
+    }
+    text
+}
+
+fn diag_panic_message(panic: &(dyn std::any::Any + Send)) -> &str {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("non-string panic")
+}
+
+/// Receives the next stanza that is not one of dave's kicks.
+fn diag_receive(diag: &Diag, client: &mut Client, who: &str) -> TestResult<Element> {
+    loop {
+        let stanza = client.receive()?;
+        match stanza.attribute("id") {
+            Some(id) if stanza.name == "message" && id.starts_with("kick") => {
+                diag.log(format_args!("{who} received {id}"));
+            }
+            _ => return Ok(stanza),
+        }
+    }
+}
+
+fn diag_expect(diag: &Diag, client: &mut Client, who: &str, expected: &str) -> TestResult {
+    diag_receive(diag, client, who)?.assert_xml(expected)
+}
+
+fn diag_depart(
+    diag: &Diag,
+    leaver: (&mut Client, &str),
+    occupant: &str,
+    remaining: Option<(&mut Client, &str)>,
+) -> TestResult {
+    let (leaver, who) = leaver;
+    leaver.send(&format!("<presence type='unavailable' to='{occupant}'/>"))?;
+    super::assert_departure(&diag_receive(diag, leaver, who)?, occupant);
+    if let Some((client, who)) = remaining {
+        super::assert_departure(&diag_receive(diag, client, who)?, occupant);
+    }
+    Ok(())
+}
+
+fn diag_run(plan: &DiagPlan) -> TestResult {
+    let level = std::env::var("DIAG_LOG_LEVEL").unwrap_or_else(|_| "debug".into());
+    let mut pair = start_federated_muc_with(PairOptions {
+        a_certificate_names: vec![SERVICE.into()],
+        limits: "max_queued_stanzas_per_link = 16".into(),
+        a_extra_toml: format!(
+            "[hosts.\"a.test\".muc]\nmax_message_bytes = 65_536\n[limits.c2s.profiles.default]\nincoming_stanzas_per_connection = {{ per_second = 1_000_000, burst = 1_000_000 }}\nincoming_xml_per_connection = {{ bytes_per_second = 1_073_741_824, burst_bytes = 1_073_741_824 }}\n[logging]\nlevel = {level:?}"
+        ),
+        ..workflow_options()
+    })?;
+    pair.a.create_account("dave", PASSWORD)?;
+    let (name, stall_log_lines) = if level == "debug" {
+        (plan.name.to_owned(), 300)
+    } else {
+        (format!("{}-{level}", plan.name), 1_500)
+    };
+    let diag = Diag::new(name, stall_log_lines, &pair.a)?;
+    diag.log(format_args!(
+        "plan remote={:?} body_bytes={} limit={} until_busy={} check_every={:?} server_log_level={level} server_pid={}",
+        plan.remote, plan.body_bytes, plan.limit, plan.until_busy, plan.check_every, diag.pid
+    ));
+    diag.block("system", &diag_system());
+    let outcome = thread::scope(|scope| {
+        let watchdog = scope.spawn(|| diag.watch());
+        let outcome = {
+            let _finished = RaiseOnDrop(&diag.finished);
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                diag_flow(&diag, &pair, plan)
+            })) {
+                Ok(outcome) => outcome,
+                Err(panic) => Err(format!("panicked: {}", diag_panic_message(&*panic)).into()),
+            }
+        };
+        if watchdog.join().is_err() {
+            diag.log(format_args!("watchdog panicked"));
+        }
+        outcome
+    });
+    diag.final_report(&outcome);
+    outcome?;
+    if let Some(mut dave) = diag.kicker.lock().take() {
+        diag.step("dave closes", || dave.close())?;
+    }
+    diag.step("stop both servers", || pair.stop())?;
+    diag.verdict()
+}
+
+fn diag_flow(diag: &Diag, pair: &FederatedPair, plan: &DiagPlan) -> TestResult {
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let (mut alice, _) = diag.step("alice connects", || {
+        pair.a.connect("alice", PASSWORD, "desk")
+    })?;
+    alice
+        .transport()
+        .sock
+        .set_read_timeout(Some(DIAG_READ_TIMEOUT))?;
+    diag.note_port(alice.transport().sock.local_addr()?.port(), "alice client");
+    diag.step("alice creates the room", || {
+        create(&mut alice, ALICE, firstwitch)?;
+        submit_to(&mut alice, room, "create1", &[])?;
+        alice.expect_xml(&result_from(room, ALICE, "create1"))
+    })?;
+    let remote = if plan.remote == DiagRemote::Absent {
+        None
+    } else {
+        let ((mut peer, server), _) =
+            diag.step("scripted c.test connects", || ScriptedServer::start(pair))?;
+        server.listener.set_receive_buffer_size(65_536)?;
+        diag.note_port(
+            server.listener.address()?.port(),
+            "scripted c.test listener, the link from conference.a.test",
+        );
+        diag.step("charlie asks to enter", || {
+            ask_to_enter_as_charlie(&mut peer)
+        })?;
+        let (mut replies, _) = diag.step("scripted c.test accepts the link", || server.accept())?;
+        diag.step("charlie entered", || {
+            expect_charlie_entered(&mut alice, &mut replies)
+        })?;
+        Some((peer, replies))
+    };
+    let (mut carol, _) = diag.step("carol enters", || {
+        diag_carol_enters(pair, &mut alice, remote.is_some())
+    })?;
+    carol
+        .transport()
+        .sock
+        .set_read_timeout(Some(DIAG_READ_TIMEOUT))?;
+    diag.note_port(carol.transport().sock.local_addr()?.port(), "carol client");
+    let (mut dave, _) = diag.step("dave connects", || {
+        pair.a.connect("dave", PASSWORD, "kicker")
+    })?;
+    diag.note_port(
+        dave.transport().sock.local_addr()?.port(),
+        "dave client, which sends kicks",
+    );
+    *diag.kicker.lock() = Some(dave);
+    diag.kick(&[ALICE, CAROL], "warm-up");
+    diag.step("alice reads the warm-up kick", || {
+        diag_expect_kick(&mut alice)
+    })?;
+    diag.step("carol reads the warm-up kick", || {
+        diag_expect_kick(&mut carol)
+    })?;
+
+    let (peer, replies) =
+        remote.map_or((None, None), |(peer, replies)| (Some(peer), Some(replies)));
+    let stop = AtomicBool::new(false);
+    let drained = AtomicU64::new(0);
+    let (replies, outcome) = thread::scope(|scope| {
+        let _stop = RaiseOnDrop(&stop);
+        let (kept, drain) = match replies {
+            Some(replies) if plan.remote == DiagRemote::Reading => {
+                let (stop, drained) = (&stop, &drained);
+                (
+                    None,
+                    Some(scope.spawn(move || diag_drain(diag, replies, stop, drained))),
+                )
+            }
+            other => (other, None),
+        };
+        let outcome = diag_flood(diag, pair, plan, &mut alice, &mut carol, &drained);
+        stop.store(true, Ordering::Release);
+        let replies = match drain {
+            Some(handle) => handle.join().ok(),
+            None => kept,
+        };
+        (replies, outcome)
+    });
+    diag.log(format_args!(
+        "the scripted c.test read {} bytes from the link",
+        drained.load(Ordering::Relaxed)
+    ));
+    outcome?;
+    drop(peer);
+    drop(replies);
+    diag.step("carol closes", || carol.close())?;
+    diag.step("alice closes", || alice.close())?;
+    Ok(())
+}
+
+fn diag_expect_kick(client: &mut Client) -> TestResult {
+    let stanza = client.receive()?;
+    assert_eq!(stanza.name, "message", "{stanza:?}");
+    assert!(
+        stanza
+            .attribute("id")
+            .is_some_and(|id| id.starts_with("kick")),
+        "{stanza:?}"
+    );
+    Ok(())
+}
+
+fn diag_carol_enters(
+    pair: &FederatedPair,
+    alice: &mut Client,
+    with_charlie: bool,
+) -> TestResult<Client> {
+    if with_charlie {
+        return carol_enters_after_charlie(pair, alice);
+    }
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    carol.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    carol.expect_xml(&presence(
+        firstwitch,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        thirdwitch,
+        CAROL,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    carol.expect_xml(&subject(room, CAROL))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    Ok(carol)
+}
+
+fn diag_drain(
+    diag: &Diag,
+    mut replies: RawS2sPeer,
+    stop: &AtomicBool,
+    drained: &AtomicU64,
+) -> RawS2sPeer {
+    if let Err(error) = replies.set_read_timeout(Duration::from_millis(200)) {
+        diag.log(format_args!(
+            "cannot shorten the link read timeout: {error}"
+        ));
+    }
+    let mut buffer = [0; 16_384];
+    while !stop.load(Ordering::Acquire) {
+        match replies.read_raw(&mut buffer) {
+            Ok(0) => {
+                diag.log(format_args!("the link from conference.a.test ended"));
+                break;
+            }
+            Ok(count) => {
+                drained.fetch_add(count as u64, Ordering::Relaxed);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => {
+                diag.log(format_args!("reading the link failed: {error}"));
+                break;
+            }
+        }
+    }
+    replies
+}
+
+fn diag_flood(
+    diag: &Diag,
+    pair: &FederatedPair,
+    plan: &DiagPlan,
+    alice: &mut Client,
+    carol: &mut Client,
+    drained: &AtomicU64,
+) -> TestResult {
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let padding = "x".repeat(plan.body_bytes);
+    let mut sent = 0;
+    let mut end = plan.limit;
+    while sent < end {
+        if let Some(every) = plan.check_every
+            && sent % every == 0
+        {
+            let busy = diag_check(diag, pair, sent, drained)?;
+            if plan.until_busy && busy > 0 && end == plan.limit {
+                diag.log(format_args!("the link reported busy after {sent} messages"));
+                end = sent + DIAG_EXTRA_AFTER_BUSY;
+            }
+        }
+        let (_, send) = diag.step(format!("alice sends flood{sent}"), || {
+            alice.send(&format!(
+                "<message type='groupchat' to='{room}' id='flood{sent}'><body>{padding}</body></message>"
+            ))
+        })?;
+        let (_, mine) = diag.step(format!("alice reads flood{sent}"), || {
+            diag_expect(diag, alice, "alice", &format!(
+                "<message xmlns='{CLIENT}' type='groupchat' id='flood{sent}' from='{firstwitch}' to='{ALICE}'><body>{padding}</body></message>"
+            ))
+        })?;
+        let (_, theirs) = diag.step(format!("carol reads flood{sent}"), || {
+            diag_expect(diag, carol, "carol", &format!(
+                "<message xmlns='{CLIENT}' type='groupchat' id='flood{sent}' from='{firstwitch}' to='{CAROL}'><body>{padding}</body></message>"
+            ))
+        })?;
+        diag.delivered.fetch_add(1, Ordering::Relaxed);
+        diag.log(format_args!(
+            "flood {sent}: send {:.1}ms alice {:.1}ms carol {:.1}ms",
+            diag_ms(send),
+            diag_ms(mine),
+            diag_ms(theirs)
+        ));
+        sent += 1;
+    }
+    let busy = diag_check(diag, pair, sent, drained)?;
+    if plan.until_busy && busy == 0 {
+        return Err(format!("{sent} messages never filled the link to the remote server").into());
+    }
+    diag.step("carol sends still-here", || {
+        say_in(carol, room, "still-here")
+    })?;
+    diag.step("carol reads still-here", || {
+        diag_expect(
+            diag,
+            carol,
+            "carol",
+            &groupchat(thirdwitch, CAROL, "still-here"),
+        )
+    })?;
+    diag.step("alice reads still-here", || {
+        diag_expect(
+            diag,
+            alice,
+            "alice",
+            &groupchat(thirdwitch, ALICE, "still-here"),
+        )
+    })?;
+    diag.step("carol departs", || {
+        diag_depart(diag, (carol, "carol"), thirdwitch, Some((alice, "alice")))
+    })?;
+    diag.step("alice departs", || {
+        diag_depart(diag, (alice, "alice"), firstwitch, None)
+    })?;
+    Ok(())
+}
+
+fn diag_check(
+    diag: &Diag,
+    pair: &FederatedPair,
+    sent: usize,
+    drained: &AtomicU64,
+) -> TestResult<u64> {
+    let (body, took) = diag.step(format!("metrics scrape after {sent}"), || {
+        pair.a.scrape_metrics()
+    })?;
+    let mut busy = 0;
+    let mut summary = String::with_capacity(512);
+    for line in body.lines() {
+        if let Some(value) = line
+            .strip_prefix(DIAG_BUSY)
+            .and_then(|rest| rest.strip_prefix(' '))
+        {
+            busy = value.parse()?;
+        }
+        if DIAG_CHECK_METRICS
+            .iter()
+            .any(|prefix| line.starts_with(prefix))
+        {
+            let _ = write!(summary, " | {line}");
+        }
+    }
+    diag.log(format_args!(
+        "check after {sent}: busy={busy} scrape {:.1}ms drained={}{summary}",
+        diag_ms(took),
+        drained.load(Ordering::Relaxed)
+    ));
+    Ok(busy)
+}
+
+#[test]
+fn diag_v1_stalled_remote_large_until_busy() -> TestResult {
+    diag_run(&DiagPlan {
+        name: "v1",
+        remote: DiagRemote::Stalled,
+        body_bytes: 32_768,
+        limit: 512,
+        until_busy: true,
+        check_every: Some(8),
+    })
+}
+
+#[test]
+fn diag_v2_no_remote_large() -> TestResult {
+    diag_run(&DiagPlan {
+        name: "v2",
+        remote: DiagRemote::Absent,
+        body_bytes: 32_768,
+        limit: 512,
+        until_busy: false,
+        check_every: Some(8),
+    })
+}
+
+#[test]
+fn diag_v3_reading_remote_large() -> TestResult {
+    diag_run(&DiagPlan {
+        name: "v3",
+        remote: DiagRemote::Reading,
+        body_bytes: 32_768,
+        limit: 512,
+        until_busy: false,
+        check_every: Some(8),
+    })
+}
+
+#[test]
+fn diag_v4_stalled_remote_large_without_scrapes() -> TestResult {
+    diag_run(&DiagPlan {
+        name: "v4",
+        remote: DiagRemote::Stalled,
+        body_bytes: 32_768,
+        limit: 512,
+        until_busy: false,
+        check_every: None,
+    })
+}
+
+#[test]
+fn diag_v5_stalled_remote_small_until_busy() -> TestResult {
+    diag_run(&DiagPlan {
+        name: "v5",
+        remote: DiagRemote::Stalled,
+        body_bytes: 1_024,
+        limit: 4_096,
+        until_busy: true,
+        check_every: Some(64),
+    })
 }

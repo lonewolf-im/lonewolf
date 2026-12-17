@@ -321,6 +321,18 @@ impl RawS2sPeer {
     pub fn receive(&mut self) -> TestResult<Element> {
         self.stream.receive()
     }
+    /// Reads decrypted bytes past the XML parser, which loses its place in the stream.
+    pub fn read_raw(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.stream.transport().read(bytes)
+    }
+    pub fn set_read_timeout(&mut self, timeout: std::time::Duration) -> io::Result<()> {
+        let socket = match self.stream.transport() {
+            PeerTransport::Plain(stream) => &*stream,
+            PeerTransport::Client(stream) => &stream.sock.inner,
+            PeerTransport::Server(stream) => &stream.sock.inner,
+        };
+        socket.set_read_timeout(Some(timeout))
+    }
     pub fn expect_stream_error(&mut self, condition: &str) -> TestResult {
         let error = super::phase("stream error reply", self.receive())?;
         error.assert_name(super::super::xml::STREAM_NAMESPACE, "error");

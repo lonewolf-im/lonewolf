@@ -29,7 +29,7 @@ impl WireCounters {
 }
 
 pub struct WireIo<T> {
-    inner: T,
+    pub(crate) inner: T,
     counters: WireCounters,
 }
 

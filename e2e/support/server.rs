@@ -274,6 +274,10 @@ impl C2sSuite {
         self.metrics
     }
 
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     pub fn scrape_metrics(&self) -> TestResult<String> {
         let mut stream = TcpStream::connect_timeout(&self.metrics_address(), TIMEOUT)?;
         stream.set_read_timeout(Some(TIMEOUT))?;

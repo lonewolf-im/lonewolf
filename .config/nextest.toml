@@ -23,3 +23,14 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 
 [profile.nightly.junit]
 path = "junit.xml"
+
+[profile.diag]
+inherits = "ci"
+fail-fast = false
+retries = 0
+failure-output = "immediate"
+slow-timeout = { period = "60s", terminate-after = 5 }
+
+[[profile.diag.overrides]]
+filter = 'test(/::diag_v/) | test(=muc::s2s::remote_server_that_stops_reading_does_not_hold_up_local_occupants)'
+success-output = "immediate"

@@ -2,13 +2,13 @@
 
 pub mod redb;
 
-use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
 
 use crate::StorageError;
 use crate::account::AccountKey;
+use crate::error::domain_error;
 
 pub const MAX_VCARD_BYTES: usize = 1_048_576;
 
@@ -69,30 +69,10 @@ pub trait VCardWrites {
     ) -> impl Future<Output = Result<(), VCardError>> + Send;
 }
 
-impl fmt::Display for VCardError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoAccount => formatter.write_str("vCard owner has no account"),
-            Self::QuotaExceeded => formatter.write_str("vCard exceeds the byte limit"),
-            Self::Storage(error) => write!(formatter, "vCard storage failed: {error}"),
-        }
-    }
-}
-
-impl Error for VCardError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::NoAccount | Self::QuotaExceeded => None,
-            Self::Storage(error) => Some(error),
-        }
-    }
-}
-
-impl From<StorageError> for VCardError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
+domain_error!(VCardError, "vCard storage failed", {
+    NoAccount => "vCard owner has no account",
+    QuotaExceeded => "vCard exceeds the byte limit",
+});
 
 #[cfg(test)]
 mod tests;

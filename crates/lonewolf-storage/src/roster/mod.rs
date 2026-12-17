@@ -2,13 +2,13 @@
 
 pub mod redb;
 
-use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
 
 use crate::StorageError;
 use crate::account::AccountKey;
+use crate::error::domain_error;
 use crate::page::StoredPage;
 
 mod key;
@@ -258,37 +258,12 @@ pub trait RosterWrites {
     ) -> impl Future<Output = Result<(), RosterError>> + Send;
 }
 
-impl fmt::Display for RosterError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::QuotaExceeded => formatter.write_str("roster quota exceeded"),
-            Self::ValueTooLarge => formatter.write_str("roster value is too large"),
-            Self::NoAccount => formatter.write_str("roster owner has no account"),
-            Self::PendingLimitExceeded => {
-                formatter.write_str("pending subscription request limit reached")
-            }
-            Self::Storage(error) => write!(formatter, "roster storage failed: {error}"),
-        }
-    }
-}
-
-impl Error for RosterError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::ValueTooLarge
-            | Self::NoAccount
-            | Self::PendingLimitExceeded
-            | Self::QuotaExceeded => None,
-            Self::Storage(error) => Some(error),
-        }
-    }
-}
-
-impl From<StorageError> for RosterError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
+domain_error!(RosterError, "roster storage failed", {
+    ValueTooLarge => "roster value is too large",
+    PendingLimitExceeded => "pending subscription request limit reached",
+    QuotaExceeded => "roster quota exceeded",
+    NoAccount => "roster owner has no account",
+});
 
 #[cfg(test)]
 mod tests;

@@ -4,14 +4,13 @@
 
 pub mod redb;
 
-use std::error::Error;
-use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
 
 use lonewolf_auth::scram::{ScramCredentials, ScramHash, ScramVerifier};
 
 use crate::StorageError;
+use crate::error::domain_error;
 
 mod key;
 
@@ -114,33 +113,11 @@ pub trait AccountWrites {
     ) -> impl Future<Output = Result<(), AccountError>> + Send;
 }
 
-impl fmt::Display for AccountError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::AlreadyExists => formatter.write_str("account already exists"),
-            Self::NotFound => formatter.write_str("account not found"),
-            Self::UnsupportedIterations => {
-                formatter.write_str("SCRAM iteration count is not supported")
-            }
-            Self::Storage(error) => write!(formatter, "account storage failed: {error}"),
-        }
-    }
-}
-
-impl Error for AccountError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Storage(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<StorageError> for AccountError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
+domain_error!(AccountError, "account storage failed", {
+    AlreadyExists => "account already exists",
+    NotFound => "account not found",
+    UnsupportedIterations => "SCRAM iteration count is not supported",
+});
 
 #[cfg(test)]
 mod tests;

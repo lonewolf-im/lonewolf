@@ -2,13 +2,13 @@
 
 pub mod redb;
 
-use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
 
 use crate::StorageError;
 use crate::account::AccountKey;
+use crate::error::domain_error;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PrivateXmlQuota {
@@ -92,30 +92,10 @@ pub trait PrivateXmlWrites {
     ) -> impl Future<Output = Result<(), PrivateXmlError>> + Send;
 }
 
-impl fmt::Display for PrivateXmlError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoAccount => formatter.write_str("private XML owner has no account"),
-            Self::QuotaExceeded => formatter.write_str("private XML exceeds the account quota"),
-            Self::Storage(error) => write!(formatter, "private XML storage failed: {error}"),
-        }
-    }
-}
-
-impl Error for PrivateXmlError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::NoAccount | Self::QuotaExceeded => None,
-            Self::Storage(error) => Some(error),
-        }
-    }
-}
-
-impl From<StorageError> for PrivateXmlError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
+domain_error!(PrivateXmlError, "private XML storage failed", {
+    NoAccount => "private XML owner has no account",
+    QuotaExceeded => "private XML exceeds the account quota",
+});
 
 #[cfg(test)]
 mod tests;

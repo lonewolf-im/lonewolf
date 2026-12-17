@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::fmt;
 use std::future::Future;
 
 use lonewolf_xmpp::jid::JidRef;
 
 use crate::StorageError;
 use crate::account::AccountKey;
+use crate::error::domain_error;
 use crate::roster::RosterJid;
 
 pub(crate) mod redb;
@@ -46,30 +46,10 @@ pub enum BlockError {
     Storage(StorageError),
 }
 
-impl fmt::Display for BlockError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoAccount => formatter.write_str("blocklist owner has no account"),
-            Self::QuotaExceeded => formatter.write_str("blocklist exceeds the account quota"),
-            Self::Storage(error) => write!(formatter, "blocklist storage failed: {error}"),
-        }
-    }
-}
-
-impl std::error::Error for BlockError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Storage(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-impl From<StorageError> for BlockError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
+domain_error!(BlockError, "blocklist storage failed", {
+    NoAccount => "blocklist owner has no account",
+    QuotaExceeded => "blocklist exceeds the account quota",
+});
 
 pub trait BlockingReads {
     /// Returns distinct rules in canonical JID byte order.

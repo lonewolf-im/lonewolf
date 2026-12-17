@@ -85,3 +85,173 @@ impl Error for StorageError {
         self.source.as_deref().map(|source| source as &dyn Error)
     }
 }
+
+/// Implements `Display`, `Error` and `From<StorageError>` for a domain error with a `Storage` variant.
+macro_rules! domain_error {
+    ($error:ident, $storage:literal, { $($variant:ident => $message:literal),+ $(,)? }) => {
+        impl std::fmt::Display for $error {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                match self {
+                    $(Self::$variant => formatter.write_str($message),)+
+                    Self::Storage(error) => write!(formatter, concat!($storage, ": {}"), error),
+                }
+            }
+        }
+
+        impl std::error::Error for $error {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                match self {
+                    $(Self::$variant)|+ => None,
+                    Self::Storage(error) => Some(error),
+                }
+            }
+        }
+
+        impl From<$crate::StorageError> for $error {
+            fn from(error: $crate::StorageError) -> Self {
+                Self::Storage(error)
+            }
+        }
+    };
+}
+
+pub(crate) use domain_error;
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::{StorageError, StorageErrorKind};
+    use crate::account::AccountError;
+    use crate::blocking::BlockError;
+    use crate::muc::MucRoomError;
+    use crate::offline::OfflineError;
+    use crate::private::PrivateXmlError;
+    use crate::roster::RosterError;
+    use crate::vcard::VCardError;
+
+    fn storage() -> StorageError {
+        StorageError::new(StorageErrorKind::Unavailable)
+    }
+
+    #[test]
+    fn domain_errors_keep_their_messages_and_sources() {
+        let cases: [(Box<dyn Error>, &str, bool); 23] = [
+            (
+                Box::new(AccountError::AlreadyExists),
+                "account already exists",
+                false,
+            ),
+            (Box::new(AccountError::NotFound), "account not found", false),
+            (
+                Box::new(AccountError::UnsupportedIterations),
+                "SCRAM iteration count is not supported",
+                false,
+            ),
+            (
+                Box::new(AccountError::from(storage())),
+                "account storage failed: storage unavailable",
+                true,
+            ),
+            (
+                Box::new(RosterError::ValueTooLarge),
+                "roster value is too large",
+                false,
+            ),
+            (
+                Box::new(RosterError::PendingLimitExceeded),
+                "pending subscription request limit reached",
+                false,
+            ),
+            (
+                Box::new(RosterError::QuotaExceeded),
+                "roster quota exceeded",
+                false,
+            ),
+            (
+                Box::new(RosterError::NoAccount),
+                "roster owner has no account",
+                false,
+            ),
+            (
+                Box::new(RosterError::from(storage())),
+                "roster storage failed: storage unavailable",
+                true,
+            ),
+            (
+                Box::new(OfflineError::NoAccount),
+                "offline message owner has no account",
+                false,
+            ),
+            (
+                Box::new(OfflineError::ValueTooLarge),
+                "offline message value is too large",
+                false,
+            ),
+            (
+                Box::new(OfflineError::from(storage())),
+                "offline message storage failed: storage unavailable",
+                true,
+            ),
+            (
+                Box::new(BlockError::NoAccount),
+                "blocklist owner has no account",
+                false,
+            ),
+            (
+                Box::new(BlockError::QuotaExceeded),
+                "blocklist exceeds the account quota",
+                false,
+            ),
+            (
+                Box::new(BlockError::from(storage())),
+                "blocklist storage failed: storage unavailable",
+                true,
+            ),
+            (
+                Box::new(MucRoomError::TooLarge),
+                "MUC room data exceeds its byte limit",
+                false,
+            ),
+            (
+                Box::new(MucRoomError::from(storage())),
+                "MUC room storage failed: storage unavailable",
+                true,
+            ),
+            (
+                Box::new(PrivateXmlError::NoAccount),
+                "private XML owner has no account",
+                false,
+            ),
+            (
+                Box::new(PrivateXmlError::QuotaExceeded),
+                "private XML exceeds the account quota",
+                false,
+            ),
+            (
+                Box::new(PrivateXmlError::from(storage())),
+                "private XML storage failed: storage unavailable",
+                true,
+            ),
+            (
+                Box::new(VCardError::NoAccount),
+                "vCard owner has no account",
+                false,
+            ),
+            (
+                Box::new(VCardError::QuotaExceeded),
+                "vCard exceeds the byte limit",
+                false,
+            ),
+            (
+                Box::new(VCardError::from(storage())),
+                "vCard storage failed: storage unavailable",
+                true,
+            ),
+        ];
+        for (error, message, has_source) in cases {
+            assert_eq!(error.to_string(), message);
+            assert_eq!(error.source().is_some(), has_source, "{message}");
+        }
+    }
+}

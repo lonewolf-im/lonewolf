@@ -2,13 +2,13 @@
 
 pub mod redb;
 
-use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
 
 use crate::StorageError;
 use crate::account::AccountKey;
+use crate::error::domain_error;
 use crate::page::StoredPage;
 
 #[derive(Clone, Copy, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]
@@ -138,30 +138,10 @@ pub trait OfflineWrites {
     ) -> impl Future<Output = Result<(), OfflineError>> + Send;
 }
 
-impl fmt::Display for OfflineError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::NoAccount => formatter.write_str("offline message owner has no account"),
-            Self::ValueTooLarge => formatter.write_str("offline message value is too large"),
-            Self::Storage(error) => write!(formatter, "offline message storage failed: {error}"),
-        }
-    }
-}
-
-impl Error for OfflineError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::NoAccount | Self::ValueTooLarge => None,
-            Self::Storage(error) => Some(error),
-        }
-    }
-}
-
-impl From<StorageError> for OfflineError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
+domain_error!(OfflineError, "offline message storage failed", {
+    NoAccount => "offline message owner has no account",
+    ValueTooLarge => "offline message value is too large",
+});
 
 #[cfg(test)]
 mod tests;

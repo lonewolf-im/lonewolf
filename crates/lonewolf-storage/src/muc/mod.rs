@@ -2,12 +2,12 @@
 
 pub(crate) mod redb;
 
-use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::num::NonZeroUsize;
 
 use crate::StorageError;
+use crate::error::domain_error;
 
 pub const MAX_MUC_ROOM_BYTES: usize = 16_384;
 /// One affiliation byte and a reason of at most 256 bytes.
@@ -100,29 +100,9 @@ pub trait MucRoomWrites {
     ) -> impl Future<Output = Result<bool, MucRoomError>> + Send;
 }
 
-impl fmt::Display for MucRoomError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::TooLarge => formatter.write_str("MUC room data exceeds its byte limit"),
-            Self::Storage(error) => write!(formatter, "MUC room storage failed: {error}"),
-        }
-    }
-}
-
-impl Error for MucRoomError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::TooLarge => None,
-            Self::Storage(error) => Some(error),
-        }
-    }
-}
-
-impl From<StorageError> for MucRoomError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
-    }
-}
+domain_error!(MucRoomError, "MUC room storage failed", {
+    TooLarge => "MUC room data exceeds its byte limit",
+});
 
 #[cfg(test)]
 mod tests;

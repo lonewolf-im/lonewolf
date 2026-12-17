@@ -1306,4 +1306,22 @@ impl<A: ChunkAllocator, S: Storage> ServiceHandler<A, S> for Muc<A> {
     fn collector(&self) -> Option<Box<dyn Collector>> {
         Some(Box::new(MucCollector(Arc::clone(&self.metrics))))
     }
+
+    fn close(&self) -> ExtensionFuture<'_, ()> {
+        let mut closing = Vec::new();
+        for (service, registry) in self.services.iter().zip(&self.registries) {
+            let rooms = registry.close();
+            tracing::info!(
+                service_domain = service.domain(),
+                rooms = rooms.len(),
+                "conference rooms closing"
+            );
+            closing.extend(rooms);
+        }
+        Box::pin(async move {
+            for room in closing {
+                room.recv().await.ok();
+            }
+        })
+    }
 }

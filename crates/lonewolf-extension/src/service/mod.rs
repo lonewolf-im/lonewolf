@@ -183,6 +183,12 @@ pub trait ServiceHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
     fn collector(&self) -> Option<Box<dyn Collector>> {
         None
     }
+
+    /// Asks the service to say goodbye when the server is told to stop, once for each handler however many domains
+    /// share it. Stanzas still flow meanwhile. The server waits a bounded time and then stops anyway.
+    fn close(&self) -> ExtensionFuture<'_, ()> {
+        Box::pin(std::future::ready(()))
+    }
 }
 
 #[cfg(test)]

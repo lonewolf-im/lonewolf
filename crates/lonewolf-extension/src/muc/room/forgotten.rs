@@ -106,6 +106,8 @@ pub(in crate::muc) struct Condemnations {
     pub(in crate::muc) accounts: Vec<Box<str>>,
     /// Operator destroys, in arrival order, which end whatever room the actor holds.
     pub(in crate::muc) operators: Vec<Verdict>,
+    /// Requests to close the room because the server stops. Each one drops once the room has closed.
+    pub(in crate::muc) closing: Vec<Sender<()>>,
 }
 
 pub(in crate::muc) struct Verdict {
@@ -139,6 +141,15 @@ impl Condemned {
         receiver
     }
 
+    /// The receiver fails once the actor closed the room or stopped.
+    pub(in crate::muc) fn push_close(&self) -> Receiver<()> {
+        let (closed, receiver) = async_channel::bounded(1);
+        if let Some(condemnations) = &mut *self.0.lock() {
+            condemnations.closing.push(closed);
+        }
+        receiver
+    }
+
     pub(in crate::muc) fn take(&self) -> Condemnations {
         self.0
             .lock()
@@ -147,7 +158,8 @@ impl Condemned {
             .unwrap_or_default()
     }
 
-    /// Drops every unanswered verdict, and every later one at once, so that no operator waits on a stopped actor.
+    /// Drops every unanswered verdict and close request, and every later one at once, so that nobody waits on a stopped
+    /// actor.
     pub(in crate::muc) fn close(&self) {
         *self.0.lock() = None;
     }

@@ -17,7 +17,7 @@ use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, DISCO_ITEMS, FIRSTWITCH, MUC, MUC_OWNER,
     OTHER_HOST, ROOM, SECONDWITCH, SERVICE, THIRDWITCH, alice, create, depart, expect_delayed,
     expect_owner_gone, expect_refusal, groupchat, item, join, open, presence, presence_refusal,
-    refused_join, stanza_error, stored_subject, subject, user,
+    refused_join, stanza_error, stored_subject, subject, unavailable, user,
 };
 
 const SUBJECT: &str = "<subject>Fire Burn and Cauldron Bubble!</subject>";
@@ -170,6 +170,106 @@ fn persistent_room_keeps_owner_settings_and_subject_across_a_restart() -> TestRe
             secret: "cauldronburn",
             ..DEFAULTS
         },
+    ))?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [&mut bob])?;
+    alice.close()?;
+    bob.close()?;
+    Ok(())
+}
+
+#[test]
+fn persistent_room_stopped_with_occupants_comes_back_empty_with_its_owner_and_subject() -> TestResult
+{
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    persistent_room(
+        &mut alice,
+        &[field(ROOMNAME, &["A Dark Cave"]), field(PUBLICROOM, &["1"])],
+    )?;
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='subject'>{SUBJECT}</message>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<message xmlns='{CLIENT}' type='groupchat' id='subject' from='{FIRSTWITCH}' to='{ALICE}'>{SUBJECT}</message>"
+    ))?;
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    expect_delayed(&mut bob, ROOM, &stored_subject(FIRSTWITCH, BOB, SUBJECT))?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    std::thread::scope(|scope| -> TestResult {
+        let stopped = scope.spawn(|| suite.stop().map_err(|error| error.to_string()));
+        alice.expect_xml(&unavailable(
+            FIRSTWITCH,
+            ALICE,
+            &item("owner", "none", Some(ALICE)),
+            &[110, 332],
+        ))?;
+        alice.expect_stream_error("system-shutdown")?;
+        bob.expect_xml(&unavailable(
+            THIRDWITCH,
+            BOB,
+            &item("none", "none", None),
+            &[110, 332],
+        ))?;
+        bob.expect_stream_error("system-shutdown")?;
+        stopped.join().map_err(|_| "shutdown thread panicked")??;
+        Ok(())
+    })?;
+
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    bob.send(&format!(
+        "<iq type='get' to='{SERVICE}' id='rooms'><query xmlns='{DISCO_ITEMS}'/></iq>"
+    ))?;
+    bob.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='rooms' from='{SERVICE}' to='{BOB}'><query xmlns='{DISCO_ITEMS}'><item jid='{ROOM}' name='A Dark Cave'/></query></iq>"
+    ))?;
+    enter_alone(&mut bob, BOB, THIRDWITCH)?;
+    expect_delayed(&mut bob, ROOM, &stored_subject(FIRSTWITCH, BOB, SUBJECT))?;
+
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    join(&mut alice, FIRSTWITCH)?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    alice.expect_xml(&presence(
+        FIRSTWITCH,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110],
+    ))?;
+    expect_delayed(
+        &mut alice,
+        ROOM,
+        &stored_subject(FIRSTWITCH, ALICE, SUBJECT),
+    )?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
     ))?;
 
     depart(&mut alice, FIRSTWITCH, &mut [&mut bob])?;

@@ -926,6 +926,11 @@ pub(super) enum Event<A: ChunkAllocator> {
         alternate: Option<Box<str>>,
         reason: Option<Box<str>>,
     },
+    /// To every visit in `targets`, from its own row in `members`: the end of its visit because the server stops.
+    Closed {
+        members: Arc<Vec<Member>>,
+        targets: Targets,
+    },
     /// To every visit in `targets`, the sender included.
     Message {
         nick: Arc<str>,
@@ -2198,6 +2203,27 @@ impl Room {
             request: None,
             visit: None,
             event: Some(self.destroyed(None, reason)),
+            invited: None,
+            lapsed: None,
+        }
+    }
+
+    /// Ends every visit for a server stop and keeps everything else. Forwarded requests get no answer, because their
+    /// requesters learn from the notice that they are out of the room.
+    pub(super) fn close<A: ChunkAllocator>(&mut self) -> Output<A> {
+        let members = std::mem::take(&mut self.members);
+        let targets = std::mem::take(&mut self.targets);
+        self.metrics
+            .departed(DepartureReason::Shutdown, self.visits.len());
+        self.visits.clear();
+        self.nicks.clear();
+        self.pending.lock().clear();
+        Output {
+            reply: None,
+            refused: None,
+            request: None,
+            visit: None,
+            event: Some(Event::Closed { members, targets }),
             invited: None,
             lapsed: None,
         }

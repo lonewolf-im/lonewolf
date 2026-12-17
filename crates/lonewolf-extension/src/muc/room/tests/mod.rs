@@ -4718,6 +4718,7 @@ fn destroy_drops_forwarded_requests_without_answers() {
 }
 
 mod affiliations;
+mod closing;
 mod invitations;
 mod members_only;
 mod metrics;

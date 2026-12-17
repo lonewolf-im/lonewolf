@@ -4226,3 +4226,34 @@ fn messages_at_the_declaration_limit_reach_every_server_and_one_past_it_is_refus
     pair.stop()?;
     Ok(())
 }
+
+#[test]
+fn remote_occupant_gets_its_own_shutdown_notice_before_the_link_closes() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut peer, mut replies) = room_with_scripted_charlie(&pair)?;
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+
+    std::thread::scope(|scope| -> TestResult {
+        let stopped = scope.spawn(|| pair.a.stop().map_err(|error| error.to_string()));
+        replies.receive()?.assert_xml(&on_the_wire(unavailable(
+            secondwitch,
+            CHARLIE,
+            &item("none", "none", None),
+            &[110, 332],
+        )))?;
+        replies.answer_close()?;
+        alice.expect_xml(&unavailable(
+            firstwitch,
+            ALICE,
+            &item("owner", "none", Some(ALICE)),
+            &[110, 332],
+        ))?;
+        alice.expect_stream_error("system-shutdown")?;
+        peer.expect_stream_error("system-shutdown")?;
+        stopped.join().map_err(|_| "shutdown thread panicked")??;
+        Ok(())
+    })?;
+    pair.stop()?;
+    Ok(())
+}

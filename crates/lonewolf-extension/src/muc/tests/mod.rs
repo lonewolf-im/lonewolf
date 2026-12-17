@@ -25,6 +25,7 @@ mod register;
 mod reply;
 mod rooms;
 mod secrets;
+mod shutdown;
 mod subject;
 pub(crate) mod support;
 mod visits;

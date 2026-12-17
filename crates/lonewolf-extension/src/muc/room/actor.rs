@@ -13,7 +13,7 @@ use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_util::race::race;
 
 use super::facts::Facts;
-use super::forgotten::{Condemnations, Condemned};
+use super::forgotten::{Condemnations, Condemned, Verdict};
 use super::registry::{Retirement, creator_key_of, creator_quota};
 use super::senders::InvitationSenders;
 use super::store::StoreError;
@@ -91,10 +91,13 @@ pub(super) async fn run<A: ChunkAllocator>(mut actor: Actor<A>) {
                 woken
             }
         };
-        match woken {
+        let closed = match woken {
             Either::Left(Ok(command)) => actor.step(command).await,
             Either::Left(Err(_)) => return,
             Either::Right(()) => actor.expire().await,
+        };
+        if closed {
+            return;
         }
         if actor.room.is_vacant() && actor.retirement.retire(&actor.mailbox, &mut actor.room) {
             return;
@@ -118,9 +121,11 @@ async fn yield_to_runtime() {
 impl<A: ChunkAllocator> Actor<A> {
     /// Stores the change a command makes before it applies, so that the room confirms only what a restart restores.
     /// A failed write leaves the room unchanged. The write and the command read the same clocks, so that they agree on
-    /// what the command changes.
-    async fn step(&mut self, command: Command<A>) {
-        self.end_if_condemned().await;
+    /// what the command changes. Returns whether the room closed, which drops the command.
+    async fn step(&mut self, command: Command<A>) -> bool {
+        if self.end_if_condemned().await {
+            return true;
+        }
         let (wall, now) = (self.sender.wall_now(), self.sender.now());
         let granted =
             self.room
@@ -142,6 +147,7 @@ impl<A: ChunkAllocator> Actor<A> {
             self.apply(command, granted, wall, now).await;
         }
         self.settle().await;
+        false
     }
 
     async fn write(&self, write: RoomWrite) -> Result<(), StoreError> {
@@ -155,21 +161,32 @@ impl<A: ChunkAllocator> Actor<A> {
         }
     }
 
+    /// Handles what the room was told from outside its queue, and then closes the room when the server stops. Returns
+    /// whether the room closed.
+    async fn end_if_condemned(&mut self) -> bool {
+        let Condemnations {
+            accounts,
+            operators,
+            closing,
+        } = self.condemned.take();
+        if !accounts.is_empty() || !operators.is_empty() {
+            self.end_or_forget(&accounts, operators).await;
+        }
+        if closing.is_empty() {
+            return false;
+        }
+        self.close().await;
+        true
+    }
+
     /// Ends the room when the operator condemned it or deleted accounts are all its owners, with the first reason an
     /// operator gave and no reply, and otherwise removes the affiliations and remembered roles of deleted accounts and
     /// moves the room off a deleted holder. A failed delete or store does not keep the room, an owner or an
     /// affiliation, because the deletion that asked for it already committed. Operators are answered only after the
     /// notices are handed over.
-    async fn end_if_condemned(&mut self) {
-        let Condemnations {
-            accounts,
-            mut operators,
-        } = self.condemned.take();
-        if accounts.is_empty() && operators.is_empty() {
-            return;
-        }
+    async fn end_or_forget(&mut self, accounts: &[Box<str>], mut operators: Vec<Verdict>) {
         let by_operator = !operators.is_empty() && !self.room.is_absent();
-        let by_owner = self.room.is_owned_only_by_any(&accounts);
+        let by_owner = self.room.is_owned_only_by_any(accounts);
         if by_operator || by_owner {
             // Repeats an earlier delete on purpose: a store that committed after its fence dropped wrote the record
             // back.
@@ -206,7 +223,7 @@ impl<A: ChunkAllocator> Actor<A> {
             }
             self.deliver(output).await;
         } else if !accounts.is_empty() {
-            self.forget_accounts(&accounts).await;
+            self.forget_accounts(accounts).await;
         }
         for verdict in operators {
             verdict.done.try_send(by_operator).ok();
@@ -254,8 +271,10 @@ impl<A: ChunkAllocator> Actor<A> {
         self.deliver(output).await;
     }
 
-    async fn expire(&mut self) {
-        self.end_if_condemned().await;
+    async fn expire(&mut self) -> bool {
+        if self.end_if_condemned().await {
+            return true;
+        }
         let output = self.room.expire(self.sender.now());
         if let Some(lapsed) = &output.lapsed {
             tracing::debug!(
@@ -267,6 +286,26 @@ impl<A: ChunkAllocator> Actor<A> {
         }
         self.deliver(output).await;
         self.settle().await;
+        false
+    }
+
+    /// Tells every visit that the server stops and leaves the room as a restart finds it, without storing anything.
+    /// Drops the commands still queued, so that no join fills the room again.
+    async fn close(&mut self) {
+        let visits = self.room.occupants();
+        let output = self.room.close();
+        self.facts.publish(&self.room);
+        tracing::debug!(
+            service_domain = &*self.domain,
+            room_jid = &*self.room_jid,
+            visits,
+            outcome = "closed",
+            "room closed for a server stop"
+        );
+        self.deliver(output).await;
+        while !self.retirement.retire(&self.mailbox, &mut self.room) {
+            while self.mailbox.try_recv().is_ok() {}
+        }
     }
 
     /// Each lost recipient either removes its visit or is ignored as stale, so the removals end.

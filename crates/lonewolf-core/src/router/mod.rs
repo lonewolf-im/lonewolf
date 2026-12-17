@@ -426,6 +426,20 @@ impl<A: ChunkAllocator + Clone> Router<A> {
         self
     }
 
+    /// Every registered service handler once, however many domains share it.
+    pub(crate) fn service_handlers(&self) -> Vec<Arc<dyn ServiceHandler<A, RedbStorage>>> {
+        let mut handlers: Vec<Arc<dyn ServiceHandler<A, RedbStorage>>> = Vec::new();
+        for route in self.handle.services.values() {
+            if !handlers
+                .iter()
+                .any(|handler| Arc::ptr_eq(handler, &route.handler))
+            {
+                handlers.push(Arc::clone(&route.handler));
+            }
+        }
+        handlers
+    }
+
     pub(crate) fn stop(&self) {
         self.handle.service_tasks.stop();
         self.local.stop();

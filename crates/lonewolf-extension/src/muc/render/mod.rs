@@ -1423,6 +1423,9 @@ enum Cast<A: ChunkAllocator> {
         alternate: Option<Box<str>>,
         reason: Option<Box<str>>,
     },
+    Closed {
+        members: Arc<Vec<Member>>,
+    },
     Message {
         nick: Arc<str>,
         message: Arc<Payload<A>>,
@@ -1439,6 +1442,23 @@ enum Cast<A: ChunkAllocator> {
         regraded: Regrade,
         actor: Option<Arc<str>>,
     },
+}
+
+/// The row of `target` in `members`, looked up from `next` first because the targets usually follow the rows in order.
+fn own_row<'m>(
+    next: &mut usize,
+    members: &'m [Member],
+    target: &Target,
+) -> Result<&'m Member, DeliveryError> {
+    let position = members
+        .iter()
+        .skip(*next)
+        .position(|member| member.real == target.real)
+        .map(|offset| *next + offset)
+        .or_else(|| members.iter().position(|member| member.real == target.real))
+        .ok_or(DeliveryError)?;
+    *next = position + 1;
+    Ok(&members[position])
 }
 
 /// One stanza per target, built from the event's own membership.
@@ -1586,15 +1606,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 alternate,
                 reason,
             } => {
-                let position = members
-                    .iter()
-                    .skip(self.member)
-                    .position(|member| member.real == target.real)
-                    .map(|offset| self.member + offset)
-                    .or_else(|| members.iter().position(|member| member.real == target.real))
-                    .ok_or(DeliveryError)?;
-                self.member = position + 1;
-                let member = &members[position];
+                let member = own_row(&mut self.member, members, target)?;
                 let from = self.env.occupant(&member.nick, arena)?;
                 let spec = PresenceSpec {
                     unavailable: true,
@@ -1607,6 +1619,20 @@ impl<A: ChunkAllocator> Broadcast<A> {
                         reason: reason.as_deref(),
                     }),
                     codes: &["110"],
+                };
+                Ok(presence_stanza(from, to, &spec, arena)?)
+            }
+            Cast::Closed { members } => {
+                let member = own_row(&mut self.member, members, target)?;
+                let from = self.env.occupant(&member.nick, arena)?;
+                let spec = PresenceSpec {
+                    unavailable: true,
+                    lang: None,
+                    retained: None,
+                    status: None,
+                    seen: Seen::left(member, target.sees_jids),
+                    destroy: None,
+                    codes: &["110", "332"],
                 };
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
@@ -1875,6 +1901,9 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     reason,
                 };
                 Some((cast, targets, false))
+            }
+            Some(Event::Closed { members, targets }) => {
+                Some((Cast::Closed { members }, targets, false))
             }
             Some(Event::Configured {
                 changes,

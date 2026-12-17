@@ -78,6 +78,7 @@ use storage::StoreRegistry;
 
 const DISPATCH_QUEUE_CAPACITY: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
+const SERVICE_CLOSE_GRACE: Duration = Duration::from_secs(5);
 /// Bounds the time each stream has to write its queued stanzas when the server stops.
 const STOP_FLUSH_GRACE: Duration = Duration::from_secs(2);
 
@@ -660,6 +661,7 @@ async fn run_services<A: ChunkAllocator + Clone>(
     let acme_enabled = acme.is_some();
     let (stop_acme, acme_stopped) = oneshot::channel::<Instant>();
     let acme_done = std::cell::Cell::new(false);
+    let signalled = std::cell::Cell::new(false);
     let mut acme_service = pin!(async {
         match acme {
             Some(acme) => {
@@ -712,7 +714,10 @@ async fn run_services<A: ChunkAllocator + Clone>(
                     }
                 };
                 match select(pin!(stop_signal), pin!(listener_failure)).await {
-                    Either::Left((result, _)) => result.map_err(RunError::Signal),
+                    Either::Left((result, _)) => {
+                        signalled.set(result.is_ok());
+                        result.map_err(RunError::Signal)
+                    }
                     Either::Right((error, _)) => Err(error),
                 }
             };
@@ -748,6 +753,9 @@ async fn run_services<A: ChunkAllocator + Clone>(
     let router_failure = serving.router_failure();
     let deadline = Instant::now() + WORKER_SHUTDOWN_GRACE;
     *shutdown_deadline = Some(deadline);
+    if signalled.get() && router_failure.is_none() {
+        serving.close_services(deadline).await;
+    }
     serving.stop(deadline);
     let _ = stop_acme.send(deadline);
     drop(stop_admin);

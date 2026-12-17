@@ -59,10 +59,11 @@ pub(in crate::muc) enum DepartureReason {
     Destroyed,
     Undeliverable,
     ErrorReply,
+    Shutdown,
 }
 
 impl DepartureReason {
-    pub(in crate::muc) const ALL: [Self; 8] = [
+    pub(in crate::muc) const ALL: [Self; 9] = [
         Self::Left,
         Self::Kicked,
         Self::Banned,
@@ -71,6 +72,7 @@ impl DepartureReason {
         Self::Destroyed,
         Self::Undeliverable,
         Self::ErrorReply,
+        Self::Shutdown,
     ];
 
     fn as_str(self) -> &'static str {
@@ -83,6 +85,7 @@ impl DepartureReason {
             Self::Destroyed => "destroyed",
             Self::Undeliverable => "undeliverable",
             Self::ErrorReply => "error_reply",
+            Self::Shutdown => "shutdown",
         }
     }
 }
@@ -462,6 +465,7 @@ mod tests {
                 "lonewolf_muc_departures_total{reason=\"destroyed\"} 5\n",
                 "lonewolf_muc_departures_total{reason=\"undeliverable\"} 1\n",
                 "lonewolf_muc_departures_total{reason=\"error_reply\"} 1\n",
+                "lonewolf_muc_departures_total{reason=\"shutdown\"} 1\n",
                 REFUSALS_HEAD,
                 "lonewolf_muc_command_refusals_total{reason=\"room_queue\"} 1\n",
                 "lonewolf_muc_command_refusals_total{reason=\"room_limit\"} 1\n",

@@ -1,22 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::{Cell, RefCell};
+use std::future::{pending, ready};
 use std::io;
 use std::num::NonZeroUsize;
 use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use compio::runtime::Runtime;
 use futures_channel::oneshot;
 use futures_util::{FutureExt as _, poll};
+use lonewolf_extension::ExtensionFuture;
+use lonewolf_extension::delivery::HandlerError;
+use lonewolf_extension::service::{ServiceContext, ServiceHandler};
+use lonewolf_storage::RedbStorage;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_util::core_dispatcher::CoreDispatcher;
 use lonewolf_xmpp::jid::Jid;
+use lonewolf_xmpp::stanza::RoutedStanza;
 
 use super::*;
+use crate::clock::FrozenClock;
 use crate::connection::{ListenerKind, ListenerOutcome};
+use crate::router::ServiceRoute;
 use crate::router::local::{LocalRouter, RetireCause};
+use crate::{BackgroundServices, WORKER_SHUTDOWN_GRACE, run_services};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -165,6 +176,183 @@ fn service_work_held_past_the_deadline_is_reported_and_the_router_still_shuts_do
             .ok_or("the router was not shut down after the drain timed out")??;
         assert_eq!(retired.cause, RetireCause::RouterStopped);
         drop(guard);
+        Ok(())
+    })
+}
+
+type Handler = Arc<dyn ServiceHandler<GlobalChunkAllocator, RedbStorage>>;
+
+#[derive(Default)]
+struct Closing {
+    calls: AtomicUsize,
+    endless: bool,
+}
+
+impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for Closing {
+    fn route<'a>(
+        &'a self,
+        _stanza: RoutedStanza<GlobalChunkAllocator>,
+        _context: ServiceContext<'a, GlobalChunkAllocator, RedbStorage>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn close(&self) -> ExtensionFuture<'_, ()> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.endless {
+            Box::pin(pending())
+        } else {
+            Box::pin(ready(()))
+        }
+    }
+}
+
+struct Silent;
+
+impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for Silent {
+    fn route<'a>(
+        &'a self,
+        _stanza: RoutedStanza<GlobalChunkAllocator>,
+        _context: ServiceContext<'a, GlobalChunkAllocator, RedbStorage>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+fn serving_with(
+    services: &[(&str, &Handler)],
+) -> Result<Serving<GlobalChunkAllocator>, Box<dyn std::error::Error>> {
+    let config = crate::Config::default();
+    let hosts = crate::Hosts::new(&config.hosts, config.xmpp.default_host.as_deref())?;
+    let routes = services
+        .iter()
+        .map(|(domain, handler)| {
+            let route = ServiceRoute::extension(Arc::from(*domain), Arc::clone(handler));
+            ((*domain).to_owned(), route)
+        })
+        .collect();
+    let mut serving = Serving::new();
+    serving.router =
+        Some(Router::new(hosts, LocalRouter::new(GlobalChunkAllocator)).with_services(routes));
+    Ok(serving)
+}
+
+async fn stopped(mut serving: Serving<GlobalChunkAllocator>, deadline: Instant) -> TestResult {
+    serving.stop(deadline);
+    let result = compio::time::timeout(TIMEOUT, serving.join(deadline, async { Ok(()) })).await?;
+    assert!(serving.router.is_none());
+    result.router?;
+    Ok(())
+}
+
+#[test]
+fn endless_service_close_holds_the_stop_for_the_grace_and_no_more() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let clock = FrozenClock::start();
+        let service = Arc::new(Closing {
+            endless: true,
+            ..Closing::default()
+        });
+        let handler: Handler = service.clone();
+        let serving = serving_with(&[("chat.localhost", &handler), ("rooms.localhost", &handler)])?;
+        let deadline = clock.now() + WORKER_SHUTDOWN_GRACE;
+        {
+            let mut closing = pin!(serving.close_services(deadline));
+            assert!(poll!(closing.as_mut()).is_pending());
+            assert_eq!(
+                service.calls.load(Ordering::Relaxed),
+                1,
+                "a handler serving two domains closes once"
+            );
+            assert!(matches!(
+                serving.router.as_ref().map(Router::state),
+                Some(RouterState::Running)
+            ));
+            clock.advance(SERVICE_CLOSE_GRACE.saturating_sub(Duration::from_millis(1)));
+            assert!(poll!(closing.as_mut()).is_pending());
+            clock.advance(Duration::from_millis(1));
+            assert!(poll!(closing.as_mut()).is_ready());
+        }
+        stopped(serving, deadline).await
+    })
+}
+
+#[test]
+fn service_close_never_waits_past_the_stop_deadline() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let clock = FrozenClock::start();
+        let handler: Handler = Arc::new(Closing {
+            endless: true,
+            ..Closing::default()
+        });
+        let serving = serving_with(&[("chat.localhost", &handler)])?;
+        let deadline = clock.now() + Duration::from_secs(2);
+        {
+            let mut closing = pin!(serving.close_services(deadline));
+            clock.advance(Duration::from_millis(1_999));
+            assert!(poll!(closing.as_mut()).is_pending());
+            clock.advance(Duration::from_millis(1));
+            assert!(poll!(closing.as_mut()).is_ready());
+        }
+        stopped(serving, deadline).await
+    })
+}
+
+#[test]
+fn default_service_close_adds_no_delay() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let clock = FrozenClock::start();
+        let handler: Handler = Arc::new(Silent);
+        let serving = serving_with(&[("chat.localhost", &handler)])?;
+        let deadline = clock.now() + WORKER_SHUTDOWN_GRACE;
+        assert!(poll!(pin!(serving.close_services(deadline))).is_ready());
+        stopped(serving, deadline).await
+    })
+}
+
+#[test]
+fn services_close_only_when_a_stop_signal_ends_the_server() -> TestResult {
+    Runtime::new()?.block_on(async {
+        for (case, closes) in [("signal", 1), ("signal error", 0), ("listener failure", 0)] {
+            let service = Arc::new(Closing::default());
+            let handler: Handler = service.clone();
+            let mut serving = serving_with(&[("chat.localhost", &handler)])?;
+            let (stop, _stopped) = oneshot::channel();
+            let (fail, failures) = async_channel::bounded(1);
+            if case == "listener failure" {
+                fail.try_send(io::Error::other("accept"))?;
+                serving.c2s = Some(ListenerSet::with_test_channels(
+                    ListenerKind::C2s,
+                    stop,
+                    failures,
+                    1,
+                ));
+            }
+            let stop_signal = async move {
+                match case {
+                    "signal" => Ok(()),
+                    "signal error" => Err(io::Error::other("signal")),
+                    _ => pending().await,
+                }
+            };
+            let background = BackgroundServices {
+                admin: None,
+                metrics: None,
+                acme: None,
+            };
+            let mut deadline = None;
+            let joined = run_services(
+                background,
+                &mut serving,
+                &mut deadline,
+                stop_signal,
+                ready(()),
+            )
+            .await;
+            assert_eq!(joined.primary.is_ok(), case == "signal", "{case}");
+            assert_eq!(service.calls.load(Ordering::Relaxed), closes, "{case}");
+            stopped(serving, deadline.ok_or("no stop deadline")?).await?;
+        }
         Ok(())
     })
 }

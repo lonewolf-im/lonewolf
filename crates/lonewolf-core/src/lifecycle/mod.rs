@@ -3,6 +3,7 @@
 use std::future::Future;
 use std::time::Instant;
 
+use futures_util::future::join_all;
 use lonewolf_util::arena::ChunkAllocator;
 
 use crate::component::registry::ComponentRegistry;
@@ -10,7 +11,7 @@ use crate::connection::ListenerSet;
 use crate::router::{Router, RouterFailure, RouterState};
 use crate::s2s::outbound::RemoteRouter;
 use crate::shutdown::until_deadline;
-use crate::{RunError, shutdown_timeout};
+use crate::{RunError, SERVICE_CLOSE_GRACE, clock, shutdown_timeout};
 
 pub(crate) struct Serving<A: ChunkAllocator> {
     pub(crate) router: Option<Router<A>>,
@@ -33,6 +34,16 @@ impl<A: ChunkAllocator + Clone> Serving<A> {
             component: None,
             deadline: None,
         }
+    }
+
+    pub(crate) async fn close_services(&self, deadline: Instant) {
+        let Some(router) = &self.router else {
+            return;
+        };
+        let handlers = router.service_handlers();
+        let closing = join_all(handlers.iter().map(|handler| handler.close()));
+        let until = (clock::now() + SERVICE_CLOSE_GRACE).min(deadline);
+        let _ = clock::timeout_at(until, closing).await;
     }
 
     pub(crate) fn stop(&mut self, deadline: Instant) {

@@ -7,7 +7,7 @@ use std::fmt;
 use std::hash::{BuildHasher, RandomState};
 use std::num::NonZeroUsize;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use async_channel::{Receiver, Sender, TrySendError};
@@ -105,6 +105,8 @@ struct Shared<A: ChunkAllocator> {
     render: Arc<dyn Render<A>>,
     listing: Arc<Listing>,
     metrics: Arc<MucMetrics>,
+    /// Set once the server stops. Read under a shard lock, so a room that starts before is always closed.
+    closing: AtomicBool,
 }
 
 impl<A: ChunkAllocator> Shared<A> {
@@ -163,6 +165,7 @@ impl<A: ChunkAllocator> Registry<A> {
                 render,
                 listing: Arc::default(),
                 metrics,
+                closing: AtomicBool::new(false),
             }),
         }
     }
@@ -182,7 +185,7 @@ impl<A: ChunkAllocator> Registry<A> {
     }
 
     /// Enqueues a refusable command without waiting. Only a join creates the room, and any command starts the actor
-    /// of a dormant room.
+    /// of a dormant room. Refuses every command once the service closes.
     pub(in crate::muc) fn enqueue(
         &self,
         room: &str,
@@ -191,6 +194,9 @@ impl<A: ChunkAllocator> Registry<A> {
         store: StoreSource<'_>,
     ) -> Result<(), Refused<A>> {
         let mut shard = self.shared.shard(room);
+        if self.shared.closing.load(Ordering::Relaxed) {
+            return Err(refused(Refusal::Unavailable, command));
+        }
         let command = match shard.get(room) {
             None => command,
             Some(Entry::Dormant(_)) => {
@@ -312,6 +318,24 @@ impl<A: ChunkAllocator> Registry<A> {
             }
             Some(Entry::Running(_)) | None => Ended::Nothing,
         }
+    }
+
+    /// Refuses every later command and tells each running room to close, without waiting and without waking a dormant
+    /// room. Each receiver fails once its room has closed.
+    pub(in crate::muc) fn close(&self) -> Vec<Receiver<()>> {
+        self.shared.closing.store(true, Ordering::Relaxed);
+        let mut closing = Vec::new();
+        for shard in &self.shared.shards {
+            for entry in shard.lock().values() {
+                if let Entry::Running(mailbox) = entry
+                    && !mailbox.sender.is_closed()
+                {
+                    closing.push(mailbox.condemned.push_close());
+                    self.wake_condemned(mailbox);
+                }
+            }
+        }
+        closing
     }
 
     /// Queues a command unless the mailbox is full, because a full mailbox already holds a next command.

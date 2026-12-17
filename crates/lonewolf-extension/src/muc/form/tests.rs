@@ -47,31 +47,30 @@ fn parse(fields: Vec<El>) -> OwnerRequest {
     parse_query(form).unwrap()
 }
 
-fn submitted(fields: Vec<El>) -> Submission {
+fn submitted(fields: Vec<El>) -> Option<Submission> {
     match parse(fields) {
         OwnerRequest::Submit(submission) => submission,
         other => panic!("expected a submission, got {other:?}"),
     }
 }
 
+fn accepted(fields: Vec<El>) -> Submission {
+    submitted(fields).expect("the form is accepted")
+}
+
 #[test]
 fn boolean_values_accept_both_styles() {
     for (value, expected) in [("true", true), ("0", false)] {
-        let submission = submitted(vec![field("muc#roomconfig_changesubject", &[value])]);
+        let submission = accepted(vec![field("muc#roomconfig_changesubject", &[value])]);
         assert_eq!(submission.changesubject, Some(expected));
-        assert!(!submission.refused);
-        let submission = submitted(vec![field("muc#roomconfig_persistentroom", &[value])]);
+        let submission = accepted(vec![field("muc#roomconfig_persistentroom", &[value])]);
         assert_eq!(submission.persistent, Some(expected));
-        assert!(!submission.refused);
-        let submission = submitted(vec![field("muc#roomconfig_moderatedroom", &[value])]);
+        let submission = accepted(vec![field("muc#roomconfig_moderatedroom", &[value])]);
         assert_eq!(submission.moderated, Some(expected));
-        assert!(!submission.refused);
-        let submission = submitted(vec![field("muc#roomconfig_membersonly", &[value])]);
+        let submission = accepted(vec![field("muc#roomconfig_membersonly", &[value])]);
         assert_eq!(submission.membersonly, Some(expected));
-        assert!(!submission.refused);
-        let submission = submitted(vec![field("muc#roomconfig_allowinvites", &[value])]);
+        let submission = accepted(vec![field("muc#roomconfig_allowinvites", &[value])]);
         assert_eq!(submission.allowinvites, Some(expected));
-        assert!(!submission.refused);
     }
     for var in [
         "muc#roomconfig_persistentroom",
@@ -80,7 +79,7 @@ fn boolean_values_accept_both_styles() {
         "muc#roomconfig_allowinvites",
     ] {
         let unreadable = submitted(vec![field(var, &["yes"])]);
-        assert_eq!(unreadable, Submission::REFUSED, "{var}");
+        assert_eq!(unreadable, None, "{var}");
     }
 }
 
@@ -97,9 +96,9 @@ fn single_valued_field_with_two_values_is_invalid() {
         ("muc#roomconfig_allowinvites", "1"),
         ("muc#roomconfig_roomname", ""),
     ] {
-        assert!(!submitted(vec![field(var, &[value])]).refused, "{var}");
+        assert!(submitted(vec![field(var, &[value])]).is_some(), "{var}");
         assert!(
-            submitted(vec![field(var, &[value, value])]).refused,
+            submitted(vec![field(var, &[value, value])]).is_none(),
             "{var}"
         );
     }
@@ -108,49 +107,49 @@ fn single_valued_field_with_two_values_is_invalid() {
 #[test]
 fn list_single_value_outside_the_options_is_invalid() {
     for value in ["anyone", "participants", "moderators", "none"] {
-        let submission = submitted(vec![field("muc#roomconfig_allowpm", &[value])]);
+        let submission = accepted(vec![field("muc#roomconfig_allowpm", &[value])]);
         assert_eq!(submission.allowpm.map(AllowPm::value), Some(value));
     }
     for value in ["everyone", "Anyone", ""] {
         let submission = submitted(vec![field("muc#roomconfig_allowpm", &[value])]);
-        assert_eq!(submission, Submission::REFUSED, "{value:?}");
+        assert_eq!(submission, None, "{value:?}");
     }
     assert_eq!(
-        submitted(vec![field("muc#roomconfig_maxusers", &["none"])]).maxusers,
+        accepted(vec![field("muc#roomconfig_maxusers", &["none"])]).maxusers,
         Some(MaxUsers::Ceiling)
     );
     assert_eq!(
-        submitted(vec![field("muc#roomconfig_maxusers", &["30"])]).maxusers,
+        accepted(vec![field("muc#roomconfig_maxusers", &["30"])]).maxusers,
         Some(MaxUsers::Size(30))
     );
     for value in ["None", "ten", "-1", "", "010", "+10", "0"] {
         let submission = submitted(vec![field("muc#roomconfig_maxusers", &[value])]);
-        assert_eq!(submission, Submission::REFUSED, "{value:?}");
+        assert_eq!(submission, None, "{value:?}");
     }
 }
 
 #[test]
 fn form_type_without_type_attribute_counts_as_form_type() {
     let untyped = || field("FORM_TYPE", &[ROOMCONFIG_FORM_TYPE]);
-    assert_eq!(submitted(vec![untyped()]), Submission::default());
-    assert_eq!(submitted(vec![form_type()]), Submission::default());
-    assert_eq!(submitted(Vec::new()), Submission::default());
+    assert_eq!(submitted(vec![untyped()]), Some(Submission::default()));
+    assert_eq!(submitted(vec![form_type()]), Some(Submission::default()));
+    assert_eq!(submitted(Vec::new()), Some(Submission::default()));
     for other in [
         field("FORM_TYPE", &["http://jabber.org/protocol/muc#register"]),
         field("FORM_TYPE", &["http://jabber.org/protocol/muc#register"]).attr("type", "hidden"),
         field("FORM_TYPE", &[]),
     ] {
-        assert_eq!(submitted(vec![other]), Submission::REFUSED);
+        assert_eq!(submitted(vec![other]), None);
     }
     assert_eq!(
         submitted(vec![untyped(), form_type()]),
-        Submission::REFUSED,
+        None,
         "a form has one form type"
     );
     let text = field("FORM_TYPE", &["urn:example:other"]).attr("type", "text-single");
     assert_eq!(
         submitted(vec![form_type(), text]),
-        Submission::default(),
+        Some(Submission::default()),
         "a typed field named FORM_TYPE is an ordinary field"
     );
 }
@@ -174,10 +173,10 @@ fn unknown_fields_are_ignored() {
     ]);
     assert_eq!(
         submission,
-        Submission {
+        Some(Submission {
             changesubject: Some(true),
             ..Submission::default()
-        }
+        })
     );
 }
 
@@ -199,10 +198,10 @@ fn unreadable_values_and_repeated_fields_are_malformed() {
         vec![field("muc#maxhistoryfetch", &[])],
         vec![field("muc#maxhistoryfetch", &["five"])],
     ] {
-        assert_eq!(submitted(fields), Submission::REFUSED);
+        assert_eq!(submitted(fields), None);
     }
     assert_eq!(
-        submitted(vec![field("muc#maxhistoryfetch", &["05"])]).maxhistoryfetch,
+        accepted(vec![field("muc#maxhistoryfetch", &["05"])]).maxhistoryfetch,
         Some(5)
     );
 }
@@ -225,13 +224,13 @@ fn pinned_fields_refuse_every_value_but_their_own() {
     for (var, kept, refused) in cases {
         for values in kept {
             assert!(
-                !submitted(vec![field(var, values)]).refused,
+                submitted(vec![field(var, values)]).is_some(),
                 "{var} {values:?}"
             );
         }
         for values in refused {
             assert!(
-                submitted(vec![field(var, values)]).refused,
+                submitted(vec![field(var, values)]).is_none(),
                 "{var} {values:?}"
             );
         }
@@ -240,7 +239,7 @@ fn pinned_fields_refuse_every_value_but_their_own() {
 
 #[test]
 fn password_and_whois_fields_are_read_and_bounded() {
-    let submission = submitted(vec![
+    let submission = accepted(vec![
         field("muc#roomconfig_passwordprotectedroom", &["1"]),
         field("muc#roomconfig_roomsecret", &["cauldronburn"]),
         field("muc#roomconfig_whois", &["anyone"]),
@@ -252,7 +251,7 @@ fn password_and_whois_fields_are_read_and_bounded() {
     );
     assert_eq!(submission.whois, Some(Whois::Anyone));
     let secret = |values: &[&str]| {
-        submitted(vec![field("muc#roomconfig_roomsecret", values)])
+        accepted(vec![field("muc#roomconfig_roomsecret", values)])
             .secret
             .map(|secret| secret.as_str().len())
     };
@@ -260,7 +259,7 @@ fn password_and_whois_fields_are_read_and_bounded() {
     assert_eq!(secret(&[""]), Some(0));
     assert_eq!(secret(&[&"a".repeat(256)]), Some(256));
     assert_eq!(
-        submitted(vec![field("muc#roomconfig_whois", &["moderators"])]).whois,
+        accepted(vec![field("muc#roomconfig_whois", &["moderators"])]).whois,
         Some(Whois::Moderators)
     );
 
@@ -273,13 +272,13 @@ fn password_and_whois_fields_are_read_and_bounded() {
         field("muc#roomconfig_roomsecret", &["a", "b"]),
         field("muc#roomconfig_passwordprotectedroom", &["yes"]),
     ] {
-        assert_eq!(submitted(vec![refused]), Submission::REFUSED);
+        assert_eq!(submitted(vec![refused]), None);
     }
 }
 
 #[test]
 fn name_description_lang_and_public_are_read_and_bounded() {
-    let submission = submitted(vec![
+    let submission = accepted(vec![
         field("muc#roomconfig_roomname", &["A Dark Cave"]),
         field(
             "muc#roomconfig_roomdesc",
@@ -295,7 +294,7 @@ fn name_description_lang_and_public_are_read_and_bounded() {
     );
     assert_eq!(submission.lang.as_deref(), Some("en-GB"));
     assert_eq!(submission.public, Some(true));
-    let cleared = submitted(vec![
+    let cleared = accepted(vec![
         field("muc#roomconfig_roomname", &[]),
         field("muc#roomconfig_roomdesc", &[""]),
         field("muc#roomconfig_lang", &[""]),
@@ -306,12 +305,11 @@ fn name_description_lang_and_public_are_read_and_bounded() {
     let name = "é".repeat(MAX_ROOM_NAME_BYTES / 2);
     let description = "a".repeat(MAX_ROOM_DESCRIPTION_BYTES);
     let lang = "a".repeat(64);
-    let longest = submitted(vec![
+    let longest = accepted(vec![
         field("muc#roomconfig_roomname", &[&name]),
         field("muc#roomconfig_roomdesc", &[&description]),
         field("muc#roomconfig_lang", &[&lang]),
     ]);
-    assert!(!longest.refused);
     assert_eq!(longest.name.as_deref(), Some(name.as_str()));
 
     for refused in [
@@ -324,7 +322,7 @@ fn name_description_lang_and_public_are_read_and_bounded() {
         field("muc#roomconfig_publicroom", &["yes"]),
         field("muc#roomconfig_publicroom", &[]),
     ] {
-        assert_eq!(submitted(vec![refused]), Submission::REFUSED);
+        assert_eq!(submitted(vec![refused]), None);
     }
 }
 

@@ -456,7 +456,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) enum OwnerRequest {
     Get,
-    Submit(Submission),
+    /// None when the form cannot be read, or a field asks for a setting that no room provides.
+    Submit(Option<Submission>),
     Cancel,
     /// `alternate` is a normalized address and `reason` at most `MAX_DESTROY_REASON_BYTES` bytes.
     Destroy {
@@ -620,7 +621,7 @@ impl<A: ChunkAllocator> Command<A> {
             }
             CommandKind::Owner {
                 real,
-                request: OwnerRequest::Submit(submission),
+                request: OwnerRequest::Submit(Some(submission)),
                 ..
             } => real.len() + submission.text_bytes(),
             CommandKind::Owner {
@@ -1403,7 +1404,7 @@ impl Room {
         match &command.kind {
             CommandKind::Owner { real, request } if self.is_owner(bare_jid(real)) => {
                 match request {
-                    OwnerRequest::Submit(submission)
+                    OwnerRequest::Submit(Some(submission))
                         if self.config.persistent || submission.persistent == Some(true) =>
                     {
                         let (config, _) = self
@@ -2027,7 +2028,8 @@ impl Room {
                     limits,
                 })
             }
-            OwnerRequest::Submit(submission) => self.configure(ctx, &submission),
+            OwnerRequest::Submit(Some(submission)) => self.configure(ctx, &submission),
+            OwnerRequest::Submit(None) => ctx.answer(Reply::NotAcceptable),
             OwnerRequest::Cancel if self.phase == Phase::Locked => {
                 self.destroy(ctx, Change::Cancelled, None, None)
             }

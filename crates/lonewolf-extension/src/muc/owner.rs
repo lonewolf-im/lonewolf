@@ -54,17 +54,19 @@ pub(super) fn parse<A: ChunkAllocator, R: ArenaRead>(
     match form.attribute("type", "").map_err(internal)? {
         Some("cancel") => Ok(OwnerRequest::Cancel),
         Some("submit") => match submission(&form) {
-            Ok(submission) => Ok(OwnerRequest::Submit(submission)),
-            Err(FormError::Malformed) => Ok(OwnerRequest::Submit(Submission::REFUSED)),
+            Ok(submission) => Ok(OwnerRequest::Submit(Some(submission))),
+            Err(FormError::Malformed) => Ok(OwnerRequest::Submit(None)),
             Err(FormError::Access(error)) => Err(internal(error)),
         },
         _ => Err(StanzaErrorCondition::BadRequest),
     }
 }
 
-/// Keeps the offered fields and the pinned ones and drops every other field, as XEP-0004 requires.
+/// Keeps the offered fields and the pinned ones and drops every other field, as XEP-0004 requires. A pinned field
+/// that asks for another value than its own makes the form malformed.
 fn submission<R: ArenaRead>(form: &ElementRef<'_, R>) -> Result<Submission, FormError> {
     let mut submission = Submission::default();
+    let mut unpinned = false;
     read_submit(form, ROOMCONFIG_FORM_TYPE, |var, values| match var {
         ROOMNAME => set(
             &mut submission.name,
@@ -90,13 +92,15 @@ fn submission<R: ArenaRead>(form: &ElementRef<'_, R>) -> Result<Submission, Form
         PASSWORDPROTECTEDROOM => set(&mut submission.password_protected, boolean(single(values)?)),
         ROOMSECRET => set(&mut submission.secret, RoomSecret::new(single(values)?)),
         WHOIS => set(&mut submission.whois, Whois::parse(single(values)?)),
+        // Keeps reading, so that a later field that cannot be accessed is still an internal error.
         _ => {
-            if Pinned::of(var).is_some_and(|pinned| !pinned.keeps(values)) {
-                submission.refused = true;
-            }
+            unpinned |= Pinned::of(var).is_some_and(|pinned| !pinned.keeps(values));
             Ok(())
         }
     })?;
+    if unpinned {
+        return Err(FormError::Malformed);
+    }
     Ok(submission)
 }
 

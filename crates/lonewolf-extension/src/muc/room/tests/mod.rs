@@ -133,7 +133,7 @@ fn owner(real: &str, request: OwnerRequest) -> CommandKind<A> {
 }
 
 fn submit(real: &str, submission: Submission) -> CommandKind<A> {
-    owner(real, OwnerRequest::Submit(submission))
+    owner(real, OwnerRequest::Submit(Some(submission)))
 }
 
 fn unlock(real: &str) -> CommandKind<A> {
@@ -1019,17 +1019,14 @@ fn invalid_submission_changes_nothing_and_keeps_the_room_locked() {
     let mut rig = Rig::new();
     rig.apply(join(ALICE, "alice"));
     let before = rig.snapshot();
-    for submission in [
-        Submission {
+    for request in [
+        OwnerRequest::Submit(Some(Submission {
             maxusers: Some(MaxUsers::Size(15)),
             ..subject_changes()
-        },
-        Submission {
-            refused: true,
-            ..subject_changes()
-        },
+        })),
+        OwnerRequest::Submit(None),
     ] {
-        let refused = rig.apply(submit(ALICE, submission));
+        let refused = rig.apply(owner(ALICE, request));
         assert_eq!(refused.output.reply, Some(Reply::NotAcceptable));
         assert_eq!(refused.change, Change::None);
         assert!(refused.output.event.is_none());
@@ -1225,9 +1222,9 @@ fn owner_set_capacity_refuses_later_joins_with_owner_headroom() {
 fn non_owner_form_request_and_submission_are_forbidden_or_item_not_found() {
     let requests = [
         OwnerRequest::Get,
-        OwnerRequest::Submit(Submission::default()),
-        OwnerRequest::Submit(subject_changes()),
-        OwnerRequest::Submit(Submission::REFUSED),
+        OwnerRequest::Submit(Some(Submission::default())),
+        OwnerRequest::Submit(Some(subject_changes())),
+        OwnerRequest::Submit(None),
         OwnerRequest::Cancel,
     ];
     let mut rig = Rig::new();
@@ -2601,7 +2598,7 @@ fn absent_phase_answers_like_a_missing_entry() {
             (owner(ALICE, OwnerRequest::Get), Some(Reply::ItemNotFound)),
             (unlock(ALICE), Some(Reply::ItemNotFound)),
             (
-                submit(ALICE, Submission::REFUSED),
+                owner(ALICE, OwnerRequest::Submit(None)),
                 Some(Reply::ItemNotFound),
             ),
             (
@@ -3059,20 +3056,20 @@ fn random_command(rng: &mut Lcg) -> CommandKind<A> {
             real,
             [
                 OwnerRequest::Get,
-                OwnerRequest::Submit(Submission::default()),
-                OwnerRequest::Submit(Submission::REFUSED),
+                OwnerRequest::Submit(Some(Submission::default())),
+                OwnerRequest::Submit(None),
                 OwnerRequest::Cancel,
-                OwnerRequest::Submit(public(true)),
-                OwnerRequest::Submit(Submission {
+                OwnerRequest::Submit(Some(public(true))),
+                OwnerRequest::Submit(Some(Submission {
                     name: Some("A Dark Cave".into()),
                     ..public(false)
-                }),
+                })),
                 OwnerRequest::Destroy {
                     alternate: None,
                     reason: None,
                 },
-                OwnerRequest::Submit(persistence(true)),
-                OwnerRequest::Submit(persistence(false)),
+                OwnerRequest::Submit(Some(persistence(true))),
+                OwnerRequest::Submit(Some(persistence(false))),
                 OwnerRequest::Destroy {
                     alternate: None,
                     reason: None,
@@ -4584,12 +4581,8 @@ fn named(name: &str) -> Submission {
 fn hidden_and_locked_rooms_are_never_listed() {
     let mut rig = Rig::new();
     rig.apply(join(ALICE, "alice"));
-    let refused = Submission {
-        refused: true,
-        ..public(true)
-    };
     assert_eq!(
-        rig.reply(submit(ALICE, refused)),
+        rig.reply(owner(ALICE, OwnerRequest::Submit(None))),
         Some(Reply::NotAcceptable)
     );
     assert!(listed(&rig).is_empty(), "a locked room is never listed");

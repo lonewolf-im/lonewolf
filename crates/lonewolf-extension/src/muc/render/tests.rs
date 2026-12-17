@@ -213,7 +213,7 @@ impl Rig {
     }
 
     fn unlock(&mut self, real: &str) -> Vec<Out> {
-        self.owner(real, OwnerRequest::Submit(Submission::default()))
+        self.owner(real, OwnerRequest::Submit(Some(Submission::default())))
     }
 
     fn update(&mut self, real: &str, nick: &str, presence: &str) -> Vec<Out> {
@@ -396,10 +396,10 @@ fn visitor_presence_carries_the_visitor_role() {
     rig.join(ALICE, "alice");
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             moderated: Some(true),
             ..Submission::default()
-        }),
+        })),
     );
     let out = rig.join(BOB, "bob");
     assert_eq!(
@@ -446,10 +446,10 @@ fn visitor_presence_carries_the_visitor_role() {
 }
 
 fn whois(whois: Whois) -> OwnerRequest {
-    OwnerRequest::Submit(Submission {
+    OwnerRequest::Submit(Some(Submission {
         whois: Some(whois),
         ..Submission::default()
-    })
+    }))
 }
 
 fn room_with_bob(rig: &mut Rig, setting: Whois) {
@@ -630,7 +630,7 @@ fn notice_carries_172_and_104_when_both_changed() {
         ),
     ];
     for (submission, codes) in submissions {
-        let out = rig.owner(ALICE, OwnerRequest::Submit(submission));
+        let out = rig.owner(ALICE, OwnerRequest::Submit(Some(submission)));
         let xml: Vec<&str> = out.iter().map(|out| out.xml.as_str()).collect();
         assert_eq!(
             xml,
@@ -744,7 +744,7 @@ fn room_info_features_follow_the_configuration() {
             "muc_unmoderated",
         ),
     ] {
-        rig.owner(ALICE, OwnerRequest::Submit(submission));
+        rig.owner(ALICE, OwnerRequest::Submit(Some(submission)));
         assert_eq!(
             features(&info(&mut rig)),
             expected(listing, security, anonymity, moderation)
@@ -752,10 +752,10 @@ fn room_info_features_follow_the_configuration() {
     }
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             name: Some("A \"Dark\" Cave".into()),
             ..Submission::default()
-        }),
+        })),
     );
     assert_eq!(
         identity(&info(&mut rig)),
@@ -801,7 +801,7 @@ fn room_info_form_omits_empty_values_and_private_data() {
     rig.change_subject(ALICE, STORED_SUBJECT);
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             name: Some("A Dark Cave".into()),
             description: Some("The place for all good witches!".into()),
             lang: Some("en".into()),
@@ -811,7 +811,7 @@ fn room_info_form_omits_empty_values_and_private_data() {
             secret: RoomSecret::new("cauldronburn"),
             whois: Some(Whois::Anyone),
             ..Submission::default()
-        }),
+        })),
     );
     let xml = room_info(&mut rig, BOB);
     let fields = format!(
@@ -835,12 +835,12 @@ fn room_info_form_omits_empty_values_and_private_data() {
 
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             description: Some("".into()),
             lang: Some("".into()),
             public: Some(false),
             ..Submission::default()
-        }),
+        })),
     );
     let xml = room_info(&mut rig, BOB);
     assert!(
@@ -855,11 +855,11 @@ fn room_items_stay_empty() {
     rig.join(ALICE, "alice");
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             public: Some(true),
             whois: Some(Whois::Anyone),
             ..Submission::default()
-        }),
+        })),
     );
     rig.join(BOB, "bob");
     let out = rig.run(
@@ -2035,7 +2035,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
 
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             name: Some("A Dark Cave".into()),
             description: Some("The place for all \"good\" witches & <hags>".into()),
             lang: Some("en".into()),
@@ -2050,7 +2050,7 @@ fn configuration_form_lists_offered_fields_with_current_values() {
             moderated: Some(true),
             membersonly: Some(true),
             ..Submission::default()
-        }),
+        })),
     );
     let get = rig.owner(ALICE, OwnerRequest::Get);
     assert_eq!(
@@ -2084,7 +2084,7 @@ fn room_secret_is_shown_to_the_owner_and_redacted_in_debug_output() {
         ..Submission::default()
     };
     assert!(!format!("{submission:?}").contains("cauldronburn"));
-    let request = OwnerRequest::Submit(submission);
+    let request = OwnerRequest::Submit(Some(submission));
     assert!(!format!("{request:?}").contains("cauldronburn"));
     rig.owner(ALICE, request);
 
@@ -2125,7 +2125,7 @@ fn change_notice_follows_the_owners_result_and_a_no_op_sends_only_the_result() {
         allowpm: Some(AllowPm::Nobody),
         ..Submission::default()
     };
-    let changed = rig.owner(ALICE, OwnerRequest::Submit(changes.clone()));
+    let changed = rig.owner(ALICE, OwnerRequest::Submit(Some(changes.clone())));
     let notice = |to: &str| {
         format!(
             "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\" type=\"groupchat\"><x xmlns=\"http://jabber.org/protocol/muc#user\"><status code=\"104\"/></x></message>"
@@ -2145,7 +2145,7 @@ fn change_notice_follows_the_owners_result_and_a_no_op_sends_only_the_result() {
     assert!(changed.iter().all(|out| out.from == ROOM));
     assert!(!changed[1].declared, "the notice is a broadcast");
 
-    let unchanged = rig.owner(ALICE, OwnerRequest::Submit(changes));
+    let unchanged = rig.owner(ALICE, OwnerRequest::Submit(Some(changes)));
     assert_eq!(unchanged.len(), 1);
     assert!(unchanged[0].xml.ends_with("type=\"result\"/>"));
 }
@@ -2916,10 +2916,10 @@ fn moderated_room_with_bob_and_carol(rig: &mut Rig) {
     rig.join(ALICE, "alice");
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             moderated: Some(true),
             ..Submission::default()
-        }),
+        })),
     );
     rig.join(BOB, "bob");
     rig.join(CAROL, "carol");
@@ -3040,10 +3040,10 @@ fn the_invitation_of_an_approved_user_names_the_approver_without_the_id_of_the_a
     rig.join(ALICE, "alice");
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             membersonly: Some(true),
             ..Submission::default()
-        }),
+        })),
     );
     let out = rig.run(
         Some(request(ALICE, None, RequestKind::Message)),
@@ -3285,10 +3285,10 @@ fn affiliation_list_shows_bare_addresses_and_kept_reasons_only() {
 }
 
 fn members_only(membersonly: bool) -> OwnerRequest {
-    OwnerRequest::Submit(Submission {
+    OwnerRequest::Submit(Some(Submission {
         membersonly: Some(membersonly),
         ..Submission::default()
-    })
+    }))
 }
 
 fn iq_result(to: &str) -> String {
@@ -3542,11 +3542,11 @@ fn a_protected_room_adds_its_password_to_each_invitation() {
     rig.join(ALICE, "alice");
     rig.owner(
         ALICE,
-        OwnerRequest::Submit(Submission {
+        OwnerRequest::Submit(Some(Submission {
             password_protected: Some(true),
             secret: RoomSecret::new("cauldronburn"),
             ..Submission::default()
-        }),
+        })),
     );
     let out = invite(
         &mut rig,

@@ -303,41 +303,21 @@ impl RoomConfig {
         limits: &Limits,
         may_persist: bool,
     ) -> Result<(Self, Changes), Invalid> {
-        if submission.refused || (submission.persistent == Some(true) && !may_persist) {
+        if submission.persistent == Some(true) && !may_persist {
             return Err(Invalid);
         }
         let current = self.effective(limits);
         let mut next = current.clone();
-        if let Some(name) = &submission.name {
-            next.name = Arc::clone(name);
-        }
-        if let Some(description) = &submission.description {
-            next.description = Arc::clone(description);
-        }
-        if let Some(lang) = &submission.lang {
-            next.lang = Arc::clone(lang);
-        }
-        if let Some(public) = submission.public {
-            next.public = public;
-        }
-        if let Some(persistent) = submission.persistent {
-            next.persistent = persistent;
-        }
-        if let Some(changesubject) = submission.changesubject {
-            next.changesubject = changesubject;
-        }
-        if let Some(allowinvites) = submission.allowinvites {
-            next.allowinvites = allowinvites;
-        }
-        if let Some(moderated) = submission.moderated {
-            next.moderated = moderated;
-        }
-        if let Some(membersonly) = submission.membersonly {
-            next.membersonly = membersonly;
-        }
-        if let Some(allowpm) = submission.allowpm {
-            next.allowpm = allowpm;
-        }
+        update(&mut next.name, &submission.name);
+        update(&mut next.description, &submission.description);
+        update(&mut next.lang, &submission.lang);
+        update(&mut next.public, &submission.public);
+        update(&mut next.persistent, &submission.persistent);
+        update(&mut next.changesubject, &submission.changesubject);
+        update(&mut next.allowinvites, &submission.allowinvites);
+        update(&mut next.moderated, &submission.moderated);
+        update(&mut next.membersonly, &submission.membersonly);
+        update(&mut next.allowpm, &submission.allowpm);
         match submission.maxusers {
             None => {}
             Some(MaxUsers::Ceiling) => next.maxusers = None,
@@ -355,12 +335,8 @@ impl RoomConfig {
             }
             next.maxhistoryfetch = (fetch < service).then_some(fetch);
         }
-        if let Some(protected) = submission.password_protected {
-            next.password_protected = protected;
-        }
-        if let Some(secret) = &submission.secret {
-            next.secret = secret.clone();
-        }
+        update(&mut next.password_protected, &submission.password_protected);
+        update(&mut next.secret, &submission.secret);
         if next.password_protected && next.secret.is_empty() {
             return Err(Invalid);
         }
@@ -378,6 +354,12 @@ impl RoomConfig {
                 closed,
             },
         ))
+    }
+}
+
+fn update<T: Clone>(setting: &mut T, submitted: &Option<T>) {
+    if let Some(submitted) = submitted {
+        *setting = submitted.clone();
     }
 }
 
@@ -400,30 +382,9 @@ pub(in crate::muc) struct Submission {
     pub(in crate::muc) whois: Option<Whois>,
     pub(in crate::muc) moderated: Option<bool>,
     pub(in crate::muc) membersonly: Option<bool>,
-    /// The form cannot be read, or a field asks for a setting that no room provides.
-    pub(in crate::muc) refused: bool,
 }
 
 impl Submission {
-    pub(in crate::muc) const REFUSED: Self = Self {
-        name: None,
-        description: None,
-        lang: None,
-        public: None,
-        persistent: None,
-        changesubject: None,
-        allowinvites: None,
-        allowpm: None,
-        maxusers: None,
-        maxhistoryfetch: None,
-        password_protected: None,
-        secret: None,
-        whois: None,
-        moderated: None,
-        membersonly: None,
-        refused: true,
-    };
-
     /// The bytes of the texts it carries.
     pub(in crate::muc) fn text_bytes(&self) -> usize {
         let text = |text: &Option<Arc<str>>| text.as_deref().map_or(0, str::len);

@@ -579,7 +579,9 @@ fn a_refused_form_stores_nothing_for_a_persistent_room() {
     world.outputs();
     assert!(!world.store.take().is_empty());
 
-    world.send(submit(ALICE, Submission::REFUSED)).unwrap();
+    world
+        .send(owner(ALICE, OwnerRequest::Submit(None)))
+        .unwrap();
     world.step();
     assert_eq!(replies(&world.outputs()), [Some(Reply::NotAcceptable)]);
     assert!(world.store.take().is_empty());

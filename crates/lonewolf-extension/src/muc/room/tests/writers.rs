@@ -14,9 +14,9 @@ use super::{
 use crate::muc::room::rows::Listed;
 use crate::muc::room::writers::{
     MAX_RECENT_MANAGER_BYTES, MAX_RECENT_MANAGERS, MAX_RECENT_WRITER_BYTES, MAX_RECENT_WRITERS,
-    OWN_WRITE_INTERVAL, Writers,
+    OWN_WRITE_INTERVAL, Place, Writers,
 };
-use crate::muc::room::{Affiliation, Command, CommandKind, Event, Reply};
+use crate::muc::room::{Affiliation, Command, CommandKind, Event, Reply, bare_jid};
 
 const BOB_BARE: &str = "bob@localhost";
 const CAROL_BARE: &str = "carol@localhost";
@@ -205,31 +205,110 @@ fn a_registration_and_a_subject_change_share_the_interval_of_a_bare_jid() {
 #[test]
 fn a_room_takes_writes_from_at_most_64_users_within_the_interval() {
     let guest = |index: usize| format!("guest{index}@x.lit/pda");
+    let late = guest(MAX_RECENT_WRITERS);
     let mut rig = persistent();
     rig.apply(submit(ALICE, subject_changes()));
-    rig.apply(set(ALICE, vec![grant(BOB_BARE, MEMBER)]));
+    rig.apply(set(ALICE, vec![grant(HAG_BARE, MEMBER)]));
     assert_eq!(joined_changer(&mut rig, &guest(0), "guest0"), SUBJECT_SET);
     rig.now += Duration::from_secs(1);
     for index in 1..MAX_RECENT_WRITERS {
         let nick = format!("guest{index}");
         assert_eq!(joined_changer(&mut rig, &guest(index), &nick), SUBJECT_SET);
     }
-    assert_eq!(joined_changer(&mut rig, DAVE, "dave"), REFUSED);
-    assert_eq!(applied(&mut rig, reserve(BOB, "thirdwitch")), REFUSED);
-    assert_eq!(nick_of(&rig, BOB_BARE), None);
+    assert_eq!(joined_changer(&mut rig, &late, "late"), REFUSED);
+    assert_eq!(applied(&mut rig, reserve(HAG, "hag")), REFUSED);
+    assert_eq!(nick_of(&rig, HAG_BARE), None);
 
     rig.now += Duration::from_secs(9);
     assert_eq!(
-        applied(&mut rig, reserve(BOB, "thirdwitch")),
+        applied(&mut rig, reserve(HAG, "hag")),
         REGISTERED,
         "the oldest place is free"
     );
-    assert_eq!(applied(&mut rig, change_subject(DAVE, TOIL)), REFUSED);
+    assert_eq!(applied(&mut rig, change_subject(&late, TOIL)), REFUSED);
     assert_eq!(rig.room.writers.held().len(), MAX_RECENT_WRITERS);
 
     rig.now += Duration::from_secs(1);
+    assert_eq!(applied(&mut rig, change_subject(&late, TOIL)), SUBJECT_SET);
+    assert_eq!(rig.room.writers.held(), [HAG_BARE, bare_jid(&late)]);
+}
+
+#[test]
+fn remote_users_who_fill_their_places_leave_local_users_theirs() {
+    let mut rig = persistent();
+    rig.apply(submit(ALICE, subject_changes()));
+    rig.apply(set(
+        ALICE,
+        vec![grant(BOB_BARE, MEMBER), grant(HAG_BARE, MEMBER)],
+    ));
+    for index in 0..MAX_RECENT_WRITERS {
+        let real = format!("guest{index}@x.lit/pda");
+        assert_eq!(
+            joined_changer(&mut rig, &real, &format!("guest{index}")),
+            SUBJECT_SET
+        );
+    }
+    assert_eq!(applied(&mut rig, reserve(HAG, "hag")), REFUSED);
+    assert_eq!(applied(&mut rig, reserve(BOB, "thirdwitch")), REGISTERED);
+    assert_eq!(joined_changer(&mut rig, DAVE, "dave"), SUBJECT_SET);
+
+    rig.now += OWN_WRITE_INTERVAL;
+    for tag in ['a', 'b', 'c', 'e', 'f', 'g', 'h'] {
+        let real = format!("{}/pda", address(tag, 1_170));
+        assert_eq!(
+            joined_changer(&mut rig, &real, &tag.to_string()),
+            SUBJECT_SET
+        );
+    }
+    assert_eq!(applied(&mut rig, reserve(HAG, "hag")), REFUSED);
+    assert_eq!(applied(&mut rig, reserve(BOB, "crone")), REGISTERED);
     assert_eq!(applied(&mut rig, change_subject(DAVE, TOIL)), SUBJECT_SET);
-    assert_eq!(rig.room.writers.held(), [BOB_BARE, DAVE_BARE]);
+}
+
+#[test]
+fn local_users_who_fill_their_places_leave_remote_users_theirs() {
+    let mut rig = persistent();
+    rig.apply(submit(ALICE, subject_changes()));
+    rig.apply(set(
+        ALICE,
+        vec![grant(BOB_BARE, MEMBER), grant(HAG_BARE, MEMBER)],
+    ));
+    for index in 0..MAX_RECENT_WRITERS {
+        let real = format!("local{index}@localhost/desk");
+        assert_eq!(
+            joined_changer(&mut rig, &real, &format!("local{index}")),
+            SUBJECT_SET
+        );
+    }
+    assert_eq!(applied(&mut rig, reserve(BOB, "thirdwitch")), REFUSED);
+    assert_eq!(applied(&mut rig, reserve(HAG, "hag")), REGISTERED);
+    assert_eq!(
+        joined_changer(&mut rig, "guest@x.lit/pda", "guest"),
+        SUBJECT_SET
+    );
+
+    rig.now += OWN_WRITE_INTERVAL;
+    let account = |tag: char, len: usize| format!("{}@localhost", tag.to_string().repeat(len - 10));
+    let longest = 1_023 + 10;
+    let last = MAX_RECENT_WRITER_BYTES - 7 * longest;
+    let tags = ['a', 'b', 'c', 'e', 'f', 'g', 'h'];
+    let lens = tags
+        .map(|tag| (tag, longest))
+        .into_iter()
+        .chain([('i', last)]);
+    for (tag, len) in lens {
+        let real = format!("{}/desk", account(tag, len));
+        assert_eq!(
+            joined_changer(&mut rig, &real, &tag.to_string()),
+            SUBJECT_SET
+        );
+    }
+    assert_eq!(applied(&mut rig, reserve(BOB, "thirdwitch")), REFUSED);
+    assert_eq!(applied(&mut rig, reserve(HAG, "crone")), REGISTERED);
+    assert_eq!(
+        applied(&mut rig, change_subject("guest@x.lit/pda", TOIL)),
+        SUBJECT_SET
+    );
 }
 
 #[test]
@@ -384,7 +463,7 @@ fn a_room_forgets_its_recent_writers_when_it_ends_and_those_whose_account_is_del
 fn owners_and_admins_still_write_while_other_users_fill_the_table() {
     let members = ['a', 'b', 'c', 'e', 'f', 'g', 'h'].map(|tag| address(tag, 1_170));
     let mut items: Vec<_> = members.iter().map(|jid| grant(jid, MEMBER)).collect();
-    items.extend([grant(BOB_BARE, ADMIN), grant(DAVE_BARE, MEMBER)]);
+    items.extend([grant(BOB_BARE, ADMIN), grant(HAG_BARE, MEMBER)]);
     let mut rig = persistent();
     rig.apply(set(ALICE, items));
     rig.apply(join(BOB, "bob"));
@@ -395,9 +474,9 @@ fn owners_and_admins_still_write_while_other_users_fill_the_table() {
             assert_eq!(applied(&mut rig, reserve(&real, &nick)), REGISTERED);
         }
         assert_eq!(
-            applied(&mut rig, reserve(DAVE, &format!("dave{round}"))),
+            applied(&mut rig, reserve(HAG, &format!("hag{round}"))),
             REFUSED,
-            "the places of other users are full"
+            "the places of other remote users are full"
         );
         for (real, nick) in [(ALICE, "crone"), (BOB, "hecate")] {
             assert_eq!(applied(&mut rig, change_subject(real, TOIL)), SUBJECT_SET);
@@ -413,7 +492,7 @@ fn owners_and_admins_still_write_while_other_users_fill_the_table() {
 
 #[test]
 fn a_demoted_admin_keeps_the_place_of_an_admin_until_the_interval_ends() {
-    let guest = |index: usize| format!("guest{index}@x.lit/pda");
+    let guest = |index: usize| format!("guest{index}@localhost/pda");
     let mut rig = persistent();
     rig.apply(submit(ALICE, subject_changes()));
     rig.apply(set(ALICE, vec![grant(BOB_BARE, ADMIN)]));
@@ -435,20 +514,21 @@ fn the_places_of_owners_and_admins_hold_as_many_as_a_room_can() {
     let now = std::time::Instant::now();
     let mut writers = Writers::default();
     for index in 0..MAX_RECENT_MANAGERS {
-        writers.note(&format!("{index}@localhost"), true, now);
+        writers.note(&format!("{index}@localhost"), Place::Managing, now);
     }
-    assert!(!writers.admits(BOB_BARE, true, now));
-    assert!(writers.admits(BOB_BARE, false, now));
+    assert!(!writers.admits(BOB_BARE, Place::Managing, now));
+    assert!(writers.admits(BOB_BARE, Place::Local, now));
+    assert!(writers.admits(HAG_BARE, Place::Remote, now));
 
     let longest = 2 * 1_023 + 1;
     let filled = MAX_RECENT_MANAGER_BYTES / longest;
     let mut writers = Writers::default();
     for index in 0..filled {
         let jid = address('h', longest);
-        writers.note(&format!("{index:04}{}", &jid[4..]), true, now);
+        writers.note(&format!("{index:04}{}", &jid[4..]), Place::Managing, now);
     }
     let left = MAX_RECENT_MANAGER_BYTES - filled * longest;
-    assert!(!writers.admits(&address('a', left + 1), true, now));
-    assert!(writers.admits(&address('a', left), true, now));
-    assert!(writers.admits(&address('a', longest), false, now));
+    assert!(!writers.admits(&address('a', left + 1), Place::Managing, now));
+    assert!(writers.admits(&address('a', left), Place::Managing, now));
+    assert!(writers.admits(&address('a', longest), Place::Remote, now));
 }

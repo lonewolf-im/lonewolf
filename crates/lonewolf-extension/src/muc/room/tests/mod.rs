@@ -275,6 +275,7 @@ fn private(real: &str, nick: &str) -> CommandKind<A> {
 fn change_subject(real: &str, subject: &str) -> CommandKind<A> {
     CommandKind::Subject {
         real: real.into(),
+        remote: is_remote(real),
         subject: subject.into(),
         message: groupchat(),
     }

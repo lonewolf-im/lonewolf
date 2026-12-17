@@ -6,10 +6,10 @@ use super::account::affiliate;
 use super::affiliations::{item, query};
 use super::config::field;
 use super::moderation::{normal, scratch};
-use super::persistence::persistent_room;
+use super::persistence::{create, persistent_room, submit};
 use super::rooms::{
-    ALICE, BOB, CAROL, HEATH, ROOM, SECONDWITCH, assert_refused, enter, error_of, iq, join,
-    open_room,
+    ALICE, BOB, CAROL, HEATH, ROOM, SECONDWITCH, assert_refused, change_subject, enter, error_of,
+    iq, join, open_room,
 };
 use super::support::{El, Harness, SERVICE, el};
 use crate::muc::message::submitted_form;
@@ -626,4 +626,59 @@ fn a_persistent_room_makes_a_member_wait_before_registering_again() {
 
     h.outbound.sender.advance(OWN_WRITE_INTERVAL);
     assert_eq!(send(IqType::Set, reserving("hag")), result(BOB, ""));
+}
+
+#[test]
+fn remote_users_who_fill_their_places_in_a_persistent_room_leave_local_users_theirs() {
+    let h = Harness::new(None);
+    assert!(create(&h, ALICE, "room"));
+    let fields = [
+        ("muc#roomconfig_persistentroom", "1"),
+        ("muc#roomconfig_changesubject", "1"),
+    ];
+    assert!(submit(&h, ALICE, "room", &fields).contains("type=\"result\""));
+    let domain = format!(
+        "{}.{}.{}.example",
+        "d".repeat(63),
+        "d".repeat(63),
+        "d".repeat(10)
+    );
+    let remote = ['a', 'b', 'c', 'e', 'f', 'g', 'h']
+        .map(|tag| format!("{}@{domain}", tag.to_string().repeat(1_023)));
+    let mut members: Vec<_> = remote.iter().map(|jid| ("member", jid.as_str())).collect();
+    members.extend([("member", "bob@localhost"), ("member", HAG_BARE)]);
+    affiliate(&h, "room", &members);
+    h.sends_until_one_to(ALICE);
+    let only_to = |real: &str| {
+        let mut sent = h.sends_until_one_to(real);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        sent.remove(0).xml
+    };
+    let register = |real: &str, nick: &str| {
+        h.send(iq(IqType::Set, real, ROOM, reserving(nick)))
+            .unwrap();
+        only_to(real)
+    };
+    let refused = ("wait".to_owned(), "resource-constraint".to_owned());
+
+    for (index, jid) in remote.iter().enumerate() {
+        assert_eq!(jid.len(), 1_170);
+        let real = format!("{jid}/pda");
+        assert_eq!(register(&real, &format!("witch{index}")), result(&real, ""));
+    }
+    assert_eq!(error_of(&register(HAG, "hag")), refused);
+    assert_eq!(register(BOB, "thirdwitch"), result(BOB, ""));
+
+    enter(&h, CAROL, "room", "crone");
+    enter(&h, HEATH, "room", "heath");
+    change_subject(&h, HEATH, "room");
+    assert_eq!(error_of(&only_to(HEATH)), refused);
+    change_subject(&h, CAROL, "room");
+    let reflected = h.sends_until_one_to(CAROL);
+    assert!(
+        reflected
+            .iter()
+            .any(|out| out.to == CAROL && out.xml.contains("<subject>Fire Burn</subject>")),
+        "{reflected:?}"
+    );
 }

@@ -782,6 +782,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         } else if namespace == register::NAMESPACE {
             CommandKind::Register {
                 real: Arc::clone(&real),
+                remote: !self.context.outbound.is_local_host(domain_of(&real)),
                 request: register::parse(kind, &child)?,
             }
         } else if let Some(query) = Query::parse(child)
@@ -877,6 +878,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             let subject = message::retain_subject(view, &mut build, &mut scratch).await?;
             CommandKind::Subject {
                 real: Arc::clone(&real),
+                remote: !outbound.is_local_host(domain_of(&real)),
                 subject,
                 message,
             }

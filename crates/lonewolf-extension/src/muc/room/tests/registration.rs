@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 use super::affiliations::{ban, grant, set};
 use super::nicknames::{done, named, nick_of, open, persistent_world, row};
 use super::{
-    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, join, leave,
-    persistence, record_owner, submit, unlock, was_admitted,
+    A, ALICE, ALICE_PHONE, BOB, CAROL, ROOM, Rig, Stored, World, assert_invariants, is_remote,
+    join, leave, persistence, record_owner, submit, unlock, was_admitted,
 };
 use crate::muc::metrics::RegistrationOutcome;
 use crate::muc::register::RegisterRequest;
@@ -31,6 +31,7 @@ const MEMBER: Option<Affiliation> = Some(Affiliation::Member);
 fn register(real: &str, request: RegisterRequest) -> CommandKind<A> {
     CommandKind::Register {
         real: real.into(),
+        remote: is_remote(real),
         request,
     }
 }

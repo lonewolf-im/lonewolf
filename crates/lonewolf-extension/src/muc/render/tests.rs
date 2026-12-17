@@ -232,6 +232,7 @@ impl Rig {
     fn change_subject(&mut self, real: &str, subject: &str) -> Vec<Out> {
         let kind = CommandKind::Subject {
             real: real.into(),
+            remote: false,
             subject: subject.into(),
             message: stanza(
                 StanzaType::Message(MessageType::Groupchat),
@@ -2972,6 +2973,7 @@ fn voice_approval_skips_moderators_already_gone() {
 fn ask_registration(real: &str, nick: &str) -> CommandKind<G> {
     CommandKind::Register {
         real: real.into(),
+        remote: false,
         request: RegisterRequest::Reserve { nick: nick.into() },
     }
 }

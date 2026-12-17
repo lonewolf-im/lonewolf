@@ -56,7 +56,7 @@ use visitors::VisitorHold;
 pub(super) use visitors::Visitors;
 #[cfg(test)]
 pub(super) use writers::OWN_WRITE_INTERVAL;
-use writers::Writers;
+use writers::{Place, Writers};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -376,6 +376,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     /// A groupchat that changes the subject to the retained `subject`.
     Subject {
         real: Arc<str>,
+        /// The sender's domain is not a host this server serves.
+        remote: bool,
         subject: Arc<str>,
         message: RoutedStanza<A>,
     },
@@ -447,6 +449,8 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     /// A `jabber:iq:register` request, whose `real` may be a bare JID.
     Register {
         real: Arc<str>,
+        /// The sender's domain is not a host this server serves.
+        remote: bool,
         request: RegisterRequest,
     },
     /// The answer of an owner or admin to a request for membership.
@@ -618,6 +622,7 @@ impl<A: ChunkAllocator> Command<A> {
                 real,
                 subject,
                 message,
+                ..
             } => real.len() + subject.len() + message.reserved_bytes(),
             CommandKind::Private {
                 real,
@@ -687,6 +692,7 @@ impl<A: ChunkAllocator> Command<A> {
             CommandKind::Register {
                 real,
                 request: RegisterRequest::Reserve { nick },
+                ..
             } => real.len() + nick.len(),
             CommandKind::Owner { real, .. }
             | CommandKind::Info { real, .. }
@@ -1356,9 +1362,10 @@ impl Room {
                 } => self.groupchat(ctx, &real, message, history, id, charge),
                 CommandKind::Subject {
                     real,
+                    remote,
                     subject,
                     message,
-                } => self.change_subject(ctx, &real, subject, message, charge),
+                } => self.change_subject(ctx, &real, remote, subject, message, charge),
                 CommandKind::Private {
                     real,
                     nick,
@@ -1385,7 +1392,11 @@ impl Room {
                 CommandKind::Voice { real, request } => self.voice(ctx, &real, request),
                 CommandKind::Invite { real, invites, .. } => self.invite(ctx, &real, invites),
                 CommandKind::Decline { real, to, reason } => self.decline(ctx, &real, to, reason),
-                CommandKind::Register { real, request } => self.register(ctx, &real, &request),
+                CommandKind::Register {
+                    real,
+                    remote,
+                    request,
+                } => self.register(ctx, &real, remote, &request),
                 CommandKind::RegisterDecision {
                     real,
                     decision,
@@ -1450,8 +1461,13 @@ impl Room {
                     _ => None,
                 }
             }
-            CommandKind::Subject { real, subject, .. } if self.config.persistent => {
-                let changer = self.subject_changer(real, now).ok()?;
+            CommandKind::Subject {
+                real,
+                remote,
+                subject,
+                ..
+            } if self.config.persistent => {
+                let changer = self.subject_changer(real, *remote, now).ok()?;
                 let subject = Subject {
                     xml: Arc::clone(subject),
                     nick: Arc::clone(&changer.nick),
@@ -1462,8 +1478,12 @@ impl Room {
             CommandKind::Affiliations { real, items, .. } if self.config.persistent => {
                 self.accepted_write(real, items, limits)
             }
-            CommandKind::Register { real, request } if self.config.persistent => {
-                self.registration_write(real, request, limits, now)
+            CommandKind::Register {
+                real,
+                remote,
+                request,
+            } if self.config.persistent => {
+                self.registration_write(real, *remote, request, limits, now)
             }
             CommandKind::RegisterDecision {
                 real,
@@ -2312,15 +2332,16 @@ impl Room {
         &mut self,
         ctx: Ctx<'_>,
         real: &str,
+        remote: bool,
         subject: Arc<str>,
         message: RoutedStanza<A>,
         charge: Option<Charge>,
     ) -> Outcome<A> {
-        let nick = match self.subject_changer(real, ctx.now) {
+        let nick = match self.subject_changer(real, remote, ctx.now) {
             Ok(changer) => Arc::clone(&changer.nick),
             Err(reply) => return ctx.answer(reply),
         };
-        self.note_write(real, ctx.now);
+        self.note_write(real, remote, ctx.now);
         self.subject = Some(Arc::new(Subject {
             xml: subject,
             nick: Arc::clone(&nick),
@@ -2337,12 +2358,13 @@ impl Room {
         )
     }
 
-    /// The occupant `real` when it may change the subject of the open room at `now`, otherwise the refusal.
+    /// The occupant `real`, from another server when `remote`, when it may change the subject of the open room at
+    /// `now`, otherwise the refusal.
     #[expect(
         clippy::result_large_err,
         reason = "Only the configuration reply is large, and this returns refusals."
     )]
-    fn subject_changer(&self, real: &str, now: Instant) -> Result<&Member, Reply> {
+    fn subject_changer(&self, real: &str, remote: bool, now: Instant) -> Result<&Member, Reply> {
         if self.phase != Phase::Open {
             return Err(Reply::ItemNotFound);
         }
@@ -2356,7 +2378,7 @@ impl Room {
         if !allowed {
             return Err(Reply::Forbidden);
         }
-        if !self.may_write(real, now) {
+        if !self.may_write(real, remote, now) {
             return Err(Reply::ResourceConstraint);
         }
         Ok(changer)
@@ -2364,22 +2386,29 @@ impl Room {
 
     /// Whether the room takes a change of the subject or of its own reserved nickname from `real` at `now`. Only a
     /// persistent room limits them, because only there each one is a storage write.
-    fn may_write(&self, real: &str, now: Instant) -> bool {
+    fn may_write(&self, real: &str, remote: bool, now: Instant) -> bool {
         let bare = bare_jid(real);
-        !self.config.persistent || self.writers.admits(bare, self.manages(bare), now)
+        !self.config.persistent || self.writers.admits(bare, self.place_of(bare, remote), now)
     }
 
     /// Starts the interval of `real` for an accepted change of the subject or of its own reserved nickname.
-    fn note_write(&mut self, real: &str, now: Instant) {
+    fn note_write(&mut self, real: &str, remote: bool, now: Instant) {
         if self.config.persistent {
             let bare = bare_jid(real);
-            self.writers.note(bare, self.manages(bare), now);
+            self.writers.note(bare, self.place_of(bare, remote), now);
         }
     }
 
-    /// Whether `bare` is an owner or admin. Only an entry of its own makes it one, because a domain can only be banned.
-    fn manages(&self, bare: &str) -> bool {
-        administers(self.affiliations.own(bare))
+    /// The places that a write of `bare` takes. Only an entry of its own makes a user an owner or admin, because a
+    /// domain can only be banned.
+    fn place_of(&self, bare: &str, remote: bool) -> Place {
+        if administers(self.affiliations.own(bare)) {
+            Place::Managing
+        } else if remote {
+            Place::Remote
+        } else {
+            Place::Local
+        }
     }
 
     /// Starts the interval of the sender of `command` when the room could not store its change of the subject or of
@@ -2389,10 +2418,10 @@ impl Room {
         command: &Command<A>,
         now: Instant,
     ) {
-        if let CommandKind::Subject { real, .. } | CommandKind::Register { real, .. } =
-            &command.kind
+        if let CommandKind::Subject { real, remote, .. }
+        | CommandKind::Register { real, remote, .. } = &command.kind
         {
-            self.note_write(real, now);
+            self.note_write(real, *remote, now);
         }
     }
 

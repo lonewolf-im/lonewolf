@@ -32,6 +32,7 @@ const ADMIN: Option<Affiliation> = Some(Affiliation::Admin);
 fn request(real: &str, nick: &str) -> CommandKind<A> {
     CommandKind::Register {
         real: real.into(),
+        remote: is_remote(real),
         request: RegisterRequest::Reserve { nick: nick.into() },
     }
 }

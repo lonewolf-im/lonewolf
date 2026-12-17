@@ -230,35 +230,12 @@ impl ScramVerifier {
     ) -> Result<Self, ScramError> {
         hash.validate_iterations(iterations)?;
         Ok(match hash {
-            ScramHash::Sha1 => {
-                let (stored_key, server_key) =
-                    derive_keys::<Sha1, 20>(password, &salt, iterations)?;
-                Self::Sha1(ScramSha1Verifier::new(
-                    salt,
-                    iterations.0,
-                    stored_key,
-                    server_key,
-                ))
-            }
+            ScramHash::Sha1 => Self::Sha1(derive_verifier::<Sha1, 20>(password, salt, iterations)?),
             ScramHash::Sha256 => {
-                let (stored_key, server_key) =
-                    derive_keys::<Sha256, 32>(password, &salt, iterations)?;
-                Self::Sha256(ScramSha256Verifier::new(
-                    salt,
-                    iterations.0,
-                    stored_key,
-                    server_key,
-                ))
+                Self::Sha256(derive_verifier::<Sha256, 32>(password, salt, iterations)?)
             }
             ScramHash::Sha512 => {
-                let (stored_key, server_key) =
-                    derive_keys::<Sha512, 64>(password, &salt, iterations)?;
-                Self::Sha512(ScramSha512Verifier::new(
-                    salt,
-                    iterations.0,
-                    stored_key,
-                    server_key,
-                ))
+                Self::Sha512(derive_verifier::<Sha512, 64>(password, salt, iterations)?)
             }
         })
     }
@@ -317,38 +294,16 @@ impl ScramCredentials {
             return Err(ProvisioningError::WeakPassword);
         }
         ScramHash::Sha512.validate_iterations(iterations)?;
-        let mut sha1_salt = [0; 16];
-        let mut sha256_salt = [0; 16];
-        let mut sha512_salt = [0; 16];
-        fill(&mut sha1_salt).map_err(ScramError::RandomUnavailable)?;
-        fill(&mut sha256_salt).map_err(ScramError::RandomUnavailable)?;
-        fill(&mut sha512_salt).map_err(ScramError::RandomUnavailable)?;
-        let sha1 = ScramVerifier::derive_prepared(
-            ScramHash::Sha1,
-            password.0.as_bytes(),
-            sha1_salt,
-            iterations,
-        )?;
-        let sha256 = ScramVerifier::derive_prepared(
-            ScramHash::Sha256,
-            password.0.as_bytes(),
-            sha256_salt,
-            iterations,
-        )?;
-        let sha512 = ScramVerifier::derive_prepared(
-            ScramHash::Sha512,
-            password.0.as_bytes(),
-            sha512_salt,
-            iterations,
-        )?;
-        match (sha1, sha256, sha512) {
-            (
-                ScramVerifier::Sha1(sha1),
-                ScramVerifier::Sha256(sha256),
-                ScramVerifier::Sha512(sha512),
-            ) => Ok(Self::all(sha1, sha256, sha512)),
-            _ => Err(ScramError::DerivationFailed.into()),
+        let mut salts = [[0; 16]; 3];
+        for salt in &mut salts {
+            fill(salt).map_err(ScramError::RandomUnavailable)?;
         }
+        let [sha1_salt, sha256_salt, sha512_salt] = salts;
+        Ok(Self::all(
+            derive_verifier::<Sha1, 20>(password.0.as_bytes(), sha1_salt, iterations)?,
+            derive_verifier::<Sha256, 32>(password.0.as_bytes(), sha256_salt, iterations)?,
+            derive_verifier::<Sha512, 64>(password.0.as_bytes(), sha512_salt, iterations)?,
+        ))
     }
 
     pub fn new(verifier: ScramVerifier) -> Self {
@@ -429,6 +384,23 @@ impl Drop for PreparedPassword<'_> {
             password.zeroize();
         }
     }
+}
+
+fn derive_verifier<H: EagerHash, const N: usize>(
+    password: &[u8],
+    salt: [u8; 16],
+    iterations: ScramIterations,
+) -> Result<ScramVerifierData<N>, ScramError>
+where
+    [u8; N]: From<Output<H>> + From<Output<Hmac<H>>>,
+{
+    let (stored_key, server_key) = derive_keys::<H, N>(password, &salt, iterations)?;
+    Ok(ScramVerifierData::new(
+        salt,
+        iterations.0,
+        stored_key,
+        server_key,
+    ))
 }
 
 fn derive_keys<H: EagerHash, const N: usize>(

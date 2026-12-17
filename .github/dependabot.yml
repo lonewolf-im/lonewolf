@@ -9,6 +9,10 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    ignore:
+      # Versions from 0.1.26 use Unicode 18, and addresses keep Unicode 17 until precis-profiles moves too.
+      - dependency-name: unicode-normalization
+        versions: [">=0.1.26"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

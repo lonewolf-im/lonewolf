@@ -2365,14 +2365,21 @@ impl Room {
     /// Whether the room takes a change of the subject or of its own reserved nickname from `real` at `now`. Only a
     /// persistent room limits them, because only there each one is a storage write.
     fn may_write(&self, real: &str, now: Instant) -> bool {
-        !self.config.persistent || self.writers.admits(bare_jid(real), now)
+        let bare = bare_jid(real);
+        !self.config.persistent || self.writers.admits(bare, self.manages(bare), now)
     }
 
     /// Starts the interval of `real` for an accepted change of the subject or of its own reserved nickname.
     fn note_write(&mut self, real: &str, now: Instant) {
         if self.config.persistent {
-            self.writers.note(bare_jid(real), now);
+            let bare = bare_jid(real);
+            self.writers.note(bare, self.manages(bare), now);
         }
+    }
+
+    /// Whether `bare` is an owner or admin. Only an entry of its own makes it one, because a domain can only be banned.
+    fn manages(&self, bare: &str) -> bool {
+        administers(self.affiliations.own(bare))
     }
 
     /// Starts the interval of the sender of `command` when the room could not store its change of the subject or of

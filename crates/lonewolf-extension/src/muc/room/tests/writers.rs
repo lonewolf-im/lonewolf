@@ -12,7 +12,10 @@ use super::{
     leave, persistence, subject_changes, submit,
 };
 use crate::muc::room::rows::Listed;
-use crate::muc::room::writers::{MAX_RECENT_WRITER_BYTES, MAX_RECENT_WRITERS, OWN_WRITE_INTERVAL};
+use crate::muc::room::writers::{
+    MAX_RECENT_MANAGER_BYTES, MAX_RECENT_MANAGERS, MAX_RECENT_WRITER_BYTES, MAX_RECENT_WRITERS,
+    OWN_WRITE_INTERVAL, Writers,
+};
 use crate::muc::room::{Affiliation, Command, CommandKind, Event, Reply};
 
 const BOB_BARE: &str = "bob@localhost";
@@ -375,4 +378,77 @@ fn a_room_forgets_its_recent_writers_when_it_ends_and_those_whose_account_is_del
     let mut dormant = rig.room.take_dormant().unwrap();
     dormant.forget(BOB_BARE);
     assert_eq!(dormant.writers.held(), [HAG_BARE]);
+}
+
+#[test]
+fn owners_and_admins_still_write_while_other_users_fill_the_table() {
+    let members = ['a', 'b', 'c', 'e', 'f', 'g', 'h'].map(|tag| address(tag, 1_170));
+    let mut items: Vec<_> = members.iter().map(|jid| grant(jid, MEMBER)).collect();
+    items.extend([grant(BOB_BARE, ADMIN), grant(DAVE_BARE, MEMBER)]);
+    let mut rig = persistent();
+    rig.apply(set(ALICE, items));
+    rig.apply(join(BOB, "bob"));
+    for round in 0..3 {
+        for (index, jid) in members.iter().enumerate() {
+            let real = format!("{jid}/pda");
+            let nick = format!("witch{round}{index}");
+            assert_eq!(applied(&mut rig, reserve(&real, &nick)), REGISTERED);
+        }
+        assert_eq!(
+            applied(&mut rig, reserve(DAVE, &format!("dave{round}"))),
+            REFUSED,
+            "the places of other users are full"
+        );
+        for (real, nick) in [(ALICE, "crone"), (BOB, "hecate")] {
+            assert_eq!(applied(&mut rig, change_subject(real, TOIL)), SUBJECT_SET);
+            assert_eq!(
+                applied(&mut rig, reserve(real, &format!("{nick}{round}"))),
+                REFUSED,
+                "{real} still waits for their own interval"
+            );
+        }
+        rig.now += OWN_WRITE_INTERVAL;
+    }
+}
+
+#[test]
+fn a_demoted_admin_keeps_the_place_of_an_admin_until_the_interval_ends() {
+    let guest = |index: usize| format!("guest{index}@x.lit/pda");
+    let mut rig = persistent();
+    rig.apply(submit(ALICE, subject_changes()));
+    rig.apply(set(ALICE, vec![grant(BOB_BARE, ADMIN)]));
+    rig.apply(join(BOB, "bob"));
+    assert_eq!(applied(&mut rig, change_subject(BOB, TOIL)), SUBJECT_SET);
+    rig.apply(set(ALICE, vec![grant(BOB_BARE, MEMBER)]));
+
+    for index in 0..MAX_RECENT_WRITERS {
+        let nick = format!("guest{index}");
+        assert_eq!(joined_changer(&mut rig, &guest(index), &nick), SUBJECT_SET);
+    }
+    assert_eq!(joined_changer(&mut rig, DAVE, "dave"), REFUSED);
+    assert_eq!(applied(&mut rig, change_subject(BOB, TOIL)), REFUSED);
+    assert_eq!(rig.room.writers.held().len(), MAX_RECENT_WRITERS + 1);
+}
+
+#[test]
+fn the_places_of_owners_and_admins_hold_as_many_as_a_room_can() {
+    let now = std::time::Instant::now();
+    let mut writers = Writers::default();
+    for index in 0..MAX_RECENT_MANAGERS {
+        writers.note(&format!("{index}@localhost"), true, now);
+    }
+    assert!(!writers.admits(BOB_BARE, true, now));
+    assert!(writers.admits(BOB_BARE, false, now));
+
+    let longest = 2 * 1_023 + 1;
+    let filled = MAX_RECENT_MANAGER_BYTES / longest;
+    let mut writers = Writers::default();
+    for index in 0..filled {
+        let jid = address('h', longest);
+        writers.note(&format!("{index:04}{}", &jid[4..]), true, now);
+    }
+    let left = MAX_RECENT_MANAGER_BYTES - filled * longest;
+    assert!(!writers.admits(&address('a', left + 1), true, now));
+    assert!(writers.admits(&address('a', left), true, now));
+    assert!(writers.admits(&address('a', longest), false, now));
 }

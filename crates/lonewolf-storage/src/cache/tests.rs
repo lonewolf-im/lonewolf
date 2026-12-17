@@ -2,17 +2,15 @@
 
 use std::pin::pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, ThreadId};
 
 use futures_executor::block_on;
-use lonewolf_auth::server::ScramDecoy;
 use lonewolf_util::arena::Arena;
 use lonewolf_xmpp::jid::Jid;
 
 use super::blocklist::BlocklistCache;
-use super::{BlocklistFill, BlocklistLookup, BlocklistUpdate, CachedStorage};
+use super::{BlocklistFill, BlocklistLookup, BlocklistUpdate};
 use crate::account::{AccountKey, AccountReads, AccountWrites};
 use crate::blocking::redb::ITEMS;
 use crate::blocking::{BlockChange, BlockingReads, BlockingWrites};
@@ -23,10 +21,7 @@ use crate::roster::{
 };
 use crate::tests::{TIMEOUT, TestResult, item, jid, key, new_account, poll};
 use crate::vcard::{VCardQuota, VCardReads, VCardWrites};
-use crate::{
-    CommitObserver, RedbBackend, RedbBackendRead, RedbBackendWrite, RedbStorage, Storage,
-    StorageError, WriteTransaction,
-};
+use crate::{CommitObserver, RedbStorage, Storage, WriteTransaction};
 
 const ALICE: &str = "alice@example.test";
 const BOB: &str = "bob@example.test";
@@ -517,30 +512,6 @@ fn non_blocklist_traits_forward_unchanged() -> TestResult {
     })
 }
 
-#[derive(Clone)]
-struct OpeningProbe {
-    backend: RedbBackend,
-    openings: Arc<AtomicUsize>,
-}
-
-impl Storage for OpeningProbe {
-    type Read = RedbBackendRead;
-    type Write = RedbBackendWrite;
-
-    async fn begin_read(&self) -> Result<Self::Read, StorageError> {
-        self.backend.begin_read().await
-    }
-
-    async fn begin_write(&self) -> Result<Self::Write, StorageError> {
-        self.openings.fetch_add(1, Ordering::Relaxed);
-        self.backend.begin_write().await
-    }
-
-    fn scram_decoy(&self) -> &ScramDecoy {
-        self.backend.scram_decoy()
-    }
-}
-
 struct HeldObserver {
     cache: Arc<BlocklistCache>,
     before: mpsc::Sender<(ThreadId, u64)>,
@@ -564,17 +535,8 @@ impl CommitObserver for HeldObserver {
 }
 
 #[test]
-fn generic_writer_admission_outlives_a_cancelled_commit_and_its_observer() -> TestResult {
-    let directory = tempfile::tempdir()?;
-    let backend = RedbBackend::open(directory.path().join("storage.redb"))?;
-    let openings = Arc::new(AtomicUsize::new(0));
-    let storage = CachedStorage::wrap(
-        OpeningProbe {
-            backend,
-            openings: Arc::clone(&openings),
-        },
-        false,
-    );
+fn writer_admission_outlives_a_cancelled_commit_and_its_observer() -> TestResult {
+    let (_directory, storage) = file_store()?;
     let cloned = storage.clone();
     let owner = key(ALICE)?;
     let caller = thread::current().id();
@@ -608,10 +570,8 @@ fn generic_writer_admission_outlives_a_cancelled_commit_and_its_observer() -> Te
 
         let mut next = pin!(cloned.begin_write());
         assert!(poll(next.as_mut()).is_pending());
-        assert_eq!(openings.load(Ordering::Relaxed), 1);
         release.send(())?;
         drop(next.await?);
-        assert_eq!(openings.load(Ordering::Relaxed), 2);
         assert!(is_blocked(&cloned.begin_read().await?, &owner, BOB).await?);
         assert_eq!(
             storage.cache_metrics().blocklist_lookups().next(),

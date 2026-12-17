@@ -9,7 +9,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use ::redb::Database;
-use async_lock::{Mutex, MutexGuardArc};
 use lonewolf_auth::server::ScramDecoy;
 use lonewolf_xmpp::jid::JidRef;
 
@@ -29,7 +28,6 @@ pub use metrics::{BlocklistFill, BlocklistLookup, BlocklistUpdate, CacheMetrics}
 pub struct CachedStorage<B> {
     backend: B,
     blocklists: Arc<BlocklistCache>,
-    writer: Option<Arc<Mutex<()>>>,
 }
 
 pub struct CachedRead<R> {
@@ -42,20 +40,9 @@ pub struct CachedWrite<W> {
     inner: W,
     blocklists: Arc<BlocklistCache>,
     changes: Vec<(AccountKey, Option<Rules>)>,
-    writer: Option<MutexGuardArc<()>>,
 }
 
 impl<B: Storage> CachedStorage<B> {
-    /// Wrap the sole local write path for this backend.
-    /// A backend that serializes writes must hold admission through observer completion.
-    pub(crate) fn wrap(backend: B, backend_serializes_writes: bool) -> Self {
-        Self {
-            backend,
-            blocklists: Arc::new(BlocklistCache::new()),
-            writer: (!backend_serializes_writes).then(|| Arc::new(Mutex::new(()))),
-        }
-    }
-
     pub fn cache_metrics(&self) -> &CacheMetrics {
         self.blocklists.metrics()
     }
@@ -89,8 +76,13 @@ impl CachedStorage<RedbBackend> {
         RedbBackend::open(path).map(Self::from_redb)
     }
 
+    /// The cache relies on redb admitting the next writer only after the previous commit and
+    /// its observers finish.
     fn from_redb(backend: RedbBackend) -> Self {
-        Self::wrap(backend, true)
+        Self {
+            backend,
+            blocklists: Arc::new(BlocklistCache::new()),
+        }
     }
 
     pub fn metrics(&self) -> &StoreMetrics {
@@ -141,16 +133,11 @@ impl<B: Storage> Storage for CachedStorage<B> {
     }
 
     async fn begin_write(&self) -> Result<Self::Write, StorageError> {
-        let writer = match &self.writer {
-            Some(writer) => Some(writer.lock_arc().await),
-            None => None,
-        };
         let inner = self.backend.begin_write().await?;
         Ok(CachedWrite {
             inner,
             blocklists: Arc::clone(&self.blocklists),
             changes: Vec::new(),
-            writer,
         })
     }
 
@@ -168,40 +155,32 @@ impl<W: WriteTransaction> WriteTransaction for CachedWrite<W> {
             inner,
             blocklists,
             changes,
-            writer,
         } = self;
-        if changes.is_empty() && writer.is_none() {
+        if changes.is_empty() {
             return inner.commit_observed(observer).await;
         }
-        let blocklists = (!changes.is_empty()).then(|| blocklists.commit_observer(changes));
         inner
             .commit_observed(Observers {
-                blocklists,
+                blocklists: blocklists.commit_observer(changes),
                 caller: observer,
-                _writer: writer,
             })
             .await
     }
 }
 
 struct Observers<O> {
-    blocklists: Option<BlocklistCommit>,
+    blocklists: BlocklistCommit,
     caller: O,
-    _writer: Option<MutexGuardArc<()>>,
 }
 
 impl<O: CommitObserver> CommitObserver for Observers<O> {
     fn before_commit(&mut self) {
-        if let Some(observer) = &mut self.blocklists {
-            observer.before_commit();
-        }
+        self.blocklists.before_commit();
         self.caller.before_commit();
     }
 
     fn after_commit(&mut self, committed: bool) {
-        if let Some(observer) = &mut self.blocklists {
-            observer.after_commit(committed);
-        }
+        self.blocklists.after_commit(committed);
         self.caller.after_commit(committed);
     }
 }

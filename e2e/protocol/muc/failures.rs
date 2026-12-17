@@ -7,9 +7,10 @@ use crate::support::{C2sSuite, Client, Signal, TestResult};
 use super::occupants::forwarded;
 use super::persistence::persistent_room;
 use super::{
-    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, ROOM, SECONDWITCH, THIRDWITCH, alice,
+    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, MUC_USER, ROOM, SECONDWITCH, THIRDWITCH, alice,
     assert_refusal, create, depart, enter_as_participant, enter_with_history, expect_refusal,
-    groupchat, item, join, open, presence, room_with_bob, stanza_error, unavailable, user,
+    groupchat, item, join, open, presence, room_with_bob, stanza_error, statuses, unavailable,
+    user,
 };
 
 const VERSION: &str = "<query xmlns='jabber:iq:version'/>";
@@ -304,34 +305,41 @@ fn occupants_keep_their_order_and_queues_stay_bounded_while_one_stops_reading() 
     let burst: String = (0..BURST)
         .map(|index| {
             format!(
-                "<message type='groupchat' to='{ROOM}' id='fast{index}'><body>{BODY}</body></message>"
+                "<presence to='{FIRSTWITCH}' id='away{index}'><status>{index}</status></presence>"
             )
         })
         .collect();
     alice.send(&format!(
-        "<message type='groupchat' to='{ROOM}' id='topic'>{topic}</message>{burst}"
+        "<message type='groupchat' to='{ROOM}' id='topic'>{topic}</message>{burst}<message type='groupchat' to='{ROOM}' id='late'><body>{BODY}</body></message>"
     ))?;
+    let error = stanza_error("wait", "resource-constraint");
     let refusal = |index: usize| {
         format!(
-            "<message xmlns='{CLIENT}' type='error' id='fast{index}' from='{ROOM}' to='{ALICE}'>{}</message>",
-            stanza_error("wait", "resource-constraint")
+            "<presence xmlns='{CLIENT}' type='error' id='away{index}' from='{FIRSTWITCH}' to='{ALICE}'>{error}</presence>"
         )
     };
     let first = alice.receive()?;
     let accepted = first
         .attribute("id")
-        .and_then(|id| id.strip_prefix("fast"))
+        .and_then(|id| id.strip_prefix("away"))
         .and_then(|index| index.parse::<usize>().ok())
         .ok_or_else(|| format!("{first:?}"))?;
+    // The subject change can still hold one place in the queue when the burst arrives.
     assert!(
-        accepted <= ROOM_QUEUE,
-        "{accepted} messages waited for the room"
+        (ROOM_QUEUE - 1..=ROOM_QUEUE).contains(&accepted),
+        "{accepted} presence changes waited for the room"
     );
     assert_refusal(first, &refusal(accepted))?;
     for index in accepted + 1..BURST {
         expect_refusal(&mut alice, &refusal(index))?;
     }
-    let refused = BURST - accepted;
+    expect_refusal(
+        &mut alice,
+        &format!(
+            "<message xmlns='{CLIENT}' type='error' id='late' from='{ROOM}' to='{ALICE}'>{error}</message>"
+        ),
+    )?;
+    let refused = BURST - accepted + 1;
     suite.wait_for_metric(&format!("{REFUSED} {refused}"))?;
 
     bob.send("<iq type='get' to='localhost' id='release'><release xmlns='urn:lonewolf:test:precommit'/></iq>")?;
@@ -341,12 +349,18 @@ fn occupants_keep_their_order_and_queues_stay_bounded_while_one_stops_reading() 
     dave.expect_xml(
         "<iq xmlns='jabber:client' type='result' id='stalled' to='dave@localhost/cave'/>",
     )?;
-    for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB)] {
+    for (client, to, jid, codes) in [
+        (&mut alice, ALICE, Some(ALICE), statuses(&[110])),
+        (&mut bob, BOB, None, String::new()),
+    ] {
         client.expect_xml(&format!(
             "<message xmlns='{CLIENT}' type='groupchat' id='topic' from='{FIRSTWITCH}' to='{to}'>{topic}</message>"
         ))?;
+        let owner = item("owner", "moderator", jid);
         for index in 0..accepted {
-            client.expect_xml(&groupchat(FIRSTWITCH, to, &format!("fast{index}")))?;
+            client.expect_xml(&format!(
+                "<presence xmlns='{CLIENT}' from='{FIRSTWITCH}' to='{to}'><status>{index}</status><x xmlns='{MUC_USER}'>{owner}{codes}</x></presence>"
+            ))?;
         }
     }
     suite.wait_for_metric(HEAP)?;

@@ -40,6 +40,19 @@ macro_rules! forward_reads {
     };
 }
 
+macro_rules! forward_writes {
+    ($trait:ident { $(
+        fn $method:ident(&mut $self:ident $(, $arg:ident: $type:ty)* $(,)?)
+            -> $result:ty;
+    )* }) => {
+        impl<T: $trait> $trait for CachedWrite<T> {
+            $(fn $method(&mut $self $(, $arg: $type)*) -> impl Future<Output = $result> + Send {
+                $self.inner.$method($($arg),*)
+            })*
+        }
+    };
+}
+
 forward_reads! {
     AccountReads {
         fn account(&self, key: &AccountKey) -> Result<Option<Account>, AccountError>;
@@ -48,27 +61,11 @@ forward_reads! {
     }
 }
 
-impl<T: AccountWrites> AccountWrites for CachedWrite<T> {
-    fn create_account(
-        &mut self,
-        account: NewAccount,
-    ) -> impl Future<Output = Result<(), AccountError>> + Send {
-        self.inner.create_account(account)
-    }
-
-    fn delete_account(
-        &mut self,
-        key: &AccountKey,
-    ) -> impl Future<Output = Result<(), AccountError>> + Send {
-        self.inner.delete_account(key)
-    }
-
-    fn replace_credentials(
-        &mut self,
-        key: &AccountKey,
-        credentials: ScramCredentials,
-    ) -> impl Future<Output = Result<(), AccountError>> + Send {
-        self.inner.replace_credentials(key, credentials)
+forward_writes! {
+    AccountWrites {
+        fn create_account(&mut self, account: NewAccount) -> Result<(), AccountError>;
+        fn delete_account(&mut self, key: &AccountKey) -> Result<(), AccountError>;
+        fn replace_credentials(&mut self, key: &AccountKey, credentials: ScramCredentials) -> Result<(), AccountError>;
     }
 }
 
@@ -79,41 +76,12 @@ forward_reads! {
     }
 }
 
-impl<T: MucRoomWrites> MucRoomWrites for CachedWrite<T> {
-    fn put_muc_room(
-        &mut self,
-        service: &str,
-        room: &str,
-        record: &[u8],
-    ) -> impl Future<Output = Result<(), MucRoomError>> + Send {
-        self.inner.put_muc_room(service, room, record)
-    }
-
-    fn delete_muc_room(
-        &mut self,
-        service: &str,
-        room: &str,
-    ) -> impl Future<Output = Result<bool, MucRoomError>> + Send {
-        self.inner.delete_muc_room(service, room)
-    }
-
-    fn put_muc_affiliation(
-        &mut self,
-        service: &str,
-        room: &str,
-        jid: &str,
-        value: &[u8],
-    ) -> impl Future<Output = Result<(), MucRoomError>> + Send {
-        self.inner.put_muc_affiliation(service, room, jid, value)
-    }
-
-    fn delete_muc_affiliation(
-        &mut self,
-        service: &str,
-        room: &str,
-        jid: &str,
-    ) -> impl Future<Output = Result<bool, MucRoomError>> + Send {
-        self.inner.delete_muc_affiliation(service, room, jid)
+forward_writes! {
+    MucRoomWrites {
+        fn put_muc_room(&mut self, service: &str, room: &str, record: &[u8]) -> Result<(), MucRoomError>;
+        fn delete_muc_room(&mut self, service: &str, room: &str) -> Result<bool, MucRoomError>;
+        fn put_muc_affiliation(&mut self, service: &str, room: &str, jid: &str, value: &[u8]) -> Result<(), MucRoomError>;
+        fn delete_muc_affiliation(&mut self, service: &str, room: &str, jid: &str) -> Result<bool, MucRoomError>;
     }
 }
 
@@ -127,37 +95,12 @@ forward_reads! {
     }
 }
 
-impl<T: OfflineWrites> OfflineWrites for CachedWrite<T> {
-    fn push_offline_message(
-        &mut self,
-        owner: &AccountKey,
-        stored_at: u64,
-        stanza: &[u8],
-    ) -> impl Future<Output = Result<OfflineSequence, OfflineError>> + Send {
-        self.inner.push_offline_message(owner, stored_at, stanza)
-    }
-
-    fn remove_offline_messages_through(
-        &mut self,
-        owner: &AccountKey,
-        through: OfflineSequence,
-    ) -> impl Future<Output = Result<usize, OfflineError>> + Send {
-        self.inner.remove_offline_messages_through(owner, through)
-    }
-
-    fn remove_offline_message(
-        &mut self,
-        owner: &AccountKey,
-        sequence: OfflineSequence,
-    ) -> impl Future<Output = Result<bool, OfflineError>> + Send {
-        self.inner.remove_offline_message(owner, sequence)
-    }
-
-    fn clear_offline_messages(
-        &mut self,
-        owner: &AccountKey,
-    ) -> impl Future<Output = Result<(), OfflineError>> + Send {
-        self.inner.clear_offline_messages(owner)
+forward_writes! {
+    OfflineWrites {
+        fn push_offline_message(&mut self, owner: &AccountKey, stored_at: u64, stanza: &[u8]) -> Result<OfflineSequence, OfflineError>;
+        fn remove_offline_messages_through(&mut self, owner: &AccountKey, through: OfflineSequence) -> Result<usize, OfflineError>;
+        fn remove_offline_message(&mut self, owner: &AccountKey, sequence: OfflineSequence) -> Result<bool, OfflineError>;
+        fn clear_offline_messages(&mut self, owner: &AccountKey) -> Result<(), OfflineError>;
     }
 }
 
@@ -167,21 +110,10 @@ forward_reads! {
     }
 }
 
-impl<T: PrivateXmlWrites> PrivateXmlWrites for CachedWrite<T> {
-    fn update_private_xml(
-        &mut self,
-        owner: &AccountKey,
-        changes: &[PrivateXmlChange<'_>],
-        quota: PrivateXmlQuota,
-    ) -> impl Future<Output = Result<(), PrivateXmlError>> + Send {
-        self.inner.update_private_xml(owner, changes, quota)
-    }
-
-    fn clear_private_xml(
-        &mut self,
-        owner: &AccountKey,
-    ) -> impl Future<Output = Result<(), PrivateXmlError>> + Send {
-        self.inner.clear_private_xml(owner)
+forward_writes! {
+    PrivateXmlWrites {
+        fn update_private_xml(&mut self, owner: &AccountKey, changes: &[PrivateXmlChange<'_>], quota: PrivateXmlQuota) -> Result<(), PrivateXmlError>;
+        fn clear_private_xml(&mut self, owner: &AccountKey) -> Result<(), PrivateXmlError>;
     }
 }
 
@@ -283,20 +215,9 @@ forward_reads! {
     }
 }
 
-impl<T: VCardWrites> VCardWrites for CachedWrite<T> {
-    fn replace_vcard(
-        &mut self,
-        owner: &AccountKey,
-        xml: &str,
-        quota: VCardQuota,
-    ) -> impl Future<Output = Result<(), VCardError>> + Send {
-        self.inner.replace_vcard(owner, xml, quota)
-    }
-
-    fn delete_vcard(
-        &mut self,
-        owner: &AccountKey,
-    ) -> impl Future<Output = Result<(), VCardError>> + Send {
-        self.inner.delete_vcard(owner)
+forward_writes! {
+    VCardWrites {
+        fn replace_vcard(&mut self, owner: &AccountKey, xml: &str, quota: VCardQuota) -> Result<(), VCardError>;
+        fn delete_vcard(&mut self, owner: &AccountKey) -> Result<(), VCardError>;
     }
 }

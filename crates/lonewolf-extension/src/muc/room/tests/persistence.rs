@@ -17,9 +17,9 @@ use super::super::forgotten::Forgotten;
 use super::super::rows::Listed;
 use super::super::store::StoreError;
 use super::{
-    ALICE, BOB, CAROL, DOMAIN, ROOM, Rig, Stored, World, change_subject, destroy, forward_as, info,
-    join, joined, kept, leave, listed_in, named, owner, persistence, public, record_owner, roles,
-    submit,
+    ALICE, BOB, CAROL, DOMAIN, ROOM, Rig, Stored, TestOutbound, World, budgets, change_subject,
+    destroy, forward_as, info, join, join_with, joined, kept, leave, listed_in, named, owner,
+    persistence, public, record_owner, roles, submit, unused_store,
 };
 use crate::muc::admin::{MAX_ADMIN_REASON_BYTES, MAX_BARE_JID_BYTES};
 use crate::muc::room::{
@@ -196,6 +196,20 @@ fn delivered_commands_leave_a_dormant_room_asleep() {
     assert!(world.registry.claim(ROOM, "id", "alice", ALICE).is_none());
 }
 
+fn assert_still_dormant(world: &World) {
+    assert!(world.registry.is_dormant(ROOM));
+    assert_eq!(world.registry.rooms(), 1);
+    assert_eq!(
+        listed_in(world.registry.listing()),
+        super::row(Some("The Coven"))
+    );
+
+    world.send(join(BOB, "bob")).unwrap();
+    world.step();
+    let outputs = world.outputs();
+    assert!(!joined(&outputs[0]).1, "the room kept its state");
+}
+
 #[test]
 fn a_dormant_room_that_cannot_start_stays_dormant() {
     let world = World::new(16, 8);
@@ -205,18 +219,58 @@ fn a_dormant_room_that_cannot_start_stays_dormant() {
         panic!("a refused actor admitted a join");
     };
     assert_eq!(refused.refusal, super::Refusal::Unavailable);
-    assert!(world.registry.is_dormant(ROOM));
-    assert_eq!(world.registry.rooms(), 1);
-    assert_eq!(
-        listed_in(world.registry.listing()),
-        super::row(Some("The Coven"))
-    );
 
     world.outbound.accepting.set(true);
+    assert_still_dormant(&world);
+}
+
+#[test]
+fn a_dormant_room_without_a_sender_stays_dormant() {
+    let world = World::new(16, 8);
+    dormant_room(&world);
+    let unbound = TestOutbound::new(None);
+    let command = world.command(join(BOB, "bob"));
+    let Err(refused) = world
+        .registry
+        .enqueue(ROOM, command, &unbound, &unused_store)
+    else {
+        panic!("a service without a sender woke a room");
+    };
+    assert_eq!(refused.refusal, super::Refusal::Unavailable);
+    assert_eq!(world.outbound.detached.get(), 1, "no actor started");
+
+    assert_still_dormant(&world);
+}
+
+#[test]
+fn a_dormant_room_over_the_domain_budget_stays_dormant() {
+    let budget = 4096;
+    let world = World::with_budgets(16, 8, budgets(1 << 20, budget));
+    dormant_room(&world);
+    let Err(refused) = world.send(join_with(BOB, "bob", &"x".repeat(budget))) else {
+        panic!("a full conference domain woke a room");
+    };
+    assert_eq!(refused.refusal, super::Refusal::Full);
+    assert_eq!(world.registry.service_queued_bytes(), 0);
+    assert_eq!(world.outbound.detached.get(), 1, "no actor started");
+
+    assert_still_dormant(&world);
+}
+
+#[test]
+fn a_dormant_room_wakes_when_the_service_holds_its_room_limit() {
+    let world = World::new(1, 8);
+    dormant_room(&world);
+    let Err(refused) = world.send_to("other", join(BOB, "bob")) else {
+        panic!("a new room passed the room limit");
+    };
+    assert_eq!(refused.refusal, super::Refusal::Exhausted);
+
     world.send(join(BOB, "bob")).unwrap();
     world.step();
     let outputs = world.outputs();
     assert!(!joined(&outputs[0]).1, "the room kept its state");
+    assert_eq!(world.registry.rooms(), 1);
 }
 
 #[test]

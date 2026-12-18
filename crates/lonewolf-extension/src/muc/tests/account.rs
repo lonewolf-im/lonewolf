@@ -12,7 +12,7 @@ use super::rooms::{
 };
 use super::support::{Harness, SERVICE, assert_destroy_notice, el, record, record_owner};
 use crate::muc::ADMIN_NAMESPACE;
-use crate::muc::room::RoomRecord;
+use crate::muc::room::{OWN_WRITE_INTERVAL, RoomRecord};
 
 const OTHER_SERVICE: &str = "conference.other.localhost";
 const UNCONFIGURED: &str = "conference.gone.localhost";
@@ -437,6 +437,7 @@ fn a_record_write_queued_behind_a_co_owners_deletion_is_refused_and_stored_again
         ("cancel".into(), "internal-server-error".into())
     );
     h.deliver(deliver);
+    h.outbound.sender.advance(OWN_WRITE_INTERVAL);
     change_subject(&h, ALICE, "room");
     let sent = h.sends_until_one_to(ALICE);
     assert!(sent[0].xml.contains("Fire Burn"), "{sent:?}");

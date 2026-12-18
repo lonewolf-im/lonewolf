@@ -610,7 +610,7 @@ fn a_dormant_room_keeps_its_invitations_and_their_budget() {
 fn a_deleted_account_takes_the_invitations_of_a_dormant_room_away() {
     let mut rig = empty_members_only_room();
     rig.apply(set(ALICE, vec![member(DAVE, None), member(ERIN, None)]));
-    let mut dormant = rig.room.take_dormant().unwrap();
+    let mut dormant = rig.room.take_dormant(rig.now).unwrap();
     dormant.forget(DAVE);
     assert_eq!(
         dormant.invitations.remembered(),

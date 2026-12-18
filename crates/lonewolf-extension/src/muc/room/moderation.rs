@@ -563,11 +563,12 @@ impl Room {
         (put, delete)
     }
 
-    /// Removes the affiliations, remembered roles, remembered invitations and recent registration requests of
-    /// `accounts`, bare JIDs of deleted local accounts, moves the room to its first remaining owner when one of them
-    /// holds it, and tells the occupants what that changes, as a change of each affiliation to none without an actor or
-    /// a reason would. Keeps an owner that no other owner would replace. A domain ban stays, so a visit that only its
-    /// own entry exempted from that ban is removed, and so is every visit of those accounts in a members-only room.
+    /// Removes the affiliations, remembered roles, remembered invitations, recent registration requests and recent
+    /// writes of `accounts`, bare JIDs of deleted local accounts, moves the room to its first remaining owner when one
+    /// of them holds it, and tells the occupants what that changes, as a change of each affiliation to none without an
+    /// actor or a reason would. Keeps an owner that no other owner would replace. A domain ban stays, so a visit that
+    /// only its own entry exempted from that ban is removed, and so is every visit of those accounts in a members-only
+    /// room.
     pub(super) fn forget_accounts<A: ChunkAllocator>(
         &mut self,
         accounts: &[Box<str>],
@@ -578,6 +579,7 @@ impl Room {
             self.remembered.forget(account);
             self.invitations.forget(account);
             self.requesters.forget(account);
+            self.writers.forget(account);
         }
         self.holder.forget(&self.affiliations, |jid| {
             accounts.iter().any(|account| **account == *jid)

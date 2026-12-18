@@ -1297,7 +1297,7 @@ pub(super) fn decide_voice(
     ))
 }
 
-fn message_refusal(id: &str, to: &str, error_type: &str, condition: &str) -> String {
+pub(super) fn message_refusal(id: &str, to: &str, error_type: &str, condition: &str) -> String {
     format!(
         "<message xmlns='{CLIENT}' type='error' id='{id}' from='{ROOM}' to='{to}'>{}</message>",
         stanza_error(error_type, condition)

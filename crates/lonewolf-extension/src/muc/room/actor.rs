@@ -99,7 +99,11 @@ pub(super) async fn run<A: ChunkAllocator>(mut actor: Actor<A>) {
         if closed {
             return;
         }
-        if actor.room.is_vacant() && actor.retirement.retire(&actor.mailbox, &mut actor.room) {
+        if actor.room.is_vacant()
+            && actor
+                .retirement
+                .retire(&actor.mailbox, &mut actor.room, sender.now())
+        {
             return;
         }
     }
@@ -120,8 +124,9 @@ async fn yield_to_runtime() {
 
 impl<A: ChunkAllocator> Actor<A> {
     /// Stores the change a command makes before it applies, so that the room confirms only what a restart restores.
-    /// A failed write leaves the room unchanged. The write and the command read the same clocks, so that they agree on
-    /// what the command changes. Returns whether the room closed, which drops the command.
+    /// A failed write leaves the room unchanged, except that it starts the interval of a write that the room limits per
+    /// user. The write and the command read the same clocks, so that they agree on what the command changes. Returns
+    /// whether the room closed, which drops the command.
     async fn step(&mut self, command: Command<A>) -> bool {
         if self.end_if_condemned().await {
             return true;
@@ -141,6 +146,7 @@ impl<A: ChunkAllocator> Actor<A> {
                 error_kind = store_error_kind(&error),
                 "room storage write failed"
             );
+            self.room.note_failed_write(&command, now);
             let output = self.room.refuse(command, Reply::StorageFailed);
             self.deliver(output).await;
         } else {
@@ -303,7 +309,10 @@ impl<A: ChunkAllocator> Actor<A> {
             "room closed for a server stop"
         );
         self.deliver(output).await;
-        while !self.retirement.retire(&self.mailbox, &mut self.room) {
+        while !self
+            .retirement
+            .retire(&self.mailbox, &mut self.room, self.sender.now())
+        {
             while self.mailbox.try_recv().is_ok() {}
         }
     }

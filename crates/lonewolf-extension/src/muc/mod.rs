@@ -771,7 +771,10 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
                 },
             }
         } else if namespace == register::NAMESPACE {
-            CommandKind::Register(register::parse(kind, &child)?)
+            CommandKind::Register {
+                remote: !self.context.outbound.is_local_host(domain_of(&real)),
+                request: register::parse(kind, &child)?,
+            }
         } else if let Some(query) = Query::parse(child)
             .map_err(internal)?
             .filter(|_| kind == IqType::Get)
@@ -860,7 +863,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let command = if changes_subject {
             let (mut build, mut scratch) = (arena()?, arena()?);
             let subject = message::retain_subject(view, &mut build, &mut scratch).await?;
-            CommandKind::Subject { subject, message }
+            CommandKind::Subject {
+                remote: !outbound.is_local_host(domain_of(&real)),
+                subject,
+                message,
+            }
         } else {
             let history = self.history_copy(view, room, id.as_deref()).await?;
             CommandKind::Groupchat { message, history }

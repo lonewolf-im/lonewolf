@@ -228,6 +228,7 @@ impl Rig {
         let command = command(
             real,
             CommandKind::Subject {
+                remote: false,
                 subject: subject.into(),
                 message: stanza(
                     StanzaType::Message(MessageType::Groupchat),
@@ -2992,7 +2993,10 @@ fn voice_approval_skips_moderators_already_gone() {
 fn ask_registration(real: &str, nick: &str) -> Command<G> {
     command(
         real,
-        CommandKind::Register(RegisterRequest::Reserve { nick: nick.into() }),
+        CommandKind::Register {
+            remote: false,
+            request: RegisterRequest::Reserve { nick: nick.into() },
+        },
     )
 }
 

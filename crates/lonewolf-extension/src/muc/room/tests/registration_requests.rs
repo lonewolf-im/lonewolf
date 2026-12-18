@@ -31,7 +31,8 @@ const ADMIN: Option<Affiliation> = Some(Affiliation::Admin);
 
 fn request(real: &str, nick: &str) -> Command<A> {
     let request = RegisterRequest::Reserve { nick: nick.into() };
-    command(real, CommandKind::Register(request))
+    let remote = is_remote(real);
+    command(real, CommandKind::Register { remote, request })
 }
 
 fn decide(real: &str, jid: &str, nick: &str, allow: bool) -> Command<A> {
@@ -302,7 +303,7 @@ fn a_room_forgets_its_recent_requesters_when_it_ends_and_those_whose_account_is_
         assert!(forwards(&mut rig, real, "hag"));
     }
     rig.apply(leave(ALICE));
-    let mut dormant = rig.room.take_dormant().unwrap();
+    let mut dormant = rig.room.take_dormant(rig.now).unwrap();
     dormant.forget("dave@localhost");
     assert_eq!(dormant.requesters.held(), [HAG_BARE]);
 }

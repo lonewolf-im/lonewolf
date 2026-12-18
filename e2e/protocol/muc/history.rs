@@ -6,9 +6,10 @@ use crate::support::{C2sSuite, Client, TestResult};
 use super::config::field;
 use super::moderation::configure;
 use super::{
-    ALICE, BOB, BODY, CAROL, CLIENT, DELAY, DISCO_INFO, FIRSTWITCH, MUC, ROOM, SECONDWITCH,
-    SERVICE, THIRDWITCH, alice, depart, enter_with_history, expect_delayed, expect_room_info,
-    groupchat, item, open, presence, room_with_bob, service_info, stored_subject, subject, user,
+    ALICE, BOB, BODY, CAROL, CLIENT, DELAY, DISCO_INFO, FIRSTWITCH, FOREIGN_DELAY, MUC, ROOM,
+    SECONDWITCH, SERVICE, THIRDWITCH, alice, depart, enter_with_history, expect_delayed,
+    expect_room_info, forged_delays, groupchat, item, open, presence, room_with_bob, service_info,
+    stored_subject, subject, user,
 };
 
 fn say(client: &mut Client, id: &str) -> TestResult {
@@ -497,17 +498,15 @@ fn a_delay_or_stanza_id_that_claims_the_room_is_dropped_from_reflection_and_hist
 {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let (mut alice, mut bob) = room_with_bob(&suite)?;
-    let forged = "2002-09-10T23:08:25Z";
-    let foreign = "2003-09-10T23:08:25Z";
+    let forged = forged_delays(&[ROOM, SERVICE, "localhost"]);
     let body = format!("<body>{BODY}</body>");
-    let kept = format!("<delay xmlns='{DELAY}' from='other.example' stamp='{foreign}'/>");
 
     bob.send(&format!(
-        "<message type='groupchat' to='{ROOM}' id='claims'>{body}<delay xmlns='{DELAY}' from='{ROOM}' stamp='{forged}'/><stanza-id xmlns='urn:xmpp:sid:0' by='{ROOM}' id='forged'/>{kept}</message>"
+        "<message type='groupchat' to='{ROOM}' id='claims'>{body}{forged}<stanza-id xmlns='urn:xmpp:sid:0' by='{ROOM}' id='forged'/>{FOREIGN_DELAY}</message>"
     ))?;
     for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB)] {
         client.expect_xml(&format!(
-            "<message xmlns='{CLIENT}' type='groupchat' id='claims' from='{THIRDWITCH}' to='{to}'>{body}{kept}</message>"
+            "<message xmlns='{CLIENT}' type='groupchat' id='claims' from='{THIRDWITCH}' to='{to}'>{body}{FOREIGN_DELAY}</message>"
         ))?;
     }
 
@@ -529,7 +528,10 @@ fn a_delay_or_stanza_id_that_claims_the_room_is_dropped_from_reflection_and_hist
         .child(DELAY, "delay")?
         .attribute("stamp")
         .ok_or("missing delay stamp")?;
-    assert!(![forged, foreign].contains(&stamp), "{history:?}");
+    assert!(
+        !forged.contains(stamp) && !FOREIGN_DELAY.contains(stamp),
+        "{history:?}"
+    );
     history.assert_xml(&format!(
         "<message xmlns='{CLIENT}' type='groupchat' id='claims' from='{THIRDWITCH}' to='{CAROL}'>{body}<delay xmlns='{DELAY}' from='{ROOM}' stamp='{stamp}'/></message>"
     ))?;

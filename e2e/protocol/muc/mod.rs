@@ -50,6 +50,8 @@ const SECONDWITCH: &str = "room@conference.localhost/secondwitch";
 const THIRDWITCH: &str = "room@conference.localhost/thirdwitch";
 const BODY: &str = "Harpier cries: 'tis time, 'tis time.";
 const INSTANT: &str = "<query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'/></query>";
+const FOREIGN_DELAY: &str =
+    "<delay xmlns='urn:xmpp:delay' from='other.example' stamp='2003-09-10T23:08:25Z'/>";
 const ROOM_FEATURES: [&str; 11] = [
     "http://jabber.org/protocol/muc",
     "http://jabber.org/protocol/muc#register",
@@ -182,6 +184,13 @@ fn expect_delayed(client: &mut Client, room: &str, expected: &str) -> TestResult
         .children
         .retain(|child| child.namespace != DELAY || child.name != "delay");
     message.assert_xml(expected)
+}
+
+fn forged_delays(senders: &[&str]) -> String {
+    senders
+        .iter()
+        .map(|from| format!("<delay xmlns='{DELAY}' from='{from}' stamp='2002-09-10T23:08:25Z'/>"))
+        .collect()
 }
 
 fn groupchat(from: &str, to: &str, id: &str) -> String {
@@ -997,10 +1006,15 @@ fn joiner_presence_is_retained_without_muc_payloads() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let mut alice = alice(&suite)?;
     let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
     open(&mut alice, ALICE, FIRSTWITCH)?;
+    let forged = forged_delays(&["localhost", SERVICE]);
+    let retained = format!(
+        "<show>away</show><status>Thrice the brinded cat hath mew'd.</status><cauldron xmlns='urn:example:witchcraft' heat='high'><toe of='frog'/></cauldron>{FOREIGN_DELAY}"
+    );
 
     bob.send(&format!(
-        "<presence to='{THIRDWITCH}'><show>away</show><status>Thrice the brinded cat hath mew'd.</status><x xmlns='{MUC}'/><x xmlns='{MUC_USER}'><item affiliation='owner' role='moderator' jid='mallory@localhost/forged'/><status code='201'/></x></presence>"
+        "<presence to='{THIRDWITCH}'>{forged}{retained}<x xmlns='{MUC}'/><x xmlns='{MUC_USER}'><item affiliation='owner' role='moderator' jid='mallory@localhost/forged'/><status code='201'/></x></presence>"
     ))?;
     bob.expect_xml(&presence(
         FIRSTWITCH,
@@ -1008,10 +1022,32 @@ fn joiner_presence_is_retained_without_muc_payloads() -> TestResult {
         &item("owner", "moderator", None),
         &[],
     ))?;
-    bob.expect_xml(&format!("<presence xmlns='jabber:client' from='{THIRDWITCH}' to='{BOB}'><show>away</show><status>Thrice the brinded cat hath mew'd.</status><x xmlns='{MUC_USER}'><item affiliation='none' role='participant'/><status code='110'/></x></presence>"))?;
+    let bob_seen = |to: &str, jid, codes: &[u16]| {
+        format!(
+            "<presence xmlns='{CLIENT}' from='{THIRDWITCH}' to='{to}'>{retained}<x xmlns='{MUC_USER}'>{}{}</x></presence>",
+            item("none", "participant", jid),
+            statuses(codes)
+        )
+    };
+    bob.expect_xml(&bob_seen(BOB, None, &[110]))?;
     bob.expect_xml(&subject(ROOM, BOB))?;
-    alice.expect_xml(&format!("<presence xmlns='jabber:client' from='{THIRDWITCH}' to='{ALICE}'><show>away</show><status>Thrice the brinded cat hath mew'd.</status><x xmlns='{MUC_USER}'><item affiliation='none' role='participant' jid='{BOB}'/></x></presence>"))?;
+    alice.expect_xml(&bob_seen(ALICE, Some(BOB), &[]))?;
 
+    enter_as_participant(
+        &mut carol,
+        CAROL,
+        SECONDWITCH,
+        &[
+            presence(FIRSTWITCH, CAROL, &item("owner", "moderator", None), &[]),
+            bob_seen(CAROL, None, &[]),
+        ],
+    )?;
+    let carol_joined = |to, jid| presence(SECONDWITCH, to, &item("none", "participant", jid), &[]);
+    alice.expect_xml(&carol_joined(ALICE, Some(CAROL)))?;
+    bob.expect_xml(&carol_joined(BOB, None))?;
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice, &mut bob])?;
+    carol.close()?;
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;

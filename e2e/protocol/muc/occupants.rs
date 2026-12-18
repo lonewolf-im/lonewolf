@@ -6,10 +6,11 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier};
 use super::super::offline::inspect;
 use super::nicknames::room_with_adapted_bob;
 use super::{
-    ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH,
-    STANZAS, THIRDWITCH, alice, assert_departure, depart, enter_as_participant, enter_with_history,
-    expect_delayed, expect_refusal, groupchat, item, join, open, presence, renamed_item,
-    room_with_bob, stanza_error, statuses, subject, unavailable, user,
+    ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, FIRSTWITCH, FOREIGN_DELAY, MUC, MUC_USER, ROOM,
+    SECONDWITCH, SERVICE, STANZAS, THIRDWITCH, alice, assert_departure, depart,
+    enter_as_participant, enter_with_history, expect_delayed, expect_refusal, forged_delays,
+    groupchat, item, join, open, presence, renamed_item, room_with_bob, stanza_error, statuses,
+    subject, unavailable, user,
 };
 
 pub(super) const OLDHAG: &str = "room@conference.localhost/oldhag";
@@ -687,18 +688,20 @@ fn room_data_that_an_occupant_forges_in_a_presence_change_is_not_passed_on() -> 
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let (mut alice, mut bob) = room_with_bob(&suite)?;
     let participant = item("none", "participant", None);
+    let forged = forged_delays(&["localhost", SERVICE]);
 
     bob.send(&format!(
-        "<presence to='{THIRDWITCH}'><show>away</show><x xmlns='{MUC_USER}'><item affiliation='owner' role='moderator'/><status code='110'/></x></presence>"
+        "<presence to='{THIRDWITCH}'><show>away</show>{forged}{FOREIGN_DELAY}<x xmlns='{MUC_USER}'><item affiliation='owner' role='moderator'/><status code='110'/></x></presence>"
     ))?;
-    alice.expect_xml(&with_show(
-        THIRDWITCH,
-        ALICE,
-        "away",
-        &item("none", "participant", Some(BOB)),
-        &[],
-    ))?;
-    bob.expect_xml(&with_show(THIRDWITCH, BOB, "away", &participant, &[110]))?;
+    let away = |to: &str, jid, codes: &[u16]| {
+        format!(
+            "<presence xmlns='{CLIENT}' from='{THIRDWITCH}' to='{to}'><show>away</show>{FOREIGN_DELAY}<x xmlns='{MUC_USER}'>{}{}</x></presence>",
+            item("none", "participant", jid),
+            statuses(codes)
+        )
+    };
+    alice.expect_xml(&away(ALICE, Some(BOB), &[]))?;
+    bob.expect_xml(&away(BOB, None, &[110]))?;
 
     let mut carol = user(&suite, "carol", "tablet")?;
     enter_as_participant(
@@ -707,7 +710,7 @@ fn room_data_that_an_occupant_forges_in_a_presence_change_is_not_passed_on() -> 
         SECONDWITCH,
         &[
             presence(FIRSTWITCH, CAROL, &item("owner", "moderator", None), &[]),
-            with_show(THIRDWITCH, CAROL, "away", &participant, &[]),
+            away(CAROL, None, &[]),
         ],
     )?;
     alice.expect_xml(&presence(

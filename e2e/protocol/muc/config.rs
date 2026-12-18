@@ -912,6 +912,31 @@ fn cancelling_a_later_configuration_changes_nothing() -> TestResult {
 }
 
 #[test]
+fn enabling_room_logging_is_ignored_and_warns_nobody() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+
+    let logging = field("muc#roomconfig_enablelogging", &["1"]);
+    submit(&mut alice, "logging", &[form_type(), logging])?;
+    alice.expect_xml(&result(ALICE, "logging"))?;
+    enter_as_participant(
+        &mut carol,
+        CAROL,
+        SECONDWITCH,
+        &[
+            presence(FIRSTWITCH, CAROL, &item("owner", "moderator", None), &[]),
+            presence(THIRDWITCH, CAROL, &item("none", "participant", None), &[]),
+        ],
+    )?;
+    let joined = |to, jid| presence(SECONDWITCH, to, &item("none", "participant", jid), &[]);
+    alice.expect_xml(&joined(ALICE, Some(CAROL)))?;
+    bob.expect_xml(&joined(BOB, None))?;
+
+    leave_all(alice, bob, carol)
+}
+
+#[test]
 fn configuration_fields_for_admins_owners_and_the_member_list_change_nothing() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;

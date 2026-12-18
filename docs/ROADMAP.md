@@ -120,8 +120,9 @@ Milestone completion criteria:
 Version 0.3.0 includes authenticated federation for messages, IQs, subscriptions,
 presence, and registered service domains, with bidirectional streams and peer
 certificate revocation checks. See the [standards reference](STANDARDS.md#federation)
-for certificate requirements and delivery limits. Components, built-in MUC and
-upload services remain to be implemented.
+for certificate requirements and delivery limits. External components and built-in
+MUC are implemented but not in a release yet. Upload services remain to be
+implemented.
 
 | XEP | Required scope | Basis |
 | --- | --- | --- |

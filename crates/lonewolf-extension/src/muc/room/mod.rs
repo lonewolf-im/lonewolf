@@ -325,7 +325,8 @@ pub(super) enum RequestKind {
 pub(super) struct Command<A: ChunkAllocator> {
     /// None only for a command that gets no reply.
     pub(super) request: Option<Request>,
-    /// The sender's normalized full JID, a bare JID only for a registration request, and empty without a sender.
+    /// The sender's normalized JID, empty without a sender. It is a full JID, except that an IQ other than an owner or
+    /// admin request may come from a bare JID.
     pub(super) real: Arc<str>,
     pub(super) kind: CommandKind<A>,
     /// Set by the registry once the command is queued.

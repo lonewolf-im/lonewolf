@@ -7,10 +7,13 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier};
 
 use super::super::carbons::{copy, enable};
 use super::super::offline::receive_stored;
-use super::affiliations::{admin_result, list_affiliation, registration_required};
+use super::affiliations::{
+    admin_result, grant, list_affiliation, members_only_room, registration_required,
+};
 use super::config::{
     MEMBERSONLY, PROTECTED, SECRET, field, join_with_password, notice_from, result_from, submit_to,
 };
+use super::moderation::{changed, message_refusal, role, set_roles};
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, MUC_USER, ROOM, SECONDWITCH, SERVICE, THIRDWITCH,
     alice, assert_refusal, block, create, depart, groupchat, item, join, open, presence,
@@ -561,5 +564,113 @@ fn a_user_who_blocked_only_the_inviter_still_gets_the_rooms_invitation() -> Test
 
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     dave.close()?;
+    alice.close()
+}
+
+fn allow_invitations(alice: &mut Client, bob: &mut Client) -> TestResult {
+    submit_to(
+        alice,
+        ROOM,
+        "allow1",
+        &[field("muc#roomconfig_allowinvites", &["1"])],
+    )?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "allow1"))?;
+    alice.expect_xml(&notice_from(ROOM, ALICE))?;
+    bob.expect_xml(&notice_from(ROOM, BOB))
+}
+
+#[test]
+fn a_member_of_a_members_only_room_cannot_invite_until_the_owner_allows_it() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    available(&mut dave, "dave@localhost", "cave")?;
+    let bob_member = grant("member", "bob@localhost");
+    members_only_room(&mut alice, &[], &bob_member)?;
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("member", "participant", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("member", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    invite_in(&mut bob, ROOM, "inv1", "<invite to='dave@localhost'/>")?;
+    assert_refusal(
+        bob.receive()?,
+        &message_refusal("inv1", BOB, "auth", "forbidden"),
+    )?;
+    barrier(&mut dave)?;
+    list_affiliation(&mut alice, "members1", "member", None)?;
+    alice.expect_xml(&admin_result("members1", ALICE, &bob_member))?;
+
+    allow_invitations(&mut alice, &mut bob)?;
+    invite_in(&mut bob, ROOM, "inv2", "<invite to='dave@localhost'/>")?;
+    dave.expect_xml(&from_room(
+        ROOM,
+        "dave@localhost",
+        "inv2",
+        "<invite from='bob@localhost'/>",
+    ))?;
+    list_affiliation(&mut alice, "members2", "member", None)?;
+    alice.expect_xml(&admin_result(
+        "members2",
+        ALICE,
+        &[bob_member, grant("member", "dave@localhost")].concat(),
+    ))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    dave.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_moderator_without_an_affiliation_cannot_invite_until_the_owner_allows_it() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    available(&mut dave, "dave@localhost", "cave")?;
+    set_roles(&mut alice, "mod1", &role("thirdwitch", "moderator"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "mod1"))?;
+    let moderator = changed("none", "moderator", Some(BOB), Some("firstwitch"), None);
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &moderator, &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &moderator, &[110]))?;
+
+    invite_in(&mut bob, ROOM, "inv1", "<invite to='dave@localhost'/>")?;
+    assert_refusal(
+        bob.receive()?,
+        &message_refusal("inv1", BOB, "auth", "forbidden"),
+    )?;
+    barrier(&mut dave)?;
+
+    allow_invitations(&mut alice, &mut bob)?;
+    invite_in(&mut bob, ROOM, "inv2", "<invite to='dave@localhost'/>")?;
+    dave.expect_xml(&from_room(
+        ROOM,
+        "dave@localhost",
+        "inv2",
+        "<invite from='bob@localhost'/>",
+    ))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    dave.close()?;
+    bob.close()?;
     alice.close()
 }

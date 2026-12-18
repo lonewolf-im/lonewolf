@@ -3,7 +3,7 @@
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
 use super::affiliations::{affiliate, grant};
-use super::moderation::{changed, role, room_with_bob_and_carol, set_roles};
+use super::moderation::{changed, role, room_with_bob_and_carol, say, set_roles};
 use super::occupants::with_show;
 use super::{
     ALICE, ALICE_PHONE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_OWNER, MUC_USER, ROOM,
@@ -727,6 +727,83 @@ fn room_that_becomes_members_only_removes_non_members() -> TestResult {
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     carol.close()?;
     dave.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn protected_room_without_a_password_is_not_acceptable_and_stays_locked() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+
+    for (id, fields) in [
+        ("missing", vec![field(PROTECTED, &["1"])]),
+        (
+            "blank",
+            vec![field(PROTECTED, &["1"]), field(SECRET, &[""])],
+        ),
+    ] {
+        submit(&mut alice, id, &fields)?;
+        expect_refusal(
+            &mut alice,
+            &iq_refusal(id, ALICE, "modify", "not-acceptable"),
+        )?;
+    }
+
+    refused_join(&mut bob, "n13mt3l", THIRDWITCH)?;
+    expect_refusal(
+        &mut bob,
+        &presence_refusal(
+            "n13mt3l",
+            THIRDWITCH,
+            BOB,
+            &stanza_error("cancel", "item-not-found"),
+        ),
+    )?;
+    request_form(&mut alice, "configures")?;
+    alice.expect_xml(&form(ROOM, ALICE, "configures", &DEFAULTS))?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn settings_that_hide_addresses_from_everyone_or_narrow_presence_are_not_acceptable() -> TestResult
+{
+    const PRESENCEBROADCAST: &str = "muc#roomconfig_presencebroadcast";
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+
+    for (id, refused) in [
+        ("nobody", field(WHOIS, &["none"])),
+        ("narrow", field(PRESENCEBROADCAST, &["moderator"])),
+    ] {
+        submit(&mut alice, id, &[refused])?;
+        expect_refusal(
+            &mut alice,
+            &iq_refusal(id, ALICE, "modify", "not-acceptable"),
+        )?;
+        request_form(&mut alice, "configures")?;
+        alice.expect_xml(&form(ROOM, ALICE, "configures", &DEFAULTS))?;
+    }
+    submit(
+        &mut alice,
+        "every-role",
+        &[field(
+            PRESENCEBROADCAST,
+            &["moderator", "participant", "visitor"],
+        )],
+    )?;
+    alice.expect_xml(&result(ALICE, "every-role"))?;
+
+    say(&mut alice, "unchanged")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "unchanged"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "unchanged"))?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()
 }

@@ -6,11 +6,13 @@ use super::config::{
     LANG, PROTECTED, PUBLICROOM, ROOMDESC, ROOMNAME, SECRET, WHOIS, field, notice_from,
     result_from, status_notice_from, submit_to,
 };
+use super::moderation::say;
+use super::nicknames::{ask_reserved, reserved};
 use super::{
     ALICE, BOB, CAROL, CLIENT, DISCO_INFO, DISCO_ITEMS, FIRSTWITCH, MUC_OWNER, MUC_USER, ROOM,
     SECONDWITCH, SERVICE, THIRDWITCH, alice, create, depart, enter_as_participant, expect_refusal,
-    expect_room_info, item, open, presence, room_with_bob, roominfo, roominfo_field, stanza_error,
-    user,
+    expect_room_info, groupchat, item, open, presence, room_with_bob, roominfo, roominfo_field,
+    stanza_error, user,
 };
 
 const COVEN: &str = "coven@conference.localhost";
@@ -19,6 +21,7 @@ const HEATH: &str = "heath@conference.localhost";
 const HEATH_WITCH: &str = "heath@conference.localhost/secondwitch";
 const ALTERNATE: &str = "coven@chat.shakespeare.lit";
 const REASON: &str = "Macbeth doth come.";
+const TRAFFIC: &str = "http://jabber.org/protocol/muc#traffic";
 
 fn list_rooms(client: &mut Client, id: &str) -> TestResult {
     client.send(&format!(
@@ -305,6 +308,43 @@ fn non_owner_cannot_destroy_a_room() -> TestResult {
     }
 
     depart(&mut carol, HEATH_WITCH, &mut [])?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn room_discovery_nodes_are_answered_by_name() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+
+    for (client, real) in [(&mut bob, BOB), (&mut carol, CAROL)] {
+        for (id, namespace, node, condition) in [
+            ("allow1", DISCO_INFO, TRAFFIC, "feature-not-implemented"),
+            ("other1", DISCO_INFO, "x", "item-not-found"),
+            ("items1", DISCO_ITEMS, TRAFFIC, "item-not-found"),
+        ] {
+            client.send(&format!(
+                "<iq type='get' to='{ROOM}' id='{id}'><query xmlns='{namespace}' node='{node}'/></iq>"
+            ))?;
+            expect_refusal(
+                client,
+                &format!(
+                    "<iq xmlns='{CLIENT}' type='error' id='{id}' from='{ROOM}' to='{real}'>{}</iq>",
+                    stanza_error("cancel", condition)
+                ),
+            )?;
+        }
+        ask_reserved(client, ROOM, "nick1")?;
+        client.expect_xml(&reserved(ROOM, real, "nick1", None))?;
+    }
+
+    say(&mut alice, "unchanged")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "unchanged"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "unchanged"))?;
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     carol.close()?;

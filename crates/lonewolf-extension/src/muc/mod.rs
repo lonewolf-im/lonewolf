@@ -782,6 +782,9 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             let target = match (query.kind, query.node) {
                 (QueryKind::Info, None) => InfoTarget::Room,
                 (QueryKind::Info, Some(disco::RESERVED_NICK_NODE)) => InfoTarget::ReservedNick,
+                (QueryKind::Info, Some(disco::TRAFFIC_NODE)) => {
+                    return Err(StanzaErrorCondition::FeatureNotImplemented.into());
+                }
                 (QueryKind::Items, None) => InfoTarget::RoomItems,
                 (QueryKind::Info | QueryKind::Items, Some(_)) => {
                     return Err(StanzaErrorCondition::ItemNotFound.into());

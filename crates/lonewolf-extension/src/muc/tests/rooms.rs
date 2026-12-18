@@ -1335,3 +1335,27 @@ fn attribute_dense_groupchat_is_refused_with_policy_violation() {
     let result = h.send(message);
     assert_policy_violation(&h, result, ALICE, "dense");
 }
+
+#[test]
+fn traffic_node_is_not_implemented_whether_or_not_the_room_exists() {
+    let h = harness();
+    let ask = |sender, namespace| {
+        let node = "http://jabber.org/protocol/muc#traffic";
+        iq(
+            IqType::Get,
+            sender,
+            ROOM,
+            el("query", namespace).attr("node", node),
+        )
+    };
+    let refused = h.send(ask(BOB, INFO));
+    assert_refused(&h, refused, BOB, ("cancel", "feature-not-implemented"));
+
+    open_room(&h);
+    for sender in [ALICE, BOB] {
+        let refused = h.send(ask(sender, INFO));
+        assert_refused(&h, refused, sender, ("cancel", "feature-not-implemented"));
+        let refused = h.send(ask(sender, "http://jabber.org/protocol/disco#items"));
+        assert_refused(&h, refused, sender, ("cancel", "item-not-found"));
+    }
+}

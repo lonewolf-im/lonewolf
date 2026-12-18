@@ -22,6 +22,8 @@ const IDENTITY: Identity = Identity {
 };
 /// The node that a user asks a room for their own reserved nickname.
 pub(super) const RESERVED_NICK_NODE: &str = "x-roomuser-item";
+/// XEP-0045 requires a room without this node to answer `feature-not-implemented`.
+pub(super) const TRAFFIC_NODE: &str = "http://jabber.org/protocol/muc#traffic";
 /// History copies keep the sender's `id`, which `muc#stable_id` promises.
 const STABLE_ID: &str = "http://jabber.org/protocol/muc#stable_id";
 const FEATURES: [&str; 5] = [

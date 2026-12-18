@@ -83,6 +83,7 @@ impl StanzaErrorCondition {
             Self::Conflict => {
                 "The request conflicts with the current state. Choose another value or refresh the state."
             }
+            Self::FeatureNotImplemented => "The requested feature is not supported.",
             Self::Forbidden => "You do not have permission to perform this operation.",
             Self::InternalServerError => {
                 "The server could not complete the request. Try again later."

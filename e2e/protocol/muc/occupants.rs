@@ -558,3 +558,38 @@ fn an_occupant_whose_session_ended_finds_no_room_message_at_the_next_login() -> 
     bob.close()?;
     alice.close()
 }
+
+#[test]
+fn presence_that_is_neither_a_join_nor_an_exit_changes_nothing() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    let join = format!("<x xmlns='{MUC}'/>");
+
+    for occupant in [SECONDWITCH, THIRDWITCH] {
+        for kind in ["probe", "subscribe"] {
+            for payload in ["", &join] {
+                carol.send(&format!(
+                    "<presence type='{kind}' to='{occupant}'>{payload}</presence>"
+                ))?;
+            }
+        }
+        carol.send(&format!("<presence type='unavailable' to='{occupant}'/>"))?;
+    }
+    barrier(&mut carol)?;
+    for kind in ["probe", "subscribe"] {
+        bob.send(&format!("<presence type='{kind}' to='{THIRDWITCH}'/>"))?;
+    }
+    barrier(&mut bob)?;
+
+    say(&mut alice, "unchanged")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "unchanged"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "unchanged"))?;
+    barrier(&mut carol)?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}

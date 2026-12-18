@@ -117,6 +117,7 @@ pub struct ApplicationCondition {
 pub enum StanzaErrorCondition {
     BadRequest,
     Conflict,
+    FeatureNotImplemented,
     Forbidden,
     InternalServerError,
     ItemNotFound,
@@ -138,6 +139,7 @@ impl StanzaErrorCondition {
         match self {
             Self::BadRequest => "bad-request",
             Self::Conflict => "conflict",
+            Self::FeatureNotImplemented => "feature-not-implemented",
             Self::Forbidden => "forbidden",
             Self::InternalServerError => "internal-server-error",
             Self::ItemNotFound => "item-not-found",
@@ -158,6 +160,7 @@ impl StanzaErrorCondition {
         Some(match name {
             "bad-request" => Self::BadRequest,
             "conflict" => Self::Conflict,
+            "feature-not-implemented" => Self::FeatureNotImplemented,
             "forbidden" => Self::Forbidden,
             "internal-server-error" => Self::InternalServerError,
             "item-not-found" => Self::ItemNotFound,
@@ -183,6 +186,7 @@ impl StanzaErrorCondition {
         match self {
             Self::BadRequest | Self::JidMalformed | Self::NotAcceptable => StanzaErrorClass::Modify,
             Self::Conflict
+            | Self::FeatureNotImplemented
             | Self::ItemNotFound
             | Self::NotAllowed
             | Self::RemoteServerNotFound

@@ -1927,6 +1927,7 @@ fn stanza_error_conditions_have_expected_names_and_types() {
     for condition in [
         StanzaErrorCondition::BadRequest,
         StanzaErrorCondition::Conflict,
+        StanzaErrorCondition::FeatureNotImplemented,
         StanzaErrorCondition::Forbidden,
         StanzaErrorCondition::InternalServerError,
         StanzaErrorCondition::ItemNotFound,
@@ -1944,6 +1945,7 @@ fn stanza_error_conditions_have_expected_names_and_types() {
         let expected = match condition {
             StanzaErrorCondition::BadRequest => ("bad-request", "modify"),
             StanzaErrorCondition::Conflict => ("conflict", "cancel"),
+            StanzaErrorCondition::FeatureNotImplemented => ("feature-not-implemented", "cancel"),
             StanzaErrorCondition::Forbidden => ("forbidden", "auth"),
             StanzaErrorCondition::InternalServerError => ("internal-server-error", "cancel"),
             StanzaErrorCondition::ItemNotFound => ("item-not-found", "cancel"),
@@ -2380,6 +2382,7 @@ fn stanza_error_condition_names_round_trip_and_unknown_names_are_not_conditions(
     for condition in [
         StanzaErrorCondition::BadRequest,
         StanzaErrorCondition::Conflict,
+        StanzaErrorCondition::FeatureNotImplemented,
         StanzaErrorCondition::Forbidden,
         StanzaErrorCondition::InternalServerError,
         StanzaErrorCondition::ItemNotFound,

@@ -3,6 +3,7 @@
 use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, TestResult};
 
+use super::affiliations::{affiliate, grant};
 use super::config::{
     MODERATEDROOM, WHOIS, field, notice_from, result_from, status_notice_from, submit_to,
 };
@@ -1542,4 +1543,49 @@ fn voice_decisions_outlive_the_visit() -> TestResult {
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()
+}
+
+#[test]
+fn participant_and_visitor_cannot_grant_voice() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+    configure(&mut alice, "create2", &[field(MODERATEDROOM, &["1"])])?;
+    affiliate(&mut alice, "member1", &grant("member", "bob@localhost"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "member1"))?;
+
+    let owner = item("owner", "moderator", None);
+    let member = |jid| item("member", "participant", jid);
+    let visitor = |jid| item("none", "visitor", jid);
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(FIRSTWITCH, BOB, &owner, &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &member(None), &[110]))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &member(Some(BOB)), &[]))?;
+    join(&mut carol, SECONDWITCH)?;
+    carol.expect_xml(&presence(FIRSTWITCH, CAROL, &owner, &[]))?;
+    carol.expect_xml(&presence(THIRDWITCH, CAROL, &member(None), &[]))?;
+    carol.expect_xml(&presence(SECONDWITCH, CAROL, &visitor(None), &[110]))?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    alice.expect_xml(&presence(SECONDWITCH, ALICE, &visitor(Some(CAROL)), &[]))?;
+    bob.expect_xml(&presence(SECONDWITCH, BOB, &visitor(None), &[]))?;
+
+    let voice = role("secondwitch", "participant");
+    for (client, real) in [(&mut bob, BOB), (&mut carol, CAROL)] {
+        set_roles(client, "voice1", &voice)?;
+        expect_item_refusal(
+            client,
+            &item_refusal("voice1", real, &voice, "auth", "forbidden"),
+        )?;
+    }
+    say(&mut carol, "silenced")?;
+    expect_refusal(&mut carol, &forbidden("silenced", CAROL))?;
+
+    say(&mut alice, "unchanged")?;
+    for (client, real) in [(&mut alice, ALICE), (&mut bob, BOB), (&mut carol, CAROL)] {
+        client.expect_xml(&groupchat(FIRSTWITCH, real, "unchanged"))?;
+    }
+    leave_all(alice, bob, carol)
 }

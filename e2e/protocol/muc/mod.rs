@@ -2602,3 +2602,21 @@ fn a_flooded_slow_occupant_keeps_its_place() -> TestResult {
     bob.close()?;
     alice.close()
 }
+
+#[test]
+fn join_to_the_service_address_with_a_nickname_creates_no_room() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+
+    alice.send(&format!(
+        "<presence to='{SERVICE}/thirdwitch'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.send(&format!(
+        "<iq type='get' to='{SERVICE}' id='rooms'><query xmlns='{DISCO_ITEMS}'/></iq>"
+    ))?;
+    alice.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='rooms' from='{SERVICE}' to='{ALICE}'><query xmlns='{DISCO_ITEMS}'/></iq>"
+    ))?;
+    suite.wait_for_metric("lonewolf_muc_rooms 0")?;
+    alice.close()
+}

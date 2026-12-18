@@ -15,9 +15,9 @@ use super::moderation::{
 use super::occupants::{expect_rename, forwarded};
 use super::{
     ALICE, BOB, CAROL, CLIENT, DATA, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH,
-    THIRDWITCH, alice, assert_departure, create, depart, enter_as_participant, expect_refusal,
-    groupchat, item, join, open, presence, presence_refusal, refused_join, renamed_item,
-    room_with_bob, stanza_error, subject, unavailable, user,
+    SERVICE, THIRDWITCH, alice, assert_departure, create, depart, enter_as_participant,
+    expect_refusal, groupchat, item, join, open, presence, presence_refusal, refused_join,
+    renamed_item, room_with_bob, stanza_error, subject, unavailable, user,
 };
 
 pub(super) fn named(affiliation: &str, jid: &str, nick: &str) -> String {
@@ -916,4 +916,63 @@ fn approval_forms_reach_only_sessions_in_the_room_and_are_never_stored() -> Test
         client.close()?;
     }
     Ok(())
+}
+
+#[test]
+fn the_conference_service_itself_registers_nobody() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+
+    ask_registration(&mut alice, SERVICE, "reg1")?;
+    register(&mut alice, SERVICE, "reg2", "thirdwitch")?;
+    for id in ["reg1", "reg2"] {
+        expect_refusal(
+            &mut alice,
+            &format!(
+                "<iq xmlns='{CLIENT}' type='error' id='{id}' from='{SERVICE}' to='{ALICE}'>{}</iq>",
+                stanza_error("cancel", "service-unavailable")
+            ),
+        )?;
+    }
+    alice.close()
+}
+
+#[test]
+fn a_registration_without_a_valid_form_is_a_bad_request() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+
+    let nick = field("muc#register_roomnick", &["thirdwitch"]);
+    let submitted =
+        |fields: &[String]| format!("<x xmlns='{DATA}' type='submit'>{}</x>", fields.concat());
+    for (id, payload) in [
+        ("empty", String::new()),
+        ("username", "<username>thirdwitch</username>".to_owned()),
+        (
+            "other-form",
+            submitted(&[
+                field("FORM_TYPE", &["http://jabber.org/protocol/muc#request"]),
+                nick,
+            ]),
+        ),
+        (
+            "no-nickname",
+            submitted(&[field("FORM_TYPE", &[REGISTER_FORM])]),
+        ),
+    ] {
+        bob.send(&format!(
+            "<iq type='set' to='{ROOM}' id='{id}'><query xmlns='{REGISTER}'>{payload}</query></iq>"
+        ))?;
+        expect_refusal(&mut bob, &iq_refusal(id, BOB, "modify", "bad-request"))?;
+    }
+    ask_registration(&mut bob, ROOM, "form")?;
+    bob.expect_xml(&registration(ROOM, BOB, "form", None))?;
+
+    say(&mut alice, "after-forms")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-forms"))?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
 }

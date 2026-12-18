@@ -69,7 +69,7 @@ pub(super) fn registration_required(id: &str, occupant: &str, to: &str) -> Strin
 }
 
 /// Creates a members-only room as alice, who stays in it, and gives `items` their affiliations.
-fn members_only_room(alice: &mut Client, fields: &[String], items: &str) -> TestResult {
+pub(super) fn members_only_room(alice: &mut Client, fields: &[String], items: &str) -> TestResult {
     create(alice, ALICE, FIRSTWITCH)?;
     let mut fields = fields.to_vec();
     fields.push(field(MEMBERSONLY, &["1"]));
@@ -1915,4 +1915,36 @@ fn owner_banned_by_another_owner_is_removed() -> TestResult {
     carol.close()?;
     bob.close()?;
     alice.close()
+}
+
+#[test]
+fn member_and_unaffiliated_occupant_cannot_edit_the_member_list() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+    let carol_member = grant("member", "carol@localhost");
+    affiliate(&mut alice, "member1", &carol_member)?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "member1"))?;
+    let member = |jid| by_firstwitch("member", "participant", jid, None);
+    alice.expect_xml(&presence(SECONDWITCH, ALICE, &member(Some(CAROL)), &[]))?;
+    bob.expect_xml(&presence(SECONDWITCH, BOB, &member(None), &[]))?;
+    carol.expect_xml(&presence(SECONDWITCH, CAROL, &member(None), &[110]))?;
+
+    for (client, real, edit) in [
+        (&mut bob, BOB, grant("member", "dave@localhost")),
+        (&mut carol, CAROL, grant("none", "carol@localhost")),
+    ] {
+        affiliate(client, "edit1", &edit)?;
+        expect_item_refusal(
+            client,
+            &item_refusal("edit1", real, &edit, "auth", "forbidden"),
+        )?;
+    }
+    list_affiliation(&mut alice, "members", "member", None)?;
+    alice.expect_xml(&admin_result("members", ALICE, &carol_member))?;
+
+    say(&mut alice, "unchanged")?;
+    for (client, real) in [(&mut alice, ALICE), (&mut bob, BOB), (&mut carol, CAROL)] {
+        client.expect_xml(&groupchat(FIRSTWITCH, real, "unchanged"))?;
+    }
+    leave_all(alice, bob, carol)
 }

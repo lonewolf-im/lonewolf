@@ -90,7 +90,7 @@ A test that is killed can leave its container behind. Each one has a name that s
 
 ### Differences between the peers
 
-A scenario is one function that both peers share. Where the peers behave differently and XEP-0045 allows both, the scenario accepts each in a comment that names the section. If Lonewolf is wrong, open an issue and do not change the scenario.
+A scenario is one function that both peers share. It accepts a difference only when XEP-0045 allows it, or when it is the peer that breaks the XEP. A comment in the scenario names the section. If Lonewolf is wrong, open an issue and do not change the scenario.
 
 ### A new release of a peer
 

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::fs::{self, File};
+use std::fs::{self, File, Permissions};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -143,8 +144,9 @@ fn run(runtime: &str, arguments: &[&str]) -> TestResult<String> {
         .map_err(|error| format!("cannot run {runtime}: {error}"))?;
     if !output.status.success() {
         return Err(format!(
-            "{runtime} {} failed: {}",
-            arguments[0],
+            "{runtime} {} failed with {}: {}",
+            arguments.join(" "),
+            output.status,
             String::from_utf8_lossy(&output.stderr).trim()
         )
         .into());
@@ -185,6 +187,11 @@ impl PeerServer {
         ca.server(&files, peer.name(), &[peer.domain(), peer.conference()])?;
         fs::copy(ca.trust_anchors_path(), files.join("trust-anchors.pem"))?;
         fs::write(files.join(file), configuration)?;
+        // The container gets these modes, and the peer can run there as another user.
+        fs::set_permissions(&files, Permissions::from_mode(0o755))?;
+        for entry in fs::read_dir(&files)? {
+            fs::set_permissions(entry?.path(), Permissions::from_mode(0o644))?;
+        }
 
         let mut random = [0; 4];
         aws_lc_rs::rand::fill(&mut random)?;

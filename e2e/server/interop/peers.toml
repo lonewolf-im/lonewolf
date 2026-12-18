@@ -1,4 +1,4 @@
-# The harness and interop.yml run these images by digest. The tag shows which release the digest was.
+# The digest pins the image. A tag can move to a newer image later, so see the job summary for the version that the peer reports.
 
 [prosody]
 image = "docker.io/prosodyim/prosody"

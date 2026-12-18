@@ -8,11 +8,11 @@ use super::nicknames::room_with_adapted_bob;
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH,
     STANZAS, THIRDWITCH, alice, assert_departure, depart, enter_as_participant, enter_with_history,
-    expect_refusal, groupchat, item, open, presence, renamed_item, room_with_bob, stanza_error,
-    statuses, subject, unavailable, user,
+    expect_delayed, expect_refusal, groupchat, item, join, open, presence, renamed_item,
+    room_with_bob, stanza_error, statuses, subject, unavailable, user,
 };
 
-const OLDHAG: &str = "room@conference.localhost/oldhag";
+pub(super) const OLDHAG: &str = "room@conference.localhost/oldhag";
 const VERSION: &str = "jabber:iq:version";
 
 /// Receives a request that the room forwarded and returns the `id` the room gave it, which `expected` must use.
@@ -592,4 +592,92 @@ fn presence_that_is_neither_a_join_nor_an_exit_changes_nothing() -> TestResult {
     carol.close()?;
     bob.close()?;
     alice.close()
+}
+
+#[test]
+fn languages_of_presence_history_and_subject_reach_later_joiners() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+
+    bob.send(&format!(
+        "<presence to='{THIRDWITCH}' xml:lang='fr'><status>Bonjour</status><x xmlns='{MUC}'/></presence>"
+    ))?;
+    let bonjour = |to: &str, jid, codes: &[u16]| {
+        format!(
+            "<presence xmlns='{CLIENT}' xml:lang='fr' from='{THIRDWITCH}' to='{to}'><status>Bonjour</status><x xmlns='{MUC_USER}'>{}{}</x></presence>",
+            item("none", "participant", jid),
+            statuses(codes)
+        )
+    };
+    let owner = item("owner", "moderator", None);
+    bob.expect_xml(&presence(FIRSTWITCH, BOB, &owner, &[]))?;
+    bob.expect_xml(&bonjour(BOB, None, &[110]))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&bonjour(ALICE, Some(BOB), &[]))?;
+
+    for (id, lang, payload) in [
+        ("greeting", "de", "<body>Guten Tag</body>"),
+        ("topic", "es", "<subject>Fuego y caldero</subject>"),
+    ] {
+        alice.send(&format!(
+            "<message type='groupchat' to='{ROOM}' id='{id}' xml:lang='{lang}'>{payload}</message>"
+        ))?;
+        for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB)] {
+            client.expect_xml(&format!(
+                "<message xmlns='{CLIENT}' type='groupchat' id='{id}' xml:lang='{lang}' from='{FIRSTWITCH}' to='{to}'>{payload}</message>"
+            ))?;
+        }
+    }
+
+    join(&mut carol, SECONDWITCH)?;
+    let participant = |jid| item("none", "participant", jid);
+    carol.expect_xml(&presence(FIRSTWITCH, CAROL, &owner, &[]))?;
+    carol.expect_xml(&bonjour(CAROL, None, &[]))?;
+    carol.expect_xml(&presence(SECONDWITCH, CAROL, &participant(None), &[110]))?;
+    expect_delayed(
+        &mut carol,
+        ROOM,
+        &format!(
+            "<message xmlns='{CLIENT}' type='groupchat' id='greeting' xml:lang='de' from='{FIRSTWITCH}' to='{CAROL}'><body>Guten Tag</body></message>"
+        ),
+    )?;
+    expect_delayed(
+        &mut carol,
+        ROOM,
+        &format!(
+            "<message xmlns='{CLIENT}' type='groupchat' xml:lang='es' from='{FIRSTWITCH}' to='{CAROL}'><subject>Fuego y caldero</subject></message>"
+        ),
+    )?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &participant(Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(SECONDWITCH, BOB, &participant(None), &[]))?;
+
+    bob.send(&format!(
+        "<presence type='unavailable' to='{THIRDWITCH}' xml:lang='fr'><status>Au revoir</status></presence>"
+    ))?;
+    for (client, to, jid, codes) in [
+        (&mut bob, BOB, None, &[110][..]),
+        (&mut alice, ALICE, Some(BOB), &[]),
+        (&mut carol, CAROL, None, &[]),
+    ] {
+        client.expect_xml(&format!(
+            "<presence xmlns='{CLIENT}' type='unavailable' xml:lang='fr' from='{THIRDWITCH}' to='{to}'><status>Au revoir</status><x xmlns='{MUC_USER}'>{}{}</x></presence>",
+            item("none", "none", jid),
+            statuses(codes)
+        ))?;
+    }
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    for mut client in [alice, bob, carol] {
+        client.close()?;
+    }
+    Ok(())
 }

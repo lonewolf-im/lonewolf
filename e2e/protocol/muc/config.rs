@@ -4,7 +4,8 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
 use super::affiliations::{affiliate, grant};
 use super::moderation::{changed, role, room_with_bob_and_carol, say, set_roles};
-use super::occupants::with_show;
+use super::nicknames::HAG;
+use super::occupants::{expect_rename, with_show};
 use super::{
     ALICE, ALICE_PHONE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC, MUC_OWNER, MUC_USER, ROOM,
     SECONDWITCH, THIRDWITCH, alice, create, depart, enter_as_participant, expect_refusal,
@@ -806,4 +807,65 @@ fn settings_that_hide_addresses_from_everyone_or_narrow_presence_are_not_accepta
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()
+}
+
+#[test]
+fn non_anonymous_room_shows_real_jids_in_nickname_change_and_departure() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+    submit(&mut alice, "create2", &[field(WHOIS, &["anyone"])])?;
+    alice.expect_xml(&result(ALICE, "create2"))?;
+    alice.expect_xml(&status_notice_from(ROOM, ALICE, &[172]))?;
+
+    let owner = item("owner", "moderator", Some(ALICE));
+    let participant = |jid| item("none", "participant", Some(jid));
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(FIRSTWITCH, BOB, &owner, &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &participant(BOB), &[100, 110]))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &participant(BOB), &[]))?;
+    join(&mut carol, SECONDWITCH)?;
+    carol.expect_xml(&presence(FIRSTWITCH, CAROL, &owner, &[]))?;
+    carol.expect_xml(&presence(THIRDWITCH, CAROL, &participant(BOB), &[]))?;
+    carol.expect_xml(&presence(
+        SECONDWITCH,
+        CAROL,
+        &participant(CAROL),
+        &[100, 110],
+    ))?;
+    carol.expect_xml(&subject(ROOM, CAROL))?;
+    for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB)] {
+        client.expect_xml(&presence(SECONDWITCH, to, &participant(CAROL), &[]))?;
+    }
+
+    carol.send(&format!("<presence to='{HAG}'/>"))?;
+    let change = [SECONDWITCH, HAG];
+    expect_rename(&mut bob, change, BOB, Some(CAROL), false)?;
+    expect_rename(&mut alice, change, ALICE, Some(CAROL), false)?;
+    expect_rename(&mut carol, change, CAROL, Some(CAROL), true)?;
+
+    carol.send(&format!(
+        "<presence type='unavailable' to='{HAG}'><status>Gone</status></presence>"
+    ))?;
+    for (client, to, codes) in [
+        (&mut bob, BOB, &[][..]),
+        (&mut alice, ALICE, &[]),
+        (&mut carol, CAROL, &[110]),
+    ] {
+        client.expect_xml(&format!(
+            "<presence xmlns='{CLIENT}' type='unavailable' from='{HAG}' to='{to}'><status>Gone</status><x xmlns='{MUC_USER}'>{}{}</x></presence>",
+            item("none", "none", Some(CAROL)),
+            statuses(codes)
+        ))?;
+    }
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    for mut client in [alice, bob, carol] {
+        client.close()?;
+    }
+    Ok(())
 }

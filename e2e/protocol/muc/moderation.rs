@@ -7,13 +7,13 @@ use super::affiliations::{affiliate, grant};
 use super::config::{
     MODERATEDROOM, WHOIS, field, notice_from, result_from, status_notice_from, submit_to,
 };
-use super::occupants::with_show;
+use super::occupants::{OLDHAG, with_show};
 use super::paging::{count_only, page_set};
 use super::persistence::features;
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, DATA, FIRSTWITCH, ROOM, RSM, SECONDWITCH, STANZAS, THIRDWITCH,
     alice, create, depart, enter_as_participant, expect_refusal, groupchat, item, join, open,
-    presence, room_with_bob, stanza_error, subject, unavailable, user,
+    presence, renamed_item, room_with_bob, stanza_error, subject, unavailable, user,
 };
 
 pub(super) const ADMIN: &str = "http://jabber.org/protocol/muc#admin";
@@ -1588,4 +1588,40 @@ fn participant_and_visitor_cannot_grant_voice() -> TestResult {
         client.expect_xml(&groupchat(FIRSTWITCH, real, "unchanged"))?;
     }
     leave_all(alice, bob, carol)
+}
+
+#[test]
+fn visitor_changes_nickname_and_stays_a_visitor() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = moderated_room_with_visitor_bob(&suite)?;
+
+    bob.send(&format!("<presence to='{OLDHAG}'/>"))?;
+    for (client, to, jid, left, entered) in [
+        (&mut bob, BOB, None, &[303, 110][..], &[110][..]),
+        (&mut alice, ALICE, Some(BOB), &[303], &[]),
+    ] {
+        client.expect_xml(&unavailable(
+            THIRDWITCH,
+            to,
+            &renamed_item("none", "visitor", jid, "oldhag"),
+            left,
+        ))?;
+        client.expect_xml(&presence(
+            OLDHAG,
+            to,
+            &item("none", "visitor", jid),
+            entered,
+        ))?;
+    }
+
+    say(&mut bob, "silenced")?;
+    expect_refusal(&mut bob, &forbidden("silenced", BOB))?;
+    say(&mut alice, "after-change")?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-change"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "after-change"))?;
+
+    depart(&mut bob, OLDHAG, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
 }

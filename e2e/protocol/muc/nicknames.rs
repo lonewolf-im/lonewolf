@@ -14,10 +14,10 @@ use super::moderation::{
 };
 use super::occupants::{expect_rename, forwarded};
 use super::{
-    ALICE, BOB, CAROL, CLIENT, DATA, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM, SECONDWITCH,
-    SERVICE, THIRDWITCH, alice, assert_departure, create, depart, enter_as_participant,
-    expect_refusal, groupchat, item, join, open, presence, presence_refusal, refused_join,
-    renamed_item, room_with_bob, stanza_error, subject, unavailable, user,
+    ALICE, BOB, BODY, CAROL, CLIENT, DATA, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM,
+    SECONDWITCH, SERVICE, THIRDWITCH, alice, assert_departure, create, depart,
+    enter_as_participant, expect_refusal, groupchat, item, join, open, presence, presence_refusal,
+    refused_join, renamed_item, room_with_bob, stanza_error, subject, unavailable, unlock, user,
 };
 
 pub(super) fn named(affiliation: &str, jid: &str, nick: &str) -> String {
@@ -974,5 +974,272 @@ fn a_registration_without_a_valid_form_is_a_bad_request() -> TestResult {
     alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-forms"))?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
+    alice.close()
+}
+
+pub(super) const HAG: &str = "room@conference.localhost/hag";
+
+/// Alice sends `occupant` a private message, which `receiver` must get as its next stanza.
+fn whisper(alice: &mut Client, occupant: &str, receiver: &mut Client, real: &str) -> TestResult {
+    alice.send(&format!(
+        "<message type='chat' to='{occupant}' id='whisper'><body>{BODY}</body></message>"
+    ))?;
+    receiver.expect_xml(&format!(
+        "<message xmlns='{CLIENT}' type='chat' id='whisper' from='{FIRSTWITCH}' to='{real}'><body>{BODY}</body><x xmlns='{MUC_USER}'/></message>"
+    ))
+}
+
+/// The refusal by the user's own server of an address that RFC 7622 does not allow, which no room can have.
+fn invalid_address(id: &str, to: &str) -> String {
+    format!(
+        "<presence xmlns='{CLIENT}' type='error' id='{id}' from='localhost' to='{to}'>{}</presence>",
+        stanza_error("modify", "jid-malformed")
+    )
+}
+
+#[test]
+fn a_member_enters_under_another_nickname_than_the_one_reserved() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let reservation = named("member", "bob@localhost", "thirdwitch");
+    reserve(&mut alice, "reserve", &reservation)?;
+
+    join(&mut bob, HAG)?;
+    let member = |jid| item("member", "participant", jid);
+    bob.expect_xml(&presence(
+        FIRSTWITCH,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(HAG, BOB, &member(None), &[110]))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    alice.expect_xml(&presence(HAG, ALICE, &member(Some(BOB)), &[]))?;
+    ask_reserved(&mut bob, ROOM, "entered")?;
+    bob.expect_xml(&reserved(ROOM, BOB, "entered", Some("thirdwitch")))?;
+
+    bob.send(&format!("<presence to='{SECONDWITCH}'/>"))?;
+    for (client, to, jid, left, entered) in [
+        (&mut bob, BOB, None, &[303, 110][..], &[110][..]),
+        (&mut alice, ALICE, Some(BOB), &[303], &[]),
+    ] {
+        client.expect_xml(&unavailable(
+            HAG,
+            to,
+            &renamed_item("member", "participant", jid, "secondwitch"),
+            left,
+        ))?;
+        client.expect_xml(&presence(SECONDWITCH, to, &member(jid), entered))?;
+    }
+    ask_reserved(&mut bob, ROOM, "changed")?;
+    bob.expect_xml(&reserved(ROOM, BOB, "changed", Some("thirdwitch")))?;
+
+    depart(&mut bob, SECONDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_session_cannot_change_to_a_nickname_of_its_users_other_session() -> TestResult {
+    const LAPTOP: &str = "bob@localhost/laptop";
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut phone) = room_with_bob(&suite)?;
+    let mut laptop = suite.connect("bob", PASSWORD, "laptop")?;
+    let participant = |jid| item("none", "participant", jid);
+    enter_as_participant(
+        &mut laptop,
+        LAPTOP,
+        HAG,
+        &[
+            presence(FIRSTWITCH, LAPTOP, &item("owner", "moderator", None), &[]),
+            presence(THIRDWITCH, LAPTOP, &participant(None), &[]),
+        ],
+    )?;
+    alice.expect_xml(&presence(HAG, ALICE, &participant(Some(LAPTOP)), &[]))?;
+    phone.expect_xml(&presence(HAG, BOB, &participant(None), &[]))?;
+
+    laptop.send(&format!("<presence to='{THIRDWITCH}' id='change'/>"))?;
+    expect_refusal(
+        &mut laptop,
+        &format!(
+            "<presence xmlns='{CLIENT}' type='error' id='change' from='{THIRDWITCH}' to='{LAPTOP}'>{}</presence>",
+            stanza_error("cancel", "conflict")
+        ),
+    )?;
+
+    whisper(&mut alice, HAG, &mut laptop, LAPTOP)?;
+    say(&mut alice, "unchanged")?;
+    for (client, to) in [
+        (&mut alice, ALICE),
+        (&mut phone, BOB),
+        (&mut laptop, LAPTOP),
+    ] {
+        client.expect_xml(&groupchat(FIRSTWITCH, to, "unchanged"))?;
+    }
+
+    depart(&mut laptop, HAG, &mut [&mut alice, &mut phone])?;
+    depart(&mut phone, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    for mut client in [alice, phone, laptop] {
+        client.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn nicknames_that_differ_only_in_case_are_two_occupants() -> TestResult {
+    const CAPITAL_HAG: &str = "room@conference.localhost/Hag";
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    carol_enters(&mut carol, &mut alice, HAG)?;
+    let participant = |jid| item("none", "participant", jid);
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        CAPITAL_HAG,
+        &[
+            presence(FIRSTWITCH, BOB, &item("owner", "moderator", None), &[]),
+            presence(HAG, BOB, &participant(None), &[]),
+        ],
+    )?;
+    alice.expect_xml(&presence(CAPITAL_HAG, ALICE, &participant(Some(BOB)), &[]))?;
+    carol.expect_xml(&presence(CAPITAL_HAG, CAROL, &participant(None), &[]))?;
+
+    whisper(&mut alice, CAPITAL_HAG, &mut bob, BOB)?;
+    let kicked = |jid| changed("none", "none", jid, Some("firstwitch"), None);
+    set_roles(&mut alice, "kick1", &role("hag", "none"))?;
+    carol.expect_xml(&unavailable(HAG, CAROL, &kicked(None), &[110, 307]))?;
+    bob.expect_xml(&unavailable(HAG, BOB, &kicked(None), &[307]))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "kick1"))?;
+    alice.expect_xml(&unavailable(HAG, ALICE, &kicked(Some(CAROL)), &[307]))?;
+    say(&mut bob, "still-here")?;
+    bob.expect_xml(&groupchat(CAPITAL_HAG, BOB, "still-here"))?;
+    alice.expect_xml(&groupchat(CAPITAL_HAG, ALICE, "still-here"))?;
+
+    set_roles(&mut alice, "kick2", &role("Hag", "none"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "kick2"))?;
+    alice.expect_xml(&unavailable(CAPITAL_HAG, ALICE, &kicked(Some(BOB)), &[307]))?;
+    bob.expect_xml(&unavailable(CAPITAL_HAG, BOB, &kicked(None), &[110, 307]))?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    for mut client in [alice, bob, carol] {
+        client.close()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn nicknames_of_only_invisible_characters_are_refused_and_deleted_characters_are_reported()
+-> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+
+    for (id, nick) in [("space", "\u{200b}\u{a0}"), ("joiner", "\u{200d}")] {
+        refused_join(&mut bob, id, &format!("{ROOM}/{nick}"))?;
+        expect_refusal(&mut bob, &invalid_address(id, BOB))?;
+    }
+    for (id, nick) in [("hyphen", "\u{1806}"), ("spaces", " \u{1806} ")] {
+        let occupant = format!("{ROOM}/{nick}");
+        refused_join(&mut bob, id, &occupant)?;
+        let malformed = stanza_error("modify", "jid-malformed");
+        expect_refusal(&mut bob, &presence_refusal(id, &occupant, BOB, &malformed))?;
+    }
+
+    let participant = |jid| item("none", "participant", jid);
+    for (asked, kept) in [
+        ("wit\u{1806}ch", "witch"),
+        ("\u{915}\u{94d}\u{200d}\u{937}", "\u{915}\u{94d}\u{937}"),
+    ] {
+        let occupant = format!("{ROOM}/{kept}");
+        join(&mut bob, &format!("{ROOM}/{asked}"))?;
+        bob.expect_xml(&presence(
+            FIRSTWITCH,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        ))?;
+        bob.expect_xml(&presence(&occupant, BOB, &participant(None), &[110, 210]))?;
+        bob.expect_xml(&subject(ROOM, BOB))?;
+        alice.expect_xml(&presence(&occupant, ALICE, &participant(Some(BOB)), &[]))?;
+        depart(&mut bob, &occupant, &mut [&mut alice])?;
+    }
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_creator_with_an_adapted_nickname_gets_statuses_201_and_210() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let [asked, occupant] = ["\u{ff21}lice", "Alice"].map(|nick| format!("{ROOM}/{nick}"));
+
+    join(&mut alice, &asked)?;
+    alice.expect_xml(&presence(
+        &occupant,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201, 210],
+    ))?;
+    alice.expect_xml(&subject(ROOM, ALICE))?;
+    unlock(&mut alice, ALICE)?;
+
+    enter_as_participant(
+        &mut bob,
+        BOB,
+        THIRDWITCH,
+        &[presence(
+            &occupant,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )],
+    )?;
+    alice.expect_xml(&presence(
+        THIRDWITCH,
+        ALICE,
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, &occupant, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_nickname_at_the_resourcepart_limit_enters_and_one_past_it_is_refused() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut carol = user(&suite, "carol", "tablet")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let [longest, too_long, grows] = ["n".repeat(1_023), "n".repeat(1_024), "\u{fdfa}".repeat(32)]
+        .map(|nick| format!("{ROOM}/{nick}"));
+
+    refused_join(&mut carol, "long", &too_long)?;
+    expect_refusal(&mut carol, &invalid_address("long", CAROL))?;
+    refused_join(&mut carol, "grows", &grows)?;
+    let malformed = stanza_error("modify", "jid-malformed");
+    expect_refusal(
+        &mut carol,
+        &presence_refusal("grows", &grows, CAROL, &malformed),
+    )?;
+
+    carol_enters(&mut carol, &mut alice, &longest)?;
+    whisper(&mut alice, &longest, &mut carol, CAROL)?;
+
+    depart(&mut carol, &longest, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
     alice.close()
 }

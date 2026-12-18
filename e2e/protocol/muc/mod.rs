@@ -2620,3 +2620,42 @@ fn join_to_the_service_address_with_a_nickname_creates_no_room() -> TestResult {
     suite.wait_for_metric("lonewolf_muc_rooms 0")?;
     alice.close()
 }
+
+#[test]
+fn room_id_in_another_case_reaches_the_same_room() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    let coven = "coven@conference.localhost";
+    let [firstwitch, secondwitch] =
+        ["firstwitch", "secondwitch"].map(|nick| format!("{coven}/{nick}"));
+    create(&mut alice, ALICE, &firstwitch)?;
+    let public = config::field(config::PUBLICROOM, &["1"]);
+    config::submit_to(&mut alice, coven, "create2", &[public])?;
+    alice.expect_xml(&config::result_from(coven, ALICE, "create2"))?;
+    alice.expect_xml(&config::notice_from(coven, ALICE))?;
+
+    join(&mut bob, "COVEN@conference.localhost/secondwitch")?;
+    let participant = |jid| item("none", "participant", jid);
+    bob.expect_xml(&presence(
+        &firstwitch,
+        BOB,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(&secondwitch, BOB, &participant(None), &[110]))?;
+    bob.expect_xml(&subject(coven, BOB))?;
+    alice.expect_xml(&presence(&secondwitch, ALICE, &participant(Some(BOB)), &[]))?;
+
+    bob.send(&format!(
+        "<iq type='get' to='{SERVICE}' id='rooms'><query xmlns='{DISCO_ITEMS}'/></iq>"
+    ))?;
+    bob.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='rooms' from='{SERVICE}' to='{BOB}'><query xmlns='{DISCO_ITEMS}'><item jid='{coven}'/></query></iq>"
+    ))?;
+
+    depart(&mut bob, &secondwitch, &mut [&mut alice])?;
+    depart(&mut alice, &firstwitch, &mut [])?;
+    bob.close()?;
+    alice.close()
+}

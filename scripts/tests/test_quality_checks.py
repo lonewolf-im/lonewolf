@@ -238,6 +238,8 @@ class StandardsTest(unittest.TestCase):
                 "| [XEP-0002: Second, 2.0 (2024-01-01)](https://example.org) | |\n"
                 "| [XEP-0003: Third, 1.1](https://example.org) | |\n"
                 "| [XEP-0005: Fifth, 0.1.0](https://example.org) | |\n"
+                "| [XEP-0006: Sixth, 1.0](https://example.org) | |\n"
+                "| [XEP-0007: Seventh, 1.0](https://example.org) | |\n"
             )
             def xep(number, version, since, note):
                 since = f"<xmpp:since>{since}</xmpp:since>" if since else ""
@@ -252,6 +254,8 @@ class StandardsTest(unittest.TestCase):
                 + xep("0002", "2.1", None, "Partial.")
                 + xep("0003", "1.1", "0.2.0", "Not in a release yet.")
                 + xep("0004", "1.0", None, "Not in a release yet.")
+                + xep("0006", "1.0", "0.1.0", "a\n  " * 249 + "aa")
+                + xep("0007", "1.0", "0.1.0", "a\n  " * 249 + "aaa")
                 + "</Project></rdf:RDF>"
             )
             result = subprocess.run([sys.executable, SCRIPTS / "check-standards.py"],
@@ -264,4 +268,5 @@ class StandardsTest(unittest.TestCase):
                 "XEP-0002: without since, the note in lonewolf.doap must end with 'Not in a release yet.'",
                 "XEP-0003: since 0.2.0 contradicts 'Not in a release yet.' in lonewolf.doap",
                 "XEP-0003: since 0.2.0 is not a release in lonewolf.doap",
+                "XEP-0007: the note in lonewolf.doap has 501 characters, more than 500",
             ])

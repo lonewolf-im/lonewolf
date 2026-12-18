@@ -8,6 +8,7 @@ XMPP = "{https://linkmauve.fr/ns/xmpp-doap#}"
 RESOURCE = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}resource"
 ROW = re.compile(r"^\| \[XEP-(\d{4}): [^\]]*?, (\d+(?:\.\d+)+)", re.M)
 UNRELEASED = "Not in a release yet."
+NOTE_LIMIT = 500
 
 
 def text(element, name):
@@ -39,6 +40,9 @@ def check(standards, doap):
             yield f"XEP-{number}: since {since} contradicts '{UNRELEASED}' in {doap}"
         if since and since not in releases:
             yield f"XEP-{number}: since {since} is not a release in {doap}"
+        length = len(" ".join(note.split()))
+        if length > NOTE_LIMIT:
+            yield f"XEP-{number}: the note in {doap} has {length} characters, more than {NOTE_LIMIT}"
 
 
 if __name__ == "__main__":

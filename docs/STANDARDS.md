@@ -4,7 +4,7 @@ This page lists the XMPP standards that Lonewolf supports: XMPP extensions (XEPs
 
 Out of the box, Lonewolf enables `roster`, `offline`, `disco`, `ping`, `vcard`, `carbons`, `version`, `private` and `blocking`. To choose a different set for a host, set `hosts.<domain>.extensions`. The [configuration reference](../examples/lonewolf.toml) describes every setting. Per-host settings on this page are written without their `hosts.<domain>.` prefix, so `muc.max_rooms` means `hosts.<domain>.muc.max_rooms`.
 
-If you maintain a software directory, [`lonewolf.doap`](../lonewolf.doap) has the same summary in the [XEP-0453](https://xmpp.org/extensions/xep-0453.html) format.
+If you maintain a software directory, [`lonewolf.doap`](../lonewolf.doap) has a short summary of this page in the [XEP-0453](https://xmpp.org/extensions/xep-0453.html) format.
 
 ## XMPP extensions
 
@@ -54,7 +54,8 @@ Add `muc` to a host's extensions; it is off by default. The conference service t
 
 To create a room, join one that does not exist yet. The first person to do so becomes its owner, and the room starts out locked, so nobody else can join while the owner sets it up. The owner then either:
 
-- requests the configuration form, which shows the current settings, and submits it, with or without changes, to unlock the room, or
+- requests the configuration form, which shows the current settings, and submits it, with or without changes, to unlock the room,
+- submits an empty form without requesting one, which unlocks the room with the default settings (an instant room), or
 - cancels the form, which destroys the room.
 
 If the owner leaves a locked room, the room is destroyed too. Lonewolf sets no time limit for the first configuration, so a room can stay locked for as long as its owner is in it. When two people try to create the same room at the same time, exactly one becomes its owner and the other is refused.

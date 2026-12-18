@@ -34,7 +34,7 @@ use lonewolf_xmpp::jid::{JidRef, MAX_PART_LEN};
 use lonewolf_xmpp::stanza::rsm;
 use lonewolf_xmpp::stanza::{
     IqType, MessageType, NodeRef, PresenceType, RoutedStanza, STANZA_ERROR_NAMESPACE, Stanza,
-    StanzaErrorClass, StanzaErrorCondition, StanzaRef, StanzaType,
+    StanzaError, StanzaErrorClass, StanzaErrorCondition, StanzaRef, StanzaType,
 };
 use prometheus_client::collector::Collector;
 
@@ -483,9 +483,11 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         view: &StanzaRef<'_, R>,
         kind: RequestKind,
     ) -> Result<(), HandlerError> {
-        let condition = StanzaErrorCondition::PolicyViolation;
-        self.refuse(view, kind, condition, Some(StanzaErrorClass::Modify))
-            .await
+        let error = StanzaError {
+            class: StanzaErrorClass::Modify,
+            ..StanzaErrorCondition::PolicyViolation.into()
+        };
+        self.refuse(view, kind, error).await
     }
 
     /// Queues the end of the sender's visit when its error names a condition that ends one. Returns whether the room
@@ -629,8 +631,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         self.refuse(
             view,
             RequestKind::Presence { echo_muc: has_muc },
-            condition,
-            None,
+            condition.into(),
         )
         .await
     }
@@ -1080,8 +1081,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         &self,
         view: &StanzaRef<'_, R>,
         kind: RequestKind,
-        condition: StanzaErrorCondition,
-        class: Option<StanzaErrorClass>,
+        error: StanzaError,
     ) -> Result<(), HandlerError> {
         let outbound = self.context.outbound;
         let mut arena = outbound.arena().map_err(|_| INTERNAL)?;
@@ -1096,8 +1096,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let spec = ErrorSpec {
             kind,
             id: view.id().map_err(|_| INTERNAL)?,
-            condition,
-            class,
+            error,
             item: None,
         };
         let stanza: Stanza =

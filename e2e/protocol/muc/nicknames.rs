@@ -15,7 +15,7 @@ use super::moderation::{
 use super::occupants::{expect_rename, forwarded};
 use super::{
     ALICE, BOB, BODY, CAROL, CLIENT, DATA, DISCO_INFO, FIRSTWITCH, MUC, MUC_USER, ROOM,
-    SECONDWITCH, SERVICE, THIRDWITCH, alice, assert_departure, create, depart,
+    SECONDWITCH, SERVICE, THIRDWITCH, alice, assert_departure, create, depart, described_error,
     enter_as_participant, expect_refusal, groupchat, item, join, open, presence, presence_refusal,
     refused_join, renamed_item, room_with_bob, stanza_error, subject, unavailable, unlock, user,
 };
@@ -418,10 +418,14 @@ fn a_banned_user_cannot_ask_to_register_and_any_other_user_learns_only_of_reserv
         &decision_refusal("approve", ALICE, "cancel", "conflict"),
     )?;
     unregister(&mut bob, ROOM, "release")?;
-    expect_refusal(
-        &mut bob,
-        &iq_refusal("release", BOB, "auth", "registration-required"),
-    )?;
+    let unregistered = described_error(
+        "auth",
+        "registration-required",
+        "The requested service admits only registered users.",
+    );
+    bob.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='error' id='release' from='{ROOM}' to='{BOB}'>{unregistered}</iq>"
+    ))?;
     for (client, real) in [(&mut bob, BOB), (&mut carol, CAROL)] {
         ask_reserved(client, ROOM, "none")?;
         client.expect_xml(&reserved(ROOM, real, "none", None))?;
@@ -1241,5 +1245,38 @@ fn a_nickname_at_the_resourcepart_limit_enters_and_one_past_it_is_refused() -> T
     depart(&mut carol, &longest, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     carol.close()?;
+    alice.close()
+}
+
+fn register_with(client: &mut Client, id: &str, form_types: &str, nick: &str) -> TestResult {
+    client.send(&format!(
+        "<iq type='set' to='{ROOM}' id='{id}'><query xmlns='{REGISTER}'><x xmlns='{DATA}' type='submit'>{form_types}<field var='muc#register_roomnick' type='text-single'><value>{nick}</value></field></x></query></iq>"
+    ))
+}
+
+#[test]
+fn a_registration_whose_form_type_is_not_hidden_or_comes_twice_reserves_the_nickname() -> TestResult
+{
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    reserve(&mut alice, "member", &grant("member", "bob@localhost"))?;
+
+    let visible =
+        format!("<field var='FORM_TYPE' type='text-single'><value>{REGISTER_FORM}</value></field>");
+    register_with(&mut bob, "visible", &visible, "thirdwitch")?;
+    bob.expect_xml(&result_from(ROOM, BOB, "visible"))?;
+    ask_registration(&mut bob, ROOM, "registered1")?;
+    bob.expect_xml(&registration(ROOM, BOB, "registered1", Some("thirdwitch")))?;
+
+    let twice = field("FORM_TYPE", &[REGISTER_FORM]).repeat(2);
+    register_with(&mut bob, "twice", &twice, "oldhag")?;
+    bob.expect_xml(&result_from(ROOM, BOB, "twice"))?;
+    ask_registration(&mut bob, ROOM, "registered2")?;
+    bob.expect_xml(&registration(ROOM, BOB, "registered2", Some("oldhag")))?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
     alice.close()
 }

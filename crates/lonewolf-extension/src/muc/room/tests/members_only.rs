@@ -92,7 +92,7 @@ fn members_only_refusal_comes_after_the_ban_and_before_the_password_and_the_nick
         for password in ["wrong", "cauldronburn"] {
             assert_eq!(
                 rig.reply(join_giving(CAROL, nick, password)),
-                Some(Reply::RegistrationRequired),
+                Some(Reply::MembersOnly),
                 "{nick} {password}"
             );
             assert_eq!(
@@ -101,10 +101,7 @@ fn members_only_refusal_comes_after_the_ban_and_before_the_password_and_the_nick
                 "{nick} {password}"
             );
         }
-        assert_eq!(
-            rig.reply(join(CAROL, nick)),
-            Some(Reply::RegistrationRequired)
-        );
+        assert_eq!(rig.reply(join(CAROL, nick)), Some(Reply::MembersOnly));
     }
     assert_eq!(rig.snapshot(), before);
     assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::NotAuthorized));
@@ -145,10 +142,7 @@ fn revoking_membership_removes_every_visit_of_the_user_with_321() {
         panic!("expected an affiliation change");
     };
     assert_eq!(reals(targets), [ALICE, CAROL]);
-    assert_eq!(
-        rig.reply(join(BOB, "bob")),
-        Some(Reply::RegistrationRequired)
-    );
+    assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::MembersOnly));
     assert_invariants(&rig.room);
 }
 
@@ -182,10 +176,7 @@ fn a_set_that_bans_one_member_and_revokes_another_removes_each_for_its_own_cause
         )
     );
     assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::Forbidden));
-    assert_eq!(
-        rig.reply(join(CAROL, "carol")),
-        Some(Reply::RegistrationRequired)
-    );
+    assert_eq!(rig.reply(join(CAROL, "carol")), Some(Reply::MembersOnly));
     assert_invariants(&rig.room);
 }
 
@@ -346,8 +337,5 @@ fn a_deleted_members_visits_are_removed_with_321_and_no_actor_in_a_members_only_
         )
     );
     assert_eq!(rig.room.occupants(), 1);
-    assert_eq!(
-        rig.reply(join(BOB, "bob")),
-        Some(Reply::RegistrationRequired)
-    );
+    assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::MembersOnly));
 }

@@ -5,7 +5,7 @@ use lonewolf_xmpp::stanza::{IqType, StanzaErrorCondition};
 use super::account::affiliate;
 use super::affiliations::{item, query};
 use super::config::field;
-use super::moderation::{normal, scratch};
+use super::moderation::{normal, parse_voice, scratch};
 use super::persistence::{create, persistent_room, submit};
 use super::rooms::{
     ALICE, BOB, CAROL, HEATH, ROOM, SECONDWITCH, assert_refused, change_subject, enter, error_of,
@@ -14,7 +14,7 @@ use super::rooms::{
 use super::support::{El, Harness, SERVICE, el};
 use crate::muc::message::submitted_form;
 use crate::muc::register::{self, Decision, JID_FIELD, RegisterRequest};
-use crate::muc::room::{MAX_RESERVED_NICK_BYTES, OWN_WRITE_INTERVAL};
+use crate::muc::room::{MAX_RESERVED_NICK_BYTES, OWN_WRITE_INTERVAL, VoiceRequest};
 
 const DATA: &str = "jabber:x:data";
 const REGISTER: &str = "jabber:iq:register";
@@ -111,6 +111,38 @@ fn requests_of_the_specification_are_read() {
 }
 
 #[test]
+fn the_first_form_type_decides_what_a_form_with_two_is() {
+    let request = || field("FORM_TYPE", &["http://jabber.org/protocol/muc#request"]);
+    let query = registering(vec![submitted(vec![
+        form_type(),
+        request(),
+        field(ROOMNICK, &["thirdwitch"]),
+    ])]);
+    assert_eq!(parse(IqType::Set, query), Ok(reserve("thirdwitch")));
+
+    let both = |first: El, second: El| {
+        submitted(vec![
+            first,
+            second,
+            field("muc#role", &["participant"]),
+            field(ROOMNICK, &["thirdwitch"]),
+            field(JID_FIELD, &[HAG_BARE]),
+            field(ALLOW, &["1"]),
+        ])
+    };
+    assert_eq!(
+        parse_decision(both(form_type(), request())),
+        Ok(Some(decided(HAG_BARE, "thirdwitch", true)))
+    );
+    assert_eq!(parse_voice(both(form_type(), request())), Ok(None));
+    assert_eq!(parse_decision(both(request(), form_type())), Ok(None));
+    assert_eq!(
+        parse_voice(both(request(), form_type())),
+        Ok(Some(VoiceRequest::Ask))
+    );
+}
+
+#[test]
 fn a_nickname_is_normalized_and_bounded() {
     let longest = "n".repeat(MAX_RESERVED_NICK_BYTES);
     for (nick, expected) in [
@@ -150,6 +182,10 @@ fn a_set_without_one_readable_form_or_a_lone_remove_is_a_bad_request() {
         ("another form type", {
             let other = field("FORM_TYPE", &["http://jabber.org/protocol/muc#request"]);
             vec![submitted(vec![other, nick()])]
+        }),
+        ("another form type before its own", {
+            let other = field("FORM_TYPE", &["http://jabber.org/protocol/muc#request"]);
+            vec![submitted(vec![other, form_type(), nick()])]
         }),
         ("no form type", vec![submitted(vec![nick()])]),
         ("no nickname", vec![submitted(vec![form_type()])]),

@@ -542,7 +542,7 @@ fn an_approval_that_could_not_be_stored_changes_nothing() {
 
     world.store.failing.store(false, Ordering::Relaxed);
     let (reply, _) = step(&world, join(HAG, "thirdwitch"));
-    assert_eq!(reply, Some(Some(Reply::RegistrationRequired)));
+    assert_eq!(reply, Some(Some(Reply::MembersOnly)));
 }
 
 #[test]

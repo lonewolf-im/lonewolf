@@ -16,9 +16,9 @@ use super::paging::{count_only, page_set};
 use super::persistence::{features, persistent_room};
 use super::{
     ALICE, ALICE_PHONE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC, ROOM, RSM, SECONDWITCH, THIRDWITCH,
-    alice, create, depart, enter_as_participant, expect_refusal, groupchat, item, join, open,
-    presence, presence_refusal, refused_join, room_with_bob, stanza_error, subject, unavailable,
-    user,
+    alice, create, depart, described_error, enter_as_participant, expect_refusal, groupchat, item,
+    join, open, presence, presence_refusal, refused_join, room_with_bob, stanza_error, subject,
+    unavailable, user,
 };
 
 const FOURTHWITCH: &str = "room@conference.localhost/fourthwitch";
@@ -1289,10 +1289,16 @@ fn members_only_room_admits_only_affiliated_users() -> TestResult {
     let erin_real = "erin@localhost/loom";
 
     refused_join(&mut erin, "stranger1", FOURTHWITCH)?;
-    expect_refusal(
-        &mut erin,
-        &registration_required("stranger1", FOURTHWITCH, erin_real),
-    )?;
+    erin.expect_xml(&presence_refusal(
+        "stranger1",
+        FOURTHWITCH,
+        erin_real,
+        &described_error(
+            "auth",
+            "registration-required",
+            "Only members can enter this room.",
+        ),
+    ))?;
     for (id, occupant) in [("stranger2", FOURTHWITCH), ("stranger3", FIRSTWITCH)] {
         join_protected(&mut erin, occupant, id)?;
         expect_refusal(&mut erin, &registration_required(id, occupant, erin_real))?;

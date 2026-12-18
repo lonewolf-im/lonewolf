@@ -11,8 +11,8 @@ use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::rsm;
 use lonewolf_xmpp::stanza::{
     BuildError, Element, ElementRef, IqType, MessageType, NodeRef, PresenceType, RoutedStanza,
-    Stanza, StanzaBuilder, StanzaError, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace,
-    StanzaRef, StanzaType, XML_NAMESPACE,
+    Stanza, StanzaBuilder, StanzaError, StanzaErrorClass, StanzaErrorCondition, StanzaErrorText,
+    StanzaNamespace, StanzaRef, StanzaType, XML_NAMESPACE,
 };
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
@@ -609,12 +609,11 @@ pub(super) fn relayed_answer<A: ChunkAllocator, R: ArenaRead>(
         .build()?)
 }
 
-/// The stanza a refusal sends. `class` overrides the condition's usual error type.
+/// The stanza a refusal sends.
 pub(super) struct Refusal<'a> {
     pub(super) kind: RequestKind,
     pub(super) id: Option<&'a str>,
-    pub(super) condition: StanzaErrorCondition,
-    pub(super) class: Option<StanzaErrorClass>,
+    pub(super) error: StanzaError,
     /// The item that the error names.
     pub(super) item: Option<&'a RefusedItem>,
 }
@@ -660,11 +659,7 @@ pub(super) fn error_stanza<A: ChunkAllocator>(
         request = request.child(echo)?;
     }
     let request = request.build()?;
-    let mut error = StanzaError::from(refusal.condition);
-    if let Some(class) = refusal.class {
-        error.class = class;
-    }
-    let reply = request.error_reply_in(arena, error)?;
+    let reply = request.error_reply_in(arena, refusal.error)?;
     let stanza_type = match refusal.kind {
         RequestKind::Presence { .. } => StanzaType::Presence(PresenceType::Error),
         RequestKind::Iq => StanzaType::Iq(IqType::Error),
@@ -673,30 +668,35 @@ pub(super) fn error_stanza<A: ChunkAllocator>(
     reply.stanza_type(stanza_type).build()
 }
 
-fn refusal_of(reply: &Reply) -> Option<(StanzaErrorCondition, Option<StanzaErrorClass>)> {
+fn refusal_of(reply: &Reply) -> Option<StanzaError> {
     Some(match reply {
-        Reply::ItemNotFound => (StanzaErrorCondition::ItemNotFound, None),
-        Reply::Conflict => (StanzaErrorCondition::Conflict, None),
-        Reply::JidMalformed => (StanzaErrorCondition::JidMalformed, None),
-        Reply::NotAcceptable => (StanzaErrorCondition::NotAcceptable, None),
-        Reply::NotAuthorized => (StanzaErrorCondition::NotAuthorized, None),
-        Reply::RegistrationRequired => (StanzaErrorCondition::RegistrationRequired, None),
-        Reply::NotOccupant => (
-            StanzaErrorCondition::NotAcceptable,
-            Some(StanzaErrorClass::Cancel),
-        ),
-        Reply::Forbidden => (StanzaErrorCondition::Forbidden, None),
-        Reply::NotAllowed => (StanzaErrorCondition::NotAllowed, None),
-        Reply::BadRequest => (StanzaErrorCondition::BadRequest, None),
-        Reply::RoomFull => (
-            StanzaErrorCondition::ServiceUnavailable,
-            Some(StanzaErrorClass::Wait),
-        ),
-        Reply::ResourceConstraint => (StanzaErrorCondition::ResourceConstraint, None),
-        Reply::StorageFailed => (
-            StanzaErrorCondition::InternalServerError,
-            Some(StanzaErrorClass::Cancel),
-        ),
+        Reply::ItemNotFound => StanzaErrorCondition::ItemNotFound.into(),
+        Reply::Conflict => StanzaErrorCondition::Conflict.into(),
+        Reply::JidMalformed => StanzaErrorCondition::JidMalformed.into(),
+        Reply::NotAcceptable => StanzaErrorCondition::NotAcceptable.into(),
+        Reply::NotAuthorized => StanzaErrorCondition::NotAuthorized.into(),
+        Reply::MembersOnly => StanzaError {
+            text: StanzaErrorText::Static("Only members can enter this room."),
+            ..StanzaErrorCondition::RegistrationRequired.into()
+        },
+        Reply::RegistrationRequired => StanzaErrorCondition::RegistrationRequired.into(),
+        Reply::NotOccupant => StanzaError {
+            class: StanzaErrorClass::Cancel,
+            ..StanzaErrorCondition::NotAcceptable.into()
+        },
+        Reply::Forbidden => StanzaErrorCondition::Forbidden.into(),
+        Reply::NotAllowed => StanzaErrorCondition::NotAllowed.into(),
+        Reply::BadRequest => StanzaErrorCondition::BadRequest.into(),
+        Reply::RoomFull => StanzaError {
+            class: StanzaErrorClass::Wait,
+            text: StanzaErrorText::Static("The room is full. Try again later."),
+            ..StanzaErrorCondition::ServiceUnavailable.into()
+        },
+        Reply::ResourceConstraint => StanzaErrorCondition::ResourceConstraint.into(),
+        Reply::StorageFailed => StanzaError {
+            class: StanzaErrorClass::Cancel,
+            ..StanzaErrorCondition::InternalServerError.into()
+        },
         Reply::NotJoined
         | Reply::Done
         | Reply::Configuration { .. }
@@ -722,12 +722,11 @@ fn reply_stanza<A: ChunkAllocator>(
         None => env.room_jid(arena)?,
     };
     let to = trusted(&request.real, arena)?;
-    if let Some((condition, class)) = refusal_of(reply) {
+    if let Some(error) = refusal_of(reply) {
         let refusal = Refusal {
             kind: request.kind,
             id: request.id.as_deref(),
-            condition,
-            class,
+            error,
             item: refused,
         };
         return Ok(error_stanza(&refusal, addressed, to, arena)?);
@@ -993,8 +992,7 @@ fn lapse<A: ChunkAllocator>(
     let refusal = Refusal {
         kind: RequestKind::Iq,
         id: entry.original_id.as_deref(),
-        condition,
-        class: None,
+        error: condition.into(),
         item: None,
     };
     let stanza = error_stanza(&refusal, addressed, to, &mut arena)?;

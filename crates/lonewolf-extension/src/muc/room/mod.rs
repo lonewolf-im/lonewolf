@@ -674,8 +674,9 @@ pub(super) enum Reply {
     NotAcceptable,
     /// The join to a protected room gave no password or a wrong one.
     NotAuthorized,
-    /// The join to a members-only room came from a user without an affiliation, or a user without a reserved nickname
-    /// asked to release it.
+    /// The join to a members-only room came from a user without an affiliation.
+    MembersOnly,
+    /// A user without a reserved nickname asked to release it.
     RegistrationRequired,
     /// A private message from a sender that holds no visit.
     NotOccupant,
@@ -1481,7 +1482,7 @@ impl Room {
             return self.refuse_join(ctx, JoinOutcome::Banned, Reply::Forbidden);
         }
         if self.config.membersonly && affiliation.is_none() {
-            return self.refuse_join(ctx, JoinOutcome::MembersOnly, Reply::RegistrationRequired);
+            return self.refuse_join(ctx, JoinOutcome::MembersOnly, Reply::MembersOnly);
         }
         if self.config.password_protected
             && !password.is_some_and(|offered| self.config.secret.matches(offered))

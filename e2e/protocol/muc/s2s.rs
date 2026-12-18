@@ -29,9 +29,9 @@ use super::occupants::{forwarded, with_show};
 use super::paging::{count_only, items, list, occupant, open_public, page, page_set};
 use super::{
     BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_OWNER, MUC_USER, RSM, STANZAS,
-    assert_refusal, assert_service_info, create, depart, expect_delayed, expect_owner_gone,
-    groupchat, item, presence, presence_refusal, refused_join, renamed_item, roominfo,
-    roominfo_field, statuses, stored_subject, subject, unavailable,
+    assert_refusal, assert_service_info, create, depart, described_error, expect_delayed,
+    expect_owner_gone, groupchat, item, presence, presence_refusal, refused_join, renamed_item,
+    roominfo, roominfo_field, statuses, stored_subject, subject, unavailable,
 };
 
 const SERVICE: &str = "conference.a.test";
@@ -1808,18 +1808,18 @@ fn remote_member_enters_a_members_only_room_and_leaves_when_revoked() -> TestRes
     affiliate_in(&mut alice, room, "member1", member)?;
     alice.expect_xml(&result_from(room, ALICE, "member1"))?;
 
-    let registration_required = |id: &str, occupant: &str, to: &str| {
-        remote(format!(
-            "<presence xmlns='{CLIENT}' type='error' id='{id}' from='{occupant}' to='{to}'><x xmlns='{MUC}'/><error type='auth'><registration-required xmlns='{STANZAS}'/></error></presence>"
-        ))
-    };
-    dave.send(&format!(
-        "<presence to='{fourthwitch}' id='stranger1'><x xmlns='{MUC}'/></presence>"
-    ))?;
-    assert_refusal(
-        dave.receive()?,
-        &registration_required("stranger1", fourthwitch, dave_real),
-    )?;
+    let members_only = described_error(
+        "auth",
+        "registration-required",
+        "Only members can enter this room.",
+    );
+    refused_join(&mut dave, "stranger1", fourthwitch)?;
+    dave.expect_xml(&remote(presence_refusal(
+        "stranger1",
+        fourthwitch,
+        dave_real,
+        &members_only,
+    )))?;
 
     bob.send(&format!(
         "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
@@ -1859,13 +1859,13 @@ fn remote_member_enters_a_members_only_room_and_leaves_when_revoked() -> TestRes
     )))?;
     alice.expect_xml(&result_from(room, ALICE, "revoke1"))?;
     alice.expect_xml(&unavailable(thirdwitch, ALICE, &revoked(Some(BOB)), &[321]))?;
-    bob.send(&format!(
-        "<presence to='{thirdwitch}' id='again1'><x xmlns='{MUC}'/></presence>"
-    ))?;
-    assert_refusal(
-        bob.receive()?,
-        &registration_required("again1", thirdwitch, BOB),
-    )?;
+    refused_join(&mut bob, "again1", thirdwitch)?;
+    bob.expect_xml(&remote(presence_refusal(
+        "again1",
+        thirdwitch,
+        BOB,
+        &members_only,
+    )))?;
 
     depart(&mut alice, firstwitch, &mut [])?;
     alice.close()?;
@@ -5030,6 +5030,51 @@ fn remote_owner_destroys_the_room() -> TestResult {
     alice.close()?;
     bob.close()?;
     dave.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_user_is_refused_by_a_full_room() -> TestResult {
+    let mut options = workflow_options();
+    options.a_certificate_names = vec![SERVICE.into()];
+    options.a_extra_toml = "[hosts.'a.test'.muc]\nmax_occupants_per_room=1".into();
+    let mut pair = start_federated_muc_with(options)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("owner", "moderator", Some(ALICE)),
+        &[110, 201],
+    ))?;
+    alice.expect_xml(&subject(room, ALICE))?;
+    alice.send(&format!(
+        "<iq type='set' to='{room}' id='create1'>{INSTANT}</iq>"
+    ))?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+
+    refused_join(&mut bob, "n13mt3l", thirdwitch)?;
+    bob.expect_xml(&remote(presence_refusal(
+        "n13mt3l",
+        thirdwitch,
+        BOB,
+        &described_error(
+            "wait",
+            "service-unavailable",
+            "The room is full. Try again later.",
+        ),
+    )))?;
+
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
     pair.stop()?;
     Ok(())
 }

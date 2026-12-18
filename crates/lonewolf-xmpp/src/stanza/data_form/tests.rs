@@ -135,45 +135,34 @@ fn submitted_fields_are_read_in_order_without_the_form_type() -> TestResult {
 }
 
 #[test]
-fn form_type_must_match_and_appear_at_most_once() -> TestResult {
+fn form_type_must_match_and_have_one_value() -> TestResult {
     let mut arena = Arena::try_new(ArenaConfig::default())?;
     assert_eq!(read(&[], &mut arena)?, Ok(Fields::new()));
     let untyped = field(FORM_TYPE, None, &[FORM], &mut arena)?;
     assert_eq!(read(&[untyped], &mut arena)?, Ok(Fields::new()));
     let hidden = form_type_in(FORM, &mut arena)?;
     assert_eq!(read(&[hidden], &mut arena)?, Ok(Fields::new()));
-    assert_eq!(
-        read(&[untyped, hidden], &mut arena)?,
-        Err(FormError::Malformed),
-        "a form has one form type"
-    );
+    let visible = field(FORM_TYPE, Some("text-single"), &[FORM], &mut arena)?;
+    assert_eq!(read(&[visible], &mut arena)?, Ok(Fields::new()));
     for values in [&["urn:example:another"][..], &[], &[FORM, FORM]] {
-        let other = field(FORM_TYPE, Some("hidden"), values, &mut arena)?;
-        assert_eq!(
-            read(&[other], &mut arena)?,
-            Err(FormError::Malformed),
-            "{values:?}"
-        );
+        for kind in ["hidden", "text-single"] {
+            let other = field(FORM_TYPE, Some(kind), values, &mut arena)?;
+            assert_eq!(
+                read(&[other], &mut arena)?,
+                Err(FormError::Malformed),
+                "{kind} {values:?}"
+            );
+        }
     }
-    let text = field(
-        FORM_TYPE,
-        Some("text-single"),
-        &["urn:example:another"],
-        &mut arena,
-    )?;
-    assert_eq!(
-        read(&[hidden, text], &mut arena)?,
-        Ok(fields(&[(FORM_TYPE, &["urn:example:another"])])),
-        "a typed field named FORM_TYPE is an ordinary field"
-    );
     Ok(())
 }
 
 fn named_type(
+    kind: &str,
     children: &[Element],
     arena: &mut Arena,
 ) -> Result<Result<Option<String>, FormError>, BuildError> {
-    let mut form = Element::builder_in("x", NAMESPACE, arena)?;
+    let mut form = Element::builder_in("x", NAMESPACE, arena)?.attribute("type", "", kind)?;
     for child in children {
         form = form.child(*child)?;
     }
@@ -185,7 +174,7 @@ fn named_type(
 #[test]
 fn form_type_is_read_alone_and_must_be_single() -> TestResult {
     let mut arena = Arena::try_new(ArenaConfig::default())?;
-    assert_eq!(named_type(&[], &mut arena)?, Ok(None));
+    assert_eq!(named_type("form", &[], &mut arena)?, Ok(None));
     let untyped = field(FORM_TYPE, None, &[FORM], &mut arena)?;
     let hidden = form_type_in(FORM, &mut arena)?;
     let markup = Element::builder_in("b", "urn:example:markup", &mut arena)?.build()?;
@@ -209,25 +198,60 @@ fn form_type_is_read_alone_and_must_be_single() -> TestResult {
         ("beside a typed FORM_TYPE field", &[text, hidden]),
     ] {
         assert_eq!(
-            named_type(children, &mut arena)?,
+            named_type("form", children, &mut arena)?,
             Ok(Some(FORM.to_owned())),
             "{case}"
         );
     }
-    assert_eq!(named_type(&[text], &mut arena)?, Ok(None));
     for values in [&[][..], &[FORM, FORM]] {
         let other = field(FORM_TYPE, Some("hidden"), values, &mut arena)?;
         assert_eq!(
-            named_type(&[other], &mut arena)?,
+            named_type("form", &[other], &mut arena)?,
             Err(FormError::Malformed),
             "{values:?}"
         );
     }
-    assert_eq!(
-        named_type(&[untyped, hidden], &mut arena)?,
-        Err(FormError::Malformed),
-        "a form has one form type"
-    );
+    Ok(())
+}
+
+#[test]
+fn a_visible_form_type_counts_only_in_a_submitted_form() -> TestResult {
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    let visible = field(FORM_TYPE, Some("text-single"), &[FORM], &mut arena)?;
+    for (kind, named) in [("form", None), ("result", None), ("submit", Some(FORM))] {
+        assert_eq!(
+            named_type(kind, &[visible], &mut arena)?,
+            Ok(named.map(str::to_owned)),
+            "{kind}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_first_of_several_form_types_decides_for_every_reader() -> TestResult {
+    let mut arena = Arena::try_new(ArenaConfig::default())?;
+    let one = field("one", None, &["a"], &mut arena)?;
+    let hidden = form_type_in(FORM, &mut arena)?;
+    let visible = field(FORM_TYPE, Some("text-single"), &[FORM], &mut arena)?;
+    let other = field(FORM_TYPE, None, &["urn:example:another"], &mut arena)?;
+    let empty = field(FORM_TYPE, None, &[], &mut arena)?;
+    for first in [hidden, visible] {
+        for second in [hidden, visible, other, empty] {
+            let children = [first, one, second];
+            assert_eq!(
+                named_type("submit", &children, &mut arena)?,
+                Ok(Some(FORM.to_owned()))
+            );
+            assert_eq!(read(&children, &mut arena)?, Ok(fields(&[("one", &["a"])])));
+        }
+        let children = [other, one, first];
+        assert_eq!(
+            named_type("submit", &children, &mut arena)?,
+            Ok(Some("urn:example:another".to_owned()))
+        );
+        assert_eq!(read(&children, &mut arena)?, Err(FormError::Malformed));
+    }
     Ok(())
 }
 

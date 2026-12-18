@@ -7,10 +7,10 @@ use crate::support::{C2sSuite, Client, Signal, TestResult};
 use super::occupants::forwarded;
 use super::persistence::persistent_room;
 use super::{
-    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, MUC_USER, ROOM, SECONDWITCH, THIRDWITCH, alice,
-    assert_refusal, create, depart, enter_as_participant, enter_with_history, expect_refusal,
-    groupchat, item, join, open, presence, room_with_bob, stanza_error, statuses, unavailable,
-    user,
+    ALICE, BOB, BODY, CAROL, CLIENT, FIRSTWITCH, MUC_USER, ROOM, SECONDWITCH, STANZAS, THIRDWITCH,
+    alice, assert_refusal, create, depart, enter_as_participant, enter_with_history,
+    expect_refusal, groupchat, item, join, open, presence, room_with_bob, stanza_error, statuses,
+    unavailable, user,
 };
 
 const VERSION: &str = "<query xmlns='jabber:iq:version'/>";
@@ -368,6 +368,65 @@ fn occupants_keep_their_order_and_queues_stay_bounded_while_one_stops_reading() 
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     dave.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn each_delivery_error_from_an_occupant_removes_it_with_status_333() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let moved = "xmpp:bob@other.example";
+
+    for (error_type, condition, address) in [
+        ("cancel", "gone", moved),
+        ("cancel", "item-not-found", ""),
+        ("wait", "recipient-unavailable", ""),
+        ("modify", "redirect", moved),
+        ("cancel", "remote-server-not-found", ""),
+        ("wait", "remote-server-timeout", ""),
+    ] {
+        for (kind, sender) in [("message", ROOM), ("presence", FIRSTWITCH)] {
+            enter_as_participant(
+                &mut bob,
+                BOB,
+                THIRDWITCH,
+                &[presence(
+                    FIRSTWITCH,
+                    BOB,
+                    &item("owner", "moderator", None),
+                    &[],
+                )],
+            )?;
+            alice.expect_xml(&presence(
+                THIRDWITCH,
+                ALICE,
+                &item("none", "participant", Some(BOB)),
+                &[],
+            ))?;
+
+            bob.send(&format!(
+                "<{kind} type='error' to='{sender}'><error type='{error_type}'><{condition} xmlns='{STANZAS}'>{address}</{condition}></error></{kind}>"
+            ))?;
+            bob.expect_xml(&unavailable(
+                THIRDWITCH,
+                BOB,
+                &item("none", "none", None),
+                &[110, 333],
+            ))
+            .map_err(|error| format!("{kind} {condition}: {error}"))?;
+            alice.expect_xml(&unavailable(
+                THIRDWITCH,
+                ALICE,
+                &item("none", "none", Some(BOB)),
+                &[333],
+            ))?;
+        }
+    }
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()
 }

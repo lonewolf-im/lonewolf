@@ -20,7 +20,7 @@ pub(super) const ADMIN: &str = "http://jabber.org/protocol/muc#admin";
 pub(super) const REASON: &str = "Avaunt, you cullion!";
 const WORTHY: &str = "A worthy fellow.";
 
-fn configure(alice: &mut Client, id: &str, fields: &[String]) -> TestResult {
+pub(super) fn configure(alice: &mut Client, id: &str, fields: &[String]) -> TestResult {
     submit_to(alice, ROOM, id, fields)?;
     alice.expect_xml(&result_from(ROOM, ALICE, id))?;
     alice.expect_xml(&notice_from(ROOM, ALICE))
@@ -1305,7 +1305,7 @@ pub(super) fn message_refusal(id: &str, to: &str, error_type: &str, condition: &
     )
 }
 
-fn moderated_room_with_visitor_bob(suite: &C2sSuite) -> TestResult<(Client, Client)> {
+pub(super) fn moderated_room_with_visitor_bob(suite: &C2sSuite) -> TestResult<(Client, Client)> {
     let mut alice = alice(suite)?;
     let mut bob = user(suite, "bob", "phone")?;
     create(&mut alice, ALICE, FIRSTWITCH)?;

@@ -869,3 +869,44 @@ fn non_anonymous_room_shows_real_jids_in_nickname_change_and_departure() -> Test
     }
     Ok(())
 }
+
+#[test]
+fn cancelling_a_later_configuration_changes_nothing() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let configured = Settings {
+        name: "A Dark Cave",
+        changesubject: "1",
+        ..DEFAULTS
+    };
+    submit(
+        &mut alice,
+        "config1",
+        &[
+            field(ROOMNAME, &[configured.name]),
+            field("muc#roomconfig_changesubject", &[configured.changesubject]),
+        ],
+    )?;
+    alice.expect_xml(&result(ALICE, "config1"))?;
+    alice.expect_xml(&notice(ALICE))?;
+    bob.expect_xml(&notice(BOB))?;
+
+    request_form(&mut alice, "config2")?;
+    alice.expect_xml(&form(ROOM, ALICE, "config2", &configured))?;
+    alice.send(&format!(
+        "<iq type='set' to='{ROOM}' id='cancel2'><query xmlns='{MUC_OWNER}'><x xmlns='{DATA}' type='cancel'/></query></iq>"
+    ))?;
+    alice.expect_xml(&result(ALICE, "cancel2"))?;
+    request_form(&mut alice, "config3")?;
+    alice.expect_xml(&form(ROOM, ALICE, "config3", &configured))?;
+
+    say(&mut bob, "still-here")?;
+    for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB)] {
+        client.expect_xml(&groupchat(THIRDWITCH, to, "still-here"))?;
+    }
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}

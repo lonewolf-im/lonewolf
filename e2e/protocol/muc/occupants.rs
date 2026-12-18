@@ -681,3 +681,47 @@ fn languages_of_presence_history_and_subject_reach_later_joiners() -> TestResult
     }
     Ok(())
 }
+
+#[test]
+fn room_data_that_an_occupant_forges_in_a_presence_change_is_not_passed_on() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let participant = item("none", "participant", None);
+
+    bob.send(&format!(
+        "<presence to='{THIRDWITCH}'><show>away</show><x xmlns='{MUC_USER}'><item affiliation='owner' role='moderator'/><status code='110'/></x></presence>"
+    ))?;
+    alice.expect_xml(&with_show(
+        THIRDWITCH,
+        ALICE,
+        "away",
+        &item("none", "participant", Some(BOB)),
+        &[],
+    ))?;
+    bob.expect_xml(&with_show(THIRDWITCH, BOB, "away", &participant, &[110]))?;
+
+    let mut carol = user(&suite, "carol", "tablet")?;
+    enter_as_participant(
+        &mut carol,
+        CAROL,
+        SECONDWITCH,
+        &[
+            presence(FIRSTWITCH, CAROL, &item("owner", "moderator", None), &[]),
+            with_show(THIRDWITCH, CAROL, "away", &participant, &[]),
+        ],
+    )?;
+    alice.expect_xml(&presence(
+        SECONDWITCH,
+        ALICE,
+        &item("none", "participant", Some(CAROL)),
+        &[],
+    ))?;
+    bob.expect_xml(&presence(SECONDWITCH, BOB, &participant, &[]))?;
+
+    depart(&mut carol, SECONDWITCH, &mut [&mut alice, &mut bob])?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    carol.close()?;
+    bob.close()?;
+    alice.close()
+}

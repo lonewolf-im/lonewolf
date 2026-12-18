@@ -219,3 +219,21 @@ fn subject_over_the_size_limit_is_a_policy_violation() -> TestResult {
     })?;
     leave_all(alice, bob, carol)
 }
+
+#[test]
+fn subject_with_a_thread_is_reflected_as_a_message() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let payload = format!(
+        "<subject>{TEXT}</subject><thread>e0ffe42b28561960c6b12b944a092794b9683a38</thread>"
+    );
+
+    change_subject(&mut bob, "with-thread", &payload)?;
+    alice.expect_xml(&reflected(THIRDWITCH, ALICE, "with-thread", &payload))?;
+    bob.expect_xml(&reflected(THIRDWITCH, BOB, "with-thread", &payload))?;
+
+    let carol = carol_joins(&suite, &mut alice, &mut bob, |carol| {
+        carol.expect_xml(&super::subject(ROOM, CAROL))
+    })?;
+    leave_all(alice, bob, carol)
+}

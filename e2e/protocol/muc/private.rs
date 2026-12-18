@@ -3,12 +3,15 @@
 use crate::carbons::{copy, enable};
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
+use super::config::{field, notice_from};
+use super::moderation::{configure, moderated_room_with_visitor_bob};
 use super::{
     ALICE, ALICE_PHONE, BOB, CAROL, CLIENT, FIRSTWITCH, MUC_USER, ROOM, SECONDWITCH, THIRDWITCH,
     depart, enter_as_participant, expect_refusal, groupchat, item, presence, room_with_bob,
     stanza_error, user,
 };
 
+const ALLOWPM: &str = "muc#roomconfig_allowpm";
 const WIND: &str = "I'll give thee a wind.";
 const GHOST: &str = "room@conference.localhost/ghost";
 const BOB_DESK: &str = "bob@localhost/desk";
@@ -16,6 +19,19 @@ const BOB_DESK: &str = "bob@localhost/desk";
 fn private(from: &str, to: &str, kind: &str, id: &str) -> String {
     format!(
         "<message xmlns='{CLIENT}'{kind} id='{id}' from='{from}' to='{to}'><body>{WIND}</body><x xmlns='{MUC_USER}'/></message>"
+    )
+}
+
+fn send_private(client: &mut Client, to: &str, id: &str) -> TestResult {
+    client.send(&format!(
+        "<message type='chat' to='{to}' id='{id}'><body>{WIND}</body></message>"
+    ))
+}
+
+fn forbidden(from: &str, to: &str, id: &str) -> String {
+    format!(
+        "<message xmlns='{CLIENT}' type='error' id='{id}' from='{from}' to='{to}'>{}</message>",
+        stanza_error("auth", "forbidden")
     )
 }
 
@@ -195,6 +211,56 @@ fn carbons_copy_a_private_message_the_user_sends_but_no_groupchat_message() -> T
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     alice_phone.close()?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn visitor_sends_private_messages_until_the_owner_requires_voice() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = moderated_room_with_visitor_bob(&suite)?;
+
+    send_private(&mut bob, FIRSTWITCH, "allowed")?;
+    alice.expect_xml(&private(THIRDWITCH, ALICE, " type='chat'", "allowed"))?;
+
+    configure(&mut alice, "config1", &[field(ALLOWPM, &["participants"])])?;
+    bob.expect_xml(&notice_from(ROOM, BOB))?;
+    send_private(&mut bob, FIRSTWITCH, "voiceless")?;
+    expect_refusal(&mut bob, &forbidden(FIRSTWITCH, BOB, "voiceless"))?;
+    say(&mut alice, "after-refusal")?;
+    for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB)] {
+        client.expect_xml(&groupchat(FIRSTWITCH, to, "after-refusal"))?;
+    }
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn only_moderators_send_private_messages_when_the_owner_says_so() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+
+    configure(&mut alice, "config1", &[field(ALLOWPM, &["moderators"])])?;
+    bob.expect_xml(&notice_from(ROOM, BOB))?;
+    send_private(&mut bob, FIRSTWITCH, "participant")?;
+    expect_refusal(&mut bob, &forbidden(FIRSTWITCH, BOB, "participant"))?;
+    send_private(&mut alice, THIRDWITCH, "moderator")?;
+    bob.expect_xml(&private(FIRSTWITCH, BOB, " type='chat'", "moderator"))?;
+
+    configure(&mut alice, "config2", &[field(ALLOWPM, &["none"])])?;
+    bob.expect_xml(&notice_from(ROOM, BOB))?;
+    send_private(&mut alice, THIRDWITCH, "nobody")?;
+    expect_refusal(&mut alice, &forbidden(THIRDWITCH, ALICE, "nobody"))?;
+    say(&mut alice, "after-refusals")?;
+    for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB)] {
+        client.expect_xml(&groupchat(FIRSTWITCH, to, "after-refusals"))?;
+    }
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()
 }

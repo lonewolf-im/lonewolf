@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::stanza::data_form::{
-    self, FieldType, boolean, field_in, form_type_in, read_submit, single,
+    self, FieldType, boolean, field_in, form_type_in, option_in, read_submit, single,
 };
 use lonewolf_xmpp::stanza::{Element, ElementRef, StanzaErrorCondition};
 
@@ -75,12 +75,14 @@ pub(super) fn approval_form<A: ChunkAllocator>(
         .text("Voice request")?
         .build()?;
     let form_type = form_type_in(REQUEST_FORM_TYPE, arena)?;
+    // Some clients send back an empty role when the list has no options.
+    let participant = option_in("Participant", PARTICIPANT, arena)?;
     let role = field_in(
         ROLE,
         Some(FieldType::ListSingle),
         "Requested role",
         PARTICIPANT,
-        &[],
+        &[participant],
         arena,
     )?;
     let jid = field_in(JID, Some(FieldType::JidSingle), "User ID", real, &[], arena)?;

@@ -785,6 +785,16 @@ fn malformed_voice_forms_are_refused_before_the_room_sees_them() {
             ]),
         ),
         (
+            "a decision with an empty role",
+            submitted(vec![
+                request_type(),
+                form_field("muc#role", &[]),
+                form_field("muc#jid", &[BOB]),
+                form_field("muc#roomnick", &["thirdwitch"]),
+                form_field("muc#request_allow", &["1"]),
+            ]),
+        ),
+        (
             "a decision of no boolean",
             decision("thirdwitch", BOB, "yes"),
         ),

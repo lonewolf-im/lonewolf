@@ -1280,10 +1280,10 @@ pub(super) fn ask_for_voice(client: &mut Client, room: &str, id: &str) -> TestRe
     ))
 }
 
-/// Example 108, without its instructions.
+/// Example 108, without its instructions and with the role as an option.
 pub(super) fn approval_form(room: &str, to: &str, real: &str, nick: &str) -> String {
     format!(
-        "<message xmlns='{CLIENT}' from='{room}' to='{to}'><x xmlns='{DATA}' type='form'><title>Voice request</title><field var='FORM_TYPE' type='hidden'><value>{REQUEST}</value></field><field var='muc#role' type='list-single' label='Requested role'><value>participant</value></field><field var='muc#jid' type='jid-single' label='User ID'><value>{real}</value></field><field var='muc#roomnick' type='text-single' label='Room Nickname'><value>{nick}</value></field><field var='muc#request_allow' type='boolean' label='Grant voice to this person?'><value>false</value></field></x></message>"
+        "<message xmlns='{CLIENT}' from='{room}' to='{to}'><x xmlns='{DATA}' type='form'><title>Voice request</title><field var='FORM_TYPE' type='hidden'><value>{REQUEST}</value></field><field var='muc#role' type='list-single' label='Requested role'><value>participant</value><option label='Participant'><value>participant</value></option></field><field var='muc#jid' type='jid-single' label='User ID'><value>{real}</value></field><field var='muc#roomnick' type='text-single' label='Room Nickname'><value>{nick}</value></field><field var='muc#request_allow' type='boolean' label='Grant voice to this person?'><value>false</value></field></x></message>"
     )
 }
 
@@ -1460,6 +1460,13 @@ fn approval_that_does_not_match_grants_nothing() -> TestResult {
     expect_refusal(
         &mut alice,
         &message_refusal("promote", ALICE, "modify", "bad-request"),
+    )?;
+    alice.send(&format!(
+        "<message to='{ROOM}' id='empty'><x xmlns='{DATA}' type='submit'><field var='FORM_TYPE' type='hidden'><value>{REQUEST}</value></field><field var='muc#role' type='list-single'/><field var='muc#jid'><value>{BOB}</value></field><field var='muc#roomnick'><value>thirdwitch</value></field><field var='muc#request_allow'><value>true</value></field></x></message>"
+    ))?;
+    expect_refusal(
+        &mut alice,
+        &message_refusal("empty", ALICE, "modify", "bad-request"),
     )?;
 
     say(&mut bob, "still-silent")?;

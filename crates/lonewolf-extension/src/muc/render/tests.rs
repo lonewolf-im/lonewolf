@@ -2929,7 +2929,7 @@ fn ask_voice(real: &str) -> Command<G> {
 
 fn approval(to: &str, nick: &str, real: &str) -> String {
     format!(
-        "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Voice request</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#request</value></field><field label=\"Requested role\" type=\"list-single\" var=\"muc#role\"><value>participant</value></field><field label=\"User ID\" type=\"jid-single\" var=\"muc#jid\"><value>{real}</value></field><field label=\"Room Nickname\" type=\"text-single\" var=\"muc#roomnick\"><value>{nick}</value></field><field label=\"Grant voice to this person?\" type=\"boolean\" var=\"muc#request_allow\"><value>false</value></field></x></message>"
+        "<message xmlns=\"jabber:client\" from=\"{ROOM}\" to=\"{to}\"><x xmlns=\"jabber:x:data\" type=\"form\"><title>Voice request</title><field type=\"hidden\" var=\"FORM_TYPE\"><value>http://jabber.org/protocol/muc#request</value></field><field label=\"Requested role\" type=\"list-single\" var=\"muc#role\"><value>participant</value><option label=\"Participant\"><value>participant</value></option></field><field label=\"User ID\" type=\"jid-single\" var=\"muc#jid\"><value>{real}</value></field><field label=\"Room Nickname\" type=\"text-single\" var=\"muc#roomnick\"><value>{nick}</value></field><field label=\"Grant voice to this person?\" type=\"boolean\" var=\"muc#request_allow\"><value>false</value></field></x></message>"
     )
 }
 

@@ -1,0 +1,109 @@
+[[test]]
+name = "MultiUserChatEntityIntegrationTest.mucTestForDiscoveringRooms"
+outcome = "limit"
+reason = "New rooms are hidden from the room list until their owner makes them public."
+
+[[test]]
+name = "MultiUserChatEntityIntegrationTest.mucTestForDiscoveringRoomItems"
+outcome = "limit"
+reason = "A room's item list is always empty and ignores paging."
+
+[[test]]
+name = "MultiUserChatOccupantIntegrationTest.mucMaxUsersLimitJoinRoomTest"
+outcome = "limit"
+reason = "the most occupants: one of 10, 20, 30, 50, 100, 200, 500 and 1,000 that does not exceed `muc.max_occupants_per_room`, or that setting itself"
+
+[[test]]
+name = "MultiUserChatOccupantIntegrationTest.mucMaxUsersLimitAdminCanStillJoinRoomTest"
+outcome = "limit"
+reason = "the most occupants: one of 10, 20, 30, 50, 100, 200, 500 and 1,000 that does not exceed `muc.max_occupants_per_room`, or that setting itself"
+
+[[test]]
+name = "MultiUserChatOccupantIntegrationTest.mucMaxUsersLimitOwnerCanStillJoinRoomTest"
+outcome = "limit"
+reason = "the most occupants: one of 10, 20, 30, 50, 100, 200, 500 and 1,000 that does not exceed `muc.max_occupants_per_room`, or that setting itself"
+
+[[test]]
+name = "MultiUserChatOwnerDestroyRoomIntegrationTest.testPresenceOptional"
+outcome = "limit"
+reason = "A password for the alternate venue is accepted and passed on to nobody."
+
+[[test]]
+name = "MultiUserChatOccupantPMIntegrationTest.testSendNonOccupantSenderPM"
+outcome = "suite"
+reason = "Smack ends a leave only when the answer repeats its ID, because the room advertises muc#stable_id. Section 7.4 defines that feature for groupchat messages alone, and section 7.14 asks for no ID."
+
+[[test]]
+name = "MultiUserChatOwnerConfigRoomIntegrationTest.testObtainRoomConfigOwnerNonJoined"
+outcome = "suite"
+reason = "Smack ends a leave only when the answer repeats its ID, because the room advertises muc#stable_id. Section 7.4 defines that feature for groupchat messages alone, and section 7.14 asks for no ID."
+
+[[test]]
+name = "MultiUserChatRolesAffiliationsPrivilegesIntegrationTest.mucTestPersistentAffiliation"
+outcome = "suite"
+reason = "Smack ends a leave only when the answer repeats its ID, because the room advertises muc#stable_id. Section 7.4 defines that feature for groupchat messages alone, and section 7.14 asks for no ID."
+
+[[test]]
+name = "MultiUserChatIntegrationTest.mucJoinLeaveCycleTest"
+outcome = "suite"
+reason = "Smack ends a leave only when the answer repeats its ID, because the room advertises muc#stable_id. Section 7.4 defines that feature for groupchat messages alone, and section 7.14 asks for no ID. The room is also still locked, so section 10.1.3 requires a <destroy/> in the answer, and Smack blocks on that element while it leaves."
+
+[[test]]
+name = "MultiUserChatOccupantIntegrationTest.mucLeaveTest"
+outcome = "suite"
+reason = "Smack ends a leave only when the answer repeats its ID, because the room advertises muc#stable_id. Section 7.4 defines that feature for groupchat messages alone, and section 7.14 asks for no ID. The room is also still locked, so section 10.1.3 requires a <destroy/> in the answer, and Smack blocks on that element while it leaves."
+
+[[test]]
+name = "MultiUserChatOwnerIntegrationTest.testRoomHasOwnerAfterOriginalOwnerLeaves"
+outcome = "suite"
+reason = "Smack ends a leave only when the answer repeats its ID, because the room advertises muc#stable_id. Section 7.4 defines that feature for groupchat messages alone, and section 7.14 asks for no ID. The test then reads the owner list as a plain occupant of a semi-anonymous room, which section 10.5 requires the service to refuse with forbidden."
+
+[[test]]
+name = "MultiUserChatOwnerConfigRoomIntegrationTest.testRoomConfigAddAdmin"
+outcome = "suite"
+reason = "The test needs muc#roomconfig_roomadmins in the configuration form. Section 10 leaves the options to the implementation: 'these are examples only and are not intended to define the only allowed or required configuration options for rooms'."
+
+[[test]]
+name = "MultiUserChatOwnerConfigRoomIntegrationTest.testRoomConfigDropAdmin"
+outcome = "suite"
+reason = "The test needs muc#roomconfig_roomadmins in the configuration form. Section 10 leaves the options to the implementation: 'these are examples only and are not intended to define the only allowed or required configuration options for rooms'."
+
+[[test]]
+name = "MultiUserChatOwnerConfigRoomIntegrationTest.testRoomConfigAddOwner"
+outcome = "suite"
+reason = "The test needs muc#roomconfig_roomowners in the configuration form. Section 10 leaves the options to the implementation: 'these are examples only and are not intended to define the only allowed or required configuration options for rooms'."
+
+[[test]]
+name = "MultiUserChatOwnerConfigRoomIntegrationTest.testRoomConfigDropOwner"
+outcome = "suite"
+reason = "The test needs muc#roomconfig_roomowners in the configuration form. Section 10 leaves the options to the implementation: 'these are examples only and are not intended to define the only allowed or required configuration options for rooms'."
+
+[[test]]
+name = "MultiUserChatOwnerConfigRoomIntegrationTest.testRoomConfigRemoveLastOwner"
+outcome = "suite"
+reason = "The test needs muc#roomconfig_roomowners in the configuration form. Section 10 leaves the options to the implementation: 'these are examples only and are not intended to define the only allowed or required configuration options for rooms'."
+
+[[test]]
+name = "MultiUserChatOccupantIntegrationTest.mucJoinRoomWithPublicLoggingTest"
+outcome = "suite"
+reason = "The test needs muc#roomconfig_enablelogging in the configuration form. Section 10 leaves the options to the implementation: 'these are examples only and are not intended to define the only allowed or required configuration options for rooms'."
+
+[[test]]
+name = "MultiUserChatOwnerConfigRoomIntegrationTest.testRoomConfigNotification170"
+outcome = "suite"
+reason = "The test needs muc#roomconfig_enablelogging in the configuration form. Section 10 leaves the options to the implementation: 'these are examples only and are not intended to define the only allowed or required configuration options for rooms'."
+
+[[test]]
+name = "MultiUserChatOwnerConfigRoomIntegrationTest.testRoomConfigNotification171"
+outcome = "suite"
+reason = "The test needs muc#roomconfig_enablelogging in the configuration form. Section 10 leaves the options to the implementation: 'these are examples only and are not intended to define the only allowed or required configuration options for rooms'."
+
+[[test]]
+name = "MultiUserChatSecurityConsiderationsIntegrationTest.testPublicLoggingStatusOnInitialPresence"
+outcome = "suite"
+reason = "The test needs muc#roomconfig_enablelogging in the configuration form. Section 10 leaves the options to the implementation: 'these are examples only and are not intended to define the only allowed or required configuration options for rooms'."
+
+[[test]]
+name = "MultiUserChatSecurityConsiderationsIntegrationTest.testPublicLoggingStatusOnConfigChange"
+outcome = "suite"
+reason = "The test needs muc#roomconfig_enablelogging in the configuration form. Section 10 leaves the options to the implementation: 'these are examples only and are not intended to define the only allowed or required configuration options for rooms'."

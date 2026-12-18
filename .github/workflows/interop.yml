@@ -1,0 +1,87 @@
+name: Interoperability
+
+on:
+  schedule:
+    - cron: "47 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: -D warnings
+  RUST_BACKTRACE: "1"
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  suite:
+    name: XMPP Interop Testing suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      SUITE_VERSION: 1.8.0
+      SUITE_SHA256: 2602f1be5c93d4aeb2b8fee455c7de056f7122c18f507ac0747cceb8128586a3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
+        with:
+          tool: nextest@0.9.149
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Download the suite
+        env:
+          SUITE_JAR: ${{ runner.temp }}/suite/suite.jar
+        run: |
+          mkdir -p "$(dirname "$SUITE_JAR")"
+          curl --fail --silent --show-error --location --proto '=https' --retry 3 --max-time 300 \
+            --output "$SUITE_JAR" \
+            "https://github.com/XMPP-Interop-Testing/smack-sint-server-extensions/releases/download/v${SUITE_VERSION}/smack-sint-server-extensions-${SUITE_VERSION}-jar-with-dependencies.jar"
+          printf '%s  %s\n' "$SUITE_SHA256" "$SUITE_JAR" | sha256sum --check --strict
+      - name: Build the harness
+        timeout-minutes: 20
+        run: cargo nextest run -p lonewolf --test e2e_interop --locked --no-run
+      - name: Run the suite
+        timeout-minutes: 15
+        env:
+          LONEWOLF_INTEROP_SUITE_JAR: ${{ runner.temp }}/suite/suite.jar
+          LONEWOLF_INTEROP_LOG_DIR: ${{ runner.temp }}/interop-suite
+        run: |
+          cargo nextest run -p lonewolf --test e2e_interop --locked \
+            --run-ignored only -E 'test(interop_suite)' --no-capture
+      - name: Write the job summary
+        if: ${{ always() }}
+        env:
+          SUMMARY: ${{ runner.temp }}/interop-suite/summary.md
+        run: |
+          if [[ -f "$SUMMARY" ]]; then
+            cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'The suite did not finish.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the suite's logs and JUnit report
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: interop-suite-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/interop-suite/
+          if-no-files-found: warn
+          retention-days: 14

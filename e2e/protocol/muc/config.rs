@@ -2,8 +2,8 @@
 
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
-use super::affiliations::{affiliate, grant};
-use super::moderation::{changed, role, room_with_bob_and_carol, say, set_roles};
+use super::affiliations::{admin_result, affiliate, grant, list_affiliation};
+use super::moderation::{changed, leave_all, role, room_with_bob_and_carol, say, set_roles};
 use super::nicknames::HAG;
 use super::occupants::{expect_rename, with_show};
 use super::{
@@ -909,4 +909,40 @@ fn cancelling_a_later_configuration_changes_nothing() -> TestResult {
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()
+}
+
+#[test]
+fn configuration_fields_for_admins_owners_and_the_member_list_change_nothing() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+
+    submit(
+        &mut alice,
+        "config1",
+        &[
+            form_type(),
+            field("muc#roomconfig_roomadmins", &["bob@localhost"]),
+            field("muc#roomconfig_roomowners", &["carol@localhost"]),
+            field("muc#roomconfig_getmemberlist", &["visitor"]),
+        ],
+    )?;
+    alice.expect_xml(&result(ALICE, "config1"))?;
+    say(&mut alice, "unchanged")?;
+    for (client, to) in [(&mut alice, ALICE), (&mut bob, BOB), (&mut carol, CAROL)] {
+        client.expect_xml(&groupchat(FIRSTWITCH, to, "unchanged"))?;
+    }
+
+    let alice_owner = grant("owner", "alice@localhost");
+    for (affiliation, content) in [("admin", ""), ("owner", &alice_owner)] {
+        list_affiliation(&mut alice, affiliation, affiliation, None)?;
+        alice.expect_xml(&admin_result(affiliation, ALICE, content))?;
+    }
+    for (client, to) in [(&mut bob, BOB), (&mut carol, CAROL)] {
+        list_affiliation(client, "members", "member", None)?;
+        expect_refusal(client, &iq_refusal("members", to, "auth", "forbidden"))?;
+        request_form(client, "form1")?;
+        expect_refusal(client, &iq_refusal("form1", to, "auth", "forbidden"))?;
+    }
+
+    leave_all(alice, bob, carol)
 }

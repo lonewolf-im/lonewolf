@@ -9,7 +9,10 @@ use super::config::{
     DEFAULTS, MEMBERSONLY, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET,
     Settings, field, form, notice_from, request_form_of, result_from, submit_to,
 };
-use super::moderation::{REASON, iq_refusal, message_refusal};
+use super::moderation::{
+    REASON, bob_enters_moderated_as_participant, bob_regraded, enter_as_visitor, iq_refusal,
+    message_refusal, role, say, set_roles,
+};
 use super::nicknames::{
     ask_registration, ask_reserved, named, register, registration, reserved, taken, unregister,
 };
@@ -859,4 +862,41 @@ fn a_persistent_room_refuses_a_second_write_of_one_user_within_10_seconds() -> T
         client.close()?;
     }
     Ok(())
+}
+
+#[test]
+fn remembered_voice_is_lost_when_the_server_restarts() -> TestResult {
+    let mut suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    persistent_room(&mut alice, &[field(MODERATEDROOM, &["1"])])?;
+    enter_as_visitor(&mut alice, &mut bob)?;
+    set_roles(&mut alice, "voice1", &role("thirdwitch", "participant"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "voice1"))?;
+    bob_regraded(&mut alice, &mut bob, &mut [], "participant")?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    bob_enters_moderated_as_participant(&mut alice, &mut bob)?;
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()?;
+
+    suite.restart()?;
+    let mut bob = suite.connect("bob", PASSWORD, "phone")?;
+    join(&mut bob, THIRDWITCH)?;
+    bob.expect_xml(&presence(
+        THIRDWITCH,
+        BOB,
+        &item("none", "visitor", None),
+        &[110],
+    ))?;
+    bob.expect_xml(&subject(ROOM, BOB))?;
+    say(&mut bob, "silenced")?;
+    expect_refusal(
+        &mut bob,
+        &message_refusal("silenced", BOB, "auth", "forbidden"),
+    )?;
+
+    depart(&mut bob, THIRDWITCH, &mut [])?;
+    bob.close()
 }

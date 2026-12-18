@@ -8,7 +8,7 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier};
 use super::super::carbons::{copy, enable};
 use super::super::offline::receive_stored;
 use super::affiliations::{
-    admin_result, grant, list_affiliation, members_only_room, registration_required,
+    admin_result, affiliate, grant, list_affiliation, members_only_room, registration_required,
 };
 use super::config::{
     MEMBERSONLY, PROTECTED, SECRET, field, join_with_password, notice_from, result_from, submit_to,
@@ -672,5 +672,49 @@ fn a_moderator_without_an_affiliation_cannot_invite_until_the_owner_allows_it() 
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     dave.close()?;
     bob.close()?;
+    alice.close()
+}
+
+#[test]
+fn a_new_member_of_a_protected_members_only_room_is_invited_with_the_password() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    let mut dave = user(&suite, "dave", "cave")?;
+    available(&mut dave, "dave@localhost", "cave")?;
+    create(&mut alice, ALICE, FIRSTWITCH)?;
+    submit_to(
+        &mut alice,
+        ROOM,
+        "create2",
+        &[
+            field(MEMBERSONLY, &["1"]),
+            field(PROTECTED, &["1"]),
+            field(SECRET, &["cauldronburn"]),
+        ],
+    )?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "create2"))?;
+    alice.expect_xml(&notice_from(ROOM, ALICE))?;
+
+    affiliate(&mut alice, "member1", &grant("member", "dave@localhost"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "member1"))?;
+    dave.expect_xml(&format!(
+        "<message xmlns='{CLIENT}' from='{ROOM}' to='dave@localhost'><x xmlns='{MUC_USER}'><invite from='alice@localhost'/><password>cauldronburn</password></x></message>"
+    ))?;
+
+    join_with_password(&mut dave, FOURTHWITCH, "enter1", "cauldronburn")?;
+    dave.expect_xml(&presence(
+        FIRSTWITCH,
+        DAVE,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    let member = |jid| item("member", "participant", jid);
+    dave.expect_xml(&presence(FOURTHWITCH, DAVE, &member(None), &[110]))?;
+    dave.expect_xml(&subject(ROOM, DAVE))?;
+    alice.expect_xml(&presence(FOURTHWITCH, ALICE, &member(Some(DAVE)), &[]))?;
+
+    depart(&mut dave, FOURTHWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    dave.close()?;
     alice.close()
 }

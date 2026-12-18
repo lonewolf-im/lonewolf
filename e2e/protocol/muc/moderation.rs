@@ -19,6 +19,7 @@ use super::{
 pub(super) const ADMIN: &str = "http://jabber.org/protocol/muc#admin";
 pub(super) const REASON: &str = "Avaunt, you cullion!";
 const WORTHY: &str = "A worthy fellow.";
+const UNWORTHY: &str = "Not so worthy after all!";
 
 pub(super) fn configure(alice: &mut Client, id: &str, fields: &[String]) -> TestResult {
     submit_to(alice, ROOM, id, fields)?;
@@ -26,7 +27,7 @@ pub(super) fn configure(alice: &mut Client, id: &str, fields: &[String]) -> Test
     alice.expect_xml(&notice_from(ROOM, ALICE))
 }
 
-fn enter_as_visitor(alice: &mut Client, bob: &mut Client) -> TestResult {
+pub(super) fn enter_as_visitor(alice: &mut Client, bob: &mut Client) -> TestResult {
     join(bob, THIRDWITCH)?;
     bob.expect_xml(&presence(
         FIRSTWITCH,
@@ -1315,7 +1316,7 @@ pub(super) fn moderated_room_with_visitor_bob(suite: &C2sSuite) -> TestResult<(C
 }
 
 /// Bob's role changes to `role`, which every client of `others` is told without bob's real JID.
-fn bob_regraded(
+pub(super) fn bob_regraded(
     alice: &mut Client,
     bob: &mut Client,
     others: &mut [(&mut Client, &str)],
@@ -1475,7 +1476,10 @@ fn approval_that_does_not_match_grants_nothing() -> TestResult {
     alice.close()
 }
 
-fn bob_enters_moderated_as_participant(alice: &mut Client, bob: &mut Client) -> TestResult {
+pub(super) fn bob_enters_moderated_as_participant(
+    alice: &mut Client,
+    bob: &mut Client,
+) -> TestResult {
     join(bob, THIRDWITCH)?;
     bob.expect_xml(&presence(
         FIRSTWITCH,
@@ -1624,4 +1628,86 @@ fn visitor_changes_nickname_and_stays_a_visitor() -> TestResult {
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()
+}
+
+#[test]
+fn voice_and_moderator_changes_carry_their_reason() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+
+    set_roles(
+        &mut alice,
+        "voice2",
+        &role_because("secondwitch", "visitor", UNWORTHY),
+    )?;
+    let silenced = |jid| by_firstwitch("visitor", jid, Some(UNWORTHY));
+    alice.expect_xml(&result_from(ROOM, ALICE, "voice2"))?;
+    alice.expect_xml(&presence(SECONDWITCH, ALICE, &silenced(Some(CAROL)), &[]))?;
+    bob.expect_xml(&presence(SECONDWITCH, BOB, &silenced(None), &[]))?;
+    carol.expect_xml(&presence(SECONDWITCH, CAROL, &silenced(None), &[110]))?;
+
+    set_roles(
+        &mut alice,
+        "mod1",
+        &role_because("thirdwitch", "moderator", WORTHY),
+    )?;
+    let promoted = |jid| by_firstwitch("moderator", jid, Some(WORTHY));
+    alice.expect_xml(&result_from(ROOM, ALICE, "mod1"))?;
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &promoted(Some(BOB)), &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &promoted(Some(BOB)), &[110]))?;
+    carol.expect_xml(&presence(THIRDWITCH, CAROL, &promoted(None), &[]))?;
+
+    set_roles(
+        &mut alice,
+        "mod2",
+        &role_because("thirdwitch", "participant", UNWORTHY),
+    )?;
+    let demoted = |jid| by_firstwitch("participant", jid, Some(UNWORTHY));
+    alice.expect_xml(&result_from(ROOM, ALICE, "mod2"))?;
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &demoted(Some(BOB)), &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &demoted(None), &[110]))?;
+    carol.expect_xml(&presence(THIRDWITCH, CAROL, &demoted(None), &[]))?;
+
+    leave_all(alice, bob, carol)
+}
+
+#[test]
+fn a_moderator_without_an_affiliation_reads_the_role_lists() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob, mut carol) = room_with_bob_and_carol(&suite)?;
+
+    set_roles(&mut alice, "mod1", &role("thirdwitch", "moderator"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "mod1"))?;
+    let promoted = |jid| by_firstwitch("moderator", jid, None);
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &promoted(Some(BOB)), &[]))?;
+    bob.expect_xml(&presence(THIRDWITCH, BOB, &promoted(Some(BOB)), &[110]))?;
+    carol.expect_xml(&presence(THIRDWITCH, CAROL, &promoted(None), &[]))?;
+    let moderators = [
+        listed("owner", ALICE, "firstwitch", "moderator"),
+        listed("none", BOB, "thirdwitch", "moderator"),
+    ]
+    .concat();
+    let voiced = listed("none", CAROL, "secondwitch", "participant");
+    for (id, role, content) in [
+        ("mod3", "moderator", &moderators),
+        ("voice3", "participant", &voiced),
+    ] {
+        list_roles(&mut bob, id, role, None)?;
+        bob.expect_xml(&role_list(id, BOB, content))?;
+    }
+
+    set_roles(&mut alice, "mod2", &role("thirdwitch", "participant"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "mod2"))?;
+    bob_regraded(
+        &mut alice,
+        &mut bob,
+        &mut [(&mut carol, CAROL)],
+        "participant",
+    )?;
+    for (id, role) in [("mod4", "moderator"), ("voice4", "participant")] {
+        list_roles(&mut bob, id, role, None)?;
+        expect_refusal(&mut bob, &iq_refusal(id, BOB, "auth", "forbidden"))?;
+    }
+
+    leave_all(alice, bob, carol)
 }

@@ -187,3 +187,35 @@ fn cleared_subject_is_sent_empty_with_a_delay() -> TestResult {
     })?;
     leave_all(alice, bob, carol)
 }
+
+#[test]
+fn subject_over_the_size_limit_is_a_policy_violation() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let fits = format!("<subject>{}</subject>", "x".repeat(1_900));
+    let oversized = format!("<subject>{}</subject>", "x".repeat(2_048));
+
+    change_subject(&mut alice, "fits", &fits)?;
+    alice.expect_xml(&reflected(FIRSTWITCH, ALICE, "fits", &fits))?;
+    bob.expect_xml(&reflected(FIRSTWITCH, BOB, "fits", &fits))?;
+
+    change_subject(&mut alice, "oversized", &oversized)?;
+    expect_refusal(
+        &mut alice,
+        &format!(
+            "<message xmlns='{CLIENT}' type='error' id='oversized' from='{ROOM}' to='{ALICE}'>{}</message>",
+            stanza_error("modify", "policy-violation")
+        ),
+    )?;
+    alice.send(&format!(
+        "<message type='groupchat' to='{ROOM}' id='after-subject'><body>{BODY}</body></message>"
+    ))?;
+    alice.expect_xml(&groupchat(FIRSTWITCH, ALICE, "after-subject"))?;
+    bob.expect_xml(&groupchat(FIRSTWITCH, BOB, "after-subject"))?;
+
+    let carol = carol_joins(&suite, &mut alice, &mut bob, |carol| {
+        expect_delayed(carol, ROOM, &groupchat(FIRSTWITCH, CAROL, "after-subject"))?;
+        expect_delayed(carol, ROOM, &stored_subject(FIRSTWITCH, CAROL, &fits))
+    })?;
+    leave_all(alice, bob, carol)
+}

@@ -651,7 +651,12 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         if unavailable {
             let status = presence::status_text(view).map_err(internal)?;
             let request = Request {
-                id: None,
+                // Nothing refuses a leave, so an ID over the limit is left out of the answer instead.
+                id: view
+                    .id()
+                    .map_err(internal)?
+                    .filter(|id| id.len() <= MAX_REQUEST_ID_BYTES)
+                    .map(Box::from),
                 kind: RequestKind::Presence { echo_muc: has_muc },
                 nick: Some(asked),
                 real: Arc::clone(&real),

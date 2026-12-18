@@ -285,6 +285,15 @@ fn presence_stanza<A: ChunkAllocator>(
     spec: &PresenceSpec<'_, '_>,
     arena: &mut Arena<A>,
 ) -> Result<Stanza, BuildError> {
+    presence_builder(from, to, spec, arena)?.build()
+}
+
+fn presence_builder<'a, A: ChunkAllocator>(
+    from: Jid,
+    to: Jid,
+    spec: &PresenceSpec<'_, '_>,
+    arena: &'a mut Arena<A>,
+) -> Result<StanzaBuilder<'a, A>, BuildError> {
     let mut children = Vec::with_capacity(4);
     if let Some(root) = spec.retained {
         for node in root.children()? {
@@ -313,7 +322,7 @@ fn presence_stanza<A: ChunkAllocator>(
     for child in children {
         builder = builder.child(child)?;
     }
-    builder.build()
+    Ok(builder)
 }
 
 /// The member's retained presence from its occupant JID. `retained` caches the parse for every recipient of one event.
@@ -1251,6 +1260,8 @@ enum Cast<A: ChunkAllocator> {
     },
     Departed {
         leaver: Occupant,
+        /// The ID of the leave, which only the leaver gets back.
+        id: Option<Box<str>>,
         status: Option<Arc<str>>,
         lang: Option<Arc<str>>,
         destroyed: bool,
@@ -1323,6 +1334,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
     fn leaver_stanza(&self, arena: &mut Arena<A>) -> Result<(Stanza, &Occupant), DeliveryError> {
         let Cast::Departed {
             leaver,
+            id,
             status,
             lang,
             destroyed,
@@ -1357,7 +1369,10 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 codes,
             }
         };
-        Ok((presence_stanza(from, to, &spec, arena)?, leaver))
+        let stanza = presence_builder(from, to, &spec, arena)?
+            .id(id.as_deref())?
+            .build()?;
+        Ok((stanza, leaver))
     }
 
     fn emit_leaver(&self) -> Result<Outgoing<A>, DeliveryError> {
@@ -1712,6 +1727,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     .map(Arc::from);
                 let cast = Cast::Departed {
                     leaver,
+                    id: request.as_mut().and_then(|request| request.id.take()),
                     status,
                     lang,
                     destroyed,

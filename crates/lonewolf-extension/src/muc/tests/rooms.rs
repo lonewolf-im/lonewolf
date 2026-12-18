@@ -963,21 +963,26 @@ fn leave_from_a_sender_without_a_visit_is_ignored() {
 
 #[test]
 fn leave_is_never_refused_for_its_request_id() {
-    let h = harness();
-    open_room(&h);
-    let leave = presence(
-        ALICE,
-        FIRSTWITCH,
-        &"a".repeat(2_000),
-        PresenceType::Unavailable,
-        &[],
-    );
-    h.send(leave).unwrap();
-    assert!(h.routed().is_empty());
-    let delivered = h.delivered();
-    assert_eq!(delivered.len(), 1, "{delivered:?}");
-    assert!(delivered[0].xml.contains("type=\"unavailable\""));
-    assert!(!delivered[0].xml.contains(" id="));
+    for (length, repeated) in [(1_024, true), (1_025, false)] {
+        let h = harness();
+        open_room(&h);
+        let id = "a".repeat(length);
+        h.send(presence(
+            ALICE,
+            FIRSTWITCH,
+            &id,
+            PresenceType::Unavailable,
+            &[],
+        ))
+        .unwrap();
+        assert!(h.routed().is_empty());
+        let delivered = h.delivered();
+        assert_eq!(delivered.len(), 1, "{delivered:?}");
+        let xml = &delivered[0].xml;
+        assert!(xml.contains("type=\"unavailable\""), "{xml}");
+        assert_eq!(xml.contains(&format!(" id=\"{id}\"")), repeated, "{xml}");
+        assert_eq!(xml.contains(" id="), repeated, "{xml}");
+    }
 }
 
 #[test]

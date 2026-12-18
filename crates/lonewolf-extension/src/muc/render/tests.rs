@@ -542,7 +542,7 @@ fn non_anonymous_room_sends_jid_to_everyone_and_100_to_the_joiner() {
         [presence(
             &occupant("hag"),
             CAROL,
-            " type=\"unavailable\"",
+            " id=\"id1\" type=\"unavailable\"",
             &item("none", "none", Some(CAROL)),
             "<status code=\"110\"/>"
         )]
@@ -1082,19 +1082,24 @@ fn unavailable_keeps_item_with_role_none_and_status_text() {
 
     let out = rig.leave(BOB, Some("Exit, pursued by a bear."));
     let status = "<status>Exit, pursued by a bear.</status>";
-    let unavailable = |to: &str, jid: Option<&str>, extra: &str| {
+    let unavailable = |to: &str, id: &str, jid: Option<&str>, extra: &str| {
         format!(
-            "<presence xmlns=\"jabber:client\" from=\"{}\" to=\"{to}\" type=\"unavailable\">{status}<x xmlns=\"http://jabber.org/protocol/muc#user\">{}{extra}</x></presence>",
+            "<presence xmlns=\"jabber:client\" from=\"{}\" to=\"{to}\"{id} type=\"unavailable\">{status}<x xmlns=\"http://jabber.org/protocol/muc#user\">{}{extra}</x></presence>",
             occupant("bob"),
             item("none", "none", jid),
         )
     };
     assert_eq!(
         to(&out, BOB),
-        [unavailable(BOB, None, "<status code=\"110\"/>")]
+        [unavailable(
+            BOB,
+            " id=\"id1\"",
+            None,
+            "<status code=\"110\"/>"
+        )]
     );
-    assert_eq!(to(&out, ALICE), [unavailable(ALICE, Some(BOB), "")]);
-    assert_eq!(to(&out, CAROL), [unavailable(CAROL, None, "")]);
+    assert_eq!(to(&out, ALICE), [unavailable(ALICE, "", Some(BOB), "")]);
+    assert_eq!(to(&out, CAROL), [unavailable(CAROL, "", None, "")]);
 
     let out = rig.leave(ALICE, None);
     assert_eq!(
@@ -1102,7 +1107,7 @@ fn unavailable_keeps_item_with_role_none_and_status_text() {
         [presence(
             &occupant("alice"),
             ALICE,
-            " type=\"unavailable\"",
+            " id=\"id1\" type=\"unavailable\"",
             &item("owner", "none", Some(ALICE)),
             "<status code=\"110\"/>"
         )]
@@ -1174,7 +1179,7 @@ fn owner_leaving_a_locked_room_gets_the_destroy_presence() {
         [presence(
             &occupant("alice"),
             ALICE,
-            " type=\"unavailable\"",
+            " id=\"id1\" type=\"unavailable\"",
             &item("none", "none", Some(ALICE)),
             "",
         )

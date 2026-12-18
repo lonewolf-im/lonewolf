@@ -728,3 +728,51 @@ fn room_data_that_an_occupant_forges_in_a_presence_change_is_not_passed_on() -> 
     bob.close()?;
     alice.close()
 }
+
+#[test]
+fn the_id_of_a_leave_comes_back_to_the_leaver_alone() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let own = unavailable(THIRDWITCH, BOB, &item("none", "none", None), &[110]);
+    let others = unavailable(THIRDWITCH, ALICE, &item("none", "none", Some(BOB)), &[]);
+    let to_room = format!("to='{THIRDWITCH}'");
+
+    for (to, id) in [
+        (to_room.as_str(), "id='leave1'"),
+        (&to_room, "id='&lt;a&gt; &amp; &quot;b&quot; &apos;c&apos;'"),
+        ("", "id='offline'"),
+    ] {
+        bob.send(&format!("<presence type='unavailable' {to} {id}/>"))?;
+        if to.is_empty() {
+            assert_departure(&bob.receive()?, BOB);
+        }
+        bob.expect_xml(&own.replacen("<presence ", &format!("<presence {id} "), 1))?;
+        alice.expect_xml(&others)?;
+
+        enter_as_participant(
+            &mut bob,
+            BOB,
+            THIRDWITCH,
+            &[presence(
+                FIRSTWITCH,
+                BOB,
+                &item("owner", "moderator", None),
+                &[],
+            )],
+        )?;
+        alice.expect_xml(&presence(
+            THIRDWITCH,
+            ALICE,
+            &item("none", "participant", Some(BOB)),
+            &[],
+        ))?;
+    }
+
+    bob.send(&format!("<presence type='unavailable' {to_room}/>"))?;
+    bob.expect_xml(&own)?;
+    alice.expect_xml(&others)?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}

@@ -1711,3 +1711,29 @@ fn a_moderator_without_an_affiliation_reads_the_role_lists() -> TestResult {
 
     leave_all(alice, bob, carol)
 }
+
+#[test]
+fn a_voice_request_whose_form_type_is_not_hidden_reaches_the_moderator() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut bob) = moderated_room_with_visitor_bob(&suite)?;
+
+    bob.send(&format!(
+        r#"<message to="{ROOM}" id="yd53c486"><x xmlns="jabber:x:data" type="submit"><field var="FORM_TYPE" type="text-single"><value>http://jabber.org/protocol/muc#request</value></field><field var="muc#role" type="text-single"><value>participant</value></field></x></message>"#
+    ))?;
+    alice.expect_xml(&approval_form(ROOM, ALICE, BOB, "thirdwitch"))?;
+    decide_voice(
+        &mut alice,
+        ROOM,
+        "approve",
+        ["participant", BOB, "thirdwitch", "true"],
+    )?;
+    bob_regraded(&mut alice, &mut bob, &mut [], "participant")?;
+    say(&mut bob, "heard")?;
+    bob.expect_xml(&groupchat(THIRDWITCH, BOB, "heard"))?;
+    alice.expect_xml(&groupchat(THIRDWITCH, ALICE, "heard"))?;
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}

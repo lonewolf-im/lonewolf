@@ -105,19 +105,12 @@ pub fn single<'v>(values: &[&'v str]) -> Result<&'v str, FormError> {
     }
 }
 
-/// The `var` of a form field and whether the field names the form type (XEP-0068), None for any other child.
-fn field_var<'a, R: ArenaRead>(
-    child: &ElementRef<'a, R>,
-) -> Result<Option<(&'a str, bool)>, FormError> {
+/// The `var` of a form field, None for any other child.
+fn field_var<'a, R: ArenaRead>(child: &ElementRef<'a, R>) -> Result<Option<&'a str>, FormError> {
     if child.name() != "field" || child.namespace() != NAMESPACE {
         return Ok(None);
     }
-    let Some(var) = child.attribute("var", "")? else {
-        return Ok(None);
-    };
-    let kind = child.attribute("type", "")?;
-    let typing = var == FORM_TYPE && kind.is_none_or(|kind| kind == FieldType::Hidden.as_str());
-    Ok(Some((var, typing)))
+    Ok(child.attribute("var", "")?)
 }
 
 fn field_values<'a, R: ArenaRead>(
@@ -136,32 +129,26 @@ fn field_values<'a, R: ArenaRead>(
     Ok(())
 }
 
-/// Calls `field` with the `var` and values of every field of a `submit` form except its `FORM_TYPE`.
+/// Calls `field` with the `var` and values of every field of a `submit` form except `FORM_TYPE`.
 ///
-/// A `FORM_TYPE` without a `type` is the form type (XEP-0068), and a form of another type than `form_type` is
-/// malformed.
+/// A form that [`form_type`] reads as another type than `wanted` is malformed.
 pub fn read_submit<'a, R: ArenaRead>(
     form: &ElementRef<'a, R>,
-    form_type: &str,
+    wanted: &str,
     mut field: impl FnMut(&'a str, &[&'a str]) -> Result<(), FormError>,
 ) -> Result<(), FormError> {
-    let mut typed = false;
+    if form_type(form)?.is_some_and(|named| named != wanted) {
+        return Err(FormError::Malformed);
+    }
     let mut values = Vec::new();
     for node in form.children()? {
         let NodeRef::Element(child) = node? else {
             continue;
         };
-        let Some((var, typing)) = field_var(&child)? else {
+        let Some(var) = field_var(&child)?.filter(|&var| var != FORM_TYPE) else {
             continue;
         };
         field_values(&child, &mut values)?;
-        if typing {
-            if typed || single(&values)? != form_type {
-                return Err(FormError::Malformed);
-            }
-            typed = true;
-            continue;
-        }
         field(var, &values)?;
     }
     Ok(())
@@ -169,28 +156,33 @@ pub fn read_submit<'a, R: ArenaRead>(
 
 /// The form type (XEP-0068) that `form` names, None when it names none. Reads no other field.
 ///
+/// The first `FORM_TYPE` decides and the others are ignored, because some clients send the field twice. Outside a
+/// `submit` form, a field with a `type` other than `hidden` does not count.
+///
 /// # Errors
 ///
-/// Returns [`FormError::Malformed`] when the form names its type twice or with other than one value.
+/// Returns [`FormError::Malformed`] when the field that decides has other than one value.
 pub fn form_type<'a, R: ArenaRead>(form: &ElementRef<'a, R>) -> Result<Option<&'a str>, FormError> {
-    let mut named = None;
-    let mut values = Vec::new();
+    let submitted = form.attribute("type", "")? == Some("submit");
     for node in form.children()? {
         let NodeRef::Element(child) = node? else {
             continue;
         };
-        if !matches!(field_var(&child)?, Some((_, true))) {
+        if field_var(&child)? != Some(FORM_TYPE) {
             continue;
         }
-        field_values(&child, &mut values)?;
-        let [value] = values[..] else {
-            return Err(FormError::Malformed);
-        };
-        if named.replace(value).is_some() {
-            return Err(FormError::Malformed);
+        let kind = child.attribute("type", "")?;
+        if !submitted && kind.is_some_and(|kind| kind != FieldType::Hidden.as_str()) {
+            continue;
         }
+        let mut values = Vec::new();
+        field_values(&child, &mut values)?;
+        return match values[..] {
+            [value] => Ok(Some(value)),
+            _ => Err(FormError::Malformed),
+        };
     }
-    Ok(named)
+    Ok(None)
 }
 
 pub fn value_in<A: ChunkAllocator>(

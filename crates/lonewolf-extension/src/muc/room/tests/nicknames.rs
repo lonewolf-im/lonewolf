@@ -314,7 +314,7 @@ fn a_refused_joiner_learns_of_no_reservation() {
     for nick in ["thirdwitch", "free"] {
         assert_eq!(
             rig.reply(join_giving(CAROL, nick, "cauldronburn")),
-            Some(Reply::RegistrationRequired)
+            Some(Reply::MembersOnly)
         );
     }
 }

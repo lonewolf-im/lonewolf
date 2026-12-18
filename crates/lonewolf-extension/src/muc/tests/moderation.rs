@@ -714,7 +714,7 @@ pub(super) fn decision(nick: &str, jid: &str, allow: &str) -> El {
     ])
 }
 
-fn parse_voice(form: El) -> Result<Option<VoiceRequest>, StanzaErrorCondition> {
+pub(super) fn parse_voice(form: El) -> Result<Option<VoiceRequest>, StanzaErrorCondition> {
     let message = normal(HAG, &[el("body", CLIENT).text("Let me speak"), form]);
     let view = message.resolve().unwrap();
     let Some(form) = submitted_form(&view, voice::REQUEST_FORM_TYPE).unwrap() else {
@@ -847,8 +847,12 @@ fn other_normal_messages_to_the_room_stay_service_unavailable() {
             submitted(vec![form_field("muc#role", &["participant"])]),
         ),
         (
-            "two form types",
-            submitted(vec![request_type(), request_type()]),
+            "another form type before its own",
+            submitted(vec![
+                form_field("FORM_TYPE", &["http://jabber.org/protocol/muc#roomconfig"]),
+                request_type(),
+                form_field("muc#role", &["participant"]),
+            ]),
         ),
     ];
     for (shape, child) in cases {

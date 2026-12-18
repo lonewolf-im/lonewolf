@@ -334,6 +334,12 @@ fn stanza_error(error_type: &str, condition: &str) -> String {
     format!("<error type='{error_type}'><{condition} xmlns='{STANZAS}'/></error>")
 }
 
+fn described_error(error_type: &str, condition: &str, text: &str) -> String {
+    format!(
+        "<error type='{error_type}'><{condition} xmlns='{STANZAS}'/><text xmlns='{STANZAS}' xml:lang='en'>{text}</text></error>"
+    )
+}
+
 fn refused_join(client: &mut Client, id: &str, occupant: &str) -> TestResult {
     client.send(&format!(
         "<presence to='{occupant}' id='{id}'><x xmlns='{MUC}'/></presence>"
@@ -1679,15 +1685,16 @@ fn full_room_refuses_participants_but_admits_owner_sessions() -> TestResult {
     open(&mut desk, ALICE, FIRSTWITCH)?;
 
     refused_join(&mut bob, "n13mt3l", THIRDWITCH)?;
-    expect_refusal(
-        &mut bob,
-        &presence_refusal(
-            "n13mt3l",
-            THIRDWITCH,
-            BOB,
-            &stanza_error("wait", "service-unavailable"),
+    bob.expect_xml(&presence_refusal(
+        "n13mt3l",
+        THIRDWITCH,
+        BOB,
+        &described_error(
+            "wait",
+            "service-unavailable",
+            "The room is full. Try again later.",
         ),
-    )?;
+    ))?;
 
     join(&mut phone, SECONDWITCH)?;
     phone.expect_xml(&presence(

@@ -129,29 +129,29 @@ fn list_single_value_outside_the_options_is_invalid() {
 }
 
 #[test]
-fn form_type_without_type_attribute_counts_as_form_type() {
+fn the_first_form_type_counts_whatever_the_type_of_its_field() {
     let untyped = || field("FORM_TYPE", &[ROOMCONFIG_FORM_TYPE]);
-    assert_eq!(submitted(vec![untyped()]), Some(Submission::default()));
-    assert_eq!(submitted(vec![form_type()]), Some(Submission::default()));
-    assert_eq!(submitted(Vec::new()), Some(Submission::default()));
-    for other in [
-        field("FORM_TYPE", &["http://jabber.org/protocol/muc#register"]),
-        field("FORM_TYPE", &["http://jabber.org/protocol/muc#register"]).attr("type", "hidden"),
-        field("FORM_TYPE", &[]),
+    let visible = || untyped().attr("type", "text-single");
+    let another = || field("FORM_TYPE", &["http://jabber.org/protocol/muc#register"]);
+    for accepted in [
+        Vec::new(),
+        vec![untyped()],
+        vec![form_type()],
+        vec![visible()],
+        vec![form_type(), form_type()],
+        vec![visible(), another()],
     ] {
-        assert_eq!(submitted(vec![other]), None);
+        assert_eq!(submitted(accepted), Some(Submission::default()));
     }
-    assert_eq!(
-        submitted(vec![untyped(), form_type()]),
-        None,
-        "a form has one form type"
-    );
-    let text = field("FORM_TYPE", &["urn:example:other"]).attr("type", "text-single");
-    assert_eq!(
-        submitted(vec![form_type(), text]),
-        Some(Submission::default()),
-        "a typed field named FORM_TYPE is an ordinary field"
-    );
+    for refused in [
+        vec![another()],
+        vec![another().attr("type", "hidden")],
+        vec![another().attr("type", "text-single")],
+        vec![field("FORM_TYPE", &[])],
+        vec![another(), form_type()],
+    ] {
+        assert_eq!(submitted(refused), None);
+    }
 }
 
 #[test]

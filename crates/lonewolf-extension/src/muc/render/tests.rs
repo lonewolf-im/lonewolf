@@ -3348,7 +3348,7 @@ fn members_only_join_refusal_is_registration_required_of_type_auth() {
     assert_eq!(
         to(&out, BOB),
         [format!(
-            "<presence xmlns=\"jabber:client\" from=\"{}\" to=\"{BOB}\" id=\"id1\" type=\"error\"><x xmlns=\"http://jabber.org/protocol/muc\"/><error type=\"auth\"><registration-required xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">The requested service admits only registered users.</text></error></presence>",
+            "<presence xmlns=\"jabber:client\" from=\"{}\" to=\"{BOB}\" id=\"id1\" type=\"error\"><x xmlns=\"http://jabber.org/protocol/muc\"/><error type=\"auth\"><registration-required xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">Only members can enter this room.</text></error></presence>",
             occupant("bob")
         )]
     );

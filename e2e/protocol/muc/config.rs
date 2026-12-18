@@ -971,3 +971,65 @@ fn configuration_fields_for_admins_owners_and_the_member_list_change_nothing() -
 
     leave_all(alice, bob, carol)
 }
+
+#[test]
+fn a_form_with_two_form_types_changes_a_setting_when_the_first_is_the_configuration() -> TestResult
+{
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let mut alice = alice(&suite)?;
+    open(&mut alice, ALICE, FIRSTWITCH)?;
+    let other = field("FORM_TYPE", &["http://jabber.org/protocol/muc#register"]);
+
+    submit(
+        &mut alice,
+        "twice",
+        &[form_type(), form_type(), field(ROOMNAME, &["A Dark Cave"])],
+    )?;
+    alice.expect_xml(&result(ALICE, "twice"))?;
+    alice.expect_xml(&notice(ALICE))?;
+    submit(
+        &mut alice,
+        "first",
+        &[
+            form_type(),
+            other.clone(),
+            field(ROOMDESC, &["The place for all good witches!"]),
+        ],
+    )?;
+    alice.expect_xml(&result(ALICE, "first"))?;
+    alice.expect_xml(&notice(ALICE))?;
+    for (id, fields) in [
+        (
+            "second",
+            [other, form_type(), field(ROOMNAME, &["The Heath"])],
+        ),
+        (
+            "repeated",
+            [
+                form_type(),
+                field(ROOMNAME, &["The Heath"]),
+                field(ROOMNAME, &["The Heath"]),
+            ],
+        ),
+    ] {
+        submit(&mut alice, id, &fields)?;
+        expect_refusal(
+            &mut alice,
+            &iq_refusal(id, ALICE, "modify", "not-acceptable"),
+        )?;
+    }
+    request_form(&mut alice, "current")?;
+    alice.expect_xml(&form(
+        ROOM,
+        ALICE,
+        "current",
+        &Settings {
+            name: "A Dark Cave",
+            description: "The place for all good witches!",
+            ..DEFAULTS
+        },
+    ))?;
+
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    alice.close()
+}

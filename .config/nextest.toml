@@ -1,5 +1,7 @@
 [test-groups]
 protocol-servers = { max-threads = 8 }
+# Other servers reach Lonewolf only on port 5269.
+interop = { max-threads = 1 }
 
 [[profile.default.overrides]]
 filter = '''
@@ -11,6 +13,10 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = 'binary(e2e_protocol) | binary(e2e_benchmark_remote) | binary(e2e_benchmark_local)'
 test-group = 'protocol-servers'
+
+[[profile.default.overrides]]
+filter = 'binary(e2e_interop)'
+test-group = 'interop'
 
 [profile.ci]
 test-threads = 8

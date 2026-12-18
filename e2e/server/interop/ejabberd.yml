@@ -1,0 +1,31 @@
+hosts:
+  - ejabberd.test
+
+loglevel: info
+
+ca_file: /opt/ejabberd/conf/trust-anchors.pem
+certfiles:
+  - /opt/ejabberd/conf/certificate-ejabberd.pem
+  - /opt/ejabberd/conf/private-key-ejabberd.pem
+acme:
+  auto: false
+
+listen:
+  -
+    port: 5222
+    module: ejabberd_c2s
+    starttls_required: true
+  -
+    port: 5269
+    module: ejabberd_s2s_in
+
+s2s_use_starttls: required
+
+modules:
+  mod_carboncopy: {}
+  mod_disco: {}
+  mod_muc:
+    access_create: all
+  mod_roster: {}
+  mod_version:
+    show_os: false

@@ -1,0 +1,11 @@
+# The harness and interop.yml run these images by digest. The tag shows which release the digest was.
+
+[prosody]
+image = "docker.io/prosodyim/prosody"
+tag = "13.0"
+digest = "sha256:a16187c6d836237a507184985c902cd4e58267390df23ebd6d111b0c30916d01"
+
+[ejabberd]
+image = "ghcr.io/processone/ejabberd"
+tag = "26.09.1"
+digest = "sha256:1842577c33c8088ea15a2a7f940a7b8ffcfb09a4d1c0e713caf03df663f3b069"

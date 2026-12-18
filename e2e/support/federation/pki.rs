@@ -25,6 +25,10 @@ impl FederationCa {
     pub fn new(directory: &Path) -> TestResult<Self> {
         let mut parameters = CertificateParams::new(Vec::<String>::new())?;
         parameters.serial_number = Some(1u64.into());
+        // OpenSSL takes a certificate whose issuer has its own name for a self-signed one.
+        parameters
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "Lonewolf test CA");
         parameters.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
         parameters.key_usages = vec![
             rcgen::KeyUsagePurpose::KeyCertSign,

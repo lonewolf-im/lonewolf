@@ -2,8 +2,6 @@
 
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{Read, Write as _};
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -12,15 +10,14 @@ use nix::sys::signal::Signal;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::{Reader, XmlVersion};
 
-use super::TestResult;
-use super::process::{Server, TIMEOUT};
+use super::process::Server;
 use super::support::pki::FederationCa;
+use super::{ADMIN_SOCKET, TestResult, create_account};
 
 const JAR_VARIABLE: &str = "LONEWOLF_INTEROP_SUITE_JAR";
 const LOG_VARIABLE: &str = "LONEWOLF_INTEROP_LOG_DIR";
 const DOMAIN: &str = "interop.test";
 const SPECIFICATION: &str = "XEP-0045";
-const ADMIN_SOCKET: &str = "private/admin.sock";
 const OUTCOMES: [&str; 3] = ["defect", "limit", "suite"];
 
 #[test]
@@ -149,21 +146,11 @@ impl Account {
             username: format!("suite-{}", number.to_ascii_lowercase()),
             password: format!("{:032x}", u128::from_ne_bytes(secret)),
         };
-        let body = format!(
-            r#"{{"jid":"{}@{DOMAIN}","password":"{}"}}"#,
-            account.username, account.password
-        );
-        let mut stream = UnixStream::connect(server.directory.path().join(ADMIN_SOCKET))?;
-        stream.set_read_timeout(Some(TIMEOUT))?;
-        stream.set_write_timeout(Some(TIMEOUT))?;
-        write!(
-            stream,
-            "POST /v1/accounts HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
+        create_account(
+            server,
+            &format!("{}@{DOMAIN}", account.username),
+            &account.password,
         )?;
-        let mut response = String::new();
-        stream.read_to_string(&mut response)?;
-        assert!(response.starts_with("HTTP/1.1 201"), "{response}");
         Ok(account)
     }
 }

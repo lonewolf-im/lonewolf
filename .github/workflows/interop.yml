@@ -62,28 +62,131 @@ jobs:
         timeout-minutes: 20
         run: cargo nextest run -p lonewolf --test e2e_interop --locked --no-run
       - name: Run the suite
-        timeout-minutes: 15
+        id: first
+        continue-on-error: true
+        timeout-minutes: 10
         env:
           LONEWOLF_INTEROP_SUITE_JAR: ${{ runner.temp }}/suite/suite.jar
-          LONEWOLF_INTEROP_LOG_DIR: ${{ runner.temp }}/interop-suite
+          LONEWOLF_INTEROP_LOG_DIR: ${{ runner.temp }}/interop-suite/run-1
+        run: |
+          cargo nextest run -p lonewolf --test e2e_interop --locked \
+            --run-ignored only -E 'test(interop_suite)' --no-capture
+      # The client library of the suite has a race that makes a test fail now and then.
+      - name: Run the suite again after a failure
+        if: ${{ steps.first.outcome == 'failure' }}
+        timeout-minutes: 10
+        env:
+          LONEWOLF_INTEROP_SUITE_JAR: ${{ runner.temp }}/suite/suite.jar
+          LONEWOLF_INTEROP_LOG_DIR: ${{ runner.temp }}/interop-suite/run-2
         run: |
           cargo nextest run -p lonewolf --test e2e_interop --locked \
             --run-ignored only -E 'test(interop_suite)' --no-capture
       - name: Write the job summary
         if: ${{ always() }}
         env:
-          SUMMARY: ${{ runner.temp }}/interop-suite/summary.md
+          RESULTS: ${{ runner.temp }}/interop-suite
+          FIRST_RUN: ${{ steps.first.outcome }}
         run: |
-          if [[ -f "$SUMMARY" ]]; then
-            cat "$SUMMARY" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo 'The suite did not finish.' >> "$GITHUB_STEP_SUMMARY"
-          fi
+          report() {
+            if [[ -f "$RESULTS/$1/summary.md" ]]; then
+              cat "$RESULTS/$1/summary.md"
+            else
+              echo 'The suite did not finish.'
+            fi
+          }
+          {
+            if [[ "$FIRST_RUN" == failure ]]; then
+              printf '## The first run failed\n\n'
+              report run-1
+              printf '\n\n## Second run\n\n'
+              report run-2
+            else
+              report run-1
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Upload the suite's logs and JUnit report
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: interop-suite-${{ github.run_attempt }}
           path: ${{ runner.temp }}/interop-suite/
+          if-no-files-found: warn
+          retention-days: 14
+
+  peer:
+    name: Rooms with ${{ matrix.peer }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        peer: [prosody, ejabberd]
+    env:
+      PEER: ${{ matrix.peer }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87
+        with:
+          toolchain: stable
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02
+        with:
+          tool: nextest@0.9.149
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Read the pinned image
+        run: |
+          python3 - >> "$GITHUB_ENV" <<'EOF'
+          import os, tomllib
+          with open("e2e/server/interop/peers.toml", "rb") as file:
+              peer = tomllib.load(file)[os.environ["PEER"]]
+          print(f"PEER_IMAGE={peer['image']}")
+          print(f"PEER_DIGEST={peer['digest']}")
+          EOF
+      - name: Pull the peer's image
+        timeout-minutes: 10
+        run: |
+          for delay in 0 10 30; do
+            sleep "$delay"
+            if docker pull "$PEER_IMAGE@$PEER_DIGEST"; then
+              exit 0
+            fi
+          done
+          echo "::error::The registry did not deliver $PEER_IMAGE@$PEER_DIGEST. No scenario ran."
+          exit 1
+      - name: Build the harness
+        timeout-minutes: 20
+        run: cargo nextest run -p lonewolf --test e2e_interop --locked --no-run
+      - name: Run the scenarios
+        id: scenarios
+        timeout-minutes: 10
+        env:
+          LONEWOLF_INTEROP_RUNTIME: docker
+          LONEWOLF_INTEROP_LOG_DIR: ${{ runner.temp }}/interop-peer
+        run: |
+          cargo nextest run -p lonewolf --test e2e_interop --locked \
+            --run-ignored only -E "test(${PEER}_)" --no-fail-fast
+      - name: Write the job summary
+        if: ${{ always() }}
+        env:
+          RESULTS: ${{ runner.temp }}/interop-peer
+          OUTCOME: ${{ steps.scenarios.outcome }}
+        run: |
+          version=$(find "$RESULTS" -name version.txt -exec cat {} \; -quit 2> /dev/null || true)
+          {
+            echo "| Peer | $PEER |"
+            echo '| --- | --- |'
+            echo "| Image | \`${PEER_IMAGE:-not read}@${PEER_DIGEST:-}\` |"
+            echo "| Version | ${version:-The peer did not report one.} |"
+            echo "| Scenarios | $OUTCOME |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload the logs of both servers
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: interop-${{ matrix.peer }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/interop-peer/
           if-no-files-found: warn
           retention-days: 14

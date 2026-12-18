@@ -13,9 +13,9 @@ use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::{Client, PASSWORD, TestResult, declarations};
 
 use super::config::{
-    DEFAULTS, MEMBERSONLY, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMNAME, SECRET,
-    Settings, WHOIS, field, form, join_with_password, notice_from, request_form_of, result_from,
-    status_notice_from, submit_to,
+    DEFAULTS, LANG, MEMBERSONLY, MODERATEDROOM, PERSISTENTROOM, PROTECTED, PUBLICROOM, ROOMDESC,
+    ROOMNAME, SECRET, Settings, WHOIS, field, form, join_with_password, notice_from,
+    request_form_of, result_from, status_notice_from, submit_to,
 };
 use super::invitations::{budget_refusal, decline_in, direct_invitation, from_room, invite_in};
 use super::moderation::{
@@ -30,7 +30,8 @@ use super::paging::{count_only, items, list, occupant, open_public, page, page_s
 use super::{
     BODY, CLIENT, DELAY, DISCO_INFO, DISCO_ITEMS, INSTANT, MUC, MUC_OWNER, MUC_USER, RSM, STANZAS,
     assert_refusal, assert_service_info, create, depart, expect_delayed, expect_owner_gone,
-    groupchat, item, presence, renamed_item, statuses, stored_subject, subject, unavailable,
+    groupchat, item, presence, presence_refusal, refused_join, renamed_item, roominfo,
+    roominfo_field, statuses, stored_subject, subject, unavailable,
 };
 
 const SERVICE: &str = "conference.a.test";
@@ -4533,6 +4534,502 @@ fn remote_server_that_stops_reading_does_not_hold_up_local_occupants() -> TestRe
     drop(replies);
     carol.close()?;
     alice.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_user_reads_the_room_features_and_room_information() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    create(&mut alice, ALICE, firstwitch)?;
+    submit_to(
+        &mut alice,
+        room,
+        "configure",
+        &[
+            field(ROOMNAME, &["A Dark Cave"]),
+            field(ROOMDESC, &["The place for all good witches!"]),
+            field(LANG, &["en"]),
+            field(PUBLICROOM, &["1"]),
+            field("muc#roomconfig_changesubject", &["1"]),
+            field(PROTECTED, &["1"]),
+            field(SECRET, &["cauldronburn"]),
+            field(WHOIS, &["anyone"]),
+        ],
+    )?;
+    alice.expect_xml(&result_from(room, ALICE, "configure"))?;
+    alice.expect_xml(&status_notice_from(room, ALICE, &[172, 104]))?;
+
+    bob.send(&format!(
+        "<iq type='get' to='{room}' id='ik3vs715'><query xmlns='{DISCO_INFO}'/></iq>"
+    ))?;
+    let features: String = [
+        "http://jabber.org/protocol/muc",
+        "http://jabber.org/protocol/muc#register",
+        "http://jabber.org/protocol/muc#stable_id",
+        "http://jabber.org/protocol/rsm",
+        "jabber:iq:register",
+        "muc_public",
+        "muc_temporary",
+        "muc_passwordprotected",
+        "muc_nonanonymous",
+        "muc_open",
+        "muc_unmoderated",
+    ]
+    .iter()
+    .map(|feature| format!("<feature var='{feature}'/>"))
+    .collect();
+    let fields = [
+        roominfo_field(
+            "muc#roominfo_description",
+            None,
+            "Description",
+            "The place for all good witches!",
+        ),
+        roominfo_field("muc#roominfo_lang", None, "Language of discussion", "en"),
+        roominfo_field(
+            "muc#roominfo_subjectmod",
+            Some("boolean"),
+            "Subject can be modified",
+            "1",
+        ),
+        roominfo_field("muc#roominfo_occupants", None, "Number of occupants", "1"),
+    ]
+    .concat();
+    bob.expect_xml(&remote(format!(
+        "<iq xmlns='{CLIENT}' type='result' id='ik3vs715' from='{room}' to='{BOB}'><query xmlns='{DISCO_INFO}'><identity category='conference' name='A Dark Cave' type='text'/>{features}{}</query></iq>",
+        roominfo(&fields)
+    )))?;
+
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn local_moderator_silences_and_voices_a_remote_occupant() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    submit_to(
+        &mut alice,
+        room,
+        "moderated",
+        &[field(MODERATEDROOM, &["1"])],
+    )?;
+    alice.expect_xml(&result_from(room, ALICE, "moderated"))?;
+    alice.expect_xml(&notice_from(room, ALICE))?;
+    bob.expect_xml(&remote(notice_from(room, BOB)))?;
+
+    affiliate_in(
+        &mut alice,
+        room,
+        "voice1",
+        "<item nick='thirdwitch' role='visitor'/>",
+    )?;
+    let silenced = |jid| changed("none", "visitor", jid, Some("firstwitch"), None);
+    alice.expect_xml(&result_from(room, ALICE, "voice1"))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &silenced(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(thirdwitch, BOB, &silenced(None), &[110])))?;
+    say_in(&mut bob, room, "silenced")?;
+    assert_refusal(
+        bob.receive()?,
+        &remote(format!(
+            "<message xmlns='{CLIENT}' type='error' id='silenced' from='{room}' to='{BOB}'><error type='auth'><forbidden xmlns='{STANZAS}'/></error></message>"
+        )),
+    )?;
+    say_in(&mut alice, room, "after-refusal")?;
+    alice.expect_xml(&groupchat(firstwitch, ALICE, "after-refusal"))?;
+    bob.expect_xml(&remote(groupchat(firstwitch, BOB, "after-refusal")))?;
+
+    affiliate_in(
+        &mut alice,
+        room,
+        "voice2",
+        "<item nick='thirdwitch' role='participant'/>",
+    )?;
+    let voiced = |jid| changed("none", "participant", jid, Some("firstwitch"), None);
+    alice.expect_xml(&result_from(room, ALICE, "voice2"))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &voiced(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(thirdwitch, BOB, &voiced(None), &[110])))?;
+    say_in(&mut bob, room, "heard")?;
+    bob.expect_xml(&remote(groupchat(thirdwitch, BOB, "heard")))?;
+    alice.expect_xml(&remote(groupchat(thirdwitch, ALICE, "heard")))?;
+
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_admin_is_demoted_and_every_occupant_is_told() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let admins = |alice: &mut Client, id: &str, entries: &str| -> TestResult {
+        alice.send(&format!(
+            "<iq type='get' to='{room}' id='{id}'><query xmlns='{ADMIN}'><item affiliation='admin'/></query></iq>"
+        ))?;
+        alice.expect_xml(&format!(
+            "<iq xmlns='{CLIENT}' type='result' id='{id}' from='{room}' to='{ALICE}'><query xmlns='{ADMIN}'>{entries}</query></iq>"
+        ))
+    };
+    let admin_bob = "<item affiliation='admin' jid='bob@b.test'/>";
+
+    affiliate_in(&mut alice, room, "admin1", admin_bob)?;
+    let admin = |jid| changed("admin", "moderator", jid, Some("firstwitch"), None);
+    alice.expect_xml(&result_from(room, ALICE, "admin1"))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &admin(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &admin(Some(BOB)),
+        &[110],
+    )))?;
+    admins(&mut alice, "admins1", admin_bob)?;
+
+    affiliate_in(
+        &mut alice,
+        room,
+        "admin2",
+        "<item affiliation='none' jid='bob@b.test'/>",
+    )?;
+    let demoted = |jid| changed("none", "participant", jid, Some("firstwitch"), None);
+    alice.expect_xml(&result_from(room, ALICE, "admin2"))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &demoted(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(thirdwitch, BOB, &demoted(None), &[110])))?;
+    admins(&mut alice, "admins2", "")?;
+
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn nicknames_of_a_remote_joiner_are_adapted_or_refused_like_local_ones() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    create(&mut alice, ALICE, firstwitch)?;
+    submit_to(&mut alice, room, "create1", &[])?;
+    alice.expect_xml(&result_from(room, ALICE, "create1"))?;
+    let enters = |bob: &mut Client, alice: &mut Client, asked: &str, kept: &str, codes: &[u16]| {
+        let occupant = format!("{room}/{kept}");
+        let participant = |jid| item("none", "participant", jid);
+        bob.send(&format!(
+            "<presence to='{room}/{asked}'><x xmlns='{MUC}'/></presence>"
+        ))?;
+        bob.expect_xml(&remote(presence(
+            firstwitch,
+            BOB,
+            &item("owner", "moderator", None),
+            &[],
+        )))?;
+        bob.expect_xml(&remote(presence(&occupant, BOB, &participant(None), codes)))?;
+        bob.expect_xml(&remote(subject(room, BOB)))?;
+        alice.expect_xml(&presence(&occupant, ALICE, &participant(Some(BOB)), &[]))
+    };
+    let malformed = format!("<error type='modify'><jid-malformed xmlns='{STANZAS}'/></error>");
+
+    enters(&mut bob, &mut alice, "\u{ff21}lice", "Alice", &[110, 210])?;
+    depart(&mut bob, &format!("{room}/Alice"), &mut [&mut alice])?;
+
+    for (id, nick) in [("emoji", "\u{1f600}"), ("blank", " ")] {
+        let occupant = format!("{room}/{nick}");
+        refused_join(&mut bob, id, &occupant)?;
+        assert_refusal(
+            bob.receive()?,
+            &remote(presence_refusal(id, &occupant, BOB, &malformed)),
+        )?;
+    }
+    refused_join(&mut bob, "space", &format!("{room}/\u{200b}\u{a0}"))?;
+    assert_refusal(
+        bob.receive()?,
+        &format!(
+            "<presence xmlns='{CLIENT}' type='error' id='space' from='b.test' to='{BOB}'>{malformed}</presence>"
+        ),
+    )?;
+
+    enters(&mut bob, &mut alice, "FirstWitch", "FirstWitch", &[110])?;
+    depart(&mut bob, &format!("{room}/FirstWitch"), &mut [&mut alice])?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_moderator_without_an_affiliation_gets_real_addresses_on_join() -> TestResult {
+    const DAVE: &str = "dave@a.test/cave";
+    let mut pair = start_federated_muc(true)?;
+    pair.a.create_account("dave", PASSWORD)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let mut carol = pair.a.connect("carol", PASSWORD, "tablet")?;
+    let mut dave = pair.a.connect("dave", PASSWORD, "cave")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let secondwitch = "room@conference.a.test/secondwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let fourthwitch = "room@conference.a.test/fourthwitch";
+    let participant = |jid| item("none", "participant", jid);
+
+    affiliate_in(
+        &mut alice,
+        room,
+        "mod1",
+        "<item nick='thirdwitch' role='moderator'/>",
+    )?;
+    let promoted = |jid| changed("none", "moderator", jid, Some("firstwitch"), None);
+    alice.expect_xml(&result_from(room, ALICE, "mod1"))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &promoted(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &promoted(Some(BOB)),
+        &[110],
+    )))?;
+    carol.send(&format!(
+        "<presence to='{secondwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        secondwitch,
+        BOB,
+        &participant(Some(CAROL)),
+        &[],
+    )))?;
+    alice.expect_xml(&presence(
+        secondwitch,
+        ALICE,
+        &participant(Some(CAROL)),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        firstwitch,
+        CAROL,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(
+        thirdwitch,
+        CAROL,
+        &item("none", "moderator", None),
+        &[],
+    ))?;
+    carol.expect_xml(&presence(secondwitch, CAROL, &participant(None), &[110]))?;
+    carol.expect_xml(&subject(room, CAROL))?;
+
+    affiliate_in(
+        &mut alice,
+        room,
+        "mod2",
+        "<item nick='thirdwitch' role='participant'/>",
+    )?;
+    let demoted = |jid| changed("none", "participant", jid, Some("firstwitch"), None);
+    alice.expect_xml(&result_from(room, ALICE, "mod2"))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &demoted(Some(BOB)), &[]))?;
+    bob.expect_xml(&remote(presence(thirdwitch, BOB, &demoted(None), &[110])))?;
+    carol.expect_xml(&presence(thirdwitch, CAROL, &demoted(None), &[]))?;
+    dave.send(&format!(
+        "<presence to='{fourthwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(fourthwitch, BOB, &participant(None), &[])))?;
+    alice.expect_xml(&presence(fourthwitch, ALICE, &participant(Some(DAVE)), &[]))?;
+    carol.expect_xml(&presence(fourthwitch, CAROL, &participant(None), &[]))?;
+    dave.expect_xml(&presence(
+        firstwitch,
+        DAVE,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    for occupant in [thirdwitch, secondwitch] {
+        dave.expect_xml(&presence(occupant, DAVE, &participant(None), &[]))?;
+    }
+    dave.expect_xml(&presence(fourthwitch, DAVE, &participant(None), &[110]))?;
+    dave.expect_xml(&subject(room, DAVE))?;
+
+    depart(
+        &mut dave,
+        fourthwitch,
+        &mut [&mut alice, &mut bob, &mut carol],
+    )?;
+    depart(&mut carol, secondwitch, &mut [&mut alice, &mut bob])?;
+    remote_bob_leaves(&mut alice, &mut bob)?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
+    carol.close()?;
+    dave.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_occupant_gets_104_for_a_new_setting_and_322_when_the_room_closes_to_non_members()
+-> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut bob) = room_with_remote_bob(&pair)?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+
+    submit_to(
+        &mut alice,
+        room,
+        "name1",
+        &[field(ROOMNAME, &["A Dark Cave"])],
+    )?;
+    alice.expect_xml(&result_from(room, ALICE, "name1"))?;
+    alice.expect_xml(&status_notice_from(room, ALICE, &[104]))?;
+    bob.expect_xml(&remote(status_notice_from(room, BOB, &[104])))?;
+
+    submit_to(&mut alice, room, "closed", &[field(MEMBERSONLY, &["1"])])?;
+    let removed = |jid| item("none", "none", jid);
+    bob.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB,
+        &removed(None),
+        &[110, 322],
+    )))?;
+    alice.expect_xml(&result_from(room, ALICE, "closed"))?;
+    alice.expect_xml(&unavailable(thirdwitch, ALICE, &removed(Some(BOB)), &[322]))?;
+    alice.expect_xml(&status_notice_from(room, ALICE, &[104]))?;
+
+    refused_join(&mut bob, "again1", thirdwitch)?;
+    assert_refusal(
+        bob.receive()?,
+        &remote(presence_refusal(
+            "again1",
+            thirdwitch,
+            BOB,
+            &format!("<error type='auth'><registration-required xmlns='{STANZAS}'/></error>"),
+        )),
+    )?;
+    say_in(&mut alice, room, "alone")?;
+    alice.expect_xml(&groupchat(firstwitch, ALICE, "alone"))?;
+
+    depart(&mut alice, firstwitch, &mut [])?;
+    alice.close()?;
+    bob.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
+fn remote_owner_destroys_the_room() -> TestResult {
+    let mut pair = start_federated_muc(true)?;
+    pair.b.create_account("dave", PASSWORD)?;
+    let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;
+    let mut bob = pair.b.connect("bob", PASSWORD, "phone")?;
+    let mut dave = pair.b.connect("dave", PASSWORD, "cave")?;
+    let heath = "heath@conference.a.test";
+    let firstwitch = "heath@conference.a.test/firstwitch";
+    let thirdwitch = "heath@conference.a.test/thirdwitch";
+    let destroy =
+        "<destroy jid='coven@chat.shakespeare.lit'><reason>Macbeth doth come.</reason></destroy>";
+    let request = |client: &mut Client, id: &str| {
+        client.send(&format!(
+            "<iq type='set' to='{heath}' id='{id}'><query xmlns='{MUC_OWNER}'>{destroy}</query></iq>"
+        ))
+    };
+    let destroyed = |from: &str, to: &str, jid: Option<&str>| {
+        format!(
+            "<presence xmlns='{CLIENT}' type='unavailable' from='{from}' to='{to}'><x xmlns='{MUC_USER}'>{}{destroy}{}</x></presence>",
+            item("none", "none", jid),
+            statuses(&[110])
+        )
+    };
+    let list = |client: &mut Client, id: &str| {
+        client.send(&format!(
+            "<iq type='get' to='{SERVICE}' id='{id}'><query xmlns='{DISCO_ITEMS}'/></iq>"
+        ))
+    };
+    let listing = |id: &str, to: &str, items: &str| {
+        format!(
+            "<iq xmlns='{CLIENT}' type='result' id='{id}' from='{SERVICE}' to='{to}'><query xmlns='{DISCO_ITEMS}'>{items}</query></iq>"
+        )
+    };
+
+    bob.send(&format!(
+        "<presence to='{thirdwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    bob.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &item("owner", "moderator", Some(BOB)),
+        &[110, 201],
+    )))?;
+    bob.expect_xml(&remote(subject(heath, BOB)))?;
+    submit_to(&mut bob, heath, "create1", &[field(PUBLICROOM, &["1"])])?;
+    bob.expect_xml(&remote(result_from(heath, BOB, "create1")))?;
+    bob.expect_xml(&remote(notice_from(heath, BOB)))?;
+    alice.send(&format!(
+        "<presence to='{firstwitch}'><x xmlns='{MUC}'/></presence>"
+    ))?;
+    alice.expect_xml(&presence(
+        thirdwitch,
+        ALICE,
+        &item("owner", "moderator", None),
+        &[],
+    ))?;
+    alice.expect_xml(&presence(
+        firstwitch,
+        ALICE,
+        &item("none", "participant", None),
+        &[110],
+    ))?;
+    alice.expect_xml(&subject(heath, ALICE))?;
+    bob.expect_xml(&remote(presence(
+        firstwitch,
+        BOB,
+        &item("none", "participant", Some(ALICE)),
+        &[],
+    )))?;
+
+    request(&mut dave, "destroytest")?;
+    assert_refusal(
+        dave.receive()?,
+        &remote(format!(
+            "<iq xmlns='{CLIENT}' type='error' id='destroytest' from='{heath}' to='dave@b.test/cave'><error type='auth'><forbidden xmlns='{STANZAS}'/></error></iq>"
+        )),
+    )?;
+    list(&mut bob, "before")?;
+    bob.expect_xml(&remote(listing(
+        "before",
+        BOB,
+        &format!("<item jid='{heath}'/>"),
+    )))?;
+
+    request(&mut bob, "begone")?;
+    bob.expect_xml(&remote(destroyed(thirdwitch, BOB, Some(BOB))))?;
+    bob.expect_xml(&remote(result_from(heath, BOB, "begone")))?;
+    alice.expect_xml(&destroyed(firstwitch, ALICE, None))?;
+    list(&mut bob, "after")?;
+    bob.expect_xml(&remote(listing("after", BOB, "")))?;
+    list(&mut alice, "after")?;
+    alice.expect_xml(&listing("after", ALICE, ""))?;
+
+    alice.close()?;
+    bob.close()?;
+    dave.close()?;
     pair.stop()?;
     Ok(())
 }

@@ -23,6 +23,7 @@ The results are:
 - `summary.md`: the counts, and every result that makes the run fail
 - `test-results.xml`: the JUnit report
 - `suite.log`: the output of the suite
+- `server.log`: the log of Lonewolf
 - `<class>/<test>/log`: the XMPP traffic of one test
 
 The traffic logs hold the SASL exchanges of the test accounts. The accounts end with the run.
@@ -42,13 +43,13 @@ A failed test and a test that cannot run both fail the run. To disable one, add 
 | `limit` | Lonewolf departs from the test on purpose. | The sentence of [`STANDARDS.md`](../../../docs/STANDARDS.md) that says so. |
 | `suite` | The test asks for something that the XEP does not require. | The section of the XEP that shows it. |
 
-The run also fails when an entry has no reason, names a test that the suite does not have, or names a test that passes.
+The run also fails when an entry has no reason, names a test that the suite does not have, or names a test that passes. It fails too when the suite does not report as many tests as `SUITE_TESTS` in `interop.yml` says, so that no test goes missing unnoticed.
 
 A disabled test still runs, and only its result is ignored. The harness does not use the suite's own `sinttest.disabledTests`, because release 1.8.0 skips every test of a class when that setting names one of them.
 
 ### A new suite version
 
-Change `SUITE_VERSION` and `SUITE_SHA256` in `interop.yml`. Compute the checksum from the downloaded JAR, and compare it with the digest that GitHub shows for the release file. Then run the suite, and check that each entry of the disabled tests still has a true reason.
+Change `SUITE_VERSION`, `SUITE_SHA256` and `SUITE_TESTS` in `interop.yml`. `SUITE_TESTS` is the number of XEP-0045 tests in the release, and a local run reads it from there too. Compute the checksum from the downloaded JAR, and compare it with the digest that GitHub shows for the release file. Then run the suite, and check that each entry of the disabled tests still has a true reason.
 
 ## Adding a peer
 

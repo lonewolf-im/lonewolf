@@ -30,6 +30,8 @@ jobs:
     env:
       SUITE_VERSION: 1.8.0
       SUITE_SHA256: 2602f1be5c93d4aeb2b8fee455c7de056f7122c18f507ac0747cceb8128586a3
+      # The harness reads the number of XEP-0045 tests from this line and fails when the suite reports another one.
+      SUITE_TESTS: 253
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

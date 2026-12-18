@@ -4,6 +4,7 @@ use std::error::Error;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -30,13 +31,24 @@ type TestResult = Result<(), Box<dyn Error>>;
 pub(super) struct Server {
     child: Child,
     pub(super) directory: tempfile::TempDir,
+    log: PathBuf,
     readiness: ReadinessSocket,
     metrics: Option<SocketAddr>,
 }
 
 impl Server {
     pub(super) fn start(config: &str, workers: usize) -> Result<Self, Box<dyn Error>> {
+        Self::start_with_log(config, workers, None)
+    }
+
+    /// The log is deleted with the server's directory unless `log` names a file outside it.
+    pub(super) fn start_with_log(
+        config: &str,
+        workers: usize,
+        log: Option<PathBuf>,
+    ) -> Result<Self, Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
+        let log = log.unwrap_or_else(|| directory.path().join("server.log"));
         fs::write(
             directory.path().join("lonewolf.toml"),
             format!("[xmpp]\nstanza_pool_size_mib = 8\n{config}"),
@@ -54,18 +66,19 @@ impl Server {
             .current_dir(directory.path())
             .env("LONEWOLF_WORKER_COUNT", workers.to_string())
             .stdout(Stdio::null())
-            .stderr(fs::File::create(directory.path().join("server.log"))?);
+            .stderr(fs::File::create(&log)?);
         let child = spawn_child(&mut command)?;
         Ok(Self {
             child,
             directory,
+            log,
             readiness,
             metrics: None,
         })
     }
 
     pub(super) fn logs(&self) -> std::io::Result<String> {
-        fs::read_to_string(self.directory.path().join("server.log"))
+        fs::read_to_string(&self.log)
     }
 
     pub(super) fn ready(&mut self) -> Result<Vec<SocketAddr>, Box<dyn Error>> {

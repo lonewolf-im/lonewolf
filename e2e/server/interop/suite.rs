@@ -27,6 +27,7 @@ const OUTCOMES: [&str; 3] = ["defect", "limit", "suite"];
 #[ignore = "needs Java and the XMPP Interop Testing JAR; see e2e/server/interop/README.md"]
 fn interop_suite_passes_for_xep_0045() -> TestResult {
     let disabled = disabled_tests(include_str!("suite-disabled-tests.toml"))?;
+    let expected = pinned_test_count(include_str!("../../../.github/workflows/interop.yml"))?;
     let jar = std::env::var_os(JAR_VARIABLE).ok_or_else(|| {
         format!("set {JAR_VARIABLE} to the path of the suite's JAR; e2e/server/interop/README.md says how to get it")
     })?;
@@ -44,7 +45,7 @@ fn interop_suite_passes_for_xep_0045() -> TestResult {
     println!("suite logs: {}", logs.display());
 
     let files = tempfile::tempdir()?;
-    let mut server = start_server(files.path())?;
+    let mut server = start_server(files.path(), &logs)?;
     let accounts = ["One", "Two", "Three"]
         .into_iter()
         .map(|number| Account::create(&server, number))
@@ -53,7 +54,7 @@ fn interop_suite_passes_for_xep_0045() -> TestResult {
     server.stop(Signal::SIGTERM)?;
 
     let results = suite_results(&fs::read_to_string(logs.join("test-results.xml"))?)?;
-    let report = Report::new(&results, &disabled, &output)?;
+    let report = Report::new(&results, expected, &disabled, &output)?;
     println!("{}", report.summary);
     fs::write(logs.join("summary.md"), &report.summary)?;
     assert!(report.passed, "the run does not match the expected results");
@@ -93,10 +94,18 @@ fn disabled_tests(text: &str) -> TestResult<Vec<DisabledTest>> {
         .collect()
 }
 
-fn start_server(files: &Path) -> TestResult<Server> {
+fn pinned_test_count(workflow: &str) -> TestResult<usize> {
+    let count = workflow
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("SUITE_TESTS:"))
+        .ok_or("interop.yml does not set SUITE_TESTS")?;
+    Ok(count.trim().parse()?)
+}
+
+fn start_server(files: &Path, logs: &Path) -> TestResult<Server> {
     FederationCa::new(files)?.server(files, "interop", &[DOMAIN])?;
     // With an address to connect to, the suite always uses port 5222.
-    let mut server = Server::start(
+    let mut server = Server::start_with_log(
         &format!(
             r#"
 default_host = "{DOMAIN}"
@@ -119,6 +128,7 @@ socket_path = "{ADMIN_SOCKET}"
             files.join("private-key-interop.pem"),
         ),
         2,
+        Some(logs.join("server.log")),
     )?;
     server.ready()?;
     Ok(server)
@@ -267,6 +277,7 @@ struct Report {
 impl Report {
     fn new(
         results: &[(String, SuiteResult)],
+        expected: usize,
         disabled: &[DisabledTest],
         output: &str,
     ) -> TestResult<Self> {
@@ -313,6 +324,12 @@ impl Report {
             impossible += unreported;
             problems.push(format!(
                 "{unreported} tests belong to classes that could not start; see suite.log"
+            ));
+        }
+        let total = results.len() + unreported;
+        if total != expected {
+            problems.push(format!(
+                "the suite has {total} tests, but SUITE_TESTS in interop.yml is {expected}"
             ));
         }
 

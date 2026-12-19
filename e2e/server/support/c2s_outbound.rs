@@ -216,7 +216,14 @@ pub fn start_inbound(
     fixture: &Fixture,
     extra: &str,
 ) -> Result<(Server, Peer, SocketAddr, SocketAddr)> {
-    let mut server = Server::start(&format!("{}{extra}", fixture.config), 2)?;
+    let server = Server::start(&format!("{}{extra}", fixture.config), 2)?;
+    log_in_first_client(fixture, server)
+}
+
+pub fn log_in_first_client(
+    fixture: &Fixture,
+    mut server: Server,
+) -> Result<(Server, Peer, SocketAddr, SocketAddr)> {
     let (clients, servers) = server.ready_with(|readiness| (readiness.c2s, readiness.s2s))?;
     assert_eq!(clients.len(), 1);
     let servers = servers.ok_or("missing S2S listeners")?;

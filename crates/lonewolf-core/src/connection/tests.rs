@@ -7,17 +7,21 @@ use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use compio::io::AsyncRead as _;
+use compio::buf::BufResult;
+use compio::io::{AsyncRead as _, AsyncReadExt as _, AsyncWrite as _, AsyncWriteExt as _};
 use compio::runtime::Runtime;
 use futures_util::poll;
 use lonewolf_util::core_dispatcher::CoreDispatcher;
+use nix::errno::Errno;
 use parking_lot::Mutex as PlMutex;
 
 use super::*;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 const TIMEOUT: Duration = Duration::from_secs(5);
+const RETRY_AFTER_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
 enum Event {
@@ -199,7 +203,7 @@ fn fatal_accept_is_reported_before_a_pending_connection_drains() -> TestResult {
                         reject: None,
                         hold: true,
                     },
-                    || {
+                    |_| {
                         let failed = failed.replace(true);
                         let listener = &listener;
                         async move {
@@ -274,7 +278,8 @@ where
                     reject: None,
                     hold: false,
                 },
-                || {
+                |retry_delay| {
+                    assert_eq!(retry_delay, None);
                     let first = first.take();
                     let listener = &listener;
                     async move {
@@ -325,6 +330,192 @@ fn connection_without_a_peer_address_closes_only_that_connection() -> TestResult
             accept_with_checked_peer(&listener).await
         };
         assert_only_the_first_connection_closes(first, client).await
+    }))?
+}
+
+struct EchoHandler {
+    active: async_channel::Sender<usize>,
+}
+
+impl AcceptHandler for EchoHandler {
+    type Permit = ();
+    type Rejection = ();
+    async fn admit(&self, _: IpAddr) -> Result<(), ()> {
+        Ok(())
+    }
+    fn rejected(&self, _: ListenerSlot, _: ()) {
+        panic!("unexpected rejection");
+    }
+    fn serve(
+        &self,
+        _: ListenerSlot,
+        socket: TcpStream,
+        _: (),
+        _: ShutdownSignal,
+    ) -> impl Future<Output = ()> + 'static {
+        serve_echo(socket)
+    }
+    fn active_connections(&self, count: usize) {
+        assert!(self.active.try_send(count).is_ok());
+    }
+}
+
+async fn serve_echo(mut socket: TcpStream) {
+    while let BufResult(Ok(1), byte) = socket.read([0; 1]).await {
+        socket.write_all(byte).await.0.unwrap();
+    }
+}
+
+async fn echo(client: &mut TcpStream) -> TestResult {
+    client.write_all(*b"x").await.0?;
+    let BufResult(read, byte) = client.read_exact([0; 1]).await;
+    read?;
+    assert_eq!(byte, *b"x");
+    Ok(())
+}
+
+struct ExhaustedListener {
+    dispatcher: CoreDispatcher,
+    address: SocketAddr,
+    accepts: Arc<AtomicUsize>,
+    exhausted: async_channel::Receiver<()>,
+    active: async_channel::Receiver<usize>,
+    stop: oneshot::Sender<Instant>,
+    task: Task<io::Result<()>>,
+}
+
+impl ExhaustedListener {
+    /// Descriptors run out once, after `connections` accepts.
+    async fn start(
+        connections: usize,
+        retry_after: Duration,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let dispatcher = dispatcher()?;
+        let (ready, readiness) = oneshot::channel();
+        let (stop, stopped) = oneshot::channel();
+        let (report_failure, _) = async_channel::bounded(1);
+        let (report_exhausted, exhausted) = async_channel::bounded(1);
+        let (report_active, active) = async_channel::bounded(8);
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let polled = Arc::clone(&accepts);
+        let task = dispatcher
+            .handle()
+            .dispatch_at(0, move |context| async move {
+                let listener = bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+                let _ = ready.send(listener.local_addr()?);
+                run_listener_with_accept(
+                    &listener,
+                    context,
+                    ListenerControl {
+                        stop: async move { stopped.await.unwrap() }.boxed().shared(),
+                        report_failure,
+                    },
+                    ListenerKind::C2s,
+                    0,
+                    EchoHandler {
+                        active: report_active,
+                    },
+                    |retry_delay| {
+                        let retry_delay = retry_delay.map(|delay| {
+                            assert_eq!(delay, ACCEPT_RETRY_DELAY);
+                            retry_after
+                        });
+                        accept_after(retry_delay, async {
+                            if polled.fetch_add(1, Ordering::SeqCst) == connections {
+                                assert!(report_exhausted.try_send(()).is_ok());
+                                return Err(Errno::EMFILE.into());
+                            }
+                            listener.accept().await
+                        })
+                    },
+                )
+                .await
+                .result
+            })
+            .await?;
+        Ok(Self {
+            address: readiness.await?,
+            dispatcher,
+            accepts,
+            exhausted,
+            active,
+            stop,
+            task,
+        })
+    }
+
+    fn accepts(&self) -> usize {
+        self.accepts.load(Ordering::SeqCst)
+    }
+
+    async fn stop(self) -> TestResult {
+        self.stop
+            .send(Instant::now() + TIMEOUT)
+            .map_err(|_| "stop dropped")?;
+        self.task.await??;
+        self.dispatcher.shutdown(TIMEOUT).await?;
+        Ok(())
+    }
+}
+
+#[test]
+fn open_sessions_exchange_data_while_accepting_waits_for_descriptors() -> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
+        let listener = ExhaustedListener::start(1, RETRY_AFTER_TIMEOUT).await?;
+        let mut client = TcpStream::connect(listener.address).await?;
+        listener.exhausted.recv().await?;
+        for _ in 0..3 {
+            echo(&mut client).await?;
+        }
+        assert_eq!(listener.accepts(), 2);
+        drop(client);
+        listener.stop().await
+    }))?
+}
+
+#[test]
+fn session_that_ends_while_accepting_waits_for_descriptors_is_released() -> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
+        let listener = ExhaustedListener::start(2, RETRY_AFTER_TIMEOUT).await?;
+        let mut first = TcpStream::connect(listener.address).await?;
+        assert_eq!(listener.active.recv().await?, 1);
+        let second = TcpStream::connect(listener.address).await?;
+        assert_eq!(listener.active.recv().await?, 2);
+        listener.exhausted.recv().await?;
+        echo(&mut first).await?;
+        first.shutdown().await?;
+        assert_eq!(first.read([0; 1]).await.0?, 0);
+        assert_eq!(listener.active.recv().await?, 1);
+        assert_eq!(listener.accepts(), 3);
+        drop(second);
+        listener.stop().await
+    }))?
+}
+
+#[test]
+fn shutdown_does_not_wait_for_descriptors() -> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
+        let listener = ExhaustedListener::start(0, RETRY_AFTER_TIMEOUT).await?;
+        let _client = TcpStream::connect(listener.address).await?;
+        listener.exhausted.recv().await?;
+        let accepts = Arc::clone(&listener.accepts);
+        listener.stop().await?;
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+        Ok(())
+    }))?
+}
+
+#[test]
+fn listener_accepts_again_after_descriptors_run_out() -> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
+        let listener = ExhaustedListener::start(1, Duration::from_millis(10)).await?;
+        let mut first = TcpStream::connect(listener.address).await?;
+        listener.exhausted.recv().await?;
+        let mut second = TcpStream::connect(listener.address).await?;
+        echo(&mut second).await?;
+        echo(&mut first).await?;
+        drop((first, second));
+        listener.stop().await
     }))?
 }
 

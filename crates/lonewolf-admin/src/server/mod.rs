@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use axum::Router;
 use compio::net::{UnixListener, UnixStream};
-use compio::time::{sleep, timeout};
+use compio::time::timeout;
 use compio_io::compat::AsyncStream;
 use futures_util::future::{Either, select};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -19,7 +19,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use lonewolf_storage::Storage;
-use lonewolf_util::listener::resource_exhausted;
+use lonewolf_util::listener::{accept_after, resource_exhausted};
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use crate::api;
@@ -197,13 +197,6 @@ where
         accept.set(accept_after(retry, next_accept()));
     };
     (result, connections)
-}
-
-async fn accept_after<F: Future>(delay: Option<Duration>, accept: F) -> F::Output {
-    if let Some(delay) = delay {
-        sleep(delay).await;
-    }
-    accept.await
 }
 
 async fn serve_connection(stream: UnixStream, router: Router) {

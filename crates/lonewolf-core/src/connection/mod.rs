@@ -16,7 +16,7 @@ use futures_util::future::{BoxFuture, Either, LocalBoxFuture, Shared, select};
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use futures_util::task::AtomicWaker;
 use lonewolf_util::core_dispatcher::{DispatchHandle, Task, WorkerContext};
-use lonewolf_util::listener::{accept_with_checked_peer, resource_exhausted};
+use lonewolf_util::listener::{accept_after, accept_with_checked_peer, resource_exhausted};
 use socket2::SockRef;
 
 use crate::shutdown::until_deadline;
@@ -414,7 +414,7 @@ pub(crate) async fn run_listener<H: AcceptHandler>(
         kind,
         listener_id,
         handler,
-        || accept(&listener),
+        |retry_delay| accept_after(retry_delay, accept(&listener)),
     )
     .await;
     let closed = listener.close().await;
@@ -454,7 +454,7 @@ async fn run_listener_with_accept<H, F>(
     kind: ListenerKind,
     listener_id: usize,
     handler: H,
-    mut accept_next: impl FnMut() -> F,
+    mut accept_next: impl FnMut(Option<Duration>) -> F,
 ) -> ListenerOutcome
 where
     H: AcceptHandler,
@@ -481,7 +481,7 @@ where
     .shared();
     let mut shutdown_wait = Box::pin(shutdown.clone());
     let mut active = FuturesUnordered::new();
-    let mut accept = Box::pin(accept_next());
+    let mut accept = Box::pin(accept_next(None));
     let result = loop {
         let next = async {
             if active.is_empty() {
@@ -499,7 +499,7 @@ where
         };
         match event {
             ListenerEvent::Accepted(Ok((stream, peer))) => {
-                accept.as_mut().set(accept_next());
+                accept.as_mut().set(accept_next(None));
                 if let Err(error) = stream.set_nodelay(true) {
                     drop(stream);
                     log_connection_closed(kind, listener_id, worker_id, &error);
@@ -522,28 +522,20 @@ where
             }
             ListenerEvent::Closed => handler.active_connections(active.len()),
             ListenerEvent::Accepted(Err(error)) => {
-                accept.as_mut().set(accept_next());
-                match error.kind() {
-                    io::ErrorKind::Interrupted => continue,
+                let retry_delay = match error.kind() {
+                    io::ErrorKind::Interrupted => None,
                     io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset => {
                         log_connection_closed(kind, listener_id, worker_id, &error);
-                        continue;
+                        None
                     }
-                    _ => {}
-                }
-                if resource_exhausted(&error) {
-                    log_accept_delayed(kind, listener_id, worker_id, &error);
-                    if let Either::Left(_) = select(
-                        shutdown_wait.as_mut(),
-                        pin!(compio::time::sleep(ACCEPT_RETRY_DELAY)),
-                    )
-                    .await
-                    {
-                        break Ok(());
+                    _ if resource_exhausted(&error) => {
+                        log_accept_delayed(kind, listener_id, worker_id, &error);
+                        Some(ACCEPT_RETRY_DELAY)
                     }
-                } else {
-                    break Err(error);
-                }
+                    _ => break Err(error),
+                };
+                // Waiting in this loop would stop the open sessions.
+                accept.as_mut().set(accept_next(retry_delay));
             }
         }
     };

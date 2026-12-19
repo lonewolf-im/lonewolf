@@ -26,6 +26,7 @@ pub(super) mod clock;
 use readiness::{Readiness, ReadinessSocket};
 
 pub(super) const TIMEOUT: Duration = Duration::from_secs(10);
+const EXECUTABLE: &str = env!("CARGO_BIN_EXE_lonewolf");
 type TestResult = Result<(), Box<dyn Error>>;
 
 pub(super) struct Server {
@@ -41,11 +42,32 @@ impl Server {
         Self::start_with_log(config, workers, None)
     }
 
+    pub(super) fn start_with_descriptor_limit(
+        config: &str,
+        workers: usize,
+        limit: usize,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "ulimit -n \"$1\" && exec \"$0\"", EXECUTABLE])
+            .arg(limit.to_string());
+        Self::launch(config, workers, None, command)
+    }
+
     /// The log is deleted with the server's directory unless `log` names a file outside it.
     pub(super) fn start_with_log(
         config: &str,
         workers: usize,
         log: Option<PathBuf>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::launch(config, workers, log, Command::new(EXECUTABLE))
+    }
+
+    fn launch(
+        config: &str,
+        workers: usize,
+        log: Option<PathBuf>,
+        command: Command,
     ) -> Result<Self, Box<dyn Error>> {
         let directory = tempfile::tempdir()?;
         let log = log.unwrap_or_else(|| directory.path().join("server.log"));
@@ -59,7 +81,7 @@ impl Server {
             child.args(["--exact", "clocked_server", "--ignored", "--nocapture"]);
             child
         } else {
-            Command::new(env!("CARGO_BIN_EXE_lonewolf"))
+            command
         };
         readiness
             .configure(&mut command)

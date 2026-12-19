@@ -12,6 +12,7 @@
 #[path = "support/c2s_outbound.rs"]
 mod c2s_outbound;
 mod early_resets;
+mod exhausted_descriptors;
 #[path = "support/s2s_outbound.rs"]
 mod outbound;
 #[path = "support/process.rs"]

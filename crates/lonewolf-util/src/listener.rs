@@ -2,10 +2,12 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use compio::buf::{BufResult, IntoInner as _};
 use compio::driver::{ToSharedFd as _, op::Accept};
 use compio::net::{TcpListener, TcpStream};
+use compio::time::sleep;
 use nix::errno::Errno;
 
 /// On Apple systems a connection reset before it is accepted can have no peer address, and compio's
@@ -28,6 +30,13 @@ pub fn resource_exhausted(error: &io::Error) -> bool {
             error.raw_os_error().map(Errno::from_raw),
             Some(Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM)
         )
+}
+
+pub async fn accept_after<F: Future>(delay: Option<Duration>, accept: F) -> F::Output {
+    if let Some(delay) = delay {
+        sleep(delay).await;
+    }
+    accept.await
 }
 
 #[cfg(test)]

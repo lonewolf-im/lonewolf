@@ -247,6 +247,8 @@ async fn assert_only_the_first_connection_closes<F>(
 where
     F: Future<Output = io::Result<(TcpStream, SocketAddr)>> + 'static,
 {
+    // macOS refuses socket options once the peer has closed the connection.
+    first_client.set_read_timeout(Some(TIMEOUT))?;
     let dispatcher = dispatcher()?;
     let (ready, readiness) = oneshot::channel();
     let (stop, stopped) = oneshot::channel();
@@ -289,7 +291,6 @@ where
         .await?;
     let _client = TcpStream::connect(readiness.await?).await?;
     assert!(matches!(observed.recv().await?, Event::Served(_)));
-    first_client.set_read_timeout(Some(TIMEOUT))?;
     assert_eq!(first_client.read(&mut [0; 1])?, 0);
     stop.send(Instant::now() + TIMEOUT)
         .map_err(|_| "stop dropped")?;

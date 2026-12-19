@@ -59,8 +59,8 @@ numbers or require unrelated features to ship together.
 
 ## Current development foundation
 
-The workspace version is 0.3.2. The [release notes](https://github.com/lonewolf-im/lonewolf/releases/tag/v0.3.2) describe
-the changes since v0.3.1. Development releases do not imply full server compliance.
+The workspace version is 0.4.0. The [release notes](https://github.com/lonewolf-im/lonewolf/releases/tag/v0.4.0) describe
+the changes since v0.3.2. Development releases do not imply full server compliance.
 
 The foundation includes local and federated routing, roster and subscriptions,
 presence, offline storage and replay, STARTTLS and direct TLS, authentication,
@@ -120,9 +120,10 @@ Milestone completion criteria:
 Version 0.3.0 includes authenticated federation for messages, IQs, subscriptions,
 presence, and registered service domains, with bidirectional streams and peer
 certificate revocation checks. See the [standards reference](STANDARDS.md#federation)
-for certificate requirements and delivery limits. External components and built-in
-MUC are implemented but not in a release yet. Upload services remain to be
-implemented.
+for certificate requirements and delivery limits. Version 0.4.0 adds [external
+components](STANDARDS.md#external-components) and built-in [multi-user
+chat](STANDARDS.md#multi-user-chat) for local and federated users. Upload services
+remain to be implemented.
 
 | XEP | Required scope | Basis |
 | --- | --- | --- |
@@ -144,6 +145,8 @@ Milestone completion criteria:
 
 ## Resumption, archives, and blocking
 
+Version 0.4.0 includes the Blocking Command (XEP-0191), and Result Set Management
+(XEP-0059) for room lists. These features do not establish the full milestone.
 Implement Stream Management in the logical session and MAM through the archive
 and query boundaries. Keep the offline queue and message archive as distinct
 stores with explicit retention and release rules.
@@ -341,8 +344,8 @@ Release gate:
 Create a tracker for each feature or architectural milestone, with ordered
 sub-issues, dependencies, routing labels, and acceptance criteria. A release may
 span several trackers or ship completed features from a tracker whose broader
-milestone remains open. Components, rooms and uploads remain in the Basic
-desktop IM milestone; the order may change when feature dependencies permit it.
+milestone remains open. Uploads remain in the Basic desktop IM milestone; the
+order may change when feature dependencies permit it.
 
 Define each release's scope and verification checks for the features and
 dependencies it includes. Verify their interaction with existing supported

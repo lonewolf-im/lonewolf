@@ -36,6 +36,10 @@ need one.
 
 - Chat on your hosted domains and with users on other XMPP servers, with several
   devices per account
+- Group chat rooms for users on your server and on others: public or hidden,
+  password-protected, members-only, moderated and persistent
+- Blocking of contacts and whole domains
+- External components, such as gateways and bots
 - Contact lists, presence subscriptions, and offline messages that keep their
   original timestamps
 - Message copies across your devices (Carbons), service discovery, vCard
@@ -43,8 +47,8 @@ need one.
 - STARTTLS and direct TLS, SCRAM login with channel binding, and optional
   client-certificate login
 - TLS certificates from your own files or from Let's Encrypt
-- Account management with `lonewolfctl`, Prometheus metrics, structured logs and
-  graceful shutdown
+- Account and room management with `lonewolfctl`, Prometheus metrics, structured
+  logs and graceful shutdown
 
 Lonewolf runs on Unix-like systems, and CI tests it on Linux and macOS. The
 [standards reference](docs/STANDARDS.md) lists every supported XEP and RFC, and
@@ -54,8 +58,8 @@ its limits.
 
 The [roadmap to 1.0](docs/ROADMAP.md) covers, in order:
 
-1. External components, group chats, file upload and the rest of basic desktop IM
-2. Message archives, Stream Management, blocking, avatars and bookmarks
+1. File upload and the rest of basic desktop IM
+2. Message archives, Stream Management, avatars and bookmarks
 3. PostgreSQL storage and clustering
 4. Mobile and web support
 
@@ -71,7 +75,7 @@ a C compiler such as GCC or Clang, and an [XMPP client](https://xmpp.org/softwar
 ### 1. Build it
 
 ```sh
-git clone --branch v0.3.2 https://github.com/lonewolf-im/lonewolf.git
+git clone --branch v0.4.0 https://github.com/lonewolf-im/lonewolf.git
 cd lonewolf
 cargo build --release --locked -p lonewolf -p lonewolfctl
 ```

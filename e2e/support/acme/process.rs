@@ -385,17 +385,13 @@ ca_certificates_path = {:?}
             thread::sleep(Duration::from_millis(5));
         }
     }
+    pub fn signal(&self, signal: Signal) -> TestResult {
+        let child = self.child.as_ref().ok_or("missing child")?;
+        kill(Pid::from_raw(child.id().try_into()?), signal)?;
+        Ok(())
+    }
     pub fn stop(&mut self, signal: Signal) -> TestResult<ExitStatus> {
-        kill(
-            Pid::from_raw(
-                self.child
-                    .as_ref()
-                    .ok_or("missing child")?
-                    .id()
-                    .try_into()?,
-            ),
-            signal,
-        )?;
+        self.signal(signal)?;
         self.wait_exit()
     }
     pub fn kill(&mut self) -> TestResult {

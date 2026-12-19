@@ -19,8 +19,13 @@ mod ports;
 #[path = "../support/acme/mod.rs"]
 mod support;
 
+#[path = "../support/resets.rs"]
+mod resets;
+
 #[path = "acme/direct_tls.rs"]
 mod direct_tls;
+#[path = "acme/early_resets.rs"]
+mod early_resets;
 
 use support::process::{BIND_FAILURE, peer};
 use support::{

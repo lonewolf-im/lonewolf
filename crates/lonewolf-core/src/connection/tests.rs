@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::Cell;
-use std::io::Read as _;
-use std::net::{Ipv4Addr, TcpStream as StdTcpStream};
+use std::io::{Read as _, Write as _};
+use std::net::{Ipv4Addr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::num::NonZeroUsize;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
 
 use compio::io::AsyncRead as _;
@@ -234,6 +236,107 @@ fn fatal_accept_is_reported_before_a_pending_connection_drains() -> TestResult {
             io::ErrorKind::BrokenPipe
         );
         dispatcher.shutdown(TIMEOUT).await?;
+        Ok(())
+    }))?
+}
+
+async fn assert_only_the_first_connection_closes<F>(
+    first: impl FnOnce() -> F + Send + 'static,
+    mut first_client: UnixStream,
+) -> TestResult
+where
+    F: Future<Output = io::Result<(TcpStream, SocketAddr)>> + 'static,
+{
+    let dispatcher = dispatcher()?;
+    let (ready, readiness) = oneshot::channel();
+    let (stop, stopped) = oneshot::channel();
+    let (report_failure, failures) = async_channel::bounded(1);
+    let (events, observed) = async_channel::bounded(2);
+    let task = dispatcher
+        .handle()
+        .dispatch_at(0, move |context| async move {
+            let listener = bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+            let _ = ready.send(listener.local_addr()?);
+            let mut first = Some(first);
+            let outcome = run_listener_with_accept(
+                &listener,
+                context,
+                ListenerControl {
+                    stop: async move { stopped.await.unwrap() }.boxed().shared(),
+                    report_failure,
+                },
+                ListenerKind::C2s,
+                0,
+                FakeHandler {
+                    events,
+                    reject: None,
+                    hold: false,
+                },
+                || {
+                    let first = first.take();
+                    let listener = &listener;
+                    async move {
+                        match first {
+                            Some(first) => first().await,
+                            None => listener.accept().await,
+                        }
+                    }
+                },
+            )
+            .await;
+            outcome.result
+        })
+        .await?;
+    let _client = TcpStream::connect(readiness.await?).await?;
+    assert!(matches!(observed.recv().await?, Event::Served(_)));
+    first_client.set_read_timeout(Some(TIMEOUT))?;
+    assert_eq!(first_client.read(&mut [0; 1])?, 0);
+    stop.send(Instant::now() + TIMEOUT)
+        .map_err(|_| "stop dropped")?;
+    task.await??;
+    assert!(observed.recv().await.is_err());
+    assert!(failures.recv().await.is_err());
+    dispatcher.shutdown(TIMEOUT).await?;
+    Ok(())
+}
+
+#[test]
+fn socket_that_refuses_tcp_options_closes_only_that_connection() -> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
+        let (client, socket) = UnixStream::pair()?;
+        let first = move || async move {
+            let stream = TcpStream::from_std(StdTcpStream::from(OwnedFd::from(socket)))?;
+            Ok((stream, SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
+        };
+        assert_only_the_first_connection_closes(first, client).await
+    }))?
+}
+
+#[test]
+fn connection_without_a_peer_address_closes_only_that_connection() -> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("listener");
+        let listener = UnixListener::bind(&path)?;
+        let client = UnixStream::connect(&path)?;
+        let first = move || async move {
+            let listener = TcpListener::from_std(StdTcpListener::from(OwnedFd::from(listener)))?;
+            accept_with_checked_peer(&listener).await
+        };
+        assert_only_the_first_connection_closes(first, client).await
+    }))?
+}
+
+#[test]
+fn checked_accept_reports_the_peer_address() -> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
+        let listener = bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+        let mut client = StdTcpStream::connect(listener.local_addr()?)?;
+        let (mut stream, peer) = accept_with_checked_peer(&listener).await?;
+        assert_eq!(peer, client.local_addr()?);
+        client.write_all(b"x")?;
+        let BufResult(read, byte) = stream.read([0; 1]).await;
+        assert_eq!((read?, byte), (1, *b"x"));
         Ok(())
     }))?
 }

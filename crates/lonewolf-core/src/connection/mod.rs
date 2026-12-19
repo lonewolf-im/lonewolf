@@ -9,6 +9,8 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
+use compio::buf::{BufResult, IntoInner as _};
+use compio::driver::{ToSharedFd as _, op::Accept};
 use compio::net::{TcpListener, TcpSocket, TcpStream};
 use futures_channel::oneshot;
 use futures_util::FutureExt as _;
@@ -414,7 +416,7 @@ pub(crate) async fn run_listener<H: AcceptHandler>(
         kind,
         listener_id,
         handler,
-        || listener.accept(),
+        || accept(&listener),
     )
     .await;
     let closed = listener.close().await;
@@ -437,6 +439,25 @@ pub(crate) async fn run_listener<H: AcceptHandler>(
         result: result.result.and(closed),
         drain_deadline_exceeded: result.drain_deadline_exceeded,
     }
+}
+
+async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    if cfg!(target_vendor = "apple") {
+        accept_with_checked_peer(listener).await
+    } else {
+        listener.accept().await
+    }
+}
+
+/// On Apple systems a connection reset before it is accepted can have no peer address, and compio's
+/// own accept panics on it.
+async fn accept_with_checked_peer(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
+    let operation = Accept::new(listener.to_shared_fd());
+    let BufResult(accepted, operation) = compio::runtime::submit(operation).await;
+    accepted?;
+    let (socket, peer) = operation.into_inner();
+    let peer = peer.as_socket().ok_or(io::ErrorKind::ConnectionAborted)?;
+    Ok((TcpStream::from_std(socket.into())?, peer))
 }
 
 async fn run_listener_with_accept<H, F>(
@@ -494,7 +515,8 @@ where
                 accept.as_mut().set(accept_next());
                 if let Err(error) = stream.set_nodelay(true) {
                     drop(stream);
-                    break Err(error);
+                    log_connection_closed(kind, listener_id, worker_id, &error);
+                    continue;
                 }
                 match handler.admit(peer.ip()).await {
                     Ok(permit) => {
@@ -514,13 +536,13 @@ where
             ListenerEvent::Closed => handler.active_connections(active.len()),
             ListenerEvent::Accepted(Err(error)) => {
                 accept.as_mut().set(accept_next());
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionAborted
-                        | io::ErrorKind::ConnectionReset
-                ) {
-                    continue;
+                match error.kind() {
+                    io::ErrorKind::Interrupted => continue,
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset => {
+                        log_connection_closed(kind, listener_id, worker_id, &error);
+                        continue;
+                    }
+                    _ => {}
                 }
                 if resource_exhausted(&error) {
                     log_accept_delayed(kind, listener_id, worker_id, &error);
@@ -582,6 +604,25 @@ fn log_listener_started(
         ),
     }
     Ok(())
+}
+
+fn log_connection_closed(
+    kind: ListenerKind,
+    listener_id: usize,
+    worker_id: usize,
+    error: &io::Error,
+) {
+    match kind {
+        ListenerKind::C2s => {
+            tracing::debug!(listener_id, worker_id, error_kind = ?error.kind(), "c2s connection closed before admission")
+        }
+        ListenerKind::S2s => {
+            tracing::debug!(listener_id, worker_id, error_kind = ?error.kind(), "s2s connection closed before admission")
+        }
+        ListenerKind::Component => {
+            tracing::debug!(listener_id, worker_id, error_kind = ?error.kind(), "component connection closed before admission")
+        }
+    }
 }
 
 fn log_accept_delayed(kind: ListenerKind, listener_id: usize, worker_id: usize, error: &io::Error) {

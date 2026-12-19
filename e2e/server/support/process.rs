@@ -144,8 +144,13 @@ impl Server {
         }
     }
 
-    pub(super) fn stop(&mut self, signal: Signal) -> TestResult {
+    pub(super) fn signal(&self, signal: Signal) -> TestResult {
         kill(Pid::from_raw(self.child.id().try_into()?), signal)?;
+        Ok(())
+    }
+
+    pub(super) fn stop(&mut self, signal: Signal) -> TestResult {
+        self.signal(signal)?;
         assert!(self.wait()?.success(), "{}", self.logs()?);
         Ok(())
     }

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use axum::Router;
 use compio::net::{UnixListener, UnixStream};
-use compio::time::timeout;
+use compio::time::{sleep, timeout};
 use compio_io::compat::AsyncStream;
 use futures_util::future::{Either, select};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -19,6 +19,7 @@ use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
 use lonewolf_storage::Storage;
+use lonewolf_util::listener::resource_exhausted;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
 
 use crate::api;
@@ -28,6 +29,7 @@ use crate::s2s::S2sConnections;
 
 const MAX_CONNECTIONS: usize = 32;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
+const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 /// Owns the socket path and removes it on drop if it still names this socket.
 pub struct Server {
@@ -107,60 +109,101 @@ impl Server {
     ///
     /// Each connection serves one request with a 30-second deadline. An account
     /// creation or deletion that the deadline abandons still runs to completion.
-    /// Up to 32 connections run concurrently on the calling runtime.
+    /// Up to 32 connections run concurrently on the calling runtime. Accepting
+    /// waits and retries when descriptors or memory run out.
     ///
     /// # Errors
     ///
-    /// Returns an accept error or the error from `shutdown` after draining
-    /// accepted connections. Individual request failures do not stop the server.
+    /// Returns an accept error that a retry cannot fix or the error from `shutdown`
+    /// after draining accepted connections. Individual request failures do not stop
+    /// the server.
     ///
     /// # Panics
     ///
     /// Panics if it submits socket I/O or registers a connection timeout
     /// outside a compio runtime.
     pub async fn run(self, shutdown: impl Future<Output = io::Result<()>>) -> io::Result<()> {
-        let mut shutdown = pin!(shutdown);
-        let mut connections = FuturesUnordered::new();
         tracing::info!(socket_path = ?self.socket.path, "admin service started");
-        let result = {
-            // Cancelling a pending accept can discard a new connection.
-            let mut accept = pin!(self.listener.accept());
-            loop {
-                let event = {
-                    let progress = async {
-                        if connections.len() >= MAX_CONNECTIONS {
-                            connections.next().await;
-                            return Ok(None);
-                        }
-                        if connections.is_empty() {
-                            return accept.as_mut().await.map(Some);
-                        }
-                        match select(accept.as_mut(), pin!(connections.next())).await {
-                            Either::Left((accepted, _)) => accepted.map(Some),
-                            Either::Right(_) => Ok(None),
-                        }
-                    };
-                    match select(shutdown.as_mut(), pin!(progress)).await {
-                        Either::Left((result, _)) => Either::Left(result),
-                        Either::Right((result, _)) => Either::Right(result),
-                    }
-                };
-                match event {
-                    Either::Left(result) => break result,
-                    Either::Right(Ok(Some((stream, _)))) => {
-                        accept.set(self.listener.accept());
-                        connections.push(serve_connection(stream, self.router.clone()));
-                    }
-                    Either::Right(Ok(None)) => {}
-                    Either::Right(Err(error)) => break Err(error),
-                }
-            }
-        };
+        let (result, mut connections) = accept_connections(
+            || self.listener.accept(),
+            |(stream, _)| serve_connection(stream, self.router.clone()),
+            shutdown,
+            ACCEPT_RETRY_DELAY,
+        )
+        .await;
         drop(self.listener);
         while connections.next().await.is_some() {}
         tracing::info!("admin service stopped");
         result
     }
+}
+
+/// Returns why accepting stopped and the connections that are still open.
+async fn accept_connections<T, A, AF, S, C>(
+    mut next_accept: A,
+    mut serve: S,
+    shutdown: impl Future<Output = io::Result<()>>,
+    retry_delay: Duration,
+) -> (io::Result<()>, FuturesUnordered<C>)
+where
+    A: FnMut() -> AF,
+    AF: Future<Output = io::Result<T>>,
+    S: FnMut(T) -> C,
+    C: Future<Output = ()>,
+{
+    let mut shutdown = pin!(shutdown);
+    let mut connections = FuturesUnordered::new();
+    // Cancelling a pending accept can discard a new connection.
+    let mut accept = pin!(accept_after(None, next_accept()));
+    let result = loop {
+        let event = {
+            let progress = async {
+                if connections.len() >= MAX_CONNECTIONS {
+                    connections.next().await;
+                    return None;
+                }
+                if connections.is_empty() {
+                    return Some(accept.as_mut().await);
+                }
+                match select(accept.as_mut(), pin!(connections.next())).await {
+                    Either::Left((accepted, _)) => Some(accepted),
+                    Either::Right(_) => None,
+                }
+            };
+            match select(shutdown.as_mut(), pin!(progress)).await {
+                Either::Left((result, _)) => break result,
+                Either::Right((event, _)) => event,
+            }
+        };
+        let retry = match event {
+            None => continue,
+            Some(Ok(accepted)) => {
+                connections.push(serve(accepted));
+                None
+            }
+            Some(Err(error)) => match error.kind() {
+                io::ErrorKind::Interrupted => None,
+                io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset => {
+                    tracing::debug!(error_kind = ?error.kind(), "admin connection closed before admission");
+                    None
+                }
+                _ if resource_exhausted(&error) => {
+                    tracing::warn!(error_kind = ?error.kind(), "admin accept delayed by resource exhaustion");
+                    Some(retry_delay)
+                }
+                _ => break Err(error),
+            },
+        };
+        accept.set(accept_after(retry, next_accept()));
+    };
+    (result, connections)
+}
+
+async fn accept_after<F: Future>(delay: Option<Duration>, accept: F) -> F::Output {
+    if let Some(delay) = delay {
+        sleep(delay).await;
+    }
+    accept.await
 }
 
 async fn serve_connection(stream: UnixStream, router: Router) {

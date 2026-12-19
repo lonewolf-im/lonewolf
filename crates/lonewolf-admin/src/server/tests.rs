@@ -1,19 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::Cell;
 use std::error::Error;
 use std::fs;
+use std::future::{pending, poll_fn, ready};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::Duration;
 
+use compio::buf::BufResult;
+use compio::net::UnixStream;
 use compio::runtime::Runtime;
+use compio::time::timeout;
+use compio_io::{AsyncReadExt as _, AsyncWriteExt as _};
+use futures_channel::oneshot;
+use futures_util::future::join;
 use lonewolf_storage::RedbStorage;
+use nix::libc;
 
-use super::Server;
+use super::{Server, accept_connections, serve_connection};
 use crate::deleter::{AccountDeleter, RecordDeleter};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const RETRY_AFTER_TIMEOUT: Duration = Duration::from_secs(60);
 
 struct SocketFixture {
     directory: tempfile::TempDir,
@@ -159,6 +173,172 @@ fn binding_refuses_a_public_parent_with_permission_denied() -> TestResult {
         assert_eq!(fixture.bind_error()?, io::ErrorKind::PermissionDenied);
         assert_eq!(fs::metadata(parent)?.mode() & 0o777, 0o755);
         assert!(!fixture.path.exists());
+        Ok(())
+    })
+}
+
+#[test]
+fn accepts_of_closed_connections_are_skipped_without_a_wait() -> TestResult {
+    Runtime::new()?.block_on(async {
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionReset,
+        ] {
+            let accepts = Cell::new(0);
+            let (stop, stopped) = oneshot::channel();
+            let stop = Cell::new(Some(stop));
+            let (result, _) = timeout(
+                TIMEOUT,
+                accept_connections(
+                    || {
+                        poll_fn(|_| {
+                            accepts.set(accepts.get() + 1);
+                            match accepts.get() {
+                                1 => Poll::Ready(Err(io::Error::from(kind))),
+                                2 => Poll::Ready(Ok(())),
+                                _ => Poll::Pending,
+                            }
+                        })
+                    },
+                    |()| async {
+                        if let Some(stop) = stop.take() {
+                            assert!(stop.send(()).is_ok());
+                        }
+                    },
+                    async { stopped.await.map_err(io::Error::other) },
+                    RETRY_AFTER_TIMEOUT,
+                ),
+            )
+            .await?;
+            result?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn request_is_answered_after_descriptors_run_out() -> TestResult {
+    let fixture = SocketFixture::new()?;
+    Runtime::new()?.block_on(async {
+        let server = fixture.bind()?;
+        let exhausted = Cell::new(true);
+        let (stop, stopped) = oneshot::channel();
+        let serving = accept_connections(
+            || {
+                let exhausted = exhausted.take();
+                let listener = &server.listener;
+                async move {
+                    if exhausted {
+                        return Err(io::Error::from_raw_os_error(libc::EMFILE));
+                    }
+                    listener.accept().await
+                }
+            },
+            |(stream, _)| serve_connection(stream, server.router.clone()),
+            async { stopped.await.map_err(io::Error::other) },
+            Duration::from_millis(10),
+        );
+        let request = async {
+            let mut client = UnixStream::connect(&fixture.path).await?;
+            let BufResult(written, _) = client
+                .write_all(b"GET /v1/accounts HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await;
+            written?;
+            let BufResult(read, response) = client.read_to_end(Vec::new()).await;
+            read?;
+            assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+            stop.send(()).map_err(|()| "accepting stopped early")?;
+            TestResult::Ok(())
+        };
+        let ((result, _), answered) = timeout(TIMEOUT, join(serving, request)).await?;
+        answered?;
+        Ok(result?)
+    })
+}
+
+#[test]
+fn connections_are_served_while_accepting_waits_for_descriptors() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let accepts = Cell::new(0);
+        let (release, released) = oneshot::channel();
+        let (release, released) = (Cell::new(Some(release)), Cell::new(Some(released)));
+        let (stop, stopped) = oneshot::channel();
+        let stop = Cell::new(Some(stop));
+        let (result, connections) = timeout(
+            TIMEOUT,
+            accept_connections(
+                || {
+                    poll_fn(|_| {
+                        accepts.set(accepts.get() + 1);
+                        match accepts.get() {
+                            1 => Poll::Ready(Ok(())),
+                            2 => {
+                                assert!(release.take().unwrap().send(()).is_ok());
+                                Poll::Ready(Err(io::Error::from_raw_os_error(libc::EMFILE)))
+                            }
+                            _ => panic!("accepted during the wait"),
+                        }
+                    })
+                },
+                |()| async {
+                    released.take().unwrap().await.unwrap();
+                    assert!(stop.take().unwrap().send(()).is_ok());
+                },
+                async { stopped.await.map_err(io::Error::other) },
+                RETRY_AFTER_TIMEOUT,
+            ),
+        )
+        .await?;
+        result?;
+        assert!(connections.is_empty());
+        Ok(())
+    })
+}
+
+#[test]
+fn shutdown_does_not_wait_for_descriptors() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let accepts = Cell::new(0);
+        let (stop, stopped) = oneshot::channel();
+        let stop = Cell::new(Some(stop));
+        let (result, _) = timeout(
+            TIMEOUT,
+            accept_connections(
+                || {
+                    poll_fn(|_| {
+                        accepts.set(accepts.get() + 1);
+                        assert_eq!(accepts.get(), 1, "accepted during the wait");
+                        assert!(stop.take().unwrap().send(()).is_ok());
+                        Poll::Ready(Err(io::Error::from_raw_os_error(libc::EMFILE)))
+                    })
+                },
+                |()| ready(()),
+                async { stopped.await.map_err(io::Error::other) },
+                RETRY_AFTER_TIMEOUT,
+            ),
+        )
+        .await?;
+        Ok(result?)
+    })
+}
+
+#[test]
+fn fatal_accept_error_ends_accepting_and_keeps_open_connections() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let mut accepts = [Ok(()), Err(io::Error::from_raw_os_error(libc::EINVAL))].into_iter();
+        let (result, connections) = timeout(
+            TIMEOUT,
+            accept_connections(
+                || ready(accepts.next().unwrap()),
+                |()| pending(),
+                pending(),
+                RETRY_AFTER_TIMEOUT,
+            ),
+        )
+        .await?;
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::EINVAL));
+        assert_eq!(connections.len(), 1);
         Ok(())
     })
 }

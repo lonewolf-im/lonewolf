@@ -21,8 +21,11 @@ use process::{Server, TIMEOUT, request};
 #[path = "../support/ports.rs"]
 mod ports;
 
+#[path = "../support/resets.rs"]
+mod resets;
+
 use std::error::Error;
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::time::Instant;
 
 use nix::sys::signal::Signal;
@@ -98,6 +101,36 @@ fn occupied_metrics_address_stops_startup_before_client_listeners() -> TestResul
             .exists()
     );
     Ok(())
+}
+
+fn assert_resets_do_not_affect_later_scrapes(ip: IpAddr) -> TestResult {
+    let mut server = Server::start(
+        &format!(
+            "[[c2s.listeners]]\naddress = '127.0.0.1:0'\n[metrics]\nenabled = true\naddress = '{}'\n[admin]\nenabled = false\n",
+            SocketAddr::new(ip, 0)
+        ),
+        2,
+    )?;
+    server.ready()?;
+    let address = server.metrics_address().ok_or("missing metrics address")?;
+    assert_eq!(address.ip(), ip);
+    resets::reset_before_and_during_accept(address, |signal| server.signal(signal))?;
+    let response = request(address, "/metrics");
+    // Check the server first, because its exit status and log explain a failed scrape.
+    server.stop(Signal::SIGTERM)?;
+    let response = response?;
+    assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+    Ok(())
+}
+
+#[test]
+fn ipv4_connections_reset_before_accept_do_not_affect_later_scrapes() -> TestResult {
+    assert_resets_do_not_affect_later_scrapes(Ipv4Addr::LOCALHOST.into())
+}
+
+#[test]
+fn ipv6_connections_reset_before_accept_do_not_affect_later_scrapes() -> TestResult {
+    assert_resets_do_not_affect_later_scrapes(Ipv6Addr::LOCALHOST.into())
 }
 
 #[test]

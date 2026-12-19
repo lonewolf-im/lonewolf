@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::Cell;
-use std::io::{Read as _, Write as _};
+use std::io::Read as _;
 use std::net::{Ipv4Addr, TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::num::NonZeroUsize;
 use std::os::fd::OwnedFd;
@@ -325,20 +325,6 @@ fn connection_without_a_peer_address_closes_only_that_connection() -> TestResult
             accept_with_checked_peer(&listener).await
         };
         assert_only_the_first_connection_closes(first, client).await
-    }))?
-}
-
-#[test]
-fn checked_accept_reports_the_peer_address() -> TestResult {
-    Runtime::new()?.block_on(crate::test_time::timeout(TIMEOUT, async {
-        let listener = bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
-        let mut client = StdTcpStream::connect(listener.local_addr()?)?;
-        let (mut stream, peer) = accept_with_checked_peer(&listener).await?;
-        assert_eq!(peer, client.local_addr()?);
-        client.write_all(b"x")?;
-        let BufResult(read, byte) = stream.read([0; 1]).await;
-        assert_eq!((read?, byte), (1, *b"x"));
-        Ok(())
     }))?
 }
 

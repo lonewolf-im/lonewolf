@@ -16,6 +16,8 @@ mod early_resets;
 mod outbound;
 #[path = "support/process.rs"]
 mod process;
+#[path = "../support/resets.rs"]
+mod resets;
 mod s2s_c2s;
 mod s2s_cases;
 mod s2s_direct_tls;

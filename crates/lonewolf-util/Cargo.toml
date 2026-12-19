@@ -10,11 +10,12 @@ publish.workspace = true
 async-channel.workspace = true
 async-lock.workspace = true
 blocking.workspace = true
-compio = { workspace = true, features = ["time"] }
+compio = { workspace = true, features = ["net", "time"] }
 crossbeam-queue.workspace = true
 crossbeam-utils.workspace = true
 futures-channel.workspace = true
 futures-util.workspace = true
+nix.workspace = true
 pin-project-lite.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
@@ -23,7 +24,6 @@ zeroize.workspace = true
 nix = { workspace = true, features = ["sched"] }
 
 [dev-dependencies]
-compio = { workspace = true, features = ["net"] }
 futures-executor.workspace = true
 parking_lot.workspace = true
 proptest.workspace = true

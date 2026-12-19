@@ -1600,6 +1600,7 @@ dependencies = [
  "nix 0.32.0",
  "prometheus-client",
  "socket2",
+ "tempfile",
  "tokio-util",
  "tracing",
 ]

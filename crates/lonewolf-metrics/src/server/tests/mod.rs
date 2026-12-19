@@ -4,13 +4,19 @@ use std::cell::Cell;
 use std::error::Error;
 use std::future::{Future, pending, poll_fn};
 use std::io;
-use std::net::TcpListener;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixListener;
 use std::pin::pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use compio::buf::BufResult;
+use compio::net::UnixStream;
 use compio::runtime::Runtime;
 use compio::time::timeout;
+use compio_io::AsyncRead as _;
 use futures_channel::oneshot;
 use futures_util::task::noop_waker;
 
@@ -27,6 +33,32 @@ fn occupied_address_fails_to_bind() -> TestResult {
             .err()
             .ok_or("accepted occupied address")?;
         assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+        Ok(())
+    })
+}
+
+#[test]
+fn connection_without_a_peer_address_closes_only_that_connection() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("listener");
+        let listener = TcpListener::from(OwnedFd::from(UnixListener::bind(&path)?));
+        let server = MetricsServer {
+            listener: compio::net::TcpListener::from_std(listener)?,
+            address: SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+        };
+        let (stop, stopped) = oneshot::channel();
+        let task = compio::runtime::spawn(server.run(Arc::default(), async move {
+            let _ = stopped.await;
+        }));
+        for _ in 0..2 {
+            let mut client = UnixStream::connect(&path).await?;
+            let BufResult(read, _) = timeout(Duration::from_secs(5), client.read([0; 1])).await?;
+            assert_eq!(read?, 0);
+        }
+        stop.send(())
+            .map_err(|_| "server stopped before shutdown")?;
+        assert!(timeout(Duration::from_secs(5), task).await?.is_ok());
         Ok(())
     })
 }

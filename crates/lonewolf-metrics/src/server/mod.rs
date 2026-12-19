@@ -22,6 +22,7 @@ use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
 use hyper::server::conn::http1;
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
+use lonewolf_util::listener::accept_with_checked_peer;
 use prometheus_client::registry::Registry;
 use socket2::SockRef;
 use tokio_util::compat::FuturesAsyncReadCompatExt;
@@ -65,7 +66,7 @@ impl MetricsServer {
         tracing::info!(port = self.address.port(), "metrics service started");
         let router = router(registry);
         let mut connections = accept_connections(
-            || self.listener.accept(),
+            || accept_with_checked_peer(&self.listener),
             |(stream, _), deadline| serve_connection(stream, router.clone(), deadline),
             shutdown,
             CONNECTION_TIMEOUT,

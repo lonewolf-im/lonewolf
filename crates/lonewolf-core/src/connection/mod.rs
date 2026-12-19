@@ -9,8 +9,6 @@ use std::pin::pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use compio::buf::{BufResult, IntoInner as _};
-use compio::driver::{ToSharedFd as _, op::Accept};
 use compio::net::{TcpListener, TcpSocket, TcpStream};
 use futures_channel::oneshot;
 use futures_util::FutureExt as _;
@@ -18,7 +16,7 @@ use futures_util::future::{BoxFuture, Either, LocalBoxFuture, Shared, select};
 use futures_util::stream::{FuturesUnordered, StreamExt as _};
 use futures_util::task::AtomicWaker;
 use lonewolf_util::core_dispatcher::{DispatchHandle, Task, WorkerContext};
-use nix::errno::Errno;
+use lonewolf_util::listener::{accept_with_checked_peer, resource_exhausted};
 use socket2::SockRef;
 
 use crate::shutdown::until_deadline;
@@ -449,17 +447,6 @@ async fn accept(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
     }
 }
 
-/// On Apple systems a connection reset before it is accepted can have no peer address, and compio's
-/// own accept panics on it.
-async fn accept_with_checked_peer(listener: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
-    let operation = Accept::new(listener.to_shared_fd());
-    let BufResult(accepted, operation) = compio::runtime::submit(operation).await;
-    accepted?;
-    let (socket, peer) = operation.into_inner();
-    let peer = peer.as_socket().ok_or(io::ErrorKind::ConnectionAborted)?;
-    Ok((TcpStream::from_std(socket.into())?, peer))
-}
-
 async fn run_listener_with_accept<H, F>(
     listener: &TcpListener,
     context: WorkerContext,
@@ -657,13 +644,6 @@ pub(crate) async fn drain_connections<F: Future<Output = ()>, S: Unpin>(
 enum ListenerEvent {
     Accepted(io::Result<(TcpStream, SocketAddr)>),
     Closed,
-}
-fn resource_exhausted(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::OutOfMemory
-        || matches!(
-            error.raw_os_error().map(Errno::from_raw),
-            Some(Errno::EMFILE | Errno::ENFILE | Errno::ENOBUFS | Errno::ENOMEM)
-        )
 }
 
 fn listener_error(listener_id: usize, worker_id: usize, error: io::Error) -> io::Error {

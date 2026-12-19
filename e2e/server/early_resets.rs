@@ -25,8 +25,9 @@ fn reset_batch(address: SocketAddr) -> Result {
 fn reset_before_and_during_accept(server: &Server, address: SocketAddr) -> Result {
     // A suspended server leaves the whole batch in the listen queue until after the resets.
     server.signal(Signal::SIGSTOP)?;
-    reset_batch(address)?;
+    let reset = reset_batch(address);
     server.signal(Signal::SIGCONT)?;
+    reset?;
     reset_batch(address)
 }
 

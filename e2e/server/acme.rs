@@ -26,6 +26,8 @@ mod resets;
 mod direct_tls;
 #[path = "acme/early_resets.rs"]
 mod early_resets;
+#[path = "acme/idle_connections.rs"]
+mod idle_connections;
 
 use support::process::{BIND_FAILURE, peer};
 use support::{

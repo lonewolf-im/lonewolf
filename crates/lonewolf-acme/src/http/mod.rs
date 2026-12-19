@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::cell::Cell;
+use std::cmp::Reverse;
 use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::{Future, poll_fn, ready};
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use ::http::header::{
@@ -19,6 +20,7 @@ use compio::net::{TcpListener, TcpSocket, TcpStream};
 use compio::runtime::fd::PollFd;
 use compio::time::sleep_until;
 use compio_io::compat::AsyncStream;
+use futures_util::future::OptionFuture;
 use futures_util::io::{AsyncRead, AsyncWrite};
 use futures_util::stream::{FuturesUnordered, Stream, StreamExt};
 use http_body_util::Full;
@@ -36,6 +38,10 @@ use crate::time::Time;
 const MAX_CONNECTIONS: usize = 32;
 const MAX_BUFFER: usize = 16 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
+/// Lets a burst of requests through one proxy finish before connections are replaced.
+const WAIT_ALLOWANCE: Duration = Duration::from_millis(100);
+/// The allowance returns after this time without a replacement, so a lasting attack uses it only once.
+const WAIT_INTERVAL: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 const PATH_PREFIX: &str = "/.well-known/acme-challenge/";
 
@@ -106,6 +112,7 @@ impl Http01Server {
                 },
                 shutdown,
                 CONNECTION_TIMEOUT,
+                WaitAllowance::new(WAIT_ALLOWANCE, Instant::now()),
             )
             .await
         };
@@ -138,6 +145,7 @@ async fn wait_endpoint(
 
 struct Accepted<T> {
     stream: T,
+    source: IpAddr,
     accepted_at: Instant,
 }
 
@@ -150,15 +158,28 @@ fn accept_with<T>(
     time: &Time,
     convert: impl FnOnce(std::net::TcpStream) -> io::Result<T>,
 ) -> io::Result<Accepted<T>> {
-    let (socket, _) = SockRef::from(listener).accept()?;
+    let (socket, peer) = SockRef::from(listener).accept()?;
     let accepted_at = time.monotonic();
+    // Apple systems can report no address for a connection that its peer has already reset.
+    let peer = peer.as_socket().ok_or(io::ErrorKind::ConnectionAborted)?;
     // Compio sets the mode for its backend when it attaches the stream.
     socket.set_nonblocking(false)?;
     let stream: std::net::TcpStream = socket.into();
     Ok(Accepted {
         stream: convert(stream)?,
+        source: source(peer.ip()),
         accepted_at,
     })
+}
+
+/// One host usually holds a whole IPv6 /64, so its addresses count together.
+fn source(address: IpAddr) -> IpAddr {
+    match address.to_canonical() {
+        IpAddr::V6(address) => {
+            Ipv6Addr::from_bits(address.to_bits() & !u128::from(u64::MAX)).into()
+        }
+        address => address,
+    }
 }
 
 #[derive(Default)]
@@ -186,13 +207,70 @@ impl Drop for Permit {
 struct Admitted<C> {
     // The transport must drop before its capacity permit.
     connection: Pin<Box<C>>,
+    source: IpAddr,
+    accepted_at: Instant,
+    waker: Waker,
     _permit: Permit,
+}
+
+/// Bounds how long new connections wait for a free slot before they replace open connections.
+struct WaitAllowance {
+    limit: Duration,
+    left: Duration,
+    renewal: Instant,
+}
+
+impl WaitAllowance {
+    fn new(limit: Duration, now: Instant) -> Self {
+        Self {
+            limit,
+            left: limit,
+            renewal: now + WAIT_INTERVAL,
+        }
+    }
+
+    fn wait_until(&mut self, accepted_at: Instant, now: Instant) -> Option<Instant> {
+        if now >= self.renewal {
+            self.left = self.limit;
+            self.postpone(now);
+        }
+        let end = accepted_at + self.left;
+        (now < end).then_some(end)
+    }
+
+    fn spend(&mut self, accepted_at: Instant, now: Instant) {
+        let waited = now.saturating_duration_since(accepted_at);
+        self.left = self.left.saturating_sub(waited);
+    }
+
+    fn postpone(&mut self, now: Instant) {
+        self.renewal = now + WAIT_INTERVAL;
+    }
+}
+
+/// Returns the oldest connection of the source that holds the most when `newcomer` gets one more.
+fn next_to_replace<C>(
+    connections: &mut FuturesUnordered<Admitted<C>>,
+    newcomer: IpAddr,
+) -> Option<&mut Admitted<C>> {
+    let held = |source| {
+        let connections = connections.iter().filter(|held| held.source == source);
+        connections.count() + usize::from(source == newcomer)
+    };
+    let (source, accepted_at) = connections
+        .iter()
+        .max_by_key(|connection| (held(connection.source), Reverse(connection.accepted_at)))
+        .map(|connection| (connection.source, connection.accepted_at))?;
+    connections
+        .iter_mut()
+        .find(|connection| connection.source == source && connection.accepted_at == accepted_at)
 }
 
 impl<C: Future<Output = ()>> Future for Admitted<C> {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
+        self.waker.clone_from(context.waker());
         self.connection.as_mut().poll(context)
     }
 }
@@ -217,6 +295,7 @@ async fn accept_connections<T, W, WF, A, S, C>(
     mut serve: S,
     shutdown: impl Future<Output = Instant>,
     connection_timeout: Duration,
+    mut allowance: WaitAllowance,
 ) -> (FuturesUnordered<Admitted<C>>, Instant)
 where
     W: FnMut(usize, Option<Instant>) -> WF,
@@ -231,6 +310,8 @@ where
     let mut waiting = FuturesUnordered::new();
     let mut ready: VecDeque<_> = (0..endpoints).collect();
     let admission = Admission::default();
+    let mut newcomer = None;
+    let mut pause = pin!(OptionFuture::from(None));
     let deadline = poll_fn(|context| {
         if let Poll::Ready(deadline) = shutdown.as_mut().poll(context) {
             return Poll::Ready(deadline);
@@ -252,43 +333,76 @@ where
             }
             work += 1;
         }
-        while work < WORK_PER_POLL && !ready.is_empty() {
+        let paused = pause.as_mut().poll(context).is_pending();
+        if !paused {
+            pause.set(None.into());
+        }
+        while work < WORK_PER_POLL {
             if let Poll::Ready(deadline) = shutdown.as_mut().poll(context) {
                 return Poll::Ready(deadline);
             }
-            let Some(permit) = admission.acquire() else {
+            let permit = admission.acquire();
+            if permit.is_none() && paused {
                 break;
-            };
-            let Some(index) = ready.pop_front() else {
-                break;
-            };
-            match accept(index) {
-                Ok(Accepted {
-                    stream,
-                    accepted_at,
-                }) => {
-                    connections.push(Admitted {
-                        connection: Box::pin(serve(stream, accepted_at + connection_timeout)),
-                        _permit: permit,
-                    });
-                    ready.push_back(index);
-                }
-                Err(error) => {
-                    drop(permit);
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::Interrupted
-                            | io::ErrorKind::ConnectionAborted
-                            | io::ErrorKind::ConnectionReset
-                    ) {
+            }
+            if newcomer.is_none() {
+                let Some(index) = ready.pop_front() else {
+                    break;
+                };
+                match accept(index) {
+                    Ok(accepted) => {
+                        newcomer = Some(accepted);
                         ready.push_back(index);
-                    } else {
-                        let retry = retry_after(&error, index);
-                        waiting.push(wait(index, retry));
+                    }
+                    Err(error) => {
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::Interrupted
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionReset
+                        ) {
+                            ready.push_back(index);
+                        } else {
+                            let retry = retry_after(&error, index);
+                            waiting.push(wait(index, retry));
+                        }
                     }
                 }
             }
             work += 1;
+            let Some(accepted) = newcomer.take() else {
+                continue;
+            };
+            let now = Instant::now();
+            if permit.is_none()
+                && let Some(end) = allowance.wait_until(accepted.accepted_at, now)
+            {
+                pause.set(Some(sleep_until(end)).into());
+                newcomer = Some(accepted);
+                break;
+            }
+            allowance.spend(accepted.accepted_at, now);
+            let deadline = accepted.accepted_at + connection_timeout;
+            if let Some(permit) = permit {
+                connections.push(Admitted {
+                    connection: Box::pin(serve(accepted.stream, deadline)),
+                    source: accepted.source,
+                    accepted_at: accepted.accepted_at,
+                    waker: Waker::noop().clone(),
+                    _permit: permit,
+                });
+                continue;
+            }
+            if let Some(replaced) = next_to_replace(&mut connections, accepted.source) {
+                replaced.connection.set(serve(accepted.stream, deadline));
+                replaced.source = accepted.source;
+                replaced.accepted_at = accepted.accepted_at;
+                replaced.waker.wake_by_ref();
+                allowance.postpone(now);
+                tracing::debug!(outcome = "replaced", "HTTP-01 connection closed");
+            }
+            // The open connections, and the driver that closes sockets, must run between replacements.
+            break;
         }
         if work > 0 {
             context.waker().wake_by_ref();

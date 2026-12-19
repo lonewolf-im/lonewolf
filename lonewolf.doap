@@ -7,7 +7,7 @@
   <Project>
     <name>Lonewolf</name>
     <shortdesc xml:lang="en">A standalone XMPP server written in Rust</shortdesc>
-    <description xml:lang="en">Lonewolf is a self-hosted XMPP server written in Rust. It runs as a single binary with embedded storage, so there's no database to set up. It supports chat on hosted domains, multi-user chat rooms, external components and certificate-authenticated federation with other XMPP servers, including bidirectional streams and direct TLS. It remains pre-1.0 software. Opt-in SCRAM-SHA-512 and SCRAM-SHA-512-PLUS implement expired Internet-Draft draft-melnikov-scram-sha-512-05, not an RFC or an IANA-registered SASL mechanism.</description>
+    <description xml:lang="en">Lonewolf is a self-hosted XMPP server written in Rust. It runs as a single binary with embedded storage, so there's no database to set up. It supports chat rooms, external components and federation with other XMPP servers. It is pre-1.0 software.</description>
     <created>2026-09-17</created>
 
     <homepage rdf:resource="https://github.com/lonewolf-im/lonewolf"/>

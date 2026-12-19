@@ -4,7 +4,10 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::future::{Future, pending, ready};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, TcpListener as StdListener, TcpStream as StdStream};
+use std::net::{TcpListener as StdListener, TcpStream as StdStream};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::Wake;
 
 use compio::runtime::Runtime;
 use compio::time::timeout;
@@ -1029,6 +1032,103 @@ fn idle_connections_make_the_server_wait_only_once() -> TestResult {
     Ok(())
 }
 
+#[derive(Default)]
+struct Woken(AtomicBool);
+
+impl Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn a_wait_for_a_slot_does_not_keep_the_loop_busy() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let model = Model::new(1);
+        let (stop, stopped) = oneshot::channel();
+        let mut driver = Box::pin(model_driver(&model, 1, stopped, allowance(WAIT)));
+        model.incoming(0, 33);
+        drive_until(driver.as_mut(), || model.live.get() == 33).await;
+        poll_driver(driver.as_mut()).await;
+        let woken = Arc::new(Woken::default());
+        let waker = Waker::from(woken.clone());
+        let mut context = Context::from_waker(&waker);
+        assert!(driver.as_mut().poll(&mut context).is_pending());
+        assert!(!woken.0.load(Ordering::Relaxed));
+        stop.send(Instant::now()).unwrap();
+        drop(driver.await);
+    });
+    Ok(())
+}
+
+#[test]
+fn a_wait_for_a_slot_ends_with_the_connection_that_waits() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let model = Model::new(2);
+        let (stop, stopped) = oneshot::channel();
+        let mut driver = Box::pin(model_driver(&model, 2, stopped, allowance(WAIT)));
+        model.incoming(0, 33);
+        drive_until(driver.as_mut(), || model.accepted.borrow().len() == 33).await;
+        model.complete(0);
+        drive_until(driver.as_mut(), || model.live.get() == 32).await;
+        model.incoming(1, 1);
+        drive_until(driver.as_mut(), || model.accepted.borrow().len() == 34).await;
+        stop.send(Instant::now()).unwrap();
+        drop(driver.await);
+    });
+    Ok(())
+}
+
+#[test]
+fn waits_that_end_with_a_free_slot_stay_within_the_allowance() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let limit = Duration::from_millis(500);
+        let model = Model::new(1);
+        let (stop, stopped) = oneshot::channel();
+        let mut driver = Box::pin(model_driver(&model, 1, stopped, allowance(limit)));
+        model.clock.set(Instant::now() + WAIT);
+        model.incoming(0, 32);
+        drive_until(driver.as_mut(), || model.live.get() == 32).await;
+        let started = Instant::now();
+        for id in 0..10 {
+            model.clock.set(Instant::now());
+            model.incoming(0, 1);
+            drive_until(driver.as_mut(), || model.accepted.borrow().len() == 33 + id).await;
+            model.complete(id);
+            drive_until(driver.as_mut(), || model.live.get() == 32).await;
+        }
+        assert!(started.elapsed() < limit);
+        assert!(model.replaced.borrow().is_empty());
+        stop.send(Instant::now()).unwrap();
+        drop(driver.await);
+    });
+    Ok(())
+}
+
+#[test]
+fn a_wait_that_ends_with_a_free_slot_uses_the_allowance() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let model = Model::new(1);
+        let (stop, stopped) = oneshot::channel();
+        let mut driver = Box::pin(model_driver(&model, 1, stopped, allowance(WAIT)));
+        model.incoming(0, 32);
+        drive_until(driver.as_mut(), || model.live.get() == 32).await;
+        let waiting_since = Instant::now().checked_sub(WAIT * 2 / 3).unwrap();
+        model.clock.set(waiting_since);
+        model.incoming(0, 1);
+        drive_until(driver.as_mut(), || model.live.get() == 33).await;
+        model.complete(0);
+        drive_until(driver.as_mut(), || model.live.get() == 32).await;
+        assert!(model.replaced.borrow().is_empty());
+        model.clock.set(waiting_since);
+        model.incoming(0, 1);
+        drive_until(driver.as_mut(), || model.replaced.borrow().len() == 1).await;
+        stop.send(Instant::now()).unwrap();
+        drop(driver.await);
+    });
+    Ok(())
+}
+
 #[test]
 fn a_replacement_delays_the_return_of_the_wait_allowance() -> TestResult {
     Runtime::new()?.block_on(async {
@@ -1077,6 +1177,8 @@ fn a_source_is_an_ipv4_address_or_an_ipv6_network() -> TestResult {
         ("2001:db8:1:2:3:4:5:6", "2001:db8:1:2::"),
         ("2001:db8:1:2:ffff::", "2001:db8:1:2::"),
         ("2001:db8:1:3::6", "2001:db8:1:3::"),
+        ("64:ff9b::192.0.2.7", "192.0.2.7"),
+        ("64:ff9b:0:1::192.0.2.7", "64:ff9b:0:1::"),
     ] {
         assert_eq!(source(address.parse()?), expected.parse::<IpAddr>()?);
     }
@@ -1173,7 +1275,7 @@ fn one_connection_at_most_waits_for_a_slot_and_keeps_its_own_deadline() -> TestR
         assert_eq!(model.live.get(), 33);
         assert_eq!(deadlines.borrow().len(), 32);
         model.complete(0);
-        drive_until(driver.as_mut(), || deadlines.borrow().len() == 33).await;
+        drive_until(driver.as_mut(), || model.accepted.borrow().len() == 34).await;
         assert_eq!(deadlines.borrow()[32], accepted_later + CONNECTION_TIMEOUT);
         assert_eq!(deadlines.borrow()[0], original_deadline);
         model.complete(1);

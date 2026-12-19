@@ -6,7 +6,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::{Future, poll_fn, ready};
 use std::io;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
@@ -40,7 +40,7 @@ const MAX_BUFFER: usize = 16 * 1024;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 /// Lets a burst of requests through one proxy finish before connections are replaced.
 const WAIT_ALLOWANCE: Duration = Duration::from_millis(100);
-/// The allowance returns after this time without a replacement, so a lasting attack uses it only once.
+/// The allowance returns at this interval, and each replacement starts the interval again.
 const WAIT_INTERVAL: Duration = Duration::from_secs(5);
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_secs(1);
 const PATH_PREFIX: &str = "/.well-known/acme-challenge/";
@@ -172,12 +172,14 @@ fn accept_with<T>(
     })
 }
 
-/// One host usually holds a whole IPv6 /64, so its addresses count together.
+/// One host usually holds a whole IPv6 /64, and a NAT64 address carries the IPv4 address of the peer.
 fn source(address: IpAddr) -> IpAddr {
+    const NAT64_PREFIX: u128 = 0x0064_ff9b << 64;
     match address.to_canonical() {
-        IpAddr::V6(address) => {
-            Ipv6Addr::from_bits(address.to_bits() & !u128::from(u64::MAX)).into()
-        }
+        IpAddr::V6(address) => match address.to_bits() {
+            bits if bits >> 32 == NAT64_PREFIX => Ipv4Addr::from_bits(bits as u32).into(),
+            bits => Ipv6Addr::from_bits(bits & !u128::from(u64::MAX)).into(),
+        },
         address => address,
     }
 }
@@ -333,18 +335,15 @@ where
             }
             work += 1;
         }
-        let paused = pause.as_mut().poll(context).is_pending();
-        if !paused {
-            pause.set(None.into());
-        }
         while work < WORK_PER_POLL {
             if let Poll::Ready(deadline) = shutdown.as_mut().poll(context) {
                 return Poll::Ready(deadline);
             }
             let permit = admission.acquire();
-            if permit.is_none() && paused {
+            if permit.is_none() && pause.as_mut().poll(context).is_pending() {
                 break;
             }
+            pause.set(None.into());
             if newcomer.is_none() {
                 let Some(index) = ready.pop_front() else {
                     break;

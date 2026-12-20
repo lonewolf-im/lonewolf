@@ -37,6 +37,14 @@
 
     <release>
       <Version>
+        <revision>0.4.1</revision>
+        <created>2026-12-20</created>
+        <file-release rdf:resource="https://github.com/lonewolf-im/lonewolf/archive/refs/tags/v0.4.1.tar.gz"/>
+      </Version>
+    </release>
+
+    <release>
+      <Version>
         <revision>0.4.0</revision>
         <created>2026-12-19</created>
         <file-release rdf:resource="https://github.com/lonewolf-im/lonewolf/archive/refs/tags/v0.4.0.tar.gz"/>

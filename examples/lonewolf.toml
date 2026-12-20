@@ -90,7 +90,8 @@
 # [hosts."example.com".muc]
 # Choose the domain that serves chat rooms. The default adds the conference. prefix to the host name.
 # Use a name that no host, component, or route uses. Other servers reach it only when this host
-# federates, its own certificate names the domain, and DNS resolves it.
+# federates, DNS resolves the domain, and a certificate names it. If you use certificate files, include the domain in them.
+# With automatic certificates, Lonewolf requests a separate one for the domain, so its port 80 must reach Lonewolf too.
 # Hosts that are IP literals must set it.
 # domain = "conference.example.com"
 # Limit how many rooms this domain keeps at once. Use a positive integer.

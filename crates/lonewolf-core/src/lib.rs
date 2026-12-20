@@ -209,17 +209,6 @@ fn run_internal(
             let mut observed_registry = None;
             let mut shutdown_deadline = None;
             let result = async {
-                match startup_until_signal(
-                    acme::supervise("load", acme_options.load(&config, hosts.clone())),
-                    stop_signal.as_mut(),
-                    &mut shutdown_deadline,
-                )
-                .await?
-                {
-                    Some(loaded) => acme = loaded,
-                    None => return Ok(None),
-                }
-                let storage = stores.storage(account_store)?;
                 for factory in lonewolf_extension::builtin(build.version) {
                     extensions
                         .register_factory(factory)
@@ -267,6 +256,17 @@ fn run_internal(
                     }
                 }
                 hosts.set_service_owners(service_owners);
+                match startup_until_signal(
+                    acme::supervise("load", acme_options.load(&config, hosts.clone())),
+                    stop_signal.as_mut(),
+                    &mut shutdown_deadline,
+                )
+                .await?
+                {
+                    Some(loaded) => acme = loaded,
+                    None => return Ok(None),
+                }
+                let storage = stores.storage(account_store)?;
                 for registry in enabled_extensions.values() {
                     for (domain, handler) in registry.services() {
                         handler.start(domain, &storage).await.map_err(|source| {
@@ -427,8 +427,11 @@ fn run_internal(
                     None
                 };
                 for domain in services.keys() {
-                    if serving.remote.is_some() && hosts.certificate_host_for(domain).is_some() {
+                    let remote = serving.remote.is_some();
+                    if remote && hosts.certificate_host_for(domain).is_some() {
                         tracing::info!(service_domain = %domain, "s2s service domain federates");
+                    } else if remote && hosts.managed_services().any(|managed| managed == domain) {
+                        tracing::info!(service_domain = %domain, "s2s service domain waits for its certificate");
                     } else {
                         tracing::info!(service_domain = %domain, "s2s service domain cannot federate");
                     }

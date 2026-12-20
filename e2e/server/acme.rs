@@ -22,6 +22,8 @@ mod support;
 #[path = "../support/resets.rs"]
 mod resets;
 
+#[path = "acme/conference.rs"]
+mod conference;
 #[path = "acme/direct_tls.rs"]
 mod direct_tls;
 #[path = "acme/early_resets.rs"]

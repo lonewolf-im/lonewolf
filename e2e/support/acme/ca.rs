@@ -45,6 +45,7 @@ pub enum AcmeFault {
     Hold,
     Status(u16, u64),
     Denied,
+    DeniedFor(&'static str),
     Oversized,
     Invalid,
     WrongKey,
@@ -601,6 +602,11 @@ fn respond(
     let order = state.orders.get_mut(index).ok_or("unknown order")?;
     Ok(match stage {
         AcmeStage::Order => Response::json(order_json(index, base, order)),
+        AcmeStage::Authorization if matches!(state.faults.get(&stage), Some(AcmeFault::DeniedFor(dns)) if *dns == order.dns) => {
+            Response::json(
+                json!({"identifier":{"type":"dns","value":order.dns},"status":"invalid","challenges":[]}),
+            )
+        }
         AcmeStage::Authorization => Response::json(
             json!({"identifier":{"type":"dns","value":order.dns},"status":if order.ready{"valid"}else{"pending"},"challenges":[{"type":"http-01","url":format!("{base}/challenge/{index}"),"status":if order.ready{"valid"}else{"pending"},"token":order.token}]}),
         ),

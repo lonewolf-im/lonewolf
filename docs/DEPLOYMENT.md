@@ -27,6 +27,8 @@ Choosing this provider accepts Let's Encrypt's subscriber terms. While you test 
 
 Lonewolf requests a certificate for the XMPP domain itself, so that domain's A and AAAA records must point to this machine.
 
+When the host enables `muc` and federates, Lonewolf also requests a separate certificate for the conference domain, `conference.xmpp.example.com` by default. Give that domain the same records, and forward its validation requests too if a proxy serves port 80. Without them, the rooms work only for users of this server, and Lonewolf keeps retrying the request. The host's own certificate is not affected.
+
 | Port | Used by | Notes |
 | --- | --- | --- |
 | 5222/tcp | XMPP clients | Forward it to Lonewolf. |

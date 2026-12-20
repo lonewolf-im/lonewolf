@@ -41,14 +41,23 @@ use service_identity::{XmppService, verify_service_identity};
 pub struct Hosts {
     default_host_index: usize,
     hosts: Arc<[Host]>,
-    service_owners: Arc<OnceLock<BTreeMap<String, String>>>,
+    services: Arc<OnceLock<BTreeMap<String, OwnedService>>>,
+}
+
+type TlsSlot = Arc<PlRwLock<Option<Arc<TlsSnapshot>>>>;
+
+#[derive(Debug)]
+struct OwnedService {
+    owner: String,
+    /// Set when the service has its own automatic certificate instead of the owner's.
+    managed_tls: Option<TlsSlot>,
 }
 
 #[derive(Debug)]
 struct Host {
     domain: String,
     config: HostConfig,
-    tls: Arc<PlRwLock<Option<Arc<TlsSnapshot>>>>,
+    tls: TlsSlot,
     tls_builder: rustls::ConfigBuilder<rustls::ServerConfig, rustls::WantsVerifier>,
     client_certificate_policy: Option<Arc<ClientCertificatePolicy>>,
 }
@@ -67,7 +76,7 @@ struct TlsSnapshot {
 }
 
 pub struct PreparedCertificate {
-    target: Arc<PlRwLock<Option<Arc<TlsSnapshot>>>>,
+    target: TlsSlot,
     snapshot: Arc<TlsSnapshot>,
     validity: (u64, u64),
 }
@@ -131,7 +140,7 @@ impl ResolvesServerCert for HostCertResolver {
 
 #[derive(Debug)]
 struct HostClientCertResolver {
-    tls: Arc<PlRwLock<Option<Arc<TlsSnapshot>>>>,
+    tls: TlsSlot,
 }
 
 impl rustls::client::ResolvesClientCert for HostClientCertResolver {
@@ -206,6 +215,15 @@ impl rustls::client::ResolvesClientCert for ServiceCertResolver {
 
     fn has_certs(&self) -> bool {
         self.snapshot.is_current()
+    }
+}
+
+impl Host {
+    fn is_managed(&self) -> bool {
+        matches!(
+            self.config.tls.as_ref().map(|tls| &tls.source),
+            Some(HostTlsSource::LetsEncrypt)
+        )
     }
 }
 
@@ -295,15 +313,42 @@ impl Hosts {
         Ok(Self {
             default_host_index,
             hosts: sorted_hosts.into(),
-            service_owners: Arc::new(OnceLock::new()),
+            services: Arc::new(OnceLock::new()),
         })
     }
 
     /// Maps each extension service domain to the host that enabled it, for every clone of these hosts.
-    /// Must be called once, before any federation decision.
+    /// Must be called once, before managed certificates load and before any federation decision.
     pub(crate) fn set_service_owners(&self, owners: BTreeMap<String, String>) {
-        let stored = self.service_owners.set(owners);
+        let services = owners
+            .into_iter()
+            .map(|(domain, owner)| {
+                let managed = self.federates(&owner)
+                    && self.find_host(&owner).is_some_and(Host::is_managed)
+                    && crate::config::managed_dns_name(&domain).is_ok();
+                let service = OwnedService {
+                    owner,
+                    managed_tls: managed.then(TlsSlot::default),
+                };
+                (domain, service)
+            })
+            .collect();
+        let stored = self.services.set(services);
         debug_assert!(stored.is_ok(), "service owners were already set");
+    }
+
+    /// Service domains that need an automatic certificate of their own to federate.
+    pub(crate) fn managed_services(&self) -> impl Iterator<Item = &str> {
+        self.services
+            .get()
+            .into_iter()
+            .flatten()
+            .filter(|(_, service)| service.managed_tls.is_some())
+            .map(|(domain, _)| domain.as_str())
+    }
+
+    fn service(&self, domain: &str) -> Option<&OwnedService> {
+        self.services.get()?.get(domain)
     }
 
     pub fn default_host_name(&self) -> &str {
@@ -428,17 +473,17 @@ impl Hosts {
 
     fn certificate_snapshot_for(&self, domain: &str) -> Option<(&Host, Arc<TlsSnapshot>)> {
         let identity = tls_identity(domain).ok()?;
-        let owner = self
-            .service_owners
-            .get()
-            .and_then(|owners| owners.get(domain));
+        let service = self.service(domain);
         for host in self
             .hosts
             .iter()
-            .filter(|host| owner.is_none_or(|owner| *owner == host.domain))
+            .filter(|host| service.is_none_or(|service| service.owner == host.domain))
             .filter(|host| self.federates(&host.domain))
         {
-            let Some(snapshot) = host.tls.read().clone() else {
+            let tls = service
+                .and_then(|service| service.managed_tls.as_ref())
+                .unwrap_or(&host.tls);
+            let Some(snapshot) = tls.read().clone() else {
                 continue;
             };
             if snapshot.is_current()
@@ -567,14 +612,8 @@ impl Hosts {
         chain: Vec<CertificateDer<'static>>,
         key: PrivateKeyDer<'static>,
     ) -> Result<PreparedCertificate, HostsError> {
-        let host = self
-            .find_host(domain)
-            .filter(|host| {
-                matches!(
-                    host.config.tls.as_ref().map(|tls| &tls.source),
-                    Some(HostTlsSource::LetsEncrypt)
-                )
-            })
+        let (host, target, policy) = self
+            .managed_target(domain)
             .ok_or_else(|| HostsError::NotManaged(domain.into()))?;
         let identity = tls_identity(domain)?;
         let validity = managed_validity(domain, &identity, &chain)?;
@@ -584,14 +623,30 @@ impl Hosts {
             identity,
             key,
             &host.tls_builder,
-            host.client_certificate_policy.as_ref(),
+            policy,
             Some(validity),
         )?;
         Ok(PreparedCertificate {
-            target: Arc::clone(&host.tls),
+            target: Arc::clone(target),
             snapshot: Arc::new(snapshot),
             validity,
         })
+    }
+
+    fn managed_target(
+        &self,
+        domain: &str,
+    ) -> Option<(&Host, &TlsSlot, Option<&Arc<ClientCertificatePolicy>>)> {
+        if let Some(host) = self.find_host(domain) {
+            return host.is_managed().then_some((
+                host,
+                &host.tls,
+                host.client_certificate_policy.as_ref(),
+            ));
+        }
+        let service = self.service(domain)?;
+        let host = self.find_host(&service.owner)?;
+        Some((host, service.managed_tls.as_ref()?, None))
     }
 
     fn snapshot(&self, domain: &str) -> Option<Arc<TlsSnapshot>> {

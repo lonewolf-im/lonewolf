@@ -851,6 +851,89 @@ fn extension_service_certificates_come_only_from_the_federating_owner() -> TestR
     Ok(())
 }
 
+#[test]
+fn service_of_a_managed_host_uses_only_its_own_managed_certificate() -> TestResult {
+    const SERVICE: &str = "conference.example.com";
+    let fixture = Fixture::new(30)?;
+    let trust = fixture.trust()?;
+    let hosts = crate::hosts::test_support::managed_hosts()?;
+    hosts.set_service_owners(BTreeMap::from([
+        (SERVICE.into(), "example.com".into()),
+        ("rooms".into(), "example.com".into()),
+        ("conference.localhost".into(), "localhost".into()),
+    ]));
+    assert_eq!(hosts.managed_services().collect::<Vec<_>>(), [SERVICE]);
+
+    let (host_chain, host_key) = signed_material(&fixture, "example.com")?;
+    assert!(
+        hosts
+            .prepare_managed_certificate(SERVICE, host_chain.clone(), host_key.clone_key())
+            .is_err()
+    );
+    hosts
+        .prepare_managed_certificate("example.com", host_chain.clone(), host_key)?
+        .activate();
+    assert_eq!(hosts.certificate_host_for(SERVICE), None);
+    assert!(hosts.s2s_server_config(SERVICE, &trust).is_none());
+
+    let schemes = trust.client_verifier().supported_verify_schemes();
+    for _ in 0..2 {
+        let (chain, key) = signed_material(&fixture, SERVICE)?;
+        hosts
+            .prepare_managed_certificate(SERVICE, chain.clone(), key)?
+            .activate();
+        assert_eq!(hosts.certificate_host_for(SERVICE), Some("example.com"));
+        assert_eq!(
+            hosts
+                .s2s_client_config(SERVICE, &trust, crate::config::TlsMode::StartTls)
+                .ok_or("no client config")?
+                .client_auth_cert_resolver
+                .resolve(&[], &schemes)
+                .ok_or("no client certificate")?
+                .cert,
+            chain
+        );
+        let (client, _) = handshake_named(
+            fixture
+                .hosts(false)?
+                .s2s_client_config("b.test", &trust, crate::config::TlsMode::StartTls)
+                .ok_or("no peer client")?,
+            hosts
+                .s2s_server_config(SERVICE, &trust)
+                .ok_or("no server config")?,
+            SERVICE,
+        )?;
+        assert_eq!(client.peer_certificates(), Some(chain.as_slice()));
+        assert_eq!(
+            hosts
+                .certified_key("example.com")
+                .ok_or("no host certificate")?
+                .cert,
+            host_chain
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn service_of_a_managed_host_that_does_not_federate_gets_no_certificate() -> TestResult {
+    let fixture = Fixture::new(30)?;
+    let mut hosts = crate::hosts::test_support::managed_hosts()?;
+    let entries = Arc::get_mut(&mut hosts.hosts).ok_or("shared hosts")?;
+    entries[0].config.federation = false;
+    hosts.set_service_owners(BTreeMap::from([(
+        "conference.example.com".into(),
+        "example.com".into(),
+    )]));
+    assert_eq!(hosts.managed_services().count(), 0);
+    let (chain, key) = signed_material(&fixture, "conference.example.com")?;
+    assert!(matches!(
+        hosts.prepare_managed_certificate("conference.example.com", chain, key),
+        Err(crate::hosts::HostsError::NotManaged(_))
+    ));
+    Ok(())
+}
+
 fn replace_service_snapshot(
     fixture: &Fixture,
     hosts: &Hosts,

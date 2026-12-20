@@ -97,7 +97,7 @@ impl AcmeServices {
         hosts: Hosts,
         options: LoadOptions,
     ) -> Result<Option<Self>, RunError> {
-        let managed = managed_hosts(config)?;
+        let managed = managed_hosts(config, &hosts)?;
         if managed.is_empty() {
             return Ok(None);
         }
@@ -227,8 +227,9 @@ impl AcmeServices {
     }
 }
 
-fn managed_hosts(config: &Config) -> Result<Vec<ManagedHost>, RunError> {
-    config
+/// Each service domain gets a separate certificate, so that a name without DNS records cannot block its host's renewal.
+fn managed_hosts(config: &Config, hosts: &Hosts) -> Result<Vec<ManagedHost>, RunError> {
+    let configured = config
         .hosts
         .iter()
         .filter(|(_, host)| {
@@ -237,11 +238,15 @@ fn managed_hosts(config: &Config) -> Result<Vec<ManagedHost>, RunError> {
                 Some(HostTlsSource::LetsEncrypt)
             )
         })
-        .map(|(domain, _)| {
+        .map(|(domain, _)| domain.as_str());
+    let services = hosts.managed_services().filter(|_| config.s2s.enabled);
+    configured
+        .chain(services)
+        .map(|domain| {
             let dns_name = managed_dns_name(domain)
                 .map_err(|_| failure("host identity", ManagerError::Task))?;
             Ok(ManagedHost {
-                xmpp_domain: domain.clone(),
+                xmpp_domain: domain.into(),
                 dns_name,
             })
         })

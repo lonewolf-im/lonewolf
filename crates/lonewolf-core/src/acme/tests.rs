@@ -70,7 +70,7 @@ fn installer_transfers_exact_prepared_validity_without_time_admission() -> TestR
     let installer = HostInstaller {
         hosts: hosts.clone(),
     };
-    let host = managed_hosts(&config)?.remove(0);
+    let host = managed_hosts(&config, &hosts)?.remove(0);
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     for (start, end) in [
         (now - 200, now - 100),
@@ -123,6 +123,7 @@ fn cache_installs_before_service_poll_and_shares_one_owner_across_host_clones() 
     Runtime::new()?.block_on(async {
         let directory = tempfile::tempdir()?;
         let config = config(directory.path());
+        let hosts = Hosts::new(&config.hosts, None)?;
         let now = time::OffsetDateTime::now_utc().unix_timestamp();
         let store = StateStore::open(
             config.letsencrypt.state_path.clone(),
@@ -131,7 +132,7 @@ fn cache_installs_before_service_poll_and_shares_one_owner_across_host_clones() 
         .await?;
         store
             .save_host(StoredHost {
-                host: managed_hosts(&config)?.remove(0),
+                host: managed_hosts(&config, &hosts)?.remove(0),
                 certificate: Some(StoredCertificate {
                     replaces: None,
                     material: certificate(now - 100, now + 1000)?,
@@ -152,7 +153,6 @@ fn cache_installs_before_service_poll_and_shares_one_owner_across_host_clones() 
             })
             .await?;
         drop(store);
-        let hosts = Hosts::new(&config.hosts, None)?;
         let mut services = AcmeServices::load(&config, hosts.clone())
             .await?
             .ok_or("missing services")?;
@@ -193,7 +193,7 @@ fn startup_failure_releases_bound_listener_and_open_cache() -> TestResult {
         config.letsencrypt.listen = vec![address];
         config.letsencrypt.ca_certificates_path = Some(directory.path().join("missing-trust.pem"));
         let hosts = Hosts::new(&config.hosts, None)?;
-        let managed = managed_hosts(&config)?;
+        let managed = managed_hosts(&config, &hosts)?;
         let challenges = Challenges::new(&managed)?;
         let http = Http01Server::bind(&config.letsencrypt.listen, challenges.clone()).await?;
         assert_eq!(http.local_addrs()?, [address]);
@@ -451,13 +451,41 @@ fn managed_host_conversion_uses_configured_xmpp_names_and_strict_alabels() -> Te
     let mut config = config(directory.path());
     let host = config.hosts.remove("example.com").ok_or("missing host")?;
     config.hosts.insert("bücher.example".into(), host);
-    let managed = managed_hosts(&config)?;
+    let hosts = Hosts::new(&config.hosts, None)?;
+    let managed = managed_hosts(&config, &hosts)?;
     assert_eq!(managed.len(), 1);
     assert_eq!(managed[0].xmpp_domain, "bücher.example");
     assert_eq!(managed[0].dns_name, "xn--bcher-kva.example");
     config
         .hosts
         .insert("localhost".into(), HostConfig::default());
-    assert_eq!(managed_hosts(&config)?.len(), 1);
+    let hosts = Hosts::new(&config.hosts, Some("bücher.example"))?;
+    assert_eq!(managed_hosts(&config, &hosts)?.len(), 1);
+    Ok(())
+}
+
+#[test]
+fn service_domains_are_managed_separately_only_while_federation_is_on() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let mut config = config(directory.path());
+    let hosts = Hosts::new(&config.hosts, None)?;
+    hosts.set_service_owners(std::collections::BTreeMap::from([(
+        "räume.example.com".into(),
+        "example.com".into(),
+    )]));
+    let names = |config: &Config| -> Result<Vec<(String, String)>, RunError> {
+        Ok(managed_hosts(config, &hosts)?
+            .into_iter()
+            .map(|host| (host.xmpp_domain, host.dns_name))
+            .collect())
+    };
+    let host = ("example.com".to_owned(), "example.com".to_owned());
+    let service = (
+        "räume.example.com".to_owned(),
+        "xn--rume-loa.example.com".to_owned(),
+    );
+    assert_eq!(names(&config)?, [host.clone(), service]);
+    config.s2s.enabled = false;
+    assert_eq!(names(&config)?, [host]);
     Ok(())
 }

@@ -41,7 +41,7 @@ Anyone who can open the admin socket is the operator: access to it relies only o
 - An s2s stream carries only stanzas from the domain it authenticated as. A bidirectional stream (XEP-0288) carries only traffic between the authenticated domain pair.
 - A component sends only from its own domain, and each component connection serves exactly one domain.
 - JIDs are compared in their normalized form (RFC 7622). Two strings that normalize to the same JID are the same entity for authorization, quotas, and limits. An address is refused when its normalized form is not itself a valid, normalized address.
-- A hosted service federates only when a federating host's certificate, or an automatic certificate of its own, covers its domain.
+- A hosted service federates only when a federating host's certificate covers its domain. A service that an extension provides can use an automatic certificate of its own instead, but only while the host that enables it federates.
 
 ### Authentication
 

@@ -27,7 +27,7 @@ Choosing this provider accepts Let's Encrypt's subscriber terms. While you test 
 
 Lonewolf requests a certificate for the XMPP domain itself, so that domain's A and AAAA records must point to this machine.
 
-When the host enables `muc` and federates, Lonewolf also requests a separate certificate for the conference domain, `conference.xmpp.example.com` by default. Give that domain the same records, and forward its validation requests too if a proxy serves port 80. Without them, the rooms work only for users of this server, and Lonewolf keeps retrying the request. The host's own certificate is not affected.
+When the host enables `muc` and federates, Lonewolf also requests a separate certificate for the conference domain, `conference.xmpp.example.com` by default. Give that domain the same records. Without them, the rooms work only for users of this server, and Lonewolf keeps retrying the request. The host's own certificate is not affected.
 
 | Port | Used by | Notes |
 | --- | --- | --- |
@@ -46,12 +46,12 @@ When a proxy already serves port 80, move the validation listener to a local por
 listen = ["127.0.0.1:8080"]
 ```
 
-Then forward the domain's plain HTTP traffic to it. The proxy must keep the original `Host` header and request path. Lonewolf answers only under `/.well-known/acme-challenge/`.
+Then forward the plain HTTP traffic of each domain that gets a certificate to it. The examples include the conference domain; leave it out if the host does not enable `muc`. The proxy must keep the original `Host` header and request path. Lonewolf answers only under `/.well-known/acme-challenge/`.
 
 With Caddy, use an `http://` site address so Caddy does not request its own certificate for the domain or redirect it to HTTPS:
 
 ```Caddyfile
-http://xmpp.example.com {
+http://xmpp.example.com, http://conference.xmpp.example.com {
 	reverse_proxy 127.0.0.1:8080
 }
 ```
@@ -61,7 +61,7 @@ With nginx, set the `Host` header explicitly, because nginx replaces it by defau
 ```nginx
 server {
     listen 80;
-    server_name xmpp.example.com;
+    server_name xmpp.example.com conference.xmpp.example.com;
 
     location /.well-known/acme-challenge/ {
         proxy_pass http://127.0.0.1:8080;

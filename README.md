@@ -231,9 +231,13 @@ Thinking about a new feature? Check the [roadmap](docs/ROADMAP.md) first. It may
 already be planned, and it helps us figure out where the feature fits.
 
 ## Contact
-If you have any suggestion or question:
 
-JID: [ortuman@lonewolf-im.com](xmpp:ortuman@lonewolf-im.com)
+If you have any suggestion or question, or want to discuss where Lonewolf is
+heading, join the public chat room from any XMPP account:
+[lonewolf@conference.lonewolf-im.com](xmpp:lonewolf@conference.lonewolf-im.com?join)
+
+You can also write to me directly:
+[ortuman@lonewolf-im.com](xmpp:ortuman@lonewolf-im.com)
 
 ## License
 

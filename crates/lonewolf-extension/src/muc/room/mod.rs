@@ -556,6 +556,8 @@ pub(super) struct Forward<A: ChunkAllocator> {
     pub(super) id: ForwardId,
     /// The request goes to the occupant's bare JID, which its server answers.
     pub(super) bare: bool,
+    /// The request is an XMPP ping, which the room answers itself when a session pings its own occupant.
+    pub(super) ping: bool,
     /// The bounded copy of the request.
     pub(super) request: RoutedStanza<A>,
 }
@@ -2643,6 +2645,8 @@ impl Room {
     }
 
     /// Checks occupancy before the nick, so that a sender outside the room cannot learn which nicks exist.
+    /// Answers a session that pings its own nick, and refuses a ping from outside the room with `not-acceptable`,
+    /// which XEP-0410 clients read as not joined.
     /// Takes the `id` of `asked` only once the request is forwarded, because a refusal answers with it.
     fn forward<A: ChunkAllocator>(
         &self,
@@ -2652,11 +2656,19 @@ impl Room {
         charge: Option<Charge>,
         asked: Option<&mut Request>,
     ) -> Outcome<A> {
+        let requester = self.visits.get(&*real);
+        if forward.ping && requester.is_some_and(|requester| requester.nick == forward.nick) {
+            return ctx.answer(Reply::Done);
+        }
         if self.phase != Phase::Open {
             return ctx.answer(Reply::ItemNotFound);
         }
-        let Some(requester) = self.visits.get(&*real) else {
-            return ctx.answer(Reply::BadRequest);
+        let Some(requester) = requester else {
+            return ctx.answer(if forward.ping {
+                Reply::NotOccupant
+            } else {
+                Reply::BadRequest
+            });
         };
         let Some(target) = self
             .nicks

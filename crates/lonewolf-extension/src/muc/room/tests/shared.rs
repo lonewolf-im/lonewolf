@@ -3,7 +3,7 @@
 use super::affiliations::affiliate;
 use super::{
     ALICE, BOB, CAROL, Rig, assert_invariants, forward, info, join, join_ranked, leave, moderated,
-    presence, private, public, reals, roles, submit, update_ranked,
+    presence, private, public, reals, roles, self_ping, submit, update_ranked,
 };
 use crate::muc::room::{Affiliation, Change, Event, InfoTarget, Occupant, Publicised, Reply, Role};
 
@@ -338,6 +338,34 @@ fn a_request_to_an_occupant_goes_to_its_shown_session() {
             panic!("expected a forwarded request");
         };
         assert_eq!(&*to.real, BOB_PHONE, "{sender}");
+    }
+}
+
+#[test]
+fn the_room_answers_a_session_that_pings_its_own_occupant() {
+    let mut rig = room_with_bob_twice();
+    rig.apply(update_ranked(BOB_PHONE, "bob", KEPT, 3));
+
+    for sender in [BOB, BOB_PHONE] {
+        assert_eq!(
+            rig.reply(self_ping(sender, "bob")),
+            Some(Reply::Done),
+            "{sender}"
+        );
+    }
+    let pinged = rig.apply(self_ping(ALICE, "bob"));
+    assert!(
+        matches!(pinged.output.event, Some(Event::Forward { .. })),
+        "a ping to another occupant goes to it"
+    );
+
+    rig.apply(leave(BOB));
+    for nick in ["bob", "ghost"] {
+        assert_eq!(
+            rig.reply(self_ping(BOB, nick)),
+            Some(Reply::NotOccupant),
+            "{nick}"
+        );
     }
 }
 

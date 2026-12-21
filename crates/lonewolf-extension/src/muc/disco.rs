@@ -26,6 +26,8 @@ pub(super) const RESERVED_NICK_NODE: &str = "x-roomuser-item";
 pub(super) const TRAFFIC_NODE: &str = "http://jabber.org/protocol/muc#traffic";
 /// History copies keep the sender's `id`, which `muc#stable_id` promises.
 const STABLE_ID: &str = "http://jabber.org/protocol/muc#stable_id";
+/// XEP-0410 asks for this feature on each room that answers a session pinging its own occupant.
+const SELF_PING: &str = "http://jabber.org/protocol/muc#self-ping-optimization";
 const FEATURES: [&str; 5] = [
     INFO_NAMESPACE,
     ITEMS_NAMESPACE,
@@ -300,6 +302,7 @@ pub(super) fn room_info<A: ChunkAllocator>(
     let features = [
         NAMESPACE,
         REGISTER_FORM_TYPE,
+        SELF_PING,
         STABLE_ID,
         rsm::NAMESPACE,
         register::NAMESPACE,

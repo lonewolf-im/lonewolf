@@ -680,6 +680,7 @@ fn room_info_features_follow_the_configuration() {
         [
             "http://jabber.org/protocol/muc",
             "http://jabber.org/protocol/muc#register",
+            "http://jabber.org/protocol/muc#self-ping-optimization",
             "http://jabber.org/protocol/muc#stable_id",
             "http://jabber.org/protocol/rsm",
             "jabber:iq:register",
@@ -1343,6 +1344,7 @@ fn reply_echoes_the_request_id_kind_and_addresses() {
                 nick: "ghost".into(),
                 id: ForwardId::new(1),
                 bare: false,
+                ping: false,
                 request: iq,
             }),
         ),

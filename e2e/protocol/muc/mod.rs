@@ -53,9 +53,10 @@ const BODY: &str = "Harpier cries: 'tis time, 'tis time.";
 const INSTANT: &str = "<query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'/></query>";
 const FOREIGN_DELAY: &str =
     "<delay xmlns='urn:xmpp:delay' from='other.example' stamp='2003-09-10T23:08:25Z'/>";
-const ROOM_FEATURES: [&str; 11] = [
+const ROOM_FEATURES: [&str; 12] = [
     "http://jabber.org/protocol/muc",
     "http://jabber.org/protocol/muc#register",
+    "http://jabber.org/protocol/muc#self-ping-optimization",
     "http://jabber.org/protocol/muc#stable_id",
     "http://jabber.org/protocol/rsm",
     "jabber:iq:register",
@@ -1728,15 +1729,21 @@ fn occupant_discovery_from_a_non_occupant_is_a_bad_request() -> TestResult {
 }
 
 #[test]
-fn iq_to_an_occupant_from_a_non_occupant_is_a_bad_request() -> TestResult {
+fn iq_to_an_occupant_from_a_non_occupant_is_refused() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let (mut alice, mut bob) = room_with_bob(&suite)?;
     let mut carol = user(&suite, "carol", "tablet")?;
 
     for to in [THIRDWITCH, "room@conference.localhost/ghost"] {
-        for payload in [
-            "<query xmlns='jabber:iq:version'/>",
-            "<ping xmlns='urn:xmpp:ping'/>",
+        for (payload, error) in [
+            (
+                "<query xmlns='jabber:iq:version'/>",
+                stanza_error("modify", "bad-request"),
+            ),
+            (
+                "<ping xmlns='urn:xmpp:ping'/>",
+                stanza_error("cancel", "not-acceptable"),
+            ),
         ] {
             carol.send(&format!(
                 "<iq type='get' to='{to}' id='probe'>{payload}</iq>"
@@ -1744,8 +1751,7 @@ fn iq_to_an_occupant_from_a_non_occupant_is_a_bad_request() -> TestResult {
             expect_refusal(
                 &mut carol,
                 &format!(
-                    "<iq xmlns='jabber:client' type='error' id='probe' from='{to}' to='{CAROL}'>{}</iq>",
-                    stanza_error("modify", "bad-request")
+                    "<iq xmlns='jabber:client' type='error' id='probe' from='{to}' to='{CAROL}'>{error}</iq>"
                 ),
             )?;
         }

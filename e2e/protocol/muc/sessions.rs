@@ -433,6 +433,45 @@ fn a_request_to_a_shared_nickname_goes_to_its_shown_session() -> TestResult {
 }
 
 #[test]
+fn the_room_answers_a_session_that_pings_its_own_nickname() -> TestResult {
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut phone, mut desk) = room_with_bob_twice(&suite)?;
+    let ping = |id: &str| {
+        format!("<iq type='get' to='{THIRDWITCH}' id='{id}'><ping xmlns='urn:xmpp:ping'/></iq>")
+    };
+    let answer = |id: &str, to: &str| {
+        format!("<iq xmlns='{CLIENT}' type='result' id='{id}' from='{THIRDWITCH}' to='{to}'/>")
+    };
+
+    desk.send(&ping("self1"))?;
+    desk.expect_xml(&answer("self1", BOB_DESK))?;
+    phone.send(&ping("self2"))?;
+    phone.expect_xml(&answer("self2", BOB))?;
+    everyone_hears(
+        &mut [
+            (&mut alice, ALICE),
+            (&mut phone, BOB),
+            (&mut desk, BOB_DESK),
+        ],
+        "pinged",
+    )?;
+
+    depart(&mut desk, THIRDWITCH, &mut [])?;
+    desk.send(&ping("self3"))?;
+    expect_refusal(
+        &mut desk,
+        &format!(
+            "<iq xmlns='{CLIENT}' type='error' id='self3' from='{THIRDWITCH}' to='{BOB_DESK}'>{}</iq>",
+            stanza_error("cancel", "not-acceptable")
+        ),
+    )?;
+
+    depart(&mut phone, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    close_all([alice, phone, desk])
+}
+
+#[test]
 fn a_role_change_and_a_kick_reach_every_session_of_an_occupant() -> TestResult {
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let (mut alice, mut phone, mut desk) = room_with_bob_twice(&suite)?;

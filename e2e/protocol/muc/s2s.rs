@@ -4637,6 +4637,7 @@ fn remote_user_reads_the_room_features_and_room_information() -> TestResult {
     let features: String = [
         "http://jabber.org/protocol/muc",
         "http://jabber.org/protocol/muc#register",
+        "http://jabber.org/protocol/muc#self-ping-optimization",
         "http://jabber.org/protocol/muc#stable_id",
         "http://jabber.org/protocol/rsm",
         "jabber:iq:register",

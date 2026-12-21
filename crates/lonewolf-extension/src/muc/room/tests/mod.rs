@@ -227,6 +227,14 @@ fn forward(real: &str, nick: &str) -> Command<A> {
 }
 
 fn forward_as(real: &str, nick: &str, id: u128) -> Command<A> {
+    ping_as(real, nick, id, false)
+}
+
+fn self_ping(real: &str, nick: &str) -> Command<A> {
+    ping_as(real, nick, 0, true)
+}
+
+fn ping_as(real: &str, nick: &str, id: u128, answerable: bool) -> Command<A> {
     let mut arena: Arena<A> = Arena::try_new(ArenaConfig::default()).unwrap();
     let ping = Element::builder_in("ping", "urn:xmpp:ping", &mut arena)
         .unwrap()
@@ -247,6 +255,7 @@ fn forward_as(real: &str, nick: &str, id: u128) -> Command<A> {
         nick: nick.into(),
         id: ForwardId::new(id),
         bare: false,
+        ping: answerable,
         request: RoutedStanza::from_parts(stanza, arena),
     };
     command(real, CommandKind::Forward(forward))

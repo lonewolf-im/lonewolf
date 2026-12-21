@@ -890,7 +890,7 @@ pub(super) enum Event<A: ChunkAllocator> {
     Private {
         from_nick: Arc<str>,
         to: Vec<Target>,
-        message: Arc<Payload<A>>,
+        message: Payload<A>,
     },
     /// To `to` only, or to its bare JID when `bare`: `request` from the occupant JID of `from_nick`, with `id`.
     Forward {
@@ -2626,7 +2626,7 @@ impl Room {
             Event::Private {
                 from_nick,
                 to,
-                message: Arc::new(Payload::new(message, charge)),
+                message: Payload::new(message, charge),
             },
         )
     }

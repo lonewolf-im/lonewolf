@@ -280,13 +280,14 @@ fn only_the_holder_joins_under_a_reserved_nickname_or_changes_to_it() {
 
     assert!(was_admitted(&rig.apply(join(BOB, "hag"))));
     assert!(was_admitted(&rig.apply(join(BOB_PHONE, "thirdwitch"))));
-    assert_eq!(
-        rig.reply(presence(BOB, "thirdwitch")),
-        Some(Reply::Conflict),
-        "one session holds a nickname"
+    let moved = rig.apply(presence(BOB, "thirdwitch"));
+    assert!(
+        matches!(moved.output.event, Some(Event::Moved { vacated: true, .. })),
+        "the holder's sessions share the nickname"
     );
+    assert_invariants(&rig.room);
     rig.apply(leave(BOB_PHONE));
-    let renamed = rig.apply(presence(BOB, "thirdwitch"));
+    let renamed = rig.apply(presence(BOB, "hag"));
     assert!(matches!(renamed.output.event, Some(Event::Renamed { .. })));
     assert_invariants(&rig.room);
 }

@@ -687,6 +687,7 @@ fn participant(real: &str, nick: &str) -> Member {
         affiliation: None,
         role: Role::Participant,
         presence: "".into(),
+        shown: true,
     }
 }
 

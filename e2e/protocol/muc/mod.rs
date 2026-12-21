@@ -15,6 +15,7 @@ mod paging;
 mod persistence;
 mod private;
 mod s2s;
+mod sessions;
 mod subject;
 
 use std::time::{Duration, Instant};
@@ -1134,29 +1135,6 @@ fn nickname_conflict_is_rejected() -> TestResult {
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     bob.close()?;
     alice.close()
-}
-
-#[test]
-fn second_session_cannot_share_a_nickname() -> TestResult {
-    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
-    let mut desk = alice(&suite)?;
-    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
-    open(&mut desk, ALICE, FIRSTWITCH)?;
-
-    refused_join(&mut phone, "n13mt3l", FIRSTWITCH)?;
-    expect_refusal(
-        &mut phone,
-        &presence_refusal(
-            "n13mt3l",
-            FIRSTWITCH,
-            ALICE_PHONE,
-            &stanza_error("cancel", "conflict"),
-        ),
-    )?;
-
-    depart(&mut desk, FIRSTWITCH, &mut [])?;
-    phone.close()?;
-    desk.close()
 }
 
 #[test]

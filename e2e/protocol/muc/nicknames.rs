@@ -1047,7 +1047,7 @@ fn a_member_enters_under_another_nickname_than_the_one_reserved() -> TestResult 
 }
 
 #[test]
-fn a_session_cannot_change_to_a_nickname_of_its_users_other_session() -> TestResult {
+fn a_session_that_changes_to_a_nickname_of_its_users_other_session_joins_it() -> TestResult {
     const LAPTOP: &str = "bob@localhost/laptop";
     let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
     let (mut alice, mut phone) = room_with_bob(&suite)?;
@@ -1065,26 +1065,29 @@ fn a_session_cannot_change_to_a_nickname_of_its_users_other_session() -> TestRes
     alice.expect_xml(&presence(HAG, ALICE, &participant(Some(LAPTOP)), &[]))?;
     phone.expect_xml(&presence(HAG, BOB, &participant(None), &[]))?;
 
-    laptop.send(&format!("<presence to='{THIRDWITCH}' id='change'/>"))?;
-    expect_refusal(
-        &mut laptop,
-        &format!(
-            "<presence xmlns='{CLIENT}' type='error' id='change' from='{THIRDWITCH}' to='{LAPTOP}'>{}</presence>",
-            stanza_error("cancel", "conflict")
-        ),
-    )?;
+    laptop.send(&format!("<presence to='{THIRDWITCH}'/>"))?;
+    let joined = |jid| renamed_item("none", "participant", jid, "thirdwitch");
+    laptop.expect_xml(&unavailable(HAG, LAPTOP, &joined(None), &[303, 110]))?;
+    laptop.expect_xml(&presence(THIRDWITCH, LAPTOP, &participant(None), &[110]))?;
+    alice.expect_xml(&unavailable(HAG, ALICE, &joined(Some(LAPTOP)), &[303]))?;
+    alice.expect_xml(&presence(THIRDWITCH, ALICE, &participant(Some(BOB)), &[]))?;
+    phone.expect_xml(&unavailable(HAG, BOB, &joined(None), &[303]))?;
+    phone.expect_xml(&presence(THIRDWITCH, BOB, &participant(None), &[110]))?;
 
-    whisper(&mut alice, HAG, &mut laptop, LAPTOP)?;
-    say(&mut alice, "unchanged")?;
+    whisper(&mut alice, THIRDWITCH, &mut phone, BOB)?;
+    laptop.expect_xml(&format!(
+        "<message xmlns='{CLIENT}' type='chat' id='whisper' from='{FIRSTWITCH}' to='{LAPTOP}'><body>{BODY}</body><x xmlns='{MUC_USER}'/></message>"
+    ))?;
+    say(&mut alice, "joined")?;
     for (client, to) in [
         (&mut alice, ALICE),
         (&mut phone, BOB),
         (&mut laptop, LAPTOP),
     ] {
-        client.expect_xml(&groupchat(FIRSTWITCH, to, "unchanged"))?;
+        client.expect_xml(&groupchat(FIRSTWITCH, to, "joined"))?;
     }
 
-    depart(&mut laptop, HAG, &mut [&mut alice, &mut phone])?;
+    depart(&mut laptop, THIRDWITCH, &mut [])?;
     depart(&mut phone, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     for mut client in [alice, phone, laptop] {

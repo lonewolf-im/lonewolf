@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use super::affiliations::affiliate;
+use super::{
+    ALICE, BOB, CAROL, Rig, assert_invariants, forward, info, join, join_ranked, leave, moderated,
+    presence, private, public, reals, roles, submit, update_ranked,
+};
+use crate::muc::room::{Affiliation, Change, Event, InfoTarget, Occupant, Publicised, Reply, Role};
+
+const BOB_PHONE: &str = "bob@localhost/phone";
+const KEPT: &str = "<presence/>";
+
+fn room_with_bob_twice() -> Rig {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(join(BOB_PHONE, "bob"));
+    rig
+}
+
+fn shown(rig: &Rig, nick: &str) -> String {
+    rig.room.nicks[nick].to_string()
+}
+
+fn real(occupant: Option<&Occupant>) -> Option<&str> {
+    occupant.map(|occupant| &*occupant.member.real)
+}
+
+fn own(publicised: &Publicised) -> Vec<&str> {
+    publicised
+        .own
+        .iter()
+        .map(|occupant| &*occupant.member.real)
+        .collect()
+}
+
+#[test]
+fn a_second_session_of_the_user_joins_the_occupant_of_its_nickname() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    let first = rig.room.visits[BOB].number;
+
+    let joined = rig.apply(join(BOB_PHONE, "bob"));
+    assert_eq!(joined.change, Change::Joined);
+    let Some(Event::Resynced {
+        joiner,
+        update: Some(update),
+        ..
+    }) = &joined.output.event
+    else {
+        panic!("expected the welcome of a session that joins an occupant");
+    };
+    assert_eq!(
+        (&*joiner.member.real, joiner.member.shown),
+        (BOB_PHONE, false)
+    );
+    assert_eq!(
+        real(update.shown.as_ref()),
+        None,
+        "the others see no change"
+    );
+    assert_eq!(
+        own(update),
+        [BOB],
+        "the first session gets its own presence"
+    );
+    assert_eq!(update.skip, Some(joiner.visit));
+    assert_eq!(rig.room.visits[BOB].number, first);
+    assert_eq!((rig.room.visits.len(), rig.room.nicks.len()), (3, 2));
+    assert_eq!(shown(&rig, "bob"), BOB);
+    assert_eq!(rig.reply(join(CAROL, "bob")), Some(Reply::Conflict));
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_joining_session_takes_the_role_of_its_occupant() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Moderator))]));
+
+    let joined = rig.apply(join(BOB_PHONE, "bob"));
+    let Some(Event::Resynced { joiner, .. }) = &joined.output.event else {
+        panic!("expected the welcome of a session that joins an occupant");
+    };
+    assert_eq!(joiner.member.role, Role::Moderator);
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn the_session_with_the_highest_priority_shows_the_occupant_and_keeps_it_on_a_tie() {
+    let mut rig = room_with_bob_twice();
+    assert_eq!(shown(&rig, "bob"), BOB, "the first session wins a tie");
+
+    let raised = rig.apply(update_ranked(BOB_PHONE, "bob", KEPT, 5));
+    let Some(Event::Updated(update)) = &raised.output.event else {
+        panic!("expected a presence update");
+    };
+    assert_eq!(real(update.shown.as_ref()), Some(BOB_PHONE));
+    assert_eq!(own(update), [BOB, BOB_PHONE]);
+    assert_eq!(shown(&rig, "bob"), BOB_PHONE);
+
+    let tied = rig.apply(update_ranked(BOB, "bob", KEPT, 5));
+    let Some(Event::Updated(update)) = &tied.output.event else {
+        panic!("expected a presence update");
+    };
+    assert_eq!(
+        real(update.shown.as_ref()),
+        None,
+        "the others see no change"
+    );
+    assert_eq!(own(update), [BOB, BOB_PHONE]);
+    assert_eq!(shown(&rig, "bob"), BOB_PHONE);
+
+    let lowered = rig.apply(update_ranked(BOB_PHONE, "bob", KEPT, -1));
+    let Some(Event::Updated(update)) = &lowered.output.event else {
+        panic!("expected a presence update");
+    };
+    assert_eq!(real(update.shown.as_ref()), Some(BOB));
+    assert_eq!(shown(&rig, "bob"), BOB);
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_session_with_a_higher_priority_shows_the_occupant_from_its_join() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+
+    let joined = rig.apply(join_ranked(BOB_PHONE, "bob", KEPT, 1));
+    let Some(Event::Resynced {
+        update: Some(update),
+        ..
+    }) = &joined.output.event
+    else {
+        panic!("expected the welcome of a session that joins an occupant");
+    };
+    assert_eq!(real(update.shown.as_ref()), Some(BOB_PHONE));
+    assert_eq!(shown(&rig, "bob"), BOB_PHONE);
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_session_that_leaves_an_occupant_with_other_sessions_tells_only_itself() {
+    let mut rig = room_with_bob_twice();
+
+    let left = rig.apply(leave(BOB_PHONE));
+    let Some(Event::Departed {
+        leaver,
+        notify_leaver,
+        targets,
+        remaining,
+        ..
+    }) = &left.output.event
+    else {
+        panic!("expected a departure");
+    };
+    assert_eq!(&*leaver.member.real, BOB_PHONE);
+    assert!(notify_leaver);
+    assert!(targets.is_empty(), "nobody else hears of it");
+    assert!(remaining.is_none(), "the shown session stays");
+    assert_eq!(shown(&rig, "bob"), BOB);
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn the_shown_session_leaving_shows_another_session_of_the_occupant() {
+    let mut rig = room_with_bob_twice();
+
+    let left = rig.apply(leave(BOB));
+    let Some(Event::Departed {
+        targets,
+        remaining: Some(remaining),
+        ..
+    }) = &left.output.event
+    else {
+        panic!("expected a departure that changes the shown session");
+    };
+    assert!(targets.is_empty());
+    assert_eq!(real(remaining.shown.as_ref()), Some(BOB_PHONE));
+    assert_eq!(own(remaining), [BOB_PHONE]);
+    assert_eq!(reals(&remaining.targets), [ALICE, BOB_PHONE]);
+    assert_eq!(shown(&rig, "bob"), BOB_PHONE);
+
+    let last = rig.apply(leave(BOB_PHONE));
+    let Some(Event::Departed {
+        targets, remaining, ..
+    }) = &last.output.event
+    else {
+        panic!("expected a departure");
+    };
+    assert_eq!(reals(targets), [ALICE], "the last session leaves the room");
+    assert!(remaining.is_none());
+    assert!(!rig.room.nicks.contains_key("bob"));
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_session_that_changes_its_nickname_leaves_the_other_sessions_behind() {
+    let mut rig = room_with_bob_twice();
+
+    let moved = rig.apply(presence(BOB_PHONE, "phone"));
+    assert_eq!(moved.change, Change::Renamed);
+    let Some(Event::Moved {
+        old,
+        mover,
+        vacated,
+        entered,
+        left: Some(left),
+        ..
+    }) = &moved.output.event
+    else {
+        panic!("expected one session to move");
+    };
+    assert_eq!(
+        (&**old, &*mover.member.nick, *vacated),
+        ("bob", "phone", false)
+    );
+    assert_eq!(real(entered.shown.as_ref()), Some(BOB_PHONE));
+    assert_eq!(
+        reals(&left.targets),
+        [BOB_PHONE],
+        "only the mover sees the old nick"
+    );
+    assert_eq!(real(left.shown.as_ref()), Some(BOB));
+    assert_eq!(
+        (shown(&rig, "bob"), shown(&rig, "phone")),
+        (BOB.into(), BOB_PHONE.into())
+    );
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn the_shown_session_that_changes_its_nickname_shows_another_for_the_old_one() {
+    let mut rig = room_with_bob_twice();
+
+    let moved = rig.apply(presence(BOB, "desk"));
+    let Some(Event::Moved {
+        left: Some(left), ..
+    }) = &moved.output.event
+    else {
+        panic!("expected one session to move");
+    };
+    assert_eq!(real(left.shown.as_ref()), Some(BOB_PHONE));
+    assert_eq!(own(left), [BOB_PHONE]);
+    assert_eq!(reals(&left.targets), [ALICE, BOB, BOB_PHONE]);
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_session_that_takes_the_nickname_of_its_users_other_occupant_joins_it() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(join(BOB_PHONE, "phone"));
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Moderator))]));
+
+    let moved = rig.apply(presence(BOB_PHONE, "bob"));
+    let Some(Event::Moved {
+        mover,
+        vacated,
+        entered,
+        left,
+        ..
+    }) = &moved.output.event
+    else {
+        panic!("expected one session to move");
+    };
+    assert!(*vacated);
+    assert!(left.is_none());
+    assert_eq!(mover.member.role, Role::Moderator);
+    assert_eq!(real(entered.shown.as_ref()), Some(BOB));
+    assert_eq!(own(entered), [BOB]);
+    assert!(!rig.room.nicks.contains_key("phone"));
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_private_message_reaches_every_session_of_the_occupant() {
+    let mut rig = room_with_bob_twice();
+    rig.apply(join(CAROL, "carol"));
+
+    let sent = rig.apply(private(CAROL, "bob"));
+    let Some(Event::Private { to, .. }) = &sent.output.event else {
+        panic!("expected a private message");
+    };
+    assert_eq!(reals(to), [BOB, BOB_PHONE]);
+
+    let echoed = rig.apply(private(BOB, "bob"));
+    let Some(Event::Private { from_nick, to, .. }) = &echoed.output.event else {
+        panic!("expected a private message");
+    };
+    assert_eq!(&**from_nick, "bob");
+    assert_eq!(reals(to), [BOB, BOB_PHONE]);
+}
+
+#[test]
+fn a_request_to_an_occupant_goes_to_its_shown_session() {
+    let mut rig = room_with_bob_twice();
+    rig.apply(update_ranked(BOB_PHONE, "bob", KEPT, 3));
+
+    for sender in [ALICE, BOB, BOB_PHONE] {
+        let forwarded = rig.apply(forward(sender, "bob"));
+        let Some(Event::Forward { to, .. }) = &forwarded.output.event else {
+            panic!("expected a forwarded request");
+        };
+        assert_eq!(&*to.real, BOB_PHONE, "{sender}");
+    }
+}
+
+#[test]
+fn a_kick_removes_every_session_of_the_occupant() {
+    let mut rig = room_with_bob_twice();
+
+    let kicked = rig.apply(roles(ALICE, &[("bob", None)]));
+    let (kicked_rows, regraded, _) = moderated(&kicked);
+    assert_eq!(
+        kicked_rows,
+        [("bob", Role::Participant), ("bob", Role::Participant)]
+    );
+    assert!(regraded.is_empty());
+    assert!(!rig.room.visits.contains_key(BOB) && !rig.room.visits.contains_key(BOB_PHONE));
+    assert!(!rig.room.nicks.contains_key("bob"));
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_role_change_reaches_every_session_of_the_occupant() {
+    let mut rig = room_with_bob_twice();
+
+    let granted = rig.apply(roles(ALICE, &[("bob", Some(Role::Moderator))]));
+    let (_, regraded, _) = moderated(&granted);
+    assert_eq!(
+        regraded,
+        [("bob", Role::Moderator), ("bob", Role::Moderator)]
+    );
+    assert!(
+        rig.room
+            .members
+            .iter()
+            .filter(|member| *member.nick == *"bob")
+            .all(|member| member.role == Role::Moderator)
+    );
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_session_of_an_admin_cannot_kick_its_own_occupant() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(affiliate(ALICE, "bob@localhost", Some(Affiliation::Admin)));
+    rig.apply(join(BOB, "bob"));
+    rig.apply(join(BOB_PHONE, "bob"));
+    assert_eq!(rig.room.members[1].role, Role::Moderator);
+
+    assert_eq!(
+        rig.reply(roles(BOB_PHONE, &[("bob", None)])),
+        Some(Reply::NotAllowed)
+    );
+    assert_eq!(rig.room.visits.len(), 3);
+}
+
+#[test]
+fn the_capacity_and_the_place_limits_count_sessions_and_the_discovery_counts_nicknames() {
+    let mut rig = Rig::with_visitors(4, 2, usize::MAX);
+    rig.open_room();
+    rig.apply(submit(ALICE, public(true)));
+    rig.apply(join(BOB, "bob"));
+    rig.apply(join(BOB_PHONE, "bob"));
+
+    assert_eq!(
+        rig.reply(join("bob@localhost/tablet", "bob")),
+        Some(Reply::ResourceConstraint)
+    );
+    rig.apply(join(CAROL, "carol"));
+    assert_eq!(
+        rig.reply(join("dave@localhost/desk", "dave")),
+        Some(Reply::RoomFull)
+    );
+    let Some(Reply::RoomInfo(info)) = rig.reply(info(ALICE, InfoTarget::Room)) else {
+        panic!("expected the room's information");
+    };
+    assert_eq!(info.occupants, Some(3));
+}

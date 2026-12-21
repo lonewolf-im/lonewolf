@@ -688,11 +688,13 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
         let mut build = outbound.arena().map_err(internal)?;
         let mut scratch = outbound.arena().map_err(internal)?;
         let retained = presence::retain(view, &mut build, &mut scratch).await?;
+        let priority = presence::priority(view).map_err(internal)?;
         let kind = if has_muc {
             let remote = !outbound.is_local_host(domain_of(&request.real));
             CommandKind::Join {
                 nick,
                 presence: retained,
+                priority,
                 remote,
                 history: presence::history_request(view).map_err(internal)?,
                 password: presence::password(view).map_err(internal)?,
@@ -701,6 +703,7 @@ impl<A: ChunkAllocator, S: Storage> Call<'_, A, S> {
             CommandKind::Presence {
                 nick,
                 presence: retained,
+                priority,
                 usable,
             }
         };

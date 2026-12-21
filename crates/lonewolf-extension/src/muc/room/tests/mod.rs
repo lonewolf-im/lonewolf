@@ -38,7 +38,7 @@ use super::{
     Affiliation, Change, Changes, Command, CommandKind, Event, Forward, ForwardId, HistoryCopy,
     HistoryRequest, InfoTarget, Lapse, Listing, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant,
     Outcome, Outgoing, Output, OwnerRequest, PagePosition, PageRequest, PendingIqs, Phase,
-    QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, RefusedItem, Render, Reply, Request,
+    Publicised, QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, RefusedItem, Render, Reply, Request,
     RequestKind, Role, RoleItem, Room, RoomConfig, RoomSecret, RoomStore, Source,
     StoredAffiliation, StoredLists, Subject, Submission, Target, VisitNumbers, VoiceRequest, Whois,
     bare_jid,
@@ -88,10 +88,15 @@ fn join(real: &str, nick: &str) -> Command<A> {
 }
 
 fn join_with(real: &str, nick: &str, presence: &str) -> Command<A> {
+    join_ranked(real, nick, presence, 0)
+}
+
+fn join_ranked(real: &str, nick: &str, presence: &str, priority: i8) -> Command<A> {
     let kind = CommandKind::Join {
         history: HistoryRequest::default(),
         nick: nick.into(),
         presence: presence.into(),
+        priority,
         remote: is_remote(real),
         password: None,
     };
@@ -103,6 +108,7 @@ fn join_giving(real: &str, nick: &str, password: &str) -> Command<A> {
         history: HistoryRequest::default(),
         nick: nick.into(),
         presence: KEPT.into(),
+        priority: 0,
         remote: is_remote(real),
         password: RoomSecret::new(password),
     };
@@ -119,9 +125,14 @@ fn presence(real: &str, nick: &str) -> Command<A> {
 }
 
 fn update(real: &str, nick: &str, presence: &str) -> Command<A> {
+    update_ranked(real, nick, presence, 0)
+}
+
+fn update_ranked(real: &str, nick: &str, presence: &str, priority: i8) -> Command<A> {
     let kind = CommandKind::Presence {
         nick: nick.into(),
         presence: presence.into(),
+        priority,
         usable: prepare(nick).is_some(),
     };
     command(real, kind)
@@ -687,22 +698,42 @@ fn assert_invariants(room: &Room) {
             );
         }
     }
-    assert_eq!(room.nicks.len(), room.visits.len(), "I5: nick count");
+    let held: HashSet<&str> = room.visits.values().map(|visit| &*visit.nick).collect();
+    assert_eq!(room.nicks.len(), held.len(), "I5: nick count");
     for (real, visit) in &room.visits {
+        let shown = room
+            .nicks
+            .get(&visit.nick)
+            .and_then(|shown| room.members.iter().find(|member| *member.real == **shown));
+        let Some(shown) = shown else {
+            panic!("I5: the nick of {real} names no session");
+        };
+        assert!(shown.shown, "I5: the nick of {real} names a hidden session");
         assert_eq!(
-            room.nicks.get(&visit.nick).map(|real| &**real),
-            Some(&**real),
-            "I5: nick does not map back to its visit"
+            shown.nick, visit.nick,
+            "I5: the nick of {real} names another"
         );
-        let member = room
-            .members
-            .iter()
-            .find(|member| *member.real == **real)
-            .map(|member| &member.nick);
+        let member = room.members.iter().find(|member| *member.real == **real);
+        let Some(member) = member else {
+            panic!("visit {real} has no member");
+        };
+        assert_eq!(member.nick, visit.nick, "member {real} names another nick");
         assert_eq!(
-            member,
-            Some(&visit.nick),
-            "member {real} names another nick"
+            (bare_jid(&member.real), member.affiliation, member.role),
+            (bare_jid(&shown.real), shown.affiliation, shown.role),
+            "the sessions of {} share the user, the affiliation and the role",
+            visit.nick
+        );
+        assert_eq!(
+            member.shown,
+            member.real == shown.real,
+            "one session shows {}",
+            visit.nick
+        );
+        assert!(
+            room.visits[&*shown.real].priority >= visit.priority,
+            "the shown session of {} has the highest priority",
+            visit.nick
         );
         let listed = room
             .targets
@@ -1404,7 +1435,7 @@ fn whois_change_rewrites_the_targets_of_later_events_only() {
     rig.open_room();
     rig.apply(join(BOB, "bob"));
     let earlier = rig.apply(update(BOB, "bob", AWAY));
-    let Some(Event::Updated { targets: kept, .. }) = &earlier.output.event else {
+    let Some(Event::Updated(Publicised { targets: kept, .. })) = &earlier.output.event else {
         panic!("expected a presence update");
     };
 
@@ -2177,7 +2208,6 @@ fn nick_conflict_and_same_jid_resync_are_distinguished() {
     rig.open_room();
     rig.apply(join(CAROL, "carol"));
     assert_eq!(rig.reply(join(BOB, "alice")), Some(Reply::Conflict));
-    assert_eq!(rig.reply(join(ALICE_PHONE, "alice")), Some(Reply::Conflict));
     assert_eq!(rig.reply(join(ALICE, "carol")), Some(Reply::Conflict));
     let before = rig.snapshot();
 
@@ -2217,7 +2247,7 @@ fn resync_with_a_different_presence_replaces_it_and_targets_every_occupant() {
     let Some(Event::Resynced {
         joiner,
         members,
-        update: Some(targets),
+        update: Some(Publicised { targets, .. }),
         ..
     }) = &resync.output.event
     else {
@@ -2240,7 +2270,12 @@ fn availability_change_replaces_the_kept_presence() {
     let updated = rig.apply(update(BOB, "bob", AWAY));
     assert_eq!(updated.change, Change::Updated);
     assert!(updated.output.reply.is_none());
-    let Some(Event::Updated { occupant, targets }) = &updated.output.event else {
+    let Some(Event::Updated(Publicised {
+        shown: Some(occupant),
+        targets,
+        ..
+    })) = &updated.output.event
+    else {
         panic!("expected an availability broadcast");
     };
     assert_eq!(&*occupant.member.presence, AWAY);
@@ -3018,14 +3053,15 @@ fn random_command(rng: &mut Lcg) -> Command<A> {
         "dave@localhost/desk",
     ];
     const NICKS: [&str; 4] = ["a", "b", "c", "d"];
-    const PAYLOADS: [&str; 2] = [KEPT, AWAY];
+    const PAYLOADS: [(&str, i8); 3] = [(KEPT, 0), (AWAY, 0), ("<priority>1</priority>", 1)];
     let real = JIDS[rng.below(6) as usize];
     let nick = NICKS[rng.below(4) as usize];
-    let payload = PAYLOADS[rng.below(2) as usize];
-    match rng.below(13) {
-        0..=3 => join_with(real, nick, payload),
+    let (payload, priority) = PAYLOADS[rng.below(3) as usize];
+    match rng.below(14) {
+        0..=3 => join_ranked(real, nick, payload, priority),
         4 | 5 => leave(real),
-        6 | 7 => update(real, nick, payload),
+        6 | 7 => update_ranked(real, nick, payload, priority),
+        12 => roles(real, &[(nick, None)]),
         8 => update(real, " ", payload),
         11 => private(real, nick),
         9 => owner(
@@ -3060,9 +3096,9 @@ fn random_command(rng: &mut Lcg) -> Command<A> {
 
 fn walk(check: impl Fn(&Room, &Outcome<A>)) {
     let mut rig = Rig::with(3);
-    let mut rng = Lcg(42);
+    let mut rng = Lcg(7);
     let mut last_issued = 0;
-    let (mut updates, mut renames, mut renaming_joins) = (0, 0, 0);
+    let (mut updates, mut renames, mut renaming_joins, mut moves) = (0, 0, 0, 0);
     let (mut listed, mut destroyed, mut slept) = (0, 0, 0);
     for _ in 0..4_000 {
         let outcome = rig.apply(random_command(&mut rng));
@@ -3083,9 +3119,14 @@ fn walk(check: impl Fn(&Room, &Outcome<A>)) {
                 renames += 1;
                 renaming_joins += usize::from(welcome.is_some());
             }
+            (Change::Renamed, Some(Event::Moved { .. })) => moves += 1,
             _ => {}
         }
     }
+    assert!(
+        moves > 20,
+        "the walk must move sessions between occupants: {moves}"
+    );
     assert!(last_issued > 50, "the walk must exercise many joins");
     assert!(
         updates > 50 && renames > 50 && renaming_joins > 20,
@@ -3149,6 +3190,7 @@ fn join_from(real: &str, nick: &str, remote: bool) -> Command<A> {
         history: HistoryRequest::default(),
         nick: nick.into(),
         presence: "<presence/>".into(),
+        priority: 0,
         remote,
         password: None,
     };
@@ -3845,6 +3887,7 @@ fn join_asking(real: &str, nick: &str, history: HistoryRequest) -> Command<A> {
     let kind = CommandKind::Join {
         nick: nick.into(),
         presence: KEPT.into(),
+        priority: 0,
         remote: is_remote(real),
         history,
         password: None,
@@ -4196,8 +4239,8 @@ fn private_message_reaches_only_the_visit_that_holds_the_nick() {
         panic!("expected a private message");
     };
     assert_eq!(
-        (&**from_nick, &*to.real, to.visit, to.sees_jids),
-        ("carol", BOB, bob, false)
+        (&**from_nick, reals(to), to[0].visit, to[0].sees_jids),
+        ("carol", vec![BOB], bob, false)
     );
     assert_eq!(rig.snapshot(), before, "a private message changes no state");
 
@@ -4207,7 +4250,7 @@ fn private_message_reaches_only_the_visit_that_holds_the_nick() {
     let Some(Event::Private { to, .. }) = &renamed.output.event else {
         panic!("expected a private message to the new nick");
     };
-    assert_eq!((&*to.real, to.visit), (BOB, bob));
+    assert_eq!((reals(to), to[0].visit), (vec![BOB], bob));
 }
 
 #[test]
@@ -4653,6 +4696,7 @@ mod persistence;
 mod registration;
 mod registration_requests;
 mod senders;
+mod shared;
 mod writers;
 
 type Rows<'a> = Vec<(&'a str, Role)>;

@@ -134,6 +134,8 @@ impl VisitNumbers {
 struct Visit {
     number: u64,
     nick: Arc<str>,
+    /// The `<priority>` of the session's last presence, which picks the session that shows its occupant.
+    priority: i8,
     /// When the room last forwarded a voice request of this visit.
     voice_asked: Option<Instant>,
     /// When the room last sent this visit a private message, a history or a stored subject, whoever wrote it.
@@ -142,6 +144,8 @@ struct Visit {
     _hold: VisitorHold,
 }
 
+/// One session in the room. The sessions of one bare JID that share a nick are one occupant and share its affiliation
+/// and role.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Member {
     pub(super) nick: Arc<str>,
@@ -149,6 +153,8 @@ pub(super) struct Member {
     pub(super) affiliation: Option<Affiliation>,
     pub(super) role: Role,
     pub(super) presence: Arc<str>,
+    /// The other occupants see this session's real JID and presence for the occupant.
+    pub(super) shown: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -347,6 +353,7 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     Join {
         nick: Arc<str>,
         presence: Arc<str>,
+        priority: i8,
         /// The sender's domain is not a host this server serves.
         remote: bool,
         history: HistoryRequest,
@@ -356,6 +363,7 @@ pub(super) enum CommandKind<A: ChunkAllocator> {
     Presence {
         nick: Arc<str>,
         presence: Arc<str>,
+        priority: i8,
         /// An occupant may change to `nick`.
         usable: bool,
     },
@@ -740,14 +748,14 @@ pub(super) struct Occupant {
     pub(super) visit: u64,
 }
 
-/// One occupant whose role a request changed, with the reason the request gave.
+/// One session whose role or affiliation a request changed, with the reason the request gave.
 #[derive(Clone, Debug)]
 pub(super) struct Regrade {
     pub(super) occupant: Occupant,
     pub(super) reason: Option<Arc<str>>,
 }
 
-/// One occupant that the room removed, with the reason the request gave.
+/// One session that the room removed, with the reason the request gave.
 #[derive(Clone, Debug)]
 pub(super) struct Removed {
     pub(super) occupant: Occupant,
@@ -755,10 +763,20 @@ pub(super) struct Removed {
     pub(super) removal: Removal,
 }
 
+/// The presence of one occupant as the room publishes it to each of `targets` but `skip`: a session of the occupant in
+/// `own` gets its own presence with status 110, and any other target gets `shown`, or nothing when it is None.
+#[derive(Clone, Debug)]
+pub(super) struct Publicised {
+    pub(super) shown: Option<Occupant>,
+    pub(super) own: Vec<Occupant>,
+    pub(super) skip: Option<u64>,
+    pub(super) targets: Targets,
+}
+
 /// What the room tells its occupants. Membership lists are the ones the event applies to.
 pub(super) enum Event<A: ChunkAllocator> {
-    /// To the joiner: the presence of every row in `members`, the joiner's own, each of `history` oldest first and the
-    /// subject, which is unset when None. `whois` decides which real JIDs the joiner sees.
+    /// To the joiner: the presence of every shown row in `members`, the joiner's own, each of `history` oldest first
+    /// and the subject, which is unset when None. `whois` decides which real JIDs the joiner sees.
     /// To each of `targets`: the joiner's presence.
     /// `members` and `targets` do not contain the joiner.
     Joined {
@@ -770,21 +788,18 @@ pub(super) enum Event<A: ChunkAllocator> {
         targets: Targets,
         whois: Whois,
     },
-    /// To the joiner: the room state as `Joined` sends it. `members` still contains the joiner's row, which is skipped.
-    /// Then, when `update` is set, the joiner's changed presence to each of those targets but the joiner.
+    /// To the joiner, a new session of an occupant that may already have others: the room state as `Joined` sends it,
+    /// without the rows of the joiner's nick. Then `update`, which skips the joiner.
     Resynced {
         joiner: Occupant,
         members: Arc<Vec<Member>>,
         history: Vec<Arc<HistoryEntry>>,
         subject: Option<Arc<Subject>>,
-        update: Option<Targets>,
+        update: Option<Publicised>,
         whois: Whois,
     },
-    /// To each of `targets`, the occupant included: the occupant's current presence.
-    Updated {
-        occupant: Occupant,
-        targets: Targets,
-    },
+    /// A changed presence of a session.
+    Updated(Publicised),
     /// To each of `targets`, the renamed occupant included: the unavailable presence of nick `old`,
     /// then the available presence of the new nick. Neither ends the visit.
     /// `welcome` is set for a join under another nick: the renamed occupant then gets the room state as `Joined` sends it,
@@ -798,10 +813,28 @@ pub(super) enum Event<A: ChunkAllocator> {
         subject: Option<Arc<Subject>>,
         whois: Whois,
     },
+    /// A session that moved from the occupant `old` to another occupant, when either has other sessions. To the mover:
+    /// the unavailable presence of `old` with statuses 303 and 110 and its new nick, which every other target of
+    /// `entered` also gets with status 303 when `vacated`, then its own presence. Then `entered` publishes the occupant
+    /// it joined and `left` the occupant it left, whose presence the mover gets either way. `welcome` is set for a join
+    /// under another nick, as for `Renamed`.
+    Moved {
+        old: Arc<str>,
+        mover: Occupant,
+        vacated: bool,
+        entered: Publicised,
+        left: Option<Publicised>,
+        welcome: Option<Arc<Vec<Member>>>,
+        history: Vec<Arc<HistoryEntry>>,
+        subject: Option<Arc<Subject>>,
+        whois: Whois,
+    },
     /// To the leaver when `notify_leaver`, and to each of `targets`, which no longer holds the leaver.
     /// `destroyed` is set when this leave emptied a locked room, which the leaver is told with the destroy form.
     /// `failed` is set when a delivery problem ended the visit, which status 333 tells everyone.
     /// `whois` decides whether the leaver sees its own real JID.
+    /// `remaining` publishes the leaver's occupant when it keeps other sessions and its shown session changed; then
+    /// `targets` is empty.
     Departed {
         leaver: Occupant,
         status: Option<Arc<str>>,
@@ -810,11 +843,13 @@ pub(super) enum Event<A: ChunkAllocator> {
         failed: bool,
         targets: Targets,
         whois: Whois,
+        remaining: Option<Publicised>,
     },
     /// To each of `kicked` before the reply: its own unavailable presence, from its row as it was before the removal.
-    /// After the reply, to each of `targets`, which no longer holds the kicked: every unavailable presence of
-    /// `kicked`, then the current presence of each of `regraded`. `actor` is the requester's nick when it is in the
-    /// room. `whois` decides whether a kicked occupant sees its own real JID.
+    /// After the reply, to each of `targets`, which no longer holds the kicked: the unavailable presence of each shown
+    /// session of `kicked`, then the current presence of each shown session of `regraded`, which every session of its
+    /// occupant gets as its own presence. Both lists hold every session of the occupants they name. `actor` is the
+    /// requester's nick when it is in the room. `whois` decides whether a kicked occupant sees its own real JID.
     Moderated {
         kicked: Vec<Removed>,
         regraded: Vec<Regrade>,
@@ -823,8 +858,8 @@ pub(super) enum Event<A: ChunkAllocator> {
         whois: Whois,
     },
     /// To each of `removed` before the reply: its own unavailable presence. After the reply, to every visit in
-    /// `targets`, which no longer holds the removed: every unavailable presence of `removed`, then the status-only
-    /// notice of `changes`. `targets` and `whois` show real JIDs as the room did before the change.
+    /// `targets`, which no longer holds the removed: the unavailable presence of each shown session of `removed`, then
+    /// the status-only notice of `changes`. `targets` and `whois` show real JIDs as the room did before the change.
     Configured {
         changes: Changes,
         removed: Vec<Removed>,
@@ -849,11 +884,11 @@ pub(super) enum Event<A: ChunkAllocator> {
         message: Arc<Payload<A>>,
         targets: Targets,
     },
-    /// To `to` only, from the occupant JID of `from_nick`.
+    /// To each session in `to`, from the occupant JID of `from_nick`.
     Private {
         from_nick: Arc<str>,
-        to: Target,
-        message: Payload<A>,
+        to: Vec<Target>,
+        message: Arc<Payload<A>>,
     },
     /// To `to` only, or to its bare JID when `bare`: `request` from the occupant JID of `from_nick`, with `id`.
     Forward {
@@ -965,6 +1000,11 @@ pub(super) trait Render<A: ChunkAllocator>: Send + Sync {
         output: Output<A>,
         into: &mut Vec<Box<dyn Source<A>>>,
     );
+}
+
+struct Availability {
+    xml: Arc<str>,
+    priority: i8,
 }
 
 struct Ctx<'a> {
@@ -1221,6 +1261,7 @@ impl Room {
                     CommandKind::Join {
                         nick,
                         presence,
+                        priority,
                         remote,
                         history,
                         password,
@@ -1228,7 +1269,10 @@ impl Room {
                         ctx,
                         real,
                         nick,
-                        presence,
+                        Availability {
+                            xml: presence,
+                            priority,
+                        },
                         remote,
                         &history,
                         password.as_ref(),
@@ -1236,8 +1280,15 @@ impl Room {
                     CommandKind::Presence {
                         nick,
                         presence,
+                        priority,
                         usable,
-                    } => self.presence(ctx, &real, nick, presence, usable),
+                    } => {
+                        let availability = Availability {
+                            xml: presence,
+                            priority,
+                        };
+                        self.presence(ctx, &real, nick, availability, usable)
+                    }
                     CommandKind::Leave { status } => self.leave(ctx, &real, status),
                     CommandKind::Owner(request) => self.owner(ctx, &real, request),
                     CommandKind::Groupchat { message, history } => {
@@ -1439,13 +1490,16 @@ impl Room {
         self.affiliations.own(bare) == Some(Affiliation::Owner)
     }
 
-    /// Whether a visit holds `nick`, or a user other than that of `real` reserved it.
+    /// Whether another user than that of `real` holds `nick` in the room or reserved it.
     fn is_nick_taken(&self, nick: &str, real: &str) -> bool {
-        self.nicks.contains_key(nick)
+        let bare = bare_jid(real);
+        self.nicks
+            .get(nick)
+            .is_some_and(|holder| bare_jid(holder) != bare)
             || self
                 .affiliations
                 .reserved_by(nick)
-                .is_some_and(|holder| holder != bare_jid(real))
+                .is_some_and(|holder| holder != bare)
     }
 
     /// Refuses a banned user, then a user without an affiliation in a members-only room, before the password, and
@@ -1459,13 +1513,13 @@ impl Room {
         ctx: Ctx<'_>,
         real: Arc<str>,
         nick: Arc<str>,
-        presence: Arc<str>,
+        availability: Availability,
         remote: bool,
         history: &HistoryRequest,
         password: Option<&RoomSecret>,
     ) -> Outcome<A> {
         if self.phase == Phase::Absent {
-            return self.admit(ctx, real, nick, presence, remote, history);
+            return self.admit(ctx, real, nick, availability, remote, history);
         }
         let affiliation = self.affiliations.of(bare_jid(&real));
         if self.phase == Phase::Locked && affiliation != Some(Affiliation::Owner) {
@@ -1473,9 +1527,9 @@ impl Room {
         }
         if let Some(visit) = self.visits.get(&*real) {
             return if visit.nick == nick {
-                self.resync(ctx, &real, presence, history)
+                self.resync(ctx, &real, availability, history)
             } else {
-                self.rename(ctx, &real, nick, presence, Some(history))
+                self.rename(ctx, &real, nick, availability, Some(history))
             };
         }
         if affiliation == Some(Affiliation::Outcast) {
@@ -1501,7 +1555,7 @@ impl Room {
         if self.visits.len() >= capacity + headroom {
             return self.refuse_join(ctx, JoinOutcome::RoomFull, Reply::RoomFull);
         }
-        self.admit(ctx, real, nick, presence, remote, history)
+        self.admit(ctx, real, nick, availability, remote, history)
     }
 
     fn refuse_join<A: ChunkAllocator>(
@@ -1534,13 +1588,13 @@ impl Room {
         (history, subject)
     }
 
-    /// Adds a visit, which creates the room when it is absent.
+    /// Adds a visit, which creates the room when it is absent and joins the occupant of `nick` when there is one.
     fn admit<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
         real: Arc<str>,
         nick: Arc<str>,
-        presence: Arc<str>,
+        availability: Availability,
         remote: bool,
         history: &HistoryRequest,
     ) -> Outcome<A> {
@@ -1548,6 +1602,7 @@ impl Room {
             return self.refuse_join(ctx, JoinOutcome::VisitLimit, Reply::ResourceConstraint);
         };
         let created = self.phase == Phase::Absent;
+        let before = self.shown_visit(&nick);
         let members = Arc::clone(&self.members);
         let targets = Arc::clone(&self.targets);
         if created {
@@ -1555,9 +1610,23 @@ impl Room {
             self.affiliations = Affiliations::with_owner(bare_jid(&real).into(), !remote);
             self.holder = Holder::of(&real, remote);
         }
-        let joiner = self.add_visit(real, nick, presence, visit_hold);
+        let joiner = self.add_visit(real, nick, availability, visit_hold);
         let (history, subject) = self.replay(&ctx, &joiner.member.real, history);
         self.metrics.join(JoinOutcome::Admitted);
+        let whois = self.config.whois;
+        if before.is_some() {
+            let skip = Some(joiner.visit);
+            let update = self.publicised(&joiner.member.nick, before, joiner.visit, skip);
+            let event = Event::Resynced {
+                joiner,
+                members: Arc::clone(&self.members),
+                history,
+                subject,
+                update: Some(update),
+                whois,
+            };
+            return ctx.told(Change::Joined, event);
+        }
         let change = if created {
             Change::Created
         } else {
@@ -1572,7 +1641,7 @@ impl Room {
                 history,
                 subject,
                 targets,
-                whois: self.config.whois,
+                whois,
             },
         )
     }
@@ -1581,19 +1650,22 @@ impl Room {
         &mut self,
         ctx: Ctx<'_>,
         real: &str,
-        presence: Arc<str>,
+        availability: Availability,
         history: &HistoryRequest,
     ) -> Outcome<A> {
         let Some(kept) = self.occupant(real) else {
             return ctx.quiet();
         };
-        let (change, joiner, update) = if kept.member.presence == presence {
+        let (change, joiner, update) = if kept.member.presence == availability.xml {
             (Change::None, kept, None)
         } else {
-            let Some(joiner) = self.replace_presence(real, presence) else {
+            let before = self.shown_visit(&kept.member.nick);
+            let Some(joiner) = self.replace_presence(real, availability) else {
                 return ctx.quiet();
             };
-            (Change::Updated, joiner, Some(Arc::clone(&self.targets)))
+            let skip = Some(joiner.visit);
+            let update = self.publicised(&joiner.member.nick, before, joiner.visit, skip);
+            (Change::Updated, joiner, Some(update))
         };
         let members = Arc::clone(&self.members);
         let (history, subject) = self.replay(&ctx, real, history);
@@ -1612,37 +1684,134 @@ impl Room {
 
     fn occupant(&self, real: &str) -> Option<Occupant> {
         let visit = self.visits.get(real)?.number;
-        let member = self.members.iter().find(|member| &*member.real == real)?;
+        let member = self.row(real)?;
         Some(Occupant {
             member: member.clone(),
             visit,
         })
     }
 
-    fn replace_presence(&mut self, real: &str, presence: Arc<str>) -> Option<Occupant> {
-        let visit = self.visits.get(real)?.number;
+    fn row(&self, real: &str) -> Option<&Member> {
+        self.members.iter().find(|member| &*member.real == real)
+    }
+
+    fn shown_visit(&self, nick: &str) -> Option<u64> {
+        let real = self.nicks.get(nick)?;
+        Some(self.visits.get(&**real)?.number)
+    }
+
+    fn shown_occupant(&self, nick: &str) -> Option<Occupant> {
+        self.occupant(self.nicks.get(nick)?)
+    }
+
+    /// Marks as shown the session of `nick` with the highest priority. The shown session keeps the mark on a tie, and
+    /// the first session in join order takes it when no session has it. Forgets `nick` when it has no session.
+    fn reshow(&mut self, nick: &str) {
+        let mut current = None;
+        let mut top: Option<(usize, i8)> = None;
+        for (index, member) in self.members.iter().enumerate() {
+            if *member.nick != *nick {
+                continue;
+            }
+            let priority = self
+                .visits
+                .get(&*member.real)
+                .map_or(0, |visit| visit.priority);
+            if member.shown {
+                current = Some((index, priority));
+            }
+            if top.is_none_or(|(_, highest)| priority > highest) {
+                top = Some((index, priority));
+            }
+        }
+        let Some((top, highest)) = top else {
+            self.nicks.remove(nick);
+            return;
+        };
+        let winner = match current {
+            Some((index, priority)) if priority >= highest => index,
+            _ => top,
+        };
+        if current.is_some_and(|(index, _)| index == winner) {
+            return;
+        }
+        let members = Arc::make_mut(&mut self.members);
+        if let Some((index, _)) = current {
+            members[index].shown = false;
+        }
+        let shown = &mut members[winner];
+        shown.shown = true;
+        self.nicks
+            .insert(Arc::clone(&shown.nick), (&*shown.real).into());
+    }
+
+    /// The presence of the occupant `nick` after a change of its session `changed`, whose shown session was `before`:
+    /// each of its sessions but `skip` gets its own presence, and every other visit gets the shown presence when the
+    /// shown session changed or is `changed`.
+    fn publicised(
+        &self,
+        nick: &str,
+        before: Option<u64>,
+        changed: u64,
+        skip: Option<u64>,
+    ) -> Publicised {
+        let mut shown = None;
+        let mut own = Vec::new();
+        for (member, target) in self.members.iter().zip(self.targets.iter()) {
+            if *member.nick != *nick || member.real != target.real {
+                continue;
+            }
+            let occupant = Occupant {
+                member: member.clone(),
+                visit: target.visit,
+            };
+            if member.shown && (before != Some(target.visit) || target.visit == changed) {
+                shown = Some(occupant.clone());
+            }
+            if skip != Some(target.visit) {
+                own.push(occupant);
+            }
+        }
+        Publicised {
+            shown,
+            own,
+            skip,
+            targets: Arc::clone(&self.targets),
+        }
+    }
+
+    fn replace_presence(&mut self, real: &str, availability: Availability) -> Option<Occupant> {
+        let visit = self.visits.get_mut(real)?;
+        visit.priority = availability.priority;
+        let nick = Arc::clone(&visit.nick);
         let member = Arc::make_mut(&mut self.members)
             .iter_mut()
             .find(|member| &*member.real == real)?;
-        member.presence = presence;
-        Some(Occupant {
-            member: member.clone(),
-            visit,
-        })
+        member.presence = availability.xml;
+        self.reshow(&nick);
+        self.occupant(real)
     }
 
-    /// Moves a visit to another nick in one step. The visit keeps its number, role, affiliation and visitor hold.
-    /// A rename by a join carries the join's history request and welcomes the occupant again.
+    /// Moves a session to another nick. The only session of an occupant that takes a nick nobody holds renames the
+    /// occupant in one step, and the visit keeps its number, role, affiliation and visitor hold. A rename by a join
+    /// carries the join's history request and welcomes the occupant again.
     fn rename<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
         real: &str,
         nick: Arc<str>,
-        presence: Arc<str>,
+        availability: Availability,
         join: Option<&HistoryRequest>,
     ) -> Outcome<A> {
         if self.is_nick_taken(&nick, real) {
             return ctx.answer(Reply::Conflict);
+        }
+        let Some(old) = self.visits.get(real).map(|visit| Arc::clone(&visit.nick)) else {
+            return ctx.quiet();
+        };
+        let sessions = self.members.iter().filter(|member| member.nick == old);
+        if sessions.count() > 1 || self.nicks.contains_key(&*nick) {
+            return self.move_session(ctx, real, old, nick, availability, join);
         }
         let Some(position) = self.members.iter().position(|member| &*member.real == real) else {
             return ctx.quiet();
@@ -1650,13 +1819,14 @@ impl Room {
         let Some(visit) = self.visits.get_mut(real) else {
             return ctx.quiet();
         };
-        let old = std::mem::replace(&mut visit.nick, Arc::clone(&nick));
+        visit.nick = Arc::clone(&nick);
+        visit.priority = availability.priority;
         let number = visit.number;
         let holder = self.nicks.remove(&*old).unwrap_or_else(|| real.into());
         self.nicks.insert(Arc::clone(&nick), holder);
         let member = &mut Arc::make_mut(&mut self.members)[position];
         member.nick = nick;
-        member.presence = presence;
+        member.presence = availability.xml;
         let occupant = Occupant {
             member: member.clone(),
             visit: number,
@@ -1684,34 +1854,139 @@ impl Room {
         .lapsing(lapsed)
     }
 
+    /// Moves the session `real` from the occupant `old` to the occupant `nick`, which is new or one of the same user,
+    /// when either has other sessions. The session takes the role of an occupant it joins.
+    fn move_session<A: ChunkAllocator>(
+        &mut self,
+        ctx: Ctx<'_>,
+        real: &str,
+        old: Arc<str>,
+        nick: Arc<str>,
+        availability: Availability,
+        join: Option<&HistoryRequest>,
+    ) -> Outcome<A> {
+        let (left_before, entered_before) = (self.shown_visit(&old), self.shown_visit(&nick));
+        let role = self.shown_occupant(&nick).map(|shown| shown.member.role);
+        let Some(number) = self.relabel(real, &nick, availability, role) else {
+            return ctx.quiet();
+        };
+        self.reshow(&old);
+        self.reshow(&nick);
+        let Some(mover) = self.occupant(real) else {
+            return ctx.quiet();
+        };
+        let lapsed = Lapsed::new(Lapse::Withdrawn, self.pending.lock().for_target(number));
+        let vacated = !self.nicks.contains_key(&*old);
+        let mut entered = self.publicised(&nick, entered_before, number, Some(number));
+        if vacated && entered.shown.is_none() {
+            entered.shown = self.shown_occupant(&nick);
+        }
+        let left = (!vacated).then(|| self.left_behind(&old, left_before, number));
+        let (welcome, (history, subject)) = match join {
+            Some(request) => (
+                Some(Arc::clone(&self.members)),
+                self.replay(&ctx, real, request),
+            ),
+            None => (None, (Vec::new(), None)),
+        };
+        let event = Event::Moved {
+            old,
+            mover,
+            vacated,
+            entered,
+            left,
+            welcome,
+            history,
+            subject,
+            whois: self.config.whois,
+        };
+        ctx.told(Change::Renamed, event).lapsing(lapsed)
+    }
+
+    /// Gives the session `real` the nick `nick`, its new presence and, when set, `role`, and unmarks it as shown.
+    /// Returns its visit number.
+    fn relabel(
+        &mut self,
+        real: &str,
+        nick: &Arc<str>,
+        availability: Availability,
+        role: Option<Role>,
+    ) -> Option<u64> {
+        let visit = self.visits.get_mut(real)?;
+        visit.nick = Arc::clone(nick);
+        visit.priority = availability.priority;
+        let number = visit.number;
+        let member = Arc::make_mut(&mut self.members)
+            .iter_mut()
+            .find(|member| &*member.real == real)?;
+        member.nick = Arc::clone(nick);
+        member.presence = availability.xml;
+        member.shown = false;
+        if let Some(role) = role {
+            member.role = role;
+        }
+        let role = member.role;
+        let target = Arc::make_mut(&mut self.targets)
+            .iter_mut()
+            .find(|target| target.visit == number)?;
+        target.sees_jids = self.config.whois.reveals_to(role);
+        Some(number)
+    }
+
+    /// The presence of the occupant `old` that the session `visit` left, whose shown session was `before`. Every visit
+    /// gets its new shown presence, and each of its sessions its own, when `visit` showed it; otherwise only `visit`
+    /// gets its presence.
+    fn left_behind(&self, old: &str, before: Option<u64>, visit: u64) -> Publicised {
+        let publicised = self.publicised(old, before, visit, None);
+        if publicised.shown.is_some() {
+            return publicised;
+        }
+        let mover = self
+            .targets
+            .iter()
+            .filter(|target| target.visit == visit)
+            .cloned()
+            .collect();
+        Publicised {
+            shown: self.shown_occupant(old),
+            own: Vec::new(),
+            skip: None,
+            targets: Arc::new(mover),
+        }
+    }
+
+    /// Adds the session `real` under `nick`. A session that joins an occupant takes its role, and shows it only with a
+    /// higher priority than the session that shows it now.
     fn add_visit(
         &mut self,
         real: Arc<str>,
         nick: Arc<str>,
-        presence: Arc<str>,
+        availability: Availability,
         hold: VisitorHold,
     ) -> Occupant {
         let bare = bare_jid(&real);
         let affiliation = self.affiliations.of(bare);
-        let role = self.entry_role(bare, affiliation);
+        let shared = self.shown_occupant(&nick).map(|shown| shown.member.role);
+        let role = shared.unwrap_or_else(|| self.entry_role(bare, affiliation));
         let number = self.numbers.next();
         self.visits.insert(
             (&*real).into(),
             Visit {
                 number,
                 nick: Arc::clone(&nick),
+                priority: availability.priority,
                 voice_asked: None,
                 grace_from: None,
                 _hold: hold,
             },
         );
-        self.nicks.insert(Arc::clone(&nick), (&*real).into());
         let member = Member {
-            nick,
+            nick: Arc::clone(&nick),
             real: Arc::clone(&real),
             affiliation,
             role,
-            presence,
+            presence: availability.xml,
+            shown: false,
         };
         Arc::make_mut(&mut self.members).push(member.clone());
         Arc::make_mut(&mut self.targets).push(Target {
@@ -1719,8 +1994,10 @@ impl Room {
             visit: number,
             sees_jids: self.config.whois.reveals_to(role),
         });
+        self.reshow(&nick);
+        let shown = self.shown_visit(&nick) == Some(number);
         Occupant {
-            member,
+            member: Member { shown, ..member },
             visit: number,
         }
     }
@@ -1746,15 +2023,18 @@ impl Room {
             .set(bare, role, default, limits.max_affiliations_per_room.get());
     }
 
+    /// Removes one session, and passes the mark of a shown session on to another session of its occupant.
     fn remove_visit(&mut self, real: &str) -> Option<Occupant> {
         let visit = self.visits.remove(real)?;
-        self.nicks.remove(&*visit.nick);
         let members = Arc::make_mut(&mut self.members);
         let position = members.iter().position(|member| &*member.real == real)?;
         let member = members.remove(position);
         let targets = Arc::make_mut(&mut self.targets);
         if let Some(position) = targets.iter().position(|t| t.visit == visit.number) {
             targets.remove(position);
+        }
+        if member.shown {
+            self.reshow(&visit.nick);
         }
         if self.visits.is_empty() && !self.config.persistent {
             self.reset();
@@ -1774,7 +2054,6 @@ impl Room {
         let mut numbers: HashMap<&str, u64> = HashMap::with_capacity(reals.len());
         for real in reals {
             if let Some(visit) = self.visits.remove(real) {
-                self.nicks.remove(&*visit.nick);
                 numbers.insert(real, visit.number);
             }
         }
@@ -1782,13 +2061,16 @@ impl Room {
             return Vec::new();
         }
         Arc::make_mut(&mut self.targets).retain(|target| !numbers.contains_key(&*target.real));
-        let removed = Arc::make_mut(&mut self.members)
+        let removed: Vec<Occupant> = Arc::make_mut(&mut self.members)
             .extract_if(.., |member| numbers.contains_key(&*member.real))
             .filter_map(|member| {
                 let visit = *numbers.get(&*member.real)?;
                 Some(Occupant { member, visit })
             })
             .collect();
+        for occupant in removed.iter().filter(|occupant| occupant.member.shown) {
+            self.reshow(&occupant.member.nick);
+        }
         if self.visits.is_empty() && !self.config.persistent {
             self.reset();
         }
@@ -1814,20 +2096,23 @@ impl Room {
         ctx: Ctx<'_>,
         real: &str,
         nick: Arc<str>,
-        presence: Arc<str>,
+        availability: Availability,
         usable: bool,
     ) -> Outcome<A> {
         match self.visits.get(real).map(|visit| visit.nick == nick) {
             None => ctx.answer(Reply::NotJoined),
-            Some(true) => match self.replace_presence(real, presence) {
-                Some(occupant) => {
-                    let targets = Arc::clone(&self.targets);
-                    ctx.told(Change::Updated, Event::Updated { occupant, targets })
+            Some(true) => {
+                let before = self.shown_visit(&nick);
+                match self.replace_presence(real, availability) {
+                    Some(occupant) => {
+                        let update = self.publicised(&nick, before, occupant.visit, None);
+                        ctx.told(Change::Updated, Event::Updated(update))
+                    }
+                    None => ctx.quiet(),
                 }
-                None => ctx.quiet(),
-            },
+            }
             Some(false) if !usable => ctx.answer(Reply::JidMalformed),
-            Some(false) => self.rename(ctx, real, nick, presence, None),
+            Some(false) => self.rename(ctx, real, nick, availability, None),
         }
     }
 
@@ -1882,14 +2167,24 @@ impl Room {
         self.metrics.departed(reason, 1);
         let lapsed = self.end_requests(leaver.visit);
         let failed = reason != DepartureReason::Left;
+        let nick = &leaver.member.nick;
+        let (targets, remaining) = if self.nicks.contains_key(&**nick) {
+            let shown = leaver.member.shown;
+            let update =
+                shown.then(|| self.publicised(nick, Some(leaver.visit), leaver.visit, None));
+            (Targets::default(), update)
+        } else {
+            (Arc::clone(&self.targets), None)
+        };
         let event = Event::Departed {
             leaver,
             status,
             notify_leaver: reason != DepartureReason::Undeliverable,
             destroyed,
             failed,
-            targets: Arc::clone(&self.targets),
+            targets,
             whois: self.config.whois,
+            remaining,
         };
         let change = if failed {
             Change::Removed
@@ -2078,6 +2373,7 @@ impl Room {
         self.config.public
     }
 
+    /// The sessions in the room, which its capacity counts.
     pub(in crate::muc) fn occupants(&self) -> usize {
         self.visits.len()
     }
@@ -2293,34 +2589,38 @@ impl Room {
         if self.phase != Phase::Open {
             return ctx.answer(Reply::ItemNotFound);
         }
-        let Some(sender) = self.members.iter().find(|member| &*member.real == real) else {
+        let Some(sender) = self.row(real) else {
             return ctx.answer(Reply::NotOccupant);
         };
-        let Some(visit) = self
-            .nicks
-            .get(nick)
-            .and_then(|holder| self.visits.get_mut(holder))
-        else {
+        if !self.nicks.contains_key(nick) {
             return ctx.answer(Reply::ItemNotFound);
-        };
+        }
         let voice = self.config.gives_voice(sender.role);
         if !self.config.allowpm.permits(sender.role, voice) {
             return ctx.answer(Reply::Forbidden);
         }
-        let Some(to) = self
-            .targets
+        let from_nick = Arc::clone(&sender.nick);
+        let to: Vec<Target> = self
+            .members
             .iter()
-            .find(|target| target.visit == visit.number)
-        else {
+            .zip(self.targets.iter())
+            .filter(|(member, target)| *member.nick == *nick && member.real == target.real)
+            .map(|(_, target)| target.clone())
+            .collect();
+        for target in &to {
+            if let Some(visit) = self.visits.get_mut(&*target.real) {
+                visit.grace_from = Some(ctx.now);
+            }
+        }
+        if to.is_empty() {
             return ctx.quiet();
-        };
-        visit.grace_from = Some(ctx.now);
+        }
         ctx.told(
             Change::None,
             Event::Private {
-                from_nick: Arc::clone(&sender.nick),
-                to: to.clone(),
-                message: Payload::new(message, charge),
+                from_nick,
+                to,
+                message: Arc::new(Payload::new(message, charge)),
             },
         )
     }
@@ -2330,7 +2630,7 @@ impl Room {
             return ctx.answer(Reply::ItemNotFound);
         }
         ctx.answer(match target {
-            InfoTarget::Room => Reply::RoomInfo(self.config.info(self.visits.len())),
+            InfoTarget::Room => Reply::RoomInfo(self.config.info(self.nicks.len())),
             InfoTarget::RoomItems => Reply::RoomItems,
             InfoTarget::ReservedNick => {
                 Reply::ReservedNick(self.affiliations.nick_of(bare_jid(real)).cloned())

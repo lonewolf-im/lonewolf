@@ -152,34 +152,36 @@ impl Room {
             let reason = item.reason;
             match role {
                 None => {
-                    let Some(occupant) = self.remove_visit(&real) else {
+                    let Some(nick) = self.visits.get(&*real).map(|visit| Arc::clone(&visit.nick))
+                    else {
                         continue;
                     };
-                    regraded.retain(|earlier| earlier.occupant.visit != occupant.visit);
-                    if let Some(lapsed) = self.end_requests(occupant.visit) {
-                        withdrawn.extend(lapsed.entries);
+                    regraded.retain(|earlier| earlier.occupant.member.nick != nick);
+                    for occupant in self.remove_occupant(&nick) {
+                        if let Some(lapsed) = self.end_requests(occupant.visit) {
+                            withdrawn.extend(lapsed.entries);
+                        }
+                        self.metrics.departed(DepartureReason::Kicked, 1);
+                        kicked.push(Removed {
+                            occupant,
+                            reason: reason.clone(),
+                            removal: Removal::Kicked,
+                        });
                     }
-                    self.metrics.departed(DepartureReason::Kicked, 1);
-                    kicked.push(Removed {
-                        occupant,
-                        reason,
-                        removal: Removal::Kicked,
-                    });
                 }
                 Some(role) if kept => self.remember(&real, role, ctx.limits),
                 Some(role) => {
-                    let Some(occupant) = self.set_role(&real, role) else {
+                    let sessions = self.set_role(&real, role);
+                    let Some(nick) = sessions.first().map(|first| Arc::clone(&first.member.nick))
+                    else {
                         continue;
                     };
                     self.remember(&real, role, ctx.limits);
-                    let regrade = Regrade { occupant, reason };
-                    match regraded
-                        .iter_mut()
-                        .find(|earlier| earlier.occupant.visit == regrade.occupant.visit)
-                    {
-                        Some(earlier) => *earlier = regrade,
-                        None => regraded.push(regrade),
-                    }
+                    regraded.retain(|earlier| earlier.occupant.member.nick != nick);
+                    regraded.extend(sessions.into_iter().map(|occupant| Regrade {
+                        occupant,
+                        reason: reason.clone(),
+                    }));
                 }
             }
         }
@@ -277,7 +279,7 @@ impl Room {
         let mut holders: Vec<&Member> = self
             .members
             .iter()
-            .filter(|member| member.role == role)
+            .filter(|member| member.shown && member.role == role)
             .collect();
         holders.sort_unstable_by(|a, b| a.nick.cmp(&b.nick));
         let Selection { range, set } = select(
@@ -360,25 +362,29 @@ impl Room {
             return ctx.quiet();
         }
         let Some(target) = self
-            .nicks
-            .get(nick)
-            .filter(|holder| ***holder == *jid)
-            .and_then(|holder| self.members.iter().find(|member| *member.real == **holder))
+            .visits
+            .get(jid)
+            .filter(|visit| *visit.nick == *nick)
+            .and_then(|_| self.row(jid))
             .filter(|member| member.role == Role::Visitor)
             .map(|member| Arc::clone(&member.real))
         else {
             return ctx.answer(Reply::ItemNotFound);
         };
-        let Some(occupant) = self.set_role(&target, Role::Participant) else {
+        let sessions = self.set_role(&target, Role::Participant);
+        if sessions.is_empty() {
             return ctx.quiet();
-        };
+        }
         self.remember(&target, Role::Participant, ctx.limits);
         let event = Event::Moderated {
             kicked: Vec::new(),
-            regraded: vec![Regrade {
-                occupant,
-                reason: None,
-            }],
+            regraded: sessions
+                .into_iter()
+                .map(|occupant| Regrade {
+                    occupant,
+                    reason: None,
+                })
+                .collect(),
             actor: self.visits.get(real).map(|visit| Arc::clone(&visit.nick)),
             targets: Arc::clone(&self.targets),
             whois: self.config.whois,
@@ -765,21 +771,38 @@ impl Room {
         })
     }
 
-    fn set_role(&mut self, real: &str, role: Role) -> Option<Occupant> {
-        let visit = self.visits.get(real)?.number;
-        let sees_jids = self.config.whois.reveals_to(role);
-        let member = Arc::make_mut(&mut self.members)
-            .iter_mut()
-            .find(|member| &*member.real == real)?;
-        member.role = role;
-        let occupant = Occupant {
-            member: member.clone(),
-            visit,
+    /// Gives `role` to every session of the occupant of the session `real`. Returns those sessions in join order.
+    fn set_role(&mut self, real: &str, role: Role) -> Vec<Occupant> {
+        let Some(nick) = self.visits.get(real).map(|visit| Arc::clone(&visit.nick)) else {
+            return Vec::new();
         };
-        let target = Arc::make_mut(&mut self.targets)
-            .iter_mut()
-            .find(|target| target.visit == visit)?;
-        target.sees_jids = sees_jids;
-        Some(occupant)
+        let sees_jids = self.config.whois.reveals_to(role);
+        let members = Arc::make_mut(&mut self.members);
+        let targets = Arc::make_mut(&mut self.targets);
+        let mut sessions = Vec::new();
+        for (member, target) in members.iter_mut().zip(targets.iter_mut()) {
+            // Members and targets are kept in join order, and a pair that names two visits changes nothing.
+            if member.nick != nick || member.real != target.real {
+                continue;
+            }
+            member.role = role;
+            target.sees_jids = sees_jids;
+            sessions.push(Occupant {
+                member: member.clone(),
+                visit: target.visit,
+            });
+        }
+        sessions
+    }
+
+    /// Removes every session of the occupant `nick`. Returns them in join order.
+    fn remove_occupant(&mut self, nick: &str) -> Vec<Occupant> {
+        let reals: Vec<Arc<str>> = self
+            .members
+            .iter()
+            .filter(|member| *member.nick == *nick)
+            .map(|member| Arc::clone(&member.real))
+            .collect();
+        self.remove_visits(reals.iter().map(|real| &**real))
     }
 }

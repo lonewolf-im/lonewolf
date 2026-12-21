@@ -1207,6 +1207,73 @@ fn remote_bob_leaves(alice: &mut Client, bob: &mut Client) -> TestResult {
 }
 
 #[test]
+fn remote_sessions_of_one_user_share_a_nickname() -> TestResult {
+    const BOB_DESK: &str = "bob@b.test/desk";
+    let mut pair = start_federated_muc(true)?;
+    let (mut alice, mut phone) = room_with_remote_bob(&pair)?;
+    let mut desk = pair.b.connect("bob", PASSWORD, "desk")?;
+    let room = "room@conference.a.test";
+    let firstwitch = "room@conference.a.test/firstwitch";
+    let thirdwitch = "room@conference.a.test/thirdwitch";
+    let participant = |jid| item("none", "participant", jid);
+
+    desk.send(&format!(
+        "<presence to='{thirdwitch}'><priority>1</priority><x xmlns='{MUC}'/></presence>"
+    ))?;
+    desk.expect_xml(&remote(presence(
+        firstwitch,
+        BOB_DESK,
+        &item("owner", "moderator", None),
+        &[],
+    )))?;
+    let ranked = |to: &str, item: &str, codes: &[u16]| {
+        format!(
+            "<presence xmlns='{CLIENT}' from='{thirdwitch}' to='{to}'><priority>1</priority><x xmlns='{MUC_USER}'>{item}{}</x></presence>",
+            statuses(codes)
+        )
+    };
+    desk.expect_xml(&remote(ranked(BOB_DESK, &participant(None), &[110])))?;
+    desk.expect_xml(&remote(subject(room, BOB_DESK)))?;
+    alice.expect_xml(&remote(ranked(ALICE, &participant(Some(BOB_DESK)), &[])))?;
+    phone.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &participant(None),
+        &[110],
+    )))?;
+
+    alice.send(&format!(
+        "<message type='groupchat' to='{room}' id='shared'><body>{BODY}</body></message>"
+    ))?;
+    alice.expect_xml(&groupchat(firstwitch, ALICE, "shared"))?;
+    for (client, to) in [(&mut phone, BOB), (&mut desk, BOB_DESK)] {
+        client.expect_xml(&remote(groupchat(firstwitch, to, "shared")))?;
+    }
+
+    desk.send(&format!("<presence type='unavailable' to='{thirdwitch}'/>"))?;
+    desk.expect_xml(&remote(unavailable(
+        thirdwitch,
+        BOB_DESK,
+        &item("none", "none", None),
+        &[110],
+    )))?;
+    alice.expect_xml(&presence(thirdwitch, ALICE, &participant(Some(BOB)), &[]))?;
+    phone.expect_xml(&remote(presence(
+        thirdwitch,
+        BOB,
+        &participant(None),
+        &[110],
+    )))?;
+    remote_bob_leaves(&mut alice, &mut phone)?;
+    depart(&mut alice, firstwitch, &mut [])?;
+    desk.close()?;
+    phone.close()?;
+    alice.close()?;
+    pair.stop()?;
+    Ok(())
+}
+
+#[test]
 fn remote_joiner_enters_a_password_protected_room() -> TestResult {
     let mut pair = start_federated_muc(true)?;
     let mut alice = pair.a.connect("alice", PASSWORD, "desk")?;

@@ -882,7 +882,7 @@ pub(super) fn list_roles(
     ))
 }
 
-fn role_list(id: &str, to: &str, content: &str) -> String {
+pub(super) fn role_list(id: &str, to: &str, content: &str) -> String {
     format!(
         "<iq xmlns='{CLIENT}' type='result' id='{id}' from='{ROOM}' to='{to}'><query xmlns='{ADMIN}'>{content}</query></iq>"
     )

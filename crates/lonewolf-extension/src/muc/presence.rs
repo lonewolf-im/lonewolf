@@ -94,6 +94,18 @@ pub(super) fn timestamp(value: &str) -> Option<SystemTime> {
     whole?.checked_add(Duration::from_nanos(time.nanosecond().into()))
 }
 
+/// The presence's `<priority>`, or 0 when it has none or the first one is not a number from -128 to 127.
+pub(super) fn priority<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<i8, HandleError> {
+    let namespace = view.namespace().as_str();
+    Ok(view
+        .child("priority", namespace)?
+        .map(|priority| priority.text())
+        .transpose()?
+        .flatten()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0))
+}
+
 /// The leaver's status text, dropped when it exceeds the retention bound.
 pub(super) fn status_text<R: ArenaRead>(
     view: &StanzaRef<'_, R>,
@@ -218,6 +230,38 @@ mod tests {
         );
         let fits = "a".repeat(MAX_RETAINED_PRESENCE_BYTES / 2);
         assert!(retained(&[("status", "jabber:client", Some(&fits))]).is_ok());
+    }
+
+    #[test]
+    fn priority_is_the_first_valid_client_priority_or_zero() {
+        let priority = |children: &[El]| {
+            let join = stanza(
+                StanzaType::Presence(PresenceType::Available),
+                "alice@localhost/desk",
+                "room@conference.localhost/alice",
+                None,
+                children,
+            );
+            super::priority(&join.resolve().unwrap()).unwrap()
+        };
+        let given = |text: &str| el("priority", "jabber:client").text(text);
+
+        for (case, children, expected) in [
+            ("none", Vec::new(), 0),
+            ("plain", vec![given("5")], 5),
+            ("padded lowest", vec![given(" -128 ")], -128),
+            ("first of two", vec![given("127"), given("3")], 127),
+            ("too high", vec![given("128")], 0),
+            ("not a number", vec![given("high")], 0),
+            ("empty", vec![given("")], 0),
+            (
+                "other namespace",
+                vec![el("priority", "urn:example").text("9")],
+                0,
+            ),
+        ] {
+            assert_eq!(priority(&children), expected, "{case}");
+        }
     }
 
     #[test]

@@ -251,7 +251,11 @@ impl Room {
             (Role::Moderator, Some(_)) | (_, Some(Role::Moderator)) => standing.administers(),
             (Role::Participant | Role::Visitor, _) => standing.moderates,
         };
-        if !allowed || (item.role.is_none() && *target.real == *requester) {
+        let own = self
+            .visits
+            .get(requester)
+            .is_some_and(|visit| visit.nick == target.nick);
+        if !allowed || (item.role.is_none() && own) {
             return Err(Reply::Forbidden);
         }
         Ok(Some(Step {

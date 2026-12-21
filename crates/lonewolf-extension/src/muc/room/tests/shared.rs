@@ -422,6 +422,31 @@ fn a_session_of_an_admin_cannot_kick_its_own_occupant() {
 }
 
 #[test]
+fn a_session_cannot_kick_its_own_occupant_with_the_role_of_its_users_other_occupant() {
+    const BOB_TABLET: &str = "bob@localhost/tablet";
+    let mut rig = room_with_bob_twice();
+    rig.apply(join(BOB_TABLET, "bobby"));
+    rig.apply(roles(ALICE, &[("bobby", Some(Role::Moderator))]));
+
+    for sender in [BOB_PHONE, BOB] {
+        assert_eq!(
+            rig.reply(roles(sender, &[("bob", None)])),
+            Some(Reply::Forbidden),
+            "{sender}"
+        );
+    }
+    assert_eq!(rig.room.visits.len(), 4);
+
+    assert_eq!(
+        rig.reply(roles(BOB_TABLET, &[("bob", None)])),
+        Some(Reply::Done),
+        "another occupant of the same user can be kicked"
+    );
+    assert!(!rig.room.nicks.contains_key("bob"));
+    assert_invariants(&rig.room);
+}
+
+#[test]
 fn the_capacity_and_the_place_limits_count_sessions_and_the_discovery_counts_nicknames() {
     let mut rig = Rig::with_visitors(4, 2, usize::MAX);
     rig.open_room();

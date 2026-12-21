@@ -153,7 +153,7 @@ Every session of the occupant gets the room's messages and the private messages 
 
 A user on another server shares a nickname between sessions in the same way.
 
-Example tests: [Second session](../e2e/protocol/muc/sessions.rs#L68); [Priority and the shown session](../e2e/protocol/muc/sessions.rs#L119); [Nickname change of one session](../e2e/protocol/muc/sessions.rs#L246); [Nickname of the user's other session](../e2e/protocol/muc/nicknames.rs#L1050); [Messages to every session](../e2e/protocol/muc/sessions.rs#L341); [Requests to the shown session](../e2e/protocol/muc/sessions.rs#L381); [Role change and kick](../e2e/protocol/muc/sessions.rs#L475); [Sessions from another server](../e2e/protocol/muc/s2s.rs#L1277); [Shown session](../crates/lonewolf-extension/src/muc/room/tests/shared.rs#L92); [Places and discovery count](../crates/lonewolf-extension/src/muc/room/tests/shared.rs#L425)
+Example tests: [Second session](../e2e/protocol/muc/sessions.rs#L68); [Priority and the shown session](../e2e/protocol/muc/sessions.rs#L119); [Nickname change of one session](../e2e/protocol/muc/sessions.rs#L246); [Nickname of the user's other session](../e2e/protocol/muc/nicknames.rs#L1050); [Messages to every session](../e2e/protocol/muc/sessions.rs#L341); [Requests to the shown session](../e2e/protocol/muc/sessions.rs#L381); [Role change and kick](../e2e/protocol/muc/sessions.rs#L475); [Sessions from another server](../e2e/protocol/muc/s2s.rs#L1277); [Shown session](../crates/lonewolf-extension/src/muc/room/tests/shared.rs#L92); [Places and discovery count](../crates/lonewolf-extension/src/muc/room/tests/shared.rs#L450); [Kick of the own occupant](../crates/lonewolf-extension/src/muc/room/tests/shared.rs#L425)
 
 ### Messages and the subject
 
@@ -185,7 +185,7 @@ A moderator changes roles by sending the room a `muc#admin` request that names o
 - Only an owner or an admin can make an occupant a moderator, or make a moderator a participant or a visitor again. They do not need to be in the room for that.
 - Kicking a moderator takes an owner or an admin who is a moderator in the room. Kicking an admin takes an owner who is a moderator in the room.
 - Nobody can change an owner's role, the owner included, and nobody can make an admin a participant or a visitor. Such a request is refused with `not-allowed`.
-- An owner or admin who is not in the room cannot kick or change voice, and nobody can kick themselves, also from another session.
+- An owner or admin who is not in the room cannot kick or change voice. No session can kick the occupant it belongs to, also when its user is a moderator through another occupant. Another occupant of the same user can be kicked under the rules above.
 
 This follows Table 5 of XEP-0045, not the literal text of section 8.4, which forbids a moderator to revoke voice from anyone whose affiliation is at or above the moderator's own. Here any moderator can silence or kick a visitor or a participant, whatever their affiliations, so a moderator without an affiliation can silence or kick a member. Only an owner or admin can silence or kick a moderator, only an owner can kick an admin, and nobody can silence an admin or change an owner's role.
 

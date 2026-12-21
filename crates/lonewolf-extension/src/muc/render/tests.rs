@@ -1866,6 +1866,61 @@ fn join_under_another_nick_changes_the_nick_then_resynchronizes() {
 }
 
 #[test]
+fn session_that_joins_its_users_other_occupant_gets_303_and_the_others_see_its_old_nick_leave() {
+    const BOB_DESK: &str = "bob@localhost/desk";
+    const BOB_TABLET: &str = "bob@localhost/tablet";
+    let mut rig = Rig::new();
+    rig.join(ALICE, "alice");
+    rig.unlock(ALICE);
+    rig.join(BOB, "bob");
+    rig.join(BOB_DESK, "desk");
+    rig.join(BOB_TABLET, "tablet");
+    rig.join(CAROL, "carol");
+
+    let out = rig.update(BOB_DESK, "bob", "");
+    let (desk, bob) = (occupant("desk"), occupant("bob"));
+    let self_code = "<status code=\"110\"/>";
+    let left = |to: &str, jid: Option<&str>| {
+        presence(
+            &desk,
+            to,
+            " type=\"unavailable\"",
+            &item("none", "none", jid),
+            "",
+        )
+    };
+    let renamed = presence(
+        &desk,
+        BOB_DESK,
+        " type=\"unavailable\"",
+        &renamed_item("none", "participant", None, "bob"),
+        &format!("<status code=\"303\"/>{self_code}"),
+    );
+    let joined = |to: &str, jid: Option<&str>, extra: &str| {
+        presence(&bob, to, "", &item("none", "participant", jid), extra)
+    };
+    let sent: Vec<(&str, String)> = out
+        .iter()
+        .map(|out| (out.to.as_str(), out.xml.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (ALICE, left(ALICE, Some(BOB_DESK))),
+            (BOB, left(BOB, None)),
+            (BOB_DESK, renamed),
+            (BOB_TABLET, left(BOB_TABLET, None)),
+            (CAROL, left(CAROL, None)),
+            (BOB_DESK, joined(BOB_DESK, None, self_code)),
+            (ALICE, joined(ALICE, Some(BOB), "")),
+            (BOB, joined(BOB, None, self_code)),
+            (BOB_TABLET, joined(BOB_TABLET, None, "")),
+            (CAROL, joined(CAROL, None, "")),
+        ]
+    );
+}
+
+#[test]
 fn resync_with_a_different_presence_updates_the_others() {
     let mut rig = Rig::new();
     rig.join(ALICE, "alice");

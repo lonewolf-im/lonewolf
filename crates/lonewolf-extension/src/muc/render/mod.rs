@@ -1261,7 +1261,8 @@ enum Cast<A: ChunkAllocator> {
         occupant: Occupant,
         adapted: bool,
     },
-    /// The unavailable presence of nick `old` with status 303 and the mover's nick, and status 110 for the mover.
+    /// The unavailable presence of nick `old`: to the mover with statuses 303 and 110 and its new nick, and to any other
+    /// target as a leave sends it.
     Vacated {
         old: Arc<str>,
         mover: Occupant,
@@ -1529,17 +1530,21 @@ impl<A: ChunkAllocator> Broadcast<A> {
             }
             Cast::Vacated { old, mover } => {
                 let from = self.env.occupant(old, arena)?;
-                let codes: &[&str] = if mover.visit == target.visit {
-                    &["303", "110"]
+                // A 303 would make the other occupants rename a row to a nick that they already show.
+                let (seen, codes): (_, &[&str]) = if mover.visit == target.visit {
+                    (
+                        Seen::renamed(&mover.member, target.sees_jids),
+                        &["303", "110"],
+                    )
                 } else {
-                    &["303"]
+                    (Seen::left(&mover.member, target.sees_jids), &[])
                 };
                 let spec = PresenceSpec {
                     unavailable: true,
                     lang: None,
                     retained: None,
                     status: None,
-                    seen: Seen::renamed(&mover.member, target.sees_jids),
+                    seen,
                     destroy: None,
                     codes,
                 };

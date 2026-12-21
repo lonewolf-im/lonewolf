@@ -1069,9 +1069,10 @@ fn a_session_that_changes_to_a_nickname_of_its_users_other_session_joins_it() ->
     let joined = |jid| renamed_item("none", "participant", jid, "thirdwitch");
     laptop.expect_xml(&unavailable(HAG, LAPTOP, &joined(None), &[303, 110]))?;
     laptop.expect_xml(&presence(THIRDWITCH, LAPTOP, &participant(None), &[110]))?;
-    alice.expect_xml(&unavailable(HAG, ALICE, &joined(Some(LAPTOP)), &[303]))?;
+    let left = |jid| item("none", "none", jid);
+    alice.expect_xml(&unavailable(HAG, ALICE, &left(Some(LAPTOP)), &[]))?;
     alice.expect_xml(&presence(THIRDWITCH, ALICE, &participant(Some(BOB)), &[]))?;
-    phone.expect_xml(&unavailable(HAG, BOB, &joined(None), &[303]))?;
+    phone.expect_xml(&unavailable(HAG, BOB, &left(None), &[]))?;
     phone.expect_xml(&presence(THIRDWITCH, BOB, &participant(None), &[110]))?;
 
     whisper(&mut alice, THIRDWITCH, &mut phone, BOB)?;

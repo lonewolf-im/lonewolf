@@ -286,15 +286,15 @@ fn a_session_that_changes_its_nickname_leaves_its_other_sessions_and_can_join_th
     alice.expect_xml(&unavailable(
         SECONDWITCH,
         ALICE,
-        &renamed_item("none", "participant", Some(BOB_DESK), "thirdwitch"),
-        &[303],
+        &item("none", "none", Some(BOB_DESK)),
+        &[],
     ))?;
     alice.expect_xml(&presence(THIRDWITCH, ALICE, &participant(Some(BOB)), &[]))?;
     phone.expect_xml(&unavailable(
         SECONDWITCH,
         BOB,
-        &renamed_item("none", "participant", None, "thirdwitch"),
-        &[303],
+        &item("none", "none", None),
+        &[],
     ))?;
     phone.expect_xml(&presence(THIRDWITCH, BOB, &participant(None), &[110]))?;
     everyone_hears(

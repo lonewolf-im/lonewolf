@@ -817,7 +817,7 @@ pub(super) enum Event<A: ChunkAllocator> {
     },
     /// A session that moved from the occupant `old` to another occupant, when either has other sessions. To the mover:
     /// the unavailable presence of `old` with statuses 303 and 110 and its new nick, which every other target of
-    /// `entered` also gets with status 303 when `vacated`, then its own presence. Then `entered` publishes the occupant
+    /// `entered` gets as a leave sends it when `vacated`, then its own presence. Then `entered` publishes the occupant
     /// it joined and `left` the occupant it left, whose presence the mover gets either way. `welcome` is set for a join
     /// under another nick, as for `Renamed`.
     Moved {

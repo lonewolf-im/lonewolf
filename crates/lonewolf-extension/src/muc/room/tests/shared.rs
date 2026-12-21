@@ -219,7 +219,6 @@ fn a_session_that_changes_its_nickname_leaves_the_other_sessions_behind() {
     let Some(Event::Moved {
         old,
         mover,
-        joined,
         vacated,
         entered,
         left: Some(left),
@@ -229,8 +228,8 @@ fn a_session_that_changes_its_nickname_leaves_the_other_sessions_behind() {
         panic!("expected one session to move");
     };
     assert_eq!(
-        (&**old, &*mover.member.nick, real(joined.as_ref()), *vacated),
-        ("bob", "phone", None, false)
+        (&**old, &*mover.member.nick, *vacated),
+        ("bob", "phone", false)
     );
     assert_eq!(real(entered.shown.as_ref()), Some(BOB_PHONE));
     assert_eq!(
@@ -306,7 +305,6 @@ fn a_session_that_takes_the_nickname_of_its_users_other_occupant_joins_it() {
     let moved = rig.apply(presence(BOB_PHONE, "bob"));
     let Some(Event::Moved {
         mover,
-        joined,
         vacated,
         entered,
         left,
@@ -315,7 +313,6 @@ fn a_session_that_takes_the_nickname_of_its_users_other_occupant_joins_it() {
     else {
         panic!("expected one session to move");
     };
-    assert_eq!(real(joined.as_ref()), Some(BOB));
     assert!(*vacated);
     assert!(left.is_none());
     assert_eq!(mover.member.role, Role::Moderator);

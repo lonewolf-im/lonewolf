@@ -1866,7 +1866,7 @@ fn join_under_another_nick_changes_the_nick_then_resynchronizes() {
 }
 
 #[test]
-fn session_that_joins_its_users_other_occupant_sees_it_leave_and_alone_gets_303() {
+fn session_that_joins_its_users_other_occupant_gets_303_and_the_others_see_its_old_nick_leave() {
     const BOB_DESK: &str = "bob@localhost/desk";
     const BOB_TABLET: &str = "bob@localhost/tablet";
     let mut rig = Rig::new();
@@ -1880,9 +1880,9 @@ fn session_that_joins_its_users_other_occupant_sees_it_leave_and_alone_gets_303(
     let out = rig.update(BOB_DESK, "bob", "");
     let (desk, bob) = (occupant("desk"), occupant("bob"));
     let self_code = "<status code=\"110\"/>";
-    let left = |from: &str, to: &str, jid: Option<&str>| {
+    let left = |to: &str, jid: Option<&str>| {
         presence(
-            from,
+            &desk,
             to,
             " type=\"unavailable\"",
             &item("none", "none", jid),
@@ -1906,12 +1906,11 @@ fn session_that_joins_its_users_other_occupant_sees_it_leave_and_alone_gets_303(
     assert_eq!(
         sent,
         [
-            (BOB_DESK, left(&bob, BOB_DESK, None)),
-            (ALICE, left(&desk, ALICE, Some(BOB_DESK))),
-            (BOB, left(&desk, BOB, None)),
+            (ALICE, left(ALICE, Some(BOB_DESK))),
+            (BOB, left(BOB, None)),
             (BOB_DESK, renamed),
-            (BOB_TABLET, left(&desk, BOB_TABLET, None)),
-            (CAROL, left(&desk, CAROL, None)),
+            (BOB_TABLET, left(BOB_TABLET, None)),
+            (CAROL, left(CAROL, None)),
             (BOB_DESK, joined(BOB_DESK, None, self_code)),
             (ALICE, joined(ALICE, Some(BOB), "")),
             (BOB, joined(BOB, None, self_code)),

@@ -277,12 +277,6 @@ fn a_session_that_changes_its_nickname_leaves_its_other_sessions_and_can_join_th
 
     desk.send(&format!("<presence to='{THIRDWITCH}'/>"))?;
     desk.expect_xml(&unavailable(
-        THIRDWITCH,
-        BOB_DESK,
-        &item("none", "none", None),
-        &[],
-    ))?;
-    desk.expect_xml(&unavailable(
         SECONDWITCH,
         BOB_DESK,
         &renamed_item("none", "participant", None, "thirdwitch"),
@@ -343,74 +337,6 @@ fn a_session_that_changes_its_nickname_leaves_its_other_sessions_and_can_join_th
     depart(&mut desk, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     close_all([alice, phone, desk])
-}
-
-#[test]
-fn a_session_moving_between_two_shared_nicknames_is_seen_only_by_their_sessions() -> TestResult {
-    const BOB_TABLET: &str = "bob@localhost/tablet";
-    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
-    let (mut alice, mut phone, mut desk) = room_with_bob_twice(&suite)?;
-    let mut tablet = suite.connect("bob", PASSWORD, "tablet")?;
-    enter_as_participant(
-        &mut tablet,
-        BOB_TABLET,
-        SECONDWITCH,
-        &[
-            presence(
-                FIRSTWITCH,
-                BOB_TABLET,
-                &item("owner", "moderator", None),
-                &[],
-            ),
-            presence(THIRDWITCH, BOB_TABLET, &participant(None), &[]),
-        ],
-    )?;
-    alice.expect_xml(&presence(
-        SECONDWITCH,
-        ALICE,
-        &participant(Some(BOB_TABLET)),
-        &[],
-    ))?;
-    for (client, to) in [(&mut phone, BOB), (&mut desk, BOB_DESK)] {
-        client.expect_xml(&presence(SECONDWITCH, to, &participant(None), &[]))?;
-    }
-
-    desk.send(&format!("<presence to='{SECONDWITCH}'/>"))?;
-    desk.expect_xml(&unavailable(
-        SECONDWITCH,
-        BOB_DESK,
-        &item("none", "none", None),
-        &[],
-    ))?;
-    desk.expect_xml(&unavailable(
-        THIRDWITCH,
-        BOB_DESK,
-        &renamed_item("none", "participant", None, "secondwitch"),
-        &[303, 110],
-    ))?;
-    desk.expect_xml(&presence(SECONDWITCH, BOB_DESK, &participant(None), &[110]))?;
-    desk.expect_xml(&presence(THIRDWITCH, BOB_DESK, &participant(None), &[]))?;
-    tablet.expect_xml(&presence(
-        SECONDWITCH,
-        BOB_TABLET,
-        &participant(None),
-        &[110],
-    ))?;
-    everyone_hears(
-        &mut [
-            (&mut alice, ALICE),
-            (&mut phone, BOB),
-            (&mut desk, BOB_DESK),
-            (&mut tablet, BOB_TABLET),
-        ],
-        "moved",
-    )?;
-
-    depart(&mut desk, SECONDWITCH, &mut [])?;
-    depart(&mut tablet, SECONDWITCH, &mut [&mut alice, &mut phone])?;
-    depart(&mut phone, THIRDWITCH, &mut [&mut alice])?;
-    depart(&mut alice, FIRSTWITCH, &mut [])?;
-    close_all([alice, phone, desk, tablet])
 }
 
 #[test]

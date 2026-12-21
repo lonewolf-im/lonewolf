@@ -249,6 +249,38 @@ fn the_shown_session_that_changes_its_nickname_shows_another_for_the_old_one() {
 }
 
 #[test]
+fn a_session_that_splits_off_takes_the_role_of_a_new_join() {
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(join(BOB, "bob"));
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(roles(ALICE, &[("bob", Some(Role::Moderator))]));
+    rig.apply(join(BOB_PHONE, "bob"));
+
+    let moved = rig.apply(presence(BOB_PHONE, "phone"));
+    let Some(Event::Moved { mover, entered, .. }) = &moved.output.event else {
+        panic!("expected one session to move");
+    };
+    assert_eq!(mover.member.role, Role::Participant);
+    assert_eq!(
+        entered.shown.as_ref().map(|shown| shown.member.role),
+        Some(Role::Participant)
+    );
+    assert!(
+        !rig.room.targets[3].sees_jids,
+        "a participant sees no real JIDs"
+    );
+
+    rig.apply(roles(ALICE, &[("bob", None)]));
+    assert_eq!(
+        rig.reply(roles(BOB_PHONE, &[("carol", None)])),
+        Some(Reply::Forbidden),
+        "the kick of bob ends the granted role"
+    );
+    assert_invariants(&rig.room);
+}
+
+#[test]
 fn a_session_that_takes_the_nickname_of_its_users_other_occupant_joins_it() {
     let mut rig = Rig::new();
     rig.open_room();

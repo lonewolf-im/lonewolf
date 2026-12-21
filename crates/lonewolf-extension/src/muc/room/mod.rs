@@ -1855,7 +1855,8 @@ impl Room {
     }
 
     /// Moves the session `real` from the occupant `old` to the occupant `nick`, which is new or one of the same user,
-    /// when either has other sessions. The session takes the role of an occupant it joins.
+    /// when either has other sessions. The session takes the role of an occupant it joins, and under a new nick the
+    /// role of a new join, so that one revocation still ends a role that a request gave the occupant it left.
     fn move_session<A: ChunkAllocator>(
         &mut self,
         ctx: Ctx<'_>,
@@ -1866,7 +1867,13 @@ impl Room {
         join: Option<&HistoryRequest>,
     ) -> Outcome<A> {
         let (left_before, entered_before) = (self.shown_visit(&old), self.shown_visit(&nick));
-        let role = self.shown_occupant(&nick).map(|shown| shown.member.role);
+        let role = match self.shown_occupant(&nick) {
+            Some(shown) => shown.member.role,
+            None => {
+                let bare = bare_jid(real);
+                self.entry_role(bare, self.affiliations.of(bare))
+            }
+        };
         let Some(number) = self.relabel(real, &nick, availability, role) else {
             return ctx.quiet();
         };
@@ -1903,14 +1910,14 @@ impl Room {
         ctx.told(Change::Renamed, event).lapsing(lapsed)
     }
 
-    /// Gives the session `real` the nick `nick`, its new presence and, when set, `role`, and unmarks it as shown.
-    /// Returns its visit number.
+    /// Gives the session `real` the nick `nick`, its new presence and `role`, and unmarks it as shown. Returns its
+    /// visit number.
     fn relabel(
         &mut self,
         real: &str,
         nick: &Arc<str>,
         availability: Availability,
-        role: Option<Role>,
+        role: Role,
     ) -> Option<u64> {
         let visit = self.visits.get_mut(real)?;
         visit.nick = Arc::clone(nick);
@@ -1922,10 +1929,7 @@ impl Room {
         member.nick = Arc::clone(nick);
         member.presence = availability.xml;
         member.shown = false;
-        if let Some(role) = role {
-            member.role = role;
-        }
-        let role = member.role;
+        member.role = role;
         let target = Arc::make_mut(&mut self.targets)
             .iter_mut()
             .find(|target| target.visit == number)?;

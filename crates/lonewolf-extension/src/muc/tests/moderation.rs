@@ -338,14 +338,22 @@ fn role_request_to_an_absent_room_is_item_not_found() {
 }
 
 #[test]
-fn moderator_of_another_resource_moderates_without_an_actor() {
+fn an_owners_session_outside_the_room_changes_moderators_only_and_without_an_actor() {
     let h = room_with_bob_and_carol();
     let phone = "alice@localhost/phone";
-    h.send(iq(
+    let result = h.send(iq(
         IqType::Set,
         phone,
         ROOM,
         query(vec![item("secondwitch", "visitor")]),
+    ));
+    assert_refused(&h, result, phone, ("auth", "forbidden"));
+
+    h.send(iq(
+        IqType::Set,
+        phone,
+        ROOM,
+        query(vec![item("secondwitch", "moderator")]),
     ))
     .unwrap();
     let delivered = h.delivered();
@@ -362,7 +370,7 @@ fn moderator_of_another_resource_moderates_without_an_actor() {
         .collect();
     assert_eq!(updates.len(), 3, "{delivered:?}");
     for xml in updates {
-        assert!(xml.contains("role=\"visitor\""), "{xml}");
+        assert!(xml.contains("role=\"moderator\""), "{xml}");
         assert!(!xml.contains("<actor"), "{xml}");
     }
     assert!(

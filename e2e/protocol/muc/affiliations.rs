@@ -1019,6 +1019,7 @@ fn lists_follow_the_room_anonymity() -> TestResult {
     let mut carol = user(&suite, "carol", "tablet")?;
     let mut dave = user(&suite, "dave", "cave")?;
     let mut erin = user(&suite, "erin", "loom")?;
+    let mut laptop = suite.connect("bob", PASSWORD, "laptop")?;
     let erin_real = "erin@localhost/loom";
     let grants = [
         grant("member", "carol@localhost"),
@@ -1060,12 +1061,15 @@ fn lists_follow_the_room_anonymity() -> TestResult {
             reads(client, real, affiliation, Some(content))?;
         }
     }
-    for (affiliation, _) in &lists {
-        reads(&mut erin, erin_real, affiliation, None)?;
+    for (client, real) in [(&mut erin, erin_real), (&mut laptop, BOB_LAPTOP)] {
+        for (affiliation, _) in &lists {
+            reads(client, real, affiliation, None)?;
+        }
     }
 
     depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
     depart(&mut alice, FIRSTWITCH, &mut [])?;
+    laptop.close()?;
     erin.close()?;
     dave.close()?;
     carol.close()?;

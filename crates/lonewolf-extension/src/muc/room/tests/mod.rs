@@ -5077,15 +5077,16 @@ fn a_voice_decision_grants_voice_only_to_the_visitor_it_names() {
 }
 
 #[test]
-fn a_moderator_of_another_resource_decides_without_an_actor() {
+fn a_session_outside_the_room_cannot_decide_with_the_role_of_its_users_other_session() {
     let mut rig = moderated_room_with_bob();
     rig.apply(join(ALICE_PHONE, "phone"));
     rig.apply(leave(ALICE));
-    let granted = rig.apply(decide_voice(ALICE, "bob", BOB, true));
+    let before = rig.snapshot();
     assert_eq!(
-        moderated(&granted),
-        (Vec::new(), vec![("bob", Role::Participant)], None)
+        rig.reply(decide_voice(ALICE, "bob", BOB, true)),
+        Some(Reply::Forbidden)
     );
+    assert_eq!(rig.snapshot(), before);
 }
 
 #[test]

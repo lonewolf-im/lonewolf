@@ -4,7 +4,9 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
 use super::config::result_from;
 use super::moderation::{
-    REASON, changed, list_roles, listed, role, role_because, role_list, say, set_roles,
+    REASON, changed, decide_voice, expect_item_refusal, iq_refusal, item_refusal, leave_all,
+    list_roles, listed, message_refusal, role, role_because, role_list, room_with_bob_and_carol,
+    say, set_roles,
 };
 use super::occupants::forwarded;
 use super::{
@@ -519,4 +521,79 @@ fn a_role_change_and_a_kick_reach_every_session_of_an_occupant() -> TestResult {
 
     depart(&mut alice, FIRSTWITCH, &mut [])?;
     close_all([alice, phone, desk])
+}
+
+#[test]
+fn a_session_takes_no_moderator_role_from_its_users_other_nickname() -> TestResult {
+    const BOBBY: &str = "room@conference.localhost/bobby";
+    const BOB_TABLET: &str = "bob@localhost/tablet";
+    let suite = C2sSuite::with_extensions("'disco', 'muc'")?;
+    let (mut alice, mut phone, mut carol) = room_with_bob_and_carol(&suite)?;
+    let mut desk = suite.connect("bob", PASSWORD, "desk")?;
+    let mut tablet = suite.connect("bob", PASSWORD, "tablet")?;
+    enter_as_participant(
+        &mut desk,
+        BOB_DESK,
+        BOBBY,
+        &[
+            presence(FIRSTWITCH, BOB_DESK, &item("owner", "moderator", None), &[]),
+            presence(THIRDWITCH, BOB_DESK, &participant(None), &[]),
+            presence(SECONDWITCH, BOB_DESK, &participant(None), &[]),
+        ],
+    )?;
+    alice.expect_xml(&presence(BOBBY, ALICE, &participant(Some(BOB_DESK)), &[]))?;
+    for (client, to) in [(&mut phone, BOB), (&mut carol, CAROL)] {
+        client.expect_xml(&presence(BOBBY, to, &participant(None), &[]))?;
+    }
+
+    set_roles(&mut alice, "mod1", &role("bobby", "moderator"))?;
+    alice.expect_xml(&result_from(ROOM, ALICE, "mod1"))?;
+    let promoted = |jid| changed("none", "moderator", jid, Some("firstwitch"), None);
+    alice.expect_xml(&presence(BOBBY, ALICE, &promoted(Some(BOB_DESK)), &[]))?;
+    desk.expect_xml(&presence(
+        BOBBY,
+        BOB_DESK,
+        &promoted(Some(BOB_DESK)),
+        &[110],
+    ))?;
+    for (client, to) in [(&mut phone, BOB), (&mut carol, CAROL)] {
+        client.expect_xml(&presence(BOBBY, to, &promoted(None), &[]))?;
+    }
+
+    let kick = role("secondwitch", "none");
+    let silence = role("secondwitch", "visitor");
+    for (client, real) in [(&mut phone, BOB), (&mut tablet, BOB_TABLET)] {
+        for (id, item) in [("kick1", &kick), ("voice1", &silence)] {
+            set_roles(client, id, item)?;
+            expect_item_refusal(client, &item_refusal(id, real, item, "auth", "forbidden"))?;
+        }
+        list_roles(client, "list1", "participant", None)?;
+        expect_refusal(client, &iq_refusal("list1", real, "auth", "forbidden"))?;
+        decide_voice(
+            client,
+            ROOM,
+            "allow1",
+            ["participant", CAROL, "secondwitch", "true"],
+        )?;
+        expect_refusal(
+            client,
+            &message_refusal("allow1", real, "auth", "forbidden"),
+        )?;
+    }
+
+    list_roles(&mut desk, "list2", "moderator", None)?;
+    desk.expect_xml(&role_list(
+        "list2",
+        BOB_DESK,
+        &[
+            listed("none", BOB_DESK, "bobby", "moderator"),
+            listed("owner", ALICE, "firstwitch", "moderator"),
+        ]
+        .concat(),
+    ))?;
+
+    depart(&mut desk, BOBBY, &mut [&mut alice, &mut phone, &mut carol])?;
+    tablet.close()?;
+    desk.close()?;
+    leave_all(alice, phone, carol)
 }

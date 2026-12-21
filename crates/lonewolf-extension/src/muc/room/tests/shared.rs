@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::affiliations::affiliate;
+use super::affiliations::{affiliate, whole_list};
 use super::{
-    ALICE, BOB, CAROL, Rig, assert_invariants, forward, info, join, join_ranked, leave, moderated,
-    presence, private, public, reals, roles, self_ping, submit, update_ranked,
+    A, ALICE, BOB, CAROL, Rig, assert_invariants, command, decide_voice, forward, info, join,
+    join_ranked, leave, moderated, moderation, presence, private, public, reals, roles, self_ping,
+    submit, update_ranked, whois,
 };
-use crate::muc::room::{Affiliation, Change, Event, InfoTarget, Occupant, Publicised, Reply, Role};
+use crate::muc::room::{
+    Affiliation, Change, Command, CommandKind, Event, InfoTarget, Occupant, PagePosition,
+    PageRequest, Publicised, Reply, Role, Whois,
+};
 
 const BOB_PHONE: &str = "bob@localhost/phone";
 const KEPT: &str = "<presence/>";
@@ -16,6 +20,16 @@ fn room_with_bob_twice() -> Rig {
     rig.apply(join(BOB, "bob"));
     rig.apply(join(BOB_PHONE, "bob"));
     rig
+}
+
+fn role_list(real: &str, role: Role) -> Command<A> {
+    let page = PageRequest {
+        paged: false,
+        max: 256,
+        position: PagePosition::Start,
+        budget: 10_000,
+    };
+    command(real, CommandKind::RoleList { role, page })
 }
 
 fn shown(rig: &Rig, nick: &str) -> String {
@@ -444,6 +458,78 @@ fn a_session_cannot_kick_its_own_occupant_with_the_role_of_its_users_other_occup
     );
     assert!(!rig.room.nicks.contains_key("bob"));
     assert_invariants(&rig.room);
+}
+
+#[test]
+fn a_session_takes_no_moderator_role_from_its_users_other_occupant() {
+    const BOB_TABLET: &str = "bob@localhost/tablet";
+    let mut rig = Rig::new();
+    rig.open_room();
+    rig.apply(submit(ALICE, moderation(true)));
+    rig.apply(join(BOB, "bobby"));
+    rig.apply(join(BOB_PHONE, "bob2"));
+    rig.apply(join(CAROL, "carol"));
+    rig.apply(roles(
+        ALICE,
+        &[
+            ("bobby", Some(Role::Moderator)),
+            ("bob2", Some(Role::Participant)),
+        ],
+    ));
+    let before = rig.snapshot();
+
+    for sender in [BOB_PHONE, BOB_TABLET] {
+        for item in [("carol", None), ("carol", Some(Role::Participant))] {
+            assert_eq!(
+                rig.reply(roles(sender, &[item])),
+                Some(Reply::Forbidden),
+                "{sender} {item:?}"
+            );
+        }
+        assert_eq!(
+            rig.reply(role_list(sender, Role::Visitor)),
+            Some(Reply::Forbidden),
+            "{sender}"
+        );
+        assert_eq!(
+            rig.reply(decide_voice(sender, "carol", CAROL, true)),
+            Some(Reply::Forbidden),
+            "{sender}"
+        );
+    }
+    assert_eq!(rig.snapshot(), before);
+
+    assert!(matches!(
+        rig.reply(role_list(BOB, Role::Visitor)),
+        Some(Reply::RoleList(_))
+    ));
+    assert_eq!(
+        rig.reply(roles(BOB, &[("carol", Some(Role::Participant))])),
+        Some(Reply::Done)
+    );
+    assert_eq!(rig.reply(roles(BOB, &[("carol", None)])), Some(Reply::Done));
+    assert_invariants(&rig.room);
+}
+
+#[test]
+fn only_a_session_in_a_non_anonymous_room_reads_the_lists_open_to_its_occupants() {
+    let mut rig = room_with_bob_twice();
+    rig.apply(submit(ALICE, whois(Whois::Anyone)));
+    rig.apply(leave(BOB_PHONE));
+    for affiliation in [Affiliation::Member, Affiliation::Admin, Affiliation::Owner] {
+        assert!(
+            matches!(
+                rig.reply(whole_list(BOB, affiliation)),
+                Some(Reply::AffiliationList { .. })
+            ),
+            "{affiliation:?}"
+        );
+        assert_eq!(
+            rig.reply(whole_list(BOB_PHONE, affiliation)),
+            Some(Reply::Forbidden),
+            "{affiliation:?}"
+        );
+    }
 }
 
 #[test]

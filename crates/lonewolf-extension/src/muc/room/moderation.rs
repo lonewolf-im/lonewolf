@@ -21,9 +21,9 @@ use crate::muc::metrics::DepartureReason;
 /// What the requester may do, taken from before its request.
 #[derive(Clone, Copy)]
 struct Standing {
-    /// A visit of the requester's bare JID is a moderator in the room.
+    /// The occupant of the requesting session is a moderator.
     moderates: bool,
-    /// A visit of the requester's bare JID is in the room.
+    /// The requesting session is in the room.
     occupies: bool,
     /// The requester's bare JID's affiliation.
     affiliation: Option<Affiliation>,
@@ -101,21 +101,13 @@ struct Step {
 }
 
 impl Room {
+    /// Takes the role from the occupant of the session `real` alone, not from other occupants of the same user.
     fn standing(&self, real: &str) -> Standing {
-        let bare = bare_jid(real);
-        let (mut moderates, mut occupies) = (false, false);
-        for member in self
-            .members
-            .iter()
-            .filter(|member| bare_jid(&member.real) == bare)
-        {
-            occupies = true;
-            moderates |= member.role == Role::Moderator;
-        }
+        let role = self.row(real).map(|member| member.role);
         Standing {
-            moderates,
-            occupies,
-            affiliation: self.affiliations.own(bare),
+            moderates: role == Some(Role::Moderator),
+            occupies: role.is_some(),
+            affiliation: self.affiliations.own(bare_jid(real)),
         }
     }
 
@@ -715,8 +707,8 @@ impl Room {
     }
 
     /// Whether the requester may read the list of `affiliation`. The ban list is for admins and owners; in a
-    /// non-anonymous room the member list is also for occupants and members, and the admin and owner lists are also
-    /// for occupants, members and admins.
+    /// non-anonymous room the member list is also for members and sessions in the room, and the admin and owner lists
+    /// are also for members, admins and sessions in the room.
     fn may_list(&self, standing: Standing, affiliation: Affiliation) -> bool {
         let open = self.config.whois == Whois::Anyone;
         let member = standing.affiliation == Some(Affiliation::Member);

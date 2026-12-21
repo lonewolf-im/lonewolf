@@ -1554,6 +1554,87 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
 }
 
 #[test]
+fn each_session_of_an_occupant_gets_its_own_presence_whatever_the_order_of_the_sessions() {
+    const BOB_DESK: &str = "bob@localhost/desk";
+    const BOB_TABLET: &str = "bob@localhost/tablet";
+    let sender = sender();
+    let session = |real: &str, visit, shown| Occupant {
+        member: Member {
+            nick: "bob".into(),
+            real: real.into(),
+            affiliation: None,
+            role: Role::Participant,
+            presence: "".into(),
+            shown,
+        },
+        visit,
+    };
+    let targets: Targets = Arc::new(
+        [(ALICE, 1), (BOB_TABLET, 2), (BOB, 3), (BOB_DESK, 4)]
+            .into_iter()
+            .map(|(real, visit)| Target {
+                real: real.into(),
+                visit,
+                sees_jids: false,
+            })
+            .collect(),
+    );
+    let sessions = [
+        session(BOB_DESK, 4, false),
+        session(BOB, 3, true),
+        session(BOB_TABLET, 2, false),
+    ];
+    let events = [
+        Event::Updated(Publicised {
+            shown: Some(session(BOB, 3, true)),
+            own: sessions.to_vec(),
+            skip: None,
+            targets: Arc::clone(&targets),
+        }),
+        Event::Moderated {
+            kicked: Vec::new(),
+            regraded: sessions
+                .iter()
+                .map(|occupant| Regrade {
+                    occupant: occupant.clone(),
+                    reason: None,
+                })
+                .collect(),
+            actor: None,
+            targets,
+            whois: Whois::Moderators,
+        },
+    ];
+    for event in events {
+        let mut sources = Vec::new();
+        Renderer.sources(
+            &ROOM.into(),
+            &sender,
+            Output {
+                reply: None,
+                refused: None,
+                request: None,
+                visit: None,
+                event: Some(event),
+                invited: None,
+                lapsed: None,
+            },
+            &mut sources,
+        );
+        let out = drain(sources);
+        assert_eq!(out.len(), 4);
+        for out in out {
+            assert_eq!(
+                out.xml.contains("<status code=\"110\"/>"),
+                out.to != ALICE,
+                "{}",
+                out.xml
+            );
+        }
+    }
+}
+
+#[test]
 fn availability_change_replaces_the_kept_presence_and_reaches_every_occupant() {
     let mut rig = Rig::new();
     rig.join(ALICE, "alice");

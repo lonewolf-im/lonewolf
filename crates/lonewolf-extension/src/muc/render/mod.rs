@@ -1247,7 +1247,8 @@ impl<A: ChunkAllocator> Source<A> for Welcome<A> {
 
 enum Cast<A: ChunkAllocator> {
     /// One occupant's presence to every target but `skip`: a session in `own` gets its own presence with status 110,
-    /// and status 210 when it is `adapted`, and any other target gets `shown`, or nothing when it is None.
+    /// and status 210 when it is `adapted`, and any other target gets `shown`, or nothing when it is None. `own` is
+    /// sorted by visit number.
     Presence {
         shown: Option<Occupant>,
         own: Vec<Occupant>,
@@ -1295,7 +1296,7 @@ enum Cast<A: ChunkAllocator> {
         actor: Option<Arc<str>>,
     },
     /// The presence of an occupant with the role a request gave it, from its shown session in `regraded`. Each session
-    /// in `regraded` and `siblings` gets its own presence with status 110.
+    /// in `regraded` and `siblings` gets its own presence with status 110. `siblings` is sorted by visit number.
     Regraded {
         regraded: Regrade,
         siblings: Vec<Occupant>,
@@ -1309,10 +1310,11 @@ fn publicity<A: ChunkAllocator>(
 ) -> (Cast<A>, Targets) {
     let Publicised {
         shown,
-        own,
+        mut own,
         skip,
         targets,
     } = publicised;
+    own.sort_unstable_by_key(|own| own.visit);
     let cast = Cast::Presence {
         shown,
         own,
@@ -1330,14 +1332,24 @@ fn by_occupant(regraded: Vec<Regrade>) -> Vec<(Regrade, Vec<Occupant>)> {
     shown
         .into_iter()
         .map(|regrade| {
-            let siblings = others
+            let mut siblings: Vec<Occupant> = others
                 .iter()
                 .filter(|other| other.occupant.member.nick == regrade.occupant.member.nick)
                 .map(|other| other.occupant.clone())
                 .collect();
+            siblings.sort_unstable_by_key(|sibling| sibling.visit);
             (regrade, siblings)
         })
         .collect()
+}
+
+/// The session `visit` among `sessions`, which are sorted by visit number, so that a broadcast to every target does
+/// not scan the sessions of the occupant once per target.
+fn session(sessions: &[Occupant], visit: u64) -> Option<&Occupant> {
+    let index = sessions
+        .binary_search_by_key(&visit, |session| session.visit)
+        .ok()?;
+    sessions.get(index)
 }
 
 /// The row of `target` in `members`, looked up from `next` first because the targets usually follow the rows in order.
@@ -1380,8 +1392,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
         else {
             return false;
         };
-        *skip == Some(target.visit)
-            || (shown.is_none() && !own.iter().any(|own| own.visit == target.visit))
+        *skip == Some(target.visit) || (shown.is_none() && session(own, target.visit).is_none())
     }
 
     fn leaver_stanza(&self, arena: &mut Arena<A>) -> Result<(Stanza, &Occupant), DeliveryError> {
@@ -1491,7 +1502,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 adapted,
                 ..
             } => {
-                if let Some(own) = own.iter().find(|own| own.visit == target.visit) {
+                if let Some(own) = session(own, target.visit) {
                     let codes = own_codes(false, false, *adapted == Some(own.visit));
                     let seen = Seen::of(&own.member, target.sees_jids);
                     return available_presence(
@@ -1620,10 +1631,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
             } => {
                 let reason = regraded.reason.as_deref();
                 let shown = &regraded.occupant;
-                if let Some(sibling) = siblings
-                    .iter()
-                    .find(|sibling| sibling.visit == target.visit)
-                {
+                if let Some(sibling) = session(siblings, target.visit) {
                     let seen = Seen::of(&sibling.member, target.sees_jids)
                         .moderated(actor.as_deref(), reason);
                     let member = &sibling.member;

@@ -37,6 +37,14 @@
 
     <release>
       <Version>
+        <revision>0.4.2</revision>
+        <created>2026-12-21</created>
+        <file-release rdf:resource="https://github.com/lonewolf-im/lonewolf/archive/refs/tags/v0.4.2.tar.gz"/>
+      </Version>
+    </release>
+
+    <release>
+      <Version>
         <revision>0.4.1</revision>
         <created>2026-12-20</created>
         <file-release rdf:resource="https://github.com/lonewolf-im/lonewolf/archive/refs/tags/v0.4.1.tar.gz"/>
@@ -131,7 +139,7 @@
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.35.6</xmpp:version>
         <xmpp:since>0.4.0</xmpp:since>
-        <xmpp:note xml:lang="en">Local and remote users can create, configure and join rooms, with roles, affiliations, passwords, history, private messages, invitations and nickname registration. Users on external component domains cannot join, and a room that a remote user created or owns cannot be made persistent. https://github.com/lonewolf-im/lonewolf/blob/main/docs/STANDARDS.md describes the limits and the differences from the specification. Shared nicknames for several sessions of one user are not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Local and remote users can create, configure and join rooms, with roles, affiliations, passwords, history, private messages, invitations and nickname registration. Users on external component domains cannot join, and a room that a remote user created or owns cannot be made persistent. https://github.com/lonewolf-im/lonewolf/blob/main/docs/STANDARDS.md describes the limits and the differences from the specification.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -291,7 +299,8 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0410.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:version>1.1.0</xmpp:version>
-        <xmpp:note xml:lang="en">Rooms answer a ping that a session sends to its own nickname, and advertise it. Not in a release yet.</xmpp:note>
+        <xmpp:since>0.4.2</xmpp:since>
+        <xmpp:note xml:lang="en">Rooms answer a ping that a session sends to its own nickname, and advertise it.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

@@ -1383,7 +1383,7 @@ checksum = "0ceec5bc11778974d1bcb055b18002eba7f4b3518b6a0081b3af5f21666da9ad"
 
 [[package]]
 name = "lonewolf"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolf-acme"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "aws-lc-rs",
  "base64",
@@ -1459,7 +1459,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolf-admin"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-lock",
  "axum",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolf-auth"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "base64",
  "getrandom 0.4.4",
@@ -1504,7 +1504,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolf-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -1559,7 +1559,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolf-extension"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-channel",
  "futures-executor",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolf-metrics"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-lock",
  "axum",
@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolf-storage"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-lock",
  "futures-executor",
@@ -1625,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolf-util"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-channel",
  "async-lock",
@@ -1646,7 +1646,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolf-xmpp"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "compio-io",
  "futures-executor",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolfbench"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-lock",
  "aws-lc-rs",
@@ -1714,7 +1714,7 @@ dependencies = [
 
 [[package]]
 name = "lonewolfctl"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "clap",
  "compio",

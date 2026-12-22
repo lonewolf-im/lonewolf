@@ -11,7 +11,7 @@ use async_channel::{Receiver, Sender, TrySendError};
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 use lonewolf_extension::delivery::{BoundResource, SessionId, SessionTag, SessionTags, TagChange};
-use lonewolf_extension::muc::{is_not_joined, renamed_to};
+use lonewolf_extension::muc::{is_about_another, is_not_joined, renamed_to};
 use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::{JidRef, normalize_resourcepart};
@@ -1078,12 +1078,18 @@ impl<A: ChunkAllocator + Clone> Shard<A> {
             return Ok(());
         };
         let (renamed, refused) = match sender.resourcepart() {
-            Some(_) => (
-                renamed_to(&view)
-                    .map_err(|_| RouterError::InvalidTarget)?
-                    .and_then(|nick| normalize_resourcepart(nick).ok()),
-                is_not_joined(&view).map_err(|_| RouterError::InvalidTarget)?,
-            ),
+            Some(_) => {
+                // This must use up no mark, because the room's answer to the recipient's own leave can still follow.
+                if is_about_another(&view).map_err(|_| RouterError::InvalidTarget)? {
+                    return Ok(());
+                }
+                (
+                    renamed_to(&view)
+                        .map_err(|_| RouterError::InvalidTarget)?
+                        .and_then(|nick| normalize_resourcepart(nick).ok()),
+                    is_not_joined(&view).map_err(|_| RouterError::InvalidTarget)?,
+                )
+            }
             None => (None, false),
         };
         for (resource, session) in sessions {

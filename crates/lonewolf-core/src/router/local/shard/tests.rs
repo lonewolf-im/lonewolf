@@ -1443,15 +1443,140 @@ fn a_removal_from_the_room_ends_a_grant_renewed_before_it() -> Result<(), Box<dy
     })
 }
 
+const ABOUT_ANOTHER: [&str; 6] = [
+    "<item affiliation='none' role='none'/>",
+    "<item affiliation='none' role='none'/><status code='307'/>",
+    "<item affiliation='none' role='none'/><status code='333'/>",
+    "<item affiliation='none' role='participant'/><status code='303'/>",
+    "<item affiliation='none' role='participant' nick='oldhag'/><status code='303'/>",
+    "<item affiliation='none' role='none'/><status xmlns='urn:example' code='110'/>",
+];
+
+#[test]
+fn a_presence_about_another_occupant_leaves_the_mark_to_the_rooms_answer()
+-> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        for x in ABOUT_ANOTHER {
+            let alice = account()?;
+            let mut shard = Shard::<GlobalChunkAllocator>::new();
+            let router = test_router();
+            let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+            let thirdwitch = vec![format!("{ROOM}/thirdwitch")];
+            for available in [true, false, true] {
+                grant(&mut shard, &alice, desk.token, "thirdwitch", available)?;
+            }
+            answer(&mut shard, "thirdwitch", x).await?;
+            assert_eq!(grants(&shard, &alice), thirdwitch, "before the answer: {x}");
+            answer(&mut shard, "thirdwitch", LEFT).await?;
+            assert_eq!(grants(&shard, &alice), thirdwitch, "after the answer: {x}");
+            answer(&mut shard, "thirdwitch", KICKED).await?;
+            assert!(grants(&shard, &alice).is_empty(), "after a kick: {x}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn the_previous_holders_departure_keeps_a_grant_made_for_its_nickname() -> Result<(), Box<dyn Error>>
+{
+    Runtime::new()?.block_on(async {
+        for x in ABOUT_ANOTHER {
+            let alice = account()?;
+            let mut shard = Shard::<GlobalChunkAllocator>::new();
+            let router = test_router();
+            let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+            let crone = vec![format!("{ROOM}/crone")];
+            grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+            grant(&mut shard, &alice, desk.token, "thirdwitch", false)?;
+            grant(&mut shard, &alice, desk.token, "crone", true)?;
+            answer(&mut shard, "crone", x).await?;
+            assert_eq!(grants(&shard, &alice), crone, "{x}");
+            answer(&mut shard, "thirdwitch", LEFT).await?;
+            assert_eq!(grants(&shard, &alice), crone, "{x}");
+            answer(&mut shard, "crone", KICKED).await?;
+            assert!(grants(&shard, &alice).is_empty(), "{x}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_rename_of_another_occupant_does_not_move_the_grant() -> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        let alice = account()?;
+        let mut shard = Shard::<GlobalChunkAllocator>::new();
+        let router = test_router();
+        let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+        grant(&mut shard, &alice, desk.token, "thirdwitch", true)?;
+        let anothers = renamed("thirdwitch", "oldhag").replace("<status code='110'/>", "");
+        shard.prune_directed(&routed(&anothers).await?, None)?;
+        assert_eq!(grants(&shard, &alice), vec![format!("{ROOM}/thirdwitch")]);
+        shard.prune_directed(&routed(&renamed("thirdwitch", "oldhag")).await?, None)?;
+        assert_eq!(grants(&shard, &alice), vec![format!("{ROOM}/oldhag")]);
+        Ok(())
+    })
+}
+
+#[test]
+fn unavailable_without_the_room_payload_uses_up_a_mark_or_removes_the_grant()
+-> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        for payload in ["", "<x xmlns='http://jabber.org/protocol/muc'/>"] {
+            let alice = account()?;
+            let mut shard = Shard::<GlobalChunkAllocator>::new();
+            let router = test_router();
+            let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+            for available in [true, false, true] {
+                grant(&mut shard, &alice, desk.token, "thirdwitch", available)?;
+            }
+            let unavailable = format!(
+                "<presence from='{ROOM}/thirdwitch' to='alice@localhost/desk' type='unavailable'>\
+                 {payload}</presence>"
+            );
+            shard.prune_directed(&routed(&unavailable).await?, None)?;
+            assert_eq!(
+                grants(&shard, &alice),
+                vec![format!("{ROOM}/thirdwitch")],
+                "{unavailable}"
+            );
+            shard.prune_directed(&routed(&unavailable).await?, None)?;
+            assert!(grants(&shard, &alice).is_empty(), "{unavailable}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_presence_about_another_occupant_from_a_bare_address_removes_the_grants_of_its_resources()
+-> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        for x in ABOUT_ANOTHER {
+            let alice = account()?;
+            let mut shard = Shard::<GlobalChunkAllocator>::new();
+            let router = test_router();
+            let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+            for nick in ["thirdwitch", "oldhag"] {
+                grant(&mut shard, &alice, desk.token, nick, true)?;
+            }
+            let bare = occupant_unavailable("", x).replace(&format!("{ROOM}/"), ROOM);
+            shard.prune_directed(&routed(&bare).await?, None)?;
+            assert!(grants(&shard, &alice).is_empty(), "{x}");
+        }
+        Ok(())
+    })
+}
+
 #[test]
 fn occupant_unavailable_without_a_rename_removes_the_grant() -> Result<(), Box<dyn Error>> {
     Runtime::new()?.block_on(async {
         for x in [
             "<item affiliation='none' role='none'/><status code='110'/>",
-            "<item affiliation='none' role='participant'/><status code='303'/>",
-            "<item affiliation='none' role='participant' nick=''/><status code='303'/>",
-            "<item affiliation='none' role='participant' nick='oldhag'/><status code='307'/>",
-            "<status xmlns='urn:example' code='303'/><item nick='oldhag'/>",
+            "<item affiliation='none' role='participant'/><status code='303'/><status code='110'/>",
+            "<item affiliation='none' role='participant' nick=''/>\
+             <status code='303'/><status code='110'/>",
+            "<item affiliation='none' role='participant' nick='oldhag'/>\
+             <status code='307'/><status code='110'/>",
+            "<status xmlns='urn:example' code='303'/><item nick='oldhag'/><status code='110'/>",
         ] {
             let alice = account()?;
             let mut shard = Shard::<GlobalChunkAllocator>::new();

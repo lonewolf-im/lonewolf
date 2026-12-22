@@ -33,8 +33,8 @@ use lonewolf_util::arena::{ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::{JidRef, MAX_PART_LEN};
 use lonewolf_xmpp::stanza::rsm;
 use lonewolf_xmpp::stanza::{
-    IqType, MessageType, NodeRef, PresenceType, RoutedStanza, STANZA_ERROR_NAMESPACE, Stanza,
-    StanzaError, StanzaErrorClass, StanzaErrorCondition, StanzaRef, StanzaType,
+    ElementRef, IqType, MessageType, NodeRef, PresenceType, RoutedStanza, STANZA_ERROR_NAMESPACE,
+    Stanza, StanzaError, StanzaErrorClass, StanzaErrorCondition, StanzaRef, StanzaType,
 };
 use prometheus_client::collector::Collector;
 
@@ -68,9 +68,11 @@ const USER_NAMESPACE: &str = "http://jabber.org/protocol/muc#user";
 const MAX_LANG_BYTES: usize = 64;
 const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/muc#owner";
 const ADMIN_NAMESPACE: &str = "http://jabber.org/protocol/muc#admin";
+/// The status of a presence about its recipient.
+const SELF_STATUS: &str = "110";
 /// The statuses of the answer to presence from a sender outside the room. XEP-0045 does not use them together when a
 /// visit ends.
-const NOT_JOINED_STATUSES: [&str; 3] = ["110", "307", "333"];
+const NOT_JOINED_STATUSES: [&str; 3] = [SELF_STATUS, "307", "333"];
 /// The stored rooms, or stored entries of one room, that one read returns.
 const STORED_PAGE: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 /// The most address, nickname and reason bytes of admins, members and bans that any configuration lets one room hold.
@@ -113,10 +115,31 @@ pub fn renamed_to<'a, R: ArenaRead>(
 ///
 /// Returns the arena error when the stanza cannot be read.
 pub fn is_not_joined<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
-    let Some(user) = view.child("x", USER_NAMESPACE)? else {
-        return Ok(false);
-    };
-    let mut present = [false; NOT_JOINED_STATUSES.len()];
+    match view.child("x", USER_NAMESPACE)? {
+        Some(user) => has_statuses(&user, NOT_JOINED_STATUSES),
+        None => Ok(false),
+    }
+}
+
+/// Whether an unavailable presence from an occupant address is about another occupant or another session.
+///
+/// A room puts status 110 on each presence that ends or renames the recipient's own visit.
+///
+/// # Errors
+///
+/// Returns the arena error when the stanza cannot be read.
+pub fn is_about_another<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
+    match view.child("x", USER_NAMESPACE)? {
+        Some(user) => Ok(!has_statuses(&user, [SELF_STATUS])?),
+        None => Ok(false),
+    }
+}
+
+fn has_statuses<R: ArenaRead, const N: usize>(
+    user: &ElementRef<'_, R>,
+    statuses: [&str; N],
+) -> Result<bool, HandleError> {
+    let mut present = [false; N];
     for node in user.children()? {
         let NodeRef::Element(child) = node? else {
             continue;
@@ -125,7 +148,7 @@ pub fn is_not_joined<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, Hand
             continue;
         }
         let code = child.attribute("code", "")?;
-        for (status, present) in NOT_JOINED_STATUSES.iter().zip(&mut present) {
+        for (status, present) in statuses.iter().zip(&mut present) {
             *present |= code == Some(*status);
         }
     }

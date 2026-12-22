@@ -21,7 +21,7 @@ use crate::muc::room::{
 use crate::muc::tests::support::{
     El, RecordingSender, crowded, describe, el, stanza, stanza_scoped,
 };
-use crate::muc::{Limits, is_not_joined};
+use crate::muc::{Limits, is_about_another, is_not_joined};
 use crate::tests::declarations;
 
 use lonewolf_util::arena::ArenaConfig;
@@ -3856,5 +3856,47 @@ fn only_the_answer_to_a_sender_outside_the_room_is_not_joined() {
             "{xml}"
         );
         assert_eq!(is_not_joined(&view).unwrap(), expected, "{xml}");
+    }
+}
+
+#[test]
+fn only_an_unavailable_that_ends_or_renames_the_recipients_own_visit_is_not_about_another() {
+    let update = command(
+        BOB,
+        CommandKind::Presence {
+            nick: "oldhag".into(),
+            presence: "".into(),
+            priority: 0,
+            usable: true,
+        },
+    );
+    let ban = affiliations(
+        ALICE,
+        &[("bob@localhost", Some(Affiliation::Outcast), None)],
+    );
+    for command in [
+        command(BOB, CommandKind::Leave { status: None }),
+        command(BOB, CommandKind::Bounced),
+        update,
+        roles(ALICE, &[("bob", None, "Avaunt")]),
+        ban,
+        command(ALICE, CommandKind::Owner(members_only(true))),
+    ] {
+        let mut rig = Rig::new();
+        rig.join(ALICE, "alice");
+        rig.unlock(ALICE);
+        rig.join(BOB, "bob");
+
+        let mut told = Vec::new();
+        for stanza in rig.run_stanzas(None, command) {
+            let view = stanza.resolve().unwrap();
+            if view.stanza_type() == StanzaType::Presence(PresenceType::Unavailable) {
+                let (to, _, xml) = describe(&stanza);
+                assert_eq!(is_about_another(&view).unwrap(), to != BOB, "{xml}");
+                told.push(to);
+            }
+        }
+        told.sort_unstable();
+        assert_eq!(told, [ALICE, BOB]);
     }
 }

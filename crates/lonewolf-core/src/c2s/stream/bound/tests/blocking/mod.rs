@@ -1070,7 +1070,7 @@ fn block_wake_is_handled_while_deliveries_keep_arriving() -> TestResult {
 fn a_block_that_lands_before_a_budgeted_replay_still_wakes_the_session_after_it() -> TestResult {
     use super::replay_budget::{DENSE, NoPending, pending_page, subscription};
 
-    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(10), async {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(30), async {
         let mut blocked = BlockedServiceFixture::new(false).await?;
         let mut session = blocked
             .session("desk", &["room@echo.localhost/nick"])

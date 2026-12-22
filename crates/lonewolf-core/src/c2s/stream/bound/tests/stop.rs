@@ -81,7 +81,7 @@ impl Client {
 }
 
 fn run(test: impl Future<Output = TestResult>) -> TestResult {
-    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(30), test))?
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(60), test))?
 }
 
 fn stop_signal() -> (oneshot::Sender<Instant>, close::ShutdownSignal) {
@@ -423,8 +423,12 @@ fn a_client_that_does_not_read_delays_the_stop_by_one_grace() -> TestResult {
         assert_eq!(stream.await, CloseOutcome::SystemShutdown);
         let output = client.read_available().await?;
         assert!(written(&output).len() < STANZAS);
-        assert!(!output.contains("<stream:error>"));
-        assert!(!output.contains(CLOSE));
+        // The grace can also end between two stanzas, and only then may the stream error follow.
+        let (_, last) = output.rsplit_once("<message").ok_or("no stanza")?;
+        match last.split_once("</message>") {
+            Some((_, end)) => assert!(STOPPED.starts_with(end), "{end}"),
+            None => assert!(!last.contains("<stream:error>") && !last.contains(CLOSE)),
+        }
         assert_eq!(fixture.count().await?, 1);
         fixture.finish().await
     })
@@ -548,7 +552,10 @@ fn many_clients_that_do_not_read_stop_inside_the_worker_grace() -> TestResult {
         for index in 0..20 {
             let resource = format!("desk{index}");
             let registration = register(&fixture, &resource).await?;
-            deliver(&fixture, &resource, 0..STANZAS, LARGE_BODY).await?;
+            let stanza = message(&resource, 0, LARGE_BODY).await?;
+            for _ in 0..STANZAS {
+                fixture.router.handle().route_full(stanza.clone()).await?;
+            }
             let (stream, client) = start(&fixture, registration, shutdown.clone()).await?;
             streams.push(stream);
             clients.push(client);

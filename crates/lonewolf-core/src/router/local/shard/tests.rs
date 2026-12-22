@@ -1443,13 +1443,14 @@ fn a_removal_from_the_room_ends_a_grant_renewed_before_it() -> Result<(), Box<dy
     })
 }
 
-const ABOUT_ANOTHER: [&str; 6] = [
+const ABOUT_ANOTHER: [&str; 7] = [
     "<item affiliation='none' role='none'/>",
     "<item affiliation='none' role='none'/><status code='307'/>",
     "<item affiliation='none' role='none'/><status code='333'/>",
     "<item affiliation='none' role='participant'/><status code='303'/>",
     "<item affiliation='none' role='participant' nick='oldhag'/><status code='303'/>",
     "<item affiliation='none' role='none'/><status xmlns='urn:example' code='110'/>",
+    "<item affiliation='none' role='none'/><destroy xmlns='urn:example'/>",
 ];
 
 #[test]
@@ -1541,6 +1542,29 @@ fn unavailable_without_the_room_payload_uses_up_a_mark_or_removes_the_grant()
             );
             shard.prune_directed(&routed(&unavailable).await?, None)?;
             assert!(grants(&shard, &alice).is_empty(), "{unavailable}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_destruction_without_status_110_uses_up_a_mark_or_removes_the_grant()
+-> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        const DESTROYED: &str = "<item affiliation='none' role='none'/>\
+             <destroy jid='coven@chat.shakespeare.lit'><reason>Macbeth doth come.</reason></destroy>";
+        for (sent, kept) in [(&[true][..], false), (&[true, false, true], true)] {
+            let alice = account()?;
+            let mut shard = Shard::<GlobalChunkAllocator>::new();
+            let router = test_router();
+            let desk = register_probe_session(&mut shard, &router, &alice, "desk")?;
+            for available in sent {
+                grant(&mut shard, &alice, desk.token, "thirdwitch", *available)?;
+            }
+            answer(&mut shard, "thirdwitch", DESTROYED).await?;
+            assert_eq!(!grants(&shard, &alice).is_empty(), kept, "{sent:?}");
+            answer(&mut shard, "thirdwitch", DESTROYED).await?;
+            assert!(grants(&shard, &alice).is_empty(), "{sent:?}");
         }
         Ok(())
     })

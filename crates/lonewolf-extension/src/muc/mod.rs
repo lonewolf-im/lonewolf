@@ -123,14 +123,16 @@ pub fn is_not_joined<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, Hand
 
 /// Whether an unavailable presence from an occupant address is about another occupant or another session.
 ///
-/// A room puts status 110 on each presence that ends or renames the recipient's own visit.
+/// Status 110 marks a presence about the recipient, and a room sends `<destroy/>` only to the occupant it removes. A
+/// removal with neither counts as another occupant's, because the two look the same.
 ///
 /// # Errors
 ///
 /// Returns the arena error when the stanza cannot be read.
 pub fn is_about_another<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<bool, HandleError> {
     match view.child("x", USER_NAMESPACE)? {
-        Some(user) => Ok(!has_statuses(&user, [SELF_STATUS])?),
+        Some(user) => Ok(user.child("destroy", USER_NAMESPACE)?.is_none()
+            && !has_statuses(&user, [SELF_STATUS])?),
         None => Ok(false),
     }
 }

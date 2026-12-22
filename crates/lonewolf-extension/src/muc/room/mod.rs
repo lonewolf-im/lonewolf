@@ -816,13 +816,15 @@ pub(super) enum Event<A: ChunkAllocator> {
         whois: Whois,
     },
     /// A session that moved from the occupant `old` to another occupant, when either has other sessions. To the mover:
-    /// the unavailable presence of `old` with statuses 303 and 110 and its new nick, which every other target of
-    /// `entered` gets as a leave sends it when `vacated`, then its own presence. Then `entered` publishes the occupant
-    /// it joined and `left` the occupant it left, whose presence the mover gets either way. `welcome` is set for a join
-    /// under another nick, as for `Renamed`.
+    /// the unavailable presence of `joined` as a leave sends it, when set, then the unavailable presence of `old` with
+    /// statuses 303 and 110 and its new nick, which every other target of `entered` gets as a leave sends it when
+    /// `vacated`, then its own presence. Then `entered` publishes the occupant it joined and `left` the occupant it
+    /// left, whose presence the mover gets either way. `joined` is the shown session of an occupant that already had
+    /// sessions, as it was before the move. `welcome` is set for a join under another nick, as for `Renamed`.
     Moved {
         old: Arc<str>,
         mover: Occupant,
+        joined: Option<Occupant>,
         vacated: bool,
         entered: Publicised,
         left: Option<Publicised>,
@@ -1868,8 +1870,10 @@ impl Room {
         availability: Availability,
         join: Option<&HistoryRequest>,
     ) -> Outcome<A> {
-        let (left_before, entered_before) = (self.shown_visit(&old), self.shown_visit(&nick));
-        let role = match self.shown_occupant(&nick) {
+        let left_before = self.shown_visit(&old);
+        let joined = self.shown_occupant(&nick);
+        let entered_before = joined.as_ref().map(|joined| joined.visit);
+        let role = match &joined {
             Some(shown) => shown.member.role,
             None => {
                 let bare = bare_jid(real);
@@ -1901,6 +1905,7 @@ impl Room {
         let event = Event::Moved {
             old,
             mover,
+            joined,
             vacated,
             entered,
             left,

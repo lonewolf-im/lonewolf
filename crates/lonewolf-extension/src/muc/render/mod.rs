@@ -1839,6 +1839,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             Some(Event::Moved {
                 old,
                 mover,
+                joined,
                 vacated,
                 entered,
                 left,
@@ -1854,6 +1855,19 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     .cloned()
                     .collect::<Vec<_>>();
                 let own = Arc::new(own);
+                // The mover's client already lists the occupant it joins, and would list it twice after the 303.
+                if let Some(joined) = joined {
+                    let cast = Cast::Departed {
+                        leaver: joined,
+                        id: None,
+                        status: None,
+                        lang: None,
+                        destroyed: false,
+                        failed: false,
+                        whois,
+                    };
+                    into.push(broadcast(cast, Arc::clone(&own), false));
+                }
                 let unavailable = if vacated {
                     Arc::clone(&entered.targets)
                 } else {

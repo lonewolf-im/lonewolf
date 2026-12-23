@@ -455,9 +455,9 @@ fn an_answer_that_is_not_proven_is_not_shared_and_the_next_resource_is_asked() -
             "{requests:?}"
         );
     };
-    asked(&test, BOB_DESK);
-    test.answer_with(&features(&["a", "a"]));
     asked(&test, PHONE);
+    test.answer_with(&features(&["a", "a"]));
+    asked(&test, BOB_DESK);
     test.answer(Ok(stanza("<iq type='error' id='caps'><error type='cancel'><item-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>")));
     assert!(test.requests().is_empty());
     assert_eq!(test.sample(CACHED), 0);

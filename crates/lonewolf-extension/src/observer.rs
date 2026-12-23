@@ -130,8 +130,8 @@ impl<A: ChunkAllocator> Clone for ContactPresence<'_, A> {
 
 pub trait ContactPresenceObserver<A: ChunkAllocator, S: Storage>: Send + Sync {
     /// Runs after the presence was admitted for `account` and cannot change its delivery.
-    /// The sender may share no subscription with the account. A component's presence is reported only when
-    /// [`crate::presence::PresenceHandler::accepts_presence`] accepts it.
+    /// A sender on another server may share no subscription with the account. A component's presence is reported only
+    /// when [`crate::presence::PresenceHandler::accepts_presence`] accepts it and the account is subscribed to the sender.
     /// The sender's stream waits for this call: read storage at most once, and detach any other work.
     fn contact_presence<'a>(
         &'a self,

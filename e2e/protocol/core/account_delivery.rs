@@ -211,7 +211,7 @@ fn component_request(component: &mut ComponentClient, to: &str) -> TestResult<St
 fn send_presence_kinds(
     component: &mut ComponentClient,
     alice: &mut Client,
-    subscribed: bool,
+    accepted: bool,
 ) -> TestResult {
     for (to, kind) in [
         ("alice@localhost", AVAILABLE),
@@ -220,7 +220,7 @@ fn send_presence_kinds(
         ("alice@localhost/desk", ERROR),
     ] {
         component.send(&format!("<presence from='{FRIEND}/phone' to='{to}'{kind}"))?;
-        if subscribed || (to, kind) != ("alice@localhost", AVAILABLE) {
+        if accepted || (to, kind) != ("alice@localhost", AVAILABLE) {
             let presence = alice.receive()?;
             presence.assert_name("jabber:client", "presence");
             assert_eq!(
@@ -244,8 +244,23 @@ fn component_presence_is_observed_only_from_a_contact_the_account_is_subscribed_
     suite.create_account("alice", PASSWORD)?;
     let mut alice = client(&suite, "alice", "desk")?;
     let mut component = room::connect(&suite)?;
+    send_presence_kinds(&mut component, &mut alice, true)?;
+    assert!(log(&mut alice, "localhost")?.is_empty());
+
     alice.send(&format!("<iq type='set' id='add'><query xmlns='jabber:iq:roster'><item jid='{FRIEND}'/></query></iq>"))?;
     assert_eq!(alice.receive()?.attribute("type"), Some("result"));
+    send_presence_kinds(&mut component, &mut alice, false)?;
+    assert!(log(&mut alice, "localhost")?.is_empty());
+
+    component.send(&format!(
+        "<presence type='subscribe' from='{FRIEND}' to='alice@localhost'/>"
+    ))?;
+    assert_eq!(alice.receive()?.attribute("type"), Some("subscribe"));
+    alice.send(&format!("<presence type='subscribed' to='{FRIEND}'/>"))?;
+    assert_eq!(component.receive()?.attribute("type"), Some("subscribed"));
+    let presence = component.receive()?;
+    presence.assert_name(NAMESPACE, "presence");
+    assert_eq!(presence.attribute("from"), Some("alice@localhost/desk"));
     send_presence_kinds(&mut component, &mut alice, false)?;
     assert!(log(&mut alice, "localhost")?.is_empty());
 
@@ -266,6 +281,7 @@ fn component_presence_is_observed_only_from_a_contact_the_account_is_subscribed_
         .collect::<Vec<_>>();
     assert_eq!(log(&mut alice, "localhost")?, expected);
     alice.close()?;
+    assert_eq!(component.receive()?.attribute("type"), Some("unavailable"));
     component.close()?;
     suite.stop()
 }

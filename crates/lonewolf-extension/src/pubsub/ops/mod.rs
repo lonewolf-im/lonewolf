@@ -188,7 +188,7 @@ pub fn default_configuration<A: ChunkAllocator>(
         .map_err(reply_refusal)
 }
 
-/// Changes the settings that the form names, and removes the oldest items when this lowers the item limit.
+/// Changes the settings that the form names, and removes the oldest items when this lowers the item limit of the node.
 pub async fn configure<T: PubsubReads + PubsubWrites>(
     context: &Context<'_>,
     node: &str,
@@ -204,14 +204,16 @@ pub async fn configure<T: PubsubReads + PubsubWrites>(
         .ok_or(Refusal::NodeMissing)?;
     let events = match form {
         ConfigForm::Submit(change) => {
-            let before = config.item_limit(profile.max_items);
+            // The limit of the service can hide that the form lowers the one of the node.
+            let own_limit = |config: &NodeConfig| config.item_limit(NonZeroU32::MAX);
+            let before = own_limit(&config);
             change.apply(&mut config);
-            let after = config.item_limit(profile.max_items);
+            let limit = config.item_limit(profile.max_items);
             // Another change must not remove the items above a limit that the operator lowered.
-            let kept = if after < before {
-                after
+            let kept = if own_limit(&config) < before {
+                limit
             } else {
-                NonZeroU32::new(stored.items).unwrap_or(after)
+                NonZeroU32::new(stored.items).unwrap_or(limit)
             };
             let removed = transaction
                 .update_pubsub_node(service, node, &config.encode(), count(kept), profile.quota)

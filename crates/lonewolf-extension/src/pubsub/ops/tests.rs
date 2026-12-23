@@ -650,24 +650,80 @@ fn a_lowered_item_limit_removes_and_reports_the_oldest_items() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_limit_that_the_operator_lowered_removes_items_only_when_the_owner_lowers_it_too() -> TestResult
-{
-    let mut service = Service::unlimited()?;
+/// Submits `fields` to a node with `created` settings and five items, after the operator lowers the limit to `ceiling`.
+/// Returns the events and the items that are left.
+fn configure_over_a_lowered_ceiling(
+    created: &str,
+    ceiling: u32,
+    fields: &str,
+) -> TestResult<(Vec<Event>, Vec<String>)> {
+    let mut service = Service::new()?;
+    service.create("n", created)?;
     service.fill("n", 0..5)?;
-    service.profile.max_items = NonZeroU32::new(3).ok_or("zero")?;
-    for fields in [
-        field("title", "Musings"),
-        field("max_items", "4"),
-        field("max_items", "max"),
+    service.profile.max_items = NonZeroU32::new(ceiling).ok_or("zero")?;
+    let events = service
+        .configure("n", fields)?
+        .map_err(|refusal| format!("{refusal:?}"))?;
+    Ok((events, service.list("<items node='n'/>")?.ids))
+}
+
+#[test]
+fn a_form_that_lowers_the_limit_of_the_node_applies_a_limit_that_the_operator_lowered() -> TestResult
+{
+    let limit = |value| field("max_items", value);
+    for (created, ceiling, fields, kept) in [
+        (limit("5"), 2, limit("2"), 2),
+        (limit("5"), 2, limit("3"), 2),
+        (limit("5"), 2, limit("1"), 1),
+        (limit("max"), 2, limit("2"), 2),
+        (limit("max"), 2, limit("9"), 2),
+        (limit("5"), 1, field("persist_items", "0"), 1),
+        (limit("max"), 1, field("persist_items", "false"), 1),
+        (
+            limit("5"),
+            2,
+            format!("{}{}", limit("max"), field("persist_items", "0")),
+            1,
+        ),
     ] {
-        assert_eq!(service.configure("n", &fields)?, Ok(Vec::new()));
-        assert_eq!(service.list("<items node='n'/>")?.ids.len(), 5);
+        assert_eq!(
+            configure_over_a_lowered_ceiling(&created, ceiling, &fields)?,
+            (
+                vec![Event::Evicted {
+                    node: "n".into(),
+                    items: numbers(0..5 - kept),
+                }],
+                numbers(5 - kept..5)
+            ),
+            "{fields} over {created} with {ceiling}"
+        );
     }
-    assert_eq!(
-        service.configure("n", &field("max_items", "2"))?,
-        Ok(evictions("n", ["0", "1", "2"]))
-    );
+    Ok(())
+}
+
+#[test]
+fn a_form_that_does_not_lower_the_limit_of_the_node_keeps_the_items_above_that_of_the_operator()
+-> TestResult {
+    let limit = |value| field("max_items", value);
+    let title = field("title", "Musings");
+    for (created, fields) in [
+        (limit("5"), String::new()),
+        (limit("5"), title.clone()),
+        (limit("max"), title.clone()),
+        (
+            limit("5"),
+            format!("{title}{}{}", limit("5"), field("persist_items", "1")),
+        ),
+        (limit("max"), format!("{title}{}", limit("max"))),
+        (limit("5"), limit("6")),
+        (limit("5"), limit("max")),
+    ] {
+        assert_eq!(
+            configure_over_a_lowered_ceiling(&created, 2, &fields)?,
+            (Vec::new(), numbers(0..5)),
+            "{fields} over {created}"
+        );
+    }
     Ok(())
 }
 

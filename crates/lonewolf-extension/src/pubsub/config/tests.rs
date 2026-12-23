@@ -175,7 +175,10 @@ fn a_record_skips_unknown_settings_and_refuses_broken_ones() {
         assert_eq!(NodeConfig::decode(&broken), None, "{case}");
     }
     for missing in Setting::ALL {
-        if matches!(missing, Setting::RosterGroups | Setting::PublishModel) {
+        if matches!(
+            missing,
+            Setting::RosterGroups | Setting::NotifyDelete | Setting::PublishModel
+        ) {
             continue;
         }
         let mut partial = Vec::new();
@@ -186,6 +189,37 @@ fn a_record_skips_unknown_settings_and_refuses_broken_ones() {
         }
         assert_eq!(NodeConfig::decode(&partial), None, "{missing:?}");
     }
+}
+
+#[test]
+fn deletions_are_always_notified_and_no_record_says_so() -> TestResult {
+    let config = presence_config();
+    let mut arena = Arena::try_new(Default::default())?;
+    let mut xml = String::new();
+    config
+        .form_in(&profile(), &mut arena)?
+        .resolve(&arena)?
+        .write_xml(&mut xml)?;
+    assert!(
+        xml.contains(r#"<field label="Notify subscribers when the node is deleted" type="boolean" var="pubsub#notify_delete"><value>1</value></field>"#),
+        "{xml}"
+    );
+
+    for value in ["1", "true"] {
+        let change =
+            change(&field_of("pubsub#notify_delete", value))?.map_err(|_| "refused boolean")?;
+        assert!(change.is_met_by(&config), "{value}");
+        let mut changed = config.clone();
+        change.apply(&mut changed);
+        assert_eq!(changed.encode(), config.encode(), "{value}");
+    }
+
+    let tag = Setting::NotifyDelete as u8;
+    let mut record = config.encode();
+    assert!(framed(&record).all(|entry| entry.is_ok_and(|(stored, _)| stored != tag)));
+    field(&mut record, tag, b"0");
+    assert_eq!(NodeConfig::decode(&record), Some(config));
+    Ok(())
 }
 
 #[test]
@@ -230,6 +264,9 @@ fn unknown_repeated_and_invalid_fields_are_refused() -> TestResult {
         ("pubsub#deliver_notifications", "TRUE"),
         ("pubsub#deliver_payloads", "2"),
         ("pubsub#notify_retract", "no"),
+        ("pubsub#notify_delete", "0"),
+        ("pubsub#notify_delete", "false"),
+        ("pubsub#notify_delete", "yes"),
         ("pubsub#publish_model", "open"),
         ("pubsub#title", &long),
         ("pubsub#type", &long),

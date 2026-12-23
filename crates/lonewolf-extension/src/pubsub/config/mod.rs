@@ -123,10 +123,11 @@ enum Setting {
     PublishModel = 9,
     Title = 10,
     Type = 11,
+    NotifyDelete = 12,
 }
 
 impl Setting {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::AccessModel,
         Self::RosterGroups,
         Self::PersistItems,
@@ -135,6 +136,7 @@ impl Setting {
         Self::DeliverNotifications,
         Self::DeliverPayloads,
         Self::NotifyRetract,
+        Self::NotifyDelete,
         Self::PublishModel,
         Self::Title,
         Self::Type,
@@ -150,6 +152,7 @@ impl Setting {
             Self::DeliverNotifications => "pubsub#deliver_notifications",
             Self::DeliverPayloads => "pubsub#deliver_payloads",
             Self::NotifyRetract => "pubsub#notify_retract",
+            Self::NotifyDelete => "pubsub#notify_delete",
             Self::PublishModel => "pubsub#publish_model",
             Self::Title => "pubsub#title",
             Self::Type => "pubsub#type",
@@ -166,6 +169,7 @@ impl Setting {
             Self::DeliverNotifications => "Deliver event notifications",
             Self::DeliverPayloads => "Deliver payloads with event notifications",
             Self::NotifyRetract => "Notify subscribers when items are removed from the node",
+            Self::NotifyDelete => "Notify subscribers when the node is deleted",
             Self::PublishModel => "Who may publish items",
             Self::Title => "A friendly name for the node",
             Self::Type => "The type of node data",
@@ -179,7 +183,8 @@ impl Setting {
             Self::PersistItems
             | Self::DeliverNotifications
             | Self::DeliverPayloads
-            | Self::NotifyRetract => FieldType::Boolean,
+            | Self::NotifyRetract
+            | Self::NotifyDelete => FieldType::Boolean,
             Self::MaxItems | Self::Title | Self::Type => FieldType::TextSingle,
         }
     }
@@ -188,8 +193,15 @@ impl Setting {
         Self::ALL.into_iter().find(|setting| setting.var() == var)
     }
 
+    /// Every deletion is notified, so records leave out the setting that would say so.
+    const fn is_stored(self) -> bool {
+        !matches!(self, Self::NotifyDelete)
+    }
+
     fn tagged(tag: u8) -> Option<Self> {
-        Self::ALL.into_iter().find(|setting| *setting as u8 == tag)
+        Self::ALL
+            .into_iter()
+            .find(|setting| setting.is_stored() && *setting as u8 == tag)
     }
 }
 
@@ -219,6 +231,7 @@ impl NodeConfig {
             Setting::DeliverNotifications => boolean_value(self.deliver_notifications).into(),
             Setting::DeliverPayloads => boolean_value(self.deliver_payloads).into(),
             Setting::NotifyRetract => boolean_value(self.notify_retract).into(),
+            Setting::NotifyDelete => boolean_value(true).into(),
             Setting::PublishModel => PUBLISHERS.into(),
             Setting::Title => self.title.as_str().into(),
             Setting::Type => self.payload_type.as_str().into(),
@@ -262,7 +275,10 @@ impl NodeConfig {
     /// Encodes the record that storage keeps for the node, without checking its size.
     pub fn encode(&self) -> Vec<u8> {
         let mut record = Vec::new();
-        for setting in Setting::ALL {
+        for setting in Setting::ALL
+            .into_iter()
+            .filter(|setting| setting.is_stored())
+        {
             for value in self.values(setting) {
                 field(&mut record, setting as u8, value.as_bytes());
             }
@@ -302,6 +318,7 @@ pub struct ConfigChange {
     deliver_notifications: Option<bool>,
     deliver_payloads: Option<bool>,
     notify_retract: Option<bool>,
+    notify_delete: Option<()>,
     publish_model: Option<()>,
     title: Option<String>,
     payload_type: Option<String>,
@@ -364,6 +381,10 @@ impl ConfigChange {
             }
             Setting::DeliverPayloads => set(&mut self.deliver_payloads, boolean(value()?)),
             Setting::NotifyRetract => set(&mut self.notify_retract, boolean(value()?)),
+            Setting::NotifyDelete => set(
+                &mut self.notify_delete,
+                (boolean(value()?) == Some(true)).then_some(()),
+            ),
             Setting::PublishModel => set(
                 &mut self.publish_model,
                 (value()? == PUBLISHERS).then_some(()),

@@ -121,6 +121,50 @@ fn publish_options_configure_a_new_node_and_guard_an_existing_one() -> TestResul
 }
 
 #[test]
+fn bookmarks_are_published_with_the_options_that_clients_send() -> TestResult {
+    let suite = suite("")?;
+    let mut alice = user(&suite, "alice")?;
+    let node = "urn:xmpp:bookmarks:1";
+    let options = |notify_delete| {
+        publish_options(&[
+            ("pubsub#notify_delete", notify_delete),
+            ("pubsub#notify_retract", "true"),
+            ("pubsub#persist_items", "true"),
+            ("pubsub#max_items", "max"),
+            ("pubsub#access_model", "whitelist"),
+            ("pubsub#send_last_published_item", "never"),
+        ])
+    };
+    let bookmark = |space: &str| {
+        format!(
+            "<conference xmlns='urn:xmpp:bookmarks:1' name='Council' autojoin='true'{space}><nick>Alice</nick></conference>"
+        )
+    };
+    let rooms = ["council@rooms.localhost", "orchard@rooms.localhost"];
+    for room in rooms {
+        publish_with(&mut alice, node, room, &bookmark(""), &options("true"))?;
+    }
+
+    let silent = format!(
+        "{}{}",
+        publishing(node, "third@rooms.localhost", &bookmark("")),
+        options("false")
+    );
+    expect_refusal(
+        &mut alice,
+        "set",
+        &silent,
+        ("modify", "not-acceptable", None),
+    )?;
+    let kept = rooms.map(|room| {
+        let bookmark = bookmark(" xml:lang='' xml:space='default'");
+        format!("<item id='{room}'>{bookmark}</item>")
+    });
+    expect_items(&mut alice, node, &kept.concat())?;
+    alice.close()
+}
+
+#[test]
 fn unusable_publish_options_create_no_node() -> TestResult {
     let suite = suite("")?;
     let mut alice = user(&suite, "alice")?;

@@ -352,6 +352,30 @@ fn publish_options_guard_only_an_existing_node() -> TestResult {
 }
 
 #[test]
+fn a_publish_cannot_turn_off_the_notice_of_a_deletion() -> TestResult {
+    let service = Service::new()?;
+    let publish = |node: &str, value: &str| {
+        service.write(
+            &Standing::Owner,
+            &format!(
+                "<publish node='{node}'><item id='{value}'><a xmlns='urn:a'/></item></publish><publish-options><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE'><value>http://jabber.org/protocol/pubsub#publish-options</value></field><field var='pubsub#notify_delete'><value>{value}</value></field></x></publish-options>"
+            ),
+        )
+    };
+    assert_eq!(publish("n", "false")?, Err(Refusal::UnacceptableConfig));
+    assert_eq!(
+        service.read(&Standing::Owner, "<items node='n'/>")?,
+        Err(Refusal::NodeMissing)
+    );
+    for value in ["true", "1"] {
+        assert!(publish("n", value)?.is_ok(), "{value}");
+        assert_eq!(publish("n", "0")?, Err(Refusal::UnacceptableConfig));
+        assert_eq!(service.list("<items node='n'/>")?.ids, [value]);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_payload_keeps_its_namespaces_language_and_space() -> TestResult {
     let service = Service::new()?;
     service

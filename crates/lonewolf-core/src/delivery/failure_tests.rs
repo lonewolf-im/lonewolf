@@ -18,6 +18,10 @@ use lonewolf_storage::private::{
     PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
     StoredPrivateXml,
 };
+use lonewolf_storage::pubsub::{
+    NewPubsubItem, PubsubError, PubsubItemPage, PubsubPut, PubsubQuota, PubsubReads, PubsubUsage,
+    PubsubWrites, StoredPubsubItem, StoredPubsubNode,
+};
 use lonewolf_storage::roster::*;
 use lonewolf_storage::vcard::{StoredVCard, VCardError, VCardQuota, VCardReads, VCardWrites};
 use lonewolf_storage::{ReadTransaction, StorageError, StorageErrorKind, WriteTransaction};
@@ -204,6 +208,142 @@ impl PrivateXmlWrites for FailedCommit {
     }
 
     async fn clear_private_xml(&mut self, _: &AccountKey) -> Result<(), PrivateXmlError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+}
+
+impl PubsubReads for FailedCommit {
+    async fn pubsub_node(&self, _: &str, _: &str) -> Result<Option<StoredPubsubNode>, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn pubsub_nodes_after(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: NonZeroUsize,
+    ) -> Result<Vec<StoredPubsubNode>, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn pubsub_item(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<StoredPubsubItem>, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn pubsub_last_item(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<StoredPubsubItem>, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn pubsub_items_before(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<u64>,
+        _: NonZeroUsize,
+        _: NonZeroUsize,
+    ) -> Result<PubsubItemPage, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn pubsub_subscription(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<Vec<u8>>, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn pubsub_subscriptions_after(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: NonZeroUsize,
+    ) -> Result<Vec<(String, Vec<u8>)>, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn pubsub_usage(&self, _: &str) -> Result<PubsubUsage, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+}
+
+impl PubsubWrites for FailedCommit {
+    async fn create_pubsub_node(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &[u8],
+        _: PubsubQuota,
+    ) -> Result<(), PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn update_pubsub_node(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &[u8],
+        _: NonZeroUsize,
+        _: PubsubQuota,
+    ) -> Result<Vec<String>, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn put_pubsub_item(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: NewPubsubItem<'_>,
+        _: NonZeroUsize,
+        _: PubsubQuota,
+    ) -> Result<PubsubPut, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn remove_pubsub_item(&mut self, _: &str, _: &str, _: &str) -> Result<bool, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn purge_pubsub_node(&mut self, _: &str, _: &str) -> Result<u32, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn delete_pubsub_node(&mut self, _: &str, _: &str) -> Result<bool, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn put_pubsub_subscription(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: &[u8],
+        _: PubsubQuota,
+    ) -> Result<bool, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn remove_pubsub_subscription(
+        &mut self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<bool, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn clear_pubsub_service(&mut self, _: &str) -> Result<(), PubsubError> {
         unreachable!("commit test cannot use storage operations")
     }
 }

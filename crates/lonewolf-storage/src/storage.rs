@@ -10,6 +10,7 @@ use crate::blocking::{BlockingReads, BlockingWrites};
 use crate::muc::{MucRoomReads, MucRoomWrites};
 use crate::offline::{OfflineReads, OfflineWrites};
 use crate::private::{PrivateXmlReads, PrivateXmlWrites};
+use crate::pubsub::{PubsubReads, PubsubWrites};
 use crate::roster::{RosterReads, RosterWrites};
 use crate::vcard::{VCardReads, VCardWrites};
 
@@ -48,6 +49,7 @@ pub trait ReadTransaction:
     + MucRoomReads
     + OfflineReads
     + PrivateXmlReads
+    + PubsubReads
     + RosterReads
     + VCardReads
     + Send
@@ -64,6 +66,7 @@ pub trait WriteTransaction:
     + MucRoomWrites
     + OfflineWrites
     + PrivateXmlWrites
+    + PubsubWrites
     + RosterWrites
     + VCardWrites
 {

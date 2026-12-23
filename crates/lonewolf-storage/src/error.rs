@@ -127,6 +127,7 @@ mod tests {
     use crate::muc::MucRoomError;
     use crate::offline::OfflineError;
     use crate::private::PrivateXmlError;
+    use crate::pubsub::PubsubError;
     use crate::roster::RosterError;
     use crate::vcard::VCardError;
 
@@ -136,7 +137,7 @@ mod tests {
 
     #[test]
     fn domain_errors_keep_their_messages_and_sources() {
-        let cases: [(Box<dyn Error>, &str, bool); 23] = [
+        let cases: [(Box<dyn Error>, &str, bool); 30] = [
             (
                 Box::new(AccountError::AlreadyExists),
                 "account already exists",
@@ -231,6 +232,41 @@ mod tests {
             (
                 Box::new(PrivateXmlError::from(storage())),
                 "private XML storage failed: storage unavailable",
+                true,
+            ),
+            (
+                Box::new(PubsubError::NodeExists),
+                "pubsub node already exists",
+                false,
+            ),
+            (
+                Box::new(PubsubError::NodeMissing),
+                "pubsub node does not exist",
+                false,
+            ),
+            (
+                Box::new(PubsubError::NodeLimit),
+                "pubsub service reached its node limit",
+                false,
+            ),
+            (
+                Box::new(PubsubError::ByteLimit),
+                "pubsub service exceeds its byte limit",
+                false,
+            ),
+            (
+                Box::new(PubsubError::SubscriptionLimit),
+                "pubsub node reached its subscription limit",
+                false,
+            ),
+            (
+                Box::new(PubsubError::TooLarge),
+                "pubsub id or node record exceeds its byte limit",
+                false,
+            ),
+            (
+                Box::new(PubsubError::from(storage())),
+                "pubsub storage failed: storage unavailable",
                 true,
             ),
             (

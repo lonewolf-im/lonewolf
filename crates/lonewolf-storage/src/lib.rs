@@ -13,6 +13,7 @@ pub mod muc;
 pub mod offline;
 pub mod page;
 pub mod private;
+pub mod pubsub;
 pub mod roster;
 pub mod vcard;
 

@@ -5,7 +5,7 @@ This page describes who can attack a Lonewolf server, what they can reach, and w
 ## What an attacker wants
 
 - Credentials: stored SCRAM keys, component secrets, TLS and ACME private keys.
-- Private data: messages, offline messages, presence, rosters, private XML storage, personal eventing items, blocklists, room passwords, and the real addresses of room occupants who should not see them.
+- Private data: messages, offline messages, presence, rosters, private XML storage, personal eventing nodes and items, blocklists, room passwords, and the real addresses of room occupants who should not see them.
 - Identity: sending as another account, domain, or service.
 - Availability: exhausting memory, file descriptors, CPU, workers, or another tenant's share of a limit.
 
@@ -61,7 +61,7 @@ Anyone who can open the admin socket is the operator: access to it relies only o
 
 ### Authorization and privacy
 
-- An account reads and changes only its own roster, private XML storage, personal eventing items, blocklist, offline messages, and vCard. Other people may read vCards, as described in the trade-offs below.
+- An account reads and changes only its own roster, private XML storage, personal eventing nodes and items, blocklist, offline messages, and vCard. Other people may read vCards, as described in the trade-offs below.
 - A request to the personal eventing service of an account from a sender without a presence subscription to it gets the same answer as for an account that does not exist.
 - Presence follows subscriptions. Carbons and offline messages reach only the resources of the account they belong to.
 - The blocklist is enforced on every path that delivers to or from the blocking account. A chat room's mediated invitation is a message from the room, as the trade-offs below describe.

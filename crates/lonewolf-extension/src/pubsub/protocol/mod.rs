@@ -10,7 +10,10 @@ use lonewolf_xmpp::stanza::{
     StanzaErrorText, XML_NAMESPACE, rsm,
 };
 
-use super::{ConfigChange, ERRORS_NAMESPACE, NAMESPACE, PUBLISH_OPTIONS_FORM_TYPE, Profile};
+use super::{
+    ConfigChange, ERRORS_NAMESPACE, NAMESPACE, NODE_CONFIG_FORM_TYPE, OWNER_NAMESPACE,
+    PUBLISH_OPTIONS_FORM_TYPE, Profile,
+};
 use crate::delivery::{Failure, FailureKind, HandlerError};
 use crate::iq::XmlSpace;
 
@@ -29,22 +32,34 @@ pub enum Action {
     Subscriptions,
     Affiliations,
     Options,
-    Default,
+    DefaultOptions,
+    Configure,
+    DefaultConfiguration,
+    Delete,
+    Purge,
+    ManageSubscriptions,
+    ManageAffiliations,
 }
 
 impl Action {
-    fn named(name: &str) -> Option<Self> {
-        Some(match name {
-            "publish" => Self::Publish,
-            "retract" => Self::Retract,
-            "items" => Self::Items,
-            "create" => Self::Create,
-            "subscribe" => Self::Subscribe,
-            "unsubscribe" => Self::Unsubscribe,
-            "subscriptions" => Self::Subscriptions,
-            "affiliations" => Self::Affiliations,
-            "options" => Self::Options,
-            "default" => Self::Default,
+    fn named(namespace: &str, name: &str) -> Option<Self> {
+        Some(match (namespace, name) {
+            (NAMESPACE, "publish") => Self::Publish,
+            (NAMESPACE, "retract") => Self::Retract,
+            (NAMESPACE, "items") => Self::Items,
+            (NAMESPACE, "create") => Self::Create,
+            (NAMESPACE, "subscribe") => Self::Subscribe,
+            (NAMESPACE, "unsubscribe") => Self::Unsubscribe,
+            (NAMESPACE, "subscriptions") => Self::Subscriptions,
+            (NAMESPACE, "affiliations") => Self::Affiliations,
+            (NAMESPACE, "options") => Self::Options,
+            (NAMESPACE, "default") => Self::DefaultOptions,
+            (OWNER_NAMESPACE, "configure") => Self::Configure,
+            (OWNER_NAMESPACE, "default") => Self::DefaultConfiguration,
+            (OWNER_NAMESPACE, "delete") => Self::Delete,
+            (OWNER_NAMESPACE, "purge") => Self::Purge,
+            (OWNER_NAMESPACE, "subscriptions") => Self::ManageSubscriptions,
+            (OWNER_NAMESPACE, "affiliations") => Self::ManageAffiliations,
             _ => return None,
         })
     }
@@ -57,12 +72,19 @@ pub struct Envelope<'a, R: ArenaRead> {
     element: ElementRef<'a, R>,
     /// The `<publish-options/>` next to a `<publish/>`.
     options: Option<ElementRef<'a, R>>,
+    /// The `<configure/>` after a `<create/>`.
+    configure: Option<ElementRef<'a, R>>,
 }
 
 pub enum Request<'a, R: ArenaRead> {
     Publish(Publish<'a, R>),
     Retract(Retract<'a>),
     Items(Items<'a>),
+    Create(Create<'a>),
+    Configure(Configure<'a>),
+    DefaultConfiguration,
+    Delete { node: &'a str },
+    Purge { node: &'a str },
 }
 
 pub struct Publish<'a, R: ArenaRead> {
@@ -92,26 +114,48 @@ pub struct Items<'a> {
     pub paging: Option<rsm::Request<'a>>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Create<'a> {
+    pub node: &'a str,
+    /// The settings that differ from the default configuration.
+    pub change: ConfigChange,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Configure<'a> {
+    pub node: &'a str,
+    /// None asks for the form to fill in.
+    pub form: Option<ConfigForm>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConfigForm {
+    Submit(ConfigChange),
+    Cancel,
+}
+
 impl<'a, R: ArenaRead> Envelope<'a, R> {
-    /// Finds the action of the request, and refuses an element of this namespace that does not go with it.
+    /// Finds the action of the request, and refuses an element of its namespace that does not go with it.
     pub fn read(pubsub: ElementRef<'a, R>) -> Result<Self, Refusal> {
+        let namespace = pubsub.namespace();
         let (mut action, mut options, mut configure) = (None, None, None);
         for node in pubsub.children()? {
             let NodeRef::Element(child) = node? else {
                 continue;
             };
-            if child.namespace() != NAMESPACE {
+            if child.namespace() != namespace {
                 continue;
             }
-            let repeated = match child.name() {
-                "publish-options" => options.replace(child).is_some(),
-                "configure" => configure.replace(child).is_some(),
-                name => {
-                    let named = Action::named(name).ok_or(Refusal::Malformed)?;
+            let misplaced = match (namespace, child.name()) {
+                (NAMESPACE, "publish-options") => options.replace(child).is_some(),
+                // XEP-0060 section 8.1.3 fixes the order of these two elements.
+                (NAMESPACE, "configure") => action.is_none() || configure.replace(child).is_some(),
+                (_, name) => {
+                    let named = Action::named(namespace, name).ok_or(Refusal::Malformed)?;
                     action.replace((named, child)).is_some()
                 }
             };
-            if repeated {
+            if misplaced {
                 return Err(Refusal::Malformed);
             }
         }
@@ -126,6 +170,7 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
             action,
             element,
             options,
+            configure,
         })
     }
 
@@ -139,12 +184,24 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
             Action::Publish => return self.publish(profile).map(Request::Publish),
             Action::Retract => return self.retract().map(Request::Retract),
             Action::Items => return self.items().map(Request::Items),
-            Action::Create => &const { unsupported("create-nodes") },
+            Action::Create => return self.create(profile).map(Request::Create),
+            Action::Configure => return self.configure(profile).map(Request::Configure),
+            Action::DefaultConfiguration => return Ok(Request::DefaultConfiguration),
+            Action::Delete => {
+                let node = required_node(&self.element)?;
+                return Ok(Request::Delete { node });
+            }
+            Action::Purge => {
+                let node = required_node(&self.element)?;
+                return Ok(Request::Purge { node });
+            }
             Action::Subscribe | Action::Unsubscribe => &const { unsupported("subscribe") },
             Action::Subscriptions => &const { unsupported("retrieve-subscriptions") },
             Action::Affiliations => &const { unsupported("retrieve-affiliations") },
             Action::Options => &const { unsupported("subscription-options") },
-            Action::Default => &const { unsupported("retrieve-default-sub") },
+            Action::DefaultOptions => &const { unsupported("retrieve-default-sub") },
+            Action::ManageSubscriptions => &const { unsupported("manage-subscriptions") },
+            Action::ManageAffiliations => &const { unsupported("modify-affiliations") },
         };
         Err(Refusal::Unsupported(missing))
     }
@@ -157,7 +214,10 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
             return Err(Refusal::TooManyItems);
         }
         let options = match &self.options {
-            Some(options) => publish_options(options, profile)?,
+            Some(options) => {
+                let form = data_form(options)?.ok_or(Refusal::Malformed)?;
+                submitted(&form, PUBLISH_OPTIONS_FORM_TYPE, profile)?
+            }
             None => ConfigChange::default(),
         };
         let around = [&item, &self.element, &self.pubsub];
@@ -216,6 +276,36 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
             ids,
             paging,
         })
+    }
+
+    fn create(self, profile: &Profile) -> Result<Create<'a>, Refusal> {
+        let node = named(&self.element, "node")?.ok_or(Refusal::InstantNode)?;
+        let form = match &self.configure {
+            Some(configure) if configure.attribute("node", "")?.is_some() => {
+                return Err(Refusal::Malformed);
+            }
+            Some(configure) => data_form(configure)?,
+            None => None,
+        };
+        let change = match form {
+            Some(form) => submitted(&form, NODE_CONFIG_FORM_TYPE, profile)?,
+            None => ConfigChange::default(),
+        };
+        Ok(Create { node, change })
+    }
+
+    fn configure(self, profile: &Profile) -> Result<Configure<'a>, Refusal> {
+        let node = required_node(&self.element)?;
+        let form = match data_form(&self.element)? {
+            Some(form) if form.attribute("type", "")? == Some("cancel") => Some(ConfigForm::Cancel),
+            Some(form) => Some(ConfigForm::Submit(submitted(
+                &form,
+                NODE_CONFIG_FORM_TYPE,
+                profile,
+            )?)),
+            None => None,
+        };
+        Ok(Configure { node, form })
     }
 }
 
@@ -293,12 +383,12 @@ fn payload<'a, R: ArenaRead>(item: &ElementRef<'a, R>) -> Result<ElementRef<'a, 
     }
 }
 
-fn publish_options<R: ArenaRead>(
-    options: &ElementRef<'_, R>,
-    profile: &Profile,
-) -> Result<ConfigChange, Refusal> {
+/// The one data form that an element holds.
+fn data_form<'a, R: ArenaRead>(
+    parent: &ElementRef<'a, R>,
+) -> Result<Option<ElementRef<'a, R>>, Refusal> {
     let mut form = None;
-    for child in elements(options)? {
+    for child in elements(parent)? {
         let child = child?;
         if child.name() == "x"
             && child.namespace() == data_form::NAMESPACE
@@ -307,11 +397,18 @@ fn publish_options<R: ArenaRead>(
             return Err(Refusal::Malformed);
         }
     }
-    let form = form.ok_or(Refusal::Malformed)?;
+    Ok(form)
+}
+
+fn submitted<R: ArenaRead>(
+    form: &ElementRef<'_, R>,
+    form_type: &str,
+    profile: &Profile,
+) -> Result<ConfigChange, Refusal> {
     if form.attribute("type", "")? != Some("submit") {
         return Err(Refusal::Malformed);
     }
-    ConfigChange::read(&form, PUBLISH_OPTIONS_FORM_TYPE, profile)
+    ConfigChange::read(form, form_type, profile)
 }
 
 /// Answers a publish with the id of its item.
@@ -363,11 +460,33 @@ pub(super) fn retrieved_in<A: ChunkAllocator>(
     pubsub.build()
 }
 
+/// Answers with the configuration form of `node`, or with the default one when there is no node.
+pub(super) fn configuration_in<A: ChunkAllocator>(
+    node: Option<&str>,
+    form: Element,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    let configuration = match node {
+        Some(node) => Element::builder_in("configure", OWNER_NAMESPACE, arena)?
+            .attribute("node", "", node)?
+            .child(form)?
+            .build()?,
+        None => Element::builder_in("default", OWNER_NAMESPACE, arena)?
+            .child(form)?
+            .build()?,
+    };
+    Element::builder_in("pubsub", OWNER_NAMESPACE, arena)?
+        .child(configuration)?
+        .build()
+}
+
 /// Why the service does not perform a request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Refusal {
     Malformed,
     NodeRequired,
+    /// A creation that leaves the choice of the node id to the service.
+    InstantNode,
     ItemRequired,
     PayloadRequired,
     InvalidPayload,
@@ -386,6 +505,7 @@ pub enum Refusal {
     TooLong,
     /// A configuration field that is unknown, repeated or invalid.
     UnacceptableConfig,
+    UnsupportedAccessModel,
     /// Holds the condition that names the missing feature.
     Unsupported(&'static ApplicationCondition),
     /// Paging in a direction other than backwards.
@@ -395,6 +515,7 @@ pub enum Refusal {
     NotInRosterGroup,
     ClosedNode,
     NodeMissing,
+    NodeExists,
     ItemMissing,
     PreconditionNotMet,
     NodeLimit {
@@ -476,10 +597,12 @@ impl Refusal {
             | Self::InvalidPayload
             | Self::InvalidSpace => StanzaErrorCondition::BadRequest,
             Self::TooManyItems | Self::ClosedNode => StanzaErrorCondition::NotAllowed,
-            Self::TooManyIds
+            Self::InstantNode
+            | Self::TooManyIds
             | Self::PayloadTooBig { .. }
             | Self::TooLong
-            | Self::UnacceptableConfig => StanzaErrorCondition::NotAcceptable,
+            | Self::UnacceptableConfig
+            | Self::UnsupportedAccessModel => StanzaErrorCondition::NotAcceptable,
             Self::PayloadTooComplex
             | Self::NodeLimit { .. }
             | Self::ByteLimit { .. }
@@ -491,7 +614,7 @@ impl Refusal {
             Self::Forbidden => StanzaErrorCondition::Forbidden,
             Self::PresenceRequired | Self::NotInRosterGroup => StanzaErrorCondition::NotAuthorized,
             Self::NodeMissing | Self::ItemMissing => StanzaErrorCondition::ItemNotFound,
-            Self::PreconditionNotMet => StanzaErrorCondition::Conflict,
+            Self::NodeExists | Self::PreconditionNotMet => StanzaErrorCondition::Conflict,
             Self::Internal | Self::Storage { .. } => StanzaErrorCondition::InternalServerError,
         }
     }
@@ -499,12 +622,15 @@ impl Refusal {
     /// The condition that XEP-0060 adds.
     const fn application(self) -> Option<&'static ApplicationCondition> {
         Some(match self {
-            Self::NodeRequired => &const { pubsub_condition("nodeid-required") },
+            Self::NodeRequired | Self::InstantNode => {
+                &const { pubsub_condition("nodeid-required") }
+            }
             Self::ItemRequired => &const { pubsub_condition("item-required") },
             Self::PayloadRequired => &const { pubsub_condition("payload-required") },
             Self::InvalidPayload => &const { pubsub_condition("invalid-payload") },
             Self::TooManyItems => &const { pubsub_condition("max-items-exceeded") },
             Self::PayloadTooBig { .. } => &const { pubsub_condition("payload-too-big") },
+            Self::UnsupportedAccessModel => &const { pubsub_condition("unsupported-access-model") },
             Self::PresenceRequired => &const { pubsub_condition("presence-subscription-required") },
             Self::NotInRosterGroup => &const { pubsub_condition("not-in-roster-group") },
             Self::ClosedNode => &const { pubsub_condition("closed-node") },
@@ -516,7 +642,7 @@ impl Refusal {
 
     const fn text(self) -> StanzaErrorText {
         StanzaErrorText::Static(match self {
-            Self::NodeRequired => "Name the node of the request.",
+            Self::NodeRequired | Self::InstantNode => "Name the node of the request.",
             Self::ItemRequired => "Name one item of the node.",
             Self::PayloadRequired => "Include one payload element in the item.",
             Self::InvalidPayload => "An item can contain only one payload element.",
@@ -547,6 +673,10 @@ impl Refusal {
             Self::UnacceptableConfig => {
                 "The node configuration has an unknown, repeated or invalid field."
             }
+            Self::UnsupportedAccessModel => {
+                "The service does not support this access model. Use one that the configuration form offers."
+            }
+            Self::NodeExists => "The node already exists. Configure it or choose another name.",
             Self::UnsupportedPaging => {
                 "Items can be paged only from the newest to the oldest. Use the before element."
             }

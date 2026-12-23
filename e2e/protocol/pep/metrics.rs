@@ -3,7 +3,8 @@
 use crate::support::{C2sSuite, TestResult};
 
 use super::fixtures::{
-    EXTENSIONS, TUNE, expect_refusal, publish, publishing, receive_raw, request, user,
+    EXTENSIONS, TUNE, configuration_form, configure, create, expect_refusal, manage, publish,
+    publishing, receive_raw, request, user,
 };
 
 #[test]
@@ -29,10 +30,21 @@ fn requests_are_counted_once_for_all_hosts() -> TestResult {
         stranger.send(&request("get", Some(target), "<items node='tune'/>"))?;
         receive_raw(&mut stranger)?;
     }
+    create(&mut alice, "notes", &[])?;
+    configure(&mut alice, "notes", &[("pubsub#max_items", "2")])?;
+    configuration_form(&mut alice, Some("notes"))?;
+    configuration_form(&mut alice, None)?;
+    manage(&mut alice, "<purge node='notes'/>")?;
+    manage(&mut alice, "<delete node='notes'/>")?;
     let samples = [
         "lonewolf_pep_requests_total{operation=\"publish\",outcome=\"ok\"} 1",
         "lonewolf_pep_requests_total{operation=\"publish\",outcome=\"limit\"} 1",
         "lonewolf_pep_requests_total{operation=\"items\",outcome=\"hidden\"} 3",
+        "lonewolf_pep_requests_total{operation=\"create\",outcome=\"ok\"} 1",
+        "lonewolf_pep_requests_total{operation=\"configure\",outcome=\"ok\"} 2",
+        "lonewolf_pep_requests_total{operation=\"default\",outcome=\"ok\"} 1",
+        "lonewolf_pep_requests_total{operation=\"delete\",outcome=\"ok\"} 1",
+        "lonewolf_pep_requests_total{operation=\"purge\",outcome=\"ok\"} 1",
         "lonewolf_pep_tracked_resources{origin=\"local\"} 0",
     ];
     let body = suite.wait_for_metrics(&samples.join(", "), |body| {

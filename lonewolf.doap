@@ -182,7 +182,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0060.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.30.0</xmpp:version>
-        <xmpp:note xml:lang="en">Only on user accounts and only for the account owner, who can publish items with publish options, remove them, and read them with paging. Node management, subscriptions, affiliations, notifications and a separate publish-subscribe service are not supported. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Only on user accounts and only for the account owner, who can create, configure, purge and delete nodes, publish items with publish options, remove them, and read them with paging. Listing nodes, subscriptions, affiliations, notifications and a separate publish-subscribe service are not supported. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -234,7 +234,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0163.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.2.2</xmpp:version>
-        <xmpp:note xml:lang="en">The account owner's clients can publish items, which creates the node, and remove and read them, with per-account limits. Contacts cannot read items, and no notifications are sent. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">The account owner's clients can publish items, which creates the node, remove and read them, and manage nodes, with per-account limits. Contacts cannot read items, and no notifications are sent. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

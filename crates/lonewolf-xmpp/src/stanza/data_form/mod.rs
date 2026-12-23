@@ -122,7 +122,8 @@ fn field_var<'a, R: ArenaRead>(child: &ElementRef<'a, R>) -> Result<Option<&'a s
     Ok(child.attribute("var", "")?)
 }
 
-fn field_values<'a, R: ArenaRead>(
+/// Replaces `values` with the text of each `<value/>` of `field`.
+pub fn field_values<'a, R: ArenaRead>(
     field: &ElementRef<'a, R>,
     values: &mut Vec<&'a str>,
 ) -> Result<(), FormError> {

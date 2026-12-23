@@ -1562,6 +1562,7 @@ name = "lonewolf-extension"
 version = "0.4.3"
 dependencies = [
  "async-channel",
+ "base64",
  "futures-executor",
  "futures-util",
  "getrandom 0.4.4",
@@ -1573,6 +1574,7 @@ dependencies = [
  "prometheus-client",
  "proptest",
  "serde",
+ "sha1",
  "stringprep",
  "subtle",
  "tempfile",

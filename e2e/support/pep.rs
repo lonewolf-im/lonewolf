@@ -2,12 +2,17 @@
 
 use std::io::Read;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use sha1::{Digest, Sha1};
+
 use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
 pub const PUBSUB: &str = "http://jabber.org/protocol/pubsub";
 pub const OWNER: &str = "http://jabber.org/protocol/pubsub#owner";
 pub const EXTENSIONS: &str = "'roster', 'disco', 'pep'";
+pub const INFO: &str = "http://jabber.org/protocol/disco#info";
 pub const TUNE: &str = "<tune xmlns='http://jabber.org/protocol/tune'/>";
 
 const CLIENT: &str = "jabber:client";
@@ -40,6 +45,30 @@ pub fn request(kind: &str, to: Option<&str>, actions: &str) -> String {
 pub fn request_in(namespace: &str, kind: &str, to: Option<&str>, actions: &str) -> String {
     let to = to.map(|to| format!(" to='{to}'")).unwrap_or_default();
     format!("<iq type='{kind}' id='pep'{to}><pubsub xmlns='{namespace}'>{actions}</pubsub></iq>")
+}
+
+pub fn capabilities(hash: Option<&str>, node: &str, ver: &str) -> String {
+    let hash = hash
+        .map(|hash| format!(" hash='{hash}'"))
+        .unwrap_or_default();
+    format!("<c xmlns='http://jabber.org/protocol/caps'{hash} node='{node}' ver='{ver}'/>")
+}
+
+/// The verification string of [`disco_info`] for the same nodes, which must be sorted.
+pub fn verification(nodes: &[&str]) -> String {
+    let features: String = nodes.iter().map(|node| format!("{node}+notify<")).collect();
+    STANDARD.encode(Sha1::digest(format!("client/pc//test<{features}")))
+}
+
+/// The service discovery result of a client that wants notifications from `nodes`.
+pub fn disco_info(nodes: &[&str]) -> String {
+    let features: String = nodes
+        .iter()
+        .map(|node| format!("<feature var='{node}+notify'/>"))
+        .collect();
+    format!(
+        "<query xmlns='{INFO}'><identity category='client' type='pc' name='test'/>{features}</query>"
+    )
 }
 
 fn ask(client: &mut Client, kind: &str, actions: &str) -> TestResult<Element> {

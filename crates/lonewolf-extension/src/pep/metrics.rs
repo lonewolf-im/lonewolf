@@ -105,6 +105,23 @@ impl PepMetrics {
     pub(super) fn request(&self, operation: Operation, outcome: RequestOutcome) {
         self.requests[operation as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
+
+    pub(super) fn query(&self, outcome: QueryOutcome) {
+        self.capability_queries[outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn eviction(&self, reason: EvictionReason) {
+        self.tracking_evictions[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn set_tracked(&self, origin: Origin, resources: usize) {
+        self.tracked_resources[origin as usize].store(resources as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn set_cached(&self, entries: usize) {
+        self.capability_cache_entries
+            .store(entries as u64, Ordering::Relaxed);
+    }
 }
 
 pub(super) struct PepCollector(pub(super) Arc<PepMetrics>);

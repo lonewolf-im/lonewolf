@@ -17,7 +17,7 @@ use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition};
 use prometheus_client::collector::Collector;
 use serde::Deserialize;
 
-use crate::delivery::HostLookup;
+use crate::delivery::{DeliveryFuture, DeliveryHandle, HostLookup};
 use crate::discovery::{DiscoScope, Identity};
 use crate::iq::{
     IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope,
@@ -32,8 +32,10 @@ use crate::{
     RegistrationError, Slots, disco, roster,
 };
 
+mod interest;
 mod metrics;
 
+use interest::{Directory, InterestSink, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 
 pub const NAME: &str = "pep";
@@ -127,15 +129,18 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory {
             let options = host.parse::<PepOptions>()?.unwrap_or_default();
             profiles.insert(host.domain.into(), options.profile());
         }
+        let metrics = Arc::<PepMetrics>::default();
         Ok(Arc::new(Pep {
             profiles,
-            metrics: Arc::default(),
+            directory: Arc::new(Directory::new(Arc::clone(&metrics))),
+            metrics,
         }))
     }
 }
 
 struct Pep {
     profiles: BTreeMap<Box<str>, Profile>,
+    directory: Arc<Directory>,
     metrics: Arc<PepMetrics>,
 }
 
@@ -179,8 +184,24 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep {
         }
         slots.disco_identity(DiscoScope::Server, IDENTITY);
         slots.disco_feature(DiscoScope::Server, PUBLISH_OPTIONS_FEATURE);
+        let observer = Arc::new(Observer::new(Arc::clone(&self.directory), self.clone()));
+        slots.session_observer(observer.clone());
+        slots.contact_presence_observer(observer.clone());
+        slots.account(observer);
         slots.collector(self);
         Ok(())
+    }
+}
+
+impl<A: ChunkAllocator, S: Storage> InterestSink<A, S> for Pep {
+    fn interest_added<'a>(
+        &'a self,
+        _tracked: Tracked<'a>,
+        _nodes: &'a [&'a str],
+        _storage: &'a S,
+        _delivery: &'a dyn DeliveryHandle<A>,
+    ) -> DeliveryFuture<'a> {
+        Box::pin(async { Ok(()) })
     }
 }
 

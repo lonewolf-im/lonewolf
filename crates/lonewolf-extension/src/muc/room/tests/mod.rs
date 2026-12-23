@@ -39,7 +39,7 @@ use super::{
     HistoryRequest, InfoTarget, Lapse, Listing, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant,
     Outcome, Outgoing, Output, OwnerRequest, PagePosition, PageRequest, PendingIqs, Phase,
     Publicised, QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, RefusedItem, Render, Reply, Request,
-    RequestKind, Role, RoleItem, Room, RoomConfig, RoomSecret, RoomStore, Source,
+    RequestKind, Role, RoleItem, Room, RoomConfig, RoomSecret, RoomStore, RoomWrite, Source,
     StoredAffiliation, StoredLists, Subject, Submission, Target, VisitNumbers, VoiceRequest, Whois,
     bare_jid,
 };
@@ -451,25 +451,22 @@ impl FakeStore {
 }
 
 impl RoomStore for FakeStore {
-    fn put<'a>(
+    fn write<'a>(
         &'a self,
         room: &'a str,
-        record: &'a [u8],
-        lists: Option<&'a StoredLists>,
+        change: RoomWrite,
     ) -> ExtensionFuture<'a, Result<(), StoreError>> {
-        let record = RoomRecord::decode(record).unwrap();
-        let write = Stored::Put(room.into(), record, lists.cloned());
-        Box::pin(async move { Ok(self.record(write)?) })
-    }
-
-    fn put_affiliations<'a>(
-        &'a self,
-        room: &'a str,
-        put: &'a [StoredAffiliation],
-        delete: &'a [Arc<str>],
-    ) -> ExtensionFuture<'a, Result<(), StoreError>> {
-        let write = Stored::Affiliations(room.into(), put.to_vec(), delete.to_vec());
-        let gate = self.gate.lock().clone();
+        let (write, gate) = match change {
+            RoomWrite::Put { record, lists } => {
+                let record = RoomRecord::decode(&record).unwrap();
+                (Stored::Put(room.into(), record, lists), None)
+            }
+            RoomWrite::Affiliations { put, delete } => (
+                Stored::Affiliations(room.into(), put, delete),
+                self.gate.lock().clone(),
+            ),
+            RoomWrite::Delete => (Stored::Delete(room.into()), None),
+        };
         Box::pin(async move {
             if let Some(gate) = gate {
                 gate.recv().await.ok();

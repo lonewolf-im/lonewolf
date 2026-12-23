@@ -5,9 +5,9 @@ use std::sync::Arc;
 use lonewolf_storage::muc::{MAX_MUC_AFFILIATION_BYTES, MucRoomError, MucRoomWrites};
 use lonewolf_storage::{Storage, StorageError, WriteTransaction};
 
-use super::RoomRecord;
 use super::forgotten::Forgotten;
 use super::rows::StoredAffiliation;
+use super::{RoomRecord, RoomWrite};
 use crate::ExtensionFuture;
 
 #[derive(Debug)]
@@ -45,20 +45,10 @@ pub(in crate::muc) enum StoredLists {
 
 /// Writes the room records and stored lists of one conference domain, each change in its own write transaction.
 pub(in crate::muc) trait RoomStore: Send + Sync + 'static {
-    /// Stores `record` and the entries that `lists` changes.
-    fn put<'a>(
+    fn write<'a>(
         &'a self,
         room: &'a str,
-        record: &'a [u8],
-        lists: Option<&'a StoredLists>,
-    ) -> ExtensionFuture<'a, Result<(), StoreError>>;
-
-    /// Stores the entries `put` and removes the entries of the addresses `delete`.
-    fn put_affiliations<'a>(
-        &'a self,
-        room: &'a str,
-        put: &'a [StoredAffiliation],
-        delete: &'a [Arc<str>],
+        change: RoomWrite,
     ) -> ExtensionFuture<'a, Result<(), StoreError>>;
 
     /// Reports whether `jid` had a stored entry.
@@ -102,75 +92,50 @@ impl<S: Storage> StoredRooms<S> {
         }
         Ok(())
     }
-
-    async fn put_rows(
-        &self,
-        write: &mut S::Write,
-        room: &str,
-        rows: &[StoredAffiliation],
-    ) -> Result<(), MucRoomError> {
-        let mut value = Vec::with_capacity(MAX_MUC_AFFILIATION_BYTES);
-        for row in rows {
-            row.encode(&mut value);
-            write
-                .put_muc_affiliation(&self.domain, room, &row.jid, &value)
-                .await?;
-        }
-        Ok(())
-    }
 }
 
 impl<S: Storage> RoomStore for StoredRooms<S> {
-    fn put<'a>(
+    fn write<'a>(
         &'a self,
         room: &'a str,
-        record: &'a [u8],
-        lists: Option<&'a StoredLists>,
+        change: RoomWrite,
     ) -> ExtensionFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
-            let mut write = self.storage.begin_write().await?;
-            let rows = match lists {
-                Some(StoredLists::Replace(rows) | StoredLists::Change { put: rows, .. }) => {
-                    &rows[..]
+            let (record, replaces, put, delete) = match &change {
+                RoomWrite::Put { record, lists } => {
+                    let (replaces, put, delete) = match lists {
+                        Some(StoredLists::Replace(rows)) => (true, &rows[..], &[][..]),
+                        Some(StoredLists::Change { put, delete }) => (false, &put[..], &delete[..]),
+                        None => (false, &[][..], &[][..]),
+                    };
+                    (Some(&record[..]), replaces, put, delete)
                 }
-                None => &[],
+                RoomWrite::Affiliations { put, delete } => (None, false, &put[..], &delete[..]),
+                RoomWrite::Delete => {
+                    self.delete(room).await?;
+                    return Ok(());
+                }
             };
-            let listed = rows.iter().map(|row| &*row.jid);
-            self.admit(room, RoomRecord::names(record).chain(listed))?;
-            match lists {
-                Some(StoredLists::Replace(rows)) => {
-                    write.delete_muc_room(&self.domain, room).await?;
-                    self.put_rows(&mut write, room, rows).await?;
-                }
-                Some(StoredLists::Change { put, delete }) => {
-                    self.put_rows(&mut write, room, put).await?;
-                    for jid in delete {
-                        write
-                            .delete_muc_affiliation(&self.domain, room, jid)
-                            .await?;
-                    }
-                }
-                None => {}
-            }
-            write.put_muc_room(&self.domain, room, record).await?;
-            Ok(write.commit().await?)
-        })
-    }
-
-    fn put_affiliations<'a>(
-        &'a self,
-        room: &'a str,
-        put: &'a [StoredAffiliation],
-        delete: &'a [Arc<str>],
-    ) -> ExtensionFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
             let mut write = self.storage.begin_write().await?;
-            self.admit(room, put.iter().map(|row| &*row.jid))?;
-            self.put_rows(&mut write, room, put).await?;
+            let named = record.into_iter().flat_map(RoomRecord::names);
+            self.admit(room, named.chain(put.iter().map(|row| &*row.jid)))?;
+            if replaces {
+                write.delete_muc_room(&self.domain, room).await?;
+            }
+            let mut value = Vec::with_capacity(MAX_MUC_AFFILIATION_BYTES);
+            for row in put {
+                row.encode(&mut value);
+                write
+                    .put_muc_affiliation(&self.domain, room, &row.jid, &value)
+                    .await?;
+            }
             for jid in delete {
                 write
                     .delete_muc_affiliation(&self.domain, room, jid)
                     .await?;
+            }
+            if let Some(record) = record {
+                write.put_muc_room(&self.domain, room, record).await?;
             }
             Ok(write.commit().await?)
         })

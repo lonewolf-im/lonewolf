@@ -1404,9 +1404,7 @@ impl Room {
                 if self.config.persistent && granted >= invites.len() =>
             {
                 let members = self.invitation_check(real, invites, limits, now).ok()?;
-                let (put, delete) = self.affiliation_rows(&members);
-                (!put.is_empty() || !delete.is_empty())
-                    .then_some(RoomWrite::Affiliations { put, delete })
+                self.affiliation_write(&members)
             }
             _ => None,
         }

@@ -18,8 +18,7 @@ use super::registry::{Retirement, creator_key_of, creator_quota};
 use super::senders::InvitationSenders;
 use super::store::StoreError;
 use super::{
-    Command, CommandKind, NO_VISIT, Outcome, Output, Render, Reply, Room, RoomStore, RoomWrite,
-    Source,
+    Command, CommandKind, NO_VISIT, Outcome, Output, Render, Reply, Room, RoomStore, Source,
 };
 use crate::ExtensionFuture;
 use crate::muc::Limits;
@@ -138,7 +137,7 @@ impl<A: ChunkAllocator> Actor<A> {
         if let Some(write) = self
             .room
             .pending_write(&command, &self.limits, granted, wall, now)
-            && let Err(error) = self.write(write).await
+            && let Err(error) = self.store.write(self.room.id(), write).await
         {
             tracing::error!(
                 service_domain = &*self.domain,
@@ -154,17 +153,6 @@ impl<A: ChunkAllocator> Actor<A> {
         }
         self.settle().await;
         false
-    }
-
-    async fn write(&self, write: RoomWrite) -> Result<(), StoreError> {
-        let room = self.room.id();
-        match write {
-            RoomWrite::Put { record, lists } => self.store.put(room, &record, lists.as_ref()).await,
-            RoomWrite::Affiliations { put, delete } => {
-                self.store.put_affiliations(room, &put, &delete).await
-            }
-            RoomWrite::Delete => Ok(self.store.delete(room).await.map(|_| ())?),
-        }
     }
 
     /// Handles what the room was told from outside its queue, and then closes the room when the server stops. Returns
@@ -263,7 +251,7 @@ impl<A: ChunkAllocator> Actor<A> {
         // back.
         if named
             && let Some(write) = self.room.record_write()
-            && let Err(error) = self.write(write).await
+            && let Err(error) = self.store.write(self.room.id(), write).await
         {
             tracing::error!(
                 service_domain = &*self.domain,

@@ -24,6 +24,7 @@ const ERROR: StanzaError = StanzaError {
     application: Some(ApplicationCondition {
         name: "closed",
         namespace: "urn:test:errors",
+        attribute: None,
     }),
     text: StanzaErrorText::Static("Come back later."),
 };

@@ -1277,19 +1277,15 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
         error: IqError,
     ) -> Result<(), CloseOutcome> {
         match error.payload() {
-            IqErrorPayload::Include => self.reply_iq_error(
-                request,
-                arena,
-                sender,
-                StanzaError::described(error.condition(), None, error.handler_error().text()),
-            ),
+            IqErrorPayload::Include => {
+                self.reply_iq_error(request, arena, sender, error.handler_error().stanza_error())
+            }
             IqErrorPayload::Omit => {
                 let mut response = Arena::try_new_in(Default::default(), self.allocator.clone())?;
                 let stanza = iq::error_reply_omitting_payload(
                     &request.resolve(&arena)?,
                     sender.resolve(&arena)?,
-                    error.condition(),
-                    error.handler_error().text(),
+                    error.handler_error().stanza_error(),
                     &mut response,
                 )?;
                 self.outbox.push(Output::Owned {

@@ -131,6 +131,7 @@ pub(crate) const OUTBOUND_BLOCKED: StanzaError = StanzaError {
     application: Some(ApplicationCondition {
         name: "blocked",
         namespace: "urn:xmpp:blocking:errors",
+        attribute: None,
     }),
     text: StanzaErrorText::Static("You have blocked communication with this address."),
 };

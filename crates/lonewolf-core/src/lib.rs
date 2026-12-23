@@ -288,6 +288,17 @@ fn run_internal(
                         server_metrics.registry().register_collector(collector);
                     }
                 }
+                let mut collected = Vec::new();
+                for source in enabled_extensions
+                    .values()
+                    .flat_map(|registry| registry.collectors())
+                {
+                    if collected.iter().any(|seen| Arc::ptr_eq(*seen, source)) {
+                        continue;
+                    }
+                    collected.push(source);
+                    server_metrics.registry().register_collector(source.collector());
+                }
                 server_metrics.registry().register_collector(Box::new(
                     metrics::StorageCollector::new(
                         stores

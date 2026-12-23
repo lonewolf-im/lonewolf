@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::stanza::data_form::{
-    self, FieldType, boolean, field_in, form_type_in, option_in, read_submit, single,
+    self, FieldType, boolean, field_in, form_type_in, option_in, read_submit, set, single,
 };
 use lonewolf_xmpp::stanza::{Element, ElementRef, StanzaErrorCondition};
 
 use super::nick::looked_up;
-use super::owner::{form_refusal, normalized, set};
+use super::owner::{form_refusal, normalized};
 use super::room::{VoiceRequest, bare_jid};
 use crate::delivery::DeliveryError;
 

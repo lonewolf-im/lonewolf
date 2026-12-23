@@ -106,11 +106,13 @@ pub enum IqType {
     Error,
 }
 
-/// An empty application-specific child of a stanza error.
+/// An application-specific child of a stanza error, without content.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ApplicationCondition {
     pub name: &'static str,
     pub namespace: &'static str,
+    /// The name and value of its only attribute.
+    pub attribute: Option<(&'static str, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

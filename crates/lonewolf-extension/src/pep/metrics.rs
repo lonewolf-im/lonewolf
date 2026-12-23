@@ -1,0 +1,264 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use prometheus_client::collector::Collector;
+use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
+use prometheus_client::metrics::MetricType;
+use prometheus_client::metrics::gauge::ConstGauge;
+
+use crate::metrics::{encode_counter, label};
+
+label! {
+    pub(super) Operation {
+        Publish => "publish",
+        Retract => "retract",
+        Items => "items",
+        Create => "create",
+        Configure => "configure",
+        Default => "default",
+        Delete => "delete",
+        Purge => "purge",
+        Subscribe => "subscribe",
+        Unsubscribe => "unsubscribe",
+        Other => "other",
+    }
+}
+
+label! {
+    pub(super) RequestOutcome {
+        Ok => "ok",
+        /// The requester may not do this, or the node is not in the state that the request needs.
+        Refused => "refused",
+        /// The requester was told that there is no such service.
+        Hidden => "hidden",
+        /// The request goes over a size, count or byte limit.
+        Limit => "limit",
+        /// The request is malformed or asks for something that the service does not support.
+        Invalid => "invalid",
+        Failed => "failed",
+    }
+}
+
+label! {
+    pub(super) NotificationKind {
+        Item => "item",
+        LastItem => "last_item",
+        Retract => "retract",
+        Delete => "delete",
+        Purge => "purge",
+    }
+}
+
+label! {
+    pub(super) NotificationOutcome {
+        Delivered => "delivered",
+        Filtered => "filtered",
+        Gone => "gone",
+        Busy => "busy",
+        Unroutable => "unroutable",
+        Failed => "failed",
+    }
+}
+
+label! {
+    pub(super) QueryOutcome {
+        Verified => "verified",
+        Mismatch => "mismatch",
+        Malformed => "malformed",
+        UnsupportedHash => "unsupported_hash",
+        Error => "error",
+        Timeout => "timeout",
+        Skipped => "skipped",
+    }
+}
+
+label! {
+    pub(super) Origin {
+        Local => "local",
+        Remote => "remote",
+    }
+}
+
+label! {
+    pub(super) EvictionReason {
+        Contact => "contact_limit",
+        Account => "account_limit",
+        Server => "server_limit",
+    }
+}
+
+/// The samples of every host of the server together.
+#[derive(Default)]
+pub(super) struct PepMetrics {
+    requests: [[AtomicU64; RequestOutcome::ALL.len()]; Operation::ALL.len()],
+    notifications: [[AtomicU64; NotificationOutcome::ALL.len()]; NotificationKind::ALL.len()],
+    capability_queries: [AtomicU64; QueryOutcome::ALL.len()],
+    capability_cache_entries: AtomicU64,
+    tracked_resources: [AtomicU64; Origin::ALL.len()],
+    tracking_evictions: [AtomicU64; EvictionReason::ALL.len()],
+}
+
+impl PepMetrics {
+    pub(super) fn request(&self, operation: Operation, outcome: RequestOutcome) {
+        self.requests[operation as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(super) struct PepCollector(pub(super) Arc<PepMetrics>);
+
+impl fmt::Debug for PepCollector {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PepCollector")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Collector for PepCollector {
+    fn encode(&self, mut encoder: DescriptorEncoder) -> Result<(), fmt::Error> {
+        let metrics = &self.0;
+        encode_counter(
+            &mut encoder,
+            "pep_requests",
+            "Personal eventing requests that the server answered, by operation and outcome.",
+            Operation::ALL.into_iter().flat_map(|operation| {
+                RequestOutcome::ALL.map(|outcome| {
+                    (
+                        [
+                            ("operation", operation.as_str()),
+                            ("outcome", outcome.as_str()),
+                        ],
+                        metrics.requests[operation as usize][outcome as usize]
+                            .load(Ordering::Relaxed),
+                    )
+                })
+            }),
+        )?;
+        encode_counter(
+            &mut encoder,
+            "pep_notifications",
+            "Personal eventing notifications, by kind and outcome.",
+            NotificationKind::ALL.into_iter().flat_map(|kind| {
+                NotificationOutcome::ALL.map(|outcome| {
+                    (
+                        [("kind", kind.as_str()), ("outcome", outcome.as_str())],
+                        metrics.notifications[kind as usize][outcome as usize]
+                            .load(Ordering::Relaxed),
+                    )
+                })
+            }),
+        )?;
+        encode_counter(
+            &mut encoder,
+            "pep_capability_queries",
+            "Requests for the capabilities of a resource, by outcome.",
+            QueryOutcome::ALL.map(|outcome| {
+                (
+                    [("outcome", outcome.as_str())],
+                    metrics.capability_queries[outcome as usize].load(Ordering::Relaxed),
+                )
+            }),
+        )?;
+        ConstGauge::new(metrics.capability_cache_entries.load(Ordering::Relaxed)).encode(
+            encoder.encode_descriptor(
+                "pep_capability_cache_entries",
+                "Capability sets in the cache.",
+                None,
+                MetricType::Gauge,
+            )?,
+        )?;
+        let mut tracked = encoder.encode_descriptor(
+            "pep_tracked_resources",
+            "Resources whose interest in notifications is tracked, by origin.",
+            None,
+            MetricType::Gauge,
+        )?;
+        for origin in Origin::ALL {
+            ConstGauge::new(metrics.tracked_resources[origin as usize].load(Ordering::Relaxed))
+                .encode(tracked.encode_family(&[("origin", origin.as_str())])?)?;
+        }
+        encode_counter(
+            &mut encoder,
+            "pep_tracking_evictions",
+            "Tracked resources that a limit dropped or refused, by limit.",
+            EvictionReason::ALL.map(|reason| {
+                (
+                    [("reason", reason.as_str())],
+                    metrics.tracking_evictions[reason as usize].load(Ordering::Relaxed),
+                )
+            }),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use prometheus_client::encoding::text::encode;
+    use prometheus_client::registry::Registry;
+
+    use super::*;
+
+    const GAUGES: &str = concat!(
+        "# HELP lonewolf_pep_capability_cache_entries Capability sets in the cache.\n",
+        "# TYPE lonewolf_pep_capability_cache_entries gauge\n",
+        "lonewolf_pep_capability_cache_entries 0\n",
+        "# HELP lonewolf_pep_tracked_resources Resources whose interest in notifications is tracked, by origin.\n",
+        "# TYPE lonewolf_pep_tracked_resources gauge\n",
+        "lonewolf_pep_tracked_resources{origin=\"local\"} 0\n",
+        "lonewolf_pep_tracked_resources{origin=\"remote\"} 0\n",
+    );
+
+    fn render(metrics: &Arc<PepMetrics>) -> String {
+        let mut root = Registry::default();
+        root.sub_registry_with_prefix("lonewolf")
+            .register_collector(Box::new(PepCollector(Arc::clone(metrics))));
+        let mut output = String::new();
+        encode(&mut output, &root).unwrap();
+        output
+    }
+
+    #[test]
+    fn an_unused_service_exports_only_its_gauges() {
+        assert_eq!(render(&Arc::default()), format!("{GAUGES}# EOF\n"));
+    }
+
+    #[test]
+    fn requests_are_exported_by_operation_and_outcome() {
+        let metrics = Arc::<PepMetrics>::default();
+        for (times, operation) in (1..).zip(Operation::ALL) {
+            for outcome in RequestOutcome::ALL {
+                for _ in 0..times {
+                    metrics.request(operation, outcome);
+                }
+            }
+        }
+
+        let mut expected = String::from(concat!(
+            "# HELP lonewolf_pep_requests Personal eventing requests that the server answered, by operation and outcome.\n",
+            "# TYPE lonewolf_pep_requests counter\n",
+        ));
+        for (times, operation) in (1..).zip([
+            "publish",
+            "retract",
+            "items",
+            "create",
+            "configure",
+            "default",
+            "delete",
+            "purge",
+            "subscribe",
+            "unsubscribe",
+            "other",
+        ]) {
+            for outcome in ["ok", "refused", "hidden", "limit", "invalid", "failed"] {
+                expected.push_str(&format!(
+                    "lonewolf_pep_requests_total{{operation=\"{operation}\",outcome=\"{outcome}\"}} {times}\n"
+                ));
+            }
+        }
+        assert_eq!(render(&metrics), format!("{expected}{GAUGES}# EOF\n"));
+    }
+}

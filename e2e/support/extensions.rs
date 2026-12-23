@@ -2323,6 +2323,7 @@ impl PolicyHandler<RedbStorage> for TestPolicy {
                     application: Some(ApplicationCondition {
                         name: "blocked",
                         namespace: "urn:lonewolf:test:policy",
+                        attribute: None,
                     }),
                     text: None,
                 },

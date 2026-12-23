@@ -662,8 +662,7 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
                 let legacy = error_reply_omitting_payload(
                     &view,
                     view.from()?.ok_or("sender")?,
-                    condition,
-                    condition.default_text(),
+                    condition.into(),
                     &mut envelope,
                 )
                 .map_err(|_| "baseline omit failed")?;
@@ -679,6 +678,53 @@ fn routed_conversion_and_rendering_use_only_the_existing_sender_and_request_copy
         let mut expected = String::new();
         legacy.resolve(&legacy_arena)?.write_xml(&mut expected)?;
         assert_eq!(actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn rendered_answers_carry_the_application_condition_of_a_handler_error() -> TestResult {
+    let error = HandlerError::Application {
+        condition: lonewolf_xmpp::stanza::StanzaErrorCondition::NotAuthorized,
+        application: &ApplicationCondition {
+            name: "closed",
+            namespace: "urn:test:errors",
+            attribute: Some(("reason", "test")),
+        },
+        text: StanzaErrorText::Static("Not now."),
+    };
+    for error in [IqError::from(error), IqError::without_payload(error)] {
+        let (request, arena, _) = request(
+            GlobalChunkAllocator,
+            "alice@remote.test/desk",
+            "bob@localhost",
+            "text",
+        )?;
+        let answer = IqAnswer {
+            request,
+            arena,
+            sender: None,
+            response: Arena::try_new(Default::default())?,
+            reply: Err(error),
+            results: Vec::new(),
+        };
+        let origin = Origin::Remote {
+            local: "localhost",
+            remote: "remote.test",
+        };
+        let AnswerStanzas::One { stanza, arena } =
+            render_answer(&origin, &GlobalChunkAllocator, answer).map_err(|_| "render failed")?
+        else {
+            return Err("unexpected results".into());
+        };
+        let mut xml = String::new();
+        stanza.resolve(&arena)?.write_xml(&mut xml)?;
+        assert!(
+            xml.contains(
+                ">Not now.</text><closed xmlns=\"urn:test:errors\" reason=\"test\"/></error>"
+            ),
+            "{xml}"
+        );
     }
     Ok(())
 }
@@ -916,8 +962,13 @@ fn early_routed_rejection_uses_one_reply_arena_and_exact_xml() -> TestResult {
     let source = RoutedStanza::from_parts(request, arena);
     let before = allocator.calls.load(Ordering::SeqCst);
     let stanza = render_routed_omitted_error(
-        &allocator, &source, lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden,
-        lonewolf_xmpp::stanza::StanzaErrorText::Static("This operation requires an omitted destination or your authenticated bare JID without a resource."),
+        &allocator,
+        &source,
+        lonewolf_xmpp::stanza::StanzaError::described(
+            lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden,
+            None,
+            lonewolf_xmpp::stanza::StanzaErrorText::Static("This operation requires an omitted destination or your authenticated bare JID without a resource."),
+        ),
     ).map_err(|_| "early reply failed")?;
     assert_eq!(allocator.calls.load(Ordering::SeqCst) - before, 1);
     assert_eq!(allocator.live.load(Ordering::SeqCst), 2);
@@ -957,8 +1008,7 @@ fn early_routed_rejection_allocation_failure_releases_only_the_reply_arena() -> 
     let result = render_routed_omitted_error(
         &allocator,
         &source,
-        lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden,
-        lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden.default_text(),
+        lonewolf_xmpp::stanza::StanzaErrorCondition::Forbidden.into(),
     );
     assert!(result.is_err());
     assert_eq!(
@@ -1459,6 +1509,7 @@ fn rejection_reply_leaves_out_an_oversized_payload() -> TestResult {
                 Some(ApplicationCondition {
                     name: "closed",
                     namespace: "urn:test:errors",
+                    attribute: None,
                 }),
                 StanzaErrorText::Static("Not now."),
             )

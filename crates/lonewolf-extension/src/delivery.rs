@@ -8,7 +8,10 @@ use lonewolf_storage::StorageErrorKind;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{Arena, ArenaError, ChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::{Jid, JidError};
-use lonewolf_xmpp::stanza::{BuildError, RoutedStanza, Stanza, StanzaErrorCondition, WriteError};
+use lonewolf_xmpp::stanza::{
+    ApplicationCondition, BuildError, RoutedStanza, Stanza, StanzaError, StanzaErrorCondition,
+    WriteError,
+};
 
 use crate::blocking::BlockingPresenceChange;
 use crate::{Deliver, ExtensionFuture};
@@ -141,6 +144,11 @@ pub enum HandlerError {
         condition: StanzaErrorCondition,
         text: lonewolf_xmpp::stanza::StanzaErrorText,
     },
+    Application {
+        condition: StanzaErrorCondition,
+        application: &'static ApplicationCondition,
+        text: lonewolf_xmpp::stanza::StanzaErrorText,
+    },
     Internal {
         condition: StanzaErrorCondition,
         failure: Failure,
@@ -157,8 +165,8 @@ impl HandlerError {
 
     pub const fn text(&self) -> lonewolf_xmpp::stanza::StanzaErrorText {
         match self {
-            Self::Described { text, .. } => *text,
-            _ => self.condition().default_text(),
+            Self::Described { text, .. } | Self::Application { text, .. } => *text,
+            Self::Stanza(_) | Self::Internal { .. } => self.condition().default_text(),
         }
     }
 
@@ -166,13 +174,26 @@ impl HandlerError {
         match self {
             Self::Stanza(condition)
             | Self::Described { condition, .. }
+            | Self::Application { condition, .. }
             | Self::Internal { condition, .. } => *condition,
         }
     }
 
+    pub const fn application(&self) -> Option<ApplicationCondition> {
+        match self {
+            Self::Application { application, .. } => Some(**application),
+            Self::Stanza(_) | Self::Described { .. } | Self::Internal { .. } => None,
+        }
+    }
+
+    /// What the requester is told.
+    pub const fn stanza_error(&self) -> StanzaError {
+        StanzaError::described(self.condition(), self.application(), self.text())
+    }
+
     pub const fn failure(&self) -> Option<Failure> {
         match self {
-            Self::Stanza(_) | Self::Described { .. } => None,
+            Self::Stanza(_) | Self::Described { .. } | Self::Application { .. } => None,
             Self::Internal { failure, .. } => Some(*failure),
         }
     }

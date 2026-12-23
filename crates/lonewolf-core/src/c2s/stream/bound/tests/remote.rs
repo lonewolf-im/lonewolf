@@ -105,6 +105,7 @@ fn rejection(application: bool, text: bool) -> Verdict {
         application: application.then_some(ApplicationCondition {
             name: "blocked",
             namespace: "urn:test:policy",
+            attribute: None,
         }),
         text: text.then_some(lonewolf_xmpp::stanza::StanzaErrorText::Static(
             "Policy rejected request.",

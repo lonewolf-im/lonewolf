@@ -2360,6 +2360,7 @@ fn error_reply_writes_the_application_condition_after_the_defined_condition() ->
                 Some(ApplicationCondition {
                     name: "blocked",
                     namespace: "urn:xmpp:blocking:errors",
+                    attribute: None,
                 }),
                 condition.default_text(),
             ),

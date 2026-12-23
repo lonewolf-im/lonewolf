@@ -116,8 +116,7 @@ pub(crate) async fn answer_iq<A: ChunkAllocator + Clone + 'static>(
         let rendered = iq::render_routed_omitted_error(
             stage.allocator,
             &routed,
-            error.condition(),
-            error.handler_error().text(),
+            error.handler_error().stanza_error(),
         )
         .map_err(|_| StageFailure)?;
         deliver(rendered).await;

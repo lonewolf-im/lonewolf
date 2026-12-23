@@ -7,7 +7,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use lonewolf_storage::muc::MAX_MUC_ROOM_BYTES;
 use lonewolf_xmpp::jid::MAX_PART_LEN;
 
-use super::{RecordError, RecordOwner, RoomRecord, encode};
+use super::{RecordOwner, RoomRecord, encode};
 use crate::muc::MAX_LANG_BYTES;
 use crate::muc::message::MAX_SUBJECT_BYTES;
 use crate::muc::room::config::{
@@ -16,6 +16,7 @@ use crate::muc::room::config::{
 };
 use crate::muc::room::{MAX_OWNER_BYTES, MAX_OWNERS, MAX_RESERVED_NICK_BYTES, Subject};
 use crate::muc::tests::support::record_owner;
+use crate::record::RecordError;
 
 fn configured() -> RoomConfig {
     RoomConfig {

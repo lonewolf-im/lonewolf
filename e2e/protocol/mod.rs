@@ -22,6 +22,7 @@ mod core;
 mod disco;
 mod muc;
 mod offline;
+mod pep;
 mod ping;
 mod private;
 mod roster;

@@ -509,8 +509,7 @@ fn omitted_iq_error_rejects_response_misuse_and_dispatcher_sends_no_reply() -> T
                 iq::error_reply_omitting_payload(
                     &request.resolve(&arena)?,
                     sender.resolve(&arena)?,
-                    StanzaErrorCondition::BadRequest,
-                    StanzaErrorCondition::BadRequest.default_text(),
+                    StanzaErrorCondition::BadRequest.into(),
                     &mut response,
                 )
                 .is_err()
@@ -583,6 +582,50 @@ fn included_iq_errors_keep_the_existing_builder_output() -> TestResult {
             }
         }
         assert_eq!(session.outbox.writer.written.len(), 4);
+        drop(session);
+        router.shutdown().await?;
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn handler_errors_carry_their_application_condition_and_text() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(&[]).await?;
+        let (router, mut session) = session(&fixture, GlobalChunkAllocator).await?;
+        let error = HandlerError::Application {
+            condition: StanzaErrorCondition::FeatureNotImplemented,
+            application: &ApplicationCondition {
+                name: "unsupported",
+                namespace: "urn:test:errors",
+                attribute: Some(("feature", "subscribe")),
+            },
+            text: lonewolf_xmpp::stanza::StanzaErrorText::Static("Not here."),
+        };
+        let expected = "<error type=\"cancel\"><feature-not-implemented xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\"/><text xmlns=\"urn:ietf:params:xml:ns:xmpp-stanzas\" xml:lang=\"en\">Not here.</text><unsupported xmlns=\"urn:test:errors\" feature=\"subscribe\"/></error></iq>";
+        for (error, included) in [
+            (IqError::from(error), true),
+            (IqError::without_payload(error), false),
+        ] {
+            let (request, sender, arena) =
+                request(GlobalChunkAllocator, "get", "id='application'", "").await?;
+            session
+                .queue_iq_error(request, sender, arena, error)
+                .map_err(|error| format!("{error:?}"))?;
+            session
+                .outbox
+                .flush()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            let actual = session
+                .outbox
+                .writer
+                .written
+                .last()
+                .ok_or("missing error")?;
+            assert!(actual.ends_with(expected), "{actual}");
+            assert_eq!(actual.contains(PROFILE), included);
+        }
         drop(session);
         router.shutdown().await?;
         fixture.finish().await
@@ -708,6 +751,7 @@ fn iq_errors_leave_out_the_payload_that_does_not_fit() -> TestResult {
                     application: Some(ApplicationCondition {
                         name: "closed",
                         namespace: "urn:test:errors",
+                        attribute: None,
                     }),
                     text: lonewolf_xmpp::stanza::StanzaErrorText::Static("Not now."),
                 },

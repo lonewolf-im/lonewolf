@@ -39,8 +39,8 @@
 # federation = true
 
 # Stored profiles are public to authenticated local users and users of federated domains.
-# The list below is an example that also enables muc, which is off by default.
-# extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking", "muc"]
+# The list below is an example that also enables muc and pep, which are off by default.
+# extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking", "muc", "pep"]
 
 # Adjust roster limits to bound stored contacts and requests awaiting approval.
 # Keep roster in this host's extension list when configuring these limits.
@@ -112,6 +112,20 @@
 # A persistent room keeps the entries it stored before you lower this, and refuses any change that would make its lists bigger.
 # A moderated room remembers voice for at most this many users.
 # max_affiliations_per_room = 1_024
+
+# Adjust how much data each account can publish for its clients and contacts, such as avatars and device lists.
+# Keep pep, roster, and disco in this host's extension list when configuring these limits. Use positive integers.
+# Lowering a limit keeps stored data readable, and clients can still remove it.
+# [hosts."example.com".pep]
+# Limit how many nodes one account keeps. Clients use one node for each kind of data.
+# max_nodes = 128
+# Limit how many items one node keeps. When a node is full, each new item replaces the oldest one.
+# max_items = 1_024
+# Limit the size of one item in bytes. Raise this value when clients publish large avatars.
+# The size counts stored XML, including the namespace, language, and whitespace markup that Lonewolf adds.
+# max_item_bytes = 65_536
+# Limit the bytes that one account keeps in all its nodes.
+# max_bytes = 4_194_304
 
 # Choose certificate files or automatic certificates for each host except localhost.
 # Localhost uses a new self-signed certificate on each start if you omit its TLS section.

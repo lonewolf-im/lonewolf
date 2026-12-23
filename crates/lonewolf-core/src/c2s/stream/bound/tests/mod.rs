@@ -37,6 +37,7 @@ mod iq_destinations;
 mod iq_errors;
 mod iq_policy;
 mod observers;
+mod pep;
 mod presence_bounds;
 mod remote;
 mod replay_budget;

@@ -1370,8 +1370,7 @@ pub(crate) fn render_answer<A: ChunkAllocator + Clone>(
                 &request,
                 arena,
                 sender,
-                error.condition(),
-                error.handler_error().text(),
+                error.handler_error().stanza_error(),
             ),
             IqErrorPayload::Omit => {
                 let mut response = Arena::try_new_in(Default::default(), allocator.clone())?;
@@ -1383,8 +1382,7 @@ pub(crate) fn render_answer<A: ChunkAllocator + Clone>(
                 let stanza = error_reply_omitting_payload(
                     &view,
                     sender,
-                    error.condition(),
-                    error.handler_error().text(),
+                    error.handler_error().stanza_error(),
                     &mut response,
                 )?;
                 Ok(AnswerStanzas::One {
@@ -1432,8 +1430,7 @@ pub(crate) fn render_answer<A: ChunkAllocator + Clone>(
                         &request,
                         arena,
                         sender,
-                        StanzaErrorCondition::InternalServerError,
-                        StanzaErrorCondition::InternalServerError.default_text(),
+                        StanzaErrorCondition::InternalServerError.into(),
                     );
                 }
             }
@@ -1458,10 +1455,8 @@ fn include_error_reply<A: ChunkAllocator + Clone>(
     request: &Stanza,
     arena: Arena<A>,
     sender: Option<Jid>,
-    condition: StanzaErrorCondition,
-    text: StanzaErrorText,
+    error: StanzaError,
 ) -> Result<AnswerStanzas<A>, ReplyError> {
-    let error = StanzaError::described(condition, None, text);
     let (stanza, arena) = match sender {
         // The session's own parse arena is reused because its reply is written before the session reads another stanza.
         Some(sender) => request.into_error_reply(arena, allocator, Some(sender), error)?,
@@ -1476,17 +1471,11 @@ fn include_error_reply<A: ChunkAllocator + Clone>(
 pub(crate) fn render_routed_omitted_error<A: ChunkAllocator + Clone>(
     allocator: &A,
     source: &RoutedStanza<A>,
-    condition: StanzaErrorCondition,
-    text: StanzaErrorText,
+    error: StanzaError,
 ) -> Result<RoutedStanza<A>, ReplyError> {
     let view = source.resolve()?;
     let mut response = Arena::try_new_in(Default::default(), allocator.clone())?;
-    let stanza = error_reply_omitting_payload(
-        &view,
-        view.from()?.ok_or(ReplyError)?,
-        condition,
-        text,
-        &mut response,
-    )?;
+    let stanza =
+        error_reply_omitting_payload(&view, view.from()?.ok_or(ReplyError)?, error, &mut response)?;
     Ok(RoutedStanza::from_parts(stanza, response))
 }

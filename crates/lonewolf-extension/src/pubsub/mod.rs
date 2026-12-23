@@ -17,8 +17,13 @@ pub use config::{
     AccessModel, ConfigChange, MaxItems, NODE_CONFIG_FORM_TYPE, NodeConfig,
     PUBLISH_OPTIONS_FORM_TYPE, SendLastItem,
 };
-pub use ops::{Applied, Context, Publication, publish, retract, retrieve};
-pub use protocol::{Action, Envelope, Items, Publish, Refusal, Request, Retract};
+pub use ops::{
+    Applied, Context, Publication, configuration, configure, create, default_configuration, delete,
+    publish, purge, retract, retrieve,
+};
+pub use protocol::{
+    Action, ConfigForm, Configure, Create, Envelope, Items, Publish, Refusal, Request, Retract,
+};
 
 pub const NAMESPACE: &str = "http://jabber.org/protocol/pubsub";
 pub const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/pubsub#owner";
@@ -65,4 +70,8 @@ pub enum Event {
     },
     /// The items that an item limit removed, oldest first.
     Evicted { node: String, items: Vec<String> },
+    /// Every item of the node was removed, which no other event reports.
+    Purged { node: String },
+    /// The node was removed with its items and subscriptions, which no other event reports.
+    Deleted { node: String },
 }

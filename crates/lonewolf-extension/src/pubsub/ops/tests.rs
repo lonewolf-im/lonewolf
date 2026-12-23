@@ -4,13 +4,16 @@ use std::collections::BTreeSet;
 use std::error::Error;
 
 use futures_executor::block_on;
-use lonewolf_storage::pubsub::MAX_PUBSUB_NODE_RECORD_BYTES;
+use lonewolf_storage::pubsub::{MAX_PUBSUB_NODE_RECORD_BYTES, PubsubUsage};
 use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
 use lonewolf_util::arena::GlobalChunkAllocator;
 
 use super::*;
 use crate::pubsub::config::tests::{parse, profile};
-use crate::pubsub::{Envelope, MaxItems, NAMESPACE, Request};
+use crate::pubsub::{
+    AccessModel, Configure, Envelope, MaxItems, NAMESPACE, NODE_CONFIG_FORM_TYPE, OWNER_NAMESPACE,
+    Request, SendLastItem,
+};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -51,13 +54,36 @@ impl Service {
         }
     }
 
-    /// Runs a write, which commits only when it succeeds.
     fn write(
         &self,
         standing: &Standing<'_>,
         actions: &str,
     ) -> TestResult<Result<(String, Vec<Event>), Refusal>> {
-        let parsed = parse(&format!("<pubsub xmlns='{NAMESPACE}'>{actions}</pubsub>"))?;
+        self.write_in(NAMESPACE, standing, actions)
+    }
+
+    /// Runs a write of the owner namespace, which has no payload in its reply.
+    fn manage(
+        &self,
+        standing: &Standing<'_>,
+        actions: &str,
+    ) -> TestResult<Result<Vec<Event>, Refusal>> {
+        Ok(self
+            .write_in(OWNER_NAMESPACE, standing, actions)?
+            .map(|(xml, events)| {
+                assert_eq!(xml, "");
+                events
+            }))
+    }
+
+    /// Runs a write, which commits only when it succeeds.
+    fn write_in(
+        &self,
+        namespace: &str,
+        standing: &Standing<'_>,
+        actions: &str,
+    ) -> TestResult<Result<(String, Vec<Event>), Refusal>> {
+        let parsed = parse(&format!("<pubsub xmlns='{namespace}'>{actions}</pubsub>"))?;
         let context = self.context(standing);
         let mut response = Arena::try_new(Default::default())?;
         block_on(async {
@@ -84,7 +110,18 @@ impl Service {
                 Ok(Request::Retract(request)) => {
                     retract(&context, &request, &mut transaction).await
                 }
-                Ok(Request::Items(_)) => return Err("not a write".into()),
+                Ok(Request::Create(request)) => create(&context, &request, &mut transaction).await,
+                Ok(Request::Configure(Configure {
+                    node,
+                    form: Some(form),
+                })) => configure(&context, node, &form, &mut transaction).await,
+                Ok(Request::Delete { node }) => delete(&context, node, &mut transaction).await,
+                Ok(Request::Purge { node }) => purge(&context, node, &mut transaction).await,
+                Ok(
+                    Request::Items(_)
+                    | Request::Configure(Configure { form: None, .. })
+                    | Request::DefaultConfiguration,
+                ) => return Err("not a write".into()),
                 Err(refusal) => Err(refusal),
             };
             Ok(match applied {
@@ -139,6 +176,90 @@ impl Service {
         retrieved
             .map(|element| Listing::of(&element.resolve(&response)?))
             .map_or_else(|refusal| Ok(Err(refusal)), |listing| listing.map(Ok))
+    }
+
+    /// Returns the configuration form of a node, or the default one.
+    fn form(
+        &self,
+        standing: &Standing<'_>,
+        node: Option<&str>,
+    ) -> TestResult<Result<String, Refusal>> {
+        let context = self.context(standing);
+        let mut response = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+        let form = block_on(async {
+            let transaction = self.storage.begin_read().await?;
+            TestResult::Ok(match node {
+                Some(node) => configuration(&context, node, &transaction, &mut response).await,
+                None => default_configuration(&context, &mut response),
+            })
+        })?;
+        Ok(match form {
+            Ok(form) => {
+                let mut xml = String::new();
+                form.resolve(&response)?.write_xml(&mut xml)?;
+                Ok(xml)
+            }
+            Err(refusal) => Err(refusal),
+        })
+    }
+
+    fn create(&self, node: &str, fields: &str) -> TestResult {
+        let actions = format!(
+            "<create node='{node}'/><configure>{}</configure>",
+            submit(fields)
+        );
+        let (xml, events) = self
+            .write(&Standing::Owner, &actions)?
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        assert_eq!((xml.as_str(), events.as_slice()), ("", [].as_slice()));
+        Ok(())
+    }
+
+    fn configure(&self, node: &str, fields: &str) -> TestResult<Result<Vec<Event>, Refusal>> {
+        self.manage(
+            &Standing::Owner,
+            &format!("<configure node='{node}'>{}</configure>", submit(fields)),
+        )
+    }
+
+    fn config(&self, node: &str) -> TestResult<Option<NodeConfig>> {
+        let stored = block_on(async {
+            let transaction = self.storage.begin_read().await?;
+            TestResult::Ok(transaction.pubsub_node(SERVICE, node).await?)
+        })?;
+        stored
+            .map(|stored| NodeConfig::decode(&stored.record).ok_or_else(|| "broken record".into()))
+            .transpose()
+    }
+
+    fn usage(&self) -> TestResult<PubsubUsage> {
+        block_on(async {
+            let transaction = self.storage.begin_read().await?;
+            Ok(transaction.pubsub_usage(SERVICE).await?)
+        })
+    }
+
+    fn subscribe(&self, node: &str, jid: &str) -> TestResult {
+        block_on(async {
+            let mut transaction = self.storage.begin_write().await?;
+            transaction
+                .put_pubsub_subscription(SERVICE, node, jid, b"", self.profile.quota)
+                .await?;
+            transaction.commit().await?;
+            Ok(())
+        })
+    }
+
+    fn subscribers(&self, node: &str) -> TestResult<Vec<String>> {
+        let subscriptions = block_on(async {
+            let transaction = self.storage.begin_read().await?;
+            TestResult::Ok(
+                transaction
+                    .pubsub_subscriptions_after(SERVICE, node, None, NonZeroUsize::MAX)
+                    .await?,
+            )
+        })?;
+        Ok(subscriptions.into_iter().map(|(jid, _)| jid).collect())
     }
 
     fn list(&self, actions: &str) -> TestResult<Listing> {
@@ -200,6 +321,23 @@ impl Listing {
     fn paging(&self) -> TestResult<&Paging> {
         self.page.as_ref().ok_or_else(|| "missing paging".into())
     }
+}
+
+fn submit(fields: &str) -> String {
+    format!(
+        "<x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>{NODE_CONFIG_FORM_TYPE}</value></field>{fields}</x>"
+    )
+}
+
+fn field(var: &str, value: &str) -> String {
+    format!("<field var='pubsub#{var}'><value>{value}</value></field>")
+}
+
+fn evictions<const N: usize>(node: &str, ids: [&str; N]) -> Vec<Event> {
+    vec![Event::Evicted {
+        node: node.into(),
+        items: ids.map(String::from).into(),
+    }]
 }
 
 fn set(content: &str) -> String {
@@ -270,6 +408,439 @@ fn a_publish_creates_the_node_and_reports_the_item() -> TestResult {
 }
 
 #[test]
+fn a_created_node_has_the_default_settings_under_those_of_its_form() -> TestResult {
+    let service = Service::new()?;
+    assert_eq!(
+        service.write(&Standing::Owner, "<create node='plain'/>")?,
+        Ok((String::new(), Vec::new()))
+    );
+    assert_eq!(
+        service.config("plain")?.as_ref(),
+        Some(&service.profile.defaults)
+    );
+    service.create(
+        "open",
+        &format!(
+            "{}{}",
+            field("access_model", "open"),
+            field("max_items", "2")
+        ),
+    )?;
+    assert_eq!(
+        service.config("open")?,
+        Some(NodeConfig {
+            access: AccessModel::Open,
+            max_items: MaxItems::Count(NonZeroU32::new(2).ok_or("zero")?),
+            ..service.profile.defaults.clone()
+        })
+    );
+    assert_eq!(service.list("<items node='open'/>")?.ids, [""; 0]);
+    service.fill("open", 0..3)?;
+    assert_eq!(service.list("<items node='open'/>")?.ids, ["1", "2"]);
+    Ok(())
+}
+
+#[test]
+fn a_refused_creation_changes_nothing() -> TestResult {
+    let mut service = Service::new()?;
+    service.create("a", &field("title", "First"))?;
+    service.fill("a", 0..1)?;
+    service.create("b", "")?;
+    let refused = |service: &Service, node: &str, fields: &str| -> TestResult<_> {
+        let before = (service.usage()?, service.config("a")?);
+        let actions = format!(
+            "<create node='{node}'/><configure>{}</configure>",
+            submit(fields)
+        );
+        let refusal = service.write(&Standing::Owner, &actions)?.err();
+        assert_eq!((service.usage()?, service.config("a")?), before);
+        Ok(refusal)
+    };
+    assert_eq!(
+        refused(&service, &"n".repeat(256), "")?,
+        Some(Refusal::TooLong)
+    );
+    let groups: String = (0..20)
+        .map(|index| format!("<value>{index:0>1000}</value>"))
+        .collect();
+    let groups = format!("<field var='pubsub#roster_groups_allowed'>{groups}</field>");
+    assert_eq!(refused(&service, "c", &groups)?, Some(Refusal::TooLong));
+
+    let quota = service.profile.quota;
+    let limit = usize::try_from(service.usage()?.bytes)?;
+    service.profile.quota.max_bytes = NonZeroUsize::new(limit).ok_or("zero")?;
+    assert_eq!(
+        refused(&service, "c", "")?,
+        Some(Refusal::ByteLimit { limit })
+    );
+    service.profile.quota = quota;
+
+    service.create("c", "")?;
+    assert_eq!(
+        refused(&service, "d", "")?,
+        Some(Refusal::NodeLimit { limit: 3 })
+    );
+    assert_eq!(
+        refused(&service, "a", &field("title", "Second"))?,
+        Some(Refusal::NodeExists)
+    );
+    assert_eq!(service.list("<items node='a'/>")?.ids, ["0"]);
+    Ok(())
+}
+
+#[test]
+fn a_configuration_form_shows_the_node_or_the_defaults() -> TestResult {
+    let service = Service::new()?;
+    service.create("n", &field("title", "Musings"))?;
+    let form = |config: &NodeConfig| -> TestResult<String> {
+        let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+        let form = config.form_in(&service.profile, &mut arena)?;
+        let mut xml = String::new();
+        form.resolve(&arena)?.write_xml(&mut xml)?;
+        Ok(xml)
+    };
+    let titled = NodeConfig {
+        title: "Musings".into(),
+        ..service.profile.defaults.clone()
+    };
+    assert_eq!(
+        service.form(&Standing::Owner, Some("n"))?,
+        Ok(format!(
+            r#"<pubsub xmlns="{OWNER_NAMESPACE}"><configure node="n">{}</configure></pubsub>"#,
+            form(&titled)?
+        ))
+    );
+    assert_eq!(
+        service.form(&Standing::Owner, None)?,
+        Ok(format!(
+            r#"<pubsub xmlns="{OWNER_NAMESPACE}"><default>{}</default></pubsub>"#,
+            form(&service.profile.defaults)?
+        ))
+    );
+    assert_eq!(
+        service.form(&Standing::Owner, Some("missing"))?,
+        Err(Refusal::NodeMissing)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_largest_configuration_fits_one_form() -> TestResult {
+    let service = Service::new()?;
+    let groups: Vec<_> = (0..)
+        .map(|index| format!("{index:x}"))
+        .scan(0, |bytes, group| {
+            *bytes += group.len() + 3;
+            (*bytes < MAX_PUBSUB_NODE_RECORD_BYTES - 200).then_some(group)
+        })
+        .collect();
+    let values: String = groups
+        .iter()
+        .map(|group| format!("<value>{group}</value>"))
+        .collect();
+    service.create(
+        "n",
+        &format!("<field var='pubsub#roster_groups_allowed'>{values}</field>"),
+    )?;
+    let form = service
+        .form(&Standing::Owner, Some("n"))?
+        .map_err(|refusal| format!("{refusal:?}"))?;
+    assert!(groups.len() > 2_000);
+    assert!(
+        groups
+            .iter()
+            .all(|group| form.contains(&format!("<value>{group}</value>")))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_submitted_form_changes_only_the_settings_it_names() -> TestResult {
+    let service = Service::new()?;
+    service.create(
+        "n",
+        &format!(
+            "{}{}{}",
+            field("access_model", "open"),
+            field("title", "Musings"),
+            field("send_last_published_item", "never")
+        ),
+    )?;
+    let created = service.config("n")?.ok_or("missing node")?;
+    assert_eq!(
+        service.configure("n", &field("access_model", "whitelist"))?,
+        Ok(Vec::new())
+    );
+    let expected = NodeConfig {
+        access: AccessModel::Whitelist,
+        title: "Musings".into(),
+        send_last_item: SendLastItem::Never,
+        ..service.profile.defaults.clone()
+    };
+    assert_ne!(created, expected);
+    assert_eq!(service.config("n")?.as_ref(), Some(&expected));
+
+    assert_eq!(service.configure("n", "")?, Ok(Vec::new()));
+    for (fields, refusal) in [
+        (
+            format!("{}{}", field("title", "Other"), field("max_items", "0")),
+            Refusal::UnacceptableConfig,
+        ),
+        (
+            format!(
+                "{}{}",
+                field("title", "Other"),
+                field("access_model", "authorize")
+            ),
+            Refusal::UnsupportedAccessModel,
+        ),
+    ] {
+        assert_eq!(service.configure("n", &fields)?, Err(refusal));
+    }
+    let cancel = |node: &str| {
+        service.manage(
+            &Standing::Owner,
+            &format!(
+                "<configure node='{node}'><x xmlns='jabber:x:data' type='cancel'>{}</x></configure>",
+                field("title", "Other")
+            ),
+        )
+    };
+    assert_eq!(cancel("n")?, Ok(Vec::new()));
+    assert_eq!(service.config("n")?.as_ref(), Some(&expected));
+
+    assert_eq!(cancel("missing")?, Err(Refusal::NodeMissing));
+    assert_eq!(service.configure("missing", "")?, Err(Refusal::NodeMissing));
+    assert_eq!(service.config("missing")?, None);
+    Ok(())
+}
+
+#[test]
+fn a_lowered_item_limit_removes_and_reports_the_oldest_items() -> TestResult {
+    let service = Service::unlimited()?;
+    service.fill("n", 0..5)?;
+    let ids = || TestResult::Ok(service.list("<items node='n'/>")?.ids);
+    assert_eq!(
+        service.configure("n", &field("max_items", "5"))?,
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        service.configure("n", &field("max_items", "3"))?,
+        Ok(evictions("n", ["0", "1"]))
+    );
+    assert_eq!(ids()?, ["2", "3", "4"]);
+    assert_eq!(
+        service.configure("n", &field("persist_items", "0"))?,
+        Ok(evictions("n", ["2", "3"]))
+    );
+    assert_eq!(ids()?, ["4"]);
+    assert_eq!(
+        service.configure(
+            "n",
+            &format!(
+                "{}{}",
+                field("persist_items", "1"),
+                field("max_items", "max")
+            )
+        )?,
+        Ok(Vec::new())
+    );
+    service.fill("n", 5..9)?;
+    assert_eq!(ids()?, ["4", "5", "6", "7", "8"]);
+    Ok(())
+}
+
+/// Submits `fields` to a node with `created` settings and five items, after the operator lowers the limit to `ceiling`.
+/// Returns the events and the items that are left.
+fn configure_over_a_lowered_ceiling(
+    created: &str,
+    ceiling: u32,
+    fields: &str,
+) -> TestResult<(Vec<Event>, Vec<String>)> {
+    let mut service = Service::new()?;
+    service.create("n", created)?;
+    service.fill("n", 0..5)?;
+    service.profile.max_items = NonZeroU32::new(ceiling).ok_or("zero")?;
+    let events = service
+        .configure("n", fields)?
+        .map_err(|refusal| format!("{refusal:?}"))?;
+    Ok((events, service.list("<items node='n'/>")?.ids))
+}
+
+#[test]
+fn a_form_that_lowers_the_limit_of_the_node_applies_a_limit_that_the_operator_lowered() -> TestResult
+{
+    let limit = |value| field("max_items", value);
+    for (created, ceiling, fields, kept) in [
+        (limit("5"), 2, limit("2"), 2),
+        (limit("5"), 2, limit("3"), 2),
+        (limit("5"), 2, limit("1"), 1),
+        (limit("max"), 2, limit("2"), 2),
+        (limit("max"), 2, limit("9"), 2),
+        (limit("5"), 1, field("persist_items", "0"), 1),
+        (limit("max"), 1, field("persist_items", "false"), 1),
+        (
+            limit("5"),
+            2,
+            format!("{}{}", limit("max"), field("persist_items", "0")),
+            1,
+        ),
+    ] {
+        assert_eq!(
+            configure_over_a_lowered_ceiling(&created, ceiling, &fields)?,
+            (
+                vec![Event::Evicted {
+                    node: "n".into(),
+                    items: numbers(0..5 - kept),
+                }],
+                numbers(5 - kept..5)
+            ),
+            "{fields} over {created} with {ceiling}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_form_that_does_not_lower_the_limit_of_the_node_keeps_the_items_above_that_of_the_operator()
+-> TestResult {
+    let limit = |value| field("max_items", value);
+    let title = field("title", "Musings");
+    for (created, fields) in [
+        (limit("5"), String::new()),
+        (limit("5"), title.clone()),
+        (limit("max"), title.clone()),
+        (
+            limit("5"),
+            format!("{title}{}{}", limit("5"), field("persist_items", "1")),
+        ),
+        (limit("max"), format!("{title}{}", limit("max"))),
+        (limit("5"), limit("6")),
+        (limit("5"), limit("max")),
+    ] {
+        assert_eq!(
+            configure_over_a_lowered_ceiling(&created, 2, &fields)?,
+            (Vec::new(), numbers(0..5)),
+            "{fields} over {created}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_configuration_over_the_byte_limit_is_refused() -> TestResult {
+    let mut service = Service::new()?;
+    service.create("n", "")?;
+    let before = service.config("n")?;
+    let limit = usize::try_from(service.usage()?.bytes)?;
+    service.profile.quota.max_bytes = NonZeroUsize::new(limit).ok_or("zero")?;
+    assert_eq!(
+        service.configure("n", &field("title", "Musings"))?,
+        Err(Refusal::ByteLimit { limit })
+    );
+    assert_eq!(service.config("n")?, before);
+    assert_eq!(
+        service.configure("n", &field("access_model", "open"))?,
+        Ok(Vec::new())
+    );
+    Ok(())
+}
+
+#[test]
+fn a_purge_empties_the_node_and_keeps_the_rest() -> TestResult {
+    let service = Service::unlimited()?;
+    service.create("n", &field("title", "Musings"))?;
+    service.subscribe("n", "friend@denmark.example/desk")?;
+    let before = service.config("n")?;
+    service.fill("n", 0..3)?;
+    service.fill("other", 0..1)?;
+    for case in ["full", "already empty"] {
+        assert_eq!(
+            service.manage(&Standing::Owner, "<purge node='n'/>")?,
+            Ok(vec![Event::Purged { node: "n".into() }]),
+            "{case}"
+        );
+        assert_eq!(service.list("<items node='n'/>")?.ids, [""; 0], "{case}");
+    }
+    assert_eq!(service.config("n")?, before);
+    assert_eq!(service.subscribers("n")?, ["friend@denmark.example/desk"]);
+    assert_eq!(service.list("<items node='other'/>")?.ids, ["0"]);
+    assert_eq!(
+        service.manage(&Standing::Owner, "<purge node='missing'/>")?,
+        Err(Refusal::NodeMissing)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_deleted_node_leaves_nothing_to_a_new_one_of_the_same_name() -> TestResult {
+    let service = Service::unlimited()?;
+    service.create("n", &field("title", "Musings"))?;
+    service.fill("n", 0..3)?;
+    service.subscribe("n", "friend@denmark.example/desk")?;
+    service.fill("other", 0..1)?;
+    assert_eq!(
+        service.manage(&Standing::Owner, "<delete node='n'/>")?,
+        Ok(vec![Event::Deleted { node: "n".into() }])
+    );
+    assert_eq!(
+        service.read(&Standing::Owner, "<items node='n'/>")?,
+        Err(Refusal::NodeMissing)
+    );
+    assert_eq!(
+        service.manage(&Standing::Owner, "<delete node='n'/>")?,
+        Err(Refusal::NodeMissing)
+    );
+
+    service.create("n", "")?;
+    assert_eq!(service.list("<items node='n'/>")?.ids, [""; 0]);
+    assert_eq!(service.subscribers("n")?, [""; 0]);
+    assert_eq!(
+        service.config("n")?.as_ref(),
+        Some(&service.profile.defaults)
+    );
+    assert_eq!(service.list("<items node='other'/>")?.ids, ["0"]);
+    Ok(())
+}
+
+#[test]
+fn only_the_owner_manages_nodes() -> TestResult {
+    let service = Service::new()?;
+    service.create("open", &field("access_model", "open"))?;
+    service.fill("open", 0..1)?;
+    let before = (service.usage()?, service.config("open")?);
+    for standing in [&COMPANY, &Standing::Other] {
+        for node in ["open", "missing"] {
+            assert_eq!(
+                service.write(standing, &format!("<create node='{node}'/>"))?,
+                Err(Refusal::Forbidden)
+            );
+            assert_eq!(service.form(standing, Some(node))?, Err(Refusal::Forbidden));
+            for actions in [
+                format!(
+                    "<configure node='{node}'>{}</configure>",
+                    submit(&field("max_items", "2"))
+                ),
+                format!(
+                    "<configure node='{node}'><x xmlns='jabber:x:data' type='cancel'/></configure>"
+                ),
+                format!("<purge node='{node}'/>"),
+                format!("<delete node='{node}'/>"),
+            ] {
+                assert_eq!(
+                    service.manage(standing, &actions)?,
+                    Err(Refusal::Forbidden),
+                    "{actions}"
+                );
+            }
+        }
+        assert_eq!(service.form(standing, None)?, Err(Refusal::Forbidden));
+    }
+    assert_eq!((service.usage()?, service.config("open")?), before);
+    Ok(())
+}
+
+#[test]
 fn a_full_node_reports_the_items_it_dropped() -> TestResult {
     let service = Service::new()?;
     service.publish("n", "1", "<a xmlns='urn:a'/>")?;
@@ -280,10 +851,7 @@ fn a_full_node_reports_the_items_it_dropped() -> TestResult {
     );
     assert_eq!(
         service.publish("n", "2", "<a xmlns='urn:a'/>")?[1..],
-        [Event::Evicted {
-            node: "n".into(),
-            items: vec!["1".into()],
-        }]
+        evictions("n", ["1"])
     );
     assert_eq!(service.list("<items node='n'/>")?.ids, ["2"]);
     Ok(())
@@ -404,12 +972,6 @@ fn a_payload_keeps_its_namespaces_language_and_space() -> TestResult {
 fn limits_refuse_a_publish_and_leave_the_service_as_it_was() -> TestResult {
     let mut service = Service::new()?;
     service.profile.max_item_bytes = NonZeroUsize::new(100).ok_or("zero")?;
-    let usage = |service: &Service| {
-        block_on(async {
-            let transaction = service.storage.begin_read().await?;
-            TestResult::Ok(transaction.pubsub_usage(SERVICE).await?)
-        })
-    };
     let item = |node: &str, id: &str, text: &str| {
         format!(
             "<publish node='{node}'><item id='{id}'><a xmlns='urn:a'>{text}</a></item></publish>"
@@ -420,7 +982,7 @@ fn limits_refuse_a_publish_and_leave_the_service_as_it_was() -> TestResult {
     service
         .write(&Standing::Owner, &item("a", "1", &largest))?
         .map_err(|_| "refused the largest payload")?;
-    let before = usage(&service)?;
+    let before = service.usage()?;
 
     let too_big = item("b", "1", &format!("{largest}x"));
     assert_eq!(
@@ -449,12 +1011,12 @@ fn limits_refuse_a_publish_and_leave_the_service_as_it_was() -> TestResult {
         service.write(&Standing::Owner, &long_config)?,
         Err(Refusal::TooLong)
     );
-    assert_eq!(usage(&service)?, before);
+    assert_eq!(service.usage()?, before);
 
     for node in ["b", "c"] {
         service.publish(node, "1", "<a xmlns='urn:a'/>")?;
     }
-    let before = usage(&service)?;
+    let before = service.usage()?;
     assert_eq!(
         service.write(&Standing::Owner, &item("d", "1", ""))?,
         Err(Refusal::NodeLimit { limit: 3 })
@@ -465,7 +1027,7 @@ fn limits_refuse_a_publish_and_leave_the_service_as_it_was() -> TestResult {
         service.write(&Standing::Owner, &item("b", "1", "x"))?,
         Err(Refusal::ByteLimit { limit })
     );
-    assert_eq!(usage(&service)?, before);
+    assert_eq!(service.usage()?, before);
     Ok(())
 }
 
@@ -525,9 +1087,9 @@ fn a_retract_removes_the_item_and_reports_the_wish_to_notify() -> TestResult {
 fn only_the_owner_writes_and_the_access_model_decides_who_reads() -> TestResult {
     let mut service = Service::new()?;
     for (node, access) in ["open", "presence", "whitelist"].into_iter().zip([
-        crate::pubsub::AccessModel::Open,
-        crate::pubsub::AccessModel::Presence,
-        crate::pubsub::AccessModel::Whitelist,
+        AccessModel::Open,
+        AccessModel::Presence,
+        AccessModel::Whitelist,
     ]) {
         service.profile.defaults.access = access;
         service.publish(node, "1", "<a xmlns='urn:a'/>")?;
@@ -872,5 +1434,33 @@ fn a_record_or_item_that_does_not_decode_is_a_storage_failure() -> TestResult {
         )?,
         Err(Refusal::corrupt("pubsub_node_decode"))
     );
+    assert_eq!(
+        service.form(&Standing::Owner, Some("record"))?,
+        Err(Refusal::corrupt("pubsub_node_decode"))
+    );
+    assert_eq!(
+        service.configure("record", &field("title", "Musings"))?,
+        Err(Refusal::corrupt("pubsub_node_decode"))
+    );
+    for (actions, event) in [
+        (
+            "<purge node='record'/>",
+            Event::Purged {
+                node: "record".into(),
+            },
+        ),
+        (
+            "<delete node='record'/>",
+            Event::Deleted {
+                node: "record".into(),
+            },
+        ),
+    ] {
+        assert_eq!(
+            service.manage(&Standing::Owner, actions)?,
+            Ok(vec![event]),
+            "a node that does not decode can still be removed"
+        );
+    }
     Ok(())
 }

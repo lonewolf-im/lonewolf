@@ -23,8 +23,9 @@ use crate::iq::{
     IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope,
 };
 use crate::pubsub::{
-    AccessModel, Action, Context, Envelope, MaxItems, NAMESPACE, NodeConfig, Profile, Publication,
-    Refusal, Request, SendLastItem, Standing, publish, retract, retrieve,
+    AccessModel, Action, Configure, Context, Envelope, MaxItems, NAMESPACE, NodeConfig,
+    OWNER_NAMESPACE, Profile, Publication, Refusal, Request, SendLastItem, Standing, configuration,
+    configure, create, default_configuration, delete, publish, purge, retract, retrieve,
 };
 use crate::{
     CollectorSource, Effects, Extension, ExtensionFactory, HostOptions, OptionsError,
@@ -43,7 +44,7 @@ const IDENTITY: Identity = Identity {
     name: None,
 };
 const PUBLISH_OPTIONS_FEATURE: &str = "http://jabber.org/protocol/pubsub#publish-options";
-const ACCOUNT_FEATURES: [&str; 12] = [
+const ACCOUNT_FEATURES: [&str; 19] = [
     "http://jabber.org/protocol/pubsub#pubsub-on-a-jid",
     "http://jabber.org/protocol/pubsub#publish",
     "http://jabber.org/protocol/pubsub#auto-create",
@@ -56,6 +57,13 @@ const ACCOUNT_FEATURES: [&str; 12] = [
     "http://jabber.org/protocol/pubsub#config-node-max",
     "http://jabber.org/protocol/pubsub#access-whitelist",
     "http://jabber.org/protocol/pubsub#rsm",
+    "http://jabber.org/protocol/pubsub#create-nodes",
+    "http://jabber.org/protocol/pubsub#create-and-configure",
+    "http://jabber.org/protocol/pubsub#config-node",
+    "http://jabber.org/protocol/pubsub#delete-nodes",
+    "http://jabber.org/protocol/pubsub#purge-nodes",
+    "http://jabber.org/protocol/pubsub#retrieve-default",
+    "http://jabber.org/protocol/pubsub#multi-items",
 ];
 const MAX_NODE_SUBSCRIPTIONS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
@@ -152,16 +160,18 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep {
         slots: &mut Slots<'_, A, S>,
     ) -> Result<(), RegistrationError> {
         // No destination rule: it would tell a stranger that the request is forbidden instead of hiding the service.
-        for kind in [IqRequestType::Get, IqRequestType::Set] {
-            slots.iq(
-                IqRoute {
-                    scope: IqScope::Account,
-                    kind,
-                    namespace: NAMESPACE,
-                    name: "pubsub",
-                },
-                self.clone(),
-            )?;
+        for namespace in [NAMESPACE, OWNER_NAMESPACE] {
+            for kind in [IqRequestType::Get, IqRequestType::Set] {
+                slots.iq(
+                    IqRoute {
+                        scope: IqScope::Account,
+                        kind,
+                        namespace,
+                        name: "pubsub",
+                    },
+                    self.clone(),
+                )?;
+            }
         }
         slots.disco_identity(DiscoScope::Account, IDENTITY);
         for feature in ACCOUNT_FEATURES {
@@ -207,11 +217,13 @@ impl Denial {
         match refusal {
             Refusal::Malformed
             | Refusal::NodeRequired
+            | Refusal::InstantNode
             | Refusal::ItemRequired
             | Refusal::PayloadRequired
             | Refusal::InvalidPayload
             | Refusal::InvalidSpace
             | Refusal::UnacceptableConfig
+            | Refusal::UnsupportedAccessModel
             | Refusal::Unsupported(_)
             | Refusal::UnsupportedPaging => RequestOutcome::Invalid,
             Refusal::TooManyItems
@@ -227,6 +239,7 @@ impl Denial {
             | Refusal::NotInRosterGroup
             | Refusal::ClosedNode
             | Refusal::NodeMissing
+            | Refusal::NodeExists
             | Refusal::ItemMissing
             | Refusal::PreconditionNotMet => RequestOutcome::Refused,
             Refusal::Overloaded | Refusal::Internal | Refusal::Storage { .. } => {
@@ -244,9 +257,16 @@ fn operation(action: Action) -> Operation {
         Action::Create => Operation::Create,
         Action::Subscribe => Operation::Subscribe,
         Action::Unsubscribe => Operation::Unsubscribe,
-        Action::Subscriptions | Action::Affiliations | Action::Options | Action::Default => {
-            Operation::Other
-        }
+        Action::Configure => Operation::Configure,
+        Action::DefaultConfiguration => Operation::Default,
+        Action::Delete => Operation::Delete,
+        Action::Purge => Operation::Purge,
+        Action::Subscriptions
+        | Action::Affiliations
+        | Action::Options
+        | Action::DefaultOptions
+        | Action::ManageSubscriptions
+        | Action::ManageAffiliations => Operation::Other,
     }
 }
 
@@ -294,16 +314,27 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep {
                 let owner = owner(request.target)?;
                 admit(&owner, request.sender, transaction).await?;
                 let profile = self.profile(&owner)?;
-                let Request::Items(items) = envelope?.request(profile)? else {
-                    return Err(Refusal::Malformed.into());
-                };
                 let context = Context {
                     service: owner.as_str(),
                     profile,
                     standing: &Standing::Owner,
                 };
-                let items = retrieve(&context, &items, transaction, response).await?;
-                Ok(Some(items))
+                let payload = match envelope?.request(profile)? {
+                    Request::Items(items) => {
+                        retrieve(&context, &items, transaction, response).await?
+                    }
+                    Request::Configure(Configure { node, form: None }) => {
+                        configuration(&context, node, transaction, response).await?
+                    }
+                    Request::DefaultConfiguration => default_configuration(&context, response)?,
+                    Request::Publish(_)
+                    | Request::Retract(_)
+                    | Request::Create(_)
+                    | Request::Configure(Configure { form: Some(_), .. })
+                    | Request::Delete { .. }
+                    | Request::Purge { .. } => return Err(Refusal::Malformed.into()),
+                };
+                Ok(Some(payload))
             }
             .await;
             self.answer(operation, result)
@@ -361,7 +392,16 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep {
                     Request::Retract(retraction) => {
                         retract(&context, &retraction, transaction).await?
                     }
-                    Request::Items(_) => return Err(Refusal::Malformed.into()),
+                    Request::Create(creation) => create(&context, &creation, transaction).await?,
+                    Request::Configure(Configure {
+                        node,
+                        form: Some(form),
+                    }) => configure(&context, node, &form, transaction).await?,
+                    Request::Delete { node } => delete(&context, node, transaction).await?,
+                    Request::Purge { node } => purge(&context, node, transaction).await?,
+                    Request::Items(_)
+                    | Request::Configure(Configure { form: None, .. })
+                    | Request::DefaultConfiguration => return Err(Refusal::Malformed.into()),
                 };
                 Ok(applied.payload)
             }

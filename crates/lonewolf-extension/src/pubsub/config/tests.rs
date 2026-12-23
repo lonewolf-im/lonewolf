@@ -131,7 +131,7 @@ fn the_form_offers_only_the_access_models_of_the_service() -> TestResult {
     assert!(xml.starts_with(concat!(
         r#"<x xmlns="jabber:x:data" type="form"><field type="hidden" var="FORM_TYPE"><value>http://jabber.org/protocol/pubsub#node_config</value></field>"#,
         r#"<field label="Who may subscribe and retrieve items" type="list-single" var="pubsub#access_model"><value>presence</value><option label="open"><value>open</value></option><option label="whitelist"><value>whitelist</value></option></field>"#,
-        r#"<field label="Roster groups allowed to subscribe and retrieve items" type="text-multi" var="pubsub#roster_groups_allowed"/>"#,
+        r#"<field label="Roster groups allowed to subscribe and retrieve items" type="list-multi" var="pubsub#roster_groups_allowed"/>"#,
         r#"<field label="Persist items to storage" type="boolean" var="pubsub#persist_items"><value>1</value></field>"#,
     )), "{xml}");
 
@@ -141,7 +141,79 @@ fn the_form_offers_only_the_access_models_of_the_service() -> TestResult {
             PUBLISH_OPTIONS_FORM_TYPE,
             &profile
         )?,
-        Err(Refusal::UnacceptableConfig)
+        Err(Refusal::UnsupportedAccessModel)
+    );
+    Ok(())
+}
+
+#[test]
+fn the_form_describes_every_setting_and_its_choices() -> TestResult {
+    let mut arena = Arena::try_new(Default::default())?;
+    let form = customized().form_in(&profile(), &mut arena)?;
+    let mut xml = String::new();
+    form.resolve(&arena)?.write_xml(&mut xml)?;
+    assert_eq!(
+        xml,
+        concat!(
+            r#"<x xmlns="jabber:x:data" type="form"><field type="hidden" var="FORM_TYPE"><value>http://jabber.org/protocol/pubsub#node_config</value></field>"#,
+            r#"<field label="Who may subscribe and retrieve items" type="list-single" var="pubsub#access_model"><value>roster</value><option label="open"><value>open</value></option><option label="presence"><value>presence</value></option><option label="roster"><value>roster</value></option><option label="whitelist"><value>whitelist</value></option></field>"#,
+            r#"<field label="Roster groups allowed to subscribe and retrieve items" type="list-multi" var="pubsub#roster_groups_allowed"><value>Friends &amp; Family</value><value>Work</value><option label="Friends &amp; Family"><value>Friends &amp; Family</value></option><option label="Work"><value>Work</value></option></field>"#,
+            r#"<field label="Persist items to storage" type="boolean" var="pubsub#persist_items"><value>0</value></field>"#,
+            r#"<field label="Max number of items to persist" type="text-single" var="pubsub#max_items"><value>max</value></field>"#,
+            r#"<field label="When to send the last published item" type="list-single" var="pubsub#send_last_published_item"><value>on_sub</value><option label="never"><value>never</value></option><option label="on_sub"><value>on_sub</value></option><option label="on_sub_and_presence"><value>on_sub_and_presence</value></option></field>"#,
+            r#"<field label="Deliver event notifications" type="boolean" var="pubsub#deliver_notifications"><value>0</value></field>"#,
+            r#"<field label="Deliver payloads with event notifications" type="boolean" var="pubsub#deliver_payloads"><value>0</value></field>"#,
+            r#"<field label="Notify subscribers when items are removed from the node" type="boolean" var="pubsub#notify_retract"><value>1</value></field>"#,
+            r#"<field label="Notify subscribers when the node is deleted" type="boolean" var="pubsub#notify_delete"><value>1</value></field>"#,
+            r#"<field label="Who may publish items" type="list-single" var="pubsub#publish_model"><value>publishers</value><option label="publishers"><value>publishers</value></option></field>"#,
+            r#"<field label="A friendly name for the node" type="text-single" var="pubsub#title"><value>Princely &lt;Musings&gt;</value></field>"#,
+            r#"<field label="The type of node data" type="text-single" var="pubsub#type"><value>http://www.w3.org/2005/Atom</value></field></x>"#,
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn a_change_leaves_the_settings_that_it_does_not_name() -> TestResult {
+    let submitted = customized();
+    for named in Setting::ALL {
+        let values: String = submitted
+            .values(named)
+            .iter()
+            .map(|value| {
+                let value = value.replace('&', "&amp;").replace('<', "&lt;");
+                format!("<value>{value}</value>")
+            })
+            .collect();
+        let mut config = presence_config();
+        change(&format!("<field var='{}'>{values}</field>", named.var()))?
+            .map_err(|_| "refused")?
+            .apply(&mut config);
+        for setting in Setting::ALL {
+            let source = if setting == named {
+                submitted.clone()
+            } else {
+                presence_config()
+            };
+            assert_eq!(
+                config.values(setting),
+                source.values(setting),
+                "{setting:?} after {named:?}"
+            );
+        }
+    }
+
+    let mut config = submitted;
+    change("<field var='pubsub#roster_groups_allowed'/><field var='pubsub#title'/>")?
+        .map_err(|_| "refused")?
+        .apply(&mut config);
+    assert_eq!(
+        config,
+        NodeConfig {
+            roster_groups: Vec::new(),
+            title: String::new(),
+            ..customized()
+        }
     );
     Ok(())
 }
@@ -250,9 +322,6 @@ fn every_boolean_spelling_is_accepted() -> TestResult {
 fn unknown_repeated_and_invalid_fields_are_refused() -> TestResult {
     let long = "x".repeat(257);
     for (var, value) in [
-        ("pubsub#access_model", "authorize"),
-        ("pubsub#access_model", "Open"),
-        ("pubsub#access_model", ""),
         ("pubsub#roster_groups_allowed", ""),
         ("pubsub#persist_items", "yes"),
         ("pubsub#persist_items", ""),
@@ -277,6 +346,13 @@ fn unknown_repeated_and_invalid_fields_are_refused() -> TestResult {
             change(&field_of(var, value))?,
             Err(Refusal::UnacceptableConfig),
             "{var}={value}"
+        );
+    }
+    for model in ["authorize", "Open", ""] {
+        assert_eq!(
+            change(&field_of("pubsub#access_model", model))?,
+            Err(Refusal::UnsupportedAccessModel),
+            "{model}"
         );
     }
     for setting in Setting::ALL {

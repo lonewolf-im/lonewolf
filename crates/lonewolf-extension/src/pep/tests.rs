@@ -36,6 +36,12 @@ const PUBLISH: &str =
     "<publish node='n'><item id='1'><tune xmlns='urn:test:tune'>Aria</tune></item></publish>";
 const RETRACT: &str = "<retract node='n'><item id='1'/></retract>";
 const ITEMS: &str = "<items node='n'/>";
+const CREATE: &str = "<create node='n'/>";
+const CONFIGURE: &str = "<configure node='n'><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var='pubsub#max_items'><value>2</value></field></x></configure>";
+const FORM: &str = "<configure node='n'/>";
+const DEFAULT: &str = "<default/>";
+const DELETE: &str = "<delete node='n'/>";
+const PURGE: &str = "<purge node='n'/>";
 
 struct NoRouting;
 
@@ -219,18 +225,29 @@ impl Harness {
     fn handler(
         &self,
         kind: IqRequestType,
+        namespace: &str,
     ) -> TestResult<&dyn IqHandler<GlobalChunkAllocator, RedbStorage>> {
         Ok(self
             .registry
             .iq()
-            .find(IqScope::Account, kind, NAMESPACE, "pubsub")
+            .find(IqScope::Account, kind, namespace, "pubsub")
             .ok_or("missing route")?
             .as_ref())
     }
 
-    /// Returns the reply payload, after the commit and the effects of a success.
     async fn ask(
         &self,
+        kind: IqRequestType,
+        sender: &str,
+        actions: &str,
+    ) -> TestResult<Result<String, IqError>> {
+        self.ask_in(NAMESPACE, kind, sender, actions).await
+    }
+
+    /// Returns the reply payload, after the commit and the effects of a success.
+    async fn ask_in(
+        &self,
+        namespace: &str,
         kind: IqRequestType,
         sender: &str,
         actions: &str,
@@ -238,7 +255,7 @@ impl Harness {
         let mut identities = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
         let sender = Jid::parse_in(sender, &mut identities)?;
         let target = Jid::parse_in(ALICE, &mut identities)?;
-        let payload = parse(&format!("<pubsub xmlns='{NAMESPACE}'>{actions}</pubsub>")).await?;
+        let payload = parse(&format!("<pubsub xmlns='{namespace}'>{actions}</pubsub>")).await?;
         let discovery = Discovery::default();
         let request = IqRequest {
             sender: sender.resolve(&identities)?,
@@ -250,7 +267,7 @@ impl Harness {
             space: None,
             payload: payload.value().resolve(payload.arena())?,
         };
-        let handler = self.handler(kind)?;
+        let handler = self.handler(kind, namespace)?;
         let mut response = Arena::try_new(Default::default())?;
         let reply = match kind {
             IqRequestType::Get => {
@@ -312,14 +329,16 @@ fn hidden() -> IqError {
 fn accounts_are_routed_without_a_destination_rule_and_advertise_their_service() -> TestResult {
     let registries = enable(&ALL, &[("example.com", None), ("other.example", None)])?;
     let registry = &registries["example.com"];
-    for kind in [IqRequestType::Get, IqRequestType::Set] {
-        let find = |scope| registry.iq().find(scope, kind, NAMESPACE, "pubsub");
-        assert!(find(IqScope::Account).is_some());
-        assert!(find(IqScope::Server).is_none());
-        assert_eq!(
-            registry.iq().destination_rule(kind, NAMESPACE, "pubsub"),
-            None
-        );
+    for namespace in [NAMESPACE, OWNER_NAMESPACE] {
+        for kind in [IqRequestType::Get, IqRequestType::Set] {
+            let find = |scope| registry.iq().find(scope, kind, namespace, "pubsub");
+            assert!(find(IqScope::Account).is_some());
+            assert!(find(IqScope::Server).is_none());
+            assert_eq!(
+                registry.iq().destination_rule(kind, namespace, "pubsub"),
+                None
+            );
+        }
     }
     let discovery = registry.discovery();
     let pubsub_features = |scope| {
@@ -334,14 +353,21 @@ fn accounts_are_routed_without_a_destination_rule_and_advertise_their_service() 
         [
             "#access-whitelist",
             "#auto-create",
+            "#config-node",
             "#config-node-max",
+            "#create-and-configure",
+            "#create-nodes",
             "#delete-items",
+            "#delete-nodes",
             "#item-ids",
+            "#multi-items",
             "#persistent-items",
             "#publish",
             "#publish-options",
             "#pubsub-on-a-jid",
+            "#purge-nodes",
             "#retract-items",
+            "#retrieve-default",
             "#retrieve-items",
             "#rsm",
         ]
@@ -468,22 +494,82 @@ fn the_owner_publishes_reads_and_retracts() -> TestResult {
 }
 
 #[test]
+fn the_owner_manages_nodes() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        let done = Ok(String::new());
+        assert_eq!(test.ask(IqRequestType::Set, DESK, CREATE).await?, done);
+        let manage = async |kind, actions| test.ask_in(OWNER_NAMESPACE, kind, DESK, actions).await;
+        let max_items = |count| format!(r#"var="pubsub#max_items"><value>{count}</value></field>"#);
+        for (configure, count) in [(None, 1), (Some(CONFIGURE), 2)] {
+            if let Some(configure) = configure {
+                assert_eq!(manage(IqRequestType::Set, configure).await?, done);
+            }
+            let form = manage(IqRequestType::Get, FORM)
+                .await?
+                .map_err(|_| "refused form")?;
+            assert!(
+                form.starts_with(&format!(
+                    r#"<pubsub xmlns="{OWNER_NAMESPACE}"><configure node="n"><x "#
+                )),
+                "{form}"
+            );
+            assert!(form.contains(&max_items(count)), "{form}");
+        }
+        let defaults = manage(IqRequestType::Get, DEFAULT)
+            .await?
+            .map_err(|_| "refused form")?;
+        assert!(
+            defaults.starts_with(&format!(
+                r#"<pubsub xmlns="{OWNER_NAMESPACE}"><default><x "#
+            )),
+            "{defaults}"
+        );
+        assert!(defaults.contains(&max_items(1)), "{defaults}");
+        assert_eq!(manage(IqRequestType::Set, PURGE).await?, done);
+        assert_eq!(manage(IqRequestType::Set, DELETE).await?, done);
+        assert_eq!(test.usage().await?, PubsubUsage::default());
+        assert_eq!(
+            test.requests()?,
+            [
+                r#"{operation="create",outcome="ok"} 1"#,
+                r#"{operation="configure",outcome="ok"} 3"#,
+                r#"{operation="default",outcome="ok"} 1"#,
+                r#"{operation="delete",outcome="ok"} 1"#,
+                r#"{operation="purge",outcome="ok"} 1"#,
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
 fn an_action_of_the_other_stanza_type_is_malformed() -> TestResult {
     block_on(async {
         let test = Harness::new(None).await?;
-        for (kind, actions) in [
-            (IqRequestType::Get, PUBLISH),
-            (IqRequestType::Get, RETRACT),
-            (IqRequestType::Set, ITEMS),
+        test.ask(IqRequestType::Set, DESK, CREATE)
+            .await?
+            .map_err(|_| "refused")?;
+        let before = test.usage().await?;
+        for (namespace, kind, actions) in [
+            (NAMESPACE, IqRequestType::Get, PUBLISH),
+            (NAMESPACE, IqRequestType::Get, RETRACT),
+            (NAMESPACE, IqRequestType::Get, "<create node='new'/>"),
+            (NAMESPACE, IqRequestType::Set, ITEMS),
+            (OWNER_NAMESPACE, IqRequestType::Get, CONFIGURE),
+            (OWNER_NAMESPACE, IqRequestType::Get, DELETE),
+            (OWNER_NAMESPACE, IqRequestType::Get, PURGE),
+            (OWNER_NAMESPACE, IqRequestType::Set, FORM),
+            (OWNER_NAMESPACE, IqRequestType::Set, DEFAULT),
         ] {
             let error = test
-                .ask(kind, DESK, actions)
+                .ask_in(namespace, kind, DESK, actions)
                 .await?
                 .expect_err("wrong type accepted");
             assert_eq!(error.condition(), StanzaErrorCondition::BadRequest);
             assert_eq!(error.payload(), IqErrorPayload::Omit);
         }
-        assert_eq!(test.usage().await?, PubsubUsage::default());
+        assert_eq!(test.usage().await?, before);
         Ok(())
     })
 }
@@ -508,22 +594,50 @@ fn contacts_are_forbidden_and_everyone_else_sees_no_service() -> TestResult {
             ("alice@remote.example/desk", hidden()),
             ("example.com", hidden()),
         ] {
-            for (kind, actions) in [
-                (IqRequestType::Set, PUBLISH),
-                (IqRequestType::Set, RETRACT),
-                (IqRequestType::Get, ITEMS),
-                (IqRequestType::Get, "<items node='missing'/>"),
-                (IqRequestType::Get, "<items/>"),
-                (IqRequestType::Get, "<subscriptions/>"),
-                (IqRequestType::Set, "<publish node='n'/>"),
+            for (namespace, kind, actions) in [
+                (NAMESPACE, IqRequestType::Set, PUBLISH),
+                (NAMESPACE, IqRequestType::Set, RETRACT),
+                (NAMESPACE, IqRequestType::Get, ITEMS),
+                (NAMESPACE, IqRequestType::Get, "<items node='missing'/>"),
+                (NAMESPACE, IqRequestType::Get, "<items/>"),
+                (NAMESPACE, IqRequestType::Get, "<subscriptions/>"),
+                (NAMESPACE, IqRequestType::Set, "<publish node='n'/>"),
                 (
+                    NAMESPACE,
                     IqRequestType::Set,
                     "<retract node='missing'><item id='1'/></retract>",
                 ),
-                (IqRequestType::Set, ""),
+                (NAMESPACE, IqRequestType::Set, ""),
+                (NAMESPACE, IqRequestType::Set, CREATE),
+                (NAMESPACE, IqRequestType::Set, "<create node='new'/>"),
+                (NAMESPACE, IqRequestType::Set, "<create/>"),
+                (OWNER_NAMESPACE, IqRequestType::Get, FORM),
+                (
+                    OWNER_NAMESPACE,
+                    IqRequestType::Get,
+                    "<configure node='missing'/>",
+                ),
+                (OWNER_NAMESPACE, IqRequestType::Get, DEFAULT),
+                (OWNER_NAMESPACE, IqRequestType::Set, CONFIGURE),
+                (OWNER_NAMESPACE, IqRequestType::Set, DELETE),
+                (
+                    OWNER_NAMESPACE,
+                    IqRequestType::Set,
+                    "<delete node='missing'/>",
+                ),
+                (OWNER_NAMESPACE, IqRequestType::Set, "<delete/>"),
+                (OWNER_NAMESPACE, IqRequestType::Set, PURGE),
+                (
+                    OWNER_NAMESPACE,
+                    IqRequestType::Set,
+                    "<purge node='missing'/>",
+                ),
+                (OWNER_NAMESPACE, IqRequestType::Get, "<subscriptions/>"),
+                (OWNER_NAMESPACE, IqRequestType::Set, "<affiliations/>"),
+                (OWNER_NAMESPACE, IqRequestType::Set, ""),
             ] {
                 assert_eq!(
-                    test.ask(kind, sender, actions).await?,
+                    test.ask_in(namespace, kind, sender, actions).await?,
                     Err(expected),
                     "{sender}: {actions}"
                 );
@@ -542,9 +656,17 @@ fn a_write_for_a_deleted_account_is_refused_and_stores_nothing() -> TestResult {
         transaction.delete_account(&key(ALICE)?).await?;
         transaction.commit().await?;
 
-        for actions in [PUBLISH, RETRACT] {
+        for (namespace, actions) in [
+            (NAMESPACE, PUBLISH),
+            (NAMESPACE, RETRACT),
+            (NAMESPACE, CREATE),
+            (OWNER_NAMESPACE, CONFIGURE),
+            (OWNER_NAMESPACE, DELETE),
+            (OWNER_NAMESPACE, PURGE),
+        ] {
             assert_eq!(
-                test.ask(IqRequestType::Set, DESK, actions).await?,
+                test.ask_in(namespace, IqRequestType::Set, DESK, actions)
+                    .await?,
                 Err(hidden())
             );
         }
@@ -556,6 +678,10 @@ fn a_write_for_a_deleted_account_is_refused_and_stores_nothing() -> TestResult {
             [
                 r#"{operation="publish",outcome="hidden"} 1"#,
                 r#"{operation="retract",outcome="hidden"} 1"#,
+                r#"{operation="create",outcome="hidden"} 1"#,
+                r#"{operation="configure",outcome="hidden"} 1"#,
+                r#"{operation="delete",outcome="hidden"} 1"#,
+                r#"{operation="purge",outcome="hidden"} 1"#,
             ]
         );
         Ok(())
@@ -569,24 +695,34 @@ fn a_missing_account_answers_like_one_that_hides_its_service() -> TestResult {
         let mut identities = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
         let sender = Jid::parse_in("stranger@example.com/desk", &mut identities)?;
         let target = Jid::parse_in("nobody@example.com", &mut identities)?;
-        let payload = parse(&format!("<pubsub xmlns='{NAMESPACE}'>{ITEMS}</pubsub>")).await?;
-        let request = IqRequest {
-            sender: sender.resolve(&identities)?,
-            target: target.resolve(&identities)?,
-            discovery: &Discovery::default(),
-            sessions: &NoRouting,
-            requester: None,
-            lang: None,
-            space: None,
-            payload: payload.value().resolve(payload.arena())?,
-        };
-        let answer = test
-            .handler(IqRequestType::Get)?
-            .get_missing_account(request, &mut Arena::try_new(Default::default())?);
-        assert_eq!(answer.err(), Some(hidden()));
+        for (namespace, actions) in [
+            (NAMESPACE, ITEMS),
+            (OWNER_NAMESPACE, FORM),
+            (OWNER_NAMESPACE, DEFAULT),
+        ] {
+            let payload = parse(&format!("<pubsub xmlns='{namespace}'>{actions}</pubsub>")).await?;
+            let request = IqRequest {
+                sender: sender.resolve(&identities)?,
+                target: target.resolve(&identities)?,
+                discovery: &Discovery::default(),
+                sessions: &NoRouting,
+                requester: None,
+                lang: None,
+                space: None,
+                payload: payload.value().resolve(payload.arena())?,
+            };
+            let answer = test
+                .handler(IqRequestType::Get, namespace)?
+                .get_missing_account(request, &mut Arena::try_new(Default::default())?);
+            assert_eq!(answer.err(), Some(hidden()));
+        }
         assert_eq!(
             test.requests()?,
-            [r#"{operation="items",outcome="hidden"} 1"#]
+            [
+                r#"{operation="items",outcome="hidden"} 1"#,
+                r#"{operation="configure",outcome="hidden"} 1"#,
+                r#"{operation="default",outcome="hidden"} 1"#,
+            ]
         );
         Ok(())
     })
@@ -600,11 +736,13 @@ fn requests_are_counted_by_what_kept_them_from_succeeding() -> TestResult {
             "<publish node='n'><item><a xmlns='urn:a'>{}</a></item></publish>",
             "x".repeat(64)
         );
+        let authorize = "<create node='n'/><configure><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var='pubsub#access_model'><value>authorize</value></field></x></configure>";
         for (kind, sender, actions) in [
             (IqRequestType::Set, DESK, large.as_str()),
             (IqRequestType::Set, DESK, "<publish node='n'/>"),
             (IqRequestType::Set, DESK, RETRACT),
-            (IqRequestType::Set, DESK, "<create node='n'/>"),
+            (IqRequestType::Set, DESK, "<create/>"),
+            (IqRequestType::Set, DESK, authorize),
             (IqRequestType::Set, DESK, "<subscribe node='n'/>"),
             (IqRequestType::Set, DESK, "<unsubscribe node='n'/>"),
             (IqRequestType::Get, DESK, "<affiliations/>"),
@@ -613,6 +751,18 @@ fn requests_are_counted_by_what_kept_them_from_succeeding() -> TestResult {
             (IqRequestType::Get, "stranger@example.com/desk", ITEMS),
         ] {
             assert!(test.ask(kind, sender, actions).await?.is_err(), "{actions}");
+        }
+        for (kind, sender, actions) in [
+            (IqRequestType::Get, DESK, FORM),
+            (IqRequestType::Set, DESK, "<configure/>"),
+            (IqRequestType::Get, "from@example.com/desk", DEFAULT),
+            (IqRequestType::Set, DESK, DELETE),
+            (IqRequestType::Set, "stranger@example.com/desk", PURGE),
+            (IqRequestType::Get, DESK, "<subscriptions node='n'/>"),
+            (IqRequestType::Get, DESK, "<affiliations node='n'/>"),
+        ] {
+            let answer = test.ask_in(OWNER_NAMESPACE, kind, sender, actions).await?;
+            assert!(answer.is_err(), "{actions}");
         }
         let mut transaction = test.storage.begin_write().await?;
         transaction
@@ -628,6 +778,13 @@ fn requests_are_counted_by_what_kept_them_from_succeeding() -> TestResult {
             .ask(IqRequestType::Get, DESK, "<items node='broken'/>")
             .await?;
         assert!(broken.is_err_and(|error| error.failure().is_some()));
+        let again = test
+            .ask(IqRequestType::Set, DESK, "<create node='broken'/>")
+            .await?;
+        assert_eq!(
+            again.err().map(|error| error.condition()),
+            Some(StanzaErrorCondition::Conflict)
+        );
 
         assert_eq!(
             test.requests()?,
@@ -638,10 +795,16 @@ fn requests_are_counted_by_what_kept_them_from_succeeding() -> TestResult {
                 r#"{operation="items",outcome="refused"} 1"#,
                 r#"{operation="items",outcome="hidden"} 1"#,
                 r#"{operation="items",outcome="failed"} 1"#,
-                r#"{operation="create",outcome="invalid"} 1"#,
+                r#"{operation="create",outcome="refused"} 1"#,
+                r#"{operation="create",outcome="invalid"} 2"#,
+                r#"{operation="configure",outcome="refused"} 1"#,
+                r#"{operation="configure",outcome="invalid"} 1"#,
+                r#"{operation="default",outcome="refused"} 1"#,
+                r#"{operation="delete",outcome="refused"} 1"#,
+                r#"{operation="purge",outcome="hidden"} 1"#,
                 r#"{operation="subscribe",outcome="invalid"} 1"#,
                 r#"{operation="unsubscribe",outcome="invalid"} 1"#,
-                r#"{operation="other",outcome="invalid"} 2"#,
+                r#"{operation="other",outcome="invalid"} 4"#,
             ]
         );
         Ok(())

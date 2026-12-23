@@ -1265,13 +1265,9 @@ enum Cast<A: ChunkAllocator> {
     },
     Departed {
         leaver: Occupant,
-        /// The ID of the leave, which only the leaver gets back.
-        id: Option<Box<str>>,
         status: Option<Arc<str>>,
         lang: Option<Arc<str>>,
-        destroyed: bool,
         failed: bool,
-        whois: Whois,
     },
     Destroyed {
         members: Arc<Vec<Member>>,
@@ -1376,7 +1372,6 @@ struct Broadcast<A: ChunkAllocator> {
     /// A rename walks the targets again to send the new presence once every unavailable one is out.
     second: bool,
     member: usize,
-    leaver_pending: bool,
     retained: Option<Retained>,
     claims: Option<Result<Vec<usize>, DeliveryError>>,
 }
@@ -1390,52 +1385,6 @@ impl<A: ChunkAllocator> Broadcast<A> {
             return false;
         };
         *skip == Some(target.visit) || (shown.is_none() && session(own, target.visit).is_none())
-    }
-
-    fn leaver_stanza(&self, arena: &mut Arena<A>) -> Result<(Stanza, &Occupant), DeliveryError> {
-        let Cast::Departed {
-            leaver,
-            id,
-            status,
-            lang,
-            destroyed,
-            failed,
-            whois,
-        } = &self.cast
-        else {
-            return Err(DeliveryError);
-        };
-        let sees_jids = whois.reveals_to(leaver.member.role);
-        let from = self.env.occupant(&leaver.member.nick, arena)?;
-        let to = trusted(&leaver.member.real, arena)?;
-        let codes: &[&str] = if *failed { &["110", "333"] } else { &["110"] };
-        let spec = if *destroyed {
-            PresenceSpec {
-                destroy: Some(Destroy::default()),
-                ..PresenceSpec::unavailable(Seen::destroyed(&leaver.member, sees_jids), codes)
-            }
-        } else {
-            PresenceSpec {
-                lang: lang.as_deref(),
-                status: status.as_deref(),
-                ..PresenceSpec::unavailable(Seen::left(&leaver.member, sees_jids), codes)
-            }
-        };
-        let stanza = presence_builder(from, to, &spec, arena)?
-            .id(id.as_deref())?
-            .build()?;
-        Ok((stanza, leaver))
-    }
-
-    fn emit_leaver(&self) -> Result<Outgoing<A>, DeliveryError> {
-        let mut arena = self.sender.arena()?;
-        let (stanza, leaver) = self.leaver_stanza(&mut arena)?;
-        Ok(Env::outgoing(
-            stanza,
-            arena,
-            &leaver.member.real,
-            leaver.visit,
-        ))
     }
 
     fn emit(&mut self, target: &Target) -> Result<Outgoing<A>, DeliveryError> {
@@ -1527,7 +1476,6 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 status,
                 lang,
                 failed,
-                ..
             } => {
                 let from = self.env.occupant(&leaver.member.nick, arena)?;
                 let seen = Seen::left(&leaver.member, target.sees_jids);
@@ -1632,9 +1580,6 @@ impl<A: ChunkAllocator> Broadcast<A> {
 
 impl<A: ChunkAllocator> Source<A> for Broadcast<A> {
     fn next(&mut self, gone: &HashSet<u64>) -> Option<Result<Outgoing<A>, DeliveryError>> {
-        if std::mem::take(&mut self.leaver_pending) {
-            return Some(self.emit_leaver());
-        }
         let targets = Arc::clone(&self.targets);
         let target = loop {
             let Some(target) = targets.get(self.cursor) else {
@@ -1692,7 +1637,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 stage: Stage::Others,
             })
         };
-        let broadcast = |cast, targets, leaver_pending| -> Box<dyn Source<A>> {
+        let broadcast = |cast, targets| -> Box<dyn Source<A>> {
             Box::new(Broadcast {
                 env: env.clone(),
                 sender: Arc::clone(sender),
@@ -1701,7 +1646,6 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 cursor: 0,
                 second: false,
                 member: 0,
-                leaver_pending,
                 retained: None,
                 claims: None,
             })
@@ -1736,7 +1680,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     skip: None,
                     adapted: None,
                 };
-                Some((cast, targets, false))
+                Some((cast, targets))
             }
             Some(Event::Resynced {
                 joiner,
@@ -1744,10 +1688,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 update,
             }) => {
                 into.push(welcome(joiner, false, view));
-                update.map(|update| {
-                    let (cast, targets) = publicity(update, None);
-                    (cast, targets, false)
-                })
+                update.map(|update| publicity(update, None))
             }
             Some(Event::Updated(update)) => {
                 let sender = request.as_ref().map(|request| &request.real);
@@ -1756,8 +1697,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     .iter()
                     .find(|own| Some(&own.member.real) == sender && is_adapted(own))
                     .map(|own| own.visit);
-                let (cast, targets) = publicity(update, adapted);
-                Some((cast, targets, false))
+                Some(publicity(update, adapted))
             }
             Some(Event::Renamed {
                 old,
@@ -1771,7 +1711,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     adapted: is_adapted(&occupant),
                     occupant,
                 };
-                Some((cast, targets, false))
+                Some((cast, targets))
             }
             Some(Event::Moved {
                 old,
@@ -1781,7 +1721,6 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 entered,
                 left,
                 welcome: view,
-                whois,
             }) => {
                 let own = entered
                     .targets
@@ -1794,14 +1733,11 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 if let Some(joined) = joined {
                     let cast = Cast::Departed {
                         leaver: joined,
-                        id: None,
                         status: None,
                         lang: None,
-                        destroyed: false,
                         failed: false,
-                        whois,
                     };
-                    into.push(broadcast(cast, Arc::clone(&own), false));
+                    into.push(broadcast(cast, Arc::clone(&own)));
                 }
                 let unavailable = if vacated {
                     Arc::clone(&entered.targets)
@@ -1812,7 +1748,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     old,
                     mover: mover.clone(),
                 };
-                into.push(broadcast(vacated, unavailable, false));
+                into.push(broadcast(vacated, unavailable));
                 let adapted = is_adapted(&mover).then_some(mover.visit);
                 let presence = Cast::Presence {
                     shown: None,
@@ -1820,14 +1756,11 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     skip: None,
                     adapted,
                 };
-                into.push(broadcast(presence, own, false));
+                into.push(broadcast(presence, own));
                 let (cast, targets) = publicity(entered, None);
-                into.push(broadcast(cast, targets, false));
+                into.push(broadcast(cast, targets));
                 renamed_welcome = view.map(|view| welcome(mover, false, view));
-                left.map(|left| {
-                    let (cast, targets) = publicity(left, None);
-                    (cast, targets, false)
-                })
+                left.map(|left| publicity(left, None))
             }
             Some(Event::Departed {
                 leaver,
@@ -1844,22 +1777,54 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     .and(request.as_ref())
                     .and_then(|request| request.lang.as_deref())
                     .map(Arc::from);
-                let cast = Cast::Departed {
-                    leaver,
-                    id: request.as_mut().and_then(|request| request.id.take()),
-                    status,
-                    lang,
-                    destroyed,
-                    failed,
-                    whois,
-                };
-                if let Some(remaining) = remaining {
-                    into.push(broadcast(cast, targets, notify_leaver));
-                    let (cast, targets) = publicity(remaining, None);
-                    Some((cast, targets, false))
-                } else {
-                    Some((cast, targets, notify_leaver))
+                let id = request.as_mut().and_then(|request| request.id.take());
+                if notify_leaver {
+                    let (env, sender) = (env.clone(), Arc::clone(sender));
+                    let (status, lang) = (status.clone(), lang.clone());
+                    into.push(Box::new(Each {
+                        items: vec![leaver.clone()].into_iter(),
+                        visit: |leaver: &Occupant| leaver.visit,
+                        build: move |leaver: &Occupant| {
+                            let mut arena = sender.arena()?;
+                            let Occupant { member, visit } = leaver;
+                            let sees_jids = whois.reveals_to(member.role);
+                            let from = env.occupant(&member.nick, &mut arena)?;
+                            let to = trusted(&member.real, &mut arena)?;
+                            let codes: &[&str] = if failed { &["110", "333"] } else { &["110"] };
+                            let left =
+                                PresenceSpec::unavailable(Seen::left(member, sees_jids), codes);
+                            let spec = if destroyed {
+                                PresenceSpec {
+                                    seen: Seen::destroyed(member, sees_jids),
+                                    destroy: Some(Destroy::default()),
+                                    ..left
+                                }
+                            } else {
+                                PresenceSpec {
+                                    lang: lang.as_deref(),
+                                    status: status.as_deref(),
+                                    ..left
+                                }
+                            };
+                            let stanza = presence_builder(from, to, &spec, &mut arena)?
+                                .id(id.as_deref())?
+                                .build()?;
+                            Ok(Env::outgoing(stanza, arena, &member.real, *visit))
+                        },
+                    }));
                 }
+                Some(match remaining {
+                    Some(remaining) => publicity(remaining, None),
+                    None => {
+                        let cast = Cast::Departed {
+                            leaver,
+                            status,
+                            lang,
+                            failed,
+                        };
+                        (cast, targets)
+                    }
+                })
             }
             Some(Event::Destroyed {
                 members,
@@ -1872,11 +1837,9 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                     alternate,
                     reason,
                 };
-                Some((cast, targets, false))
+                Some((cast, targets))
             }
-            Some(Event::Closed { members, targets }) => {
-                Some((Cast::Closed { members }, targets, false))
-            }
+            Some(Event::Closed { members, targets }) => Some((Cast::Closed { members }, targets)),
             Some(Event::Configured {
                 changes,
                 removed,
@@ -1902,7 +1865,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 nick,
                 message,
                 targets,
-            }) => Some((Cast::Message { nick, message }, targets, false)),
+            }) => Some((Cast::Message { nick, message }, targets)),
             Some(Event::Private {
                 from_nick,
                 to,
@@ -2003,14 +1966,14 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                         actor: actor.clone(),
                     });
                 for cast in kicked.chain(regraded) {
-                    into.push(broadcast(cast, Arc::clone(&targets), false));
+                    into.push(broadcast(cast, Arc::clone(&targets)));
                 }
             }
         }
-        if let Some((cast, targets, leaver_pending)) = cast
-            && (!targets.is_empty() || leaver_pending)
+        if let Some((cast, targets)) = cast
+            && !targets.is_empty()
         {
-            into.push(broadcast(cast, targets, leaver_pending));
+            into.push(broadcast(cast, targets));
         }
         into.extend(renamed_welcome);
         if let Some(Lapsed { cause, entries }) = lapsed {
@@ -2031,7 +1994,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             into.push(reply_source(reply, request, refused));
         }
         if let Some((changes, targets)) = notice.filter(|(_, targets)| !targets.is_empty()) {
-            into.push(broadcast(Cast::Configured(changes), targets, false));
+            into.push(broadcast(Cast::Configured(changes), targets));
         }
         if let Some(Invited {
             inviter,

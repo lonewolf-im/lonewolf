@@ -825,7 +825,6 @@ pub(super) enum Event<A: ChunkAllocator> {
         entered: Publicised,
         left: Option<Publicised>,
         welcome: Option<RoomView>,
-        whois: Whois,
     },
     /// To the leaver when `notify_leaver`, and to each of `targets`, which no longer holds the leaver.
     /// `destroyed` is set when this leave emptied a locked room, which the leaver is told with the destroy form.
@@ -1889,7 +1888,6 @@ impl Room {
             entered,
             left,
             welcome,
-            whois: self.config.whois,
         };
         ctx.told(Change::Renamed, event).lapsing(lapsed)
     }

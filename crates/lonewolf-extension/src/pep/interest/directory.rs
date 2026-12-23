@@ -5,7 +5,7 @@ use std::mem;
 use std::sync::Arc;
 
 use lonewolf_storage::account::AccountKey;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 
 use super::Tracked;
 use super::line::Line;
@@ -404,6 +404,8 @@ impl Query {
                             }
                         }
                     }
+                    // A plain unlock lets this thread take the lock again before those that wait for it.
+                    MutexGuard::unlock_fair(state);
                 }
             }
         }
@@ -452,6 +454,8 @@ impl Query {
                     each(&mut state, *id);
                 }
             }
+            // A plain unlock lets this thread take the lock again before those that wait for it.
+            MutexGuard::unlock_fair(state);
         }
     }
 }

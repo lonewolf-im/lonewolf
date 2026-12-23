@@ -13,7 +13,7 @@ use lonewolf_xmpp::stanza::{BuildError, Element, rsm};
 use super::protocol::{MAX_REPLY_ITEMS, configuration_in, item_in, published_in, retrieved_in};
 use super::{
     Access, ConfigChange, ConfigForm, Create, Event, Items, NodeConfig, Profile, Publish, Refusal,
-    Retract, Standing, read_access,
+    Retract, Standing, parse_payload, read_access,
 };
 use crate::detached::{self, EncodeError, Inherited};
 use crate::iq::XmlSpace;
@@ -46,6 +46,9 @@ pub struct Publication<'a> {
 pub struct Applied {
     pub payload: Option<Element>,
     pub events: Vec<Event>,
+    /// Decides who hears of the events: the configuration that a deleted node had, or else the one that is stored now.
+    /// `None` when the stored one cannot be read.
+    pub config: Option<NodeConfig>,
 }
 
 /// Stores one item and creates its node when there is none.
@@ -120,10 +123,11 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
     Ok(Applied {
         payload: Some(payload),
         events,
+        config: Some(config),
     })
 }
 
-pub async fn retract<T: PubsubWrites>(
+pub async fn retract<T: PubsubReads + PubsubWrites>(
     context: &Context<'_>,
     request: &Retract<'_>,
     transaction: &mut T,
@@ -143,6 +147,7 @@ pub async fn retract<T: PubsubWrites>(
             items: vec![request.item.into()],
             notify: request.notify,
         }],
+        config: stored_config(context, request.node, transaction).await?,
     })
 }
 
@@ -152,10 +157,11 @@ pub async fn create<T: PubsubWrites>(
     transaction: &mut T,
 ) -> Result<Applied, Refusal> {
     require_owner(context)?;
-    create_node(context, request.node, &request.change, transaction).await?;
+    let config = create_node(context, request.node, &request.change, transaction).await?;
     Ok(Applied {
         payload: None,
         events: Vec::new(),
+        config: Some(config),
     })
 }
 
@@ -226,15 +232,17 @@ pub async fn configure<T: PubsubReads + PubsubWrites>(
     Ok(Applied {
         payload: None,
         events,
+        config: Some(config),
     })
 }
 
-pub async fn delete<T: PubsubWrites>(
+pub async fn delete<T: PubsubReads + PubsubWrites>(
     context: &Context<'_>,
     node: &str,
     transaction: &mut T,
 ) -> Result<Applied, Refusal> {
     require_owner(context)?;
+    let config = stored_config(context, node, transaction).await?;
     let removed = transaction
         .delete_pubsub_node(context.service, node)
         .await
@@ -245,6 +253,7 @@ pub async fn delete<T: PubsubWrites>(
     Ok(Applied {
         payload: None,
         events: vec![Event::Deleted { node: node.into() }],
+        config,
     })
 }
 
@@ -255,10 +264,8 @@ pub async fn purge<T: PubsubReads + PubsubWrites>(
     transaction: &mut T,
 ) -> Result<Applied, Refusal> {
     require_owner(context)?;
-    transaction
-        .pubsub_node(context.service, node)
-        .await
-        .map_err(|error| refusal(error, &context.profile.quota, "pubsub_node_read"))?
+    let stored = stored_node(context, node, transaction)
+        .await?
         .ok_or(Refusal::NodeMissing)?;
     transaction
         .purge_pubsub_node(context.service, node)
@@ -267,6 +274,7 @@ pub async fn purge<T: PubsubReads + PubsubWrites>(
     Ok(Applied {
         payload: None,
         events: vec![Event::Purged { node: node.into() }],
+        config: NodeConfig::decode(&stored.record),
     })
 }
 
@@ -491,16 +499,34 @@ fn require_owner(context: &Context<'_>) -> Result<(), Refusal> {
     }
 }
 
+async fn stored_node<T: PubsubReads>(
+    context: &Context<'_>,
+    node: &str,
+    transaction: &T,
+) -> Result<Option<StoredPubsubNode>, Refusal> {
+    transaction
+        .pubsub_node(context.service, node)
+        .await
+        .map_err(|error| refusal(error, &context.profile.quota, "pubsub_node_read"))
+}
+
+/// Lets a change that does not need the configuration go on when it cannot be read.
+async fn stored_config<T: PubsubReads>(
+    context: &Context<'_>,
+    node: &str,
+    transaction: &T,
+) -> Result<Option<NodeConfig>, Refusal> {
+    Ok(stored_node(context, node, transaction)
+        .await?
+        .and_then(|stored| NodeConfig::decode(&stored.record)))
+}
+
 async fn read_node<T: PubsubReads>(
     context: &Context<'_>,
     node: &str,
     transaction: &T,
 ) -> Result<Option<(StoredPubsubNode, NodeConfig)>, Refusal> {
-    let Some(stored) = transaction
-        .pubsub_node(context.service, node)
-        .await
-        .map_err(|error| refusal(error, &context.profile.quota, "pubsub_node_read"))?
-    else {
+    let Some(stored) = stored_node(context, node, transaction).await? else {
         return Ok(None);
     };
     let config =
@@ -534,7 +560,8 @@ fn evicted(node: &str, items: Vec<String>) -> Option<Event> {
     })
 }
 
-fn random_id() -> Result<String, Refusal> {
+/// An id that no one can guess or repeat.
+pub(crate) fn random_id() -> Result<String, Refusal> {
     let mut bytes = [0; GENERATED_ID_BYTES];
     getrandom::fill(&mut bytes).map_err(|_| Refusal::Internal)?;
     Ok(format!("{:032x}", u128::from_be_bytes(bytes)))
@@ -561,12 +588,9 @@ async fn unused_id<T: PubsubReads>(
 async fn stored_payload(
     item: &StoredPubsubItem,
 ) -> Result<Parsed<Element, GlobalChunkAllocator>, Refusal> {
-    const CORRUPT: Refusal = Refusal::corrupt("pubsub_item_decode");
-    // The stored length bounds the parser, because an item can be larger than the limit for new ones.
-    let bytes = NonZeroUsize::new(item.payload.len()).ok_or(CORRUPT)?;
-    detached::parse(&item.payload, bytes)
+    parse_payload(&item.payload)
         .await
-        .map_err(|_| CORRUPT)
+        .map_err(|_| Refusal::corrupt("pubsub_item_decode"))
 }
 
 fn count(limit: NonZeroU32) -> NonZeroUsize {

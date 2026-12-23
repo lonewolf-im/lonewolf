@@ -13,11 +13,12 @@ use lonewolf_storage::roster::{RosterError, RosterJid, RosterReads, Subscription
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::JidRef;
-use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition};
+use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, StanzaErrorText};
 use prometheus_client::collector::Collector;
 use serde::Deserialize;
 
-use crate::delivery::{DeliveryFuture, DeliveryHandle, HostLookup};
+use crate::account::AccountHandler;
+use crate::delivery::{DeliveryFuture, DeliveryHandle, HandlerError, HostLookup};
 use crate::discovery::{DiscoScope, Identity};
 use crate::iq::{
     IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope,
@@ -28,15 +29,17 @@ use crate::pubsub::{
     configure, create, default_configuration, delete, publish, purge, retract, retrieve,
 };
 use crate::{
-    CollectorSource, Effects, Extension, ExtensionFactory, HostOptions, OptionsError,
-    RegistrationError, Slots, disco, roster,
+    CollectorSource, Deliver, Effects, Extension, ExtensionFactory, ExtensionFuture, HostOptions,
+    OptionsError, RegistrationError, Slots, disco, roster,
 };
 
 mod interest;
 mod metrics;
+mod notify;
 
 use interest::{Directory, InterestSink, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
+use notify::{Announcement, Notifier};
 
 pub const NAME: &str = "pep";
 
@@ -46,7 +49,7 @@ const IDENTITY: Identity = Identity {
     name: None,
 };
 const PUBLISH_OPTIONS_FEATURE: &str = "http://jabber.org/protocol/pubsub#publish-options";
-const ACCOUNT_FEATURES: [&str; 19] = [
+const ACCOUNT_FEATURES: [&str; 24] = [
     "http://jabber.org/protocol/pubsub#pubsub-on-a-jid",
     "http://jabber.org/protocol/pubsub#publish",
     "http://jabber.org/protocol/pubsub#auto-create",
@@ -66,6 +69,11 @@ const ACCOUNT_FEATURES: [&str; 19] = [
     "http://jabber.org/protocol/pubsub#purge-nodes",
     "http://jabber.org/protocol/pubsub#retrieve-default",
     "http://jabber.org/protocol/pubsub#multi-items",
+    "http://jabber.org/protocol/pubsub#auto-subscribe",
+    "http://jabber.org/protocol/pubsub#filtered-notifications",
+    "http://jabber.org/protocol/pubsub#last-published",
+    "http://jabber.org/protocol/pubsub#presence-notifications",
+    "http://jabber.org/protocol/pubsub#presence-subscribe",
 ];
 const MAX_NODE_SUBSCRIPTIONS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
@@ -129,28 +137,39 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory {
             let options = host.parse::<PepOptions>()?.unwrap_or_default();
             profiles.insert(host.domain.into(), options.profile());
         }
+        let profiles = Arc::new(profiles);
         let metrics = Arc::<PepMetrics>::default();
+        let directory = Arc::new(Directory::new(Arc::clone(&metrics)));
         Ok(Arc::new(Pep {
+            notifier: Arc::new(Notifier::<S>::new(
+                Arc::clone(&profiles),
+                Arc::clone(&directory),
+                Arc::clone(&metrics),
+            )),
             profiles,
-            directory: Arc::new(Directory::new(Arc::clone(&metrics))),
+            directory,
             metrics,
         }))
     }
 }
 
-struct Pep {
-    profiles: BTreeMap<Box<str>, Profile>,
+/// The settings of every host that enables the extension.
+type Profiles = BTreeMap<Box<str>, Profile>;
+
+struct Pep<S> {
+    profiles: Arc<Profiles>,
     directory: Arc<Directory>,
+    notifier: Arc<Notifier<S>>,
     metrics: Arc<PepMetrics>,
 }
 
-impl CollectorSource for Pep {
+impl<S: Storage> CollectorSource for Pep<S> {
     fn collector(&self) -> Box<dyn Collector> {
         Box::new(PepCollector(Arc::clone(&self.metrics)))
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep {
+impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep<S> {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -188,20 +207,33 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep {
         slots.session_observer(observer.clone());
         slots.contact_presence_observer(observer.clone());
         slots.account(observer);
+        slots.account(self.clone());
         slots.collector(self);
         Ok(())
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> InterestSink<A, S> for Pep {
+impl<A: ChunkAllocator, S: Storage> InterestSink<A, S> for Pep<S> {
     fn interest_added<'a>(
         &'a self,
-        _tracked: Tracked<'a>,
-        _nodes: &'a [&'a str],
-        _storage: &'a S,
-        _delivery: &'a dyn DeliveryHandle<A>,
+        tracked: Tracked<'a>,
+        nodes: &'a [&'a str],
+        storage: &'a S,
+        delivery: &'a dyn DeliveryHandle<A>,
     ) -> DeliveryFuture<'a> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move { self.notifier.catch_up(tracked, nodes, storage, delivery) })
+    }
+}
+
+impl<A: ChunkAllocator, S: Storage> AccountHandler<A, S> for Pep<S> {
+    fn forget_account<'a>(
+        &'a self,
+        _transaction: &'a mut S::Write,
+        account: &'a AccountKey,
+        _before: Arc<S::Read>,
+        _hosts: &'a dyn HostLookup,
+    ) -> ExtensionFuture<'a, Result<Deliver<A>, HandlerError>> {
+        Box::pin(async move { Ok(self.notifier.forget(account).await) })
     }
 }
 
@@ -210,6 +242,8 @@ impl<A: ChunkAllocator, S: Storage> InterestSink<A, S> for Pep {
 enum Denial {
     /// The requester must not learn whether the account exists.
     Hidden,
+    /// The account changes its nodes faster than its subscribers can be notified.
+    Behind,
     Refused(Refusal),
 }
 
@@ -224,6 +258,10 @@ impl From<Denial> for IqError {
         match denial {
             // The same error, payload included, that the server gives for an account that does not exist.
             Denial::Hidden => StanzaErrorCondition::ServiceUnavailable.into(),
+            Denial::Behind => Self::without_payload(HandlerError::described(
+                StanzaErrorCondition::ResourceConstraint,
+                StanzaErrorText::Static("Too many notifications of earlier changes are waiting."),
+            )),
             Denial::Refused(refusal) => Self::without_payload(refusal.into()),
         }
     }
@@ -233,6 +271,7 @@ impl Denial {
     fn outcome(self) -> RequestOutcome {
         let refusal = match self {
             Self::Hidden => return RequestOutcome::Hidden,
+            Self::Behind => return RequestOutcome::Limit,
             Self::Refused(refusal) => refusal,
         };
         match refusal {
@@ -270,6 +309,12 @@ impl Denial {
     }
 }
 
+struct Answer {
+    payload: Option<Element>,
+    /// What the owner's subscribers hear of the change.
+    news: Option<(AccountKey, Announcement)>,
+}
+
 fn operation(action: Action) -> Operation {
     match action {
         Action::Publish => Operation::Publish,
@@ -298,7 +343,7 @@ fn operation_of<R: ArenaRead>(envelope: &Result<Envelope<'_, R>, Refusal>) -> Op
         .map_or(Operation::Other, |envelope| operation(envelope.action()))
 }
 
-impl Pep {
+impl<S: Storage> Pep<S> {
     fn profile(&self, owner: &AccountKey) -> Result<&Profile, Refusal> {
         self.profiles.get(owner.domain()).ok_or(Refusal::Internal)
     }
@@ -306,22 +351,28 @@ impl Pep {
     fn answer<A: ChunkAllocator>(
         &self,
         operation: Operation,
-        result: Result<Option<Element>, Denial>,
+        result: Result<Answer, Denial>,
     ) -> Result<IqReply<A>, IqError> {
-        let payload = result.inspect_err(|denial| {
+        let Answer { payload, news } = result.inspect_err(|denial| {
             self.metrics.request(operation, denial.outcome());
         })?;
         let metrics = Arc::clone(&self.metrics);
-        // Effects run only after the commit, so a write that fails to commit is not counted as done.
-        let effects = Effects::new(Vec::new(), move |_| {
+        let notifier = Arc::clone(&self.notifier);
+        // The turn of the owner keeps the notifications of several sessions in the order of their commits.
+        let accounts = news.iter().map(|(owner, _)| owner.clone()).collect();
+        // Effects run only after the commit, so a write that fails to commit is neither counted nor announced.
+        let effects = Effects::new(accounts, move |delivery| {
             metrics.request(operation, RequestOutcome::Ok);
+            if let Some((owner, announcement)) = news {
+                notifier.announce(&owner, announcement, delivery);
+            }
             Box::pin(async { Ok(()) })
         });
         Ok(IqReply::new(payload, effects))
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep {
+impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
     fn get<'a>(
         &'a self,
         request: IqRequest<'a, A>,
@@ -355,7 +406,10 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep {
                     | Request::Delete { .. }
                     | Request::Purge { .. } => return Err(Refusal::Malformed.into()),
                 };
-                Ok(Some(payload))
+                Ok(Answer {
+                    payload: Some(payload),
+                    news: None,
+                })
             }
             .await;
             self.answer(operation, result)
@@ -387,13 +441,16 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep {
                 // Storage accepts any service key, so only this keeps a late write from outliving the account.
                 require_account(&owner, transaction).await?;
                 admit(&owner, request.sender, transaction).await?;
+                if self.notifier.is_behind(&owner) {
+                    return Err(Denial::Behind);
+                }
                 let profile = self.profile(&owner)?;
                 let context = Context {
                     service: owner.as_str(),
                     profile,
                     standing: &Standing::Owner,
                 };
-                let applied = match envelope?.request(profile)? {
+                let mut applied = match envelope?.request(profile)? {
                     Request::Publish(publish_request) => {
                         let publication = Publication {
                             publisher: request.sender.as_str(),
@@ -424,7 +481,14 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep {
                     | Request::Configure(Configure { form: None, .. })
                     | Request::DefaultConfiguration => return Err(Refusal::Malformed.into()),
                 };
-                Ok(applied.payload)
+                let announcement = self
+                    .notifier
+                    .prepare(&owner, request.sender.as_str(), &mut applied, transaction)
+                    .await?;
+                Ok(Answer {
+                    payload: applied.payload,
+                    news: announcement.map(|announcement| (owner, announcement)),
+                })
             }
             .await;
             self.answer(operation, result)

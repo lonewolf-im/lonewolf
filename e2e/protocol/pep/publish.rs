@@ -3,12 +3,10 @@
 use crate::support::{Client, PASSWORD, TestResult};
 
 use super::fixtures::{
-    NOT_FOUND, Refusal, TUNE, expect_items, expect_refusal, publish, publish_options,
+    NOT_FOUND, Refusal, STORED_TUNE, TUNE, expect_items, expect_refusal, publish, publish_options,
     publish_unnamed, publish_with, publishing, retract, retrieve, suite, user,
 };
 
-const STORED_TUNE: &str =
-    "<tune xmlns='http://jabber.org/protocol/tune' xml:lang='' xml:space='default'/>";
 const CONFLICT: Refusal<'_> = ("cancel", "conflict", Some("precondition-not-met"));
 
 fn note(text: &str) -> String {

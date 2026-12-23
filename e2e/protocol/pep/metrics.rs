@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::support::{C2sSuite, TestResult};
+use crate::blocking::change_rule;
+use crate::support::{C2sSuite, TestResult, mutually_subscribe};
 
 use super::fixtures::{
-    EXTENSIONS, TUNE, configuration_form, configure, create, expect_refusal, manage, publish,
+    CLIENT_NODE, EXTENSIONS, TUNE, answer, capabilities, close, configuration_form, configure,
+    create, expect_last_item, expect_news, expect_refusal, expect_request, item, manage, publish,
     publishing, receive_raw, request, user,
 };
 
@@ -60,4 +62,35 @@ fn requests_are_counted_once_for_all_hosts() -> TestResult {
     assert!(!body.contains("lonewolf_pep_notifications_total"), "{body}");
     stranger.close()?;
     alice.close()
+}
+
+#[test]
+fn notifications_are_counted_by_kind_and_outcome() -> TestResult {
+    let suite = C2sSuite::with_extensions(&format!("{EXTENSIONS}, 'blocking'"))?;
+    let mut alice = user(&suite, "alice")?;
+    let mut bob = user(&suite, "bob")?;
+    mutually_subscribe(&mut alice, "alice", &mut bob, "bob")?;
+    let sample = |kind, outcome| {
+        format!("lonewolf_pep_notifications_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} 1")
+    };
+    publish(&mut alice, "tune", "1", TUNE)?;
+    let to_bob = [
+        "alice@localhost",
+        "bob@localhost/desk",
+        "alice@localhost/desk",
+    ];
+    let announced = capabilities(Some("sha-256"), CLIENT_NODE, "one");
+    bob.send(&format!("<presence>{announced}</presence>"))?;
+    let id = expect_request(&mut bob, to_bob[1], "one")?;
+    answer(&mut bob, "localhost", &id, &["tune"])?;
+    expect_last_item(&mut bob, to_bob, &item("tune", "1"))?;
+    suite.wait_for_metric(&sample("last_item", "delivered"))?;
+    publish(&mut alice, "tune", "2", TUNE)?;
+    expect_news(&mut bob, to_bob, &item("tune", "2"))?;
+    suite.wait_for_metric(&sample("item", "delivered"))?;
+    change_rule(&mut alice, "block", "bob@localhost")?;
+    publish(&mut alice, "tune", "3", TUNE)?;
+    let body = suite.wait_for_metric(&sample("item", "filtered"))?;
+    assert!(body.contains(&sample("item", "delivered")), "{body}");
+    close([alice, bob])
 }

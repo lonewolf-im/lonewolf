@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::mem;
 use std::sync::Arc;
 
-use lonewolf_storage::account::AccountKey;
 use parking_lot::{Mutex, MutexGuard};
 
 use super::Tracked;
@@ -252,51 +251,48 @@ impl Directory {
     }
 
     /// Appends the available sessions of `account` that want `node`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Nothing sends notifications yet.")
-    )]
-    pub(in crate::pep) fn local_wanting(
-        &self,
-        account: &AccountKey,
-        node: &str,
-        out: &mut Vec<Box<str>>,
-    ) {
-        self.wanting(account, account.as_str(), node, out);
+    pub(in crate::pep) fn local_wanting(&self, account: &str, node: &str, out: &mut Vec<Arc<str>>) {
+        self.wanting(account, account, node, out);
     }
 
     /// Appends the tracked non-local resources of `contact` under `account` that want `node`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Nothing sends notifications yet.")
-    )]
     pub(in crate::pep) fn remote_wanting(
         &self,
-        account: &AccountKey,
+        account: &str,
         contact: &str,
         node: &str,
-        out: &mut Vec<Box<str>>,
+        out: &mut Vec<Arc<str>>,
     ) {
         self.wanting(account, contact, node, out);
     }
 
-    fn wanting(&self, account: &AccountKey, peer: &str, node: &str, out: &mut Vec<Box<str>>) {
+    fn wanting(&self, account: &str, peer: &str, node: &str, out: &mut Vec<Arc<str>>) {
         let state = self.state.lock();
         let wanting = state
-            .peer(account.as_str(), peer)
+            .peer(account, peer)
             .filter_map(|id| state.resources.get(&id))
             .filter(|resource| resource.wants(node))
-            .map(|resource| Box::from(&*resource.name.jid));
+            .map(|resource| Arc::clone(&resource.name.jid));
         out.extend(wanting);
     }
 
+    /// Keeps the nodes that this exact full JID still wants, which is none of them when it is not tracked.
+    pub(in crate::pep) fn retain_wanted(
+        &self,
+        account: &str,
+        resource: &str,
+        nodes: &mut Vec<Box<str>>,
+    ) {
+        let state = self.state.lock();
+        let tracked = state
+            .find(account, resource)
+            .and_then(|id| state.resources.get(&id));
+        nodes.retain(|node| tracked.is_some_and(|resource| resource.wants(node)));
+    }
+
     /// Whether this exact full JID is tracked as available.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "Nothing sends notifications yet.")
-    )]
-    pub(in crate::pep) fn is_available(&self, account: &AccountKey, resource: &str) -> bool {
-        self.state.lock().find(account.as_str(), resource).is_some()
+    pub(in crate::pep) fn is_available(&self, account: &str, resource: &str) -> bool {
+        self.state.lock().find(account, resource).is_some()
     }
 
     /// Records available presence. `admitted` is the epoch that the caller got before it read the roster.
@@ -413,11 +409,7 @@ impl Query {
 
     fn share(&self, nodes: &Nodes) -> Vec<Report> {
         let mut state = self.directory.state.lock();
-        state.metrics.query(if self.ver.is_some() {
-            QueryOutcome::Verified
-        } else {
-            QueryOutcome::UnsupportedHash
-        });
+        let metrics = Arc::clone(&state.metrics);
         let flight = state.flights.remove(&self.flight);
         if let Some(ver) = &self.ver {
             state.cache(ver, nodes);
@@ -441,6 +433,11 @@ impl Query {
                     nodes: added,
                 });
             }
+        });
+        metrics.query(if self.ver.is_some() {
+            QueryOutcome::Verified
+        } else {
+            QueryOutcome::UnsupportedHash
         });
         reports
     }
@@ -883,6 +880,7 @@ fn domain(jid: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use lonewolf_storage::account::AccountKey;
     use lonewolf_util::arena::{Arena, GlobalChunkAllocator};
     use lonewolf_xmpp::jid::Jid;
 

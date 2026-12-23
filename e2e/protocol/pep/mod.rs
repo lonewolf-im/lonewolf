@@ -3,8 +3,10 @@
 mod access;
 mod capabilities;
 mod discovery;
+mod last_item;
 mod metrics;
 mod nodes;
+mod notifications;
 mod publish;
 mod retrieve;
 mod s2s;

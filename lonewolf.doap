@@ -143,6 +143,14 @@
     </implements>
     <implements>
       <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0033.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:version>1.2.1</xmpp:version>
+        <xmpp:note xml:lang="en">Personal eventing notifications name the publishing client in a replyto address. No other address type is used, and there is no multicast service. Not in a release yet.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0045.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.35.6</xmpp:version>
@@ -182,7 +190,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0060.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.30.0</xmpp:version>
-        <xmpp:note xml:lang="en">Only on user accounts and only for the account owner, who can create, configure, purge and delete nodes, publish items with publish options, remove them, and read them with paging. Listing nodes, subscriptions, affiliations, notifications and a separate publish-subscribe service are not supported. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Only on user accounts, where the owner can create, configure, purge and delete nodes, publish items with publish options, remove them, and read them with paging. Presence decides who is notified of changes. Listing nodes, subscriptions, affiliations and a separate publish-subscribe service are not supported. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -217,7 +225,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0115.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.6.0</xmpp:version>
-        <xmpp:note xml:lang="en">Lonewolf reads the capabilities of its users' clients and of their remote contacts' clients to learn which personal eventing notifications they want, but sends none yet. It verifies and shares SHA-1 answers; for another hash function, it asks each client. It does not announce its own capabilities or remove repeated ones from presence. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Lonewolf reads the capabilities of its users' clients and of their remote contacts' clients to learn which personal eventing notifications they want. It verifies and shares SHA-1 answers; for another hash function, it asks each client. It does not announce its own capabilities or remove repeated ones from presence. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -242,7 +250,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0163.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.2.2</xmpp:version>
-        <xmpp:note xml:lang="en">The account owner's clients can publish items, which creates the node, remove and read them, and manage nodes, with per-account limits. Contacts cannot read items, and no notifications are sent. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">The account owner's clients can publish items, which creates the node, remove and read them, and manage nodes, with per-account limits. Clients of the owner and of contacts get notifications and last items for the nodes in their capabilities. Contacts cannot read items on request. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -278,15 +286,15 @@
         <xmpp:status>complete</xmpp:status>
         <xmpp:version>2.0</xmpp:version>
         <xmpp:since>0.1.0</xmpp:since>
-        <xmpp:note xml:lang="en">Stamps offline messages, saved presence replies, room subjects and room history, and discards incoming notations that claim a served domain. A room owner's message keeps its own earlier time in room history.</xmpp:note>
+        <xmpp:note xml:lang="en">Stamps offline messages, saved presence replies, room subjects and room history, and discards incoming notations that claim a served domain. A room owner's message keeps its own earlier time in room history. Stamps the last items of personal eventing nodes. Support in personal eventing is not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0223.html"/>
-        <xmpp:status>partial</xmpp:status>
+        <xmpp:status>complete</xmpp:status>
         <xmpp:version>1.1.1</xmpp:version>
-        <xmpp:note xml:lang="en">Clients can store private data in personal eventing nodes that publish options keep persistent and private. The user's other clients are not notified of changes. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Clients can store private data in personal eventing nodes that publish options keep persistent and private. The user's other clients are notified of changes. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

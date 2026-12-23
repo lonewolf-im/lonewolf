@@ -338,11 +338,10 @@ impl Harness {
         ))));
     }
 
-    fn wanting(&self, node: &str) -> Vec<Box<str>> {
+    fn wanting(&self, node: &str) -> Vec<Arc<str>> {
         let mut found = Vec::new();
-        self.directory.local_wanting(&key(ALICE), node, &mut found);
-        self.directory
-            .remote_wanting(&key(ALICE), BOB, node, &mut found);
+        self.directory.local_wanting(ALICE, node, &mut found);
+        self.directory.remote_wanting(ALICE, BOB, node, &mut found);
         found
     }
 
@@ -396,7 +395,7 @@ fn a_verified_answer_is_shared_with_every_resource_that_announces_it() -> TestRe
     assert!(test.wanting("a").is_empty());
 
     test.answer_with(&features(&["b", "a"]));
-    assert_eq!(test.wanting("a"), [DESK, PHONE, BOB_DESK].map(Box::from));
+    assert_eq!(test.wanting("a"), [DESK, PHONE, BOB_DESK].map(Arc::from));
     assert_eq!(test.wanting("b").len(), 3);
     assert!(test.wanting("a+notify").is_empty());
     assert_eq!(
@@ -499,8 +498,8 @@ fn an_answer_for_an_unsupported_hash_is_good_for_its_resource_only() -> TestResu
     assert_eq!(test.requests().len(), 2);
     test.answer_with(&features(&["b"]));
     test.answer_with(&features(&["c"]));
-    assert_eq!(test.wanting("b"), [Box::from(DESK)]);
-    assert_eq!(test.wanting("c"), [Box::from(PHONE)]);
+    assert_eq!(test.wanting("b"), [Arc::from(DESK)]);
+    assert_eq!(test.wanting("c"), [Arc::from(PHONE)]);
     test.local(DESK, PresenceTransition::Update, &announced)?;
     assert!(test.requests().is_empty());
     test.local(DESK, PresenceTransition::Update, &sha1(&["a"]))?;
@@ -519,8 +518,8 @@ fn an_unsupported_hash_shares_nothing_with_the_same_sha_1_text() -> TestResult {
     assert_eq!(test.requests().len(), 2);
     test.answer_with(&features(&["a"]));
     test.answer_with(&features(&["b"]));
-    assert_eq!(test.wanting("a"), [Box::from(DESK)]);
-    assert_eq!(test.wanting("b"), [Box::from(PHONE)]);
+    assert_eq!(test.wanting("a"), [Arc::from(DESK)]);
+    assert_eq!(test.wanting("b"), [Arc::from(PHONE)]);
 
     test.local(PHONE, PresenceTransition::Initial, &other)?;
     assert_eq!(test.requests().len(), 1);
@@ -544,10 +543,10 @@ fn a_resource_without_usable_capabilities_is_available_without_interest() -> Tes
         test.local(DESK, PresenceTransition::Update, useless)?;
         assert!(test.requests().is_empty());
         assert!(test.wanting("a").is_empty());
-        assert!(test.directory.is_available(&key(ALICE), DESK));
+        assert!(test.directory.is_available(ALICE, DESK));
     }
-    assert!(!test.directory.is_available(&key(ALICE), PHONE));
-    assert!(!test.directory.is_available(&key(ALICE), ALICE));
+    assert!(!test.directory.is_available(ALICE, PHONE));
+    assert!(!test.directory.is_available(ALICE, ALICE));
     Ok(())
 }
 
@@ -627,7 +626,7 @@ fn a_resource_that_moved_on_takes_no_part_in_the_outcome() -> TestResult {
     assert!(test.sink.take().is_empty());
     assert_eq!(test.sample(CACHED), 1);
     test.answer_with(&features(&["b"]));
-    assert_eq!(test.wanting("b"), [Box::from(DESK)]);
+    assert_eq!(test.wanting("b"), [Arc::from(DESK)]);
     Ok(())
 }
 
@@ -659,8 +658,8 @@ fn a_session_is_tracked_until_it_is_unavailable_or_ends() -> TestResult {
         test.local(PHONE, PresenceTransition::Initial, "")?;
         assert_eq!(test.sample(LOCAL), 2);
         end(&mut test)?;
-        assert!(!test.directory.is_available(&key(ALICE), DESK));
-        assert!(test.directory.is_available(&key(ALICE), PHONE));
+        assert!(!test.directory.is_available(ALICE, DESK));
+        assert!(test.directory.is_available(ALICE, PHONE));
     }
     Ok(())
 }
@@ -686,7 +685,7 @@ fn only_contacts_that_may_see_the_account_are_tracked() -> TestResult {
         )?;
         let tracked = state == Some(SubscriptionState::From);
         assert_eq!(
-            test.directory.is_available(&key(ALICE), &resource),
+            test.directory.is_available(ALICE, &resource),
             tracked,
             "{contact}"
         );
@@ -748,7 +747,7 @@ fn a_contact_leaves_with_one_resource_or_with_all() -> TestResult {
         let tracked = |account: &str| {
             resources
                 .iter()
-                .filter(|resource| test.directory.is_available(&key(account), resource))
+                .filter(|resource| test.directory.is_available(account, resource))
                 .count()
         };
         assert_eq!(tracked(ALICE), left, "{kind:?} {from}");
@@ -817,6 +816,6 @@ fn work_that_the_server_refuses_leaves_no_request_behind() -> TestResult {
     test.wire.full.set(false);
     test.local(DESK, PresenceTransition::Update, &sha1(&["a"]))?;
     test.answer_with(&features(&["a"]));
-    assert_eq!(test.wanting("a"), [Box::from(DESK)]);
+    assert_eq!(test.wanting("a"), [Arc::from(DESK)]);
     Ok(())
 }

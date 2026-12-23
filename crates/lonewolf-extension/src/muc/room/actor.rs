@@ -1,15 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashSet;
-use std::future::poll_fn;
 use std::sync::Arc;
-use std::task::Poll;
 use std::time::{Instant, SystemTime};
 
 use async_channel::Receiver;
 use futures_util::future::Either;
 use lonewolf_storage::muc::MucRoomError;
 use lonewolf_util::arena::ChunkAllocator;
+use lonewolf_util::core_dispatcher::yield_to_runtime;
 use lonewolf_util::race::race;
 
 use super::facts::Facts;
@@ -106,19 +105,6 @@ pub(super) async fn run<A: ChunkAllocator>(mut actor: Actor<A>) {
             return;
         }
     }
-}
-
-async fn yield_to_runtime() {
-    let mut yielded = false;
-    poll_fn(|context| {
-        if std::mem::replace(&mut yielded, true) {
-            Poll::Ready(())
-        } else {
-            context.waker().wake_by_ref();
-            Poll::Pending
-        }
-    })
-    .await;
 }
 
 impl<A: ChunkAllocator> Actor<A> {

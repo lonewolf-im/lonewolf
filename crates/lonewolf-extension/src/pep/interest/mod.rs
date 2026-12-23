@@ -361,7 +361,10 @@ fn request<A: ChunkAllocator>(
 }
 
 /// Skips the preparation that the address already went through before it was tracked.
-fn tracked_jid<A: ChunkAllocator>(text: &str, arena: &mut Arena<A>) -> Result<Jid, JidError> {
+pub(super) fn tracked_jid<A: ChunkAllocator>(
+    text: &str,
+    arena: &mut Arena<A>,
+) -> Result<Jid, JidError> {
     let (bare, resource) = text
         .split_once('/')
         .map_or((text, None), |(bare, resource)| (bare, Some(resource)));

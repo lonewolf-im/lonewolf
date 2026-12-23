@@ -775,45 +775,41 @@ pub(super) struct Publicised {
     pub(super) targets: Targets,
 }
 
+/// The room state that a joiner gets: the presence of every shown row in `members`, its own, each of `history` oldest
+/// first and the subject, which is unset when None. `whois` decides which real JIDs it sees.
+pub(super) struct RoomView {
+    pub(super) members: Arc<Vec<Member>>,
+    pub(super) history: Vec<Arc<HistoryEntry>>,
+    pub(super) subject: Option<Arc<Subject>>,
+    pub(super) whois: Whois,
+}
+
 /// What the room tells its occupants. Membership lists are the ones the event applies to.
 pub(super) enum Event<A: ChunkAllocator> {
-    /// To the joiner: the presence of every shown row in `members`, the joiner's own, each of `history` oldest first
-    /// and the subject, which is unset when None. `whois` decides which real JIDs the joiner sees.
-    /// To each of `targets`: the joiner's presence.
-    /// `members` and `targets` do not contain the joiner.
+    /// To the joiner: `view`. To each of `targets`: the joiner's presence. `view` and `targets` do not contain the joiner.
     Joined {
         joiner: Occupant,
         created: bool,
-        members: Arc<Vec<Member>>,
-        history: Vec<Arc<HistoryEntry>>,
-        subject: Option<Arc<Subject>>,
+        view: RoomView,
         targets: Targets,
-        whois: Whois,
     },
     /// To the joiner, a new session of an occupant that may already have others: the room state as `Joined` sends it,
     /// without the rows of the joiner's nick. Then `update`, which skips the joiner.
     Resynced {
         joiner: Occupant,
-        members: Arc<Vec<Member>>,
-        history: Vec<Arc<HistoryEntry>>,
-        subject: Option<Arc<Subject>>,
+        view: RoomView,
         update: Option<Publicised>,
-        whois: Whois,
     },
     /// A changed presence of a session.
     Updated(Publicised),
     /// To each of `targets`, the renamed occupant included: the unavailable presence of nick `old`,
     /// then the available presence of the new nick. Neither ends the visit.
-    /// `welcome` is set for a join under another nick: the renamed occupant then gets the room state as `Joined` sends it,
-    /// with `history` and `subject`.
+    /// `welcome` is set for a join under another nick: the renamed occupant then gets the room state as `Joined` sends it.
     Renamed {
         old: Arc<str>,
         occupant: Occupant,
         targets: Targets,
-        welcome: Option<Arc<Vec<Member>>>,
-        history: Vec<Arc<HistoryEntry>>,
-        subject: Option<Arc<Subject>>,
-        whois: Whois,
+        welcome: Option<RoomView>,
     },
     /// A session that moved from the occupant `old` to another occupant, when either has other sessions. To the mover:
     /// the unavailable presence of `joined` as a leave sends it, when set, then the unavailable presence of `old` with
@@ -828,9 +824,7 @@ pub(super) enum Event<A: ChunkAllocator> {
         vacated: bool,
         entered: Publicised,
         left: Option<Publicised>,
-        welcome: Option<Arc<Vec<Member>>>,
-        history: Vec<Arc<HistoryEntry>>,
-        subject: Option<Arc<Subject>>,
+        welcome: Option<RoomView>,
         whois: Whois,
     },
     /// To the leaver when `notify_leaver`, and to each of `targets`, which no longer holds the leaver.
@@ -1572,15 +1566,16 @@ impl Room {
         ctx.answer(reply)
     }
 
-    /// The history that the visit of `real` gets when it joins now, as the join's `request` and the room limit allow,
-    /// and the stored subject. Starts the grace of the visit when there is either: an error that answers a replay would
-    /// otherwise end every new visit of a user who blocked an author.
+    /// The view of `members` that the visit of `real` gets when it joins now, with the history that the join's `request`
+    /// and the room limit allow. Starts the grace of the visit when the view has history or a subject: an error that
+    /// answers a replay would otherwise end every new visit of a user who blocked an author.
     fn replay(
         &mut self,
         ctx: &Ctx<'_>,
         real: &str,
         request: &HistoryRequest,
-    ) -> (Vec<Arc<HistoryEntry>>, Option<Arc<Subject>>) {
+        members: Arc<Vec<Member>>,
+    ) -> RoomView {
         let max = self.config.max_history(ctx.limits.max_history_messages);
         let history = self.history.select(request, max, ctx.wall, real);
         let subject = self.subject.clone();
@@ -1589,7 +1584,12 @@ impl Room {
         {
             visit.grace_from = Some(ctx.now);
         }
-        (history, subject)
+        RoomView {
+            members,
+            history,
+            subject,
+            whois: self.config.whois,
+        }
     }
 
     /// Adds a visit, which creates the room when it is absent and joins the occupant of `nick` when there is one.
@@ -1615,19 +1615,18 @@ impl Room {
             self.holder = Holder::of(&real, remote);
         }
         let joiner = self.add_visit(real, nick, availability, visit_hold);
-        let (history, subject) = self.replay(&ctx, &joiner.member.real, history);
+        let view = self.replay(&ctx, &joiner.member.real, history, members);
         self.metrics.join(JoinOutcome::Admitted);
-        let whois = self.config.whois;
         if before.is_some() {
             let skip = Some(joiner.visit);
             let update = self.publicised(&joiner.member.nick, before, joiner.visit, skip);
             let event = Event::Resynced {
                 joiner,
-                members: Arc::clone(&self.members),
-                history,
-                subject,
+                view: RoomView {
+                    members: Arc::clone(&self.members),
+                    ..view
+                },
                 update: Some(update),
-                whois,
             };
             return ctx.told(Change::Joined, event);
         }
@@ -1641,11 +1640,8 @@ impl Room {
             Event::Joined {
                 joiner,
                 created,
-                members,
-                history,
-                subject,
+                view,
                 targets,
-                whois,
             },
         )
     }
@@ -1671,17 +1667,13 @@ impl Room {
             let update = self.publicised(&joiner.member.nick, before, joiner.visit, skip);
             (Change::Updated, joiner, Some(update))
         };
-        let members = Arc::clone(&self.members);
-        let (history, subject) = self.replay(&ctx, real, history);
+        let view = self.replay(&ctx, real, history, Arc::clone(&self.members));
         ctx.told(
             change,
             Event::Resynced {
                 joiner,
-                members,
-                history,
-                subject,
+                view,
                 update,
-                whois: self.config.whois,
             },
         )
     }
@@ -1836,13 +1828,8 @@ impl Room {
             visit: number,
         };
         let lapsed = Lapsed::new(Lapse::Withdrawn, self.pending.lock().for_target(number));
-        let (welcome, (history, subject)) = match join {
-            Some(request) => (
-                Some(Arc::clone(&self.members)),
-                self.replay(&ctx, real, request),
-            ),
-            None => (None, (Vec::new(), None)),
-        };
+        let welcome =
+            join.map(|request| self.replay(&ctx, real, request, Arc::clone(&self.members)));
         ctx.told(
             Change::Renamed,
             Event::Renamed {
@@ -1850,9 +1837,6 @@ impl Room {
                 occupant,
                 targets: Arc::clone(&self.targets),
                 welcome,
-                history,
-                subject,
-                whois: self.config.whois,
             },
         )
         .lapsing(lapsed)
@@ -1895,13 +1879,8 @@ impl Room {
             entered.shown = self.shown_occupant(&nick);
         }
         let left = (!vacated).then(|| self.left_behind(&old, left_before, number));
-        let (welcome, (history, subject)) = match join {
-            Some(request) => (
-                Some(Arc::clone(&self.members)),
-                self.replay(&ctx, real, request),
-            ),
-            None => (None, (Vec::new(), None)),
-        };
+        let welcome =
+            join.map(|request| self.replay(&ctx, real, request, Arc::clone(&self.members)));
         let event = Event::Moved {
             old,
             mover,
@@ -1910,8 +1889,6 @@ impl Room {
             entered,
             left,
             welcome,
-            history,
-            subject,
             whois: self.config.whois,
         };
         ctx.told(Change::Renamed, event).lapsing(lapsed)

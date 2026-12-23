@@ -1003,7 +1003,6 @@ fn own_presence_lists_every_code_that_applies() {
                 )),
                 visit: None,
                 event: Some(Event::Joined {
-                    history: Vec::new(),
                     joiner: Occupant {
                         member: Member {
                             nick: "carol".into(),
@@ -1016,14 +1015,17 @@ fn own_presence_lists_every_code_that_applies() {
                         visit: 2,
                     },
                     created,
-                    members: Arc::default(),
-                    subject: None,
+                    view: RoomView {
+                        members: Arc::default(),
+                        history: Vec::new(),
+                        subject: None,
+                        whois,
+                    },
                     targets: Arc::new(vec![Target {
                         real: BOB.into(),
                         visit: 1,
                         sees_jids: false,
                     }]),
-                    whois,
                 }),
                 invited: None,
                 lapsed: None,
@@ -1464,6 +1466,12 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
         nick: "bob".into(),
         stamp: UNIX_EPOCH,
     }));
+    let view = |members| RoomView {
+        members: Arc::new(members),
+        history: Vec::new(),
+        subject: subject.clone(),
+        whois: Whois::Moderators,
+    };
     let events = [
         Event::Destroyed {
             members: Arc::new(vec![bob.clone(), carol.clone()]),
@@ -1492,17 +1500,14 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             remaining: None,
         },
         Event::Resynced {
-            history: Vec::new(),
             joiner: occupant_of(&carol, 2),
-            members: Arc::new(vec![bob.clone(), carol.clone()]),
-            subject: subject.clone(),
+            view: view(vec![bob.clone(), carol.clone()]),
             update: Some(Publicised {
                 shown: Some(occupant_of(&carol, 2)),
                 own: Vec::new(),
                 skip: Some(2),
                 targets: targets(&[(BOB, 1), (CAROL, 2)]),
             }),
-            whois: Whois::Moderators,
         },
         Event::Updated(Publicised {
             shown: Some(occupant_of(&carol, 2)),
@@ -1511,22 +1516,16 @@ fn cancel_and_departure_events_never_carry_a_real_jid_to_a_participant() {
             targets: targets(&[(BOB, 1), (CAROL, 2)]),
         }),
         Event::Renamed {
-            history: Vec::new(),
             old: "witch".into(),
             occupant: occupant_of(&carol, 2),
             targets: targets(&[(BOB, 1), (CAROL, 2)]),
-            welcome: Some(Arc::new(vec![bob.clone(), carol.clone()])),
-            subject: subject.clone(),
-            whois: Whois::Moderators,
+            welcome: Some(view(vec![bob.clone(), carol.clone()])),
         },
         Event::Joined {
-            history: Vec::new(),
             joiner: occupant_of(&carol, 2),
             created: false,
-            members: Arc::new(vec![bob.clone()]),
-            subject,
+            view: view(vec![bob.clone()]),
             targets: targets(&[(BOB, 1)]),
-            whois: Whois::Moderators,
         },
     ];
     for event in events {

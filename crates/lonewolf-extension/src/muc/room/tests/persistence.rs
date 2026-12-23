@@ -316,10 +316,10 @@ fn dormant_room_keeps_its_history_while_the_server_runs() {
     world.send(join(BOB, "bob")).unwrap();
     world.step();
     let outputs = world.outputs();
-    let Some(Event::Joined { history, .. }) = &outputs[0].event else {
+    let Some(Event::Joined { view, .. }) = &outputs[0].event else {
         panic!("expected a join");
     };
-    let kept: Vec<&str> = history.iter().map(|entry| &*entry.xml).collect();
+    let kept: Vec<&str> = view.history.iter().map(|entry| &*entry.xml).collect();
     assert_eq!(kept, ["<body>Fair is foul</body>"]);
     assert!(
         world.store.take().iter().all(|write| match write {
@@ -454,14 +454,11 @@ fn storage_failure_leaves_the_configuration_unchanged_and_answers_an_error() {
     world.send(join(CAROL, "carol")).unwrap();
     world.step();
     let outputs = world.outputs();
-    let Some(Event::Joined {
-        subject, members, ..
-    }) = &outputs[0].event
-    else {
+    let Some(Event::Joined { view, .. }) = &outputs[0].event else {
         panic!("the room still exists");
     };
-    assert!(subject.is_none(), "the subject did not change");
-    assert_eq!(members.len(), 2);
+    assert!(view.subject.is_none(), "the subject did not change");
+    assert_eq!(view.members.len(), 2);
 }
 
 #[test]

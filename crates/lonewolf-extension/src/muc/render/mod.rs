@@ -23,7 +23,7 @@ use super::room::{
     Affiliation, AffiliationEntry, Changes, Event, FORWARD_ID_CHARS, ForwardId, HistoryEntry,
     Invited, Lapse, Lapsed, ListPage, Member, NO_VISIT, Occupant, Outgoing, Output, Payload,
     PendingIq, Publicised, RefusedItem, Regrade, Removal, Removed, Render, Reply, Request,
-    RequestKind, Role, RoomSecret, Source, Subject, Target, Targets, Whois, bare_jid,
+    RequestKind, Role, RoomSecret, RoomView, Source, Subject, Target, Targets, Whois, bare_jid,
 };
 use super::{
     ADMIN_NAMESPACE, NAMESPACE, NOT_JOINED_STATUSES, OWNER_NAMESPACE, USER_NAMESPACE, disco, form,
@@ -1135,10 +1135,7 @@ struct Welcome<A: ChunkAllocator> {
     joiner: Occupant,
     created: bool,
     adapted: bool,
-    whois: Whois,
-    members: Arc<Vec<Member>>,
-    history: Vec<Arc<HistoryEntry>>,
-    subject: Option<Arc<Subject>>,
+    view: RoomView,
     cursor: usize,
     stage: Stage,
 }
@@ -1150,10 +1147,10 @@ impl<A: ChunkAllocator> Welcome<A> {
         own: bool,
         arena: &mut Arena<A>,
     ) -> Result<Stanza, DeliveryError> {
-        let sees_jids = self.whois.reveals_to(self.joiner.member.role);
+        let sees_jids = self.view.whois.reveals_to(self.joiner.member.role);
         let to = trusted(&self.joiner.member.real, arena)?;
         let codes = if own {
-            own_codes(self.whois == Whois::Anyone, self.created, self.adapted)
+            own_codes(self.view.whois == Whois::Anyone, self.created, self.adapted)
         } else {
             &[]
         };
@@ -1193,7 +1190,7 @@ impl<A: ChunkAllocator> Welcome<A> {
 
     fn subject(&self, arena: &mut Arena<A>) -> Result<Stanza, DeliveryError> {
         let to = trusted(&self.joiner.member.real, arena)?;
-        match &self.subject {
+        match &self.view.subject {
             Some(subject) => stored_subject(&self.env, subject, to, arena),
             None => {
                 let from = self.env.room_jid(arena)?;
@@ -1209,13 +1206,13 @@ impl<A: ChunkAllocator> Source<A> for Welcome<A> {
             let index = self.cursor;
             match self.stage {
                 Stage::Others => {
-                    let Some(member) = self.members.get(index) else {
+                    let Some(member) = self.view.members.get(index) else {
                         self.stage = Stage::OwnPresence;
                         continue;
                     };
                     self.cursor += 1;
                     if member.shown && member.nick != self.joiner.member.nick {
-                        return Some(self.emit(Part::Other(&self.members[index])));
+                        return Some(self.emit(Part::Other(&self.view.members[index])));
                     }
                 }
                 Stage::OwnPresence => {
@@ -1224,12 +1221,12 @@ impl<A: ChunkAllocator> Source<A> for Welcome<A> {
                     return Some(self.emit(Part::Own));
                 }
                 Stage::History => {
-                    if index == self.history.len() {
+                    if index == self.view.history.len() {
                         self.stage = Stage::Subject;
                         continue;
                     }
                     self.cursor += 1;
-                    return Some(self.emit(Part::History(&self.history[index])));
+                    return Some(self.emit(Part::History(&self.view.history[index])));
                 }
                 Stage::Subject => {
                     self.stage = Stage::Done;
@@ -1721,22 +1718,18 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 .as_ref()
                 .is_some_and(|asked| *asked != occupant.member.nick)
         };
-        let welcome =
-            |joiner: Occupant, created, whois, members, history, subject| -> Box<dyn Source<A>> {
-                Box::new(Welcome {
-                    adapted: is_adapted(&joiner),
-                    env: env.clone(),
-                    sender: Arc::clone(sender),
-                    joiner,
-                    created,
-                    whois,
-                    members,
-                    history,
-                    subject,
-                    cursor: 0,
-                    stage: Stage::Others,
-                })
-            };
+        let welcome = |joiner: Occupant, created, view| -> Box<dyn Source<A>> {
+            Box::new(Welcome {
+                adapted: is_adapted(&joiner),
+                env: env.clone(),
+                sender: Arc::clone(sender),
+                joiner,
+                created,
+                view,
+                cursor: 0,
+                stage: Stage::Others,
+            })
+        };
         let broadcast = |cast, targets, leaver_pending| -> Box<dyn Source<A>> {
             Box::new(Broadcast {
                 env: env.clone(),
@@ -1771,20 +1764,10 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             Some(Event::Joined {
                 joiner,
                 created,
-                members,
-                history,
-                subject,
+                view,
                 targets,
-                whois,
             }) => {
-                into.push(welcome(
-                    joiner.clone(),
-                    created,
-                    whois,
-                    members,
-                    history,
-                    subject,
-                ));
+                into.push(welcome(joiner.clone(), created, view));
                 let cast = Cast::Presence {
                     shown: Some(joiner),
                     own: Vec::new(),
@@ -1795,13 +1778,10 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
             }
             Some(Event::Resynced {
                 joiner,
-                members,
-                history,
-                subject,
+                view,
                 update,
-                whois,
             }) => {
-                into.push(welcome(joiner, false, whois, members, history, subject));
+                into.push(welcome(joiner, false, view));
                 update.map(|update| {
                     let (cast, targets) = publicity(update, None);
                     (cast, targets, false)
@@ -1821,14 +1801,9 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 old,
                 occupant,
                 targets,
-                welcome: members,
-                history,
-                subject,
-                whois,
+                welcome: view,
             }) => {
-                renamed_welcome = members.map(|members| {
-                    welcome(occupant.clone(), false, whois, members, history, subject)
-                });
+                renamed_welcome = view.map(|view| welcome(occupant.clone(), false, view));
                 let cast = Cast::Renamed {
                     old,
                     adapted: is_adapted(&occupant),
@@ -1843,9 +1818,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 vacated,
                 entered,
                 left,
-                welcome: members,
-                history,
-                subject,
+                welcome: view,
                 whois,
             }) => {
                 let own = entered
@@ -1888,8 +1861,7 @@ impl<A: ChunkAllocator> Render<A> for Renderer {
                 into.push(broadcast(presence, own, false));
                 let (cast, targets) = publicity(entered, None);
                 into.push(broadcast(cast, targets, false));
-                renamed_welcome =
-                    members.map(|members| welcome(mover, false, whois, members, history, subject));
+                renamed_welcome = view.map(|view| welcome(mover, false, view));
                 left.map(|left| {
                     let (cast, targets) = publicity(left, None);
                     (cast, targets, false)

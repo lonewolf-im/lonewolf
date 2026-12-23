@@ -781,14 +781,13 @@ fn joined(output: &Output<A>) -> (&Occupant, bool, &Arc<Vec<super::Member>>, &su
     let Some(Event::Joined {
         joiner,
         created,
-        members,
+        view,
         targets,
-        ..
     }) = &output.event
     else {
         panic!("expected a join event");
     };
-    (joiner, *created, members, targets)
+    (joiner, *created, &view.members, targets)
 }
 
 fn nicks(members: &[super::Member]) -> Vec<&str> {
@@ -2225,16 +2224,15 @@ fn nick_conflict_and_same_jid_resync_are_distinguished() {
     assert!(resync.output.reply.is_none());
     let Some(Event::Resynced {
         joiner,
-        members,
+        view,
         update,
-        ..
     }) = &resync.output.event
     else {
         panic!("expected a resync");
     };
     assert_eq!(&*joiner.member.real, ALICE);
     assert_eq!(joiner.visit, rig.room.visits[ALICE].number);
-    assert_eq!(nicks(members), ["alice", "carol"]);
+    assert_eq!(nicks(&view.members), ["alice", "carol"]);
     assert!(update.is_none(), "an unchanged presence tells nobody");
     assert_eq!(rig.snapshot(), before, "a resync changes nothing");
 
@@ -2255,15 +2253,18 @@ fn resync_with_a_different_presence_replaces_it_and_targets_every_occupant() {
     assert_eq!(resync.change, Change::Updated);
     let Some(Event::Resynced {
         joiner,
-        members,
+        view,
         update: Some(Publicised { targets, .. }),
-        ..
     }) = &resync.output.event
     else {
         panic!("expected a resync with an update");
     };
     assert_eq!((&*joiner.member.presence, joiner.visit), (AWAY, visit));
-    let kept: Vec<&str> = members.iter().map(|member| &*member.presence).collect();
+    let kept: Vec<&str> = view
+        .members
+        .iter()
+        .map(|member| &*member.presence)
+        .collect();
     assert_eq!(kept, [KEPT, AWAY], "the welcome shows the new presence");
     assert_eq!(reals(targets), [ALICE, BOB]);
     assert_invariants(&rig.room);
@@ -2325,7 +2326,6 @@ fn nick_change_keeps_role_affiliation_visit_and_hold() {
             occupant,
             targets,
             welcome,
-            ..
         }) = &renamed.output.event
         else {
             panic!("expected a rename");
@@ -2359,15 +2359,15 @@ fn join_under_another_nick_renames_and_carries_the_welcome() {
     let Some(Event::Renamed {
         old,
         occupant,
-        welcome: Some(members),
+        welcome: Some(view),
         ..
     }) = &renamed.output.event
     else {
         panic!("expected a rename with a welcome");
     };
     assert_eq!((&**old, occupant.visit), ("bob", visit));
-    assert_eq!(nicks(members), ["alice", "oldhag"]);
-    assert_eq!(&*members[1].presence, AWAY);
+    assert_eq!(nicks(&view.members), ["alice", "oldhag"]);
+    assert_eq!(&*view.members[1].presence, AWAY);
 
     assert_eq!(rig.reply(join(BOB, "alice")), Some(Reply::Conflict));
     assert_eq!(rig.room.visits[BOB].nick.as_ref(), "oldhag");
@@ -3808,13 +3808,10 @@ fn stored_subject_keeps_the_changers_nick_and_time_after_a_rename_and_a_leave() 
     rig.apply(leave(ALICE));
 
     let carol = rig.apply(join(CAROL, "carol"));
-    let Some(Event::Joined {
-        subject: Some(subject),
-        ..
-    }) = &carol.output.event
-    else {
-        panic!("expected a join with the stored subject");
+    let Some(Event::Joined { view, .. }) = &carol.output.event else {
+        panic!("expected a join");
     };
+    let subject = view.subject.as_ref().expect("the stored subject");
     assert_eq!(
         (&*subject.xml, &*subject.nick, subject.stamp),
         ("<first/>", "alice", changed_at)
@@ -3831,10 +3828,10 @@ fn subject_and_settings_end_with_the_room() {
     assert_eq!(rig.room.phase, Phase::Absent);
 
     let created = rig.apply(join(BOB, "bob"));
-    let Some(Event::Joined { subject, .. }) = &created.output.event else {
+    let Some(Event::Joined { view, .. }) = &created.output.event else {
         panic!("expected a join");
     };
-    assert!(subject.is_none());
+    assert!(view.subject.is_none());
     assert!(rig.room.subject.is_none());
     assert!(!rig.room.config.changesubject);
 }
@@ -3849,27 +3846,21 @@ fn every_welcome_carries_the_stored_subject() {
     assert!(stored.is_some());
 
     let resync = rig.apply(join(BOB, "bob"));
-    let Some(Event::Resynced { subject, .. }) = &resync.output.event else {
+    let Some(Event::Resynced { view, .. }) = &resync.output.event else {
         panic!("expected a resync");
     };
-    assert_eq!(subject, &stored);
+    assert_eq!(view.subject, stored);
     let renamed = rig.apply(join(BOB, "oldhag"));
     let Some(Event::Renamed {
-        welcome: Some(_),
-        subject,
+        welcome: Some(view),
         ..
     }) = &renamed.output.event
     else {
         panic!("expected a rename with a welcome");
     };
-    assert_eq!(subject, &stored);
+    assert_eq!(view.subject, stored);
     let renamed = rig.apply(presence(BOB, "bob"));
-    let Some(Event::Renamed {
-        welcome: None,
-        subject: None,
-        ..
-    }) = &renamed.output.event
-    else {
+    let Some(Event::Renamed { welcome: None, .. }) = &renamed.output.event else {
         panic!("a nick change without a join sends no welcome");
     };
 }
@@ -3906,14 +3897,17 @@ fn join_asking(real: &str, nick: &str, history: HistoryRequest) -> Command<A> {
 
 fn history_of(outcome: &Outcome<A>) -> Vec<&str> {
     let Some(
-        Event::Joined { history, .. }
-        | Event::Resynced { history, .. }
-        | Event::Renamed { history, .. },
+        Event::Joined { view, .. }
+        | Event::Resynced { view, .. }
+        | Event::Renamed {
+            welcome: Some(view),
+            ..
+        },
     ) = &outcome.output.event
     else {
-        panic!("expected a join, a resync or a rename");
+        panic!("expected a join, a resync or a rename with a welcome");
     };
-    history.iter().map(|entry| &*entry.xml).collect()
+    view.history.iter().map(|entry| &*entry.xml).collect()
 }
 
 fn kept_in(room: &Room) -> Vec<&str> {
@@ -4083,8 +4077,12 @@ fn resync_honors_history_like_a_first_join() {
         history_of(&rig.apply(join_asking(BOB, "hag", one))),
         ["<m2/>"]
     );
+    let renamed = rig.apply(presence(BOB, "bob"));
     assert!(
-        history_of(&rig.apply(presence(BOB, "bob"))).is_empty(),
+        matches!(
+            renamed.output.event,
+            Some(Event::Renamed { welcome: None, .. })
+        ),
         "a nick change without a join sends no welcome"
     );
 }

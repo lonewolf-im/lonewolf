@@ -21,13 +21,13 @@ pub struct ServiceContext<'a, A: ChunkAllocator, S: Storage> {
     pub outbound: &'a dyn ServiceOutbound<A>,
 }
 
-/// What happened to one stanza a service sent.
+/// What happened to one stanza that a service sent, or to one headline sent for an account.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Sent {
     /// Queued for the recipient or for the recipient's server, stored for an offline account, or answered for a local
     /// account.
     Delivered,
-    /// The recipient's policy dropped it.
+    /// A policy of the recipient, or of the account it was sent for, dropped it.
     Filtered,
     /// The recipient's queue, or the queue to its server, is full. The stanza is dropped.
     /// Other senders' traffic can cause this, so it says nothing about the recipient's membership.
@@ -35,9 +35,9 @@ pub enum Sent {
     /// The recipient's session does not exist. For a message to a bare JID, the account does not exist or has no
     /// offline storage.
     Gone,
-    /// The recipient's server cannot be reached, or a service may not send to this address.
+    /// The recipient's server cannot be reached, or the stanza may not be sent to this address.
     Unroutable,
-    /// The stanza was not valid for a service to send, the recipient's offline storage refused it, or the server is
+    /// The stanza was not valid for this kind of send, the recipient's offline storage refused it, or the server is
     /// stopping or failed internally.
     Failed,
 }

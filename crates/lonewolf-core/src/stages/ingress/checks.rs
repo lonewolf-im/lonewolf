@@ -353,8 +353,12 @@ pub(crate) async fn observe_from<A: ChunkAllocator + Clone>(
     } else {
         Vec::new()
     };
-    let mut delivery =
-        RouterDelivery::with_session(stage.router, stage.allocator, session.cloned());
+    let mut delivery = RouterDelivery::with_session(
+        stage.router,
+        stage.storage,
+        stage.allocator,
+        session.cloned(),
+    );
     if let Some(session) = session {
         observe::message(
             stage,

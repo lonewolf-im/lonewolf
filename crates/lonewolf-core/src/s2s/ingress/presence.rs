@@ -7,11 +7,11 @@ use lonewolf_xmpp::stanza::{PresenceType, StanzaErrorCondition};
 
 use super::IngressFailure;
 use crate::router::{Destination, RoutedStanza};
-use crate::stages::Stage;
 use crate::stages::ingress::{
     peer::{PeerReply, presence as peer_presence},
     presence::{SubscriptionIngress, SubscriptionReceipt, receive_subscription},
 };
+use crate::stages::{Stage, observe};
 
 pub(super) async fn handle<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
@@ -48,13 +48,18 @@ pub(super) async fn handle<A: ChunkAllocator + Clone + 'static>(
     let Some(admission) = peer_presence::admit(stage, &account, &view, kind).await? else {
         return Ok(());
     };
+    let observed = observe::observed_presence_kind(stage.router, &account, kind)
+        .map(|kind| (kind, routed.clone()));
     admission
         .deliver(
             kind,
             peer_presence::route(stage.router, routed, destination, kind),
         )
-        .await
-        .map_err(Into::into)
+        .await?;
+    if let Some((kind, stanza)) = &observed {
+        observe::contact_presence(stage, &account, *kind, stanza).await;
+    }
+    Ok(())
 }
 
 async fn subscription<A: ChunkAllocator + Clone + 'static>(

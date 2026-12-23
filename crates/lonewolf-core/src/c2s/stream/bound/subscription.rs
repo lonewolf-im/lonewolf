@@ -218,7 +218,12 @@ impl<A: ChunkAllocator + Clone> Subscription<'_, A> {
         {
             return Ok(Preparation::Rejected(error));
         }
-        let delivery = RouterDelivery::new(self.router, allocator, Some(self.registration));
+        let delivery = RouterDelivery::new(
+            self.router,
+            self.storage,
+            allocator,
+            Some(self.registration),
+        );
         outbox
             .drain_until(
                 self.registration,

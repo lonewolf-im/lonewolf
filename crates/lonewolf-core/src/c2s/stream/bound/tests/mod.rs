@@ -2122,7 +2122,12 @@ async fn subscription_fixture_with_mailbox(
             PresenceType::Subscribe,
         )?,
         PresenceRequestType::Subscribe,
-        &RouterDelivery::new(&router, &GlobalChunkAllocator, Some(&fixture.registration)),
+        &RouterDelivery::new(
+            &router,
+            &fixture.storage,
+            &GlobalChunkAllocator,
+            Some(&fixture.registration),
+        ),
     )
     .await?;
     tx.commit().await?;
@@ -2197,8 +2202,12 @@ fn subscription_admission_linearizes_at_lookup_before_or_after_replacement() -> 
                 .handle()
                 .tag(lonewolf_extension::delivery::SessionTag::Interested)
                 .await?;
-            let delivery =
-                RouterDelivery::new(&router, &GlobalChunkAllocator, Some(&fixture.registration));
+            let delivery = RouterDelivery::new(
+                &router,
+                &fixture.storage,
+                &GlobalChunkAllocator,
+                Some(&fixture.registration),
+            );
             let effects = subscription_effects(
                 &mut tx,
                 &routed_presence(
@@ -2308,6 +2317,7 @@ fn subscription_admission_ignores_deleted_accounts_and_does_not_survive_rollback
                 );
                 let delivery = RouterDelivery::new(
                     &router,
+                    &fixture.storage,
                     &GlobalChunkAllocator,
                     Some(&fixture.registration),
                 );
@@ -2374,8 +2384,12 @@ fn admitted_subscription_writer_and_detached_effects_precede_deletion_and_recrea
                 Ok::<_, RouterError>(())
             })
             .await?;
-        let delivery =
-            RouterDelivery::new(&router, &GlobalChunkAllocator, Some(&fixture.registration));
+        let delivery = RouterDelivery::new(
+            &router,
+            &fixture.storage,
+            &GlobalChunkAllocator,
+            Some(&fixture.registration),
+        );
         let effects = subscription_effects(
             &mut tx,
             &routed_presence(
@@ -2434,7 +2448,7 @@ fn admitted_subscription_writer_and_detached_effects_precede_deletion_and_recrea
                 &mut deletion,
                 target.account(),
                 Arc::new(fixture.storage.begin_read().await?),
-                &RouterDelivery::new(&router, &GlobalChunkAllocator, None),
+                &RouterDelivery::new(&router, &fixture.storage, &GlobalChunkAllocator, None),
             )
             .await
             .map_err(|error| format!("{error:?}"))?;
@@ -2450,7 +2464,13 @@ fn admitted_subscription_writer_and_detached_effects_precede_deletion_and_recrea
             notification.stanza.resolve()?.stanza_type(),
             StanzaType::Presence(PresenceType::Unsubscribe)
         );
-        cleanup(&RouterDelivery::new(&router, &GlobalChunkAllocator, None)).await?;
+        cleanup(&RouterDelivery::new(
+            &router,
+            &fixture.storage,
+            &GlobalChunkAllocator,
+            None,
+        ))
+        .await?;
         router.retire_account(target.account()).await?;
         drop(retirement);
         fixture.work.drain().await;
@@ -2537,8 +2557,12 @@ fn admitted_pending_withdrawal_keeps_healthy_effects_under_mailbox_pressure_and_
                 Ok::<_, RouterError>(())
             })
             .await?;
-        let delivery =
-            RouterDelivery::new(&router, &GlobalChunkAllocator, Some(&fixture.registration));
+        let delivery = RouterDelivery::new(
+            &router,
+            &fixture.storage,
+            &GlobalChunkAllocator,
+            Some(&fixture.registration),
+        );
         let effects = subscription_effects(
             &mut tx,
             &routed_presence(
@@ -2722,6 +2746,7 @@ fn detached_iq_get_keeps_handler_and_effect_failures_and_finishes_after_requeste
                 response: Arena::try_new(Default::default())?,
                 delivery: RouterDelivery::new(
                     &fixture.router.handle(),
+                    &fixture.storage,
                     &GlobalChunkAllocator,
                     Some(&fixture.registration),
                 ),
@@ -2887,6 +2912,7 @@ fn account_get_work(
         response: Arena::try_new(Default::default())?,
         delivery: RouterDelivery::new(
             &fixture.router.handle(),
+            &fixture.storage,
             &GlobalChunkAllocator,
             Some(&fixture.registration),
         ),
@@ -3150,7 +3176,7 @@ fn iq_context_reaches_get_set_and_missing_account_handlers() -> TestResult {
                         request,
                         sender: Some(sender),
                         response,
-                        delivery: RouterDelivery::new(&fixture.router.handle(), &GlobalChunkAllocator, Some(&fixture.registration)),
+                        delivery: RouterDelivery::new(&fixture.router.handle(), &fixture.storage, &GlobalChunkAllocator, Some(&fixture.registration)),
                     };
                     let outcome = work.run(Vec::new()).await.map_err(|error| format!("{path}: {error:?}"))?;
                     assert!(matches!(outcome.answer.reply, Ok(None)));

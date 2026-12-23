@@ -279,7 +279,8 @@ pub(crate) async fn receive_subscription<A: ChunkAllocator + Clone + 'static>(
         SubscriptionIngress::Federated => DeliveryScope::FederationOnly,
         SubscriptionIngress::Component => DeliveryScope::ComponentAware,
     };
-    let delivery = RouterDelivery::new(stage.router, stage.allocator, None).with_scope(scope);
+    let delivery =
+        RouterDelivery::new(stage.router, stage.storage, stage.allocator, None).with_scope(scope);
     let effects = match handler
         .receive(
             PresenceRequest {

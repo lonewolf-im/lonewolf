@@ -77,7 +77,7 @@ pub(crate) struct OutboundStream<A: ChunkAllocator> {
 
 #[cfg(test)]
 mod bidi_tests;
-mod bounce;
+pub(crate) mod bounce;
 mod link;
 #[cfg(test)]
 mod manager_tests;

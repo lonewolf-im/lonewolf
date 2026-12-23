@@ -26,7 +26,7 @@ async fn finish_write(
         Arc::clone(handle.order()),
         transaction,
         effects,
-        RouterDelivery::new(&handle, &GlobalChunkAllocator, None),
+        RouterDelivery::new(&handle, &fixture.storage, &GlobalChunkAllocator, None),
         None,
         EffectsDiagnostics {
             identity: EffectsIdentity::Account(fixture.registration.account().clone()),
@@ -84,7 +84,7 @@ fn a_personal_eventing_write_counts_as_done_only_once_it_commits() -> TestResult
         )
         .await?;
         let delivery =
-            RouterDelivery::new(&fixture.router.handle(), &GlobalChunkAllocator, None);
+            RouterDelivery::new(&fixture.router.handle(), &fixture.storage, &GlobalChunkAllocator, None);
         let discovery = Discovery::default();
         let staged = async || {
             let mut transaction = fixture.storage.begin_write().await?;

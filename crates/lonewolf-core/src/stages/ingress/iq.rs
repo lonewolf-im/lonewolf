@@ -28,6 +28,7 @@ use crate::delivery::{
     storage_failure,
 };
 use crate::order::Ticket;
+use crate::router::iq_requests::ID_PREFIX;
 use crate::router::local::SessionLiveness;
 use crate::router::{Destination, MailboxEntry, RoutedStanza, RouterError, RouterHandle};
 use crate::stages::iq::{
@@ -455,17 +456,13 @@ fn dispose_unhandled<A: ChunkAllocator + Clone>(
         });
     }
     if request_type.is_none() {
-        if origin.session().is_some() && destination == Destination::Server {
-            let id = input
-                .id()?
-                .filter(|id| id.starts_with(crate::router::iq_requests::ID_PREFIX))
-                .map(Box::<str>::from);
-            if let Some(id) = id {
-                let stanza = input.into_routed()?;
-                let sender =
-                    Box::<str>::from(stanza.resolve()?.from()?.ok_or(StageFailure)?.as_str());
-                stage.router.iq_requests().complete(&id, &sender, stanza);
-            }
+        let to_requester = match destination {
+            Destination::Server => origin.session().is_some(),
+            Destination::Account => true,
+            _ => false,
+        };
+        if to_requester && input.id()?.is_some_and(|id| id.starts_with(ID_PREFIX)) {
+            stage.router.iq_requests().offer(&input.into_routed()?);
         }
         return Ok(IqDisposition::Done);
     }
@@ -973,7 +970,12 @@ async fn prepare_ordered_get<A: ChunkAllocator + Clone + 'static>(
             .discovery(target.domainpart())
             .ok_or(StageFailure)?,
     );
-    let delivery = RouterDelivery::new(stage.router, stage.allocator, origin.session());
+    let delivery = RouterDelivery::new(
+        stage.router,
+        stage.storage,
+        stage.allocator,
+        origin.session(),
+    );
     let (transaction, ticket) = if let Some(ordered) = ordered {
         ordered
     } else {
@@ -1065,7 +1067,12 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
             .discovery(target.domainpart())
             .ok_or(StageFailure)?,
     );
-    let delivery = RouterDelivery::new(stage.router, stage.allocator, origin.session());
+    let delivery = RouterDelivery::new(
+        stage.router,
+        stage.storage,
+        stage.allocator,
+        origin.session(),
+    );
     let mut transaction = stage.storage.begin_write().await.map_err(|error| {
         origin.report(
             storage_failure(error, "iq_set_begin_write"),

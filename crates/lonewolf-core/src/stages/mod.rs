@@ -9,6 +9,7 @@ use lonewolf_xmpp::stanza::BuildError;
 use crate::delivery::WorkHandle;
 use crate::router::RouterHandle;
 
+pub(crate) mod account;
 pub(crate) mod archive;
 pub(crate) mod ingress;
 pub(crate) mod iq;

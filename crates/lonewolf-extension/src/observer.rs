@@ -104,3 +104,39 @@ pub trait SessionObserver<A: ChunkAllocator, S: Storage>: Send + Sync {
         delivery: &'a dyn DeliveryHandle<A>,
     ) -> DeliveryFuture<'a>;
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ContactPresenceKind {
+    Available,
+    Unavailable,
+    Error,
+}
+
+pub struct ContactPresence<'a, A: ChunkAllocator> {
+    /// The local account the presence is addressed to. It may not exist.
+    pub account: &'a AccountKey,
+    pub kind: ContactPresenceKind,
+    /// `from` is the sender on another server or component; it may be bare or full.
+    pub stanza: &'a RoutedStanza<A>,
+}
+
+impl<A: ChunkAllocator> Copy for ContactPresence<'_, A> {}
+
+impl<A: ChunkAllocator> Clone for ContactPresence<'_, A> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+pub trait ContactPresenceObserver<A: ChunkAllocator, S: Storage>: Send + Sync {
+    /// Runs after the presence was admitted for `account` and cannot change its delivery.
+    /// The sender may share no subscription with the account. A component's presence is reported only when
+    /// [`crate::presence::PresenceHandler::accepts_presence`] accepts it.
+    /// The sender's stream waits for this call: read storage at most once, and detach any other work.
+    fn contact_presence<'a>(
+        &'a self,
+        presence: ContactPresence<'a, A>,
+        storage: &'a S,
+        delivery: &'a dyn DeliveryHandle<A>,
+    ) -> DeliveryFuture<'a>;
+}

@@ -16,7 +16,7 @@ use lonewolf_extension::delivery::{BoundResource, CopyFactory, SessionId, Sessio
 use lonewolf_extension::discovery::Discovery;
 use lonewolf_extension::iq::IqRegistry;
 use lonewolf_extension::message::MessageHandler;
-use lonewolf_extension::observer::{MessageObserver, SessionObserver};
+use lonewolf_extension::observer::{ContactPresenceObserver, MessageObserver, SessionObserver};
 use lonewolf_extension::policy::PolicyHandler;
 use lonewolf_extension::presence::PresenceRegistry;
 use lonewolf_extension::service::ServiceHandler;
@@ -709,6 +709,15 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         self.extensions
             .get(domain)
             .map_or(&[], ExtensionRegistry::session_observers)
+    }
+
+    pub(crate) fn contact_presence_observers(
+        &self,
+        domain: &str,
+    ) -> &[RegisteredHandler<&'static str, dyn ContactPresenceObserver<A, RedbStorage>>] {
+        self.extensions
+            .get(domain)
+            .map_or(&[], ExtensionRegistry::contact_presence_observers)
     }
 
     pub(crate) fn presence_decorations(

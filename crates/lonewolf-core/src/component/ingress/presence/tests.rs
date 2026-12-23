@@ -11,6 +11,8 @@ use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
 };
 use lonewolf_extension::blocking::{Blocking, NAME};
+use lonewolf_extension::delivery::{DeliveryFuture, DeliveryHandle};
+use lonewolf_extension::observer::{ContactPresence, ContactPresenceKind, ContactPresenceObserver};
 use lonewolf_extension::presence::{PresenceFuture, PresenceHandler, PresenceRequestType};
 use lonewolf_extension::{Extension, Extensions, RegistrationError, Slots};
 use lonewolf_storage::account::{AccountKey, AccountWrites, NewAccount};
@@ -23,6 +25,7 @@ use lonewolf_xmpp::stanza::{
     PresenceType, RoutedStanza, Stanza, StanzaErrorCondition, StanzaNamespace, StanzaType,
     error_element_in,
 };
+use parking_lot::Mutex as PlMutex;
 
 use super::super::{Context, dispatch};
 use crate::Config;
@@ -371,6 +374,145 @@ fn component_unavailable_presence_never_retires_a_resource() -> Result<(), Box<d
         drop(desk);
         work.drain().await;
         router.shutdown().await?;
+        Ok(())
+    })
+}
+
+struct PresenceWitness(PlMutex<Vec<ContactPresenceKind>>);
+
+impl Extension<GlobalChunkAllocator, RedbStorage> for PresenceWitness {
+    fn name(&self) -> &'static str {
+        "presence-witness"
+    }
+
+    fn register(
+        self: Arc<Self>,
+        _: &str,
+        slots: &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        slots.contact_presence_observer(self);
+        Ok(())
+    }
+}
+
+impl ContactPresenceObserver<GlobalChunkAllocator, RedbStorage> for PresenceWitness {
+    fn contact_presence<'a>(
+        &'a self,
+        presence: ContactPresence<'a, GlobalChunkAllocator>,
+        _: &'a RedbStorage,
+        _: &'a dyn DeliveryHandle<GlobalChunkAllocator>,
+    ) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(presence.account.as_str(), "bob@localhost");
+            self.0.lock().push(presence.kind);
+            Ok(())
+        })
+    }
+}
+
+#[test]
+fn component_presence_is_observed_only_when_the_filter_accepts_it() -> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        const DOMAIN: &str = "muc.localhost";
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("state.redb"))?;
+        let config = Config::default();
+        let registry = ComponentRegistry::new(
+            &config.components,
+            crate::component::credentials::load(&config.components)?,
+            &config.limits.components,
+            ComponentMetrics::new(1, 1),
+        );
+        for (names, checks, observed) in [
+            (
+                &["failing-presence-filter", "presence-witness"][..],
+                4,
+                &[][..],
+            ),
+            (
+                &["presence-witness"][..],
+                0,
+                &[
+                    ContactPresenceKind::Available,
+                    ContactPresenceKind::Available,
+                    ContactPresenceKind::Unavailable,
+                    ContactPresenceKind::Error,
+                ][..],
+            ),
+        ] {
+            let filter = Arc::new(FailingPresenceFilter(AtomicUsize::new(0)));
+            let witness = Arc::new(PresenceWitness(PlMutex::default()));
+            let mut extensions = Extensions::default();
+            extensions.register(filter.clone())?;
+            extensions.register(witness.clone())?;
+            let router = Router::new(
+                Hosts::new(&config.hosts, None)?,
+                LocalRouter::new(GlobalChunkAllocator),
+            )
+            .with_extensions(BTreeMap::from([(
+                "localhost".into(),
+                extensions.enable_host("localhost", names.iter().copied())?,
+            )]));
+            let mut work = WorkGroup::new();
+            let context = Context {
+                router: router.handle(),
+                storage: storage.clone(),
+                allocator: GlobalChunkAllocator,
+                work: work.handle(),
+                registry: registry.clone(),
+                connection_id: 1,
+            };
+            let mut arena = Arena::try_new(Default::default())?;
+            let owner = AccountKey::try_from(
+                Jid::parse_in("bob@localhost", &mut arena)?.resolve(&arena)?,
+            )?;
+            let desk = context
+                .router
+                .register(&owner, Some("desk"), NonZeroUsize::MIN)
+                .await?;
+            desk.handle()
+                .set_presence(
+                    Some(0),
+                    parsed("<presence from='bob@localhost/desk'/>").await?,
+                    None,
+                )
+                .await?;
+            for tail in [
+                "to='bob@localhost'/>",
+                "to='bob@localhost/desk'/>",
+                "to='bob@localhost' type='unavailable'/>",
+                "to='bob@localhost/desk' type='error'><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></presence>",
+                "to='bob@localhost' type='subscribe'/>",
+                "to='bob@localhost' type='unsubscribed'/>",
+                "to='bob@localhost' type='probe'/>",
+            ] {
+                let stanza =
+                    parsed(&format!("<presence from='room@muc.localhost/guest' {tail}")).await?;
+                dispatch(&context, DOMAIN, stanza)
+                    .await
+                    .map_err(|_| "component dispatch")?;
+            }
+            let delivered = desk
+                .take_queued()
+                .iter()
+                .map(|entry| entry.stanza.resolve().map(|view| view.stanza_type()))
+                .collect::<Result<Vec<_>, _>>()?;
+            let expected = [
+                PresenceType::Available,
+                PresenceType::Available,
+                PresenceType::Unavailable,
+                PresenceType::Error,
+                PresenceType::Subscribe,
+                PresenceType::Unsubscribed,
+            ]
+            .map(StanzaType::Presence);
+            assert_eq!(delivered, expected[usize::from(checks > 0)..], "{names:?}");
+            assert_eq!(filter.0.load(Ordering::Relaxed), checks, "{names:?}");
+            assert_eq!(*witness.0.lock(), observed, "{names:?}");
+            drop(desk);
+            work.drain().await;
+            router.shutdown().await?;
+        }
         Ok(())
     })
 }

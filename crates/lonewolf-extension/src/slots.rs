@@ -11,7 +11,7 @@ use crate::archive::ArchiveHandler;
 use crate::discovery::{DiscoScope, Identity};
 use crate::iq::{IqDestinationRule, IqHandler, IqRequestKey, IqRoute, SessionIqHandler};
 use crate::message::MessageHandler;
-use crate::observer::{MessageObserver, SessionObserver};
+use crate::observer::{ContactPresenceObserver, MessageObserver, SessionObserver};
 use crate::policy::PolicyHandler;
 use crate::presence::{PresenceDecorator, PresenceHandler, PresenceRequestType};
 use crate::service::ServiceHandler;
@@ -124,6 +124,12 @@ impl<'r, A: ChunkAllocator, S: Storage> Slots<'r, A, S> {
     pub fn session_observer(&mut self, handler: Arc<dyn SessionObserver<A, S>>) {
         self.registry
             .session_observers
+            .push((self.extension, handler));
+    }
+
+    pub fn contact_presence_observer(&mut self, handler: Arc<dyn ContactPresenceObserver<A, S>>) {
+        self.registry
+            .contact_presence_observers
             .push((self.extension, handler));
     }
 

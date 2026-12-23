@@ -28,6 +28,7 @@ fn get_work(fixture: &Fixture, transaction: RedbRead) -> TestResult<GetWork<Glob
         response: Arena::try_new(Default::default())?,
         delivery: RouterDelivery::new(
             &fixture.router.handle(),
+            &fixture.storage,
             &GlobalChunkAllocator,
             Some(&fixture.registration),
         ),
@@ -95,6 +96,7 @@ fn vcard_submitted_commit_finishes_after_the_pending_request_is_dropped() -> Tes
             .build()?;
         let delivery = RouterDelivery::new(
             &fixture.router.handle(),
+            &fixture.storage,
             &GlobalChunkAllocator,
             Some(&fixture.registration),
         );

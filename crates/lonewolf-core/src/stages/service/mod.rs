@@ -280,6 +280,10 @@ impl<A: ChunkAllocator + Clone + 'static> ServiceSender<A> for Sender<A> {
     }
 }
 
+pub(crate) fn sent_for_error(error: RouterError) -> Sent {
+    sent_for(delivery_for(error))
+}
+
 fn sent_for(delivery: ServiceDelivery) -> Sent {
     match delivery {
         ServiceDelivery::Delivered => Sent::Delivered,

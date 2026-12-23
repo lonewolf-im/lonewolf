@@ -267,12 +267,16 @@ impl Pep {
         operation: Operation,
         result: Result<Option<Element>, Denial>,
     ) -> Result<IqReply<A>, IqError> {
-        let outcome = match &result {
-            Ok(_) => RequestOutcome::Ok,
-            Err(denial) => denial.outcome(),
-        };
-        self.metrics.request(operation, outcome);
-        Ok(IqReply::new(result?, Effects::none()))
+        let payload = result.inspect_err(|denial| {
+            self.metrics.request(operation, denial.outcome());
+        })?;
+        let metrics = Arc::clone(&self.metrics);
+        // Effects run only after the commit, so a write that fails to commit is not counted as done.
+        let effects = Effects::new(Vec::new(), move |_| {
+            metrics.request(operation, RequestOutcome::Ok);
+            Box::pin(async { Ok(()) })
+        });
+        Ok(IqReply::new(payload, effects))
     }
 }
 

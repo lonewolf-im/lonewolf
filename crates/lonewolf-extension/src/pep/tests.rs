@@ -14,10 +14,14 @@ use lonewolf_storage::{RedbStorage, WriteTransaction};
 use lonewolf_util::arena::GlobalChunkAllocator;
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{Parsed, ParserConfig, parse_element};
+use lonewolf_xmpp::stanza::RoutedStanza;
 use prometheus_client::registry::Registry;
 
 use super::*;
-use crate::delivery::{BoundResource, DeliveryError, SessionLookup};
+use crate::delivery::{
+    BoundResource, DeliveryError, DeliveryFuture, DeliveryHandle, SessionLookup, SessionTag,
+    StanzaFactory,
+};
 use crate::discovery::Discovery;
 use crate::iq::IqErrorPayload;
 use crate::roster::RosterFactory;
@@ -33,20 +37,63 @@ const PUBLISH: &str =
 const RETRACT: &str = "<retract node='n'><item id='1'/></retract>";
 const ITEMS: &str = "<items node='n'/>";
 
-struct NoLookups;
+struct NoRouting;
 
-impl HostLookup for NoLookups {
+impl HostLookup for NoRouting {
     fn is_local_host(&self, domain: &str) -> bool {
         domain == "example.com"
     }
 }
 
-impl SessionLookup for NoLookups {
+impl SessionLookup for NoRouting {
     fn resources<'a>(
         &'a self,
         _account: &'a AccountKey,
     ) -> ExtensionFuture<'a, Result<Vec<BoundResource>, DeliveryError>> {
         panic!("a personal service must not inspect sessions")
+    }
+}
+
+impl DeliveryHandle<GlobalChunkAllocator> for NoRouting {
+    fn arena(&self) -> Result<Arena<GlobalChunkAllocator>, DeliveryError> {
+        panic!("a reply must not send stanzas")
+    }
+
+    fn tag_session<'a>(&'a self, _: SessionTag) -> DeliveryFuture<'a> {
+        panic!("a reply must not tag sessions")
+    }
+
+    fn to_available<'a>(&'a self, _: RoutedStanza<GlobalChunkAllocator>) -> DeliveryFuture<'a> {
+        panic!("a reply must not send stanzas")
+    }
+
+    fn to_tagged<'a>(
+        &'a self,
+        _: SessionTag,
+        _: RoutedStanza<GlobalChunkAllocator>,
+    ) -> DeliveryFuture<'a> {
+        panic!("a reply must not send stanzas")
+    }
+
+    fn push_to_tagged<'a>(
+        &'a self,
+        _: &'a AccountKey,
+        _: SessionTag,
+        _: StanzaFactory<GlobalChunkAllocator>,
+    ) -> DeliveryFuture<'a> {
+        panic!("a reply must not send stanzas")
+    }
+
+    fn retire_tagged<'a>(&'a self, _: &'a AccountKey, _: SessionTag) -> DeliveryFuture<'a> {
+        panic!("a reply must not retire sessions")
+    }
+
+    fn current_presence<'a>(&'a self, _: &'a AccountKey, _: &'a str) -> DeliveryFuture<'a> {
+        panic!("a reply must not send presence")
+    }
+
+    fn unavailable_presence<'a>(&'a self, _: &'a AccountKey, _: &'a str) -> DeliveryFuture<'a> {
+        panic!("a reply must not send presence")
     }
 }
 
@@ -181,7 +228,7 @@ impl Harness {
             .as_ref())
     }
 
-    /// Returns the reply payload, and commits the transaction of a successful set.
+    /// Returns the reply payload, after the commit and the effects of a success.
     async fn ask(
         &self,
         kind: IqRequestType,
@@ -197,7 +244,7 @@ impl Harness {
             sender: sender.resolve(&identities)?,
             target: target.resolve(&identities)?,
             discovery: &discovery,
-            sessions: &NoLookups,
+            sessions: &NoRouting,
             requester: None,
             lang: None,
             space: None,
@@ -213,7 +260,7 @@ impl Harness {
             IqRequestType::Set => {
                 let mut transaction = self.storage.begin_write().await?;
                 let reply = handler
-                    .set(request, &mut transaction, &NoLookups, &mut response)
+                    .set(request, &mut transaction, &NoRouting, &mut response)
                     .await;
                 if reply.is_ok() {
                     transaction.commit().await?;
@@ -226,6 +273,9 @@ impl Harness {
             Err(error) => return Ok(Err(error)),
         };
         assert!(reply.effects.accounts.is_empty());
+        (reply.effects.deliver)(&NoRouting)
+            .await
+            .map_err(|_| "failed effects")?;
         assert!(reply.results.is_empty());
         let mut xml = String::new();
         if let Some(payload) = reply.payload {
@@ -524,7 +574,7 @@ fn a_missing_account_answers_like_one_that_hides_its_service() -> TestResult {
             sender: sender.resolve(&identities)?,
             target: target.resolve(&identities)?,
             discovery: &Discovery::default(),
-            sessions: &NoLookups,
+            sessions: &NoRouting,
             requester: None,
             lang: None,
             space: None,

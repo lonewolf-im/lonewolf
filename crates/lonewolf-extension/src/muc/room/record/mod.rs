@@ -15,6 +15,7 @@ use super::config::{
 use super::{MAX_OWNER_BYTES, MAX_OWNERS, MAX_RESERVED_NICK_BYTES, Subject};
 use crate::muc::MAX_LANG_BYTES;
 use crate::muc::message::MAX_SUBJECT_BYTES;
+use crate::record::{RecordError, field, framed, utf8};
 
 const OWNER: u8 = 1;
 const NAME: u8 = 2;
@@ -81,10 +82,6 @@ pub(in crate::muc) struct RecordOwner {
     pub(in crate::muc) jid: Box<str>,
     pub(in crate::muc) nick: Option<Box<str>>,
 }
-
-/// A record that this codec did not write.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::muc) struct RecordError;
 
 impl RoomRecord {
     /// Skips fields with unknown tags, so that a record from a later version still decodes.
@@ -189,19 +186,6 @@ fn name(value: &[u8]) -> Result<&str, RecordError> {
     Ok(name)
 }
 
-/// Yields each tag with its value in record order, and an error for a value that the record cuts short.
-fn framed(bytes: &[u8]) -> impl Iterator<Item = Result<(u8, &[u8]), RecordError>> + Clone {
-    let mut rest = Some(bytes);
-    std::iter::from_fn(move || {
-        let (&tag, after) = rest?.split_first()?;
-        let field = after.split_first_chunk::<2>().and_then(|(length, after)| {
-            after.split_at_checked(usize::from(u16::from_be_bytes(*length)))
-        });
-        rest = field.map(|(_, after)| after);
-        Some(field.map(|(value, _)| (tag, value)).ok_or(RecordError))
-    })
-}
-
 /// Encodes the record of a room owned by `owners`, bare JIDs in byte order with their reserved nicknames, and counted
 /// against `holder`, without checking any bound.
 pub(in crate::muc) fn encode<'a>(
@@ -273,14 +257,6 @@ pub(in crate::muc) fn encode<'a>(
         field(&mut out, SUBJECT_STAMP, &stamp);
     }
     out
-}
-
-/// A value too long for its length also makes the record longer than storage accepts, so it is never stored.
-fn field(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
-    let length = u16::try_from(value.len()).unwrap_or(u16::MAX);
-    out.push(tag);
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(value);
 }
 
 fn wide(number: usize) -> u64 {
@@ -425,10 +401,6 @@ impl Fields {
             subject,
         })
     }
-}
-
-fn utf8(value: &[u8]) -> Result<&str, RecordError> {
-    std::str::from_utf8(value).map_err(|_| RecordError)
 }
 
 fn text(value: &[u8], max: usize) -> Result<&str, RecordError> {

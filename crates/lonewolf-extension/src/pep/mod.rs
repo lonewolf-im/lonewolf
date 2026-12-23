@@ -1,0 +1,425 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Makes every account a personal pubsub service (XEP-0163), whose service key is the account's bare JID.
+
+use std::collections::BTreeMap;
+use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
+use lonewolf_storage::pubsub::PubsubQuota;
+use lonewolf_storage::roster::{RosterError, RosterJid, RosterReads, SubscriptionState};
+use lonewolf_storage::{Storage, StorageError};
+use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
+use lonewolf_xmpp::jid::JidRef;
+use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition};
+use prometheus_client::collector::Collector;
+use serde::Deserialize;
+
+use crate::delivery::HostLookup;
+use crate::discovery::{DiscoScope, Identity};
+use crate::iq::{
+    IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope,
+};
+use crate::pubsub::{
+    AccessModel, Action, Context, Envelope, MaxItems, NAMESPACE, NodeConfig, Profile, Publication,
+    Refusal, Request, SendLastItem, Standing, publish, retract, retrieve,
+};
+use crate::{
+    CollectorSource, Effects, Extension, ExtensionFactory, HostOptions, OptionsError,
+    RegistrationError, Slots, disco, roster,
+};
+
+mod metrics;
+
+use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
+
+pub const NAME: &str = "pep";
+
+const IDENTITY: Identity = Identity {
+    category: "pubsub",
+    kind: "pep",
+    name: None,
+};
+const PUBLISH_OPTIONS_FEATURE: &str = "http://jabber.org/protocol/pubsub#publish-options";
+const ACCOUNT_FEATURES: [&str; 12] = [
+    "http://jabber.org/protocol/pubsub#pubsub-on-a-jid",
+    "http://jabber.org/protocol/pubsub#publish",
+    "http://jabber.org/protocol/pubsub#auto-create",
+    PUBLISH_OPTIONS_FEATURE,
+    "http://jabber.org/protocol/pubsub#retrieve-items",
+    "http://jabber.org/protocol/pubsub#persistent-items",
+    "http://jabber.org/protocol/pubsub#item-ids",
+    "http://jabber.org/protocol/pubsub#delete-items",
+    "http://jabber.org/protocol/pubsub#retract-items",
+    "http://jabber.org/protocol/pubsub#config-node-max",
+    "http://jabber.org/protocol/pubsub#access-whitelist",
+    "http://jabber.org/protocol/pubsub#rsm",
+];
+const MAX_NODE_SUBSCRIPTIONS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
+
+pub struct PepFactory;
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct PepOptions {
+    max_nodes: NonZeroUsize,
+    max_items: NonZeroU32,
+    max_item_bytes: NonZeroUsize,
+    max_bytes: NonZeroUsize,
+}
+
+impl Default for PepOptions {
+    fn default() -> Self {
+        Self {
+            max_nodes: const { NonZeroUsize::new(128).unwrap() },
+            max_items: const { NonZeroU32::new(1_024).unwrap() },
+            max_item_bytes: const { NonZeroUsize::new(65_536).unwrap() },
+            max_bytes: const { NonZeroUsize::new(4_194_304).unwrap() },
+        }
+    }
+}
+
+impl PepOptions {
+    fn profile(&self) -> Profile {
+        Profile {
+            defaults: NodeConfig {
+                access: AccessModel::Presence,
+                roster_groups: Vec::new(),
+                persist_items: true,
+                max_items: MaxItems::Count(NonZeroU32::MIN),
+                send_last_item: SendLastItem::OnSubAndPresence,
+                deliver_notifications: true,
+                deliver_payloads: true,
+                notify_retract: false,
+                title: String::new(),
+                payload_type: String::new(),
+            },
+            access_models: &AccessModel::ALL,
+            max_items: self.max_items,
+            max_item_bytes: self.max_item_bytes,
+            quota: PubsubQuota {
+                max_nodes: self.max_nodes,
+                max_bytes: self.max_bytes,
+                max_subscriptions: MAX_NODE_SUBSCRIPTIONS,
+            },
+        }
+    }
+}
+
+impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn build(&self, hosts: &[HostOptions<'_>]) -> Result<Arc<dyn Extension<A, S>>, OptionsError> {
+        let mut profiles = BTreeMap::new();
+        for host in hosts {
+            let options = host.parse::<PepOptions>()?.unwrap_or_default();
+            profiles.insert(host.domain.into(), options.profile());
+        }
+        Ok(Arc::new(Pep {
+            profiles,
+            metrics: Arc::default(),
+        }))
+    }
+}
+
+struct Pep {
+    profiles: BTreeMap<Box<str>, Profile>,
+    metrics: Arc<PepMetrics>,
+}
+
+impl CollectorSource for Pep {
+    fn collector(&self) -> Box<dyn Collector> {
+        Box::new(PepCollector(Arc::clone(&self.metrics)))
+    }
+}
+
+impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn depends(&self) -> &'static [&'static str] {
+        &[roster::NAME, disco::NAME]
+    }
+
+    fn register(
+        self: Arc<Self>,
+        _host: &str,
+        slots: &mut Slots<'_, A, S>,
+    ) -> Result<(), RegistrationError> {
+        // No destination rule: it would tell a stranger that the request is forbidden instead of hiding the service.
+        for kind in [IqRequestType::Get, IqRequestType::Set] {
+            slots.iq(
+                IqRoute {
+                    scope: IqScope::Account,
+                    kind,
+                    namespace: NAMESPACE,
+                    name: "pubsub",
+                },
+                self.clone(),
+            )?;
+        }
+        slots.disco_identity(DiscoScope::Account, IDENTITY);
+        for feature in ACCOUNT_FEATURES {
+            slots.disco_feature(DiscoScope::Account, feature);
+        }
+        slots.disco_identity(DiscoScope::Server, IDENTITY);
+        slots.disco_feature(DiscoScope::Server, PUBLISH_OPTIONS_FEATURE);
+        slots.collector(self);
+        Ok(())
+    }
+}
+
+/// Why a request gets an error.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Denial {
+    /// The requester must not learn whether the account exists.
+    Hidden,
+    Refused(Refusal),
+}
+
+impl From<Refusal> for Denial {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
+}
+
+impl From<Denial> for IqError {
+    fn from(denial: Denial) -> Self {
+        match denial {
+            // The same error, payload included, that the server gives for an account that does not exist.
+            Denial::Hidden => StanzaErrorCondition::ServiceUnavailable.into(),
+            Denial::Refused(refusal) => Self::without_payload(refusal.into()),
+        }
+    }
+}
+
+impl Denial {
+    fn outcome(self) -> RequestOutcome {
+        let refusal = match self {
+            Self::Hidden => return RequestOutcome::Hidden,
+            Self::Refused(refusal) => refusal,
+        };
+        match refusal {
+            Refusal::Malformed
+            | Refusal::NodeRequired
+            | Refusal::ItemRequired
+            | Refusal::PayloadRequired
+            | Refusal::InvalidPayload
+            | Refusal::InvalidSpace
+            | Refusal::UnacceptableConfig
+            | Refusal::Unsupported(_)
+            | Refusal::UnsupportedPaging => RequestOutcome::Invalid,
+            Refusal::TooManyItems
+            | Refusal::TooManyIds
+            | Refusal::PayloadTooBig { .. }
+            | Refusal::PayloadTooComplex
+            | Refusal::TooLong
+            | Refusal::NodeLimit { .. }
+            | Refusal::ByteLimit { .. }
+            | Refusal::ReplyTooComplex => RequestOutcome::Limit,
+            Refusal::Forbidden
+            | Refusal::PresenceRequired
+            | Refusal::NotInRosterGroup
+            | Refusal::ClosedNode
+            | Refusal::NodeMissing
+            | Refusal::ItemMissing
+            | Refusal::PreconditionNotMet => RequestOutcome::Refused,
+            Refusal::Overloaded | Refusal::Internal | Refusal::Storage { .. } => {
+                RequestOutcome::Failed
+            }
+        }
+    }
+}
+
+fn operation(action: Action) -> Operation {
+    match action {
+        Action::Publish => Operation::Publish,
+        Action::Retract => Operation::Retract,
+        Action::Items => Operation::Items,
+        Action::Create => Operation::Create,
+        Action::Subscribe => Operation::Subscribe,
+        Action::Unsubscribe => Operation::Unsubscribe,
+        Action::Subscriptions | Action::Affiliations | Action::Options | Action::Default => {
+            Operation::Other
+        }
+    }
+}
+
+/// Labels a request that names no single action as `other`.
+fn operation_of<R: ArenaRead>(envelope: &Result<Envelope<'_, R>, Refusal>) -> Operation {
+    envelope
+        .as_ref()
+        .map_or(Operation::Other, |envelope| operation(envelope.action()))
+}
+
+impl Pep {
+    fn profile(&self, owner: &AccountKey) -> Result<&Profile, Refusal> {
+        self.profiles.get(owner.domain()).ok_or(Refusal::Internal)
+    }
+
+    fn answer<A: ChunkAllocator>(
+        &self,
+        operation: Operation,
+        result: Result<Option<Element>, Denial>,
+    ) -> Result<IqReply<A>, IqError> {
+        let outcome = match &result {
+            Ok(_) => RequestOutcome::Ok,
+            Err(denial) => denial.outcome(),
+        };
+        self.metrics.request(operation, outcome);
+        Ok(IqReply::new(result?, Effects::none()))
+    }
+}
+
+impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep {
+    fn get<'a>(
+        &'a self,
+        request: IqRequest<'a, A>,
+        transaction: &'a S::Read,
+        response: &'a mut Arena<A>,
+    ) -> IqFuture<'a, A> {
+        Box::pin(async move {
+            let envelope = Envelope::read(request.payload);
+            let operation = operation_of(&envelope);
+            let result = async {
+                let owner = owner(request.target)?;
+                admit(&owner, request.sender, transaction).await?;
+                let profile = self.profile(&owner)?;
+                let Request::Items(items) = envelope?.request(profile)? else {
+                    return Err(Refusal::Malformed.into());
+                };
+                let context = Context {
+                    service: owner.as_str(),
+                    profile,
+                    standing: &Standing::Owner,
+                };
+                let items = retrieve(&context, &items, transaction, response).await?;
+                Ok(Some(items))
+            }
+            .await;
+            self.answer(operation, result)
+        })
+    }
+
+    fn get_missing_account(
+        &self,
+        request: IqRequest<'_, A>,
+        _response: &mut Arena<A>,
+    ) -> Result<Option<Element>, IqError> {
+        let operation = operation_of(&Envelope::read(request.payload));
+        self.metrics.request(operation, RequestOutcome::Hidden);
+        Err(Denial::Hidden.into())
+    }
+
+    fn set<'a>(
+        &'a self,
+        request: IqRequest<'a, A>,
+        transaction: &'a mut S::Write,
+        _hosts: &'a dyn HostLookup,
+        response: &'a mut Arena<A>,
+    ) -> IqFuture<'a, A> {
+        Box::pin(async move {
+            let envelope = Envelope::read(request.payload);
+            let operation = operation_of(&envelope);
+            let result = async {
+                let owner = owner(request.target)?;
+                // Storage accepts any service key, so only this keeps a late write from outliving the account.
+                require_account(&owner, transaction).await?;
+                admit(&owner, request.sender, transaction).await?;
+                let profile = self.profile(&owner)?;
+                let context = Context {
+                    service: owner.as_str(),
+                    profile,
+                    standing: &Standing::Owner,
+                };
+                let applied = match envelope?.request(profile)? {
+                    Request::Publish(publish_request) => {
+                        let publication = Publication {
+                            publisher: request.sender.as_str(),
+                            published_at: unix_now(),
+                            lang: request.lang,
+                            space: request.space,
+                        };
+                        publish(
+                            &context,
+                            &publish_request,
+                            publication,
+                            transaction,
+                            response,
+                        )
+                        .await?
+                    }
+                    Request::Retract(retraction) => {
+                        retract(&context, &retraction, transaction).await?
+                    }
+                    Request::Items(_) => return Err(Refusal::Malformed.into()),
+                };
+                Ok(applied.payload)
+            }
+            .await;
+            self.answer(operation, result)
+        })
+    }
+}
+
+fn owner(target: JidRef<'_>) -> Result<AccountKey, Refusal> {
+    AccountKey::try_from(target).map_err(|_| Refusal::Internal)
+}
+
+async fn require_account<T: AccountReads>(
+    owner: &AccountKey,
+    transaction: &T,
+) -> Result<(), Denial> {
+    match transaction.account(owner).await {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(Denial::Hidden),
+        Err(AccountError::Storage(error)) => Err(storage_refusal(&error, "account_read").into()),
+        Err(_) => Err(Refusal::Internal.into()),
+    }
+}
+
+/// Lets only the owner through. The answer to anyone else does not depend on the request, nor on any node.
+async fn admit<T: RosterReads>(
+    owner: &AccountKey,
+    sender: JidRef<'_>,
+    transaction: &T,
+) -> Result<(), Denial> {
+    let sender = sender.bare();
+    if sender.as_str() == owner.as_str() {
+        return Ok(());
+    }
+    let subscription = transaction
+        .roster_subscription(owner, &RosterJid::from(sender))
+        .await
+        .map_err(|error| match error {
+            RosterError::Storage(error) => storage_refusal(&error, "roster_read"),
+            _ => Refusal::Internal,
+        })?;
+    match subscription.map(|subscription| subscription.state) {
+        Some(SubscriptionState::From | SubscriptionState::Both) => Err(Refusal::Forbidden.into()),
+        Some(SubscriptionState::None | SubscriptionState::To) | None => Err(Denial::Hidden),
+    }
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .unwrap_or_default()
+}
+
+fn storage_refusal(error: &StorageError, operation: &'static str) -> Refusal {
+    Refusal::Storage {
+        kind: error.kind(),
+        operation,
+    }
+}
+
+#[cfg(test)]
+mod tests;

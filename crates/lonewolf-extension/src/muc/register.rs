@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::stanza::data_form::{
-    self, FieldType, FormError, boolean, field_in, form_type, form_type_in, read_submit, single,
+    self, FieldType, FormError, boolean, field_in, form_type, form_type_in, read_submit, set,
+    single,
 };
 use lonewolf_xmpp::stanza::{
     BuildError, Element, ElementRef, IqType, NodeRef, StanzaErrorCondition,
@@ -12,7 +13,7 @@ use lonewolf_xmpp::stanza::{
 
 use super::admin::reservable_nick;
 use super::internal;
-use super::owner::{form_refusal, normalized, set};
+use super::owner::{form_refusal, normalized};
 use super::room::bare_jid;
 use crate::delivery::DeliveryError;
 

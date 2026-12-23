@@ -105,6 +105,15 @@ pub fn single<'v>(values: &[&'v str]) -> Result<&'v str, FormError> {
     }
 }
 
+/// Stores a field's value, which is malformed when it cannot be read or the field repeats.
+pub fn set<T>(slot: &mut Option<T>, value: Option<T>) -> Result<(), FormError> {
+    if slot.is_some() {
+        return Err(FormError::Malformed);
+    }
+    *slot = Some(value.ok_or(FormError::Malformed)?);
+    Ok(())
+}
+
 /// The `var` of a form field, None for any other child.
 fn field_var<'a, R: ArenaRead>(child: &ElementRef<'a, R>) -> Result<Option<&'a str>, FormError> {
     if child.name() != "field" || child.namespace() != NAMESPACE {

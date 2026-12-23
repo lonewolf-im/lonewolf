@@ -15,7 +15,7 @@ use crate::observer::{MessageObserver, SessionObserver};
 use crate::policy::PolicyHandler;
 use crate::presence::{PresenceDecorator, PresenceHandler, PresenceRequestType};
 use crate::service::ServiceHandler;
-use crate::{ExtensionRegistry, RegistrationError};
+use crate::{CollectorSource, ExtensionRegistry, RegistrationError};
 
 pub struct Slots<'r, A: ChunkAllocator, S: Storage> {
     registry: &'r mut ExtensionRegistry<A, S>,
@@ -149,6 +149,11 @@ impl<'r, A: ChunkAllocator, S: Storage> Slots<'r, A, S> {
 
     pub fn policy(&mut self, handler: Arc<dyn PolicyHandler<S>>) {
         self.registry.policies.push((self.extension, handler));
+    }
+
+    /// Registers a metrics source. The server registers each distinct source once.
+    pub fn collector(&mut self, source: Arc<dyn CollectorSource>) {
+        self.registry.collectors.push(source);
     }
 
     pub fn disco_feature(&mut self, scope: DiscoScope, feature: &'static str) {

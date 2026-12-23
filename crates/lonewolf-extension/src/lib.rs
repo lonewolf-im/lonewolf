@@ -33,13 +33,17 @@ pub mod disco;
 pub mod discovery;
 pub mod iq;
 pub mod message;
+mod metrics;
 pub mod muc;
 pub mod observer;
 pub mod offline;
+pub mod pep;
 pub mod ping;
 pub mod policy;
 pub mod presence;
 pub mod private;
+pub mod pubsub;
+mod record;
 pub mod roster;
 pub mod service;
 mod slots;
@@ -96,6 +100,11 @@ impl<A: ChunkAllocator> Effects<A> {
     pub fn none() -> Self {
         Self::new(Vec::new(), |_| Box::pin(async { Ok(()) }))
     }
+}
+
+/// A source of metrics that an extension owns.
+pub trait CollectorSource: Send + Sync {
+    fn collector(&self) -> Box<dyn prometheus_client::collector::Collector>;
 }
 
 /// One instance serves every host that enables it.
@@ -272,6 +281,7 @@ pub struct ExtensionRegistry<A: ChunkAllocator, S: Storage> {
     presence_decorations: Vec<RegisteredDecoration<A, S>>,
     policies: Vec<RegisteredHandler<&'static str, dyn PolicyHandler<S>>>,
     stream_features: String,
+    collectors: Vec<Arc<dyn CollectorSource>>,
     enabled: Vec<&'static str>,
 }
 
@@ -291,6 +301,7 @@ impl<A: ChunkAllocator, S: Storage> Default for ExtensionRegistry<A, S> {
             session_observers: Vec::new(),
             presence_decorations: Vec::new(),
             stream_features: String::new(),
+            collectors: Vec::new(),
             enabled: Vec::new(),
         }
     }
@@ -356,6 +367,11 @@ impl<A: ChunkAllocator, S: Storage> ExtensionRegistry<A, S> {
         &self.policies
     }
 
+    /// Hosts that share an extension instance list the same source.
+    pub fn collectors(&self) -> &[Arc<dyn CollectorSource>] {
+        &self.collectors
+    }
+
     pub fn enabled(&self) -> &[&'static str] {
         &self.enabled
     }
@@ -390,7 +406,7 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for Shared<A, S> {
 /// `server_version` is the release that software version replies report.
 pub fn builtin<A: ChunkAllocator, S: Storage>(
     server_version: &'static str,
-) -> [Box<dyn ExtensionFactory<A, S>>; 10] {
+) -> [Box<dyn ExtensionFactory<A, S>>; 11] {
     [
         Box::new(roster::RosterFactory),
         Box::new(vcard::VCardFactory),
@@ -402,6 +418,7 @@ pub fn builtin<A: ChunkAllocator, S: Storage>(
         Box::new(private::PrivateFactory),
         Box::new(Shared(Arc::new(blocking::Blocking))),
         Box::new(muc::MucFactory),
+        Box::new(pep::PepFactory),
     ]
 }
 

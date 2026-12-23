@@ -154,7 +154,11 @@ pub fn error_element_in<A: ChunkAllocator>(
         .build()?;
     let application = application
         .map(|application| {
-            Element::builder_in(application.name, application.namespace, arena)?.build()
+            let mut builder = Element::builder_in(application.name, application.namespace, arena)?;
+            if let Some((name, value)) = application.attribute {
+                builder = builder.attribute(name, "", value)?;
+            }
+            builder.build()
         })
         .transpose()?;
     let mut error = Element::builder_in("error", namespace.as_str(), arena)?
@@ -181,58 +185,67 @@ mod tests {
             StanzaType::Message(MessageType::Chat),
             StanzaType::Presence(PresenceType::Subscribe),
         ] {
-            let mut arena = Arena::try_new(Default::default())?;
-            let payload = Element::builder_in("query", "urn:test", &mut arena)?.build()?;
-            let mut source = Stanza::builder_in(kind, StanzaNamespace::Client, &mut arena)
-                .lang(Some("es"))?
-                .id(Some("test"))?;
-            if kind == StanzaType::Iq(IqType::Set) {
-                source = source.child(payload)?;
+            for attribute in [None, Some(("feature", "a<b"))] {
+                let mut arena = Arena::try_new(Default::default())?;
+                let payload = Element::builder_in("query", "urn:test", &mut arena)?.build()?;
+                let mut source = Stanza::builder_in(kind, StanzaNamespace::Client, &mut arena)
+                    .lang(Some("es"))?
+                    .id(Some("test"))?;
+                if kind == StanzaType::Iq(IqType::Set) {
+                    source = source.child(payload)?;
+                }
+                let source = source.build()?;
+                let reply = source
+                    .error_reply_in(
+                        &mut arena,
+                        StanzaError::described(
+                            StanzaErrorCondition::PolicyViolation,
+                            Some(ApplicationCondition {
+                                name: "blocked",
+                                namespace: "urn:test:policy",
+                                attribute,
+                            }),
+                            StanzaErrorText::Static("Use <allowed> values & try again."),
+                        ),
+                    )?
+                    .build()?;
+                let view = reply.resolve(&arena)?;
+                assert_eq!(view.lang()?, Some("es"));
+                let error = view.children()?.last().ok_or("missing error")??;
+                let children = error.children()?.collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(children.len(), 3);
+                let [
+                    NodeRef::Element(condition),
+                    NodeRef::Element(text),
+                    NodeRef::Element(application),
+                ] = children.as_slice()
+                else {
+                    return Err("unexpected error children".into());
+                };
+                assert_eq!(
+                    (condition.name(), condition.namespace()),
+                    ("policy-violation", STANZA_ERROR_NAMESPACE)
+                );
+                assert_eq!(
+                    (text.name(), text.namespace()),
+                    ("text", STANZA_ERROR_NAMESPACE)
+                );
+                assert_eq!(text.attribute("lang", XML_NAMESPACE)?, Some("en"));
+                assert_eq!(text.text()?, Some("Use <allowed> values & try again."));
+                assert_eq!(
+                    (application.name(), application.namespace()),
+                    ("blocked", "urn:test:policy")
+                );
+                let attributes = application.attributes()?.collect::<Result<Vec<_>, _>>()?;
+                assert_eq!(attributes.len(), usize::from(attribute.is_some()));
+                assert_eq!(
+                    application.attribute("feature", "")?,
+                    attribute.map(|(_, value)| value)
+                );
+                let mut xml = String::new();
+                view.write_xml(&mut xml)?;
+                assert!(xml.contains("Use &lt;allowed&gt; values &amp; try again."));
             }
-            let source = source.build()?;
-            let reply = source
-                .error_reply_in(
-                    &mut arena,
-                    StanzaError::described(
-                        StanzaErrorCondition::PolicyViolation,
-                        Some(ApplicationCondition {
-                            name: "blocked",
-                            namespace: "urn:test:policy",
-                        }),
-                        StanzaErrorText::Static("Use <allowed> values & try again."),
-                    ),
-                )?
-                .build()?;
-            let view = reply.resolve(&arena)?;
-            assert_eq!(view.lang()?, Some("es"));
-            let error = view.children()?.last().ok_or("missing error")??;
-            let children = error.children()?.collect::<Result<Vec<_>, _>>()?;
-            assert_eq!(children.len(), 3);
-            let [
-                NodeRef::Element(condition),
-                NodeRef::Element(text),
-                NodeRef::Element(application),
-            ] = children.as_slice()
-            else {
-                return Err("unexpected error children".into());
-            };
-            assert_eq!(
-                (condition.name(), condition.namespace()),
-                ("policy-violation", STANZA_ERROR_NAMESPACE)
-            );
-            assert_eq!(
-                (text.name(), text.namespace()),
-                ("text", STANZA_ERROR_NAMESPACE)
-            );
-            assert_eq!(text.attribute("lang", XML_NAMESPACE)?, Some("en"));
-            assert_eq!(text.text()?, Some("Use <allowed> values & try again."));
-            assert_eq!(
-                (application.name(), application.namespace()),
-                ("blocked", "urn:test:policy")
-            );
-            let mut xml = String::new();
-            view.write_xml(&mut xml)?;
-            assert!(xml.contains("Use &lt;allowed&gt; values &amp; try again."));
         }
         Ok(())
     }

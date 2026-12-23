@@ -480,7 +480,7 @@ fn inbound_delivery_archives_and_observes_actual_holders_and_received_carbons() 
 fn policy_rejections_keep_application_and_text_and_drop_stops_later_stages() -> TestResult {
     compio::runtime::Runtime::new()?.block_on(async {
         for (verdict, archive_reject) in [
-            (Verdict::Reject { condition: StanzaErrorCondition::Forbidden, application: Some(ApplicationCondition { name: "blocked", namespace: "urn:test:policy" }), text: Some(StanzaErrorText::Static("Policy rejected request.")) }, false),
+            (Verdict::Reject { condition: StanzaErrorCondition::Forbidden, application: Some(ApplicationCondition { name: "blocked", namespace: "urn:test:policy", attribute: None }), text: Some(StanzaErrorText::Static("Policy rejected request.")) }, false),
             (Verdict::Reject { condition: StanzaErrorCondition::Forbidden, application: None, text: None }, false),
             (Verdict::Drop, false),
             (Verdict::OutboundBlocked, false),
@@ -1005,7 +1005,7 @@ fn inbound_iq_normalizes_one_recipient_policy_for_every_type_and_target() -> Tes
         for (verdict, condition, text, application) in [
             (Verdict::Drop, StanzaErrorCondition::ServiceUnavailable, default_text(StanzaErrorCondition::ServiceUnavailable), false),
             (Verdict::OutboundBlocked, StanzaErrorCondition::ServiceUnavailable, default_text(StanzaErrorCondition::ServiceUnavailable), false),
-            (Verdict::Reject { condition: StanzaErrorCondition::Forbidden, application: Some(ApplicationCondition { name: "blocked", namespace: "urn:test:policy" }), text: Some(StanzaErrorText::Static("Blocked IQ.")) }, StanzaErrorCondition::Forbidden, "Blocked IQ.", true),
+            (Verdict::Reject { condition: StanzaErrorCondition::Forbidden, application: Some(ApplicationCondition { name: "blocked", namespace: "urn:test:policy", attribute: None }), text: Some(StanzaErrorText::Static("Blocked IQ.")) }, StanzaErrorCondition::Forbidden, "Blocked IQ.", true),
         ] {
             let handler = Arc::new(Iqs::new(verdict, true));
             let mut extensions = Extensions::default(); extensions.register(handler.clone())?;

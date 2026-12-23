@@ -174,8 +174,7 @@ pub(crate) fn result_reply<A: ChunkAllocator>(
 pub(crate) fn error_reply_omitting_payload<A: ChunkAllocator>(
     request: &StanzaRef<'_, impl ArenaRead>,
     sender: JidRef<'_>,
-    condition: StanzaErrorCondition,
-    text: StanzaErrorText,
+    error: StanzaError,
     response: &mut Arena<A>,
 ) -> Result<Stanza, ReplyError> {
     if !matches!(
@@ -189,11 +188,7 @@ pub(crate) fn error_reply_omitting_payload<A: ChunkAllocator>(
         .to()?
         .map(|from| from.clone_in(response))
         .transpose()?;
-    let error = error_element_in(
-        request.namespace(),
-        StanzaError::described(condition, None, text),
-        response,
-    )?;
+    let error = error_element_in(request.namespace(), error, response)?;
     Ok(
         Stanza::builder_in(StanzaType::Iq(IqType::Error), request.namespace(), response)
             .id(request.id()?)?

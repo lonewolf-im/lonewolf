@@ -1107,6 +1107,7 @@ fn evaluate_keeps_registration_and_check_order_on_one_snapshot() -> TestResult {
             application: Some(ApplicationCondition {
                 name: "blocked",
                 namespace: "urn:test:policy",
+                attribute: None,
             }),
             text: None,
         };

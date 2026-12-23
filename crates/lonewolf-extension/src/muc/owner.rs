@@ -2,7 +2,7 @@
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::{Jid, JidError};
-use lonewolf_xmpp::stanza::data_form::{self, FormError, boolean, read_submit, single};
+use lonewolf_xmpp::stanza::data_form::{self, FormError, boolean, read_submit, set, single};
 use lonewolf_xmpp::stanza::{ElementRef, IqType, NodeRef, StanzaErrorCondition};
 
 use super::OWNER_NAMESPACE;
@@ -102,15 +102,6 @@ fn submission<R: ArenaRead>(form: &ElementRef<'_, R>) -> Result<Submission, Form
         return Err(FormError::Malformed);
     }
     Ok(submission)
-}
-
-/// Stores a field's value, which is malformed when it cannot be read or the field repeats.
-pub(super) fn set<T>(slot: &mut Option<T>, value: Option<T>) -> Result<(), FormError> {
-    if slot.is_some() {
-        return Err(FormError::Malformed);
-    }
-    *slot = Some(value.ok_or(FormError::Malformed)?);
-    Ok(())
 }
 
 pub(super) fn form_refusal(error: FormError) -> StanzaErrorCondition {

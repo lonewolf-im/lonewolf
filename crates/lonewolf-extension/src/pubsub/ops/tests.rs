@@ -1,0 +1,852 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeSet;
+use std::error::Error;
+
+use futures_executor::block_on;
+use lonewolf_storage::pubsub::MAX_PUBSUB_NODE_RECORD_BYTES;
+use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
+use lonewolf_util::arena::GlobalChunkAllocator;
+
+use super::*;
+use crate::pubsub::config::tests::{parse, profile};
+use crate::pubsub::{Envelope, MaxItems, NAMESPACE, Request};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const SERVICE: &str = "service.example";
+const PUBLISHER: &str = "hamlet@denmark.example/elsinore";
+const COMPANY: Standing<'_> = Standing::Contact {
+    groups: &["Friends"],
+};
+
+struct Service {
+    storage: RedbStorage,
+    profile: Profile,
+    _directory: tempfile::TempDir,
+}
+
+impl Service {
+    fn new() -> TestResult<Self> {
+        let directory = tempfile::tempdir()?;
+        Ok(Self {
+            storage: RedbStorage::open(directory.path().join("pubsub.redb"))?,
+            profile: profile(),
+            _directory: directory,
+        })
+    }
+
+    /// Keeps every item of a node that sets no limit.
+    fn unlimited() -> TestResult<Self> {
+        let mut service = Self::new()?;
+        service.profile.defaults.max_items = MaxItems::Max;
+        Ok(service)
+    }
+
+    fn context<'a>(&'a self, standing: &'a Standing<'a>) -> Context<'a> {
+        Context {
+            service: SERVICE,
+            profile: &self.profile,
+            standing,
+        }
+    }
+
+    /// Runs a write, which commits only when it succeeds.
+    fn write(
+        &self,
+        standing: &Standing<'_>,
+        actions: &str,
+    ) -> TestResult<Result<(String, Vec<Event>), Refusal>> {
+        let parsed = parse(&format!("<pubsub xmlns='{NAMESPACE}'>{actions}</pubsub>"))?;
+        let context = self.context(standing);
+        let mut response = Arena::try_new(Default::default())?;
+        block_on(async {
+            let mut transaction = self.storage.begin_write().await?;
+            let request = Envelope::read(parsed.value().resolve(parsed.arena())?)
+                .and_then(|envelope| envelope.request(&self.profile));
+            let applied = match request {
+                Ok(Request::Publish(request)) => {
+                    let publication = Publication {
+                        publisher: PUBLISHER,
+                        published_at: 7,
+                        lang: None,
+                        space: None,
+                    };
+                    publish(
+                        &context,
+                        &request,
+                        publication,
+                        &mut transaction,
+                        &mut response,
+                    )
+                    .await
+                }
+                Ok(Request::Retract(request)) => {
+                    retract(&context, &request, &mut transaction).await
+                }
+                Ok(Request::Items(_)) => return Err("not a write".into()),
+                Err(refusal) => Err(refusal),
+            };
+            Ok(match applied {
+                Ok(applied) => {
+                    transaction.commit().await?;
+                    let mut xml = String::new();
+                    if let Some(payload) = applied.payload {
+                        payload.resolve(&response)?.write_xml(&mut xml)?;
+                    }
+                    Ok((xml, applied.events))
+                }
+                Err(refusal) => Err(refusal),
+            })
+        })
+    }
+
+    fn publish(&self, node: &str, id: &str, payload: &str) -> TestResult<Vec<Event>> {
+        let actions = format!("<publish node='{node}'><item id='{id}'>{payload}</item></publish>");
+        let (_, events) = self
+            .write(&Standing::Owner, &actions)?
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        Ok(events)
+    }
+
+    fn fill(&self, node: &str, ids: impl IntoIterator<Item = usize>) -> TestResult {
+        for id in ids {
+            self.publish(node, &id.to_string(), "<a xmlns='urn:a'/>")?;
+        }
+        Ok(())
+    }
+
+    fn read(&self, standing: &Standing<'_>, actions: &str) -> TestResult<Result<Listing, Refusal>> {
+        let parsed = parse(&format!("<pubsub xmlns='{NAMESPACE}'>{actions}</pubsub>"))?;
+        let Ok(Request::Items(request)) = Envelope::read(parsed.value().resolve(parsed.arena())?)
+            .and_then(|envelope| envelope.request(&self.profile))
+        else {
+            return Err("not a retrieval".into());
+        };
+        let mut response = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+        let retrieved = block_on(async {
+            let transaction = self.storage.begin_read().await?;
+            TestResult::Ok(
+                retrieve(
+                    &self.context(standing),
+                    &request,
+                    &transaction,
+                    &mut response,
+                )
+                .await,
+            )
+        })?;
+        retrieved
+            .map(|element| Listing::of(&element.resolve(&response)?))
+            .map_or_else(|refusal| Ok(Err(refusal)), |listing| listing.map(Ok))
+    }
+
+    fn list(&self, actions: &str) -> TestResult<Listing> {
+        self.read(&Standing::Owner, actions)?
+            .map_err(|refusal| format!("{refusal:?}").into())
+    }
+}
+
+/// The ids of a retrieval in reply order and the text of its paging element.
+#[derive(Debug, Eq, PartialEq)]
+struct Listing {
+    ids: Vec<String>,
+    xml: String,
+    page: Option<Paging>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+struct Paging {
+    first: Option<String>,
+    index: Option<String>,
+    count: Option<String>,
+}
+
+impl Listing {
+    fn of(pubsub: &lonewolf_xmpp::stanza::ElementRef<'_, Arena>) -> TestResult<Self> {
+        let mut xml = String::new();
+        pubsub.write_xml(&mut xml)?;
+        let items = pubsub.child("items", NAMESPACE)?.ok_or("missing items")?;
+        let mut ids = Vec::new();
+        for item in items.children()? {
+            let lonewolf_xmpp::stanza::NodeRef::Element(item) = item? else {
+                return Err("text among items".into());
+            };
+            ids.push(item.attribute("id", "")?.ok_or("missing id")?.to_owned());
+        }
+        let page = match pubsub.child("set", rsm::NAMESPACE)? {
+            Some(set) => {
+                let first = set.child("first", rsm::NAMESPACE)?;
+                Some(Paging {
+                    index: match &first {
+                        Some(first) => first.attribute("index", "")?.map(String::from),
+                        None => None,
+                    },
+                    first: match &first {
+                        Some(first) => first.text()?.map(String::from),
+                        None => None,
+                    },
+                    count: match set.child("count", rsm::NAMESPACE)? {
+                        Some(count) => count.text()?.map(String::from),
+                        None => None,
+                    },
+                })
+            }
+            None => None,
+        };
+        Ok(Self { ids, xml, page })
+    }
+
+    fn paging(&self) -> TestResult<&Paging> {
+        self.page.as_ref().ok_or_else(|| "missing paging".into())
+    }
+}
+
+fn set(content: &str) -> String {
+    format!("<set xmlns='{}'>{content}</set>", rsm::NAMESPACE)
+}
+
+fn numbers(ids: std::ops::Range<usize>) -> Vec<String> {
+    ids.map(|id| id.to_string()).collect()
+}
+
+/// Pages backwards through `items` and returns the pages, newest first.
+fn pages(service: &Service, items: &str) -> TestResult<Vec<Listing>> {
+    let mut pages = vec![service.list(items)?];
+    while let Some(last) = pages.last()
+        && last.paging()?.index.as_deref() != Some("0")
+    {
+        let first = last.paging()?.first.clone().ok_or("missing first")?;
+        let next = service.list(&format!(
+            "{items}{}",
+            set(&format!("<before>{first}</before>"))
+        ))?;
+        assert!(!next.ids.is_empty());
+        pages.push(next);
+    }
+    Ok(pages)
+}
+
+#[test]
+fn a_publish_creates_the_node_and_reports_the_item() -> TestResult {
+    let service = Service::new()?;
+    let (xml, events) = service
+        .write(
+            &Standing::Owner,
+            "<publish node='n'><item id='current'><a xmlns='urn:a'/></item></publish>",
+        )?
+        .map_err(|_| "refused")?;
+    assert_eq!(
+        xml,
+        format!(
+            r#"<pubsub xmlns="{NAMESPACE}"><publish node="n"><item id="current"/></publish></pubsub>"#
+        )
+    );
+    assert_eq!(
+        events,
+        [Event::Published {
+            node: "n".into(),
+            item: "current".into(),
+            publisher: PUBLISHER.into(),
+            published_at: 7,
+        }]
+    );
+    let stored = block_on(async {
+        let transaction = service.storage.begin_read().await?;
+        let node = transaction.pubsub_node(SERVICE, "n").await?;
+        let item = transaction.pubsub_item(SERVICE, "n", "current").await?;
+        TestResult::Ok((node, item))
+    })?;
+    assert_eq!(
+        stored
+            .0
+            .and_then(|node| NodeConfig::decode(&node.record))
+            .as_ref(),
+        Some(&service.profile.defaults)
+    );
+    let item = stored.1.ok_or("missing item")?;
+    assert_eq!((item.publisher.as_str(), item.published_at), (PUBLISHER, 7));
+    Ok(())
+}
+
+#[test]
+fn a_full_node_reports_the_items_it_dropped() -> TestResult {
+    let service = Service::new()?;
+    service.publish("n", "1", "<a xmlns='urn:a'/>")?;
+    assert_eq!(
+        service.publish("n", "1", "<b xmlns='urn:a'/>")?.len(),
+        1,
+        "a replaced item is not dropped"
+    );
+    assert_eq!(
+        service.publish("n", "2", "<a xmlns='urn:a'/>")?[1..],
+        [Event::Evicted {
+            node: "n".into(),
+            items: vec!["1".into()],
+        }]
+    );
+    assert_eq!(service.list("<items node='n'/>")?.ids, ["2"]);
+    Ok(())
+}
+
+#[test]
+fn generated_ids_are_long_and_never_repeat() -> TestResult {
+    let service = Service::unlimited()?;
+    let mut ids = BTreeSet::new();
+    for _ in 0..8 {
+        let (_, events) = service
+            .write(
+                &Standing::Owner,
+                "<publish node='n'><item><a xmlns='urn:a'/></item></publish>",
+            )?
+            .map_err(|_| "refused")?;
+        let Some(Event::Published { item, .. }) = events.first() else {
+            return Err("missing event".into());
+        };
+        assert_eq!(item.len(), 32);
+        assert!(item.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        ids.insert(item.clone());
+    }
+    assert_eq!(ids.len(), 8);
+    assert_eq!(service.list("<items node='n'/>")?.ids.len(), 8);
+    Ok(())
+}
+
+#[test]
+fn a_generated_id_that_the_node_holds_is_not_used() -> TestResult {
+    let service = Service::new()?;
+    service.publish("n", "taken", "<a xmlns='urn:a'/>")?;
+    let mut candidates = ["taken", "free"].into_iter();
+    let id = block_on(async {
+        let transaction = service.storage.begin_read().await?;
+        TestResult::Ok(
+            unused_id(
+                &service.context(&Standing::Owner),
+                "n",
+                || candidates.next().map(String::from).ok_or(Refusal::Internal),
+                &transaction,
+            )
+            .await,
+        )
+    })?;
+    assert_eq!(id, Ok("free".into()));
+    Ok(())
+}
+
+#[test]
+fn publish_options_guard_only_an_existing_node() -> TestResult {
+    let service = Service::new()?;
+    let publish = |id: &str, model: &str| {
+        service.write(
+            &Standing::Owner,
+            &format!(
+                "<publish node='n'><item id='{id}'><a xmlns='urn:a'/></item></publish><publish-options><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE'><value>http://jabber.org/protocol/pubsub#publish-options</value></field><field var='pubsub#access_model'><value>{model}</value></field></x></publish-options>"
+            ),
+        )
+    };
+    assert!(publish("1", "whitelist")?.is_ok());
+    assert_eq!(publish("2", "open")?, Err(Refusal::PreconditionNotMet));
+    assert_eq!(service.list("<items node='n'/>")?.ids, ["1"]);
+    assert!(publish("3", "whitelist")?.is_ok());
+    Ok(())
+}
+
+#[test]
+fn a_payload_keeps_its_namespaces_language_and_space() -> TestResult {
+    let service = Service::new()?;
+    service
+        .write(
+            &Standing::Owner,
+            "<publish node='n'><item id='1' xml:lang='en' xml:space='preserve'><x:tune xmlns:x='urn:x' x:rate='1'><x:artist> G &amp; F </x:artist></x:tune></item></publish>",
+        )?
+        .map_err(|_| "refused")?;
+    assert_eq!(
+        service.list("<items node='n'/>")?.xml,
+        format!(
+            r#"<pubsub xmlns="{NAMESPACE}"><items node="n"><item id="1"><x:tune xmlns:x="urn:x" xmlns="" x:rate="1" xml:lang="en" xml:space="preserve"><x:artist> G &amp; F </x:artist></x:tune></item></items></pubsub>"#
+        )
+    );
+    assert_eq!(
+        service.write(
+            &Standing::Owner,
+            "<publish node='n'><item id='1' xml:space='other'><a xmlns='urn:a'/></item></publish>",
+        )?,
+        Err(Refusal::InvalidSpace)
+    );
+    Ok(())
+}
+
+#[test]
+fn limits_refuse_a_publish_and_leave_the_service_as_it_was() -> TestResult {
+    let mut service = Service::new()?;
+    service.profile.max_item_bytes = NonZeroUsize::new(100).ok_or("zero")?;
+    let usage = |service: &Service| {
+        block_on(async {
+            let transaction = service.storage.begin_read().await?;
+            TestResult::Ok(transaction.pubsub_usage(SERVICE).await?)
+        })
+    };
+    let item = |node: &str, id: &str, text: &str| {
+        format!(
+            "<publish node='{node}'><item id='{id}'><a xmlns='urn:a'>{text}</a></item></publish>"
+        )
+    };
+    let overhead = r#"<a xmlns="urn:a" xml:lang="" xml:space="default"></a>"#.len();
+    let largest = "x".repeat(100 - overhead);
+    service
+        .write(&Standing::Owner, &item("a", "1", &largest))?
+        .map_err(|_| "refused the largest payload")?;
+    let before = usage(&service)?;
+
+    let too_big = item("b", "1", &format!("{largest}x"));
+    assert_eq!(
+        service.write(&Standing::Owner, &too_big)?,
+        Err(Refusal::PayloadTooBig { limit: 100 })
+    );
+    let long_node = item(&"n".repeat(256), "1", "");
+    assert_eq!(
+        service.write(&Standing::Owner, &long_node)?,
+        Err(Refusal::TooLong)
+    );
+    let long_item = item("b", &"i".repeat(2_048), "");
+    assert_eq!(
+        service.write(&Standing::Owner, &long_item)?,
+        Err(Refusal::TooLong)
+    );
+    let groups: String = (0..20)
+        .map(|index| format!("<value>{index:0>1000}</value>"))
+        .collect();
+    let long_config = format!(
+        "{}<publish-options><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE'><value>http://jabber.org/protocol/pubsub#publish-options</value></field><field var='pubsub#roster_groups_allowed'>{groups}</field></x></publish-options>",
+        item("b", "1", "")
+    );
+    assert!(groups.len() > MAX_PUBSUB_NODE_RECORD_BYTES);
+    assert_eq!(
+        service.write(&Standing::Owner, &long_config)?,
+        Err(Refusal::TooLong)
+    );
+    assert_eq!(usage(&service)?, before);
+
+    for node in ["b", "c"] {
+        service.publish(node, "1", "<a xmlns='urn:a'/>")?;
+    }
+    let before = usage(&service)?;
+    assert_eq!(
+        service.write(&Standing::Owner, &item("d", "1", ""))?,
+        Err(Refusal::NodeLimit { limit: 3 })
+    );
+    let limit = usize::try_from(before.bytes)?;
+    service.profile.quota.max_bytes = NonZeroUsize::new(limit).ok_or("zero")?;
+    assert_eq!(
+        service.write(&Standing::Owner, &item("b", "1", "x"))?,
+        Err(Refusal::ByteLimit { limit })
+    );
+    assert_eq!(usage(&service)?, before);
+    Ok(())
+}
+
+#[test]
+fn a_refused_first_item_leaves_no_node() -> TestResult {
+    let mut service = Service::new()?;
+    service.profile.quota.max_bytes = NonZeroUsize::new(400).ok_or("zero")?;
+    let actions = format!(
+        "<publish node='n'><item id='1'><a xmlns='urn:a'>{}</a></item></publish>",
+        "x".repeat(300)
+    );
+    assert_eq!(
+        service.write(&Standing::Owner, &actions)?,
+        Err(Refusal::ByteLimit { limit: 400 })
+    );
+    assert_eq!(
+        service.read(&Standing::Owner, "<items node='n'/>")?,
+        Err(Refusal::NodeMissing)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_retract_removes_the_item_and_reports_the_wish_to_notify() -> TestResult {
+    let service = Service::unlimited()?;
+    service.fill("n", 0..3)?;
+    for (id, attribute, notify) in [(1, "notify='true'", true), (2, "", false)] {
+        assert_eq!(
+            service.write(
+                &Standing::Owner,
+                &format!("<retract node='n' {attribute}><item id='{id}'/></retract>")
+            )?,
+            Ok((
+                String::new(),
+                vec![Event::Retracted {
+                    node: "n".into(),
+                    items: vec![id.to_string()],
+                    notify,
+                }]
+            ))
+        );
+    }
+    assert_eq!(service.list("<items node='n'/>")?.ids, ["0"]);
+    for actions in [
+        "<retract node='n'><item id='1'/></retract>",
+        "<retract node='missing'><item id='1'/></retract>",
+    ] {
+        assert_eq!(
+            service.write(&Standing::Owner, actions)?,
+            Err(Refusal::ItemMissing)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_owner_writes_and_the_access_model_decides_who_reads() -> TestResult {
+    let mut service = Service::new()?;
+    for (node, access) in ["open", "presence", "whitelist"].into_iter().zip([
+        crate::pubsub::AccessModel::Open,
+        crate::pubsub::AccessModel::Presence,
+        crate::pubsub::AccessModel::Whitelist,
+    ]) {
+        service.profile.defaults.access = access;
+        service.publish(node, "1", "<a xmlns='urn:a'/>")?;
+    }
+    for standing in [&COMPANY, &Standing::Other] {
+        for actions in [
+            "<publish node='open'><item id='2'><a xmlns='urn:a'/></item></publish>",
+            "<publish node='new'><item id='2'><a xmlns='urn:a'/></item></publish>",
+            "<retract node='open'><item id='1'/></retract>",
+            "<retract node='open'><item id='2'/></retract>",
+        ] {
+            assert_eq!(service.write(standing, actions)?, Err(Refusal::Forbidden));
+        }
+    }
+    let read = |standing: &Standing<'_>, node: &str| -> TestResult<Result<usize, Refusal>> {
+        Ok(service
+            .read(standing, &format!("<items node='{node}'/>"))?
+            .map(|listing| listing.ids.len()))
+    };
+    for node in ["open", "presence", "whitelist"] {
+        assert_eq!(read(&Standing::Owner, node)?, Ok(1), "{node}");
+    }
+    assert_eq!(read(&COMPANY, "open")?, Ok(1));
+    assert_eq!(read(&Standing::Other, "open")?, Ok(1));
+    assert_eq!(read(&COMPANY, "presence")?, Ok(1));
+    assert_eq!(
+        read(&Standing::Other, "presence")?,
+        Err(Refusal::PresenceRequired)
+    );
+    assert_eq!(read(&COMPANY, "whitelist")?, Err(Refusal::ClosedNode));
+    Ok(())
+}
+
+#[test]
+fn a_retrieval_without_items_or_node_is_told_apart() -> TestResult {
+    let service = Service::new()?;
+    service.fill("n", 0..1)?;
+    let named = service.list("<items node='n'><item id='missing'/></items>")?;
+    assert_eq!((named.ids.len(), named.page), (0, None));
+    service
+        .write(
+            &Standing::Owner,
+            "<retract node='n'><item id='0'/></retract>",
+        )?
+        .map_err(|_| "refused")?;
+    let empty = service.list("<items node='n'/>")?;
+    assert_eq!(
+        empty.xml,
+        format!(r#"<pubsub xmlns="{NAMESPACE}"><items node="n"/></pubsub>"#)
+    );
+    assert_eq!(
+        service.read(&Standing::Owner, "<items node='missing'/>")?,
+        Err(Refusal::NodeMissing)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_limited_retrieval_returns_the_newest_items_oldest_first() -> TestResult {
+    let service = Service::unlimited()?;
+    service.fill("n", 0..5)?;
+    let all = service.list("<items node='n'/>")?;
+    assert_eq!((all.ids, all.page), (numbers(0..5), None));
+    let two = service.list("<items node='n' max_items='2'/>")?;
+    assert_eq!((two.ids, two.page), (numbers(3..5), None));
+    let many = service.list("<items node='n' max_items='9'/>")?;
+    assert_eq!((many.ids, many.page), (numbers(0..5), None));
+
+    service.fill("n", 1..2)?;
+    assert_eq!(
+        service.list("<items node='n'/>")?.ids,
+        ["0", "2", "3", "4", "1"],
+        "a republished item is the newest one"
+    );
+    let named = service
+        .list("<items node='n'><item id='1'/><item id='9'/><item id='3'/><item id='0'/></items>")?;
+    assert_eq!(
+        (named.ids, named.page),
+        (vec!["0".into(), "3".into(), "1".into()], None)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_requested_page_size_is_followed_backwards() -> TestResult {
+    let service = Service::unlimited()?;
+    service.fill("n", 0..7)?;
+    for items in [
+        "<items node='n'/>".to_owned(),
+        format!(
+            "<items node='n'>{}</items>",
+            (0..7)
+                .map(|id| format!("<item id='{id}'/>"))
+                .collect::<String>()
+        ),
+    ] {
+        let page = |position: &str| {
+            service.list(&format!(
+                "{items}{}",
+                set(&format!("<max>3</max>{position}"))
+            ))
+        };
+        let newest = page("")?;
+        assert_eq!(newest.ids, numbers(4..7));
+        assert_eq!(newest, page("<before/>")?);
+        let paging = newest.paging()?;
+        assert_eq!(paging.index.as_deref(), Some("4"));
+        assert_eq!(paging.count.as_deref(), Some("7"));
+
+        let first = paging.first.as_deref().ok_or("missing first")?;
+        let middle = page(&format!("<before>{first}</before>"))?;
+        assert_eq!(middle.ids, numbers(1..4));
+        assert_eq!(middle.paging()?.index, None);
+
+        let first = middle.paging()?.first.as_deref().ok_or("missing first")?;
+        let oldest = page(&format!("<before>{first}</before>"))?;
+        assert_eq!(oldest.ids, numbers(0..1));
+        assert_eq!(oldest.paging()?.index.as_deref(), Some("0"));
+
+        let first = oldest.paging()?.first.as_deref().ok_or("missing first")?;
+        let nothing = page(&format!("<before>{first}</before>"))?;
+        assert!(nothing.ids.is_empty());
+        assert_eq!(
+            nothing.paging()?,
+            &Paging {
+                count: Some("7".into()),
+                ..Paging::default()
+            }
+        );
+        let counted = service.list(&format!("{items}{}", set("<max>0</max>")))?;
+        assert!(counted.ids.is_empty());
+        assert_eq!(counted.paging()?.count.as_deref(), Some("7"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_position_survives_changes_to_the_items_around_it() -> TestResult {
+    let service = Service::unlimited()?;
+    service.fill("n", 0..6)?;
+    let newest = service.list(&format!("<items node='n'/>{}", set("<max>2</max>")))?;
+    assert_eq!(newest.ids, ["4", "5"]);
+    let first = newest.paging()?.first.clone().ok_or("missing first")?;
+    service
+        .write(
+            &Standing::Owner,
+            "<retract node='n'><item id='4'/></retract>",
+        )?
+        .map_err(|_| "refused")?;
+    service.fill("n", 6..8)?;
+    let rest = service.list(&format!(
+        "<items node='n'/>{}",
+        set(&format!("<before>{first}</before>"))
+    ))?;
+    assert_eq!(rest.ids, numbers(0..4));
+    Ok(())
+}
+
+#[test]
+fn paging_other_than_backwards_is_refused() -> TestResult {
+    let service = Service::unlimited()?;
+    service.fill("n", 0..2)?;
+    for (position, expected) in [
+        ("<after>1</after>", Refusal::UnsupportedPaging),
+        ("<after/>", Refusal::UnsupportedPaging),
+        ("<index>0</index>", Refusal::UnsupportedPaging),
+        ("<before>first</before>", Refusal::ItemMissing),
+    ] {
+        assert_eq!(
+            service.read(
+                &Standing::Owner,
+                &format!("<items node='n'/>{}", set(position))
+            )?,
+            Err(expected),
+            "{position}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_reply_holds_a_fixed_number_of_items() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_items = NonZeroU32::new(1_100).ok_or("zero")?;
+    service.fill("n", 0..MAX_REPLY_ITEMS + 10)?;
+    let pages = pages(&service, "<items node='n'/>")?;
+    let ids: Vec<_> = pages.iter().map(|page| page.ids.clone()).collect();
+    assert_eq!(ids, [numbers(10..MAX_REPLY_ITEMS + 10), numbers(0..10)],);
+    let asked = service.list("<items node='n' max_items='1030'/>")?;
+    assert_eq!(asked.ids.len(), MAX_REPLY_ITEMS);
+    assert!(asked.page.is_some());
+    Ok(())
+}
+
+#[test]
+fn a_reply_holds_a_fixed_number_of_bytes_without_a_gap() -> TestResult {
+    let service = Service::unlimited()?;
+    let sizes = [60_000, 100, 60_000, 30_000, 60_000, 200, 60_000];
+    for (id, size) in sizes.iter().enumerate() {
+        let payload = format!("<a xmlns='urn:a'>{}</a>", "x".repeat(*size));
+        service.publish("n", &id.to_string(), &payload)?;
+    }
+    let named = format!(
+        "<items node='n'>{}</items>",
+        ["2", "6", "0", "4", "1", "3", "5"]
+            .map(|id| format!("<item id='{id}'/>"))
+            .concat()
+    );
+    for items in ["<items node='n'/>", &named] {
+        let pages = pages(&service, items)?;
+        let ids: Vec<_> = pages.iter().map(|page| page.ids.clone()).collect();
+        assert_eq!(ids, [numbers(4..7), numbers(1..4), numbers(0..1)]);
+        assert_eq!(pages[0].paging()?.index.as_deref(), Some("4"));
+        assert_eq!(pages[0].paging()?.count.as_deref(), Some("7"));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_small_item_older_than_one_left_out_waits_for_its_page() -> TestResult {
+    let service = Service::unlimited()?;
+    for (id, size) in [("d", 100), ("a", 60_000), ("b", 60_000), ("c", 60_000)] {
+        let payload = format!("<a xmlns='urn:a'>{}</a>", "x".repeat(size));
+        service.publish("n", id, &payload)?;
+    }
+    let named = "<items node='n'><item id='a'/><item id='b'/><item id='c'/><item id='d'/></items>";
+    for items in ["<items node='n'/>", named] {
+        let ids: Vec<_> = pages(&service, items)?
+            .into_iter()
+            .map(|page| page.ids)
+            .collect();
+        assert_eq!(ids, [["b", "c"], ["d", "a"]]);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_item_larger_than_a_reply_gets_a_page_of_its_own() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_item_bytes = NonZeroUsize::new(200_000).ok_or("zero")?;
+    for (id, size) in [("a", 100), ("b", 180_000), ("c", 100)] {
+        let payload = format!("<a xmlns='urn:a'>{}</a>", "x".repeat(size));
+        service.publish("n", id, &payload)?;
+    }
+    let ids: Vec<_> = pages(&service, "<items node='n'/>")?
+        .into_iter()
+        .map(|page| page.ids)
+        .collect();
+    assert_eq!(ids, [["c"], ["b"], ["a"]]);
+    Ok(())
+}
+
+#[test]
+fn long_item_ids_count_toward_the_bytes_of_a_reply() -> TestResult {
+    let service = Service::unlimited()?;
+    for id in 0..70 {
+        service.publish("n", &format!("{id:0>2000}"), "<a xmlns='urn:a'/>")?;
+    }
+    let pages = pages(&service, "<items node='n'/>")?;
+    assert_eq!(pages.len(), 2);
+    assert_eq!(pages.iter().map(|page| page.ids.len()).sum::<usize>(), 70);
+    assert!(pages.iter().all(|page| page.xml.len() < 160_000));
+    Ok(())
+}
+
+#[test]
+fn dense_items_are_paged_before_they_fill_the_reply_arena() -> TestResult {
+    let service = Service::unlimited()?;
+    for payload in ["<a/>".repeat(16_000), "<a b=''/>".repeat(7_200)] {
+        for id in 0..2 {
+            let payload = format!("<r xmlns='urn:r'>{payload}</r>");
+            service.publish("n", &id.to_string(), &payload)?;
+        }
+        let ids: Vec<_> = pages(&service, "<items node='n'/>")?
+            .into_iter()
+            .map(|page| page.ids)
+            .collect();
+        assert_eq!(ids, [["1"], ["0"]]);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_item_over_a_lowered_limit_is_still_readable_and_retractable() -> TestResult {
+    let mut service = Service::unlimited()?;
+    let payload = format!("<a xmlns='urn:a'>{}</a>", "x".repeat(1_000));
+    service.publish("n", "large", &payload)?;
+    service.fill("n", 0..3)?;
+    service.profile.max_item_bytes = NonZeroUsize::new(100).ok_or("zero")?;
+    service.profile.max_items = NonZeroU32::MIN;
+    service.profile.quota.max_bytes = NonZeroUsize::MIN;
+
+    let listing = service.list("<items node='n'/>")?;
+    assert_eq!(listing.ids, ["large", "0", "1", "2"]);
+    assert!(listing.xml.contains(&"x".repeat(1_000)));
+    assert!(
+        service
+            .write(
+                &Standing::Owner,
+                "<retract node='n'><item id='large'/></retract>"
+            )?
+            .is_ok()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_record_or_item_that_does_not_decode_is_a_storage_failure() -> TestResult {
+    let service = Service::new()?;
+    service.fill("item", 0..1)?;
+    block_on(async {
+        let quota = service.profile.quota;
+        let mut transaction = service.storage.begin_write().await?;
+        transaction
+            .create_pubsub_node(SERVICE, "record", b"broken", quota)
+            .await?;
+        let item = NewPubsubItem {
+            id: "0",
+            publisher: PUBLISHER,
+            published_at: 0,
+            payload: "<broken",
+        };
+        transaction
+            .put_pubsub_item(SERVICE, "item", item, NonZeroUsize::MIN, quota)
+            .await?;
+        transaction.commit().await?;
+        TestResult::Ok(())
+    })?;
+    for (node, operation) in [
+        ("record", "pubsub_node_decode"),
+        ("item", "pubsub_item_decode"),
+    ] {
+        assert_eq!(
+            service.read(&Standing::Owner, &format!("<items node='{node}'/>"))?,
+            Err(Refusal::corrupt(operation))
+        );
+    }
+    assert_eq!(
+        service.write(
+            &Standing::Owner,
+            "<publish node='record'><item id='1'><a xmlns='urn:a'/></item></publish>"
+        )?,
+        Err(Refusal::corrupt("pubsub_node_decode"))
+    );
+    Ok(())
+}

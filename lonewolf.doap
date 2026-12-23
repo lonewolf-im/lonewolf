@@ -129,7 +129,7 @@
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>2.13.2</xmpp:version>
         <xmpp:since>0.4.0</xmpp:since>
-        <xmpp:note xml:lang="en">Data forms are used only in multi-user chat rooms: to configure them, to ask for voice, to register a nickname or ask for a membership, and to describe them in discovery.</xmpp:note>
+        <xmpp:note xml:lang="en">Data forms are used only in multi-user chat rooms, to configure them, to ask for voice, to register a nickname or ask for a membership, and to describe them in discovery, and in the publish options of personal eventing. Support in personal eventing is not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -171,10 +171,18 @@
     <implements>
       <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0059.html"/>
-        <xmpp:status>complete</xmpp:status>
+        <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.0</xmpp:version>
         <xmpp:since>0.4.0</xmpp:since>
-        <xmpp:note xml:lang="en">Pages the conference service's list of public rooms and a room's role and affiliation lists for local and federated users: page size, next, previous and last pages, pages by position, and the item count. A client that does not page a list that does not fit one reply gets the first page and a marker that says so. Other lists are not paged.</xmpp:note>
+        <xmpp:note xml:lang="en">Pages the conference service's list of public rooms and a room's role and affiliation lists for local and federated users: page size, next, previous and last pages, pages by position, and the item count. A client that does not page a list that does not fit one reply gets the first page and a marker that says so. Personal eventing items are paged only from the newest to the oldest. Other lists are not paged. Support in personal eventing is not in a release yet.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0060.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:version>1.30.0</xmpp:version>
+        <xmpp:note xml:lang="en">Only on user accounts and only for the account owner, who can publish items with publish options, remove them, and read them with paging. Node management, subscriptions, affiliations, notifications and a separate publish-subscribe service are not supported. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -223,6 +231,14 @@
     </implements>
     <implements>
       <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0163.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:version>1.2.2</xmpp:version>
+        <xmpp:note xml:lang="en">The account owner's clients can publish items, which creates the node, and remove and read them, with per-account limits. Contacts cannot read items, and no notifications are sent. Not in a release yet.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0178.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.2</xmpp:version>
@@ -255,6 +271,14 @@
         <xmpp:version>2.0</xmpp:version>
         <xmpp:since>0.1.0</xmpp:since>
         <xmpp:note xml:lang="en">Stamps offline messages, saved presence replies, room subjects and room history, and discards incoming notations that claim a served domain. A room owner's message keeps its own earlier time in room history.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0223.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:version>1.1.1</xmpp:version>
+        <xmpp:note xml:lang="en">Clients can store private data in personal eventing nodes that publish options keep persistent and private. The user's other clients are not notified of changes. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

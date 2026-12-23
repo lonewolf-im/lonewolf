@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! Runs XEP-0060 services over stored nodes. An adapter names each service, relates every requester to it, and
+//! delivers the events that an operation returns.
+
+use std::num::{NonZeroU32, NonZeroUsize};
+
+use lonewolf_storage::pubsub::PubsubQuota;
+
+mod access;
+mod config;
+mod ops;
+mod protocol;
+
+pub use access::{Access, read_access};
+pub use config::{
+    AccessModel, ConfigChange, MaxItems, NODE_CONFIG_FORM_TYPE, NodeConfig,
+    PUBLISH_OPTIONS_FORM_TYPE, SendLastItem,
+};
+pub use ops::{Applied, Context, Publication, publish, retract, retrieve};
+pub use protocol::{Action, Envelope, Items, Publish, Refusal, Request, Retract};
+
+pub const NAMESPACE: &str = "http://jabber.org/protocol/pubsub";
+pub const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/pubsub#owner";
+pub const EVENT_NAMESPACE: &str = "http://jabber.org/protocol/pubsub#event";
+pub const ERRORS_NAMESPACE: &str = "http://jabber.org/protocol/pubsub#errors";
+
+/// Fixed per adapter.
+#[derive(Clone, Debug)]
+pub struct Profile {
+    pub defaults: NodeConfig,
+    pub access_models: &'static [AccessModel],
+    /// Caps the items of every node, and is what `max` stands for.
+    pub max_items: NonZeroU32,
+    /// Counts the payload as it is stored.
+    pub max_item_bytes: NonZeroUsize,
+    pub quota: PubsubQuota,
+}
+
+/// How the requester relates to the service.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Standing<'a> {
+    Owner,
+    /// `groups` are the groups that the service owner put the requester in.
+    Contact {
+        groups: &'a [&'a str],
+    },
+    Other,
+}
+
+/// What an operation changed, for the adapter to announce after the commit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Event {
+    Published {
+        node: String,
+        item: String,
+        publisher: String,
+        published_at: i64,
+    },
+    Retracted {
+        node: String,
+        items: Vec<String>,
+        /// The request asked to notify subscribers.
+        notify: bool,
+    },
+    /// The items that an item limit removed, oldest first.
+    Evicted { node: String, items: Vec<String> },
+}

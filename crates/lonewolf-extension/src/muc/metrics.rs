@@ -5,35 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use prometheus_client::collector::Collector;
-use prometheus_client::encoding::{DescriptorEncoder, EncodeLabelSet, EncodeMetric};
+use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
 use prometheus_client::metrics::MetricType;
-use prometheus_client::metrics::counter::ConstCounter;
 use prometheus_client::metrics::gauge::ConstGauge;
 
-/// Declares a metric label enum whose `ALL` keeps declaration order, so a value's discriminant indexes its counter.
-macro_rules! label {
-    ($(#[$meta:meta])* $name:ident { $($(#[$note:meta])* $value:ident => $text:literal,)+ }) => {
-        $(#[$meta])*
-        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-        pub(in crate::muc) enum $name {
-            $($(#[$note])* $value,)+
-        }
-
-        impl $name {
-            pub(in crate::muc) const ALL: [Self; [$($text),+].len()] = [$(Self::$value),+];
-
-            fn as_str(self) -> &'static str {
-                match self {
-                    $(Self::$value => $text,)+
-                }
-            }
-        }
-    };
-}
+use crate::metrics::{encode_counter, label};
 
 label! {
     /// How a room answered a new join.
-    JoinOutcome {
+    pub(in crate::muc) JoinOutcome {
         Admitted => "admitted",
         Banned => "banned",
         MembersOnly => "members_only",
@@ -46,7 +26,7 @@ label! {
 }
 
 label! {
-    DepartureReason {
+    pub(in crate::muc) DepartureReason {
         Left => "left",
         Kicked => "kicked",
         Banned => "banned",
@@ -61,7 +41,7 @@ label! {
 
 label! {
     /// Why the service refused a command before a room saw it.
-    RefusalReason {
+    pub(in crate::muc) RefusalReason {
         RoomQueue => "room_queue",
         RoomLimit => "room_limit",
         Unavailable => "unavailable",
@@ -70,7 +50,7 @@ label! {
 
 label! {
     /// What a room did with one invitee of an invitation request, or one new member of a members-only room.
-    InvitationOutcome {
+    pub(in crate::muc) InvitationOutcome {
         Sent => "sent",
         RateLimited => "rate_limited",
     }
@@ -79,7 +59,7 @@ label! {
 label! {
     /// What a registration request changed, or what the room did with a request for membership. Other requests that change
     /// nothing are not counted.
-    RegistrationOutcome {
+    pub(in crate::muc) RegistrationOutcome {
         Reserved => "reserved",
         Released => "released",
         Forwarded => "forwarded",
@@ -262,26 +242,6 @@ impl Collector for MucCollector {
             }),
         )
     }
-}
-
-fn encode_counter<L: EncodeLabelSet>(
-    encoder: &mut DescriptorEncoder<'_>,
-    name: &str,
-    help: &str,
-    samples: impl IntoIterator<Item = (L, u64)>,
-) -> Result<(), fmt::Error> {
-    let mut samples = samples
-        .into_iter()
-        .filter(|(_, value)| *value != 0)
-        .peekable();
-    if samples.peek().is_none() {
-        return Ok(());
-    }
-    let mut family = encoder.encode_descriptor(name, help, None, MetricType::Counter)?;
-    for (labels, value) in samples {
-        ConstCounter::new(value).encode(family.encode_family(&labels)?)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

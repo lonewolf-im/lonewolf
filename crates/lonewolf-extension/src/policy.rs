@@ -182,6 +182,7 @@ mod tests {
             application: Some(ApplicationCondition {
                 name: "blocked",
                 namespace: "urn:test",
+                attribute: None,
             }),
             text: None,
         };

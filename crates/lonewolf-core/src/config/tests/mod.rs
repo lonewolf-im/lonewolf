@@ -80,6 +80,10 @@ fn configured_host_extensions_replace_the_default_list() -> TestResult {
         ("['ping', 'disco']", ["ping", "disco"].as_slice()),
         ("['disco', 'ping']", ["disco", "ping"].as_slice()),
         ("['disco', 'vcard']", ["disco", "vcard"].as_slice()),
+        (
+            "['roster', 'disco', 'pep']",
+            ["roster", "disco", "pep"].as_slice(),
+        ),
         ("['vcard', 'disco']", ["vcard", "disco"].as_slice()),
         (
             "['roster', 'offline', 'disco']",
@@ -874,7 +878,7 @@ fn reference_configuration_settings_match_documented_defaults() -> TestResult {
             federation: true,
             extensions: DEFAULT_EXTENSIONS
                 .into_iter()
-                .chain(["muc"])
+                .chain(["muc", "pep"])
                 .map(String::from)
                 .collect(),
             options: BTreeMap::from([
@@ -893,6 +897,15 @@ fn reference_configuration_settings_match_documented_defaults() -> TestResult {
                             "max_affiliations_per_room".into(),
                             toml::Value::Integer(1_024),
                         ),
+                    ]),
+                ),
+                (
+                    "pep".into(),
+                    toml::Table::from_iter([
+                        ("max_nodes".into(), toml::Value::Integer(128)),
+                        ("max_items".into(), toml::Value::Integer(1_024)),
+                        ("max_item_bytes".into(), toml::Value::Integer(65_536)),
+                        ("max_bytes".into(), toml::Value::Integer(4_194_304)),
                     ]),
                 ),
                 (
@@ -989,7 +1002,7 @@ fn reference_configuration_extensions_enable_for_each_host() -> TestResult {
     assert_eq!(loaded.hosts["localhost"].extensions, DEFAULT_EXTENSIONS);
     assert_eq!(
         loaded.hosts["example.com"].extensions,
-        [DEFAULT_EXTENSIONS.as_slice(), &["muc"]].concat()
+        [DEFAULT_EXTENSIONS.as_slice(), &["muc", "pep"]].concat()
     );
     let mut extensions = Extensions::<GlobalChunkAllocator, RedbStorage>::default();
     for factory in lonewolf_extension::builtin(env!("CARGO_PKG_VERSION")) {

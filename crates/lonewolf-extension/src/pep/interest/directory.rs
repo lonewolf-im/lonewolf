@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::mem;
 use std::sync::Arc;
-use std::{iter, mem};
 
 use lonewolf_storage::account::AccountKey;
 use parking_lot::Mutex;
 
 use super::Tracked;
+use super::line::Line;
 use crate::caps::{Announced, SHA_1};
 use crate::pep::metrics::{EvictionReason, Origin, PepMetrics, QueryOutcome};
 
@@ -23,14 +24,21 @@ const NAME_END: char = '\0';
 /// How many waiting resources are handled before the lock is released.
 const BATCH: usize = 256;
 
-/// How many accounts and domains that failed a request remembers.
+/// How many domains that failed a request remembers.
 const MAX_FAILED: usize = 32;
+
+/// The line of a request that every resource enters first.
+const FIRST_LINE: usize = 0;
+
+/// The line for those whose domain failed or whose share was full at their turn.
+const SECOND_LINE: usize = 1;
 
 pub(super) struct Limits {
     pub(super) contact_resources: usize,
     pub(super) account_resources: usize,
     pub(super) server_resources: usize,
     pub(super) cached: usize,
+    /// Requests for sessions, and as many for the resources of contacts.
     pub(super) queries: usize,
     /// Requests for the resources of an account's contacts.
     pub(super) account_queries: usize,
@@ -81,11 +89,11 @@ impl Limits {
         account_resources: 1_024,
         server_resources: 262_144,
         cached: 2_048,
-        queries: 64,
+        queries: 32,
         account_queries: 4,
         contact_queries: 2,
         domain_queries: 16,
-        session_queries: 8,
+        session_queries: 4,
     };
 }
 
@@ -131,8 +139,8 @@ struct Resource {
 #[derive(Clone, Copy)]
 struct Wait {
     flight: u64,
+    line: usize,
     place: u64,
-    steps_back: usize,
 }
 
 #[derive(Clone)]
@@ -151,10 +159,10 @@ impl Name {
         }
     }
 
-    /// Whose other resources are asked later when this one fails: its account, and the domain of a contact.
-    fn suspects(&self) -> impl Iterator<Item = &str> {
-        let domain = (self.origin == Origin::Remote).then(|| domain(&self.jid));
-        iter::once(&*self.account).chain(domain)
+    /// Keeps only what the shares of others need.
+    fn forget_account(&mut self) {
+        self.account = Arc::default();
+        self.jid = domain(&self.jid).into();
     }
 }
 
@@ -170,17 +178,18 @@ struct Flight {
     ver: Option<Arc<str>>,
     asked: u64,
     name: Name,
-    /// Every resource that needs the answer, by place, including the asked one until it leaves.
-    ///
-    /// A resource always enters at the end, so nobody can keep one that already waits from its turn.
-    line: BTreeMap<u64, u64>,
-    /// Accounts and domains that failed to answer.
+    /// Every resource that needs the answer, including the asked one until it leaves. Both lines get every second
+    /// request while both have someone, so neither can hold up the other.
+    lines: [Line; 2],
+    /// The line that the asked resource comes from, or the next one when that failed.
+    turn: usize,
+    /// Domains of contacts that failed to answer.
     failed: Vec<Box<str>>,
 }
 
 enum Turn {
     Ask(Target),
-    /// The first resource in line was not asked. It stepped back or was skipped.
+    /// The first resource in line was not asked. It moved to the second line or was skipped.
     Passed,
     Over,
 }
@@ -362,6 +371,11 @@ impl Directory {
         for id in ids {
             state.remove(id);
         }
+        for flight in state.flights.values_mut() {
+            if *flight.name.account == *account {
+                flight.name.forget_account();
+            }
+        }
     }
 }
 
@@ -407,8 +421,9 @@ impl Query {
             state.cache(ver, nodes);
         }
         drop(state);
-        let mut reports = Vec::new();
-        self.release(flight, |state, id| {
+        let waiting = flight.map(Flight::into_waiting).unwrap_or_default();
+        let mut reports = Vec::with_capacity(waiting.len());
+        self.release(&waiting, |state, id| {
             if let Some(added) = state.learn(id, nodes)
                 && let Some(resource) = state.resources.get(&id)
             {
@@ -429,16 +444,12 @@ impl Query {
     }
 
     /// Calls `each` for every resource that still waits for a request that is over.
-    fn release(&self, flight: Option<Flight>, mut each: impl FnMut(&mut State, u64)) {
-        let mut waiting = flight
-            .map(|flight| flight.line)
-            .unwrap_or_default()
-            .into_values();
-        while waiting.len() > 0 {
+    fn release(&self, waiting: &[u64], mut each: impl FnMut(&mut State, u64)) {
+        for batch in waiting.chunks(BATCH) {
             let mut state = self.directory.state.lock();
-            for id in waiting.by_ref().take(BATCH) {
-                if state.waits_for(id, self.flight) {
-                    each(&mut state, id);
+            for id in batch {
+                if state.waits_for(*id, self.flight) {
+                    each(&mut state, *id);
                 }
             }
         }
@@ -448,7 +459,10 @@ impl Query {
 impl Drop for Query {
     fn drop(&mut self) {
         let flight = self.directory.state.lock().flights.remove(&self.flight);
-        self.release(flight, State::skip);
+        self.release(
+            &flight.map(Flight::into_waiting).unwrap_or_default(),
+            State::skip,
+        );
     }
 }
 
@@ -646,16 +660,14 @@ impl State {
         }
         if let Some(number) = shared {
             resource.announcement = Some(announcement);
-            self.join(id, number, 0);
+            self.join(id, number, FIRST_LINE);
             return Announce::Known(None);
         }
         let name = resource.name.clone();
         let ver = (hash == SHA_1).then(|| Arc::clone(&announcement.ver));
         resource.announcement = Some(announcement);
         let target = resource.target();
-        let Some(target) = target
-            .filter(|_| self.flights.len() < self.limits.queries && self.has_share(&name, None))
-        else {
+        let Some(target) = target.filter(|_| self.has_share(&name, None)) else {
             self.skip(id);
             return Announce::Known(None);
         };
@@ -666,11 +678,12 @@ impl State {
                 ver: ver.clone(),
                 asked: id,
                 name,
-                line: BTreeMap::new(),
+                lines: Default::default(),
+                turn: FIRST_LINE,
                 failed: Vec::new(),
             },
         );
-        self.join(id, number, 0);
+        self.join(id, number, FIRST_LINE);
         Announce::Ask {
             flight: number,
             ver,
@@ -678,8 +691,9 @@ impl State {
         }
     }
 
-    /// Whether the sender's share has room for one more request, not counting `flight`.
+    /// Whether there is room for one more request in the share of `name`, not counting `flight`.
     fn has_share(&self, name: &Name, flight: Option<u64>) -> bool {
+        let mut total = 0;
         let mut account = 0;
         let mut contact = 0;
         let mut group = 0;
@@ -687,20 +701,22 @@ impl State {
             if flight == Some(*number) || other.name.origin != name.origin {
                 continue;
             }
+            total += 1;
             group += usize::from(other.name.group() == name.group());
             if other.name.account == name.account {
                 account += 1;
                 contact += usize::from(bare(&other.name.jid) == bare(&name.jid));
             }
         }
-        match name.origin {
-            Origin::Local => group < self.limits.session_queries,
-            Origin::Remote => {
-                account < self.limits.account_queries
-                    && contact < self.limits.contact_queries
-                    && group < self.limits.domain_queries
+        total < self.limits.queries
+            && match name.origin {
+                Origin::Local => group < self.limits.session_queries,
+                Origin::Remote => {
+                    account < self.limits.account_queries
+                        && contact < self.limits.contact_queries
+                        && group < self.limits.domain_queries
+                }
             }
-        }
     }
 
     fn waits_for(&self, id: u64, flight: u64) -> bool {
@@ -710,17 +726,16 @@ impl State {
             .is_some_and(|wait| wait.flight == flight)
     }
 
-    /// Puts the resource at the end of the line.
-    fn join(&mut self, id: u64, number: u64, steps_back: usize) {
+    fn join(&mut self, id: u64, number: u64, line: usize) {
         let place = self.number();
         if let Some(resource) = self.resources.get_mut(&id)
             && let Some(flight) = self.flights.get_mut(&number)
         {
-            flight.line.insert(place, id);
+            flight.lines[line].join(&resource.name.account, place, id);
             resource.wait = Some(Wait {
                 flight: number,
+                line,
                 place,
-                steps_back,
             });
         }
     }
@@ -728,14 +743,18 @@ impl State {
     /// Gives up on the asked resource.
     fn fail(&mut self, number: u64, outcome: QueryOutcome) {
         self.metrics.query(outcome);
+        let end = self.number();
         let Some(flight) = self.flights.get_mut(&number) else {
             return;
         };
-        for suspect in flight.name.suspects() {
-            if flight.failed.len() < MAX_FAILED && !flight.has_failed(suspect) {
-                flight.failed.push(suspect.into());
-            }
+        if flight.name.origin == Origin::Remote
+            && flight.failed.len() < MAX_FAILED
+            && !flight.has_failed(&flight.name)
+        {
+            flight.failed.push(domain(&flight.name.jid).into());
         }
+        flight.lines[flight.turn].pass(&flight.name.account, end);
+        flight.end_turn();
         let asked = flight.asked;
         if self.waits_for(asked, number) {
             self.lose(asked);
@@ -743,49 +762,53 @@ impl State {
     }
 
     /// Looks at the first resource in line, and asks it in the slot of the request if it can be asked now.
-    ///
-    /// It steps back once for its account and once for its domain when they failed, so that others go first. The
-    /// number of steps must stay bounded, because each one lets every resource in line go first.
     fn next_turn(&mut self, number: u64) -> Turn {
-        let first = self.flights.get(&number).and_then(|flight| {
-            let id = *flight.line.first_key_value()?.1;
-            let resource = self.resources.get(&id)?;
-            Some((flight, id, resource, resource.wait?))
-        });
-        let Some((flight, id, resource, wait)) = first else {
+        let Some(flight) = self.flights.get_mut(&number) else {
             return Turn::Over;
         };
-        let has_share = self.has_share(&resource.name, Some(number));
-        let failed = resource
-            .name
-            .suspects()
-            .filter(|suspect| flight.has_failed(suspect))
-            .count();
-        if wait.steps_back < failed.max(usize::from(!has_share)) {
-            self.leave(id);
-            self.join(id, number, wait.steps_back + 1);
-            return Turn::Passed;
+        if flight.lines[flight.turn].is_empty() {
+            flight.end_turn();
         }
-        let Some(target) = resource.target().filter(|_| has_share) else {
-            self.skip(id);
-            return Turn::Passed;
+        let line = flight.turn;
+        let Some(id) = flight.lines[line].first() else {
+            return Turn::Over;
+        };
+        let Some(resource) = self.resources.get(&id) else {
+            return Turn::Over;
         };
         let name = resource.name.clone();
-        if let Some(flight) = self.flights.get_mut(&number) {
-            flight.asked = id;
-            flight.name = name;
+        let has_failed = flight.has_failed(&name);
+        let has_share = self.has_share(&name, Some(number));
+        let moves = line == FIRST_LINE && (has_failed || !has_share);
+        let target = resource.target().filter(|_| has_share && !moves);
+        if let Some(target) = target {
+            if let Some(flight) = self.flights.get_mut(&number) {
+                flight.asked = id;
+                flight.name = name;
+            }
+            return Turn::Ask(target);
         }
-        Turn::Ask(target)
+        if moves {
+            self.leave(id);
+            self.join(id, number, SECOND_LINE);
+        } else {
+            self.skip(id);
+        }
+        if !has_share {
+            let end = self.number();
+            if let Some(flight) = self.flights.get_mut(&number) {
+                flight.lines[line].pass(&name.account, end);
+            }
+        }
+        Turn::Passed
     }
 
     fn leave(&mut self, id: u64) {
-        if let Some(wait) = self
-            .resources
-            .get_mut(&id)
-            .and_then(|resource| resource.wait.take())
+        if let Some(resource) = self.resources.get_mut(&id)
+            && let Some(wait) = resource.wait.take()
             && let Some(flight) = self.flights.get_mut(&wait.flight)
         {
-            flight.line.remove(&wait.place);
+            flight.lines[wait.line].leave(&resource.name.account, wait.place);
         }
     }
 
@@ -831,8 +854,17 @@ impl State {
 }
 
 impl Flight {
-    fn has_failed(&self, suspect: &str) -> bool {
-        self.failed.iter().any(|failed| **failed == *suspect)
+    fn into_waiting(self) -> Vec<u64> {
+        self.lines.into_iter().flat_map(Line::into_ids).collect()
+    }
+
+    fn has_failed(&self, name: &Name) -> bool {
+        let domain = domain(&name.jid);
+        self.failed.iter().any(|failed| **failed == *domain)
+    }
+
+    fn end_turn(&mut self) {
+        self.turn = FIRST_LINE + SECOND_LINE - self.turn;
     }
 }
 
@@ -883,10 +915,27 @@ mod tests {
         let state = directory.state.lock();
         assert!(state.resources.is_empty());
         assert!(state.accounts.is_empty());
-        assert!(state.flights.values().all(|flight| flight.line.is_empty()));
+        assert!(
+            state
+                .flights
+                .values()
+                .all(|flight| flight.lines.iter().all(Line::is_empty))
+        );
         drop(state);
         drop(query);
         assert!(directory.state.lock().flights.is_empty());
+    }
+
+    #[test]
+    fn a_request_in_flight_does_not_keep_the_address_of_a_forgotten_account() {
+        let directory = Arc::new(Directory::new(Arc::default()));
+        let query = sight(&directory, "alice@example.com", BOB, "v");
+        directory.forget("alice@example.com");
+        let state = directory.state.lock();
+        let name = &state.flights.values().next().unwrap().name;
+        assert_eq!((&*name.account, &*name.jid), ("", "remote.example"));
+        drop(state);
+        drop(query);
     }
 
     #[test]
@@ -928,7 +977,10 @@ mod tests {
         let moved = sight(&directory, "alice@example.com", BOB, "w");
         assert!(matches!(moved, Sighting::Ask(_)));
         let mut told = 0;
-        query.release(flight, |_, _| told += 1);
+        query.release(
+            &flight.map(Flight::into_waiting).unwrap_or_default(),
+            |_, _| told += 1,
+        );
         assert_eq!(told, 1);
     }
 }

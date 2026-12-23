@@ -29,6 +29,7 @@ use crate::presence::PresenceTransition;
 use crate::{Deliver, Effects, ExtensionFuture};
 
 mod directory;
+mod line;
 
 pub(super) use directory::Directory;
 use directory::{Answer, Query, Report, Sighting, Target};

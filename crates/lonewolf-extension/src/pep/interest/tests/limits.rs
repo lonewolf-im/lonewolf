@@ -12,7 +12,7 @@ const TINY: Limits = Limits {
     account_resources: 4,
     server_resources: 6,
     cached: 2,
-    queries: 6,
+    queries: 5,
     account_queries: 3,
     contact_queries: 2,
     domain_queries: 4,
@@ -98,11 +98,11 @@ fn the_default_limits_are_the_documented_ones() {
     assert_eq!(limits.account_resources, 1_024);
     assert_eq!(limits.server_resources, 262_144);
     assert_eq!(limits.cached, 2_048);
-    assert_eq!(limits.queries, 64);
+    assert_eq!(limits.queries, 32);
     assert_eq!(limits.account_queries, 4);
     assert_eq!(limits.contact_queries, 2);
     assert_eq!(limits.domain_queries, 16);
-    assert_eq!(limits.session_queries, 8);
+    assert_eq!(limits.session_queries, 4);
 }
 
 #[test]
@@ -209,7 +209,7 @@ fn one_sender_cannot_take_the_requests_of_others() {
     let bench = Bench::new(Limits {
         contact_resources: 3,
         account_resources: 8,
-        server_resources: 8,
+        server_resources: 16,
         ..TINY
     });
     let mut held = Vec::new();
@@ -230,58 +230,64 @@ fn one_sender_cannot_take_the_requests_of_others() {
         !ask(Some("dave@example.com"), "eve@slow.example/1"),
         "domain share"
     );
+    assert!(ask(Some("dave@example.com"), "eve@other.example/1"));
+    assert!(
+        !ask(Some("erin@example.com"), "eve@third.example/1"),
+        "limit for contacts"
+    );
     assert!(ask(None, "alice@example.com/1"));
-    assert!(ask(None, "carol@example.com/1"));
-    assert!(!ask(None, "dave@example.com/1"), "server limit");
-    assert_eq!(bench.sample(&queries("skipped")), 4);
+    assert!(ask(None, "alice@example.com/2"));
+    assert!(!ask(None, "alice@example.com/3"), "session share");
+    for account in ["carol", "dave", "erin"] {
+        assert!(ask(None, &format!("{account}@example.com/1")));
+    }
+    assert!(!ask(None, "frank@example.com/1"), "limit for sessions");
+    assert_eq!(bench.sample(&queries("skipped")), 6);
 
     held.clear();
-    assert_eq!(bench.sample(&queries("skipped")), 10);
-    for index in 1..=2 {
-        held.extend(bench.ask(
-            None,
-            &format!("alice@example.com/{index}"),
-            &index.to_string(),
-        ));
-    }
-    assert_eq!(held.len(), 2);
-    assert!(bench.ask(None, "alice@example.com/3", "3").is_none());
-    assert!(bench.ask(None, "carol@example.com/3", "3").is_some());
+    assert_eq!(bench.sample(&queries("skipped")), 16);
+    assert!(bench.ask(None, "frank@example.com/1", "v").is_some());
 }
 
 #[test]
-fn the_default_limits_leave_room_for_other_senders() {
+fn neither_sessions_nor_contacts_can_take_the_requests_of_the_other() {
     let bench = Bench::new(Limits::DEFAULT);
-    let mut held = Vec::new();
-    for account in 0..100 {
-        for contact in 0..20 {
-            for resource in 0..8 {
-                held.extend(bench.ask(
-                    Some(&format!("user{account}@example.com")),
-                    &format!("c{contact}@slow.example/{resource}"),
-                    &format!("{account} {contact} {resource}"),
-                ));
-            }
+    let account = |index: usize| format!("user{index}@example.com");
+    let mut sessions = Vec::new();
+    let mut contacts = Vec::new();
+    for index in 0..7 {
+        for resource in 0..8 {
+            let session = format!("{}/{resource}", account(index));
+            sessions.extend(bench.ask(None, &session, &session));
         }
     }
-    assert_eq!(held.len(), 16);
-    for resource in 0..20 {
-        held.extend(bench.ask(
-            None,
-            &format!("{ALICE}/{resource}"),
-            &format!("alice {resource}"),
-        ));
+    assert_eq!(sessions.len(), 28);
+    for resource in 0..8 {
+        let session = format!("{}/{resource}", account(7));
+        sessions.extend(bench.ask(None, &session, &session));
     }
-    assert_eq!(held.len(), 24);
-    assert!(bench.ask(Some(ALICE), BOB_DESK, "bob").is_some());
-    assert!(bench.ask(None, "carol@example.com/desk", "carol").is_some());
+    assert_eq!(sessions.len(), 32);
+    assert!(bench.ask(None, "carol@example.com/1", "carol").is_none());
 
+    for (domain, held) in [("slow", 16), ("silent", 32), ("third", 32)] {
+        for index in 0..100 {
+            for contact in 0..4 {
+                let account = account(index);
+                let jid = format!("c{contact}@{domain}.example/desk");
+                contacts.extend(bench.ask(Some(&account), &jid, &format!("{index}{jid}")));
+            }
+        }
+        assert_eq!(contacts.len(), held, "{domain}");
+    }
     let mut by_account = BTreeMap::<Box<str>, usize>::new();
-    for query in &held {
+    for query in &contacts {
         *by_account.entry(query.target.from.clone()).or_default() += 1;
     }
-    by_account.remove("example.com");
     assert!(by_account.values().all(|held| *held <= 4));
+
+    sessions.clear();
+    assert!(bench.ask(Some(ALICE), BOB_DESK, "bob").is_none());
+    assert!(bench.ask(None, "carol@example.com/1", "carol").is_some());
 }
 
 #[test]
@@ -385,21 +391,45 @@ fn an_account_with_silent_contacts_on_many_domains_delays_others_once() {
 }
 
 #[test]
-fn a_client_that_joins_late_waits_only_for_those_ahead_of_it() {
-    const SILENT: usize = 34;
-    let bench = Bench::new(Limits::DEFAULT);
-    let bot = |index: usize| format!("bot@d{index}.evil.example/desk");
-    let mut query = bench.ask(Some(ALICE), &bot(0), "v").unwrap();
-    for index in 1..SILENT {
-        assert!(bench.ask(Some(ALICE), &bot(index), "v").is_none());
+fn a_client_that_joins_late_waits_for_two_requests_of_each_account_ahead_of_it_at_most() {
+    for (accounts, domains, earlier, expected) in [
+        (1, 128, 1, 2),
+        (10, 128, 1, 11),
+        (10, 128, 100, 20),
+        (1, 1, 1, 1),
+        (10, 1, 1, 1),
+        (10, 1, 100, 1),
+    ] {
+        let bench = Bench::new(Limits::DEFAULT);
+        let mut queries = Vec::new();
+        for account in 0..accounts {
+            for contact in 0..128 {
+                let domain = if domains == 1 {
+                    0
+                } else {
+                    account * domains + contact
+                };
+                for resource in 0..8 {
+                    queries.extend(bench.ask(
+                        Some(&format!("user{account}@example.com")),
+                        &format!("c{contact}@d{domain}.example/{resource}"),
+                        "v",
+                    ));
+                }
+            }
+        }
+        let mut query = queries.pop().unwrap();
+        for _ in 0..earlier {
+            query.settle(Answer::Failed(QueryOutcome::Timeout));
+        }
+        let honest = "carol@example.com/desk";
+        assert!(bench.ask(None, honest, "v").is_none());
+        assert_eq!(
+            failures_before(&bench, &mut query, honest, |_, _| ()),
+            Some(expected),
+            "{accounts} accounts, {domains} domains, after {earlier} failures"
+        );
     }
-    query.settle(Answer::Failed(QueryOutcome::Timeout));
-    let honest = "carol@example.com/desk";
-    assert!(bench.ask(None, honest, "v").is_none());
-    let failures = failures_before(&bench, &mut query, honest, |bench, asked| {
-        assert!(bench.ask(Some(ALICE), asked, "v").is_none());
-    });
-    assert_eq!(failures, Some(SILENT - 1));
 }
 
 #[test]
@@ -431,10 +461,7 @@ fn silent_clients_that_keep_coming_back_as_new_ones_never_overtake_those_who_wai
         )
     };
     let neighbor = ("user0@example.com", "bob@d0.evil.example/desk");
-    for ((account, honest), expected) in [
-        ((ALICE, BOB_DESK), SILENT),
-        (neighbor, SILENT + 2 * (SILENT - 1)),
-    ] {
+    for ((account, honest), expected) in [((ALICE, BOB_DESK), SILENT), (neighbor, SILENT + 1)] {
         let bench = Bench::new(Limits::DEFAULT);
         let (first, jid) = bot(0);
         let mut query = bench.ask(Some(&first), &jid, "v").unwrap();
@@ -471,11 +498,11 @@ fn a_client_that_leaves_while_it_is_asked_comes_back_at_the_end() {
 }
 
 #[test]
-fn a_client_without_a_free_share_steps_back_once_and_is_then_skipped() {
+fn a_client_without_a_free_share_gets_a_second_turn_and_is_then_skipped() {
     let (carol, dave) = ("carol@example.com/desk", "dave@example.com/desk");
     for (stays_full, expected) in [
         (true, &[carol, dave][..]),
-        (false, &[carol, dave, BOB_DESK]),
+        (false, &[carol, BOB_DESK, dave]),
     ] {
         let bench = Bench::new(Limits {
             contact_queries: 1,
@@ -500,6 +527,57 @@ fn a_client_without_a_free_share_steps_back_once_and_is_then_skipped() {
             if stays_full { 2 } else { 1 }
         );
         assert!(bench.ask(Some(ALICE), BOB_DESK, "v").is_some());
+    }
+}
+
+#[test]
+fn an_account_without_a_free_share_loses_one_client_at_a_time() {
+    let bench = Bench::new(Limits {
+        account_queries: 1,
+        ..TINY
+    });
+    let held = bench.ask(Some(ALICE), "eve@remote.example/desk", "other");
+    let mut query = bench.ask(None, "user0@example.com/desk", "v").unwrap();
+    for index in 0..3 {
+        let contact = format!("c{index}@remote.example/desk");
+        assert!(bench.ask(Some(ALICE), &contact, "v").is_none());
+        let session = format!("user{}@example.com/desk", index + 1);
+        assert!(bench.ask(None, &session, "v").is_none());
+    }
+    query.settle(Answer::Failed(QueryOutcome::Error));
+    assert_eq!(*query.target.to, *"user1@example.com/desk");
+    query.settle(Answer::Failed(QueryOutcome::Error));
+    drop(held);
+    assert_eq!(bench.sample(&queries("skipped")), 2);
+}
+
+#[test]
+fn an_account_created_again_starts_clean_while_an_old_request_is_in_flight() {
+    let carol = "carol@example.com/desk";
+    let session = |index: usize| format!("{ALICE}/{index}");
+    for (account, old) in [(None, DESK), (Some(ALICE), BOB_DESK)] {
+        let bench = Bench::new(Limits {
+            domain_queries: 1,
+            ..Limits::DEFAULT
+        });
+        let mut query = bench.ask(account, old, "v").unwrap();
+        let ask = |index| bench.ask(None, &session(index), &index.to_string());
+        let mut held: Vec<_> = (0..3).filter_map(ask).collect();
+        bench.directory.forget(ALICE);
+        held.extend((3..7).filter_map(ask));
+        assert_eq!(held.len(), 7);
+        let neighbor = bench.ask(Some("carol@example.com"), "eve@remote.example/desk", "w");
+        assert_eq!(neighbor.is_some(), account.is_none(), "domain share");
+        held.clear();
+
+        assert!(bench.ask(None, PHONE, "v").is_none());
+        assert!(bench.ask(None, carol, "v").is_none());
+        for next in [PHONE, carol] {
+            query.settle(Answer::Failed(QueryOutcome::Timeout));
+            assert_eq!(*query.target.to, *next);
+        }
+        let reports = query.settle(Answer::Learned(vec!["n".into()])).unwrap();
+        assert_eq!(reports.len(), 1);
     }
 }
 

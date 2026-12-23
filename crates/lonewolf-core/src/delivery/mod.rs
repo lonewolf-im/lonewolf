@@ -658,10 +658,13 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
                 _ => return Err(DeliveryError),
             };
             let ticket = match &account {
-                Some(account) => match admit(&self.stage(), account, &view).await {
-                    Ok(Admission::Allowed(ticket)) => ticket,
-                    Ok(Admission::Refused(_)) | Err(_) => return Err(DeliveryError),
-                },
+                Some(account) => {
+                    let before = self.presence_snapshot.as_deref();
+                    match admit(&self.stage(), before, account, &view).await {
+                        Ok(Admission::Allowed(ticket)) => ticket,
+                        Ok(Admission::Refused(_)) | Err(_) => return Err(DeliveryError),
+                    }
+                }
                 None => None,
             };
             let mut pending = self
@@ -697,7 +700,13 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
 
     fn account_headline<'a>(&'a self, stanza: RoutedStanza<A>) -> ExtensionFuture<'a, Sent> {
         Box::pin(async move {
-            send_headline(&self.stage(), self.scope.allows_components(), stanza).await
+            send_headline(
+                &self.stage(),
+                self.presence_snapshot.as_deref(),
+                self.scope.allows_components(),
+                stanza,
+            )
+            .await
         })
     }
 

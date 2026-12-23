@@ -8,7 +8,7 @@ use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use compio::runtime::Runtime;
 use compio::time::sleep;
@@ -18,6 +18,7 @@ use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
 };
 use lonewolf_extension::account::AccountHandler;
+use lonewolf_extension::blocking::Blocking;
 use lonewolf_extension::delivery::{HandlerError, HostLookup};
 use lonewolf_extension::{
     Deliver, Effects, Extension, ExtensionFuture, Extensions, RegistrationError, Slots,
@@ -34,6 +35,7 @@ use lonewolf_storage::vcard::{MAX_VCARD_BYTES, VCardQuota, VCardReads, VCardWrit
 use lonewolf_storage::{RedbStorage, Storage, StorageErrorKind, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
+use lonewolf_xmpp::stanza::{IqType, MessageType, StanzaKind, StanzaType};
 use parking_lot::Mutex as PlMutex;
 use redb::backends::InMemoryBackend;
 use redb::{
@@ -44,8 +46,9 @@ use redb::{
 use super::delete;
 use crate::config::{Config, HostConfig, HostTlsConfig, HostTlsSource};
 use crate::hosts::Hosts;
-use crate::router::Router;
 use crate::router::local::{LocalRouter, RetireCause, SessionLiveness};
+use crate::router::{RoutedStanza, Router};
+use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
 use crate::test_time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -969,6 +972,175 @@ fn every_host_account_delivery_runs_after_sessions_are_retired() -> TestResult {
             RetireCause::AccountDeleted
         );
         drop(session);
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+type Sends = Vec<(&'static str, RoutedStanza<GlobalChunkAllocator>)>;
+
+struct Farewell {
+    sends: PlMutex<Sends>,
+    log: Arc<PlMutex<Vec<String>>>,
+}
+
+impl Extension<GlobalChunkAllocator, RedbStorage> for Farewell {
+    fn name(&self) -> &'static str {
+        "farewell"
+    }
+
+    fn register(
+        self: Arc<Self>,
+        _: &str,
+        slots: &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        slots.account(self);
+        Ok(())
+    }
+}
+
+impl AccountHandler<GlobalChunkAllocator, RedbStorage> for Farewell {
+    fn forget_account<'a>(
+        &'a self,
+        _: &'a mut <RedbStorage as Storage>::Write,
+        _: &'a AccountKey,
+        _: Arc<<RedbStorage as Storage>::Read>,
+        _: &'a dyn HostLookup,
+    ) -> ExtensionFuture<'a, Result<Deliver<GlobalChunkAllocator>, HandlerError>> {
+        let sends = std::mem::take(&mut *self.sends.lock());
+        let log = Arc::clone(&self.log);
+        Box::pin(async move {
+            let effects = Effects::new(Vec::new(), move |delivery| {
+                Box::pin(async move {
+                    for (name, stanza) in sends {
+                        let outcome = if stanza.resolve()?.kind() == StanzaKind::Iq {
+                            let reply = delivery.request_iq(stanza, Duration::from_millis(1)).await;
+                            format!("answered: {}", reply.is_ok())
+                        } else {
+                            format!("{:?}", delivery.account_headline(stanza).await)
+                        };
+                        log.lock().push(format!("{name} {outcome}"));
+                    }
+                    Ok(())
+                })
+            });
+            Ok(effects.deliver)
+        })
+    }
+}
+
+#[test]
+fn account_sends_during_deletion_follow_the_deleted_accounts_blocklist() -> TestResult {
+    run_test(async {
+        let storage = storage(InMemoryBackend::new())?;
+        let mut remote = RemoteFixture::with_capacity(
+            AdmissionState::Link,
+            NonZeroUsize::new(8).ok_or("zero queue limit")?,
+        )?;
+        let log = Arc::default();
+        let mut sends = Vec::new();
+        for (name, xml) in [
+            (
+                "blocked local contact",
+                "<message type='headline' from='alice@example.com' to='bob@example.com/desk'/>",
+            ),
+            (
+                "local contact",
+                "<message type='headline' from='alice@example.com' to='carol@example.com/desk'/>",
+            ),
+            (
+                "blocked remote contact",
+                "<message type='headline' from='alice@example.com' to='dave@remote.test/phone'/>",
+            ),
+            (
+                "remote contact",
+                "<message type='headline' from='alice@example.com' to='erin@remote.test/phone'/>",
+            ),
+            (
+                "request to blocked contact",
+                "<iq type='get' id='1' from='alice@example.com' to='dave@remote.test/phone'><ping xmlns='urn:xmpp:ping'/></iq>",
+            ),
+            (
+                "request to contact",
+                "<iq type='get' id='2' from='alice@example.com' to='erin@remote.test/phone'><ping xmlns='urn:xmpp:ping'/></iq>",
+            ),
+            (
+                "from blocked contact",
+                "<message type='headline' from='bob@example.com' to='alice@example.com/desk'/>",
+            ),
+            (
+                "from contact",
+                "<message type='headline' from='carol@example.com' to='alice@example.com/desk'/>",
+            ),
+        ] {
+            let stanza = crate::retention_fixtures::parse(xml, GlobalChunkAllocator).await?;
+            sends.push((name, RoutedStanza::from_parsed(stanza)));
+        }
+        let mut extensions = Extensions::default();
+        extensions.register(Arc::new(Blocking))?;
+        extensions.register(Arc::new(Farewell {
+            sends: PlMutex::new(sends),
+            log: Arc::clone(&log),
+        }))?;
+        let router = Router::new(remote.hosts(), LocalRouter::new(GlobalChunkAllocator))
+            .with_remote(remote.remote())
+            .with_extensions(BTreeMap::from([(
+                "example.com".to_owned(),
+                extensions.enable_host("example.com", ["blocking", "farewell"])?,
+            )]));
+        let handle = router.handle();
+        let alice = key("alice@example.com")?;
+        seed(&storage, &alice, CARD).await?;
+        let blocked = [
+            RosterJid::from(&key("bob@example.com")?),
+            RosterJid::from(&key("dave@remote.test")?),
+        ];
+        let mut writer = storage.begin_write().await?;
+        writer
+            .change_blocklist(&alice, BlockChange::Block(&blocked))
+            .await?;
+        writer.commit().await?;
+        let mut sessions = Vec::new();
+        for contact in ["alice@example.com", "bob@example.com", "carol@example.com"] {
+            let limit = NonZeroUsize::MIN;
+            sessions.push(handle.register(&key(contact)?, Some("desk"), limit).await?);
+        }
+
+        assert!(delete(&alice, &storage, &handle, &GlobalChunkAllocator).await?);
+
+        assert_eq!(
+            *log.lock(),
+            [
+                "blocked local contact Filtered",
+                "local contact Delivered",
+                "blocked remote contact Filtered",
+                "remote contact Delivered",
+                "request to blocked contact answered: false",
+                "request to contact answered: false",
+                "from blocked contact Filtered",
+                "from contact Delivered",
+            ]
+        );
+        let queued = sessions
+            .iter()
+            .map(|session| session.take_queued().len())
+            .collect::<Vec<_>>();
+        assert_eq!(queued, [1, 0, 1]);
+        for kind in [
+            StanzaType::Message(MessageType::Headline),
+            StanzaType::Iq(IqType::Get),
+        ] {
+            let sent = remote.receive()?.ok_or("remote stanza")?;
+            let view = sent.resolve()?;
+            assert_eq!(view.stanza_type(), kind);
+            assert_eq!(view.to()?.ok_or("to")?.as_str(), "erin@remote.test/phone");
+        }
+        assert!(remote.receive()?.is_none());
+        drop(sessions);
+        drop(handle);
+        remote
+            .finish(Instant::now() + Duration::from_secs(1))
+            .await?;
         router.shutdown().await?;
         Ok(())
     })

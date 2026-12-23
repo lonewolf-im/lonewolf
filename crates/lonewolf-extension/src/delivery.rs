@@ -273,6 +273,7 @@ pub trait DeliveryHandle<A: ChunkAllocator>: HostLookup {
     }
 
     /// Runs work independently on this worker with its own delivery handle; shutdown cancels it.
+    /// That handle sees current storage only, so it does not apply the rules of an account that was deleted.
     fn detach(&self, work: Deliver<A>) -> Result<(), DeliveryError> {
         let _ = work;
         Err(DeliveryError)

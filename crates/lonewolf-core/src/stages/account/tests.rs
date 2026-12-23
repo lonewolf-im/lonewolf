@@ -10,12 +10,18 @@ use std::time::{Duration, Instant};
 
 use compio::runtime::Runtime;
 use futures_util::poll;
+use lonewolf_auth::scram::{
+    SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
+};
 use lonewolf_extension::blocking::Blocking;
 use lonewolf_extension::delivery::{DeliveryHandle, HandlerError};
 use lonewolf_extension::policy::{PolicyFuture, PolicyHandler, PolicyRequest};
 use lonewolf_extension::service::{ServiceContext, ServiceHandler};
 use lonewolf_extension::{Extension, ExtensionFuture, Extensions, RegistrationError, Slots};
-use lonewolf_storage::{RedbRead, RedbStorage};
+use lonewolf_storage::account::{AccountWrites, NewAccount};
+use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
+use lonewolf_storage::roster::RosterJid;
+use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
@@ -425,10 +431,14 @@ fn an_admitted_stanza_orders_later_changes_until_it_is_routed() -> TestResult {
             work: &work.handle(),
         };
         let stanza = headline(BOB).await?;
-        let Admission::Allowed(Some(admitted)) =
-            admit(&stage, &account("alice@example.com")?, &stanza.resolve()?)
-                .await
-                .map_err(|_| "admit")?
+        let Admission::Allowed(Some(admitted)) = admit(
+            &stage,
+            None,
+            &account("alice@example.com")?,
+            &stanza.resolve()?,
+        )
+        .await
+        .map_err(|_| "admit")?
         else {
             return Err("headline was not admitted in order".into());
         };
@@ -440,6 +450,49 @@ fn an_admitted_stanza_orders_later_changes_until_it_is_routed() -> TestResult {
         let mut later = fixture.older_ticket(&["alice@example.com"]).await?;
         assert!(poll!(pin!(later.turn())).is_ready());
         drop(later);
+        fixture.finish().await
+    })
+}
+
+#[test]
+fn a_block_newer_than_the_handles_snapshot_still_applies() -> TestResult {
+    run(async {
+        let fixture = Fixture::new("blocking")?;
+        let bob = fixture.bob().await?;
+        let before = Arc::new(fixture.storage.begin_read().await?);
+        let delivery = fixture.delivery().with_presence_snapshot(Some(before));
+        assert_eq!(
+            delivery.account_headline(headline(BOB).await?).await,
+            Sent::Delivered
+        );
+        assert_eq!(bob.take_queued().len(), 1);
+
+        let blocker = account("bob@example.com")?;
+        let mut write = fixture.storage.begin_write().await?;
+        write
+            .create_account(NewAccount {
+                key: blocker.clone(),
+                credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
+                    [1; 16],
+                    SCRAM_POLICY_ITERATIONS,
+                    [2; 20],
+                    [3; 20],
+                ))),
+            })
+            .await?;
+        write
+            .change_blocklist(
+                &blocker,
+                BlockChange::Block(&[RosterJid::from(&account("alice@example.com")?)]),
+            )
+            .await?;
+        write.commit().await?;
+        assert_eq!(
+            delivery.account_headline(headline(BOB).await?).await,
+            Sent::Filtered
+        );
+        assert!(bob.take_queued().is_empty());
+        drop((bob, delivery));
         fixture.finish().await
     })
 }

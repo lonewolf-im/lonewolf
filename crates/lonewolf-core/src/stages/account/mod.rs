@@ -2,6 +2,7 @@
 
 use lonewolf_extension::policy::Verdict;
 use lonewolf_extension::service::Sent;
+use lonewolf_storage::RedbRead;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::JidRef;
@@ -9,6 +10,7 @@ use lonewolf_xmpp::stanza::{MessageType, StanzaRef, StanzaType};
 
 use super::ingress::checks::{self, Snapshot};
 use super::message::{self, DeliveryAdmission, MissingRecipientPolicy, Refusal};
+use super::policy::Selection;
 use super::service::sent_for_error;
 use super::{Stage, StageFailure};
 use crate::order::Ticket;
@@ -30,8 +32,10 @@ pub(crate) enum Admission {
     Refused(Sent),
 }
 
+/// `before` is the snapshot that the sending handle carries, if it has one.
 pub(crate) async fn admit<A: ChunkAllocator + Clone, R: ArenaRead>(
     stage: &Stage<'_, A>,
+    before: Option<&RedbRead>,
     account: &AccountKey,
     view: &StanzaRef<'_, R>,
 ) -> Result<Admission, StageFailure> {
@@ -44,7 +48,7 @@ pub(crate) async fn admit<A: ChunkAllocator + Clone, R: ArenaRead>(
     let snapshot = ordered
         .as_ref()
         .map_or(Snapshot::Fresh, |(read, _)| Snapshot::Ordered(read));
-    let evaluated = checks::check_from_flagged(
+    let mut evaluated = checks::check_from_flagged(
         stage.router,
         stage.storage,
         Some(account),
@@ -54,6 +58,21 @@ pub(crate) async fn admit<A: ChunkAllocator + Clone, R: ArenaRead>(
         snapshot,
     )
     .await?;
+    // Current storage has lost the rules of a deleted account, and the snapshot misses the recipient's newer ones.
+    if evaluated.verdict == Verdict::Allow
+        && let Some(before) = before
+    {
+        evaluated = checks::check_selected_flagged(
+            (stage.router, stage.storage),
+            Some(account),
+            recipient,
+            view,
+            None,
+            Snapshot::Ordered(before),
+            Selection::Explicit,
+        )
+        .await?;
+    }
     if evaluated.verdict != Verdict::Allow {
         return Ok(Admission::Refused(if evaluated.failed {
             Sent::Failed
@@ -67,6 +86,7 @@ pub(crate) async fn admit<A: ChunkAllocator + Clone, R: ArenaRead>(
 
 pub(crate) async fn send_headline<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
+    before: Option<&RedbRead>,
     components: bool,
     stanza: RoutedStanza<A>,
 ) -> Sent {
@@ -80,7 +100,7 @@ pub(crate) async fn send_headline<A: ChunkAllocator + Clone + 'static>(
         tracing::debug!(outcome = "invalid", "account headline rejected");
         return Sent::Failed;
     };
-    let sent = route_headline(stage, components, &account, stanza)
+    let sent = route_headline(stage, before, components, &account, stanza)
         .await
         .unwrap_or(Sent::Failed);
     tracing::debug!(
@@ -93,6 +113,7 @@ pub(crate) async fn send_headline<A: ChunkAllocator + Clone + 'static>(
 
 async fn route_headline<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
+    before: Option<&RedbRead>,
     components: bool,
     account: &AccountKey,
     stanza: RoutedStanza<A>,
@@ -109,7 +130,7 @@ async fn route_headline<A: ChunkAllocator + Clone + 'static>(
         | Destination::ServerResource
         | Destination::Account => return Ok(Sent::Unroutable),
     };
-    let ticket = match admit(stage, account, &view).await? {
+    let ticket = match admit(stage, before, account, &view).await? {
         Admission::Allowed(ticket) => ticket,
         Admission::Refused(sent) => return Ok(sent),
     };

@@ -41,9 +41,9 @@ impl Room {
         if self.phase == Phase::Locked && !self.is_owner(bare) {
             return Registration::Answer(Reply::ItemNotFound);
         }
-        let affiliation = self.affiliations.of(bare);
+        let affiliation = self.kept.affiliations.of(bare);
         let may_ask = affiliation.is_none() && bare.contains('@');
-        let held = self.affiliations.nick_of(bare);
+        let held = self.kept.affiliations.nick_of(bare);
         let nick = match (request, held) {
             (RegisterRequest::Release, None) => {
                 return Registration::Answer(Reply::RegistrationRequired);
@@ -62,7 +62,7 @@ impl Room {
                 return Registration::Answer(Reply::Done);
             }
             (RegisterRequest::Reserve { nick }, _) if may_ask => {
-                return match self.affiliations.reserved_after(nick, &[]) {
+                return match self.kept.affiliations.reserved_after(nick, &[]) {
                     Some(_) => Registration::Answer(Reply::Conflict),
                     None => Registration::Ask(Arc::clone(nick)),
                 };
@@ -105,7 +105,7 @@ impl Room {
         };
         self.note_write(real, remote, ctx.now);
         let nick = item.nick.as_ref().and_then(Option::as_ref);
-        self.affiliations.reserve(&item.jid, nick);
+        self.kept.affiliations.reserve(&item.jid, nick);
         self.metrics.registration(if nick.is_some() {
             RegistrationOutcome::Reserved
         } else {
@@ -123,7 +123,7 @@ impl Room {
         nick: Arc<str>,
     ) -> Outcome<A> {
         let requester = bare_jid(real);
-        let refusal = match self.requesters.admit(requester, ctx.now) {
+        let refusal = match self.kept.requesters.admit(requester, ctx.now) {
             Admission::Admitted => None,
             Admission::Repeated => Some(Reply::Done),
             Admission::Full => Some(Reply::ResourceConstraint),
@@ -165,10 +165,10 @@ impl Room {
         if self.phase == Phase::Locked && !self.is_owner(approver) {
             return Err(Some(Reply::ItemNotFound));
         }
-        if !administers(self.affiliations.own(approver)) {
+        if !administers(self.kept.affiliations.own(approver)) {
             return Err(Some(Reply::Forbidden));
         }
-        if !decision.allow || self.affiliations.of(&decision.jid).is_some() {
+        if !decision.allow || self.kept.affiliations.of(&decision.jid).is_some() {
             return Err(None);
         }
         Ok(AffiliationItem {

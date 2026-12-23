@@ -224,11 +224,11 @@ fn a_room_takes_writes_from_at_most_64_users_within_the_interval() {
         "the oldest place is free"
     );
     assert_eq!(applied(&mut rig, change_subject(&late, TOIL)), REFUSED);
-    assert_eq!(rig.room.writers.held().len(), MAX_RECENT_WRITERS);
+    assert_eq!(rig.room.kept.writers.held().len(), MAX_RECENT_WRITERS);
 
     rig.now += Duration::from_secs(1);
     assert_eq!(applied(&mut rig, change_subject(&late, TOIL)), SUBJECT_SET);
-    assert_eq!(rig.room.writers.held(), [HAG_BARE, bare_jid(&late)]);
+    assert_eq!(rig.room.kept.writers.held(), [HAG_BARE, bare_jid(&late)]);
 }
 
 #[test]
@@ -344,7 +344,7 @@ fn changes_that_store_nothing_are_not_limited_and_start_no_interval() {
             (Some(Reply::Done), false)
         );
     }
-    assert!(rig.room.writers.held().is_empty(), "a temporary room");
+    assert!(rig.room.kept.writers.held().is_empty(), "a temporary room");
 
     let mut rig = persistent();
     rig.apply(set(
@@ -361,7 +361,7 @@ fn changes_that_store_nothing_are_not_limited_and_start_no_interval() {
     ] {
         assert_eq!(applied(&mut rig, command), (Some(reply), false));
     }
-    assert!(rig.room.writers.held().is_empty());
+    assert!(rig.room.kept.writers.held().is_empty());
     for (real, nick) in [(BOB, "thirdwitch"), (CAROL, "hag")] {
         assert_eq!(applied(&mut rig, reserve(real, nick)), REGISTERED);
     }
@@ -405,7 +405,7 @@ fn owners_and_admins_manage_the_room_without_a_limit_but_not_their_own_changes()
     for item in [grant(DAVE_BARE, None), grant(HAG_BARE, None)] {
         assert_eq!(applied(&mut rig, set(BOB, vec![item])), listed);
     }
-    assert!(rig.room.writers.held().is_empty());
+    assert!(rig.room.kept.writers.held().is_empty());
 
     rig.apply(join(BOB, "bob"));
     for (real, nick) in [(ALICE, "firstwitch"), (BOB, "secondwitch")] {
@@ -462,9 +462,9 @@ fn a_room_forgets_its_recent_writers_when_it_ends_and_those_whose_account_is_del
         assert_eq!(applied(&mut rig, reserve(real, nick)), REGISTERED);
     }
     forgotten(&mut rig, &[DAVE_BARE]);
-    assert_eq!(rig.room.writers.held(), [BOB_BARE]);
+    assert_eq!(rig.room.kept.writers.held(), [BOB_BARE]);
     rig.apply(destroy(ALICE, None, None));
-    assert!(rig.room.writers.held().is_empty());
+    assert!(rig.room.kept.writers.held().is_empty());
 
     let mut rig = persistent();
     rig.apply(set(
@@ -476,7 +476,7 @@ fn a_room_forgets_its_recent_writers_when_it_ends_and_those_whose_account_is_del
     }
     rig.apply(leave(ALICE));
     let mut dormant = rig.room.take_dormant(rig.now).unwrap();
-    dormant.forget(BOB_BARE);
+    dormant.forget(&[BOB_BARE]);
     assert_eq!(dormant.writers.held(), [HAG_BARE]);
 }
 
@@ -527,7 +527,7 @@ fn a_demoted_admin_keeps_the_place_of_an_admin_until_the_interval_ends() {
     }
     assert_eq!(joined_changer(&mut rig, DAVE, "dave"), REFUSED);
     assert_eq!(applied(&mut rig, change_subject(BOB, TOIL)), REFUSED);
-    assert_eq!(rig.room.writers.held().len(), MAX_RECENT_WRITERS + 1);
+    assert_eq!(rig.room.kept.writers.held().len(), MAX_RECENT_WRITERS + 1);
 }
 
 #[test]

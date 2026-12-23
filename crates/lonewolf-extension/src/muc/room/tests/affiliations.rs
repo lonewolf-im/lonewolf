@@ -135,7 +135,7 @@ fn room_with_bob_carol_and_an_admin() -> Rig {
 fn an_affiliation_set_with_a_refused_item_changes_nothing() {
     let mut rig = room_with_bob_carol_and_an_admin();
     let before = rig.snapshot();
-    let totals = rig.room.affiliations.totals();
+    let totals = rig.room.kept.affiliations.totals();
     let refused = rig.apply(set(
         ALICE,
         vec![
@@ -151,7 +151,7 @@ fn an_affiliation_set_with_a_refused_item_changes_nothing() {
     );
     assert!(refused.output.event.is_none());
     assert_eq!(rig.snapshot(), before);
-    assert_eq!(rig.room.affiliations.totals(), totals);
+    assert_eq!(rig.room.kept.affiliations.totals(), totals);
 }
 
 #[test]
@@ -430,7 +430,7 @@ fn a_remembered_voice_decision_is_dropped_when_the_affiliation_changes() {
     rig.apply(affiliate(ALICE, "bob@localhost", Some(Affiliation::Member)));
     rig.apply(affiliate(ALICE, "carol@localhost", None));
     assert_eq!(
-        rig.room.remembered.held(),
+        rig.room.kept.remembered.held(),
         [
             ("carol@localhost", Role::Participant),
             ("romeo@montague.lit", Role::Participant)
@@ -446,7 +446,7 @@ fn a_remembered_voice_decision_is_dropped_when_the_affiliation_changes() {
     rig.apply(set(ALICE, vec![ban("montague.lit", TREASON)]));
     rig.apply(affiliate(ALICE, "montague.lit", None));
     assert_eq!(
-        rig.room.remembered.held(),
+        rig.room.kept.remembered.held(),
         [("carol@localhost", Role::Participant)]
     );
     rig.apply(join(ROMEO, "romeo"));
@@ -482,7 +482,7 @@ fn an_entry_past_the_setting_is_refused_and_changes_nothing() {
         assert_eq!(rig.snapshot(), before);
         let swapped = set(ALICE, vec![grant("m0000@localhost", None), member(max)]);
         assert_eq!(rig.reply(swapped), Some(Reply::Done), "{max}");
-        assert_eq!(rig.room.affiliations.totals().0, max);
+        assert_eq!(rig.room.kept.affiliations.totals().0, max);
     }
 }
 
@@ -503,10 +503,10 @@ fn the_byte_budget_follows_the_setting() {
             Some(Reply::Done),
             "{max}"
         );
-        assert_eq!(rig.room.affiliations.totals(), (16, budget));
+        assert_eq!(rig.room.kept.affiliations.totals(), (16, budget));
         let longer = rig.apply(set(ALICE, vec![ban(&banned, &"r".repeat(share / 2 + 1))]));
         assert_eq!(longer.output.reply, Some(Reply::ResourceConstraint));
-        assert_eq!(rig.room.affiliations.totals(), (16, budget));
+        assert_eq!(rig.room.kept.affiliations.totals(), (16, budget));
         assert_eq!(
             rig.reply(set(ALICE, vec![ban(&banned, "")])),
             Some(Reply::Done),
@@ -788,10 +788,10 @@ fn a_persistent_room_without_occupants_keeps_its_lists_and_enforces_a_ban() {
             grant("erin@localhost", Some(Affiliation::Admin)),
         ],
     ));
-    let entries = rig.room.affiliations.entries();
+    let entries = rig.room.kept.affiliations.entries();
     rig.apply(leave(ALICE));
     assert!(rig.sleep_and_wake());
-    assert_eq!(rig.room.affiliations.entries(), entries);
+    assert_eq!(rig.room.kept.affiliations.entries(), entries);
     assert_eq!(
         listed(&mut rig, ALICE, Affiliation::Outcast),
         [("bob@localhost".to_owned(), Some(TREASON.to_owned()))]
@@ -840,7 +840,7 @@ fn remembered_voice_follows_the_setting_and_drops_the_oldest() {
         rig.apply(roles(ALICE, &[(nick, Some(Role::Participant))]));
     }
     assert_eq!(
-        rig.room.remembered.held(),
+        rig.room.kept.remembered.held(),
         [
             ("carol@localhost", Role::Participant),
             ("dave@localhost", Role::Participant)
@@ -857,7 +857,7 @@ fn a_voice_decision_too_long_for_the_setting_drops_no_other() {
     rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
     rig.apply(roles(ALICE, &[("long", Some(Role::Participant))]));
     assert_eq!(
-        rig.room.remembered.held(),
+        rig.room.kept.remembered.held(),
         [("bob@localhost", Role::Participant)]
     );
 }
@@ -922,7 +922,7 @@ fn a_forgotten_accounts_visit_gets_its_default_role_without_an_actor_or_a_reason
     );
     assert_eq!(targets.len(), 3);
     assert_eq!(
-        rig.room.affiliations.entries(),
+        rig.room.kept.affiliations.entries(),
         [("alice@localhost".into(), Affiliation::Owner)]
     );
 }
@@ -942,7 +942,7 @@ fn a_forgotten_account_loses_its_remembered_voice_and_others_keep_theirs() {
     let output = forgotten(&mut rig, &["bob@localhost"]);
     assert!(output.is_empty(), "no affiliation changed");
     assert_eq!(
-        rig.room.remembered.held(),
+        rig.room.kept.remembered.held(),
         [("carol@localhost", Role::Participant)]
     );
     assert_eq!(
@@ -985,7 +985,7 @@ fn forgetting_an_account_keeps_the_ban_of_its_domain() {
     assert!(regraded.is_empty());
     assert_eq!(*actor, None);
     assert_eq!(
-        rig.room.affiliations.own("localhost"),
+        rig.room.kept.affiliations.own("localhost"),
         Some(Affiliation::Outcast)
     );
     assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::Forbidden));

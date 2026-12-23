@@ -128,10 +128,6 @@ impl Affiliations {
         self.entries.is_empty()
     }
 
-    pub(super) fn clear(&mut self) {
-        *self = Self::default();
-    }
-
     /// The affiliation that `jid` holds by its own entry.
     pub(super) fn own(&self, jid: &str) -> Option<Affiliation> {
         self.entries.get(jid).map(|held| held.affiliation)

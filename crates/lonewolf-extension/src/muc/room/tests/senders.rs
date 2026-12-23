@@ -146,7 +146,10 @@ fn a_member_list_change_that_invites_nobody_takes_nothing_from_the_sender() {
     let mut rig = Rig::new();
     new_room(&mut rig, &[]);
     rig.apply(set(ALICE, vec![member(DAVE, None)]));
-    assert_eq!(rig.room.affiliations.of(DAVE), Some(Affiliation::Member));
+    assert_eq!(
+        rig.room.kept.affiliations.of(DAVE),
+        Some(Affiliation::Member)
+    );
     rig.apply(submit(ALICE, members_only(true)));
     rig.apply(set(
         ALICE,
@@ -178,14 +181,17 @@ fn a_sender_beyond_its_budget_adds_members_whom_the_room_does_not_invite() {
     assert!(
         guests
             .iter()
-            .all(|jid| rig.room.affiliations.of(jid) == Some(Affiliation::Member))
+            .all(|jid| rig.room.kept.affiliations.of(jid) == Some(Affiliation::Member))
     );
     assert_eq!(rig.metrics.invited(InvitationOutcome::RateLimited), 62);
 
     let outcome = rig.apply(approve(ALICE, DAVE, "dave"));
     assert_eq!(outcome.output.reply, None);
     assert_eq!(invited(&outcome), None);
-    assert_eq!(rig.room.affiliations.of(DAVE), Some(Affiliation::Member));
+    assert_eq!(
+        rig.room.kept.affiliations.of(DAVE),
+        Some(Affiliation::Member)
+    );
     assert_eq!(rig.metrics.invited(InvitationOutcome::RateLimited), 63);
 }
 

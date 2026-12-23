@@ -21,6 +21,7 @@ const WORTHY: &str = "A worthy witch indeed!";
 
 fn owners(rig: &Rig) -> Vec<(String, bool)> {
     rig.room
+        .kept
         .affiliations
         .owner_flags()
         .into_iter()

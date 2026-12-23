@@ -61,11 +61,11 @@ fn assert_accepted(rig: &mut Rig, request: Command<A>) {
 }
 
 fn assert_refused(rig: &mut Rig, request: Command<A>, reply: Reply) {
-    let before = (rig.snapshot(), format!("{:?}", rig.room.affiliations));
+    let before = (rig.snapshot(), format!("{:?}", rig.room.kept.affiliations));
     let outcome = rig.apply(request);
     assert_eq!(outcome.output.reply, Some(reply));
     assert!(outcome.output.event.is_none());
-    let after = (rig.snapshot(), format!("{:?}", rig.room.affiliations));
+    let after = (rig.snapshot(), format!("{:?}", rig.room.kept.affiliations));
     assert_eq!(after, before);
 }
 
@@ -123,15 +123,15 @@ fn every_affiliated_user_reserves_replaces_and_releases_one_nickname() {
             assert_eq!(nick_of(&rig, BOB_BARE), Some(nick));
             assert_eq!(counted(&rig), (reserved, 0), "{nick}");
         }
-        assert_eq!(rig.room.affiliations.reserved_by("thirdwitch"), None);
+        assert_eq!(rig.room.kept.affiliations.reserved_by("thirdwitch"), None);
         assert_eq!(
-            rig.room.affiliations.totals(),
+            rig.room.kept.affiliations.totals(),
             (listed, listed * (BOB_BARE.len() + "hag".len()))
         );
 
         assert_accepted(&mut rig, release(BOB));
         assert_eq!(nick_of(&rig, BOB_BARE), None);
-        assert_eq!(rig.room.affiliations.own(BOB_BARE), affiliation);
+        assert_eq!(rig.room.kept.affiliations.own(BOB_BARE), affiliation);
         assert_refused(&mut rig, release(BOB), Reply::RegistrationRequired);
         assert_refused(&mut rig, ask(BOB), Reply::RegistrationForm);
         assert_eq!(counted(&rig), (2, 1));

@@ -93,9 +93,9 @@ fn fill(rig: &mut Rig) {
 
 /// Applies `command`, which must change neither the visits nor the lists, and returns its outcome.
 fn unchanged(rig: &mut Rig, command: Command<A>) -> Outcome<A> {
-    let before = (rig.snapshot(), format!("{:?}", rig.room.affiliations));
+    let before = (rig.snapshot(), format!("{:?}", rig.room.kept.affiliations));
     let outcome = rig.apply(command);
-    let after = (rig.snapshot(), format!("{:?}", rig.room.affiliations));
+    let after = (rig.snapshot(), format!("{:?}", rig.room.kept.affiliations));
     assert_eq!(after, before);
     outcome
 }
@@ -201,13 +201,13 @@ fn a_ninth_user_within_the_interval_is_refused_until_a_place_is_free() {
         Some(Reply::ResourceConstraint)
     );
     assert_eq!(
-        rig.room.requesters.held().len(),
+        rig.room.kept.requesters.held().len(),
         MAX_REGISTRATION_REQUESTERS
     );
 
     rig.now += REGISTRATION_REQUEST_INTERVAL;
     assert!(forwards(&mut rig, ERIN, "hag"));
-    assert_eq!(rig.room.requesters.held(), ["erin@localhost"]);
+    assert_eq!(rig.room.kept.requesters.held(), ["erin@localhost"]);
 }
 
 #[test]
@@ -241,7 +241,7 @@ fn a_nickname_reserved_for_another_user_is_a_conflict_and_takes_no_place() {
         assert_eq!(outcome.output.reply, Some(Reply::Conflict), "{nick}");
         assert!(outcome.output.event.is_none(), "{nick}");
     }
-    assert!(rig.room.requesters.held().is_empty());
+    assert!(rig.room.kept.requesters.held().is_empty());
     assert_eq!(counted(&rig), [0, 0, 0]);
 }
 
@@ -293,9 +293,9 @@ fn a_room_forgets_its_recent_requesters_when_it_ends_and_those_whose_account_is_
         assert!(forwards(&mut rig, real, "hag"));
     }
     forgotten(&mut rig, &["dave@localhost"]);
-    assert_eq!(rig.room.requesters.held(), [HAG_BARE]);
+    assert_eq!(rig.room.kept.requesters.held(), [HAG_BARE]);
     rig.apply(leave(ALICE));
-    assert!(rig.room.requesters.held().is_empty());
+    assert!(rig.room.kept.requesters.held().is_empty());
 
     let mut rig = open();
     rig.apply(submit(ALICE, persistence(true)));
@@ -304,7 +304,7 @@ fn a_room_forgets_its_recent_requesters_when_it_ends_and_those_whose_account_is_
     }
     rig.apply(leave(ALICE));
     let mut dormant = rig.room.take_dormant(rig.now).unwrap();
-    dormant.forget("dave@localhost");
+    dormant.forget(&["dave@localhost"]);
     assert_eq!(dormant.requesters.held(), [HAG_BARE]);
 }
 
@@ -342,7 +342,7 @@ fn only_an_owner_or_admin_decides_whether_or_not_in_the_room() {
         (BOB, "erin@localhost", "fourthwitch"),
     ] {
         assert!(rig.apply(approve(approver, jid, nick)).output.is_empty());
-        assert_eq!(rig.room.affiliations.own(jid), MEMBER);
+        assert_eq!(rig.room.kept.affiliations.own(jid), MEMBER);
         assert_eq!(nick_of(&rig, jid), Some(nick));
         assert_invariants(&rig.room);
     }

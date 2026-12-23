@@ -41,7 +41,7 @@ pub(super) fn open() -> Rig {
 }
 
 pub(super) fn nick_of<'a>(rig: &'a Rig, jid: &str) -> Option<&'a str> {
-    rig.room.affiliations.nick_of(jid).map(|nick| &**nick)
+    rig.room.kept.affiliations.nick_of(jid).map(|nick| &**nick)
 }
 
 fn nicknames(rig: &mut Rig, affiliation: Affiliation) -> Vec<(String, Option<String>)> {
@@ -67,7 +67,7 @@ fn assert_refused(
     reply: Reply,
     refused: Option<usize>,
 ) {
-    let before = (rig.snapshot(), format!("{:?}", rig.room.affiliations));
+    let before = (rig.snapshot(), format!("{:?}", rig.room.kept.affiliations));
     let outcome = rig.apply(set(real, items.to_vec()));
     assert_eq!(outcome.output.reply, Some(reply), "{items:?}");
     assert_eq!(
@@ -76,7 +76,7 @@ fn assert_refused(
         "{items:?}"
     );
     assert!(outcome.output.event.is_none());
-    let after = (rig.snapshot(), format!("{:?}", rig.room.affiliations));
+    let after = (rig.snapshot(), format!("{:?}", rig.room.kept.affiliations));
     assert_eq!(after, before, "{items:?}");
 }
 
@@ -107,14 +107,18 @@ fn a_nickname_is_set_kept_replaced_and_released_at_every_affiliation_that_holds_
             assert_invariants(&rig.room);
             let expected = Some(nick).filter(|nick| !nick.is_empty());
             assert_eq!(nick_of(&rig, bob), expected, "{held:?}");
-            assert_eq!(rig.room.affiliations.totals(), counted(nick), "{held:?}");
+            assert_eq!(
+                rig.room.kept.affiliations.totals(),
+                counted(nick),
+                "{held:?}"
+            );
             assert!(
                 nicknames(&mut rig, held).contains(&(bob.to_owned(), expected.map(str::to_owned))),
                 "{held:?}"
             );
         }
-        assert_eq!(rig.room.affiliations.reserved_by("thirdwitch"), None);
-        assert_eq!(rig.room.affiliations.reserved_by("hag"), None);
+        assert_eq!(rig.room.kept.affiliations.reserved_by("thirdwitch"), None);
+        assert_eq!(rig.room.kept.affiliations.reserved_by("hag"), None);
     }
 }
 
@@ -242,11 +246,11 @@ fn a_nickname_outlives_changes_between_member_admin_and_owner_and_ends_with_the_
             assert_accepted(&mut rig, vec![named(bob, affiliation, "thirdwitch")]);
             assert_accepted(&mut rig, vec![item]);
             assert_eq!(nick_of(&rig, bob), None);
-            assert_eq!(rig.room.affiliations.reserved_by("thirdwitch"), None);
+            assert_eq!(rig.room.kept.affiliations.reserved_by("thirdwitch"), None);
         }
         assert_accepted(&mut rig, vec![named(bob, affiliation, "thirdwitch")]);
         forgotten(&mut rig, &[bob]);
-        assert_eq!(rig.room.affiliations.reserved_by("thirdwitch"), None);
+        assert_eq!(rig.room.kept.affiliations.reserved_by("thirdwitch"), None);
     }
 }
 

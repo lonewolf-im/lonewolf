@@ -792,7 +792,7 @@ fn record_never_contains_occupants_history_or_pending_iqs() {
     let record = RoomRecord::decode(&bytes).unwrap();
     assert_eq!(record.owners, [record_owner("alice@localhost", None)]);
     assert_eq!(&*record.holder, "alice@localhost");
-    assert_eq!(record.config, rig.room.config);
+    assert_eq!(record.config, rig.room.kept.config);
     assert_eq!(
         record.subject.map(|subject| subject.nick),
         Some("alice".into())

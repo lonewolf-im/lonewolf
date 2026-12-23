@@ -288,7 +288,7 @@ impl<A: ChunkAllocator> Registry<A> {
                     false
                 }
                 Entry::Dormant(dormant) => {
-                    dormant.room.forget(account);
+                    dormant.room.forget(&[account]);
                     dormant.slot.move_to(dormant.room.holder());
                     true
                 }

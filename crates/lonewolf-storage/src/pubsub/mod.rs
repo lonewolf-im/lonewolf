@@ -171,6 +171,9 @@ pub trait PubsubReads {
 /// Writes that add data must fit the quota. Removals and writes that do not grow the stored bytes
 /// work above a lowered byte limit.
 ///
+/// Writes never check what `service` names, so a caller that serves accounts must check in the same
+/// transaction that the account exists.
+///
 /// Drop the transaction after a [`PubsubError::Storage`] error to abort every change.
 /// Every other error leaves the transaction unchanged and committable.
 pub trait PubsubWrites {

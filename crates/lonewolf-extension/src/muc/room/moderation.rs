@@ -107,7 +107,7 @@ impl Room {
         Standing {
             moderates: role == Some(Role::Moderator),
             occupies: role.is_some(),
-            affiliation: self.affiliations.own(bare_jid(real)),
+            affiliation: self.kept.affiliations.own(bare_jid(real)),
         }
     }
 
@@ -185,7 +185,7 @@ impl Room {
             regraded,
             actor,
             targets: Arc::clone(&self.targets),
-            whois: self.config.whois,
+            whois: self.kept.config.whois,
         };
         ctx.changed(Change::Moderated, event, Reply::Done)
             .lapsing(Lapsed::new(Lapse::Withdrawn, withdrawn))
@@ -314,7 +314,7 @@ impl Room {
         let Some(asker) = self.members.iter().find(|member| &*member.real == real) else {
             return ctx.answer(Reply::NotAcceptable);
         };
-        if self.config.gives_voice(asker.role) {
+        if self.kept.config.gives_voice(asker.role) {
             return ctx.quiet();
         }
         let Some(visit) = self.visits.get_mut(real) else {
@@ -383,7 +383,7 @@ impl Room {
                 .collect(),
             actor: self.visits.get(real).map(|visit| Arc::clone(&visit.nick)),
             targets: Arc::clone(&self.targets),
-            whois: self.config.whois,
+            whois: self.kept.config.whois,
         };
         ctx.told(Change::Moderated, event)
     }
@@ -407,7 +407,7 @@ impl Room {
             return outcome;
         }
         let changed: Vec<&str> = deciding_items(&items)
-            .filter(|item| self.affiliations.own(&item.jid) != item.affiliation)
+            .filter(|item| self.kept.affiliations.own(&item.jid) != item.affiliation)
             .map(|item| &*item.jid)
             .collect();
         let new_members = self
@@ -420,18 +420,18 @@ impl Room {
             })
             .collect();
         for item in &items {
-            self.affiliations.set(
+            self.kept.affiliations.set(
                 &item.jid,
                 item.affiliation,
                 item.reason.as_ref(),
                 item.local,
             );
             if let Some(nick) = item.reservation() {
-                self.affiliations.reserve(&item.jid, nick);
+                self.kept.affiliations.reserve(&item.jid, nick);
             }
         }
-        let affiliations = &self.affiliations;
-        self.remembered.forget_where(|bare| {
+        let affiliations = &self.kept.affiliations;
+        self.kept.remembered.forget_where(|bare| {
             changed.iter().any(|jid| {
                 **jid == *bare || (affiliations.own(bare).is_none() && **jid == *domain_of(bare))
             })
@@ -455,7 +455,7 @@ impl Room {
     ) -> impl Iterator<Item = &'a AffiliationItem> {
         deciding_items(items).filter(|item| {
             item.affiliation == Some(Affiliation::Member)
-                && self.affiliations.own(&item.jid).is_none()
+                && self.kept.affiliations.own(&item.jid).is_none()
         })
     }
 
@@ -478,11 +478,16 @@ impl Room {
                 .rev()
                 .find(|earlier| earlier.jid == item.jid)
                 .map_or_else(
-                    || self.affiliations.own(&item.jid),
+                    || self.kept.affiliations.own(&item.jid),
                     |earlier| earlier.affiliation,
                 );
-            if let Some(reply) = refusal(standing, requester, current, item, self.config.persistent)
-            {
+            if let Some(reply) = refusal(
+                standing,
+                requester,
+                current,
+                item,
+                self.kept.config.persistent,
+            ) {
                 return Some((reply, Some(index)));
             }
             if let Some(Some(nick)) = item.reservation()
@@ -500,7 +505,7 @@ impl Room {
         items: &[AffiliationItem],
         limits: &Limits,
     ) -> Option<Reply> {
-        let (owners, bytes) = self.affiliations.owners_after(items);
+        let (owners, bytes) = self.kept.affiliations.owners_after(items);
         if owners == 0 {
             return Some(Reply::Conflict);
         }
@@ -508,6 +513,7 @@ impl Room {
             return Some(Reply::ResourceConstraint);
         }
         (!self
+            .kept
             .affiliations
             .admits(items, limits.max_affiliations_per_room))
         .then_some(Reply::ResourceConstraint)
@@ -521,7 +527,8 @@ impl Room {
         jid: &str,
         earlier: &[AffiliationItem],
     ) -> bool {
-        self.affiliations
+        self.kept
+            .affiliations
             .reserved_after(nick, earlier)
             .is_some_and(|holder| holder != jid)
             || self
@@ -541,8 +548,9 @@ impl Room {
         let mut delete = Vec::new();
         for item in deciding_items(items) {
             let reason = item.reason.as_deref();
-            let nick = self.affiliations.nick_after(&item.jid, items);
+            let nick = self.kept.affiliations.nick_after(&item.jid, items);
             if self
+                .kept
                 .affiliations
                 .holds(&item.jid, item.affiliation, reason, nick)
             {
@@ -575,17 +583,7 @@ impl Room {
         &mut self,
         accounts: &[Box<str>],
     ) -> Output<A> {
-        let mut changed = false;
-        for account in accounts {
-            changed |= self.affiliations.forget(account);
-            self.remembered.forget(account);
-            self.invitations.forget(account);
-            self.requesters.forget(account);
-            self.writers.forget(account);
-        }
-        self.holder.forget(&self.affiliations, |jid| {
-            accounts.iter().any(|account| **account == *jid)
-        });
+        let changed = self.kept.forget(accounts);
         let mut output = Output {
             reply: None,
             refused: None,
@@ -643,7 +641,7 @@ impl Room {
             regraded,
             actor,
             targets: Arc::clone(&self.targets),
-            whois: self.config.whois,
+            whois: self.kept.config.whois,
         };
         Some((event, Lapsed::new(Lapse::Withdrawn, withdrawn)))
     }
@@ -660,8 +658,8 @@ impl Room {
         &mut self,
         items: &[AffiliationItem],
     ) -> (Vec<(Arc<str>, Option<Arc<str>>)>, Vec<Regrade>) {
-        let (moderated, whois) = (self.config.moderated, self.config.whois);
-        let membersonly = self.config.membersonly;
+        let (moderated, whois) = (self.kept.config.moderated, self.kept.config.whois);
+        let membersonly = self.kept.config.membersonly;
         let locked = self.phase == Phase::Locked;
         let mut leaving = Vec::new();
         let mut regraded = Vec::new();
@@ -669,11 +667,11 @@ impl Room {
         let targets = Arc::make_mut(&mut self.targets);
         for (member, target) in members.iter_mut().zip(targets.iter_mut()) {
             let bare = bare_jid(&member.real);
-            let affiliation = self.affiliations.of(bare);
+            let affiliation = self.kept.affiliations.of(bare);
             if affiliation == member.affiliation {
                 continue;
             }
-            let reason = deciding(items, bare, self.affiliations.own(bare).is_some())
+            let reason = deciding(items, bare, self.kept.affiliations.own(bare).is_some())
                 .and_then(|item| item.reason.clone());
             let was_administering = administers(member.affiliation);
             member.affiliation = affiliation;
@@ -710,7 +708,7 @@ impl Room {
     /// non-anonymous room the member list is also for members and sessions in the room, and the admin and owner lists
     /// are also for members, admins and sessions in the room.
     fn may_list(&self, standing: Standing, affiliation: Affiliation) -> bool {
-        let open = self.config.whois == Whois::Anyone;
+        let open = self.kept.config.whois == Whois::Anyone;
         let member = standing.affiliation == Some(Affiliation::Member);
         match affiliation {
             Affiliation::Outcast => standing.administers(),
@@ -739,7 +737,7 @@ impl Room {
         if !self.may_list(standing, affiliation) {
             return ctx.answer(Reply::Forbidden);
         }
-        let holders: Vec<_> = self.affiliations.holding(affiliation).collect();
+        let holders: Vec<_> = self.kept.affiliations.holding(affiliation).collect();
         let Selection { range, set } = select(
             &holders,
             |(jid, ..)| jid,
@@ -772,7 +770,7 @@ impl Room {
         let Some(nick) = self.visits.get(real).map(|visit| Arc::clone(&visit.nick)) else {
             return Vec::new();
         };
-        let sees_jids = self.config.whois.reveals_to(role);
+        let sees_jids = self.kept.config.whois.reveals_to(role);
         let members = Arc::make_mut(&mut self.members);
         let targets = Arc::make_mut(&mut self.targets);
         let mut sessions = Vec::new();

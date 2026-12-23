@@ -177,9 +177,11 @@ pub(super) struct Subject {
     pub(super) stamp: SystemTime,
 }
 
-/// What a persistent room keeps while it has no visits and no actor.
+/// The room state that outlives the visits and the actor of a persistent room.
+#[derive(Default)]
 pub(super) struct DormantRoom {
     affiliations: Affiliations,
+    /// Set by the creating join and kept until the room ends, whoever owns the room meanwhile.
     holder: Holder,
     config: RoomConfig,
     subject: Option<Arc<Subject>>,
@@ -196,17 +198,22 @@ pub(super) struct DormantRoom {
 }
 
 impl DormantRoom {
-    /// Removes the affiliation, remembered role, remembered invitations, recent registration request and recent write
-    /// of `account`, the bare JID of a deleted local account, and moves the room to the first remaining owner when the
-    /// account holds it.
-    fn forget(&mut self, account: &str) {
-        self.affiliations.forget(account);
-        self.holder
-            .forget(&self.affiliations, |jid| *jid == *account);
-        self.remembered.forget(account);
-        self.invitations.forget(account);
-        self.requesters.forget(account);
-        self.writers.forget(account);
+    /// Removes the affiliations, remembered roles, remembered invitations, recent registration requests and recent
+    /// writes of `accounts`, bare JIDs of deleted local accounts, and moves the room to the first remaining owner when
+    /// one of them holds it. Returns whether an affiliation was removed.
+    fn forget(&mut self, accounts: &[impl AsRef<str>]) -> bool {
+        let mut changed = false;
+        for account in accounts.iter().map(AsRef::as_ref) {
+            changed |= self.affiliations.forget(account);
+            self.remembered.forget(account);
+            self.invitations.forget(account);
+            self.requesters.forget(account);
+            self.writers.forget(account);
+        }
+        self.holder.forget(&self.affiliations, |jid| {
+            accounts.iter().any(|account| account.as_ref() == jid)
+        });
+        changed
     }
 
     /// Whether the deleted local account `account` is the only owner.
@@ -238,11 +245,7 @@ impl DormantRoom {
             holder: Holder::stored(record.holder),
             config: record.config,
             subject: record.subject.map(Arc::new),
-            history: History::default(),
-            remembered: RememberedRoles::default(),
-            invitations: Invitations::default(),
-            requesters: Requesters::default(),
-            writers: Writers::default(),
+            ..Self::default()
         }
     }
 
@@ -290,20 +293,11 @@ pub(super) struct Room {
     /// The room ID, which keys the room in `listing`.
     id: Box<str>,
     phase: Phase,
-    affiliations: Affiliations,
-    /// Set by the creating join and kept until the room ends, whoever owns the room meanwhile.
-    holder: Holder,
+    kept: DormantRoom,
     visits: HashMap<Box<str>, Visit>,
     nicks: HashMap<Arc<str>, Box<str>>,
     members: Arc<Vec<Member>>,
     targets: Targets,
-    config: RoomConfig,
-    subject: Option<Arc<Subject>>,
-    history: History,
-    remembered: RememberedRoles,
-    invitations: Invitations,
-    requesters: Requesters,
-    writers: Writers,
     numbers: Arc<VisitNumbers>,
     visitors: Arc<Visitors>,
     pending: Arc<PlMutex<PendingIqs>>,
@@ -775,45 +769,41 @@ pub(super) struct Publicised {
     pub(super) targets: Targets,
 }
 
+/// The room state that a joiner gets: the presence of every shown row in `members`, its own, each of `history` oldest
+/// first and the subject, which is unset when None. `whois` decides which real JIDs it sees.
+pub(super) struct RoomView {
+    pub(super) members: Arc<Vec<Member>>,
+    pub(super) history: Vec<Arc<HistoryEntry>>,
+    pub(super) subject: Option<Arc<Subject>>,
+    pub(super) whois: Whois,
+}
+
 /// What the room tells its occupants. Membership lists are the ones the event applies to.
 pub(super) enum Event<A: ChunkAllocator> {
-    /// To the joiner: the presence of every shown row in `members`, the joiner's own, each of `history` oldest first
-    /// and the subject, which is unset when None. `whois` decides which real JIDs the joiner sees.
-    /// To each of `targets`: the joiner's presence.
-    /// `members` and `targets` do not contain the joiner.
+    /// To the joiner: `view`. To each of `targets`: the joiner's presence. `view` and `targets` do not contain the joiner.
     Joined {
         joiner: Occupant,
         created: bool,
-        members: Arc<Vec<Member>>,
-        history: Vec<Arc<HistoryEntry>>,
-        subject: Option<Arc<Subject>>,
+        view: RoomView,
         targets: Targets,
-        whois: Whois,
     },
     /// To the joiner, a new session of an occupant that may already have others: the room state as `Joined` sends it,
     /// without the rows of the joiner's nick. Then `update`, which skips the joiner.
     Resynced {
         joiner: Occupant,
-        members: Arc<Vec<Member>>,
-        history: Vec<Arc<HistoryEntry>>,
-        subject: Option<Arc<Subject>>,
+        view: RoomView,
         update: Option<Publicised>,
-        whois: Whois,
     },
     /// A changed presence of a session.
     Updated(Publicised),
     /// To each of `targets`, the renamed occupant included: the unavailable presence of nick `old`,
     /// then the available presence of the new nick. Neither ends the visit.
-    /// `welcome` is set for a join under another nick: the renamed occupant then gets the room state as `Joined` sends it,
-    /// with `history` and `subject`.
+    /// `welcome` is set for a join under another nick: the renamed occupant then gets the room state as `Joined` sends it.
     Renamed {
         old: Arc<str>,
         occupant: Occupant,
         targets: Targets,
-        welcome: Option<Arc<Vec<Member>>>,
-        history: Vec<Arc<HistoryEntry>>,
-        subject: Option<Arc<Subject>>,
-        whois: Whois,
+        welcome: Option<RoomView>,
     },
     /// A session that moved from the occupant `old` to another occupant, when either has other sessions. To the mover:
     /// the unavailable presence of `joined` as a leave sends it, when set, then the unavailable presence of `old` with
@@ -828,10 +818,7 @@ pub(super) enum Event<A: ChunkAllocator> {
         vacated: bool,
         entered: Publicised,
         left: Option<Publicised>,
-        welcome: Option<Arc<Vec<Member>>>,
-        history: Vec<Arc<HistoryEntry>>,
-        subject: Option<Arc<Subject>>,
-        whois: Whois,
+        welcome: Option<RoomView>,
     },
     /// To the leaver when `notify_leaver`, and to each of `targets`, which no longer holds the leaver.
     /// `destroyed` is set when this leave emptied a locked room, which the leaver is told with the destroy form.
@@ -1123,19 +1110,11 @@ impl Room {
         Self {
             id: id.into(),
             phase: Phase::Absent,
-            affiliations: Affiliations::default(),
-            holder: Holder::default(),
+            kept: DormantRoom::default(),
             visits: HashMap::new(),
             nicks: HashMap::new(),
             members: Arc::default(),
             targets: Arc::default(),
-            config: RoomConfig::default(),
-            subject: None,
-            history: History::default(),
-            remembered: RememberedRoles::default(),
-            invitations: Invitations::default(),
-            requesters: Requesters::default(),
-            writers: Writers::default(),
             numbers,
             visitors,
             pending,
@@ -1146,27 +1125,8 @@ impl Room {
 
     /// Opens an absent room with the state that `dormant` kept, without visits.
     pub(super) fn wake(&mut self, dormant: DormantRoom) {
-        let DormantRoom {
-            affiliations,
-            holder,
-            config,
-            subject,
-            history,
-            remembered,
-            invitations,
-            requesters,
-            writers,
-        } = dormant;
         self.phase = Phase::Open;
-        self.affiliations = affiliations;
-        self.holder = holder;
-        self.config = config;
-        self.subject = subject;
-        self.history = history;
-        self.remembered = remembered;
-        self.invitations = invitations;
-        self.requesters = requesters;
-        self.writers = writers;
+        self.kept = dormant;
     }
 
     pub(super) fn id(&self) -> &str {
@@ -1180,46 +1140,36 @@ impl Room {
     /// Moves out what a persistent room without visits keeps at `now`, which leaves the room absent but still listed.
     /// None for any other room.
     pub(super) fn take_dormant(&mut self, now: Instant) -> Option<DormantRoom> {
-        if !self.config.persistent || !self.visits.is_empty() || self.owner_jid().is_none() {
+        if !self.kept.config.persistent || !self.visits.is_empty() || self.owner_jid().is_none() {
             return None;
         }
         self.phase = Phase::Absent;
-        self.writers.expire(now);
-        Some(DormantRoom {
-            affiliations: std::mem::take(&mut self.affiliations),
-            holder: std::mem::take(&mut self.holder),
-            config: std::mem::take(&mut self.config),
-            subject: self.subject.take(),
-            history: std::mem::take(&mut self.history),
-            remembered: std::mem::take(&mut self.remembered),
-            invitations: std::mem::take(&mut self.invitations),
-            requesters: std::mem::take(&mut self.requesters),
-            writers: std::mem::take(&mut self.writers),
-        })
+        self.kept.writers.expire(now);
+        Some(std::mem::take(&mut self.kept))
     }
 
     /// The first owner in byte order of the address.
     pub(super) fn owner_jid(&self) -> Option<&str> {
-        self.affiliations.first_owner()
+        self.kept.affiliations.first_owner()
     }
 
     /// The owners in byte order of the address.
     pub(super) fn owners(&self) -> impl Iterator<Item = &str> + Clone {
-        self.affiliations.owners()
+        self.kept.affiliations.owners()
     }
 
     /// The creator key the room counts against, empty while the room is absent.
     pub(super) fn holder(&self) -> &str {
-        self.holder.key()
+        self.kept.holder.key()
     }
 
     /// Whether the room may become persistent: every owner is a local account, and a local account holds it.
     fn may_persist(&self) -> bool {
-        self.holder.is_local() && self.affiliations.owners_are_local()
+        self.kept.holder.is_local() && self.kept.affiliations.owners_are_local()
     }
 
     fn is_listed(&self) -> bool {
-        self.phase == Phase::Open && self.config.public
+        self.phase == Phase::Open && self.kept.config.public
     }
 
     /// Takes the room out of the listing, for an actor that ends without resetting the room.
@@ -1365,55 +1315,56 @@ impl Room {
         match &command.kind {
             CommandKind::Owner(request) if self.is_owner(bare_jid(real)) => match request {
                 OwnerRequest::Submit(Some(submission))
-                    if self.config.persistent || submission.persistent == Some(true) =>
+                    if self.kept.config.persistent || submission.persistent == Some(true) =>
                 {
                     let (config, _) = self
+                        .kept
                         .config
                         .apply(submission, limits, self.may_persist())
                         .ok()?;
                     if !config.persistent {
                         return Some(RoomWrite::Delete);
                     }
-                    if config == self.config {
+                    if config == self.kept.config {
                         return None;
                     }
-                    let lists = (!self.config.persistent)
-                        .then(|| StoredLists::Replace(self.affiliations.rows().collect()));
-                    self.record(&config, self.subject.as_deref(), lists)
+                    let lists = (!self.kept.config.persistent)
+                        .then(|| StoredLists::Replace(self.kept.affiliations.rows().collect()));
+                    self.record(&config, self.kept.subject.as_deref(), lists)
                 }
-                OwnerRequest::Destroy { .. } if self.config.persistent => Some(RoomWrite::Delete),
+                OwnerRequest::Destroy { .. } if self.kept.config.persistent => {
+                    Some(RoomWrite::Delete)
+                }
                 _ => None,
             },
             CommandKind::Subject {
                 remote, subject, ..
-            } if self.config.persistent => {
+            } if self.kept.config.persistent => {
                 let changer = self.subject_changer(real, *remote, now).ok()?;
                 let subject = Subject {
                     xml: Arc::clone(subject),
                     nick: Arc::clone(&changer.nick),
                     stamp: wall,
                 };
-                self.record(&self.config, Some(&subject), None)
+                self.record(&self.kept.config, Some(&subject), None)
             }
-            CommandKind::Affiliations { items, .. } if self.config.persistent => {
+            CommandKind::Affiliations { items, .. } if self.kept.config.persistent => {
                 self.accepted_write(real, items, limits)
             }
-            CommandKind::Register { remote, request } if self.config.persistent => {
+            CommandKind::Register { remote, request } if self.kept.config.persistent => {
                 self.registration_write(real, *remote, request, limits, now)
             }
             CommandKind::RegisterDecision {
                 decision, local, ..
-            } if self.config.persistent => {
+            } if self.kept.config.persistent => {
                 let member = self.approved_member(real, decision, *local).ok()?;
                 self.accepted_write(real, std::slice::from_ref(&member), limits)
             }
             CommandKind::Invite { invites, .. }
-                if self.config.persistent && granted >= invites.len() =>
+                if self.kept.config.persistent && granted >= invites.len() =>
             {
                 let members = self.invitation_check(real, invites, limits, now).ok()?;
-                let (put, delete) = self.affiliation_rows(&members);
-                (!put.is_empty() || !delete.is_empty())
-                    .then_some(RoomWrite::Affiliations { put, delete })
+                self.affiliation_write(&members)
             }
             _ => None,
         }
@@ -1436,13 +1387,13 @@ impl Room {
     /// The write that stores what the accepted set `items` changes, or None when it changes nothing.
     fn affiliation_write(&self, items: &[AffiliationItem]) -> Option<RoomWrite> {
         let (put, delete) = self.affiliation_rows(items);
-        match self.affiliations.next_owners(items) {
+        match self.kept.affiliations.next_owners(items) {
             Some(owners) => Some(RoomWrite::Put {
                 record: Zeroizing::new(record::encode(
                     owners.into_iter(),
-                    self.holder.key(),
-                    &self.config,
-                    self.subject.as_deref(),
+                    self.kept.holder.key(),
+                    &self.kept.config,
+                    self.kept.subject.as_deref(),
                 )),
                 lists: Some(StoredLists::Change { put, delete }),
             }),
@@ -1453,10 +1404,10 @@ impl Room {
 
     /// The write that stores the record of a persistent room as it is, or None for any other room.
     pub(super) fn record_write(&self) -> Option<RoomWrite> {
-        if !self.config.persistent {
+        if !self.kept.config.persistent {
             return None;
         }
-        self.record(&self.config, self.subject.as_deref(), None)
+        self.record(&self.kept.config, self.kept.subject.as_deref(), None)
     }
 
     fn record(
@@ -1468,8 +1419,8 @@ impl Room {
         self.owner_jid()?;
         Some(RoomWrite::Put {
             record: Zeroizing::new(record::encode(
-                self.affiliations.owners_with_nicks(),
-                self.holder.key(),
+                self.kept.affiliations.owners_with_nicks(),
+                self.kept.holder.key(),
                 config,
                 subject,
             )),
@@ -1491,7 +1442,7 @@ impl Room {
     }
 
     fn is_owner(&self, bare: &str) -> bool {
-        self.affiliations.own(bare) == Some(Affiliation::Owner)
+        self.kept.affiliations.own(bare) == Some(Affiliation::Owner)
     }
 
     /// Whether another user than that of `real` holds `nick` in the room or reserved it.
@@ -1501,6 +1452,7 @@ impl Room {
             .get(nick)
             .is_some_and(|holder| bare_jid(holder) != bare)
             || self
+                .kept
                 .affiliations
                 .reserved_by(nick)
                 .is_some_and(|holder| holder != bare)
@@ -1525,7 +1477,7 @@ impl Room {
         if self.phase == Phase::Absent {
             return self.admit(ctx, real, nick, availability, remote, history);
         }
-        let affiliation = self.affiliations.of(bare_jid(&real));
+        let affiliation = self.kept.affiliations.of(bare_jid(&real));
         if self.phase == Phase::Locked && affiliation != Some(Affiliation::Owner) {
             return self.refuse_join(ctx, JoinOutcome::Locked, Reply::ItemNotFound);
         }
@@ -1539,11 +1491,11 @@ impl Room {
         if affiliation == Some(Affiliation::Outcast) {
             return self.refuse_join(ctx, JoinOutcome::Banned, Reply::Forbidden);
         }
-        if self.config.membersonly && affiliation.is_none() {
+        if self.kept.config.membersonly && affiliation.is_none() {
             return self.refuse_join(ctx, JoinOutcome::MembersOnly, Reply::MembersOnly);
         }
-        if self.config.password_protected
-            && !password.is_some_and(|offered| self.config.secret.matches(offered))
+        if self.kept.config.password_protected
+            && !password.is_some_and(|offered| self.kept.config.secret.matches(offered))
         {
             return self.refuse_join(ctx, JoinOutcome::Password, Reply::NotAuthorized);
         }
@@ -1555,7 +1507,7 @@ impl Room {
         } else {
             0
         };
-        let capacity = self.config.capacity(ctx.limits.max_occupants_per_room);
+        let capacity = self.kept.config.capacity(ctx.limits.max_occupants_per_room);
         if self.visits.len() >= capacity + headroom {
             return self.refuse_join(ctx, JoinOutcome::RoomFull, Reply::RoomFull);
         }
@@ -1572,24 +1524,33 @@ impl Room {
         ctx.answer(reply)
     }
 
-    /// The history that the visit of `real` gets when it joins now, as the join's `request` and the room limit allow,
-    /// and the stored subject. Starts the grace of the visit when there is either: an error that answers a replay would
-    /// otherwise end every new visit of a user who blocked an author.
+    /// The view of `members` that the visit of `real` gets when it joins now, with the history that the join's `request`
+    /// and the room limit allow. Starts the grace of the visit when the view has history or a subject: an error that
+    /// answers a replay would otherwise end every new visit of a user who blocked an author.
     fn replay(
         &mut self,
         ctx: &Ctx<'_>,
         real: &str,
         request: &HistoryRequest,
-    ) -> (Vec<Arc<HistoryEntry>>, Option<Arc<Subject>>) {
-        let max = self.config.max_history(ctx.limits.max_history_messages);
-        let history = self.history.select(request, max, ctx.wall, real);
-        let subject = self.subject.clone();
+        members: Arc<Vec<Member>>,
+    ) -> RoomView {
+        let max = self
+            .kept
+            .config
+            .max_history(ctx.limits.max_history_messages);
+        let history = self.kept.history.select(request, max, ctx.wall, real);
+        let subject = self.kept.subject.clone();
         if (!history.is_empty() || subject.is_some())
             && let Some(visit) = self.visits.get_mut(real)
         {
             visit.grace_from = Some(ctx.now);
         }
-        (history, subject)
+        RoomView {
+            members,
+            history,
+            subject,
+            whois: self.kept.config.whois,
+        }
     }
 
     /// Adds a visit, which creates the room when it is absent and joins the occupant of `nick` when there is one.
@@ -1611,23 +1572,22 @@ impl Room {
         let targets = Arc::clone(&self.targets);
         if created {
             self.phase = Phase::Locked;
-            self.affiliations = Affiliations::with_owner(bare_jid(&real).into(), !remote);
-            self.holder = Holder::of(&real, remote);
+            self.kept.affiliations = Affiliations::with_owner(bare_jid(&real).into(), !remote);
+            self.kept.holder = Holder::of(&real, remote);
         }
         let joiner = self.add_visit(real, nick, availability, visit_hold);
-        let (history, subject) = self.replay(&ctx, &joiner.member.real, history);
+        let view = self.replay(&ctx, &joiner.member.real, history, members);
         self.metrics.join(JoinOutcome::Admitted);
-        let whois = self.config.whois;
         if before.is_some() {
             let skip = Some(joiner.visit);
             let update = self.publicised(&joiner.member.nick, before, joiner.visit, skip);
             let event = Event::Resynced {
                 joiner,
-                members: Arc::clone(&self.members),
-                history,
-                subject,
+                view: RoomView {
+                    members: Arc::clone(&self.members),
+                    ..view
+                },
                 update: Some(update),
-                whois,
             };
             return ctx.told(Change::Joined, event);
         }
@@ -1641,11 +1601,8 @@ impl Room {
             Event::Joined {
                 joiner,
                 created,
-                members,
-                history,
-                subject,
+                view,
                 targets,
-                whois,
             },
         )
     }
@@ -1671,17 +1628,13 @@ impl Room {
             let update = self.publicised(&joiner.member.nick, before, joiner.visit, skip);
             (Change::Updated, joiner, Some(update))
         };
-        let members = Arc::clone(&self.members);
-        let (history, subject) = self.replay(&ctx, real, history);
+        let view = self.replay(&ctx, real, history, Arc::clone(&self.members));
         ctx.told(
             change,
             Event::Resynced {
                 joiner,
-                members,
-                history,
-                subject,
+                view,
                 update,
-                whois: self.config.whois,
             },
         )
     }
@@ -1836,13 +1789,8 @@ impl Room {
             visit: number,
         };
         let lapsed = Lapsed::new(Lapse::Withdrawn, self.pending.lock().for_target(number));
-        let (welcome, (history, subject)) = match join {
-            Some(request) => (
-                Some(Arc::clone(&self.members)),
-                self.replay(&ctx, real, request),
-            ),
-            None => (None, (Vec::new(), None)),
-        };
+        let welcome =
+            join.map(|request| self.replay(&ctx, real, request, Arc::clone(&self.members)));
         ctx.told(
             Change::Renamed,
             Event::Renamed {
@@ -1850,9 +1798,6 @@ impl Room {
                 occupant,
                 targets: Arc::clone(&self.targets),
                 welcome,
-                history,
-                subject,
-                whois: self.config.whois,
             },
         )
         .lapsing(lapsed)
@@ -1877,7 +1822,7 @@ impl Room {
             Some(shown) => shown.member.role,
             None => {
                 let bare = bare_jid(real);
-                self.entry_role(bare, self.affiliations.of(bare))
+                self.entry_role(bare, self.kept.affiliations.of(bare))
             }
         };
         let Some(number) = self.relabel(real, &nick, availability, role) else {
@@ -1895,13 +1840,8 @@ impl Room {
             entered.shown = self.shown_occupant(&nick);
         }
         let left = (!vacated).then(|| self.left_behind(&old, left_before, number));
-        let (welcome, (history, subject)) = match join {
-            Some(request) => (
-                Some(Arc::clone(&self.members)),
-                self.replay(&ctx, real, request),
-            ),
-            None => (None, (Vec::new(), None)),
-        };
+        let welcome =
+            join.map(|request| self.replay(&ctx, real, request, Arc::clone(&self.members)));
         let event = Event::Moved {
             old,
             mover,
@@ -1910,9 +1850,6 @@ impl Room {
             entered,
             left,
             welcome,
-            history,
-            subject,
-            whois: self.config.whois,
         };
         ctx.told(Change::Renamed, event).lapsing(lapsed)
     }
@@ -1940,7 +1877,7 @@ impl Room {
         let target = Arc::make_mut(&mut self.targets)
             .iter_mut()
             .find(|target| target.visit == number)?;
-        target.sees_jids = self.config.whois.reveals_to(role);
+        target.sees_jids = self.kept.config.whois.reveals_to(role);
         Some(number)
     }
 
@@ -1976,7 +1913,7 @@ impl Room {
         hold: VisitorHold,
     ) -> Occupant {
         let bare = bare_jid(&real);
-        let affiliation = self.affiliations.of(bare);
+        let affiliation = self.kept.affiliations.of(bare);
         let shared = self.shown_occupant(&nick).map(|shown| shown.member.role);
         let role = shared.unwrap_or_else(|| self.entry_role(bare, affiliation));
         let number = self.numbers.next();
@@ -2003,7 +1940,7 @@ impl Room {
         Arc::make_mut(&mut self.targets).push(Target {
             real,
             visit: number,
-            sees_jids: self.config.whois.reveals_to(role),
+            sees_jids: self.kept.config.whois.reveals_to(role),
         });
         self.reshow(&nick);
         let shown = self.shown_visit(&nick) == Some(number);
@@ -2016,21 +1953,22 @@ impl Room {
     /// The role a new visit of `bare` gets: the default, unless a moderated room remembers another for an occupant
     /// whose default is not `moderator`.
     fn entry_role(&self, bare: &str, affiliation: Option<Affiliation>) -> Role {
-        let default = default_role(affiliation, self.config.moderated);
-        if !self.config.moderated || default == Role::Moderator {
+        let default = default_role(affiliation, self.kept.config.moderated);
+        if !self.kept.config.moderated || default == Role::Moderator {
             return default;
         }
-        self.remembered.get(bare).unwrap_or(default)
+        self.kept.remembered.get(bare).unwrap_or(default)
     }
 
     /// Remembers the role a request gave the visit `real`, which only a moderated room does.
     fn remember(&mut self, real: &str, role: Role, limits: &Limits) {
-        if !self.config.moderated {
+        if !self.kept.config.moderated {
             return;
         }
         let bare = bare_jid(real);
-        let default = default_role(self.affiliations.of(bare), true);
-        self.remembered
+        let default = default_role(self.kept.affiliations.of(bare), true);
+        self.kept
+            .remembered
             .set(bare, role, default, limits.max_affiliations_per_room.get());
     }
 
@@ -2047,7 +1985,7 @@ impl Room {
         if member.shown {
             self.reshow(&visit.nick);
         }
-        if self.visits.is_empty() && !self.config.persistent {
+        if self.visits.is_empty() && !self.kept.config.persistent {
             self.reset();
         }
         Some(Occupant {
@@ -2082,7 +2020,7 @@ impl Room {
         for occupant in removed.iter().filter(|occupant| occupant.member.shown) {
             self.reshow(&occupant.member.nick);
         }
-        if self.visits.is_empty() && !self.config.persistent {
+        if self.visits.is_empty() && !self.kept.config.persistent {
             self.reset();
         }
         removed
@@ -2091,15 +2029,7 @@ impl Room {
     fn reset(&mut self) {
         self.unlist();
         self.phase = Phase::Absent;
-        self.affiliations.clear();
-        self.holder = Holder::default();
-        self.config = RoomConfig::default();
-        self.subject = None;
-        self.history = History::default();
-        self.remembered.clear();
-        self.invitations = Invitations::default();
-        self.requesters = Requesters::default();
-        self.writers = Writers::default();
+        self.kept = DormantRoom::default();
     }
 
     fn presence<A: ChunkAllocator>(
@@ -2194,7 +2124,7 @@ impl Room {
             destroyed,
             failed,
             targets,
-            whois: self.config.whois,
+            whois: self.kept.config.whois,
             remaining,
         };
         let change = if failed {
@@ -2229,7 +2159,7 @@ impl Room {
             OwnerRequest::Get => {
                 let limits = *ctx.limits;
                 ctx.answer(Reply::Configuration {
-                    config: self.config.effective(&limits),
+                    config: self.kept.config.effective(&limits),
                     limits,
                 })
             }
@@ -2255,23 +2185,25 @@ impl Room {
         submission: &Submission,
     ) -> Outcome<A> {
         let may_persist = self.may_persist();
-        let Ok((config, changes)) = self.config.apply(submission, ctx.limits, may_persist) else {
+        let Ok((config, changes)) = self.kept.config.apply(submission, ctx.limits, may_persist)
+        else {
             return ctx.answer(Reply::NotAcceptable);
         };
         let unlocked = self.phase == Phase::Locked;
         let listed = self.is_listed();
-        let renamed = config.name != self.config.name;
-        let whois = self.config.whois;
+        let renamed = config.name != self.kept.config.name;
+        let whois = self.kept.config.whois;
         self.phase = Phase::Open;
-        self.history
+        self.kept
+            .history
             .trim(config.max_history(ctx.limits.max_history_messages));
-        self.config = config;
-        if !self.config.moderated {
-            self.remembered.clear();
+        self.kept.config = config;
+        if !self.kept.config.moderated {
+            self.kept.remembered.clear();
         }
         if self.is_listed() {
             if !listed || renamed {
-                let name = Some(&*self.config.name).filter(|name| !name.is_empty());
+                let name = Some(&*self.kept.config.name).filter(|name| !name.is_empty());
                 self.listing.set(&self.id, name);
             }
         } else if listed {
@@ -2303,7 +2235,7 @@ impl Room {
             targets,
             whois,
         });
-        if self.visits.is_empty() && !self.config.persistent {
+        if self.visits.is_empty() && !self.kept.config.persistent {
             self.reset();
         }
         Outcome {
@@ -2354,7 +2286,8 @@ impl Room {
 
     /// Whether the room exists and every owner is one of `accounts`, bare JIDs of deleted local accounts.
     pub(super) fn is_owned_only_by_any(&self, accounts: &[Box<str>]) -> bool {
-        self.affiliations
+        self.kept
+            .affiliations
             .is_owned_only_by(|jid| accounts.iter().any(|account| **account == *jid))
     }
 
@@ -2362,18 +2295,19 @@ impl Room {
     /// its holder.
     pub(super) fn names_any(&self, accounts: &[Box<str>]) -> bool {
         let deleted = |jid: &str| accounts.iter().any(|account| **account == *jid);
-        self.affiliations.is_owned_by(deleted) || self.holder.is_deleted(deleted)
+        self.kept.affiliations.is_owned_by(deleted) || self.kept.holder.is_deleted(deleted)
     }
 
     /// Whether `jid` holds an admin, member or ban entry of its own.
     pub(super) fn lists(&self, jid: &str) -> bool {
-        self.affiliations
+        self.kept
+            .affiliations
             .own(jid)
             .is_some_and(|affiliation| affiliation != Affiliation::Owner)
     }
 
     pub(super) fn is_persistent(&self) -> bool {
-        self.config.persistent
+        self.kept.config.persistent
     }
 
     pub(super) fn is_absent(&self) -> bool {
@@ -2381,7 +2315,7 @@ impl Room {
     }
 
     pub(in crate::muc) fn is_public(&self) -> bool {
-        self.config.public
+        self.kept.config.public
     }
 
     /// The sessions in the room, which its capacity counts.
@@ -2465,19 +2399,22 @@ impl Room {
         let Some(sender) = self.members.iter().find(|member| &*member.real == real) else {
             return ctx.answer(Reply::NotAcceptable);
         };
-        if !self.config.gives_voice(sender.role) {
+        if !self.kept.config.gives_voice(sender.role) {
             return ctx.answer(Reply::Forbidden);
         }
         let nick = Arc::clone(&sender.nick);
         let owns = sender.affiliation == Some(Affiliation::Owner);
         if let Some(copy) = history {
-            let max = self.config.max_history(ctx.limits.max_history_messages);
+            let max = self
+                .kept
+                .config
+                .max_history(ctx.limits.max_history_messages);
             let stamp = copy
                 .carried
                 .filter(|&carried| owns && carried <= ctx.wall)
                 .unwrap_or(ctx.wall);
             let entry = HistoryEntry::new(copy, Arc::clone(&nick), id, stamp);
-            self.history.push(entry, max);
+            self.kept.history.push(entry, max);
         }
         let targets = Arc::clone(&self.targets);
         ctx.told(
@@ -2505,7 +2442,7 @@ impl Room {
             Err(reply) => return ctx.answer(reply),
         };
         self.note_write(real, remote, ctx.now);
-        self.subject = Some(Arc::new(Subject {
+        self.kept.subject = Some(Arc::new(Subject {
             xml: subject,
             nick: Arc::clone(&nick),
             stamp: ctx.wall,
@@ -2537,7 +2474,7 @@ impl Room {
             .find(|member| &*member.real == real)
             .ok_or(Reply::NotAcceptable)?;
         let allowed = changer.role == Role::Moderator
-            || (self.config.changesubject && self.config.gives_voice(changer.role));
+            || (self.kept.config.changesubject && self.kept.config.gives_voice(changer.role));
         if !allowed {
             return Err(Reply::Forbidden);
         }
@@ -2551,21 +2488,27 @@ impl Room {
     /// persistent room limits them, because only there each one is a storage write.
     fn may_write(&self, real: &str, remote: bool, now: Instant) -> bool {
         let bare = bare_jid(real);
-        !self.config.persistent || self.writers.admits(bare, self.place_of(bare, remote), now)
+        !self.kept.config.persistent
+            || self
+                .kept
+                .writers
+                .admits(bare, self.place_of(bare, remote), now)
     }
 
     /// Starts the interval of `real` for an accepted change of the subject or of its own reserved nickname.
     fn note_write(&mut self, real: &str, remote: bool, now: Instant) {
-        if self.config.persistent {
+        if self.kept.config.persistent {
             let bare = bare_jid(real);
-            self.writers.note(bare, self.place_of(bare, remote), now);
+            self.kept
+                .writers
+                .note(bare, self.place_of(bare, remote), now);
         }
     }
 
     /// The places that a write of `bare` takes. Only an entry of its own makes a user an owner or admin, because a
     /// domain can only be banned.
     fn place_of(&self, bare: &str, remote: bool) -> Place {
-        if administers(self.affiliations.own(bare)) {
+        if administers(self.kept.affiliations.own(bare)) {
             Place::Managing
         } else if remote {
             Place::Remote
@@ -2606,8 +2549,8 @@ impl Room {
         if !self.nicks.contains_key(nick) {
             return ctx.answer(Reply::ItemNotFound);
         }
-        let voice = self.config.gives_voice(sender.role);
-        if !self.config.allowpm.permits(sender.role, voice) {
+        let voice = self.kept.config.gives_voice(sender.role);
+        if !self.kept.config.allowpm.permits(sender.role, voice) {
             return ctx.answer(Reply::Forbidden);
         }
         let from_nick = Arc::clone(&sender.nick);
@@ -2641,10 +2584,10 @@ impl Room {
             return ctx.answer(Reply::ItemNotFound);
         }
         ctx.answer(match target {
-            InfoTarget::Room => Reply::RoomInfo(self.config.info(self.nicks.len())),
+            InfoTarget::Room => Reply::RoomInfo(self.kept.config.info(self.nicks.len())),
             InfoTarget::RoomItems => Reply::RoomItems,
             InfoTarget::ReservedNick => {
-                Reply::ReservedNick(self.affiliations.nick_of(bare_jid(real)).cloned())
+                Reply::ReservedNick(self.kept.affiliations.nick_of(bare_jid(real)).cloned())
             }
         })
     }

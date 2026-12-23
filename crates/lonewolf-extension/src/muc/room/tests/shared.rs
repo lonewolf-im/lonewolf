@@ -3,8 +3,8 @@
 use super::affiliations::{affiliate, whole_list};
 use super::{
     A, ALICE, BOB, CAROL, Rig, assert_invariants, command, decide_voice, forward, info, join,
-    join_ranked, leave, moderated, moderation, presence, private, public, reals, roles, self_ping,
-    submit, update_ranked, whois,
+    join_ranked, leave, moderated, moderation, nicks, presence, private, public, reals, roles,
+    self_ping, submit, update_ranked, whois,
 };
 use crate::muc::room::{
     Affiliation, Change, Command, CommandKind, Event, InfoTarget, Occupant, PagePosition,
@@ -59,6 +59,7 @@ fn a_second_session_of_the_user_joins_the_occupant_of_its_nickname() {
     assert_eq!(joined.change, Change::Joined);
     let Some(Event::Resynced {
         joiner,
+        view,
         update: Some(update),
         ..
     }) = &joined.output.event
@@ -69,6 +70,7 @@ fn a_second_session_of_the_user_joins_the_occupant_of_its_nickname() {
         (&*joiner.member.real, joiner.member.shown),
         (BOB_PHONE, false)
     );
+    assert_eq!(nicks(&view.members), ["alice", "bob", "bob"]);
     assert_eq!(
         real(update.shown.as_ref()),
         None,

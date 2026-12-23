@@ -180,7 +180,7 @@ pub(super) enum Refusal {
 
 impl Room {
     fn is_banned(&self, bare: &str) -> bool {
-        self.affiliations.of(bare) == Some(Affiliation::Outcast)
+        self.kept.affiliations.of(bare) == Some(Affiliation::Outcast)
     }
 
     /// Takes the invitations of `command` from the budget of its sender, and returns how many that budget and the
@@ -220,13 +220,14 @@ impl Room {
             },
             _ => return 0,
         };
-        let most = wanted.min(self.invitations.budget.left(now));
+        let most = wanted.min(self.kept.invitations.budget.left(now));
         senders.take(real, remote, least, most, now)
     }
 
     /// How many users the member-list change `items` from `real` makes the room invite, whatever the budgets hold.
     fn invitees_of(&self, real: &str, items: &[AffiliationItem], limits: &Limits) -> usize {
-        if !self.config.membersonly || self.affiliation_refusal(real, items, limits).is_some() {
+        if !self.kept.config.membersonly || self.affiliation_refusal(real, items, limits).is_some()
+        {
             return 0;
         }
         self.new_members(items).count()
@@ -253,13 +254,14 @@ impl Room {
         if !self.visits.contains_key(real) {
             return Err(Refusal::Reply(Reply::NotOccupant));
         }
-        if !self.config.allowinvites && !administers(self.affiliations.of(bare_jid(real))) {
+        if !self.kept.config.allowinvites && !administers(self.kept.affiliations.of(bare_jid(real)))
+        {
             return Err(Refusal::Reply(Reply::Forbidden));
         }
-        if self.invitations.budget.left(now) < invites.len() {
+        if self.kept.invitations.budget.left(now) < invites.len() {
             return Err(Refusal::RateLimited);
         }
-        if !self.config.membersonly {
+        if !self.kept.config.membersonly {
             return Ok(Vec::new());
         }
         let mut distinct: Vec<&Invitation> = Vec::with_capacity(invites.len());
@@ -270,6 +272,7 @@ impl Room {
         }
         let jids: Vec<&str> = distinct.iter().map(|invite| &*invite.to).collect();
         if !self
+            .kept
             .affiliations
             .admits_new_members(&jids, limits.max_affiliations_per_room)
         {
@@ -277,7 +280,7 @@ impl Room {
         }
         Ok(distinct
             .into_iter()
-            .filter(|invite| self.affiliations.of(&invite.to).is_none())
+            .filter(|invite| self.kept.affiliations.of(&invite.to).is_none())
             .map(|invite| AffiliationItem {
                 jid: Arc::clone(&invite.to),
                 affiliation: Some(Affiliation::Member),
@@ -305,21 +308,23 @@ impl Room {
                 return ctx.answer(Reply::ResourceConstraint);
             }
         };
-        self.invitations.budget.spend(invites.len(), ctx.now);
+        self.kept.invitations.budget.spend(invites.len(), ctx.now);
         let inviter: Arc<str> = Arc::from(bare_jid(real));
         let mut sent = Vec::with_capacity(invites.len());
         for invite in invites {
             let banned = self.is_banned(&invite.to);
-            self.invitations
+            self.kept
+                .invitations
                 .remember(Arc::clone(&invite.to), Arc::clone(&inviter), !banned);
             if !banned {
                 sent.push(invite);
             }
         }
         for member in members {
-            self.affiliations
+            self.kept
+                .affiliations
                 .set(&member.jid, member.affiliation, None, member.local);
-            self.remembered.forget(&member.jid);
+            self.kept.remembered.forget(&member.jid);
         }
         ctx.quiet().inviting(self.invited(inviter, sent))
     }
@@ -334,7 +339,7 @@ impl Room {
         now: Instant,
     ) -> Option<Invited> {
         // Also covers a temporary room that the same change emptied, because its end reset its settings.
-        if members.is_empty() || !self.config.membersonly {
+        if members.is_empty() || !self.kept.config.membersonly {
             return None;
         }
         self.metrics.invitations(
@@ -342,10 +347,11 @@ impl Room {
             members.len().saturating_sub(granted),
         );
         members.truncate(granted);
-        self.invitations.budget.spend(members.len(), now);
+        self.kept.invitations.budget.spend(members.len(), now);
         let inviter: Arc<str> = Arc::from(bare_jid(real));
         for member in &members {
-            self.invitations
+            self.kept
+                .invitations
                 .remember(Arc::clone(&member.to), Arc::clone(&inviter), true);
         }
         self.invited(inviter, members)
@@ -359,9 +365,10 @@ impl Room {
         self.metrics
             .invitations(InvitationOutcome::Sent, invites.len());
         let password = self
+            .kept
             .config
             .password_protected
-            .then(|| self.config.secret.clone());
+            .then(|| self.kept.config.secret.clone());
         Some(Invited {
             inviter,
             invites,
@@ -378,7 +385,7 @@ impl Room {
         reason: Option<Arc<str>>,
     ) -> Outcome<A> {
         let invitee = bare_jid(real);
-        if !self.invitations.withdraw(invitee, &inviter) {
+        if !self.kept.invitations.withdraw(invitee, &inviter) {
             return ctx.answer(Reply::ItemNotFound);
         }
         ctx.told(

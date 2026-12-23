@@ -39,7 +39,7 @@ use super::{
     HistoryRequest, InfoTarget, Lapse, Listing, MaxUsers, NO_VISIT, OWNER_HEADROOM, Occupant,
     Outcome, Outgoing, Output, OwnerRequest, PagePosition, PageRequest, PendingIqs, Phase,
     Publicised, QueueBudgets, RELIABLE_HEADROOM, ROOM_MAILBOX, RefusedItem, Render, Reply, Request,
-    RequestKind, Role, RoleItem, Room, RoomConfig, RoomSecret, RoomStore, Source,
+    RequestKind, Role, RoleItem, Room, RoomConfig, RoomSecret, RoomStore, RoomWrite, Source,
     StoredAffiliation, StoredLists, Subject, Submission, Target, VisitNumbers, VoiceRequest, Whois,
     bare_jid,
 };
@@ -451,25 +451,22 @@ impl FakeStore {
 }
 
 impl RoomStore for FakeStore {
-    fn put<'a>(
+    fn write<'a>(
         &'a self,
         room: &'a str,
-        record: &'a [u8],
-        lists: Option<&'a StoredLists>,
+        change: RoomWrite,
     ) -> ExtensionFuture<'a, Result<(), StoreError>> {
-        let record = RoomRecord::decode(record).unwrap();
-        let write = Stored::Put(room.into(), record, lists.cloned());
-        Box::pin(async move { Ok(self.record(write)?) })
-    }
-
-    fn put_affiliations<'a>(
-        &'a self,
-        room: &'a str,
-        put: &'a [StoredAffiliation],
-        delete: &'a [Arc<str>],
-    ) -> ExtensionFuture<'a, Result<(), StoreError>> {
-        let write = Stored::Affiliations(room.into(), put.to_vec(), delete.to_vec());
-        let gate = self.gate.lock().clone();
+        let (write, gate) = match change {
+            RoomWrite::Put { record, lists } => {
+                let record = RoomRecord::decode(&record).unwrap();
+                (Stored::Put(room.into(), record, lists), None)
+            }
+            RoomWrite::Affiliations { put, delete } => (
+                Stored::Affiliations(room.into(), put, delete),
+                self.gate.lock().clone(),
+            ),
+            RoomWrite::Delete => (Stored::Delete(room.into()), None),
+        };
         Box::pin(async move {
             if let Some(gate) = gate {
                 gate.recv().await.ok();
@@ -646,7 +643,7 @@ impl Rig {
         visits.sort_by_key(|(real, _)| real.clone());
         Snapshot {
             phase: self.room.phase,
-            affiliations: self.room.affiliations.entries(),
+            affiliations: self.room.kept.affiliations.entries(),
             visits,
             members: self.room.members.to_vec(),
             targets: self.room.targets.to_vec(),
@@ -683,17 +680,17 @@ struct Snapshot {
 fn assert_invariants(room: &Room) {
     assert_eq!(
         room.phase != Phase::Absent,
-        !room.visits.is_empty() || room.config.persistent,
+        !room.visits.is_empty() || room.kept.config.persistent,
         "I2: phase, visits and persistence disagree"
     );
     assert_eq!(
-        room.affiliations.is_empty(),
+        room.kept.affiliations.is_empty(),
         room.phase == Phase::Absent,
         "affiliations outlive the room"
     );
-    room.affiliations.assert_consistent();
+    room.kept.affiliations.assert_consistent();
     for (real, visit) in &room.visits {
-        let holder = room.affiliations.reserved_by(&visit.nick);
+        let holder = room.kept.affiliations.reserved_by(&visit.nick);
         assert!(
             holder.is_none_or(|holder| holder == bare_jid(real)),
             "{real} visits under a nickname that {holder:?} reserved"
@@ -702,7 +699,7 @@ fn assert_invariants(room: &Room) {
     if room.phase == Phase::Locked {
         for real in room.visits.keys() {
             assert!(
-                room.affiliations.own(bare_jid(real)).is_some(),
+                room.kept.affiliations.own(bare_jid(real)).is_some(),
                 "I4: {real} visits a locked room without owning it"
             );
         }
@@ -760,7 +757,7 @@ fn assert_invariants(room: &Room) {
         );
         assert_eq!(
             target.sees_jids,
-            room.config.whois.reveals_to(member.role),
+            room.kept.config.whois.reveals_to(member.role),
             "{} sees real JIDs by its role",
             member.real
         );
@@ -773,7 +770,7 @@ fn assert_invariants(room: &Room) {
     });
     let expected = room
         .is_listed()
-        .then(|| Some(room.config.name.to_string()).filter(|name| !name.is_empty()));
+        .then(|| Some(room.kept.config.name.to_string()).filter(|name| !name.is_empty()));
     assert_eq!(listed, expected, "listed exactly while open and public");
 }
 
@@ -781,14 +778,13 @@ fn joined(output: &Output<A>) -> (&Occupant, bool, &Arc<Vec<super::Member>>, &su
     let Some(Event::Joined {
         joiner,
         created,
-        members,
+        view,
         targets,
-        ..
     }) = &output.event
     else {
         panic!("expected a join event");
     };
-    (joiner, *created, members, targets)
+    (joiner, *created, &view.members, targets)
 }
 
 fn nicks(members: &[super::Member]) -> Vec<&str> {
@@ -815,7 +811,7 @@ fn racing_creates_yield_one_owner() {
         assert_eq!(second.output.reply, Some(Reply::ItemNotFound));
         assert!(second.output.event.is_none());
         assert_eq!(
-            rig.room.affiliations.entries(),
+            rig.room.kept.affiliations.entries(),
             [(bare_jid(order[0].0).into(), Affiliation::Owner)]
         );
         assert_eq!(rig.room.visits.len(), 1);
@@ -827,7 +823,7 @@ fn racing_creates_yield_one_owner() {
     let (joiner, created, _, _) = joined(&second.output);
     assert!(!created, "the owner's second resource does not create");
     assert_eq!(joiner.member.role, Role::Moderator);
-    assert_eq!(rig.room.affiliations.entries().len(), 1);
+    assert_eq!(rig.room.kept.affiliations.entries().len(), 1);
 }
 
 thread_local! {
@@ -992,7 +988,7 @@ fn owner_configures_without_a_visit() {
         panic!("expected a configuration notice");
     };
     assert_eq!(reals(targets), [BOB]);
-    assert!(rig.room.config.changesubject);
+    assert!(rig.room.kept.config.changesubject);
     assert!(!rig.room.visits.contains_key(ALICE));
 }
 
@@ -1018,7 +1014,7 @@ fn valid_submission_unlocks_a_reserved_room_with_an_empty_result() {
     assert_eq!(reals(targets), [ALICE]);
     assert_eq!(rig.room.phase, Phase::Open);
     assert_eq!(
-        rig.room.config,
+        rig.room.kept.config,
         RoomConfig {
             changesubject: true,
             maxhistoryfetch: Some(5),
@@ -1047,7 +1043,7 @@ fn invalid_submission_changes_nothing_and_keeps_the_room_locked() {
         assert_eq!(refused.change, Change::None);
         assert!(refused.output.event.is_none());
         assert_eq!(rig.snapshot(), before);
-        assert_eq!(rig.room.config, RoomConfig::default());
+        assert_eq!(rig.room.kept.config, RoomConfig::default());
     }
     assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::ItemNotFound));
 
@@ -1062,7 +1058,7 @@ fn invalid_submission_changes_nothing_and_keeps_the_room_locked() {
     ));
     assert_eq!(refused.output.reply, Some(Reply::NotAcceptable));
     assert!(refused.output.event.is_none());
-    assert!(rig.room.config.changesubject);
+    assert!(rig.room.kept.config.changesubject);
 }
 
 #[test]
@@ -1260,7 +1256,7 @@ fn non_owner_form_request_and_submission_are_forbidden_or_item_not_found() {
             assert_eq!(outcome.output.reply, Some(Reply::Forbidden));
             assert!(outcome.output.event.is_none());
             assert_eq!(rig.snapshot(), before);
-            assert_eq!(rig.room.config, RoomConfig::default());
+            assert_eq!(rig.room.kept.config, RoomConfig::default());
         }
     }
 }
@@ -1390,7 +1386,7 @@ fn protection_without_a_password_is_not_acceptable() {
             Some(Reply::NotAcceptable)
         );
         assert_eq!(rig.snapshot(), before, "the room stays locked");
-        assert_eq!(rig.room.config, RoomConfig::default());
+        assert_eq!(rig.room.kept.config, RoomConfig::default());
     }
 
     rig.apply(submit(ALICE, protect("cauldronburn")));
@@ -1402,7 +1398,7 @@ fn protection_without_a_password_is_not_acceptable() {
         rig.reply(submit(ALICE, cleared)),
         Some(Reply::NotAcceptable)
     );
-    assert_eq!(rig.room.config.secret.as_str(), "cauldronburn");
+    assert_eq!(rig.room.kept.config.secret.as_str(), "cauldronburn");
 }
 
 #[test]
@@ -1533,7 +1529,7 @@ fn cancel_resets_a_locked_room_and_is_a_no_op_when_open() {
     assert_eq!(nicks(members), ["alice", "phone"]);
     assert_eq!(reals(targets), [ALICE, ALICE_PHONE]);
     assert_eq!(rig.room.phase, Phase::Absent);
-    assert!(rig.room.visits.is_empty() && rig.room.affiliations.is_empty());
+    assert!(rig.room.visits.is_empty() && rig.room.kept.affiliations.is_empty());
     assert_invariants(&rig.room);
 
     let mut rig = Rig::new();
@@ -1602,7 +1598,7 @@ fn last_leave_and_join_in_either_order() {
     rig.apply(leave(ALICE));
     assert_eq!(rig.room.phase, Phase::Open);
     assert_eq!(rig.room.visits.len(), 1);
-    assert!(rig.room.affiliations.own("alice@localhost").is_some());
+    assert!(rig.room.kept.affiliations.own("alice@localhost").is_some());
     assert_invariants(&rig.room);
 }
 
@@ -1614,7 +1610,7 @@ fn cancel_and_join_in_either_order() {
     let bob = rig.apply(join(BOB, "bob"));
     assert!(joined(&bob.output).1, "the join after a cancel creates");
     assert_eq!(
-        rig.room.affiliations.entries(),
+        rig.room.kept.affiliations.entries(),
         [("bob@localhost".into(), Affiliation::Owner)]
     );
 
@@ -1623,7 +1619,7 @@ fn cancel_and_join_in_either_order() {
     assert_eq!(rig.reply(join(BOB, "bob")), Some(Reply::ItemNotFound));
     rig.apply(owner(ALICE, OwnerRequest::Cancel));
     assert_eq!(rig.room.phase, Phase::Absent);
-    assert!(rig.room.affiliations.is_empty());
+    assert!(rig.room.kept.affiliations.is_empty());
 }
 
 #[test]
@@ -2196,7 +2192,7 @@ fn owner_affiliation_survives_a_visit_and_role_does_not() {
         "the visit and its role are gone"
     );
     assert_eq!(
-        rig.room.affiliations.own("alice@localhost"),
+        rig.room.kept.affiliations.own("alice@localhost"),
         Some(Affiliation::Owner)
     );
 
@@ -2208,7 +2204,7 @@ fn owner_affiliation_survives_a_visit_and_role_does_not() {
     assert_eq!(joiner.member.role, Role::Moderator);
     let member = rig.room.members.iter().find(|m| &*m.real == ALICE).unwrap();
     assert_eq!(member.role, Role::Moderator);
-    assert!(rig.room.affiliations.own("bob@localhost").is_none());
+    assert!(rig.room.kept.affiliations.own("bob@localhost").is_none());
 }
 
 #[test]
@@ -2225,16 +2221,15 @@ fn nick_conflict_and_same_jid_resync_are_distinguished() {
     assert!(resync.output.reply.is_none());
     let Some(Event::Resynced {
         joiner,
-        members,
+        view,
         update,
-        ..
     }) = &resync.output.event
     else {
         panic!("expected a resync");
     };
     assert_eq!(&*joiner.member.real, ALICE);
     assert_eq!(joiner.visit, rig.room.visits[ALICE].number);
-    assert_eq!(nicks(members), ["alice", "carol"]);
+    assert_eq!(nicks(&view.members), ["alice", "carol"]);
     assert!(update.is_none(), "an unchanged presence tells nobody");
     assert_eq!(rig.snapshot(), before, "a resync changes nothing");
 
@@ -2255,15 +2250,18 @@ fn resync_with_a_different_presence_replaces_it_and_targets_every_occupant() {
     assert_eq!(resync.change, Change::Updated);
     let Some(Event::Resynced {
         joiner,
-        members,
+        view,
         update: Some(Publicised { targets, .. }),
-        ..
     }) = &resync.output.event
     else {
         panic!("expected a resync with an update");
     };
     assert_eq!((&*joiner.member.presence, joiner.visit), (AWAY, visit));
-    let kept: Vec<&str> = members.iter().map(|member| &*member.presence).collect();
+    let kept: Vec<&str> = view
+        .members
+        .iter()
+        .map(|member| &*member.presence)
+        .collect();
     assert_eq!(kept, [KEPT, AWAY], "the welcome shows the new presence");
     assert_eq!(reals(targets), [ALICE, BOB]);
     assert_invariants(&rig.room);
@@ -2325,7 +2323,6 @@ fn nick_change_keeps_role_affiliation_visit_and_hold() {
             occupant,
             targets,
             welcome,
-            ..
         }) = &renamed.output.event
         else {
             panic!("expected a rename");
@@ -2359,15 +2356,15 @@ fn join_under_another_nick_renames_and_carries_the_welcome() {
     let Some(Event::Renamed {
         old,
         occupant,
-        welcome: Some(members),
+        welcome: Some(view),
         ..
     }) = &renamed.output.event
     else {
         panic!("expected a rename with a welcome");
     };
     assert_eq!((&**old, occupant.visit), ("bob", visit));
-    assert_eq!(nicks(members), ["alice", "oldhag"]);
-    assert_eq!(&*members[1].presence, AWAY);
+    assert_eq!(nicks(&view.members), ["alice", "oldhag"]);
+    assert_eq!(&*view.members[1].presence, AWAY);
 
     assert_eq!(rig.reply(join(BOB, "alice")), Some(Reply::Conflict));
     assert_eq!(rig.room.visits[BOB].nick.as_ref(), "oldhag");
@@ -2455,7 +2452,7 @@ fn refused_admission_changes_nothing() {
     assert_eq!(refused.change, Change::None);
     assert!(refused.output.event.is_none());
     assert_eq!(rig.room.phase, Phase::Absent);
-    assert!(rig.room.affiliations.is_empty());
+    assert!(rig.room.kept.affiliations.is_empty());
     assert_eq!(rig.numbers.issued(), 0, "no visit number was consumed");
 
     let mut rig = Rig::with_visitors(256, 1, 1);
@@ -2807,7 +2804,7 @@ fn i2_phase_is_not_absent_exactly_when_visits_exist_or_the_room_is_persistent() 
     walk(|room, _| {
         assert_eq!(
             room.phase != Phase::Absent,
-            !room.visits.is_empty() || room.config.persistent
+            !room.visits.is_empty() || room.kept.config.persistent
         );
     });
 }
@@ -2822,10 +2819,10 @@ fn i3_owner_affiliation_is_written_by_the_creating_join_or_restored_from_a_recor
         let slept = rig.sleep_and_wake();
         assert_eq!(
             slept,
-            rig.room.config.persistent && rig.room.is_vacant(),
+            rig.room.kept.config.persistent && rig.room.is_vacant(),
             "only a persistent room without visits sleeps"
         );
-        let current = rig.room.affiliations.entries();
+        let current = rig.room.kept.affiliations.entries();
         if current != previous {
             let reset = current.is_empty();
             assert!(
@@ -3775,9 +3772,9 @@ fn participant_may_change_the_subject_when_changesubject_is_set() {
     let refused = rig.apply(change_subject(BOB, "<first/>"));
     assert_eq!(refused.output.reply, Some(Reply::Forbidden));
     assert!(refused.output.event.is_none());
-    assert!(rig.room.subject.is_none());
+    assert!(rig.room.kept.subject.is_none());
 
-    rig.room.config.changesubject = true;
+    rig.room.kept.config.changesubject = true;
     rig.wall = UNIX_EPOCH + Duration::from_secs(1_796_638_830);
     let changed = rig.apply(change_subject(BOB, "<first/>"));
     assert_eq!(changed.change, Change::Subject);
@@ -3792,7 +3789,7 @@ fn participant_may_change_the_subject_when_changesubject_is_set() {
         nick: "bob".into(),
         stamp: rig.wall,
     };
-    assert_eq!(rig.room.subject.as_deref(), Some(&expected));
+    assert_eq!(rig.room.kept.subject.as_deref(), Some(&expected));
 }
 
 #[test]
@@ -3808,13 +3805,10 @@ fn stored_subject_keeps_the_changers_nick_and_time_after_a_rename_and_a_leave() 
     rig.apply(leave(ALICE));
 
     let carol = rig.apply(join(CAROL, "carol"));
-    let Some(Event::Joined {
-        subject: Some(subject),
-        ..
-    }) = &carol.output.event
-    else {
-        panic!("expected a join with the stored subject");
+    let Some(Event::Joined { view, .. }) = &carol.output.event else {
+        panic!("expected a join");
     };
+    let subject = view.subject.as_ref().expect("the stored subject");
     assert_eq!(
         (&*subject.xml, &*subject.nick, subject.stamp),
         ("<first/>", "alice", changed_at)
@@ -3825,18 +3819,18 @@ fn stored_subject_keeps_the_changers_nick_and_time_after_a_rename_and_a_leave() 
 fn subject_and_settings_end_with_the_room() {
     let mut rig = Rig::new();
     rig.open_room();
-    rig.room.config.changesubject = true;
+    rig.room.kept.config.changesubject = true;
     rig.apply(change_subject(ALICE, "<first/>"));
     rig.apply(leave(ALICE));
     assert_eq!(rig.room.phase, Phase::Absent);
 
     let created = rig.apply(join(BOB, "bob"));
-    let Some(Event::Joined { subject, .. }) = &created.output.event else {
+    let Some(Event::Joined { view, .. }) = &created.output.event else {
         panic!("expected a join");
     };
-    assert!(subject.is_none());
-    assert!(rig.room.subject.is_none());
-    assert!(!rig.room.config.changesubject);
+    assert!(view.subject.is_none());
+    assert!(rig.room.kept.subject.is_none());
+    assert!(!rig.room.kept.config.changesubject);
 }
 
 #[test]
@@ -3845,31 +3839,25 @@ fn every_welcome_carries_the_stored_subject() {
     rig.open_room();
     rig.apply(join(BOB, "bob"));
     rig.apply(change_subject(ALICE, "<first/>"));
-    let stored = rig.room.subject.clone();
+    let stored = rig.room.kept.subject.clone();
     assert!(stored.is_some());
 
     let resync = rig.apply(join(BOB, "bob"));
-    let Some(Event::Resynced { subject, .. }) = &resync.output.event else {
+    let Some(Event::Resynced { view, .. }) = &resync.output.event else {
         panic!("expected a resync");
     };
-    assert_eq!(subject, &stored);
+    assert_eq!(view.subject, stored);
     let renamed = rig.apply(join(BOB, "oldhag"));
     let Some(Event::Renamed {
-        welcome: Some(_),
-        subject,
+        welcome: Some(view),
         ..
     }) = &renamed.output.event
     else {
         panic!("expected a rename with a welcome");
     };
-    assert_eq!(subject, &stored);
+    assert_eq!(view.subject, stored);
     let renamed = rig.apply(presence(BOB, "bob"));
-    let Some(Event::Renamed {
-        welcome: None,
-        subject: None,
-        ..
-    }) = &renamed.output.event
-    else {
+    let Some(Event::Renamed { welcome: None, .. }) = &renamed.output.event else {
         panic!("a nick change without a join sends no welcome");
     };
 }
@@ -3906,18 +3894,25 @@ fn join_asking(real: &str, nick: &str, history: HistoryRequest) -> Command<A> {
 
 fn history_of(outcome: &Outcome<A>) -> Vec<&str> {
     let Some(
-        Event::Joined { history, .. }
-        | Event::Resynced { history, .. }
-        | Event::Renamed { history, .. },
+        Event::Joined { view, .. }
+        | Event::Resynced { view, .. }
+        | Event::Renamed {
+            welcome: Some(view),
+            ..
+        },
     ) = &outcome.output.event
     else {
-        panic!("expected a join, a resync or a rename");
+        panic!("expected a join, a resync or a rename with a welcome");
     };
-    history.iter().map(|entry| &*entry.xml).collect()
+    view.history.iter().map(|entry| &*entry.xml).collect()
 }
 
 fn kept_in(room: &Room) -> Vec<&str> {
-    room.history.entries().map(|entry| &*entry.xml).collect()
+    room.kept
+        .history
+        .entries()
+        .map(|entry| &*entry.xml)
+        .collect()
 }
 
 #[test]
@@ -4025,11 +4020,12 @@ fn history_is_bounded_by_count_and_bytes() {
     assert_eq!(kept_in(&rig.room), [large("b"), large("c")]);
     let held: usize = rig
         .room
+        .kept
         .history
         .entries()
         .map(|entry| entry.xml.len() + entry.nick.len())
         .sum();
-    assert_eq!(rig.room.history.bytes(), held);
+    assert_eq!(rig.room.kept.history.bytes(), held);
     assert!(held <= MAX_HISTORY_BYTES);
 }
 
@@ -4049,7 +4045,7 @@ fn room_limit_caps_what_a_join_may_request() {
     for xml in ["<m1/>", "<m2/>", "<m3/>", "<m4/>"] {
         rig.apply(kept(ALICE, xml));
     }
-    rig.room.config.maxhistoryfetch = Some(2);
+    rig.room.kept.config.maxhistoryfetch = Some(2);
     let ten = HistoryRequest {
         maxstanzas: Some(10),
         ..HistoryRequest::default()
@@ -4083,8 +4079,12 @@ fn resync_honors_history_like_a_first_join() {
         history_of(&rig.apply(join_asking(BOB, "hag", one))),
         ["<m2/>"]
     );
+    let renamed = rig.apply(presence(BOB, "bob"));
     assert!(
-        history_of(&rig.apply(presence(BOB, "bob"))).is_empty(),
+        matches!(
+            renamed.output.event,
+            Some(Event::Renamed { welcome: None, .. })
+        ),
         "a nick change without a join sends no welcome"
     );
 }
@@ -4100,7 +4100,7 @@ fn history_keeps_the_senders_nick_and_the_time_of_the_reflection() {
     rig.wall = reflected_at + Duration::from_secs(60);
     rig.apply(presence(ALICE, "hecate"));
 
-    let entry = rig.room.history.entries().next().unwrap();
+    let entry = rig.room.kept.history.entries().next().unwrap();
     assert_eq!(
         (&*entry.nick, entry.stamp, entry.chars),
         ("a&b", reflected_at, COPY_CHARS + "/a&amp;b".len())
@@ -4125,7 +4125,7 @@ fn only_an_owner_carries_an_earlier_time_into_history() {
         (BOB, now - second, now),
     ] {
         rig.apply(carrying(real, "<m/>", Some(carried)));
-        let entry = rig.room.history.entries().last().unwrap();
+        let entry = rig.room.kept.history.entries().last().unwrap();
         assert_eq!(entry.stamp, expected, "{real} carries {carried:?}");
     }
 
@@ -4133,7 +4133,7 @@ fn only_an_owner_carries_an_earlier_time_into_history() {
     rig.apply(affiliate(BOB, "alice@localhost", Some(Affiliation::Admin)));
     for (real, expected) in [(BOB, now - second), (ALICE, now)] {
         rig.apply(carrying(real, "<m/>", Some(now - second)));
-        let entry = rig.room.history.entries().last().unwrap();
+        let entry = rig.room.kept.history.entries().last().unwrap();
         assert_eq!(entry.stamp, expected, "{real} after the owners changed");
     }
 }
@@ -4267,7 +4267,7 @@ fn private_message_from_a_non_occupant_is_not_acceptable() {
     let mut rig = Rig::new();
     rig.open_room();
     for allowpm in [AllowPm::Anyone, AllowPm::Nobody] {
-        rig.room.config.allowpm = allowpm;
+        rig.room.kept.config.allowpm = allowpm;
         for nick in ["alice", "nobody"] {
             let refused = rig.apply(private(CAROL, nick));
             assert_eq!(
@@ -4291,7 +4291,7 @@ fn private_message_to_an_unknown_nick_is_item_not_found() {
         "a locked room delivers nothing"
     );
     rig.apply(unlock(ALICE));
-    rig.room.config.allowpm = AllowPm::Nobody;
+    rig.room.kept.config.allowpm = AllowPm::Nobody;
     let refused = rig.apply(private(ALICE, "nobody"));
     assert_eq!(refused.output.reply, Some(Reply::ItemNotFound));
     assert!(refused.output.event.is_none());
@@ -4310,7 +4310,7 @@ fn allowpm_controls_who_may_send() {
         (AllowPm::Moderators, true, false),
         (AllowPm::Nobody, false, false),
     ] {
-        rig.room.config.allowpm = allowpm;
+        rig.room.kept.config.allowpm = allowpm;
         for (real, nick, allowed) in [(ALICE, "bob", moderator), (BOB, "alice", participant)] {
             let outcome = rig.apply(private(real, nick));
             let refusal = (!allowed).then_some(Reply::Forbidden);
@@ -4432,7 +4432,7 @@ fn only_a_moderator_or_an_occupant_with_voice_changes_the_subject() {
     let refused = rig.apply(change_subject(BOB, "<first/>"));
     assert_eq!(refused.output.reply, Some(Reply::Forbidden));
     assert!(refused.output.event.is_none());
-    assert!(rig.room.subject.is_none());
+    assert!(rig.room.kept.subject.is_none());
     let changed = rig.apply(change_subject(ALICE, "<first/>"));
     assert_eq!(changed.change, Change::Subject);
 
@@ -4669,8 +4669,8 @@ fn owner_destroys_without_a_visit() {
     assert_eq!(alternate.as_deref(), Some("coven@chat.shakespeare.lit"));
     assert_eq!(reason.as_deref(), Some("Macbeth doth come."));
     assert_eq!(rig.room.phase, Phase::Absent);
-    assert!(rig.room.affiliations.is_empty());
-    assert_eq!(rig.room.config, RoomConfig::default());
+    assert!(rig.room.kept.affiliations.is_empty());
+    assert_eq!(rig.room.kept.config, RoomConfig::default());
     assert_invariants(&rig.room);
 
     rig.apply(join(ALICE, "alice"));
@@ -5113,7 +5113,7 @@ fn voice_decisions_outlive_the_visit_in_a_moderated_room() {
 
     rig.apply(roles(ALICE, &[("bob", Some(Role::Visitor))]));
     assert!(
-        rig.room.remembered.held().is_empty(),
+        rig.room.kept.remembered.held().is_empty(),
         "the default is not kept"
     );
     rig.apply(leave(BOB));
@@ -5123,7 +5123,7 @@ fn voice_decisions_outlive_the_visit_in_a_moderated_room() {
     rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
     rig.apply(roles(ALICE, &[("bob", Some(Role::Moderator))]));
     assert!(
-        rig.room.remembered.held().is_empty(),
+        rig.room.kept.remembered.held().is_empty(),
         "moderator status lasts one visit"
     );
     rig.apply(leave(BOB));
@@ -5145,7 +5145,7 @@ fn a_role_set_again_is_remembered_only_from_a_sender_who_could_give_it() {
     let outside = rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
     assert_eq!(outside.output.reply, Some(Reply::Done));
     assert!(
-        rig.room.remembered.held().is_empty(),
+        rig.room.kept.remembered.held().is_empty(),
         "an owner outside the room cannot give voice"
     );
 
@@ -5154,7 +5154,7 @@ fn a_role_set_again_is_remembered_only_from_a_sender_who_could_give_it() {
     assert_eq!(kept.output.reply, Some(Reply::Done));
     assert!(kept.output.event.is_none(), "no presence changes");
     assert_eq!(
-        rig.room.remembered.held(),
+        rig.room.kept.remembered.held(),
         [("bob@localhost", Role::Participant)]
     );
     for (real, nick, role) in [
@@ -5214,14 +5214,14 @@ fn unmoderated_rooms_remember_no_role_and_forget_on_the_change() {
     rig.apply(join(CAROL, "carol"));
     rig.apply(roles(ALICE, &[("bob", Some(Role::Participant))]));
     assert_eq!(
-        rig.room.remembered.held(),
+        rig.room.kept.remembered.held(),
         [("bob@localhost", Role::Participant)]
     );
     rig.apply(submit(ALICE, moderation(false)));
-    assert!(rig.room.remembered.held().is_empty());
+    assert!(rig.room.kept.remembered.held().is_empty());
 
     rig.apply(roles(ALICE, &[("carol", Some(Role::Participant))]));
-    assert!(rig.room.remembered.held().is_empty());
+    assert!(rig.room.kept.remembered.held().is_empty());
     rig.apply(submit(ALICE, moderation(true)));
     rig.apply(leave(BOB));
     rig.apply(join(BOB, "bob"));
@@ -5235,13 +5235,13 @@ fn remembered_roles_end_with_the_room() {
     rig.apply(leave(BOB));
     rig.apply(leave(ALICE));
     assert_eq!(rig.room.phase, Phase::Absent);
-    assert!(rig.room.remembered.held().is_empty());
+    assert!(rig.room.kept.remembered.held().is_empty());
 }
 
 #[test]
 fn an_owner_always_enters_as_moderator() {
     let mut rig = moderated_room_with_bob();
-    rig.room.remembered.set(
+    rig.room.kept.remembered.set(
         "alice@localhost",
         Role::Visitor,
         Role::Participant,

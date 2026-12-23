@@ -10,7 +10,7 @@ use super::{
     StoredMucAffiliation, StoredMucRoom,
 };
 use crate::StorageError;
-use crate::redb::{RedbBackendRead, RedbBackendWrite, storage_error};
+use crate::redb::{RedbBackendRead, RedbBackendWrite, storage_error, successor};
 
 pub(crate) const MUC_ROOMS: TableDefinition<(&str, &str), &[u8]> =
     TableDefinition::new("lonewolf_muc_rooms");
@@ -211,12 +211,4 @@ fn affiliations_after(
             })
         })
         .collect()
-}
-
-/// Appending NUL gives the least string after `text`, so no other key part sorts between the two.
-fn successor(text: &str) -> String {
-    let mut end = String::with_capacity(text.len() + 1);
-    end.push_str(text);
-    end.push('\0');
-    end
 }

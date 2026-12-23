@@ -716,6 +716,10 @@ mod tests {
         PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
         StoredPrivateXml,
     };
+    use lonewolf_storage::pubsub::{
+        NewPubsubItem, PubsubError, PubsubItemPage, PubsubPut, PubsubQuota, PubsubReads,
+        PubsubUsage, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
+    };
     use lonewolf_storage::roster::{self, RosterJid, RosterReads, RosterWrites};
     use lonewolf_storage::vcard::{StoredVCard, VCardError, VCardQuota, VCardReads, VCardWrites};
     use lonewolf_xmpp::jid::JidRef;
@@ -1200,6 +1204,151 @@ mod tests {
         }
 
         async fn clear_private_xml(&mut self, _: &AccountKey) -> Result<(), PrivateXmlError> {
+            unreachable!()
+        }
+    }
+
+    impl PubsubReads for MemoryTransaction {
+        async fn pubsub_node(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<StoredPubsubNode>, PubsubError> {
+            unreachable!()
+        }
+
+        async fn pubsub_nodes_after(
+            &self,
+            _: &str,
+            _: Option<&str>,
+            _: NonZeroUsize,
+        ) -> Result<Vec<StoredPubsubNode>, PubsubError> {
+            unreachable!()
+        }
+
+        async fn pubsub_item(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<StoredPubsubItem>, PubsubError> {
+            unreachable!()
+        }
+
+        async fn pubsub_last_item(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<StoredPubsubItem>, PubsubError> {
+            unreachable!()
+        }
+
+        async fn pubsub_items_before(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<u64>,
+            _: NonZeroUsize,
+            _: NonZeroUsize,
+        ) -> Result<PubsubItemPage, PubsubError> {
+            unreachable!()
+        }
+
+        async fn pubsub_subscription(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<Vec<u8>>, PubsubError> {
+            unreachable!()
+        }
+
+        async fn pubsub_subscriptions_after(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: NonZeroUsize,
+        ) -> Result<Vec<(String, Vec<u8>)>, PubsubError> {
+            unreachable!()
+        }
+
+        async fn pubsub_usage(&self, _: &str) -> Result<PubsubUsage, PubsubError> {
+            unreachable!()
+        }
+    }
+
+    impl PubsubWrites for MemoryTransaction {
+        async fn create_pubsub_node(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: PubsubQuota,
+        ) -> Result<(), PubsubError> {
+            unreachable!()
+        }
+
+        async fn update_pubsub_node(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: NonZeroUsize,
+            _: PubsubQuota,
+        ) -> Result<Vec<String>, PubsubError> {
+            unreachable!()
+        }
+
+        async fn put_pubsub_item(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: NewPubsubItem<'_>,
+            _: NonZeroUsize,
+            _: PubsubQuota,
+        ) -> Result<PubsubPut, PubsubError> {
+            unreachable!()
+        }
+
+        async fn remove_pubsub_item(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<bool, PubsubError> {
+            unreachable!()
+        }
+
+        async fn purge_pubsub_node(&mut self, _: &str, _: &str) -> Result<u32, PubsubError> {
+            unreachable!()
+        }
+
+        async fn delete_pubsub_node(&mut self, _: &str, _: &str) -> Result<bool, PubsubError> {
+            unreachable!()
+        }
+
+        async fn put_pubsub_subscription(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: PubsubQuota,
+        ) -> Result<bool, PubsubError> {
+            unreachable!()
+        }
+
+        async fn remove_pubsub_subscription(
+            &mut self,
+            _: &str,
+            _: &str,
+            _: &str,
+        ) -> Result<bool, PubsubError> {
+            unreachable!()
+        }
+
+        async fn clear_pubsub_service(&mut self, _: &str) -> Result<(), PubsubError> {
             unreachable!()
         }
     }

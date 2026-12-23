@@ -15,6 +15,10 @@ use crate::private::{
     PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
     StoredPrivateXml,
 };
+use crate::pubsub::{
+    NewPubsubItem, PubsubError, PubsubItemPage, PubsubPut, PubsubQuota, PubsubReads, PubsubUsage,
+    PubsubWrites, StoredPubsubItem, StoredPubsubNode,
+};
 use crate::roster::{
     PendingPage, PendingSubscription, RosterError, RosterItem, RosterJid, RosterMutation,
     RosterQuota, RosterReads, RosterSnapshot, RosterSubscription, RosterVersion, RosterWrites,
@@ -114,6 +118,33 @@ forward_writes! {
     PrivateXmlWrites {
         fn update_private_xml(&mut self, owner: &AccountKey, changes: &[PrivateXmlChange<'_>], quota: PrivateXmlQuota) -> Result<(), PrivateXmlError>;
         fn clear_private_xml(&mut self, owner: &AccountKey) -> Result<(), PrivateXmlError>;
+    }
+}
+
+forward_reads! {
+    PubsubReads {
+        fn pubsub_node(&self, service: &str, node: &str) -> Result<Option<StoredPubsubNode>, PubsubError>;
+        fn pubsub_nodes_after(&self, service: &str, after: Option<&str>, limit: NonZeroUsize) -> Result<Vec<StoredPubsubNode>, PubsubError>;
+        fn pubsub_item(&self, service: &str, node: &str, item: &str) -> Result<Option<StoredPubsubItem>, PubsubError>;
+        fn pubsub_last_item(&self, service: &str, node: &str) -> Result<Option<StoredPubsubItem>, PubsubError>;
+        fn pubsub_items_before(&self, service: &str, node: &str, before: Option<u64>, limit: NonZeroUsize, max_bytes: NonZeroUsize) -> Result<PubsubItemPage, PubsubError>;
+        fn pubsub_subscription(&self, service: &str, node: &str, jid: &str) -> Result<Option<Vec<u8>>, PubsubError>;
+        fn pubsub_subscriptions_after(&self, service: &str, node: &str, after: Option<&str>, limit: NonZeroUsize) -> Result<Vec<(String, Vec<u8>)>, PubsubError>;
+        fn pubsub_usage(&self, service: &str) -> Result<PubsubUsage, PubsubError>;
+    }
+}
+
+forward_writes! {
+    PubsubWrites {
+        fn create_pubsub_node(&mut self, service: &str, node: &str, record: &[u8], quota: PubsubQuota) -> Result<(), PubsubError>;
+        fn update_pubsub_node(&mut self, service: &str, node: &str, record: &[u8], max_items: NonZeroUsize, quota: PubsubQuota) -> Result<Vec<String>, PubsubError>;
+        fn put_pubsub_item(&mut self, service: &str, node: &str, item: NewPubsubItem<'_>, max_items: NonZeroUsize, quota: PubsubQuota) -> Result<PubsubPut, PubsubError>;
+        fn remove_pubsub_item(&mut self, service: &str, node: &str, item: &str) -> Result<bool, PubsubError>;
+        fn purge_pubsub_node(&mut self, service: &str, node: &str) -> Result<u32, PubsubError>;
+        fn delete_pubsub_node(&mut self, service: &str, node: &str) -> Result<bool, PubsubError>;
+        fn put_pubsub_subscription(&mut self, service: &str, node: &str, jid: &str, value: &[u8], quota: PubsubQuota) -> Result<bool, PubsubError>;
+        fn remove_pubsub_subscription(&mut self, service: &str, node: &str, jid: &str) -> Result<bool, PubsubError>;
+        fn clear_pubsub_service(&mut self, service: &str) -> Result<(), PubsubError>;
     }
 }
 

@@ -11,6 +11,7 @@ use lonewolf_storage::account::{AccountError, AccountKey, AccountWrites};
 use lonewolf_storage::blocking::BlockingWrites;
 use lonewolf_storage::offline::{OfflineError, OfflineWrites};
 use lonewolf_storage::private::{PrivateXmlError, PrivateXmlWrites};
+use lonewolf_storage::pubsub::{PubsubError, PubsubWrites};
 use lonewolf_storage::vcard::{VCardError, VCardWrites};
 use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
 use lonewolf_util::arena::ChunkAllocator;
@@ -115,6 +116,13 @@ async fn delete<A: ChunkAllocator + Clone>(
         .await
         .map_err(|error| match error {
             PrivateXmlError::Storage(error) => DeleterError::from(error),
+            error => DeleterError::Other(Box::new(error)),
+        })?;
+    transaction
+        .clear_pubsub_service(account.as_str())
+        .await
+        .map_err(|error| match error {
+            PubsubError::Storage(error) => DeleterError::from(error),
             error => DeleterError::Other(Box::new(error)),
         })?;
     transaction.delete_blocklist(account).await?;

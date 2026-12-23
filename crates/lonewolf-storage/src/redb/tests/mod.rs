@@ -30,6 +30,10 @@ use crate::offline::redb::{DELETED_SEQUENCE_FLOOR, MESSAGES, SEQUENCES};
 use crate::offline::{OfflineReads, OfflineWrites};
 use crate::private::redb::ELEMENTS;
 use crate::private::{PrivateXmlChange, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites};
+use crate::pubsub::redb::{
+    ITEM_ORDER as PUBSUB_ITEM_ORDER, ITEMS as PUBSUB_ITEMS, NODES as PUBSUB_NODES,
+    SERVICES as PUBSUB_SERVICES, SUBSCRIPTIONS as PUBSUB_SUBSCRIPTIONS,
+};
 use crate::roster::redb::{ITEMS, PENDING, VERSIONS};
 use crate::roster::{RosterReads, RosterSubscription, RosterWrites, SubscriptionState};
 use crate::tests::{
@@ -81,7 +85,7 @@ fn fresh_database_initializes_all_tables() -> TestResult {
     let storage = RedbStorage::new(database)?;
     let transaction = storage.as_ref().begin_read()?;
     let tables: Vec<_> = transaction.list_tables()?.collect();
-    assert_eq!(tables.len(), 13);
+    assert_eq!(tables.len(), 18);
     for expected in [
         ACCOUNTS.name(),
         DECOY_SECRET.name(),
@@ -96,6 +100,11 @@ fn fresh_database_initializes_all_tables() -> TestResult {
         BLOCKLIST_ITEMS.name(),
         MUC_ROOMS.name(),
         MUC_AFFILIATIONS.name(),
+        PUBSUB_NODES.name(),
+        PUBSUB_ITEMS.name(),
+        PUBSUB_ITEM_ORDER.name(),
+        PUBSUB_SUBSCRIPTIONS.name(),
+        PUBSUB_SERVICES.name(),
     ] {
         assert!(
             tables.iter().any(|table| table.name() == expected),
@@ -137,6 +146,11 @@ fn opening_a_database_without_blocklists_adds_an_empty_table_and_preserves_accou
         ELEMENTS.name(),
         MUC_ROOMS.name(),
         MUC_AFFILIATIONS.name(),
+        PUBSUB_NODES.name(),
+        PUBSUB_ITEMS.name(),
+        PUBSUB_ITEM_ORDER.name(),
+        PUBSUB_SUBSCRIPTIONS.name(),
+        PUBSUB_SERVICES.name(),
     ];
     let transaction = storage.as_ref().begin_write()?;
     for table in transaction.list_tables()? {
@@ -183,7 +197,7 @@ fn unknown_tables_are_left_untouched() -> TestResult {
     let reinitialized = initialize(storage.as_ref())?;
     assert_eq!(decoy_salt(&reinitialized)?, before);
     let transaction = storage.as_ref().begin_read()?;
-    assert_eq!(transaction.list_tables()?.count(), 14);
+    assert_eq!(transaction.list_tables()?.count(), 19);
     assert_eq!(
         transaction
             .open_table(METADATA)?
@@ -223,7 +237,7 @@ fn existing_database_gains_offline_tables_without_changing_accounts() -> TestRes
         Ok::<_, Box<dyn Error>>(())
     })?;
     let reader = storage.as_ref().begin_read()?;
-    assert_eq!(reader.list_tables()?.count(), 13);
+    assert_eq!(reader.list_tables()?.count(), 18);
     reader.open_table(MESSAGES)?;
     reader.open_table(SEQUENCES)?;
     reader.open_table(DELETED_SEQUENCE_FLOOR)?;
@@ -1005,7 +1019,7 @@ fn existing_database_gains_only_an_empty_vcard_table_without_rewriting_other_row
     transaction.open_table(METADATA)?.insert("unknown", 42)?;
     transaction.commit()?;
     let before = storage.as_ref().begin_read()?;
-    assert_eq!(before.list_tables()?.count(), 12);
+    assert_eq!(before.list_tables()?.count(), 17);
     let snapshot = |transaction: &::redb::ReadTransaction| -> TestResult<_> {
         let account = transaction
             .open_table(ACCOUNTS)?
@@ -1063,7 +1077,7 @@ fn existing_database_gains_only_an_empty_vcard_table_without_rewriting_other_row
     let expected = snapshot(&before)?;
     initialize(storage.as_ref())?;
     let after = storage.as_ref().begin_read()?;
-    assert_eq!(after.list_tables()?.count(), 14);
+    assert_eq!(after.list_tables()?.count(), 19);
     assert!(after.open_table(VCARDS)?.is_empty()?);
     assert!(after.open_table(ELEMENTS)?.is_empty()?);
     assert_eq!(snapshot(&after)?, expected);

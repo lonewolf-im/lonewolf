@@ -22,7 +22,7 @@ use parking_lot::Mutex as PlMutex;
 use crate::metrics::{ReadSnapshot, StoreMetrics, StoreOperation};
 use crate::storage::{CommitObserver, ReadTransaction, Storage, WriteTransaction};
 use crate::{
-    StorageError, StorageErrorKind, account, blocking, muc, offline, private, roster, vcard,
+    StorageError, StorageErrorKind, account, blocking, muc, offline, private, pubsub, roster, vcard,
 };
 
 mod error;
@@ -228,6 +228,7 @@ fn initialize(database: &Database) -> Result<ScramDecoy, StorageError> {
     private::redb::initialize(&transaction)?;
     blocking::redb::initialize(&transaction)?;
     muc::redb::initialize(&transaction)?;
+    pubsub::redb::initialize(&transaction)?;
     transaction.commit().map_err(commit_error)?;
     Ok(decoy)
 }
@@ -358,6 +359,14 @@ pub(crate) fn begin_write(database: &Database) -> Result<RedbWriteTransaction, S
         .set_durability(Durability::Immediate)
         .map_err(storage_error)?;
     Ok(transaction)
+}
+
+/// Appending NUL gives the least string after `text`, so no other key part sorts between the two.
+pub(crate) fn successor(text: &str) -> String {
+    let mut end = String::with_capacity(text.len() + 1);
+    end.push_str(text);
+    end.push('\0');
+    end
 }
 
 #[cfg(test)]

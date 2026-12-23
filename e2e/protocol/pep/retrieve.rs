@@ -3,8 +3,8 @@
 use crate::support::TestResult;
 
 use super::fixtures::{
-    NOT_FOUND, TUNE, expect_items, expect_refusal, paged, publish, publish_options, publish_with,
-    retract, retrieve, suite, user,
+    NOT_FOUND, TUNE, expect_items, expect_owner_refusal, expect_refusal, paged, publish,
+    publish_options, publish_with, retract, retrieve, suite, user,
 };
 
 #[test]
@@ -86,10 +86,35 @@ fn unsupported_actions_name_the_missing_feature() -> TestResult {
             "<unsubscribe node='tune' jid='alice@localhost'/>",
             "subscribe",
         ),
-        ("set", "<create node='tune'/>", "create-nodes"),
     ] {
         let unsupported = format!("unsupported feature='{feature}'");
         expect_refusal(
+            &mut alice,
+            kind,
+            actions,
+            ("cancel", "feature-not-implemented", Some(&unsupported)),
+        )?;
+    }
+    for (kind, actions, feature) in [
+        (
+            "get",
+            "<subscriptions node='tune'/>",
+            "manage-subscriptions",
+        ),
+        (
+            "set",
+            "<subscriptions node='tune'><subscription jid='bob@localhost' subscription='none'/></subscriptions>",
+            "manage-subscriptions",
+        ),
+        ("get", "<affiliations node='tune'/>", "modify-affiliations"),
+        (
+            "set",
+            "<affiliations node='tune'><affiliation jid='bob@localhost' affiliation='owner'/></affiliations>",
+            "modify-affiliations",
+        ),
+    ] {
+        let unsupported = format!("unsupported feature='{feature}'");
+        expect_owner_refusal(
             &mut alice,
             kind,
             actions,

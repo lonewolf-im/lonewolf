@@ -3,6 +3,7 @@
 mod access;
 mod discovery;
 mod metrics;
+mod nodes;
 mod publish;
 mod retrieve;
 mod s2s;

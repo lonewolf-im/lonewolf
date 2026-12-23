@@ -20,7 +20,15 @@ fn read<T>(
     actions: &str,
     check: impl FnOnce(Result<Request<'_, Arena>, Refusal>) -> T,
 ) -> TestResult<T> {
-    let parsed = parse(&format!("<pubsub xmlns='{NAMESPACE}'>{actions}</pubsub>"))?;
+    read_in(NAMESPACE, actions, check)
+}
+
+fn read_in<T>(
+    namespace: &str,
+    actions: &str,
+    check: impl FnOnce(Result<Request<'_, Arena>, Refusal>) -> T,
+) -> TestResult<T> {
+    let parsed = parse(&format!("<pubsub xmlns='{namespace}'>{actions}</pubsub>"))?;
     let pubsub = parsed.value().resolve(parsed.arena())?;
     Ok(check(
         Envelope::read(pubsub).and_then(|envelope| envelope.request(&profile())),
@@ -29,6 +37,19 @@ fn read<T>(
 
 fn refusal_of(actions: &str) -> TestResult<Refusal> {
     read(actions, |request| request.err())?.ok_or_else(|| format!("accepted {actions}").into())
+}
+
+fn owner_refusal_of(actions: &str) -> TestResult<Refusal> {
+    read_in(OWNER_NAMESPACE, actions, |request| request.err())?
+        .ok_or_else(|| format!("accepted {actions}").into())
+}
+
+/// Reads a form of the configuration type, which the caller knows to be valid.
+fn config_change(fields: &str) -> TestResult<ConfigChange> {
+    let parsed = parse(&form(NODE_CONFIG_FORM_TYPE, fields))?;
+    let form = parsed.value().resolve(parsed.arena())?;
+    ConfigChange::read(&form, NODE_CONFIG_FORM_TYPE, &profile())
+        .map_err(|refusal| format!("{refusal:?}").into())
 }
 
 fn options(form: &str) -> String {
@@ -283,6 +304,179 @@ fn a_retrieval_names_items_a_limit_or_a_page() -> TestResult {
     Ok(())
 }
 
+const TITLE: &str = "<field var='pubsub#title'><value>Musings</value></field>";
+
+#[test]
+fn a_creation_names_a_node_and_the_settings_of_its_form() -> TestResult {
+    let titled = form(NODE_CONFIG_FORM_TYPE, TITLE);
+    for (configure, change) in [
+        (String::new(), ConfigChange::default()),
+        ("<configure/>".into(), ConfigChange::default()),
+        (
+            format!("<configure>{titled}</configure>"),
+            config_change(TITLE)?,
+        ),
+        (
+            format!("<configure>{}</configure>", form(NODE_CONFIG_FORM_TYPE, "")),
+            ConfigChange::default(),
+        ),
+    ] {
+        let actions = format!("<create node='n'/>{configure}");
+        read(&actions, |request| {
+            let Ok(Request::Create(create)) = request else {
+                panic!("not a creation: {actions}");
+            };
+            assert_eq!(create, Create { node: "n", change }, "{actions}");
+        })?;
+    }
+
+    for (actions, expected) in [
+        ("<create/>".to_owned(), Refusal::InstantNode),
+        ("<create node=''/>".into(), Refusal::InstantNode),
+        ("<configure/><create node='n'/>".into(), Refusal::Malformed),
+        (
+            "<create node='n'/><configure node='n'/>".into(),
+            Refusal::Malformed,
+        ),
+        (
+            "<create node='n'/><configure node=''/>".into(),
+            Refusal::Malformed,
+        ),
+        (
+            "<create node='n'/><configure/><configure/>".into(),
+            Refusal::Malformed,
+        ),
+        (
+            "<create node='n'/><create node='m'/>".into(),
+            Refusal::Malformed,
+        ),
+    ] {
+        assert_eq!(refusal_of(&actions)?, expected, "{actions}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_configuration_form_is_requested_submitted_or_cancelled() -> TestResult {
+    let titled = form(NODE_CONFIG_FORM_TYPE, TITLE);
+    for (content, form) in [
+        (String::new(), None),
+        (
+            "<x xmlns='jabber:x:data' type='cancel'/>".into(),
+            Some(ConfigForm::Cancel),
+        ),
+        (titled, Some(ConfigForm::Submit(config_change(TITLE)?))),
+    ] {
+        let actions = format!("<configure node='n'>{content}</configure>");
+        read_in(OWNER_NAMESPACE, &actions, |request| {
+            let Ok(Request::Configure(configure)) = request else {
+                panic!("not a configuration: {actions}");
+            };
+            assert_eq!(configure, Configure { node: "n", form }, "{actions}");
+        })?;
+    }
+    for actions in ["<configure/>", "<configure node=''/>"] {
+        assert_eq!(owner_refusal_of(actions)?, Refusal::NodeRequired);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_node_takes_only_a_submitted_form_of_the_configuration_type() -> TestResult {
+    let titled = form(NODE_CONFIG_FORM_TYPE, TITLE);
+    for (content, expected) in [
+        (titled.repeat(2), Refusal::Malformed),
+        (
+            titled.replace("type='submit'", "type='form'"),
+            Refusal::Malformed,
+        ),
+        (titled.replace("type='submit'", ""), Refusal::Malformed),
+        (form(PUBLISH_OPTIONS_FORM_TYPE, TITLE), Refusal::Malformed),
+        (
+            format!("<x xmlns='jabber:x:data' type='submit'>{TITLE}</x>"),
+            Refusal::Malformed,
+        ),
+        (
+            form(NODE_CONFIG_FORM_TYPE, &TITLE.repeat(2)),
+            Refusal::UnacceptableConfig,
+        ),
+        (
+            form(
+                NODE_CONFIG_FORM_TYPE,
+                "<field var='pubsub#notify_config'><value>0</value></field>",
+            ),
+            Refusal::UnacceptableConfig,
+        ),
+        (
+            form(
+                NODE_CONFIG_FORM_TYPE,
+                "<field var='pubsub#notify_delete'><value>0</value></field>",
+            ),
+            Refusal::UnacceptableConfig,
+        ),
+        (
+            form(
+                NODE_CONFIG_FORM_TYPE,
+                "<field var='pubsub#access_model'><value>authorize</value></field>",
+            ),
+            Refusal::UnsupportedAccessModel,
+        ),
+    ] {
+        let created = format!("<create node='n'/><configure>{content}</configure>");
+        assert_eq!(refusal_of(&created)?, expected, "{created}");
+        let configured = format!("<configure node='n'>{content}</configure>");
+        assert_eq!(owner_refusal_of(&configured)?, expected, "{configured}");
+    }
+    let cancelled =
+        "<create node='n'/><configure><x xmlns='jabber:x:data' type='cancel'/></configure>";
+    assert_eq!(refusal_of(cancelled)?, Refusal::Malformed);
+    Ok(())
+}
+
+#[test]
+fn a_deletion_and_a_purge_name_their_node() -> TestResult {
+    for actions in [
+        "<delete node='n'/>",
+        "<delete node='n'><redirect uri='xmpp:a@b?;node=m'/></delete>",
+    ] {
+        assert!(read_in(OWNER_NAMESPACE, actions, |request| matches!(
+            request,
+            Ok(Request::Delete { node: "n" })
+        ))?);
+    }
+    assert!(read_in(
+        OWNER_NAMESPACE,
+        "<purge node='n'/>",
+        |request| matches!(request, Ok(Request::Purge { node: "n" }))
+    )?);
+    assert!(read_in(OWNER_NAMESPACE, "<default/>", |request| {
+        matches!(request, Ok(Request::DefaultConfiguration))
+    })?);
+    for actions in ["<delete/>", "<delete node=''/>", "<purge/>"] {
+        assert_eq!(owner_refusal_of(actions)?, Refusal::NodeRequired);
+    }
+    Ok(())
+}
+
+#[test]
+fn an_action_belongs_to_one_namespace() -> TestResult {
+    for actions in ["<delete node='n'/>", "<purge node='n'/>", "<configure/>"] {
+        assert_eq!(refusal_of(actions)?, Refusal::Malformed, "{actions}");
+    }
+    for actions in [
+        "",
+        "<create node='n'/>",
+        "<items node='n'/>",
+        "<publish-options/>",
+        "<purge node='n'/><delete node='n'/>",
+        "<configure node='n'/><configure node='n'/>",
+        "<delete node='n' xmlns='http://jabber.org/protocol/pubsub'/>",
+    ] {
+        assert_eq!(owner_refusal_of(actions)?, Refusal::Malformed, "{actions}");
+    }
+    Ok(())
+}
+
 #[test]
 fn a_request_holds_exactly_one_action_with_its_companion() -> TestResult {
     let publish = format!("<publish node='n'><item id='1'>{PAYLOAD}</item></publish>");
@@ -315,10 +509,17 @@ fn an_unsupported_action_names_the_missing_feature() -> TestResult {
         ("<default/>", "retrieve-default-sub"),
         ("<subscribe node='n' jid='a@b'/>", "subscribe"),
         ("<unsubscribe node='n' jid='a@b'/>", "subscribe"),
-        ("<create node='n'/>", "create-nodes"),
-        ("<create node='n'/><configure/>", "create-nodes"),
     ] {
         let Refusal::Unsupported(missing) = refusal_of(actions)? else {
+            return Err(actions.into());
+        };
+        assert_eq!(*missing, unsupported(feature), "{actions}");
+    }
+    for (actions, feature) in [
+        ("<subscriptions node='n'/>", "manage-subscriptions"),
+        ("<affiliations node='n'/>", "modify-affiliations"),
+    ] {
+        let Refusal::Unsupported(missing) = owner_refusal_of(actions)? else {
             return Err(actions.into());
         };
         assert_eq!(*missing, unsupported(feature), "{actions}");
@@ -344,6 +545,10 @@ fn each_refusal_has_the_conditions_of_the_specification() -> TestResult {
     for (refusal, (condition, class, pubsub)) in [
         (Refusal::Malformed, ("bad-request", "modify", None)),
         (Refusal::NodeRequired, required("<nodeid-required")),
+        (
+            Refusal::InstantNode,
+            ("not-acceptable", "modify", Some("<nodeid-required")),
+        ),
         (Refusal::ItemRequired, required("<item-required")),
         (Refusal::PayloadRequired, required("<payload-required")),
         (Refusal::InvalidPayload, required("<invalid-payload")),
@@ -365,6 +570,14 @@ fn each_refusal_has_the_conditions_of_the_specification() -> TestResult {
         (
             Refusal::UnacceptableConfig,
             ("not-acceptable", "modify", None),
+        ),
+        (
+            Refusal::UnsupportedAccessModel,
+            (
+                "not-acceptable",
+                "modify",
+                Some("<unsupported-access-model"),
+            ),
         ),
         (
             Refusal::Unsupported(&const { unsupported("subscribe") }),
@@ -396,6 +609,7 @@ fn each_refusal_has_the_conditions_of_the_specification() -> TestResult {
             ("not-allowed", "cancel", Some("<closed-node")),
         ),
         (Refusal::NodeMissing, ("item-not-found", "cancel", None)),
+        (Refusal::NodeExists, ("conflict", "cancel", None)),
         (Refusal::ItemMissing, ("item-not-found", "cancel", None)),
         (
             Refusal::PreconditionNotMet,

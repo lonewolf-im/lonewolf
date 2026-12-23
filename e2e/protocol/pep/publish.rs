@@ -168,22 +168,25 @@ fn bookmarks_are_published_with_the_options_that_clients_send() -> TestResult {
 fn unusable_publish_options_create_no_node() -> TestResult {
     let suite = suite("")?;
     let mut alice = user(&suite, "alice")?;
-    for (options, condition) in [
+    for (options, condition, pubsub) in [
         (
             publish_options(&[("pubsub#unknown", "1")]),
             "not-acceptable",
+            None,
         ),
         (
             publish_options(&[("pubsub#access_model", "authorize")]),
             "not-acceptable",
+            Some("unsupported-access-model"),
         ),
         (
             publish_options(&[]).replace("#publish-options<", "#node_config<"),
             "bad-request",
+            None,
         ),
     ] {
         let actions = format!("{}{options}", publishing("notes", "a", &note("a")));
-        expect_refusal(&mut alice, "set", &actions, ("modify", condition, None))?;
+        expect_refusal(&mut alice, "set", &actions, ("modify", condition, pubsub))?;
         expect_refusal(&mut alice, "get", "<items node='notes'/>", NOT_FOUND)?;
     }
     alice.close()

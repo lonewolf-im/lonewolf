@@ -10,9 +10,10 @@ use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{BuildError, Element, rsm};
 
-use super::protocol::{MAX_REPLY_ITEMS, item_in, published_in, retrieved_in};
+use super::protocol::{MAX_REPLY_ITEMS, configuration_in, item_in, published_in, retrieved_in};
 use super::{
-    Access, Event, Items, NodeConfig, Profile, Publish, Refusal, Retract, Standing, read_access,
+    Access, ConfigChange, ConfigForm, Create, Event, Items, NodeConfig, Profile, Publish, Refusal,
+    Retract, Standing, read_access,
 };
 use crate::detached::{self, EncodeError, Inherited};
 use crate::iq::XmlSpace;
@@ -68,15 +69,7 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
             }
             config
         }
-        None => {
-            let mut config = profile.defaults.clone();
-            request.options.apply(&mut config);
-            transaction
-                .create_pubsub_node(service, request.node, &config.encode(), profile.quota)
-                .await
-                .map_err(|error| refusal(error, &profile.quota, "pubsub_node_write"))?;
-            config
-        }
+        None => create_node(context, request.node, &request.options, transaction).await?,
     };
     let payload = detached::encode(
         &request.payload,
@@ -122,12 +115,7 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
         publisher: publication.publisher.into(),
         published_at: publication.published_at,
     }];
-    if !put.evicted.is_empty() {
-        events.push(Event::Evicted {
-            node: request.node.into(),
-            items: put.evicted,
-        });
-    }
+    events.extend(evicted(request.node, put.evicted));
     let payload = published_in(request.node, id, response).map_err(reply_refusal)?;
     Ok(Applied {
         payload: Some(payload),
@@ -155,6 +143,128 @@ pub async fn retract<T: PubsubWrites>(
             items: vec![request.item.into()],
             notify: request.notify,
         }],
+    })
+}
+
+pub async fn create<T: PubsubWrites>(
+    context: &Context<'_>,
+    request: &Create<'_>,
+    transaction: &mut T,
+) -> Result<Applied, Refusal> {
+    require_owner(context)?;
+    create_node(context, request.node, &request.change, transaction).await?;
+    Ok(Applied {
+        payload: None,
+        events: Vec::new(),
+    })
+}
+
+pub async fn configuration<A: ChunkAllocator, T: PubsubReads>(
+    context: &Context<'_>,
+    node: &str,
+    transaction: &T,
+    response: &mut Arena<A>,
+) -> Result<Element, Refusal> {
+    require_owner(context)?;
+    let (_, config) = read_node(context, node, transaction)
+        .await?
+        .ok_or(Refusal::NodeMissing)?;
+    config
+        .form_in(context.profile, response)
+        .and_then(|form| configuration_in(Some(node), form, response))
+        .map_err(reply_refusal)
+}
+
+pub fn default_configuration<A: ChunkAllocator>(
+    context: &Context<'_>,
+    response: &mut Arena<A>,
+) -> Result<Element, Refusal> {
+    require_owner(context)?;
+    context
+        .profile
+        .defaults
+        .form_in(context.profile, response)
+        .and_then(|form| configuration_in(None, form, response))
+        .map_err(reply_refusal)
+}
+
+/// Changes the settings that the form names, and removes the oldest items when this lowers the item limit.
+pub async fn configure<T: PubsubReads + PubsubWrites>(
+    context: &Context<'_>,
+    node: &str,
+    form: &ConfigForm,
+    transaction: &mut T,
+) -> Result<Applied, Refusal> {
+    let Context {
+        service, profile, ..
+    } = *context;
+    require_owner(context)?;
+    let (stored, mut config) = read_node(context, node, transaction)
+        .await?
+        .ok_or(Refusal::NodeMissing)?;
+    let events = match form {
+        ConfigForm::Submit(change) => {
+            let before = config.item_limit(profile.max_items);
+            change.apply(&mut config);
+            let after = config.item_limit(profile.max_items);
+            // Another change must not remove the items above a limit that the operator lowered.
+            let kept = if after < before {
+                after
+            } else {
+                NonZeroU32::new(stored.items).unwrap_or(after)
+            };
+            let removed = transaction
+                .update_pubsub_node(service, node, &config.encode(), count(kept), profile.quota)
+                .await
+                .map_err(|error| refusal(error, &profile.quota, "pubsub_node_write"))?;
+            evicted(node, removed).into_iter().collect()
+        }
+        ConfigForm::Cancel => Vec::new(),
+    };
+    Ok(Applied {
+        payload: None,
+        events,
+    })
+}
+
+pub async fn delete<T: PubsubWrites>(
+    context: &Context<'_>,
+    node: &str,
+    transaction: &mut T,
+) -> Result<Applied, Refusal> {
+    require_owner(context)?;
+    let removed = transaction
+        .delete_pubsub_node(context.service, node)
+        .await
+        .map_err(|error| refusal(error, &context.profile.quota, "pubsub_node_write"))?;
+    if !removed {
+        return Err(Refusal::NodeMissing);
+    }
+    Ok(Applied {
+        payload: None,
+        events: vec![Event::Deleted { node: node.into() }],
+    })
+}
+
+/// Removes every item and keeps the node, its configuration and its subscriptions.
+pub async fn purge<T: PubsubReads + PubsubWrites>(
+    context: &Context<'_>,
+    node: &str,
+    transaction: &mut T,
+) -> Result<Applied, Refusal> {
+    require_owner(context)?;
+    transaction
+        .pubsub_node(context.service, node)
+        .await
+        .map_err(|error| refusal(error, &context.profile.quota, "pubsub_node_read"))?
+        .ok_or(Refusal::NodeMissing)?;
+    transaction
+        .purge_pubsub_node(context.service, node)
+        .await
+        .map_err(|error| refusal(error, &context.profile.quota, "pubsub_node_write"))?;
+    Ok(Applied {
+        payload: None,
+        events: vec![Event::Purged { node: node.into() }],
     })
 }
 
@@ -396,6 +506,32 @@ async fn read_node<T: PubsubReads>(
     Ok(Some((stored, config)))
 }
 
+/// Creates a node with the default configuration and `change` over it.
+async fn create_node<T: PubsubWrites>(
+    context: &Context<'_>,
+    node: &str,
+    change: &ConfigChange,
+    transaction: &mut T,
+) -> Result<NodeConfig, Refusal> {
+    let Context {
+        service, profile, ..
+    } = *context;
+    let mut config = profile.defaults.clone();
+    change.apply(&mut config);
+    transaction
+        .create_pubsub_node(service, node, &config.encode(), profile.quota)
+        .await
+        .map_err(|error| refusal(error, &profile.quota, "pubsub_node_write"))?;
+    Ok(config)
+}
+
+fn evicted(node: &str, items: Vec<String>) -> Option<Event> {
+    (!items.is_empty()).then(|| Event::Evicted {
+        node: node.into(),
+        items,
+    })
+}
+
 fn random_id() -> Result<String, Refusal> {
     let mut bytes = [0; GENERATED_ID_BYTES];
     getrandom::fill(&mut bytes).map_err(|_| Refusal::Internal)?;
@@ -448,9 +584,8 @@ fn refusal(error: PubsubError, quota: &PubsubQuota, operation: &'static str) -> 
             kind: error.kind(),
             operation,
         },
-        PubsubError::NodeExists | PubsubError::NodeMissing | PubsubError::SubscriptionLimit => {
-            Refusal::Internal
-        }
+        PubsubError::NodeExists => Refusal::NodeExists,
+        PubsubError::NodeMissing | PubsubError::SubscriptionLimit => Refusal::Internal,
     }
 }
 

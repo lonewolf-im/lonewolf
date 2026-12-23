@@ -6,6 +6,7 @@ use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
 pub const PUBSUB: &str = "http://jabber.org/protocol/pubsub";
+pub const OWNER: &str = "http://jabber.org/protocol/pubsub#owner";
 pub const EXTENSIONS: &str = "'roster', 'disco', 'pep'";
 pub const TUNE: &str = "<tune xmlns='http://jabber.org/protocol/tune'/>";
 
@@ -13,11 +14,13 @@ const CLIENT: &str = "jabber:client";
 const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
 const ERRORS: &str = "http://jabber.org/protocol/pubsub#errors";
 const RSM: &str = "http://jabber.org/protocol/rsm";
+const FORMS: &str = "jabber:x:data";
 
 /// The class, the condition, and the pubsub condition of a refusal.
 pub type Refusal<'a> = (&'a str, &'a str, Option<&'a str>);
 
 pub const NOT_FOUND: Refusal<'_> = ("cancel", "item-not-found", None);
+pub const UNNAMED: Refusal<'_> = ("modify", "bad-request", Some("nodeid-required"));
 
 pub fn suite(options: &str) -> TestResult<C2sSuite> {
     C2sSuite::with_hosts(&format!(
@@ -31,13 +34,21 @@ pub fn user(suite: &C2sSuite, name: &str) -> TestResult<Client> {
 }
 
 pub fn request(kind: &str, to: Option<&str>, actions: &str) -> String {
+    request_in(PUBSUB, kind, to, actions)
+}
+
+pub fn request_in(namespace: &str, kind: &str, to: Option<&str>, actions: &str) -> String {
     let to = to.map(|to| format!(" to='{to}'")).unwrap_or_default();
-    format!("<iq type='{kind}' id='pep'{to}><pubsub xmlns='{PUBSUB}'>{actions}</pubsub></iq>")
+    format!("<iq type='{kind}' id='pep'{to}><pubsub xmlns='{namespace}'>{actions}</pubsub></iq>")
+}
+
+fn ask(client: &mut Client, kind: &str, actions: &str) -> TestResult<Element> {
+    ask_in(client, PUBSUB, kind, actions)
 }
 
 /// Sends a request to the sender's own account.
-fn ask(client: &mut Client, kind: &str, actions: &str) -> TestResult<Element> {
-    client.send(&request(kind, None, actions))?;
+fn ask_in(client: &mut Client, namespace: &str, kind: &str, actions: &str) -> TestResult<Element> {
+    client.send(&request_in(namespace, kind, None, actions))?;
     let reply = client.receive()?;
     reply.assert_name(CLIENT, "iq");
     assert_eq!(reply.attribute("id"), Some("pep"), "{reply:?}");
@@ -68,18 +79,99 @@ pub fn expect_refusal(
     assert_refused(&ask(client, kind, actions)?, refusal)
 }
 
+pub fn expect_owner_refusal(
+    client: &mut Client,
+    kind: &str,
+    actions: &str,
+    refusal: Refusal<'_>,
+) -> TestResult {
+    assert_refused(&ask_in(client, OWNER, kind, actions)?, refusal)
+}
+
+fn assert_done(reply: &Element) {
+    assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
+    assert!(reply.children.is_empty(), "{reply:?}");
+}
+
 pub fn publishing(node: &str, id: &str, payload: &str) -> String {
     format!("<publish node='{node}'><item id='{id}'>{payload}</item></publish>")
 }
 
-pub fn publish_options(fields: &[(&str, &str)]) -> String {
+fn submitted(form_type: &str, fields: &[(&str, &str)]) -> String {
     let fields: String = fields
         .iter()
         .map(|(var, value)| format!("<field var='{var}'><value>{value}</value></field>"))
         .collect();
     format!(
-        "<publish-options><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#publish-options</value></field>{fields}</x></publish-options>"
+        "<x xmlns='{FORMS}' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#{form_type}</value></field>{fields}</x>"
     )
+}
+
+pub fn publish_options(fields: &[(&str, &str)]) -> String {
+    let form = submitted("publish-options", fields);
+    format!("<publish-options>{form}</publish-options>")
+}
+
+pub fn creation(node: &str, fields: &[(&str, &str)]) -> String {
+    let form = submitted("node_config", fields);
+    format!("<create node='{node}'/><configure>{form}</configure>")
+}
+
+pub fn configuration(node: &str, fields: &[(&str, &str)]) -> String {
+    let form = submitted("node_config", fields);
+    format!("<configure node='{node}'>{form}</configure>")
+}
+
+pub fn create(client: &mut Client, node: &str, fields: &[(&str, &str)]) -> TestResult {
+    assert_done(&ask(client, "set", &creation(node, fields))?);
+    Ok(())
+}
+
+/// Sends a request that changes a node and expects an empty result.
+pub fn manage(client: &mut Client, actions: &str) -> TestResult {
+    assert_done(&ask_in(client, OWNER, "set", actions)?);
+    Ok(())
+}
+
+pub fn configure(client: &mut Client, node: &str, fields: &[(&str, &str)]) -> TestResult {
+    manage(client, &configuration(node, fields))
+}
+
+/// Returns the element that holds the configuration form of a node, or the default one.
+pub fn configuration_form(client: &mut Client, node: Option<&str>) -> TestResult<Element> {
+    let actions = match node {
+        Some(node) => format!("<configure node='{node}'/>"),
+        None => "<default/>".into(),
+    };
+    let mut reply = ask_in(client, OWNER, "get", &actions)?;
+    assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
+    let mut pubsub = reply.children.pop().ok_or("missing payload")?;
+    pubsub.assert_name(OWNER, "pubsub");
+    assert_eq!(pubsub.children.len(), 1, "{pubsub:?}");
+    pubsub.children.pop().ok_or_else(|| "missing form".into())
+}
+
+pub fn expect_settings(
+    client: &mut Client,
+    node: &str,
+    expected: &[(&str, &[&str])],
+) -> TestResult {
+    let form = configuration_form(client, Some(node))?;
+    let fields = &form.child(FORMS, "x")?.children;
+    for (var, values) in expected {
+        let field = fields
+            .iter()
+            .find(|field| field.attribute("var") == Some(var))
+            .ok_or_else(|| format!("missing {var}: {form:?}"))?;
+        let actual: Vec<_> = field
+            .children
+            .iter()
+            .filter(|child| child.name == "value")
+            .map(|value| value.text.as_str())
+            .collect();
+        assert_eq!(actual, *values, "{var}");
+    }
+    Ok(())
 }
 
 pub fn publish(client: &mut Client, node: &str, id: &str, payload: &str) -> TestResult {
@@ -119,9 +211,7 @@ pub fn publish_unnamed(client: &mut Client, node: &str) -> TestResult<String> {
 
 pub fn retract(client: &mut Client, node: &str, id: &str) -> TestResult {
     let actions = format!("<retract node='{node}'><item id='{id}'/></retract>");
-    let reply = ask(client, "set", &actions)?;
-    assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
-    assert!(reply.children.is_empty(), "{reply:?}");
+    assert_done(&ask(client, "set", &actions)?);
     Ok(())
 }
 

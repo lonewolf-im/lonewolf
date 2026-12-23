@@ -179,7 +179,7 @@ impl Setting {
     const fn kind(self) -> FieldType {
         match self {
             Self::AccessModel | Self::SendLastItem | Self::PublishModel => FieldType::ListSingle,
-            Self::RosterGroups => FieldType::TextMulti,
+            Self::RosterGroups => FieldType::ListMulti,
             Self::PersistItems
             | Self::DeliverNotifications
             | Self::DeliverPayloads
@@ -252,7 +252,7 @@ impl NodeConfig {
             for value in self.values(setting) {
                 children.push(value_in(&value, arena)?);
             }
-            for option in offered(setting, profile) {
+            for option in self.offered(setting, profile) {
                 children.push(option_in(option, option, arena)?);
             }
             let mut field = Element::builder_in("field", data_form::NAMESPACE, arena)?
@@ -270,6 +270,22 @@ impl NodeConfig {
             form = form.child(field)?;
         }
         form.build()
+    }
+
+    /// The values that a list field offers.
+    fn offered<'a>(&'a self, setting: Setting, profile: &Profile) -> Vec<&'a str> {
+        match setting {
+            Setting::AccessModel => profile
+                .access_models
+                .iter()
+                .map(|model| model.value())
+                .collect(),
+            // The service does not know which other groups there are.
+            Setting::RosterGroups => self.roster_groups.iter().map(String::as_str).collect(),
+            Setting::SendLastItem => SendLastItem::ALL.map(SendLastItem::value).into(),
+            Setting::PublishModel => vec![PUBLISHERS],
+            _ => Vec::new(),
+        }
     }
 
     /// Encodes the record that storage keeps for the node, without checking its size.
@@ -290,20 +306,6 @@ impl NodeConfig {
     /// lacks a setting or holds a value that no form could have set.
     pub fn decode(record: &[u8]) -> Option<Self> {
         ConfigChange::from_record(record).ok()?.complete()
-    }
-}
-
-/// The values that a list field offers.
-fn offered(setting: Setting, profile: &Profile) -> Vec<&'static str> {
-    match setting {
-        Setting::AccessModel => profile
-            .access_models
-            .iter()
-            .map(|model| model.value())
-            .collect(),
-        Setting::SendLastItem => SendLastItem::ALL.map(SendLastItem::value).into(),
-        Setting::PublishModel => vec![PUBLISHERS],
-        _ => Vec::new(),
     }
 }
 
@@ -336,16 +338,19 @@ impl ConfigChange {
             return Err(Refusal::Malformed);
         }
         let mut change = Self::default();
+        let mut unacceptable = Refusal::UnacceptableConfig;
         read_submit(form, wanted, |var, values| {
-            change.set(Setting::named(var).ok_or(FormError::Malformed)?, values)
+            let setting = Setting::named(var).ok_or(FormError::Malformed)?;
+            if setting == Setting::AccessModel
+                && !AccessModel::parse(single(values)?)
+                    .is_some_and(|model| profile.access_models.contains(&model))
+            {
+                unacceptable = Refusal::UnsupportedAccessModel;
+                return Err(FormError::Malformed);
+            }
+            change.set(setting, values)
         })
-        .map_err(|error| refusal(error, Refusal::UnacceptableConfig))?;
-        if change
-            .access
-            .is_some_and(|access| !profile.access_models.contains(&access))
-        {
-            return Err(Refusal::UnacceptableConfig);
-        }
+        .map_err(|error| refusal(error, unacceptable))?;
         Ok(change)
     }
 

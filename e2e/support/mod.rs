@@ -4,6 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+pub mod account_delivery;
 mod client;
 pub mod clock;
 pub mod component;

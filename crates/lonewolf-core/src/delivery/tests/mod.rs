@@ -18,6 +18,7 @@ use lonewolf_extension::delivery::{
     DeliveryError, DeliveryFuture, DeliveryHandle, HostLookup, SessionTag, StanzaFactory,
 };
 use lonewolf_extension::offline::Offline;
+use lonewolf_extension::service::Sent;
 use lonewolf_extension::{Effects, Extensions};
 use lonewolf_storage::account::{AccountKey, AccountWrites, NewAccount};
 use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
@@ -77,7 +78,9 @@ fn router_delivery_copies_preserve_holders_and_map_failures() -> TestResult {
         for registration in [&desk, &phone] {
             registration.handle().tag(SessionTag::Carbons).await?;
         }
-        let delivery = RouterDelivery::new(&handle, &GlobalChunkAllocator, Some(&desk));
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("state.redb"))?;
+        let delivery = RouterDelivery::new(&handle, &storage, &GlobalChunkAllocator, Some(&desk));
         let copy = parsed("<message to='alice@localhost/phone' id='copy'/>").await?;
         delivery
             .copy_to_tagged(
@@ -631,12 +634,15 @@ fn remote_delivery_requires_federation_and_default_delivery_refuses_it() -> Test
             LocalRouter::new(GlobalChunkAllocator),
         );
         let handle = router.handle();
-        let delivery = RouterDelivery::new(&handle, &GlobalChunkAllocator, None);
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("state.redb"))?;
+        let delivery = RouterDelivery::new(&handle, &storage, &GlobalChunkAllocator, None);
         let stanza =
             parsed("<message from='alice@localhost/desk' to='bob@remote.test' type='chat'/>")
                 .await?;
         assert!(delivery.to_remote(stanza.clone()).await.is_err());
-        assert!(NoDelivery.to_remote(stanza).await.is_err());
+        assert!(NoDelivery.to_remote(stanza.clone()).await.is_err());
+        assert_eq!(NoDelivery.account_headline(stanza).await, Sent::Failed);
         router.shutdown().await?;
         Ok(())
     })

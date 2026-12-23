@@ -40,6 +40,7 @@ Anyone who can open the admin socket is the operator: access to it relies only o
 - A client stream sends only as its bound full JID; Lonewolf stamps or checks `from`.
 - An s2s stream carries only stanzas from the domain it authenticated as. A bidirectional stream (XEP-0288) carries only traffic between the authenticated domain pair.
 - A component sends only from its own domain, and each component connection serves exactly one domain.
+- A reply completes a request that the server sent only when it comes from the address that was asked and goes to the address that asked. The IDs of these requests are easy to guess, so an ID alone proves nothing.
 - JIDs are compared in their normalized form (RFC 7622). Two strings that normalize to the same JID are the same entity for authorization, quotas, and limits. An address is refused when its normalized form is not itself a valid, normalized address.
 - A hosted service federates only when a federating host's certificate covers its domain. A service that an extension provides can use an automatic certificate of its own instead, but only while the host that enables it federates.
 

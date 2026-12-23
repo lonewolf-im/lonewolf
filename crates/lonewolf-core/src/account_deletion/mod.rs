@@ -80,7 +80,7 @@ async fn delete<A: ChunkAllocator + Clone>(
     allocator: &A,
 ) -> Result<bool, DeleterError> {
     let handlers = router.account_handlers(account.domain());
-    let delivery = RouterDelivery::new(router, allocator, None);
+    let delivery = RouterDelivery::new(router, storage, allocator, None);
     let mut transaction = storage.begin_write().await?;
     let before = Arc::new(storage.begin_read().await?);
     let existed = match transaction.delete_account(account).await {

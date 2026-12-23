@@ -391,7 +391,9 @@ fn stopped_component_registry_is_reported_as_offline() -> TestResult {
     run_test(async {
         let fixture = ComponentRouting::new(NonZeroUsize::MIN)?;
         let handle = fixture.router.handle();
-        let delivery = RouterDelivery::new(&handle, &GlobalChunkAllocator, None);
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("state.redb"))?;
+        let delivery = RouterDelivery::new(&handle, &storage, &GlobalChunkAllocator, None);
         fixture.registry.stop();
         for (index, contact) in COMPONENT_CONTACTS.into_iter().enumerate() {
             let stanza = parse_stanza(&format!(
@@ -616,7 +618,9 @@ fn component_domain_lookup_distinguishes_components_from_services_and_hosts() ->
     run_test(async {
         let fixture = ComponentRouting::new(NonZeroUsize::MIN)?;
         let handle = fixture.router.handle();
-        let delivery = RouterDelivery::new(&handle, &GlobalChunkAllocator, None);
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("state.redb"))?;
+        let delivery = RouterDelivery::new(&handle, &storage, &GlobalChunkAllocator, None);
         for (domain, expected) in [
             (COMPONENT_DOMAIN, true),
             ("echo.localhost", false),

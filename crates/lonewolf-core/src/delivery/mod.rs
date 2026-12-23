@@ -19,6 +19,7 @@ use lonewolf_extension::delivery::{
     StanzaFactory,
 };
 use lonewolf_extension::message::MessageHandler;
+use lonewolf_extension::service::Sent;
 use lonewolf_extension::{Deliver, Effects, ExtensionFuture};
 #[cfg(test)]
 use lonewolf_storage::Storage;
@@ -36,6 +37,8 @@ use crate::router::{
     Admitted, DeliveryScope, Destination, Mailbox, MailboxEntry, Registration, RoutedStanza,
     RouterError, RouterHandle, SessionHandle, StoredRelease,
 };
+use crate::stages::Stage;
+use crate::stages::account::{Admission, admit, send_headline, sending_account};
 use crate::stages::message::{MessageRecipients, concrete_recipients};
 
 pub(crate) struct WorkGroup {
@@ -125,6 +128,7 @@ impl Drop for WorkGuard {
 
 pub(crate) struct RouterDelivery<A: ChunkAllocator> {
     router: RouterHandle<A>,
+    storage: RedbStorage,
     allocator: A,
     scope: DeliveryScope,
     /// Server-initiated work has no session to tag.
@@ -147,19 +151,27 @@ impl<A: ChunkAllocator + Clone> RouterDelivery<A> {
 
     pub(crate) fn new(
         router: &RouterHandle<A>,
+        storage: &RedbStorage,
         allocator: &A,
         session: Option<&Registration<A>>,
     ) -> Self {
-        Self::with_session(router, allocator, session.map(Registration::handle))
+        Self::with_session(
+            router,
+            storage,
+            allocator,
+            session.map(Registration::handle),
+        )
     }
 
     pub(crate) fn with_session(
         router: &RouterHandle<A>,
+        storage: &RedbStorage,
         allocator: &A,
         session: Option<SessionHandle<A>>,
     ) -> Self {
         Self {
             router: router.clone(),
+            storage: storage.clone(),
             allocator: allocator.clone(),
             scope: DeliveryScope::ComponentAware,
             session,
@@ -185,6 +197,15 @@ impl<A: ChunkAllocator + Clone> RouterDelivery<A> {
         targets: Vec<SessionId>,
     ) {
         self.received_copies = Some((account.clone(), targets));
+    }
+
+    fn stage(&self) -> Stage<'_, A> {
+        Stage {
+            router: &self.router,
+            storage: &self.storage,
+            allocator: &self.allocator,
+            work: self.router.service_work(),
+        }
     }
 
     fn block_snapshot(&self, change: &BlockingPresenceChange) -> Result<&RedbRead, DeliveryError> {
@@ -626,15 +647,30 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
             }
             let from = view.from()?.ok_or(DeliveryError)?;
             let to = view.to()?.ok_or(DeliveryError)?;
-            if self.router.destination(from) != Destination::Server
-                || self.router.destination(to) != Destination::Resource
-            {
-                return Err(DeliveryError);
-            }
+            let component = self.is_component_domain(to.domainpart());
+            let account = match self.router.destination(to) {
+                Destination::Resource if self.router.destination(from) == Destination::Server => {
+                    None
+                }
+                target if to.is_full() && (component || target == Destination::Remote) => {
+                    Some(sending_account(&self.router, from).ok_or(DeliveryError)?)
+                }
+                _ => return Err(DeliveryError),
+            };
+            let ticket = match &account {
+                Some(account) => {
+                    let before = self.presence_snapshot.as_deref();
+                    match admit(&self.stage(), before, account, &view).await {
+                        Ok(Admission::Allowed(ticket)) => ticket,
+                        Ok(Admission::Refused(_)) | Err(_) => return Err(DeliveryError),
+                    }
+                }
+                None => None,
+            };
             let mut pending = self
                 .router
                 .iq_requests()
-                .register(to.as_str())
+                .register(from.as_str(), to.as_str())
                 .map_err(|_| DeliveryError)?;
             let mut buffer = [0; 26];
             let mut remainder = buffer.as_mut_slice();
@@ -644,14 +680,33 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
             let mut arena = self.arena()?;
             let stanza = view.to_builder_in(&mut arena)?.id(Some(id))?.build()?;
             drop(request);
-            self.router
-                .route_full(RoutedStanza::from_parts(stanza, arena))
-                .await
-                .map_err(|_| DeliveryError)?;
+            let stanza = RoutedStanza::from_parts(stanza, arena);
+            if account.is_none() {
+                self.router.route_full(stanza).await
+            } else if component {
+                self.router.route_to_component(stanza)
+            } else {
+                self.router.route_remote(stanza)
+            }
+            .map_err(|_| DeliveryError)?;
+            // The reply waits for the account's older tickets, so holding this one would block it.
+            drop(ticket);
             match compio::time::timeout(timeout.min(MAX_TIMEOUT), pin!(pending.response())).await {
                 Ok(Some(response)) => Ok(response),
                 Ok(None) | Err(_) => Err(DeliveryError),
             }
+        })
+    }
+
+    fn account_headline<'a>(&'a self, stanza: RoutedStanza<A>) -> ExtensionFuture<'a, Sent> {
+        Box::pin(async move {
+            send_headline(
+                &self.stage(),
+                self.presence_snapshot.as_deref(),
+                self.scope.allows_components(),
+                stanza,
+            )
+            .await
         })
     }
 
@@ -663,6 +718,7 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
             .ok_or(DeliveryError)?;
         let delivery = RouterDelivery {
             router: self.router.clone(),
+            storage: self.storage.clone(),
             allocator: self.allocator.clone(),
             scope: self.scope,
             session: None,

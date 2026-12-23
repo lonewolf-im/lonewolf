@@ -5,7 +5,7 @@ use lonewolf_xmpp::stanza::{
     IqType, MessageType, PresenceType, RoutedStanza, StanzaErrorCondition, StanzaKind, StanzaType,
 };
 
-use crate::router::RouterHandle;
+use crate::router::{RouterError, RouterHandle};
 use crate::s2s::metrics::{BounceCondition, DropReason};
 
 fn eligible(kind: StanzaType) -> bool {
@@ -54,22 +54,21 @@ pub(crate) async fn bounce<A: ChunkAllocator + Clone>(
         tracing::debug!(outcome = "build_failed", "s2s bounce discarded");
         return;
     };
+    let to_bare = reply
+        .resolve()
+        .ok()
+        .and_then(|view| view.to().ok().flatten().map(|to| to.is_bare()))
+        .unwrap_or(true);
     let result = match view.kind() {
-        StanzaKind::Message => {
-            if !reply
-                .resolve()
-                .ok()
-                .and_then(|view| {
-                    view.to()
-                        .ok()
-                        .flatten()
-                        .map(|to| to.resourcepart().is_some())
-                })
-                .unwrap_or(false)
-            {
-                return;
+        StanzaKind::Message if to_bare => return,
+        StanzaKind::Message => router.route_full(reply).await,
+        // Sessions ask from a full JID, so a bare one means that the server asked for the account.
+        StanzaKind::Iq if to_bare => {
+            if router.iq_requests().offer(&reply) {
+                Ok(())
+            } else {
+                Err(RouterError::NotFound)
             }
-            router.route_full(reply).await
         }
         StanzaKind::Iq => router.route_full(reply).await,
         StanzaKind::Presence => router.route_presence_error(reply).await,

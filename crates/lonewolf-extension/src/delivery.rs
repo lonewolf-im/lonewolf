@@ -14,6 +14,7 @@ use lonewolf_xmpp::stanza::{
 };
 
 use crate::blocking::BlockingPresenceChange;
+use crate::service::Sent;
 use crate::{Deliver, ExtensionFuture};
 
 /// Identifies one bound session among its account's sessions; a rebound resource gets a new value.
@@ -249,8 +250,11 @@ pub trait SessionLookup {
 pub trait DeliveryHandle<A: ChunkAllocator>: HostLookup {
     fn arena(&self) -> Result<Arena<A>, DeliveryError>;
 
-    /// Sends an IQ get or set from a served domain to a bound resource and waits for its result or error.
+    /// Sends an IQ get or set and waits for the result or error that the asked address sends back.
+    /// It goes either from a served domain to a bound resource, or from a local account's bare JID to a full JID at
+    /// another server or component. The account's policies apply to the second kind.
     /// Never await the session whose stanza is being handled: it reads its next stanza only after the current one.
+    /// Ask for an account in detached work: the reply waits for the deliveries ordered before it for that account.
     fn request_iq<'a>(
         &'a self,
         request: RoutedStanza<A>,
@@ -260,7 +264,16 @@ pub trait DeliveryHandle<A: ChunkAllocator>: HostLookup {
         Box::pin(async { Err(DeliveryError) })
     }
 
+    /// Sends a `headline` message from a local account's bare JID to a full JID and never waits for the recipient.
+    /// Both parties' policies apply. Nothing is stored, copied or archived, and a missing resource gets no fallback.
+    /// It is safe inside [`crate::Effects`] ordered for either party.
+    fn account_headline<'a>(&'a self, stanza: RoutedStanza<A>) -> ExtensionFuture<'a, Sent> {
+        let _ = stanza;
+        Box::pin(async { Sent::Failed })
+    }
+
     /// Runs work independently on this worker with its own delivery handle; shutdown cancels it.
+    /// That handle sees current storage only, so it does not apply the rules of an account that was deleted.
     fn detach(&self, work: Deliver<A>) -> Result<(), DeliveryError> {
         let _ = work;
         Err(DeliveryError)

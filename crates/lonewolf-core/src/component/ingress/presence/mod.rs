@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use lonewolf_extension::delivery::{Failure, FailureKind};
 use lonewolf_extension::presence::PresenceRequestType;
-use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
+use lonewolf_storage::roster::{RosterError, RosterJid, RosterReads, SubscriptionState};
+use lonewolf_storage::{RedbRead, Storage, StorageErrorKind};
 use lonewolf_util::arena::ChunkAllocator;
+use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::stanza::PresenceType;
 
 use super::{Context, IngressFailure, apply_subscription_receipt};
 use crate::component::metrics::DropReason;
 use crate::delivery::{report_failure, report_handler_failure, storage_failure};
 use crate::router::{Destination, RoutedStanza};
-use crate::stages::Stage;
 use crate::stages::ingress::{
     peer::{PeerReply, presence as peer_presence},
     presence::{SubscriptionIngress, receive_subscription},
 };
+use crate::stages::{Stage, observe};
 
 #[cfg(test)]
 mod tests;
@@ -74,8 +77,9 @@ pub(super) async fn handle<A: ChunkAllocator + Clone + 'static>(
     let Some(admission) = peer_presence::admit(stage, &account, &view, kind).await? else {
         return Ok(());
     };
-    if kind == PresenceType::Available
-        && destination == Destination::Account
+    let mut observed = observe::observed_presence_kind(&context.router, &account, kind);
+    let filtered = kind == PresenceType::Available && destination == Destination::Account;
+    if (filtered || observed.is_some())
         && let Some(handler) = context
             .router
             .presence_handlers(account.domain())
@@ -86,28 +90,21 @@ pub(super) async fn handle<A: ChunkAllocator + Clone + 'static>(
             .map_err(|_| IngressFailure)?
             .ok_or(IngressFailure)?
             .bare();
-        let fresh;
-        let transaction = if let Some(transaction) = admission.read() {
-            transaction
-        } else {
-            fresh = match context.storage.begin_read().await {
-                Ok(transaction) => transaction,
-                Err(error) => {
-                    report_failure(
-                        storage_failure(error, "presence_filter_begin_read"),
-                        &account,
-                    );
-                    return Ok(());
-                }
-            };
-            &fresh
+        let fresh = match admission.read() {
+            Some(_) => None,
+            None => begin_read(context, &account).await,
         };
-        match handler
-            .accepts_presence(&account, sender, transaction)
-            .await
-        {
-            Ok(true) => {}
-            Ok(false) => {
+        let transaction = admission.read().or(fresh.as_ref());
+        let accepted = match transaction {
+            Some(transaction) => handler
+                .accepts_presence(&account, sender, transaction)
+                .await
+                .map_err(|error| report_handler_failure(&error, &account))
+                .ok(),
+            None => None,
+        };
+        if filtered && accepted != Some(true) {
+            if accepted.is_some() {
                 context
                     .registry
                     .metrics()
@@ -118,14 +115,20 @@ pub(super) async fn handle<A: ChunkAllocator + Clone + 'static>(
                     contact_jid = ?sender.as_str(),
                     "component presence dropped"
                 );
-                return Ok(());
             }
-            Err(error) => {
-                report_handler_failure(&error, &account);
-                return Ok(());
-            }
+            return Ok(());
         }
+        let subscribed = observed.is_some()
+            && accepted == Some(true)
+            && match transaction {
+                Some(transaction) => subscribed_to(transaction, &account, sender).await,
+                None => false,
+            };
+        observed = observed.filter(|_| subscribed);
+    } else {
+        observed = None;
     }
+    let observed = observed.map(|kind| (kind, routed.clone()));
     admission
         .deliver(kind, async {
             if subscription.is_some() {
@@ -134,6 +137,56 @@ pub(super) async fn handle<A: ChunkAllocator + Clone + 'static>(
                 peer_presence::route(&context.router, routed, destination, kind).await
             }
         })
+        .await?;
+    if let Some((kind, stanza)) = &observed {
+        observe::contact_presence(stage, &account, *kind, stanza).await;
+    }
+    Ok(())
+}
+
+/// Returns none after it reports the failure.
+async fn begin_read<A: ChunkAllocator + Clone>(
+    context: &Context<A>,
+    account: &AccountKey,
+) -> Option<RedbRead> {
+    context
+        .storage
+        .begin_read()
         .await
-        .map_err(Into::into)
+        .map_err(|error| {
+            report_failure(
+                storage_failure(error, "presence_filter_begin_read"),
+                account,
+            );
+        })
+        .ok()
+}
+
+/// A contact whose roster item cannot be read counts as not subscribed to.
+async fn subscribed_to(transaction: &RedbRead, account: &AccountKey, contact: JidRef<'_>) -> bool {
+    match transaction
+        .roster_subscription(account, &RosterJid::from(contact))
+        .await
+    {
+        Ok(subscription) => subscription.is_some_and(|subscription| {
+            matches!(
+                subscription.state,
+                SubscriptionState::To | SubscriptionState::Both
+            )
+        }),
+        Err(error) => {
+            let kind = match error {
+                RosterError::Storage(error) => error.kind(),
+                _ => StorageErrorKind::Other,
+            };
+            report_failure(
+                Failure {
+                    kind: FailureKind::Storage(kind),
+                    operation: "observed_presence_roster_read",
+                },
+                account,
+            );
+            false
+        }
+    }
 }

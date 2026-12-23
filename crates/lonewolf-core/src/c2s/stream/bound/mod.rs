@@ -589,7 +589,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                 allocator: &self.allocator,
                 work: &self.work,
             };
-            let delivery = RouterDelivery::new(&self.router, &self.allocator, None);
+            let delivery = RouterDelivery::new(&self.router, &self.storage, &self.allocator, None);
             observe::session(
                 &stage,
                 &delivery,
@@ -1725,7 +1725,12 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
     }
 
     fn delivery(&self) -> RouterDelivery<A> {
-        RouterDelivery::new(&self.router, &self.allocator, Some(&self.registration))
+        RouterDelivery::new(
+            &self.router,
+            &self.storage,
+            &self.allocator,
+            Some(&self.registration),
+        )
     }
 
     fn admit_recipient<R: ArenaRead>(
@@ -2412,8 +2417,12 @@ impl<A: ChunkAllocator + Clone + 'static> ServiceWork<A> {
         if let Some((sender, observed)) = observed {
             let id = sender.session_id();
             let account = sender.account().clone();
-            let delivery =
-                RouterDelivery::with_session(stage.router, stage.allocator, Some(sender));
+            let delivery = RouterDelivery::with_session(
+                stage.router,
+                stage.storage,
+                stage.allocator,
+                Some(sender),
+            );
             let rejection = match &outcome {
                 ServiceOutcome::Rejected {
                     stanza,

@@ -66,7 +66,7 @@ use delivery::{DeliveryFuture, DeliveryHandle};
 use discovery::Discovery;
 use iq::{IqRegistry, IqRequestKey, IqRoute};
 use message::MessageHandler;
-use observer::{MessageObserver, SessionObserver};
+use observer::{ContactPresenceObserver, MessageObserver, SessionObserver};
 use policy::PolicyHandler;
 use presence::{PresenceDecorator, PresenceRegistry, PresenceRequestType};
 use service::ServiceHandler;
@@ -278,6 +278,8 @@ pub struct ExtensionRegistry<A: ChunkAllocator, S: Storage> {
     every_host_accounts: Vec<RegisteredHandler<&'static str, dyn AccountHandler<A, S>>>,
     message_observers: Vec<RegisteredHandler<&'static str, dyn MessageObserver<A, S>>>,
     session_observers: Vec<RegisteredHandler<&'static str, dyn SessionObserver<A, S>>>,
+    contact_presence_observers:
+        Vec<RegisteredHandler<&'static str, dyn ContactPresenceObserver<A, S>>>,
     presence_decorations: Vec<RegisteredDecoration<A, S>>,
     policies: Vec<RegisteredHandler<&'static str, dyn PolicyHandler<S>>>,
     stream_features: String,
@@ -299,6 +301,7 @@ impl<A: ChunkAllocator, S: Storage> Default for ExtensionRegistry<A, S> {
             policies: Vec::new(),
             message_observers: Vec::new(),
             session_observers: Vec::new(),
+            contact_presence_observers: Vec::new(),
             presence_decorations: Vec::new(),
             stream_features: String::new(),
             collectors: Vec::new(),
@@ -357,6 +360,12 @@ impl<A: ChunkAllocator, S: Storage> ExtensionRegistry<A, S> {
         &self,
     ) -> &[RegisteredHandler<&'static str, dyn SessionObserver<A, S>>] {
         &self.session_observers
+    }
+
+    pub fn contact_presence_observers(
+        &self,
+    ) -> &[RegisteredHandler<&'static str, dyn ContactPresenceObserver<A, S>>] {
+        &self.contact_presence_observers
     }
 
     pub fn presence_decorations(&self) -> &[RegisteredDecoration<A, S>] {

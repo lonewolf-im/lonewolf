@@ -320,6 +320,7 @@ fn omitted_get_set_and_missing_account_errors_reply_once_and_set_rolls_back() ->
                         response,
                         delivery: RouterDelivery::new(
                             &session.router,
+                            &fixture.storage,
                             &GlobalChunkAllocator,
                             Some(&session.registration),
                         ),

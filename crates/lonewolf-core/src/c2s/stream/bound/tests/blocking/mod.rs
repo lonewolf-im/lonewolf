@@ -1459,7 +1459,12 @@ fn failed_block_commit_returns_no_success_or_push() -> TestResult {
         let writer = handle.register(owner, Some("writer"), limit).await?;
         let reader = handle.register(owner, Some("reader"), limit).await?;
         reader.handle().tag(SessionTag::Blocklist).await?;
-        let delivery = RouterDelivery::new(&handle, &GlobalChunkAllocator, Some(&writer));
+        let delivery = RouterDelivery::new(
+            &handle,
+            &fixture.storage,
+            &GlobalChunkAllocator,
+            Some(&writer),
+        );
         let mut answer = blocklist_answer(
             &writer,
             IqType::Set,

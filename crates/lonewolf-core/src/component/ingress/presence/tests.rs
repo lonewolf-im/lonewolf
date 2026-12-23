@@ -11,11 +11,15 @@ use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
 };
 use lonewolf_extension::blocking::{Blocking, NAME};
+use lonewolf_extension::delivery::{DeliveryFuture, DeliveryHandle};
+use lonewolf_extension::observer::{ContactPresence, ContactPresenceKind, ContactPresenceObserver};
 use lonewolf_extension::presence::{PresenceFuture, PresenceHandler, PresenceRequestType};
 use lonewolf_extension::{Extension, Extensions, RegistrationError, Slots};
 use lonewolf_storage::account::{AccountKey, AccountWrites, NewAccount};
 use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
-use lonewolf_storage::roster::RosterJid;
+use lonewolf_storage::roster::{
+    RosterItem, RosterJid, RosterQuota, RosterSubscription, RosterWrites, SubscriptionState,
+};
 use lonewolf_storage::{RedbRead, RedbStorage, Storage, WriteTransaction};
 use lonewolf_util::arena::{Arena, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::{Jid, JidRef};
@@ -23,6 +27,8 @@ use lonewolf_xmpp::stanza::{
     PresenceType, RoutedStanza, Stanza, StanzaErrorCondition, StanzaNamespace, StanzaType,
     error_element_in,
 };
+use parking_lot::Mutex as PlMutex;
+use redb::{Database, ReadableTable, TableDefinition};
 
 use super::super::{Context, dispatch};
 use crate::Config;
@@ -371,6 +377,271 @@ fn component_unavailable_presence_never_retires_a_resource() -> Result<(), Box<d
         drop(desk);
         work.drain().await;
         router.shutdown().await?;
+        Ok(())
+    })
+}
+
+struct PresenceWitness(PlMutex<Vec<ContactPresenceKind>>);
+
+impl Extension<GlobalChunkAllocator, RedbStorage> for PresenceWitness {
+    fn name(&self) -> &'static str {
+        "presence-witness"
+    }
+
+    fn register(
+        self: Arc<Self>,
+        _: &str,
+        slots: &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        slots.contact_presence_observer(self);
+        Ok(())
+    }
+}
+
+impl ContactPresenceObserver<GlobalChunkAllocator, RedbStorage> for PresenceWitness {
+    fn contact_presence<'a>(
+        &'a self,
+        presence: ContactPresence<'a, GlobalChunkAllocator>,
+        _: &'a RedbStorage,
+        _: &'a dyn DeliveryHandle<GlobalChunkAllocator>,
+    ) -> DeliveryFuture<'a> {
+        Box::pin(async move {
+            assert_eq!(presence.account.as_str(), "bob@localhost");
+            self.0.lock().push(presence.kind);
+            Ok(())
+        })
+    }
+}
+
+struct AcceptingPresenceFilter;
+
+impl Extension<GlobalChunkAllocator, RedbStorage> for AcceptingPresenceFilter {
+    fn name(&self) -> &'static str {
+        "accepting-presence-filter"
+    }
+
+    fn register(
+        self: Arc<Self>,
+        _: &str,
+        slots: &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        slots.presence(PresenceRequestType::Available, self)
+    }
+}
+
+impl PresenceHandler<GlobalChunkAllocator, RedbStorage> for AcceptingPresenceFilter {}
+
+struct Observed {
+    delivered: Vec<StanzaType>,
+    failed_checks: usize,
+    kinds: Vec<ContactPresenceKind>,
+}
+
+async fn send_each_kind(
+    storage: &RedbStorage,
+    extensions: &[&'static str],
+) -> Result<Observed, Box<dyn Error>> {
+    const DOMAIN: &str = "muc.localhost";
+    let config = Config::default();
+    let filter = Arc::new(FailingPresenceFilter(AtomicUsize::new(0)));
+    let witness = Arc::new(PresenceWitness(PlMutex::default()));
+    let mut catalog = Extensions::default();
+    catalog.register(filter.clone())?;
+    catalog.register(Arc::new(AcceptingPresenceFilter))?;
+    catalog.register(witness.clone())?;
+    let router = Router::new(
+        Hosts::new(&config.hosts, None)?,
+        LocalRouter::new(GlobalChunkAllocator),
+    )
+    .with_extensions(BTreeMap::from([(
+        "localhost".into(),
+        catalog.enable_host("localhost", extensions.iter().copied())?,
+    )]));
+    let mut work = WorkGroup::new();
+    let context = Context {
+        router: router.handle(),
+        storage: storage.clone(),
+        allocator: GlobalChunkAllocator,
+        work: work.handle(),
+        registry: ComponentRegistry::new(
+            &config.components,
+            crate::component::credentials::load(&config.components)?,
+            &config.limits.components,
+            ComponentMetrics::new(1, 1),
+        ),
+        connection_id: 1,
+    };
+    let desk = context
+        .router
+        .register(&bob()?, Some("desk"), NonZeroUsize::MIN)
+        .await?;
+    desk.handle()
+        .set_presence(
+            Some(0),
+            parsed("<presence from='bob@localhost/desk'/>").await?,
+            None,
+        )
+        .await?;
+    for tail in [
+        "to='bob@localhost'/>",
+        "to='bob@localhost/desk'/>",
+        "to='bob@localhost' type='unavailable'/>",
+        "to='bob@localhost/desk' type='error'><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></presence>",
+        "to='bob@localhost' type='subscribe'/>",
+        "to='bob@localhost' type='unsubscribed'/>",
+        "to='bob@localhost' type='probe'/>",
+    ] {
+        let stanza = parsed(&format!("<presence from='room@muc.localhost/guest' {tail}")).await?;
+        dispatch(&context, DOMAIN, stanza)
+            .await
+            .map_err(|_| "component dispatch")?;
+    }
+    let delivered = desk
+        .take_queued()
+        .iter()
+        .map(|entry| entry.stanza.resolve().map(|view| view.stanza_type()))
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(desk);
+    work.drain().await;
+    router.shutdown().await?;
+    Ok(Observed {
+        delivered,
+        failed_checks: filter.0.load(Ordering::Relaxed),
+        kinds: std::mem::take(&mut *witness.0.lock()),
+    })
+}
+
+fn bob() -> Result<AccountKey, Box<dyn Error>> {
+    let mut arena = Arena::try_new(Default::default())?;
+    let jid = Jid::parse_in("bob@localhost", &mut arena)?;
+    Ok(AccountKey::try_from(jid.resolve(&arena)?)?)
+}
+
+async fn put_contact(
+    storage: &RedbStorage,
+    state: SubscriptionState,
+) -> Result<(), Box<dyn Error>> {
+    let mut arena = Arena::try_new(Default::default())?;
+    let contact = Jid::parse_in("room@muc.localhost", &mut arena)?;
+    let mut write = storage.begin_write().await?;
+    write
+        .put_roster_item(
+            &bob()?,
+            &RosterItem {
+                jid: RosterJid::from(contact.resolve(&arena)?),
+                name: None,
+                groups: Vec::new(),
+                subscription: RosterSubscription {
+                    state,
+                    ..Default::default()
+                },
+            },
+            RosterQuota::default(),
+        )
+        .await?;
+    write.commit().await?;
+    Ok(())
+}
+
+async fn create_bob(storage: &RedbStorage) -> Result<(), Box<dyn Error>> {
+    let mut write = storage.begin_write().await?;
+    write
+        .create_account(NewAccount {
+            key: bob()?,
+            credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
+                [1; 16],
+                SCRAM_POLICY_ITERATIONS,
+                [2; 20],
+                [3; 20],
+            ))),
+        })
+        .await?;
+    write.commit().await?;
+    Ok(())
+}
+
+const DELIVERED: [StanzaType; 6] = [
+    StanzaType::Presence(PresenceType::Available),
+    StanzaType::Presence(PresenceType::Available),
+    StanzaType::Presence(PresenceType::Unavailable),
+    StanzaType::Presence(PresenceType::Error),
+    StanzaType::Presence(PresenceType::Subscribe),
+    StanzaType::Presence(PresenceType::Unsubscribed),
+];
+
+#[test]
+fn component_presence_is_observed_only_when_accepted_from_a_subscribed_contact()
+-> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("state.redb"))?;
+        create_bob(&storage).await?;
+        let accepting = ["accepting-presence-filter", "presence-witness"];
+        for (state, subscribed) in [
+            (None, false),
+            (Some(SubscriptionState::None), false),
+            (Some(SubscriptionState::From), false),
+            (Some(SubscriptionState::To), true),
+            (Some(SubscriptionState::Both), true),
+        ] {
+            if let Some(state) = state {
+                put_contact(&storage, state).await?;
+            }
+            let observed = send_each_kind(&storage, &accepting).await?;
+            let kinds: &[ContactPresenceKind] = if subscribed {
+                &[
+                    ContactPresenceKind::Available,
+                    ContactPresenceKind::Available,
+                    ContactPresenceKind::Unavailable,
+                    ContactPresenceKind::Error,
+                ]
+            } else {
+                &[]
+            };
+            assert_eq!(observed.kinds, kinds, "{state:?}");
+            assert_eq!(observed.delivered, DELIVERED, "{state:?}");
+        }
+
+        let observed =
+            send_each_kind(&storage, &["failing-presence-filter", "presence-witness"]).await?;
+        assert!(observed.kinds.is_empty());
+        assert_eq!(observed.failed_checks, 4);
+        assert_eq!(observed.delivered, DELIVERED[1..]);
+
+        let observed = send_each_kind(&storage, &["presence-witness"]).await?;
+        assert!(observed.kinds.is_empty());
+        assert_eq!(observed.delivered, DELIVERED);
+        Ok(())
+    })
+}
+
+#[test]
+fn component_presence_from_an_unreadable_contact_is_delivered_but_not_observed()
+-> Result<(), Box<dyn Error>> {
+    Runtime::new()?.block_on(async {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("state.redb");
+        let storage = RedbStorage::open(&path)?;
+        create_bob(&storage).await?;
+        put_contact(&storage, SubscriptionState::Both).await?;
+        drop(storage);
+
+        let items: TableDefinition<&str, &[u8]> = TableDefinition::new("lonewolf_roster_items");
+        let database = Database::open(&path)?;
+        let write = database.begin_write()?;
+        {
+            let mut table = write.open_table(items)?;
+            let key = table.first()?.ok_or("roster item")?.0.value().to_owned();
+            table.insert(key.as_str(), [u8::MAX].as_slice())?;
+        }
+        write.commit()?;
+        drop(database);
+
+        let storage = RedbStorage::open(&path)?;
+        let observed =
+            send_each_kind(&storage, &["accepting-presence-filter", "presence-witness"]).await?;
+        assert!(observed.kinds.is_empty());
+        assert_eq!(observed.delivered, DELIVERED);
         Ok(())
     })
 }

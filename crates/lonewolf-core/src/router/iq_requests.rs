@@ -22,6 +22,7 @@ pub(crate) struct IqRequests<A: ChunkAllocator> {
 }
 
 struct Waiting<A: ChunkAllocator> {
+    requester: Box<str>,
     responder: Box<str>,
     reply: oneshot::Sender<RoutedStanza<A>>,
 }
@@ -46,7 +47,11 @@ impl<A: ChunkAllocator> IqRequests<A> {
         })
     }
 
-    pub(crate) fn register(self: &Arc<Self>, responder: &str) -> Result<PendingIq<A>, RouterError> {
+    pub(crate) fn register(
+        self: &Arc<Self>,
+        requester: &str,
+        responder: &str,
+    ) -> Result<PendingIq<A>, RouterError> {
         let mut pending = self.pending.lock();
         if pending.len() >= self.limit {
             return Err(RouterError::ResourceLimit);
@@ -56,6 +61,7 @@ impl<A: ChunkAllocator> IqRequests<A> {
         pending.insert(
             id,
             Waiting {
+                requester: requester.into(),
                 responder: responder.into(),
                 reply,
             },
@@ -67,7 +73,20 @@ impl<A: ChunkAllocator> IqRequests<A> {
         })
     }
 
-    pub(crate) fn complete(&self, id: &str, from: &str, response: RoutedStanza<A>) -> bool {
+    /// Completes the pending request that this result or error answers, if there is one.
+    pub(crate) fn offer(&self, reply: &RoutedStanza<A>) -> bool {
+        let Ok(view) = reply.resolve() else {
+            return false;
+        };
+        let (Ok(Some(id)), Ok(Some(from)), Ok(Some(to))) = (view.id(), view.from(), view.to())
+        else {
+            return false;
+        };
+        self.complete(id, from.as_str(), to.as_str(), reply.clone())
+    }
+
+    /// A reply sent to another account passed that account's policy instead of the requester's, so `to` must match too.
+    fn complete(&self, id: &str, from: &str, to: &str, response: RoutedStanza<A>) -> bool {
         let Some(id) = id
             .strip_prefix(ID_PREFIX)
             .and_then(|id| id.parse::<u64>().ok())
@@ -75,10 +94,9 @@ impl<A: ChunkAllocator> IqRequests<A> {
             return false;
         };
         let mut pending = self.pending.lock();
-        if pending
-            .get(&id)
-            .is_none_or(|waiting| waiting.responder.as_ref() != from)
-        {
+        if pending.get(&id).is_none_or(|waiting| {
+            waiting.responder.as_ref() != from || waiting.requester.as_ref() != to
+        }) {
             return false;
         }
         if let Some(waiting) = pending.remove(&id) {
@@ -131,10 +149,11 @@ mod tests {
     fn complete_delivers_to_the_matching_responder() -> Result<(), Box<dyn Error>> {
         Runtime::new()?.block_on(async {
             let requests = IqRequests::new();
-            let mut pending = requests.register("bob@localhost/desk")?;
+            let mut pending = requests.register("localhost", "bob@localhost/desk")?;
             assert!(requests.complete(
                 &format!("{ID_PREFIX}{}", pending.id),
                 "bob@localhost/desk",
+                "localhost",
                 response()?
             ));
             let response = pending.response().await.ok_or("missing response")?;
@@ -148,21 +167,22 @@ mod tests {
     }
 
     #[test]
-    fn complete_ignores_other_senders_and_keeps_waiting() -> Result<(), Box<dyn Error>> {
+    fn complete_ignores_other_addresses_and_keeps_waiting() -> Result<(), Box<dyn Error>> {
         Runtime::new()?.block_on(async {
             let requests = IqRequests::new();
-            let mut pending = requests.register("bob@localhost/desk")?;
+            let mut pending = requests.register("localhost", "bob@localhost/desk")?;
             let id = format!("{ID_PREFIX}{}", pending.id);
-            for (id, sender) in [
-                ("untracked", "bob@localhost/desk"),
-                ("lw-iq-invalid", "bob@localhost/desk"),
-                (id.as_str(), "carol@localhost/desk"),
-                (id.as_str(), "bob@localhost/phone"),
+            for (id, sender, recipient) in [
+                ("untracked", "bob@localhost/desk", "localhost"),
+                ("lw-iq-invalid", "bob@localhost/desk", "localhost"),
+                (id.as_str(), "carol@localhost/desk", "localhost"),
+                (id.as_str(), "bob@localhost/phone", "localhost"),
+                (id.as_str(), "bob@localhost/desk", "carol@localhost"),
             ] {
-                assert!(!requests.complete(id, sender, response()?));
+                assert!(!requests.complete(id, sender, recipient, response()?));
                 assert_eq!(requests.pending.lock().len(), 1);
             }
-            assert!(requests.complete(&id, "bob@localhost/desk", response()?));
+            assert!(requests.complete(&id, "bob@localhost/desk", "localhost", response()?));
             assert!(pending.response().await.is_some());
             Ok(())
         })
@@ -171,9 +191,9 @@ mod tests {
     #[test]
     fn dropping_a_pending_request_frees_its_slot() -> Result<(), Box<dyn Error>> {
         let requests = IqRequests::<GlobalChunkAllocator>::with_limit(1);
-        let pending = requests.register("bob@localhost/desk")?;
+        let pending = requests.register("localhost", "bob@localhost/desk")?;
         drop(pending);
-        let _next = requests.register("bob@localhost/desk")?;
+        let _next = requests.register("localhost", "bob@localhost/desk")?;
         assert_eq!(requests.pending.lock().len(), 1);
         Ok(())
     }
@@ -181,10 +201,10 @@ mod tests {
     #[test]
     fn register_fails_beyond_the_pending_limit() -> Result<(), Box<dyn Error>> {
         let requests = IqRequests::<GlobalChunkAllocator>::with_limit(2);
-        let _first = requests.register("bob@localhost/desk")?;
-        let _second = requests.register("carol@localhost/desk")?;
+        let _first = requests.register("localhost", "bob@localhost/desk")?;
+        let _second = requests.register("localhost", "carol@localhost/desk")?;
         assert!(matches!(
-            requests.register("alice@localhost/desk"),
+            requests.register("localhost", "alice@localhost/desk"),
             Err(RouterError::ResourceLimit)
         ));
         assert_eq!(requests.pending.lock().len(), 2);

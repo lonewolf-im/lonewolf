@@ -122,6 +122,7 @@ const SUBSCRIPTION_KINDS: [PresenceRequestType; 4] = [
 
 pub fn catalog() -> TestResult<Extensions<Arc<PooledChunkAllocator>, RedbStorage>> {
     let mut extensions = Extensions::default();
+    super::account_delivery::register(&mut extensions)?;
     extensions.register(Arc::new(PresencePolicyWitness))?;
     extensions.register(Arc::new(TestService {
         joined: PlMutex::new(BTreeSet::new()),

@@ -279,6 +279,20 @@ struct PresenceSpec<'a, 'r> {
     codes: &'a [&'a str],
 }
 
+impl<'a> PresenceSpec<'a, '_> {
+    fn unavailable(seen: Seen<'a>, codes: &'a [&'a str]) -> Self {
+        Self {
+            unavailable: true,
+            lang: None,
+            retained: None,
+            status: None,
+            seen,
+            destroy: None,
+            codes,
+        }
+    }
+}
+
 fn presence_stanza<A: ChunkAllocator>(
     from: Jid,
     to: Jid,
@@ -368,15 +382,8 @@ fn kicked_presence<A: ChunkAllocator>(
 ) -> Result<Stanza, DeliveryError> {
     let member = &kicked.occupant.member;
     let from = env.occupant(&member.nick, arena)?;
-    let spec = PresenceSpec {
-        unavailable: true,
-        lang: None,
-        retained: None,
-        status: None,
-        seen: Seen::left(member, sees_jids).moderated(actor, kicked.reason.as_deref()),
-        destroy: None,
-        codes: removal_codes(kicked.removal, own),
-    };
+    let seen = Seen::left(member, sees_jids).moderated(actor, kicked.reason.as_deref());
+    let spec = PresenceSpec::unavailable(seen, removal_codes(kicked.removal, own));
     Ok(presence_stanza(from, to, &spec, arena)?)
 }
 
@@ -749,15 +756,7 @@ fn reply_stanza<A: ChunkAllocator>(
             actor: None,
             reason: None,
         };
-        let spec = PresenceSpec {
-            unavailable: true,
-            lang: None,
-            retained: None,
-            status: None,
-            seen,
-            destroy: None,
-            codes: &NOT_JOINED_STATUSES,
-        };
+        let spec = PresenceSpec::unavailable(seen, &NOT_JOINED_STATUSES);
         return Ok(presence_stanza(addressed, to, &spec, arena)?);
     }
     let payload = match reply {
@@ -1412,23 +1411,14 @@ impl<A: ChunkAllocator> Broadcast<A> {
         let codes: &[&str] = if *failed { &["110", "333"] } else { &["110"] };
         let spec = if *destroyed {
             PresenceSpec {
-                unavailable: true,
-                lang: None,
-                retained: None,
-                status: None,
-                seen: Seen::destroyed(&leaver.member, sees_jids),
                 destroy: Some(Destroy::default()),
-                codes,
+                ..PresenceSpec::unavailable(Seen::destroyed(&leaver.member, sees_jids), codes)
             }
         } else {
             PresenceSpec {
-                unavailable: true,
                 lang: lang.as_deref(),
-                retained: None,
                 status: status.as_deref(),
-                seen: Seen::left(&leaver.member, sees_jids),
-                destroy: None,
-                codes,
+                ..PresenceSpec::unavailable(Seen::left(&leaver.member, sees_jids), codes)
             }
         };
         let stanza = presence_builder(from, to, &spec, arena)?
@@ -1464,15 +1454,8 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 } else {
                     &["303"]
                 };
-                let spec = PresenceSpec {
-                    unavailable: true,
-                    lang: None,
-                    retained: None,
-                    status: None,
-                    seen: Seen::renamed(&occupant.member, target.sees_jids),
-                    destroy: None,
-                    codes,
-                };
+                let seen = Seen::renamed(&occupant.member, target.sees_jids);
+                let spec = PresenceSpec::unavailable(seen, codes);
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
             Cast::Renamed {
@@ -1536,15 +1519,7 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 } else {
                     (Seen::left(&mover.member, target.sees_jids), &[])
                 };
-                let spec = PresenceSpec {
-                    unavailable: true,
-                    lang: None,
-                    retained: None,
-                    status: None,
-                    seen,
-                    destroy: None,
-                    codes,
-                };
+                let spec = PresenceSpec::unavailable(seen, codes);
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
             Cast::Departed {
@@ -1555,14 +1530,12 @@ impl<A: ChunkAllocator> Broadcast<A> {
                 ..
             } => {
                 let from = self.env.occupant(&leaver.member.nick, arena)?;
+                let seen = Seen::left(&leaver.member, target.sees_jids);
+                let codes: &[&str] = if *failed { &["333"] } else { &[] };
                 let spec = PresenceSpec {
-                    unavailable: true,
                     lang: lang.as_deref(),
-                    retained: None,
                     status: status.as_deref(),
-                    seen: Seen::left(&leaver.member, target.sees_jids),
-                    destroy: None,
-                    codes: if *failed { &["333"] } else { &[] },
+                    ..PresenceSpec::unavailable(seen, codes)
                 };
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
@@ -1573,32 +1546,21 @@ impl<A: ChunkAllocator> Broadcast<A> {
             } => {
                 let member = own_row(&mut self.member, members, target)?;
                 let from = self.env.occupant(&member.nick, arena)?;
+                let seen = Seen::destroyed(member, target.sees_jids);
                 let spec = PresenceSpec {
-                    unavailable: true,
-                    lang: None,
-                    retained: None,
-                    status: None,
-                    seen: Seen::destroyed(member, target.sees_jids),
                     destroy: Some(Destroy {
                         alternate: alternate.as_deref(),
                         reason: reason.as_deref(),
                     }),
-                    codes: &["110"],
+                    ..PresenceSpec::unavailable(seen, &["110"])
                 };
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
             Cast::Closed { members } => {
                 let member = own_row(&mut self.member, members, target)?;
                 let from = self.env.occupant(&member.nick, arena)?;
-                let spec = PresenceSpec {
-                    unavailable: true,
-                    lang: None,
-                    retained: None,
-                    status: None,
-                    seen: Seen::left(member, target.sees_jids),
-                    destroy: None,
-                    codes: &["110", "332"],
-                };
+                let seen = Seen::left(member, target.sees_jids);
+                let spec = PresenceSpec::unavailable(seen, &["110", "332"]);
                 Ok(presence_stanza(from, to, &spec, arena)?)
             }
             Cast::Message { nick, message } => {

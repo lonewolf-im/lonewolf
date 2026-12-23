@@ -214,6 +214,14 @@
     </implements>
     <implements>
       <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0115.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:version>1.6.0</xmpp:version>
+        <xmpp:note xml:lang="en">Lonewolf reads the capabilities of its users' clients and of their remote contacts' clients to learn which personal eventing notifications they want, but sends none yet. It verifies and shares SHA-1 answers; for another hash function, it asks each client. It does not announce its own capabilities or remove repeated ones from presence. Not in a release yet.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0128.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.0.1</xmpp:version>

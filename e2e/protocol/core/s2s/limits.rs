@@ -2,9 +2,56 @@
 
 use std::net::Ipv4Addr;
 
-use crate::support::federation::peer::{self, RawS2sListener};
+use crate::support::federation::peer::{self, RawS2sListener, RawS2sPeer};
 use crate::support::federation::single::SingleServer;
-use crate::support::{PASSWORD, TestResult};
+use crate::support::{Client, PASSWORD, TestResult};
+
+fn connect_peer(
+    fixture: &SingleServer,
+    alice: &mut Client,
+    mode: &str,
+    limits: &str,
+) -> TestResult<RawS2sPeer> {
+    if mode == "inbound_bidi" {
+        let mut stream = fixture.connect()?;
+        stream.expect_starttls_features()?;
+        let mut stream = stream.start_tls(fixture.client_config()?)?;
+        stream.expect_external_and_bidi_offered()?;
+        stream.send(&format!("<bidi xmlns='urn:xmpp:bidi'>{limits}</bidi>"))?;
+        stream.auth_external(Some("b.test"))?;
+        stream.expect_sasl_success()?;
+        let stream = stream.restart("b.test", "a.test")?;
+        fixture
+            .suite
+            .wait_for_metric("lonewolf_s2s_bidi_streams{direction=\"inbound\"} 1")?;
+        return Ok(stream);
+    }
+    let listener = RawS2sListener::bind()?.advertising("", limits, "");
+    fixture.dns.srv(
+        "b.test",
+        &[(0, 0, listener.address()?.port(), "server.b.test")],
+    );
+    fixture.dns.a("server.b.test", Ipv4Addr::LOCALHOST);
+    alice.send(
+        "<message to='bob@b.test/phone' type='chat' id='establish'><body>ready</body></message>",
+    )?;
+    let config = peer::server_config(
+        &fixture.ca,
+        fixture
+            .ca
+            .server(fixture.directory.path(), "peer", &["b.test"])?,
+        "a.test",
+    )?;
+    let mut stream = if mode == "outbound_bidi" {
+        let (stream, requested) = listener.accept_offering_bidi("b.test", "a.test", config)?;
+        assert!(requested);
+        stream
+    } else {
+        listener.accept("b.test", "a.test", config, true)?
+    };
+    assert_eq!(stream.receive()?.attribute("id"), Some("establish"));
+    Ok(stream)
+}
 
 #[test]
 fn oversized_heads_bounce_then_smaller_stanzas_use_the_same_physical_connection() -> TestResult {
@@ -16,44 +63,7 @@ fn oversized_heads_bounce_then_smaller_stanzas_use_the_same_physical_connection(
         };
         fixture.suite.create_account("alice", PASSWORD)?;
         let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
-        let listener = RawS2sListener::bind()?.advertising("", &peer::limits_xml(500, 0), "");
-        let mut stream = if mode == "inbound_bidi" {
-            let mut stream = fixture.connect()?;
-            stream.expect_starttls_features()?;
-            let mut stream = stream.start_tls(fixture.client_config()?)?;
-            stream.expect_external_and_bidi_offered()?;
-            stream.send(&format!(
-                "<bidi xmlns='urn:xmpp:bidi'>{}</bidi>",
-                peer::limits_xml(500, 0)
-            ))?;
-            stream.auth_external(Some("b.test"))?;
-            stream.expect_sasl_success()?;
-            stream.restart("b.test", "a.test")?
-        } else {
-            fixture.dns.srv(
-                "b.test",
-                &[(0, 0, listener.address()?.port(), "server.b.test")],
-            );
-            fixture.dns.a("server.b.test", Ipv4Addr::LOCALHOST);
-            alice.send("<message to='bob@b.test/phone' type='chat' id='establish'><body>ready</body></message>")?;
-            let config = peer::server_config(
-                &fixture.ca,
-                fixture
-                    .ca
-                    .server(fixture.directory.path(), "peer", &["b.test"])?,
-                "a.test",
-            )?;
-            let mut stream = if mode == "outbound_bidi" {
-                let (stream, requested) =
-                    listener.accept_offering_bidi("b.test", "a.test", config)?;
-                assert!(requested);
-                stream
-            } else {
-                listener.accept("b.test", "a.test", config, true)?
-            };
-            assert_eq!(stream.receive()?.attribute("id"), Some("establish"));
-            stream
-        };
+        let mut stream = connect_peer(&fixture, &mut alice, mode, &peer::limits_xml(500, 0))?;
         let direction = if mode == "inbound_bidi" {
             "inbound"
         } else {
@@ -191,6 +201,47 @@ fn tls_clears_plaintext_advice_and_final_features_replace_or_retain_tls_advice()
         stream.close()?;
         alice.close()?;
         fixture.stop()?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_peer_that_announces_no_size_gets_no_stanza_above_the_assumed_limit() -> TestResult {
+    let above = ">".repeat(98_304);
+    let below = ">".repeat(98_200);
+    let sizeless = "<limits xmlns='urn:xmpp:stream-limits:0'/>";
+    let larger = peer::limits_xml(1_048_576, 0);
+    for mode in ["inbound_bidi", "outbound_bidi", "outbound_unidirectional"] {
+        for (limits, text, delivered) in [
+            ("", &above, false),
+            (sizeless, &above, false),
+            (&larger, &above, true),
+            ("", &below, true),
+        ] {
+            let mut fixture = if mode == "outbound_unidirectional" {
+                SingleServer::start("")?
+            } else {
+                SingleServer::start_bidirectional("")?
+            };
+            fixture.suite.create_account("alice", PASSWORD)?;
+            let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+            let mut stream = connect_peer(&fixture, &mut alice, mode, limits)?;
+            alice.send(&format!(
+                "<message to='bob@b.test/phone' type='chat' id='large'><body>{text}</body></message>"
+            ))?;
+            if delivered {
+                let large = stream.receive()?;
+                assert_eq!(large.attribute("id"), Some("large"));
+                assert_eq!(large.child("jabber:server", "body")?.text, *text);
+            } else {
+                super::negotiation::expect_bounce(&mut alice, "large", "policy-violation")?;
+            }
+            alice.send("<message to='bob@b.test/phone' type='chat' id='following'><body>ok</body></message>")?;
+            assert_eq!(stream.receive()?.attribute("id"), Some("following"));
+            stream.close()?;
+            alice.close()?;
+            fixture.stop()?;
+        }
     }
     Ok(())
 }

@@ -10,6 +10,7 @@ use prometheus_client::metrics::MetricType;
 use prometheus_client::metrics::gauge::ConstGauge;
 
 use crate::metrics::{encode_counter, label};
+use crate::service::Sent;
 
 label! {
     pub(super) Operation {
@@ -63,6 +64,19 @@ label! {
     }
 }
 
+impl From<Sent> for NotificationOutcome {
+    fn from(sent: Sent) -> Self {
+        match sent {
+            Sent::Delivered => Self::Delivered,
+            Sent::Filtered => Self::Filtered,
+            Sent::Gone => Self::Gone,
+            Sent::Busy => Self::Busy,
+            Sent::Unroutable => Self::Unroutable,
+            Sent::Failed => Self::Failed,
+        }
+    }
+}
+
 label! {
     pub(super) QueryOutcome {
         Verified => "verified",
@@ -104,6 +118,10 @@ pub(super) struct PepMetrics {
 impl PepMetrics {
     pub(super) fn request(&self, operation: Operation, outcome: RequestOutcome) {
         self.requests[operation as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn notification(&self, kind: NotificationKind, outcome: NotificationOutcome) {
+        self.notifications[kind as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn query(&self, outcome: QueryOutcome) {

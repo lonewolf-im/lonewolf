@@ -2,7 +2,7 @@
 
 //! Learns which nodes each available resource wants, from the capabilities in its presence (XEP-0060 §9.2).
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use lonewolf_storage::account::AccountKey;
@@ -31,8 +31,8 @@ use crate::{Deliver, Effects, ExtensionFuture};
 mod directory;
 mod line;
 
-pub(super) use directory::Directory;
-use directory::{Answer, Query, Report, Sighting, Target};
+use directory::{Admission, Answer, Query, Report, Sighting, Target};
+pub(super) use directory::{Directory, Introduction};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -65,11 +65,21 @@ pub(super) trait InterestSink<A: ChunkAllocator, S: Storage>: Send + Sync {
 pub(super) struct Observer<A: ChunkAllocator, S: Storage> {
     directory: Arc<Directory>,
     sink: Arc<dyn InterestSink<A, S>>,
+    storage: Arc<OnceLock<S>>,
 }
 
 impl<A: ChunkAllocator, S: Storage> Observer<A, S> {
-    pub(super) fn new(directory: Arc<Directory>, sink: Arc<dyn InterestSink<A, S>>) -> Self {
-        Self { directory, sink }
+    /// Sets `storage` when the first resource becomes available.
+    pub(super) fn new(
+        directory: Arc<Directory>,
+        sink: Arc<dyn InterestSink<A, S>>,
+        storage: Arc<OnceLock<S>>,
+    ) -> Self {
+        Self {
+            directory,
+            sink,
+            storage,
+        }
     }
 
     async fn available(
@@ -79,14 +89,19 @@ impl<A: ChunkAllocator, S: Storage> Observer<A, S> {
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<(), DeliveryError> {
-        let mut admitted = None;
+        self.storage.get_or_init(|| storage.clone());
+        let mut admission = None;
         loop {
-            match self.directory.sight(tracked, announced, admitted) {
+            match self.directory.sight(tracked, announced, admission) {
                 Sighting::Unknown { epoch } => {
-                    if !shares_presence(tracked, storage).await {
+                    let Tracked::Remote { account, resource } = tracked else {
+                        return Err(DeliveryError);
+                    };
+                    let Some(subscriber) = is_subscriber(account, resource, storage).await else {
+                        self.directory.end(account.as_str(), resource.as_str());
                         return Ok(());
-                    }
-                    admitted = Some(epoch);
+                    };
+                    admission = Some(Admission { epoch, subscriber });
                 }
                 Sighting::Known(None) => return Ok(()),
                 Sighting::Known(Some(added)) => {
@@ -97,16 +112,37 @@ impl<A: ChunkAllocator, S: Storage> Observer<A, S> {
                         .await;
                 }
                 Sighting::Ask(query) => {
-                    let sink = Arc::clone(&self.sink);
-                    let storage = storage.clone();
-                    // Without room for the work, the dropped request leaves the resource without interest.
-                    let _ = delivery.detach(Box::new(move |delivery| {
-                        Box::pin(async move { resolve(query, &*sink, &storage, delivery).await })
-                    }));
+                    self.ask(query, storage, delivery);
                     return Ok(());
                 }
             }
         }
+    }
+
+    pub(super) async fn introduce(
+        &self,
+        introduction: Introduction,
+        delivery: &dyn DeliveryHandle<A>,
+    ) -> Result<(), DeliveryError> {
+        let Some(storage) = self.storage.get() else {
+            return Ok(());
+        };
+        for query in introduction.queries {
+            self.ask(query, storage, delivery);
+        }
+        for report in &introduction.known {
+            deliver(report, &*self.sink, storage, delivery).await?;
+        }
+        Ok(())
+    }
+
+    fn ask(&self, query: Query, storage: &S, delivery: &dyn DeliveryHandle<A>) {
+        let sink = Arc::clone(&self.sink);
+        let storage = storage.clone();
+        // Without room for the work, the dropped request leaves the resource without interest.
+        let _ = delivery.detach(Box::new(move |delivery| {
+            Box::pin(async move { resolve(query, &*sink, &storage, delivery).await })
+        }));
     }
 }
 
@@ -202,11 +238,13 @@ impl<A: ChunkAllocator, S: Storage> AccountHandler<A, S> for Observer<A, S> {
     }
 }
 
-/// Whether the account lets the contact see its presence. A roster that cannot be read admits nobody.
-async fn shares_presence<S: Storage>(tracked: Tracked<'_>, storage: &S) -> bool {
-    let Tracked::Remote { account, resource } = tracked else {
-        return true;
-    };
+/// Whether the contact may see the account's presence. `None` when neither sees the other's, or when the roster cannot
+/// be read.
+async fn is_subscriber<S: Storage>(
+    account: &AccountKey,
+    resource: JidRef<'_>,
+    storage: &S,
+) -> Option<bool> {
     let contact = RosterJid::from(resource.bare());
     let subscription = async {
         storage
@@ -217,12 +255,11 @@ async fn shares_presence<S: Storage>(tracked: Tracked<'_>, storage: &S) -> bool 
             .await
     };
     match subscription.await {
-        Ok(subscription) => subscription.is_some_and(|subscription| {
-            matches!(
-                subscription.state,
-                SubscriptionState::From | SubscriptionState::Both
-            )
-        }),
+        Ok(subscription) => match subscription?.state {
+            SubscriptionState::From | SubscriptionState::Both => Some(true),
+            SubscriptionState::To => Some(false),
+            SubscriptionState::None => None,
+        },
         Err(error) => {
             let kind = match error {
                 RosterError::Storage(error) => error.kind(),
@@ -234,7 +271,7 @@ async fn shares_presence<S: Storage>(tracked: Tracked<'_>, storage: &S) -> bool 
                 account_jid = ?account.as_str(),
                 "internal operation failed"
             );
-            false
+            None
         }
     }
 }
@@ -361,7 +398,10 @@ fn request<A: ChunkAllocator>(
 }
 
 /// Skips the preparation that the address already went through before it was tracked.
-fn tracked_jid<A: ChunkAllocator>(text: &str, arena: &mut Arena<A>) -> Result<Jid, JidError> {
+pub(super) fn tracked_jid<A: ChunkAllocator>(
+    text: &str,
+    arena: &mut Arena<A>,
+) -> Result<Jid, JidError> {
     let (bare, resource) = text
         .split_once('/')
         .map_or((text, None), |(bare, resource)| (bare, Some(resource)));

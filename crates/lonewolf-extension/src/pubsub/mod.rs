@@ -9,13 +9,20 @@ use lonewolf_storage::pubsub::PubsubQuota;
 
 mod access;
 mod config;
+mod notify;
 mod ops;
 mod protocol;
+
+pub(crate) use notify::parse_payload;
+pub(crate) use ops::random_id;
 
 pub use access::{Access, read_access};
 pub use config::{
     AccessModel, ConfigChange, MaxItems, NODE_CONFIG_FORM_TYPE, NodeConfig,
     PUBLISH_OPTIONS_FORM_TYPE, SendLastItem,
+};
+pub use notify::{
+    ADDRESS_NAMESPACE, Addressing, DELAY_NAMESPACE, Notice, is_announced, notification_in,
 };
 pub use ops::{
     Applied, Context, Publication, configuration, configure, create, default_configuration, delete,

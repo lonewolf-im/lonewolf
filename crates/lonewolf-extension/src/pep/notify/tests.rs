@@ -1,0 +1,1220 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, VecDeque};
+use std::error::Error;
+use std::pin::{Pin, pin};
+use std::rc::Rc;
+use std::task::{Context, Waker};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use futures_executor::block_on;
+use futures_util::FutureExt;
+use futures_util::future::{Either, select};
+use lonewolf_auth::scram::{
+    SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
+};
+use lonewolf_storage::account::{AccountWrites, NewAccount};
+use lonewolf_storage::pubsub::{NewPubsubItem, PubsubWrites};
+use lonewolf_storage::roster::{RosterSubscription, RosterWrites};
+use lonewolf_storage::{RedbStorage, WriteTransaction};
+use lonewolf_util::arena::Arena;
+use lonewolf_xmpp::jid::Jid;
+use sha1::{Digest, Sha1};
+
+use super::*;
+use crate::caps::tests::stanza;
+use crate::delivery::{DeliveryFuture, HostLookup, IqResponseFuture, SessionTag, StanzaFactory};
+use crate::discovery::INFO_NAMESPACE;
+use crate::iq::{IqRequestType, IqScope};
+use crate::observer::{ContactPresence, ContactPresenceKind, SessionChange, SessionEvent};
+use crate::pep::PepOptions;
+use crate::pep::tests::{TestRegistry, contact, enable, exchange, key};
+use crate::presence::PresenceTransition;
+use crate::pubsub::{DELAY_NAMESPACE, EVENT_NAMESPACE, NAMESPACE, OWNER_NAMESPACE};
+use crate::service::Sent;
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+type G = GlobalChunkAllocator;
+
+const ALICE: &str = "alice@example.com";
+const DESK: &str = "alice@example.com/desk";
+const PHONE: &str = "alice@example.com/phone";
+const TABLET: &str = "alice@example.com/tablet";
+const BOB: &str = "bob@remote.example";
+const BOB_DESK: &str = "bob@remote.example/desk";
+const CAROL: &str = "carol@example.com";
+const CAROL_DESK: &str = "carol@example.com/desk";
+
+/// Collects detached work until the test runs it.
+#[derive(Default)]
+struct Wire {
+    /// The capabilities of each resource, for one request.
+    answers: RefCell<HashMap<String, RoutedStanza<G>>>,
+    detached: RefCell<VecDeque<Deliver<G>>>,
+    full: Cell<bool>,
+    sent: RefCell<Vec<String>>,
+    outcome: Cell<Option<Sent>>,
+    /// Holds the next message until the test answers it.
+    held: RefCell<Option<async_channel::Receiver<()>>>,
+}
+
+impl HostLookup for Wire {
+    fn is_local_host(&self, domain: &str) -> bool {
+        domain == "example.com"
+    }
+}
+
+impl DeliveryHandle<G> for Wire {
+    fn arena(&self) -> Result<Arena<G>, DeliveryError> {
+        Ok(Arena::try_new(Default::default())?)
+    }
+
+    fn request_iq<'a>(&'a self, request: RoutedStanza<G>, _: Duration) -> IqResponseFuture<'a, G> {
+        let to = request.resolve().unwrap().to().unwrap().unwrap();
+        let answer = self.answers.borrow_mut().remove(to.as_str());
+        Box::pin(async move { answer.ok_or(DeliveryError) })
+    }
+
+    fn account_headline<'a>(
+        &'a self,
+        message: RoutedStanza<G>,
+    ) -> crate::ExtensionFuture<'a, Sent> {
+        Box::pin(async move {
+            let held = self.held.borrow_mut().take();
+            if let Some(held) = held {
+                held.recv().await.unwrap();
+            }
+            let view = message.resolve().unwrap();
+            let mut event = String::new();
+            view.child("event", EVENT_NAMESPACE)
+                .unwrap()
+                .unwrap()
+                .write_xml(&mut event)
+                .unwrap();
+            let event = event
+                .strip_prefix(&format!("<event xmlns=\"{EVENT_NAMESPACE}\">"))
+                .and_then(|event| event.strip_suffix("</event>"))
+                .unwrap();
+            let late = match view.child("delay", DELAY_NAMESPACE).unwrap() {
+                Some(_) => " late",
+                None => "",
+            };
+            let to = view.to().unwrap().unwrap();
+            self.sent.borrow_mut().push(format!("{to}{late}: {event}"));
+            self.outcome.get().unwrap_or(Sent::Delivered)
+        })
+    }
+
+    fn detach(&self, work: Deliver<G>) -> Result<(), DeliveryError> {
+        if self.full.get() {
+            return Err(DeliveryError);
+        }
+        self.detached.borrow_mut().push_back(work);
+        Ok(())
+    }
+
+    fn tag_session<'a>(&'a self, _: SessionTag) -> DeliveryFuture<'a> {
+        panic!("unexpected delivery")
+    }
+
+    fn to_available<'a>(&'a self, _: RoutedStanza<G>) -> DeliveryFuture<'a> {
+        panic!("unexpected delivery")
+    }
+
+    fn to_tagged<'a>(&'a self, _: SessionTag, _: RoutedStanza<G>) -> DeliveryFuture<'a> {
+        panic!("unexpected delivery")
+    }
+
+    fn push_to_tagged<'a>(
+        &'a self,
+        _: &'a AccountKey,
+        _: SessionTag,
+        _: StanzaFactory<G>,
+    ) -> DeliveryFuture<'a> {
+        panic!("unexpected delivery")
+    }
+
+    fn retire_tagged<'a>(&'a self, _: &'a AccountKey, _: SessionTag) -> DeliveryFuture<'a> {
+        panic!("unexpected delivery")
+    }
+
+    fn current_presence<'a>(&'a self, _: &'a AccountKey, _: &'a str) -> DeliveryFuture<'a> {
+        panic!("unexpected delivery")
+    }
+
+    fn unavailable_presence<'a>(&'a self, _: &'a AccountKey, _: &'a str) -> DeliveryFuture<'a> {
+        panic!("unexpected delivery")
+    }
+}
+
+struct Harness {
+    storage: RedbStorage,
+    registry: TestRegistry,
+    wire: Rc<Wire>,
+    /// Whether clients that want the same nodes share the answer of the first one.
+    shared: Cell<bool>,
+    _files: tempfile::TempDir,
+}
+
+impl Harness {
+    /// Alice and Carol have accounts and share presence with each other. Alice shares hers with Bob too.
+    fn new() -> TestResult<Self> {
+        let files = tempfile::tempdir()?;
+        let registry = enable(&["roster", "disco", "pep"], &[("example.com", None)])?
+            .remove("example.com")
+            .ok_or("missing host")?;
+        let harness = Self {
+            storage: RedbStorage::open(files.path().join("pep.redb"))?,
+            registry,
+            wire: Rc::default(),
+            shared: Cell::default(),
+            _files: files,
+        };
+        for account in [ALICE, CAROL] {
+            harness.create_account(account)?;
+        }
+        harness.subscribe(ALICE, BOB, SubscriptionState::From, &["Friends"])?;
+        harness.subscribe(ALICE, CAROL, SubscriptionState::Both, &[])?;
+        harness.subscribe(CAROL, ALICE, SubscriptionState::Both, &[])?;
+        Ok(harness)
+    }
+
+    fn create_account(&self, account: &str) -> TestResult {
+        block_on(async {
+            let mut transaction = self.storage.begin_write().await?;
+            transaction
+                .create_account(NewAccount {
+                    key: key(account)?,
+                    credentials: ScramCredentials::new(ScramVerifier::Sha1(
+                        ScramSha1Verifier::new(
+                            [11; 16],
+                            SCRAM_POLICY_ITERATIONS,
+                            [12; 20],
+                            [13; 20],
+                        ),
+                    )),
+                })
+                .await?;
+            transaction.commit().await?;
+            Ok(())
+        })
+    }
+
+    fn subscribe(
+        &self,
+        account: &str,
+        jid: &str,
+        state: SubscriptionState,
+        groups: &[&str],
+    ) -> TestResult {
+        let item = RosterItem {
+            jid: contact(jid)?,
+            name: None,
+            groups: groups.iter().copied().map(Box::from).collect(),
+            subscription: RosterSubscription {
+                state,
+                ..RosterSubscription::default()
+            },
+        };
+        block_on(async {
+            let mut transaction = self.storage.begin_write().await?;
+            transaction
+                .put_roster_item(&key(account)?, &item, ANY_ROSTER)
+                .await?;
+            transaction.commit().await?;
+            Ok(())
+        })
+    }
+
+    fn presence(
+        &self,
+        session: &str,
+        transition: PresenceTransition,
+        wants: &[&str],
+    ) -> TestResult {
+        let presence = stanza(&self.announce(session, wants));
+        let mut arena = Arena::<G>::try_new(Default::default())?;
+        let session = Jid::parse_in(session, &mut arena)?;
+        for (_, observer) in self.registry.session_observers() {
+            let change = SessionChange {
+                session: session.resolve(&arena)?,
+                event: SessionEvent::Presence {
+                    transition,
+                    stanza: &presence,
+                },
+            };
+            block_on(observer.session_changed(change, &self.storage, &*self.wire))?;
+        }
+        Ok(())
+    }
+
+    fn contact_presence(
+        &self,
+        account: &str,
+        from: &str,
+        kind: ContactPresenceKind,
+        wants: &[&str],
+    ) -> TestResult {
+        let presence = stanza(&self.announce(from, wants).replacen(
+            "<presence",
+            &format!("<presence from='{from}'"),
+            1,
+        ));
+        let account = key(account)?;
+        for (_, observer) in self.registry.contact_presence_observers() {
+            let presence = ContactPresence {
+                account: &account,
+                kind,
+                stanza: &presence,
+            };
+            block_on(observer.contact_presence(presence, &self.storage, &*self.wire))?;
+        }
+        Ok(())
+    }
+
+    fn announce(&self, resource: &str, wants: &[&str]) -> String {
+        let features: String = wants
+            .iter()
+            .map(|node| format!("<feature var='{node}+notify'/>"))
+            .collect();
+        let answer = stanza(&format!(
+            "<iq type='result' id='caps'><query xmlns='{INFO_NAMESPACE}'>{features}</query></iq>"
+        ));
+        self.wire
+            .answers
+            .borrow_mut()
+            .insert(resource.into(), answer);
+        let (hash, ver) = if self.shared.get() {
+            let features: String = wants.iter().map(|node| format!("{node}+notify<")).collect();
+            ("sha-1", STANDARD.encode(Sha1::digest(features)))
+        } else {
+            // The server cannot verify this one, so it asks each resource.
+            ("md5", wants.join("+"))
+        };
+        format!(
+            "<presence><c xmlns='{}' hash='{hash}' node='https://client.example' ver='{ver}'/></presence>",
+            crate::caps::NAMESPACE
+        )
+    }
+
+    fn online(&self, session: &str, wants: &[&str]) -> TestResult<Vec<String>> {
+        self.presence(session, PresenceTransition::Initial, wants)?;
+        self.run()
+    }
+
+    fn contact_online(&self, from: &str, wants: &[&str]) -> TestResult<Vec<String>> {
+        self.contact_presence(ALICE, from, ContactPresenceKind::Available, wants)?;
+        self.run()
+    }
+
+    fn set_in(
+        &self,
+        namespace: &str,
+        sender: &str,
+        actions: &str,
+    ) -> TestResult<Result<Vec<AccountKey>, Refused>> {
+        let kind = IqRequestType::Set;
+        let handler = self
+            .registry
+            .iq()
+            .find(IqScope::Account, kind, namespace, "pubsub")
+            .ok_or("missing route")?;
+        let reply = block_on(exchange(
+            handler.as_ref(),
+            kind,
+            [sender, bare(sender)],
+            &format!("<pubsub xmlns='{namespace}'>{actions}</pubsub>"),
+            &self.storage,
+            &*self.wire,
+        ))?;
+        Ok(reply
+            .map(|(_, accounts)| accounts)
+            .map_err(|error| Refused(error.condition().as_str())))
+    }
+
+    fn publish(&self, node: &str, item: &str) -> TestResult<Result<Vec<AccountKey>, Refused>> {
+        self.publish_as(DESK, node, item)
+    }
+
+    fn publish_as(
+        &self,
+        sender: &str,
+        node: &str,
+        item: &str,
+    ) -> TestResult<Result<Vec<AccountKey>, Refused>> {
+        self.set_in(
+            NAMESPACE,
+            sender,
+            &format!(
+                "<publish node='{node}'><item id='{item}'><a xmlns='urn:a'/></item></publish>"
+            ),
+        )
+    }
+
+    fn configure(&self, node: &str, fields: &[(&str, &str)]) -> TestResult {
+        let fields: String = fields
+            .iter()
+            .map(|(name, value)| {
+                format!("<field var='pubsub#{name}'><value>{value}</value></field>")
+            })
+            .collect();
+        self.set_in(OWNER_NAMESPACE, DESK, &format!("<configure node='{node}'><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#node_config</value></field>{fields}</x></configure>"))??;
+        Ok(())
+    }
+
+    /// Runs all detached work and returns what it sent.
+    fn run(&self) -> TestResult<Vec<String>> {
+        while let Some(work) = self.next_work() {
+            block_on(work(&*self.wire))?;
+        }
+        Ok(self.sent())
+    }
+
+    /// Makes the resource available and returns before it gets any last item.
+    fn ask_first(&self, session: &str, wants: &[&str]) -> TestResult {
+        self.presence(session, PresenceTransition::Initial, wants)?;
+        let query = self.wire.detached.borrow_mut().pop_back();
+        block_on(query.ok_or("missing request")?(&*self.wire))?;
+        Ok(())
+    }
+
+    fn next_work(&self) -> Option<Deliver<G>> {
+        self.wire.detached.borrow_mut().pop_front()
+    }
+
+    fn sent(&self) -> Vec<String> {
+        self.wire.sent.take()
+    }
+
+    fn forget(&self, account: &str) -> TestResult<Vec<Deliver<G>>> {
+        block_on(async {
+            let before = Arc::new(self.storage.begin_read().await?);
+            let mut transaction = self.storage.begin_write().await?;
+            let account = key(account)?;
+            let mut effects = Vec::new();
+            for (name, handler) in self.registry.account_handlers() {
+                if *name != crate::pep::NAME {
+                    continue;
+                }
+                effects.push(
+                    handler
+                        .forget_account(
+                            &mut transaction,
+                            &account,
+                            Arc::clone(&before),
+                            &*self.wire,
+                        )
+                        .await
+                        .map_err(|error| format!("{error:?}"))?,
+                );
+            }
+            Ok(effects)
+        })
+    }
+
+    fn sample(&self, name: &str) -> TestResult<u64> {
+        let mut registry = prometheus_client::registry::Registry::default();
+        for source in self.registry.collectors() {
+            registry.register_collector(source.collector());
+        }
+        let mut output = String::new();
+        prometheus_client::encoding::text::encode(&mut output, &registry)?;
+        output
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            .map_or(Ok(0), |value| Ok(value.parse()?))
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct Refused(&'static str);
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl Error for Refused {}
+
+fn item(to: &str, node: &str, item: &str) -> String {
+    format!(
+        "{to}: <items node=\"{node}\"><item id=\"{item}\"><a xmlns=\"urn:a\" xml:lang=\"\" xml:space=\"default\"/></item></items>"
+    )
+}
+
+fn last_item(to: &str, node: &str, id: &str) -> String {
+    item(&format!("{to} late"), node, id)
+}
+
+fn retraction(to: &str, node: &str, items: impl Iterator<Item = usize>) -> String {
+    let items: String = items
+        .map(|item| format!("<retract id=\"{item}\"/>"))
+        .collect();
+    format!("{to}: <items node=\"{node}\">{items}</items>")
+}
+
+/// Whether the work is not over yet, after giving storage a moment.
+fn waits(work: Pin<&mut impl Future>) -> bool {
+    std::thread::sleep(Duration::from_millis(1));
+    work.poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending()
+}
+
+#[test]
+fn an_account_with_too_many_waiting_changes_may_make_no_more_until_they_are_sent() -> TestResult {
+    let test = Harness::new()?;
+    assert!(test.online(PHONE, &["n"])?.is_empty());
+    for id in 1..=32 {
+        test.publish("n", &id.to_string())??;
+    }
+    assert_eq!(test.wire.detached.borrow().len(), 1);
+    for (namespace, actions) in [
+        (
+            NAMESPACE,
+            "<publish node='n'><item id='33'><a xmlns='urn:a'/></item></publish>",
+        ),
+        (NAMESPACE, "<create node='other'/>"),
+        (OWNER_NAMESPACE, "<delete node='n'/>"),
+    ] {
+        assert_eq!(
+            test.set_in(namespace, DESK, actions)?,
+            Err(Refused("resource-constraint"))
+        );
+    }
+    test.set_in(
+        NAMESPACE,
+        CAROL_DESK,
+        "<publish node='other'><item><a xmlns='urn:a'/></item></publish>",
+    )??;
+    assert_eq!(
+        test.sample("pep_requests_total{operation=\"publish\",outcome=\"limit\"}")?,
+        1
+    );
+
+    let expected: Vec<_> = (1..=32)
+        .map(|id| item(PHONE, "n", &id.to_string()))
+        .collect();
+    assert_eq!(test.run()?, expected);
+    test.publish("n", "34")??;
+    assert_eq!(test.run()?, [item(PHONE, "n", "34")]);
+    Ok(())
+}
+
+#[test]
+fn a_change_that_nobody_wants_to_hear_of_starts_no_work() -> TestResult {
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    assert!(test.online(PHONE, &["other"])?.is_empty());
+    assert!(test.contact_online(BOB_DESK, &["n"])?.len() == 1);
+    test.subscribe(ALICE, BOB, SubscriptionState::To, &["Friends"])?;
+    test.publish("n", "2")??;
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    assert!(test.wire.detached.borrow().is_empty());
+    Ok(())
+}
+
+#[test]
+fn only_a_change_that_is_announced_takes_the_turn_of_its_account() -> TestResult {
+    let test = Harness::new()?;
+    assert_eq!(
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??,
+        Vec::new()
+    );
+    assert_eq!(test.publish("n", "1")??, [key(ALICE)?]);
+    Ok(())
+}
+
+#[test]
+fn a_waiting_notification_is_kept_from_a_contact_that_may_not_read_the_node_anymore() -> TestResult
+{
+    type Change = fn(&Harness) -> TestResult;
+    let changes: [(Change, bool); 5] = [
+        (|_| Ok(()), true),
+        (
+            |test| test.subscribe(ALICE, BOB, SubscriptionState::To, &["Friends"]),
+            false,
+        ),
+        (
+            |test| test.subscribe(ALICE, BOB, SubscriptionState::From, &["Work"]),
+            false,
+        ),
+        (
+            |test| test.configure("n", &[("access_model", "whitelist")]),
+            false,
+        ),
+        (
+            |test| test.configure("n", &[("roster_groups_allowed", "Work")]),
+            false,
+        ),
+    ];
+    for (change, heard) in changes {
+        let test = Harness::new()?;
+        assert!(test.online(PHONE, &["n"])?.is_empty());
+        assert!(test.contact_online(BOB_DESK, &["n"])?.is_empty());
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        test.configure(
+            "n",
+            &[
+                ("access_model", "roster"),
+                ("roster_groups_allowed", "Friends"),
+            ],
+        )?;
+        test.publish("n", "1")??;
+        change(&test)?;
+        let mut expected = vec![item(PHONE, "n", "1")];
+        expected.extend(heard.then(|| item(BOB_DESK, "n", "1")));
+        assert_eq!(test.run()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_hears_only_of_the_deletion_of_a_node_that_is_gone_or_was_created_again() -> TestResult
+{
+    let test = Harness::new()?;
+    assert!(test.contact_online(BOB_DESK, &["n"])?.is_empty());
+    for recreated in [false, true] {
+        test.publish("n", "1")??;
+        test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+        if recreated {
+            test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+            test.configure("n", &[("access_model", "whitelist")])?;
+        }
+        assert_eq!(
+            test.run()?,
+            [format!("{BOB_DESK}: <delete node=\"n\"/>")],
+            "{recreated}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_could_not_read_a_node_does_not_hear_of_its_deletion() -> TestResult {
+    let test = Harness::new()?;
+    assert!(test.online(PHONE, &["n"])?.is_empty());
+    assert!(test.contact_online(BOB_DESK, &["n"])?.is_empty());
+    for settings in [
+        &[("access_model", "whitelist")][..],
+        &[
+            ("access_model", "roster"),
+            ("roster_groups_allowed", "Work"),
+        ],
+    ] {
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        test.configure("n", settings)?;
+        test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+        assert_eq!(test.run()?, [format!("{PHONE}: <delete node=\"n\"/>")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_waiting_deletion_is_kept_from_a_contact_whose_subscription_ended() -> TestResult {
+    let test = Harness::new()?;
+    assert!(test.online(PHONE, &["n"])?.is_empty());
+    assert!(test.contact_online(BOB_DESK, &["n"])?.is_empty());
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    test.subscribe(ALICE, BOB, SubscriptionState::To, &["Friends"])?;
+    assert_eq!(test.run()?, [format!("{PHONE}: <delete node=\"n\"/>")]);
+    Ok(())
+}
+
+#[test]
+fn a_resource_gets_the_last_items_of_the_accounts_that_its_own_is_subscribed_to() -> TestResult {
+    use SubscriptionState::{Both, From, None, To};
+
+    for (state, reverse, expected) in [
+        (To, From, 1),
+        (Both, Both, 1),
+        (From, To, 0),
+        (None, None, 0),
+        (To, None, 0),
+    ] {
+        let test = Harness::new()?;
+        test.publish("n", "1")??;
+        test.subscribe(CAROL, ALICE, state, &[])?;
+        test.subscribe(ALICE, CAROL, reverse, &[])?;
+        let sent = test.online(CAROL_DESK, &["n"])?;
+        assert_eq!(sent.len(), expected, "{state:?} {reverse:?}");
+        assert!(
+            sent.iter()
+                .all(|sent| *sent == last_item(CAROL_DESK, "n", "1"))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_account_hears_of_a_node_whose_configuration_is_unreadable() -> TestResult {
+    let test = Harness::new()?;
+    test.publish("other", "1")??;
+    assert_eq!(
+        test.online(PHONE, &["n", "other"])?,
+        [last_item(PHONE, "other", "1")]
+    );
+    assert_eq!(
+        test.contact_online(BOB_DESK, &["n", "other"])?,
+        [last_item(BOB_DESK, "other", "1")]
+    );
+    block_on(async {
+        let mut transaction = test.storage.begin_write().await?;
+        let quota = PepOptions::default().profile().quota;
+        transaction
+            .create_pubsub_node(ALICE, "n", b"unreadable", quota)
+            .await?;
+        transaction.commit().await?;
+        TestResult::Ok(())
+    })?;
+    test.set_in(OWNER_NAMESPACE, DESK, "<purge node='n'/>")??;
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    assert_eq!(test.run()?, [format!("{PHONE}: <delete node=\"n\"/>")]);
+    Ok(())
+}
+
+#[test]
+fn a_long_eviction_is_split_into_several_retractions() -> TestResult {
+    let test = Harness::new()?;
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.configure("n", &[("max_items", "100"), ("notify_retract", "true")])?;
+    for id in 0..70 {
+        test.publish("n", &id.to_string())??;
+    }
+    assert_eq!(test.online(PHONE, &["n"])?, [last_item(PHONE, "n", "69")]);
+    test.configure("n", &[("max_items", "1")])?;
+    assert_eq!(
+        test.run()?,
+        [
+            retraction(PHONE, "n", 0..64),
+            retraction(PHONE, "n", 64..69)
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_account_that_is_being_deleted_sends_and_gets_nothing() -> TestResult {
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    test.online(PHONE, &["n"])?;
+    test.online(CAROL_DESK, &["n"])?;
+    test.contact_online(BOB_DESK, &["n"])?;
+
+    let everyone = |id| [PHONE, BOB_DESK, CAROL_DESK].map(|to| item(to, "n", id));
+    test.publish("n", "2")??;
+    drop(test.forget(ALICE)?);
+    assert_eq!(test.run()?, everyone("2"));
+
+    test.publish("n", "3")??;
+    let deletion = test.forget(CAROL)?;
+    assert_eq!(test.run()?, everyone("3")[..2]);
+    drop(deletion);
+
+    test.publish("n", "4")??;
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Unavailable, &[])?;
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["n"])?;
+    let deletion = test.forget(ALICE)?;
+    assert!(test.run()?.is_empty());
+    drop(deletion);
+
+    test.publish("n", "5")??;
+    for effects in test.forget(ALICE)? {
+        block_on(effects(&*test.wire))?;
+    }
+    assert!(test.run()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_contact_on_another_server_gets_only_what_it_may_read_of_the_account() -> TestResult {
+    let test = Harness::new()?;
+    for node in ["closed", "open", "own"] {
+        test.publish(node, "1")??;
+    }
+    test.configure("closed", &[("access_model", "whitelist")])?;
+    test.set_in(
+        NAMESPACE,
+        CAROL_DESK,
+        "<publish node='other'><item id='1'><a xmlns='urn:a'/></item></publish>",
+    )??;
+    assert_eq!(
+        test.contact_online(BOB_DESK, &["closed", "open", "other"])?,
+        [last_item(BOB_DESK, "open", "1")]
+    );
+
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Unavailable, &[])?;
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["open"])?;
+    test.subscribe(ALICE, BOB, SubscriptionState::To, &["Friends"])?;
+    assert!(test.run()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_account_never_waits_for_another_one() -> TestResult {
+    let gates = Arc::new(Gates::default());
+    let accounts = (0..100)
+        .map(|index| key(&format!("user{index}@example.com")))
+        .collect::<TestResult<Vec<_>>>()?;
+    let turns: Vec<_> = accounts
+        .iter()
+        .map(|account| gates.enter(account).now_or_never())
+        .collect();
+    assert!(turns.iter().all(|turn| matches!(turn, Some(Some(_)))));
+    assert!(gates.close(&key(ALICE)?).now_or_never().is_some());
+
+    let mut waiting = Box::pin(gates.enter(&accounts[0]));
+    assert!(waits(waiting.as_mut()));
+    drop(turns);
+    assert_eq!(gates.len(), 1);
+    drop(waiting);
+    assert_eq!(gates.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn long_item_ids_are_retracted_in_messages_that_other_servers_accept() -> TestResult {
+    let items: Vec<_> = (0..64)
+        .map(|id| format!("{id:02}{}", "&".repeat(2_045)))
+        .collect();
+    let event = Event::Retracted {
+        node: "&".repeat(255),
+        items: items.clone(),
+        notify: true,
+    };
+    let owner = format!("{}@example.com", "a".repeat(1_000));
+    let resource = |jid: &str| format!("{jid}/{}", "&".repeat(1_023));
+    let mut retracted = Vec::new();
+    for (_, notice) in notices(&event, None) {
+        let message = message(
+            &key(&owner)?,
+            &resource(BOB),
+            &resource(&owner),
+            &notice,
+            &Wire::default(),
+        )?;
+        let mut xml = String::new();
+        message.resolve()?.write_xml(&mut xml)?;
+        assert!(xml.len() < 65_536, "{}", xml.len());
+        let Notice::Retract { items, .. } = notice else {
+            return Err("not a retraction".into());
+        };
+        retracted.extend_from_slice(items);
+    }
+    assert_eq!(retracted, items);
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_was_approved_while_online_gets_the_next_item() -> TestResult {
+    const EVE: &str = "eve@example.com";
+    let wants = &["a", "closed", "never", "quiet"];
+    for shared in [false, true] {
+        let test = Harness::new()?;
+        test.shared.set(shared);
+        test.create_account(EVE)?;
+        test.online(&format!("{EVE}/desk"), wants)?;
+        for node in wants {
+            test.publish(node, "1")??;
+        }
+        test.configure("closed", &[("access_model", "whitelist")])?;
+        for node in ["never", "quiet"] {
+            test.configure(node, &[("send_last_published_item", "never")])?;
+        }
+        test.subscribe(ALICE, BOB, SubscriptionState::To, &[])?;
+        test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, wants)?;
+        test.publish("a", "2")??;
+        test.subscribe(ALICE, BOB, SubscriptionState::Both, &[])?;
+        test.publish("closed", "2")??;
+        test.set_in(
+            NAMESPACE,
+            DESK,
+            "<retract node='never' notify='true'><item id='1'/></retract>",
+        )??;
+        assert!(test.wire.detached.borrow().is_empty());
+
+        test.publish("never", "2")??;
+        assert_eq!(
+            test.run()?,
+            [
+                last_item(BOB_DESK, "a", "2"),
+                last_item(BOB_DESK, "never", "2")
+            ],
+            "{shared}"
+        );
+        test.publish("never", "3")??;
+        assert_eq!(test.run()?, [item(BOB_DESK, "never", "3")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_was_approved_while_online_is_checked_again_before_the_item() -> TestResult {
+    for access in ["whitelist", "presence"] {
+        let test = Harness::new()?;
+        test.subscribe(ALICE, BOB, SubscriptionState::To, &[])?;
+        test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["n"])?;
+        test.subscribe(ALICE, BOB, SubscriptionState::Both, &[])?;
+        test.publish("n", "1")??;
+        test.configure("n", &[("access_model", access)])?;
+        if access == "presence" {
+            test.subscribe(ALICE, BOB, SubscriptionState::To, &[])?;
+        }
+        assert!(test.run()?.is_empty(), "{access}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_account_on_a_host_without_the_service_shows_nothing_that_it_still_stores() -> TestResult {
+    const DAVE: &str = "dave@other.example";
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    test.create_account(DAVE)?;
+    test.subscribe(DAVE, ALICE, SubscriptionState::Both, &[])?;
+    test.subscribe(ALICE, DAVE, SubscriptionState::Both, &[])?;
+    block_on(async {
+        let mut transaction = test.storage.begin_write().await?;
+        let quota = PepOptions::default().profile().quota;
+        let node = transaction.pubsub_node(ALICE, "n").await?;
+        let record = node.ok_or("missing node")?.record;
+        transaction
+            .create_pubsub_node(DAVE, "n", &record, quota)
+            .await?;
+        let item = transaction.pubsub_last_item(ALICE, "n").await?;
+        let payload = item.ok_or("missing item")?.payload;
+        let item = NewPubsubItem {
+            id: "2",
+            publisher: "dave@other.example/desk",
+            published_at: 0,
+            payload: &payload,
+        };
+        transaction
+            .put_pubsub_item(DAVE, "n", item, NonZeroUsize::MIN, quota)
+            .await?;
+        transaction.commit().await?;
+        TestResult::Ok(())
+    })?;
+    assert_eq!(test.online(PHONE, &["n"])?, [last_item(PHONE, "n", "1")]);
+    Ok(())
+}
+
+#[test]
+fn an_account_that_lists_itself_as_a_contact_is_served_once() -> TestResult {
+    let test = Harness::new()?;
+    test.subscribe(ALICE, ALICE, SubscriptionState::Both, &[])?;
+    test.publish("n", "1")??;
+    assert_eq!(test.online(PHONE, &["n"])?, [last_item(PHONE, "n", "1")]);
+    test.publish("n", "2")??;
+    assert_eq!(test.run()?, [item(PHONE, "n", "2")]);
+    Ok(())
+}
+
+#[test]
+fn an_account_closes_after_the_one_that_sends_for_it_is_done() -> TestResult {
+    let gates = Arc::<Gates>::default();
+    let account = key(ALICE)?;
+    let turn = block_on(gates.enter(&account)).ok_or("closed")?;
+    let mut close = pin!(gates.close(&account));
+    assert!(waits(close.as_mut()));
+    drop(turn);
+    let closed = block_on(close);
+    assert!(block_on(gates.enter(&account)).is_none());
+    drop(closed);
+    assert!(block_on(gates.enter(&account)).is_some());
+    assert_eq!(gates.len(), 0);
+    Ok(())
+}
+
+#[test]
+fn a_new_item_waits_for_a_last_item_that_is_on_its_way() -> TestResult {
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    test.presence(PHONE, PresenceTransition::Initial, &["n"])?;
+    let query = test.next_work().ok_or("missing request")?;
+    block_on(query(&*test.wire))?;
+    let walk = test.next_work().ok_or("missing catch-up")?;
+    let (release, held) = async_channel::bounded(1);
+    *test.wire.held.borrow_mut() = Some(held);
+    let mut walk = pin!(walk(&*test.wire));
+    while test.wire.held.borrow().is_some() {
+        assert!(waits(walk.as_mut()));
+    }
+
+    test.publish("n", "2")??;
+    let work = test.next_work().ok_or("missing fan-out")?;
+    let mut work = pin!(work(&*test.wire));
+    assert!((0..100).all(|_| waits(work.as_mut())));
+    assert!(test.sent().is_empty());
+    release.try_send(())?;
+    block_on(async {
+        match select(walk, work).await {
+            Either::Left((walked, work)) => walked.and(work.await),
+            Either::Right((worked, walk)) => worked.and(walk.await),
+        }
+    })?;
+    assert_eq!(
+        test.sent(),
+        [last_item(PHONE, "n", "1"), item(PHONE, "n", "2")]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_resource_that_comes_back_before_its_turn_is_served_once() -> TestResult {
+    let test = Harness::new()?;
+    test.publish("a", "1")??;
+    test.publish("b", "1")??;
+    test.contact_online(BOB_DESK, &["a", "b"])?;
+    let come_back = |wants: &[&str]| -> TestResult {
+        test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Unavailable, &[])?;
+        test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, wants)?;
+        let query = test.next_work().ok_or("missing request")?;
+        block_on(query(&*test.wire))?;
+        Ok(())
+    };
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Unavailable, &[])?;
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["a"])?;
+    let query = test.next_work().ok_or("missing request")?;
+    block_on(query(&*test.wire))?;
+    let walk = test.next_work().ok_or("missing catch-up")?;
+    for wants in [&["a"][..], &["a", "b"], &["b"]] {
+        come_back(wants)?;
+        assert!(test.wire.detached.borrow().is_empty());
+    }
+    block_on(walk(&*test.wire))?;
+    assert_eq!(test.sent(), [last_item(BOB_DESK, "b", "1")]);
+    Ok(())
+}
+
+#[test]
+fn a_resource_that_leaves_before_its_turn_gets_nothing() -> TestResult {
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    test.presence(PHONE, PresenceTransition::Initial, &["n"])?;
+    let query = test.next_work().ok_or("missing request")?;
+    block_on(query(&*test.wire))?;
+    test.presence(PHONE, PresenceTransition::Unavailable, &[])?;
+    assert!(test.run()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn many_accounts_that_come_online_together_share_a_few_walkers() -> TestResult {
+    let test = Harness::new()?;
+    let sessions: Vec<_> = (0..20)
+        .map(|number| format!("user{number}@example.com/desk"))
+        .collect();
+    for session in &sessions {
+        test.create_account(bare(session))?;
+        test.set_in(
+            NAMESPACE,
+            session,
+            "<publish node='n'><item id='1'><a xmlns='urn:a'/></item></publish>",
+        )??;
+        test.presence(session, PresenceTransition::Initial, &["n"])?;
+        let query = test
+            .wire
+            .detached
+            .borrow_mut()
+            .pop_back()
+            .ok_or("missing request")?;
+        block_on(query(&*test.wire))?;
+    }
+    assert_eq!(test.wire.detached.borrow().len(), 16);
+    let expected: Vec<_> = sessions
+        .iter()
+        .map(|session| last_item(session, "n", "1"))
+        .collect();
+    assert_eq!(test.run()?, expected);
+    Ok(())
+}
+
+#[test]
+fn accounts_that_share_a_walker_take_turns() -> TestResult {
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    for session in [PHONE, TABLET, CAROL_DESK] {
+        test.ask_first(session, &["n"])?;
+    }
+    let walk = test.next_work().ok_or("missing catch-up")?;
+    block_on(walk(&*test.wire))?;
+    assert_eq!(
+        test.sent(),
+        [PHONE, CAROL_DESK, TABLET].map(|to| last_item(to, "n", "1"))
+    );
+    assert!(test.run()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_resource_with_many_contacts_leaves_turns_to_others() -> TestResult {
+    const ZED: &str = "zed@example.com";
+    let test = Harness::new()?;
+    test.create_account(ZED)?;
+    test.subscribe(ZED, ALICE, SubscriptionState::Both, &[])?;
+    for index in 0..300 {
+        let contact = format!("d{index:03}@example.com");
+        test.subscribe(ALICE, &contact, SubscriptionState::Both, &[])?;
+    }
+    test.subscribe(ALICE, ZED, SubscriptionState::Both, &[])?;
+    test.publish("m", "alice")??;
+    test.publish_as(CAROL_DESK, "k", "carol")??;
+    test.publish_as("zed@example.com/desk", "n", "zed")??;
+    test.ask_first(PHONE, &["n"])?;
+    test.ask_first(CAROL_DESK, &["k"])?;
+
+    let walk = test.next_work().ok_or("missing catch-up")?;
+    let (release, held) = async_channel::bounded(1);
+    *test.wire.held.borrow_mut() = Some(held);
+    let mut walk = pin!(walk(&*test.wire));
+    while test.wire.held.borrow().is_some() {
+        assert!(waits(walk.as_mut()));
+    }
+    test.ask_first(PHONE, &["m", "n"])?;
+    release.try_send(())?;
+    block_on(walk)?;
+    assert_eq!(
+        test.run()?,
+        [
+            last_item(CAROL_DESK, "k", "carol"),
+            last_item(PHONE, "n", "zed"),
+            last_item(PHONE, "m", "alice"),
+            last_item(PHONE, "n", "zed"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_resource_with_many_nodes_leaves_turns_to_others() -> TestResult {
+    let test = Harness::new()?;
+    test.shared.set(true);
+    let nodes: Vec<_> = (0..64).map(|node| format!("n{node:02}")).collect();
+    let nodes: Vec<_> = nodes.iter().map(String::as_str).collect();
+    for contact in ["x@example.com", "y@example.com"] {
+        test.create_account(contact)?;
+        test.subscribe(contact, ALICE, SubscriptionState::Both, &[])?;
+        test.subscribe(ALICE, contact, SubscriptionState::Both, &[])?;
+    }
+    test.publish_as("y@example.com/desk", "n00", "1")??;
+    test.publish_as(CAROL_DESK, "k", "1")??;
+    test.ask_first(PHONE, &nodes)?;
+    test.ask_first(CAROL_DESK, &["k"])?;
+    assert_eq!(
+        test.run()?,
+        [
+            last_item(CAROL_DESK, "k", "1"),
+            last_item(PHONE, "n00", "1")
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_account_with_too_many_waiting_resources_serves_those_that_stay() -> TestResult {
+    const LIMIT: usize = 2_048;
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    let sessions: Vec<_> = (0..=LIMIT + 1)
+        .map(|number| format!("{ALICE}/{number}"))
+        .collect();
+    let (waiting, late) = sessions.split_at(LIMIT);
+    for session in waiting {
+        test.ask_first(session, &["n"])?;
+    }
+    test.ask_first(&late[0], &["n"])?;
+    test.presence(&waiting[0], PresenceTransition::Unavailable, &[])?;
+    test.ask_first(&late[1], &["n"])?;
+    let expected: Vec<_> = waiting[1..]
+        .iter()
+        .chain(&late[1..])
+        .map(|session| last_item(session, "n", "1"))
+        .collect();
+    assert_eq!(test.run()?, expected);
+    Ok(())
+}
+
+#[test]
+fn work_that_finds_no_room_does_not_block_the_account() -> TestResult {
+    for next in [TABLET, CAROL_DESK] {
+        let test = Harness::new()?;
+        test.publish("n", "1")??;
+        test.presence(PHONE, PresenceTransition::Initial, &["n"])?;
+        let query = test.next_work().ok_or("missing request")?;
+        test.wire.full.set(true);
+        block_on(query(&*test.wire))?;
+        test.publish("n", "2")??;
+        test.wire.full.set(false);
+        assert!(test.run()?.is_empty());
+
+        test.publish("n", "3")??;
+        assert_eq!(test.run()?, [item(PHONE, "n", "3")]);
+        assert_eq!(
+            test.online(next, &["n"])?,
+            [last_item(PHONE, "n", "3"), last_item(next, "n", "3")]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn each_notification_is_counted_by_kind_and_outcome() -> TestResult {
+    let test = Harness::new()?;
+    test.online(PHONE, &["n"])?;
+    for (index, (sent, outcome)) in [
+        (Sent::Delivered, "delivered"),
+        (Sent::Filtered, "filtered"),
+        (Sent::Gone, "gone"),
+        (Sent::Busy, "busy"),
+        (Sent::Unroutable, "unroutable"),
+        (Sent::Failed, "failed"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        test.wire.outcome.set(Some(sent));
+        for (namespace, actions) in [
+            (
+                NAMESPACE,
+                format!("<publish node='n'><item id='{index}'><a xmlns='urn:a'/></item></publish>"),
+            ),
+            (
+                NAMESPACE,
+                format!("<retract node='n' notify='true'><item id='{index}'/></retract>"),
+            ),
+            (
+                NAMESPACE,
+                format!("<publish node='n'><item id='{index}'><a xmlns='urn:a'/></item></publish>"),
+            ),
+        ] {
+            test.set_in(namespace, DESK, &actions)??;
+        }
+        assert_eq!(test.run()?.len(), 3);
+        assert_eq!(test.online(PHONE, &["n"])?.len(), 1);
+        for actions in ["<purge node='n'/>", "<delete node='n'/>"] {
+            test.set_in(OWNER_NAMESPACE, DESK, actions)??;
+        }
+        assert_eq!(test.run()?.len(), 2);
+        for (kind, count) in [
+            ("item", 2),
+            ("last_item", 1),
+            ("retract", 1),
+            ("purge", 1),
+            ("delete", 1),
+        ] {
+            assert_eq!(
+                test.sample(&format!(
+                    "pep_notifications_total{{kind=\"{kind}\",outcome=\"{outcome}\"}}"
+                ))?,
+                count,
+                "{kind} {outcome}"
+            );
+        }
+    }
+    Ok(())
+}

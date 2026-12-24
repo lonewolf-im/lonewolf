@@ -391,7 +391,8 @@ fn task_panicked(result: Option<Result<bool, compio::runtime::JoinError>>) -> bo
     !matches!(result, None | Some(Ok(false)))
 }
 
-async fn yield_to_runtime() {
+/// Lets the other tasks of this worker run before the caller goes on.
+pub async fn yield_to_runtime() {
     let mut yielded = false;
     poll_fn(|context| {
         if std::mem::replace(&mut yielded, true) {

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::caps::SHA_1;
-use crate::pep::interest::directory::{Answer, Query, Sighting};
+use crate::pep::interest::directory::{Admission, Answer, Query, Sighting};
 
 const EVICTED: &str = "pep_tracking_evictions_total";
 const TINY: Limits = Limits {
@@ -37,13 +37,24 @@ impl Bench {
         self.sight_hashed(account, jid, SHA_1, ver)
     }
 
-    /// Records presence as if the roster admitted the resource. Without an account, `jid` is a session.
     fn sight_hashed(
         &self,
         account: Option<&str>,
         jid: &str,
         hash: &str,
         ver: Option<&str>,
+    ) -> Sighting {
+        self.sight_as(account, jid, hash, ver, true)
+    }
+
+    /// Records presence as if the roster said this about the contact. Without an account, `jid` is a session.
+    fn sight_as(
+        &self,
+        account: Option<&str>,
+        jid: &str,
+        hash: &str,
+        ver: Option<&str>,
+        subscriber: bool,
     ) -> Sighting {
         let mut arena = Arena::<G>::try_new(Default::default()).unwrap();
         let jid = Jid::parse_in(jid, &mut arena).unwrap();
@@ -59,7 +70,10 @@ impl Bench {
             ver,
         });
         match self.directory.sight(tracked, announced, None) {
-            Sighting::Unknown { epoch } => self.directory.sight(tracked, announced, Some(epoch)),
+            Sighting::Unknown { epoch } => {
+                let admission = Admission { epoch, subscriber };
+                self.directory.sight(tracked, announced, Some(admission))
+            }
             sighting => sighting,
         }
     }
@@ -79,7 +93,7 @@ impl Bench {
     }
 
     fn available(&self, account: &str, jid: &str) -> bool {
-        self.directory.is_available(&key(account), jid)
+        self.directory.is_available(account, jid)
     }
 
     fn evicted(&self, reason: &str) -> u64 {
@@ -143,6 +157,65 @@ fn an_account_replaces_its_least_recent_contact_resource() {
 }
 
 #[test]
+fn a_contact_that_may_not_see_the_account_gives_way_to_one_that_may() {
+    let bench = Bench::new(TINY);
+    let held = |jid: &str| {
+        bench.sight_as(Some(ALICE), jid, SHA_1, Some("v"), false);
+    };
+    let resource = |index: usize| format!("c{index}@remote.example/desk");
+    bench.sight(Some(ALICE), &resource(0), None);
+    for index in [1, 2, 3, 4] {
+        held(&resource(index));
+    }
+    assert!(!bench.available(ALICE, &resource(1)));
+    for index in [5, 6, 7] {
+        bench.sight(Some(ALICE), &resource(index), None);
+    }
+    held(&resource(8));
+    let kept: Vec<_> = (0..9)
+        .filter(|index| bench.available(ALICE, &resource(*index)))
+        .collect();
+    assert_eq!(kept, [0, 5, 6, 7]);
+    assert_eq!(bench.evicted("account_limit"), 5);
+
+    let carol = "carol@example.com";
+    for resource in ["1", "2", "3"] {
+        let jid = format!("{BOB}/{resource}");
+        bench.sight_as(Some(carol), &jid, SHA_1, Some("v"), false);
+    }
+    assert!(!bench.available(carol, &format!("{BOB}/1")));
+    assert_eq!(bench.evicted("contact_limit"), 1);
+    assert_eq!(bench.sample(REMOTE), 6);
+}
+
+#[test]
+fn a_held_contact_that_finds_no_room_for_its_request_is_asked_the_next_time() {
+    let bench = Bench::new(Limits {
+        contact_resources: 3,
+        ..TINY
+    });
+    let held = ["1", "2", "3"].map(|resource| format!("{BOB}/{resource}"));
+    for jid in &held {
+        bench.sight_as(Some(ALICE), jid, SHA_1, Some(jid), false);
+    }
+    let mut asked = Vec::new();
+    for (node, expected) in [("a", 2), ("b", 1), ("c", 0)] {
+        let mut met = Introduction::default();
+        bench.directory.introduce(ALICE, BOB, node, &mut met);
+        assert!(met.known.is_empty());
+        assert_eq!(met.queries.len(), expected);
+        for mut query in met.queries {
+            let wanted = if asked.is_empty() { "other" } else { node };
+            asked.push(query.target.to.to_string());
+            query.settle(Answer::Learned(vec![wanted.into()]));
+        }
+    }
+    assert_eq!(asked, held);
+    let owed = held.map(|jid| bench.directory.take_owed(ALICE, &jid));
+    assert_eq!(owed, [None, Some("a".into()), Some("b".into())]);
+}
+
+#[test]
 fn a_contact_resource_that_left_frees_its_place() {
     let bench = Bench::new(TINY);
     bench.sight(Some(ALICE), "eve@remote.example/desk", None);
@@ -191,7 +264,7 @@ fn a_full_cache_drops_only_what_no_resource_uses() {
     bench.learn("alice@example.com/tablet", "c");
     assert_eq!(bench.sample(CACHED), 2);
     let mut found = Vec::new();
-    bench.directory.local_wanting(&key(ALICE), "c", &mut found);
+    bench.directory.local_wanting(ALICE, "c", &mut found);
     assert_eq!(found, ["alice@example.com/tablet".into()]);
     let other = "carol@example.com/desk";
     assert!(bench.ask(None, other, "c").is_some());
@@ -630,7 +703,7 @@ fn a_skipped_resource_loses_its_interest_and_is_asked_the_next_time() {
     let query = bench.ask(None, PHONE, "b");
     assert!(bench.ask(None, DESK, "c").is_none());
     let mut found = Vec::new();
-    bench.directory.local_wanting(&key(ALICE), "a", &mut found);
+    bench.directory.local_wanting(ALICE, "a", &mut found);
     assert!(found.is_empty());
     drop(query);
     assert!(bench.ask(None, DESK, "c").is_some());
@@ -663,7 +736,14 @@ fn a_roster_read_before_a_deletion_admits_nothing() {
     };
     bench.directory.forget(ALICE);
     assert!(matches!(
-        bench.directory.sight(tracked, None, Some(epoch)),
+        bench.directory.sight(
+            tracked,
+            None,
+            Some(Admission {
+                epoch,
+                subscriber: true
+            })
+        ),
         Sighting::Unknown { .. }
     ));
     assert!(!bench.available(ALICE, BOB_DESK));

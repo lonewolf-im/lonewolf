@@ -1,25 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::io::Read;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sha1::{Digest, Sha1};
 
+use crate::support::federation::peer::RawS2sPeer;
+use crate::support::federation::single::{SingleServer, authenticated};
 use crate::support::xml::Element;
-use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
+use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier};
 
 pub const PUBSUB: &str = "http://jabber.org/protocol/pubsub";
 pub const OWNER: &str = "http://jabber.org/protocol/pubsub#owner";
 pub const EXTENSIONS: &str = "'roster', 'disco', 'pep'";
 pub const INFO: &str = "http://jabber.org/protocol/disco#info";
 pub const TUNE: &str = "<tune xmlns='http://jabber.org/protocol/tune'/>";
+/// [`TUNE`] as the server keeps it.
+pub const STORED_TUNE: &str =
+    "<tune xmlns='http://jabber.org/protocol/tune' xml:lang='' xml:space='default'/>";
+/// The `node` of the capabilities that test clients announce.
+pub const CLIENT_NODE: &str = "https://client.example";
 
 const CLIENT: &str = "jabber:client";
 const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
 const ERRORS: &str = "http://jabber.org/protocol/pubsub#errors";
 const RSM: &str = "http://jabber.org/protocol/rsm";
 const FORMS: &str = "jabber:x:data";
+const EVENT: &str = "http://jabber.org/protocol/pubsub#event";
+const ADDRESS: &str = "http://jabber.org/protocol/address";
+const DELAY: &str = "urn:xmpp:delay";
 
 /// The class, the condition, and the pubsub condition of a refusal.
 pub type Refusal<'a> = (&'a str, &'a str, Option<&'a str>);
@@ -71,6 +82,234 @@ pub fn disco_info(nodes: &[&str]) -> String {
     )
 }
 
+pub fn receive_other_than_presence(client: &mut Client) -> TestResult<Element> {
+    loop {
+        let stanza = client.receive()?;
+        if stanza.name != "presence" {
+            return Ok(stanza);
+        }
+    }
+}
+
+/// Returns the ID of the next request, which must ask `to` for the content of `ver`.
+pub fn expect_request(client: &mut Client, to: &str, ver: &str) -> TestResult<String> {
+    let request = receive_other_than_presence(client)?;
+    request_id(request, "jabber:client", domain(to), to, ver)
+}
+
+fn request_id(
+    request: Element,
+    namespace: &str,
+    from: &str,
+    to: &str,
+    ver: &str,
+) -> TestResult<String> {
+    let id = request.attribute("id").ok_or("missing request ID")?.into();
+    request.without_attribute("id").assert_xml(&format!(
+        "<iq xmlns='{namespace}' type='get' from='{from}' to='{to}'><query xmlns='{INFO}' node='{CLIENT_NODE}#{ver}'/></iq>"
+    ))?;
+    Ok(id)
+}
+
+fn domain(resource: &str) -> &str {
+    let bare = resource.split_once('/').map_or(resource, |(bare, _)| bare);
+    bare.split_once('@').map_or(bare, |(_, domain)| domain)
+}
+
+/// Answers the server, which asked in the name of the host `from`.
+pub fn answer(client: &mut Client, from: &str, id: &str, nodes: &[&str]) -> TestResult {
+    client.send(&format!(
+        "<iq type='result' to='{from}' id='{id}'>{}</iq>",
+        disco_info(nodes)
+    ))
+}
+
+/// Starts a server where `bob@b.test` and alice see each other's presence.
+pub fn start_with_contact() -> TestResult<(SingleServer, RawS2sPeer, Client)> {
+    let fixture = SingleServer::start_bidirectional_with_extensions("", EXTENSIONS)?;
+    let mut peer = authenticated(&fixture)?;
+    let mut alice = user(&fixture.suite, "alice")?;
+    alice.send("<presence type='subscribed' to='bob@b.test'/>")?;
+    barrier(&mut alice)?;
+    peer.send("<presence type='subscribe' from='bob@b.test' to='alice@a.test'/>")?;
+    let approval = peer.receive()?;
+    approval.assert_name("jabber:server", "presence");
+    assert_eq!(approval.attribute("type"), Some("subscribed"));
+    alice.send("<presence type='subscribe' to='bob@b.test'/>")?;
+    let request = peer.receive()?;
+    assert_eq!(request.attribute("type"), Some("subscribe"), "{request:?}");
+    peer.send("<presence type='subscribed' from='bob@b.test' to='alice@a.test'/>")?;
+    Ok((fixture, peer, alice))
+}
+
+pub fn announce_from(peer: &mut RawS2sPeer, from: &str, ver: &str) -> TestResult {
+    peer.send(&format!(
+        "<presence from='{from}' to='alice@a.test'>{}</presence>",
+        capabilities(Some("sha-1"), CLIENT_NODE, ver)
+    ))
+}
+
+pub fn expect_contact_request(peer: &mut RawS2sPeer, to: &str, ver: &str) -> TestResult<String> {
+    request_id(peer.receive()?, "jabber:server", "alice@a.test", to, ver)
+}
+
+pub fn answer_from(peer: &mut RawS2sPeer, from: &str, id: &str, nodes: &[&str]) -> TestResult {
+    peer.send(&format!(
+        "<iq type='result' from='{from}' to='alice@a.test' id='{id}'>{}</iq>",
+        disco_info(nodes)
+    ))
+}
+
+/// Checks that nothing but presence reached the client before the reply to this request.
+pub fn expect_silence(client: &mut Client) -> TestResult {
+    client.send("<iq type='get' id='silence'><query xmlns='urn:test:silence'/></iq>")?;
+    let reply = receive_other_than_presence(client)?;
+    assert_eq!(reply.attribute("id"), Some("silence"), "{reply:?}");
+    Ok(())
+}
+
+/// Closes the streams and checks that nothing but presence was left to read.
+pub fn close(clients: impl IntoIterator<Item = Client>) -> TestResult {
+    for mut client in clients {
+        client.send("</stream:stream>")?;
+        while let Some(stanza) = client.receive_or_footer()? {
+            assert_eq!(stanza.name, "presence", "{stanza:?}");
+        }
+        client.expect_eof()?;
+    }
+    Ok(())
+}
+
+pub fn regroup(client: &mut Client, contact: &str, group: &str) -> TestResult {
+    set_roster(
+        client,
+        &format!("<item jid='{contact}'><group>{group}</group></item>"),
+    )
+}
+
+pub fn remove_contact(client: &mut Client, contact: &str) -> TestResult {
+    set_roster(
+        client,
+        &format!("<item jid='{contact}' subscription='remove'/>"),
+    )
+}
+
+fn set_roster(client: &mut Client, item: &str) -> TestResult {
+    client.send(&format!(
+        "<iq type='set' id='roster'><query xmlns='jabber:iq:roster'>{item}</query></iq>"
+    ))?;
+    let reply = receive_other_than_presence(client)?;
+    assert_eq!(reply.attribute("id"), Some("roster"), "{reply:?}");
+    assert_done(&reply);
+    Ok(())
+}
+
+/// The owner of a node, the publisher of its last item, and the content of the notification.
+pub type LastItem<'a> = (&'a str, &'a str, String);
+
+/// Makes `client` available with an interest in `nodes` and returns when it got all that this brings, which must be
+/// these last items. Returns their stamps.
+pub fn want(
+    client: &mut Client,
+    jid: &str,
+    nodes: &[&str],
+    expected: &[LastItem<'_>],
+) -> TestResult<Vec<String>> {
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    // An account gets its own items first and one round after another, so the second marker ends the first round.
+    let markers = [1, 2].map(|round| format!("round-{call}-{round}"));
+    for marker in &markers {
+        publish(client, marker, "1", TUNE)?;
+    }
+    let mut nodes = nodes.to_vec();
+    let mut received = Vec::new();
+    for marker in &markers {
+        nodes.push(marker);
+        // The server cannot verify this hash, so it asks each client.
+        let ver = nodes.join("+");
+        client.send(&format!(
+            "<presence>{}</presence>",
+            capabilities(Some("sha-256"), CLIENT_NODE, &ver)
+        ))?;
+        loop {
+            let stanza = receive_other_than_presence(client)?;
+            if stanza.name == "iq" {
+                let id = request_id(stanza, "jabber:client", domain(jid), jid, &ver)?;
+                answer(client, domain(jid), &id, &nodes)?;
+            } else if stanza.child(EVENT, "event")?.children[0].attribute("node") == Some(marker) {
+                break;
+            } else {
+                received.push(stanza);
+            }
+        }
+    }
+    assert_eq!(received.len(), expected.len(), "{received:?}");
+    received
+        .iter()
+        .zip(expected)
+        .map(|(message, (owner, publisher, content))| {
+            let (_, stamp) = check_notification(message, [owner, jid, publisher], content)?;
+            stamp.ok_or_else(|| format!("no stamp: {content}").into())
+        })
+        .collect()
+}
+
+pub fn item(node: &str, id: &str) -> String {
+    format!("<items node='{node}'><item id='{id}'>{STORED_TUNE}</item></items>")
+}
+
+pub fn retraction(node: &str, id: &str) -> String {
+    format!("<items node='{node}'><retract id='{id}'/></items>")
+}
+
+/// Checks a notification from `owner` to `to` with this content, which `requester` caused.
+/// Returns the ID of the message and the stamp of an item that is not new.
+pub fn check_notification(
+    message: &Element,
+    [owner, to, requester]: [&str; 3],
+    content: &str,
+) -> TestResult<(String, Option<String>)> {
+    assert_eq!(message.name, "message", "{message:?}");
+    for (name, value) in [("type", "headline"), ("from", owner), ("to", to)] {
+        assert_eq!(message.attribute(name), Some(value), "{message:?}");
+    }
+    let id = message.attribute("id").ok_or("missing message ID")?.into();
+    let (event, addresses, delay) = match message.children.as_slice() {
+        [event, addresses] => (event, addresses, None),
+        [event, addresses, delay] => (event, addresses, Some(delay)),
+        _ => return Err(format!("unexpected children: {message:?}").into()),
+    };
+    event.assert_xml(&format!("<event xmlns='{EVENT}'>{content}</event>"))?;
+    addresses.assert_xml(&format!(
+        "<addresses xmlns='{ADDRESS}'><address type='replyto' jid='{requester}'/></addresses>"
+    ))?;
+    let stamp = delay.map(|delay| {
+        let stamp = delay.attribute("stamp").ok_or("missing stamp")?;
+        delay.assert_xml(&format!("<delay xmlns='{DELAY}' stamp='{stamp}'/>"))?;
+        TestResult::Ok(stamp.into())
+    });
+    Ok((id, stamp.transpose()?))
+}
+
+/// Expects a notification of a change that just happened, and returns its ID. See [`check_notification`].
+pub fn expect_news(client: &mut Client, route: [&str; 3], content: &str) -> TestResult<String> {
+    let (id, stamp) = check_notification(&receive_other_than_presence(client)?, route, content)?;
+    assert_eq!(stamp, None, "{content}");
+    Ok(id)
+}
+
+/// Expects the item that a resource gets when it becomes available, and returns its stamp. See
+/// [`check_notification`].
+pub fn expect_last_item(
+    client: &mut Client,
+    route: [&str; 3],
+    content: &str,
+) -> TestResult<String> {
+    let (_, stamp) = check_notification(&receive_other_than_presence(client)?, route, content)?;
+    stamp.ok_or_else(|| format!("no stamp: {content}").into())
+}
+
 fn ask(client: &mut Client, kind: &str, actions: &str) -> TestResult<Element> {
     ask_in(client, PUBSUB, kind, actions)
 }
@@ -78,7 +317,7 @@ fn ask(client: &mut Client, kind: &str, actions: &str) -> TestResult<Element> {
 /// Sends a request to the sender's own account.
 fn ask_in(client: &mut Client, namespace: &str, kind: &str, actions: &str) -> TestResult<Element> {
     client.send(&request_in(namespace, kind, None, actions))?;
-    let reply = client.receive()?;
+    let reply = receive_other_than_presence(client)?;
     reply.assert_name(CLIENT, "iq");
     assert_eq!(reply.attribute("id"), Some("pep"), "{reply:?}");
     Ok(reply)
@@ -239,7 +478,11 @@ pub fn publish_unnamed(client: &mut Client, node: &str) -> TestResult<String> {
 }
 
 pub fn retract(client: &mut Client, node: &str, id: &str) -> TestResult {
-    let actions = format!("<retract node='{node}'><item id='{id}'/></retract>");
+    retract_with(client, node, id, "")
+}
+
+pub fn retract_with(client: &mut Client, node: &str, id: &str, attributes: &str) -> TestResult {
+    let actions = format!("<retract node='{node}'{attributes}><item id='{id}'/></retract>");
     assert_done(&ask(client, "set", &actions)?);
     Ok(())
 }

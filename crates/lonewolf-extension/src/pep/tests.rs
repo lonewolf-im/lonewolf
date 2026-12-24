@@ -28,7 +28,7 @@ use crate::roster::RosterFactory;
 use crate::{EnableError, ExtensionFuture, ExtensionRegistry, Extensions, HostSelection, Shared};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
-type TestRegistry = ExtensionRegistry<GlobalChunkAllocator, RedbStorage>;
+pub(super) type TestRegistry = ExtensionRegistry<GlobalChunkAllocator, RedbStorage>;
 
 const ALICE: &str = "alice@example.com";
 const DESK: &str = "alice@example.com/desk";
@@ -103,13 +103,13 @@ impl DeliveryHandle<GlobalChunkAllocator> for NoRouting {
     }
 }
 
-fn key(value: &str) -> TestResult<AccountKey> {
+pub(super) fn key(value: &str) -> TestResult<AccountKey> {
     let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
     let jid = Jid::parse_in(value, &mut arena)?;
     Ok(AccountKey::try_from(jid.resolve(&arena)?)?)
 }
 
-fn contact(value: &str) -> TestResult<RosterJid> {
+pub(super) fn contact(value: &str) -> TestResult<RosterJid> {
     let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
     let jid = Jid::parse_in(value, &mut arena)?;
     Ok(RosterJid::from(jid.resolve(&arena)?))
@@ -127,7 +127,7 @@ async fn parse(xml: &str) -> TestResult<Parsed<Element, GlobalChunkAllocator>> {
     .await?)
 }
 
-fn enable(
+pub(super) fn enable(
     names: &[&str],
     settings: &[(&str, Option<&str>)],
 ) -> Result<BTreeMap<String, TestRegistry>, EnableError> {
@@ -169,6 +169,62 @@ fn enable(
 }
 
 const ALL: [&str; 3] = ["roster", "disco", "pep"];
+
+/// Returns the reply payload and the accounts whose turn the effects took, after the commit and the effects of a success.
+pub(super) async fn exchange(
+    handler: &dyn IqHandler<GlobalChunkAllocator, RedbStorage>,
+    kind: IqRequestType,
+    [sender, target]: [&str; 2],
+    payload: &str,
+    storage: &RedbStorage,
+    delivery: &dyn DeliveryHandle<GlobalChunkAllocator>,
+) -> TestResult<Result<(String, Vec<AccountKey>), IqError>> {
+    let mut identities = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+    let sender = Jid::parse_in(sender, &mut identities)?;
+    let target = Jid::parse_in(target, &mut identities)?;
+    let payload = parse(payload).await?;
+    let discovery = Discovery::default();
+    let request = IqRequest {
+        sender: sender.resolve(&identities)?,
+        target: target.resolve(&identities)?,
+        discovery: &discovery,
+        sessions: &NoRouting,
+        requester: None,
+        lang: None,
+        space: None,
+        payload: payload.value().resolve(payload.arena())?,
+    };
+    let mut response = Arena::try_new(Default::default())?;
+    let reply = match kind {
+        IqRequestType::Get => {
+            let transaction = storage.begin_read().await?;
+            handler.get(request, &transaction, &mut response).await
+        }
+        IqRequestType::Set => {
+            let mut transaction = storage.begin_write().await?;
+            let reply = handler
+                .set(request, &mut transaction, &NoRouting, &mut response)
+                .await;
+            if reply.is_ok() {
+                transaction.commit().await?;
+            }
+            reply
+        }
+    };
+    let reply = match reply {
+        Ok(reply) => reply,
+        Err(error) => return Ok(Err(error)),
+    };
+    (reply.effects.deliver)(delivery)
+        .await
+        .map_err(|_| "failed effects")?;
+    assert!(reply.results.is_empty());
+    let mut xml = String::new();
+    if let Some(payload) = reply.payload {
+        payload.resolve(&response)?.write_xml(&mut xml)?;
+    }
+    Ok(Ok((xml, reply.effects.accounts)))
+}
 
 struct Harness {
     storage: RedbStorage,
@@ -244,7 +300,6 @@ impl Harness {
         self.ask_in(NAMESPACE, kind, sender, actions).await
     }
 
-    /// Returns the reply payload, after the commit and the effects of a success.
     async fn ask_in(
         &self,
         namespace: &str,
@@ -252,53 +307,18 @@ impl Harness {
         sender: &str,
         actions: &str,
     ) -> TestResult<Result<String, IqError>> {
-        let mut identities = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
-        let sender = Jid::parse_in(sender, &mut identities)?;
-        let target = Jid::parse_in(ALICE, &mut identities)?;
-        let payload = parse(&format!("<pubsub xmlns='{namespace}'>{actions}</pubsub>")).await?;
-        let discovery = Discovery::default();
-        let request = IqRequest {
-            sender: sender.resolve(&identities)?,
-            target: target.resolve(&identities)?,
-            discovery: &discovery,
-            sessions: &NoRouting,
-            requester: None,
-            lang: None,
-            space: None,
-            payload: payload.value().resolve(payload.arena())?,
-        };
         let handler = self.handler(kind, namespace)?;
-        let mut response = Arena::try_new(Default::default())?;
-        let reply = match kind {
-            IqRequestType::Get => {
-                let transaction = self.storage.begin_read().await?;
-                handler.get(request, &transaction, &mut response).await
-            }
-            IqRequestType::Set => {
-                let mut transaction = self.storage.begin_write().await?;
-                let reply = handler
-                    .set(request, &mut transaction, &NoRouting, &mut response)
-                    .await;
-                if reply.is_ok() {
-                    transaction.commit().await?;
-                }
-                reply
-            }
-        };
-        let reply = match reply {
-            Ok(reply) => reply,
-            Err(error) => return Ok(Err(error)),
-        };
-        assert!(reply.effects.accounts.is_empty());
-        (reply.effects.deliver)(&NoRouting)
-            .await
-            .map_err(|_| "failed effects")?;
-        assert!(reply.results.is_empty());
-        let mut xml = String::new();
-        if let Some(payload) = reply.payload {
-            payload.resolve(&response)?.write_xml(&mut xml)?;
-        }
-        Ok(Ok(xml))
+        let payload = format!("<pubsub xmlns='{namespace}'>{actions}</pubsub>");
+        let reply = exchange(
+            handler,
+            kind,
+            [sender, ALICE],
+            &payload,
+            &self.storage,
+            &NoRouting,
+        )
+        .await?;
+        Ok(reply.map(|(xml, _)| xml))
     }
 
     async fn usage(&self) -> TestResult<PubsubUsage> {
@@ -353,15 +373,20 @@ fn accounts_are_routed_without_a_destination_rule_and_advertise_their_service() 
         [
             "#access-whitelist",
             "#auto-create",
+            "#auto-subscribe",
             "#config-node",
             "#config-node-max",
             "#create-and-configure",
             "#create-nodes",
             "#delete-items",
             "#delete-nodes",
+            "#filtered-notifications",
             "#item-ids",
+            "#last-published",
             "#multi-items",
             "#persistent-items",
+            "#presence-notifications",
+            "#presence-subscribe",
             "#publish",
             "#publish-options",
             "#pubsub-on-a-jid",

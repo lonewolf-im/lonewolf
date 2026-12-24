@@ -125,6 +125,7 @@
 # The size counts stored XML, including the namespace, language, and whitespace markup that Lonewolf adds.
 # max_item_bytes = 65_536
 # Limit the bytes that one account keeps in all its nodes.
+# Subscriptions to these nodes count too. Contacts can add them only while the account uses less than half of this limit.
 # max_bytes = 4_194_304
 
 # Choose certificate files or automatic certificates for each host except localhost.

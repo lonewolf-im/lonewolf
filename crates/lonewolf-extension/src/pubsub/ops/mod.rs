@@ -29,8 +29,9 @@ pub use subscriptions::{Subscribed, subscribe, unsubscribe};
 const MAX_REPLY_BYTES: usize = 131_072;
 /// The arena memory that keeps a reply from taking another item, half of what an arena allows by default.
 const MAX_REPLY_MEMORY: usize = 4_194_304;
-/// The most bytes of payloads that are read at once.
 const READ_BYTES: NonZeroUsize = NonZeroUsize::new(MAX_REPLY_BYTES).unwrap();
+/// How many reads one list of ids takes. Each one also reads the payloads, which the reply does not show.
+const MAX_ID_READS: usize = 4;
 const ITEM_MARKUP: usize = "<item id=\"\"></item>".len();
 const ENTRY_MARKUP: usize = "<item jid=\"\" name=\"\"/>".len();
 const NODE_IDENTITY: Identity = Identity {
@@ -326,7 +327,6 @@ pub async fn retrieve<A: ChunkAllocator, T: PubsubReads>(
     retrieved_in(request.node, items.into_iter().rev(), set, response).map_err(reply_refusal)
 }
 
-/// Answers a discovery query for what a node is.
 pub async fn discover_node<A: ChunkAllocator, T: PubsubReads>(
     context: &Context<'_>,
     node: &str,
@@ -553,8 +553,10 @@ async fn newest_ids<T: PubsubReads>(
     page.count = usize::try_from(stored.items).map_err(|_| Refusal::Internal)?;
     let mut before = window.before;
     let mut complete = page.count == 0;
+    let mut reads = 0..MAX_ID_READS;
     while !complete
         && page.cut.is_none()
+        && reads.next().is_some()
         && let Some(limit) = NonZeroUsize::new(page.limit - page.items.len())
     {
         let found = transaction

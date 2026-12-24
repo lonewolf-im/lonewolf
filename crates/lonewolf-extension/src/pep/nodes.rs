@@ -24,8 +24,7 @@ use crate::pubsub::{
 /// stanza.
 const MAX_LIST_BYTES: usize = 131_072;
 const ENTRY_MARKUP: usize = "<item jid=\"\" node=\"\"/>".len();
-/// How many nodes are read at once.
-const BATCH: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+const NODES_PER_READ: NonZeroUsize = NonZeroUsize::new(32).unwrap();
 
 impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
     fn list<'a>(
@@ -44,7 +43,7 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
             let mut room = MAX_LIST_BYTES;
             loop {
                 let nodes = transaction
-                    .pubsub_nodes_after(service, after.as_deref(), BATCH)
+                    .pubsub_nodes_after(service, after.as_deref(), NODES_PER_READ)
                     .await
                     .map_err(|error| pubsub_refusal(&error))?;
                 if nodes.is_empty() {

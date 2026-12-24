@@ -130,7 +130,6 @@ fn query(namespace: &str, target: &str, node: Option<&str>, content: &str) -> St
     )
 }
 
-/// Returns the payload of a successful query.
 fn answer(client: &mut Client, namespace: &str, node: Option<&str>) -> TestResult<Element> {
     client.send(&query(namespace, ALICE, node, ""))?;
     let mut reply = client.receive()?;

@@ -376,7 +376,6 @@ pub fn subscription(action: &str, node: &str, jid: &str) -> String {
     format!("<{action} node='{node}' jid='{jid}'/>")
 }
 
-/// Checks the reply to a subscription of `jid`.
 pub fn assert_subscribed(reply: &Element, node: &str, jid: &str) -> TestResult {
     assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
     let [pubsub] = reply.children.as_slice() else {
@@ -583,7 +582,6 @@ pub fn retrieve_from(client: &mut Client, owner: Option<&str>, actions: &str) ->
     page_of(ask_at(client, owner, PUBSUB, "get", actions)?)
 }
 
-/// The items in the reply to a retrieval.
 pub fn page_of(mut reply: Element) -> TestResult<Page> {
     assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
     let mut children = reply.children.pop().ok_or("missing payload")?.children;

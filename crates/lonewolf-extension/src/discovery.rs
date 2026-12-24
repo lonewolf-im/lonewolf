@@ -124,7 +124,6 @@ pub fn items_with_set_in<A: ChunkAllocator>(
 
 /// What a discovery query for one node of an account finds.
 pub enum NodeAnswer {
-    /// The payload of the reply.
     Found(Element),
     /// The node is missing, or the sender may not read it.
     Unknown,

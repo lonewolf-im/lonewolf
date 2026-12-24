@@ -169,7 +169,7 @@ impl<S: Storage> Notifier<S> {
             contact: None,
             resources: Vec::new(),
         }];
-        // Nobody can be told apart from those who lost access while the settings cannot be read.
+        // Unreadable settings do not tell who lost access, so contacts hear nothing and keep their subscriptions.
         if let Some(config) = config {
             let addresses = if is_deleted {
                 std::mem::take(&mut applied.former_subscribers)

@@ -1633,6 +1633,7 @@ fn a_fifth_address_replaces_the_oldest_of_its_requester() -> TestResult {
     let service = shared(8)?;
     service.subscribe("n", "friend@denmark.example.org/desk")?;
     service.subscribe("n", "friend@denmark.exampl/desk")?;
+    service.subscribe("n", "friend@denmark.example0/desk")?;
     let ask =
         |jid: &str| service.change_subscription(&COMPANY, FRIEND, &wish("subscribe", "n", jid));
     let own = || {
@@ -1656,7 +1657,7 @@ fn a_fifth_address_replaces_the_oldest_of_its_requester() -> TestResult {
         own()?,
         [resource("b"), resource("c"), resource("e"), resource("f")]
     );
-    assert_eq!(service.subscribers("n")?.len(), 6);
+    assert_eq!(service.subscribers("n")?.len(), 7);
     Ok(())
 }
 
@@ -1785,6 +1786,32 @@ fn a_node_is_described_to_those_who_may_read_it() -> TestResult {
         service.discover(&COMPANY, "n", None)?,
         Err(Refusal::ClosedNode)
     );
+    Ok(())
+}
+
+#[test]
+fn a_list_of_large_items_reads_a_bounded_part_of_them() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_items = NonZeroU32::new(64).ok_or("no items")?;
+    let payload = format!("<a xmlns='urn:a'>{}</a>", "x".repeat(60_000));
+    for item in 0..12 {
+        service.publish("n", &format!("{item:02}"), &payload)?;
+    }
+    let mut before = None;
+    for names in [["11", "04"], ["03", "00"]] {
+        let page = service
+            .discover(&Standing::Owner, "n", before.as_deref())?
+            .map_err(|_| "refused")?;
+        assert!(page.contains("<count>12</count>"), "{page}");
+        for name in names {
+            assert!(page.contains(&format!("name=\"{name}\"")), "{page}");
+        }
+        assert_eq!(page.contains("name=\"03\""), before.is_some(), "{page}");
+        before = page
+            .split_once("</first>")
+            .and_then(|(head, _)| head.rsplit_once('>'))
+            .map(|(_, first)| first.to_owned());
+    }
     Ok(())
 }
 

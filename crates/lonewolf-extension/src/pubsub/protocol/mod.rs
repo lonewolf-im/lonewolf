@@ -510,7 +510,6 @@ pub(super) fn configuration_in<A: ChunkAllocator>(
         .build()
 }
 
-/// Answers a subscription request.
 pub(super) fn subscribed_in<A: ChunkAllocator>(
     node: &str,
     jid: &str,

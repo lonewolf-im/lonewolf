@@ -998,30 +998,58 @@ fn a_subscribed_resource_gets_an_item_once_while_it_is_asked_what_it_wants() -> 
 }
 
 #[test]
+fn a_subscription_that_brought_no_new_item_does_not_replace_the_last_one() -> TestResult {
+    let test = Harness::new()?;
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.configure("n", &[("max_items", "2")])?;
+    for id in ["1", "2"] {
+        test.publish("n", id)??;
+    }
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["n"])?;
+    let request = test.next_work().ok_or("missing request")?;
+    test.follow("n", BOB_DESK)?;
+    assert_eq!(test.run()?, [last_item(BOB_DESK, "n", "2")]);
+    let retract = "<retract node='n' notify='true'><item id='2'/></retract>";
+    test.set_in(NAMESPACE, DESK, retract)??;
+    assert_eq!(test.run()?, [retraction(BOB_DESK, "n", 2..3)]);
+    block_on(request(&*test.wire))?;
+    assert_eq!(test.run()?, [last_item(BOB_DESK, "n", "1")]);
+    Ok(())
+}
+
+#[test]
 fn a_resource_gets_the_last_item_when_a_later_one_missed_it() -> TestResult {
-    for is_known in [false, true] {
+    for (answers_before, wants, fails) in [
+        (false, "n", false),
+        (true, "other", false),
+        (true, "n", true),
+    ] {
         let test = Harness::new()?;
+        let appear = |wants| {
+            test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &[wants])
+        };
         test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
-        let wants: &[&str] = if is_known { &["other"] } else { &["n"] };
-        test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, wants)?;
-        let request = test.next_work().ok_or("missing request")?;
+        appear(wants)?;
+        if fails {
+            test.wire.answers.borrow_mut().clear();
+        }
+        let mut request = test.next_work();
         test.follow("n", BOB_DESK)?;
         assert!(test.run()?.is_empty());
         test.publish("n", "1")??;
         assert_eq!(test.run()?, [item(BOB_DESK, "n", "1")]);
-        if is_known {
-            block_on(request(&*test.wire))?;
-            test.clear_subscriber(BOB)?;
-            test.publish("n", "2")??;
-            assert!(test.run()?.is_empty());
-            test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["n"])?;
-        } else {
-            test.clear_subscriber(BOB)?;
-            test.publish("n", "2")??;
-            assert!(test.run()?.is_empty());
-            block_on(request(&*test.wire))?;
+
+        if answers_before {
+            block_on(request.take().ok_or("missing request")?(&*test.wire))?;
         }
-        assert_eq!(test.run()?, [last_item(BOB_DESK, "n", "2")], "{is_known}");
+        test.clear_subscriber(BOB)?;
+        test.publish("n", "2")??;
+        assert!(test.run()?.is_empty());
+        match request {
+            Some(request) => block_on(request(&*test.wire))?,
+            None => appear("n")?,
+        }
+        assert_eq!(test.run()?, [last_item(BOB_DESK, "n", "2")], "{wants}");
     }
     Ok(())
 }
@@ -1652,5 +1680,75 @@ fn a_contact_with_made_up_resources_leaves_room_for_the_others() -> TestResult {
         .map(|to| last_item(&to, "n", "1"))
         .collect();
     assert_eq!(test.run()?, expected);
+    Ok(())
+}
+
+#[test]
+fn contacts_with_many_subscriptions_leave_room_for_the_own_clients_of_the_account() -> TestResult {
+    const CONTACTS: usize = 128;
+    const RESOURCES: usize = 16;
+    const WAITING: usize = 512;
+    let test = Harness::new()?;
+    let node = |contact: usize| format!("n{}", contact % 4);
+    for index in 0..4 {
+        test.publish(&node(index), "1")??;
+    }
+    for contact in 0..CONTACTS {
+        let jid = format!("u{contact}@remote.example");
+        test.subscribe(ALICE, &jid, SubscriptionState::From, &[])?;
+        for resource in 0..RESOURCES {
+            test.follow(&node(contact), &format!("{jid}/{resource}"))?;
+        }
+    }
+    test.ask_first(PHONE, &["n0"])?;
+    let contacts = CONTACTS - WAITING / RESOURCES..CONTACTS;
+    let expected: Vec<_> = contacts
+        .flat_map(|contact| {
+            (RESOURCES - 4..RESOURCES).map(move |resource| {
+                let jid = format!("u{contact}@remote.example/{resource}");
+                last_item(&jid, &node(contact), "1")
+            })
+        })
+        .chain([last_item(PHONE, "n0", "1")])
+        .collect();
+    assert_eq!(test.run()?, expected);
+    Ok(())
+}
+
+#[test]
+fn every_subscribed_client_of_this_server_gets_the_last_item() -> TestResult {
+    let test = Harness::new()?;
+    let mut expected = Vec::new();
+    for node in 0..5 {
+        let node = node.to_string();
+        test.publish(&node, "1")??;
+        for resource in 0..4 {
+            let jid = format!("{CAROL}/{node}{resource}");
+            test.follow(&node, &jid)?;
+            expected.push(last_item(&jid, &node, "1"));
+        }
+    }
+    assert_eq!(test.run()?, expected);
+    Ok(())
+}
+
+#[test]
+fn a_client_that_subscribes_to_many_nodes_waits_for_as_many_as_it_could_want() -> TestResult {
+    let short: Vec<_> = (0..70).map(|index| format!("n{index}")).collect();
+    let long: Vec<_> = (0..20).map(|index| format!("{index:0255}")).collect();
+    for (nodes, waiting) in [(short, 64), (long, 16)] {
+        let test = Harness::new()?;
+        for node in &nodes {
+            test.publish(node, "1")??;
+        }
+        for node in nodes.iter().chain(nodes.last()) {
+            test.follow(node, BOB_DESK)?;
+        }
+        let expected: Vec<_> = nodes[nodes.len() - waiting..]
+            .iter()
+            .map(|node| last_item(BOB_DESK, node, "1"))
+            .collect();
+        assert_eq!(test.run()?, expected);
+    }
     Ok(())
 }

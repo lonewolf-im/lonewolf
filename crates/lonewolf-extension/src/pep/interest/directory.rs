@@ -1133,6 +1133,29 @@ mod tests {
     }
 
     #[test]
+    fn a_resource_remembers_a_bounded_number_of_items_that_it_got() {
+        let account = "alice@example.com";
+        let directory = Arc::new(Directory::new(Arc::default()));
+        let query = sight(&directory, account, BOB, "v");
+        let item = NewItem {
+            owner: account,
+            subscribed: &[BOB.into()],
+        };
+        let nodes: Vec<_> = (0..=MAX_WANTED_NODES).map(|n| n.to_string()).collect();
+        let mut wanting = Vec::new();
+        for node in &nodes {
+            let peer = (account, "bob@remote.example");
+            directory.wanting(peer, node, Some(item), &mut wanting);
+        }
+        assert!(wanting.is_empty());
+        let served = nodes
+            .iter()
+            .filter(|node| directory.is_served((account, BOB), account, node));
+        assert!(served.eq(&nodes[1..]));
+        drop(query);
+    }
+
+    #[test]
     fn a_request_in_flight_does_not_keep_the_address_of_a_forgotten_account() {
         let directory = Arc::new(Directory::new(Arc::default()));
         let query = sight(&directory, "alice@example.com", BOB, "v");

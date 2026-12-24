@@ -139,7 +139,8 @@ impl<S: Storage> Notifier<S> {
     }
 
     /// Works out what to announce. Reads the roster in the transaction of the change, so that nobody is left out who
-    /// could read the node at that time. Removes the subscriptions that can no longer get anything.
+    /// could read the node at that time. Removes the subscriptions that can no longer get anything, also when nothing is
+    /// announced.
     pub(super) async fn prepare<T: PubsubReads + PubsubWrites + RosterReads>(
         &self,
         owner: &AccountKey,
@@ -151,23 +152,8 @@ impl<S: Storage> Notifier<S> {
         let config = applied.config.as_ref();
         let mut events = std::mem::take(&mut applied.events);
         events.retain(|event| is_announced(event, config));
-        let Some(first) = events.first() else {
-            return Ok(None);
-        };
-        let node = node_of(first).to_owned();
-        let payload = match first {
-            Event::Published { node, item, .. }
-                if config.is_some_and(|config| config.deliver_payloads) =>
-            {
-                transaction
-                    .pubsub_item(owner.as_str(), node, item)
-                    .await
-                    .map_err(|error| pubsub_failure(&error, "pubsub_item_read"))?
-                    .map(|item| item.payload)
-            }
-            _ => None,
-        };
-        let is_deleted = matches!(first, Event::Deleted { .. });
+        let node = std::mem::take(&mut applied.node);
+        let is_deleted = matches!(events.first(), Some(Event::Deleted { .. }));
         let mut audience = vec![Audience {
             contact: None,
             wanting: Vec::new(),
@@ -182,6 +168,9 @@ impl<S: Storage> Notifier<S> {
                 let quota = &profile.ok_or(Refusal::Internal)?.quota;
                 subscribers(owner.as_str(), &node, quota, transaction).await?
             };
+            if events.is_empty() && addresses.is_empty() {
+                return Ok(None);
+            }
             let mut subscriptions = Subscriptions::new(addresses);
             audience[0].subscribed = subscriptions.take(owner.as_str());
             if config.access != AccessModel::Whitelist {
@@ -226,6 +215,19 @@ impl<S: Storage> Notifier<S> {
                 }
             }
         }
+        let payload = match events.first() {
+            None => return Ok(None),
+            Some(Event::Published { item, .. })
+                if config.is_some_and(|config| config.deliver_payloads) =>
+            {
+                transaction
+                    .pubsub_item(owner.as_str(), &node, item)
+                    .await
+                    .map_err(|error| pubsub_failure(&error, "pubsub_item_read"))?
+                    .map(|item| item.payload)
+            }
+            Some(_) => None,
+        };
         Ok(Some(Announcement {
             node,
             changes: Changes {

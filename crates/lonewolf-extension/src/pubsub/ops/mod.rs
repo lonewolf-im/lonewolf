@@ -61,6 +61,7 @@ pub struct Publication<'a> {
 }
 
 pub struct Applied {
+    pub node: String,
     pub payload: Option<Element>,
     pub events: Vec<Event>,
     /// Decides who hears of the events: the configuration that a deleted node had, or else the one that is stored now.
@@ -140,6 +141,7 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
     events.extend(evicted(request.node, put.evicted));
     let payload = published_in(request.node, id, response).map_err(reply_refusal)?;
     Ok(Applied {
+        node: request.node.into(),
         payload: Some(payload),
         events,
         config: Some(config),
@@ -161,6 +163,7 @@ pub async fn retract<T: PubsubReads + PubsubWrites>(
         return Err(Refusal::ItemMissing);
     }
     Ok(Applied {
+        node: request.node.into(),
         payload: None,
         events: vec![Event::Retracted {
             node: request.node.into(),
@@ -180,6 +183,7 @@ pub async fn create<T: PubsubWrites>(
     require_owner(context)?;
     let config = create_node(context, request.node, &request.change, transaction).await?;
     Ok(Applied {
+        node: request.node.into(),
         payload: None,
         events: Vec::new(),
         config: Some(config),
@@ -252,6 +256,7 @@ pub async fn configure<T: PubsubReads + PubsubWrites>(
         ConfigForm::Cancel => Vec::new(),
     };
     Ok(Applied {
+        node: node.into(),
         payload: None,
         events,
         config: Some(config),
@@ -276,6 +281,7 @@ pub async fn delete<T: PubsubReads + PubsubWrites>(
         return Err(Refusal::NodeMissing);
     }
     Ok(Applied {
+        node: node.into(),
         payload: None,
         events: vec![Event::Deleted { node: node.into() }],
         config,
@@ -298,6 +304,7 @@ pub async fn purge<T: PubsubReads + PubsubWrites>(
         .await
         .map_err(|error| refusal(error, &context.profile.quota, "pubsub_node_write"))?;
     Ok(Applied {
+        node: node.into(),
         payload: None,
         events: vec![Event::Purged { node: node.into() }],
         config: NodeConfig::decode(&stored.record),

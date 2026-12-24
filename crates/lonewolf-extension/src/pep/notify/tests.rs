@@ -1539,8 +1539,8 @@ fn a_subscription_that_can_get_nothing_anymore_ends_with_the_next_change() -> Te
             test.follow("n", jid)?;
         }
         test.run()?;
-        change(&test)?;
         assert_eq!(test.followers("n")?.len(), 3);
+        change(&test)?;
         test.publish("n", "1")??;
         assert_eq!(test.followers("n")?, left, "{index}");
         let expected: Vec<_> = left
@@ -1549,6 +1549,56 @@ fn a_subscription_that_can_get_nothing_anymore_ends_with_the_next_change() -> Te
             .map(|jid| item(jid, "n", "1"))
             .collect();
         assert_eq!(test.run()?, expected, "{index}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_that_is_not_announced_ends_the_subscriptions_too() -> TestResult {
+    type Change = fn(&Harness) -> TestResult;
+    let changes: [Change; 5] = [
+        |test| test.configure("n", &[("access_model", "whitelist")]),
+        |test| {
+            test.subscribe(ALICE, BOB, SubscriptionState::None, &[])?;
+            test.set_in(
+                NAMESPACE,
+                DESK,
+                "<retract node='n'><item id='1'/></retract>",
+            )??;
+            Ok(())
+        },
+        |test| {
+            test.configure("n", &[("deliver_notifications", "false")])?;
+            test.subscribe(ALICE, BOB, SubscriptionState::None, &[])?;
+            test.publish("n", "2")??;
+            Ok(())
+        },
+        |test| {
+            test.configure("n", &[("deliver_notifications", "false")])?;
+            test.subscribe(ALICE, BOB, SubscriptionState::None, &[])?;
+            test.set_in(OWNER_NAMESPACE, DESK, "<purge node='n'/>")??;
+            Ok(())
+        },
+        |test| {
+            test.configure("n", &[("deliver_notifications", "false")])?;
+            test.wire.bound.borrow_mut().clear();
+            test.subscribe(ALICE, BOB, SubscriptionState::None, &[])?;
+            test.publish("n", "2")??;
+            Ok(())
+        },
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let test = Harness::new()?;
+        test.wire.bound.borrow_mut().push(PHONE);
+        test.publish("n", "1")??;
+        for jid in [BOB_DESK, PHONE] {
+            test.follow("n", jid)?;
+        }
+        test.run()?;
+        change(&test)?;
+        let left: &[&str] = if index == 4 { &[] } else { &[PHONE] };
+        assert_eq!(test.followers("n")?, left, "{index}");
+        assert!(test.run()?.is_empty(), "{index}");
     }
     Ok(())
 }

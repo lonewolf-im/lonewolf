@@ -55,7 +55,8 @@ pub trait BookmarkReads {
 
 /// Drop the transaction after a [`BookmarkError::Storage`] error to abort every change.
 pub trait BookmarkWrites {
-    /// Idempotent.
+    /// Idempotent. Never checks the account, so the caller must check in the same transaction that it
+    /// exists.
     fn mark_bookmarks_imported(
         &mut self,
         owner: &AccountKey,

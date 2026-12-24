@@ -273,6 +273,13 @@ pub trait PubsubWrites {
         jid: &str,
     ) -> impl Future<Output = Result<bool, PubsubError>> + Send;
 
+    /// Ends the subscriptions of a bare address and of its resources to every node. The work grows only with how many
+    /// it has.
+    fn clear_pubsub_subscriber(
+        &mut self,
+        subscriber: &str,
+    ) -> impl Future<Output = Result<(), PubsubError>> + Send;
+
     /// Removes every row without decoding it and succeeds when nothing is stored.
     fn clear_pubsub_service(
         &mut self,

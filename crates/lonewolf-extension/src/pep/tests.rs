@@ -240,17 +240,21 @@ impl Harness {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("pep.redb"))?;
         let mut transaction = storage.begin_write().await?;
-        transaction
-            .create_account(NewAccount {
-                key: key(ALICE)?,
-                credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
-                    [11; 16],
-                    SCRAM_POLICY_ITERATIONS,
-                    [12; 20],
-                    [13; 20],
-                ))),
-            })
-            .await?;
+        for account in [ALICE, "from@example.com", "stranger@example.com"] {
+            transaction
+                .create_account(NewAccount {
+                    key: key(account)?,
+                    credentials: ScramCredentials::new(ScramVerifier::Sha1(
+                        ScramSha1Verifier::new(
+                            [11; 16],
+                            SCRAM_POLICY_ITERATIONS,
+                            [12; 20],
+                            [13; 20],
+                        ),
+                    )),
+                })
+                .await?;
+        }
         for (jid, state) in [
             ("from@example.com", SubscriptionState::From),
             ("both@remote.example", SubscriptionState::Both),
@@ -853,6 +857,27 @@ fn a_stranger_reads_an_open_node_and_needs_a_presence_subscription_for_more() ->
                 refused(Refusal::PresenceRequired)
             );
         }
+        assert_eq!(test.usage().await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_session_of_a_deleted_account_cannot_leave_a_subscription_behind() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        test.publish_everywhere().await?;
+        let before = test.usage().await?;
+        let mut transaction = test.storage.begin_write().await?;
+        transaction
+            .delete_account(&key("from@example.com")?)
+            .await?;
+        transaction.commit().await?;
+        let subscribe = format!("<subscribe node='open' jid='{CONTACT}'/>");
+        assert_eq!(
+            test.ask(IqRequestType::Set, CONTACT, &subscribe).await?,
+            Err(hidden())
+        );
         assert_eq!(test.usage().await?, before);
         Ok(())
     })

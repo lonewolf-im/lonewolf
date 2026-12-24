@@ -159,6 +159,7 @@ forward_writes! {
         fn delete_pubsub_node(&mut self, service: &str, node: &str) -> Result<bool, PubsubError>;
         fn put_pubsub_subscription(&mut self, service: &str, node: &str, jid: &str, value: &[u8], quota: PubsubQuota) -> Result<bool, PubsubError>;
         fn remove_pubsub_subscription(&mut self, service: &str, node: &str, jid: &str) -> Result<bool, PubsubError>;
+        fn clear_pubsub_subscriber(&mut self, subscriber: &str) -> Result<(), PubsubError>;
         fn clear_pubsub_service(&mut self, service: &str) -> Result<(), PubsubError>;
     }
 }

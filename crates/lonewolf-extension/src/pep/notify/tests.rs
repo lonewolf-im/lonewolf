@@ -398,6 +398,15 @@ impl Harness {
         Ok(())
     }
 
+    fn clear_subscriber(&self, account: &str) -> TestResult {
+        block_on(async {
+            let mut transaction = self.storage.begin_write().await?;
+            transaction.clear_pubsub_subscriber(account).await?;
+            transaction.commit().await?;
+            Ok(())
+        })
+    }
+
     fn followers(&self, node: &str) -> TestResult<Vec<String>> {
         let rows = block_on(async {
             let transaction = self.storage.begin_read().await?;
@@ -1449,6 +1458,28 @@ fn a_waiting_notification_is_kept_from_a_subscriber_that_is_no_contact_anymore()
     test.publish("n", "1")??;
     test.subscribe(ALICE, BOB, SubscriptionState::None, &[])?;
     assert!(test.run()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_waiting_notification_is_kept_from_a_resource_whose_subscription_ended() -> TestResult {
+    let test = Harness::new()?;
+    *test.wire.bound.borrow_mut() = vec![CAROL_DESK, PHONE];
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    for jid in [CAROL_DESK, PHONE, BOB_DESK] {
+        test.follow("n", jid)?;
+    }
+    test.run()?;
+    test.publish("n", "1")??;
+    test.clear_subscriber(CAROL)?;
+    test.clear_subscriber(ALICE)?;
+    assert_eq!(test.run()?, [item(BOB_DESK, "n", "1")]);
+
+    test.follow("n", CAROL_DESK)?;
+    test.run()?;
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    let deleted = |to: &str| format!("{to}: <delete node=\"n\"/>");
+    assert_eq!(test.run()?, [BOB_DESK, CAROL_DESK].map(deleted));
     Ok(())
 }
 

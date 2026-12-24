@@ -282,11 +282,9 @@ fn an_account_created_again_does_not_inherit_the_subscription_of_the_old_one() -
     drop(bob);
 
     let mut bob = user(&suite, "bob")?;
+    mutually_subscribe(&mut alice, "alice", &mut bob, "bob")?;
     appear(&mut bob)?;
     publish(&mut alice, "tune", "1", TUNE)?;
-    expect_silence(&mut bob)?;
-    mutually_subscribe(&mut alice, "alice", &mut bob, "bob")?;
-    publish(&mut alice, "tune", "2", TUNE)?;
     expect_silence(&mut bob)?;
     assert!(!unsubscribe(&mut bob, ALICE, "tune", BOB_DESK)?);
     close([alice, bob])

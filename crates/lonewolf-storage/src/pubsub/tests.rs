@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use ::redb::backends::InMemoryBackend;
@@ -10,7 +10,7 @@ use ::redb::{
 };
 use futures_executor::block_on;
 
-use super::redb::{ITEM_ORDER, ITEMS, NODES, SERVICES, SUBSCRIPTIONS};
+use super::redb::{ITEM_ORDER, ITEMS, NODES, SERVICES, SUBSCRIBERS, SUBSCRIPTIONS};
 use super::{
     MAX_PUBSUB_ITEM_ID_BYTES, MAX_PUBSUB_NODE_ID_BYTES, MAX_PUBSUB_NODE_RECORD_BYTES,
     NewPubsubItem, PubsubError, PubsubItemPage, PubsubPageLimits, PubsubPut, PubsubQuota,
@@ -142,6 +142,7 @@ fn rows(storage: &impl AsRef<Database>) -> TestResult<Vec<String>> {
     dump(&reader, ITEMS, &mut rows)?;
     dump(&reader, ITEM_ORDER, &mut rows)?;
     dump(&reader, SUBSCRIPTIONS, &mut rows)?;
+    dump(&reader, SUBSCRIBERS, &mut rows)?;
     dump(&reader, SERVICES, &mut rows)?;
     Ok(rows)
 }
@@ -185,6 +186,20 @@ async fn assert_counters_match_rows<S: Storage + AsRef<Database>>(storage: &S) -
         stored_services.insert(service.value().to_owned(), usage.value());
     }
     assert_eq!(stored_services, services);
+
+    let mut subscriptions = BTreeSet::new();
+    for entry in raw.open_table(SUBSCRIPTIONS)?.iter()? {
+        let (key, _) = entry?;
+        let (service, node, jid) = key.value();
+        subscriptions.insert([jid, service, node].map(str::to_owned));
+    }
+    let mut subscribers = BTreeSet::new();
+    for entry in raw.open_table(SUBSCRIBERS)?.iter()? {
+        let (key, _) = entry?;
+        let (jid, service, node) = key.value();
+        subscribers.insert([jid, service, node].map(str::to_owned));
+    }
+    assert_eq!(subscribers, subscriptions);
 
     let order = raw.open_table(ITEM_ORDER)?;
     assert_eq!(order.len()?, raw.open_table(ITEMS)?.len()?);
@@ -238,6 +253,8 @@ on_each_backend!(
     data_over_a_lowered_quota_stays_readable_and_removable,
     ids_and_records_over_their_constant_are_refused,
     clearing_a_service_spares_services_that_share_its_prefix,
+    clearing_a_subscriber_ends_the_subscriptions_of_all_its_addresses,
+    a_subscriber_with_many_subscriptions_is_cleared_completely,
     changes_to_a_missing_node_are_refused_or_report_nothing,
     a_dropped_write_leaves_every_row_unchanged,
 );
@@ -1159,6 +1176,89 @@ fn clearing_a_service_spares_services_that_share_its_prefix<S: Storage + AsRef<D
         assert_eq!(writer.pubsub_usage(SERVICE).await?, PubsubUsage::default());
         writer.commit().await?;
         assert_eq!(rows(&storage)?, without);
+        assert_counters_match_rows(&storage).await
+    })
+}
+
+fn clearing_a_subscriber_ends_the_subscriptions_of_all_its_addresses<
+    S: Storage + AsRef<Database>,
+>(
+    storage: S,
+) -> TestResult {
+    let others = [
+        "b@x.example/desk",
+        "b@x0",
+        "b@x0/desk",
+        "ab@x/desk",
+        "b@xy",
+        "b",
+    ];
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        for service in ["a@x", "b@x"] {
+            for node in ["n", "n1"] {
+                writer.create_pubsub_node(service, node, b"", QUOTA).await?;
+                put_items(&mut writer, service, node, &["a"]).await?;
+                for jid in others {
+                    writer
+                        .put_pubsub_subscription(service, node, jid, b"value", QUOTA)
+                        .await?;
+                }
+            }
+        }
+        writer.commit().await?;
+        let without = rows(&storage)?;
+
+        let mut writer = storage.begin_write().await?;
+        for (service, node, jid) in [
+            ("a@x", "n", "b@x"),
+            ("a@x", "n", "b@x/desk"),
+            ("a@x", "n", "b@x/"),
+            ("a@x", "n1", "b@x/desk"),
+            ("b@x", "n", "b@x/\u{10ffff}"),
+        ] {
+            writer
+                .put_pubsub_subscription(service, node, jid, b"value", QUOTA)
+                .await?;
+        }
+        writer.commit().await?;
+        assert_ne!(rows(&storage)?, without);
+        assert_counters_match_rows(&storage).await?;
+
+        let mut dropped = storage.begin_write().await?;
+        dropped.clear_pubsub_subscriber("b@x").await?;
+        drop(dropped);
+        assert_ne!(rows(&storage)?, without);
+
+        let mut writer = storage.begin_write().await?;
+        writer.clear_pubsub_subscriber("b@x").await?;
+        writer.clear_pubsub_subscriber("b@x").await?;
+        writer.clear_pubsub_subscriber("nobody@x").await?;
+        writer.commit().await?;
+        assert_eq!(rows(&storage)?, without);
+        assert_counters_match_rows(&storage).await
+    })
+}
+
+fn a_subscriber_with_many_subscriptions_is_cleared_completely<S: Storage + AsRef<Database>>(
+    storage: S,
+) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        let quota = PubsubQuota {
+            max_subscriptions: count(600),
+            ..QUOTA
+        };
+        writer.create_pubsub_node(SERVICE, NODE, b"", quota).await?;
+        for resource in 0..600 {
+            writer
+                .put_pubsub_subscription(SERVICE, NODE, &format!("b@x/{resource}"), b"", quota)
+                .await?;
+        }
+        writer.clear_pubsub_subscriber("b@x").await?;
+        writer.commit().await?;
+        let reader = storage.begin_read().await?;
+        assert!(all_subscriptions(&reader, SERVICE, NODE).await?.is_empty());
         assert_counters_match_rows(&storage).await
     })
 }

@@ -75,8 +75,8 @@ struct Changes {
     requester: Box<str>,
 }
 
-/// Changes that are not committed yet, with the owner and the contacts that may hear of them. Their resources are only
-/// those with a subscription.
+/// Changes that are not committed yet, with the owner and the contacts that may hear of them. The resources that want
+/// the node are not known yet.
 pub(super) struct Announcement {
     node: String,
     changes: Changes,
@@ -109,7 +109,10 @@ struct Job {
 struct Audience {
     /// `None` for the account itself.
     contact: Option<RosterJid>,
-    resources: Vec<Arc<str>>,
+    /// The resources that asked for the node in their capabilities.
+    wanting: Vec<Arc<str>>,
+    /// Those that only a subscription names.
+    subscribed: Vec<Arc<str>>,
 }
 
 impl<S: Storage> Notifier<S> {
@@ -167,7 +170,8 @@ impl<S: Storage> Notifier<S> {
         let is_deleted = matches!(first, Event::Deleted { .. });
         let mut audience = vec![Audience {
             contact: None,
-            resources: Vec::new(),
+            wanting: Vec::new(),
+            subscribed: Vec::new(),
         }];
         // Unreadable settings do not tell who lost access, so contacts hear nothing and keep their subscriptions.
         if let Some(config) = config {
@@ -179,7 +183,7 @@ impl<S: Storage> Notifier<S> {
                 subscribers(owner.as_str(), &node, quota, transaction).await?
             };
             let mut subscriptions = Subscriptions::new(addresses);
-            audience[0].resources = subscriptions.take(owner.as_str());
+            audience[0].subscribed = subscriptions.take(owner.as_str());
             if config.access != AccessModel::Whitelist {
                 let contacts = transaction
                     .roster(owner, ANY_ROSTER)
@@ -193,7 +197,8 @@ impl<S: Storage> Notifier<S> {
                             admits(config, contact) && contact.jid.as_str() != owner.as_str()
                         })
                         .map(|contact| Audience {
-                            resources: subscriptions.take(contact.jid.as_str()),
+                            wanting: Vec::new(),
+                            subscribed: subscriptions.take(contact.jid.as_str()),
                             contact: Some(contact.jid),
                         }),
                 );
@@ -201,7 +206,7 @@ impl<S: Storage> Notifier<S> {
             let mut lost = subscriptions.rest();
             for audience in audience
                 .iter_mut()
-                .filter(|audience| !audience.resources.is_empty())
+                .filter(|audience| !audience.subscribed.is_empty())
             {
                 let subscriber = match &audience.contact {
                     None => owner,
@@ -210,7 +215,7 @@ impl<S: Storage> Notifier<S> {
                     }
                     Some(_) => continue,
                 };
-                retain_bound(&mut audience.resources, &mut lost, subscriber, sessions).await?;
+                retain_bound(&mut audience.subscribed, &mut lost, subscriber, sessions).await?;
             }
             if !is_deleted {
                 for jid in lost {
@@ -243,30 +248,23 @@ impl<S: Storage> Notifier<S> {
         let Announcement {
             node,
             changes,
-            audience: admitted,
+            mut audience,
         } = announcement;
         let is_published = matches!(changes.events.first(), Some(Event::Published { .. }));
-        let mut audience = Vec::new();
         for Audience {
             contact,
-            resources: subscribed,
-        } in admitted
+            wanting,
+            subscribed,
+        } in &mut audience
         {
-            let mut resources = Vec::new();
-            match &contact {
-                None => self
-                    .directory
-                    .local_wanting(owner.as_str(), &node, &mut resources),
+            match contact {
+                None => self.directory.local_wanting(owner.as_str(), &node, wanting),
                 Some(contact) if self.profiles.contains_key(contact.domain()) => self
                     .directory
-                    .local_wanting(contact.as_str(), &node, &mut resources),
+                    .local_wanting(contact.as_str(), &node, wanting),
                 Some(contact) => {
-                    self.directory.remote_wanting(
-                        owner.as_str(),
-                        contact.as_str(),
-                        &node,
-                        &mut resources,
-                    );
+                    self.directory
+                        .remote_wanting(owner.as_str(), contact.as_str(), &node, wanting);
                     if is_published {
                         self.directory.introduce(
                             owner.as_str(),
@@ -277,15 +275,9 @@ impl<S: Storage> Notifier<S> {
                     }
                 }
             }
-            for jid in subscribed {
-                if !resources.contains(&jid) {
-                    resources.push(jid);
-                }
-            }
-            if !resources.is_empty() {
-                audience.push(Audience { contact, resources });
-            }
+            subscribed.retain(|jid| !wanting.contains(jid));
         }
+        audience.retain(|audience| !audience.wanting.is_empty() || !audience.subscribed.is_empty());
         if audience.is_empty() {
             return;
         }
@@ -307,60 +299,49 @@ impl<S: Storage> Notifier<S> {
 
     async fn work_off<A: ChunkAllocator>(&self, mut lane: Lane, delivery: &dyn DeliveryHandle<A>) {
         while let Some(job) = lane.next() {
-            self.fan_out(&lane.account, &job, delivery).await;
+            self.fan_out(&lane.account, job, delivery).await;
         }
     }
 
     async fn fan_out<A: ChunkAllocator>(
         &self,
         owner: &AccountKey,
-        job: &Job,
+        Job { changes, audience }: Job,
         delivery: &dyn DeliveryHandle<A>,
     ) {
-        let payload = match &job.changes.payload {
+        let payload = match &changes.payload {
             Some(stored) => match payload(stored).await {
                 Ok(payload) => Some(payload),
                 Err(failure) => return failure.log(owner),
             },
             None => None,
         };
-        let notices: Vec<_> = job
-            .changes
+        let notices: Vec<_> = changes
             .events
             .iter()
             .flat_map(|event| notices(event, payload.as_ref()))
             .collect();
         // A deleted node has no access model anymore, and one created again under its name can have another one.
-        let node = job.changes.events.iter().find_map(|event| match event {
+        let node = changes.events.iter().find_map(|event| match event {
             Event::Deleted { .. } => None,
             event => Some(node_of(event)),
         });
-        for Audience { contact, resources } in &job.audience {
+        for mut audience in audience {
             let Some(turn) = self.gates.enter(owner).await else {
                 return;
             };
-            let admitted = match contact {
-                None => true,
-                Some(contact) => self
-                    .still_admits(owner, contact, node)
-                    .await
-                    .unwrap_or_else(|failure| {
-                        failure.log(owner);
-                        false
-                    }),
-            };
+            let admitted = self
+                .still_admits(owner, &mut audience, node)
+                .await
+                .unwrap_or_else(|failure| {
+                    failure.log(owner);
+                    false
+                });
             if admitted {
-                for resource in resources {
+                for resource in audience.wanting.iter().chain(&audience.subscribed) {
                     for (kind, notice) in &notices {
-                        self.send(
-                            owner,
-                            resource,
-                            &job.changes.requester,
-                            *kind,
-                            notice,
-                            delivery,
-                        )
-                        .await;
+                        self.send(owner, resource, &changes.requester, *kind, notice, delivery)
+                            .await;
                     }
                 }
             }
@@ -369,26 +350,51 @@ impl<S: Storage> Notifier<S> {
         }
     }
 
-    /// Whether the contact may hear of the node now. Without a node, only its presence subscription counts.
+    /// Whether the audience may hear of the node now. Drops the resources whose subscription ended. Without a node,
+    /// only the presence subscription of the contact counts.
     async fn still_admits(
         &self,
         owner: &AccountKey,
-        contact: &RosterJid,
+        Audience {
+            contact,
+            subscribed,
+            ..
+        }: &mut Audience,
         node: Option<&str>,
     ) -> Result<bool, ReadFailure> {
+        if contact.is_none() && subscribed.is_empty() {
+            return Ok(true);
+        }
         let Some(storage) = self.storage.get() else {
             return Ok(false);
         };
         let transaction = read(storage).await?;
-        let Some(entry) = subscriber(owner, contact, &transaction).await? else {
-            return Ok(false);
+        let entry = match contact {
+            None => None,
+            Some(contact) => match subscriber(owner, contact, &transaction).await? {
+                None => return Ok(false),
+                entry => entry,
+            },
         };
         let Some(node) = node else {
             return Ok(true);
         };
-        Ok(stored_config(owner, node, &transaction)
-            .await?
-            .is_some_and(|config| admits(&config, &entry)))
+        if let Some(entry) = entry
+            && !stored_config(owner, node, &transaction)
+                .await?
+                .is_some_and(|config| admits(&config, &entry))
+        {
+            return Ok(false);
+        }
+        let mut kept = 0;
+        while let Some(jid) = subscribed.get(kept) {
+            if has_subscription(owner, node, jid, &transaction).await? {
+                kept += 1;
+            } else {
+                subscribed.remove(kept);
+            }
+        }
+        Ok(true)
     }
 
     /// Gives the last items of `nodes` to a resource, detached from the session that sent its presence.
@@ -842,6 +848,19 @@ fn admits(config: &NodeConfig, contact: &RosterItem) -> bool {
         && read_access(config, &Standing::Contact { groups: &groups }) == Access::Granted
 }
 
+async fn has_subscription<T: PubsubReads>(
+    owner: &AccountKey,
+    node: &str,
+    jid: &str,
+    transaction: &T,
+) -> Result<bool, ReadFailure> {
+    let subscription = transaction
+        .pubsub_subscription(owner.as_str(), node, jid)
+        .await
+        .map_err(|error| pubsub_failure(&error, "pubsub_subscription_read"))?;
+    Ok(subscription.is_some())
+}
+
 async fn stored_config<T: PubsubReads>(
     owner: &AccountKey,
     node: &str,
@@ -872,14 +891,10 @@ async fn last_item<T: PubsubReads>(
     {
         return Ok(None);
     }
-    if matches!(occasion, Occasion::Subscription) {
-        let subscription = transaction
-            .pubsub_subscription(owner.as_str(), node, resource)
-            .await
-            .map_err(|error| pubsub_failure(&error, "pubsub_subscription_read"))?;
-        if subscription.is_none() {
-            return Ok(None);
-        }
+    if matches!(occasion, Occasion::Subscription)
+        && !has_subscription(owner, node, resource, transaction).await?
+    {
+        return Ok(None);
     }
     let Some(item) = transaction
         .pubsub_last_item(owner.as_str(), node)

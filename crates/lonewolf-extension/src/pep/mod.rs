@@ -498,6 +498,12 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                 let action = read_request(envelope, IqRequestType::Set, relation, profile)?;
                 let groups = match &action {
                     Request::Subscribe(wanted) => {
+                        // A session can outlive its account for a moment, and must not leave a subscription behind.
+                        if hosts.is_local_host(request.sender.domainpart()) {
+                            let requester = AccountKey::try_from(request.sender.bare())
+                                .map_err(|_| Denial::Hidden)?;
+                            require_account(&requester, transaction).await?;
+                        }
                         groups_for(&owner, request.sender, relation, wanted.node, transaction)
                             .await?
                             .ok_or(Denial::Hidden)?

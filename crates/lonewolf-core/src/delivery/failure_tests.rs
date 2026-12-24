@@ -378,6 +378,10 @@ impl PubsubWrites for FailedCommit {
         unreachable!("commit test cannot use storage operations")
     }
 
+    async fn clear_pubsub_subscriber(&mut self, _: &str) -> Result<(), PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
     async fn clear_pubsub_service(&mut self, _: &str) -> Result<(), PubsubError> {
         unreachable!("commit test cannot use storage operations")
     }

@@ -37,6 +37,8 @@ pub(super) struct CatchUp {
     pub(super) contact: Option<RosterJid>,
     pub(super) resource: Box<str>,
     pub(super) nodes: Vec<Box<str>>,
+    /// The last contact of the account that an earlier turn got to.
+    pub(super) after: Option<RosterJid>,
 }
 
 pub(super) struct Walker {
@@ -79,7 +81,7 @@ impl State {
         };
         if let Some(earlier) = waiting
             .iter_mut()
-            .find(|earlier| earlier.resource == new.resource)
+            .find(|earlier| earlier.after.is_none() && earlier.resource == new.resource)
         {
             earlier.nodes.extend(new.nodes);
             earlier.nodes.sort_unstable();
@@ -106,6 +108,17 @@ impl State {
 }
 
 impl Walker {
+    /// Leaves the rest of a resource to the next turn of its account.
+    pub(super) fn pause(&mut self, rest: CatchUp) {
+        let mut state = self.catch_ups.state.lock();
+        if let Some(account) = &self.serving
+            && let Some(waiting) = state.waiting.get_mut(account)
+        {
+            // In front, so that an account has one paused resource at most.
+            waiting.push_front(rest);
+        }
+    }
+
     /// Ends the turn of the account served last and starts the next one.
     pub(super) fn next(&mut self) -> Option<(AccountKey, CatchUp)> {
         let mut state = self.catch_ups.state.lock();

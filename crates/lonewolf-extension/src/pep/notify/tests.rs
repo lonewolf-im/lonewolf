@@ -336,9 +336,18 @@ impl Harness {
     }
 
     fn publish(&self, node: &str, item: &str) -> TestResult<Result<Vec<AccountKey>, Refused>> {
+        self.publish_as(DESK, node, item)
+    }
+
+    fn publish_as(
+        &self,
+        sender: &str,
+        node: &str,
+        item: &str,
+    ) -> TestResult<Result<Vec<AccountKey>, Refused>> {
         self.set_in(
             NAMESPACE,
-            DESK,
+            sender,
             &format!(
                 "<publish node='{node}'><item id='{item}'><a xmlns='urn:a'/></item></publish>"
             ),
@@ -1039,6 +1048,70 @@ fn accounts_that_share_a_walker_take_turns() -> TestResult {
         [PHONE, CAROL_DESK, TABLET].map(|to| last_item(to, "n", "1"))
     );
     assert!(test.run()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_resource_with_many_contacts_leaves_turns_to_others() -> TestResult {
+    const ZED: &str = "zed@example.com";
+    let test = Harness::new()?;
+    test.create_account(ZED)?;
+    test.subscribe(ZED, ALICE, SubscriptionState::Both, &[])?;
+    for index in 0..300 {
+        let contact = format!("d{index:03}@example.com");
+        test.subscribe(ALICE, &contact, SubscriptionState::Both, &[])?;
+    }
+    test.subscribe(ALICE, ZED, SubscriptionState::Both, &[])?;
+    test.publish("m", "alice")??;
+    test.publish_as(CAROL_DESK, "k", "carol")??;
+    test.publish_as("zed@example.com/desk", "n", "zed")??;
+    test.ask_first(PHONE, &["n"])?;
+    test.ask_first(CAROL_DESK, &["k"])?;
+
+    let walk = test.next_work().ok_or("missing catch-up")?;
+    let (release, held) = async_channel::bounded(1);
+    *test.wire.held.borrow_mut() = Some(held);
+    let mut walk = pin!(walk(&*test.wire));
+    while test.wire.held.borrow().is_some() {
+        assert!(waits(walk.as_mut()));
+    }
+    test.ask_first(PHONE, &["m", "n"])?;
+    release.try_send(())?;
+    block_on(walk)?;
+    assert_eq!(
+        test.run()?,
+        [
+            last_item(CAROL_DESK, "k", "carol"),
+            last_item(PHONE, "n", "zed"),
+            last_item(PHONE, "m", "alice"),
+            last_item(PHONE, "n", "zed"),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_resource_with_many_nodes_leaves_turns_to_others() -> TestResult {
+    let test = Harness::new()?;
+    test.shared.set(true);
+    let nodes: Vec<_> = (0..64).map(|node| format!("n{node:02}")).collect();
+    let nodes: Vec<_> = nodes.iter().map(String::as_str).collect();
+    for contact in ["x@example.com", "y@example.com"] {
+        test.create_account(contact)?;
+        test.subscribe(contact, ALICE, SubscriptionState::Both, &[])?;
+        test.subscribe(ALICE, contact, SubscriptionState::Both, &[])?;
+    }
+    test.publish_as("y@example.com/desk", "n00", "1")??;
+    test.publish_as(CAROL_DESK, "k", "1")??;
+    test.ask_first(PHONE, &nodes)?;
+    test.ask_first(CAROL_DESK, &["k"])?;
+    assert_eq!(
+        test.run()?,
+        [
+            last_item(CAROL_DESK, "k", "1"),
+            last_item(PHONE, "n00", "1")
+        ]
+    );
     Ok(())
 }
 

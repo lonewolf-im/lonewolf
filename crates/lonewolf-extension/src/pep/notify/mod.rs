@@ -47,6 +47,9 @@ const MAX_RETRACTIONS: usize = 64;
 /// and the addresses and the node name can add about 20 KiB.
 const MAX_RETRACTION_BYTES: usize = 32_768;
 
+/// Contacts and nodes that a resource gets to before others have their turn.
+const MAX_WORK: usize = 128;
+
 type Payload = Parsed<Element, GlobalChunkAllocator>;
 
 /// Sends the notifications of every account.
@@ -334,6 +337,7 @@ impl<S: Storage> Notifier<S> {
             contact,
             resource: resource.as_str().into(),
             nodes: nodes.iter().copied().map(Box::from).collect(),
+            after: None,
         };
         if let Some(walker) = self.catch_ups.add(account, new, &self.directory) {
             let notifier = Arc::clone(self);
@@ -356,52 +360,66 @@ impl<S: Storage> Notifier<S> {
         delivery: &dyn DeliveryHandle<A>,
     ) {
         while let Some((account, mut catch_up)) = walker.next() {
-            if let Err(failure) = self.serve(&account, &mut catch_up, storage, delivery).await {
-                failure.log(&account);
+            match self.serve(&account, &mut catch_up, storage, delivery).await {
+                Ok(true) => {}
+                Ok(false) => walker.pause(catch_up),
+                Err(failure) => failure.log(&account),
             }
             yield_to_runtime().await;
         }
     }
 
+    /// Returns whether the resource got everything. Otherwise it needs another turn.
     async fn serve<A: ChunkAllocator>(
         &self,
         account: &AccountKey,
         catch_up: &mut CatchUp,
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
-    ) -> Result<(), ReadFailure> {
-        let contact = catch_up.contact.take();
-        self.last_items(
-            account,
-            contact.as_ref(),
-            account,
-            catch_up,
-            storage,
-            delivery,
-        )
-        .await?;
-        if contact.is_some() || catch_up.nodes.is_empty() {
-            return Ok(());
+    ) -> Result<bool, ReadFailure> {
+        if catch_up.after.is_none() {
+            let contact = catch_up.contact.take();
+            self.last_items(
+                account,
+                contact.as_ref(),
+                account,
+                catch_up,
+                storage,
+                delivery,
+            )
+            .await?;
+            if contact.is_some() {
+                return Ok(true);
+            }
         }
-        let roster = read(storage)
-            .await?
-            .roster(account, ANY_ROSTER)
-            .await
-            .map_err(|error| roster_failure(&error, "roster_read"))?;
         let subscriber = RosterJid::from(account);
-        for entry in roster.items {
+        let mut work = 0;
+        while !catch_up.nodes.is_empty() {
+            if work >= MAX_WORK {
+                return Ok(false);
+            }
+            let next = read(storage)
+                .await?
+                .next_roster_subscription(account, catch_up.after.as_ref())
+                .await
+                .map_err(|error| roster_failure(&error, "roster_read"))?;
+            let Some((contact, subscription)) = next else {
+                break;
+            };
+            let contact = &*catch_up.after.insert(contact);
+            work += 1;
             if !matches!(
-                entry.subscription.state,
+                subscription.state,
                 SubscriptionState::To | SubscriptionState::Both
-            ) || entry.jid.as_str() == account.as_str()
-                || !self.profiles.contains_key(entry.jid.domain())
+            ) || contact.as_str() == account.as_str()
+                || !self.profiles.contains_key(contact.domain())
             {
                 continue;
             }
-            let Ok(owner) = AccountKey::try_from(&entry.jid) else {
+            let Ok(owner) = AccountKey::try_from(contact) else {
                 continue;
             };
-            if let Err(failure) = self
+            match self
                 .last_items(
                     &owner,
                     Some(&subscriber),
@@ -412,18 +430,17 @@ impl<S: Storage> Notifier<S> {
                 )
                 .await
             {
-                failure.log(&owner);
-            }
-            if catch_up.nodes.is_empty() {
-                break;
+                Ok(nodes) => work += nodes,
+                Err(failure) => failure.log(&owner),
             }
             yield_to_runtime().await;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Sends the last items of one owner to a resource that the directory tracks under `account`, and forgets the nodes
-    /// that the resource does not want anymore. Without a contact, the resource is the owner's own.
+    /// that the resource does not want anymore. Without a contact, the resource is the owner's own. Returns how many
+    /// nodes it read.
     async fn last_items<A: ChunkAllocator>(
         &self,
         owner: &AccountKey,
@@ -432,9 +449,9 @@ impl<S: Storage> Notifier<S> {
         catch_up: &mut CatchUp,
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
-    ) -> Result<(), ReadFailure> {
+    ) -> Result<usize, ReadFailure> {
         let Some(_turn) = self.gates.enter(owner).await else {
-            return Ok(());
+            return Ok(0);
         };
         let CatchUp {
             resource, nodes, ..
@@ -442,18 +459,18 @@ impl<S: Storage> Notifier<S> {
         self.directory
             .retain_wanted(account.as_str(), resource, nodes);
         if nodes.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let owed = self.directory.take_owed(account.as_str(), resource);
         let transaction = read(storage).await?;
         let entry = match contact {
             None => None,
             Some(contact) => match subscriber(owner, contact, &transaction).await? {
-                None => return Ok(()),
+                None => return Ok(0),
                 entry => entry,
             },
         };
-        for node in nodes {
+        for node in nodes.iter() {
             let owed = owed.as_ref() == Some(node);
             match last_item(owner, node, entry.as_ref(), owed, &transaction).await {
                 Ok(None) => {}
@@ -477,7 +494,7 @@ impl<S: Storage> Notifier<S> {
                 Err(failure) => failure.log(owner),
             }
         }
-        Ok(())
+        Ok(nodes.len())
     }
 
     /// Call it only while no one else sends for the owner.

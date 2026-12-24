@@ -19,8 +19,26 @@ use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug)]
 pub enum LedgerTopology {
-    Messages { pairs: NonZeroU32 },
-    Churn { accounts: NonZeroU32 },
+    Messages {
+        pairs: NonZeroU32,
+    },
+    Churn {
+        accounts: NonZeroU32,
+    },
+    Rooms {
+        rooms: NonZeroU32,
+        occupants: NonZeroU32,
+    },
+}
+
+impl LedgerTopology {
+    fn accounts(self) -> u64 {
+        match self {
+            Self::Messages { pairs } => u64::from(pairs.get()) * 2,
+            Self::Churn { accounts } => accounts.get().into(),
+            Self::Rooms { rooms, occupants } => u64::from(rooms.get()) * u64::from(occupants.get()),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +59,10 @@ pub enum RouteIdentity {
     },
     Churn {
         account_index: u32,
+    },
+    Room {
+        room: u32,
+        sender_index: u32,
     },
 }
 
@@ -116,6 +138,7 @@ pub enum RejectedObservation {
     StalePhase,
     WrongRecipient,
     Unexpected,
+    Duplicate,
 }
 
 #[derive(Clone, Debug)]
@@ -237,10 +260,7 @@ impl Ledger {
         timeout: Duration,
         context: LedgerContext,
     ) -> BenchResult<Self> {
-        let accounts = match context.topology {
-            LedgerTopology::Messages { pairs } => u64::from(pairs.get()) * 2,
-            LedgerTopology::Churn { accounts } => accounts.get().into(),
-        };
+        let accounts = context.topology.accounts();
         if planned > MAX_PHASE_OPERATIONS
             || !(1..=65_536).contains(&max_in_flight)
             || accounts > MAX_ACCOUNTS as u64
@@ -330,6 +350,15 @@ impl Ledger {
             LedgerTopology::Churn { accounts } => RouteIdentity::Churn {
                 account_index: (sequence % u64::from(accounts.get())) as u32,
             },
+            LedgerTopology::Rooms { rooms, occupants } => {
+                let rooms = u64::from(rooms.get());
+                let occupants = u64::from(occupants.get());
+                let room = sequence % rooms;
+                RouteIdentity::Room {
+                    room: room as u32,
+                    sender_index: (room * occupants + (sequence / rooms) % occupants) as u32,
+                }
+            }
         })
     }
 
@@ -531,6 +560,7 @@ impl Ledger {
                     RejectedObservation::StalePhase => &mut self.counters.stale_phase_stanzas,
                     RejectedObservation::WrongRecipient => &mut self.counters.wrong_recipient,
                     RejectedObservation::Unexpected => &mut self.counters.unexpected_stanzas,
+                    RejectedObservation::Duplicate => &mut self.counters.duplicates,
                 },
                 1,
                 &mut self.reasons,
@@ -539,12 +569,8 @@ impl Ledger {
                 session_index,
                 at: _,
             } => {
-                let accounts = match self.context.topology {
-                    LedgerTopology::Messages { pairs } => pairs.get() * 2,
-                    LedgerTopology::Churn { accounts } => accounts.get(),
-                };
                 // A closure detected just before the phase can be consumed after it starts.
-                if session_index >= accounts {
+                if u64::from(session_index) >= self.context.topology.accounts() {
                     return Err(self.accounting("invalid connection closure"));
                 }
                 increment(
@@ -553,11 +579,19 @@ impl Ledger {
                     &mut self.reasons,
                 )?;
                 for (&sequence, active) in &mut self.active {
-                    if let LedgerTopology::Messages { pairs } = self.context.topology {
-                        let sender = (sequence % u64::from(pairs.get())) as u32 * 2;
-                        if session_index == sender || session_index == sender + 1 {
-                            active.connection_closed = true;
+                    let involved = match self.context.topology {
+                        LedgerTopology::Messages { pairs } => {
+                            let sender = (sequence % u64::from(pairs.get())) as u32 * 2;
+                            session_index == sender || session_index == sender + 1
                         }
+                        LedgerTopology::Rooms { rooms, occupants } => {
+                            sequence % u64::from(rooms.get())
+                                == u64::from(session_index / occupants)
+                        }
+                        LedgerTopology::Churn { .. } => false,
+                    };
+                    if involved {
+                        active.connection_closed = true;
                     }
                 }
                 Ok(())
@@ -578,7 +612,7 @@ impl Ledger {
                     }
                 };
                 self.with_active(operation, |this, active| {
-                    if !matches!(this.context.topology, LedgerTopology::Messages { .. }) {
+                    if matches!(this.context.topology, LedgerTopology::Churn { .. }) {
                         return Err(this.accounting("writer event for churn"));
                     }
                     let enqueued = active
@@ -708,7 +742,7 @@ impl Ledger {
         if self.expected_route(operation.sequence)? != route {
             return increment(&mut self.counters.wrong_recipient, 1, &mut self.reasons);
         }
-        if !matches!(self.context.topology, LedgerTopology::Messages { .. }) {
+        if matches!(self.context.topology, LedgerTopology::Churn { .. }) {
             return increment(&mut self.counters.unexpected_stanzas, 1, &mut self.reasons);
         }
         let entry = self.entries[operation.sequence as usize];
@@ -1003,7 +1037,7 @@ impl Ledger {
             ])?
             && c.dispatched == sum(&[c.dispatched_in_window, c.dispatched_during_drain])?
             && match self.context.topology {
-                LedgerTopology::Messages { .. } => {
+                LedgerTopology::Messages { .. } | LedgerTopology::Rooms { .. } => {
                     c.dispatched == sum(&[c.write_succeeded, c.write_failed, c.write_cancelled])?
                         && c.dispatched
                             == sum(&[

@@ -156,6 +156,19 @@ fn overview(text: &mut String, report: &RunReport) {
             counted(accounts, "account", "accounts"),
             count(rate_per_second.into())
         ),
+        ScenarioConfig::Rooms {
+            rooms,
+            occupants_per_room,
+            rate_per_second,
+            body_bytes,
+            persistent,
+        } => format!(
+            "{} of {}, {} messages/s in total, {body_bytes}-byte bodies{}",
+            counted(rooms, "room", "rooms"),
+            counted(occupants_per_room, "occupant", "occupants"),
+            count(rate_per_second.into()),
+            if persistent { ", persistent" } else { "" }
+        ),
     };
     let m = &report.config.measurement;
     let _ = writeln!(
@@ -337,6 +350,51 @@ fn outcome(text: &mut String, report: &RunReport) {
                 ),
             );
             line("Peak concurrent sessions", count(c.peak_connections));
+        }
+        ScenarioConfig::Rooms { .. } => {
+            line(
+                "Scheduled",
+                format!(
+                    "{} ({})",
+                    count(c.planned),
+                    per_second(r.planned_per_second)
+                ),
+            );
+            line(
+                "Sent",
+                format!(
+                    "{} ({})",
+                    count(c.dispatched),
+                    per_second(r.dispatched_in_window_per_second)
+                ),
+            );
+            line(
+                "Delivered to every occupant on time",
+                format!(
+                    "{}, {} of sent ({})",
+                    count(c.received_on_time),
+                    percent(c.received_on_time, c.dispatched),
+                    per_second(r.cohort_receipts_per_second)
+                ),
+            );
+            line(
+                "Deliveries on time",
+                format!(
+                    "{}, {} of expected ({})",
+                    count(c.deliveries_on_time),
+                    percent(c.deliveries_on_time, c.deliveries_expected),
+                    per_second(r.deliveries_per_second)
+                ),
+            );
+            line("Deliveries late", count(c.deliveries_late));
+            line("Deliveries missing", count(c.deliveries_missing));
+            let bytes = c.serialized_stanza_bytes_write_succeeded;
+            if bytes > 0 {
+                line(
+                    "Bytes written",
+                    format_value(Unit::Bytes, Some(bytes as f64)),
+                );
+            }
         }
     }
     if c.driver_skips() > 0 {

@@ -254,6 +254,7 @@ fn all_rates_use_exact_nominal_window_and_distinct_populations() {
         login_in_window: 6,
         login_succeeded: 5,
         closed_cleanly: 4,
+        deliveries_on_time: 35,
         ..CounterReport::default()
     };
     let result = MeasurementResult {
@@ -275,6 +276,18 @@ fn all_rates_use_exact_nominal_window_and_distinct_populations() {
     assert_eq!(messages.write_succeeded_in_window_per_second, Some(90.0));
     assert_eq!(messages.received_in_window_per_second, Some(80.0));
     assert_eq!(messages.cohort_receipts_per_second, Some(70.0));
+    assert_eq!(messages.deliveries_per_second, None);
+    let rooms = result.rates(
+        Duration::from_millis(100),
+        101,
+        LedgerTopology::Rooms {
+            rooms: NonZeroU32::MIN,
+            occupants: NonZeroU32::MIN,
+        },
+    );
+    assert_eq!(rooms.cohort_receipts_per_second, Some(70.0));
+    assert_eq!(rooms.deliveries_per_second, Some(350.0));
+    assert_eq!(rooms.cohort_logins_per_second, None);
     let churn = result.rates(
         Duration::from_millis(100),
         101,
@@ -285,6 +298,7 @@ fn all_rates_use_exact_nominal_window_and_distinct_populations() {
     assert_eq!(churn.login_in_window_per_second, Some(60.0));
     assert_eq!(churn.cohort_logins_per_second, Some(50.0));
     assert_eq!(churn.closed_cycles_per_second, Some(40.0));
+    assert_eq!(churn.deliveries_per_second, None);
     assert_eq!(
         result
             .rates(
@@ -313,5 +327,60 @@ fn initial_report_records_the_target_without_inventing_observations() -> TestRes
     assert_eq!(fresh.telemetry.quality, TelemetryStatus::Unavailable);
     assert!(fresh.target.server_build.is_none());
     assert!(fresh.target.negotiated_tls.is_none());
+    Ok(())
+}
+
+#[test]
+fn a_result_without_delivery_fields_still_loads() -> TestResult {
+    let report = sample_report("messages")?;
+    let mut value = serde_json::to_value(&report)?;
+    let remove = |value: &mut serde_json::Value| {
+        for field in [
+            "deliveries_expected",
+            "deliveries_on_time",
+            "deliveries_late",
+            "deliveries_missing",
+        ] {
+            assert!(
+                value["counters"]
+                    .as_object_mut()
+                    .and_then(|counters| counters.remove(field))
+                    .is_some()
+            );
+        }
+        assert!(
+            value["rates"]
+                .as_object_mut()
+                .and_then(|rates| rates.remove("deliveries_per_second"))
+                .is_some()
+        );
+    };
+    remove(&mut value);
+    remove(&mut value["phases"][0]);
+    assert_eq!(serde_json::from_value::<RunReport>(value)?, report);
+    Ok(())
+}
+
+#[test]
+fn room_summary_shows_the_workload_and_every_delivery_outcome() -> TestResult {
+    let mut report = sample_report("rooms")?;
+    report.counters.deliveries_expected = 50_000;
+    report.counters.deliveries_on_time = 49_990;
+    report.counters.deliveries_late = 4;
+    report.counters.deliveries_missing = 6;
+    report.rates.deliveries_per_second = Some(4999.0);
+    let text = summary::render(&report);
+    assert!(text.contains(
+        "| Workload | 10 rooms of 50 occupants, 100 messages/s in total, 256-byte bodies |"
+    ));
+    assert!(text.contains("- Delivered to every occupant on time: 1,000, 100.00% of sent"));
+    assert!(text.contains("- Deliveries on time: 49,990, 99.98% of expected (4,999.0/s)"));
+    assert!(text.contains("- Deliveries late: 4\n"));
+    assert!(text.contains("- Deliveries missing: 6\n"));
+    let ScenarioConfig::Rooms { persistent, .. } = &mut report.config.scenario else {
+        return Err("rooms".into());
+    };
+    *persistent = true;
+    assert!(summary::render(&report).contains("256-byte bodies, persistent |"));
     Ok(())
 }

@@ -262,8 +262,95 @@ fn config_relative_paths_caller_override_and_new_output() -> Result<(), Box<dyn 
 #[test]
 fn operator_examples_parse_without_accessing_remote_endpoints() -> BenchResult<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/bench");
-    for name in ["idle", "messages", "churn", "remote"] {
+    for name in [
+        "idle",
+        "messages",
+        "churn",
+        "rooms",
+        "rooms-large",
+        "rooms-persistent",
+        "remote",
+    ] {
         RunConfig::load(&root.join(format!("{name}.toml")), None)?;
     }
+    Ok(())
+}
+
+fn rooms(keys: &str) -> String {
+    local("rooms").replace("[scenario]", "extensions = ['muc']\n[scenario]") + keys
+}
+
+fn refusal(text: &str) -> Option<&'static str> {
+    parse(text).err().map(|error| error.context())
+}
+
+#[test]
+fn room_defaults_and_derived_rates() -> BenchResult<()> {
+    let config = parse(&rooms(""))?;
+    assert_eq!(
+        config.scenario,
+        ScenarioConfig::Rooms {
+            rooms: 10,
+            occupants_per_room: 50,
+            rate_per_second: 100,
+            body_bytes: 256,
+            persistent: false,
+        }
+    );
+    assert_eq!(config.scenario.kind(), "rooms");
+    assert_eq!(config.account_count(), 500);
+    assert_eq!(config.offered_rate(), Some(100));
+    assert_eq!(config.delivery_rate(), 5000);
+    assert_eq!(parse(&local("messages"))?.delivery_rate(), 0);
+    Ok(())
+}
+
+#[test]
+fn each_room_rule_refuses_values_outside_its_limits() -> BenchResult<()> {
+    for keys in [
+        "rooms = 1\noccupants_per_room = 2",
+        "rooms = 1000\noccupants_per_room = 2",
+        "rooms = 1\noccupants_per_room = 1000",
+        "body_bytes = 1",
+        "body_bytes = 7168",
+        "occupants_per_room = 50\nrate_per_second = 5000",
+        "persistent = true",
+    ] {
+        parse(&rooms(keys))?;
+    }
+    for (keys, context) in [
+        ("rooms = 0", "room count is out of bounds"),
+        ("rooms = 1001", "room count is out of bounds"),
+        (
+            "occupants_per_room = 1",
+            "occupants per room are out of bounds",
+        ),
+        (
+            "occupants_per_room = 1001",
+            "occupants per room are out of bounds",
+        ),
+        ("body_bytes = 0", "room body size is out of bounds"),
+        ("body_bytes = 7169", "room body size is out of bounds"),
+        (
+            "occupants_per_room = 50\nrate_per_second = 5001",
+            "delivery rate is out of bounds",
+        ),
+        (
+            "rooms = 1000\noccupants_per_room = 101",
+            "account count is out of bounds",
+        ),
+    ] {
+        assert_eq!(refusal(&rooms(keys)), Some(context), "{keys}");
+    }
+    assert_eq!(
+        refusal(&local("rooms")),
+        Some("rooms require the muc extension")
+    );
+    let remote = "[target]\nmode='remote'\nconnect_host='127.0.0.1'\nport=5222\nxmpp_domain='example.org'\ncredentials_file='credentials.json'\n[scenario]\nkind='rooms'";
+    parse(remote)?;
+    assert_eq!(
+        refusal(&format!("{remote}\npersistent=true")),
+        Some("persistent rooms require a local target")
+    );
     Ok(())
 }

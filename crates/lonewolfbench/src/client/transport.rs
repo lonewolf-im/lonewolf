@@ -31,8 +31,8 @@ use zeroize::Zeroizing;
 use super::{
     BenchResult, ConnectFailureKind, ConnectObservation, ConnectStage, ConnectTimings, EventSink,
     KeyMode, MessageRoute, NegotiatedTls, PreparedAccount, ReceiveRoute, ReceivedEvent,
-    ReceivedKind, ResolvedTarget, SessionIdentity, StageFailure, WriteCommand, WriterEvent,
-    failure, micros, scram::Exchange, xml,
+    ReceivedKind, ResolvedTarget, RoomRoute, SessionIdentity, StageFailure, WriteCommand,
+    WriterEvent, failure, micros, scram::Exchange, xml,
 };
 
 pub type TlsTransport = Compat<futures_rustls::client::TlsStream<Compat<TcpStream>>>;
@@ -100,7 +100,12 @@ pub struct ClientSession {
     reader: xml::Parser<ReadHalf<TlsTransport>>,
     writer: SessionWriter,
     identity: SessionIdentity,
-    route: Option<ReceiveRoute>,
+    route: Option<SessionRoute>,
+}
+
+pub(super) enum SessionRoute {
+    Direct(ReceiveRoute),
+    Room(RoomRoute),
 }
 
 impl ClientSession {
@@ -113,7 +118,16 @@ impl ClientSession {
         if !from.contains('/') || route.body_bytes > 262_000 {
             return Err(failure("route_invalid"));
         }
-        self.route = Some(ReceiveRoute { from, ..route });
+        self.route = Some(SessionRoute::Direct(ReceiveRoute { from, ..route }));
+        Ok(())
+    }
+
+    pub fn set_room_route(&mut self, route: RoomRoute) -> BenchResult<()> {
+        let room = xml::canonical_jid(&route.room)?;
+        if room.contains('/') || route.nickname.is_empty() || route.body_bytes > 262_000 {
+            return Err(failure("route_invalid"));
+        }
+        self.route = Some(SessionRoute::Room(RoomRoute { room, ..route }));
         Ok(())
     }
 
@@ -414,7 +428,7 @@ impl SessionReader {
     pub(super) fn start<R: AsyncRead + Unpin + Send + 'static>(
         mut parser: xml::Parser<R>,
         bound_jid: String,
-        route: Option<ReceiveRoute>,
+        route: Option<SessionRoute>,
         retirement: Retirement,
         capacity: NonZeroUsize,
     ) -> Self {
@@ -431,10 +445,16 @@ impl SessionReader {
                     _ = signal.changed() => return Ok(()),
                     event = xml::next(&mut parser) => event,
                 };
-                let outcome =
-                    event.and_then(|event| xml::received(event, &bound_jid, route.as_ref()));
+                let outcome = event.and_then(|event| match &route {
+                    Some(SessionRoute::Room(route)) => xml::room_received(event, &bound_jid, route),
+                    Some(SessionRoute::Direct(route)) => {
+                        xml::received(event, &bound_jid, Some(route)).map(Some)
+                    }
+                    None => xml::received(event, &bound_jid, None).map(Some),
+                });
                 let event = match outcome {
-                    Ok(event) => event,
+                    Ok(Some(event)) => event,
+                    Ok(None) => continue,
                     Err(error) => {
                         retired.retire();
                         return Err(error);
@@ -525,7 +545,23 @@ impl Drop for SessionReader {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum MessageKind {
+    Chat,
+    Groupchat,
+}
+
+impl MessageKind {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Groupchat => "groupchat",
+        }
+    }
+}
+
 pub(crate) struct MessageSetup {
+    kind: MessageKind,
     routes: Arc<[MessageRoute]>,
     payload: Arc<str>,
     stanza_capacity: usize,
@@ -533,13 +569,28 @@ pub(crate) struct MessageSetup {
 
 impl MessageSetup {
     pub(crate) fn new(routes: Arc<[MessageRoute]>, payload: Arc<str>) -> BenchResult<Self> {
+        Self::build(MessageKind::Chat, routes, payload)
+    }
+
+    /// Takes one route for each room.
+    pub(crate) fn groupchat(routes: Arc<[MessageRoute]>, payload: Arc<str>) -> BenchResult<Self> {
+        Self::build(MessageKind::Groupchat, routes, payload)
+    }
+
+    fn build(
+        kind: MessageKind,
+        routes: Arc<[MessageRoute]>,
+        payload: Arc<str>,
+    ) -> BenchResult<Self> {
         if !payload.bytes().all(|byte| byte == b'x') || payload.len() > 262_000 {
             return Err(failure("payload_invalid"));
         }
         let mut escaped = String::new();
         let mut max_to_bytes = 0;
         for route in routes.iter() {
-            if xml::canonical_jid(&route.to)? != route.to || !route.to.contains('/') {
+            if xml::canonical_jid(&route.to)? != route.to
+                || route.to.contains('/') != (kind == MessageKind::Chat)
+            {
                 return Err(failure("route_invalid"));
             }
             escaped.clear();
@@ -549,11 +600,13 @@ impl MessageSetup {
         let stanza_capacity = max_to_bytes
             + payload.len()
             + 55
-            + "<message type='chat' to='' id=''><body></body></message>".len();
+            + kind.name().len()
+            + "<message type='' to='' id=''><body></body></message>".len();
         if stanza_capacity > 262_144 {
             return Err(failure("stanza_size"));
         }
         Ok(Self {
+            kind,
             routes,
             payload,
             stanza_capacity,
@@ -569,6 +622,7 @@ pub struct Writer<W: AsyncWrite + Unpin> {
     transport: Option<W>,
     retirement: Retirement,
     buffer: String,
+    kind: MessageKind,
     routes: Arc<[MessageRoute]>,
     payload: Arc<str>,
     closed: bool,
@@ -580,6 +634,7 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
             transport: Some(transport),
             retirement,
             buffer: String::new(),
+            kind: MessageKind::Chat,
             routes: Arc::from([]),
             payload: Arc::from(""),
             closed: false,
@@ -595,10 +650,11 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         self.configure_prepared_messages(&setup)
     }
 
-    fn configure_prepared_messages(&mut self, setup: &MessageSetup) -> BenchResult<()> {
+    pub(super) fn configure_prepared_messages(&mut self, setup: &MessageSetup) -> BenchResult<()> {
         self.buffer
             .try_reserve(setup.stanza_capacity.saturating_sub(self.buffer.len()))
             .map_err(|_| failure("writer_buffer_allocation"))?;
+        self.kind = setup.kind;
         self.routes = setup.routes.clone();
         self.payload = setup.payload.clone();
         Ok(())
@@ -609,7 +665,15 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         if self.closed || self.retirement.retired() {
             return Err(failure("connection_retired"));
         }
-        let WriteCommand::Message(command) = command;
+        let command = match command {
+            WriteCommand::Message(command) => command,
+            WriteCommand::Setup(stanza) => {
+                let mut guard = WriteGuard::new(&mut self.transport, &self.retirement);
+                write_all(guard.transport()?, stanza.as_bytes()).await?;
+                guard.complete();
+                return Ok(());
+            }
+        };
         if command.phase != command.operation.phase || command.operation.sequence >= 10_000_000 {
             return Err(failure("command_invalid"));
         }
@@ -618,7 +682,9 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
             .get(command.route_index as usize)
             .ok_or_else(|| failure("route_invalid"))?;
         self.buffer.clear();
-        self.buffer.push_str("<message type='chat' to='");
+        self.buffer.push_str("<message type='");
+        self.buffer.push_str(self.kind.name());
+        self.buffer.push_str("' to='");
         xml::escape(&mut self.buffer, &route.to)?;
         self.buffer.push_str("' id='");
         use std::fmt::Write;

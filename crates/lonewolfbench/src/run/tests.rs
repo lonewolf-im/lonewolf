@@ -30,7 +30,7 @@ fn context_with_events(
     let (signal, interruption) = watch::channel(false);
     let invalid = Arc::new(AtomicBool::new(false));
     let (sender, events) = EventSender::new(
-        event_capacity(config.measurement.max_in_flight, count)?,
+        event_capacity(config.measurement.max_in_flight, count, 0)?,
         invalid.clone(),
     );
     let observed = sender.clone();
@@ -194,9 +194,11 @@ async fn artifact_failure_is_reported_without_replacing_existing_files() -> Test
 
 #[test]
 fn workload_event_capacity_is_checked_and_overflow_is_sticky() -> TestResult {
-    assert_eq!(event_capacity(10, 3)?, 110);
-    assert!(event_capacity(usize::MAX, 1).is_err());
-    assert!(event_capacity(1, usize::MAX).is_err());
+    assert_eq!(event_capacity(10, 3, 0)?, 110);
+    assert_eq!(event_capacity(10, 3, 5000)?, 5110);
+    assert!(event_capacity(usize::MAX, 1, 0).is_err());
+    assert!(event_capacity(1, usize::MAX, 0).is_err());
+    assert!(event_capacity(1, 1, usize::MAX).is_err());
     let invalid = Arc::new(AtomicBool::new(false));
     let (sender, mut receiver) = EventSender::new(1, invalid.clone());
     sender.emit(RunEvent::Received {

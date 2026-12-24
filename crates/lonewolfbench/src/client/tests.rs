@@ -16,13 +16,14 @@ use std::{
 
 use crate::cpu::CpuPool;
 use base64::{Engine, engine::general_purpose::STANDARD};
+use lonewolf_util::arena::GlobalChunkAllocator;
 use lonewolf_xmpp::parser::StreamEvent;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, timeout};
 
 use super::{
     scram::Exchange,
-    transport::{Retirement, SessionReader, Writer, shutdown_parts},
+    transport::{Retirement, SessionReader, SessionRoute, Writer, shutdown_parts},
     xml, *,
 };
 
@@ -301,10 +302,10 @@ async fn sends_and_cancelled_receipt_waits_do_not_cancel_persistent_parser_read(
     let mut reader = SessionReader::start(
         xml::parser(input),
         "receiver@example.test/resource".to_owned(),
-        Some(ReceiveRoute {
+        Some(SessionRoute::Direct(ReceiveRoute {
             from: "sender@example.test/resource".to_owned(),
             body_bytes: 3,
-        }),
+        })),
         retirement.clone(),
         NonZeroUsize::new(8).unwrap(),
     );
@@ -900,4 +901,299 @@ async fn reused_scram_keys_do_not_admit_cpu_work_and_new_exchanges_have_fresh_no
     result??.verify(&STANDARD.encode(SERVER_PROOF))?;
     assert_eq!(account.cached_scram_iterations(), Some(4096));
     Ok(())
+}
+
+const ROOM: &str = "room@conference.localhost";
+const BOB: &str = "bob@localhost/phone";
+
+fn room_route() -> RoomRoute {
+    RoomRoute {
+        room: ROOM.to_owned(),
+        nickname: "o1".to_owned(),
+        body_bytes: 3,
+    }
+}
+
+fn presence(from: &str, kind: &str, codes: &[u16]) -> String {
+    let codes: String = codes
+        .iter()
+        .map(|code| format!("<status code='{code}'/>"))
+        .collect();
+    format!(
+        "<presence xmlns='jabber:client'{kind} from='{from}' to='{BOB}'><x xmlns='http://jabber.org/protocol/muc#user'><item affiliation='none' role='participant'/>{codes}</x></presence>"
+    )
+}
+
+fn groupchat(from: &str, id: &str, children: &str) -> String {
+    format!(
+        "<message xmlns='jabber:client' type='groupchat' id='{id}' from='{from}' to='{BOB}'>{children}</message>"
+    )
+}
+
+async fn parsed(stanza: &str) -> BenchResult<StreamEvent<GlobalChunkAllocator>> {
+    let text = format!("{HEADER}{stanza}");
+    let mut parser = xml::parser(text.as_bytes());
+    xml::next(&mut parser).await?;
+    xml::next(&mut parser).await
+}
+
+async fn room_kind(stanza: &str) -> Result<Option<ReceivedKind>, Box<dyn Error>> {
+    Ok(xml::room_received(parsed(stanza).await?, BOB, &room_route())?.map(|event| event.kind))
+}
+
+#[tokio::test]
+async fn room_stanza_errors_and_elements_keep_their_plain_meaning() -> TestResult {
+    let error = format!(
+        "<presence xmlns='jabber:client' type='error' from='{ROOM}/o1' to='{BOB}'><error type='cancel'><not-allowed xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></presence>"
+    );
+    assert!(matches!(
+        room_kind(&error).await?,
+        Some(ReceivedKind::StanzaError {
+            condition: "not-allowed",
+            ..
+        })
+    ));
+    assert!(matches!(
+        room_kind(
+            "<stream:error><conflict xmlns='urn:ietf:params:xml:ns:xmpp-streams'/></stream:error>"
+        )
+        .await?,
+        Some(ReceivedKind::StreamError)
+    ));
+    assert!(matches!(
+        room_kind("</stream:stream>").await?,
+        Some(ReceivedKind::StreamEnd)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn own_available_presence_confirms_the_join_and_reports_room_creation() -> TestResult {
+    for (codes, created) in [(&[110][..], false), (&[110, 201], true)] {
+        let kind = room_kind(&presence(&format!("{ROOM}/o1"), "", codes)).await?;
+        assert!(
+            matches!(kind, Some(ReceivedKind::RoomJoined { created: actual }) if actual == created),
+            "{kind:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn other_room_presence_is_dropped_but_an_own_departure_is_unexpected() -> TestResult {
+    let own = format!("{ROOM}/o1");
+    let other = format!("{ROOM}/o2");
+    let gone = " type='unavailable'";
+    for stanza in [
+        presence(&other, "", &[]),
+        presence(&other, "", &[110]),
+        presence(&other, gone, &[110]),
+        presence(&own, "", &[]),
+        presence(ROOM, gone, &[]),
+    ] {
+        assert!(room_kind(&stanza).await?.is_none(), "{stanza}");
+    }
+    assert!(matches!(
+        room_kind(&presence(&own, gone, &[110])).await?,
+        Some(ReceivedKind::Unexpected)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_room_setup_result_confirms_the_configuration() -> TestResult {
+    let result = format!(
+        "<iq xmlns='jabber:client' type='result' id='room-setup' from='{ROOM}' to='{BOB}'/>"
+    );
+    assert!(matches!(
+        room_kind(&result).await?,
+        Some(ReceivedKind::RoomConfigured)
+    ));
+    for other in [
+        result.replace("room-setup", "create1"),
+        result.replace(ROOM, &format!("{ROOM}/o2")),
+    ] {
+        assert!(
+            matches!(room_kind(&other).await?, Some(ReceivedKind::Unexpected)),
+            "{other}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn groupchats_without_a_body_are_dropped() -> TestResult {
+    for stanza in [
+        format!(
+            "<message xmlns='jabber:client' type='groupchat' from='{ROOM}' to='{BOB}'><subject/></message>"
+        ),
+        format!(
+            "<message xmlns='jabber:client' type='groupchat' from='{ROOM}' to='{BOB}'><x xmlns='http://jabber.org/protocol/muc#user'><status code='104'/></x></message>"
+        ),
+        groupchat(&format!("{ROOM}/o2"), "x", "<subject/>"),
+    ] {
+        assert!(room_kind(&stanza).await?.is_none(), "{stanza}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn occupant_groupchats_identify_the_sender_and_check_the_copy() -> TestResult {
+    let id = id().to_string();
+    let stable = "<stanza-id xmlns='urn:xmpp:sid:0' by='room@conference.localhost' id='a'/>";
+    let valid_copy = groupchat(
+        &format!("{ROOM}/o2"),
+        &id,
+        &format!("<body>xxx</body>{stable}"),
+    );
+    for (stanza, sender, valid) in [
+        (valid_copy.clone(), Some(2), true),
+        (
+            valid_copy.replace(BOB, "carol@localhost/tablet"),
+            Some(2),
+            false,
+        ),
+        (valid_copy.replace("xxx", "xxy"), Some(2), false),
+        (valid_copy.replace("xxx", "xxxx"), Some(2), false),
+        (
+            valid_copy.replace("</body>", "</body><body>xxx</body>"),
+            Some(2),
+            false,
+        ),
+        (valid_copy.replace("/o2", "/firstwitch"), None, true),
+        (valid_copy.replace("/o2", "/o+2"), None, true),
+        (valid_copy.replace("/o2", "/o02"), None, true),
+        (valid_copy.replace("/o2", "/o0"), Some(0), true),
+    ] {
+        let kind = room_kind(&stanza).await?;
+        assert!(
+            matches!(
+                kind,
+                Some(ReceivedKind::Groupchat {
+                    correlation: Some(_),
+                    sender: actual_sender,
+                    valid: actual_valid,
+                }) if actual_sender == sender && actual_valid == valid
+            ),
+            "{stanza}: {kind:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn anything_else_is_unexpected_in_a_room() -> TestResult {
+    for stanza in [
+        format!("<presence xmlns='jabber:client' type='subscribe' from='{ROOM}' to='{BOB}'/>"),
+        presence("other@conference.localhost/o1", "", &[110]),
+        presence(&format!("{ROOM}x/o1"), "", &[110]),
+        groupchat(ROOM, "x", "<body>xxx</body>"),
+        chat(),
+    ] {
+        assert!(
+            matches!(room_kind(&stanza).await?, Some(ReceivedKind::Unexpected)),
+            "{stanza}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_session_without_a_room_route_reports_room_stanzas_as_unexpected() -> TestResult {
+    for stanza in [
+        presence(&format!("{ROOM}/o1"), "", &[110]),
+        groupchat(&format!("{ROOM}/o2"), "x", "<body>xxx</body>"),
+    ] {
+        let event = xml::received(parsed(&stanza).await?, BOB, None)?;
+        assert!(matches!(event.kind, ReceivedKind::Unexpected), "{stanza}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_room_reader_emits_nothing_for_dropped_stanzas() -> TestResult {
+    let (input, mut output) = tokio::io::duplex(8192);
+    let mut reader = SessionReader::start(
+        xml::parser(input),
+        BOB.to_owned(),
+        Some(SessionRoute::Room(room_route())),
+        Retirement::new(),
+        NonZeroUsize::new(2).unwrap(),
+    );
+    output.write_all(HEADER.as_bytes()).await?;
+    assert!(matches!(
+        reader.next().await?.kind,
+        ReceivedKind::Unexpected
+    ));
+    for _ in 0..8 {
+        output
+            .write_all(presence(&format!("{ROOM}/o2"), "", &[]).as_bytes())
+            .await?;
+    }
+    output
+        .write_all(presence(&format!("{ROOM}/o1"), "", &[110]).as_bytes())
+        .await?;
+    assert!(matches!(
+        reader.next().await?.kind,
+        ReceivedKind::RoomJoined { created: false }
+    ));
+    assert!(!reader.run_invalid());
+    reader.retire().await?;
+    Ok(())
+}
+
+#[test]
+fn room_join_and_configuration_stanzas_are_exact() -> TestResult {
+    assert_eq!(
+        room_join(ROOM, "o1")?,
+        "<presence to='room@conference.localhost/o1'><x xmlns='http://jabber.org/protocol/muc'/></presence>"
+    );
+    assert_eq!(
+        room_configuration(ROOM, false)?,
+        "<iq type='set' to='room@conference.localhost' id='room-setup'><query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'/></query></iq>"
+    );
+    assert_eq!(
+        room_configuration(ROOM, true)?,
+        "<iq type='set' to='room@conference.localhost' id='room-setup'><query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'><field var='muc#roomconfig_persistentroom'><value>1</value></field></x></query></iq>"
+    );
+    assert!(room_join("a'b", "o<1>")?.starts_with("<presence to='a&apos;b/o&lt;1&gt;'>"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn room_messages_and_setup_stanzas_are_written_as_given() -> TestResult {
+    let (transport, _) = probe(None, false);
+    let output = transport.bytes.clone();
+    let mut writer = Writer::new(transport, Retirement::new());
+    let setup = MessageSetup::groupchat(
+        Arc::from([MessageRoute { to: ROOM.into() }]),
+        Arc::from("xxx"),
+    )?;
+    writer.configure_prepared_messages(&setup)?;
+    let (sink, mut events) = sink(2);
+    writer
+        .send(&WriteCommand::Setup("<presence/>".into()), &sink)
+        .await?;
+    assert!(events.try_recv().is_err());
+    writer.send(&command(), &sink).await?;
+    let bytes = output.lock().map_err(|_| "output lock")?;
+    assert_eq!(
+        std::str::from_utf8(&bytes)?,
+        format!(
+            "<presence/><message type='groupchat' to='{ROOM}' id='{}'><body>xxx</body></message>",
+            id()
+        )
+    );
+    Ok(())
+}
+
+#[test]
+fn message_routes_need_a_resource_for_chat_and_none_for_rooms() {
+    let routes = |to: &str| Arc::from([MessageRoute { to: to.to_owned() }]);
+    let payload: Arc<str> = Arc::from("xxx");
+    let occupant = format!("{ROOM}/o1");
+    assert!(MessageSetup::groupchat(routes(ROOM), payload.clone()).is_ok());
+    assert!(MessageSetup::groupchat(routes(&occupant), payload.clone()).is_err());
+    assert!(MessageSetup::new(routes(&occupant), payload.clone()).is_ok());
+    assert!(MessageSetup::new(routes(ROOM), payload).is_err());
 }

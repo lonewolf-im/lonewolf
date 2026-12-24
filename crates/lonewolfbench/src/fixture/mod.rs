@@ -400,7 +400,7 @@ impl LocalFixture {
         control.check()?;
         tls::write_private(
             &config_path,
-            server_config(*stanza_pool_size_mib, extensions).as_bytes(),
+            server_config(*stanza_pool_size_mib, extensions, &config.scenario).as_bytes(),
         )?;
         control.check()?;
         Ok(Self {
@@ -662,8 +662,21 @@ fn provision_accounts(
     Ok(batch)
 }
 
-fn server_config(stanza_pool_size_mib: u64, extensions: &[String]) -> String {
+fn server_config(
+    stanza_pool_size_mib: u64,
+    extensions: &[String],
+    scenario: &ScenarioConfig,
+) -> String {
     let extensions = extensions.join("\", \"");
+    let muc = match scenario {
+        ScenarioConfig::Rooms {
+            occupants_per_room, ..
+        } => format!(
+            "[hosts.localhost.muc]\nmax_occupants_per_room = {}\n",
+            (*occupants_per_room).max(256)
+        ),
+        _ => String::new(),
+    };
     format!(
         r#"[logging]
 level = "info"
@@ -676,7 +689,7 @@ extensions = ["{extensions}"]
 provider = "files"
 certificate_chain_path = "certificate.pem"
 private_key_path = "key.pem"
-[[c2s.listeners]]
+{muc}[[c2s.listeners]]
 address = "127.0.0.1:0"
 auth_mechanisms = ["SCRAM-SHA-256"]
 limits = "bench"

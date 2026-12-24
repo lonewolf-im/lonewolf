@@ -226,6 +226,15 @@ fn describe(scenario: &ScenarioConfig) -> String {
             accounts,
             rate_per_second,
         } => format!("churn with {accounts} accounts at {rate_per_second}/s"),
+        ScenarioConfig::Rooms {
+            rooms,
+            occupants_per_room,
+            rate_per_second,
+            body_bytes,
+            persistent,
+        } => format!(
+            "rooms with {rooms} rooms of {occupants_per_room} occupants at {rate_per_second}/s, {body_bytes}-byte bodies and persistent = {persistent}"
+        ),
     }
 }
 
@@ -411,6 +420,88 @@ fn metrics(run: &RunReport) -> Vec<Metric> {
                 run,
                 LatencyKind::DispatchSchedulingLag,
                 TAIL_QUANTILES,
+            );
+        }
+        ScenarioConfig::Rooms { .. } => {
+            add(
+                Section::Load,
+                "rates.offered_rate_per_second",
+                "Offered rate",
+                Unit::PerSecond,
+                r.offered_rate_per_second.map(f64::from),
+            );
+            add(
+                Section::Load,
+                "rates.dispatched_in_window_per_second",
+                "Sent",
+                Unit::PerSecond,
+                r.dispatched_in_window_per_second,
+            );
+            add(
+                Section::Load,
+                "counters.driver_skips",
+                "Skipped by the driver",
+                Unit::Count,
+                count(c.driver_skips()),
+            );
+            add(
+                Section::Outcome,
+                "rates.deliveries_per_second",
+                "Deliveries on time",
+                Unit::PerSecond,
+                r.deliveries_per_second,
+            );
+            add(
+                Section::Outcome,
+                "ratios.deliveries_on_time",
+                "On time of expected",
+                Unit::Ratio,
+                ratio(c.deliveries_on_time, c.deliveries_expected),
+            );
+            add(
+                Section::Outcome,
+                "counters.deliveries_late",
+                "Deliveries late",
+                Unit::Count,
+                count(c.deliveries_late),
+            );
+            add(
+                Section::Outcome,
+                "counters.deliveries_missing",
+                "Deliveries missing",
+                Unit::Count,
+                count(c.deliveries_missing),
+            );
+            add(
+                Section::Outcome,
+                "counters.unexpected_disconnects",
+                "Unexpected disconnects",
+                Unit::Count,
+                count(c.unexpected_disconnects),
+            );
+            for (kind, quantiles) in [
+                (LatencyKind::MessageScheduleToOccupant, ALL_QUANTILES),
+                (LatencyKind::MessageScheduleToReceive, ALL_QUANTILES),
+                (LatencyKind::DispatchSchedulingLag, TAIL_QUANTILES),
+            ] {
+                latency(&mut add, run, kind, quantiles);
+            }
+            let cpu_per_delivery = run
+                .telemetry
+                .server
+                .cpu_average_cores
+                .value
+                .zip(r.window_seconds)
+                .filter(|_| c.deliveries_on_time > 0)
+                .map(|(cores, seconds)| {
+                    cores * seconds * 1_000_000.0 / c.deliveries_on_time as f64
+                });
+            add(
+                Section::Resources,
+                "ratios.server_cpu_per_delivery_us",
+                "Server CPU per delivery",
+                Unit::Microseconds,
+                cpu_per_delivery,
             );
         }
     }

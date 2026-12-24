@@ -25,6 +25,7 @@ only available on Linux.
 | --- | --- | --- |
 | `idle` | Opens `connections` sessions and keeps them open without sending anything. | Server memory per connection, unexpected disconnects. |
 | `messages` | Opens `pairs` sender and receiver sessions. Senders send chat messages with a `body_bytes` body to their receiver at a fixed total `rate_per_second`. | Delivery latency, on-time deliveries, server CPU. |
+| `rooms` | Opens `rooms` x `occupants_per_room` sessions and fills one chat room (XEP-0045) with each group. Occupants send `groupchat` messages with a `body_bytes` body at a fixed total `rate_per_second` over all rooms. The room reflects each message to every occupant, the sender included. | Deliveries per second, missing deliveries, latency to the last occupant, server CPU per delivery. |
 | `churn` | Repeats full connect, STARTTLS, authenticate, bind and close cycles over `accounts` at a fixed total `rate_per_second`. | Per-stage login latency, clean cycles per second. |
 
 All sessions use STARTTLS and SCRAM-SHA-256. TLS session resumption is
@@ -73,7 +74,9 @@ stops the server at the end and deletes the temporary directory.
 
 The local server uses a fixed benchmark policy: SCRAM-SHA-256 only, one
 resource per account, the roster and offline extensions, and rate limits high
-enough not to interfere. It is not a recommended production configuration.
+enough not to interfere. It is not a recommended production configuration. A
+`rooms` workload also needs `muc` in `extensions`, and it raises the server's
+occupant limit to `occupants_per_room` when that is over 256.
 
 The server and the tool share the same machine and compete for CPU and memory.
 `server_workers` and `driver_workers` set the thread count of each side.
@@ -85,6 +88,9 @@ The server and the tool share the same machine and compete for CPU and memory.
 | `examples/bench/idle.toml` | 100 idle connections. |
 | `examples/bench/messages.toml` | 50 pairs, 1,000 messages/s, 256-byte bodies. |
 | `examples/bench/churn.toml` | 64 accounts, 20 login cycles/s. |
+| `examples/bench/rooms.toml` | 10 rooms of 50 occupants, 100 messages/s, 5,000 deliveries/s. |
+| `examples/bench/rooms-large.toml` | 1 room of 250 occupants, 40 messages/s, 10,000 deliveries/s. It shows the limit of one room, which one task serves. |
+| `examples/bench/rooms-persistent.toml` | As `rooms.toml` with persistent rooms. Use it to measure room archives. |
 | `examples/bench/remote.toml` | Template for a remote server. |
 
 The local examples use 10 s of warmup, 60 s of measurement and a ramp of 100
@@ -128,10 +134,22 @@ the file's directory. Unknown keys are rejected.
 | `idle` | `connections = 100` |
 | `messages` | `pairs = 50`, `rate_per_second = 1000`, `body_bytes = 256` |
 | `churn` | `accounts = 64`, `rate_per_second = 20` |
+| `rooms` | `rooms = 10`, `occupants_per_room = 50`, `rate_per_second = 100`, `body_bytes = 256`, `persistent = false` |
 
 Rates are totals across all pairs or accounts. A message workload uses two
 accounts per pair: account 0 sends to account 1, account 2 sends to account 3,
 and so on. A run can use up to 100,000 accounts.
+
+A room workload uses one account for each occupant, and `rate_per_second` is
+the total of messages over all rooms. These limits also apply:
+
+| Key | Accepted values |
+| --- | --- |
+| `rooms` | 1 to 1,000. |
+| `occupants_per_room` | 2 to 1,000. |
+| `body_bytes` | 1 to 7,168, so that a message stays under the size that a room accepts by default. |
+| `rate_per_second` | `rate_per_second` x `occupants_per_room` can be at most 250,000 deliveries per second. |
+| `persistent` | `true` needs a local target, because the rooms would stay on a remote server. |
 
 ### `[measurement]`
 
@@ -142,7 +160,7 @@ The examples override several of these defaults.
 | `warmup_ms` | `10000` | Load applied before the measurement window. Not reported. |
 | `duration_ms` | `60000` | Length of the measurement window. |
 | `operation_timeout_ms` | `10000` | Time an operation has, counted from its scheduled slot, before it times out. |
-| `setup_timeout_ms` | `900000` | Time allowed for everything before warmup: starting the server, creating accounts and connecting. |
+| `setup_timeout_ms` | `900000` | Time allowed for everything before warmup: starting the server, creating accounts, connecting and, for `rooms`, filling the rooms. |
 | `shutdown_timeout_ms` | `10000` | Time allowed for closing sessions and stopping the server. |
 | `ramp_rate_per_second` | `10` | Highest rate of new sessions while connecting before warmup. The server's default policy allows 10 new connections per second from one address, so raise this for a remote server only when its policy allows more. |
 | `connect_concurrency` | `16` | Connection attempts in flight while connecting. |
@@ -195,8 +213,8 @@ degraded run says whether the driver or the server fell behind:
 A run fails instead of degrading when nothing succeeds during the measurement,
 or when a local server exits on its own.
 
-A degraded warmup does not stop the run. For messages and churn it does not
-affect the status either. For idle, a connection lost during warmup still
+A degraded warmup does not stop the run. For messages, rooms and churn it does
+not affect the status either. For idle, a connection lost during warmup still
 degrades the run, because the measurement then holds fewer connections.
 
 The most useful fields in `result.json`:
@@ -206,6 +224,7 @@ The most useful fields in `result.json`:
 | all | `status`, `reasons`, `telemetry.server.cpu_average_cores`, `telemetry.server.rss_peak_bytes` |
 | `idle` | `counters.connections_at_measurement_end`, `telemetry.server.incremental_rss_per_connection_bytes` |
 | `messages` | `counters.dispatched`, `counters.received_on_time`, `latencies.message_schedule_to_receive` |
+| `rooms` | `rates.deliveries_per_second`, `counters.deliveries_expected`, `counters.deliveries_on_time`, `counters.deliveries_late`, `counters.deliveries_missing`, `latencies.message_schedule_to_occupant`, `latencies.message_schedule_to_receive` |
 | `churn` | `rates.closed_cycles_per_second`, `latencies.login_connect_to_bound`, plus `tcp_connect`, `starttls`, `authenticate`, `bind` and `close` |
 
 Each resource field is an object. Read its `value` together with its
@@ -214,6 +233,13 @@ Each resource field is an object. Read its `value` together with its
 Latency histograms include successful operations only. Always read them
 together with the success counts. A low p99 with half of the messages missing
 is not a good result.
+
+In a `rooms` run, a delivery is one copy of a message that one occupant
+receives. `message_schedule_to_occupant` has one sample for each delivery on
+time. `message_schedule_to_receive` has one sample for each message, and it
+ends when the last occupant has its copy. A server drops the copy of an
+occupant whose queue is full without an error. `deliveries_missing` shows these
+copies, and their messages count as timed out.
 
 ## Comparing runs
 
@@ -275,7 +301,8 @@ the server's configuration, and a remote run never creates accounts.
 1. On the server host, generate the accounts. The output file is created with
    owner-only permissions and must not exist yet. Generate at least as many
    accounts as the workload needs: `connections` for idle, two per pair for
-   messages, and `accounts` for churn.
+   messages, `accounts` for churn, and `rooms` x `occupants_per_room` for
+   rooms.
 
    ```sh
    lonewolfbench accounts generate --domain example.test --prefix bench \
@@ -313,9 +340,12 @@ root store plus `ca_pem`. There is no option to skip verification. Use
 `connect_host` to reach the server through an IP address or a tunnel.
 `xmpp_domain` still decides which certificate name is accepted.
 
+For a `rooms` workload, the server must serve rooms at
+`conference.<xmpp_domain>` and allow `occupants_per_room` occupants in a room.
+
 ## Limits
 
-- **SCRAM key derivation.** Each idle or messages session, and each churn
+- **SCRAM key derivation.** Each idle, messages or rooms session, and each churn
   account once, derives SCRAM keys with 100,000 PBKDF2 iterations. Local mode
   also derives each account's server credentials before starting the server. The tool runs this work on all CPU
   cores. On a 24-core desktop, creating 1,000 local accounts takes about 2 s,
@@ -326,6 +356,9 @@ root store plus `ca_pem`. There is no option to skip verification. Use
   per sender) skipped between 0% and 4% of the slots from one run to the next,
   while 500 pairs at the same rate skipped none. Spread a high rate over more
   pairs.
+- **Room deliveries.** The tool reads every delivery, so in local mode a high
+  delivery rate also loads the CPU that the server needs. When a run skips
+  messages, raise `driver_workers` and repeat it.
 - **File descriptors.** The tool needs one descriptor per account plus 128.
   In local mode, the server needs the same plus 8 per worker. The tool checks
   `ulimit -n` before it starts.

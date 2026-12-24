@@ -14,6 +14,7 @@ use crate::{
     },
     report::{ErrorCategory, PhaseName, PhaseStatus, ReasonCode},
     run::{RunContext, connections::ConnectionSet, events::RunEvent, failure, policy},
+    scenario::rooms::fanout::{Delivery, Fanout},
 };
 use std::{
     num::NonZeroU32,
@@ -88,9 +89,21 @@ pub fn validate_receipt(
     Ok(ReceiptClassification::Matching)
 }
 
+pub(super) enum Traffic {
+    Pairs(Arc<[PairRoute]>),
+    Rooms(Box<Fanout>),
+}
+
+struct Target {
+    route: RouteIdentity,
+    sender_index: u32,
+    /// The index in `MessageSetup`: the pair, or the room.
+    route_index: u32,
+}
+
 pub(crate) struct MessagePhase {
     ledger: Ledger,
-    routes: Arc<[PairRoute]>,
+    traffic: Traffic,
     payload: Arc<str>,
     nonce: [u8; 16],
     phase: TrafficPhase,
@@ -113,17 +126,69 @@ impl MessagePhase {
         result
     }
 
-    fn route_for(&self, operation: OperationId) -> Result<&PairRoute, RejectedObservation> {
+    fn target(&self, sequence: u64) -> BenchResult<Target> {
+        let route = self.ledger.expected_route(sequence)?;
+        let (sender_index, route_index) = match route {
+            RouteIdentity::Message { sender_index, .. } => (sender_index, sender_index / 2),
+            RouteIdentity::Room { room, sender_index } => (sender_index, room),
+            RouteIdentity::Churn { .. } => return Err(failure("message_topology")),
+        };
+        Ok(Target {
+            route,
+            sender_index,
+            route_index,
+        })
+    }
+
+    fn target_for(&self, operation: OperationId) -> Result<Target, RejectedObservation> {
         if operation.run_nonce != self.nonce {
             return Err(RejectedObservation::UnknownId);
         }
         if operation.phase != self.phase {
             return Err(RejectedObservation::StalePhase);
         }
-        if operation.sequence >= self.ledger.counters().planned {
-            return Err(RejectedObservation::UnknownId);
+        self.target(operation.sequence)
+            .map_err(|_| RejectedObservation::UnknownId)
+    }
+
+    fn deliver(
+        &mut self,
+        index: u32,
+        correlation: Option<OperationId>,
+        sender: Option<u32>,
+        valid: bool,
+        at: Instant,
+    ) -> BenchResult<()> {
+        if matches!(self.traffic, Traffic::Pairs(_)) {
+            return self.rejected(RejectedObservation::Unexpected);
         }
-        Ok(&self.routes[operation.sequence as usize % self.routes.len()])
+        let Some(operation) = correlation else {
+            return self.rejected(RejectedObservation::UnknownId);
+        };
+        let target = match self.target_for(operation) {
+            Ok(target) => target,
+            Err(kind) => return self.rejected(kind),
+        };
+        let Traffic::Rooms(fanout) = &mut self.traffic else {
+            return Err(failure("message_topology"));
+        };
+        let occupants = fanout.occupants();
+        if index / occupants != target.route_index || sender != Some(target.sender_index) || !valid
+        {
+            return self.rejected(RejectedObservation::WrongRecipient);
+        }
+        let at = match fanout.deliver(operation.sequence, index % occupants, at)? {
+            Delivery::Counted => return Ok(()),
+            Delivery::Duplicate => return self.rejected(RejectedObservation::Duplicate),
+            Delivery::Complete(last) => last,
+            // The ledger counts it as a duplicate or as an unknown ID.
+            Delivery::Untracked => at,
+        };
+        self.ledger.observe(OperationEvent::Receipt {
+            operation,
+            at,
+            route: target.route,
+        })
     }
 
     fn observe_inner(&mut self, event: RunEvent) -> BenchResult<()> {
@@ -132,8 +197,8 @@ impl MessagePhase {
                 index,
                 operation,
                 at,
-            } => match self.route_for(operation) {
-                Ok(route) if route.sender_index == index => {
+            } => match self.target_for(operation) {
+                Ok(target) if target.sender_index == index => {
                     self.ledger
                         .observe(OperationEvent::Writer(WriterEvent::WriteStarted {
                             operation,
@@ -150,8 +215,8 @@ impl MessagePhase {
                 succeeded,
                 bytes,
             } => {
-                match self.route_for(operation) {
-                    Ok(route) if route.sender_index == index => {}
+                match self.target_for(operation) {
+                    Ok(target) if target.sender_index == index => {}
                     Ok(_) => return self.rejected(RejectedObservation::WrongRecipient),
                     Err(kind) => return self.rejected(kind),
                 }
@@ -173,23 +238,30 @@ impl MessagePhase {
             }
             RunEvent::Received { index, event } => {
                 let operation = match &event.kind {
+                    &ReceivedKind::Groupchat {
+                        correlation,
+                        sender,
+                        valid,
+                    } => return self.deliver(index, correlation, sender, valid, event.at),
                     ReceivedKind::Chat { correlation, .. }
                     | ReceivedKind::StanzaError { correlation, .. } => *correlation,
                     // The connection actor reports the loss as a closed connection.
                     ReceivedKind::StreamError | ReceivedKind::StreamEnd => return Ok(()),
-                    ReceivedKind::Unexpected => {
+                    ReceivedKind::RoomJoined { .. }
+                    | ReceivedKind::RoomConfigured
+                    | ReceivedKind::Unexpected => {
                         return self.rejected(RejectedObservation::Unexpected);
                     }
                 };
                 let Some(operation) = operation else {
                     return self.rejected(RejectedObservation::UnknownId);
                 };
-                let route = match self.route_for(operation) {
-                    Ok(route) => route,
+                let target = match self.target_for(operation) {
+                    Ok(target) => target,
                     Err(kind) => return self.rejected(kind),
                 };
                 if let ReceivedKind::StanzaError { condition, .. } = event.kind {
-                    if index != route.sender_index {
+                    if index != target.sender_index {
                         return self.rejected(RejectedObservation::WrongRecipient);
                     }
                     let category = match condition {
@@ -204,6 +276,12 @@ impl MessagePhase {
                         at: event.at,
                     });
                 }
+                let Traffic::Pairs(routes) = &self.traffic else {
+                    return self.rejected(RejectedObservation::Unexpected);
+                };
+                let route = routes
+                    .get(target.route_index as usize)
+                    .ok_or_else(|| failure("message_topology"))?;
                 if index != route.receiver_index {
                     return self.rejected(RejectedObservation::WrongRecipient);
                 }
@@ -249,6 +327,9 @@ impl MessagePhase {
         });
         result.counters.message_body_bytes_write_succeeded = self.body_bytes;
         result.counters.serialized_stanza_bytes_write_succeeded = self.wire_bytes;
+        if let Traffic::Rooms(fanout) = self.traffic {
+            fanout.finish(&mut result);
+        }
         for (category, count) in self.errors {
             *result.counters.errors.entry(category).or_default() += count;
         }
@@ -280,6 +361,16 @@ fn pair_routes(context: &RunContext, pairs: u32) -> BenchResult<Arc<[PairRoute]>
         .collect())
 }
 
+pub(super) fn run_nonce(context: &RunContext) -> BenchResult<[u8; 16]> {
+    Ok(context
+        .report
+        .run_id
+        .as_ref()
+        .and_then(|id| OperationId::parse(&format!("{id}.w.0")))
+        .ok_or_else(|| failure("message_nonce"))?
+        .run_nonce)
+}
+
 pub async fn run(context: &mut RunContext) -> BenchResult<MeasurementResult> {
     context.connected_barrier().await?;
     let ScenarioConfig::Messages {
@@ -298,20 +389,14 @@ pub async fn run(context: &mut RunContext) -> BenchResult<MeasurementResult> {
     if payload.len() != body_bytes {
         return Err(failure("message_payload_mismatch"));
     }
-    let nonce = context
-        .report
-        .run_id
-        .as_ref()
-        .and_then(|id| OperationId::parse(&format!("{id}.w.0")))
-        .ok_or_else(|| failure("message_nonce"))?
-        .run_nonce;
+    let nonce = run_nonce(context)?;
     let topology = LedgerTopology::Messages {
         pairs: NonZeroU32::new(pairs as u32).ok_or_else(|| failure("message_pairs"))?,
     };
     let warmup = run_phase(
         context,
         PhaseSettings {
-            routes: routes.clone(),
+            traffic: Traffic::Pairs(routes.clone()),
             payload: payload.clone(),
             nonce,
             topology,
@@ -327,7 +412,7 @@ pub async fn run(context: &mut RunContext) -> BenchResult<MeasurementResult> {
     run_phase(
         context,
         PhaseSettings {
-            routes,
+            traffic: Traffic::Pairs(routes),
             payload,
             nonce,
             topology,
@@ -339,14 +424,14 @@ pub async fn run(context: &mut RunContext) -> BenchResult<MeasurementResult> {
     .await
 }
 
-struct PhaseSettings {
-    routes: Arc<[PairRoute]>,
-    payload: Arc<str>,
-    nonce: [u8; 16],
-    topology: LedgerTopology,
-    phase: TrafficPhase,
-    rate: u32,
-    duration: Duration,
+pub(super) struct PhaseSettings {
+    pub(super) traffic: Traffic,
+    pub(super) payload: Arc<str>,
+    pub(super) nonce: [u8; 16],
+    pub(super) topology: LedgerTopology,
+    pub(super) phase: TrafficPhase,
+    pub(super) rate: u32,
+    pub(super) duration: Duration,
 }
 
 fn within_dispatch_bounds(
@@ -358,7 +443,7 @@ fn within_dispatch_bounds(
     at >= slot.scheduled_at && at < tail_end && at.duration_since(slot.scheduled_at) <= lag
 }
 
-async fn run_phase(
+pub(super) async fn run_phase(
     context: &mut RunContext,
     settings: PhaseSettings,
 ) -> BenchResult<MeasurementResult> {
@@ -403,7 +488,7 @@ async fn run_phase(
     let phase_index = context.start_phase_at(name, start, Some(end));
     context.message_phase = Some(MessagePhase {
         ledger,
-        routes: settings.routes,
+        traffic: settings.traffic,
         payload: settings.payload,
         nonce: settings.nonce,
         phase: settings.phase,
@@ -537,9 +622,11 @@ impl MessageRun {
             return Err(InvalidLedger);
         }
         for sequence in due.dispatch {
-            let route = &phase.routes[sequence as usize % phase.routes.len()];
+            let Ok(target) = phase.target(sequence) else {
+                return Err(InvalidLedger);
+            };
             let slot = schedule.slot(sequence);
-            let operation = match phase.ledger.reserve(slot, route.identity()) {
+            let operation = match phase.ledger.reserve(slot, target.route) {
                 Ok(operation) => operation,
                 Err(ReserveError::Skipped(_)) => continue,
                 Err(ReserveError::Invalid(_)) => {
@@ -549,7 +636,7 @@ impl MessageRun {
             let command = WriteCommand::Message(MessageCommand {
                 operation,
                 scheduled_at: slot.scheduled_at,
-                route_index: (sequence % phase.routes.len() as u64) as u32,
+                route_index: target.route_index,
                 phase: traffic_phase,
             });
             let admitted_at = Instant::now();
@@ -563,8 +650,16 @@ impl MessageRun {
                 }
                 continue;
             }
-            let result = match connections.try_send(route.sender_index, command) {
-                Ok(()) => phase.ledger.commit_dispatch(operation, admitted_at),
+            let result = match connections.try_send(target.sender_index, command) {
+                Ok(()) => {
+                    let committed = phase.ledger.commit_dispatch(operation, admitted_at);
+                    if committed.is_ok()
+                        && let Traffic::Rooms(fanout) = &mut phase.traffic
+                    {
+                        fanout.dispatched(sequence, slot.scheduled_at);
+                    }
+                    committed
+                }
                 Err(TrySendError::Full(_)) => phase
                     .ledger
                     .rollback_reservation(operation, SkipReason::WriterBusy),

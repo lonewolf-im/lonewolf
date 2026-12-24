@@ -178,3 +178,53 @@ fn directories_write_private_reports_and_refuse_unreadable_inputs() -> TestResul
     assert!(compare_directories(&run, &run, &output).is_err());
     Ok(())
 }
+
+#[test]
+fn room_comparisons_list_delivery_metrics_and_cpu_per_delivery() -> TestResult {
+    let mut run = sample_report("rooms")?;
+    run.counters.deliveries_expected = 50_000;
+    run.counters.deliveries_on_time = 40_000;
+    run.rates.window_seconds = Some(60.0);
+    let report = compare_runs(&run, &run);
+    let keys: Vec<_> = report
+        .metrics
+        .iter()
+        .filter(|metric| metric.section != Section::Resources)
+        .map(|metric| metric.key.as_str())
+        .collect();
+    let mut expected = vec![
+        "rates.offered_rate_per_second".to_owned(),
+        "rates.dispatched_in_window_per_second".into(),
+        "counters.driver_skips".into(),
+        "rates.deliveries_per_second".into(),
+        "ratios.deliveries_on_time".into(),
+        "counters.deliveries_late".into(),
+        "counters.deliveries_missing".into(),
+        "counters.unexpected_disconnects".into(),
+    ];
+    for kind in [
+        "message_schedule_to_occupant",
+        "message_schedule_to_receive",
+    ] {
+        for quantile in ["p50", "p95", "p99", "max"] {
+            expected.push(format!("latencies.{kind}.{quantile}"));
+        }
+    }
+    expected.push("latencies.dispatch_scheduling_lag.p99".into());
+    assert_eq!(keys, expected);
+    let ratio = metric(&report, "ratios.deliveries_on_time").ok_or("ratio")?;
+    assert_eq!(ratio.baseline, Some(0.8));
+    let cpu = metric(&report, "ratios.server_cpu_per_delivery_us").ok_or("cpu")?;
+    assert_eq!(cpu.label, "Server CPU per delivery");
+    assert_eq!(cpu.unit, Unit::Microseconds);
+    assert_eq!(cpu.baseline, Some(750.0));
+
+    for (on_time, cores) in [(0, Some(0.5)), (40_000, None)] {
+        run.counters.deliveries_on_time = on_time;
+        run.telemetry.server.cpu_average_cores.value = cores;
+        let report = compare_runs(&run, &run);
+        let cpu = metric(&report, "ratios.server_cpu_per_delivery_us").ok_or("cpu")?;
+        assert_eq!(cpu.baseline, None);
+    }
+    Ok(())
+}

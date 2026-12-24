@@ -65,6 +65,7 @@ pub enum PhaseName {
     Preflight,
     TargetSetup,
     AccountPrimingConnections,
+    RoomSetup,
     Warmup,
     WarmupDrain,
     Measurement,
@@ -115,6 +116,7 @@ pub enum LatencyKind {
     MessageScheduleToReceive,
     MessageWriteStartToReceive,
     MessageWriteDuration,
+    MessageScheduleToOccupant,
     LoginScheduleToBound,
     LoginConnectToBound,
     TcpConnect,
@@ -132,6 +134,7 @@ impl LatencyKind {
             Self::MessageScheduleToReceive => "Schedule to receive",
             Self::MessageWriteStartToReceive => "Write to receive",
             Self::MessageWriteDuration => "Write duration",
+            Self::MessageScheduleToOccupant => "Schedule to each occupant",
             Self::LoginScheduleToBound => "Schedule to bound",
             Self::LoginConnectToBound => "Connect to bound",
             Self::TcpConnect => "TCP connect",
@@ -256,6 +259,14 @@ pub struct CounterReport {
     pub unreceived_connection_closed: u64,
     pub unreceived_send_failed: u64,
     pub unreceived_cancelled: u64,
+    #[serde(default)]
+    pub deliveries_expected: u64,
+    #[serde(default)]
+    pub deliveries_on_time: u64,
+    #[serde(default)]
+    pub deliveries_late: u64,
+    #[serde(default)]
+    pub deliveries_missing: u64,
     pub connection_attempts: u64,
     pub login_succeeded: u64,
     pub login_failed: u64,
@@ -294,6 +305,8 @@ pub struct RateReport {
     pub write_succeeded_in_window_per_second: Option<f64>,
     pub received_in_window_per_second: Option<f64>,
     pub cohort_receipts_per_second: Option<f64>,
+    #[serde(default)]
+    pub deliveries_per_second: Option<f64>,
     pub login_in_window_per_second: Option<f64>,
     pub cohort_logins_per_second: Option<f64>,
     pub closed_cycles_per_second: Option<f64>,

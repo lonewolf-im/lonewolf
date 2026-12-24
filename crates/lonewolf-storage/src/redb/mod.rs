@@ -22,7 +22,8 @@ use parking_lot::Mutex as PlMutex;
 use crate::metrics::{ReadSnapshot, StoreMetrics, StoreOperation};
 use crate::storage::{CommitObserver, ReadTransaction, Storage, WriteTransaction};
 use crate::{
-    StorageError, StorageErrorKind, account, blocking, muc, offline, private, pubsub, roster, vcard,
+    StorageError, StorageErrorKind, account, blocking, bookmarks, muc, offline, private, pubsub,
+    roster, vcard,
 };
 
 mod error;
@@ -229,6 +230,7 @@ fn initialize(database: &Database) -> Result<ScramDecoy, StorageError> {
     blocking::redb::initialize(&transaction)?;
     muc::redb::initialize(&transaction)?;
     pubsub::redb::initialize(&transaction)?;
+    bookmarks::redb::initialize(&transaction)?;
     transaction.commit().map_err(commit_error)?;
     Ok(decoy)
 }

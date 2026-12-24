@@ -7,6 +7,7 @@ use lonewolf_auth::scram::{ScramCredentials, ScramHash, ScramVerifier};
 
 use super::{CachedRead, CachedWrite};
 use crate::account::{Account, AccountError, AccountKey, AccountReads, AccountWrites, NewAccount};
+use crate::bookmarks::{BookmarkError, BookmarkReads, BookmarkSource, BookmarkWrites};
 use crate::muc::{MucRoomError, MucRoomReads, MucRoomWrites, StoredMucAffiliation, StoredMucRoom};
 use crate::offline::{
     OfflineError, OfflinePage, OfflineReads, OfflineSequence, OfflineWrites, StoredMessage,
@@ -70,6 +71,19 @@ forward_writes! {
         fn create_account(&mut self, account: NewAccount) -> Result<(), AccountError>;
         fn delete_account(&mut self, key: &AccountKey) -> Result<(), AccountError>;
         fn replace_credentials(&mut self, key: &AccountKey, credentials: ScramCredentials) -> Result<(), AccountError>;
+    }
+}
+
+forward_reads! {
+    BookmarkReads {
+        fn bookmarks_imported(&self, owner: &AccountKey, source: BookmarkSource) -> Result<bool, BookmarkError>;
+    }
+}
+
+forward_writes! {
+    BookmarkWrites {
+        fn mark_bookmarks_imported(&mut self, owner: &AccountKey, source: BookmarkSource) -> Result<(), BookmarkError>;
+        fn clear_bookmark_marks(&mut self, owner: &AccountKey) -> Result<(), BookmarkError>;
     }
 }
 

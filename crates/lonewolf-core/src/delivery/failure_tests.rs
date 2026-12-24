@@ -10,6 +10,7 @@ use lonewolf_storage::account::*;
 use lonewolf_storage::blocking::{
     BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites,
 };
+use lonewolf_storage::bookmarks::{BookmarkError, BookmarkReads, BookmarkSource, BookmarkWrites};
 use lonewolf_storage::muc::{
     MucRoomError, MucRoomReads, MucRoomWrites, StoredMucAffiliation, StoredMucRoom,
 };
@@ -208,6 +209,30 @@ impl PrivateXmlWrites for FailedCommit {
     }
 
     async fn clear_private_xml(&mut self, _: &AccountKey) -> Result<(), PrivateXmlError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+}
+
+impl BookmarkReads for FailedCommit {
+    async fn bookmarks_imported(
+        &self,
+        _: &AccountKey,
+        _: BookmarkSource,
+    ) -> Result<bool, BookmarkError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+}
+
+impl BookmarkWrites for FailedCommit {
+    async fn mark_bookmarks_imported(
+        &mut self,
+        _: &AccountKey,
+        _: BookmarkSource,
+    ) -> Result<(), BookmarkError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn clear_bookmark_marks(&mut self, _: &AccountKey) -> Result<(), BookmarkError> {
         unreachable!("commit test cannot use storage operations")
     }
 }

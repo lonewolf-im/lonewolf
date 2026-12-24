@@ -474,9 +474,8 @@ fn join_statuses<R: ArenaRead>(stanza: &StanzaRef<'_, R>) -> BenchResult<(bool, 
 
 fn account_of(nickname: &str) -> Option<u32> {
     let digits = nickname.strip_prefix('o')?;
-    digits
-        .bytes()
-        .all(|byte| byte.is_ascii_digit())
+    let padded = digits.len() > 1 && digits.starts_with('0');
+    (!padded && digits.bytes().all(|byte| byte.is_ascii_digit()))
         .then(|| digits.parse().ok())
         .flatten()
 }

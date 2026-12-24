@@ -1062,6 +1062,8 @@ async fn occupant_groupchats_identify_the_sender_and_check_the_copy() -> TestRes
         ),
         (valid_copy.replace("/o2", "/firstwitch"), None, true),
         (valid_copy.replace("/o2", "/o+2"), None, true),
+        (valid_copy.replace("/o2", "/o02"), None, true),
+        (valid_copy.replace("/o2", "/o0"), Some(0), true),
     ] {
         let kind = room_kind(&stanza).await?;
         assert!(

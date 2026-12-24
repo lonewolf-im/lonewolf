@@ -254,6 +254,7 @@ fn all_rates_use_exact_nominal_window_and_distinct_populations() {
         login_in_window: 6,
         login_succeeded: 5,
         closed_cleanly: 4,
+        deliveries_on_time: 35,
         ..CounterReport::default()
     };
     let result = MeasurementResult {
@@ -275,6 +276,18 @@ fn all_rates_use_exact_nominal_window_and_distinct_populations() {
     assert_eq!(messages.write_succeeded_in_window_per_second, Some(90.0));
     assert_eq!(messages.received_in_window_per_second, Some(80.0));
     assert_eq!(messages.cohort_receipts_per_second, Some(70.0));
+    assert_eq!(messages.deliveries_per_second, None);
+    let rooms = result.rates(
+        Duration::from_millis(100),
+        101,
+        LedgerTopology::Rooms {
+            rooms: NonZeroU32::MIN,
+            occupants: NonZeroU32::MIN,
+        },
+    );
+    assert_eq!(rooms.cohort_receipts_per_second, Some(70.0));
+    assert_eq!(rooms.deliveries_per_second, Some(350.0));
+    assert_eq!(rooms.cohort_logins_per_second, None);
     let churn = result.rates(
         Duration::from_millis(100),
         101,
@@ -285,6 +298,7 @@ fn all_rates_use_exact_nominal_window_and_distinct_populations() {
     assert_eq!(churn.login_in_window_per_second, Some(60.0));
     assert_eq!(churn.cohort_logins_per_second, Some(50.0));
     assert_eq!(churn.closed_cycles_per_second, Some(40.0));
+    assert_eq!(churn.deliveries_per_second, None);
     assert_eq!(
         result
             .rates(

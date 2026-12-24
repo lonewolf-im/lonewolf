@@ -160,7 +160,7 @@ The examples override several of these defaults.
 | `warmup_ms` | `10000` | Load applied before the measurement window. Not reported. |
 | `duration_ms` | `60000` | Length of the measurement window. |
 | `operation_timeout_ms` | `10000` | Time an operation has, counted from its scheduled slot, before it times out. |
-| `setup_timeout_ms` | `900000` | Time allowed for everything before warmup: starting the server, creating accounts and connecting. |
+| `setup_timeout_ms` | `900000` | Time allowed for everything before warmup: starting the server, creating accounts, connecting and, for `rooms`, filling the rooms. |
 | `shutdown_timeout_ms` | `10000` | Time allowed for closing sessions and stopping the server. |
 | `ramp_rate_per_second` | `10` | Highest rate of new sessions while connecting before warmup. The server's default policy allows 10 new connections per second from one address, so raise this for a remote server only when its policy allows more. |
 | `connect_concurrency` | `16` | Connection attempts in flight while connecting. |

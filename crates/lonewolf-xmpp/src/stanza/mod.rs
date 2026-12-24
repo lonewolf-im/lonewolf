@@ -134,6 +134,8 @@ pub enum StanzaErrorCondition {
     RemoteServerTimeout,
     ResourceConstraint,
     ServiceUnavailable,
+    /// Uses `cancel`, as XEP-0060 does.
+    UnexpectedRequest,
 }
 
 impl StanzaErrorCondition {
@@ -155,6 +157,7 @@ impl StanzaErrorCondition {
             Self::RemoteServerTimeout => "remote-server-timeout",
             Self::ResourceConstraint => "resource-constraint",
             Self::ServiceUnavailable => "service-unavailable",
+            Self::UnexpectedRequest => "unexpected-request",
         }
     }
 
@@ -176,6 +179,7 @@ impl StanzaErrorCondition {
             "remote-server-timeout" => Self::RemoteServerTimeout,
             "resource-constraint" => Self::ResourceConstraint,
             "service-unavailable" => Self::ServiceUnavailable,
+            "unexpected-request" => Self::UnexpectedRequest,
             _ => return None,
         })
     }
@@ -193,7 +197,8 @@ impl StanzaErrorCondition {
             | Self::NotAllowed
             | Self::RemoteServerNotFound
             | Self::ServiceUnavailable
-            | Self::InternalServerError => StanzaErrorClass::Cancel,
+            | Self::InternalServerError
+            | Self::UnexpectedRequest => StanzaErrorClass::Cancel,
             Self::Forbidden | Self::NotAuthorized | Self::RegistrationRequired => {
                 StanzaErrorClass::Auth
             }

@@ -1941,6 +1941,7 @@ fn stanza_error_conditions_have_expected_names_and_types() {
         StanzaErrorCondition::RemoteServerTimeout,
         StanzaErrorCondition::ResourceConstraint,
         StanzaErrorCondition::ServiceUnavailable,
+        StanzaErrorCondition::UnexpectedRequest,
     ] {
         let expected = match condition {
             StanzaErrorCondition::BadRequest => ("bad-request", "modify"),
@@ -1959,6 +1960,7 @@ fn stanza_error_conditions_have_expected_names_and_types() {
             StanzaErrorCondition::RemoteServerTimeout => ("remote-server-timeout", "wait"),
             StanzaErrorCondition::ResourceConstraint => ("resource-constraint", "wait"),
             StanzaErrorCondition::ServiceUnavailable => ("service-unavailable", "cancel"),
+            StanzaErrorCondition::UnexpectedRequest => ("unexpected-request", "cancel"),
         };
         assert_eq!((condition.as_str(), condition.error_type()), expected);
     }

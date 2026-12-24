@@ -20,7 +20,7 @@ use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
 
 use super::Profiles;
-use super::interest::{Directory, Introduction, NewItem, Tracked, tracked_jid};
+use super::interest::{Directory, Introduction, NewItem, Promise, Tracked, tracked_jid};
 use super::metrics::{NotificationKind, PepMetrics};
 use crate::Deliver;
 use crate::delivery::{DeliveryError, DeliveryHandle, FailureKind, HostLookup, SessionLookup};
@@ -28,6 +28,7 @@ use crate::pubsub::{
     Access, AccessModel, Addressing, Applied, Event, NodeConfig, Notice, Refusal, SendLastItem,
     Standing, is_announced, notification_in, parse_payload, random_id, read_access, subscribers,
 };
+use crate::service::Sent;
 
 mod catch_ups;
 mod gates;
@@ -83,12 +84,13 @@ pub(super) struct Announcement {
     audience: Vec<Audience>,
 }
 
-/// A full JID that got a subscription to a node.
+/// A full JID that gets the last item of a node.
 pub(super) struct Newcomer {
     node: Box<str>,
     /// The bare part of `jid`.
     subscriber: RosterJid,
     jid: Box<str>,
+    occasion: Occasion,
 }
 
 impl Newcomer {
@@ -97,6 +99,7 @@ impl Newcomer {
             node: node.into(),
             subscriber: RosterJid::from(requester.bare()),
             jid: jid.into(),
+            occasion: Occasion::Subscription,
         }
     }
 }
@@ -113,6 +116,7 @@ struct Audience {
     wanting: Vec<Arc<str>>,
     /// Those that only a subscription names.
     subscribed: Vec<Arc<str>>,
+    promises: Vec<Promise>,
 }
 
 impl<S: Storage> Notifier<S> {
@@ -158,6 +162,7 @@ impl<S: Storage> Notifier<S> {
             contact: None,
             wanting: Vec::new(),
             subscribed: Vec::new(),
+            promises: Vec::new(),
         }];
         // Unreadable settings do not tell who lost access, so contacts hear nothing and keep their subscriptions.
         if let Some(config) = config {
@@ -188,6 +193,7 @@ impl<S: Storage> Notifier<S> {
                         .map(|contact| Audience {
                             wanting: Vec::new(),
                             subscribed: subscriptions.take(contact.jid.as_str()),
+                            promises: Vec::new(),
                             contact: Some(contact.jid),
                         }),
                 );
@@ -257,6 +263,7 @@ impl<S: Storage> Notifier<S> {
             contact,
             wanting,
             subscribed,
+            promises,
         } in &mut audience
         {
             let owner = owner.as_str();
@@ -266,7 +273,8 @@ impl<S: Storage> Notifier<S> {
                 .is_some_and(|contact| !self.profiles.contains_key(contact.domain()));
             let account = if is_remote { owner } else { peer };
             let item = is_published.then_some(NewItem { owner, subscribed });
-            self.directory
+            *promises = self
+                .directory
                 .wanting((account, peer), &node, item, wanting);
             if is_remote && is_published {
                 self.directory.introduce(owner, peer, &node, introduction);
@@ -293,14 +301,18 @@ impl<S: Storage> Notifier<S> {
         }
     }
 
-    async fn work_off<A: ChunkAllocator>(&self, mut lane: Lane, delivery: &dyn DeliveryHandle<A>) {
+    async fn work_off<A: ChunkAllocator>(
+        self: &Arc<Self>,
+        mut lane: Lane,
+        delivery: &dyn DeliveryHandle<A>,
+    ) {
         while let Some(job) = lane.next() {
             self.fan_out(&lane.account, job, delivery).await;
         }
     }
 
     async fn fan_out<A: ChunkAllocator>(
-        &self,
+        self: &Arc<Self>,
         owner: &AccountKey,
         Job { changes, audience }: Job,
         delivery: &dyn DeliveryHandle<A>,
@@ -333,12 +345,42 @@ impl<S: Storage> Notifier<S> {
                     failure.log(owner);
                     false
                 });
-            if admitted {
-                for resource in audience.wanting.iter().chain(&audience.subscribed) {
-                    for (kind, notice) in &notices {
-                        self.send(owner, resource, &changes.requester, *kind, notice, delivery)
-                            .await;
+            let Audience {
+                contact,
+                wanting,
+                subscribed,
+                mut promises,
+            } = audience;
+            let resources = wanting.iter().chain(&subscribed);
+            for resource in resources.filter(|_| admitted) {
+                for (kind, notice) in &notices {
+                    let is_handed_over = self
+                        .send(owner, resource, &changes.requester, *kind, notice, delivery)
+                        .await;
+                    if is_handed_over
+                        && *kind == NotificationKind::Item
+                        && let Some(place) =
+                            promises.iter().position(|promise| promise.jid == *resource)
+                    {
+                        promises.swap_remove(place).keep();
                     }
+                }
+            }
+            // While the turn lasts, no last item can get between the question and the end of the promise.
+            for promise in promises {
+                if let Some(node) = node
+                    && promise.is_awaited()
+                {
+                    let missed = Newcomer {
+                        node: node.into(),
+                        subscriber: contact.clone().unwrap_or_else(|| RosterJid::from(owner)),
+                        jid: (&*promise.jid).into(),
+                        occasion: Occasion::Presence {
+                            is_owed: true,
+                            is_served: false,
+                        },
+                    };
+                    self.greet(owner, missed, delivery);
                 }
             }
             drop(turn);
@@ -414,7 +456,7 @@ impl<S: Storage> Notifier<S> {
         let new = CatchUp {
             contact,
             resource: resource.as_str().into(),
-            subscribed_to: None,
+            from_owner: None,
             nodes: nodes.iter().copied().map(Box::from).collect(),
             after: None,
         };
@@ -422,7 +464,7 @@ impl<S: Storage> Notifier<S> {
         Ok(())
     }
 
-    /// Gives the last item of a node to a full JID that just subscribed to it.
+    /// Gives the last item of a node to a full JID, detached from what called for it.
     pub(super) fn greet<A: ChunkAllocator>(
         self: &Arc<Self>,
         owner: &AccountKey,
@@ -436,6 +478,7 @@ impl<S: Storage> Notifier<S> {
             node,
             subscriber,
             jid,
+            occasion,
         } = newcomer;
         let local = AccountKey::try_from(&subscriber)
             .ok()
@@ -443,7 +486,7 @@ impl<S: Storage> Notifier<S> {
         let new = CatchUp {
             contact: local.is_none().then_some(subscriber),
             resource: jid,
-            subscribed_to: Some(owner.clone()),
+            from_owner: Some((owner.clone(), occasion)),
             nodes: vec![node],
             after: None,
         };
@@ -494,7 +537,7 @@ impl<S: Storage> Notifier<S> {
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<bool, ReadFailure> {
-        if let Some(owner) = catch_up.subscribed_to.take() {
+        if let Some((owner, occasion)) = catch_up.from_owner.take() {
             let contact = catch_up.contact.take();
             let contact = contact.or_else(|| (owner != *account).then(|| RosterJid::from(account)));
             let Some(_turn) = self.gates.enter(&owner).await else {
@@ -504,7 +547,7 @@ impl<S: Storage> Notifier<S> {
                 &owner,
                 contact.as_ref(),
                 catch_up,
-                |_| Occasion::Subscription,
+                |_| occasion,
                 storage,
                 delivery,
             )
@@ -596,13 +639,13 @@ impl<S: Storage> Notifier<S> {
         let owed = self
             .directory
             .take_owed(account.as_str(), &catch_up.resource);
-        let occasion = |node: &str| Occasion::Presence {
-            is_owed: owed.as_deref() == Some(node),
-            is_served: self.directory.is_served(
-                (account.as_str(), &catch_up.resource),
-                owner.as_str(),
-                node,
-            ),
+        let occasion = |node: &str| {
+            let resource = (account.as_str(), &*catch_up.resource);
+            let missed = self.directory.take_missed(resource, owner.as_str(), node);
+            Occasion::Presence {
+                is_owed: missed == Some(true) || owed.as_deref() == Some(node),
+                is_served: missed == Some(false),
+            }
         };
         self.send_last_items(owner, contact, catch_up, occasion, storage, delivery)
             .await
@@ -663,7 +706,7 @@ impl<S: Storage> Notifier<S> {
         Ok(nodes.len())
     }
 
-    /// Call it only while no one else sends for the owner.
+    /// Returns whether the message was handed over. Call it only while no one else sends for the owner.
     async fn send<A: ChunkAllocator>(
         &self,
         owner: &AccountKey,
@@ -672,22 +715,26 @@ impl<S: Storage> Notifier<S> {
         kind: NotificationKind,
         notice: &Notice<'_>,
         delivery: &dyn DeliveryHandle<A>,
-    ) {
+    ) -> bool {
         // The blocklist of a deleted account is gone, so it can no longer hold anything back.
         if self.gates.is_closed(bare(resource)) {
-            return;
+            return false;
         }
         match message(owner, resource, reply_to, notice, delivery) {
             Ok(message) => {
                 let sent = delivery.account_headline(message).await;
                 self.metrics.notification(kind, sent.into());
+                sent == Sent::Delivered
             }
-            Err(DeliveryError) => tracing::error!(
-                failure_kind = FailureKind::Delivery.as_str(),
-                operation = "pep_notification_build",
-                account_jid = ?owner.as_str(),
-                "internal operation failed"
-            ),
+            Err(DeliveryError) => {
+                tracing::error!(
+                    failure_kind = FailureKind::Delivery.as_str(),
+                    operation = "pep_notification_build",
+                    account_jid = ?owner.as_str(),
+                    "internal operation failed"
+                );
+                false
+            }
         }
     }
 
@@ -705,12 +752,12 @@ impl<S: Storage> Notifier<S> {
 }
 
 /// Why a resource gets the last item of a node.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Occasion {
     Presence {
         /// The item was held back for this resource, so it gets it whatever the node says.
         is_owed: bool,
-        /// A subscription brought the item to this resource just before it said what it wants.
+        /// A subscription brought the item to this resource just before it said what it wants, or still brings it.
         is_served: bool,
     },
     Subscription,

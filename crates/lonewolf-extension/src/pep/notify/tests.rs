@@ -997,6 +997,184 @@ fn a_subscribed_resource_gets_an_item_once_while_it_is_asked_what_it_wants() -> 
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Step {
+    Unsubscribe,
+    PublishAgain,
+    Notify,
+    Answer,
+    CatchUp,
+}
+
+/// Every order of the steps in which the resource answers before it catches up.
+fn orders(steps: &[Step]) -> Vec<Vec<Step>> {
+    if steps.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut orders = Vec::new();
+    for (index, last) in steps.iter().enumerate() {
+        let mut others = steps.to_vec();
+        others.remove(index);
+        if *last == Step::Answer && others.contains(&Step::CatchUp) {
+            continue;
+        }
+        for mut order in self::orders(&others) {
+            order.push(*last);
+            orders.push(order);
+        }
+    }
+    orders
+}
+
+/// Publishes for a subscribed resource that still has to say that it wants the node. Returns the ids that it received.
+/// Without an outcome, there is no room to send the notification.
+fn deliver_in_order(
+    (resource, is_held): (&'static str, bool),
+    setting: &str,
+    outcome: Option<Sent>,
+    steps: &[Step],
+) -> TestResult<Vec<char>> {
+    let test = Harness::new()?;
+    test.wire.bound.borrow_mut().push(resource);
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.configure("n", &[("send_last_published_item", setting)])?;
+    let is_remote = resource == BOB_DESK;
+    if is_held {
+        test.subscribe(ALICE, BOB, SubscriptionState::To, &[])?;
+    }
+    if is_remote {
+        test.contact_presence(ALICE, resource, ContactPresenceKind::Available, &["n"])?;
+        test.subscribe(ALICE, BOB, SubscriptionState::Both, &[])?;
+    } else {
+        test.presence(resource, PresenceTransition::Initial, &["n"])?;
+    }
+    let mut request = test.next_work();
+    test.follow("n", resource)?;
+    assert!(test.run()?.is_empty());
+
+    test.wire.full.set(outcome.is_none());
+    test.publish("n", "1")??;
+    test.wire.full.set(false);
+    let mut notify = test.next_work();
+    request = request.or_else(|| test.next_work());
+    let mut catch_up = None;
+    let mut received = Vec::new();
+    for step in steps {
+        let work = match step {
+            Step::Unsubscribe => {
+                test.clear_subscriber(bare(resource))?;
+                None
+            }
+            Step::PublishAgain => {
+                // Any client can get an item twice when its last item still waits at the publish.
+                received.extend(test.run()?);
+                test.publish("n", "2")??;
+                None
+            }
+            Step::Notify => notify.take(),
+            Step::Answer => request.take(),
+            Step::CatchUp => catch_up.take(),
+        };
+        let Some(work) = work else {
+            continue;
+        };
+        let is_refused = *step == Step::Notify && outcome != Some(Sent::Delivered);
+        test.wire.outcome.set(outcome.filter(|_| is_refused));
+        block_on(work(&*test.wire))?;
+        test.wire.outcome.set(None);
+        if *step == Step::Answer {
+            catch_up = test.wire.detached.borrow_mut().pop_back();
+        }
+        let sent = test.sent();
+        if !is_refused {
+            received.extend(sent);
+        }
+    }
+    received.extend(test.run()?);
+    let id = |message: String| message.split_once("item id=\"")?.1.chars().next();
+    Ok(received.into_iter().filter_map(id).collect())
+}
+
+#[test]
+fn a_subscribed_resource_gets_a_new_item_once_in_every_order_of_events() -> TestResult {
+    use Step::{Answer, CatchUp, Notify, Unsubscribe};
+
+    let resources = [
+        (PHONE, false),
+        (CAROL_DESK, false),
+        (BOB_DESK, false),
+        (BOB_DESK, true),
+    ];
+    let subscribed = orders(&[Notify, Answer, CatchUp]);
+    let unsubscribed = orders(&[Notify, Answer, CatchUp, Unsubscribe]);
+    for resource in resources {
+        for setting in ["never", "on_sub_and_presence"] {
+            for outcome in [Some(Sent::Delivered), Some(Sent::Busy), None] {
+                for steps in subscribed.iter().chain(&unsubscribed) {
+                    if outcome.is_none() && resource.1 {
+                        continue;
+                    }
+                    let received = deliver_in_order(resource, setting, outcome, steps)?;
+                    assert_eq!(
+                        received,
+                        ['1'],
+                        "{resource:?} {setting} {outcome:?} {steps:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_resource_without_a_subscription_is_not_promised_an_item() -> TestResult {
+    for resource in [PHONE, BOB_DESK] {
+        let test = Harness::new()?;
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        test.configure("n", &[("send_last_published_item", "never")])?;
+        if resource == BOB_DESK {
+            test.contact_presence(ALICE, resource, ContactPresenceKind::Available, &["n"])?;
+        } else {
+            test.presence(resource, PresenceTransition::Initial, &["n"])?;
+        }
+        let request = test.next_work().ok_or("missing request")?;
+        test.publish("n", "1")??;
+        assert!(test.run()?.is_empty());
+        block_on(request(&*test.wire))?;
+        assert!(test.run()?.is_empty());
+        test.publish("n", "2")??;
+        assert_eq!(test.run()?, [item(resource, "n", "2")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_later_item_reaches_a_subscribed_resource_once_in_every_order_of_events() -> TestResult {
+    use Step::{Answer, CatchUp, Notify, PublishAgain, Unsubscribe};
+
+    let subscribed = orders(&[Notify, Answer, CatchUp, PublishAgain]);
+    let unsubscribed = orders(&[Notify, Answer, CatchUp, PublishAgain, Unsubscribe]);
+    for is_held in [false, true] {
+        for outcome in [Sent::Delivered, Sent::Busy] {
+            for steps in subscribed.iter().chain(&unsubscribed) {
+                let resource = (BOB_DESK, is_held);
+                let setting = "on_sub_and_presence";
+                let received = deliver_in_order(resource, setting, Some(outcome), steps)?;
+                let case = format!("{is_held} {outcome:?} {steps:?} {received:?}");
+                assert_eq!(
+                    received.iter().filter(|id| **id == '2').count(),
+                    1,
+                    "{case}"
+                );
+                assert_eq!(received.last(), Some(&'2'), "{case}");
+                assert!(received.len() <= 2, "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_subscribed_resource_that_changes_its_capabilities_before_it_answers_gets_an_item_once()
 -> TestResult {

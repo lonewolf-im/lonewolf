@@ -32,7 +32,7 @@ mod directory;
 mod line;
 
 use directory::{Admission, Answer, Query, Report, Sighting, Target};
-pub(super) use directory::{Directory, Introduction, NewItem};
+pub(super) use directory::{Directory, Introduction, NewItem, Promise};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 

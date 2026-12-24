@@ -7,6 +7,7 @@ use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::roster::RosterJid;
 use parking_lot::Mutex;
 
+use super::Occasion;
 use crate::caps::{MAX_WANTED_NODE_BYTES, MAX_WANTED_NODES};
 use crate::pep::interest::Directory;
 
@@ -45,8 +46,8 @@ pub(super) struct CatchUp {
     /// The bare JID of a resource on another server. `None` for a session of the account itself.
     pub(super) contact: Option<RosterJid>,
     pub(super) resource: Box<str>,
-    /// The owner of the nodes when the resource subscribed to them. Otherwise it wants them from everyone.
-    pub(super) subscribed_to: Option<AccountKey>,
+    /// Set when the resource gets the nodes of one owner only, and why. Otherwise it wants them from everyone.
+    pub(super) from_owner: Option<(AccountKey, Occasion)>,
     pub(super) nodes: Vec<Box<str>>,
     /// The last contact of the account that an earlier turn got to.
     pub(super) after: Option<RosterJid>,
@@ -84,7 +85,7 @@ impl CatchUps {
 
 impl CatchUp {
     fn is_remote_subscription(&self) -> bool {
-        self.subscribed_to.is_some() && self.contact.is_some()
+        self.from_owner.is_some() && self.contact.is_some()
     }
 }
 
@@ -125,11 +126,11 @@ impl State {
         if let Some(earlier) = waiting.iter_mut().find(|earlier| {
             earlier.after.is_none()
                 && earlier.resource == new.resource
-                && earlier.subscribed_to == new.subscribed_to
+                && earlier.from_owner == new.from_owner
         }) {
             earlier.nodes.retain(|node| !new.nodes.contains(node));
             earlier.nodes.extend(new.nodes);
-            if earlier.subscribed_to.is_none() {
+            if earlier.from_owner.is_none() {
                 directory.retain_wanted(account.as_str(), &earlier.resource, &mut earlier.nodes);
             } else {
                 keep_last(&mut earlier.nodes);
@@ -148,7 +149,7 @@ impl State {
         }
         if waiting.len() >= MAX_WAITING_RESOURCES {
             waiting.retain(|waiting| {
-                waiting.subscribed_to.is_some()
+                waiting.from_owner.is_some()
                     || directory.is_available(account.as_str(), &waiting.resource)
             });
         }

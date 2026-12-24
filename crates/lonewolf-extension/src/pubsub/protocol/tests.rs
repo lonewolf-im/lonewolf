@@ -507,8 +507,11 @@ fn an_unsupported_action_names_the_missing_feature() -> TestResult {
         ("<affiliations/>", "retrieve-affiliations"),
         ("<options node='n' jid='a@b'/>", "subscription-options"),
         ("<default/>", "retrieve-default-sub"),
-        ("<subscribe node='n' jid='a@b'/>", "subscribe"),
-        ("<unsubscribe node='n' jid='a@b'/>", "subscribe"),
+        (
+            "<subscribe node='n' jid='a@b'/><options><x xmlns='jabber:x:data'/></options>",
+            "subscription-options",
+        ),
+        ("<subscribe/><options/>", "subscription-options"),
     ] {
         let Refusal::Unsupported(missing) = refusal_of(actions)? else {
             return Err(actions.into());
@@ -524,6 +527,62 @@ fn an_unsupported_action_names_the_missing_feature() -> TestResult {
         };
         assert_eq!(*missing, unsupported(feature), "{actions}");
     }
+    Ok(())
+}
+
+#[test]
+fn a_subscription_names_a_node_and_an_address() -> TestResult {
+    let wanted = Subscription {
+        node: "n",
+        jid: "a@b/c",
+    };
+    assert!(read("<subscribe node='n' jid='a@b/c'/>", |request| {
+        matches!(request, Ok(Request::Subscribe(request)) if request == wanted)
+    })?);
+    assert!(read(
+        "<unsubscribe node='n' jid='a@b/c' subid='old'/>",
+        |request| matches!(request, Ok(Request::Unsubscribe(request)) if request == wanted)
+    )?);
+    for action in ["subscribe", "unsubscribe"] {
+        for (attributes, expected) in [
+            ("jid='a@b'", Refusal::NodeRequired),
+            ("node='' jid='a@b'", Refusal::NodeRequired),
+            ("node='n'", Refusal::InvalidJid),
+        ] {
+            assert_eq!(refusal_of(&format!("<{action} {attributes}/>"))?, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn subscription_options_are_only_understood_after_one_subscription() -> TestResult {
+    let subscribe = "<subscribe node='n' jid='a@b'/>";
+    for actions in [
+        format!("<options/>{subscribe}"),
+        format!("{subscribe}<options/><options/>"),
+        format!("{subscribe}{subscribe}"),
+        "<unsubscribe node='n' jid='a@b'/><options/>".into(),
+        "<items node='n'/><options/>".into(),
+    ] {
+        assert_eq!(refusal_of(&actions)?, Refusal::Malformed, "{actions}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_subscription_is_confirmed_with_its_address() -> TestResult {
+    let mut arena = Arena::try_new(Default::default())?;
+    let mut xml = String::new();
+    subscribed_in("n", "a@b/c", &mut arena)?
+        .resolve(&arena)?
+        .write_xml(&mut xml)?;
+    assert_eq!(
+        xml,
+        format!(
+            r#"<pubsub xmlns="{NAMESPACE}"><subscription node="n" jid="a@b/c" subscription="subscribed"/></pubsub>"#
+        )
+    );
     Ok(())
 }
 
@@ -607,6 +666,18 @@ fn each_refusal_has_the_conditions_of_the_specification() -> TestResult {
         (
             Refusal::ClosedNode,
             ("not-allowed", "cancel", Some("<closed-node")),
+        ),
+        (
+            Refusal::InvalidJid,
+            ("bad-request", "modify", Some("<invalid-jid")),
+        ),
+        (
+            Refusal::NotSubscribed,
+            ("unexpected-request", "cancel", Some("<not-subscribed")),
+        ),
+        (
+            Refusal::TooManySubscriptions,
+            ("policy-violation", "wait", Some("<too-many-subscriptions")),
         ),
         (Refusal::NodeMissing, ("item-not-found", "cancel", None)),
         (Refusal::NodeExists, ("conflict", "cancel", None)),

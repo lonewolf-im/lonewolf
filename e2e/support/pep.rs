@@ -316,7 +316,18 @@ fn ask(client: &mut Client, kind: &str, actions: &str) -> TestResult<Element> {
 
 /// Sends a request to the sender's own account.
 fn ask_in(client: &mut Client, namespace: &str, kind: &str, actions: &str) -> TestResult<Element> {
-    client.send(&request_in(namespace, kind, None, actions))?;
+    ask_at(client, None, namespace, kind, actions)
+}
+
+/// Sends a request to the account `to`, or to the sender's own one.
+pub fn ask_at(
+    client: &mut Client,
+    to: Option<&str>,
+    namespace: &str,
+    kind: &str,
+    actions: &str,
+) -> TestResult<Element> {
+    client.send(&request_in(namespace, kind, to, actions))?;
     let reply = receive_other_than_presence(client)?;
     reply.assert_name(CLIENT, "iq");
     assert_eq!(reply.attribute("id"), Some("pep"), "{reply:?}");
@@ -359,6 +370,66 @@ pub fn expect_owner_refusal(
 fn assert_done(reply: &Element) {
     assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
     assert!(reply.children.is_empty(), "{reply:?}");
+}
+
+pub fn subscription(action: &str, node: &str, jid: &str) -> String {
+    format!("<{action} node='{node}' jid='{jid}'/>")
+}
+
+/// Checks the reply to a subscription of `jid`.
+pub fn assert_subscribed(reply: &Element, node: &str, jid: &str) -> TestResult {
+    assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
+    let [pubsub] = reply.children.as_slice() else {
+        return Err(format!("expected one payload: {reply:?}").into());
+    };
+    pubsub.assert_xml(&format!(
+        "<pubsub xmlns='{PUBSUB}'><subscription node='{node}' jid='{jid}' subscription='subscribed'/></pubsub>"
+    ))
+}
+
+/// Subscribes an address of the client to a node that has no last item for it.
+pub fn subscribe(client: &mut Client, owner: &str, node: &str, jid: &str) -> TestResult {
+    let actions = subscription("subscribe", node, jid);
+    let reply = ask_at(client, Some(owner), PUBSUB, "set", &actions)?;
+    assert_subscribed(&reply, node, jid)
+}
+
+/// Subscribes the client to a node and expects its last item, which can come before the reply. Returns the stamp. See
+/// [`check_notification`].
+pub fn subscribe_to_items(
+    client: &mut Client,
+    route: [&str; 3],
+    node: &str,
+    content: &str,
+) -> TestResult<String> {
+    let [owner, jid, _] = route;
+    let actions = subscription("subscribe", node, jid);
+    client.send(&request_in(PUBSUB, "set", Some(owner), &actions))?;
+    let first = receive_other_than_presence(client)?;
+    let second = receive_other_than_presence(client)?;
+    let (reply, message) = if first.name == "iq" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_subscribed(&reply, node, jid)?;
+    let (_, stamp) = check_notification(&message, route, content)?;
+    stamp.ok_or_else(|| format!("no stamp: {content}").into())
+}
+
+/// Ends the subscription of an address of the client and returns whether there was one.
+pub fn unsubscribe(client: &mut Client, owner: &str, node: &str, jid: &str) -> TestResult<bool> {
+    let actions = subscription("unsubscribe", node, jid);
+    let reply = ask_at(client, Some(owner), PUBSUB, "set", &actions)?;
+    if reply.attribute("type") == Some("result") {
+        assert_done(&reply);
+        return Ok(true);
+    }
+    assert_refused(
+        &reply,
+        ("cancel", "unexpected-request", Some("not-subscribed")),
+    )?;
+    Ok(false)
 }
 
 pub fn publishing(node: &str, id: &str, payload: &str) -> String {
@@ -504,7 +575,16 @@ impl Page {
 }
 
 pub fn retrieve(client: &mut Client, actions: &str) -> TestResult<Page> {
-    let mut reply = ask(client, "get", actions)?;
+    retrieve_from(client, None, actions)
+}
+
+/// Retrieves items of the account `owner`, or of the client's own one.
+pub fn retrieve_from(client: &mut Client, owner: Option<&str>, actions: &str) -> TestResult<Page> {
+    page_of(ask_at(client, owner, PUBSUB, "get", actions)?)
+}
+
+/// The items in the reply to a retrieval.
+pub fn page_of(mut reply: Element) -> TestResult<Page> {
     assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
     let mut children = reply.children.pop().ok_or("missing payload")?.children;
     let set = match children.len() {

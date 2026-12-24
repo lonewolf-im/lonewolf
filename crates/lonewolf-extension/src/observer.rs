@@ -96,6 +96,9 @@ impl<A: ChunkAllocator> Clone for SessionChange<'_, A> {
 }
 
 pub trait SessionObserver<A: ChunkAllocator, S: Storage>: Send + Sync {
+    /// Runs before the server accepts connections, once for each host.
+    fn start(&self, _storage: &S) {}
+
     /// Runs after the change and cannot change the session.
     fn session_changed<'a>(
         &'a self,

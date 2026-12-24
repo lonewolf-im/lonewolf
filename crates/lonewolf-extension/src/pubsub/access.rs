@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{AccessModel, NodeConfig, Standing};
+use super::{AccessModel, NodeConfig, Refusal, Standing};
 
 /// Whether a requester may read a node, or which rule of its access model says no.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -9,6 +9,18 @@ pub enum Access {
     PresenceRequired,
     NotInRosterGroup,
     Closed,
+}
+
+impl Access {
+    /// The standard error for a requester that may not read the node.
+    pub const fn granted(self) -> Result<(), Refusal> {
+        Err(match self {
+            Self::Granted => return Ok(()),
+            Self::PresenceRequired => Refusal::PresenceRequired,
+            Self::NotInRosterGroup => Refusal::NotInRosterGroup,
+            Self::Closed => Refusal::ClosedNode,
+        })
+    }
 }
 
 pub fn read_access(config: &NodeConfig, standing: &Standing<'_>) -> Access {
@@ -91,6 +103,18 @@ mod tests {
                 answers,
                 "{model:?}"
             );
+        }
+    }
+
+    #[test]
+    fn each_denial_has_its_standard_error() {
+        for (access, expected) in [
+            (Access::Granted, Ok(())),
+            (Access::PresenceRequired, Err(Refusal::PresenceRequired)),
+            (Access::NotInRosterGroup, Err(Refusal::NotInRosterGroup)),
+            (Access::Closed, Err(Refusal::ClosedNode)),
+        ] {
+            assert_eq!(access.granted(), expected);
         }
     }
 

@@ -8,20 +8,36 @@ use lonewolf_storage::pubsub::{
 };
 use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::Parsed;
-use lonewolf_xmpp::stanza::{BuildError, Element, rsm};
+use lonewolf_xmpp::stanza::{BuildError, Element, escaped_len, rsm};
 
 use super::protocol::{MAX_REPLY_ITEMS, configuration_in, item_in, published_in, retrieved_in};
 use super::{
-    Access, ConfigChange, ConfigForm, Create, Event, Items, NodeConfig, Profile, Publish, Refusal,
-    Retract, Standing, parse_payload, read_access,
+    ConfigChange, ConfigForm, Create, Event, Items, NAMESPACE, NodeConfig, Profile, Publish,
+    Refusal, Retract, Standing, parse_payload, read_access,
 };
 use crate::detached::{self, EncodeError, Inherited};
+use crate::discovery::{Identity, info_in, item_in as entry_in, items_with_set_in};
 use crate::iq::XmlSpace;
 
-/// The most bytes of payloads and ids that one reply holds. The newest item is returned even when it is larger.
+mod subscriptions;
+
+pub(crate) use subscriptions::subscribers;
+pub use subscriptions::{Subscribed, subscribe, unsubscribe};
+
+/// The most bytes of payloads and ids that one reply holds, as they are written, because another server can refuse a
+/// long stanza. The newest item is returned even when it is larger.
 const MAX_REPLY_BYTES: usize = 131_072;
 /// The arena memory that keeps a reply from taking another item, half of what an arena allows by default.
 const MAX_REPLY_MEMORY: usize = 4_194_304;
+/// The most bytes of payloads that are read at once.
+const READ_BYTES: NonZeroUsize = NonZeroUsize::new(MAX_REPLY_BYTES).unwrap();
+const ITEM_MARKUP: usize = "<item id=\"\"></item>".len();
+const ENTRY_MARKUP: usize = "<item jid=\"\" name=\"\"/>".len();
+const NODE_IDENTITY: Identity = Identity {
+    category: "pubsub",
+    kind: "leaf",
+    name: None,
+};
 const GENERATED_ID_BYTES: usize = 16;
 
 /// The service that a request addresses and who sent it.
@@ -49,6 +65,8 @@ pub struct Applied {
     /// Decides who hears of the events: the configuration that a deleted node had, or else the one that is stored now.
     /// `None` when the stored one cannot be read.
     pub config: Option<NodeConfig>,
+    /// The addresses that had a subscription to a deleted node, because storage does not have them anymore.
+    pub former_subscribers: Vec<String>,
 }
 
 /// Stores one item and creates its node when there is none.
@@ -124,6 +142,7 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
         payload: Some(payload),
         events,
         config: Some(config),
+        former_subscribers: Vec::new(),
     })
 }
 
@@ -148,6 +167,7 @@ pub async fn retract<T: PubsubReads + PubsubWrites>(
             notify: request.notify,
         }],
         config: stored_config(context, request.node, transaction).await?,
+        former_subscribers: Vec::new(),
     })
 }
 
@@ -162,6 +182,7 @@ pub async fn create<T: PubsubWrites>(
         payload: None,
         events: Vec::new(),
         config: Some(config),
+        former_subscribers: Vec::new(),
     })
 }
 
@@ -233,6 +254,7 @@ pub async fn configure<T: PubsubReads + PubsubWrites>(
         payload: None,
         events,
         config: Some(config),
+        former_subscribers: Vec::new(),
     })
 }
 
@@ -243,6 +265,8 @@ pub async fn delete<T: PubsubReads + PubsubWrites>(
 ) -> Result<Applied, Refusal> {
     require_owner(context)?;
     let config = stored_config(context, node, transaction).await?;
+    let former_subscribers =
+        subscribers(context.service, node, &context.profile.quota, transaction).await?;
     let removed = transaction
         .delete_pubsub_node(context.service, node)
         .await
@@ -254,6 +278,7 @@ pub async fn delete<T: PubsubReads + PubsubWrites>(
         payload: None,
         events: vec![Event::Deleted { node: node.into() }],
         config,
+        former_subscribers,
     })
 }
 
@@ -275,6 +300,7 @@ pub async fn purge<T: PubsubReads + PubsubWrites>(
         payload: None,
         events: vec![Event::Purged { node: node.into() }],
         config: NodeConfig::decode(&stored.record),
+        former_subscribers: Vec::new(),
     })
 }
 
@@ -285,37 +311,51 @@ pub async fn retrieve<A: ChunkAllocator, T: PubsubReads>(
     transaction: &T,
     response: &mut Arena<A>,
 ) -> Result<Element, Refusal> {
-    let (stored, config) = read_node(context, request.node, transaction)
-        .await?
-        .ok_or(Refusal::NodeMissing)?;
-    match read_access(&config, context.standing) {
-        Access::Granted => {}
-        Access::PresenceRequired => return Err(Refusal::PresenceRequired),
-        Access::NotInRosterGroup => return Err(Refusal::NotInRosterGroup),
-        Access::Closed => return Err(Refusal::ClosedNode),
-    }
-    let window = Window::of(request)?;
+    let stored = readable_node(context, request.node, transaction).await?;
+    let window = Window::of(
+        request.paging,
+        request.max_items.filter(|_| request.ids.is_empty()),
+    )?;
     let mut page = if request.ids.is_empty() {
         newest(context, request.node, &stored, window, transaction).await?
     } else {
         wanted(context, request, window, transaction).await?
     };
     let items = page.decode_in(response).await?;
-    let bounds = page
-        .items
-        .last()
-        .zip(page.items.first())
-        .map(|(first, last)| (first.sequence.to_string(), last.sequence.to_string()));
-    let truncated = page.left_out && page.items.len() < window.asked;
-    let set = (request.paging.is_some() || truncated).then(|| rsm::Reply {
-        page: bounds.as_ref().map(|(first, last)| rsm::Page {
-            first,
-            index: page.first_index(window),
-            last,
-        }),
-        count: Some(page.count),
-    });
+    let set = page.set_in(window, response).map_err(reply_refusal)?;
     retrieved_in(request.node, items.into_iter().rev(), set, response).map_err(reply_refusal)
+}
+
+/// Answers a discovery query for what a node is.
+pub async fn discover_node<A: ChunkAllocator, T: PubsubReads>(
+    context: &Context<'_>,
+    node: &str,
+    transaction: &T,
+    response: &mut Arena<A>,
+) -> Result<Element, Refusal> {
+    readable_node(context, node, transaction).await?;
+    info_in(Some(node), &[NODE_IDENTITY], &[NAMESPACE], response).map_err(reply_refusal)
+}
+
+/// Answers a discovery query for the items of a node with their ids. The pages are those of a retrieval without
+/// payloads.
+pub async fn discover_items<A: ChunkAllocator, T: PubsubReads>(
+    context: &Context<'_>,
+    node: &str,
+    paging: Option<rsm::Request<'_>>,
+    transaction: &T,
+    response: &mut Arena<A>,
+) -> Result<Element, Refusal> {
+    let stored = readable_node(context, node, transaction).await?;
+    let window = Window::of(paging, None)?;
+    let page = newest_ids(context, node, &stored, window, transaction).await?;
+    let mut entries = Vec::with_capacity(page.items.len());
+    for item in page.items.iter().rev() {
+        let entry = entry_in(context.service, None, Some(&item.id), response);
+        entries.push(entry.map_err(reply_refusal)?);
+    }
+    let set = page.set_in(window, response).map_err(reply_refusal)?;
+    items_with_set_in(Some(node), &entries, set, response).map_err(reply_refusal)
 }
 
 /// The part of a node's items that a request asks for.
@@ -325,11 +365,17 @@ struct Window {
     before: Option<u64>,
     /// How many items the requester wants at most, whatever one reply holds.
     asked: usize,
+    /// The requester expects a paging element.
+    is_paged: bool,
 }
 
 impl Window {
-    fn of(request: &Items<'_>) -> Result<Self, Refusal> {
-        let paging = request.paging.unwrap_or_default();
+    fn of(
+        paging: Option<rsm::Request<'_>>,
+        max_items: Option<NonZeroU32>,
+    ) -> Result<Self, Refusal> {
+        let is_paged = paging.is_some();
+        let paging = paging.unwrap_or_default();
         let before = match paging.position {
             rsm::Position::Start | rsm::Position::End => None,
             rsm::Position::Before(uid) => Some(uid.parse().map_err(|_| Refusal::ItemMissing)?),
@@ -337,14 +383,17 @@ impl Window {
                 return Err(Refusal::UnsupportedPaging);
             }
         };
-        let newest = request.max_items.filter(|_| request.ids.is_empty());
-        let asked = [paging.max, newest.map(NonZeroU32::get)]
+        let asked = [paging.max, max_items.map(NonZeroU32::get)]
             .into_iter()
             .flatten()
             .filter_map(|limit| usize::try_from(limit).ok())
             .min()
             .unwrap_or(usize::MAX);
-        Ok(Self { before, asked })
+        Ok(Self {
+            before,
+            asked,
+            is_paged,
+        })
     }
 
     fn limit(self) -> usize {
@@ -356,6 +405,8 @@ impl Window {
 struct Page {
     /// Newest first.
     items: Vec<StoredPubsubItem>,
+    /// What the reply writes for each item besides its id and its payload.
+    overhead: usize,
     bytes: usize,
     limit: usize,
     /// The sequence number of the newest item that did not fit. Nothing older fits either, so that a page has no gap.
@@ -367,9 +418,10 @@ struct Page {
 }
 
 impl Page {
-    fn new(window: Window) -> Self {
+    fn new(window: Window, overhead: usize) -> Self {
         Self {
             items: Vec::new(),
+            overhead,
             bytes: 0,
             limit: window.limit(),
             cut: None,
@@ -385,7 +437,7 @@ impl Page {
         let position = self
             .items
             .partition_point(|kept| kept.sequence > item.sequence);
-        self.bytes += reply_bytes(&item);
+        self.bytes += self.written_len(&item);
         self.items.insert(position, item);
         while self.items.len() > self.limit
             || (self.bytes > MAX_REPLY_BYTES && self.items.len() > 1)
@@ -393,10 +445,14 @@ impl Page {
             let Some(oldest) = self.items.pop() else {
                 return;
             };
-            self.bytes -= reply_bytes(&oldest);
+            self.bytes -= self.written_len(&oldest);
             self.cut = Some(oldest.sequence);
             self.left_out = true;
         }
+    }
+
+    fn written_len(&self, item: &StoredPubsubItem) -> usize {
+        self.overhead + escaped_len(&item.id, true) + item.payload.len()
     }
 
     /// Decodes the items and drops the oldest ones when their elements take too much memory.
@@ -433,10 +489,32 @@ impl Page {
             .is_none()
             .then(|| self.count.saturating_sub(self.items.len()))
     }
-}
 
-fn reply_bytes(item: &StoredPubsubItem) -> usize {
-    item.id.len() + item.payload.len()
+    /// The paging element, for a requester that pages or that gets fewer items than it asked for.
+    fn set_in<A: ChunkAllocator>(
+        &self,
+        window: Window,
+        response: &mut Arena<A>,
+    ) -> Result<Option<Element>, BuildError> {
+        if !window.is_paged && !(self.left_out && self.items.len() < window.asked) {
+            return Ok(None);
+        }
+        let bounds = self
+            .items
+            .last()
+            .zip(self.items.first())
+            .map(|(first, last)| (first.sequence.to_string(), last.sequence.to_string()));
+        rsm::Reply {
+            page: bounds.as_ref().map(|(first, last)| rsm::Page {
+                first,
+                index: self.first_index(window),
+                last,
+            }),
+            count: Some(self.count),
+        }
+        .build_in(response)
+        .map(Some)
+    }
 }
 
 async fn newest<T: PubsubReads>(
@@ -446,20 +524,14 @@ async fn newest<T: PubsubReads>(
     window: Window,
     transaction: &T,
 ) -> Result<Page, Refusal> {
-    let mut page = Page::new(window);
+    let mut page = Page::new(window, ITEM_MARKUP);
     page.count = usize::try_from(stored.items).map_err(|_| Refusal::Internal)?;
     let Some(limit) = NonZeroUsize::new(window.limit()) else {
         page.left_out = page.count > 0;
         return Ok(page);
     };
     let found = transaction
-        .pubsub_items_before(
-            context.service,
-            node,
-            window.before,
-            limit,
-            const { NonZeroUsize::new(MAX_REPLY_BYTES).unwrap() },
-        )
+        .pubsub_items_before(context.service, node, window.before, limit, READ_BYTES)
         .await
         .map_err(|error| refusal(error, &context.profile.quota, "pubsub_item_read"))?;
     for item in found.items {
@@ -469,13 +541,46 @@ async fn newest<T: PubsubReads>(
     Ok(page)
 }
 
+/// Like [`newest`], but drops each payload as soon as it is read.
+async fn newest_ids<T: PubsubReads>(
+    context: &Context<'_>,
+    node: &str,
+    stored: &StoredPubsubNode,
+    window: Window,
+    transaction: &T,
+) -> Result<Page, Refusal> {
+    let mut page = Page::new(window, ENTRY_MARKUP + escaped_len(context.service, true));
+    page.count = usize::try_from(stored.items).map_err(|_| Refusal::Internal)?;
+    let mut before = window.before;
+    let mut complete = page.count == 0;
+    while !complete
+        && page.cut.is_none()
+        && let Some(limit) = NonZeroUsize::new(page.limit - page.items.len())
+    {
+        let found = transaction
+            .pubsub_items_before(context.service, node, before, limit, READ_BYTES)
+            .await
+            .map_err(|error| refusal(error, &context.profile.quota, "pubsub_item_read"))?;
+        complete = found.complete;
+        for item in found.items {
+            before = Some(item.sequence);
+            page.offer(StoredPubsubItem {
+                payload: String::new(),
+                ..item
+            });
+        }
+    }
+    page.left_out |= !complete;
+    Ok(page)
+}
+
 async fn wanted<T: PubsubReads>(
     context: &Context<'_>,
     request: &Items<'_>,
     window: Window,
     transaction: &T,
 ) -> Result<Page, Refusal> {
-    let mut page = Page::new(window);
+    let mut page = Page::new(window, ITEM_MARKUP);
     for id in &request.ids {
         let Some(item) = transaction
             .pubsub_item(context.service, request.node, id)
@@ -497,6 +602,19 @@ fn require_owner(context: &Context<'_>) -> Result<(), Refusal> {
         Standing::Owner => Ok(()),
         Standing::Contact { .. } | Standing::Other => Err(Refusal::Forbidden),
     }
+}
+
+/// The node, when the requester may read it.
+async fn readable_node<T: PubsubReads>(
+    context: &Context<'_>,
+    node: &str,
+    transaction: &T,
+) -> Result<StoredPubsubNode, Refusal> {
+    let (stored, config) = read_node(context, node, transaction)
+        .await?
+        .ok_or(Refusal::NodeMissing)?;
+    read_access(&config, context.standing).granted()?;
+    Ok(stored)
 }
 
 async fn stored_node<T: PubsubReads>(
@@ -611,7 +729,8 @@ fn refusal(error: PubsubError, quota: &PubsubQuota, operation: &'static str) -> 
             operation,
         },
         PubsubError::NodeExists => Refusal::NodeExists,
-        PubsubError::NodeMissing | PubsubError::SubscriptionLimit => Refusal::Internal,
+        PubsubError::SubscriptionLimit => Refusal::TooManySubscriptions,
+        PubsubError::NodeMissing => Refusal::Internal,
     }
 }
 

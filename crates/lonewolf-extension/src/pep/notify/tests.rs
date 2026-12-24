@@ -26,7 +26,10 @@ use sha1::{Digest, Sha1};
 
 use super::*;
 use crate::caps::tests::stanza;
-use crate::delivery::{DeliveryFuture, HostLookup, IqResponseFuture, SessionTag, StanzaFactory};
+use crate::delivery::{
+    BoundResource, DeliveryFuture, HostLookup, IqResponseFuture, SessionLookup, SessionTag,
+    StanzaFactory,
+};
 use crate::discovery::INFO_NAMESPACE;
 use crate::iq::{IqRequestType, IqScope};
 use crate::observer::{ContactPresence, ContactPresenceKind, SessionChange, SessionEvent};
@@ -59,6 +62,26 @@ struct Wire {
     outcome: Cell<Option<Sent>>,
     /// Holds the next message until the test answers it.
     held: RefCell<Option<async_channel::Receiver<()>>>,
+    /// The full JIDs that have a session.
+    bound: RefCell<Vec<&'static str>>,
+}
+
+impl SessionLookup for Wire {
+    fn resources<'a>(
+        &'a self,
+        account: &'a AccountKey,
+    ) -> crate::ExtensionFuture<'a, Result<Vec<BoundResource>, DeliveryError>> {
+        let bound = self.bound.borrow();
+        let resources = bound.iter().filter_map(|jid| {
+            let (bare, resource) = jid.split_once('/')?;
+            (bare == account.as_str()).then(|| BoundResource {
+                resource: resource.into(),
+                available: false,
+            })
+        });
+        let resources = resources.collect();
+        Box::pin(async { Ok(resources) })
+    }
 }
 
 impl HostLookup for Wire {
@@ -173,6 +196,9 @@ impl Harness {
             shared: Cell::default(),
             _files: files,
         };
+        for (_, observer) in harness.registry.session_observers() {
+            observer.start(&harness.storage);
+        }
         for account in [ALICE, CAROL] {
             harness.create_account(account)?;
         }
@@ -316,6 +342,16 @@ impl Harness {
         sender: &str,
         actions: &str,
     ) -> TestResult<Result<Vec<AccountKey>, Refused>> {
+        self.set_at(bare(sender), namespace, sender, actions)
+    }
+
+    fn set_at(
+        &self,
+        owner: &str,
+        namespace: &str,
+        sender: &str,
+        actions: &str,
+    ) -> TestResult<Result<Vec<AccountKey>, Refused>> {
         let kind = IqRequestType::Set;
         let handler = self
             .registry
@@ -325,9 +361,10 @@ impl Harness {
         let reply = block_on(exchange(
             handler.as_ref(),
             kind,
-            [sender, bare(sender)],
+            [sender, owner],
             &format!("<pubsub xmlns='{namespace}'>{actions}</pubsub>"),
             &self.storage,
+            &*self.wire,
             &*self.wire,
         ))?;
         Ok(reply
@@ -352,6 +389,25 @@ impl Harness {
                 "<publish node='{node}'><item id='{item}'><a xmlns='urn:a'/></item></publish>"
             ),
         )
+    }
+
+    /// Subscribes an address of `jid` to a node of Alice.
+    fn follow(&self, node: &str, jid: &str) -> TestResult {
+        let subscribe = format!("<subscribe node='{node}' jid='{jid}'/>");
+        self.set_at(ALICE, NAMESPACE, jid, &subscribe)??;
+        Ok(())
+    }
+
+    fn followers(&self, node: &str) -> TestResult<Vec<String>> {
+        let rows = block_on(async {
+            let transaction = self.storage.begin_read().await?;
+            TestResult::Ok(
+                transaction
+                    .pubsub_subscriptions_after(ALICE, node, None, NonZeroUsize::MAX)
+                    .await?,
+            )
+        })?;
+        Ok(rows.into_iter().map(|(jid, _)| jid).collect())
     }
 
     fn configure(&self, node: &str, fields: &[(&str, &str)]) -> TestResult {
@@ -525,6 +581,11 @@ fn only_a_change_that_is_announced_takes_the_turn_of_its_account() -> TestResult
         Vec::new()
     );
     assert_eq!(test.publish("n", "1")??, [key(ALICE)?]);
+    let subscribe = format!("<subscribe node='n' jid='{BOB_DESK}'/>");
+    assert_eq!(
+        test.set_at(ALICE, NAMESPACE, BOB_DESK, &subscribe)??,
+        Vec::new()
+    );
     Ok(())
 }
 
@@ -1216,5 +1277,195 @@ fn each_notification_is_counted_by_kind_and_outcome() -> TestResult {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn a_subscribed_full_jid_hears_of_every_change_once() -> TestResult {
+    let test = Harness::new()?;
+    *test.wire.bound.borrow_mut() = vec![DESK, PHONE, CAROL_DESK];
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    for jid in [PHONE, BOB, BOB_DESK, CAROL, CAROL_DESK] {
+        test.follow("n", jid)?;
+    }
+    assert!(test.run()?.is_empty());
+    let everyone = [PHONE, BOB_DESK, CAROL_DESK];
+
+    test.publish("n", "1")??;
+    assert_eq!(test.run()?, everyone.map(|to| item(to, "n", "1")));
+    for session in [PHONE, CAROL_DESK] {
+        test.online(session, &["n"])?;
+    }
+    test.contact_online(BOB_DESK, &["n"])?;
+    test.publish("n", "2")??;
+    assert_eq!(test.run()?, everyone.map(|to| item(to, "n", "2")));
+
+    test.set_in(OWNER_NAMESPACE, DESK, "<purge node='n'/>")??;
+    assert_eq!(
+        test.run()?,
+        everyone.map(|to| format!("{to}: <purge node=\"n\"/>"))
+    );
+    assert_eq!(test.followers("n")?.len(), 5);
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    assert_eq!(
+        test.run()?,
+        everyone.map(|to| format!("{to}: <delete node=\"n\"/>"))
+    );
+    assert!(test.followers("n")?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_new_subscription_gets_the_last_item_when_the_node_says_so() -> TestResult {
+    for (setting, value, heard) in [
+        ("send_last_published_item", "on_sub_and_presence", true),
+        ("send_last_published_item", "on_sub", true),
+        ("send_last_published_item", "never", false),
+        ("deliver_notifications", "false", false),
+    ] {
+        let test = Harness::new()?;
+        *test.wire.bound.borrow_mut() = vec![DESK, PHONE, CAROL_DESK];
+        test.publish("n", "1")??;
+        test.configure("n", &[(setting, value)])?;
+        for jid in [PHONE, BOB_DESK, CAROL_DESK] {
+            test.follow("n", jid)?;
+            let expected: Vec<_> = heard
+                .then(|| last_item(jid, "n", "1"))
+                .into_iter()
+                .collect();
+            assert_eq!(test.run()?, expected, "{setting} {value} {jid}");
+            test.follow("n", jid)?;
+            assert!(test.run()?.is_empty());
+        }
+        test.follow("n", CAROL)?;
+        assert!(test.run()?.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_subscription_is_checked_again_before_the_last_item() -> TestResult {
+    type Change = fn(&Harness) -> TestResult;
+    let changes: [(Change, bool); 5] = [
+        (|_| Ok(()), true),
+        (
+            |test| test.subscribe(ALICE, BOB, SubscriptionState::To, &["Friends"]),
+            false,
+        ),
+        (
+            |test| test.configure("n", &[("access_model", "whitelist")]),
+            false,
+        ),
+        (
+            |test| {
+                let unsubscribe = format!("<unsubscribe node='n' jid='{BOB_DESK}'/>");
+                test.set_at(ALICE, NAMESPACE, BOB_DESK, &unsubscribe)??;
+                Ok(())
+            },
+            false,
+        ),
+        (
+            |test| {
+                test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+                test.publish("n", "2")??;
+                Ok(())
+            },
+            false,
+        ),
+    ];
+    for (index, (change, heard)) in changes.into_iter().enumerate() {
+        let test = Harness::new()?;
+        test.publish("n", "1")??;
+        test.follow("n", BOB_DESK)?;
+        let greeting = test.next_work().ok_or("missing last item")?;
+        change(&test)?;
+        block_on(greeting(&*test.wire))?;
+        let expected: Vec<_> = heard
+            .then(|| last_item(BOB_DESK, "n", "1"))
+            .into_iter()
+            .collect();
+        assert_eq!(test.sent(), expected, "{index}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_subscription_that_can_get_nothing_anymore_ends_with_the_next_change() -> TestResult {
+    type Change = fn(&Harness) -> TestResult;
+    let changes: [(Change, &[&str]); 5] = [
+        (|_| Ok(()), &[BOB_DESK, CAROL, CAROL_DESK]),
+        (
+            |test| test.subscribe(ALICE, BOB, SubscriptionState::To, &["Friends"]),
+            &[CAROL, CAROL_DESK],
+        ),
+        (
+            |test| test.configure("n", &[("access_model", "roster")]),
+            &[BOB_DESK],
+        ),
+        (
+            |test| test.configure("n", &[("access_model", "whitelist")]),
+            &[],
+        ),
+        (
+            |test| {
+                test.wire
+                    .bound
+                    .borrow_mut()
+                    .retain(|jid| *jid != CAROL_DESK);
+                Ok(())
+            },
+            &[BOB_DESK, CAROL],
+        ),
+    ];
+    for (index, (change, left)) in changes.into_iter().enumerate() {
+        let test = Harness::new()?;
+        *test.wire.bound.borrow_mut() = vec![DESK, CAROL_DESK];
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        test.configure("n", &[("roster_groups_allowed", "Friends")])?;
+        for jid in [BOB_DESK, CAROL, CAROL_DESK] {
+            test.follow("n", jid)?;
+        }
+        test.run()?;
+        change(&test)?;
+        assert_eq!(test.followers("n")?.len(), 3);
+        test.publish("n", "1")??;
+        assert_eq!(test.followers("n")?, left, "{index}");
+        let expected: Vec<_> = left
+            .iter()
+            .filter(|jid| jid.contains('/'))
+            .map(|jid| item(jid, "n", "1"))
+            .collect();
+        assert_eq!(test.run()?, expected, "{index}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_waiting_notification_is_kept_from_a_subscriber_that_is_no_contact_anymore() -> TestResult {
+    let test = Harness::new()?;
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.follow("n", BOB_DESK)?;
+    test.run()?;
+    test.publish("n", "1")??;
+    test.subscribe(ALICE, BOB, SubscriptionState::None, &[])?;
+    assert!(test.run()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_contact_with_made_up_resources_leaves_room_for_the_others() -> TestResult {
+    const LIMIT: usize = 2_048;
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    for resource in 0..=LIMIT {
+        test.follow("n", &format!("{BOB}/{resource}"))?;
+    }
+    test.ask_first(PHONE, &["n"])?;
+    let expected: Vec<_> = (LIMIT - 3..=LIMIT)
+        .map(|resource| format!("{BOB}/{resource}"))
+        .chain([PHONE.to_owned()])
+        .map(|to| last_item(&to, "n", "1"))
+        .collect();
+    assert_eq!(test.run()?, expected);
     Ok(())
 }

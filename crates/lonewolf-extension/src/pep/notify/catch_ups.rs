@@ -15,6 +15,10 @@ const MAX_WALKERS: usize = 16;
 /// More than the directory tracks under one account.
 const MAX_WAITING_RESOURCES: usize = 2_048;
 
+/// How many subscribed resources of one contact on another server wait under one account, the last ones. The contact
+/// makes up its resources, so without this limit it could take the places of everyone else.
+const MAX_WAITING_SUBSCRIPTIONS: usize = 16;
+
 /// The resources that still have to get the last items of the nodes they want.
 ///
 /// Accounts take turns, and one walker at a time serves the resources of an account.
@@ -36,6 +40,8 @@ pub(super) struct CatchUp {
     /// The bare JID of a resource on another server. `None` for a session of the account itself.
     pub(super) contact: Option<RosterJid>,
     pub(super) resource: Box<str>,
+    /// The owner of the nodes when the resource subscribed to them. Otherwise it wants them from everyone.
+    pub(super) subscribed_to: Option<AccountKey>,
     pub(super) nodes: Vec<Box<str>>,
     /// The last contact of the account that an earlier turn got to.
     pub(super) after: Option<RosterJid>,
@@ -79,18 +85,35 @@ impl State {
             self.turns.push_back(account.clone());
             return true;
         };
-        if let Some(earlier) = waiting
-            .iter_mut()
-            .find(|earlier| earlier.after.is_none() && earlier.resource == new.resource)
-        {
+        if let Some(earlier) = waiting.iter_mut().find(|earlier| {
+            earlier.after.is_none()
+                && earlier.resource == new.resource
+                && earlier.subscribed_to == new.subscribed_to
+        }) {
             earlier.nodes.extend(new.nodes);
             earlier.nodes.sort_unstable();
             earlier.nodes.dedup();
-            directory.retain_wanted(account.as_str(), &earlier.resource, &mut earlier.nodes);
+            if earlier.subscribed_to.is_none() {
+                directory.retain_wanted(account.as_str(), &earlier.resource, &mut earlier.nodes);
+            }
             return false;
         }
+        if new.subscribed_to.is_some() && new.contact.is_some() {
+            let is_same = |earlier: &CatchUp| {
+                earlier.subscribed_to.is_some() && earlier.contact == new.contact
+            };
+            if waiting.iter().filter(|earlier| is_same(earlier)).count()
+                >= MAX_WAITING_SUBSCRIPTIONS
+                && let Some(oldest) = waiting.iter().position(is_same)
+            {
+                waiting.remove(oldest);
+            }
+        }
         if waiting.len() >= MAX_WAITING_RESOURCES {
-            waiting.retain(|waiting| directory.is_available(account.as_str(), &waiting.resource));
+            waiting.retain(|waiting| {
+                waiting.subscribed_to.is_some()
+                    || directory.is_available(account.as_str(), &waiting.resource)
+            });
         }
         if waiting.len() < MAX_WAITING_RESOURCES {
             waiting.push_back(new);

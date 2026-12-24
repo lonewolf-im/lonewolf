@@ -7,14 +7,17 @@ use crate::support::xml::Element;
 use crate::support::{PASSWORD, TestResult, barrier};
 
 use super::fixtures::{
-    EXTENSIONS, INFO, OWNER, PUBSUB, TUNE, announce_from, answer_from, assert_refused,
-    check_notification, close, expect_contact_request, expect_news, expect_silence, item, publish,
-    publishing, receive_raw, remove_contact, request_in, start_with_contact, user, verification,
-    want,
+    EXTENSIONS, INFO, OWNER, PUBSUB, TUNE, announce_from, answer_from, ask_at, assert_refused,
+    assert_subscribed, check_notification, close, create, expect_contact_request, expect_news,
+    expect_silence, item, publish, publishing, receive_raw, remove_contact, request_in,
+    retrieve_from, start_with_contact, subscribe_to_items, subscription, unsubscribe, user,
+    verification, want,
 };
 
 #[test]
-fn a_remote_stranger_cannot_tell_a_service_from_a_missing_account() -> TestResult {
+fn a_remote_sender_reads_a_service_only_as_a_contact() -> TestResult {
+    const ALICE: &str = "alice@b.test";
+    const ROMEO: &str = "romeo@a.test/desk";
     let mut pair = FederatedPair::start(
         "a.test",
         "b.test",
@@ -29,8 +32,13 @@ fn a_remote_stranger_cannot_tell_a_service_from_a_missing_account() -> TestResul
     let mut romeo = pair.a.connect("romeo", PASSWORD, "desk")?;
     let mut alice = pair.b.connect("alice", PASSWORD, "desk")?;
     publish(&mut alice, "tune", "1", TUNE)?;
+    create(&mut alice, "open", &[("pubsub#access_model", "open")])?;
+    publish(&mut alice, "open", "1", TUNE)?;
     for (namespace, kind, actions) in [
         (PUBSUB, "set", publishing("tune", "2", TUNE)),
+        (PUBSUB, "set", subscription("subscribe", "tune", ROMEO)),
+        (PUBSUB, "set", subscription("subscribe", "missing", ROMEO)),
+        (PUBSUB, "set", subscription("unsubscribe", "open", ROMEO)),
         (
             PUBSUB,
             "set",
@@ -52,23 +60,27 @@ fn a_remote_stranger_cannot_tell_a_service_from_a_missing_account() -> TestResul
         let missing = receive_raw(&mut romeo)?;
         assert_eq!(hidden, missing.replace("ghost@", "alice@"));
     }
+    let open = retrieve_from(&mut romeo, Some(ALICE), "<items node='open'/>")?;
+    assert_eq!(open.ids(), ["1"]);
 
     alice.send("<presence type='subscribed' to='romeo@a.test'/>")?;
     barrier(&mut alice)?;
     romeo.send("<presence type='subscribe' to='alice@b.test'/>")?;
-    for (namespace, kind, actions) in [
-        (PUBSUB, "get", "<items node='tune'/>"),
-        (OWNER, "set", "<delete node='tune'/>"),
-    ] {
-        romeo.send(&request_in(namespace, kind, Some("alice@b.test"), actions))?;
-        let mut reply = romeo.receive()?;
-        while reply.name == "presence" {
-            reply = romeo.receive()?;
-        }
-        assert_refused(&reply, ("auth", "forbidden", None))?;
-    }
-    romeo.close()?;
-    alice.close()?;
+    let delete = "<delete node='tune'/>";
+    let reply = ask_at(&mut romeo, Some(ALICE), OWNER, "set", delete)?;
+    assert_refused(&reply, ("auth", "forbidden", None))?;
+    let tune = retrieve_from(&mut romeo, Some(ALICE), "<items node='tune'/>")?;
+    assert_eq!(tune.ids(), ["1"]);
+
+    let to_romeo = [ALICE, ROMEO, "alice@b.test/desk"];
+    romeo.send("<presence/>")?;
+    subscribe_to_items(&mut romeo, to_romeo, "tune", &item("tune", "1"))?;
+    publish(&mut alice, "tune", "2", TUNE)?;
+    expect_news(&mut romeo, to_romeo, &item("tune", "2"))?;
+    assert!(unsubscribe(&mut romeo, ALICE, "tune", ROMEO)?);
+    publish(&mut alice, "tune", "3", TUNE)?;
+    expect_silence(&mut romeo)?;
+    close([romeo, alice])?;
     pair.stop()?;
     Ok(())
 }
@@ -193,6 +205,69 @@ fn a_contact_on_another_server_that_is_approved_while_online_receives_the_next_i
     publish(&mut alice, "tune", "3", TUNE)?;
     let (_, stamp) = check_notification(&peer.receive()?, TO_BOB, &item("tune", "3"))?;
     assert_eq!(stamp, None);
+    close([alice])?;
+    peer.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn a_node_takes_a_bounded_number_of_subscriptions_and_makes_room_only_for_known_contacts()
+-> TestResult {
+    const CONTACTS: usize = 65;
+    let mut fixture = SingleServer::start_bidirectional_with_extensions("", EXTENSIONS)?;
+    let mut peer = authenticated(&fixture)?;
+    let mut alice = user(&fixture.suite, "alice")?;
+    create(&mut alice, "tune", &[])?;
+    for contact in 0..CONTACTS {
+        alice.send(&format!(
+            "<presence type='subscribed' to='u{contact}@b.test'/>"
+        ))?;
+    }
+    barrier(&mut alice)?;
+    for contact in 0..CONTACTS {
+        peer.send(&format!(
+            "<presence type='subscribe' from='u{contact}@b.test' to='alice@a.test'/>"
+        ))?;
+        let approval = peer.receive()?;
+        assert_eq!(approval.attribute("type"), Some("subscribed"));
+    }
+    let subscribe = |peer: &mut RawS2sPeer, contact: usize, resource: usize| {
+        let jid = format!("u{contact}@b.test/{resource}");
+        peer.send(&format!(
+            "<iq type='set' id='pep' from='{jid}' to='alice@a.test'><pubsub xmlns='{PUBSUB}'>{}</pubsub></iq>",
+            subscription("subscribe", "tune", &jid)
+        ))?;
+        TestResult::Ok((receive_other_than_presence(peer)?, jid))
+    };
+    for contact in 0..CONTACTS - 1 {
+        for resource in 0..4 {
+            let (reply, jid) = subscribe(&mut peer, contact, resource)?;
+            assert_subscribed(&reply, "tune", &jid)?;
+        }
+    }
+    let (reply, _) = subscribe(&mut peer, CONTACTS - 1, 0)?;
+    assert_refused(
+        &reply,
+        ("wait", "policy-violation", Some("too-many-subscriptions")),
+    )?;
+    let (reply, jid) = subscribe(&mut peer, 0, 4)?;
+    assert_subscribed(&reply, "tune", &jid)?;
+    for (outcome, count) in [("ok", 257), ("limit", 1)] {
+        fixture.suite.wait_for_metric(&format!(
+            "lonewolf_pep_requests_total{{operation=\"subscribe\",outcome=\"{outcome}\"}} {count}"
+        ))?;
+    }
+
+    publish(&mut alice, "tune", "1", TUNE)?;
+    let mut recipients = Vec::new();
+    for _ in 0..256 {
+        let message = receive_other_than_presence(&mut peer)?;
+        recipients.push(message.attribute("to").unwrap_or_default().to_owned());
+    }
+    recipients.sort_unstable();
+    recipients.dedup();
+    assert_eq!(recipients.len(), 256);
+    assert!(!recipients.iter().any(|jid| jid == "u0@b.test/0"));
     close([alice])?;
     peer.close()?;
     fixture.stop()

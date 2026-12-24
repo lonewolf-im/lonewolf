@@ -24,6 +24,9 @@ fn accounts_and_the_server_advertise_personal_eventing() -> TestResult {
     let suite = suite("")?;
     let mut alice = user(&suite, "alice")?;
     let features: String = [
+        "access-open",
+        "access-presence",
+        "access-roster",
         "access-whitelist",
         "auto-create",
         "auto-subscribe",
@@ -48,6 +51,7 @@ fn accounts_and_the_server_advertise_personal_eventing() -> TestResult {
         "retrieve-default",
         "retrieve-items",
         "rsm",
+        "subscribe",
     ]
     .map(|feature| format!("<feature var='http://jabber.org/protocol/pubsub#{feature}'/>"))
     .concat();

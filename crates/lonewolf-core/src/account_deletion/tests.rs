@@ -25,6 +25,7 @@ use lonewolf_extension::{
 };
 use lonewolf_storage::account::{AccountKey, AccountReads, AccountWrites, NewAccount};
 use lonewolf_storage::blocking::{BlockChange, BlockingReads, BlockingWrites};
+use lonewolf_storage::bookmarks::{BookmarkReads, BookmarkSource, BookmarkWrites};
 use lonewolf_storage::offline::{OfflineReads, OfflineWrites};
 use lonewolf_storage::private::{
     PrivateXmlChange, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
@@ -1141,6 +1142,41 @@ fn account_sends_during_deletion_follow_the_deleted_accounts_blocklist() -> Test
         remote
             .finish(Instant::now() + Duration::from_secs(1))
             .await?;
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+async fn mark_bookmarks(storage: &RedbStorage, owner: &AccountKey) -> TestResult {
+    let mut transaction = storage.begin_write().await?;
+    for source in [BookmarkSource::PrivateXml, BookmarkSource::LegacyNode] {
+        transaction.mark_bookmarks_imported(owner, source).await?;
+    }
+    transaction.commit().await?;
+    Ok(())
+}
+
+#[test]
+fn disabled_extension_cleanup_removes_only_the_deleted_owners_bookmark_marks() -> TestResult {
+    run_test(async {
+        let storage = storage(InMemoryBackend::new())?;
+        let router = router()?;
+        let handle = router.handle();
+        let alice = key("Alice@LOCALHOST")?;
+        let bob = key("bob@localhost")?;
+        assert!(handle.account_handlers(alice.domain()).is_empty());
+        for owner in [&alice, &bob] {
+            seed(&storage, owner, CARD).await?;
+            mark_bookmarks(&storage, owner).await?;
+        }
+
+        assert!(delete(&alice, &storage, &handle, &GlobalChunkAllocator).await?);
+
+        let after = storage.begin_read().await?;
+        for source in [BookmarkSource::PrivateXml, BookmarkSource::LegacyNode] {
+            assert!(!after.bookmarks_imported(&alice, source).await?);
+            assert!(after.bookmarks_imported(&bob, source).await?);
+        }
         router.shutdown().await?;
         Ok(())
     })

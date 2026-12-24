@@ -17,6 +17,9 @@ use super::{BIDI_NAMESPACE, S2sError};
 
 pub(crate) const NAMESPACE: &str = "urn:xmpp:stream-limits:0";
 
+/// Common servers close the stream at 524,288 bytes without announcing it, and some also count the start of the next stanza.
+pub(crate) const ASSUMED_MAX_BYTES: u32 = 393_216;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct StreamLimits {
     pub(crate) max_bytes: Option<u32>,

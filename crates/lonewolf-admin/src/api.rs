@@ -706,6 +706,9 @@ mod tests {
     use lonewolf_storage::blocking::{
         BlockChange, BlockDelta, BlockError, BlockingReads, BlockingWrites,
     };
+    use lonewolf_storage::bookmarks::{
+        BookmarkError, BookmarkReads, BookmarkSource, BookmarkWrites,
+    };
     use lonewolf_storage::muc::{
         MucRoomError, MucRoomReads, MucRoomWrites, StoredMucAffiliation, StoredMucRoom,
     };
@@ -1349,6 +1352,30 @@ mod tests {
         }
 
         async fn clear_pubsub_service(&mut self, _: &str) -> Result<(), PubsubError> {
+            unreachable!()
+        }
+    }
+
+    impl BookmarkReads for MemoryTransaction {
+        async fn bookmarks_imported(
+            &self,
+            _: &AccountKey,
+            _: BookmarkSource,
+        ) -> Result<bool, BookmarkError> {
+            unreachable!()
+        }
+    }
+
+    impl BookmarkWrites for MemoryTransaction {
+        async fn mark_bookmarks_imported(
+            &mut self,
+            _: &AccountKey,
+            _: BookmarkSource,
+        ) -> Result<(), BookmarkError> {
+            unreachable!()
+        }
+
+        async fn clear_bookmark_marks(&mut self, _: &AccountKey) -> Result<(), BookmarkError> {
             unreachable!()
         }
     }

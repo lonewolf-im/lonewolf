@@ -26,6 +26,7 @@ use serde::de::DeserializeOwned;
 pub mod account;
 pub mod archive;
 pub mod blocking;
+pub mod bookmarks;
 pub mod caps;
 pub mod carbons;
 pub mod delivery;

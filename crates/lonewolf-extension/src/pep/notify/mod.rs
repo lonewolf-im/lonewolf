@@ -15,7 +15,7 @@ use lonewolf_storage::{Storage, StorageErrorKind};
 use lonewolf_util::arena::{ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_util::core_dispatcher::yield_to_runtime;
 use lonewolf_xmpp::parser::Parsed;
-use lonewolf_xmpp::stanza::{Element, RoutedStanza};
+use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
 
 use super::Profiles;
 use super::interest::{Directory, Introduction, Tracked, tracked_jid};
@@ -41,8 +41,11 @@ const ANY_ROSTER: RosterQuota = RosterQuota {
     max_bytes: NonZeroUsize::MAX,
 };
 
-/// Keeps a retraction well below the stanza limits of other servers, whatever the length of the item ids.
 const MAX_RETRACTIONS: usize = 64;
+
+/// Bytes of the written item ids in one message. Some servers close the stream after a stanza of more than 128 KiB,
+/// and the addresses and the node name can add about 20 KiB.
+const MAX_RETRACTION_BYTES: usize = 32_768;
 
 type Payload = Parsed<Element, GlobalChunkAllocator>;
 
@@ -675,11 +678,28 @@ fn notices<'a>(
             },
         )],
         Event::Retracted { node, items, .. } | Event::Evicted { node, items } => items
-            .chunks(MAX_RETRACTIONS)
+            .chunk_by(retracted_together())
             .map(|items| (NotificationKind::Retract, Notice::Retract { node, items }))
             .collect(),
         Event::Purged { node } => vec![(NotificationKind::Purge, Notice::Purge { node })],
         Event::Deleted { node } => vec![(NotificationKind::Delete, Notice::Delete { node })],
+    }
+}
+
+/// Whether the second of two neighbors still fits in the message of the first.
+fn retracted_together() -> impl FnMut(&String, &String) -> bool {
+    let (mut count, mut bytes) = (0, 0);
+    move |earlier, item| {
+        if count == 0 {
+            (count, bytes) = (1, escaped_len(earlier, true));
+        }
+        count += 1;
+        bytes += escaped_len(item, true);
+        let fits = count <= MAX_RETRACTIONS && bytes <= MAX_RETRACTION_BYTES;
+        if !fits {
+            count = 0;
+        }
+        fits
     }
 }
 

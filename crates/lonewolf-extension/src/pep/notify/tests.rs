@@ -745,6 +745,39 @@ fn a_contact_on_another_server_gets_only_what_it_may_read_of_the_account() -> Te
 }
 
 #[test]
+fn long_item_ids_are_retracted_in_messages_that_other_servers_accept() -> TestResult {
+    let items: Vec<_> = (0..64)
+        .map(|id| format!("{id:02}{}", "&".repeat(2_045)))
+        .collect();
+    let event = Event::Retracted {
+        node: "&".repeat(255),
+        items: items.clone(),
+        notify: true,
+    };
+    let owner = format!("{}@example.com", "a".repeat(1_000));
+    let resource = |jid: &str| format!("{jid}/{}", "&".repeat(1_023));
+    let mut retracted = Vec::new();
+    for (_, notice) in notices(&event, None) {
+        let message = message(
+            &key(&owner)?,
+            &resource(BOB),
+            &resource(&owner),
+            &notice,
+            &Wire::default(),
+        )?;
+        let mut xml = String::new();
+        message.resolve()?.write_xml(&mut xml)?;
+        assert!(xml.len() < 65_536, "{}", xml.len());
+        let Notice::Retract { items, .. } = notice else {
+            return Err("not a retraction".into());
+        };
+        retracted.extend_from_slice(items);
+    }
+    assert_eq!(retracted, items);
+    Ok(())
+}
+
+#[test]
 fn a_contact_that_was_approved_while_online_gets_the_next_item() -> TestResult {
     const EVE: &str = "eve@example.com";
     let wants = &["a", "closed", "never", "quiet"];

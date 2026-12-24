@@ -120,9 +120,12 @@ struct State {
 struct Account {
     /// The resources of each bare JID. The account's own bare JID holds its sessions.
     peers: HashMap<Box<str>, Vec<u64>>,
-    /// The resources of contacts, least recently refreshed first.
-    contacts: BTreeSet<(u64, u64)>,
+    /// The resources of contacts, those that give way first in front.
+    contacts: BTreeSet<Rank>,
 }
+
+/// Whether the contact may see the account's presence, the last refresh, and the resource.
+type Rank = (bool, u64, u64);
 
 struct Resource {
     name: Name,
@@ -132,6 +135,10 @@ struct Resource {
     wait: Option<Wait>,
     /// Those of the earlier announcement until the current one is known.
     nodes: Nodes,
+    /// Set for a contact that may not see the account's presence. It is not asked for anything until it may.
+    held: bool,
+    /// A node with an item that was published before the resource was asked what it wants.
+    owed: Option<Box<str>>,
 }
 
 /// A place in the line of a request.
@@ -193,8 +200,16 @@ enum Turn {
     Over,
 }
 
+/// What the roster of an account says about a contact, and the epoch that was returned before it was read.
+#[derive(Clone, Copy)]
+pub(super) struct Admission {
+    pub(super) epoch: u64,
+    /// Whether the contact may see the account's presence.
+    pub(super) subscriber: bool,
+}
+
 pub(super) enum Sighting {
-    /// The resource is not tracked yet. The roster must admit it, read after this value was returned.
+    /// Only the roster, read after this value was returned, tells whether to track or to ask the resource.
     Unknown {
         epoch: u64,
     },
@@ -213,6 +228,13 @@ pub(super) struct Report {
 pub(super) enum Answer {
     Learned(Vec<Box<str>>),
     Failed(QueryOutcome),
+}
+
+/// What is known about resources that were held, and the requests to send for the others.
+#[derive(Default)]
+pub(in crate::pep) struct Introduction {
+    pub(super) known: Vec<Report>,
+    pub(super) queries: Vec<Query>,
 }
 
 /// A request to send. Dropping it before it is settled frees its slot and leaves its resources without interest.
@@ -295,36 +317,114 @@ impl Directory {
         self.state.lock().find(account, resource).is_some()
     }
 
-    /// Records available presence. `admitted` is the epoch that the caller got before it read the roster.
+    /// The node whose last item reaches this resource whatever the node says about last items. Answers once.
+    pub(in crate::pep) fn take_owed(&self, account: &str, resource: &str) -> Option<Box<str>> {
+        let mut state = self.state.lock();
+        let id = state.find(account, resource)?;
+        state.resources.get_mut(&id)?.owed.take()
+    }
+
+    /// Starts to ask the resources of a contact that were held, because an item was published in `node`. Call it only
+    /// when the roster lets the contact see the account's presence.
+    pub(in crate::pep) fn introduce(
+        self: &Arc<Self>,
+        account: &str,
+        contact: &str,
+        node: &str,
+        introduction: &mut Introduction,
+    ) {
+        let mut state = self.state.lock();
+        let held: Vec<_> = state
+            .peer(account, contact)
+            .filter(|id| state.is_held(*id))
+            .collect();
+        for id in held {
+            let Some(announcement) = state.hold(id, false) else {
+                continue;
+            };
+            if let Some(resource) = state.resources.get_mut(&id) {
+                resource.owed = Some(node.into());
+            }
+            let outcome = state.announce(id, &announcement.hash, announcement.announced());
+            let Some(resource) = state.resources.get_mut(&id) else {
+                continue;
+            };
+            if resource.announcement.is_none() {
+                // Without room for a request, the next item tries again.
+                resource.announcement = Some(announcement);
+                state.hold(id, true);
+                continue;
+            }
+            match outcome {
+                Announce::Known(nodes) => introduction.known.extend(nodes.map(|nodes| Report {
+                    origin: Origin::Remote,
+                    account: Arc::clone(&resource.name.account),
+                    resource: Arc::clone(&resource.name.jid),
+                    nodes,
+                })),
+                Announce::Ask {
+                    flight,
+                    ver,
+                    target,
+                } => introduction.queries.push(Query {
+                    directory: Arc::clone(self),
+                    flight,
+                    ver,
+                    target,
+                }),
+            }
+        }
+    }
+
+    /// Records available presence.
     pub(super) fn sight(
         self: &Arc<Self>,
         tracked: Tracked<'_>,
         announced: Option<Announced<'_>>,
-        admitted: Option<u64>,
+        admission: Option<Admission>,
     ) -> Sighting {
         let (origin, account, jid) = match tracked {
             Tracked::Local { session } => (Origin::Local, session.bare().as_str(), session),
             Tracked::Remote { account, resource } => (Origin::Remote, account.as_str(), resource),
         };
         let mut state = self.state.lock();
-        let id = match state.find(account, jid.as_str()) {
-            Some(id) => {
+        let tracked = state.find(account, jid.as_str());
+        let id = match tracked {
+            Some(id) if !state.is_held(id) => {
                 state.refresh(id);
                 id
             }
-            None if origin == Origin::Remote && admitted != Some(state.epoch) => {
-                return Sighting::Unknown { epoch: state.epoch };
+            _ => {
+                let admission = admission.filter(|admission| admission.epoch == state.epoch);
+                let held = match (origin, admission) {
+                    (Origin::Local, _) => false,
+                    (Origin::Remote, Some(admission)) => !admission.subscriber,
+                    (Origin::Remote, None) => {
+                        return Sighting::Unknown { epoch: state.epoch };
+                    }
+                };
+                if let Some(id) = tracked {
+                    state.hold(id, held);
+                    state.refresh(id);
+                    id
+                } else if let Some(id) = state.track(origin, account, jid.as_str(), held) {
+                    id
+                } else {
+                    return Sighting::Known(None);
+                }
             }
-            None => match state.track(origin, account, jid.as_str()) {
-                Some(id) => id,
-                None => return Sighting::Known(None),
-            },
         };
         let announced = announced.and_then(|announced| Some((announced.hash?, announced)));
         let Some((hash, announced)) = announced else {
             state.lose(id);
             return Sighting::Known(None);
         };
+        if state.is_held(id) {
+            if let Some(resource) = state.resources.get_mut(&id) {
+                resource.announcement = Some(Announcement::new(hash, announced));
+            }
+            return Sighting::Known(None);
+        }
         match state.announce(id, hash, announced) {
             Announce::Known(added) => Sighting::Known(added),
             Announce::Ask {
@@ -476,7 +576,29 @@ enum Announce {
     },
 }
 
+impl Announcement {
+    fn new(hash: &str, announced: Announced<'_>) -> Self {
+        Self {
+            hash: hash.into(),
+            node: announced.node.into(),
+            ver: announced.ver.into(),
+        }
+    }
+
+    fn announced(&self) -> Announced<'_> {
+        Announced {
+            hash: Some(&self.hash),
+            node: &self.node,
+            ver: &self.ver,
+        }
+    }
+}
+
 impl Resource {
+    fn rank(&self, id: u64) -> Rank {
+        (!self.held, self.refreshed, id)
+    }
+
     fn wants(&self, node: &str) -> bool {
         self.nodes.iter().any(|wanted| wanted == node)
     }
@@ -524,22 +646,48 @@ impl State {
 
     fn refresh(&mut self, id: u64) {
         let number = self.number();
+        self.change_rank(id, |resource| resource.refreshed = number);
+    }
+
+    fn is_held(&self, id: u64) -> bool {
+        self.resources
+            .get(&id)
+            .is_some_and(|resource| resource.held)
+    }
+
+    /// Returns the announcement when it no longer counts, because the resource was held and is not anymore.
+    fn hold(&mut self, id: u64, held: bool) -> Option<Announcement> {
+        let mut announcement = None;
+        self.change_rank(id, |resource| {
+            if mem::replace(&mut resource.held, held) && !held {
+                announcement = resource.announcement.take();
+            }
+        });
+        announcement
+    }
+
+    fn change_rank(&mut self, id: u64, change: impl FnOnce(&mut Resource)) {
         let Some(resource) = self.resources.get_mut(&id) else {
             return;
         };
-        let earlier = mem::replace(&mut resource.refreshed, number);
+        let earlier = resource.rank(id);
+        change(resource);
         if resource.name.origin == Origin::Remote
             && let Some(account) = self.accounts.get_mut(&resource.name.account)
         {
-            account.contacts.remove(&(earlier, id));
-            account.contacts.insert((number, id));
+            account.contacts.remove(&earlier);
+            account.contacts.insert(resource.rank(id));
         }
     }
 
-    fn track(&mut self, origin: Origin, account: &str, jid: &str) -> Option<u64> {
+    fn track(&mut self, origin: Origin, account: &str, jid: &str, held: bool) -> Option<u64> {
         if origin == Origin::Remote {
             if let Some((reason, id)) = self.crowded_out(account, bare(jid)) {
                 self.metrics.eviction(reason);
+                // A contact that gets nothing must not push out one that does.
+                if held && !self.is_held(id) && reason == EvictionReason::Account {
+                    return None;
+                }
                 self.remove(id);
             }
             if self.tracked[origin as usize] >= self.limits.server_resources {
@@ -555,7 +703,7 @@ impl State {
         let entry = self.accounts.entry(Arc::clone(&account)).or_default();
         entry.peers.entry(bare(jid).into()).or_default().push(id);
         if origin == Origin::Remote {
-            entry.contacts.insert((id, id));
+            entry.contacts.insert((!held, id, id));
         }
         self.resources.insert(
             id,
@@ -569,6 +717,8 @@ impl State {
                 announcement: None,
                 wait: None,
                 nodes: Nodes::default(),
+                held,
+                owed: None,
             },
         );
         self.tracked[origin as usize] += 1;
@@ -592,7 +742,7 @@ impl State {
         if account.contacts.len() < self.limits.account_resources {
             return None;
         }
-        let (_, oldest) = account.contacts.first()?;
+        let (_, _, oldest) = account.contacts.first()?;
         Some((EvictionReason::Account, *oldest))
     }
 
@@ -601,6 +751,7 @@ impl State {
         let Some(resource) = self.resources.remove(&id) else {
             return;
         };
+        let rank = resource.rank(id);
         let Name {
             origin,
             account,
@@ -612,7 +763,7 @@ impl State {
         let Some(entry) = self.accounts.get_mut(&account) else {
             return;
         };
-        entry.contacts.remove(&(resource.refreshed, id));
+        entry.contacts.remove(&rank);
         if let Some(ids) = entry.peers.get_mut(bare(&jid)) {
             ids.retain(|other| *other != id);
             if ids.is_empty() {
@@ -649,11 +800,7 @@ impl State {
         let Some(resource) = self.resources.get_mut(&id) else {
             return Announce::Known(None);
         };
-        let mut announcement = Announcement {
-            hash: hash.into(),
-            node: announced.node.into(),
-            ver: announced.ver.into(),
-        };
+        let mut announcement = Announcement::new(hash, announced);
         if let Some((ver, nodes)) = cached {
             announcement.ver = ver;
             resource.announcement = Some(announcement);
@@ -824,6 +971,7 @@ impl State {
         if let Some(resource) = self.resources.get_mut(&id) {
             resource.announcement = None;
             resource.nodes = Nodes::default();
+            resource.owed = None;
         }
     }
 
@@ -832,6 +980,8 @@ impl State {
         let resource = self.resources.get_mut(&id)?;
         resource.wait = None;
         let earlier = mem::replace(&mut resource.nodes, nodes.clone());
+        let owed = resource.owed.take();
+        resource.owed = owed.filter(|node| resource.wants(node));
         let added = nodes.added_to(&earlier);
         (!added.is_empty()).then_some(added)
     }
@@ -901,7 +1051,11 @@ mod tests {
             node: "n",
             ver,
         };
-        directory.sight(tracked, Some(announced), Some(0))
+        let admission = Admission {
+            epoch: 0,
+            subscriber: true,
+        };
+        directory.sight(tracked, Some(announced), Some(admission))
     }
 
     #[test]

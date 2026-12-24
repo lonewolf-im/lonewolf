@@ -18,7 +18,7 @@ use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza};
 
 use super::Profiles;
-use super::interest::{Directory, Tracked, tracked_jid};
+use super::interest::{Directory, Introduction, Tracked, tracked_jid};
 use super::metrics::{NotificationKind, PepMetrics};
 use crate::Deliver;
 use crate::delivery::{DeliveryError, DeliveryHandle, FailureKind};
@@ -51,8 +51,8 @@ pub(super) struct Notifier<S> {
     profiles: Arc<Profiles>,
     directory: Arc<Directory>,
     metrics: Arc<PepMetrics>,
-    /// Set by the first resource that wants a node. Until then a change has nobody to notify.
-    storage: OnceLock<S>,
+    /// Set by the first available resource. Until then a change has nobody to notify.
+    storage: Arc<OnceLock<S>>,
     gates: Arc<Gates>,
     lanes: Arc<Lanes>,
     catch_ups: Arc<CatchUps>,
@@ -90,12 +90,13 @@ impl<S: Storage> Notifier<S> {
         profiles: Arc<Profiles>,
         directory: Arc<Directory>,
         metrics: Arc<PepMetrics>,
+        storage: Arc<OnceLock<S>>,
     ) -> Self {
         Self {
             profiles,
             directory,
             metrics,
-            storage: OnceLock::new(),
+            storage,
             gates: Arc::default(),
             lanes: Arc::default(),
             catch_ups: Arc::default(),
@@ -163,6 +164,7 @@ impl<S: Storage> Notifier<S> {
         self: &Arc<Self>,
         owner: &AccountKey,
         announcement: Announcement,
+        introduction: &mut Introduction,
         delivery: &dyn DeliveryHandle<A>,
     ) {
         let Announcement {
@@ -170,6 +172,7 @@ impl<S: Storage> Notifier<S> {
             changes,
             contacts,
         } = announcement;
+        let is_published = matches!(changes.events.first(), Some(Event::Published { .. }));
         let mut audience = Vec::new();
         for contact in std::iter::once(None).chain(contacts.into_iter().map(Some)) {
             let mut resources = Vec::new();
@@ -180,12 +183,22 @@ impl<S: Storage> Notifier<S> {
                 Some(contact) if self.profiles.contains_key(contact.domain()) => self
                     .directory
                     .local_wanting(contact.as_str(), &node, &mut resources),
-                Some(contact) => self.directory.remote_wanting(
-                    owner.as_str(),
-                    contact.as_str(),
-                    &node,
-                    &mut resources,
-                ),
+                Some(contact) => {
+                    self.directory.remote_wanting(
+                        owner.as_str(),
+                        contact.as_str(),
+                        &node,
+                        &mut resources,
+                    );
+                    if is_published {
+                        self.directory.introduce(
+                            owner.as_str(),
+                            contact.as_str(),
+                            &node,
+                            introduction,
+                        );
+                    }
+                }
             }
             if !resources.is_empty() {
                 audience.push(Audience { contact, resources });
@@ -304,7 +317,6 @@ impl<S: Storage> Notifier<S> {
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<(), DeliveryError> {
-        self.storage.get_or_init(|| storage.clone());
         let own;
         let (account, contact, resource) = match tracked {
             Tracked::Local { session } => {
@@ -429,6 +441,7 @@ impl<S: Storage> Notifier<S> {
         if nodes.is_empty() {
             return Ok(());
         }
+        let owed = self.directory.take_owed(account.as_str(), resource);
         let transaction = read(storage).await?;
         let entry = match contact {
             None => None,
@@ -438,7 +451,8 @@ impl<S: Storage> Notifier<S> {
             },
         };
         for node in nodes {
-            match last_item(owner, node, entry.as_ref(), &transaction).await {
+            let owed = owed.as_ref() == Some(node);
+            match last_item(owner, node, entry.as_ref(), owed, &transaction).await {
                 Ok(None) => {}
                 Ok(Some((item, payload))) => {
                     let notice = Notice::Item {
@@ -598,17 +612,19 @@ async fn stored_config<T: PubsubReads>(
 }
 
 /// The newest item of a node that sends it to new resources, for the owner or for a contact that may read the node.
+/// Any other node sends it only when it is `owed`.
 async fn last_item<T: PubsubReads>(
     owner: &AccountKey,
     node: &str,
     contact: Option<&RosterItem>,
+    owed: bool,
     transaction: &T,
 ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
     let Some(config) = stored_config(owner, node, transaction).await? else {
         return Ok(None);
     };
     if !config.deliver_notifications
-        || config.send_last_item != SendLastItem::OnSubAndPresence
+        || !(owed || config.send_last_item == SendLastItem::OnSubAndPresence)
         || !contact.is_none_or(|contact| admits(&config, contact))
     {
         return Ok(None);

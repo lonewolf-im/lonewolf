@@ -8,6 +8,8 @@ use std::rc::Rc;
 use std::task::{Context, Waker};
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use futures_executor::block_on;
 use futures_util::future::{Either, select};
 use lonewolf_auth::scram::{
@@ -19,6 +21,7 @@ use lonewolf_storage::roster::{RosterSubscription, RosterWrites};
 use lonewolf_storage::{RedbStorage, WriteTransaction};
 use lonewolf_util::arena::Arena;
 use lonewolf_xmpp::jid::Jid;
+use sha1::{Digest, Sha1};
 
 use super::*;
 use crate::caps::tests::stanza;
@@ -150,6 +153,8 @@ struct Harness {
     storage: RedbStorage,
     registry: TestRegistry,
     wire: Rc<Wire>,
+    /// Whether clients that want the same nodes share the answer of the first one.
+    shared: Cell<bool>,
     _files: tempfile::TempDir,
 }
 
@@ -164,6 +169,7 @@ impl Harness {
             storage: RedbStorage::open(files.path().join("pep.redb"))?,
             registry,
             wire: Rc::default(),
+            shared: Cell::default(),
             _files: files,
         };
         for account in [ALICE, CAROL] {
@@ -268,7 +274,6 @@ impl Harness {
         Ok(())
     }
 
-    /// Uses a hash that the server does not verify, so it asks this resource and no other.
     fn announce(&self, resource: &str, wants: &[&str]) -> String {
         let features: String = wants
             .iter()
@@ -281,10 +286,16 @@ impl Harness {
             .answers
             .borrow_mut()
             .insert(resource.into(), answer);
+        let (hash, ver) = if self.shared.get() {
+            let features: String = wants.iter().map(|node| format!("{node}+notify<")).collect();
+            ("sha-1", STANDARD.encode(Sha1::digest(features)))
+        } else {
+            // The server cannot verify this one, so it asks each resource.
+            ("md5", wants.join("+"))
+        };
         format!(
-            "<presence><c xmlns='{}' hash='md5' node='https://client.example' ver='{}'/></presence>",
-            crate::caps::NAMESPACE,
-            wants.join("+")
+            "<presence><c xmlns='{}' hash='{hash}' node='https://client.example' ver='{ver}'/></presence>",
+            crate::caps::NAMESPACE
         )
     }
 
@@ -730,6 +741,66 @@ fn a_contact_on_another_server_gets_only_what_it_may_read_of_the_account() -> Te
     test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["open"])?;
     test.subscribe(ALICE, BOB, SubscriptionState::To, &["Friends"])?;
     assert!(test.run()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_was_approved_while_online_gets_the_next_item() -> TestResult {
+    const EVE: &str = "eve@example.com";
+    let wants = &["a", "closed", "never", "quiet"];
+    for shared in [false, true] {
+        let test = Harness::new()?;
+        test.shared.set(shared);
+        test.create_account(EVE)?;
+        test.online(&format!("{EVE}/desk"), wants)?;
+        for node in wants {
+            test.publish(node, "1")??;
+        }
+        test.configure("closed", &[("access_model", "whitelist")])?;
+        for node in ["never", "quiet"] {
+            test.configure(node, &[("send_last_published_item", "never")])?;
+        }
+        test.subscribe(ALICE, BOB, SubscriptionState::To, &[])?;
+        test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, wants)?;
+        test.publish("a", "2")??;
+        test.subscribe(ALICE, BOB, SubscriptionState::Both, &[])?;
+        test.publish("closed", "2")??;
+        test.set_in(
+            NAMESPACE,
+            DESK,
+            "<retract node='never' notify='true'><item id='1'/></retract>",
+        )??;
+        assert!(test.wire.detached.borrow().is_empty());
+
+        test.publish("never", "2")??;
+        assert_eq!(
+            test.run()?,
+            [
+                last_item(BOB_DESK, "a", "2"),
+                last_item(BOB_DESK, "never", "2")
+            ],
+            "{shared}"
+        );
+        test.publish("never", "3")??;
+        assert_eq!(test.run()?, [item(BOB_DESK, "never", "3")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_was_approved_while_online_is_checked_again_before_the_item() -> TestResult {
+    for access in ["whitelist", "presence"] {
+        let test = Harness::new()?;
+        test.subscribe(ALICE, BOB, SubscriptionState::To, &[])?;
+        test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["n"])?;
+        test.subscribe(ALICE, BOB, SubscriptionState::Both, &[])?;
+        test.publish("n", "1")??;
+        test.configure("n", &[("access_model", access)])?;
+        if access == "presence" {
+            test.subscribe(ALICE, BOB, SubscriptionState::To, &[])?;
+        }
+        assert!(test.run()?.is_empty(), "{access}");
+    }
     Ok(())
 }
 

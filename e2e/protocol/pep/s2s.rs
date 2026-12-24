@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::support::federation::peer::RawS2sPeer;
+use crate::support::federation::single::{SingleServer, authenticated};
 use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::xml::Element;
-use crate::support::{PASSWORD, TestResult};
+use crate::support::{PASSWORD, TestResult, barrier};
 
 use super::fixtures::{
     EXTENSIONS, INFO, OWNER, PUBSUB, TUNE, announce_from, answer_from, assert_refused,
     check_notification, close, expect_contact_request, expect_news, expect_silence, item, publish,
-    publishing, receive_raw, remove_contact, request_in, start_with_contact, verification, want,
+    publishing, receive_raw, remove_contact, request_in, start_with_contact, user, verification,
+    want,
 };
 
 #[test]
@@ -52,7 +54,7 @@ fn a_remote_stranger_cannot_tell_a_service_from_a_missing_account() -> TestResul
     }
 
     alice.send("<presence type='subscribed' to='romeo@a.test'/>")?;
-    crate::support::barrier(&mut alice)?;
+    barrier(&mut alice)?;
     romeo.send("<presence type='subscribe' to='alice@b.test'/>")?;
     for (namespace, kind, actions) in [
         (PUBSUB, "get", "<items node='tune'/>"),
@@ -153,6 +155,45 @@ fn a_contact_on_another_server_receives_new_items_and_the_last_one() -> TestResu
     ))?;
     let reply = receive_other_than_presence(&mut peer)?;
     assert_eq!(reply.attribute("id"), Some("last"), "{reply:?}");
+    peer.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn a_contact_on_another_server_that_is_approved_while_online_receives_the_next_item() -> TestResult
+{
+    const BOB: &str = "bob@b.test/desk";
+    const TO_BOB: [&str; 3] = ["alice@a.test", BOB, "alice@a.test/desk"];
+    let mut fixture = SingleServer::start_bidirectional_with_extensions("", EXTENSIONS)?;
+    let mut peer = authenticated(&fixture)?;
+    let mut alice = user(&fixture.suite, "alice")?;
+    let ver = verification(&["tune"]);
+    alice.send("<presence type='subscribe' to='bob@b.test'/>")?;
+    let request = peer.receive()?;
+    assert_eq!(request.attribute("type"), Some("subscribe"), "{request:?}");
+    peer.send("<presence type='subscribed' from='bob@b.test' to='alice@a.test'/>")?;
+    announce_from(&mut peer, BOB, &ver)?;
+    fixture
+        .suite
+        .wait_for_metric("lonewolf_pep_tracked_resources{origin=\"remote\"} 1")?;
+    publish(&mut alice, "tune", "1", TUNE)?;
+
+    alice.send("<presence type='subscribed' to='bob@b.test'/>")?;
+    barrier(&mut alice)?;
+    peer.send("<presence type='subscribe' from='bob@b.test' to='alice@a.test'/>")?;
+    let approval = peer.receive()?;
+    assert_eq!(approval.name, "presence", "{approval:?}");
+    assert_eq!(approval.attribute("type"), Some("subscribed"));
+
+    publish(&mut alice, "tune", "2", TUNE)?;
+    let id = expect_contact_request(&mut peer, BOB, &ver)?;
+    answer_from(&mut peer, BOB, &id, &["tune"])?;
+    let (_, stamp) = check_notification(&peer.receive()?, TO_BOB, &item("tune", "2"))?;
+    assert!(stamp.is_some());
+    publish(&mut alice, "tune", "3", TUNE)?;
+    let (_, stamp) = check_notification(&peer.receive()?, TO_BOB, &item("tune", "3"))?;
+    assert_eq!(stamp, None);
+    close([alice])?;
     peer.close()?;
     fixture.stop()
 }

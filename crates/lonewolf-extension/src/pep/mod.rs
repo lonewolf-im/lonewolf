@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
@@ -37,7 +37,7 @@ mod interest;
 mod metrics;
 mod notify;
 
-use interest::{Directory, InterestSink, Observer, Tracked};
+use interest::{Directory, InterestSink, Introduction, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Notifier};
 
@@ -140,15 +140,18 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory {
         let profiles = Arc::new(profiles);
         let metrics = Arc::<PepMetrics>::default();
         let directory = Arc::new(Directory::new(Arc::clone(&metrics)));
+        let storage = Arc::<OnceLock<S>>::default();
         Ok(Arc::new(Pep {
             notifier: Arc::new(Notifier::<S>::new(
                 Arc::clone(&profiles),
                 Arc::clone(&directory),
                 Arc::clone(&metrics),
+                Arc::clone(&storage),
             )),
             profiles,
             directory,
             metrics,
+            storage,
         }))
     }
 }
@@ -156,11 +159,14 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory {
 /// The settings of every host that enables the extension.
 type Profiles = BTreeMap<Box<str>, Profile>;
 
+#[derive(Clone)]
 struct Pep<S> {
     profiles: Arc<Profiles>,
     directory: Arc<Directory>,
     notifier: Arc<Notifier<S>>,
     metrics: Arc<PepMetrics>,
+    /// Set by the first available resource.
+    storage: Arc<OnceLock<S>>,
 }
 
 impl<S: Storage> CollectorSource for Pep<S> {
@@ -203,7 +209,7 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep<S> {
         }
         slots.disco_identity(DiscoScope::Server, IDENTITY);
         slots.disco_feature(DiscoScope::Server, PUBLISH_OPTIONS_FEATURE);
-        let observer = Arc::new(Observer::new(Arc::clone(&self.directory), self.clone()));
+        let observer = Arc::new(self.observer());
         slots.session_observer(observer.clone());
         slots.contact_presence_observer(observer.clone());
         slots.account(observer);
@@ -348,6 +354,14 @@ impl<S: Storage> Pep<S> {
         self.profiles.get(owner.domain()).ok_or(Refusal::Internal)
     }
 
+    fn observer<A: ChunkAllocator>(&self) -> Observer<A, S> {
+        Observer::new(
+            Arc::clone(&self.directory),
+            Arc::new(self.clone()),
+            Arc::clone(&self.storage),
+        )
+    }
+
     fn answer<A: ChunkAllocator>(
         &self,
         operation: Operation,
@@ -356,17 +370,18 @@ impl<S: Storage> Pep<S> {
         let Answer { payload, news } = result.inspect_err(|denial| {
             self.metrics.request(operation, denial.outcome());
         })?;
-        let metrics = Arc::clone(&self.metrics);
-        let notifier = Arc::clone(&self.notifier);
+        let pep = self.clone();
         // The turn of the owner keeps the notifications of several sessions in the order of their commits.
         let accounts = news.iter().map(|(owner, _)| owner.clone()).collect();
         // Effects run only after the commit, so a write that fails to commit is neither counted nor announced.
         let effects = Effects::new(accounts, move |delivery| {
-            metrics.request(operation, RequestOutcome::Ok);
+            pep.metrics.request(operation, RequestOutcome::Ok);
+            let mut introduction = Introduction::default();
             if let Some((owner, announcement)) = news {
-                notifier.announce(&owner, announcement, delivery);
+                pep.notifier
+                    .announce(&owner, announcement, &mut introduction, delivery);
             }
-            Box::pin(async { Ok(()) })
+            Box::pin(async move { pep.observer().introduce(introduction, delivery).await })
         });
         Ok(IqReply::new(payload, effects))
     }

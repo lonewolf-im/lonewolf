@@ -201,7 +201,7 @@ impl Harness {
         let pool = LocalPool::new();
         let harness = Self {
             storage,
-            observer: Observer::new(Arc::clone(&directory), sink.clone()),
+            observer: Observer::new(Arc::clone(&directory), sink.clone(), Arc::default()),
             metrics,
             directory,
             sink,
@@ -665,7 +665,7 @@ fn a_session_is_tracked_until_it_is_unavailable_or_ends() -> TestResult {
 }
 
 #[test]
-fn only_contacts_that_may_see_the_account_are_tracked() -> TestResult {
+fn only_contacts_that_may_see_the_account_are_asked() -> TestResult {
     let mut test = Harness::new()?;
     for (contact, state) in [
         ("from@remote.example", Some(SubscriptionState::From)),
@@ -683,7 +683,7 @@ fn only_contacts_that_may_see_the_account_are_tracked() -> TestResult {
             ContactPresenceKind::Available,
             &sha1(&[contact]),
         )?;
-        let tracked = state == Some(SubscriptionState::From);
+        let tracked = matches!(state, Some(SubscriptionState::From | SubscriptionState::To));
         assert_eq!(
             test.directory.is_available(ALICE, &resource),
             tracked,
@@ -699,7 +699,34 @@ fn only_contacts_that_may_see_the_account_are_tracked() -> TestResult {
         &sha1(&["a"]),
     )?;
     assert_eq!(test.requests().len(), 1);
-    assert_eq!(test.sample(REMOTE), 1);
+    assert_eq!(test.sample(REMOTE), 2);
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_may_not_see_the_account_yet_is_checked_with_each_presence() -> TestResult {
+    let mut test = Harness::new()?;
+    let announce = |test: &mut Harness| {
+        test.remote(
+            ALICE,
+            BOB_DESK,
+            ContactPresenceKind::Available,
+            &sha1(&["a"]),
+        )
+    };
+    for (state, tracked, requests) in [
+        (SubscriptionState::To, 1, 0),
+        (SubscriptionState::None, 0, 0),
+        (SubscriptionState::To, 1, 0),
+        (SubscriptionState::Both, 1, 1),
+    ] {
+        test.subscribe(ALICE, BOB, state)?;
+        announce(&mut test)?;
+        assert_eq!(test.sample(REMOTE), tracked, "{state:?}");
+        assert_eq!(test.requests().len(), requests, "{state:?}");
+    }
+    test.answer_with("<feature var='a+notify'/>");
+    assert_eq!(test.wanting("a"), [Arc::from(BOB_DESK)]);
     Ok(())
 }
 

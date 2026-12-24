@@ -998,6 +998,23 @@ fn a_subscribed_resource_gets_an_item_once_while_it_is_asked_what_it_wants() -> 
 }
 
 #[test]
+fn a_subscribed_resource_that_changes_its_capabilities_before_it_answers_gets_an_item_once()
+-> TestResult {
+    let test = Harness::new()?;
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["n"])?;
+    let request = test.next_work();
+    test.follow("n", BOB_DESK)?;
+    test.run()?;
+    test.publish("n", "1")??;
+    assert_eq!(test.run()?, [item(BOB_DESK, "n", "1")]);
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["m", "n"])?;
+    drop(request);
+    assert!(test.run()?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_subscription_that_brought_no_new_item_does_not_replace_the_last_one() -> TestResult {
     let test = Harness::new()?;
     test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
@@ -1668,14 +1685,19 @@ fn a_waiting_notification_is_kept_from_a_resource_whose_subscription_ended() -> 
 #[test]
 fn a_contact_with_made_up_resources_leaves_room_for_the_others() -> TestResult {
     const LIMIT: usize = 2_048;
+    const EVE_DESK: &str = "eve@remote.example/desk";
     let test = Harness::new()?;
     test.publish("n", "1")??;
+    test.subscribe(ALICE, bare(EVE_DESK), SubscriptionState::From, &[])?;
+    test.follow("n", EVE_DESK)?;
     for resource in 0..=LIMIT {
         test.follow("n", &format!("{BOB}/{resource}"))?;
     }
     test.ask_first(PHONE, &["n"])?;
-    let expected: Vec<_> = (LIMIT - 3..=LIMIT)
-        .map(|resource| format!("{BOB}/{resource}"))
+    let last = (LIMIT - 3..=LIMIT).map(|resource| format!("{BOB}/{resource}"));
+    let expected: Vec<_> = [EVE_DESK.to_owned()]
+        .into_iter()
+        .chain(last)
         .chain([PHONE.to_owned()])
         .map(|to| last_item(&to, "n", "1"))
         .collect();

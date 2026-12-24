@@ -11,6 +11,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use futures_executor::block_on;
+use futures_util::FutureExt;
 use futures_util::future::{Either, select};
 use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
@@ -745,6 +746,28 @@ fn a_contact_on_another_server_gets_only_what_it_may_read_of_the_account() -> Te
 }
 
 #[test]
+fn an_account_never_waits_for_another_one() -> TestResult {
+    let gates = Arc::new(Gates::default());
+    let accounts = (0..100)
+        .map(|index| key(&format!("user{index}@example.com")))
+        .collect::<TestResult<Vec<_>>>()?;
+    let turns: Vec<_> = accounts
+        .iter()
+        .map(|account| gates.enter(account).now_or_never())
+        .collect();
+    assert!(turns.iter().all(|turn| matches!(turn, Some(Some(_)))));
+    assert!(gates.close(&key(ALICE)?).now_or_never().is_some());
+
+    let mut waiting = Box::pin(gates.enter(&accounts[0]));
+    assert!(waits(waiting.as_mut()));
+    drop(turns);
+    assert_eq!(gates.len(), 1);
+    drop(waiting);
+    assert_eq!(gates.len(), 0);
+    Ok(())
+}
+
+#[test]
 fn long_item_ids_are_retracted_in_messages_that_other_servers_accept() -> TestResult {
     let items: Vec<_> = (0..64)
         .map(|id| format!("{id:02}{}", "&".repeat(2_045)))
@@ -894,6 +917,7 @@ fn an_account_closes_after_the_one_that_sends_for_it_is_done() -> TestResult {
     assert!(block_on(gates.enter(&account)).is_none());
     drop(closed);
     assert!(block_on(gates.enter(&account)).is_some());
+    assert_eq!(gates.len(), 0);
     Ok(())
 }
 

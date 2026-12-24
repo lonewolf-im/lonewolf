@@ -1,20 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::array;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
-use async_lock::MutexGuard;
+use async_lock::MutexGuardArc;
 use lonewolf_storage::account::AccountKey;
 
-const GATES: usize = 64;
-
 /// Lets one task at a time read what an account shows and send it, so that nobody gets an older state after a newer
-/// one. Accounts share the locks.
+/// one. Accounts never wait for each other, because a deletion waits here while it holds up every write of the server.
+#[derive(Default)]
 pub(super) struct Gates {
-    locks: [async_lock::Mutex<()>; GATES],
-    hasher: RandomState,
+    /// The lock of each account that a task sends or waits for, with the number of these tasks.
+    locks: parking_lot::Mutex<HashMap<AccountKey, (Lock, usize)>>,
     /// The accounts that are being deleted, with the number of deletions that are not over.
     closed: parking_lot::Mutex<HashMap<AccountKey, usize>>,
 }
@@ -25,20 +22,24 @@ pub(super) struct Closed {
     account: AccountKey,
 }
 
-impl Default for Gates {
-    fn default() -> Self {
-        Self {
-            locks: array::from_fn(|_| async_lock::Mutex::default()),
-            hasher: RandomState::new(),
-            closed: parking_lot::Mutex::default(),
-        }
-    }
+type Lock = Arc<async_lock::Mutex<()>>;
+
+/// The fields drop in this order, so that the lock is free before it can leave the map.
+pub(super) struct Turn<'a> {
+    _guard: MutexGuardArc<()>,
+    _place: Place<'a>,
+}
+
+/// Keeps the lock of an account in the map.
+struct Place<'a> {
+    gates: &'a Gates,
+    account: &'a AccountKey,
 }
 
 impl Gates {
     /// Waits until no one else sends for the account. Returns `None` while the account is being deleted.
-    pub(super) async fn enter(&self, account: &AccountKey) -> Option<MutexGuard<'_, ()>> {
-        let turn = self.lock(account).lock().await;
+    pub(super) async fn enter<'a>(&'a self, account: &'a AccountKey) -> Option<Turn<'a>> {
+        let turn = self.wait(account).await;
         (!self.is_closed(account.as_str())).then_some(turn)
     }
 
@@ -54,13 +55,42 @@ impl Gates {
             gates: Arc::clone(self),
             account: account.clone(),
         };
-        drop(self.lock(account).lock().await);
+        drop(self.wait(account).await);
         closed
     }
 
-    fn lock(&self, account: &AccountKey) -> &async_lock::Mutex<()> {
-        let hash = self.hasher.hash_one(account.as_str());
-        &self.locks[(hash % GATES as u64) as usize]
+    async fn wait<'a>(&'a self, account: &'a AccountKey) -> Turn<'a> {
+        let lock = {
+            let mut locks = self.locks.lock();
+            let (lock, tasks) = locks.entry(account.clone()).or_default();
+            *tasks += 1;
+            Arc::clone(lock)
+        };
+        let place = Place {
+            gates: self,
+            account,
+        };
+        Turn {
+            _guard: lock.lock_arc().await,
+            _place: place,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.locks.lock().len()
+    }
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        let mut locks = self.gates.locks.lock();
+        if let Some((_, tasks)) = locks.get_mut(self.account) {
+            *tasks -= 1;
+            if *tasks == 0 {
+                locks.remove(self.account);
+            }
+        }
     }
 }
 

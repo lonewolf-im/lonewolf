@@ -196,12 +196,24 @@ fn approve_while_online(ver: &str) -> TestResult<(SingleServer, RawS2sPeer, Clie
     Ok((fixture, peer, alice))
 }
 
-fn subscribe_from(peer: &mut RawS2sPeer, jid: &str) -> TestResult<Element> {
+fn send_subscription(peer: &mut RawS2sPeer, jid: &str) -> TestResult {
     peer.send(&format!(
         "<iq type='set' id='pep' from='{jid}' to='alice@a.test'><pubsub xmlns='{PUBSUB}'>{}</pubsub></iq>",
         subscription("subscribe", "tune", jid)
-    ))?;
+    ))
+}
+
+fn subscribe_from(peer: &mut RawS2sPeer, jid: &str) -> TestResult<Element> {
+    send_subscription(peer, jid)?;
     receive_other_than_presence(peer)
+}
+
+/// Receives an IQ stanza and a message, which can come in either order.
+fn receive_iq_and_message(peer: &mut RawS2sPeer) -> TestResult<[Element; 2]> {
+    let mut received = [peer.receive()?, peer.receive()?];
+    received.sort_by(|one, other| one.name.cmp(&other.name));
+    assert_eq!(received[0].name, "iq", "{received:?}");
+    Ok(received)
 }
 
 #[test]
@@ -226,15 +238,14 @@ fn a_contact_on_another_server_that_is_approved_while_online_receives_the_next_i
 fn a_subscribed_contact_that_is_approved_while_online_receives_the_next_item_once() -> TestResult {
     let ver = verification(&["tune"]);
     let (mut fixture, mut peer, mut alice) = approve_while_online(&ver)?;
-    assert_subscribed(&subscribe_from(&mut peer, BOB)?, "tune", BOB)?;
-    let (_, stamp) = check_notification(&peer.receive()?, TO_BOB, &item("tune", "1"))?;
+    send_subscription(&mut peer, BOB)?;
+    let [reply, news] = receive_iq_and_message(&mut peer)?;
+    assert_subscribed(&reply, "tune", BOB)?;
+    let (_, stamp) = check_notification(&news, TO_BOB, &item("tune", "1"))?;
     assert!(stamp.is_some());
 
     publish(&mut alice, "tune", "2", TUNE)?;
-    let mut received = [peer.receive()?, peer.receive()?];
-    received.sort_by(|one, other| one.name.cmp(&other.name));
-    let [request, news] = received;
-    assert_eq!(request.name, "iq", "{request:?}");
+    let [request, news] = receive_iq_and_message(&mut peer)?;
     let (_, stamp) = check_notification(&news, TO_BOB, &item("tune", "2"))?;
     assert_eq!(stamp, None);
     let id = request.attribute("id").ok_or("missing id")?;

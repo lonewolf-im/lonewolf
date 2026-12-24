@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::sync::{Arc, OnceLock};
+
+use lonewolf_storage::Storage;
+use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
-use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef};
+use lonewolf_xmpp::jid::JidRef;
+use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef, StanzaErrorCondition, rsm};
+
+use crate::ExtensionFuture;
+use crate::delivery::HandlerError;
 
 pub const INFO_NAMESPACE: &str = "http://jabber.org/protocol/disco#info";
 pub const ITEMS_NAMESPACE: &str = "http://jabber.org/protocol/disco#items";
@@ -113,6 +121,45 @@ pub fn items_with_set_in<A: ChunkAllocator>(
     }
     query.build()
 }
+
+/// What a discovery query for one node of an account finds.
+pub enum NodeAnswer {
+    /// The payload of the reply.
+    Found(Element),
+    /// The node is missing, or the sender may not read it.
+    Unknown,
+}
+
+/// Answers discovery queries for the nodes that accounts keep.
+///
+/// An error tells the sender that the account exists, so give one only for a failure of the server or about a node that
+/// the sender may read.
+pub trait AccountNodes<A: ChunkAllocator, S: Storage>: Send + Sync {
+    /// Appends one item for each node of `account` that `sender` may read.
+    fn list<'a>(
+        &'a self,
+        account: &'a AccountKey,
+        sender: JidRef<'a>,
+        transaction: &'a S::Read,
+        response: &'a mut Arena<A>,
+        items: &'a mut Vec<Element>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>>;
+
+    /// Answers a query for one node of `account`. Only the items of a node have pages, and `paging` is an error when
+    /// the sender asks for one in a malformed way.
+    fn node<'a>(
+        &'a self,
+        account: &'a AccountKey,
+        sender: JidRef<'a>,
+        query: Query<'a>,
+        paging: Result<Option<rsm::Request<'a>>, StanzaErrorCondition>,
+        transaction: &'a S::Read,
+        response: &'a mut Arena<A>,
+    ) -> ExtensionFuture<'a, Result<NodeAnswer, HandlerError>>;
+}
+
+/// Empty until an extension of the host registers its provider, which can happen after its users are registered.
+pub(crate) type AccountNodesSlot<A, S> = Arc<OnceLock<Arc<dyn AccountNodes<A, S>>>>;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum DiscoScope {

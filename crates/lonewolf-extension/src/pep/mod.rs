@@ -35,6 +35,7 @@ use crate::{
 
 mod interest;
 mod metrics;
+mod nodes;
 mod notify;
 mod requester;
 
@@ -220,6 +221,7 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep<S> {
         slots.contact_presence_observer(observer.clone());
         slots.account(observer);
         slots.account(self.clone());
+        slots.account_nodes(self.clone())?;
         slots.collector(self);
         Ok(())
     }

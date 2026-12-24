@@ -1024,3 +1024,49 @@ fn requests_are_counted_by_what_kept_them_from_succeeding() -> TestResult {
         Ok(())
     })
 }
+
+#[test]
+fn a_list_of_nodes_with_long_names_stays_within_the_size_of_a_stanza() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        let record = PepOptions::default().profile().defaults.encode();
+        let mut transaction = test.storage.begin_write().await?;
+        for node in 0..128 {
+            let name = format!("{node:03}{}", "&".repeat(252));
+            let quota = PepOptions::default().profile().quota;
+            transaction
+                .create_pubsub_node(ALICE, &name, &record, quota)
+                .await?;
+        }
+        transaction.commit().await?;
+
+        let provider = test
+            .registry
+            .account_nodes
+            .get()
+            .ok_or("missing provider")?;
+        for (sender, listed) in [(DESK, true), (CONTACT, true), (STRANGER, false)] {
+            let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+            let sender = Jid::parse_in(sender, &mut arena)?;
+            let mut response = Arena::try_new(Default::default())?;
+            let mut items = Vec::new();
+            provider
+                .list(
+                    &key(ALICE)?,
+                    sender.resolve(&arena)?,
+                    &test.storage.begin_read().await?,
+                    &mut response,
+                    &mut items,
+                )
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            let mut xml = String::new();
+            for item in &items {
+                item.resolve(&response)?.write_xml(&mut xml)?;
+            }
+            let written = if listed { 129_000..140_000 } else { 0..1 };
+            assert!(written.contains(&xml.len()), "{}", xml.len());
+        }
+        Ok(())
+    })
+}

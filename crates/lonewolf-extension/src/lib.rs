@@ -65,7 +65,7 @@ use account::AccountHandler;
 use archive::ArchiveHandler;
 use blocking::BlockingPresenceChange;
 use delivery::{DeliveryFuture, DeliveryHandle};
-use discovery::Discovery;
+use discovery::{AccountNodesSlot, Discovery};
 use iq::{IqRegistry, IqRequestKey, IqRoute};
 use message::MessageHandler;
 use observer::{ContactPresenceObserver, MessageObserver, SessionObserver};
@@ -195,6 +195,7 @@ pub enum RegistrationError {
     },
     DuplicateMessageHandler,
     DuplicateArchiveHandler,
+    DuplicateAccountNodes,
     InvalidServiceDomain(String),
     DuplicateService(String),
     MissingDependency {
@@ -232,6 +233,9 @@ impl fmt::Display for RegistrationError {
             ),
             Self::DuplicateMessageHandler => formatter.write_str("conflicting message handlers"),
             Self::DuplicateArchiveHandler => formatter.write_str("conflicting archive handlers"),
+            Self::DuplicateAccountNodes => {
+                formatter.write_str("conflicting providers of account nodes")
+            }
             Self::InvalidServiceDomain(domain) => {
                 write!(formatter, "invalid service domain {domain:?}")
             }
@@ -276,6 +280,7 @@ pub struct ExtensionRegistry<A: ChunkAllocator, S: Storage> {
     archive: Option<Arc<dyn ArchiveHandler<A, S>>>,
     services: Vec<RegisteredHandler<String, dyn ServiceHandler<A, S>>>,
     discovery: Arc<Discovery>,
+    account_nodes: AccountNodesSlot<A, S>,
     accounts: Vec<RegisteredHandler<&'static str, dyn AccountHandler<A, S>>>,
     every_host_accounts: Vec<RegisteredHandler<&'static str, dyn AccountHandler<A, S>>>,
     message_observers: Vec<RegisteredHandler<&'static str, dyn MessageObserver<A, S>>>,
@@ -298,6 +303,7 @@ impl<A: ChunkAllocator, S: Storage> Default for ExtensionRegistry<A, S> {
             archive: None,
             services: Vec::new(),
             discovery: Arc::new(Discovery::default()),
+            account_nodes: AccountNodesSlot::default(),
             accounts: Vec::new(),
             every_host_accounts: Vec::new(),
             policies: Vec::new(),

@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
-use lonewolf_util::arena::{Arena, ChunkAllocator};
-use lonewolf_xmpp::stanza::{BuildError, Element, StanzaErrorCondition};
+use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
+use lonewolf_xmpp::stanza::{
+    BuildError, Element, ElementRef, StanzaErrorCondition, StanzaErrorText, rsm,
+};
 
 use crate::delivery::{BoundResource, Failure, FailureKind, HandlerError};
 use crate::discovery::{
-    DiscoScope, Discovery, INFO_NAMESPACE, ITEMS_NAMESPACE, Identity, Query, QueryKind, info_in,
-    item_in, items_in,
+    AccountNodes, AccountNodesSlot, DiscoScope, Discovery, INFO_NAMESPACE, ITEMS_NAMESPACE,
+    Identity, NodeAnswer, Query, QueryKind, info_in, item_in, items_in,
 };
 use crate::iq::{
     IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope, Requester,
@@ -51,6 +53,11 @@ const SERVER_IDENTITY: Identity = Identity {
 #[derive(Default)]
 pub struct Disco;
 
+/// Answers for the accounts of one host, together with the extension that keeps nodes for them.
+struct AccountDisco<A: ChunkAllocator, S: Storage> {
+    nodes: AccountNodesSlot<A, S>,
+}
+
 impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Disco {
     fn name(&self) -> &'static str {
         NAME
@@ -62,9 +69,12 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Disco {
         slots: &mut Slots<'_, A, S>,
     ) -> Result<(), RegistrationError> {
         slots.iq(SERVER_INFO, self.clone())?;
-        slots.iq(SERVER_ITEMS, self.clone())?;
-        slots.iq(ACCOUNT_INFO, self.clone())?;
-        slots.iq(ACCOUNT_ITEMS, self)?;
+        slots.iq(SERVER_ITEMS, self)?;
+        let accounts = Arc::new(AccountDisco {
+            nodes: slots.account_nodes_slot(),
+        });
+        slots.iq(ACCOUNT_INFO, accounts.clone())?;
+        slots.iq(ACCOUNT_ITEMS, accounts)?;
         slots.disco_identity(DiscoScope::Account, ACCOUNT_IDENTITY);
         slots.disco_feature(DiscoScope::Account, INFO_NAMESPACE);
         slots.disco_feature(DiscoScope::Account, ITEMS_NAMESPACE);
@@ -75,125 +85,15 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Disco {
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Disco {
+impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for AccountDisco<A, S> {
     fn get<'a>(
         &'a self,
         request: IqRequest<'a, A>,
-        _transaction: &'a S::Read,
+        transaction: &'a S::Read,
         response: &'a mut Arena<A>,
     ) -> IqFuture<'a, A> {
-        Box::pin(async move {
-            let query = Query::parse(request.payload)
-                .map_err(|_| StanzaErrorCondition::InternalServerError)?
-                .ok_or(HandlerError::described(StanzaErrorCondition::BadRequest,
-                    lonewolf_xmpp::stanza::StanzaErrorText::Static("Discovery requires a query element in the disco#info or disco#items namespace.")))?;
-            let payload = if request.target.localpart().is_none() {
-                let result = answer_server(query, request.discovery, response);
-                let outcome = if query.node.is_some() {
-                    "unknown_node"
-                } else {
-                    "answered"
-                };
-                if result.is_ok() || matches!(result, Err(StanzaErrorCondition::ItemNotFound)) {
-                    match query.kind {
-                        QueryKind::Info => tracing::debug!(
-                            operation = "disco_info",
-                            scope = "server",
-                            outcome,
-                            "discovery query answered"
-                        ),
-                        QueryKind::Items => tracing::debug!(
-                            operation = "disco_items",
-                            scope = "server",
-                            outcome,
-                            item_count = if query.node.is_none() {
-                                request.discovery.services().len()
-                            } else {
-                                0
-                            },
-                            "discovery query answered"
-                        ),
-                    }
-                }
-                result?
-            } else {
-                let requester = request
-                    .requester
-                    .ok_or(StanzaErrorCondition::InternalServerError)?;
-                let account = request.target;
-                let answer = account_answer(query.kind, requester, query.node);
-                let mut item_count = 0;
-                let result: Result<_, HandlerError> = match answer {
-                    AccountAnswer::ServiceUnavailable => {
-                        Err(StanzaErrorCondition::ServiceUnavailable.into())
-                    }
-                    AccountAnswer::ItemNotFound => Err(StanzaErrorCondition::ItemNotFound.into()),
-                    AccountAnswer::EmptyItems => items_in(query.node, &[], response)
-                        .map_err(|_| StanzaErrorCondition::ResourceConstraint.into()),
-                    AccountAnswer::Info => info_in(
-                        None,
-                        request.discovery.identities(DiscoScope::Account),
-                        request.discovery.features(DiscoScope::Account),
-                        response,
-                    )
-                    .map_err(|_| StanzaErrorCondition::ResourceConstraint.into()),
-                    AccountAnswer::Resources => {
-                        let account = AccountKey::try_from(request.target)
-                            .map_err(|_| StanzaErrorCondition::InternalServerError)?;
-                        let resources =
-                            request.sessions.resources(&account).await.map_err(|_| {
-                                HandlerError::Internal {
-                                    condition: StanzaErrorCondition::InternalServerError,
-                                    failure: Failure {
-                                        kind: FailureKind::Delivery,
-                                        operation: "disco_items_resources",
-                                    },
-                                }
-                            })?;
-                        item_count = resources
-                            .iter()
-                            .filter(|resource| requester == Requester::Owner || resource.available)
-                            .count();
-                        resource_items(request.target.as_str(), requester, &resources, response)
-                            .map_err(|_| StanzaErrorCondition::ResourceConstraint.into())
-                    }
-                };
-                if result.is_ok()
-                    || matches!(
-                        result,
-                        Err(HandlerError::Stanza(
-                            StanzaErrorCondition::ServiceUnavailable
-                                | StanzaErrorCondition::ItemNotFound
-                        ))
-                    )
-                {
-                    let outcome = match answer {
-                        AccountAnswer::ServiceUnavailable | AccountAnswer::EmptyItems => "hidden",
-                        AccountAnswer::ItemNotFound => "unknown_node",
-                        AccountAnswer::Info | AccountAnswer::Resources => "answered",
-                    };
-                    match query.kind {
-                        QueryKind::Info => tracing::debug!(
-                            operation = "disco_info",
-                            scope = "account",
-                            outcome,
-                            owner_jid = ?account.as_str(),
-                            "discovery query answered"
-                        ),
-                        QueryKind::Items => tracing::debug!(
-                            operation = "disco_items",
-                            scope = "account",
-                            outcome,
-                            item_count,
-                            owner_jid = ?account.as_str(),
-                            "discovery query answered"
-                        ),
-                    }
-                }
-                result?
-            };
-            Ok(IqReply::new(Some(payload), Effects::none()))
-        })
+        let nodes = self.nodes.get().map(|nodes| &**nodes);
+        Box::pin(answer(request, nodes, transaction, response))
     }
 
     fn get_missing_account(
@@ -201,10 +101,26 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Disco {
         request: IqRequest<'_, A>,
         response: &mut Arena<A>,
     ) -> Result<Option<Element>, IqError> {
-        let query = Query::parse(request.payload)
-            .map_err(|_| StanzaErrorCondition::InternalServerError)?
-            .ok_or(HandlerError::described(StanzaErrorCondition::BadRequest,
-                    lonewolf_xmpp::stanza::StanzaErrorText::Static("Discovery requires a query element in the disco#info or disco#items namespace.")))?;
+        IqHandler::<A, S>::get_missing_account(&Disco, request, response)
+    }
+}
+
+impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Disco {
+    fn get<'a>(
+        &'a self,
+        request: IqRequest<'a, A>,
+        transaction: &'a S::Read,
+        response: &'a mut Arena<A>,
+    ) -> IqFuture<'a, A> {
+        Box::pin(answer::<A, S>(request, None, transaction, response))
+    }
+
+    fn get_missing_account(
+        &self,
+        request: IqRequest<'_, A>,
+        response: &mut Arena<A>,
+    ) -> Result<Option<Element>, IqError> {
+        let query = parse(request.payload)?;
         let result: Result<_, HandlerError> =
             match account_answer(query.kind, Requester::Other, query.node) {
                 AccountAnswer::ServiceUnavailable => {
@@ -243,6 +159,178 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Disco {
     }
 }
 
+async fn answer<A: ChunkAllocator, S: Storage>(
+    request: IqRequest<'_, A>,
+    nodes: Option<&dyn AccountNodes<A, S>>,
+    transaction: &S::Read,
+    response: &mut Arena<A>,
+) -> Result<IqReply<A>, IqError> {
+    let payload = if request.target.localpart().is_none() {
+        server_payload(request, response)?
+    } else {
+        account_payload(request, nodes, transaction, response).await?
+    };
+    Ok(IqReply::new(Some(payload), Effects::none()))
+}
+
+fn parse<R: ArenaRead>(payload: ElementRef<'_, R>) -> Result<Query<'_>, HandlerError> {
+    Query::parse(payload)
+        .map_err(|_| StanzaErrorCondition::InternalServerError)?
+        .ok_or(HandlerError::described(
+            StanzaErrorCondition::BadRequest,
+            StanzaErrorText::Static(
+                "Discovery requires a query element in the disco#info or disco#items namespace.",
+            ),
+        ))
+}
+
+fn server_payload<A: ChunkAllocator>(
+    request: IqRequest<'_, A>,
+    response: &mut Arena<A>,
+) -> Result<Element, IqError> {
+    let query = parse(request.payload)?;
+    let result = answer_server(query, request.discovery, response);
+    let outcome = if query.node.is_some() {
+        "unknown_node"
+    } else {
+        "answered"
+    };
+    if result.is_ok() || matches!(result, Err(StanzaErrorCondition::ItemNotFound)) {
+        match query.kind {
+            QueryKind::Info => tracing::debug!(
+                operation = "disco_info",
+                scope = "server",
+                outcome,
+                "discovery query answered"
+            ),
+            QueryKind::Items => tracing::debug!(
+                operation = "disco_items",
+                scope = "server",
+                outcome,
+                item_count = if query.node.is_none() {
+                    request.discovery.services().len()
+                } else {
+                    0
+                },
+                "discovery query answered"
+            ),
+        }
+    }
+    Ok(result?)
+}
+
+async fn account_payload<A: ChunkAllocator, S: Storage>(
+    request: IqRequest<'_, A>,
+    nodes: Option<&dyn AccountNodes<A, S>>,
+    transaction: &S::Read,
+    response: &mut Arena<A>,
+) -> Result<Element, IqError> {
+    let paging = rsm::Request::parse(&request.payload);
+    let query = parse(request.payload)?;
+    let requester = request
+        .requester
+        .ok_or(StanzaErrorCondition::InternalServerError)?;
+    let account = request.target;
+    let key =
+        AccountKey::try_from(account).map_err(|_| StanzaErrorCondition::InternalServerError)?;
+    if let Some(nodes) = nodes.filter(|_| query.node.is_some()) {
+        let found = nodes
+            .node(&key, request.sender, query, paging, transaction, response)
+            .await?;
+        if let NodeAnswer::Found(payload) = found {
+            tracing::debug!(
+                operation = match query.kind {
+                    QueryKind::Info => "disco_info",
+                    QueryKind::Items => "disco_items",
+                },
+                scope = "node",
+                outcome = "answered",
+                owner_jid = ?account.as_str(),
+                "discovery query answered"
+            );
+            return Ok(payload);
+        }
+    }
+    let answer = account_answer(query.kind, requester, query.node);
+    let mut items = Vec::new();
+    let result: Result<_, HandlerError> = match answer {
+        AccountAnswer::ServiceUnavailable => Err(StanzaErrorCondition::ServiceUnavailable.into()),
+        AccountAnswer::ItemNotFound => Err(StanzaErrorCondition::ItemNotFound.into()),
+        AccountAnswer::EmptyItems => {
+            if let Some(nodes) = nodes.filter(|_| query.node.is_none()) {
+                nodes
+                    .list(&key, request.sender, transaction, response, &mut items)
+                    .await?;
+            }
+            items_in(query.node, &items, response)
+                .map_err(|_| StanzaErrorCondition::ResourceConstraint.into())
+        }
+        AccountAnswer::Info => info_in(
+            None,
+            request.discovery.identities(DiscoScope::Account),
+            request.discovery.features(DiscoScope::Account),
+            response,
+        )
+        .map_err(|_| StanzaErrorCondition::ResourceConstraint.into()),
+        AccountAnswer::Resources => {
+            let resources =
+                request
+                    .sessions
+                    .resources(&key)
+                    .await
+                    .map_err(|_| HandlerError::Internal {
+                        condition: StanzaErrorCondition::InternalServerError,
+                        failure: Failure {
+                            kind: FailureKind::Delivery,
+                            operation: "disco_items_resources",
+                        },
+                    })?;
+            items = resource_items(account.as_str(), requester, &resources, response)
+                .map_err(|_| StanzaErrorCondition::ResourceConstraint)?;
+            if let Some(nodes) = nodes {
+                nodes
+                    .list(&key, request.sender, transaction, response, &mut items)
+                    .await?;
+            }
+            items_in(None, &items, response)
+                .map_err(|_| StanzaErrorCondition::ResourceConstraint.into())
+        }
+    };
+    if result.is_ok()
+        || matches!(
+            result,
+            Err(HandlerError::Stanza(
+                StanzaErrorCondition::ServiceUnavailable | StanzaErrorCondition::ItemNotFound
+            ))
+        )
+    {
+        let outcome = match answer {
+            AccountAnswer::EmptyItems if !items.is_empty() => "answered",
+            AccountAnswer::ServiceUnavailable | AccountAnswer::EmptyItems => "hidden",
+            AccountAnswer::ItemNotFound => "unknown_node",
+            AccountAnswer::Info | AccountAnswer::Resources => "answered",
+        };
+        match query.kind {
+            QueryKind::Info => tracing::debug!(
+                operation = "disco_info",
+                scope = "account",
+                outcome,
+                owner_jid = ?account.as_str(),
+                "discovery query answered"
+            ),
+            QueryKind::Items => tracing::debug!(
+                operation = "disco_items",
+                scope = "account",
+                outcome,
+                item_count = items.len(),
+                owner_jid = ?account.as_str(),
+                "discovery query answered"
+            ),
+        }
+    }
+    Ok(result?)
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum AccountAnswer {
     ServiceUnavailable,
@@ -268,7 +356,7 @@ fn resource_items<A: ChunkAllocator>(
     requester: Requester,
     resources: &[BoundResource],
     response: &mut Arena<A>,
-) -> Result<Element, BuildError> {
+) -> Result<Vec<Element>, BuildError> {
     let mut jid = String::new();
     let mut items = Vec::with_capacity(resources.len());
     for resource in resources {
@@ -281,7 +369,7 @@ fn resource_items<A: ChunkAllocator>(
         jid.push_str(&resource.resource);
         items.push(item_in(&jid, None, None, response)?);
     }
-    items_in(None, &items, response)
+    Ok(items)
 }
 
 fn answer_server<A: ChunkAllocator>(

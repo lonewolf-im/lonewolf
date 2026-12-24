@@ -4,12 +4,12 @@ use std::mem::take;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 
-use ::redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
+use ::redb::{Range, ReadableTable, Table, TableDefinition, WriteTransaction};
 
 use super::{
     MAX_PUBSUB_ITEM_ID_BYTES, MAX_PUBSUB_NODE_ID_BYTES, MAX_PUBSUB_NODE_RECORD_BYTES,
-    NewPubsubItem, PubsubError, PubsubItemPage, PubsubPut, PubsubQuota, PubsubReads, PubsubUsage,
-    PubsubWrites, StoredPubsubItem, StoredPubsubNode,
+    NewPubsubItem, PubsubError, PubsubItemIdPage, PubsubItemPage, PubsubPageLimits, PubsubPut,
+    PubsubQuota, PubsubReads, PubsubUsage, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
 use crate::redb::{RedbBackendRead, RedbBackendWrite, storage_error, successor};
 use crate::{StorageError, StorageErrorKind};
@@ -195,8 +195,13 @@ macro_rules! pubsub_reads {
                 service: &str,
                 node: &str,
             ) -> Result<Option<StoredPubsubItem>, PubsubError> {
+                let limits = PubsubPageLimits {
+                    items: NonZeroUsize::MIN,
+                    payload_bytes: NonZeroUsize::MAX,
+                    row_bytes: NonZeroUsize::MAX,
+                };
                 let mut page = self
-                    .pubsub_items_before(service, node, None, NonZeroUsize::MIN, NonZeroUsize::MAX)
+                    .pubsub_items_before(service, node, None, limits)
                     .await?;
                 Ok(page.items.pop())
             }
@@ -206,15 +211,31 @@ macro_rules! pubsub_reads {
                 service: &str,
                 node: &str,
                 before: Option<u64>,
-                limit: NonZeroUsize,
-                max_bytes: NonZeroUsize,
+                limits: PubsubPageLimits,
             ) -> Result<PubsubItemPage, PubsubError> {
                 let service = Box::<str>::from(service);
                 let node = Box::<str>::from(node);
                 self.run(move |transaction| {
                     let items = transaction.open_table(ITEMS).map_err(storage_error)?;
                     let order = transaction.open_table(ITEM_ORDER).map_err(storage_error)?;
-                    items_before(&items, &order, (&service, &node), before, limit, max_bytes)
+                    items_before(&items, &order, (&service, &node), before, limits)
+                })
+                .await
+            }
+
+            async fn pubsub_item_ids_before(
+                &self,
+                service: &str,
+                node: &str,
+                before: Option<u64>,
+                limit: NonZeroUsize,
+                max_bytes: NonZeroUsize,
+            ) -> Result<PubsubItemIdPage, PubsubError> {
+                let service = Box::<str>::from(service);
+                let node = Box::<str>::from(node);
+                self.run(move |transaction| {
+                    let order = transaction.open_table(ITEM_ORDER).map_err(storage_error)?;
+                    item_ids_before(&order, (&service, &node), before, limit, max_bytes)
                 })
                 .await
             }
@@ -855,20 +876,13 @@ fn items_before(
     order: &impl ReadableTable<(&'static str, &'static str, u64), &'static str>,
     (service, node): (&str, &str),
     before: Option<u64>,
-    limit: NonZeroUsize,
-    max_bytes: NonZeroUsize,
+    limits: PubsubPageLimits,
 ) -> Result<PubsubItemPage, PubsubError> {
-    let end = before.map_or(Bound::Included((service, node, u64::MAX)), |sequence| {
-        Bound::Excluded((service, node, sequence))
-    });
     let mut page = PubsubItemPage::default();
-    let mut bytes = 0usize;
-    for entry in order
-        .range((Bound::Included((service, node, 0)), end))
-        .map_err(storage_error)?
-        .rev()
-    {
-        if page.items.len() == limit.get() {
+    let mut payload_bytes = 0usize;
+    let mut read_bytes = 0u64;
+    for entry in order_before(order, (service, node), before)?.rev() {
+        if page.items.len() == limits.items.get() {
             return Ok(page);
         }
         let (_, id) = entry.map_err(storage_error)?;
@@ -877,14 +891,55 @@ fn items_before(
             .map_err(storage_error)?
             .ok_or_else(corrupt)?;
         let item = ItemRow::decode(row.value()).ok_or_else(corrupt)?;
-        bytes = bytes.saturating_add(item.payload.len());
-        if bytes > max_bytes.get() && !page.items.is_empty() {
+        payload_bytes = payload_bytes.saturating_add(item.payload.len());
+        read_bytes += row_bytes(&[service, node, id.value()], row.value().len());
+        let is_full = payload_bytes > limits.payload_bytes.get()
+            || read_bytes > limits.row_bytes.get() as u64;
+        if is_full && !page.items.is_empty() {
             return Ok(page);
         }
         page.items.push(item.to_stored(id.value()));
     }
     page.complete = true;
     Ok(page)
+}
+
+fn item_ids_before(
+    order: &impl ReadableTable<(&'static str, &'static str, u64), &'static str>,
+    (service, node): (&str, &str),
+    before: Option<u64>,
+    limit: NonZeroUsize,
+    max_bytes: NonZeroUsize,
+) -> Result<PubsubItemIdPage, PubsubError> {
+    let mut page = PubsubItemIdPage::default();
+    let mut bytes = 0u64;
+    for entry in order_before(order, (service, node), before)?.rev() {
+        if page.items.len() == limit.get() {
+            return Ok(page);
+        }
+        let (key, id) = entry.map_err(storage_error)?;
+        bytes += row_bytes(&[service, node, id.value()], SEQUENCE_BYTES);
+        if bytes > max_bytes.get() as u64 && !page.items.is_empty() {
+            return Ok(page);
+        }
+        page.items.push((key.value().2, id.value().to_owned()));
+    }
+    page.complete = true;
+    Ok(page)
+}
+
+/// The order rows of a node below the sequence number `before`, oldest first.
+fn order_before<'a>(
+    order: &'a impl ReadableTable<(&'static str, &'static str, u64), &'static str>,
+    (service, node): (&str, &str),
+    before: Option<u64>,
+) -> Result<Range<'a, (&'static str, &'static str, u64), &'static str>, StorageError> {
+    let end = before.map_or(Bound::Included((service, node, u64::MAX)), |sequence| {
+        Bound::Excluded((service, node, sequence))
+    });
+    order
+        .range((Bound::Included((service, node, 0)), end))
+        .map_err(storage_error)
 }
 
 fn subscriptions_after(

@@ -24,7 +24,9 @@ use crate::pubsub::{
 /// stanza.
 const MAX_LIST_BYTES: usize = 131_072;
 const ENTRY_MARKUP: usize = "<item jid=\"\" node=\"\"/>".len();
-const NODES_PER_READ: NonZeroUsize = NonZeroUsize::new(32).unwrap();
+/// The most bytes of nodes that one list reads before its last read. The asker may see none of them.
+const MAX_READ_BYTES: usize = 262_144;
+const NODES_PER_READ: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
     fn list<'a>(
@@ -41,7 +43,8 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
             let mut groups = None;
             let mut after = None;
             let mut room = MAX_LIST_BYTES;
-            loop {
+            let mut read = 0;
+            while read <= MAX_READ_BYTES {
                 let nodes = transaction
                     .pubsub_nodes_after(service, after.as_deref(), NODES_PER_READ)
                     .await
@@ -50,6 +53,7 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
                     return Ok(());
                 }
                 for stored in nodes {
+                    read += service.len() + stored.node.len() + stored.record.len();
                     let config = NodeConfig::decode(&stored.record);
                     let is_by_group = config
                         .as_ref()
@@ -78,6 +82,7 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
                     after = Some(stored.node);
                 }
             }
+            Ok(())
         })
     }
 

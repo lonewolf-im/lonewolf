@@ -575,6 +575,8 @@ pub enum Refusal {
     },
     /// The reply does not fit the memory that one reply may use.
     ReplyTooComplex,
+    /// The named items take more to find than the server reads for one request.
+    NamedTooLarge,
     /// The server has no memory left for the request now.
     Overloaded,
     Internal,
@@ -657,6 +659,7 @@ impl Refusal {
             | Self::NodeLimit { .. }
             | Self::ByteLimit { .. }
             | Self::ReplyTooComplex
+            | Self::NamedTooLarge
             | Self::Overloaded => StanzaErrorCondition::ResourceConstraint,
             Self::Unsupported(_) | Self::UnsupportedPaging => {
                 StanzaErrorCondition::FeatureNotImplemented
@@ -757,6 +760,9 @@ impl Refusal {
             Self::TooManySubscriptions => "The node takes no more subscriptions. Try again later.",
             Self::ReplyTooComplex => {
                 "The items have too many elements for one reply. Ask for fewer items."
+            }
+            Self::NamedTooLarge => {
+                "The named items are too large to find in one request. Name fewer items."
             }
             _ => return self.condition().default_text(),
         })

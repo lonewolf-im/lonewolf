@@ -309,7 +309,8 @@ impl Denial {
             | Refusal::NodeLimit { .. }
             | Refusal::ByteLimit { .. }
             | Refusal::TooManySubscriptions
-            | Refusal::ReplyTooComplex => RequestOutcome::Limit,
+            | Refusal::ReplyTooComplex
+            | Refusal::NamedTooLarge => RequestOutcome::Limit,
             Refusal::Forbidden
             | Refusal::PresenceRequired
             | Refusal::NotInRosterGroup

@@ -13,8 +13,8 @@ use futures_executor::block_on;
 use super::redb::{ITEM_ORDER, ITEMS, NODES, SERVICES, SUBSCRIPTIONS};
 use super::{
     MAX_PUBSUB_ITEM_ID_BYTES, MAX_PUBSUB_NODE_ID_BYTES, MAX_PUBSUB_NODE_RECORD_BYTES,
-    NewPubsubItem, PubsubError, PubsubItemPage, PubsubPut, PubsubQuota, PubsubReads, PubsubUsage,
-    PubsubWrites, StoredPubsubItem, StoredPubsubNode,
+    NewPubsubItem, PubsubError, PubsubItemPage, PubsubPageLimits, PubsubPut, PubsubQuota,
+    PubsubReads, PubsubUsage, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
 use crate::account::{AccountReads, AccountWrites};
 use crate::tests::{TestResult, assert_storage_error, key, new_account, write};
@@ -72,13 +72,19 @@ fn ids(page: &PubsubItemPage) -> Vec<&str> {
     page.items.iter().map(|item| item.id.as_str()).collect()
 }
 
+const NO_LIMITS: PubsubPageLimits = PubsubPageLimits {
+    items: NonZeroUsize::MAX,
+    payload_bytes: NonZeroUsize::MAX,
+    row_bytes: NonZeroUsize::MAX,
+};
+
 async fn all_items(
     reader: &impl PubsubReads,
     service: &str,
     node: &str,
 ) -> TestResult<PubsubItemPage> {
     let page = reader
-        .pubsub_items_before(service, node, None, NonZeroUsize::MAX, NonZeroUsize::MAX)
+        .pubsub_items_before(service, node, None, NO_LIMITS)
         .await?;
     assert!(page.complete);
     Ok(page)
@@ -223,6 +229,8 @@ on_each_backend!(
     writes_over_the_byte_limit_change_nothing,
     a_service_at_its_byte_limit_accepts_smaller_and_equal_replacements,
     items_are_read_newest_first_within_the_limits_of_a_page,
+    a_page_of_items_ends_when_their_rows_are_long,
+    item_ids_are_read_newest_first_whatever_the_size_of_the_items,
     updating_a_node_replaces_its_record_and_removes_the_oldest_items,
     purging_a_node_keeps_the_node_and_its_subscriptions,
     deleting_a_node_removes_only_its_own_rows,
@@ -655,9 +663,14 @@ fn items_are_read_newest_first_within_the_limits_of_a_page<S: Storage>(storage: 
         writer.commit().await?;
 
         let reader = storage.begin_read().await?;
-        let page = async |before, limit, max_bytes| -> TestResult<(Vec<String>, bool)> {
+        let page = async |before, items, payload_bytes| -> TestResult<(Vec<String>, bool)> {
+            let limits = PubsubPageLimits {
+                items,
+                payload_bytes,
+                ..NO_LIMITS
+            };
             let page = reader
-                .pubsub_items_before(SERVICE, NODE, before, limit, max_bytes)
+                .pubsub_items_before(SERVICE, NODE, before, limits)
                 .await?;
             let ids = page.items.into_iter().map(|item| item.id).collect();
             Ok((ids, page.complete))
@@ -695,6 +708,77 @@ fn items_are_read_newest_first_within_the_limits_of_a_page<S: Storage>(storage: 
         for (service, node) in [("a@", NODE), (SERVICE, "urn:example:nod")] {
             assert!(all_items(&reader, service, node).await?.items.is_empty());
             assert!(reader.pubsub_last_item(service, node).await?.is_none());
+        }
+        Ok(())
+    })
+}
+
+fn a_page_of_items_ends_when_their_rows_are_long(storage: impl Storage) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        writer.create_pubsub_node(SERVICE, NODE, b"", QUOTA).await?;
+        let created = writer.pubsub_usage(SERVICE).await?.bytes;
+        put_items(&mut writer, SERVICE, NODE, &["a", "b", "c"]).await?;
+        let row = usize::try_from(writer.pubsub_usage(SERVICE).await?.bytes - created)? / 3;
+        for (row_bytes, found, complete) in [
+            (3 * row, &["c", "b", "a"][..], true),
+            (3 * row - 1, &["c", "b"], false),
+            (2 * row - 1, &["c"], false),
+            (1, &["c"], false),
+        ] {
+            let limits = PubsubPageLimits {
+                row_bytes: count(row_bytes),
+                ..NO_LIMITS
+            };
+            let page = writer
+                .pubsub_items_before(SERVICE, NODE, None, limits)
+                .await?;
+            assert_eq!((ids(&page).as_slice(), page.complete), (found, complete));
+        }
+        Ok(())
+    })
+}
+
+fn item_ids_are_read_newest_first_whatever_the_size_of_the_items(
+    storage: impl Storage,
+) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        for node in [NODE, "urn:example:node2"] {
+            writer.create_pubsub_node(SERVICE, node, b"", QUOTA).await?;
+        }
+        for (id, payload) in [("a", "1"), ("b", &"2".repeat(500)), ("c", "3")] {
+            writer
+                .put_pubsub_item(SERVICE, NODE, item(id, payload), count(9), QUOTA)
+                .await?;
+        }
+        put_items(&mut writer, SERVICE, "urn:example:node2", &["other"]).await?;
+        let row = SERVICE.len() + NODE.len() + "a".len() + size_of::<u64>();
+        const MAX: NonZeroUsize = NonZeroUsize::MAX;
+        for (before, limit, max_bytes, found, complete) in [
+            (None, MAX, MAX, &[(3, "c"), (2, "b"), (1, "a")][..], true),
+            (None, count(2), MAX, &[(3, "c"), (2, "b")], false),
+            (
+                None,
+                MAX,
+                count(3 * row),
+                &[(3, "c"), (2, "b"), (1, "a")],
+                true,
+            ),
+            (None, MAX, count(3 * row - 1), &[(3, "c"), (2, "b")], false),
+            (None, MAX, count(1), &[(3, "c")], false),
+            (Some(3), MAX, MAX, &[(2, "b"), (1, "a")], true),
+            (Some(1), MAX, MAX, &[], true),
+        ] {
+            let page = writer
+                .pubsub_item_ids_before(SERVICE, NODE, before, limit, max_bytes)
+                .await?;
+            let ids: Vec<_> = page
+                .items
+                .iter()
+                .map(|(sequence, id)| (*sequence, id.as_str()))
+                .collect();
+            assert_eq!((ids.as_slice(), page.complete), (found, complete));
         }
         Ok(())
     })

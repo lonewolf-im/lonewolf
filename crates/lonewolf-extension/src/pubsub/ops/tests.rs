@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_executor::block_on;
-use lonewolf_storage::pubsub::{MAX_PUBSUB_NODE_RECORD_BYTES, PubsubUsage};
+use lonewolf_storage::pubsub::{MAX_PUBSUB_NODE_RECORD_BYTES, PubsubItemPage, PubsubUsage};
 use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
 use lonewolf_util::arena::GlobalChunkAllocator;
 use lonewolf_xmpp::jid::Jid;
@@ -27,6 +28,8 @@ const COMPANY: Standing<'_> = Standing::Contact {
 struct Service {
     storage: RedbStorage,
     profile: Profile,
+    /// What the last retrieval or discovery query read.
+    read_bytes: AtomicUsize,
     _directory: tempfile::TempDir,
 }
 
@@ -36,6 +39,7 @@ impl Service {
         Ok(Self {
             storage: RedbStorage::open(directory.path().join("pubsub.redb"))?,
             profile: profile(),
+            read_bytes: AtomicUsize::new(0),
             _directory: directory,
         })
     }
@@ -52,6 +56,14 @@ impl Service {
             service: SERVICE,
             profile: &self.profile,
             standing,
+        }
+    }
+
+    fn metered<'a>(&'a self, transaction: &'a <RedbStorage as Storage>::Read) -> Metered<'a> {
+        self.read_bytes.store(0, Ordering::Relaxed);
+        Metered {
+            transaction,
+            bytes: &self.read_bytes,
         }
     }
 
@@ -170,7 +182,7 @@ impl Service {
                 retrieve(
                     &self.context(standing),
                     &request,
-                    &transaction,
+                    &self.metered(&transaction),
                     &mut response,
                 )
                 .await,
@@ -409,6 +421,7 @@ fn pages(service: &Service, items: &str) -> TestResult<Vec<Listing>> {
             set(&format!("<before>{first}</before>"))
         ))?;
         assert!(!next.ids.is_empty());
+        assert_ne!(next.ids, last.ids, "a page is repeated");
         pages.push(next);
     }
     Ok(pages)
@@ -1740,14 +1753,14 @@ impl Service {
     fn describe(
         &self,
         answer: impl AsyncFnOnce(
-            &<RedbStorage as Storage>::Read,
+            &Metered<'_>,
             &mut Arena<GlobalChunkAllocator>,
         ) -> Result<Element, Refusal>,
     ) -> TestResult<Result<String, Refusal>> {
         let mut response = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
         let answer = block_on(async {
             let transaction = self.storage.begin_read().await?;
-            TestResult::Ok(answer(&transaction, &mut response).await)
+            TestResult::Ok(answer(&self.metered(&transaction), &mut response).await)
         })?;
         Ok(match answer {
             Ok(element) => {
@@ -1789,29 +1802,293 @@ fn a_node_is_described_to_those_who_may_read_it() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn a_list_of_large_items_reads_a_bounded_part_of_them() -> TestResult {
-    let mut service = Service::unlimited()?;
-    service.profile.max_items = NonZeroU32::new(64).ok_or("no items")?;
-    let payload = format!("<a xmlns='urn:a'>{}</a>", "x".repeat(60_000));
-    for item in 0..12 {
-        service.publish("n", &format!("{item:02}"), &payload)?;
+/// Counts the bytes of the rows that a request reads.
+struct Metered<'a> {
+    transaction: &'a <RedbStorage as Storage>::Read,
+    bytes: &'a AtomicUsize,
+}
+
+impl Metered<'_> {
+    fn count(&self, row: &[&str], value: usize) {
+        let bytes = row.iter().map(|part| part.len()).sum::<usize>() + value;
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
     }
-    let mut before = None;
-    for names in [["11", "04"], ["03", "00"]] {
-        let page = service
-            .discover(&Standing::Owner, "n", before.as_deref())?
-            .map_err(|_| "refused")?;
-        assert!(page.contains("<count>12</count>"), "{page}");
-        for name in names {
-            assert!(page.contains(&format!("name=\"{name}\"")), "{page}");
+
+    fn count_item(&self, service: &str, node: &str, item: &StoredPubsubItem) {
+        let StoredPubsubItem { id, publisher, .. } = item;
+        self.count(&[service, node, id, publisher], item.payload.len());
+    }
+}
+
+impl PubsubReads for Metered<'_> {
+    async fn pubsub_node(
+        &self,
+        service: &str,
+        node: &str,
+    ) -> Result<Option<StoredPubsubNode>, PubsubError> {
+        let found = self.transaction.pubsub_node(service, node).await?;
+        if let Some(stored) = &found {
+            self.count(&[service, node], stored.record.len());
         }
-        assert_eq!(page.contains("name=\"03\""), before.is_some(), "{page}");
-        before = page
-            .split_once("</first>")
-            .and_then(|(head, _)| head.rsplit_once('>'))
-            .map(|(_, first)| first.to_owned());
+        Ok(found)
     }
+
+    async fn pubsub_nodes_after(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: NonZeroUsize,
+    ) -> Result<Vec<StoredPubsubNode>, PubsubError> {
+        unreachable!("no read of a node lists all of them")
+    }
+
+    async fn pubsub_item(
+        &self,
+        service: &str,
+        node: &str,
+        item: &str,
+    ) -> Result<Option<StoredPubsubItem>, PubsubError> {
+        let found = self.transaction.pubsub_item(service, node, item).await?;
+        if let Some(item) = &found {
+            self.count_item(service, node, item);
+        }
+        Ok(found)
+    }
+
+    async fn pubsub_last_item(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<StoredPubsubItem>, PubsubError> {
+        unreachable!("no request asks only for the last item")
+    }
+
+    async fn pubsub_items_before(
+        &self,
+        service: &str,
+        node: &str,
+        before: Option<u64>,
+        limits: PubsubPageLimits,
+    ) -> Result<PubsubItemPage, PubsubError> {
+        let page = self
+            .transaction
+            .pubsub_items_before(service, node, before, limits)
+            .await?;
+        for item in &page.items {
+            self.count_item(service, node, item);
+        }
+        Ok(page)
+    }
+
+    async fn pubsub_item_ids_before(
+        &self,
+        service: &str,
+        node: &str,
+        before: Option<u64>,
+        limit: NonZeroUsize,
+        max_bytes: NonZeroUsize,
+    ) -> Result<PubsubItemIdPage, PubsubError> {
+        let page = self
+            .transaction
+            .pubsub_item_ids_before(service, node, before, limit, max_bytes)
+            .await?;
+        for (sequence, id) in &page.items {
+            self.count(&[service, node, id], size_of_val(sequence));
+        }
+        Ok(page)
+    }
+
+    async fn pubsub_subscription(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<Vec<u8>>, PubsubError> {
+        unreachable!("no read of a node looks at its subscriptions")
+    }
+
+    async fn pubsub_subscriptions_after(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: NonZeroUsize,
+    ) -> Result<Vec<(String, Vec<u8>)>, PubsubError> {
+        unreachable!("no read of a node looks at its subscriptions")
+    }
+
+    async fn pubsub_usage(&self, _: &str) -> Result<PubsubUsage, PubsubError> {
+        unreachable!("no read of a node looks at the quota")
+    }
+}
+
+fn naming(ids: impl IntoIterator<Item = String>) -> String {
+    let items: String = ids
+        .into_iter()
+        .map(|id| format!("<item id='{id}'/>"))
+        .collect();
+    format!("<items node='n'>{items}</items>")
+}
+
+fn text(bytes: usize) -> String {
+    format!("<a xmlns='urn:a'>{}</a>", "x".repeat(bytes))
+}
+
+#[test]
+fn many_large_items_are_named_in_one_request_that_reads_few_of_them() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_items = NonZeroU32::new(64).ok_or("zero")?;
+    let id = |item: usize| format!("{:02}", (item * 7) % 60);
+    for item in 0..60 {
+        service.publish("n", &id(item), &text(60_000))?;
+    }
+    let every = naming((0..60).map(id));
+
+    let newest = service.list(&every)?;
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 600_000, "{read}");
+    assert_eq!(newest.ids, [id(58), id(59)]);
+    let paging = newest.paging()?;
+    assert_eq!(paging.index.as_deref(), Some("58"));
+    assert_eq!(paging.count.as_deref(), Some("60"));
+
+    let pages = pages(&service, &every)?;
+    let ids: Vec<_> = pages
+        .iter()
+        .rev()
+        .flat_map(|page| page.ids.clone())
+        .collect();
+    assert_eq!(ids, (0..60).map(id).collect::<Vec<_>>());
+    for page in &pages {
+        assert_eq!(page.paging()?.count.as_deref(), Some("60"));
+    }
+    Ok(())
+}
+
+#[test]
+fn small_items_are_all_returned_from_a_node_with_many_large_ones() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_items = NonZeroU32::new(128).ok_or("zero")?;
+    for item in 0..40 {
+        service.publish("n", &format!("small-{item:02}"), &text(100))?;
+        service.publish("n", &format!("large-{item:02}"), &text(60_000))?;
+    }
+    let small = || (0..40).map(|item| format!("small-{item:02}"));
+    let listing = service.list(&naming(small()))?;
+    assert_eq!((listing.ids, listing.page), (small().collect(), None));
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 20_000, "{read}");
+    Ok(())
+}
+
+#[test]
+fn named_items_far_back_in_a_long_node_are_never_reported_as_missing() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_items = NonZeroU32::new(256).ok_or("zero")?;
+    let old = |item: usize| format!("old-{item}");
+    for item in 0..6 {
+        service.publish("n", &old(item), &text(60_000))?;
+    }
+    let long = |item: usize| format!("{item:0>2000}");
+    for item in 0..150 {
+        service.publish("n", &long(item), &text(1))?;
+    }
+
+    assert_eq!(
+        service.read(&Standing::Owner, &naming((0..6).map(old)))?,
+        Err(Refusal::NamedTooLarge)
+    );
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 700_000, "{read}");
+    let mixed = naming((0..6).map(old).chain([long(149)]));
+    let newest = service.list(&mixed)?;
+    assert_eq!(newest.ids, [long(149)]);
+    let paging = newest.paging()?;
+    assert_eq!((&paging.index, &paging.count), (&None, &None));
+    let first = paging.first.as_deref().ok_or("missing first")?;
+    let before = set(&format!("<before>{first}</before>"));
+    assert_eq!(
+        service.read(&Standing::Owner, &format!("{mixed}{before}"))?,
+        Err(Refusal::NamedTooLarge)
+    );
+    let few = service.list(&naming((0..2).map(old)))?;
+    assert_eq!((few.ids, few.page), (vec![old(0), old(1)], None));
+
+    let pages = pages(&service, &naming((0..150).map(long)))?;
+    let first = pages[0].paging()?;
+    assert_eq!((&first.index, &first.count), (&None, &None));
+    let ids: Vec<_> = pages
+        .iter()
+        .rev()
+        .flat_map(|page| page.ids.clone())
+        .collect();
+    assert_eq!(ids, (0..150).map(long).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn short_items_of_a_node_with_a_long_name_are_read_in_bounded_parts() -> TestResult {
+    let mut service = Service::unlimited()?;
+    let node = "n".repeat(255);
+    service.fill(&node, 0..MAX_REPLY_ITEMS)?;
+    service.profile.max_items = NonZeroU32::MIN;
+    let items = format!("<items node='{node}'/>");
+    let newest = service.list(&items)?;
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 270_000, "{read}");
+    assert_eq!(newest.paging()?.count.as_deref(), Some("1024"));
+    let ids: Vec<_> = pages(&service, &items)?
+        .into_iter()
+        .rev()
+        .flat_map(|page| page.ids)
+        .collect();
+    assert_eq!(ids, numbers(0..MAX_REPLY_ITEMS));
+
+    let listed = service
+        .discover(&Standing::Owner, &node, None)?
+        .map_err(|_| "refused")?;
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 270_000, "{read}");
+    assert!(listed.contains("<count>1024</count>"));
+    Ok(())
+}
+
+#[test]
+fn many_named_items_with_long_rows_are_read_in_bounded_parts() -> TestResult {
+    let service = Service::unlimited()?;
+    let node = "n".repeat(200);
+    let id = |item: usize| format!("{item:04}");
+    for item in 0..MAX_REPLY_ITEMS {
+        service.publish(&node, &id(item), &text(40))?;
+    }
+    let every = naming((0..MAX_REPLY_ITEMS).map(id)).replace("node='n'", &format!("node='{node}'"));
+    let newest = service.list(&every)?;
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 770_000, "{read}");
+    assert_eq!(newest.paging()?.count.as_deref(), Some("1024"));
+    let ids: Vec<_> = pages(&service, &every)?
+        .into_iter()
+        .rev()
+        .flat_map(|page| page.ids)
+        .collect();
+    assert_eq!(ids, (0..MAX_REPLY_ITEMS).map(id).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn a_list_of_large_items_reads_only_their_ids() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_items = NonZeroU32::new(64).ok_or("zero")?;
+    for item in 0..12 {
+        service.publish("n", &format!("{item:02}"), &text(60_000))?;
+    }
+    let list = service
+        .discover(&Standing::Owner, "n", None)?
+        .map_err(|_| "refused")?;
+    assert_eq!(list.matches("<item ").count(), 12);
+    assert!(!list.contains("<set"), "{list}");
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 1_000, "{read}");
     Ok(())
 }
 

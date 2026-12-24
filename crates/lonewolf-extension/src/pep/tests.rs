@@ -1026,6 +1026,43 @@ fn requests_are_counted_by_what_kept_them_from_succeeding() -> TestResult {
 }
 
 #[test]
+fn a_list_of_nodes_with_long_settings_reads_a_bounded_part_of_them() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        let mut transaction = test.storage.begin_write().await?;
+        for node in 0..64 {
+            let quota = PepOptions::default().profile().quota;
+            transaction
+                .create_pubsub_node(ALICE, &format!("{node:02}"), &[0; 16_000], quota)
+                .await?;
+        }
+        transaction.commit().await?;
+
+        let provider = test
+            .registry
+            .account_nodes
+            .get()
+            .ok_or("missing provider")?;
+        let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+        let sender = Jid::parse_in(DESK, &mut arena)?;
+        let mut response = Arena::try_new(Default::default())?;
+        let mut items = Vec::new();
+        provider
+            .list(
+                &key(ALICE)?,
+                sender.resolve(&arena)?,
+                &test.storage.begin_read().await?,
+                &mut response,
+                &mut items,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(items.len(), 32);
+        Ok(())
+    })
+}
+
+#[test]
 fn a_list_of_nodes_with_long_names_stays_within_the_size_of_a_stanza() -> TestResult {
     block_on(async {
         let test = Harness::new(None).await?;

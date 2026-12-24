@@ -3,8 +3,8 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 
 use lonewolf_storage::pubsub::{
-    NewPubsubItem, PubsubError, PubsubQuota, PubsubReads, PubsubWrites, StoredPubsubItem,
-    StoredPubsubNode,
+    NewPubsubItem, PubsubError, PubsubItemIdPage, PubsubPageLimits, PubsubQuota, PubsubReads,
+    PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
 use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::Parsed;
@@ -29,9 +29,9 @@ pub use subscriptions::{Subscribed, subscribe, unsubscribe};
 const MAX_REPLY_BYTES: usize = 131_072;
 /// The arena memory that keeps a reply from taking another item, half of what an arena allows by default.
 const MAX_REPLY_MEMORY: usize = 4_194_304;
-const READ_BYTES: NonZeroUsize = NonZeroUsize::new(MAX_REPLY_BYTES).unwrap();
-/// How many reads one list of ids takes. Each one also reads the payloads, which the reply does not show.
-const MAX_ID_READS: usize = 4;
+/// The most bytes of rows that one search for items reads, besides its last row. Rows hold addresses that no reply
+/// shows, and a small request can name many large items.
+const MAX_READ_BYTES: NonZeroUsize = NonZeroUsize::new(262_144).unwrap();
 const ITEM_MARKUP: usize = "<item id=\"\"></item>".len();
 const ENTRY_MARKUP: usize = "<item jid=\"\" name=\"\"/>".len();
 const NODE_IDENTITY: Identity = Identity {
@@ -413,8 +413,8 @@ struct Page {
     cut: Option<u64>,
     /// An item before the paging position is not on the page.
     left_out: bool,
-    /// The items on every page together.
-    count: usize,
+    /// The items on every page together, when it is known.
+    count: Option<usize>,
 }
 
 impl Page {
@@ -426,7 +426,7 @@ impl Page {
             limit: window.limit(),
             cut: None,
             left_out: false,
-            count: 0,
+            count: None,
         }
     }
 
@@ -484,10 +484,10 @@ impl Page {
         if !self.left_out {
             return Some(0);
         }
-        window
-            .before
-            .is_none()
-            .then(|| self.count.saturating_sub(self.items.len()))
+        match window.before {
+            Some(_) => None,
+            None => self.count?.checked_sub(self.items.len()),
+        }
     }
 
     /// The paging element, for a requester that pages or that gets fewer items than it asked for.
@@ -510,7 +510,7 @@ impl Page {
                 index: self.first_index(window),
                 last,
             }),
-            count: Some(self.count),
+            count: self.count,
         }
         .build_in(response)
         .map(Some)
@@ -525,13 +525,18 @@ async fn newest<T: PubsubReads>(
     transaction: &T,
 ) -> Result<Page, Refusal> {
     let mut page = Page::new(window, ITEM_MARKUP);
-    page.count = usize::try_from(stored.items).map_err(|_| Refusal::Internal)?;
-    let Some(limit) = NonZeroUsize::new(window.limit()) else {
-        page.left_out = page.count > 0;
+    page.count = Some(usize::try_from(stored.items).map_err(|_| Refusal::Internal)?);
+    let Some(items) = NonZeroUsize::new(window.limit()) else {
+        page.left_out = stored.items > 0;
         return Ok(page);
     };
+    let limits = PubsubPageLimits {
+        items,
+        payload_bytes: const { NonZeroUsize::new(MAX_REPLY_BYTES).unwrap() },
+        row_bytes: MAX_READ_BYTES,
+    };
     let found = transaction
-        .pubsub_items_before(context.service, node, window.before, limit, READ_BYTES)
+        .pubsub_items_before(context.service, node, window.before, limits)
         .await
         .map_err(|error| refusal(error, &context.profile.quota, "pubsub_item_read"))?;
     for item in found.items {
@@ -541,7 +546,7 @@ async fn newest<T: PubsubReads>(
     Ok(page)
 }
 
-/// Like [`newest`], but drops each payload as soon as it is read.
+/// Like [`newest`], but finds only the ids.
 async fn newest_ids<T: PubsubReads>(
     context: &Context<'_>,
     node: &str,
@@ -550,32 +555,29 @@ async fn newest_ids<T: PubsubReads>(
     transaction: &T,
 ) -> Result<Page, Refusal> {
     let mut page = Page::new(window, ENTRY_MARKUP + escaped_len(context.service, true));
-    page.count = usize::try_from(stored.items).map_err(|_| Refusal::Internal)?;
-    let mut before = window.before;
-    let mut complete = page.count == 0;
-    let mut reads = 0..MAX_ID_READS;
-    while !complete
-        && page.cut.is_none()
-        && reads.next().is_some()
-        && let Some(limit) = NonZeroUsize::new(page.limit - page.items.len())
-    {
-        let found = transaction
-            .pubsub_items_before(context.service, node, before, limit, READ_BYTES)
-            .await
-            .map_err(|error| refusal(error, &context.profile.quota, "pubsub_item_read"))?;
-        complete = found.complete;
-        for item in found.items {
-            before = Some(item.sequence);
-            page.offer(StoredPubsubItem {
-                payload: String::new(),
-                ..item
-            });
-        }
+    page.count = Some(usize::try_from(stored.items).map_err(|_| Refusal::Internal)?);
+    let Some(limit) = NonZeroUsize::new(window.limit()) else {
+        page.left_out = stored.items > 0;
+        return Ok(page);
+    };
+    let found = index(context, node, window.before, limit, transaction).await?;
+    for (sequence, id) in found.items {
+        page.offer(StoredPubsubItem {
+            sequence,
+            id,
+            publisher: String::new(),
+            published_at: 0,
+            payload: String::new(),
+        });
     }
-    page.left_out |= !complete;
+    page.left_out |= !found.complete;
     Ok(page)
 }
 
+/// Finds the items that a request names.
+///
+/// The position of an item is known only after its whole row is read. So when the named rows take too much, the newest
+/// ones are found through the index instead.
 async fn wanted<T: PubsubReads>(
     context: &Context<'_>,
     request: &Items<'_>,
@@ -583,20 +585,99 @@ async fn wanted<T: PubsubReads>(
     transaction: &T,
 ) -> Result<Page, Refusal> {
     let mut page = Page::new(window, ITEM_MARKUP);
+    let mut count = 0;
+    let mut read = 0;
     for id in &request.ids {
-        let Some(item) = transaction
-            .pubsub_item(context.service, request.node, id)
-            .await
-            .map_err(|error| refusal(error, &context.profile.quota, "pubsub_item_read"))?
-        else {
+        if read > MAX_READ_BYTES.get() {
+            return newest_wanted(context, request, window, transaction).await;
+        }
+        let Some(item) = named(context, request.node, id, transaction).await? else {
             continue;
         };
-        page.count += 1;
+        read += row_len(context, request.node, &item);
+        count += 1;
         if window.before.is_none_or(|before| item.sequence < before) {
             page.offer(item);
         }
     }
+    page.count = Some(count);
     Ok(page)
+}
+
+async fn newest_wanted<T: PubsubReads>(
+    context: &Context<'_>,
+    request: &Items<'_>,
+    window: Window,
+    transaction: &T,
+) -> Result<Page, Refusal> {
+    let is_named = |id: &str| request.ids.binary_search(&id).is_ok();
+    let mut page = Page::new(window, ITEM_MARKUP);
+    let mut found = index(context, request.node, None, NonZeroUsize::MAX, transaction).await?;
+    if found.complete {
+        page.count = Some(found.items.iter().filter(|(_, id)| is_named(id)).count());
+    } else if window.before.is_some() {
+        found = index(
+            context,
+            request.node,
+            window.before,
+            NonZeroUsize::MAX,
+            transaction,
+        )
+        .await?;
+    }
+    let mut read = 0;
+    let mut is_empty = true;
+    for (_, id) in found.items.iter().filter(|(sequence, id)| {
+        window.before.is_none_or(|before| *sequence < before) && is_named(id)
+    }) {
+        is_empty = false;
+        if page.cut.is_some() || read > MAX_READ_BYTES.get() {
+            page.left_out = true;
+            break;
+        }
+        let item = named(context, request.node, id, transaction)
+            .await?
+            .ok_or(Refusal::Internal)?;
+        read += row_len(context, request.node, &item);
+        page.offer(item);
+    }
+    if !found.complete {
+        // An empty page would tell that no older item is left.
+        if is_empty {
+            return Err(Refusal::NamedTooLarge);
+        }
+        page.left_out = true;
+    }
+    Ok(page)
+}
+
+async fn named<T: PubsubReads>(
+    context: &Context<'_>,
+    node: &str,
+    id: &str,
+    transaction: &T,
+) -> Result<Option<StoredPubsubItem>, Refusal> {
+    transaction
+        .pubsub_item(context.service, node, id)
+        .await
+        .map_err(|error| refusal(error, &context.profile.quota, "pubsub_item_read"))
+}
+
+async fn index<T: PubsubReads>(
+    context: &Context<'_>,
+    node: &str,
+    before: Option<u64>,
+    limit: NonZeroUsize,
+    transaction: &T,
+) -> Result<PubsubItemIdPage, Refusal> {
+    transaction
+        .pubsub_item_ids_before(context.service, node, before, limit, MAX_READ_BYTES)
+        .await
+        .map_err(|error| refusal(error, &context.profile.quota, "pubsub_item_read"))
+}
+
+fn row_len(context: &Context<'_>, node: &str, item: &StoredPubsubItem) -> usize {
+    context.service.len() + node.len() + item.id.len() + item.publisher.len() + item.payload.len()
 }
 
 fn require_owner(context: &Context<'_>) -> Result<(), Refusal> {

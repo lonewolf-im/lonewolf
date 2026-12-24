@@ -923,6 +923,110 @@ fn a_contact_that_was_approved_while_online_gets_the_next_item() -> TestResult {
 }
 
 #[test]
+fn a_subscribed_contact_that_was_approved_while_online_gets_the_next_item_once() -> TestResult {
+    for shared in [false, true] {
+        for setting in ["never", "on_sub_and_presence"] {
+            for is_subscribed in [false, true] {
+                let case = format!("{shared} {setting} {is_subscribed}");
+                let test = Harness::new()?;
+                test.shared.set(shared);
+                test.publish("m", "1")??;
+                test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+                test.configure("n", &[("send_last_published_item", setting)])?;
+                test.subscribe(ALICE, BOB, SubscriptionState::To, &[])?;
+                test.contact_presence(
+                    ALICE,
+                    BOB_DESK,
+                    ContactPresenceKind::Available,
+                    &["m", "n"],
+                )?;
+                test.subscribe(ALICE, BOB, SubscriptionState::Both, &[])?;
+                if is_subscribed {
+                    test.follow("n", BOB_DESK)?;
+                }
+                assert!(test.run()?.is_empty());
+
+                test.publish("n", "1")??;
+                let other = last_item(BOB_DESK, "m", "1");
+                let expected = if is_subscribed {
+                    [item(BOB_DESK, "n", "1"), other]
+                } else {
+                    [other, last_item(BOB_DESK, "n", "1")]
+                };
+                assert_eq!(test.run()?, expected, "{case}");
+                test.publish("n", "2")??;
+                assert_eq!(test.run()?, [item(BOB_DESK, "n", "2")], "{case}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_subscribed_resource_gets_an_item_once_while_it_is_asked_what_it_wants() -> TestResult {
+    for resource in [PHONE, CAROL_DESK, BOB_DESK] {
+        for is_subscribed in [false, true] {
+            let test = Harness::new()?;
+            test.wire.bound.borrow_mut().push(resource);
+            test.publish("n", "1")??;
+            test.publish_as(CAROL_DESK, "n", "carol")??;
+            if resource == BOB_DESK {
+                test.contact_presence(ALICE, resource, ContactPresenceKind::Available, &["n"])?;
+            } else {
+                test.presence(resource, PresenceTransition::Initial, &["n"])?;
+            }
+            let request = test.next_work().ok_or("missing request")?;
+            if is_subscribed {
+                test.follow("n", resource)?;
+                assert_eq!(test.run()?, [last_item(resource, "n", "1")]);
+            }
+            test.publish("n", "2")??;
+            let mut sent = test.run()?;
+            block_on(request(&*test.wire))?;
+            sent.extend(test.run()?);
+            let new = if is_subscribed { item } else { last_item };
+            let mut expected = vec![new(resource, "n", "2")];
+            if resource != BOB_DESK {
+                expected.push(last_item(resource, "n", "carol"));
+            }
+            sent.sort();
+            expected.sort();
+            assert_eq!(sent, expected, "{is_subscribed}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_resource_gets_the_last_item_when_a_later_one_missed_it() -> TestResult {
+    for is_known in [false, true] {
+        let test = Harness::new()?;
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        let wants: &[&str] = if is_known { &["other"] } else { &["n"] };
+        test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, wants)?;
+        let request = test.next_work().ok_or("missing request")?;
+        test.follow("n", BOB_DESK)?;
+        assert!(test.run()?.is_empty());
+        test.publish("n", "1")??;
+        assert_eq!(test.run()?, [item(BOB_DESK, "n", "1")]);
+        if is_known {
+            block_on(request(&*test.wire))?;
+            test.clear_subscriber(BOB)?;
+            test.publish("n", "2")??;
+            assert!(test.run()?.is_empty());
+            test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["n"])?;
+        } else {
+            test.clear_subscriber(BOB)?;
+            test.publish("n", "2")??;
+            assert!(test.run()?.is_empty());
+            block_on(request(&*test.wire))?;
+        }
+        assert_eq!(test.run()?, [last_item(BOB_DESK, "n", "2")], "{is_known}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_contact_that_was_approved_while_online_is_checked_again_before_the_item() -> TestResult {
     for access in ["whitelist", "presence"] {
         let test = Harness::new()?;

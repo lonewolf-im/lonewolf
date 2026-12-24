@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, RandomState};
 use std::mem;
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use parking_lot::{Mutex, MutexGuard};
 
 use super::Tracked;
 use super::line::Line;
-use crate::caps::{Announced, SHA_1};
+use crate::caps::{Announced, MAX_WANTED_NODES, SHA_1};
 use crate::pep::metrics::{EvictionReason, Origin, PepMetrics, QueryOutcome};
 
 /// Sorted node names, shared by every resource with the same capabilities.
@@ -114,6 +115,8 @@ struct State {
     tracked: [usize; Origin::ALL.len()],
     cache: HashMap<Arc<str>, Nodes>,
     flights: BTreeMap<u64, Flight>,
+    /// Turns the owner and the name of a node into a short mark.
+    marks: RandomState,
 }
 
 #[derive(Default)]
@@ -139,6 +142,8 @@ struct Resource {
     held: bool,
     /// A node with an item that was published before the resource was asked what it wants.
     owed: Option<Box<str>>,
+    /// Marks of the nodes whose newest item it got through a subscription while the server did not know what it wants.
+    served: Vec<u64>,
 }
 
 /// A place in the line of a request.
@@ -251,6 +256,13 @@ pub(super) struct Target {
     pub(super) node: String,
 }
 
+/// A new item of a node, for the full JIDs that subscribed to the node.
+#[derive(Clone, Copy)]
+pub(in crate::pep) struct NewItem<'a> {
+    pub(in crate::pep) owner: &'a str,
+    pub(in crate::pep) subscribed: &'a [Arc<str>],
+}
+
 impl Directory {
     pub(in crate::pep) fn new(metrics: Arc<PepMetrics>) -> Self {
         Self::with_limits(metrics, Limits::DEFAULT)
@@ -268,34 +280,64 @@ impl Directory {
                 tracked: [0; Origin::ALL.len()],
                 cache: HashMap::new(),
                 flights: BTreeMap::new(),
+                marks: RandomState::new(),
             }),
         }
     }
 
-    /// Appends the available sessions of `account` that want `node`.
-    pub(in crate::pep) fn local_wanting(&self, account: &str, node: &str, out: &mut Vec<Arc<str>>) {
-        self.wanting(account, account, node, out);
-    }
-
-    /// Appends the tracked non-local resources of `contact` under `account` that want `node`.
-    pub(in crate::pep) fn remote_wanting(
+    /// Appends the resources of `peer`, tracked under `account`, that want `node`. The sessions of an account are its
+    /// own peer. `item` tells of a new item, so that a resource does not get it again when it says what it wants.
+    pub(in crate::pep) fn wanting(
         &self,
-        account: &str,
-        contact: &str,
+        (account, peer): (&str, &str),
         node: &str,
+        item: Option<NewItem<'_>>,
         out: &mut Vec<Arc<str>>,
     ) {
-        self.wanting(account, contact, node, out);
+        let mut state = self.state.lock();
+        let State {
+            accounts,
+            resources,
+            marks,
+            ..
+        } = &mut *state;
+        let ids = accounts
+            .get(account)
+            .and_then(|account| account.peers.get(peer));
+        for id in ids.into_iter().flatten() {
+            let Some(resource) = resources.get_mut(id) else {
+                continue;
+            };
+            if resource.wants(node) {
+                out.push(Arc::clone(&resource.name.jid));
+            } else if let Some(NewItem { owner, subscribed }) = item
+                && (resource.held || resource.wait.is_some())
+            {
+                let mark = marks.hash_one((owner, node));
+                resource.served.retain(|served| *served != mark);
+                if subscribed.contains(&resource.name.jid) {
+                    if resource.served.len() >= MAX_WANTED_NODES {
+                        resource.served.remove(0);
+                    }
+                    resource.served.push(mark);
+                }
+            }
+        }
     }
 
-    fn wanting(&self, account: &str, peer: &str, node: &str, out: &mut Vec<Arc<str>>) {
+    /// Whether a subscription already brought the newest item of the owner's node to this resource.
+    pub(in crate::pep) fn is_served(
+        &self,
+        (account, resource): (&str, &str),
+        owner: &str,
+        node: &str,
+    ) -> bool {
         let state = self.state.lock();
-        let wanting = state
-            .peer(account, peer)
-            .filter_map(|id| state.resources.get(&id))
-            .filter(|resource| resource.wants(node))
-            .map(|resource| Arc::clone(&resource.name.jid));
-        out.extend(wanting);
+        let mark = state.marks.hash_one((owner, node));
+        state
+            .find(account, resource)
+            .and_then(|id| state.resources.get(&id))
+            .is_some_and(|resource| resource.served.contains(&mark))
     }
 
     /// Keeps the nodes that this exact full JID still wants, which is none of them when it is not tracked.
@@ -719,6 +761,7 @@ impl State {
                 nodes: Nodes::default(),
                 held,
                 owed: None,
+                served: Vec::new(),
             },
         );
         self.tracked[origin as usize] += 1;
@@ -783,6 +826,12 @@ impl State {
             .is_some_and(|earlier| *earlier.hash == *hash && *earlier.ver == *announced.ver);
         if unchanged {
             return Announce::Known(None);
+        }
+        if let Some(resource) = self.resources.get_mut(&id)
+            && resource.announcement.is_some()
+            && resource.wait.is_none()
+        {
+            resource.served.clear();
         }
         self.leave(id);
         let cached = (hash == SHA_1)
@@ -972,6 +1021,7 @@ impl State {
             resource.announcement = None;
             resource.nodes = Nodes::default();
             resource.owed = None;
+            resource.served.clear();
         }
     }
 

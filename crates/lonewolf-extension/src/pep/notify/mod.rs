@@ -20,7 +20,7 @@ use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
 
 use super::Profiles;
-use super::interest::{Directory, Introduction, Tracked, tracked_jid};
+use super::interest::{Directory, Introduction, NewItem, Tracked, tracked_jid};
 use super::metrics::{NotificationKind, PepMetrics};
 use crate::Deliver;
 use crate::delivery::{DeliveryError, DeliveryHandle, FailureKind, HostLookup, SessionLookup};
@@ -257,23 +257,17 @@ impl<S: Storage> Notifier<S> {
             subscribed,
         } in &mut audience
         {
-            match contact {
-                None => self.directory.local_wanting(owner.as_str(), &node, wanting),
-                Some(contact) if self.profiles.contains_key(contact.domain()) => self
-                    .directory
-                    .local_wanting(contact.as_str(), &node, wanting),
-                Some(contact) => {
-                    self.directory
-                        .remote_wanting(owner.as_str(), contact.as_str(), &node, wanting);
-                    if is_published {
-                        self.directory.introduce(
-                            owner.as_str(),
-                            contact.as_str(),
-                            &node,
-                            introduction,
-                        );
-                    }
-                }
+            let owner = owner.as_str();
+            let peer = contact.as_ref().map_or(owner, RosterJid::as_str);
+            let is_remote = contact
+                .as_ref()
+                .is_some_and(|contact| !self.profiles.contains_key(contact.domain()));
+            let account = if is_remote { owner } else { peer };
+            let item = is_published.then_some(NewItem { owner, subscribed });
+            self.directory
+                .wanting((account, peer), &node, item, wanting);
+            if is_remote && is_published {
+                self.directory.introduce(owner, peer, &node, introduction);
             }
             subscribed.retain(|jid| !wanting.contains(jid));
         }
@@ -596,11 +590,17 @@ impl<S: Storage> Notifier<S> {
         if catch_up.nodes.is_empty() {
             return Ok(0);
         }
+        let catch_up = &*catch_up;
         let owed = self
             .directory
             .take_owed(account.as_str(), &catch_up.resource);
         let occasion = |node: &str| Occasion::Presence {
             is_owed: owed.as_deref() == Some(node),
+            is_served: self.directory.is_served(
+                (account.as_str(), &catch_up.resource),
+                owner.as_str(),
+                node,
+            ),
         };
         self.send_last_items(owner, contact, catch_up, occasion, storage, delivery)
             .await
@@ -708,6 +708,8 @@ enum Occasion {
     Presence {
         /// The item was held back for this resource, so it gets it whatever the node says.
         is_owed: bool,
+        /// A subscription brought the item to this resource just before it said what it wants.
+        is_served: bool,
     },
     Subscription,
 }
@@ -715,7 +717,9 @@ enum Occasion {
 impl Occasion {
     fn calls_for(self, setting: SendLastItem) -> bool {
         match self {
-            Self::Presence { is_owed } => is_owed || setting == SendLastItem::OnSubAndPresence,
+            Self::Presence { is_owed, is_served } => {
+                !is_served && (is_owed || setting == SendLastItem::OnSubAndPresence)
+            }
             Self::Subscription => setting != SendLastItem::Never,
         }
     }

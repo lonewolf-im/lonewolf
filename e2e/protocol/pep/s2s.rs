@@ -4,7 +4,7 @@ use crate::support::federation::peer::RawS2sPeer;
 use crate::support::federation::single::{SingleServer, authenticated};
 use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::xml::Element;
-use crate::support::{PASSWORD, TestResult, barrier};
+use crate::support::{Client, PASSWORD, TestResult, barrier};
 
 use super::fixtures::{
     EXTENSIONS, INFO, OWNER, PUBSUB, TUNE, announce_from, answer_from, ask_at, assert_refused,
@@ -13,6 +13,9 @@ use super::fixtures::{
     retrieve_from, start_with_contact, subscribe_to_items, subscription, unsubscribe, user,
     verification, want,
 };
+
+const BOB: &str = "bob@b.test/desk";
+const TO_BOB: [&str; 3] = ["alice@a.test", BOB, "alice@a.test/desk"];
 
 #[test]
 fn a_remote_sender_reads_a_service_only_as_a_contact() -> TestResult {
@@ -96,8 +99,6 @@ fn receive_other_than_presence(peer: &mut RawS2sPeer) -> TestResult<Element> {
 
 #[test]
 fn a_contact_on_another_server_receives_new_items_and_the_last_one() -> TestResult {
-    const BOB: &str = "bob@b.test/desk";
-    const TO_BOB: [&str; 3] = ["alice@a.test", BOB, "alice@a.test/desk"];
     let (mut fixture, mut peer, mut alice) = start_with_contact()?;
     let ver = verification(&["tune", "waited"]);
     // The items of a node come in the order of the node names, so this one shows that nothing else is on its way.
@@ -171,20 +172,16 @@ fn a_contact_on_another_server_receives_new_items_and_the_last_one() -> TestResu
     fixture.stop()
 }
 
-#[test]
-fn a_contact_on_another_server_that_is_approved_while_online_receives_the_next_item() -> TestResult
-{
-    const BOB: &str = "bob@b.test/desk";
-    const TO_BOB: [&str; 3] = ["alice@a.test", BOB, "alice@a.test/desk"];
-    let mut fixture = SingleServer::start_bidirectional_with_extensions("", EXTENSIONS)?;
+/// Alice approves Bob after his client announced its capabilities and she published an item.
+fn approve_while_online(ver: &str) -> TestResult<(SingleServer, RawS2sPeer, Client)> {
+    let fixture = SingleServer::start_bidirectional_with_extensions("", EXTENSIONS)?;
     let mut peer = authenticated(&fixture)?;
     let mut alice = user(&fixture.suite, "alice")?;
-    let ver = verification(&["tune"]);
     alice.send("<presence type='subscribe' to='bob@b.test'/>")?;
     let request = peer.receive()?;
     assert_eq!(request.attribute("type"), Some("subscribe"), "{request:?}");
     peer.send("<presence type='subscribed' from='bob@b.test' to='alice@a.test'/>")?;
-    announce_from(&mut peer, BOB, &ver)?;
+    announce_from(&mut peer, BOB, ver)?;
     fixture
         .suite
         .wait_for_metric("lonewolf_pep_tracked_resources{origin=\"remote\"} 1")?;
@@ -196,7 +193,22 @@ fn a_contact_on_another_server_that_is_approved_while_online_receives_the_next_i
     let approval = peer.receive()?;
     assert_eq!(approval.name, "presence", "{approval:?}");
     assert_eq!(approval.attribute("type"), Some("subscribed"));
+    Ok((fixture, peer, alice))
+}
 
+fn subscribe_from(peer: &mut RawS2sPeer, jid: &str) -> TestResult<Element> {
+    peer.send(&format!(
+        "<iq type='set' id='pep' from='{jid}' to='alice@a.test'><pubsub xmlns='{PUBSUB}'>{}</pubsub></iq>",
+        subscription("subscribe", "tune", jid)
+    ))?;
+    receive_other_than_presence(peer)
+}
+
+#[test]
+fn a_contact_on_another_server_that_is_approved_while_online_receives_the_next_item() -> TestResult
+{
+    let ver = verification(&["tune"]);
+    let (mut fixture, mut peer, mut alice) = approve_while_online(&ver)?;
     publish(&mut alice, "tune", "2", TUNE)?;
     let id = expect_contact_request(&mut peer, BOB, &ver)?;
     answer_from(&mut peer, BOB, &id, &["tune"])?;
@@ -205,6 +217,35 @@ fn a_contact_on_another_server_that_is_approved_while_online_receives_the_next_i
     publish(&mut alice, "tune", "3", TUNE)?;
     let (_, stamp) = check_notification(&peer.receive()?, TO_BOB, &item("tune", "3"))?;
     assert_eq!(stamp, None);
+    close([alice])?;
+    peer.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn a_subscribed_contact_that_is_approved_while_online_receives_the_next_item_once() -> TestResult {
+    let ver = verification(&["tune"]);
+    let (mut fixture, mut peer, mut alice) = approve_while_online(&ver)?;
+    assert_subscribed(&subscribe_from(&mut peer, BOB)?, "tune", BOB)?;
+    let (_, stamp) = check_notification(&peer.receive()?, TO_BOB, &item("tune", "1"))?;
+    assert!(stamp.is_some());
+
+    publish(&mut alice, "tune", "2", TUNE)?;
+    let mut received = [peer.receive()?, peer.receive()?];
+    received.sort_by(|one, other| one.name.cmp(&other.name));
+    let [request, news] = received;
+    assert_eq!(request.name, "iq", "{request:?}");
+    let (_, stamp) = check_notification(&news, TO_BOB, &item("tune", "2"))?;
+    assert_eq!(stamp, None);
+    let id = request.attribute("id").ok_or("missing id")?;
+    answer_from(&mut peer, BOB, id, &["tune"])?;
+    let verified = "lonewolf_pep_capability_queries_total{outcome=\"verified\"} 1";
+    fixture.suite.wait_for_metric(verified)?;
+
+    publish(&mut alice, "tune", "3", TUNE)?;
+    let (_, stamp) = check_notification(&peer.receive()?, TO_BOB, &item("tune", "3"))?;
+    assert_eq!(stamp, None);
+    assert_subscribed(&subscribe_from(&mut peer, BOB)?, "tune", BOB)?;
     close([alice])?;
     peer.close()?;
     fixture.stop()
@@ -233,11 +274,7 @@ fn a_node_takes_a_bounded_number_of_subscriptions_and_makes_room_only_for_known_
     }
     let subscribe = |peer: &mut RawS2sPeer, contact: usize, resource: usize| {
         let jid = format!("u{contact}@b.test/{resource}");
-        peer.send(&format!(
-            "<iq type='set' id='pep' from='{jid}' to='alice@a.test'><pubsub xmlns='{PUBSUB}'>{}</pubsub></iq>",
-            subscription("subscribe", "tune", &jid)
-        ))?;
-        TestResult::Ok((receive_other_than_presence(peer)?, jid))
+        TestResult::Ok((subscribe_from(peer, &jid)?, jid))
     };
     for contact in 0..CONTACTS - 1 {
         for resource in 0..4 {

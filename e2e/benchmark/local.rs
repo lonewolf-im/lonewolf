@@ -17,7 +17,7 @@ use lonewolfbench::cpu::CpuPool;
 use lonewolfbench::{
     client::{self, KeyMode},
     compare::compare_runs,
-    config::ScenarioConfig,
+    config::{ScenarioConfig, TargetConfig},
     fixture::{LocalFixture, StopOutcome},
     report::{PhaseName, RunStatus},
     run::{
@@ -40,6 +40,16 @@ fn server() -> &'static Path {
     Path::new(env!("CARGO_BIN_EXE_lonewolf"))
 }
 
+fn one_room(persistent: bool) -> ScenarioConfig {
+    ScenarioConfig::Rooms {
+        rooms: 1,
+        occupants_per_room: 3,
+        rate_per_second: 2,
+        body_bytes: 256,
+        persistent,
+    }
+}
+
 #[tokio::test]
 async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -60,8 +70,14 @@ async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() 
                 rate_per_second: 2,
             },
         ),
+        ("rooms", one_room(false)),
+        ("rooms-persistent", one_room(true)),
     ] {
-        let config = local_config(server(), scenario);
+        let rooms = matches!(scenario, ScenarioConfig::Rooms { .. });
+        let mut config = local_config(server(), scenario);
+        if rooms && let TargetConfig::Local { extensions, .. } = &mut config.target {
+            extensions.push("muc".into());
+        }
         let output = directory.path().join(name);
         let (observer, mut events) =
             RunObserver::bounded(NonZeroUsize::new(128).ok_or("capacity")?);
@@ -77,7 +93,7 @@ async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() 
             report.reasons
         );
         let persisted = artifacts::complete(&output, RunStatus::Passed)?;
-        assert_eq!(persisted.phases.len(), 10);
+        assert_eq!(persisted.phases.len(), if rooms { 11 } else { 10 });
         assert!(persisted.target.negotiated_tls.is_some());
         assert!(persisted.target.cipher.is_some());
         assert!(persisted.target.scram_iterations.is_some());
@@ -96,7 +112,10 @@ async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() 
             }
         }
         if name != "churn" {
-            assert_eq!(peak_observed, Some(2));
+            assert_eq!(
+                peak_observed,
+                Some(u64::try_from(persisted.config.account_count())?)
+            );
         }
         match name {
             "idle" => {
@@ -111,6 +130,13 @@ async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() 
                 assert_eq!(persisted.counters.planned, 2);
                 assert_eq!(persisted.counters.received_on_time, 2);
                 assert_eq!(persisted.counters.write_succeeded, 2);
+                assert_eq!(persisted.counters.message_body_bytes_write_succeeded, 512);
+            }
+            "rooms" | "rooms-persistent" => {
+                assert_eq!(persisted.counters.planned, 2);
+                assert_eq!(persisted.counters.received_on_time, 2);
+                assert_eq!(persisted.counters.deliveries_expected, 6);
+                assert_eq!(persisted.counters.deliveries_on_time, 6);
                 assert_eq!(persisted.counters.message_body_bytes_write_succeeded, 512);
             }
             _ => {

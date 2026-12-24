@@ -22,7 +22,8 @@ fn config() -> BenchResult<RunConfig> {
 fn server_config_preserves_explicit_extensions() -> TestResult {
     let extensions = ["roster", "offline", "blocking"];
     let configured = extensions.map(String::from);
-    let config: toml::Value = toml::from_str(&server_config(64, &configured))?;
+    let scenario = ScenarioConfig::Idle { connections: 1 };
+    let config: toml::Value = toml::from_str(&server_config(64, &configured, &scenario))?;
     let actual = config["hosts"]["localhost"]["extensions"]
         .as_array()
         .ok_or("missing extensions")?
@@ -31,6 +32,42 @@ fn server_config_preserves_explicit_extensions() -> TestResult {
         .collect::<Option<Vec<_>>>()
         .ok_or("invalid extension")?;
     assert_eq!(actual, extensions);
+    Ok(())
+}
+
+#[test]
+fn server_config_bounds_room_occupants_only_for_rooms() -> TestResult {
+    let extensions = ["muc".to_string()];
+    let rooms = |occupants_per_room| ScenarioConfig::Rooms {
+        rooms: 1,
+        occupants_per_room,
+        rate_per_second: 1,
+        body_bytes: 1,
+        persistent: false,
+    };
+    for (occupants, limit) in [(2, 256), (256, 256), (1000, 1000)] {
+        let config: toml::Value =
+            toml::from_str(&server_config(64, &extensions, &rooms(occupants)))?;
+        assert_eq!(
+            config["hosts"]["localhost"]["muc"]["max_occupants_per_room"].as_integer(),
+            Some(limit)
+        );
+    }
+    for scenario in [
+        ScenarioConfig::Idle { connections: 1 },
+        ScenarioConfig::Messages {
+            pairs: 1,
+            rate_per_second: 1,
+            body_bytes: 1,
+        },
+        ScenarioConfig::Churn {
+            accounts: 1,
+            rate_per_second: 1,
+        },
+    ] {
+        let config: toml::Value = toml::from_str(&server_config(64, &extensions, &scenario))?;
+        assert!(config["hosts"]["localhost"].get("muc").is_none());
+    }
     Ok(())
 }
 

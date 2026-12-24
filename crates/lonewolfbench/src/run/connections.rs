@@ -14,6 +14,7 @@ use crate::{
     cpu::CpuPool,
     error::BenchResult,
     measurement::{DispatchPolicy, RateSchedule},
+    scenario::rooms::layout::RoomLayout,
 };
 use std::{
     future::{Future, poll_fn},
@@ -227,28 +228,30 @@ impl ConnectionSet {
             None => &mut context.accounts,
         };
         let settings = &context.config.measurement;
-        let outcome = establish_accounts(Establish {
-            accounts,
-            target,
-            cpu: &context.cpu,
-            connections: &mut context.connections,
-            deadline: context.setup_deadline,
-            concurrency: settings.connect_concurrency,
-            rate: settings.ramp_rate_per_second,
-            interruption: &mut context.interruption,
-            attempts: &mut context.setup_attempts,
-            failures: &mut context.setup_failures,
-            resource: match context.config.scenario {
-                crate::config::ScenarioConfig::Messages { .. } => context
-                    .report
-                    .run_id
-                    .as_deref()
-                    .ok_or_else(|| failure("message_nonce"))?,
-                _ => "bench",
-            },
-            scenario: &context.config.scenario,
-        })
-        .await;
+        let outcome =
+            establish_accounts(Establish {
+                accounts,
+                target,
+                cpu: &context.cpu,
+                connections: &mut context.connections,
+                deadline: context.setup_deadline,
+                concurrency: settings.connect_concurrency,
+                rate: settings.ramp_rate_per_second,
+                interruption: &mut context.interruption,
+                attempts: &mut context.setup_attempts,
+                failures: &mut context.setup_failures,
+                resource: match context.config.scenario {
+                    crate::config::ScenarioConfig::Messages { .. }
+                    | crate::config::ScenarioConfig::Rooms { .. } => context
+                        .report
+                        .run_id
+                        .as_deref()
+                        .ok_or_else(|| failure("message_nonce"))?,
+                    _ => "bench",
+                },
+                scenario: &context.config.scenario,
+            })
+            .await;
         let first = accounts
             .first()
             .and_then(PreparedAccount::cached_scram_iterations);
@@ -322,6 +325,20 @@ struct Establish<'a> {
     scenario: &'a crate::config::ScenarioConfig,
 }
 
+#[derive(Clone)]
+enum Workload {
+    Pairs {
+        setup: Arc<client::MessageSetup>,
+        senders: Arc<[String]>,
+        body_bytes: usize,
+    },
+    Rooms {
+        setup: Arc<client::MessageSetup>,
+        layout: Arc<RoomLayout>,
+        body_bytes: usize,
+    },
+}
+
 async fn establish_accounts(setup: Establish<'_>) -> BenchResult<()> {
     let Establish {
         accounts,
@@ -339,7 +356,7 @@ async fn establish_accounts(setup: Establish<'_>) -> BenchResult<()> {
     } = setup;
     let count = accounts.len();
     let invalid = connections.invalid.clone();
-    let messages = match scenario {
+    let workload = match scenario {
         crate::config::ScenarioConfig::Messages { body_bytes, .. } => {
             let routes: Arc<[client::MessageRoute]> = accounts
                 .as_chunks::<2>()
@@ -360,7 +377,39 @@ async fn establish_accounts(setup: Establish<'_>) -> BenchResult<()> {
                 Arc::<str>::from("x".repeat(*body_bytes)),
             )?);
             connections.message_payload = Some(setup.payload());
-            Some((setup, senders, *body_bytes))
+            Some(Workload::Pairs {
+                setup,
+                senders,
+                body_bytes: *body_bytes,
+            })
+        }
+        crate::config::ScenarioConfig::Rooms {
+            rooms,
+            occupants_per_room,
+            body_bytes,
+            ..
+        } => {
+            let layout = RoomLayout::new(
+                *rooms as u32,
+                *occupants_per_room as u32,
+                resource,
+                &target.xmpp_domain,
+            );
+            let routes: Arc<[client::MessageRoute]> = (0..layout.rooms())
+                .map(|room| client::MessageRoute {
+                    to: layout.room_jid(room),
+                })
+                .collect();
+            let setup = Arc::new(client::MessageSetup::groupchat(
+                routes,
+                Arc::<str>::from("x".repeat(*body_bytes)),
+            )?);
+            connections.message_payload = Some(setup.payload());
+            Some(Workload::Rooms {
+                setup,
+                layout: Arc::new(layout),
+                body_bytes: *body_bytes,
+            })
         }
         _ => None,
     };
@@ -378,21 +427,41 @@ async fn establish_accounts(setup: Establish<'_>) -> BenchResult<()> {
         },
         || {
             let (index, account) = accounts.next()?;
-            let messages = messages.clone();
+            let workload = workload.clone();
             Some(Box::pin(async move {
                 let result =
                     client::connect(target, account, resource, KeyMode::Prime, deadline, cpu)
                         .await
                         .and_then(|(mut session, _)| {
-                            if let Some((setup, senders, body_bytes)) = messages {
-                                if index % 2 == 1 {
-                                    session.set_receive_route(client::ReceiveRoute {
-                                        from: senders[index / 2].clone(),
+                            match workload {
+                                Some(Workload::Pairs {
+                                    setup,
+                                    senders,
+                                    body_bytes,
+                                }) => {
+                                    if index % 2 == 1 {
+                                        session.set_receive_route(client::ReceiveRoute {
+                                            from: senders[index / 2].clone(),
+                                            body_bytes,
+                                        })?;
+                                    } else {
+                                        session.configure_messages(&setup)?;
+                                    }
+                                }
+                                Some(Workload::Rooms {
+                                    setup,
+                                    layout,
+                                    body_bytes,
+                                }) => {
+                                    let account = index as u32;
+                                    session.configure_messages(&setup)?;
+                                    session.set_room_route(client::RoomRoute {
+                                        room: layout.room_jid(layout.room_of(account)),
+                                        nickname: RoomLayout::nickname(account),
                                         body_bytes,
                                     })?;
-                                } else {
-                                    session.configure_messages(&setup)?;
                                 }
+                                None => {}
                             }
                             Ok(session)
                         });

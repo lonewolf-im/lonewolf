@@ -39,7 +39,7 @@ fn binary() -> &'static Path {
 }
 
 fn server() -> TestResult<C2sSuite> {
-    C2sSuite::with_extensions_limits_and_setup("'roster', 'offline'", LIMITS, |_| Ok(()))
+    C2sSuite::with_extensions_limits_and_setup("'roster', 'offline', 'muc'", LIMITS, |_| Ok(()))
 }
 
 fn inputs(
@@ -115,6 +115,17 @@ fn config_file(directory: &Path, name: &str, config: &RunConfig) -> TestResult<P
         } => {
             text +=
                 &format!("kind='churn'\naccounts={accounts}\nrate_per_second={rate_per_second}\n")
+        }
+        ScenarioConfig::Rooms {
+            rooms,
+            occupants_per_room,
+            rate_per_second,
+            body_bytes,
+            persistent,
+        } => {
+            text += &format!(
+                "kind='rooms'\nrooms={rooms}\noccupants_per_room={occupants_per_room}\nrate_per_second={rate_per_second}\nbody_bytes={body_bytes}\npersistent={persistent}\n"
+            )
         }
     }
     text += "[measurement]\n";
@@ -197,6 +208,16 @@ fn remote_cli_verifies_dns_over_loopback_and_runs_all_topologies_without_admin_e
                 rate_per_second: 2,
             },
         ),
+        (
+            "rooms",
+            ScenarioConfig::Rooms {
+                rooms: 1,
+                occupants_per_room: 2,
+                rate_per_second: 2,
+                body_bytes: 64,
+                persistent: false,
+            },
+        ),
     ] {
         let mut config = inputs(
             directory.path(),
@@ -219,7 +240,7 @@ fn remote_cli_verifies_dns_over_loopback_and_runs_all_topologies_without_admin_e
         let report = artifacts::complete(&output_path, RunStatus::Passed)?;
         assert_eq!(report.target.xmpp_domain, "localhost");
         assert!(report.target.negotiated_tls.is_some());
-        assert_eq!(report.phases.len(), 10);
+        assert_eq!(report.phases.len(), if name == "rooms" { 11 } else { 10 });
         assert!(report.target.server_build.is_some());
         assert!(report.target.server_binary_sha256.is_none());
         assert!(!output_path.join("server.log").exists());

@@ -38,7 +38,8 @@ impl MeasurementResult {
         let seconds = window.as_secs_f64();
         let rate = |count| (seconds > 0.0).then(|| count as f64 / seconds);
         let c = &self.counters;
-        let messages = matches!(topology, LedgerTopology::Messages { .. });
+        let rooms = matches!(topology, LedgerTopology::Rooms { .. });
+        let messages = rooms || matches!(topology, LedgerTopology::Messages { .. });
         RateReport {
             planned_per_second: rate(c.planned),
             dispatched_in_window_per_second: rate(c.dispatched_in_window),
@@ -47,6 +48,7 @@ impl MeasurementResult {
                 .flatten(),
             received_in_window_per_second: messages.then(|| rate(c.received_in_window)).flatten(),
             cohort_receipts_per_second: messages.then(|| rate(c.received_on_time)).flatten(),
+            deliveries_per_second: rooms.then(|| rate(c.deliveries_on_time)).flatten(),
             login_in_window_per_second: (!messages).then(|| rate(c.login_in_window)).flatten(),
             cohort_logins_per_second: (!messages).then(|| rate(c.login_succeeded)).flatten(),
             closed_cycles_per_second: (!messages).then(|| rate(c.closed_cleanly)).flatten(),

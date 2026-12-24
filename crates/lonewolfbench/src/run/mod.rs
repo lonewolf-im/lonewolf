@@ -93,7 +93,11 @@ async fn execute(
 ) -> BenchResult<RunReport> {
     let origin = Instant::now();
     let setup_deadline = origin + Duration::from_millis(config.measurement.setup_timeout_ms);
-    let capacity = event_capacity(config.measurement.max_in_flight, config.account_count())?;
+    let capacity = event_capacity(
+        config.measurement.max_in_flight,
+        config.account_count(),
+        config.delivery_rate(),
+    )?;
     let invalid = Arc::new(AtomicBool::new(false));
     let (sender, events) = EventSender::new(capacity, invalid.clone());
     let cpu = CpuPool::per_core();
@@ -261,6 +265,9 @@ impl RunContext {
             ScenarioConfig::Churn { .. } => {
                 crate::scenario::churn::run(self).await?;
             }
+            ScenarioConfig::Rooms { .. } => {
+                crate::scenario::rooms::run(self).await?;
+            }
         }
         self.require_progress();
         Ok(())
@@ -271,7 +278,9 @@ impl RunContext {
         let c = &self.report.counters;
         let stalled = match self.config.scenario {
             ScenarioConfig::Idle { .. } => c.connections_at_measurement_end == 0,
-            ScenarioConfig::Messages { .. } => c.planned > 0 && c.received_on_time == 0,
+            ScenarioConfig::Messages { .. } | ScenarioConfig::Rooms { .. } => {
+                c.planned > 0 && c.received_on_time == 0
+            }
             ScenarioConfig::Churn { .. } => c.planned > 0 && c.closed_cleanly == 0,
         };
         if stalled {
@@ -575,6 +584,7 @@ impl RunContext {
         self.consume_prefix(event_capacity(
             self.config.measurement.max_in_flight,
             self.config.account_count(),
+            self.config.delivery_rate(),
         )?);
         if self.invalid.load(Ordering::Acquire) {
             Err(failure("event_queue_overflow"))
@@ -748,7 +758,7 @@ impl RunContext {
     }
 }
 
-fn phase_status(result: &BenchResult<()>) -> PhaseStatus {
+pub(crate) fn phase_status(result: &BenchResult<()>) -> PhaseStatus {
     match result {
         Ok(()) => PhaseStatus::Completed,
         Err(error) if error.context() == "interrupted" => PhaseStatus::Cancelled,
@@ -767,10 +777,16 @@ pub(crate) fn policy(config: &RunConfig) -> DispatchPolicy {
     }
 }
 
-fn event_capacity(max_in_flight: usize, accounts: usize) -> BenchResult<usize> {
+/// `delivery_rate` adds room for one second of room deliveries.
+fn event_capacity(
+    max_in_flight: usize,
+    accounts: usize,
+    delivery_rate: usize,
+) -> BenchResult<usize> {
     max_in_flight
         .checked_mul(4)
         .and_then(|n| accounts.checked_mul(2).and_then(|a| n.checked_add(a)))
+        .and_then(|n| n.checked_add(delivery_rate))
         .and_then(|n| n.checked_add(64))
         .ok_or_else(|| failure("event_capacity_overflow"))
 }

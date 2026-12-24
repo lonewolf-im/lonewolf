@@ -315,3 +315,58 @@ fn initial_report_records_the_target_without_inventing_observations() -> TestRes
     assert!(fresh.target.negotiated_tls.is_none());
     Ok(())
 }
+
+#[test]
+fn a_result_without_delivery_fields_still_loads() -> TestResult {
+    let report = sample_report("messages")?;
+    let mut value = serde_json::to_value(&report)?;
+    let remove = |value: &mut serde_json::Value| {
+        for field in [
+            "deliveries_expected",
+            "deliveries_on_time",
+            "deliveries_late",
+            "deliveries_missing",
+        ] {
+            assert!(
+                value["counters"]
+                    .as_object_mut()
+                    .and_then(|counters| counters.remove(field))
+                    .is_some()
+            );
+        }
+        assert!(
+            value["rates"]
+                .as_object_mut()
+                .and_then(|rates| rates.remove("deliveries_per_second"))
+                .is_some()
+        );
+    };
+    remove(&mut value);
+    remove(&mut value["phases"][0]);
+    assert_eq!(serde_json::from_value::<RunReport>(value)?, report);
+    Ok(())
+}
+
+#[test]
+fn room_summary_shows_the_workload_and_every_delivery_outcome() -> TestResult {
+    let mut report = sample_report("rooms")?;
+    report.counters.deliveries_expected = 50_000;
+    report.counters.deliveries_on_time = 49_990;
+    report.counters.deliveries_late = 4;
+    report.counters.deliveries_missing = 6;
+    report.rates.deliveries_per_second = Some(4999.0);
+    let text = summary::render(&report);
+    assert!(text.contains(
+        "| Workload | 10 rooms of 50 occupants, 100 messages/s in total, 256-byte bodies |"
+    ));
+    assert!(text.contains("- Delivered to every occupant on time: 1,000, 100.00% of sent"));
+    assert!(text.contains("- Deliveries on time: 49,990, 99.98% of expected (4,999.0/s)"));
+    assert!(text.contains("- Deliveries late: 4\n"));
+    assert!(text.contains("- Deliveries missing: 6\n"));
+    let ScenarioConfig::Rooms { persistent, .. } = &mut report.config.scenario else {
+        return Err("rooms".into());
+    };
+    *persistent = true;
+    assert!(summary::render(&report).contains("256-byte bodies, persistent |"));
+    Ok(())
+}

@@ -67,6 +67,19 @@ pub enum ScenarioConfig {
         #[serde(default = "churn_rate")]
         rate_per_second: u32,
     },
+    Rooms {
+        #[serde(default = "rooms")]
+        rooms: usize,
+        #[serde(default = "occupants_per_room")]
+        occupants_per_room: usize,
+        /// The total over all rooms.
+        #[serde(default = "room_message_rate")]
+        rate_per_second: u32,
+        #[serde(default = "body_size")]
+        body_bytes: usize,
+        #[serde(default)]
+        persistent: bool,
+    },
 }
 
 impl ScenarioConfig {
@@ -75,6 +88,7 @@ impl ScenarioConfig {
             Self::Idle { .. } => "idle",
             Self::Messages { .. } => "messages",
             Self::Churn { .. } => "churn",
+            Self::Rooms { .. } => "rooms",
         }
     }
 }
@@ -154,6 +168,15 @@ fn accounts() -> usize {
 }
 fn churn_rate() -> u32 {
     20
+}
+fn rooms() -> usize {
+    10
+}
+fn occupants_per_room() -> usize {
+    50
+}
+fn room_message_rate() -> u32 {
+    100
 }
 
 fn invalid(context: &'static str) -> BenchError {
@@ -332,6 +355,11 @@ impl RunConfig {
             ScenarioConfig::Idle { connections } => connections,
             ScenarioConfig::Messages { pairs, .. } => pairs.checked_mul(2).unwrap_or_default(),
             ScenarioConfig::Churn { accounts, .. } => accounts,
+            ScenarioConfig::Rooms {
+                rooms,
+                occupants_per_room,
+                ..
+            } => rooms.checked_mul(occupants_per_room).unwrap_or_default(),
         }
     }
 
@@ -343,11 +371,62 @@ impl RunConfig {
             }
             | ScenarioConfig::Churn {
                 rate_per_second, ..
+            }
+            | ScenarioConfig::Rooms {
+                rate_per_second, ..
             } => Some(rate_per_second),
         }
     }
 
+    /// Message copies that the server is asked to deliver each second.
+    pub fn delivery_rate(&self) -> usize {
+        match self.scenario {
+            ScenarioConfig::Rooms {
+                occupants_per_room,
+                rate_per_second,
+                ..
+            } => occupants_per_room.saturating_mul(rate_per_second as usize),
+            _ => 0,
+        }
+    }
+
+    fn validate_rooms(&self) -> BenchResult<()> {
+        let ScenarioConfig::Rooms {
+            rooms,
+            occupants_per_room,
+            body_bytes,
+            persistent,
+            ..
+        } = self.scenario
+        else {
+            return Ok(());
+        };
+        require((1..=1000).contains(&rooms), "room count is out of bounds")?;
+        require(
+            (2..=1000).contains(&occupants_per_room),
+            "occupants per room are out of bounds",
+        )?;
+        require(
+            (1..=7168).contains(&body_bytes),
+            "room body size is out of bounds",
+        )?;
+        require(
+            self.delivery_rate() <= 250_000,
+            "delivery rate is out of bounds",
+        )?;
+        match &self.target {
+            TargetConfig::Local { extensions, .. } => require(
+                extensions.iter().any(|extension| extension == "muc"),
+                "rooms require the muc extension",
+            ),
+            TargetConfig::Remote { .. } => {
+                require(!persistent, "persistent rooms require a local target")
+            }
+        }
+    }
+
     pub fn validate(&self) -> BenchResult<()> {
+        self.validate_rooms()?;
         require(
             (1..=MAX_ACCOUNTS).contains(&self.account_count()),
             "account count is out of bounds",

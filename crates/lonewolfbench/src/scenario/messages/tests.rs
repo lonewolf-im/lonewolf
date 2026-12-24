@@ -40,7 +40,7 @@ fn phase(start: Instant, planned: u64, max: usize, end: Duration) -> BenchResult
                 },
             },
         )?,
-        routes: routes(2),
+        traffic: Traffic::Pairs(routes(2)),
         payload: Arc::from("xxx"),
         nonce: [7; 16],
         phase: TrafficPhase::Measurement,
@@ -630,7 +630,7 @@ async fn cancellation_and_integrity_failure_cancel_unstarted_slots_without_sched
         let result = run_phase(
             &mut context,
             PhaseSettings {
-                routes: routes(2),
+                traffic: Traffic::Pairs(routes(2)),
                 payload: Arc::from("xxx"),
                 nonce: [7; 16],
                 topology: LedgerTopology::Messages {
@@ -775,5 +775,250 @@ fn every_admission_rechecks_lag_and_tail_after_the_due_batch_was_selected() -> T
         schedule.tail_end(),
         policy.lag_allowance
     ));
+    Ok(())
+}
+
+/// Two rooms of three occupants, so message `n` goes to room `n % 2`.
+fn room_phase(
+    start: Instant,
+    planned: u64,
+    traffic_phase: TrafficPhase,
+) -> Result<MessagePhase, Box<dyn std::error::Error>> {
+    let timeout = Duration::from_millis(20);
+    Ok(MessagePhase {
+        ledger: Ledger::new(
+            planned,
+            16,
+            timeout,
+            LedgerContext {
+                run_nonce: [7; 16],
+                phase: traffic_phase,
+                start,
+                end: start + Duration::from_millis(10),
+                shutdown_timeout: timeout,
+                topology: LedgerTopology::Rooms {
+                    rooms: NonZeroU32::new(2).ok_or("rooms")?,
+                    occupants: NonZeroU32::new(3).ok_or("occupants")?,
+                },
+            },
+        )?,
+        traffic: Traffic::Rooms(Box::new(Fanout::new(3, timeout, timeout * 2)?)),
+        payload: Arc::from("xxx"),
+        nonce: [7; 16],
+        phase: traffic_phase,
+        fatal: false,
+        body_bytes: 0,
+        wire_bytes: 0,
+        errors: Default::default(),
+    })
+}
+
+fn room_dispatch(
+    phase: &mut MessagePhase,
+    sequence: u64,
+    at: Instant,
+) -> BenchResult<(OperationId, u32)> {
+    let operation = dispatch(phase, sequence, at)?;
+    if let Traffic::Rooms(fanout) = &mut phase.traffic {
+        fanout.dispatched(sequence, at);
+    }
+    let sender = phase.target(sequence)?.sender_index;
+    phase.observe(RunEvent::WriteStarted {
+        index: sender,
+        operation,
+        at,
+    })?;
+    phase.observe(RunEvent::WriteFinished {
+        index: sender,
+        operation,
+        at,
+        succeeded: true,
+        bytes: 120,
+    })?;
+    Ok((operation, sender))
+}
+
+fn copy(index: u32, correlation: OperationId, sender: u32, valid: bool, at: Instant) -> RunEvent {
+    RunEvent::Received {
+        index,
+        event: ReceivedEvent {
+            at,
+            kind: ReceivedKind::Groupchat {
+                correlation: Some(correlation),
+                sender: Some(sender),
+                valid,
+            },
+        },
+    }
+}
+
+#[test]
+fn a_room_message_counts_once_when_every_occupant_has_it() -> TestResult {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut phase = room_phase(start, 2, TrafficPhase::Measurement)?;
+    let (operation, sender) = room_dispatch(&mut phase, 1, start)?;
+    assert_eq!(sender, 3);
+    for (index, ms) in [(4, 2), (3, 6), (3, 7), (5, 4)] {
+        phase.observe(copy(index, operation, sender, true, at(ms)))?;
+    }
+    phase.observe(copy(5, operation, sender, true, at(8)))?;
+    phase.ledger.record_skipped(0..1, SkipReason::Scheduler)?;
+    let result = finished(phase);
+    assert_message_equations(&result);
+    let c = &result.counters;
+    assert_eq!((c.received_on_time, c.duplicates), (1, 2));
+    assert_eq!(
+        (
+            c.deliveries_expected,
+            c.deliveries_on_time,
+            c.deliveries_missing
+        ),
+        (3, 3, 0)
+    );
+    assert_eq!(
+        result.latencies[&LatencyKind::MessageScheduleToReceive].max_us,
+        Some(6000)
+    );
+    assert_eq!(
+        result.latencies[&LatencyKind::MessageScheduleToOccupant].count,
+        3
+    );
+    assert_eq!(
+        result.latencies[&LatencyKind::MessageWriteStartToReceive].count,
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn a_missing_room_copy_times_out_the_message_and_degrades_the_run() -> TestResult {
+    let start = Instant::now();
+    let mut phase = room_phase(start, 1, TrafficPhase::Measurement)?;
+    let (operation, sender) = room_dispatch(&mut phase, 0, start)?;
+    for index in [0, 1] {
+        phase.observe(copy(index, operation, sender, true, start))?;
+    }
+    let result = finished(phase);
+    assert_message_equations(&result);
+    assert_eq!(
+        (
+            result.counters.received_on_time,
+            result.counters.unreceived_timeout,
+            result.counters.deliveries_on_time,
+            result.counters.deliveries_missing
+        ),
+        (0, 1, 2, 1)
+    );
+    assert_eq!(result.status(), RunStatus::Degraded);
+    Ok(())
+}
+
+#[test]
+fn room_copies_in_the_wrong_room_or_from_the_wrong_sender_or_body_are_refused() -> TestResult {
+    let start = Instant::now();
+    let mut phase = room_phase(start, 1, TrafficPhase::Measurement)?;
+    let (operation, sender) = room_dispatch(&mut phase, 0, start)?;
+    phase.observe(copy(3, operation, sender, true, start))?;
+    phase.observe(copy(1, operation, sender + 1, true, start))?;
+    phase.observe(copy(1, operation, sender, false, start))?;
+    phase.observe(RunEvent::Received {
+        index: 1,
+        event: ReceivedEvent {
+            at: start,
+            kind: ReceivedKind::Groupchat {
+                correlation: Some(operation),
+                sender: None,
+                valid: true,
+            },
+        },
+    })?;
+    let result = finished(phase);
+    assert_eq!(result.counters.wrong_recipient, 4);
+    assert_eq!(result.counters.deliveries_on_time, 0);
+    assert_eq!(result.counters.deliveries_missing, 3);
+    Ok(())
+}
+
+#[test]
+fn a_warmup_room_copy_is_stale_during_the_measurement() -> TestResult {
+    let start = Instant::now();
+    let mut phase = room_phase(start, 1, TrafficPhase::Measurement)?;
+    let warmup = OperationId {
+        run_nonce: [7; 16],
+        phase: TrafficPhase::Warmup,
+        sequence: 0,
+    };
+    let (_, sender) = room_dispatch(&mut phase, 0, start)?;
+    phase.observe(copy(1, warmup, sender, true, start))?;
+    let result = finished(phase);
+    assert_eq!(result.counters.stale_phase_stanzas, 1);
+    assert_eq!(result.counters.deliveries_on_time, 0);
+    Ok(())
+}
+
+#[test]
+fn a_disconnected_occupant_marks_only_the_messages_of_its_room() -> TestResult {
+    let start = Instant::now();
+    let mut phase = room_phase(start, 4, TrafficPhase::Measurement)?;
+    for sequence in 0..4 {
+        room_dispatch(&mut phase, sequence, start)?;
+    }
+    phase.observe(RunEvent::ConnectionClosed {
+        index: 5,
+        at: start,
+    })?;
+    let result = finished(phase);
+    assert_message_equations(&result);
+    assert_eq!(
+        (
+            result.counters.unreceived_connection_closed,
+            result.counters.unreceived_timeout,
+            result.counters.unexpected_disconnects
+        ),
+        (2, 2, 1)
+    );
+    Ok(())
+}
+
+#[test]
+fn a_refused_room_message_fails_to_send_and_keeps_its_copies_missing() -> TestResult {
+    let start = Instant::now();
+    let mut phase = room_phase(start, 1, TrafficPhase::Measurement)?;
+    let (operation, sender) = room_dispatch(&mut phase, 0, start)?;
+    phase.observe(RunEvent::Received {
+        index: sender,
+        event: ReceivedEvent {
+            at: start,
+            kind: ReceivedKind::StanzaError {
+                correlation: Some(operation),
+                condition: "forbidden",
+            },
+        },
+    })?;
+    let result = finished(phase);
+    assert_message_equations(&result);
+    assert_eq!(result.counters.unreceived_send_failed, 1);
+    assert_eq!(result.counters.deliveries_missing, 3);
+    Ok(())
+}
+
+#[test]
+fn the_pair_workload_refuses_room_stanzas() -> TestResult {
+    let start = Instant::now();
+    let mut phase = phase(start, 1, 2, Duration::from_millis(10))?;
+    let operation = dispatch(&mut phase, 0, start)?;
+    phase.observe(copy(1, operation, 0, true, start))?;
+    for kind in [
+        ReceivedKind::RoomJoined { created: false },
+        ReceivedKind::RoomConfigured,
+    ] {
+        phase.observe(RunEvent::Received {
+            index: 1,
+            event: ReceivedEvent { at: start, kind },
+        })?;
+    }
+    let result = finished(phase);
+    assert_eq!(result.counters.unexpected_stanzas, 3);
     Ok(())
 }

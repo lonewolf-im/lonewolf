@@ -27,6 +27,7 @@ pub use transport::{
     remote_tls_config, shutdown,
 };
 pub(crate) use transport::{MessageSetup, connect_observed};
+pub(crate) use xml::{room_configuration, room_join};
 
 pub struct ResolvedTarget {
     pub address: SocketAddr,
@@ -183,6 +184,13 @@ pub struct ReceiveRoute {
     pub body_bytes: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct RoomRoute {
+    pub room: String,
+    pub nickname: String,
+    pub body_bytes: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MessageCommand {
     pub operation: OperationId,
@@ -191,9 +199,11 @@ pub struct MessageCommand {
     pub phase: TrafficPhase,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum WriteCommand {
     Message(MessageCommand),
+    /// A ready stanza. Its reply, not a writer event, reports the outcome.
+    Setup(Arc<str>),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -214,6 +224,19 @@ pub enum ReceivedKind {
     StanzaError {
         correlation: Option<CorrelationId>,
         condition: &'static str,
+    },
+    /// The room confirmed this session's own join.
+    RoomJoined {
+        created: bool,
+    },
+    /// The room accepted the owner's configuration.
+    RoomConfigured,
+    Groupchat {
+        correlation: Option<CorrelationId>,
+        /// The account number in the sender's nickname.
+        sender: Option<u32>,
+        /// The addresses and the body are the expected ones.
+        valid: bool,
     },
     StreamEnd,
     StreamError,

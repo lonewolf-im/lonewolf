@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, MutexGuard};
 
@@ -142,25 +143,14 @@ struct Resource {
     held: bool,
     /// A node with an item that was published before the resource was asked what it wants.
     owed: Option<Box<str>>,
-    /// The newest items that a subscription brings it while the server does not know what it wants.
+    /// For the nodes that it subscribed to before the server knew that it also wants them.
     news: Vec<News>,
 }
 
 /// The newest item of the node with this mark.
 struct News {
     mark: u64,
-    number: u64,
-    progress: Progress,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Progress {
-    /// Its notification waits.
-    Waiting,
-    /// The last item was left to the notification that waits.
-    Awaited,
-    HandedOver,
-    Missed,
+    receipt: Receipt,
 }
 
 /// A place in the line of a request.
@@ -280,46 +270,23 @@ pub(in crate::pep) struct NewItem<'a> {
     pub(in crate::pep) subscribed: &'a [Arc<str>],
 }
 
-/// A waiting notification of a new item. Unless it is kept, the resource gets the item as the last one.
-pub(in crate::pep) struct Promise {
-    directory: Arc<Directory>,
-    resource: u64,
-    pub(in crate::pep) jid: Arc<str>,
-    mark: u64,
+/// A new item that a resource can get in its notification and as the last item. Whichever comes second is not sent.
+#[derive(Clone)]
+pub(in crate::pep) struct Receipt {
     number: u64,
-    is_kept: bool,
+    /// The newest item of the node that the resource got either way.
+    received: Arc<AtomicU64>,
 }
 
-impl Promise {
-    /// Call it when the item was handed over.
-    pub(in crate::pep) fn keep(mut self) {
-        self.is_kept = true;
+impl Receipt {
+    /// Call it only when the item was handed over, so that the other way still brings one that was not.
+    pub(in crate::pep) fn receive(&self) {
+        self.received.fetch_max(self.number, Ordering::Relaxed);
     }
 
-    /// Whether the resource wants the item by now and gets no last item anymore.
-    pub(in crate::pep) fn is_awaited(&self) -> bool {
-        let mut state = self.directory.state.lock();
-        state
-            .news(self)
-            .is_some_and(|news| news.progress == Progress::Awaited)
-    }
-}
-
-impl Drop for Promise {
-    fn drop(&mut self) {
-        let mut state = self.directory.state.lock();
-        let Some(news) = state.news(self) else {
-            return;
-        };
-        if news.progress == Progress::Waiting {
-            news.progress = if self.is_kept {
-                Progress::HandedOver
-            } else {
-                Progress::Missed
-            };
-        } else if let Some(resource) = state.resources.get_mut(&self.resource) {
-            resource.news.retain(|news| news.mark != self.mark);
-        }
+    /// Whether the resource got this item or a newer one.
+    pub(in crate::pep) fn is_received(&self) -> bool {
+        self.received.load(Ordering::Relaxed) >= self.number
     }
 }
 
@@ -346,15 +313,15 @@ impl Directory {
     }
 
     /// Appends the resources of `peer`, tracked under `account`, that want `node`. The sessions of an account are its
-    /// own peer. For a new `item`, returns a promise for each resource that could also get it as the last one.
+    /// own peer. For a new `item`, returns a receipt for each resource that could also get it as the last one.
     pub(in crate::pep) fn wanting(
-        self: &Arc<Self>,
+        &self,
         (account, peer): (&str, &str),
         node: &str,
         item: Option<NewItem<'_>>,
         out: &mut Vec<Arc<str>>,
-    ) -> Vec<Promise> {
-        let mut promises = Vec::new();
+    ) -> Vec<(Arc<str>, Receipt)> {
+        let mut receipts = Vec::new();
         let mut state = self.state.lock();
         let number = state.number();
         let State {
@@ -379,7 +346,7 @@ impl Directory {
             };
             let mark = marks.hash_one((owner, node));
             let earlier = resource.news.iter().position(|news| news.mark == mark);
-            let earlier = earlier.map(|place| resource.news.remove(place).progress);
+            let earlier = earlier.map(|place| resource.news.remove(place).receipt);
             let is_unknown = !wants && (resource.held || resource.wait.is_some());
             if (earlier.is_none() && !is_unknown)
                 || !(wants || subscribed.contains(&resource.name.jid))
@@ -389,48 +356,32 @@ impl Directory {
             if resource.news.len() >= MAX_WANTED_NODES {
                 resource.news.remove(0);
             }
+            let receipt = Receipt {
+                number,
+                received: earlier.map_or_else(Arc::default, |earlier| earlier.received),
+            };
             resource.news.push(News {
                 mark,
-                number,
-                progress: match earlier {
-                    Some(Progress::Awaited) => Progress::Awaited,
-                    _ => Progress::Waiting,
-                },
+                receipt: receipt.clone(),
             });
-            promises.push(Promise {
-                directory: Arc::clone(self),
-                resource: *id,
-                jid: Arc::clone(&resource.name.jid),
-                mark,
-                number,
-                is_kept: false,
-            });
+            receipts.push((Arc::clone(&resource.name.jid), receipt));
         }
-        promises
+        receipts
     }
 
-    /// Whether a resource that wants the owner's node missed its newest item. `None` when no notification of the item
-    /// was meant for it. Call it only when the last item is sent next, because it answers once.
-    pub(in crate::pep) fn take_missed(
+    /// The receipt of the newest item of the owner's node, when a subscription could bring it too. Answers once.
+    pub(in crate::pep) fn take_receipt(
         &self,
         (account, resource): (&str, &str),
         owner: &str,
         node: &str,
-    ) -> Option<bool> {
+    ) -> Option<Receipt> {
         let mut state = self.state.lock();
         let mark = state.marks.hash_one((owner, node));
         let id = state.find(account, resource)?;
         let news = &mut state.resources.get_mut(&id)?.news;
         let place = news.iter().position(|news| news.mark == mark)?;
-        match news[place].progress {
-            Progress::Waiting | Progress::Awaited => news[place].progress = Progress::Awaited,
-            Progress::HandedOver => drop(news.remove(place)),
-            Progress::Missed => {
-                news.remove(place);
-                return Some(true);
-            }
-        }
-        Some(false)
+        Some(news.remove(place).receipt)
     }
 
     /// Keeps the nodes that this exact full JID still wants, which is none of them when it is not tracked.
@@ -762,15 +713,6 @@ impl State {
         self.last_number
     }
 
-    /// `None` when a later item replaced the one of the promise.
-    fn news(&mut self, promise: &Promise) -> Option<&mut News> {
-        let resource = self.resources.get_mut(&promise.resource)?;
-        resource
-            .news
-            .iter_mut()
-            .find(|news| (news.mark, news.number) == (promise.mark, promise.number))
-    }
-
     fn peer(&self, account: &str, jid: &str) -> impl Iterator<Item = u64> {
         self.accounts
             .get(account)
@@ -928,12 +870,6 @@ impl State {
             .is_some_and(|earlier| *earlier.hash == *hash && *earlier.ver == *announced.ver);
         if unchanged {
             return Announce::Known(None);
-        }
-        if let Some(resource) = self.resources.get_mut(&id)
-            && resource.announcement.is_some()
-            && resource.wait.is_none()
-        {
-            resource.news.clear();
         }
         self.leave(id);
         let cached = (hash == SHA_1)
@@ -1123,7 +1059,6 @@ impl State {
             resource.announcement = None;
             resource.nodes = Nodes::default();
             resource.owed = None;
-            resource.news.clear();
         }
     }
 
@@ -1247,15 +1182,18 @@ mod tests {
         let mut wanting = Vec::new();
         for node in &nodes {
             let peer = (account, "bob@remote.example");
-            for promise in directory.wanting(peer, node, Some(item), &mut wanting) {
-                promise.keep();
+            for (_, receipt) in directory.wanting(peer, node, Some(item), &mut wanting) {
+                receipt.receive();
             }
         }
         assert!(wanting.is_empty());
-        let handed_over = nodes
-            .iter()
-            .filter(|node| directory.take_missed((account, BOB), account, node) == Some(false));
-        assert!(handed_over.eq(&nodes[1..]));
+        let received = nodes.iter().filter(|node| {
+            let receipt = directory.take_receipt((account, BOB), account, node);
+            receipt.is_some_and(|receipt| receipt.is_received())
+        });
+        assert!(received.eq(&nodes[1..]));
+        let again = directory.take_receipt((account, BOB), account, &nodes[1]);
+        assert!(again.is_none());
         drop(query);
     }
 

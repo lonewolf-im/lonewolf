@@ -496,3 +496,18 @@ fn markup_characters_in_a_field_survive_a_round_trip() -> TestResult {
     );
     Ok(())
 }
+
+#[test]
+fn debug_output_omits_the_name_nick_and_password() {
+    let bookmark = Bookmark {
+        name: Some("private name"),
+        autojoin: true,
+        nick: Some("private nick"),
+        password: Some("private password"),
+        ..room(COUNCIL)
+    };
+    assert_eq!(
+        format!("{:?}", Change::Replace(bookmark)),
+        format!("Replace(Bookmark {{ jid: {COUNCIL:?}, autojoin: true, .. }})")
+    );
+}

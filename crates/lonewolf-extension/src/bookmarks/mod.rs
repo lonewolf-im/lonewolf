@@ -16,13 +16,23 @@ pub const COMPAT_FEATURE: &str = "urn:xmpp:bookmarks:1#compat";
 pub const COMPAT_PEP_FEATURE: &str = "urn:xmpp:bookmarks:1#compat-pep";
 
 /// The fields both formats can express.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct Bookmark<'a> {
     pub jid: &'a str,
     pub name: Option<&'a str>,
     pub autojoin: bool,
     pub nick: Option<&'a str>,
     pub password: Option<&'a str>,
+}
+
+impl fmt::Debug for Bookmark<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Bookmark")
+            .field("jid", &self.jid)
+            .field("autojoin", &self.autojoin)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

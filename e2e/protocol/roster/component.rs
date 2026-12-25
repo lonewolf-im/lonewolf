@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::pep::commits;
 use crate::support::component::{
     ComponentClient, NAMESPACE, assert_counter, available_pair, close_available_pair, traffic,
 };
@@ -522,6 +523,7 @@ fn component_subscriptions_to_missing_accounts_are_silent_and_keep_the_stream_us
 ) -> TestResult {
     let mut suite = C2sSuite::with_components(CONFIG)?;
     let mut component = attach(&suite)?;
+    let before = commits(&suite)?;
     for recipient in ["missing@localhost", "missing@localhost/desk"] {
         for kind in ["subscribe", "subscribed", "unsubscribe", "unsubscribed"] {
             component.send(&format!(
@@ -530,6 +532,7 @@ fn component_subscriptions_to_missing_accounts_are_silent_and_keep_the_stream_us
             component_barrier(&mut component)?;
         }
     }
+    assert_eq!(commits(&suite)?, before);
     traffic(&suite, "presence", 8, 0)?;
     traffic(&suite, "iq", 8, 8)?;
     component.close()?;

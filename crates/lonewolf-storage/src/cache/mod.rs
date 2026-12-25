@@ -150,6 +150,10 @@ impl<R: ReadTransaction> ReadTransaction for CachedRead<R> {}
 impl<W: ReadTransaction> ReadTransaction for CachedWrite<W> {}
 
 impl<W: WriteTransaction> WriteTransaction for CachedWrite<W> {
+    fn has_changes(&self) -> bool {
+        self.inner.has_changes()
+    }
+
     async fn commit_observed(self, observer: impl CommitObserver) -> Result<(), StorageError> {
         let Self {
             inner,

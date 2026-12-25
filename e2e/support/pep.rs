@@ -49,6 +49,11 @@ pub fn user(suite: &C2sSuite, name: &str) -> TestResult<Client> {
     suite.connect(name, PASSWORD, "desk")
 }
 
+/// How many write transactions the server committed.
+pub fn commits(suite: &C2sSuite) -> TestResult<u64> {
+    suite.metric_value("lonewolf_storage_commit_duration_seconds_count{store=\"primary\"}")
+}
+
 /// How many write transactions the server opened.
 pub fn write_transactions(suite: &C2sSuite) -> TestResult<u64> {
     suite.metric_value("lonewolf_storage_write_wait_duration_seconds_count{store=\"primary\"}")

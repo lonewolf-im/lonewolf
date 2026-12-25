@@ -552,6 +552,14 @@ where
                     operation: diagnostics.delivery_operation,
                 })
             };
+            let commit = async {
+                // An unchanged transaction stays open until here, so that no later commit takes an earlier ticket.
+                if transaction.has_changes() {
+                    transaction.commit().await
+                } else {
+                    Ok(())
+                }
+            };
             let local_edit = effects.local_blocklist_edit().cloned();
             let mut accounts = effects.accounts;
             let mut ticket = if let Some(change) = &local_edit {
@@ -560,7 +568,7 @@ where
                     .fix_block(
                         change.owner(),
                         accounts,
-                        transaction.commit(),
+                        commit,
                         async |pending, accounts| {
                             delivery.extend_local_block_scope(pending, accounts).await;
                         },
@@ -568,10 +576,7 @@ where
                     .await
                     .map_err(commit_error)?
             } else {
-                let ((), ticket) = order
-                    .fix(accounts, transaction.commit())
-                    .await
-                    .map_err(commit_error)?;
+                let ((), ticket) = order.fix(accounts, commit).await.map_err(commit_error)?;
                 ticket
             };
             ticket.turn().await;

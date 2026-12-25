@@ -20,7 +20,7 @@ macro_rules! vcard_reads {
         impl VCardReads for $handle {
             async fn vcard(&self, owner: &AccountKey) -> Result<Option<StoredVCard>, VCardError> {
                 let owner = Box::<str>::from(owner.as_str());
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(VCARDS).map_err(storage_error)?;
                     table
                         .get(owner.as_ref())

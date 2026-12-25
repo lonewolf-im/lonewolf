@@ -666,6 +666,38 @@ fn all_operations_do_database_io_off_the_callers_thread() -> TestResult {
 }
 
 #[test]
+fn only_operations_that_can_store_something_count_as_changes() -> TestResult {
+    let storage = storage()?;
+    let alice = key("alice@example.com")?;
+    let bob = jid("bob@example.com")?;
+    let account = new_account("alice@example.com", 10)?;
+    block_on(async {
+        write(&storage, async |tx| tx.create_account(account).await).await?;
+
+        let mut writer = storage.begin_write().await?;
+        assert!(writer.account(&alice).await?.is_some());
+        assert!(!writer.pending_request_exists(&alice, &bob).await?);
+        assert!(!writer.remove_pending_request(&alice, &bob).await?);
+        assert!(!writer.has_changes());
+        writer
+            .put_pending_request(
+                &alice,
+                pending("bob@example.com", b"<presence/>")?,
+                NonZeroUsize::MIN,
+            )
+            .await?;
+        assert!(writer.has_changes());
+        writer.commit().await?;
+
+        let mut writer = storage.begin_write().await?;
+        assert!(!writer.has_changes());
+        assert!(writer.remove_pending_request(&alice, &bob).await?);
+        assert!(writer.has_changes());
+        Ok(())
+    })
+}
+
+#[test]
 fn full_read_capacity_does_not_block_a_writer() -> TestResult {
     let storage = storage()?;
     let alice = key("alice@example.com")?;
@@ -676,7 +708,7 @@ fn full_read_capacity_does_not_block_a_writer() -> TestResult {
         for _ in 0..32 {
             let (entered, started) = mpsc::channel();
             let (release, gate) = mpsc::channel();
-            let mut operation = Box::pin(reader.inner().run(move |_| {
+            let mut operation = Box::pin(reader.inner().read(move |_| {
                 let _ = entered.send(());
                 gate.recv_timeout(TIMEOUT)
             }));
@@ -684,7 +716,7 @@ fn full_read_capacity_does_not_block_a_writer() -> TestResult {
             started.recv_timeout(TIMEOUT)?;
             blocked.push((operation, release));
         }
-        let mut waiting = Box::pin(reader.inner().run(|_| 42));
+        let mut waiting = Box::pin(reader.inner().read(|_| 42));
         assert!(poll(waiting.as_mut()).is_pending());
 
         write(&storage, async |tx| tx.create_account(account).await).await?;
@@ -710,7 +742,7 @@ fn full_read_capacity_does_not_block_opening_a_snapshot() -> TestResult {
         for _ in 0..32 {
             let (entered, started) = mpsc::channel();
             let (release, gate) = mpsc::channel();
-            let mut operation = Box::pin(busy.inner().run(move |_| {
+            let mut operation = Box::pin(busy.inner().read(move |_| {
                 let _ = entered.send(());
                 gate.recv_timeout(TIMEOUT)
             }));

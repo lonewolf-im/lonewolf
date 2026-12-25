@@ -32,7 +32,7 @@ macro_rules! bookmark_reads {
                 source: BookmarkSource,
             ) -> Result<bool, BookmarkError> {
                 let owner = Box::<str>::from(owner.as_str());
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(MARKS).map_err(storage_error)?;
                     let mark = table
                         .get((owner.as_ref(), source_code(source)))

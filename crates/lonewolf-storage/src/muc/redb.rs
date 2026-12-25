@@ -36,7 +36,7 @@ macro_rules! muc_room_reads {
             ) -> Result<Vec<StoredMucRoom>, MucRoomError> {
                 let service = Box::<str>::from(service);
                 let after = after.map(Box::<str>::from);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(MUC_ROOMS).map_err(storage_error)?;
                     rooms_after(&table, &service, after.as_deref(), limit)
                 })
@@ -53,7 +53,7 @@ macro_rules! muc_room_reads {
                 let service = Box::<str>::from(service);
                 let room = Box::<str>::from(room);
                 let after = after.map(Box::<str>::from);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction
                         .open_table(MUC_AFFILIATIONS)
                         .map_err(storage_error)?;

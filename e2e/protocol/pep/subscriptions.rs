@@ -3,7 +3,7 @@
 use crate::support::{Client, PASSWORD, TestResult, barrier, mutually_subscribe};
 
 use super::fixtures::{
-    NOT_FOUND, PUBSUB, TUNE, UNNAMED, ask_at, assert_refused, close, configure, create,
+    NOT_FOUND, PUBSUB, TUNE, UNNAMED, ask_at, assert_refused, close, commits, configure, create,
     expect_news, expect_silence, item, manage, publish, regroup, remove_contact, retract_with,
     retraction, subscribe, subscribe_to_items, subscription, suite, unsubscribe, user, want,
 };
@@ -287,5 +287,26 @@ fn an_account_created_again_does_not_inherit_the_subscription_of_the_old_one() -
     publish(&mut alice, "tune", "1", TUNE)?;
     expect_silence(&mut bob)?;
     assert!(!unsubscribe(&mut bob, ALICE, "tune", BOB_DESK)?);
+    close([alice, bob])
+}
+
+#[test]
+fn a_repeated_subscription_is_not_written() -> TestResult {
+    let suite = suite("")?;
+    let mut alice = user(&suite, "alice")?;
+    let mut bob = user(&suite, "bob")?;
+    mutually_subscribe(&mut alice, "alice", &mut bob, "bob")?;
+    create(&mut alice, "tune", &[])?;
+    let before = commits(&suite)?;
+    subscribe(&mut bob, ALICE, "tune", BOB_DESK)?;
+    assert_eq!(commits(&suite)?, before + 1);
+    subscribe(&mut bob, ALICE, "tune", BOB_DESK)?;
+    assert_eq!(commits(&suite)?, before + 1);
+    assert!(unsubscribe(&mut bob, ALICE, "tune", BOB_DESK)?);
+    assert_eq!(commits(&suite)?, before + 2);
+    assert!(!unsubscribe(&mut bob, ALICE, "tune", BOB_DESK)?);
+    assert_eq!(commits(&suite)?, before + 2);
+    subscribe(&mut bob, ALICE, "tune", BOB_DESK)?;
+    assert_eq!(commits(&suite)?, before + 3);
     close([alice, bob])
 }

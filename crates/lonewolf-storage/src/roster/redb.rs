@@ -43,7 +43,7 @@ macro_rules! roster_reads {
                 quota: RosterQuota,
             ) -> impl Future<Output = Result<RosterSnapshot, RosterError>> + Send {
                 let owner = Box::<str>::from(owner.as_str());
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let versions = transaction.open_table(VERSIONS).map_err(storage_error)?;
                     let items = transaction.open_table(ITEMS).map_err(storage_error)?;
                     snapshot(&versions, &items, &owner, quota)
@@ -58,7 +58,7 @@ macro_rules! roster_reads {
             ) -> impl Future<Output = Result<Option<RosterItem>, RosterError>> + Send {
                 let key = item_key(owner, jid);
                 let jid = jid.clone();
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(ITEMS).map_err(storage_error)?;
                     read_item(&table, &key, jid, quota)
                 })
@@ -66,7 +66,7 @@ macro_rules! roster_reads {
 
             fn roster_version(&self, owner: &AccountKey) -> impl Future<Output = Result<RosterVersion, RosterError>> + Send {
                 let owner = Box::<str>::from(owner.as_str());
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(VERSIONS).map_err(storage_error)?;
                     Ok(RosterVersion(table.get(owner.as_ref()).map_err(storage_error)?.map_or(0, |v|v.value())))
                 })
@@ -74,7 +74,7 @@ macro_rules! roster_reads {
 
             fn roster_subscription(&self, owner: &AccountKey, jid: &RosterJid) -> impl Future<Output = Result<Option<RosterSubscription>, RosterError>> + Send {
                 let key = item_key(owner, jid);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(ITEMS).map_err(storage_error)?;
                     table.get(key.as_ref()).map_err(storage_error)?.map(|v| decode_subscription(v.value())).transpose()
                 })
@@ -83,7 +83,7 @@ macro_rules! roster_reads {
             fn next_roster_subscription(&self, owner: &AccountKey, after: Option<&RosterJid>) -> impl Future<Output = Result<Option<(RosterJid,RosterSubscription)>, RosterError>> + Send {
                 let owner = Box::<str>::from(owner.as_str());
                 let after = after.map(|jid|item_key_text(&owner,jid));
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(ITEMS).map_err(storage_error)?;
                     let (start,end)=owner_range(&owner);
                     let lower=after.as_deref().map_or(std::ops::Bound::Included(start.as_ref()),std::ops::Bound::Excluded);
@@ -105,7 +105,7 @@ macro_rules! roster_reads {
             fn next_pending_sender(&self, owner: &AccountKey, after: Option<&RosterJid>) -> impl Future<Output = Result<Option<RosterJid>, RosterError>> + Send {
                 let owner = Box::<str>::from(owner.as_str());
                 let after = after.map(|jid|item_key_text(&owner,jid));
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(PENDING).map_err(storage_error)?;
                     let (start,end)=owner_range(&owner);
                     let lower=after.as_deref().map_or(std::ops::Bound::Included(start.as_ref()),std::ops::Bound::Excluded);
@@ -126,7 +126,7 @@ macro_rules! roster_reads {
 
             fn pending_request_exists(&self, owner: &AccountKey, sender: &RosterJid) -> impl Future<Output = Result<bool, RosterError>> + Send {
                 let key=item_key(owner,sender);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table=transaction.open_table(PENDING).map_err(storage_error)?;
                     Ok(table.get(key.as_ref()).map_err(storage_error)?.is_some())
                 })
@@ -141,7 +141,7 @@ macro_rules! roster_reads {
             ) -> impl Future<Output = Result<PendingPage, RosterError>> + Send {
                 let owner = Box::<str>::from(owner.as_str());
                 let after = after.map(|jid| item_key_text(&owner, jid));
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(PENDING).map_err(storage_error)?;
                     read_pending_page(&table, &owner, after.as_deref(), max_bytes, page)
                 })
@@ -152,7 +152,7 @@ macro_rules! roster_reads {
                 owner: &AccountKey,
             ) -> impl Future<Output = Result<Vec<PendingSubscription>, RosterError>> + Send {
                 let owner = Box::<str>::from(owner.as_str());
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(PENDING).map_err(storage_error)?;
                     read_pending_requests(&table, &owner)
                 })
@@ -165,7 +165,7 @@ macro_rules! roster_reads {
             ) -> impl Future<Output = Result<Option<PendingSubscription>, RosterError>> + Send {
                 let key = item_key(owner, sender);
                 let sender = sender.clone();
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(PENDING).map_err(storage_error)?;
                     read_pending_request(&table, &key, sender)
                 })
@@ -306,21 +306,25 @@ impl RosterWrites for RedbBackendWrite {
         })
     }
 
-    fn remove_pending_request(
+    async fn remove_pending_request(
         &mut self,
         owner: &AccountKey,
         sender: &RosterJid,
-    ) -> impl Future<Output = Result<bool, RosterError>> + Send {
+    ) -> Result<bool, RosterError> {
+        // Removing a request that does not exist must not count as a change.
+        if !self.pending_request_exists(owner, sender).await? {
+            return Ok(false);
+        }
         let key = item_key(owner, sender);
         self.run(move |transaction| {
-            let removed = transaction
+            transaction
                 .open_table(PENDING)
                 .map_err(storage_error)?
                 .remove(key.as_ref())
-                .map_err(storage_error)?
-                .is_some();
-            Ok(removed)
+                .map_err(storage_error)?;
+            Ok(true)
         })
+        .await
     }
 
     fn clear_roster(

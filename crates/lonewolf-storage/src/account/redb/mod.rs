@@ -82,7 +82,7 @@ macro_rules! account_reads {
                 key: &AccountKey,
             ) -> impl Future<Output = Result<Option<Account>, AccountError>> + Send {
                 let key = key.clone();
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(ACCOUNTS).map_err(storage_error)?;
                     read_account(&table, key)
                 })
@@ -94,7 +94,7 @@ macro_rules! account_reads {
                 hash: ScramHash,
             ) -> impl Future<Output = Result<Option<ScramVerifier>, AccountError>> + Send {
                 let key = key.clone();
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(ACCOUNTS).map_err(storage_error)?;
                     read_scram(&table, &key, hash)
                 })
@@ -106,7 +106,7 @@ macro_rules! account_reads {
                 limit: NonZeroUsize,
             ) -> impl Future<Output = Result<Vec<Account>, AccountError>> + Send {
                 let after = after.cloned();
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(ACCOUNTS).map_err(storage_error)?;
                     list_accounts(&table, after.as_ref(), limit)
                 })

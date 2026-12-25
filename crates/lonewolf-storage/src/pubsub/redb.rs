@@ -146,7 +146,7 @@ macro_rules! pubsub_reads {
             ) -> Result<Option<StoredPubsubNode>, PubsubError> {
                 let service = Box::<str>::from(service);
                 let node = Box::<str>::from(node);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     transaction
                         .open_table(NODES)
                         .map_err(storage_error)?
@@ -166,7 +166,7 @@ macro_rules! pubsub_reads {
             ) -> Result<Vec<StoredPubsubNode>, PubsubError> {
                 let service = Box::<str>::from(service);
                 let after = after.map(Box::<str>::from);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let nodes = transaction.open_table(NODES).map_err(storage_error)?;
                     nodes_after(&nodes, &service, after.as_deref(), limit)
                 })
@@ -182,7 +182,7 @@ macro_rules! pubsub_reads {
                 let service = Box::<str>::from(service);
                 let node = Box::<str>::from(node);
                 let item = Box::<str>::from(item);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     transaction
                         .open_table(ITEMS)
                         .map_err(storage_error)?
@@ -222,7 +222,7 @@ macro_rules! pubsub_reads {
             ) -> Result<PubsubItemPage, PubsubError> {
                 let service = Box::<str>::from(service);
                 let node = Box::<str>::from(node);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let items = transaction.open_table(ITEMS).map_err(storage_error)?;
                     let order = transaction.open_table(ITEM_ORDER).map_err(storage_error)?;
                     items_before(&items, &order, (&service, &node), before, limits)
@@ -240,7 +240,7 @@ macro_rules! pubsub_reads {
             ) -> Result<PubsubItemIdPage, PubsubError> {
                 let service = Box::<str>::from(service);
                 let node = Box::<str>::from(node);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let order = transaction.open_table(ITEM_ORDER).map_err(storage_error)?;
                     item_ids_before(&order, (&service, &node), before, limit, max_bytes)
                 })
@@ -256,7 +256,7 @@ macro_rules! pubsub_reads {
                 let service = Box::<str>::from(service);
                 let node = Box::<str>::from(node);
                 let jid = Box::<str>::from(jid);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let value = transaction
                         .open_table(SUBSCRIPTIONS)
                         .map_err(storage_error)?
@@ -278,7 +278,7 @@ macro_rules! pubsub_reads {
                 let service = Box::<str>::from(service);
                 let node = Box::<str>::from(node);
                 let after = after.map(Box::<str>::from);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction
                         .open_table(SUBSCRIPTIONS)
                         .map_err(storage_error)?;
@@ -289,7 +289,7 @@ macro_rules! pubsub_reads {
 
             async fn pubsub_usage(&self, service: &str) -> Result<PubsubUsage, PubsubError> {
                 let service = Box::<str>::from(service);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let services = transaction.open_table(SERVICES).map_err(storage_error)?;
                     Ok(usage(&services, &service)?)
                 })

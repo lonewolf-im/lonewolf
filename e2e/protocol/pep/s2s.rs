@@ -8,10 +8,10 @@ use crate::support::{Client, PASSWORD, TestResult, barrier};
 
 use super::fixtures::{
     EXTENSIONS, INFO, OWNER, PUBSUB, TUNE, announce_from, answer_from, ask_at, assert_refused,
-    assert_subscribed, check_notification, close, create, expect_contact_request, expect_news,
-    expect_silence, item, publish, publishing, receive_raw, remove_contact, request_in,
-    retrieve_from, start_with_contact, subscribe_to_items, subscription, unsubscribe, user,
-    verification, want, write_transactions,
+    assert_subscribed, check_notification, close, commits, create, expect_contact_request,
+    expect_news, expect_silence, item, publish, publishing, receive_raw, remove_contact,
+    request_in, retrieve_from, start_with_contact, subscribe_to_items, subscription, unsubscribe,
+    user, verification, want, write_transactions,
 };
 
 const BOB: &str = "bob@b.test/desk";
@@ -327,6 +327,20 @@ fn a_node_takes_a_bounded_number_of_subscriptions_and_makes_room_only_for_known_
     recipients.dedup();
     assert_eq!(recipients.len(), 256);
     assert!(!recipients.iter().any(|jid| jid == "u0@b.test/0"));
+    close([alice])?;
+    peer.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn a_repeated_subscription_from_another_server_is_not_written() -> TestResult {
+    let (mut fixture, mut peer, mut alice) = start_with_contact()?;
+    create(&mut alice, "tune", &[])?;
+    let before = commits(&fixture.suite)?;
+    for _ in 0..2 {
+        assert_subscribed(&subscribe_from(&mut peer, BOB)?, "tune", BOB)?;
+        assert_eq!(commits(&fixture.suite)?, before + 1);
+    }
     close([alice])?;
     peer.close()?;
     fixture.stop()

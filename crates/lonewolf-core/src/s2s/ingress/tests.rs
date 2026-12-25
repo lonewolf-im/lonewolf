@@ -2241,7 +2241,6 @@ fn inbound_subscriptions_missing_owners_domain_senders_and_server_targets_remain
                 tx.pending_requests(&owner).await?,
             )
         };
-        let mut completed = 0;
         for sender in [
             "remote.test",
             "remote.test/resource",
@@ -2264,14 +2263,11 @@ fn inbound_subscriptions_missing_owners_domain_senders_and_server_targets_remain
                             "<presence type='{kind}' from='{sender}' to='{target}'/>"
                         ))
                         .await?;
-                    if target.contains('@') {
-                        completed += 1;
-                    }
                 }
             }
         }
         fixture.work.drain().await;
-        assert_iq_commits(&fixture, 2 + completed)?;
+        assert_iq_commits(&fixture, 2)?;
         assert!(phone.mailbox().take_queued().is_empty());
         assert!(fixture.remote.receive()?.is_none());
         let tx = fixture.context.storage.begin_read().await?;

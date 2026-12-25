@@ -56,6 +56,7 @@ fn with_admin_server_and_sources(
                 Arc::new(RecordDeleter::new(storage)),
                 s2s,
                 rooms,
+                None,
             )?;
             ready.send(()).map_err(io::Error::other)?;
             server

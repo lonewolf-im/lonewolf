@@ -27,6 +27,7 @@ use lonewolf_storage::account::{
 use lonewolf_storage::{Storage, StorageError, StorageErrorKind, WriteTransaction};
 
 use crate::deleter::{AccountDeleter, DeleterError};
+use crate::nodes::{self, EventingNodes, NodeDeleted, NodesError, node_name, nodes_inactive};
 use crate::rooms::{
     self, ConferenceRooms, MAX_DESTROY_REASON_BYTES, RoomDestroyed, RoomsError, rooms_inactive,
 };
@@ -44,6 +45,8 @@ const LIFECYCLE_SHARDS: usize = 64;
 const S2S_CONNECTIONS_PATH: &str = "/v1/s2s/connections";
 const ROOMS_PATH: &str = "/v1/rooms";
 const ROOM_PATH: &str = "/v1/rooms/{jid}";
+const NODES_PATH: &str = "/v1/accounts/{jid}/nodes";
+const NODE_PATH: &str = "/v1/accounts/{jid}/nodes/{node}";
 pub(crate) const MAX_PAGE: usize = 100;
 pub(crate) const DEFAULT_PAGE: usize = 50;
 
@@ -52,6 +55,7 @@ pub(crate) fn router<S: Storage>(
     deleter: Arc<dyn AccountDeleter>,
     s2s: Option<Arc<dyn S2sConnections>>,
     rooms: Option<Arc<dyn ConferenceRooms>>,
+    nodes: Option<Arc<dyn EventingNodes>>,
 ) -> Router {
     Router::new()
         .route(
@@ -69,10 +73,12 @@ pub(crate) fn router<S: Storage>(
         )
         .route(ROOMS_PATH, get(list_rooms::<S>).head(method_not_allowed))
         .route(ROOM_PATH, delete(destroy_room::<S>))
+        .route(NODES_PATH, get(list_nodes::<S>).head(method_not_allowed))
+        .route(NODE_PATH, delete(delete_node::<S>))
         .fallback(|| async { ApiError::not_found() })
         .method_not_allowed_fallback(method_not_allowed)
         .layer(middleware::from_fn(log_request))
-        .with_state(Arc::new(Api::new(storage, deleter, s2s, rooms)))
+        .with_state(Arc::new(Api::new(storage, deleter, s2s, rooms, nodes)))
 }
 
 async fn method_not_allowed(route: Option<MatchedPath>) -> Response {
@@ -80,7 +86,7 @@ async fn method_not_allowed(route: Option<MatchedPath>) -> Response {
         ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed").into_response();
     if matches!(
         route.as_ref().map(MatchedPath::as_str),
-        Some(S2S_CONNECTIONS_PATH | ROOMS_PATH)
+        Some(S2S_CONNECTIONS_PATH | ROOMS_PATH | NODES_PATH)
     ) {
         response
             .headers_mut()
@@ -123,6 +129,8 @@ fn admin_command(method: &Method, route: Option<&str>) -> Option<&'static str> {
         ("GET", Some(S2S_CONNECTIONS_PATH)) => Some("s2s_connection_list"),
         ("GET", Some(ROOMS_PATH)) => Some("room_list"),
         ("DELETE", Some(ROOM_PATH)) => Some("room_destroy"),
+        ("GET", Some(NODES_PATH)) => Some("node_list"),
+        ("DELETE", Some(NODE_PATH)) => Some("node_delete"),
         _ => None,
     }
 }
@@ -175,6 +183,26 @@ async fn destroy_room<S: Storage>(
         RoomDestroyed::Done => Ok(empty()),
         RoomDestroyed::Pending => Ok(response(StatusCode::ACCEPTED, Bytes::new())),
         RoomDestroyed::NotFound => Err(ApiError::new(StatusCode::NOT_FOUND, "room_not_found")),
+    }
+}
+
+async fn list_nodes<S: Storage>(
+    State(api): State<Arc<Api<S>>>,
+    NodesPath(account): NodesPath,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    nodes::list(api.nodes.as_deref(), &account, uri.query()).await
+}
+
+async fn delete_node<S: Storage>(
+    State(api): State<Arc<Api<S>>>,
+    NodePath { account, node }: NodePath,
+) -> Result<Response, ApiError> {
+    let nodes = api.nodes.as_deref().ok_or_else(nodes_inactive)?;
+    match nodes.delete(&account, &node).await? {
+        NodeDeleted::Done => Ok(empty()),
+        NodeDeleted::AccountNotFound => Err(ApiError::not_found()),
+        NodeDeleted::NodeNotFound => Err(ApiError::new(StatusCode::NOT_FOUND, "node_not_found")),
     }
 }
 
@@ -247,15 +275,58 @@ impl<S: Send + Sync> FromRequestParts<S> for RoomPath {
     }
 }
 
-async fn path_jid<S: Send + Sync>(parts: &mut Parts, state: &S) -> Result<String, ApiError> {
-    if parts.uri.query().is_some() {
-        return Err(ApiError::bad_request());
+/// Leaves the query to the handler.
+struct NodesPath(AccountKey);
+
+impl<S: Send + Sync> FromRequestParts<S> for NodesPath {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let jid: String = path_parameters(parts, state).await?;
+        stored_account_key(&jid).map(Self)
     }
+}
+
+struct NodePath {
+    account: AccountKey,
+    node: String,
+}
+
+impl<S: Send + Sync> FromRequestParts<S> for NodePath {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        refuse_query(parts)?;
+        let (jid, node): (String, String) = path_parameters(parts, state).await?;
+        Ok(Self {
+            account: stored_account_key(&jid)?,
+            node: node_name(node)?,
+        })
+    }
+}
+
+async fn path_jid<S: Send + Sync>(parts: &mut Parts, state: &S) -> Result<String, ApiError> {
+    refuse_query(parts)?;
+    path_parameters(parts, state).await
+}
+
+fn refuse_query(parts: &Parts) -> Result<(), ApiError> {
+    match parts.uri.query() {
+        Some(_) => Err(ApiError::bad_request()),
+        None => Ok(()),
+    }
+}
+
+async fn path_parameters<T, S>(parts: &mut Parts, state: &S) -> Result<T, ApiError>
+where
+    T: serde::de::DeserializeOwned + Send,
+    S: Send + Sync,
+{
     validate_percent_encoding(parts.uri.path())?;
-    let Path(jid) = Path::<String>::from_request_parts(parts, state)
+    let Path(parameters) = Path::<T>::from_request_parts(parts, state)
         .await
         .map_err(|_| ApiError::bad_request())?;
-    Ok(jid)
+    Ok(parameters)
 }
 
 struct SensitiveJson<T>(T);
@@ -281,6 +352,7 @@ struct Api<S> {
     deleter: Arc<dyn AccountDeleter>,
     s2s: Option<Arc<dyn S2sConnections>>,
     rooms: Option<Arc<dyn ConferenceRooms>>,
+    nodes: Option<Arc<dyn EventingNodes>>,
     passwords: BlockingExecutor,
     /// New sessions must wait until account deletion retires the old sessions.
     lifecycle: [Mutex<()>; LIFECYCLE_SHARDS],
@@ -293,12 +365,14 @@ impl<S: Storage> Api<S> {
         deleter: Arc<dyn AccountDeleter>,
         s2s: Option<Arc<dyn S2sConnections>>,
         rooms: Option<Arc<dyn ConferenceRooms>>,
+        nodes: Option<Arc<dyn EventingNodes>>,
     ) -> Self {
         Self {
             storage,
             deleter,
             s2s,
             rooms,
+            nodes,
             passwords: BlockingExecutor::new(const { NonZeroUsize::new(2).unwrap() }),
             lifecycle: [const { Mutex::new(()) }; LIFECYCLE_SHARDS],
             hash_state: RandomState::new(),
@@ -358,7 +432,7 @@ impl<S: Storage> Api<S> {
     }
 
     async fn list(&self, query: Option<&str>) -> Result<Response, ApiError> {
-        let (after, limit) = list_parameters(query)?;
+        let (after, limit) = list_parameters(query, |after| stored_account_key(&after))?;
         let lookahead = NonZeroUsize::MIN.saturating_add(limit);
         let mut page = self
             .storage
@@ -493,7 +567,7 @@ async fn read_body(mut body: Body) -> Result<Zeroizing<Vec<u8>>, ApiError> {
     Ok(bytes)
 }
 
-fn account_key(text: &str) -> Result<AccountKey, ApiError> {
+pub(crate) fn account_key(text: &str) -> Result<AccountKey, ApiError> {
     parse_jid(text, Jid::parse_in, |jid| AccountKey::try_from(jid).ok())
 }
 
@@ -554,7 +628,11 @@ pub(crate) fn decode(value: &str) -> Result<Cow<'_, str>, ApiError> {
         .map_err(|_| ApiError::bad_request())
 }
 
-fn list_parameters(query: Option<&str>) -> Result<(Option<AccountKey>, usize), ApiError> {
+/// Reads the parameters of a list that has no filter. `cursor` checks the decoded value of `after`.
+pub(crate) fn list_parameters<'a, T>(
+    query: Option<&'a str>,
+    cursor: impl Fn(Cow<'a, str>) -> Result<T, ApiError>,
+) -> Result<(Option<T>, usize), ApiError> {
     let mut after = None;
     let mut limit = None;
     if let Some(query) = query {
@@ -563,7 +641,7 @@ fn list_parameters(query: Option<&str>) -> Result<(Option<AccountKey>, usize), A
                 .split_once('=')
                 .ok_or_else(ApiError::bad_request)?;
             match name {
-                "after" if after.is_none() => after = Some(stored_account_key(&decode(value)?)?),
+                "after" if after.is_none() => after = Some(cursor(decode(value)?)?),
                 "limit" if limit.is_none() => {
                     let value = value
                         .parse::<usize>()
@@ -580,7 +658,7 @@ fn list_parameters(query: Option<&str>) -> Result<(Option<AccountKey>, usize), A
     Ok((after, limit.unwrap_or(DEFAULT_PAGE)))
 }
 
-fn json(status: StatusCode, value: &impl Serialize) -> Result<Response, ApiError> {
+pub(crate) fn json(status: StatusCode, value: &impl Serialize) -> Result<Response, ApiError> {
     serde_json::to_vec(value)
         .map(|bytes| response(status, bytes.into()))
         .map_err(|_| ApiError::internal())
@@ -614,7 +692,7 @@ impl ApiError {
     pub(crate) fn bad_request() -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request")
     }
-    fn not_found() -> Self {
+    pub(crate) fn not_found() -> Self {
         Self::new(StatusCode::NOT_FOUND, "not_found")
     }
     pub(crate) fn internal() -> Self {
@@ -686,6 +764,18 @@ impl From<RoomsError> for ApiError {
     }
 }
 
+impl From<NodesError> for ApiError {
+    fn from(error: NodesError) -> Self {
+        match error {
+            NodesError::Storage(error) => Self::from(error),
+            NodesError::Other(error) => {
+                tracing::error!(error = %error, "node request failed");
+                Self::internal()
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
@@ -731,6 +821,7 @@ mod tests {
 
     use super::*;
     use crate::deleter::{DeleterError, RecordDeleter};
+    use crate::nodes::tests::{self as node_tests, FakeNodes};
     use crate::rooms::tests::{Failure, FakeRooms};
 
     type TestError = Box<dyn std::error::Error + Send + Sync>;
@@ -758,6 +849,12 @@ mod tests {
             ),
             (Method::GET, "/v1/rooms", "room_list"),
             (Method::DELETE, "/v1/rooms/{jid}", "room_destroy"),
+            (Method::GET, "/v1/accounts/{jid}/nodes", "node_list"),
+            (
+                Method::DELETE,
+                "/v1/accounts/{jid}/nodes/{node}",
+                "node_delete",
+            ),
         ] {
             assert_eq!(admin_command(&method, Some(route)), Some(command));
         }
@@ -766,6 +863,7 @@ mod tests {
             "/v1/accounts?token=private-token",
             "/v1/rooms/coven%40conference.example.org",
             "/v1/rooms?domain=conference.example.org",
+            "/v1/accounts/alice%40example.org/nodes",
         ] {
             assert_eq!(admin_command(&Method::GET, Some(route)), None);
         }
@@ -1621,7 +1719,7 @@ mod tests {
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let storage = MemoryStorage::new([key.clone()]);
             let deleter = GatedDeleter::counting(storage.clone());
-            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
+            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None, None));
 
             let response = api.delete(key.clone()).await.map_err(|error| error.code)?;
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
@@ -1637,7 +1735,7 @@ mod tests {
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let storage = MemoryStorage::new([]);
             let deleter = GatedDeleter::counting(storage.clone());
-            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
+            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None, None));
 
             let result = api.delete(key.clone()).await;
             expect_error(result, StatusCode::NOT_FOUND, "not_found").await?;
@@ -1652,7 +1750,7 @@ mod tests {
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let storage = MemoryStorage::new([key.clone()]);
             let deleter = GatedDeleter::failing_once(storage.clone());
-            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
+            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None, None));
 
             let failed = api.delete(key.clone()).await;
             expect_error(failed, StatusCode::INTERNAL_SERVER_ERROR, "internal_error").await?;
@@ -1673,7 +1771,7 @@ mod tests {
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let storage = MemoryStorage::new([key.clone()]);
             let (deleter, deletion_started, release) = GatedDeleter::gated(storage.clone());
-            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
+            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None, None));
             {
                 let mut delete = pin!(api.delete(key.clone()));
                 assert!(poll_once(delete.as_mut()).is_pending());
@@ -1715,7 +1813,7 @@ mod tests {
                 let key = account_key("alice@example.org").map_err(|error| error.code)?;
                 let storage = MemoryStorage::new([key.clone()]);
                 let deleter = GatedDeleter::failing_once_with(storage.clone(), kind);
-                let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
+                let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None, None));
                 let failed = api.delete(key.clone()).await;
                 expect_error(failed, status, code).await?;
                 assert!(stored(&storage, &key).await?);
@@ -1730,7 +1828,7 @@ mod tests {
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let storage = MemoryStorage::new([key.clone()]);
             let deleter = GatedDeleter::counting(storage.clone());
-            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None));
+            let api = Arc::new(Api::new(storage.clone(), deleter.clone(), None, None, None));
 
             let response = api.delete(key.clone()).await.map_err(|error| error.code)?;
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
@@ -1778,6 +1876,7 @@ mod tests {
                     Arc::new(RecordDeleter::new(storage.clone())),
                     None,
                     None,
+                    None,
                 );
                 let body = list_body(&api, "limit=2").await?;
                 assert_eq!(
@@ -1797,6 +1896,7 @@ mod tests {
             let api = Api::new(
                 storage.clone(),
                 Arc::new(RecordDeleter::new(storage.clone())),
+                None,
                 None,
                 None,
             );
@@ -1837,6 +1937,7 @@ mod tests {
                     Arc::new(RecordDeleter::new(storage.clone())),
                     None,
                     None,
+                    None,
                 );
                 let Err(error) = api.list(Some("limit=2")).await else {
                     return Err("listing should fail".into());
@@ -1874,6 +1975,7 @@ mod tests {
                 Arc::new(RecordDeleter::new(storage.clone())),
                 None,
                 None,
+                None,
             );
             let key = account_key("alice@example.org").map_err(|error| error.code)?;
             let Err(error) = api.create(key.clone(), Password("a".into())).await else {
@@ -1899,6 +2001,18 @@ mod tests {
             Arc::new(RecordDeleter::new(storage)),
             None,
             rooms.map(|rooms| rooms as Arc<dyn ConferenceRooms>),
+            None,
+        )
+    }
+
+    fn node_router(nodes: Option<Arc<FakeNodes>>) -> Router {
+        let storage = MemoryStorage::new([]);
+        router(
+            storage.clone(),
+            Arc::new(RecordDeleter::new(storage)),
+            None,
+            None,
+            nodes.map(|nodes| nodes as Arc<dyn EventingNodes>),
         )
     }
 
@@ -2043,6 +2157,199 @@ mod tests {
                 assert_eq!(reply.body, error_body(code), "{target}");
             }
             assert!(rooms.destroys.lock().is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn node_routes_answer_nodes_inactive_without_a_source() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let router = node_router(None);
+            for (method, target) in [
+                (Method::GET, "/v1/accounts/a%40x/nodes"),
+                (Method::DELETE, "/v1/accounts/a%40x/nodes/n"),
+            ] {
+                let reply = send(&router, method, target, None, Body::empty()).await?;
+                assert_eq!(reply.status, StatusCode::NOT_FOUND, "{target}");
+                assert_eq!(reply.body, error_body("nodes_inactive"), "{target}");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn node_routes_reject_other_methods_and_advertise_the_allowed_one() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let nodes = Arc::new(FakeNodes::deleting(Ok(NodeDeleted::Done)));
+            let router = node_router(Some(Arc::clone(&nodes)));
+            for (method, target, allow) in [
+                (Method::POST, "/v1/accounts/a%40x/nodes", "GET"),
+                (Method::HEAD, "/v1/accounts/a%40x/nodes", "GET"),
+                (Method::GET, "/v1/accounts/a%40x/nodes/n", "DELETE"),
+            ] {
+                let reply = send(&router, method.clone(), target, None, Body::empty()).await?;
+                assert_eq!(
+                    reply.status,
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "{method} {target}"
+                );
+                assert_eq!(
+                    reply.allow,
+                    Some(HeaderValue::from_static(allow)),
+                    "{method} {target}"
+                );
+            }
+            assert!(nodes.listings.lock().is_empty());
+            assert!(nodes.deletions.lock().is_empty());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn node_list_reads_the_account_from_the_path_and_the_page_from_the_query() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let nodes = Arc::new(FakeNodes::deleting(Ok(NodeDeleted::Done)));
+            let router = node_router(Some(Arc::clone(&nodes)));
+            let target = "/v1/accounts/Alice%40Example.Org/nodes?limit=1&after=a%2Fb";
+            let reply = send(&router, Method::GET, target, None, Body::empty()).await?;
+            assert_eq!(reply.status, StatusCode::OK);
+            assert_eq!(
+                *nodes.listings.lock(),
+                [("alice@example.org".to_owned(), Some("a/b".to_owned()), 2)]
+            );
+
+            for (target, code) in [
+                ("/v1/accounts/example.org/nodes", "invalid_jid"),
+                ("/v1/accounts/a%40b%2Fc/nodes", "invalid_jid"),
+                ("/v1/accounts/a%zz%40b/nodes", "invalid_request"),
+                ("/v1/accounts/a%40b/nodes?limit=0", "invalid_request"),
+            ] {
+                let reply = send(&router, Method::GET, target, None, Body::empty()).await?;
+                assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{target}");
+                assert_eq!(reply.body, error_body(code), "{target}");
+            }
+            assert_eq!(nodes.listings.lock().len(), 1);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn node_delete_maps_every_outcome() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            for (outcome, status, code) in [
+                (Ok(NodeDeleted::Done), StatusCode::NO_CONTENT, None),
+                (
+                    Ok(NodeDeleted::AccountNotFound),
+                    StatusCode::NOT_FOUND,
+                    Some("not_found"),
+                ),
+                (
+                    Ok(NodeDeleted::NodeNotFound),
+                    StatusCode::NOT_FOUND,
+                    Some("node_not_found"),
+                ),
+                (
+                    Err(node_tests::Failure::Storage(StorageErrorKind::Unavailable)),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("storage_unavailable"),
+                ),
+                (
+                    Err(node_tests::Failure::Storage(
+                        StorageErrorKind::CommitUnknown,
+                    )),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some("commit_unknown"),
+                ),
+                (
+                    Err(node_tests::Failure::Other),
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Some("internal_error"),
+                ),
+            ] {
+                let nodes = Arc::new(FakeNodes::deleting(outcome));
+                let reply = send(
+                    &node_router(Some(Arc::clone(&nodes))),
+                    Method::DELETE,
+                    "/v1/accounts/Alice%40Example.Org/nodes/N",
+                    None,
+                    Body::empty(),
+                )
+                .await?;
+                assert_eq!(reply.status, status);
+                assert_eq!(reply.body, code.map(error_body).unwrap_or_default());
+                assert_eq!(
+                    *nodes.deletions.lock(),
+                    [("alice@example.org".to_owned(), "N".to_owned())]
+                );
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn node_delete_takes_every_name_that_a_node_can_have() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let nodes = Arc::new(FakeNodes::deleting(Ok(NodeDeleted::Done)));
+            let router = node_router(Some(Arc::clone(&nodes)));
+            let longest = "n".repeat(255);
+            let names = [
+                (
+                    "http%3A%2F%2Fjabber.org%2Fprotocol%2Ftune",
+                    "http://jabber.org/protocol/tune",
+                ),
+                ("a%2F%2Fb%2F", "a//b/"),
+                ("%2F", "/"),
+                ("%2E", "."),
+                ("%2E%2E", ".."),
+                ("%2E%2E%2F%2E%2E", "../.."),
+                ("a%23b%3Fc%26d", "a#b?c&d"),
+                ("100%25%20%2541", "100% %41"),
+                ("a+b", "a+b"),
+                ("%0A%1B%5B2J", "\n\u{1b}[2J"),
+                ("caf%C3%A9%E2%80%AE", "caf\u{e9}\u{202e}"),
+                (&longest, &longest),
+            ];
+            for (encoded, _) in names {
+                let target = format!("/v1/accounts/a%40x/nodes/{encoded}");
+                let reply = send(&router, Method::DELETE, &target, None, Body::empty()).await?;
+                assert_eq!(reply.status, StatusCode::NO_CONTENT, "{target}");
+            }
+            let deleted: Vec<_> = nodes
+                .deletions
+                .lock()
+                .drain(..)
+                .map(|(_, node)| node)
+                .collect();
+            assert_eq!(deleted, names.map(|(_, name)| name));
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn node_delete_rejects_what_names_no_account_or_no_node() -> TestResult {
+        compio::runtime::Runtime::new()?.block_on(async {
+            let nodes = Arc::new(FakeNodes::deleting(Ok(NodeDeleted::Done)));
+            let router = node_router(Some(Arc::clone(&nodes)));
+            let overlong = format!("/v1/accounts/a%40x/nodes/{}", "n".repeat(256));
+            for (target, code) in [
+                ("/v1/accounts/localhost/nodes/n", "invalid_jid"),
+                ("/v1/accounts/a%40b%2Fc/nodes/n", "invalid_jid"),
+                ("/v1/accounts/a%40x/nodes/n?x=y", "invalid_request"),
+                ("/v1/accounts/a%40x/nodes/n?", "invalid_request"),
+                ("/v1/accounts/a%40x/nodes/n%zz", "invalid_request"),
+                ("/v1/accounts/a%40x/nodes/n%ff", "invalid_request"),
+                (&overlong, "invalid_node"),
+            ] {
+                let reply = send(&router, Method::DELETE, target, None, Body::empty()).await?;
+                assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{target}");
+                assert_eq!(reply.body, error_body(code), "{target}");
+            }
+            for target in ["/v1/accounts/a%40x/nodes/", "/v1/accounts/a%40x/nodes/a/b"] {
+                let reply = send(&router, Method::DELETE, target, None, Body::empty()).await?;
+                assert_eq!(reply.status, StatusCode::NOT_FOUND, "{target}");
+                assert_eq!(reply.body, error_body("not_found"), "{target}");
+            }
+            assert!(nodes.deletions.lock().is_empty());
             Ok(())
         })
     }

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use compio::runtime::Runtime;
 use futures_channel::oneshot;
 use futures_util::FutureExt as _;
-use futures_util::future::{Either, join, select};
+use futures_util::future::{Either, join, join3, select};
 use lonewolf_extension::{Extensions, HostSelection};
 use lonewolf_storage::RedbStorage;
 use lonewolf_util::arena::ChunkAllocator;
@@ -47,6 +47,7 @@ pub mod hosts;
 mod lifecycle;
 mod logging;
 mod metrics;
+mod node_admin;
 mod order;
 mod panic;
 mod readiness;
@@ -392,6 +393,7 @@ fn run_internal(
                 };
                 let (deleter, deletions) = account_deletion::channel();
                 let (rooms, room_requests) = room_admin::channel();
+                let (nodes, node_requests) = node_admin::channel();
                 let admin = if config.admin.enabled {
                     Some(
                         lonewolf_admin::Server::bind(
@@ -402,6 +404,7 @@ fn run_internal(
                                 registry as Arc<dyn lonewolf_admin::S2sConnections>
                             }),
                             Some(rooms as Arc<dyn lonewolf_admin::ConferenceRooms>),
+                            Some(nodes as Arc<dyn lonewolf_admin::EventingNodes>),
                         )
                         .map_err(RunError::Admin)?,
                     )
@@ -473,6 +476,8 @@ fn run_internal(
                 let deletion_storage = storage.clone();
                 let room_router = router_handle.clone();
                 let room_storage = storage.clone();
+                let node_router = router_handle.clone();
+                let node_storage = storage.clone();
                 serving.c2s = Some(
                     c2s::Listeners::start(
                         &config.c2s,
@@ -538,7 +543,7 @@ fn run_internal(
                     &mut serving,
                     &mut shutdown_deadline,
                     stop_signal.as_mut(),
-                    join(
+                    join3(
                         account_deletion::run(
                             deletions,
                             &deletion_storage,
@@ -546,8 +551,14 @@ fn run_internal(
                             &stanza_pool,
                         ),
                         room_admin::run(room_requests, &room_storage, &room_router),
+                        node_admin::run(
+                            node_requests,
+                            &node_storage,
+                            &node_router,
+                            &stanza_pool,
+                        ),
                     )
-                    .map(|((), ())| ()),
+                    .map(|((), (), ())| ()),
                 ))
                 .await))
             }

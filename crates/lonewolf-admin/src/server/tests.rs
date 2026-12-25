@@ -64,6 +64,7 @@ impl SocketFixture {
             Arc::clone(&self.deleter),
             None,
             None,
+            None,
         )
     }
 

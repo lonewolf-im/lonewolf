@@ -1223,3 +1223,56 @@ fn a_list_of_nodes_with_long_names_stays_within_the_size_of_a_stanza() -> TestRe
         Ok(())
     })
 }
+
+#[test]
+fn the_operator_lists_every_node_with_its_access_model_and_what_it_takes() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        for model in AccessModel::ALL {
+            let name = model.value();
+            let create = format!(
+                "<create node='{name}'/><configure><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var='pubsub#access_model'><value>{name}</value></field></x></configure>"
+            );
+            let set = IqRequestType::Set;
+            test.ask(set, DESK, &create).await?.map_err(|_| "refused")?;
+        }
+        test.ask(IqRequestType::Set, DESK, PUBLISH)
+            .await?
+            .map_err(|_| "refused")?;
+        let mut transaction = test.storage.begin_write().await?;
+        let quota = PepOptions::default().profile().quota;
+        transaction
+            .create_pubsub_node(ALICE, "broken", b"unreadable", quota)
+            .await?;
+        transaction.commit().await?;
+
+        let read = test.storage.begin_read().await?;
+        let alice = key(ALICE)?;
+        let limit = NonZeroUsize::MIN.saturating_add(9);
+        let nodes = stored_nodes(&read, &alice, None, limit).await?;
+        let listed: Vec<_> = nodes
+            .iter()
+            .map(|node| (&*node.node, node.access.map(AccessModel::value), node.items))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("broken", None, 0),
+                ("n", Some("presence"), 1),
+                ("open", Some("open"), 0),
+                ("presence", Some("presence"), 0),
+                ("roster", Some("roster"), 0),
+                ("whitelist", Some("whitelist"), 0),
+            ]
+        );
+        assert_eq!(
+            nodes.iter().map(|node| node.bytes).sum::<u64>(),
+            test.usage().await?.bytes
+        );
+        assert_eq!(
+            stored_nodes(&read, &alice, Some("open"), NonZeroUsize::MIN).await?,
+            nodes[3..4]
+        );
+        Ok(())
+    })
+}

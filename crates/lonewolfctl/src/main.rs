@@ -17,18 +17,22 @@ use std::process::ExitCode;
 use clap::Parser;
 use hyper::{Method, StatusCode};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Builder;
 use zeroize::Zeroizing;
 
-use crate::cli::{AccountCommand, Cli, Command, RoomCommand, S2sCommand};
+use crate::cli::{AccountCommand, Cli, Command, NodeCommand, RoomCommand, S2sCommand};
 use crate::client::Client;
+use crate::escape::{VisibleFormatter, shell_word};
 
 mod cli;
 mod client;
+mod escape;
 
 const MAX_PASSWORD_BYTES: usize = 8192;
 const MAX_DESTROY_REASON_BYTES: usize = 1024;
+const MAX_NODE_BYTES: usize = 255;
 const PAGE_SIZE: usize = 100;
 
 fn main() -> ExitCode {
@@ -132,6 +136,12 @@ async fn execute(cli: Cli) -> Result<(), CtlError> {
             }
             RoomCommand::Destroy { jid, reason, yes } => {
                 destroy_room(&client, cli.json, &jid, reason.as_deref(), yes).await
+            }
+        },
+        Command::Node { command } => match command {
+            NodeCommand::List { jid, limit } => list_nodes(&client, cli.json, &jid, limit).await,
+            NodeCommand::Delete { jid, node, yes } => {
+                delete_node(&client, cli.json, &jid, &node, yes).await
             }
         },
     }
@@ -388,10 +398,55 @@ struct RoomRow {
 }
 
 #[derive(Deserialize)]
-struct RoomPage {
+struct ConfiguredPage<T> {
     configured: bool,
-    rooms: Vec<RoomRow>,
+    #[serde(alias = "rooms", alias = "nodes")]
+    rows: Vec<T>,
     next_cursor: Option<String>,
+}
+
+/// Reads up to `limit` rows. `target` is ready for one more query parameter. Reports whether the first page came from a
+/// configured domain.
+async fn fetch_rows<T: DeserializeOwned>(
+    client: &Client,
+    target: &str,
+    limit: Option<NonZeroUsize>,
+) -> Result<(bool, Vec<T>), CtlError> {
+    let limit = limit.map_or(usize::MAX, NonZeroUsize::get);
+    let mut configured = true;
+    let mut rows = Vec::new();
+    let mut cursor: Option<String> = None;
+    while rows.len() < limit {
+        let page_size = (limit - rows.len()).min(PAGE_SIZE);
+        let mut uri = format!("{target}limit={page_size}");
+        if let Some(after) = cursor.as_deref() {
+            uri.push_str("&after=");
+            uri.extend(utf8_percent_encode(after, NON_ALPHANUMERIC));
+        }
+        let body = client
+            .request(Method::GET, &uri, Vec::new())
+            .await?
+            .expect_status(StatusCode::OK)?;
+        let page: ConfiguredPage<T> =
+            serde_json::from_slice(&body).map_err(|_| CtlError::invalid_response())?;
+        if page.rows.len() > page_size
+            || (page.rows.is_empty() && page.next_cursor.is_some())
+            || cursor
+                .as_deref()
+                .zip(page.next_cursor.as_deref())
+                .is_some_and(|(after, next)| next <= after)
+        {
+            return Err(CtlError::invalid_response());
+        }
+
+        if cursor.is_none() {
+            configured = page.configured;
+        }
+        rows.extend(page.rows);
+        let Some(next) = page.next_cursor else { break };
+        cursor = Some(next);
+    }
+    Ok((configured, rows))
 }
 
 #[derive(Serialize)]
@@ -406,43 +461,11 @@ async fn list_rooms(
     domain: &str,
     limit: Option<NonZeroUsize>,
 ) -> Result<(), CtlError> {
-    let limit = limit.map_or(usize::MAX, NonZeroUsize::get);
-    let mut configured = true;
-    let mut rooms = Vec::new();
-    let mut cursor: Option<String> = None;
-    while rooms.len() < limit {
-        let page_size = (limit - rooms.len()).min(PAGE_SIZE);
-        let mut uri = format!(
-            "/v1/rooms?domain={}&limit={page_size}",
-            utf8_percent_encode(domain, NON_ALPHANUMERIC)
-        );
-        if let Some(after) = cursor.as_deref() {
-            uri.push_str("&after=");
-            uri.extend(utf8_percent_encode(after, NON_ALPHANUMERIC));
-        }
-        let body = client
-            .request(Method::GET, &uri, Vec::new())
-            .await?
-            .expect_status(StatusCode::OK)?;
-        let page: RoomPage =
-            serde_json::from_slice(&body).map_err(|_| CtlError::invalid_response())?;
-        if page.rooms.len() > page_size
-            || (page.rooms.is_empty() && page.next_cursor.is_some())
-            || cursor
-                .as_deref()
-                .zip(page.next_cursor.as_deref())
-                .is_some_and(|(after, next)| next <= after)
-        {
-            return Err(CtlError::invalid_response());
-        }
-
-        if cursor.is_none() {
-            configured = page.configured;
-        }
-        rooms.extend(page.rooms);
-        let Some(next) = page.next_cursor else { break };
-        cursor = Some(next);
-    }
+    let target = format!(
+        "/v1/rooms?domain={}&",
+        utf8_percent_encode(domain, NON_ALPHANUMERIC)
+    );
+    let (configured, rooms) = fetch_rows::<RoomRow>(client, &target, limit).await?;
 
     if !json && !configured {
         eprintln!(
@@ -538,6 +561,101 @@ async fn destroy_room(
         );
     }
     Ok(())
+}
+
+#[derive(Deserialize, Serialize)]
+struct NodeRow {
+    node: String,
+    access_model: Option<String>,
+    items: u64,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct NodeListing<'a> {
+    configured: bool,
+    nodes: &'a [NodeRow],
+}
+
+fn nodes_path(jid: &str) -> String {
+    format!("{}/nodes", resource_path("/v1/accounts", jid))
+}
+
+async fn list_nodes(
+    client: &Client,
+    json: bool,
+    jid: &str,
+    limit: Option<NonZeroUsize>,
+) -> Result<(), CtlError> {
+    let target = format!("{}?", nodes_path(jid));
+    let (configured, nodes) = fetch_rows::<NodeRow>(client, &target, limit).await?;
+
+    if !json && !configured {
+        eprintln!(
+            "note: the host of {} does not run personal eventing; showing stored nodes only",
+            table_value(jid)
+        );
+    }
+    let mut output = io::BufWriter::new(io::stdout().lock());
+    if json {
+        NodeListing {
+            configured,
+            nodes: &nodes,
+        }
+        .serialize(&mut serde_json::Serializer::with_formatter(
+            &mut output,
+            VisibleFormatter,
+        ))
+        .map_err(|_| CtlError::output(io::Error::other("cannot write JSON")))?;
+        output.write_all(b"\n").map_err(CtlError::output)?;
+    } else {
+        write_node_table(&mut output, &nodes).map_err(CtlError::output)?;
+    }
+    output.flush().map_err(CtlError::output)
+}
+
+fn write_node_table(output: &mut impl Write, nodes: &[NodeRow]) -> io::Result<()> {
+    let rows = nodes
+        .iter()
+        .map(|node| {
+            [
+                table_value(node.access_model.as_deref().unwrap_or("-")),
+                Cow::Owned(node.items.to_string()),
+                Cow::Owned(format_bytes(node.bytes)),
+                shell_word(&node.node),
+            ]
+        })
+        .collect();
+    // The name comes last, so that a long one does not push the other columns away.
+    write_table(output, ["ACCESS", "ITEMS", "SIZE", "NODE"], rows)
+}
+
+async fn delete_node(
+    client: &Client,
+    json: bool,
+    jid: &str,
+    node: &str,
+    yes: bool,
+) -> Result<(), CtlError> {
+    if !(1..=MAX_NODE_BYTES).contains(&node.len()) {
+        return Err(CtlError::api(Some("invalid_node")));
+    }
+    if !yes {
+        confirm(&node_question(jid, node), "deletion")?;
+    }
+    client
+        .request(
+            Method::DELETE,
+            &resource_path(&nodes_path(jid), node),
+            Vec::new(),
+        )
+        .await?
+        .expect_status(StatusCode::NO_CONTENT)?;
+    print_mutation(json)
+}
+
+fn node_question(jid: &str, node: &str) -> String {
+    format!("Delete node {} of {}?", shell_word(node), table_value(jid))
 }
 
 fn write_table<'a, const N: usize>(
@@ -731,6 +849,9 @@ impl CtlError {
             "room_not_found" => "room not found",
             "rooms_inactive" => "room administration is not available on this server",
             "invalid_reason" => "invalid destroy reason",
+            "node_not_found" => "node not found",
+            "nodes_inactive" => "node administration is not available on this server",
+            "invalid_node" => "node name must contain 1 to 255 bytes",
             _ => "admin service returned an error",
         };
         Self::new(code, message)
@@ -818,6 +939,30 @@ mod tests {
             assert_eq!(error.code, code);
             assert_eq!(error.message, message);
         }
+    }
+
+    #[test]
+    fn node_error_codes_have_public_messages() {
+        for (code, message) in [
+            ("node_not_found", "node not found"),
+            (
+                "nodes_inactive",
+                "node administration is not available on this server",
+            ),
+            ("invalid_node", "node name must contain 1 to 255 bytes"),
+        ] {
+            let error = CtlError::api(Some(code));
+            assert_eq!(error.code, code);
+            assert_eq!(error.message, message);
+        }
+    }
+
+    #[test]
+    fn the_question_about_a_node_escapes_its_name() {
+        assert_eq!(
+            node_question("alice@example.org", "a\u{1b}[2K\ry"),
+            "Delete node $'a\\033[2K\\015y' of alice@example.org?"
+        );
     }
 
     #[test]

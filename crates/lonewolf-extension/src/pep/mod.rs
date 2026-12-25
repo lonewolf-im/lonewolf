@@ -38,11 +38,13 @@ mod interest;
 mod metrics;
 mod nodes;
 mod notify;
+mod operator;
 mod requester;
 
 use interest::{Directory, InterestSink, Introduction, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Newcomer, Notifier};
+pub use operator::{StoredNode, delete_stored_node, stored_nodes};
 use requester::{Groups, Relation, groups_for, is_owner, read_request, relate};
 
 pub const NAME: &str = "pep";
@@ -389,6 +391,15 @@ impl<S: Storage> Pep<S> {
         let Answer { payload, news } = result.inspect_err(|denial| {
             self.metrics.request(operation, denial.outcome());
         })?;
+        Ok(IqReply::new(payload, self.effects(Some(operation), news)))
+    }
+
+    /// Announces the news. The operator makes no pubsub request, so there is no operation to count then.
+    fn effects<A: ChunkAllocator>(
+        &self,
+        operation: Option<Operation>,
+        news: Option<(AccountKey, News)>,
+    ) -> Effects<A> {
         let pep = self.clone();
         // The turn of the owner keeps the notifications of several sessions in the order of their commits.
         let accounts = match &news {
@@ -396,8 +407,10 @@ impl<S: Storage> Pep<S> {
             Some((_, News::Subscription(_))) | None => Vec::new(),
         };
         // Effects run only after the commit, so a write that fails to commit is neither counted nor announced.
-        let effects = Effects::new(accounts, move |delivery| {
-            pep.metrics.request(operation, RequestOutcome::Ok);
+        Effects::new(accounts, move |delivery| {
+            if let Some(operation) = operation {
+                pep.metrics.request(operation, RequestOutcome::Ok);
+            }
             let mut introduction = Introduction::default();
             match news {
                 Some((owner, News::Change(announcement))) => {
@@ -410,8 +423,7 @@ impl<S: Storage> Pep<S> {
                 None => {}
             }
             Box::pin(async move { pep.observer().introduce(introduction, delivery).await })
-        });
-        Ok(IqReply::new(payload, effects))
+        })
     }
 }
 

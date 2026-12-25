@@ -13,7 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use lonewolf_extension::account::AccountHandler;
 use lonewolf_extension::archive::ArchiveHandler;
 use lonewolf_extension::delivery::{BoundResource, CopyFactory, SessionId, SessionTag};
-use lonewolf_extension::discovery::Discovery;
+use lonewolf_extension::discovery::{AccountNodes, Discovery};
 use lonewolf_extension::iq::IqRegistry;
 use lonewolf_extension::message::MessageHandler;
 use lonewolf_extension::observer::{ContactPresenceObserver, MessageObserver, SessionObserver};
@@ -742,6 +742,16 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         self.extensions
             .get(domain)
             .map(ExtensionRegistry::discovery)
+    }
+
+    /// What provides the nodes of the accounts of `domain`, if it runs personal eventing.
+    pub(crate) fn account_nodes(
+        &self,
+        domain: &str,
+    ) -> Option<&Arc<dyn AccountNodes<A, RedbStorage>>> {
+        self.extensions
+            .get(domain)
+            .and_then(ExtensionRegistry::account_nodes)
     }
 
     pub(crate) fn presence_handlers(

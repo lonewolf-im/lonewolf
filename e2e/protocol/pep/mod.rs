@@ -10,6 +10,7 @@ mod last_item;
 mod metrics;
 mod nodes;
 mod notifications;
+mod operator;
 mod private_data;
 mod publish;
 mod recreation;

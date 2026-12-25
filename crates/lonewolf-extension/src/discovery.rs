@@ -8,8 +8,8 @@ use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef, StanzaErrorCondition, rsm};
 
-use crate::ExtensionFuture;
-use crate::delivery::HandlerError;
+use crate::delivery::{HandlerError, HostLookup, SessionLookup};
+use crate::{Effects, ExtensionFuture};
 
 pub const INFO_NAMESPACE: &str = "http://jabber.org/protocol/disco#info";
 pub const ITEMS_NAMESPACE: &str = "http://jabber.org/protocol/disco#items";
@@ -129,10 +129,10 @@ pub enum NodeAnswer {
     Unknown,
 }
 
-/// Answers discovery queries for the nodes that accounts keep.
+/// Answers discovery queries for the nodes that accounts keep, and deletes these nodes for the operator.
 ///
-/// An error tells the sender that the account exists, so give one only for a failure of the server or about a node that
-/// the sender may read.
+/// An error of a query tells the sender that the account exists, so give one only for a failure of the server or about a
+/// node that the sender may read.
 pub trait AccountNodes<A: ChunkAllocator, S: Storage>: Send + Sync {
     /// Appends one item for each node of `account` that `sender` may read.
     fn list<'a>(
@@ -155,6 +155,19 @@ pub trait AccountNodes<A: ChunkAllocator, S: Storage>: Send + Sync {
         transaction: &'a S::Read,
         response: &'a mut Arena<A>,
     ) -> ExtensionFuture<'a, Result<NodeAnswer, HandlerError>>;
+
+    /// Deletes a node as `account` itself would, but no limit on the changes of the account may refuse it. The effects
+    /// follow the commit. `None` when the node does not exist.
+    ///
+    /// The caller checks in the same transaction that the account exists.
+    fn delete_node<'a>(
+        &'a self,
+        account: &'a AccountKey,
+        node: &'a str,
+        transaction: &'a mut S::Write,
+        hosts: &'a dyn HostLookup,
+        sessions: &'a dyn SessionLookup,
+    ) -> ExtensionFuture<'a, Result<Option<Effects<A>>, HandlerError>>;
 }
 
 /// Empty until an extension of the host registers its provider, which can happen after its users are registered.

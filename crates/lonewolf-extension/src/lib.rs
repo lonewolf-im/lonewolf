@@ -65,7 +65,7 @@ use account::AccountHandler;
 use archive::ArchiveHandler;
 use blocking::BlockingPresenceChange;
 use delivery::{DeliveryFuture, DeliveryHandle};
-use discovery::{AccountNodesSlot, Discovery};
+use discovery::{AccountNodes, AccountNodesSlot, Discovery};
 use iq::{IqRegistry, IqRequestKey, IqRoute};
 use message::MessageHandler;
 use observer::{ContactPresenceObserver, MessageObserver, SessionObserver};
@@ -341,6 +341,10 @@ impl<A: ChunkAllocator, S: Storage> ExtensionRegistry<A, S> {
 
     pub fn discovery(&self) -> &Arc<Discovery> {
         &self.discovery
+    }
+
+    pub fn account_nodes(&self) -> Option<&Arc<dyn AccountNodes<A, S>>> {
+        self.account_nodes.get()
     }
 
     /// Lists a service domain in this host's discovery items.

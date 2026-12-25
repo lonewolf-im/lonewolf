@@ -372,6 +372,43 @@ impl Harness {
             .map_err(|error| Refused(error.condition().as_str())))
     }
 
+    fn create_unreadable(&self, node: &str) -> TestResult {
+        block_on(async {
+            let mut transaction = self.storage.begin_write().await?;
+            let quota = PepOptions::default().profile().quota;
+            transaction
+                .create_pubsub_node(ALICE, node, b"unreadable", quota)
+                .await?;
+            transaction.commit().await?;
+            Ok(())
+        })
+    }
+
+    /// Deletes a node of Alice for the operator. Returns the accounts whose turn the effects took, or `None` for a
+    /// missing node.
+    fn take_down(&self, node: &str) -> TestResult<Option<Vec<AccountKey>>> {
+        let nodes = self.registry.account_nodes().ok_or("missing provider")?;
+        block_on(async {
+            let mut transaction = self.storage.begin_write().await?;
+            let effects = nodes
+                .delete_node(
+                    &key(ALICE)?,
+                    node,
+                    &mut transaction,
+                    &*self.wire,
+                    &*self.wire,
+                )
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            let Some(effects) = effects else {
+                return Ok(None);
+            };
+            transaction.commit().await?;
+            (effects.deliver)(&*self.wire).await?;
+            Ok(Some(effects.accounts))
+        })
+    }
+
     fn publish(&self, node: &str, item: &str) -> TestResult<Result<Vec<AccountKey>, Refused>> {
         self.publish_as(DESK, node, item)
     }
@@ -570,6 +607,96 @@ fn an_account_with_too_many_waiting_changes_may_make_no_more_until_they_are_sent
 }
 
 #[test]
+fn the_operator_deletes_a_node_of_an_account_with_too_many_waiting_changes() -> TestResult {
+    let test = Harness::new()?;
+    assert!(test.contact_online(BOB_DESK, &["n"])?.is_empty());
+    for id in 1..=32 {
+        test.publish("n", &id.to_string())??;
+    }
+    assert_eq!(
+        test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")?,
+        Err(Refused("resource-constraint"))
+    );
+    assert_eq!(test.take_down("n")?, Some(vec![key(ALICE)?]));
+    assert_eq!(test.take_down("n")?, None);
+    assert_eq!(
+        test.publish("n", "33")?,
+        Err(Refused("resource-constraint"))
+    );
+
+    let deletion = format!("{BOB_DESK}: <delete node=\"n\"/>");
+    assert_eq!(test.run()?, [deletion]);
+    test.publish("n", "34")??;
+    assert_eq!(test.run()?, [item(BOB_DESK, "n", "34")]);
+    Ok(())
+}
+
+#[test]
+fn a_node_that_the_operator_deletes_is_announced_like_one_that_the_owner_deletes() -> TestResult {
+    type Delete = fn(&Harness) -> TestResult;
+    let deletions: [Delete; 2] = [
+        |test| {
+            test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+            Ok(())
+        },
+        |test| {
+            test.take_down("n")?.ok_or("missing node")?;
+            Ok(())
+        },
+    ];
+    for (settings, heard) in [
+        (
+            &[("access_model", "open")][..],
+            &[PHONE, BOB_DESK, CAROL_DESK][..],
+        ),
+        (&[("access_model", "whitelist")], &[PHONE]),
+        (
+            &[
+                ("access_model", "roster"),
+                ("roster_groups_allowed", "Friends"),
+            ],
+            &[PHONE, BOB_DESK],
+        ),
+    ] {
+        for delete in deletions {
+            let test = Harness::new()?;
+            test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+            test.follow("n", CAROL_DESK)?;
+            test.wire.bound.borrow_mut().push(CAROL_DESK);
+            test.configure("n", settings)?;
+            assert!(test.online(PHONE, &["n"])?.is_empty());
+            assert!(test.contact_online(BOB_DESK, &["n"])?.is_empty());
+            delete(&test)?;
+            let expected: Vec<_> = heard
+                .iter()
+                .map(|to| format!("{to}: <delete node=\"n\"/>"))
+                .collect();
+            assert_eq!(test.run()?, expected, "{settings:?}");
+            assert!(test.followers("n")?.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn only_the_notifications_of_a_deletion_by_the_operator_are_counted() -> TestResult {
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    assert!(test.contact_online(BOB_DESK, &["n"])?.len() == 1);
+    test.take_down("n")?.ok_or("missing node")?;
+    test.run()?;
+    assert_eq!(
+        test.sample("pep_requests_total{operation=\"delete\",outcome=\"ok\"}")?,
+        0
+    );
+    assert_eq!(
+        test.sample("pep_notifications_total{kind=\"delete\",outcome=\"delivered\"}")?,
+        1
+    );
+    Ok(())
+}
+
+#[test]
 fn a_change_that_nobody_wants_to_hear_of_starts_no_work() -> TestResult {
     let test = Harness::new()?;
     test.publish("n", "1")??;
@@ -732,18 +859,14 @@ fn only_the_account_hears_of_a_node_whose_configuration_is_unreadable() -> TestR
         test.contact_online(BOB_DESK, &["n", "other"])?,
         [last_item(BOB_DESK, "other", "1")]
     );
-    block_on(async {
-        let mut transaction = test.storage.begin_write().await?;
-        let quota = PepOptions::default().profile().quota;
-        transaction
-            .create_pubsub_node(ALICE, "n", b"unreadable", quota)
-            .await?;
-        transaction.commit().await?;
-        TestResult::Ok(())
-    })?;
+    let deletion = [format!("{PHONE}: <delete node=\"n\"/>")];
+    test.create_unreadable("n")?;
     test.set_in(OWNER_NAMESPACE, DESK, "<purge node='n'/>")??;
     test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
-    assert_eq!(test.run()?, [format!("{PHONE}: <delete node=\"n\"/>")]);
+    assert_eq!(test.run()?, deletion);
+    test.create_unreadable("n")?;
+    test.take_down("n")?.ok_or("missing node")?;
+    assert_eq!(test.run()?, deletion);
     Ok(())
 }
 

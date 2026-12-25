@@ -4,16 +4,16 @@ use std::error::Error;
 
 use futures_executor::block_on;
 use lonewolf_storage::RedbStorage;
-use lonewolf_xmpp::jid::Jid;
+use lonewolf_xmpp::jid::{Jid, JidRef};
 
 use crate::ExtensionFuture;
 use crate::delivery::{DeliveryError, SessionLookup};
 use lonewolf_util::arena::{ArenaConfig, GlobalChunkAllocator};
 
 use super::*;
-use crate::Extensions;
+use crate::{ExtensionRegistry, Extensions};
 
-type TestResult = Result<(), Box<dyn Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 #[test]
 fn server_info_lists_the_hosts_identities_and_features() -> TestResult {
@@ -228,7 +228,8 @@ fn owners_see_every_live_resource_and_contacts_only_available_ones() -> TestResu
         ),
     ] {
         let mut arena = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
-        let element = resource_items("alice@example.com", requester, &resources, &mut arena)?;
+        let items = resource_items("alice@example.com", requester, &resources, &mut arena)?;
+        let element = items_in(None, &items, &mut arena)?;
         let mut xml = String::new();
         element.resolve(&arena)?.write_xml(&mut xml)?;
         assert_eq!(xml, expected);
@@ -313,5 +314,139 @@ fn missing_accounts_answer_like_hidden_ones() -> TestResult {
             }
         }
     }
+    Ok(())
+}
+
+/// Keeps the node `n` for every account.
+struct Shelf(&'static str);
+
+impl Extension<GlobalChunkAllocator, RedbStorage> for Shelf {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn register(
+        self: Arc<Self>,
+        _host: &str,
+        slots: &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
+    ) -> Result<(), RegistrationError> {
+        slots.account_nodes(self)
+    }
+}
+
+impl AccountNodes<GlobalChunkAllocator, RedbStorage> for Shelf {
+    fn list<'a>(
+        &'a self,
+        account: &'a AccountKey,
+        _: JidRef<'a>,
+        _: &'a <RedbStorage as Storage>::Read,
+        response: &'a mut Arena<GlobalChunkAllocator>,
+        items: &'a mut Vec<Element>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
+            let item = item_in(account.as_str(), Some("n"), None, response);
+            items.push(item.map_err(|_| StanzaErrorCondition::InternalServerError)?);
+            Ok(())
+        })
+    }
+
+    fn node<'a>(
+        &'a self,
+        _: &'a AccountKey,
+        _: JidRef<'a>,
+        query: Query<'a>,
+        _: Result<Option<rsm::Request<'a>>, StanzaErrorCondition>,
+        _: &'a <RedbStorage as Storage>::Read,
+        response: &'a mut Arena<GlobalChunkAllocator>,
+    ) -> ExtensionFuture<'a, Result<NodeAnswer, HandlerError>> {
+        Box::pin(async move {
+            if query.node != Some("n") {
+                return Ok(NodeAnswer::Unknown);
+            }
+            info_in(query.node, &[], &[], response)
+                .map(NodeAnswer::Found)
+                .map_err(|_| StanzaErrorCondition::InternalServerError.into())
+        })
+    }
+}
+
+/// Asks Alice's account in the name of a stranger, so that no session is looked up.
+fn ask_as_stranger(
+    registry: &ExtensionRegistry<GlobalChunkAllocator, RedbStorage>,
+    namespace: &str,
+    node: Option<&str>,
+) -> TestResult<Result<String, IqError>> {
+    let directory = tempfile::tempdir()?;
+    let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
+    let transaction = block_on(storage.begin_read())?;
+    let mut arena = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
+    let sender = Jid::parse_in("bob@example.com/desk", &mut arena)?;
+    let target = Jid::parse_in("alice@example.com", &mut arena)?;
+    let mut query = Element::builder_in("query", namespace, &mut arena)?;
+    if let Some(node) = node {
+        query = query.attribute("node", "", node)?;
+    }
+    let query = query.build()?;
+    let request = IqRequest {
+        sender: sender.resolve(&arena)?,
+        target: target.resolve(&arena)?,
+        discovery: registry.discovery(),
+        sessions: &UnexpectedSessions,
+        requester: Some(Requester::Other),
+        lang: None,
+        space: None,
+        payload: query.resolve(&arena)?,
+    };
+    let handler = registry
+        .iq()
+        .find(IqScope::Account, IqRequestType::Get, namespace, "query")
+        .ok_or("missing route")?;
+    let mut response = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
+    Ok(
+        match block_on(handler.get(request, &transaction, &mut response)) {
+            Ok(reply) => {
+                let mut xml = String::new();
+                let payload = reply.payload.ok_or("missing payload")?;
+                payload.resolve(&response)?.write_xml(&mut xml)?;
+                Ok(xml)
+            }
+            Err(error) => Err(error),
+        },
+    )
+}
+
+#[test]
+fn accounts_show_the_nodes_of_an_extension_in_whatever_order_both_are_enabled() -> TestResult {
+    let mut extensions = Extensions::<GlobalChunkAllocator, RedbStorage>::default();
+    extensions.register(Arc::new(Disco))?;
+    for name in ["shelf", "second"] {
+        extensions.register(Arc::new(Shelf(name)))?;
+    }
+    for names in [["disco", "shelf"], ["shelf", "disco"]] {
+        let registry = extensions.enable_host("example.com", names)?;
+        assert_eq!(
+            ask_as_stranger(&registry, ITEMS_NAMESPACE, None)?.as_deref(),
+            Ok(
+                "<query xmlns=\"http://jabber.org/protocol/disco#items\"><item jid=\"alice@example.com\" node=\"n\"/></query>"
+            )
+        );
+        assert_eq!(
+            ask_as_stranger(&registry, INFO_NAMESPACE, Some("n"))?.as_deref(),
+            Ok("<query xmlns=\"http://jabber.org/protocol/disco#info\" node=\"n\"/>")
+        );
+        assert_eq!(
+            ask_as_stranger(&registry, INFO_NAMESPACE, Some("other"))?,
+            Err(StanzaErrorCondition::ServiceUnavailable.into())
+        );
+    }
+    let registry = extensions.enable_host("example.com", ["disco"])?;
+    assert_eq!(
+        ask_as_stranger(&registry, INFO_NAMESPACE, Some("n"))?,
+        Err(StanzaErrorCondition::ServiceUnavailable.into())
+    );
+    assert!(matches!(
+        extensions.enable_host("example.com", ["shelf", "disco", "second"]),
+        Err(RegistrationError::DuplicateAccountNodes)
+    ));
     Ok(())
 }

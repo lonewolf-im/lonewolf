@@ -138,7 +138,7 @@
         <xmpp:status>complete</xmpp:status>
         <xmpp:version>2.5.0</xmpp:version>
         <xmpp:since>0.2.0</xmpp:since>
-        <xmpp:note>Configured component domains can appear in their closest parent host's discovery items.</xmpp:note>
+        <xmpp:note>Configured component domains can appear in their closest parent host's discovery items. Accounts list their personal eventing nodes to those who may read them. Support in personal eventing is not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -190,7 +190,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0060.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.30.0</xmpp:version>
-        <xmpp:note xml:lang="en">Only on user accounts, where the owner can create, configure, purge and delete nodes, publish items with publish options, remove them, and read them with paging. Presence decides who is notified of changes. Listing nodes, subscriptions, affiliations and a separate publish-subscribe service are not supported. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Only on user accounts, where the owner manages nodes and publishes items. Contacts can read nodes, page through items, find nodes in service discovery and subscribe, as the access model allows, and strangers can read open nodes. Subscription options, subscription IDs, lists of subscriptions, affiliations and a separate publish-subscribe service are not supported. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -250,7 +250,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0163.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.2.2</xmpp:version>
-        <xmpp:note xml:lang="en">The account owner's clients can publish items, which creates the node, remove and read them, and manage nodes, with per-account limits. Clients of the owner and of contacts get notifications and last items for the nodes in their capabilities. Contacts cannot read items on request. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">The account owner's clients can publish items, which creates the node, remove them, and manage nodes, with per-account limits. Clients of the owner and of contacts get notifications and last items for the nodes in their capabilities or that they subscribed to. The access model decides who reads a node. A client of a contact on another server that did not subscribe is notified only when the owner sees its presence. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

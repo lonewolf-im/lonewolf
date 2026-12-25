@@ -264,7 +264,9 @@ fn a_full_cache_drops_only_what_no_resource_uses() {
     bench.learn("alice@example.com/tablet", "c");
     assert_eq!(bench.sample(CACHED), 2);
     let mut found = Vec::new();
-    bench.directory.local_wanting(ALICE, "c", &mut found);
+    bench
+        .directory
+        .wanting((ALICE, ALICE), "c", None, &mut found);
     assert_eq!(found, ["alice@example.com/tablet".into()]);
     let other = "carol@example.com/desk";
     assert!(bench.ask(None, other, "c").is_some());
@@ -703,7 +705,9 @@ fn a_skipped_resource_loses_its_interest_and_is_asked_the_next_time() {
     let query = bench.ask(None, PHONE, "b");
     assert!(bench.ask(None, DESK, "c").is_none());
     let mut found = Vec::new();
-    bench.directory.local_wanting(ALICE, "a", &mut found);
+    bench
+        .directory
+        .wanting((ALICE, ALICE), "a", None, &mut found);
     assert!(found.is_empty());
     drop(query);
     assert!(bench.ask(None, DESK, "c").is_some());

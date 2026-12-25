@@ -78,13 +78,8 @@ fn unsupported_actions_name_the_missing_feature() -> TestResult {
         ("get", "<default node='tune'/>", "retrieve-default-sub"),
         (
             "set",
-            "<subscribe node='tune' jid='alice@localhost'/>",
-            "subscribe",
-        ),
-        (
-            "set",
-            "<unsubscribe node='tune' jid='alice@localhost'/>",
-            "subscribe",
+            "<subscribe node='tune' jid='alice@localhost'/><options node='tune' jid='alice@localhost'><x xmlns='jabber:x:data' type='submit'/></options>",
+            "subscription-options",
         ),
     ] {
         let unsupported = format!("unsupported feature='{feature}'");

@@ -32,7 +32,7 @@ mod directory;
 mod line;
 
 use directory::{Admission, Answer, Query, Report, Sighting, Target};
-pub(super) use directory::{Directory, Introduction};
+pub(super) use directory::{Directory, Introduction, NewItem, Receipt};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -69,7 +69,7 @@ pub(super) struct Observer<A: ChunkAllocator, S: Storage> {
 }
 
 impl<A: ChunkAllocator, S: Storage> Observer<A, S> {
-    /// Sets `storage` when the first resource becomes available.
+    /// Sets `storage` when the server starts.
     pub(super) fn new(
         directory: Arc<Directory>,
         sink: Arc<dyn InterestSink<A, S>>,
@@ -89,7 +89,6 @@ impl<A: ChunkAllocator, S: Storage> Observer<A, S> {
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<(), DeliveryError> {
-        self.storage.get_or_init(|| storage.clone());
         let mut admission = None;
         loop {
             match self.directory.sight(tracked, announced, admission) {
@@ -147,6 +146,10 @@ impl<A: ChunkAllocator, S: Storage> Observer<A, S> {
 }
 
 impl<A: ChunkAllocator, S: Storage> SessionObserver<A, S> for Observer<A, S> {
+    fn start(&self, storage: &S) {
+        self.storage.get_or_init(|| storage.clone());
+    }
+
     fn session_changed<'a>(
         &'a self,
         change: SessionChange<'a, A>,

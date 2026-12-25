@@ -79,6 +79,23 @@ pub struct PubsubItemPage {
     pub complete: bool,
 }
 
+/// Ends a page of items at the first limit that it reaches.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PubsubPageLimits {
+    pub items: NonZeroUsize,
+    pub payload_bytes: NonZeroUsize,
+    /// Counts the key and value bytes of the item rows, because a row can be much longer than its payload.
+    pub row_bytes: NonZeroUsize,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PubsubItemIdPage {
+    /// The sequence number and the id of each item.
+    pub items: Vec<(u64, String)>,
+    /// Reports that no older item is left after this page.
+    pub complete: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PubsubUsage {
     pub nodes: u32,
@@ -136,15 +153,26 @@ pub trait PubsubReads {
 
     /// Returns items newest first, starting below the sequence number `before`.
     ///
-    /// Stops at `limit` items or `max_bytes` of payload, but always returns one item when one exists.
+    /// Always returns one item when one exists. Reads at most one item more than it returns.
     fn pubsub_items_before(
+        &self,
+        service: &str,
+        node: &str,
+        before: Option<u64>,
+        limits: PubsubPageLimits,
+    ) -> impl Future<Output = Result<PubsubItemPage, PubsubError>> + Send;
+
+    /// Like [`Self::pubsub_items_before`], but reads only an index, so large items cost no more than small ones.
+    ///
+    /// Stops at `limit` items or `max_bytes` of index rows, but always returns one id when one exists.
+    fn pubsub_item_ids_before(
         &self,
         service: &str,
         node: &str,
         before: Option<u64>,
         limit: NonZeroUsize,
         max_bytes: NonZeroUsize,
-    ) -> impl Future<Output = Result<PubsubItemPage, PubsubError>> + Send;
+    ) -> impl Future<Output = Result<PubsubItemIdPage, PubsubError>> + Send;
 
     fn pubsub_subscription(
         &self,
@@ -244,6 +272,13 @@ pub trait PubsubWrites {
         node: &str,
         jid: &str,
     ) -> impl Future<Output = Result<bool, PubsubError>> + Send;
+
+    /// Ends the subscriptions of a bare address and of its resources to every node. The work grows only with how many
+    /// it has.
+    fn clear_pubsub_subscriber(
+        &mut self,
+        subscriber: &str,
+    ) -> impl Future<Output = Result<(), PubsubError>> + Send;
 
     /// Removes every row without decoding it and succeeds when nothing is stored.
     fn clear_pubsub_service(

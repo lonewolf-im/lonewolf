@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::mem;
 use std::num::NonZeroU32;
 
 use lonewolf_storage::StorageErrorKind;
@@ -74,6 +75,8 @@ pub struct Envelope<'a, R: ArenaRead> {
     options: Option<ElementRef<'a, R>>,
     /// The `<configure/>` after a `<create/>`.
     configure: Option<ElementRef<'a, R>>,
+    /// An `<options/>` follows the `<subscribe/>`.
+    has_subscription_options: bool,
 }
 
 pub enum Request<'a, R: ArenaRead> {
@@ -85,6 +88,8 @@ pub enum Request<'a, R: ArenaRead> {
     DefaultConfiguration,
     Delete { node: &'a str },
     Purge { node: &'a str },
+    Subscribe(Subscription<'a>),
+    Unsubscribe(Subscription<'a>),
 }
 
 pub struct Publish<'a, R: ArenaRead> {
@@ -128,6 +133,13 @@ pub struct Configure<'a> {
     pub form: Option<ConfigForm>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Subscription<'a> {
+    pub node: &'a str,
+    /// The subscribed address as the requester wrote it.
+    pub jid: &'a str,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ConfigForm {
     Submit(ConfigChange),
@@ -139,6 +151,7 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
     pub fn read(pubsub: ElementRef<'a, R>) -> Result<Self, Refusal> {
         let namespace = pubsub.namespace();
         let (mut action, mut options, mut configure) = (None, None, None);
+        let mut has_subscription_options = false;
         for node in pubsub.children()? {
             let NodeRef::Element(child) = node? else {
                 continue;
@@ -150,6 +163,9 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
                 (NAMESPACE, "publish-options") => options.replace(child).is_some(),
                 // XEP-0060 section 8.1.3 fixes the order of these two elements.
                 (NAMESPACE, "configure") => action.is_none() || configure.replace(child).is_some(),
+                (NAMESPACE, "options") if matches!(action, Some((Action::Subscribe, _))) => {
+                    mem::replace(&mut has_subscription_options, true)
+                }
                 (_, name) => {
                     let named = Action::named(namespace, name).ok_or(Refusal::Malformed)?;
                     action.replace((named, child)).is_some()
@@ -171,6 +187,7 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
             element,
             options,
             configure,
+            has_subscription_options,
         })
     }
 
@@ -195,10 +212,14 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
                 let node = required_node(&self.element)?;
                 return Ok(Request::Purge { node });
             }
-            Action::Subscribe | Action::Unsubscribe => &const { unsupported("subscribe") },
             Action::Subscriptions => &const { unsupported("retrieve-subscriptions") },
             Action::Affiliations => &const { unsupported("retrieve-affiliations") },
             Action::Options => &const { unsupported("subscription-options") },
+            Action::Subscribe if self.has_subscription_options => {
+                &const { unsupported("subscription-options") }
+            }
+            Action::Subscribe => return self.subscription().map(Request::Subscribe),
+            Action::Unsubscribe => return self.subscription().map(Request::Unsubscribe),
             Action::DefaultOptions => &const { unsupported("retrieve-default-sub") },
             Action::ManageSubscriptions => &const { unsupported("manage-subscriptions") },
             Action::ManageAffiliations => &const { unsupported("modify-affiliations") },
@@ -306,6 +327,16 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
             None => None,
         };
         Ok(Configure { node, form })
+    }
+
+    fn subscription(self) -> Result<Subscription<'a>, Refusal> {
+        Ok(Subscription {
+            node: required_node(&self.element)?,
+            jid: self
+                .element
+                .attribute("jid", "")?
+                .ok_or(Refusal::InvalidJid)?,
+        })
     }
 }
 
@@ -444,7 +475,7 @@ pub(super) fn item_in<A: ChunkAllocator>(
 pub(super) fn retrieved_in<A: ChunkAllocator>(
     node: &str,
     items: impl Iterator<Item = Element>,
-    set: Option<rsm::Reply<'_>>,
+    set: Option<Element>,
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
     let mut list = Element::builder_in("items", NAMESPACE, arena)?.attribute("node", "", node)?;
@@ -452,7 +483,6 @@ pub(super) fn retrieved_in<A: ChunkAllocator>(
         list = list.child(item)?;
     }
     let list = list.build()?;
-    let set = set.map(|set| set.build_in(arena)).transpose()?;
     let mut pubsub = Element::builder_in("pubsub", NAMESPACE, arena)?.child(list)?;
     if let Some(set) = set {
         pubsub = pubsub.child(set)?;
@@ -477,6 +507,21 @@ pub(super) fn configuration_in<A: ChunkAllocator>(
     };
     Element::builder_in("pubsub", OWNER_NAMESPACE, arena)?
         .child(configuration)?
+        .build()
+}
+
+pub(super) fn subscribed_in<A: ChunkAllocator>(
+    node: &str,
+    jid: &str,
+    arena: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    let subscription = Element::builder_in("subscription", NAMESPACE, arena)?
+        .attribute("node", "", node)?
+        .attribute("jid", "", jid)?
+        .attribute("subscription", "", "subscribed")?
+        .build()?;
+    Element::builder_in("pubsub", NAMESPACE, arena)?
+        .child(subscription)?
         .build()
 }
 
@@ -510,6 +555,10 @@ pub enum Refusal {
     Unsupported(&'static ApplicationCondition),
     /// Paging in a direction other than backwards.
     UnsupportedPaging,
+    /// The requester cannot subscribe this address.
+    InvalidJid,
+    NotSubscribed,
+    TooManySubscriptions,
     Forbidden,
     PresenceRequired,
     NotInRosterGroup,
@@ -526,6 +575,8 @@ pub enum Refusal {
     },
     /// The reply does not fit the memory that one reply may use.
     ReplyTooComplex,
+    /// The named items take more to find than the server reads for one request.
+    NamedTooLarge,
     /// The server has no memory left for the request now.
     Overloaded,
     Internal,
@@ -595,7 +646,8 @@ impl Refusal {
             | Self::ItemRequired
             | Self::PayloadRequired
             | Self::InvalidPayload
-            | Self::InvalidSpace => StanzaErrorCondition::BadRequest,
+            | Self::InvalidSpace
+            | Self::InvalidJid => StanzaErrorCondition::BadRequest,
             Self::TooManyItems | Self::ClosedNode => StanzaErrorCondition::NotAllowed,
             Self::InstantNode
             | Self::TooManyIds
@@ -607,6 +659,7 @@ impl Refusal {
             | Self::NodeLimit { .. }
             | Self::ByteLimit { .. }
             | Self::ReplyTooComplex
+            | Self::NamedTooLarge
             | Self::Overloaded => StanzaErrorCondition::ResourceConstraint,
             Self::Unsupported(_) | Self::UnsupportedPaging => {
                 StanzaErrorCondition::FeatureNotImplemented
@@ -615,6 +668,8 @@ impl Refusal {
             Self::PresenceRequired | Self::NotInRosterGroup => StanzaErrorCondition::NotAuthorized,
             Self::NodeMissing | Self::ItemMissing => StanzaErrorCondition::ItemNotFound,
             Self::NodeExists | Self::PreconditionNotMet => StanzaErrorCondition::Conflict,
+            Self::NotSubscribed => StanzaErrorCondition::UnexpectedRequest,
+            Self::TooManySubscriptions => StanzaErrorCondition::PolicyViolation,
             Self::Internal | Self::Storage { .. } => StanzaErrorCondition::InternalServerError,
         }
     }
@@ -635,6 +690,9 @@ impl Refusal {
             Self::NotInRosterGroup => &const { pubsub_condition("not-in-roster-group") },
             Self::ClosedNode => &const { pubsub_condition("closed-node") },
             Self::PreconditionNotMet => &const { pubsub_condition("precondition-not-met") },
+            Self::InvalidJid => &const { pubsub_condition("invalid-jid") },
+            Self::NotSubscribed => &const { pubsub_condition("not-subscribed") },
+            Self::TooManySubscriptions => &const { pubsub_condition("too-many-subscriptions") },
             Self::Unsupported(missing) => missing,
             _ => return None,
         })
@@ -697,8 +755,14 @@ impl Refusal {
                     suffix: " bytes. Remove items or publish a smaller payload.",
                 };
             }
+            Self::InvalidJid => "Subscribe your own address, with or without a resource.",
+            Self::NotSubscribed => "This address has no subscription to the node.",
+            Self::TooManySubscriptions => "The node takes no more subscriptions. Try again later.",
             Self::ReplyTooComplex => {
                 "The items have too many elements for one reply. Ask for fewer items."
+            }
+            Self::NamedTooLarge => {
+                "The named items are too large to find in one request. Name fewer items."
             }
             _ => return self.condition().default_text(),
         })

@@ -4,12 +4,12 @@ use std::mem::take;
 use std::num::NonZeroUsize;
 use std::ops::Bound;
 
-use ::redb::{ReadableTable, Table, TableDefinition, WriteTransaction};
+use ::redb::{Range, ReadableTable, Table, TableDefinition, WriteTransaction};
 
 use super::{
     MAX_PUBSUB_ITEM_ID_BYTES, MAX_PUBSUB_NODE_ID_BYTES, MAX_PUBSUB_NODE_RECORD_BYTES,
-    NewPubsubItem, PubsubError, PubsubItemPage, PubsubPut, PubsubQuota, PubsubReads, PubsubUsage,
-    PubsubWrites, StoredPubsubItem, StoredPubsubNode,
+    NewPubsubItem, PubsubError, PubsubItemIdPage, PubsubItemPage, PubsubPageLimits, PubsubPut,
+    PubsubQuota, PubsubReads, PubsubUsage, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
 use crate::redb::{RedbBackendRead, RedbBackendWrite, storage_error, successor};
 use crate::{StorageError, StorageErrorKind};
@@ -22,6 +22,9 @@ pub(crate) const ITEM_ORDER: TableDefinition<(&str, &str, u64), &str> =
     TableDefinition::new("lonewolf_pubsub_item_order");
 pub(crate) const SUBSCRIPTIONS: TableDefinition<(&str, &str, &str), &[u8]> =
     TableDefinition::new("lonewolf_pubsub_subscriptions");
+/// Finds the subscriptions of an address. Has one row for each row of the subscriptions.
+pub(crate) const SUBSCRIBERS: TableDefinition<(&str, &str, &str), ()> =
+    TableDefinition::new("lonewolf_pubsub_subscribers");
 pub(crate) const SERVICES: TableDefinition<&str, (u32, u64)> =
     TableDefinition::new("lonewolf_pubsub_services");
 
@@ -32,6 +35,7 @@ pub(crate) fn initialize(transaction: &WriteTransaction) -> Result<(), StorageEr
     transaction
         .open_table(SUBSCRIPTIONS)
         .map_err(storage_error)?;
+    transaction.open_table(SUBSCRIBERS).map_err(storage_error)?;
     transaction.open_table(SERVICES).map_err(storage_error)?;
     Ok(())
 }
@@ -71,6 +75,9 @@ impl NodeCounters {
 }
 
 const SEQUENCE_BYTES: usize = 8;
+
+/// How many subscriptions of one address are held in memory while they are removed.
+const SUBSCRIPTIONS_PER_ROUND: usize = 256;
 
 struct ItemRow<'a> {
     sequence: u64,
@@ -195,8 +202,13 @@ macro_rules! pubsub_reads {
                 service: &str,
                 node: &str,
             ) -> Result<Option<StoredPubsubItem>, PubsubError> {
+                let limits = PubsubPageLimits {
+                    items: NonZeroUsize::MIN,
+                    payload_bytes: NonZeroUsize::MAX,
+                    row_bytes: NonZeroUsize::MAX,
+                };
                 let mut page = self
-                    .pubsub_items_before(service, node, None, NonZeroUsize::MIN, NonZeroUsize::MAX)
+                    .pubsub_items_before(service, node, None, limits)
                     .await?;
                 Ok(page.items.pop())
             }
@@ -206,15 +218,31 @@ macro_rules! pubsub_reads {
                 service: &str,
                 node: &str,
                 before: Option<u64>,
-                limit: NonZeroUsize,
-                max_bytes: NonZeroUsize,
+                limits: PubsubPageLimits,
             ) -> Result<PubsubItemPage, PubsubError> {
                 let service = Box::<str>::from(service);
                 let node = Box::<str>::from(node);
                 self.run(move |transaction| {
                     let items = transaction.open_table(ITEMS).map_err(storage_error)?;
                     let order = transaction.open_table(ITEM_ORDER).map_err(storage_error)?;
-                    items_before(&items, &order, (&service, &node), before, limit, max_bytes)
+                    items_before(&items, &order, (&service, &node), before, limits)
+                })
+                .await
+            }
+
+            async fn pubsub_item_ids_before(
+                &self,
+                service: &str,
+                node: &str,
+                before: Option<u64>,
+                limit: NonZeroUsize,
+                max_bytes: NonZeroUsize,
+            ) -> Result<PubsubItemIdPage, PubsubError> {
+                let service = Box::<str>::from(service);
+                let node = Box::<str>::from(node);
+                self.run(move |transaction| {
+                    let order = transaction.open_table(ITEM_ORDER).map_err(storage_error)?;
+                    item_ids_before(&order, (&service, &node), before, limit, max_bytes)
                 })
                 .await
             }
@@ -454,14 +482,11 @@ impl PubsubWrites for RedbBackendWrite {
                 return Ok(false);
             };
             ItemRows::open(transaction, &service, &node)?.clear()?;
-            transaction
-                .open_table(SUBSCRIPTIONS)
-                .map_err(storage_error)?
-                .retain_in(
-                    (&*service, &*node, "")..(&*service, successor(&node).as_str(), ""),
-                    |_, _| false,
-                )
-                .map_err(storage_error)?;
+            end_subscriptions(
+                transaction,
+                (&service, &node),
+                (&service, &successor(&node)),
+            )?;
             open.delete()?;
             Ok(true)
         })
@@ -499,6 +524,11 @@ impl PubsubWrites for RedbBackendWrite {
             }
             open.resize_within(old.unwrap_or(0), bytes(&value), quota)?;
             table.insert(key, &*value).map_err(storage_error)?;
+            transaction
+                .open_table(SUBSCRIBERS)
+                .map_err(storage_error)?
+                .insert((&*jid, &*service, &*node), ())
+                .map_err(storage_error)?;
             open.store()?;
             Ok(old.is_none())
         })
@@ -514,28 +544,41 @@ impl PubsubWrites for RedbBackendWrite {
         let service = Box::<str>::from(service);
         let node = Box::<str>::from(node);
         let jid = Box::<str>::from(jid);
+        self.run(move |transaction| end_subscription(transaction, &service, &node, &jid))
+            .await
+    }
+
+    async fn clear_pubsub_subscriber(&mut self, subscriber: &str) -> Result<(), PubsubError> {
+        let subscriber = Box::<str>::from(subscriber);
         self.run(move |transaction| {
-            let Some(mut open) = OpenNode::load(transaction, &service, &node)? else {
-                return Ok(false);
-            };
-            let mut table = transaction
-                .open_table(SUBSCRIPTIONS)
-                .map_err(storage_error)?;
-            let Some(bytes) = table
-                .remove((&*service, &*node, &*jid))
-                .map_err(storage_error)?
-                .map(|value| row_bytes(&[&service, &node, &jid], value.value().len()))
-            else {
-                return Ok(false);
-            };
-            open.resize(bytes, 0)?;
-            open.counters.subscriptions = open
-                .counters
-                .subscriptions
-                .checked_sub(1)
-                .ok_or_else(corrupt)?;
-            open.store()?;
-            Ok(true)
+            let resources = format!("{subscriber}/");
+            // The character after the slash ends the range of the resources.
+            let after_resources = format!("{subscriber}0");
+            let after_bare = successor(&subscriber);
+            loop {
+                let held = {
+                    let table = transaction.open_table(SUBSCRIBERS).map_err(storage_error)?;
+                    let bare = (&*subscriber, "", "")..(after_bare.as_str(), "", "");
+                    let full = (&*resources, "", "")..(after_resources.as_str(), "", "");
+                    table
+                        .range(bare)
+                        .map_err(storage_error)?
+                        .chain(table.range(full).map_err(storage_error)?)
+                        .take(SUBSCRIPTIONS_PER_ROUND)
+                        .map(|entry| {
+                            let (key, _) = entry.map_err(storage_error)?;
+                            let (jid, service, node) = key.value();
+                            Ok([jid, service, node].map(str::to_owned))
+                        })
+                        .collect::<Result<Vec<_>, PubsubError>>()?
+                };
+                if held.is_empty() {
+                    return Ok(());
+                }
+                for [jid, service, node] in &held {
+                    end_subscription(transaction, service, node, jid)?;
+                }
+            }
         })
         .await
     }
@@ -554,13 +597,12 @@ impl PubsubWrites for RedbBackendWrite {
                 .map_err(storage_error)?
                 .retain_in((&*service, "", 0)..(end.as_str(), "", 0), |_, _| false)
                 .map_err(storage_error)?;
-            for table in [ITEMS, SUBSCRIPTIONS] {
-                transaction
-                    .open_table(table)
-                    .map_err(storage_error)?
-                    .retain_in((&*service, "", "")..(end.as_str(), "", ""), |_, _| false)
-                    .map_err(storage_error)?;
-            }
+            transaction
+                .open_table(ITEMS)
+                .map_err(storage_error)?
+                .retain_in((&*service, "", "")..(end.as_str(), "", ""), |_, _| false)
+                .map_err(storage_error)?;
+            end_subscriptions(transaction, (&service, ""), (&end, ""))?;
             transaction
                 .open_table(SERVICES)
                 .map_err(storage_error)?
@@ -569,6 +611,68 @@ impl PubsubWrites for RedbBackendWrite {
             Ok(())
         })
         .await
+    }
+}
+
+/// Returns whether the subscription existed.
+fn end_subscription(
+    transaction: &WriteTransaction,
+    service: &str,
+    node: &str,
+    jid: &str,
+) -> Result<bool, PubsubError> {
+    transaction
+        .open_table(SUBSCRIBERS)
+        .map_err(storage_error)?
+        .remove((jid, service, node))
+        .map_err(storage_error)?;
+    let Some(mut open) = OpenNode::load(transaction, service, node)? else {
+        return Ok(false);
+    };
+    let mut table = transaction
+        .open_table(SUBSCRIPTIONS)
+        .map_err(storage_error)?;
+    let Some(bytes) = table
+        .remove((service, node, jid))
+        .map_err(storage_error)?
+        .map(|value| row_bytes(&[service, node, jid], value.value().len()))
+    else {
+        return Ok(false);
+    };
+    open.resize(bytes, 0)?;
+    open.counters.subscriptions = open
+        .counters
+        .subscriptions
+        .checked_sub(1)
+        .ok_or_else(corrupt)?;
+    open.store()?;
+    Ok(true)
+}
+
+/// Removes the subscriptions of the nodes from `start` to before `end`, without changing the counters of these nodes.
+fn end_subscriptions(
+    transaction: &WriteTransaction,
+    start: (&str, &str),
+    end: (&str, &str),
+) -> Result<(), PubsubError> {
+    let mut subscribers = transaction.open_table(SUBSCRIBERS).map_err(storage_error)?;
+    let mut failure = None;
+    transaction
+        .open_table(SUBSCRIPTIONS)
+        .map_err(storage_error)?
+        .retain_in(
+            (start.0, start.1, "")..(end.0, end.1, ""),
+            |(service, node, jid), _| {
+                if failure.is_none() {
+                    failure = subscribers.remove((jid, service, node)).err();
+                }
+                false
+            },
+        )
+        .map_err(storage_error)?;
+    match failure {
+        Some(error) => Err(storage_error(error).into()),
+        None => Ok(()),
     }
 }
 
@@ -855,20 +959,13 @@ fn items_before(
     order: &impl ReadableTable<(&'static str, &'static str, u64), &'static str>,
     (service, node): (&str, &str),
     before: Option<u64>,
-    limit: NonZeroUsize,
-    max_bytes: NonZeroUsize,
+    limits: PubsubPageLimits,
 ) -> Result<PubsubItemPage, PubsubError> {
-    let end = before.map_or(Bound::Included((service, node, u64::MAX)), |sequence| {
-        Bound::Excluded((service, node, sequence))
-    });
     let mut page = PubsubItemPage::default();
-    let mut bytes = 0usize;
-    for entry in order
-        .range((Bound::Included((service, node, 0)), end))
-        .map_err(storage_error)?
-        .rev()
-    {
-        if page.items.len() == limit.get() {
+    let mut payload_bytes = 0usize;
+    let mut read_bytes = 0u64;
+    for entry in order_before(order, (service, node), before)?.rev() {
+        if page.items.len() == limits.items.get() {
             return Ok(page);
         }
         let (_, id) = entry.map_err(storage_error)?;
@@ -877,14 +974,55 @@ fn items_before(
             .map_err(storage_error)?
             .ok_or_else(corrupt)?;
         let item = ItemRow::decode(row.value()).ok_or_else(corrupt)?;
-        bytes = bytes.saturating_add(item.payload.len());
-        if bytes > max_bytes.get() && !page.items.is_empty() {
+        payload_bytes = payload_bytes.saturating_add(item.payload.len());
+        read_bytes += row_bytes(&[service, node, id.value()], row.value().len());
+        let is_full = payload_bytes > limits.payload_bytes.get()
+            || read_bytes > limits.row_bytes.get() as u64;
+        if is_full && !page.items.is_empty() {
             return Ok(page);
         }
         page.items.push(item.to_stored(id.value()));
     }
     page.complete = true;
     Ok(page)
+}
+
+fn item_ids_before(
+    order: &impl ReadableTable<(&'static str, &'static str, u64), &'static str>,
+    (service, node): (&str, &str),
+    before: Option<u64>,
+    limit: NonZeroUsize,
+    max_bytes: NonZeroUsize,
+) -> Result<PubsubItemIdPage, PubsubError> {
+    let mut page = PubsubItemIdPage::default();
+    let mut bytes = 0u64;
+    for entry in order_before(order, (service, node), before)?.rev() {
+        if page.items.len() == limit.get() {
+            return Ok(page);
+        }
+        let (key, id) = entry.map_err(storage_error)?;
+        bytes += row_bytes(&[service, node, id.value()], SEQUENCE_BYTES);
+        if bytes > max_bytes.get() as u64 && !page.items.is_empty() {
+            return Ok(page);
+        }
+        page.items.push((key.value().2, id.value().to_owned()));
+    }
+    page.complete = true;
+    Ok(page)
+}
+
+/// The order rows of a node below the sequence number `before`, oldest first.
+fn order_before<'a>(
+    order: &'a impl ReadableTable<(&'static str, &'static str, u64), &'static str>,
+    (service, node): (&str, &str),
+    before: Option<u64>,
+) -> Result<Range<'a, (&'static str, &'static str, u64), &'static str>, StorageError> {
+    let end = before.map_or(Bound::Included((service, node, u64::MAX)), |sequence| {
+        Bound::Excluded((service, node, sequence))
+    });
+    order
+        .range((Bound::Included((service, node, 0)), end))
+        .map_err(storage_error)
 }
 
 fn subscriptions_after(

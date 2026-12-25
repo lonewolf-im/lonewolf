@@ -14,7 +14,7 @@ mod ops;
 mod protocol;
 
 pub(crate) use notify::parse_payload;
-pub(crate) use ops::random_id;
+pub(crate) use ops::{random_id, subscribers};
 
 pub use access::{Access, read_access};
 pub use config::{
@@ -25,11 +25,13 @@ pub use notify::{
     ADDRESS_NAMESPACE, Addressing, DELAY_NAMESPACE, Notice, is_announced, notification_in,
 };
 pub use ops::{
-    Applied, Context, Publication, configuration, configure, create, default_configuration, delete,
-    publish, purge, retract, retrieve,
+    Applied, Context, Publication, Subscribed, configuration, configure, create,
+    default_configuration, delete, discover_items, discover_node, publish, purge, retract,
+    retrieve, subscribe, unsubscribe,
 };
 pub use protocol::{
     Action, ConfigForm, Configure, Create, Envelope, Items, Publish, Refusal, Request, Retract,
+    Subscription,
 };
 
 pub const NAMESPACE: &str = "http://jabber.org/protocol/pubsub";

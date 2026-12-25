@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 
 use ::redb::backends::InMemoryBackend;
@@ -10,11 +10,11 @@ use ::redb::{
 };
 use futures_executor::block_on;
 
-use super::redb::{ITEM_ORDER, ITEMS, NODES, SERVICES, SUBSCRIPTIONS};
+use super::redb::{ITEM_ORDER, ITEMS, NODES, SERVICES, SUBSCRIBERS, SUBSCRIPTIONS};
 use super::{
     MAX_PUBSUB_ITEM_ID_BYTES, MAX_PUBSUB_NODE_ID_BYTES, MAX_PUBSUB_NODE_RECORD_BYTES,
-    NewPubsubItem, PubsubError, PubsubItemPage, PubsubPut, PubsubQuota, PubsubReads, PubsubUsage,
-    PubsubWrites, StoredPubsubItem, StoredPubsubNode,
+    NewPubsubItem, PubsubError, PubsubItemPage, PubsubPageLimits, PubsubPut, PubsubQuota,
+    PubsubReads, PubsubUsage, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
 use crate::account::{AccountReads, AccountWrites};
 use crate::tests::{TestResult, assert_storage_error, key, new_account, write};
@@ -72,13 +72,19 @@ fn ids(page: &PubsubItemPage) -> Vec<&str> {
     page.items.iter().map(|item| item.id.as_str()).collect()
 }
 
+const NO_LIMITS: PubsubPageLimits = PubsubPageLimits {
+    items: NonZeroUsize::MAX,
+    payload_bytes: NonZeroUsize::MAX,
+    row_bytes: NonZeroUsize::MAX,
+};
+
 async fn all_items(
     reader: &impl PubsubReads,
     service: &str,
     node: &str,
 ) -> TestResult<PubsubItemPage> {
     let page = reader
-        .pubsub_items_before(service, node, None, NonZeroUsize::MAX, NonZeroUsize::MAX)
+        .pubsub_items_before(service, node, None, NO_LIMITS)
         .await?;
     assert!(page.complete);
     Ok(page)
@@ -136,6 +142,7 @@ fn rows(storage: &impl AsRef<Database>) -> TestResult<Vec<String>> {
     dump(&reader, ITEMS, &mut rows)?;
     dump(&reader, ITEM_ORDER, &mut rows)?;
     dump(&reader, SUBSCRIPTIONS, &mut rows)?;
+    dump(&reader, SUBSCRIBERS, &mut rows)?;
     dump(&reader, SERVICES, &mut rows)?;
     Ok(rows)
 }
@@ -180,6 +187,20 @@ async fn assert_counters_match_rows<S: Storage + AsRef<Database>>(storage: &S) -
     }
     assert_eq!(stored_services, services);
 
+    let mut subscriptions = BTreeSet::new();
+    for entry in raw.open_table(SUBSCRIPTIONS)?.iter()? {
+        let (key, _) = entry?;
+        let (service, node, jid) = key.value();
+        subscriptions.insert([jid, service, node].map(str::to_owned));
+    }
+    let mut subscribers = BTreeSet::new();
+    for entry in raw.open_table(SUBSCRIBERS)?.iter()? {
+        let (key, _) = entry?;
+        let (jid, service, node) = key.value();
+        subscribers.insert([jid, service, node].map(str::to_owned));
+    }
+    assert_eq!(subscribers, subscriptions);
+
     let order = raw.open_table(ITEM_ORDER)?;
     assert_eq!(order.len()?, raw.open_table(ITEMS)?.len()?);
     for entry in order.iter()? {
@@ -223,6 +244,8 @@ on_each_backend!(
     writes_over_the_byte_limit_change_nothing,
     a_service_at_its_byte_limit_accepts_smaller_and_equal_replacements,
     items_are_read_newest_first_within_the_limits_of_a_page,
+    a_page_of_items_ends_when_their_rows_are_long,
+    item_ids_are_read_newest_first_whatever_the_size_of_the_items,
     updating_a_node_replaces_its_record_and_removes_the_oldest_items,
     purging_a_node_keeps_the_node_and_its_subscriptions,
     deleting_a_node_removes_only_its_own_rows,
@@ -230,6 +253,8 @@ on_each_backend!(
     data_over_a_lowered_quota_stays_readable_and_removable,
     ids_and_records_over_their_constant_are_refused,
     clearing_a_service_spares_services_that_share_its_prefix,
+    clearing_a_subscriber_ends_the_subscriptions_of_all_its_addresses,
+    a_subscriber_with_many_subscriptions_is_cleared_completely,
     changes_to_a_missing_node_are_refused_or_report_nothing,
     a_dropped_write_leaves_every_row_unchanged,
 );
@@ -655,9 +680,14 @@ fn items_are_read_newest_first_within_the_limits_of_a_page<S: Storage>(storage: 
         writer.commit().await?;
 
         let reader = storage.begin_read().await?;
-        let page = async |before, limit, max_bytes| -> TestResult<(Vec<String>, bool)> {
+        let page = async |before, items, payload_bytes| -> TestResult<(Vec<String>, bool)> {
+            let limits = PubsubPageLimits {
+                items,
+                payload_bytes,
+                ..NO_LIMITS
+            };
             let page = reader
-                .pubsub_items_before(SERVICE, NODE, before, limit, max_bytes)
+                .pubsub_items_before(SERVICE, NODE, before, limits)
                 .await?;
             let ids = page.items.into_iter().map(|item| item.id).collect();
             Ok((ids, page.complete))
@@ -695,6 +725,77 @@ fn items_are_read_newest_first_within_the_limits_of_a_page<S: Storage>(storage: 
         for (service, node) in [("a@", NODE), (SERVICE, "urn:example:nod")] {
             assert!(all_items(&reader, service, node).await?.items.is_empty());
             assert!(reader.pubsub_last_item(service, node).await?.is_none());
+        }
+        Ok(())
+    })
+}
+
+fn a_page_of_items_ends_when_their_rows_are_long(storage: impl Storage) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        writer.create_pubsub_node(SERVICE, NODE, b"", QUOTA).await?;
+        let created = writer.pubsub_usage(SERVICE).await?.bytes;
+        put_items(&mut writer, SERVICE, NODE, &["a", "b", "c"]).await?;
+        let row = usize::try_from(writer.pubsub_usage(SERVICE).await?.bytes - created)? / 3;
+        for (row_bytes, found, complete) in [
+            (3 * row, &["c", "b", "a"][..], true),
+            (3 * row - 1, &["c", "b"], false),
+            (2 * row - 1, &["c"], false),
+            (1, &["c"], false),
+        ] {
+            let limits = PubsubPageLimits {
+                row_bytes: count(row_bytes),
+                ..NO_LIMITS
+            };
+            let page = writer
+                .pubsub_items_before(SERVICE, NODE, None, limits)
+                .await?;
+            assert_eq!((ids(&page).as_slice(), page.complete), (found, complete));
+        }
+        Ok(())
+    })
+}
+
+fn item_ids_are_read_newest_first_whatever_the_size_of_the_items(
+    storage: impl Storage,
+) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        for node in [NODE, "urn:example:node2"] {
+            writer.create_pubsub_node(SERVICE, node, b"", QUOTA).await?;
+        }
+        for (id, payload) in [("a", "1"), ("b", &"2".repeat(500)), ("c", "3")] {
+            writer
+                .put_pubsub_item(SERVICE, NODE, item(id, payload), count(9), QUOTA)
+                .await?;
+        }
+        put_items(&mut writer, SERVICE, "urn:example:node2", &["other"]).await?;
+        let row = SERVICE.len() + NODE.len() + "a".len() + size_of::<u64>();
+        const MAX: NonZeroUsize = NonZeroUsize::MAX;
+        for (before, limit, max_bytes, found, complete) in [
+            (None, MAX, MAX, &[(3, "c"), (2, "b"), (1, "a")][..], true),
+            (None, count(2), MAX, &[(3, "c"), (2, "b")], false),
+            (
+                None,
+                MAX,
+                count(3 * row),
+                &[(3, "c"), (2, "b"), (1, "a")],
+                true,
+            ),
+            (None, MAX, count(3 * row - 1), &[(3, "c"), (2, "b")], false),
+            (None, MAX, count(1), &[(3, "c")], false),
+            (Some(3), MAX, MAX, &[(2, "b"), (1, "a")], true),
+            (Some(1), MAX, MAX, &[], true),
+        ] {
+            let page = writer
+                .pubsub_item_ids_before(SERVICE, NODE, before, limit, max_bytes)
+                .await?;
+            let ids: Vec<_> = page
+                .items
+                .iter()
+                .map(|(sequence, id)| (*sequence, id.as_str()))
+                .collect();
+            assert_eq!((ids.as_slice(), page.complete), (found, complete));
         }
         Ok(())
     })
@@ -1075,6 +1176,89 @@ fn clearing_a_service_spares_services_that_share_its_prefix<S: Storage + AsRef<D
         assert_eq!(writer.pubsub_usage(SERVICE).await?, PubsubUsage::default());
         writer.commit().await?;
         assert_eq!(rows(&storage)?, without);
+        assert_counters_match_rows(&storage).await
+    })
+}
+
+fn clearing_a_subscriber_ends_the_subscriptions_of_all_its_addresses<
+    S: Storage + AsRef<Database>,
+>(
+    storage: S,
+) -> TestResult {
+    let others = [
+        "b@x.example/desk",
+        "b@x0",
+        "b@x0/desk",
+        "ab@x/desk",
+        "b@xy",
+        "b",
+    ];
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        for service in ["a@x", "b@x"] {
+            for node in ["n", "n1"] {
+                writer.create_pubsub_node(service, node, b"", QUOTA).await?;
+                put_items(&mut writer, service, node, &["a"]).await?;
+                for jid in others {
+                    writer
+                        .put_pubsub_subscription(service, node, jid, b"value", QUOTA)
+                        .await?;
+                }
+            }
+        }
+        writer.commit().await?;
+        let without = rows(&storage)?;
+
+        let mut writer = storage.begin_write().await?;
+        for (service, node, jid) in [
+            ("a@x", "n", "b@x"),
+            ("a@x", "n", "b@x/desk"),
+            ("a@x", "n", "b@x/"),
+            ("a@x", "n1", "b@x/desk"),
+            ("b@x", "n", "b@x/\u{10ffff}"),
+        ] {
+            writer
+                .put_pubsub_subscription(service, node, jid, b"value", QUOTA)
+                .await?;
+        }
+        writer.commit().await?;
+        assert_ne!(rows(&storage)?, without);
+        assert_counters_match_rows(&storage).await?;
+
+        let mut dropped = storage.begin_write().await?;
+        dropped.clear_pubsub_subscriber("b@x").await?;
+        drop(dropped);
+        assert_ne!(rows(&storage)?, without);
+
+        let mut writer = storage.begin_write().await?;
+        writer.clear_pubsub_subscriber("b@x").await?;
+        writer.clear_pubsub_subscriber("b@x").await?;
+        writer.clear_pubsub_subscriber("nobody@x").await?;
+        writer.commit().await?;
+        assert_eq!(rows(&storage)?, without);
+        assert_counters_match_rows(&storage).await
+    })
+}
+
+fn a_subscriber_with_many_subscriptions_is_cleared_completely<S: Storage + AsRef<Database>>(
+    storage: S,
+) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        let quota = PubsubQuota {
+            max_subscriptions: count(600),
+            ..QUOTA
+        };
+        writer.create_pubsub_node(SERVICE, NODE, b"", quota).await?;
+        for resource in 0..600 {
+            writer
+                .put_pubsub_subscription(SERVICE, NODE, &format!("b@x/{resource}"), b"", quota)
+                .await?;
+        }
+        writer.clear_pubsub_subscriber("b@x").await?;
+        writer.commit().await?;
+        let reader = storage.begin_read().await?;
+        assert!(all_subscriptions(&reader, SERVICE, NODE).await?.is_empty());
         assert_counters_match_rows(&storage).await
     })
 }

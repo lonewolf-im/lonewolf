@@ -41,7 +41,7 @@ use parking_lot::Mutex as PlMutex;
 use redb::backends::InMemoryBackend;
 use redb::{
     BackendError, Database, ReadableDatabase, ReadableTable, ReadableTableMetadata, StorageBackend,
-    TableDefinition,
+    TableDefinition, TableHandle,
 };
 
 use super::delete;
@@ -70,6 +70,8 @@ const PUBSUB_ITEM_ORDER: TableDefinition<(&str, &str, u64), &str> =
     TableDefinition::new("lonewolf_pubsub_item_order");
 const PUBSUB_SUBSCRIPTIONS: TableDefinition<(&str, &str, &str), &[u8]> =
     TableDefinition::new("lonewolf_pubsub_subscriptions");
+const PUBSUB_SUBSCRIBERS: TableDefinition<(&str, &str, &str), ()> =
+    TableDefinition::new("lonewolf_pubsub_subscribers");
 const PUBSUB_SERVICES: TableDefinition<&str, (u32, u64)> =
     TableDefinition::new("lonewolf_pubsub_services");
 const PREFS: &str = "<prefs xmlns='urn:test:prefs' xml:lang='' xml:space='default'>alice</prefs>";
@@ -593,19 +595,21 @@ async fn seed_pubsub(storage: &RedbStorage, owner: &AccountKey) -> TestResult {
     Ok(())
 }
 
-fn pubsub_row_counts(storage: &RedbStorage) -> TestResult<[u64; 5]> {
+fn pubsub_row_counts(storage: &RedbStorage) -> TestResult<[u64; 6]> {
     let raw = storage.as_ref().begin_read()?;
     Ok([
         raw.open_table(PUBSUB_NODES)?.len()?,
         raw.open_table(PUBSUB_ITEMS)?.len()?,
         raw.open_table(PUBSUB_ITEM_ORDER)?.len()?,
         raw.open_table(PUBSUB_SUBSCRIPTIONS)?.len()?,
+        raw.open_table(PUBSUB_SUBSCRIBERS)?.len()?,
         raw.open_table(PUBSUB_SERVICES)?.len()?,
     ])
 }
 
 #[test]
-fn disabled_extension_cleanup_removes_only_the_deleted_owners_pubsub_service() -> TestResult {
+fn disabled_extension_cleanup_removes_the_nodes_and_the_subscriptions_of_the_deleted_owner()
+-> TestResult {
     run_test(async {
         let storage = storage(InMemoryBackend::new())?;
         let router = router()?;
@@ -615,21 +619,38 @@ fn disabled_extension_cleanup_removes_only_the_deleted_owners_pubsub_service() -
         assert!(handle.account_handlers(alice.domain()).is_empty());
         seed(&storage, &alice, CARD).await?;
         seed_pubsub(&storage, &alice).await?;
-        assert_eq!(pubsub_row_counts(&storage)?, [2, 4, 4, 2, 1]);
+        assert_eq!(pubsub_row_counts(&storage)?, [2, 4, 4, 2, 2, 1]);
         seed_pubsub(&storage, &neighbour).await?;
         let before = storage.begin_read().await?;
         let kept = before.pubsub_usage(neighbour.as_str()).await?;
+        let mut transaction = storage.begin_write().await?;
+        for jid in ["alice@localhost", "alice@localhost/desk"] {
+            transaction
+                .put_pubsub_subscription(
+                    neighbour.as_str(),
+                    "urn:test:avatar",
+                    jid,
+                    b"",
+                    PubsubQuota {
+                        max_nodes: NonZeroUsize::MAX,
+                        max_bytes: NonZeroUsize::MAX,
+                        max_subscriptions: NonZeroUsize::MAX,
+                    },
+                )
+                .await?;
+        }
+        transaction.commit().await?;
 
         assert!(delete(&alice, &storage, &handle, &GlobalChunkAllocator).await?);
 
         assert_eq!(before.pubsub_usage(alice.as_str()).await?.nodes, 2);
-        assert_eq!(pubsub_row_counts(&storage)?, [2, 4, 4, 2, 1]);
+        assert_eq!(pubsub_row_counts(&storage)?, [2, 4, 4, 2, 2, 1]);
         let after = storage.begin_read().await?;
         assert_eq!(after.pubsub_usage(alice.as_str()).await?.nodes, 0);
         assert_eq!(after.pubsub_usage(neighbour.as_str()).await?, kept);
 
         assert!(!delete(&neighbour, &storage, &handle, &GlobalChunkAllocator).await?);
-        assert_eq!(pubsub_row_counts(&storage)?, [0; 5]);
+        assert_eq!(pubsub_row_counts(&storage)?, [0; 6]);
         router.shutdown().await?;
         Ok(())
     })
@@ -637,6 +658,11 @@ fn disabled_extension_cleanup_removes_only_the_deleted_owners_pubsub_service() -
 
 #[test]
 fn precommit_pubsub_cleanup_failure_rolls_back_every_other_cleanup() -> TestResult {
+    failed_cleanup_rolls_back(PUBSUB_SERVICES)?;
+    failed_cleanup_rolls_back(PUBSUB_SUBSCRIBERS)
+}
+
+fn failed_cleanup_rolls_back(broken: impl TableHandle) -> TestResult {
     run_test(async {
         let storage = storage(InMemoryBackend::new())?;
         let router = router()?;
@@ -645,9 +671,8 @@ fn precommit_pubsub_cleanup_failure_rolls_back_every_other_cleanup() -> TestResu
         seed(&storage, &alice, CARD).await?;
         seed_private_xml(&storage, &alice).await?;
         let transaction = storage.as_ref().begin_write()?;
-        transaction.delete_table(PUBSUB_SERVICES)?;
-        let wrong_type: TableDefinition<&str, &str> =
-            TableDefinition::new("lonewolf_pubsub_services");
+        let wrong_type: TableDefinition<&str, &str> = TableDefinition::new(broken.name());
+        transaction.delete_table(wrong_type)?;
         transaction.open_table(wrong_type)?;
         transaction.commit()?;
 

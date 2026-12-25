@@ -9,7 +9,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
 use lonewolf_storage::pubsub::PubsubQuota;
-use lonewolf_storage::roster::{RosterError, RosterJid, RosterReads, SubscriptionState};
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::JidRef;
@@ -25,8 +24,9 @@ use crate::iq::{
 };
 use crate::pubsub::{
     AccessModel, Action, Configure, Context, Envelope, MaxItems, NAMESPACE, NodeConfig,
-    OWNER_NAMESPACE, Profile, Publication, Refusal, Request, SendLastItem, Standing, configuration,
-    configure, create, default_configuration, delete, publish, purge, retract, retrieve,
+    OWNER_NAMESPACE, Profile, Publication, Refusal, Request, SendLastItem, Subscribed,
+    configuration, configure, create, default_configuration, delete, publish, purge, retract,
+    retrieve, subscribe, unsubscribe,
 };
 use crate::{
     CollectorSource, Deliver, Effects, Extension, ExtensionFactory, ExtensionFuture, HostOptions,
@@ -35,11 +35,14 @@ use crate::{
 
 mod interest;
 mod metrics;
+mod nodes;
 mod notify;
+mod requester;
 
 use interest::{Directory, InterestSink, Introduction, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
-use notify::{Announcement, Notifier};
+use notify::{Announcement, Newcomer, Notifier};
+use requester::{Groups, groups_for, read_request, relate};
 
 pub const NAME: &str = "pep";
 
@@ -49,7 +52,7 @@ const IDENTITY: Identity = Identity {
     name: None,
 };
 const PUBLISH_OPTIONS_FEATURE: &str = "http://jabber.org/protocol/pubsub#publish-options";
-const ACCOUNT_FEATURES: [&str; 24] = [
+const ACCOUNT_FEATURES: [&str; 28] = [
     "http://jabber.org/protocol/pubsub#pubsub-on-a-jid",
     "http://jabber.org/protocol/pubsub#publish",
     "http://jabber.org/protocol/pubsub#auto-create",
@@ -60,6 +63,10 @@ const ACCOUNT_FEATURES: [&str; 24] = [
     "http://jabber.org/protocol/pubsub#delete-items",
     "http://jabber.org/protocol/pubsub#retract-items",
     "http://jabber.org/protocol/pubsub#config-node-max",
+    "http://jabber.org/protocol/pubsub#subscribe",
+    "http://jabber.org/protocol/pubsub#access-open",
+    "http://jabber.org/protocol/pubsub#access-presence",
+    "http://jabber.org/protocol/pubsub#access-roster",
     "http://jabber.org/protocol/pubsub#access-whitelist",
     "http://jabber.org/protocol/pubsub#rsm",
     "http://jabber.org/protocol/pubsub#create-nodes",
@@ -165,7 +172,7 @@ struct Pep<S> {
     directory: Arc<Directory>,
     notifier: Arc<Notifier<S>>,
     metrics: Arc<PepMetrics>,
-    /// Set by the first available resource.
+    /// Set before the server accepts connections.
     storage: Arc<OnceLock<S>>,
 }
 
@@ -214,6 +221,7 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep<S> {
         slots.contact_presence_observer(observer.clone());
         slots.account(observer);
         slots.account(self.clone());
+        slots.account_nodes(self.clone())?;
         slots.collector(self);
         Ok(())
     }
@@ -291,7 +299,8 @@ impl Denial {
             | Refusal::UnacceptableConfig
             | Refusal::UnsupportedAccessModel
             | Refusal::Unsupported(_)
-            | Refusal::UnsupportedPaging => RequestOutcome::Invalid,
+            | Refusal::UnsupportedPaging
+            | Refusal::InvalidJid => RequestOutcome::Invalid,
             Refusal::TooManyItems
             | Refusal::TooManyIds
             | Refusal::PayloadTooBig { .. }
@@ -299,7 +308,9 @@ impl Denial {
             | Refusal::TooLong
             | Refusal::NodeLimit { .. }
             | Refusal::ByteLimit { .. }
-            | Refusal::ReplyTooComplex => RequestOutcome::Limit,
+            | Refusal::TooManySubscriptions
+            | Refusal::ReplyTooComplex
+            | Refusal::NamedTooLarge => RequestOutcome::Limit,
             Refusal::Forbidden
             | Refusal::PresenceRequired
             | Refusal::NotInRosterGroup
@@ -307,6 +318,7 @@ impl Denial {
             | Refusal::NodeMissing
             | Refusal::NodeExists
             | Refusal::ItemMissing
+            | Refusal::NotSubscribed
             | Refusal::PreconditionNotMet => RequestOutcome::Refused,
             Refusal::Overloaded | Refusal::Internal | Refusal::Storage { .. } => {
                 RequestOutcome::Failed
@@ -317,8 +329,13 @@ impl Denial {
 
 struct Answer {
     payload: Option<Element>,
-    /// What the owner's subscribers hear of the change.
-    news: Option<(AccountKey, Announcement)>,
+    /// What to send after the commit in the name of the owner.
+    news: Option<(AccountKey, News)>,
+}
+
+enum News {
+    Change(Announcement),
+    Subscription(Newcomer),
 }
 
 fn operation(action: Action) -> Operation {
@@ -372,14 +389,23 @@ impl<S: Storage> Pep<S> {
         })?;
         let pep = self.clone();
         // The turn of the owner keeps the notifications of several sessions in the order of their commits.
-        let accounts = news.iter().map(|(owner, _)| owner.clone()).collect();
+        let accounts = match &news {
+            Some((owner, News::Change(_))) => vec![owner.clone()],
+            Some((_, News::Subscription(_))) | None => Vec::new(),
+        };
         // Effects run only after the commit, so a write that fails to commit is neither counted nor announced.
         let effects = Effects::new(accounts, move |delivery| {
             pep.metrics.request(operation, RequestOutcome::Ok);
             let mut introduction = Introduction::default();
-            if let Some((owner, announcement)) = news {
-                pep.notifier
-                    .announce(&owner, announcement, &mut introduction, delivery);
+            match news {
+                Some((owner, News::Change(announcement))) => {
+                    pep.notifier
+                        .announce(&owner, announcement, &mut introduction, delivery);
+                }
+                Some((owner, News::Subscription(newcomer))) => {
+                    pep.notifier.greet(&owner, newcomer, delivery);
+                }
+                None => {}
             }
             Box::pin(async move { pep.observer().introduce(introduction, delivery).await })
         });
@@ -399,14 +425,24 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
             let operation = operation_of(&envelope);
             let result = async {
                 let owner = owner(request.target)?;
-                admit(&owner, request.sender, transaction).await?;
+                let relation = relate(&owner, request.sender, transaction).await?;
                 let profile = self.profile(&owner)?;
+                let action = read_request(envelope, IqRequestType::Get, relation, profile)?;
+                let groups = match &action {
+                    Request::Items(items) => {
+                        groups_for(&owner, request.sender, relation, items.node, transaction)
+                            .await?
+                            .ok_or(Denial::Hidden)?
+                    }
+                    _ => Groups::new(),
+                };
+                let groups: Vec<_> = groups.iter().map(|group| &**group).collect();
                 let context = Context {
                     service: owner.as_str(),
                     profile,
-                    standing: &Standing::Owner,
+                    standing: &relation.standing(&groups),
                 };
-                let payload = match envelope?.request(profile)? {
+                let payload = match action {
                     Request::Items(items) => {
                         retrieve(&context, &items, transaction, response).await?
                     }
@@ -419,7 +455,9 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                     | Request::Create(_)
                     | Request::Configure(Configure { form: Some(_), .. })
                     | Request::Delete { .. }
-                    | Request::Purge { .. } => return Err(Refusal::Malformed.into()),
+                    | Request::Purge { .. }
+                    | Request::Subscribe(_)
+                    | Request::Unsubscribe(_) => return Err(Refusal::Malformed.into()),
                 };
                 Ok(Answer {
                     payload: Some(payload),
@@ -445,7 +483,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
         &'a self,
         request: IqRequest<'a, A>,
         transaction: &'a mut S::Write,
-        _hosts: &'a dyn HostLookup,
+        hosts: &'a dyn HostLookup,
         response: &'a mut Arena<A>,
     ) -> IqFuture<'a, A> {
         Box::pin(async move {
@@ -455,17 +493,50 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                 let owner = owner(request.target)?;
                 // Storage accepts any service key, so only this keeps a late write from outliving the account.
                 require_account(&owner, transaction).await?;
-                admit(&owner, request.sender, transaction).await?;
-                if self.notifier.is_behind(&owner) {
-                    return Err(Denial::Behind);
-                }
+                let relation = relate(&owner, request.sender, transaction).await?;
                 let profile = self.profile(&owner)?;
+                let action = read_request(envelope, IqRequestType::Set, relation, profile)?;
+                let groups = match &action {
+                    Request::Subscribe(wanted) => {
+                        // A session can outlive its account for a moment, and must not leave a subscription behind.
+                        if hosts.is_local_host(request.sender.domainpart()) {
+                            let requester = AccountKey::try_from(request.sender.bare())
+                                .map_err(|_| Denial::Hidden)?;
+                            require_account(&requester, transaction).await?;
+                        }
+                        groups_for(&owner, request.sender, relation, wanted.node, transaction)
+                            .await?
+                            .ok_or(Denial::Hidden)?
+                    }
+                    _ => Groups::new(),
+                };
+                let groups: Vec<_> = groups.iter().map(|group| &**group).collect();
                 let context = Context {
                     service: owner.as_str(),
                     profile,
-                    standing: &Standing::Owner,
+                    standing: &relation.standing(&groups),
                 };
-                let mut applied = match envelope?.request(profile)? {
+                let mut applied = match action {
+                    Request::Subscribe(wanted) => {
+                        let Subscribed { payload, newcomer } =
+                            subscribe(&context, &wanted, request.sender, transaction, response)
+                                .await?;
+                        let newcomer =
+                            newcomer.map(|jid| Newcomer::new(wanted.node, request.sender, jid));
+                        return Ok(Answer {
+                            payload: Some(payload),
+                            news: newcomer.map(|newcomer| (owner, News::Subscription(newcomer))),
+                        });
+                    }
+                    Request::Unsubscribe(unwanted) => {
+                        unsubscribe(&context, &unwanted, request.sender, transaction, response)
+                            .await?;
+                        return Ok(Answer {
+                            payload: None,
+                            news: None,
+                        });
+                    }
+                    _ if self.notifier.is_behind(&owner) => return Err(Denial::Behind),
                     Request::Publish(publish_request) => {
                         let publication = Publication {
                             publisher: request.sender.as_str(),
@@ -498,11 +569,17 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                 };
                 let announcement = self
                     .notifier
-                    .prepare(&owner, request.sender.as_str(), &mut applied, transaction)
+                    .prepare(
+                        &owner,
+                        request.sender.as_str(),
+                        &mut applied,
+                        transaction,
+                        (hosts, request.sessions),
+                    )
                     .await?;
                 Ok(Answer {
                     payload: applied.payload,
-                    news: announcement.map(|announcement| (owner, announcement)),
+                    news: announcement.map(|announcement| (owner, News::Change(announcement))),
                 })
             }
             .await;
@@ -524,29 +601,6 @@ async fn require_account<T: AccountReads>(
         Ok(None) => Err(Denial::Hidden),
         Err(AccountError::Storage(error)) => Err(storage_refusal(&error, "account_read").into()),
         Err(_) => Err(Refusal::Internal.into()),
-    }
-}
-
-/// Lets only the owner through. The answer to anyone else does not depend on the request, nor on any node.
-async fn admit<T: RosterReads>(
-    owner: &AccountKey,
-    sender: JidRef<'_>,
-    transaction: &T,
-) -> Result<(), Denial> {
-    let sender = sender.bare();
-    if sender.as_str() == owner.as_str() {
-        return Ok(());
-    }
-    let subscription = transaction
-        .roster_subscription(owner, &RosterJid::from(sender))
-        .await
-        .map_err(|error| match error {
-            RosterError::Storage(error) => storage_refusal(&error, "roster_read"),
-            _ => Refusal::Internal,
-        })?;
-    match subscription.map(|subscription| subscription.state) {
-        Some(SubscriptionState::From | SubscriptionState::Both) => Err(Refusal::Forbidden.into()),
-        Some(SubscriptionState::None | SubscriptionState::To) | None => Err(Denial::Hidden),
     }
 }
 

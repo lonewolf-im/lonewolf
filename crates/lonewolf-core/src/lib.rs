@@ -268,6 +268,9 @@ fn run_internal(
                 }
                 let storage = stores.storage(account_store)?;
                 for registry in enabled_extensions.values() {
+                    for (_, observer) in registry.session_observers() {
+                        observer.start(&storage);
+                    }
                     for (domain, handler) in registry.services() {
                         handler.start(domain, &storage).await.map_err(|source| {
                             RunError::ServiceStart {

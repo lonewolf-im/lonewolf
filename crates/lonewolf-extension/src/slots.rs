@@ -8,7 +8,7 @@ use lonewolf_xmpp::jid::Jid;
 
 use crate::account::AccountHandler;
 use crate::archive::ArchiveHandler;
-use crate::discovery::{DiscoScope, Identity};
+use crate::discovery::{AccountNodes, AccountNodesSlot, DiscoScope, Identity};
 use crate::iq::{IqDestinationRule, IqHandler, IqRequestKey, IqRoute, SessionIqHandler};
 use crate::message::MessageHandler;
 use crate::observer::{ContactPresenceObserver, MessageObserver, SessionObserver};
@@ -168,6 +168,21 @@ impl<'r, A: ChunkAllocator, S: Storage> Slots<'r, A, S> {
 
     pub fn disco_identity(&mut self, scope: DiscoScope, identity: Identity) {
         Arc::make_mut(&mut self.registry.discovery).add_identity(scope, identity);
+    }
+
+    /// Registers what answers discovery queries for the nodes of this host's accounts.
+    pub fn account_nodes(
+        &mut self,
+        provider: Arc<dyn AccountNodes<A, S>>,
+    ) -> Result<(), RegistrationError> {
+        self.registry
+            .account_nodes
+            .set(provider)
+            .map_err(|_| RegistrationError::DuplicateAccountNodes)
+    }
+
+    pub(crate) fn account_nodes_slot(&self) -> AccountNodesSlot<A, S> {
+        Arc::clone(&self.registry.account_nodes)
     }
 
     /// Adds a handler that runs inside every account deletion transaction on this host.

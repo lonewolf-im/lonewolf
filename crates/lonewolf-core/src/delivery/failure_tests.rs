@@ -20,8 +20,8 @@ use lonewolf_storage::private::{
     StoredPrivateXml,
 };
 use lonewolf_storage::pubsub::{
-    NewPubsubItem, PubsubError, PubsubItemPage, PubsubPut, PubsubQuota, PubsubReads, PubsubUsage,
-    PubsubWrites, StoredPubsubItem, StoredPubsubNode,
+    NewPubsubItem, PubsubError, PubsubItemIdPage, PubsubItemPage, PubsubPageLimits, PubsubPut,
+    PubsubQuota, PubsubReads, PubsubUsage, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
 use lonewolf_storage::roster::*;
 use lonewolf_storage::vcard::{StoredVCard, VCardError, VCardQuota, VCardReads, VCardWrites};
@@ -273,9 +273,19 @@ impl PubsubReads for FailedCommit {
         _: &str,
         _: &str,
         _: Option<u64>,
-        _: NonZeroUsize,
-        _: NonZeroUsize,
+        _: PubsubPageLimits,
     ) -> Result<PubsubItemPage, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn pubsub_item_ids_before(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<u64>,
+        _: NonZeroUsize,
+        _: NonZeroUsize,
+    ) -> Result<PubsubItemIdPage, PubsubError> {
         unreachable!("commit test cannot use storage operations")
     }
 
@@ -365,6 +375,10 @@ impl PubsubWrites for FailedCommit {
         _: &str,
         _: &str,
     ) -> Result<bool, PubsubError> {
+        unreachable!("commit test cannot use storage operations")
+    }
+
+    async fn clear_pubsub_subscriber(&mut self, _: &str) -> Result<(), PubsubError> {
         unreachable!("commit test cannot use storage operations")
     }
 

@@ -119,8 +119,7 @@ async fn delete<A: ChunkAllocator + Clone>(
             PrivateXmlError::Storage(error) => DeleterError::from(error),
             error => DeleterError::Other(Box::new(error)),
         })?;
-    transaction
-        .clear_pubsub_service(account.as_str())
+    clear_pubsub(&mut transaction, account)
         .await
         .map_err(|error| match error {
             PubsubError::Storage(error) => DeleterError::from(error),
@@ -148,6 +147,14 @@ async fn delete<A: ChunkAllocator + Clone>(
     run_deliveries(late_deliveries, &delivery, account).await;
     drop(ticket);
     Ok(existed)
+}
+
+async fn clear_pubsub<W: PubsubWrites>(
+    transaction: &mut W,
+    account: &AccountKey,
+) -> Result<(), PubsubError> {
+    transaction.clear_pubsub_service(account.as_str()).await?;
+    transaction.clear_pubsub_subscriber(account.as_str()).await
 }
 
 type Deliveries<A> = Vec<(&'static str, Deliver<A>)>;

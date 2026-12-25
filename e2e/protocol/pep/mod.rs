@@ -10,6 +10,7 @@ mod notifications;
 mod publish;
 mod retrieve;
 mod s2s;
+mod subscriptions;
 
 #[path = "../../support/pep.rs"]
 mod fixtures;

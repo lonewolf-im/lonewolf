@@ -9,7 +9,9 @@ use lonewolf_auth::scram::{
 };
 use lonewolf_storage::account::{AccountWrites, NewAccount};
 use lonewolf_storage::pubsub::{PubsubReads, PubsubUsage, PubsubWrites};
-use lonewolf_storage::roster::{RosterItem, RosterQuota, RosterSubscription, RosterWrites};
+use lonewolf_storage::roster::{
+    RosterItem, RosterJid, RosterQuota, RosterSubscription, RosterWrites, SubscriptionState,
+};
 use lonewolf_storage::{RedbStorage, WriteTransaction};
 use lonewolf_util::arena::GlobalChunkAllocator;
 use lonewolf_xmpp::jid::Jid;
@@ -177,6 +179,7 @@ pub(super) async fn exchange(
     [sender, target]: [&str; 2],
     payload: &str,
     storage: &RedbStorage,
+    sessions: &dyn SessionLookup,
     delivery: &dyn DeliveryHandle<GlobalChunkAllocator>,
 ) -> TestResult<Result<(String, Vec<AccountKey>), IqError>> {
     let mut identities = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
@@ -188,7 +191,7 @@ pub(super) async fn exchange(
         sender: sender.resolve(&identities)?,
         target: target.resolve(&identities)?,
         discovery: &discovery,
-        sessions: &NoRouting,
+        sessions,
         requester: None,
         lang: None,
         space: None,
@@ -237,17 +240,21 @@ impl Harness {
         let directory = tempfile::tempdir()?;
         let storage = RedbStorage::open(directory.path().join("pep.redb"))?;
         let mut transaction = storage.begin_write().await?;
-        transaction
-            .create_account(NewAccount {
-                key: key(ALICE)?,
-                credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
-                    [11; 16],
-                    SCRAM_POLICY_ITERATIONS,
-                    [12; 20],
-                    [13; 20],
-                ))),
-            })
-            .await?;
+        for account in [ALICE, "from@example.com", "stranger@example.com"] {
+            transaction
+                .create_account(NewAccount {
+                    key: key(account)?,
+                    credentials: ScramCredentials::new(ScramVerifier::Sha1(
+                        ScramSha1Verifier::new(
+                            [11; 16],
+                            SCRAM_POLICY_ITERATIONS,
+                            [12; 20],
+                            [13; 20],
+                        ),
+                    )),
+                })
+                .await?;
+        }
         for (jid, state) in [
             ("from@example.com", SubscriptionState::From),
             ("both@remote.example", SubscriptionState::Both),
@@ -316,6 +323,7 @@ impl Harness {
             &payload,
             &self.storage,
             &NoRouting,
+            &NoRouting,
         )
         .await?;
         Ok(reply.map(|(xml, _)| xml))
@@ -371,6 +379,9 @@ fn accounts_are_routed_without_a_destination_rule_and_advertise_their_service() 
     assert_eq!(
         pubsub_features(DiscoScope::Account),
         [
+            "#access-open",
+            "#access-presence",
+            "#access-roster",
             "#access-whitelist",
             "#auto-create",
             "#auto-subscribe",
@@ -395,6 +406,7 @@ fn accounts_are_routed_without_a_destination_rule_and_advertise_their_service() 
             "#retrieve-default",
             "#retrieve-items",
             "#rsm",
+            "#subscribe",
         ]
     );
     assert_eq!(pubsub_features(DiscoScope::Server), ["#publish-options"]);
@@ -599,40 +611,51 @@ fn an_action_of_the_other_stanza_type_is_malformed() -> TestResult {
     })
 }
 
+const CONTACT: &str = "from@example.com/desk";
+const STRANGER: &str = "stranger@example.com/desk";
+
+impl Harness {
+    /// Publishes an item in one node for each access model, which has the name of the model.
+    async fn publish_everywhere(&self) -> TestResult {
+        for model in ["open", "presence", "roster", "whitelist"] {
+            let actions = format!(
+                "<publish node='{model}'><item id='1'><a xmlns='urn:a'/></item></publish><publish-options><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#publish-options</value></field><field var='pubsub#access_model'><value>{model}</value></field><field var='pubsub#roster_groups_allowed'><value>Friends</value></field></x></publish-options>"
+            );
+            self.ask(IqRequestType::Set, DESK, &actions)
+                .await?
+                .map_err(|_| "refused")?;
+        }
+        Ok(())
+    }
+}
+
+fn lists_item(reply: String) -> bool {
+    reply.contains("<item id=\"1\">")
+}
+
+fn refused<T>(refusal: Refusal) -> Result<T, IqError> {
+    Err(IqError::without_payload(refusal.into()))
+}
+
 #[test]
-fn contacts_are_forbidden_and_everyone_else_sees_no_service() -> TestResult {
+fn contacts_change_nothing_but_their_subscriptions() -> TestResult {
     block_on(async {
         let test = Harness::new(None).await?;
         test.ask(IqRequestType::Set, DESK, PUBLISH)
             .await?
             .map_err(|_| "refused")?;
         let before = test.usage().await?;
-        let forbidden = IqError::without_payload(Refusal::Forbidden.into());
-        for (sender, expected) in [
-            ("from@example.com/desk", forbidden),
-            ("both@remote.example/desk", forbidden),
-            ("both@remote.example", forbidden),
-            ("to@example.com/desk", hidden()),
-            ("none@example.com/desk", hidden()),
-            ("stranger@example.com/desk", hidden()),
-            ("alice@example.com.evil.example/desk", hidden()),
-            ("alice@remote.example/desk", hidden()),
-            ("example.com", hidden()),
-        ] {
+        for sender in [CONTACT, "both@remote.example/desk", "both@remote.example"] {
             for (namespace, kind, actions) in [
                 (NAMESPACE, IqRequestType::Set, PUBLISH),
-                (NAMESPACE, IqRequestType::Set, RETRACT),
-                (NAMESPACE, IqRequestType::Get, ITEMS),
-                (NAMESPACE, IqRequestType::Get, "<items node='missing'/>"),
-                (NAMESPACE, IqRequestType::Get, "<items/>"),
-                (NAMESPACE, IqRequestType::Get, "<subscriptions/>"),
                 (NAMESPACE, IqRequestType::Set, "<publish node='n'/>"),
+                (NAMESPACE, IqRequestType::Set, "<publish node='new'/>"),
+                (NAMESPACE, IqRequestType::Set, RETRACT),
                 (
                     NAMESPACE,
                     IqRequestType::Set,
                     "<retract node='missing'><item id='1'/></retract>",
                 ),
-                (NAMESPACE, IqRequestType::Set, ""),
                 (NAMESPACE, IqRequestType::Set, CREATE),
                 (NAMESPACE, IqRequestType::Set, "<create node='new'/>"),
                 (NAMESPACE, IqRequestType::Set, "<create/>"),
@@ -652,22 +675,209 @@ fn contacts_are_forbidden_and_everyone_else_sees_no_service() -> TestResult {
                 ),
                 (OWNER_NAMESPACE, IqRequestType::Set, "<delete/>"),
                 (OWNER_NAMESPACE, IqRequestType::Set, PURGE),
-                (
-                    OWNER_NAMESPACE,
-                    IqRequestType::Set,
-                    "<purge node='missing'/>",
-                ),
                 (OWNER_NAMESPACE, IqRequestType::Get, "<subscriptions/>"),
                 (OWNER_NAMESPACE, IqRequestType::Set, "<affiliations/>"),
-                (OWNER_NAMESPACE, IqRequestType::Set, ""),
             ] {
                 assert_eq!(
                     test.ask_in(namespace, kind, sender, actions).await?,
-                    Err(expected),
+                    refused(Refusal::Forbidden),
                     "{sender}: {actions}"
                 );
             }
         }
+        assert_eq!(test.usage().await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn contacts_learn_why_they_cannot_read_a_node() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        test.publish_everywhere().await?;
+        let before = test.usage().await?;
+        for (node, expected) in [
+            ("open", None),
+            ("presence", None),
+            ("roster", Some(Refusal::NotInRosterGroup)),
+            ("whitelist", Some(Refusal::ClosedNode)),
+            ("missing", Some(Refusal::NodeMissing)),
+        ] {
+            let items = format!("<items node='{node}'/>");
+            let read = test.ask(IqRequestType::Get, CONTACT, &items).await?;
+            match expected {
+                None => assert!(read.is_ok_and(lists_item), "{node}"),
+                Some(refusal) => {
+                    assert_eq!(read, refused(refusal), "{node}");
+                    let subscribe = format!("<subscribe node='{node}' jid='{CONTACT}'/>");
+                    let answer = test.ask(IqRequestType::Set, CONTACT, &subscribe).await?;
+                    assert_eq!(answer, refused(refusal), "{node}");
+                }
+            }
+        }
+        assert_eq!(test.usage().await?, before);
+
+        let mut transaction = test.storage.begin_write().await?;
+        let friend = RosterItem {
+            jid: contact("from@example.com")?,
+            name: None,
+            groups: vec!["Friends".into()],
+            subscription: RosterSubscription {
+                state: SubscriptionState::From,
+                ..RosterSubscription::default()
+            },
+        };
+        transaction
+            .put_roster_item(&key(ALICE)?, &friend, RosterQuota::default())
+            .await?;
+        transaction.commit().await?;
+        let read = test
+            .ask(IqRequestType::Get, CONTACT, "<items node='roster'/>")
+            .await?;
+        assert!(read.is_ok_and(lists_item));
+        Ok(())
+    })
+}
+
+#[test]
+fn everyone_else_sees_no_service_whatever_the_request() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        test.publish_everywhere().await?;
+        let mut transaction = test.storage.begin_write().await?;
+        transaction
+            .create_pubsub_node(
+                ALICE,
+                "broken",
+                b"broken",
+                PepOptions::default().profile().quota,
+            )
+            .await?;
+        transaction.commit().await?;
+        let before = test.usage().await?;
+        for sender in [
+            "to@example.com/desk",
+            "none@example.com/desk",
+            STRANGER,
+            "alice@example.com.evil.example/desk",
+            "alice@remote.example/desk",
+            "example.com",
+        ] {
+            let hides = async |namespace, kind, actions: &str| {
+                assert_eq!(
+                    test.ask_in(namespace, kind, sender, actions).await?,
+                    Err(hidden()),
+                    "{sender}: {actions}"
+                );
+                TestResult::Ok(())
+            };
+            for node in ["presence", "roster", "whitelist", "broken", "missing"] {
+                for actions in [
+                    format!("<items node='{node}'/>"),
+                    format!("<items node='{node}'><item id='1'/></items>"),
+                    format!("<items node='{node}' max_items='0'/>"),
+                    format!(
+                        "<items node='{node}'/><set xmlns='http://jabber.org/protocol/rsm'><after>1</after></set>"
+                    ),
+                ] {
+                    hides(NAMESPACE, IqRequestType::Get, &actions).await?;
+                }
+                for actions in [
+                    format!("<subscribe node='{node}' jid='{sender}'/>"),
+                    format!("<subscribe node='{node}' jid='{ALICE}'/>"),
+                ] {
+                    hides(NAMESPACE, IqRequestType::Set, &actions).await?;
+                }
+            }
+            for node in ["open", "presence", "roster", "whitelist", "missing"] {
+                for actions in [
+                    format!(
+                        "<publish node='{node}'><item id='1'><a xmlns='urn:a'/></item></publish>"
+                    ),
+                    format!("<publish node='{node}'/>"),
+                    format!("<retract node='{node}'><item id='1'/></retract>"),
+                    format!("<create node='{node}'/>"),
+                    format!("<unsubscribe node='{node}' jid='{sender}'/>"),
+                    format!("<subscribe node='{node}'/>"),
+                    format!("<subscribe node='{node}' jid='{sender}'/><options/>"),
+                    format!("<items node='{node}'/>"),
+                ] {
+                    hides(NAMESPACE, IqRequestType::Set, &actions).await?;
+                }
+                for actions in [
+                    format!("<items node='{node}'/><items node='{node}'/>"),
+                    format!("<subscriptions node='{node}'/>"),
+                    format!("<options node='{node}' jid='{sender}'/>"),
+                ] {
+                    hides(NAMESPACE, IqRequestType::Get, &actions).await?;
+                }
+                for (kind, action) in [
+                    (IqRequestType::Get, "configure"),
+                    (IqRequestType::Get, "subscriptions"),
+                    (IqRequestType::Set, "affiliations"),
+                    (IqRequestType::Set, "delete"),
+                    (IqRequestType::Set, "purge"),
+                ] {
+                    hides(OWNER_NAMESPACE, kind, &format!("<{action} node='{node}'/>")).await?;
+                }
+            }
+            for (namespace, kind, actions) in [
+                (NAMESPACE, IqRequestType::Get, "<items/>"),
+                (NAMESPACE, IqRequestType::Get, "<subscriptions/>"),
+                (NAMESPACE, IqRequestType::Get, "<affiliations/>"),
+                (NAMESPACE, IqRequestType::Set, ""),
+                (NAMESPACE, IqRequestType::Set, "<create/>"),
+                (NAMESPACE, IqRequestType::Set, "<subscribe/>"),
+                (OWNER_NAMESPACE, IqRequestType::Get, DEFAULT),
+                (OWNER_NAMESPACE, IqRequestType::Set, "<delete/>"),
+                (OWNER_NAMESPACE, IqRequestType::Set, ""),
+            ] {
+                hides(namespace, kind, actions).await?;
+            }
+        }
+        assert_eq!(test.usage().await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_stranger_reads_an_open_node_and_needs_a_presence_subscription_for_more() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        test.publish_everywhere().await?;
+        let before = test.usage().await?;
+        let read = test
+            .ask(IqRequestType::Get, STRANGER, "<items node='open'/>")
+            .await?;
+        assert!(read.is_ok_and(lists_item));
+        for jid in [STRANGER, DESK, ""] {
+            let subscribe = format!("<subscribe node='open' jid='{jid}'/>");
+            assert_eq!(
+                test.ask(IqRequestType::Set, STRANGER, &subscribe).await?,
+                refused(Refusal::PresenceRequired)
+            );
+        }
+        assert_eq!(test.usage().await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_session_of_a_deleted_account_cannot_leave_a_subscription_behind() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        test.publish_everywhere().await?;
+        let before = test.usage().await?;
+        let mut transaction = test.storage.begin_write().await?;
+        transaction
+            .delete_account(&key("from@example.com")?)
+            .await?;
+        transaction.commit().await?;
+        let subscribe = format!("<subscribe node='open' jid='{CONTACT}'/>");
+        assert_eq!(
+            test.ask(IqRequestType::Set, CONTACT, &subscribe).await?,
+            Err(hidden())
+        );
         assert_eq!(test.usage().await?, before);
         Ok(())
     })
@@ -772,17 +982,20 @@ fn requests_are_counted_by_what_kept_them_from_succeeding() -> TestResult {
             (IqRequestType::Set, DESK, "<unsubscribe node='n'/>"),
             (IqRequestType::Get, DESK, "<affiliations/>"),
             (IqRequestType::Get, DESK, "<items node='n'/><default/>"),
-            (IqRequestType::Get, "from@example.com/desk", ITEMS),
-            (IqRequestType::Get, "stranger@example.com/desk", ITEMS),
+            (IqRequestType::Get, CONTACT, ITEMS),
+            (IqRequestType::Get, CONTACT, "<affiliations/>"),
+            (IqRequestType::Set, CONTACT, CREATE),
+            (IqRequestType::Get, STRANGER, ITEMS),
+            (IqRequestType::Set, STRANGER, "<subscribe node='n'/>"),
         ] {
             assert!(test.ask(kind, sender, actions).await?.is_err(), "{actions}");
         }
         for (kind, sender, actions) in [
             (IqRequestType::Get, DESK, FORM),
             (IqRequestType::Set, DESK, "<configure/>"),
-            (IqRequestType::Get, "from@example.com/desk", DEFAULT),
+            (IqRequestType::Get, CONTACT, DEFAULT),
             (IqRequestType::Set, DESK, DELETE),
-            (IqRequestType::Set, "stranger@example.com/desk", PURGE),
+            (IqRequestType::Set, STRANGER, PURGE),
             (IqRequestType::Get, DESK, "<subscriptions node='n'/>"),
             (IqRequestType::Get, DESK, "<affiliations node='n'/>"),
         ] {
@@ -820,18 +1033,102 @@ fn requests_are_counted_by_what_kept_them_from_succeeding() -> TestResult {
                 r#"{operation="items",outcome="refused"} 1"#,
                 r#"{operation="items",outcome="hidden"} 1"#,
                 r#"{operation="items",outcome="failed"} 1"#,
-                r#"{operation="create",outcome="refused"} 1"#,
+                r#"{operation="create",outcome="refused"} 2"#,
                 r#"{operation="create",outcome="invalid"} 2"#,
                 r#"{operation="configure",outcome="refused"} 1"#,
                 r#"{operation="configure",outcome="invalid"} 1"#,
                 r#"{operation="default",outcome="refused"} 1"#,
                 r#"{operation="delete",outcome="refused"} 1"#,
                 r#"{operation="purge",outcome="hidden"} 1"#,
+                r#"{operation="subscribe",outcome="hidden"} 1"#,
                 r#"{operation="subscribe",outcome="invalid"} 1"#,
                 r#"{operation="unsubscribe",outcome="invalid"} 1"#,
-                r#"{operation="other",outcome="invalid"} 4"#,
+                r#"{operation="other",outcome="invalid"} 5"#,
             ]
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_list_of_nodes_with_long_settings_reads_a_bounded_part_of_them() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        let mut transaction = test.storage.begin_write().await?;
+        for node in 0..64 {
+            let quota = PepOptions::default().profile().quota;
+            transaction
+                .create_pubsub_node(ALICE, &format!("{node:02}"), &[0; 16_000], quota)
+                .await?;
+        }
+        transaction.commit().await?;
+
+        let provider = test
+            .registry
+            .account_nodes
+            .get()
+            .ok_or("missing provider")?;
+        let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+        let sender = Jid::parse_in(DESK, &mut arena)?;
+        let mut response = Arena::try_new(Default::default())?;
+        let mut items = Vec::new();
+        provider
+            .list(
+                &key(ALICE)?,
+                sender.resolve(&arena)?,
+                &test.storage.begin_read().await?,
+                &mut response,
+                &mut items,
+            )
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(items.len(), 32);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_list_of_nodes_with_long_names_stays_within_the_size_of_a_stanza() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        let record = PepOptions::default().profile().defaults.encode();
+        let mut transaction = test.storage.begin_write().await?;
+        for node in 0..128 {
+            let name = format!("{node:03}{}", "&".repeat(252));
+            let quota = PepOptions::default().profile().quota;
+            transaction
+                .create_pubsub_node(ALICE, &name, &record, quota)
+                .await?;
+        }
+        transaction.commit().await?;
+
+        let provider = test
+            .registry
+            .account_nodes
+            .get()
+            .ok_or("missing provider")?;
+        for (sender, listed) in [(DESK, true), (CONTACT, true), (STRANGER, false)] {
+            let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+            let sender = Jid::parse_in(sender, &mut arena)?;
+            let mut response = Arena::try_new(Default::default())?;
+            let mut items = Vec::new();
+            provider
+                .list(
+                    &key(ALICE)?,
+                    sender.resolve(&arena)?,
+                    &test.storage.begin_read().await?,
+                    &mut response,
+                    &mut items,
+                )
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            let mut xml = String::new();
+            for item in &items {
+                item.resolve(&response)?.write_xml(&mut xml)?;
+            }
+            let written = if listed { 129_000..140_000 } else { 0..1 };
+            assert!(written.contains(&xml.len()), "{}", xml.len());
+        }
         Ok(())
     })
 }

@@ -2,11 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::error::Error;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_executor::block_on;
-use lonewolf_storage::pubsub::{MAX_PUBSUB_NODE_RECORD_BYTES, PubsubUsage};
+use lonewolf_storage::pubsub::{MAX_PUBSUB_NODE_RECORD_BYTES, PubsubItemPage, PubsubUsage};
 use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
 use lonewolf_util::arena::GlobalChunkAllocator;
+use lonewolf_xmpp::jid::Jid;
 
 use super::*;
 use crate::pubsub::config::tests::{parse, profile};
@@ -26,6 +28,8 @@ const COMPANY: Standing<'_> = Standing::Contact {
 struct Service {
     storage: RedbStorage,
     profile: Profile,
+    /// What the last retrieval or discovery query read.
+    read_bytes: AtomicUsize,
     _directory: tempfile::TempDir,
 }
 
@@ -35,6 +39,7 @@ impl Service {
         Ok(Self {
             storage: RedbStorage::open(directory.path().join("pubsub.redb"))?,
             profile: profile(),
+            read_bytes: AtomicUsize::new(0),
             _directory: directory,
         })
     }
@@ -51,6 +56,14 @@ impl Service {
             service: SERVICE,
             profile: &self.profile,
             standing,
+        }
+    }
+
+    fn metered<'a>(&'a self, transaction: &'a <RedbStorage as Storage>::Read) -> Metered<'a> {
+        self.read_bytes.store(0, Ordering::Relaxed);
+        Metered {
+            transaction,
+            bytes: &self.read_bytes,
         }
     }
 
@@ -118,7 +131,9 @@ impl Service {
                 Ok(Request::Delete { node }) => delete(&context, node, &mut transaction).await,
                 Ok(Request::Purge { node }) => purge(&context, node, &mut transaction).await,
                 Ok(
-                    Request::Items(_)
+                    Request::Subscribe(_)
+                    | Request::Unsubscribe(_)
+                    | Request::Items(_)
                     | Request::Configure(Configure { form: None, .. })
                     | Request::DefaultConfiguration,
                 ) => return Err("not a write".into()),
@@ -167,7 +182,7 @@ impl Service {
                 retrieve(
                     &self.context(standing),
                     &request,
-                    &transaction,
+                    &self.metered(&transaction),
                     &mut response,
                 )
                 .await,
@@ -230,6 +245,52 @@ impl Service {
         stored
             .map(|stored| NodeConfig::decode(&stored.record).ok_or_else(|| "broken record".into()))
             .transpose()
+    }
+
+    /// Runs a change of a subscription, which commits only when it succeeds, and returns the full JID that is new.
+    fn change_subscription(
+        &self,
+        standing: &Standing<'_>,
+        requester: &str,
+        actions: &str,
+    ) -> TestResult<Result<Option<String>, Refusal>> {
+        let parsed = parse(&format!("<pubsub xmlns='{NAMESPACE}'>{actions}</pubsub>"))?;
+        let context = self.context(standing);
+        let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+        let requester = Jid::parse_in(requester, &mut arena)?;
+        let requester = requester.resolve(&arena)?;
+        let mut response = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+        block_on(async {
+            let mut transaction = self.storage.begin_write().await?;
+            let changed = match Envelope::read(parsed.value().resolve(parsed.arena())?)
+                .and_then(|envelope| envelope.request(&self.profile))
+            {
+                Ok(Request::Subscribe(request)) => subscribe(
+                    &context,
+                    &request,
+                    requester,
+                    &mut transaction,
+                    &mut response,
+                )
+                .await
+                .map(|subscribed| subscribed.newcomer),
+                Ok(Request::Unsubscribe(request)) => unsubscribe(
+                    &context,
+                    &request,
+                    requester,
+                    &mut transaction,
+                    &mut response,
+                )
+                .await
+                .map(|()| None),
+                Ok(_) => return Err("not a subscription".into()),
+                Err(refusal) => Err(refusal),
+            };
+            if changed.is_ok() {
+                transaction.commit().await?;
+            }
+            Ok(changed)
+        })
     }
 
     fn usage(&self) -> TestResult<PubsubUsage> {
@@ -360,6 +421,7 @@ fn pages(service: &Service, items: &str) -> TestResult<Vec<Listing>> {
             set(&format!("<before>{first}</before>"))
         ))?;
         assert!(!next.ids.is_empty());
+        assert_ne!(next.ids, last.ids, "a page is repeated");
         pages.push(next);
     }
     Ok(pages)
@@ -1462,5 +1524,600 @@ fn a_record_or_item_that_does_not_decode_is_a_storage_failure() -> TestResult {
             "a node that does not decode can still be removed"
         );
     }
+    Ok(())
+}
+
+const FRIEND: &str = "friend@denmark.example";
+
+fn done<T>(answer: Result<T, Refusal>) -> TestResult<T> {
+    answer.map_err(|refusal| format!("{refusal:?}").into())
+}
+
+fn wish(action: &str, node: &str, jid: &str) -> String {
+    format!("<{action} node='{node}' jid='{jid}'/>")
+}
+
+/// A service whose nodes take up to `subscriptions`, with the open node `n`.
+fn shared(subscriptions: usize) -> TestResult<Service> {
+    let mut service = Service::new()?;
+    service.profile.quota.max_subscriptions =
+        NonZeroUsize::new(subscriptions).ok_or("no subscriptions")?;
+    service.create("n", &field("access_model", "open"))?;
+    Ok(service)
+}
+
+#[test]
+fn a_subscription_is_stored_once_and_only_a_new_full_jid_is_owed_an_item() -> TestResult {
+    let service = shared(8)?;
+    let desk = "friend@denmark.example/desk";
+    let ask = |jid| service.change_subscription(&COMPANY, desk, &wish("subscribe", "n", jid));
+    assert_eq!(
+        ask("Friend@DENMARK.example/desk")?,
+        Ok(Some(desk.to_owned()))
+    );
+    let before = service.usage()?;
+    assert_eq!(ask(desk)?, Ok(None));
+    assert_eq!(service.usage()?, before);
+    assert_eq!(ask(FRIEND)?, Ok(None));
+    assert_eq!(service.subscribers("n")?, [FRIEND, desk]);
+
+    let remove = |jid| service.change_subscription(&COMPANY, desk, &wish("unsubscribe", "n", jid));
+    assert_eq!(
+        remove("friend@denmark.example/phone")?,
+        Err(Refusal::NotSubscribed)
+    );
+    assert_eq!(remove(desk)?, Ok(None));
+    assert_eq!(remove(desk)?, Err(Refusal::NotSubscribed));
+    assert_eq!(service.subscribers("n")?, [FRIEND]);
+    Ok(())
+}
+
+#[test]
+fn a_requester_changes_only_its_own_subscriptions() -> TestResult {
+    let service = shared(8)?;
+    service.subscribe("n", "other@denmark.example/desk")?;
+    let before = service.usage()?;
+    let ask = |action, node, jid| {
+        service.change_subscription(
+            &COMPANY,
+            "friend@denmark.example/desk",
+            &wish(action, node, jid),
+        )
+    };
+    for jid in [
+        "other@denmark.example/desk",
+        "other@denmark.example",
+        "friend@denmark.example.evil/desk",
+        "denmark.example",
+        "friend@denmark.example/",
+        "@denmark.example",
+        "",
+    ] {
+        assert_eq!(
+            ask("subscribe", "n", jid)?,
+            Err(Refusal::InvalidJid),
+            "{jid}"
+        );
+        assert_eq!(
+            ask("unsubscribe", "n", jid)?,
+            Err(Refusal::Forbidden),
+            "{jid}"
+        );
+        for action in ["subscribe", "unsubscribe"] {
+            assert_eq!(ask(action, "missing", jid)?, Err(Refusal::NodeMissing));
+        }
+    }
+    assert_eq!(service.usage()?, before);
+    Ok(())
+}
+
+#[test]
+fn who_may_not_read_a_node_may_not_subscribe_to_it() -> TestResult {
+    let service = shared(8)?;
+    let groups = "<field var='pubsub#roster_groups_allowed'><value>Friends</value></field>";
+    let stranger = &Standing::Other;
+    let outsider = &Standing::Contact { groups: &["Work"] };
+    for (model, standing, expected) in [
+        ("open", stranger, Some(Refusal::PresenceRequired)),
+        ("presence", stranger, Some(Refusal::PresenceRequired)),
+        ("whitelist", stranger, Some(Refusal::PresenceRequired)),
+        ("open", outsider, None),
+        ("presence", outsider, None),
+        ("roster", outsider, Some(Refusal::NotInRosterGroup)),
+        ("roster", &COMPANY, None),
+        ("whitelist", &COMPANY, Some(Refusal::ClosedNode)),
+        ("whitelist", &Standing::Owner, None),
+    ] {
+        done(service.configure("n", &format!("{}{groups}", field("access_model", model)))?)?;
+        let jid = "friend@denmark.example/desk";
+        let answer = service.change_subscription(standing, jid, &wish("subscribe", "n", jid))?;
+        assert_eq!(answer.err(), expected, "{model}");
+        let expected: &[&str] = if expected.is_none() { &[jid] } else { &[] };
+        assert_eq!(service.subscribers("n")?, expected, "{model}");
+        if !expected.is_empty() {
+            done(service.change_subscription(&COMPANY, jid, &wish("unsubscribe", "n", jid))?)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_fifth_address_replaces_the_oldest_of_its_requester() -> TestResult {
+    let service = shared(8)?;
+    service.subscribe("n", "friend@denmark.example.org/desk")?;
+    service.subscribe("n", "friend@denmark.exampl/desk")?;
+    service.subscribe("n", "friend@denmark.example0/desk")?;
+    let ask =
+        |jid: &str| service.change_subscription(&COMPANY, FRIEND, &wish("subscribe", "n", jid));
+    let own = || {
+        let mut own = service.subscribers("n")?;
+        own.retain(|jid| jid.split('/').next() == Some(FRIEND));
+        TestResult::Ok(own)
+    };
+    let resource = |name| format!("{FRIEND}/{name}");
+    for jid in [&resource("d"), FRIEND, &resource("a"), &resource("c")] {
+        done(ask(jid)?)?;
+    }
+    done(ask(&resource("d"))?)?;
+    done(ask(&resource("b"))?)?;
+    assert_eq!(
+        own()?,
+        [FRIEND, &resource("a"), &resource("b"), &resource("c")]
+    );
+    done(ask(&resource("e"))?)?;
+    done(ask(&resource("f"))?)?;
+    assert_eq!(
+        own()?,
+        [resource("b"), resource("c"), resource("e"), resource("f")]
+    );
+    assert_eq!(service.subscribers("n")?.len(), 7);
+    Ok(())
+}
+
+#[test]
+fn a_full_node_refuses_new_subscribers_but_still_replaces_the_addresses_of_the_others() -> TestResult
+{
+    let service = shared(5)?;
+    let ask = |jid: &str| service.change_subscription(&COMPANY, jid, &wish("subscribe", "n", jid));
+    for resource in ["a", "b", "c", "d"] {
+        done(ask(&format!("{FRIEND}/{resource}"))?)?;
+    }
+    done(ask("second@denmark.example/desk")?)?;
+    let before = service.usage()?;
+    assert_eq!(
+        ask("third@denmark.example/desk")?,
+        Err(Refusal::TooManySubscriptions)
+    );
+    assert_eq!(
+        ask("second@denmark.example/phone")?,
+        Err(Refusal::TooManySubscriptions)
+    );
+    assert_eq!(service.usage()?, before);
+    done(ask(&format!("{FRIEND}/e"))?)?;
+    assert_eq!(service.subscribers("n")?.len(), 5);
+    Ok(())
+}
+
+#[test]
+fn subscriptions_of_contacts_leave_half_of_the_bytes_to_the_owner() -> TestResult {
+    let mut service = shared(64)?;
+    let used = service.usage()?.bytes;
+    let ask = |service: &Service, standing: &Standing<'_>, user: usize| {
+        let jid = format!("{user}@denmark.example/{}", "r".repeat(1_000));
+        service.change_subscription(standing, &jid, &wish("subscribe", "n", &jid))
+    };
+    done(ask(&service, &COMPANY, 1)?)?;
+    let row = service.usage()?.bytes - used;
+    let limit = usize::try_from(2 * (used + 2 * row))?;
+    service.profile.quota.max_bytes = NonZeroUsize::new(limit).ok_or("no bytes")?;
+    done(ask(&service, &COMPANY, 2)?)?;
+    assert_eq!(
+        ask(&service, &COMPANY, 3)?,
+        Err(Refusal::TooManySubscriptions)
+    );
+    done(ask(&service, &Standing::Owner, 3)?)?;
+    Ok(())
+}
+
+#[test]
+fn a_deletion_names_the_subscribers_that_storage_forgets() -> TestResult {
+    let service = shared(8)?;
+    service.subscribe("n", "friend@denmark.example/desk")?;
+    let former = block_on(async {
+        let mut transaction = service.storage.begin_write().await?;
+        let applied = delete(&service.context(&Standing::Owner), "n", &mut transaction)
+            .await
+            .map_err(|refusal| format!("{refusal:?}"))?;
+        TestResult::Ok(applied.former_subscribers)
+    })?;
+    assert_eq!(former, ["friend@denmark.example/desk"]);
+    Ok(())
+}
+
+impl Service {
+    fn discover(
+        &self,
+        standing: &Standing<'_>,
+        node: &str,
+        before: Option<&str>,
+    ) -> TestResult<Result<String, Refusal>> {
+        let paging = before.map(|before| rsm::Request {
+            max: None,
+            position: rsm::Position::Before(before),
+        });
+        self.describe(async |transaction, response| {
+            discover_items(&self.context(standing), node, paging, transaction, response).await
+        })
+    }
+
+    fn describe(
+        &self,
+        answer: impl AsyncFnOnce(
+            &Metered<'_>,
+            &mut Arena<GlobalChunkAllocator>,
+        ) -> Result<Element, Refusal>,
+    ) -> TestResult<Result<String, Refusal>> {
+        let mut response = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+        let answer = block_on(async {
+            let transaction = self.storage.begin_read().await?;
+            TestResult::Ok(answer(&self.metered(&transaction), &mut response).await)
+        })?;
+        Ok(match answer {
+            Ok(element) => {
+                let mut xml = String::new();
+                element.resolve(&response)?.write_xml(&mut xml)?;
+                Ok(xml)
+            }
+            Err(refusal) => Err(refusal),
+        })
+    }
+}
+
+#[test]
+fn a_node_is_described_to_those_who_may_read_it() -> TestResult {
+    let service = shared(8)?;
+    service.publish("n", "a&quot;b", "<a xmlns='urn:a'/>")?;
+    let info = |standing: &Standing<'_>, node: &str| {
+        service.describe(async |transaction, response| {
+            discover_node(&service.context(standing), node, transaction, response).await
+        })
+    };
+    let leaf = r#"<query xmlns="http://jabber.org/protocol/disco#info" node="n"><identity category="pubsub" type="leaf"/><feature var="http://jabber.org/protocol/pubsub"/></query>"#;
+    let items = r#"<query xmlns="http://jabber.org/protocol/disco#items" node="n"><item jid="service.example" name="a&quot;b"/></query>"#;
+    for standing in [&Standing::Owner, &COMPANY, &Standing::Other] {
+        assert_eq!(info(standing, "n")?.as_deref(), Ok(leaf));
+        assert_eq!(service.discover(standing, "n", None)?.as_deref(), Ok(items));
+        assert_eq!(info(standing, "missing")?, Err(Refusal::NodeMissing));
+        assert_eq!(
+            service.discover(standing, "missing", None)?,
+            Err(Refusal::NodeMissing)
+        );
+    }
+    done(service.configure("n", &field("access_model", "whitelist"))?)?;
+    assert_eq!(info(&COMPANY, "n")?, Err(Refusal::ClosedNode));
+    assert_eq!(
+        service.discover(&COMPANY, "n", None)?,
+        Err(Refusal::ClosedNode)
+    );
+    Ok(())
+}
+
+/// Counts the bytes of the rows that a request reads.
+struct Metered<'a> {
+    transaction: &'a <RedbStorage as Storage>::Read,
+    bytes: &'a AtomicUsize,
+}
+
+impl Metered<'_> {
+    fn count(&self, row: &[&str], value: usize) {
+        let bytes = row.iter().map(|part| part.len()).sum::<usize>() + value;
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn count_item(&self, service: &str, node: &str, item: &StoredPubsubItem) {
+        let StoredPubsubItem { id, publisher, .. } = item;
+        self.count(&[service, node, id, publisher], item.payload.len());
+    }
+}
+
+impl PubsubReads for Metered<'_> {
+    async fn pubsub_node(
+        &self,
+        service: &str,
+        node: &str,
+    ) -> Result<Option<StoredPubsubNode>, PubsubError> {
+        let found = self.transaction.pubsub_node(service, node).await?;
+        if let Some(stored) = &found {
+            self.count(&[service, node], stored.record.len());
+        }
+        Ok(found)
+    }
+
+    async fn pubsub_nodes_after(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: NonZeroUsize,
+    ) -> Result<Vec<StoredPubsubNode>, PubsubError> {
+        unreachable!("no read of a node lists all of them")
+    }
+
+    async fn pubsub_item(
+        &self,
+        service: &str,
+        node: &str,
+        item: &str,
+    ) -> Result<Option<StoredPubsubItem>, PubsubError> {
+        let found = self.transaction.pubsub_item(service, node, item).await?;
+        if let Some(item) = &found {
+            self.count_item(service, node, item);
+        }
+        Ok(found)
+    }
+
+    async fn pubsub_last_item(
+        &self,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<StoredPubsubItem>, PubsubError> {
+        unreachable!("no request asks only for the last item")
+    }
+
+    async fn pubsub_items_before(
+        &self,
+        service: &str,
+        node: &str,
+        before: Option<u64>,
+        limits: PubsubPageLimits,
+    ) -> Result<PubsubItemPage, PubsubError> {
+        let page = self
+            .transaction
+            .pubsub_items_before(service, node, before, limits)
+            .await?;
+        for item in &page.items {
+            self.count_item(service, node, item);
+        }
+        Ok(page)
+    }
+
+    async fn pubsub_item_ids_before(
+        &self,
+        service: &str,
+        node: &str,
+        before: Option<u64>,
+        limit: NonZeroUsize,
+        max_bytes: NonZeroUsize,
+    ) -> Result<PubsubItemIdPage, PubsubError> {
+        let page = self
+            .transaction
+            .pubsub_item_ids_before(service, node, before, limit, max_bytes)
+            .await?;
+        for (sequence, id) in &page.items {
+            self.count(&[service, node, id], size_of_val(sequence));
+        }
+        Ok(page)
+    }
+
+    async fn pubsub_subscription(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<Option<Vec<u8>>, PubsubError> {
+        unreachable!("no read of a node looks at its subscriptions")
+    }
+
+    async fn pubsub_subscriptions_after(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: NonZeroUsize,
+    ) -> Result<Vec<(String, Vec<u8>)>, PubsubError> {
+        unreachable!("no read of a node looks at its subscriptions")
+    }
+
+    async fn pubsub_usage(&self, _: &str) -> Result<PubsubUsage, PubsubError> {
+        unreachable!("no read of a node looks at the quota")
+    }
+}
+
+fn naming(ids: impl IntoIterator<Item = String>) -> String {
+    let items: String = ids
+        .into_iter()
+        .map(|id| format!("<item id='{id}'/>"))
+        .collect();
+    format!("<items node='n'>{items}</items>")
+}
+
+fn text(bytes: usize) -> String {
+    format!("<a xmlns='urn:a'>{}</a>", "x".repeat(bytes))
+}
+
+#[test]
+fn many_large_items_are_named_in_one_request_that_reads_few_of_them() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_items = NonZeroU32::new(64).ok_or("zero")?;
+    let id = |item: usize| format!("{:02}", (item * 7) % 60);
+    for item in 0..60 {
+        service.publish("n", &id(item), &text(60_000))?;
+    }
+    let every = naming((0..60).map(id));
+
+    let newest = service.list(&every)?;
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 600_000, "{read}");
+    assert_eq!(newest.ids, [id(58), id(59)]);
+    let paging = newest.paging()?;
+    assert_eq!(paging.index.as_deref(), Some("58"));
+    assert_eq!(paging.count.as_deref(), Some("60"));
+
+    let pages = pages(&service, &every)?;
+    let ids: Vec<_> = pages
+        .iter()
+        .rev()
+        .flat_map(|page| page.ids.clone())
+        .collect();
+    assert_eq!(ids, (0..60).map(id).collect::<Vec<_>>());
+    for page in &pages {
+        assert_eq!(page.paging()?.count.as_deref(), Some("60"));
+    }
+    Ok(())
+}
+
+#[test]
+fn small_items_are_all_returned_from_a_node_with_many_large_ones() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_items = NonZeroU32::new(128).ok_or("zero")?;
+    for item in 0..40 {
+        service.publish("n", &format!("small-{item:02}"), &text(100))?;
+        service.publish("n", &format!("large-{item:02}"), &text(60_000))?;
+    }
+    let small = || (0..40).map(|item| format!("small-{item:02}"));
+    let listing = service.list(&naming(small()))?;
+    assert_eq!((listing.ids, listing.page), (small().collect(), None));
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 20_000, "{read}");
+    Ok(())
+}
+
+#[test]
+fn named_items_far_back_in_a_long_node_are_never_reported_as_missing() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_items = NonZeroU32::new(256).ok_or("zero")?;
+    let old = |item: usize| format!("old-{item}");
+    for item in 0..6 {
+        service.publish("n", &old(item), &text(60_000))?;
+    }
+    let long = |item: usize| format!("{item:0>2000}");
+    for item in 0..150 {
+        service.publish("n", &long(item), &text(1))?;
+    }
+
+    assert_eq!(
+        service.read(&Standing::Owner, &naming((0..6).map(old)))?,
+        Err(Refusal::NamedTooLarge)
+    );
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 700_000, "{read}");
+    let mixed = naming((0..6).map(old).chain([long(149)]));
+    let newest = service.list(&mixed)?;
+    assert_eq!(newest.ids, [long(149)]);
+    let paging = newest.paging()?;
+    assert_eq!((&paging.index, &paging.count), (&None, &None));
+    let first = paging.first.as_deref().ok_or("missing first")?;
+    let before = set(&format!("<before>{first}</before>"));
+    assert_eq!(
+        service.read(&Standing::Owner, &format!("{mixed}{before}"))?,
+        Err(Refusal::NamedTooLarge)
+    );
+    let few = service.list(&naming((0..2).map(old)))?;
+    assert_eq!((few.ids, few.page), (vec![old(0), old(1)], None));
+
+    let pages = pages(&service, &naming((0..150).map(long)))?;
+    let first = pages[0].paging()?;
+    assert_eq!((&first.index, &first.count), (&None, &None));
+    let ids: Vec<_> = pages
+        .iter()
+        .rev()
+        .flat_map(|page| page.ids.clone())
+        .collect();
+    assert_eq!(ids, (0..150).map(long).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn short_items_of_a_node_with_a_long_name_are_read_in_bounded_parts() -> TestResult {
+    let mut service = Service::unlimited()?;
+    let node = "n".repeat(255);
+    service.fill(&node, 0..MAX_REPLY_ITEMS)?;
+    service.profile.max_items = NonZeroU32::MIN;
+    let items = format!("<items node='{node}'/>");
+    let newest = service.list(&items)?;
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 270_000, "{read}");
+    assert_eq!(newest.paging()?.count.as_deref(), Some("1024"));
+    let ids: Vec<_> = pages(&service, &items)?
+        .into_iter()
+        .rev()
+        .flat_map(|page| page.ids)
+        .collect();
+    assert_eq!(ids, numbers(0..MAX_REPLY_ITEMS));
+
+    let listed = service
+        .discover(&Standing::Owner, &node, None)?
+        .map_err(|_| "refused")?;
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 270_000, "{read}");
+    assert!(listed.contains("<count>1024</count>"));
+    Ok(())
+}
+
+#[test]
+fn many_named_items_with_long_rows_are_read_in_bounded_parts() -> TestResult {
+    let service = Service::unlimited()?;
+    let node = "n".repeat(200);
+    let id = |item: usize| format!("{item:04}");
+    for item in 0..MAX_REPLY_ITEMS {
+        service.publish(&node, &id(item), &text(40))?;
+    }
+    let every = naming((0..MAX_REPLY_ITEMS).map(id)).replace("node='n'", &format!("node='{node}'"));
+    let newest = service.list(&every)?;
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 770_000, "{read}");
+    assert_eq!(newest.paging()?.count.as_deref(), Some("1024"));
+    let ids: Vec<_> = pages(&service, &every)?
+        .into_iter()
+        .rev()
+        .flat_map(|page| page.ids)
+        .collect();
+    assert_eq!(ids, (0..MAX_REPLY_ITEMS).map(id).collect::<Vec<_>>());
+    Ok(())
+}
+
+#[test]
+fn a_list_of_large_items_reads_only_their_ids() -> TestResult {
+    let mut service = Service::unlimited()?;
+    service.profile.max_items = NonZeroU32::new(64).ok_or("zero")?;
+    for item in 0..12 {
+        service.publish("n", &format!("{item:02}"), &text(60_000))?;
+    }
+    let list = service
+        .discover(&Standing::Owner, "n", None)?
+        .map_err(|_| "refused")?;
+    assert_eq!(list.matches("<item ").count(), 12);
+    assert!(!list.contains("<set"), "{list}");
+    let read = service.read_bytes.load(Ordering::Relaxed);
+    assert!(read < 1_000, "{read}");
+    Ok(())
+}
+
+#[test]
+fn the_items_of_a_node_are_listed_in_pages_of_a_bounded_size() -> TestResult {
+    let mut service = Service::unlimited()?;
+    let max_items = NonZeroU32::new(4_096).ok_or("no items")?;
+    service.profile.max_items = max_items;
+    let id = |item: usize| format!("{item:04}{}", "&amp;".repeat(120));
+    for item in 0..350 {
+        service.publish("n", &id(item), "<a xmlns='urn:a'/>")?;
+    }
+    let page = service
+        .discover(&Standing::Owner, "n", None)?
+        .map_err(|_| "refused")?;
+    assert!(page.len() > MAX_REPLY_BYTES - 1_000, "{}", page.len());
+    assert!(page.len() < MAX_REPLY_BYTES + 1_000, "{}", page.len());
+    assert!(page.contains("<count>350</count>"));
+    let listed = page.matches("<item ").count();
+    let first = page
+        .split_once("</first>")
+        .and_then(|(head, _)| head.rsplit_once('>'))
+        .map(|(_, first)| first.to_owned())
+        .ok_or("missing position")?;
+    let rest = service
+        .discover(&Standing::Owner, "n", Some(&first))?
+        .map_err(|_| "refused")?;
+    assert_eq!(listed + rest.matches("<item ").count(), 350);
+    assert!(rest.contains(r#"name="0000&amp;"#));
+    assert!(page.contains(r#"name="0349&amp;"#));
     Ok(())
 }

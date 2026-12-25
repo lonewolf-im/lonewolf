@@ -17,8 +17,8 @@ use crate::private::{
     StoredPrivateXml,
 };
 use crate::pubsub::{
-    NewPubsubItem, PubsubError, PubsubItemPage, PubsubPut, PubsubQuota, PubsubReads, PubsubUsage,
-    PubsubWrites, StoredPubsubItem, StoredPubsubNode,
+    NewPubsubItem, PubsubError, PubsubItemIdPage, PubsubItemPage, PubsubPageLimits, PubsubPut,
+    PubsubQuota, PubsubReads, PubsubUsage, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
 use crate::roster::{
     PendingPage, PendingSubscription, RosterError, RosterItem, RosterJid, RosterMutation,
@@ -141,7 +141,8 @@ forward_reads! {
         fn pubsub_nodes_after(&self, service: &str, after: Option<&str>, limit: NonZeroUsize) -> Result<Vec<StoredPubsubNode>, PubsubError>;
         fn pubsub_item(&self, service: &str, node: &str, item: &str) -> Result<Option<StoredPubsubItem>, PubsubError>;
         fn pubsub_last_item(&self, service: &str, node: &str) -> Result<Option<StoredPubsubItem>, PubsubError>;
-        fn pubsub_items_before(&self, service: &str, node: &str, before: Option<u64>, limit: NonZeroUsize, max_bytes: NonZeroUsize) -> Result<PubsubItemPage, PubsubError>;
+        fn pubsub_items_before(&self, service: &str, node: &str, before: Option<u64>, limits: PubsubPageLimits) -> Result<PubsubItemPage, PubsubError>;
+        fn pubsub_item_ids_before(&self, service: &str, node: &str, before: Option<u64>, limit: NonZeroUsize, max_bytes: NonZeroUsize) -> Result<PubsubItemIdPage, PubsubError>;
         fn pubsub_subscription(&self, service: &str, node: &str, jid: &str) -> Result<Option<Vec<u8>>, PubsubError>;
         fn pubsub_subscriptions_after(&self, service: &str, node: &str, after: Option<&str>, limit: NonZeroUsize) -> Result<Vec<(String, Vec<u8>)>, PubsubError>;
         fn pubsub_usage(&self, service: &str) -> Result<PubsubUsage, PubsubError>;
@@ -158,6 +159,7 @@ forward_writes! {
         fn delete_pubsub_node(&mut self, service: &str, node: &str) -> Result<bool, PubsubError>;
         fn put_pubsub_subscription(&mut self, service: &str, node: &str, jid: &str, value: &[u8], quota: PubsubQuota) -> Result<bool, PubsubError>;
         fn remove_pubsub_subscription(&mut self, service: &str, node: &str, jid: &str) -> Result<bool, PubsubError>;
+        fn clear_pubsub_subscriber(&mut self, subscriber: &str) -> Result<(), PubsubError>;
         fn clear_pubsub_service(&mut self, service: &str) -> Result<(), PubsubError>;
     }
 }

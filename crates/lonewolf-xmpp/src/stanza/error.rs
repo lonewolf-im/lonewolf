@@ -109,6 +109,7 @@ impl StanzaErrorCondition {
             Self::ServiceUnavailable => {
                 "The requested service or operation is unavailable for this target. Check the address and requested feature."
             }
+            Self::UnexpectedRequest => "The request does not fit the current state.",
         })
     }
 }

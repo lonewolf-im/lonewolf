@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasher, RandomState};
 use std::mem;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use parking_lot::{Mutex, MutexGuard};
 
 use super::Tracked;
 use super::line::Line;
-use crate::caps::{Announced, SHA_1};
+use crate::caps::{Announced, MAX_WANTED_NODES, SHA_1};
 use crate::pep::metrics::{EvictionReason, Origin, PepMetrics, QueryOutcome};
 
 /// Sorted node names, shared by every resource with the same capabilities.
@@ -114,6 +116,8 @@ struct State {
     tracked: [usize; Origin::ALL.len()],
     cache: HashMap<Arc<str>, Nodes>,
     flights: BTreeMap<u64, Flight>,
+    /// Turns the owner and the name of a node into a short mark.
+    marks: RandomState,
 }
 
 #[derive(Default)]
@@ -139,6 +143,14 @@ struct Resource {
     held: bool,
     /// A node with an item that was published before the resource was asked what it wants.
     owed: Option<Box<str>>,
+    /// For the nodes that it subscribed to before the server knew that it also wants them.
+    news: Vec<News>,
+}
+
+/// The newest item of the node with this mark.
+struct News {
+    mark: u64,
+    receipt: Receipt,
 }
 
 /// A place in the line of a request.
@@ -251,6 +263,33 @@ pub(super) struct Target {
     pub(super) node: String,
 }
 
+/// A new item of a node, for the full JIDs that subscribed to the node.
+#[derive(Clone, Copy)]
+pub(in crate::pep) struct NewItem<'a> {
+    pub(in crate::pep) owner: &'a str,
+    pub(in crate::pep) subscribed: &'a [Arc<str>],
+}
+
+/// A new item that a resource can get in its notification and as the last item. Whichever comes second is not sent.
+#[derive(Clone)]
+pub(in crate::pep) struct Receipt {
+    number: u64,
+    /// The newest item of the node that the resource got either way.
+    received: Arc<AtomicU64>,
+}
+
+impl Receipt {
+    /// Call it only when the item was handed over, so that the other way still brings one that was not.
+    pub(in crate::pep) fn receive(&self) {
+        self.received.fetch_max(self.number, Ordering::Relaxed);
+    }
+
+    /// Whether the resource got this item or a newer one.
+    pub(in crate::pep) fn is_received(&self) -> bool {
+        self.received.load(Ordering::Relaxed) >= self.number
+    }
+}
+
 impl Directory {
     pub(in crate::pep) fn new(metrics: Arc<PepMetrics>) -> Self {
         Self::with_limits(metrics, Limits::DEFAULT)
@@ -268,34 +307,81 @@ impl Directory {
                 tracked: [0; Origin::ALL.len()],
                 cache: HashMap::new(),
                 flights: BTreeMap::new(),
+                marks: RandomState::new(),
             }),
         }
     }
 
-    /// Appends the available sessions of `account` that want `node`.
-    pub(in crate::pep) fn local_wanting(&self, account: &str, node: &str, out: &mut Vec<Arc<str>>) {
-        self.wanting(account, account, node, out);
-    }
-
-    /// Appends the tracked non-local resources of `contact` under `account` that want `node`.
-    pub(in crate::pep) fn remote_wanting(
+    /// Appends the resources of `peer`, tracked under `account`, that want `node`. The sessions of an account are its
+    /// own peer. For a new `item`, returns a receipt for each resource that could also get it as the last one.
+    pub(in crate::pep) fn wanting(
         &self,
-        account: &str,
-        contact: &str,
+        (account, peer): (&str, &str),
         node: &str,
+        item: Option<NewItem<'_>>,
         out: &mut Vec<Arc<str>>,
-    ) {
-        self.wanting(account, contact, node, out);
+    ) -> Vec<(Arc<str>, Receipt)> {
+        let mut receipts = Vec::new();
+        let mut state = self.state.lock();
+        let number = state.number();
+        let State {
+            accounts,
+            resources,
+            marks,
+            ..
+        } = &mut *state;
+        let ids = accounts
+            .get(account)
+            .and_then(|account| account.peers.get(peer));
+        for id in ids.into_iter().flatten() {
+            let Some(resource) = resources.get_mut(id) else {
+                continue;
+            };
+            let wants = resource.wants(node);
+            if wants {
+                out.push(Arc::clone(&resource.name.jid));
+            }
+            let Some(NewItem { owner, subscribed }) = item else {
+                continue;
+            };
+            let mark = marks.hash_one((owner, node));
+            let earlier = resource.news.iter().position(|news| news.mark == mark);
+            let earlier = earlier.map(|place| resource.news.remove(place).receipt);
+            let is_unknown = !wants && (resource.held || resource.wait.is_some());
+            if (earlier.is_none() && !is_unknown)
+                || !(wants || subscribed.contains(&resource.name.jid))
+            {
+                continue;
+            }
+            if resource.news.len() >= MAX_WANTED_NODES {
+                resource.news.remove(0);
+            }
+            let receipt = Receipt {
+                number,
+                received: earlier.map_or_else(Arc::default, |earlier| earlier.received),
+            };
+            resource.news.push(News {
+                mark,
+                receipt: receipt.clone(),
+            });
+            receipts.push((Arc::clone(&resource.name.jid), receipt));
+        }
+        receipts
     }
 
-    fn wanting(&self, account: &str, peer: &str, node: &str, out: &mut Vec<Arc<str>>) {
-        let state = self.state.lock();
-        let wanting = state
-            .peer(account, peer)
-            .filter_map(|id| state.resources.get(&id))
-            .filter(|resource| resource.wants(node))
-            .map(|resource| Arc::clone(&resource.name.jid));
-        out.extend(wanting);
+    /// The receipt of the newest item of the owner's node, when a subscription could bring it too. Answers once.
+    pub(in crate::pep) fn take_receipt(
+        &self,
+        (account, resource): (&str, &str),
+        owner: &str,
+        node: &str,
+    ) -> Option<Receipt> {
+        let mut state = self.state.lock();
+        let mark = state.marks.hash_one((owner, node));
+        let id = state.find(account, resource)?;
+        let news = &mut state.resources.get_mut(&id)?.news;
+        let place = news.iter().position(|news| news.mark == mark)?;
+        Some(news.remove(place).receipt)
     }
 
     /// Keeps the nodes that this exact full JID still wants, which is none of them when it is not tracked.
@@ -719,6 +805,7 @@ impl State {
                 nodes: Nodes::default(),
                 held,
                 owed: None,
+                news: Vec::new(),
             },
         );
         self.tracked[origin as usize] += 1;
@@ -1080,6 +1167,34 @@ mod tests {
         drop(state);
         drop(query);
         assert!(directory.state.lock().flights.is_empty());
+    }
+
+    #[test]
+    fn a_resource_remembers_a_bounded_number_of_items_that_it_got() {
+        let account = "alice@example.com";
+        let directory = Arc::new(Directory::new(Arc::default()));
+        let query = sight(&directory, account, BOB, "v");
+        let item = NewItem {
+            owner: account,
+            subscribed: &[BOB.into()],
+        };
+        let nodes: Vec<_> = (0..=MAX_WANTED_NODES).map(|n| n.to_string()).collect();
+        let mut wanting = Vec::new();
+        for node in &nodes {
+            let peer = (account, "bob@remote.example");
+            for (_, receipt) in directory.wanting(peer, node, Some(item), &mut wanting) {
+                receipt.receive();
+            }
+        }
+        assert!(wanting.is_empty());
+        let received = nodes.iter().filter(|node| {
+            let receipt = directory.take_receipt((account, BOB), account, node);
+            receipt.is_some_and(|receipt| receipt.is_received())
+        });
+        assert!(received.eq(&nodes[1..]));
+        let again = directory.take_receipt((account, BOB), account, &nodes[1]);
+        assert!(again.is_none());
+        drop(query);
     }
 
     #[test]

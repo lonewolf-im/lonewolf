@@ -129,7 +129,7 @@
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>2.13.2</xmpp:version>
         <xmpp:since>0.4.0</xmpp:since>
-        <xmpp:note xml:lang="en">Data forms are used only in multi-user chat rooms, to configure them, to ask for voice, to register a nickname or ask for a membership, and to describe them in discovery, and in the publish options of personal eventing. Support in personal eventing is not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Data forms are used only in multi-user chat rooms, to configure them, to ask for voice, to register a nickname or ask for a membership, and to describe them in discovery, and in the settings and publish options of personal eventing nodes. Support in personal eventing is not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -190,7 +190,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0060.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.30.0</xmpp:version>
-        <xmpp:note xml:lang="en">Only on user accounts, where the owner manages nodes and publishes items. Contacts can read nodes, page through items, find nodes in service discovery and subscribe, as the access model allows, and strangers can read open nodes. Subscription options, subscription IDs, lists of subscriptions, affiliations and a separate publish-subscribe service are not supported. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Only on user accounts, where only the owner manages nodes and publishes items. Contacts can read nodes, page through items, find nodes in service discovery and subscribe, as the access model allows, and strangers can read open nodes. Affiliations, the authorize access model, subscription options and lists, collections and a separate publish-subscribe service are not supported. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -250,7 +250,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0163.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.2.2</xmpp:version>
-        <xmpp:note xml:lang="en">The account owner's clients can publish items, which creates the node, remove them, and manage nodes, with per-account limits. Clients of the owner and of contacts get notifications and last items for the nodes in their capabilities or that they subscribed to. The access model decides who reads a node. A client of a contact on another server that did not subscribe is notified only when the owner sees its presence. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">The owner's clients publish and remove items and manage nodes, with per-account limits. Clients of the owner and of contacts get notifications and last items for the nodes in their capabilities or that they subscribed to, as the access model allows. A contact on another server that did not subscribe is notified only when the owner sees its presence. Strangers read open nodes, and other nodes look missing to them. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

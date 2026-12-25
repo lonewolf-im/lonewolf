@@ -173,8 +173,11 @@ Milestone completion criteria:
 ## Advanced desktop IM
 
 Version 0.3.0 includes direct TLS (XEP-0368) and Private XML Storage (XEP-0049),
-which clients can use for legacy bookmarks. These features do not establish the
-full milestone. Implement capabilities and PEP before avatars and bookmarks.
+which clients can use for legacy bookmarks. Personal eventing (XEP-0163), with the
+parts of XEP-0060, XEP-0115 and XEP-0223 that it needs, is implemented and on by
+default, but not in a release yet. Clients can use it for avatars and native
+bookmarks. The conversions for clients that use the older avatars and bookmarks
+remain to be implemented, so these features do not establish the full milestone.
 Extend MAM to room archives with room-specific access rules.
 
 | XEP | Required scope | Basis |

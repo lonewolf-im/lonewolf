@@ -5,8 +5,8 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier, mutually_s
 
 use super::fixtures::{
     EXTENSIONS, TUNE, check_notification, close, configure, create, expect_news, expect_silence,
-    item, manage, publish, publishing, receive_other_than_presence, regroup, remove_contact,
-    request, retract, retract_with, retraction, user, want,
+    item, manage, publish, publishing, receive_reply_and_message, regroup, remove_contact, request,
+    retract, retract_with, retraction, user, want,
 };
 
 const ALICE: &str = "alice@localhost";
@@ -66,13 +66,7 @@ fn the_publishing_device_receives_its_own_item_when_it_wants_the_node() -> TestR
     let (_suite, mut alice, bob) = start("")?;
     want(&mut alice, DESK, &["tune"], &[])?;
     alice.send(&request("set", None, &publishing("tune", "1", TUNE)))?;
-    let first = receive_other_than_presence(&mut alice)?;
-    let second = receive_other_than_presence(&mut alice)?;
-    let (reply, message) = if first.name == "iq" {
-        (first, second)
-    } else {
-        (second, first)
-    };
+    let (reply, message) = receive_reply_and_message(&mut alice)?;
     assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
     check_notification(&message, [ALICE, DESK, DESK], &item("tune", "1"))?;
     close([alice, bob])

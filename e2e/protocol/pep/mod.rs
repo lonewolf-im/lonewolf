@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod access;
+mod avatar;
+mod bookmarks;
 mod capabilities;
 mod discovery;
+mod keys;
 mod last_item;
 mod metrics;
 mod nodes;
 mod notifications;
+mod private_data;
 mod publish;
 mod retrieve;
 mod s2s;

@@ -7,7 +7,7 @@ use super::fixtures::{
     EXTENSIONS, NOT_FOUND, OWNER, PUBSUB, TUNE, ask_at, assert_refused, close, configuration,
     configure, create, creation, expect_items, expect_settings, page_of, publish, publish_options,
     publish_with, publishing, receive_raw, regroup, remove_contact, request, request_in,
-    retrieve_from, subscription, suite, user,
+    retrieve_from, subscribe, subscription, suite, user, write_transactions,
 };
 
 const ALICE: &str = "alice@localhost";
@@ -146,6 +146,56 @@ fn a_stranger_reads_open_nodes_only_and_must_become_a_contact_to_subscribe() -> 
         )?;
     }
     close([alice, stranger])
+}
+
+#[test]
+fn a_change_that_a_stranger_asks_for_opens_no_write_transaction() -> TestResult {
+    const STRANGER: &str = "stranger@localhost/desk";
+    const REMOVED: &str = "removed@localhost/desk";
+    let suite = suite("")?;
+    let mut alice = user(&suite, "alice")?;
+    let mut stranger = user(&suite, "stranger")?;
+    let mut removed = user(&suite, "removed")?;
+    for name in MODELS {
+        create(&mut alice, name, &model(name))?;
+    }
+    mutually_subscribe(&mut alice, "alice", &mut removed, "removed")?;
+    subscribe(&mut removed, ALICE, "open", REMOVED)?;
+    subscribe(&mut removed, ALICE, "presence", REMOVED)?;
+    remove_contact(&mut alice, "removed@localhost")?;
+
+    let before = write_transactions(&suite)?;
+    for node in MODELS.into_iter().chain(["missing"]) {
+        for (client, jid) in [(&mut stranger, STRANGER), (&mut removed, REMOVED)] {
+            for (actions, hides) in [
+                (publishing(node, "1", TUNE), true),
+                (subscription("unsubscribe", node, jid), true),
+                (subscription("subscribe", node, jid), node != "open"),
+            ] {
+                let mut ask = |target| {
+                    client.send(&request("set", Some(target), &actions))?;
+                    receive_raw(client)
+                };
+                let answer = ask(ALICE)?;
+                let missing = ask("ghost@localhost")?.replace("ghost@", "alice@");
+                assert!(missing.contains("<service-unavailable "), "{missing}");
+                if hides {
+                    assert_eq!(answer, missing, "{actions}");
+                } else {
+                    assert!(answer.contains("<not-authorized "), "{answer}");
+                    assert!(
+                        answer.contains("<presence-subscription-required "),
+                        "{answer}"
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(write_transactions(&suite)?, before);
+
+    publish(&mut alice, "open", "1", TUNE)?;
+    assert_eq!(write_transactions(&suite)?, before + 1);
+    close([alice, stranger, removed])
 }
 
 #[test]

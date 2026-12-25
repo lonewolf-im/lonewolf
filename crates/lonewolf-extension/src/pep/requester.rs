@@ -36,18 +36,21 @@ impl Relation {
     }
 }
 
+pub(super) fn is_owner(owner: &AccountKey, sender: JidRef<'_>) -> bool {
+    sender.bare().as_str() == owner.as_str()
+}
+
 /// Reads the entry that the owner has for the sender. The one that the sender has for the owner grants nothing.
 pub(super) async fn relate<T: RosterReads>(
     owner: &AccountKey,
     sender: JidRef<'_>,
     transaction: &T,
 ) -> Result<Relation, Refusal> {
-    let sender = sender.bare();
-    if sender.as_str() == owner.as_str() {
+    if is_owner(owner, sender) {
         return Ok(Relation::Owner);
     }
     let subscription = transaction
-        .roster_subscription(owner, &RosterJid::from(sender))
+        .roster_subscription(owner, &RosterJid::from(sender.bare()))
         .await
         .map_err(|error| roster_refusal(&error))?;
     Ok(match subscription.map(|subscription| subscription.state) {

@@ -187,6 +187,18 @@ pub trait IqHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         Err(StanzaErrorCondition::ServiceUnavailable.into())
     }
 
+    /// Refuses a `set` that a snapshot of `storage` shows to be useless, so that it opens no write transaction.
+    ///
+    /// Return `Ok` when unsure. [`Self::set`] must refuse the same requests, because the snapshot can be out of date.
+    fn refuse_set<'a>(
+        &'a self,
+        _request: IqRequest<'a, A>,
+        _storage: &'a S,
+        _hosts: &'a dyn HostLookup,
+    ) -> ExtensionFuture<'a, Result<(), IqError>> {
+        Box::pin(async { Ok(()) })
+    }
+
     /// Applies a `set` inside the transaction; the reply and the effects follow its commit.
     fn set<'a>(
         &'a self,

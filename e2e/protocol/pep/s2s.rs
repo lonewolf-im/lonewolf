@@ -11,7 +11,7 @@ use super::fixtures::{
     assert_subscribed, check_notification, close, create, expect_contact_request, expect_news,
     expect_silence, item, publish, publishing, receive_raw, remove_contact, request_in,
     retrieve_from, start_with_contact, subscribe_to_items, subscription, unsubscribe, user,
-    verification, want,
+    verification, want, write_transactions,
 };
 
 const BOB: &str = "bob@b.test/desk";
@@ -37,6 +37,7 @@ fn a_remote_sender_reads_a_service_only_as_a_contact() -> TestResult {
     publish(&mut alice, "tune", "1", TUNE)?;
     create(&mut alice, "open", &[("pubsub#access_model", "open")])?;
     publish(&mut alice, "open", "1", TUNE)?;
+    let before = write_transactions(&pair.b)?;
     for (namespace, kind, actions) in [
         (PUBSUB, "set", publishing("tune", "2", TUNE)),
         (PUBSUB, "set", subscription("subscribe", "tune", ROMEO)),
@@ -63,6 +64,16 @@ fn a_remote_sender_reads_a_service_only_as_a_contact() -> TestResult {
         let missing = receive_raw(&mut romeo)?;
         assert_eq!(hidden, missing.replace("ghost@", "alice@"));
     }
+    let subscribe = subscription("subscribe", "open", ROMEO);
+    assert_refused(
+        &ask_at(&mut romeo, Some(ALICE), PUBSUB, "set", &subscribe)?,
+        (
+            "auth",
+            "not-authorized",
+            Some("presence-subscription-required"),
+        ),
+    )?;
+    assert_eq!(write_transactions(&pair.b)?, before);
     let open = retrieve_from(&mut romeo, Some(ALICE), "<items node='open'/>")?;
     assert_eq!(open.ids(), ["1"]);
 

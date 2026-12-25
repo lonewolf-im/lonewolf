@@ -170,7 +170,7 @@ impl<'r, A: ChunkAllocator, S: Storage> Slots<'r, A, S> {
         Arc::make_mut(&mut self.registry.discovery).add_identity(scope, identity);
     }
 
-    /// Registers what answers discovery queries for the nodes of this host's accounts.
+    /// Registers what provides the nodes of this host's accounts to discovery and to the operator.
     pub fn account_nodes(
         &mut self,
         provider: Arc<dyn AccountNodes<A, S>>,

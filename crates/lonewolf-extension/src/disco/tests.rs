@@ -7,7 +7,7 @@ use lonewolf_storage::RedbStorage;
 use lonewolf_xmpp::jid::{Jid, JidRef};
 
 use crate::ExtensionFuture;
-use crate::delivery::{DeliveryError, SessionLookup};
+use crate::delivery::{DeliveryError, HostLookup, SessionLookup};
 use lonewolf_util::arena::{ArenaConfig, GlobalChunkAllocator};
 
 use super::*;
@@ -367,6 +367,17 @@ impl AccountNodes<GlobalChunkAllocator, RedbStorage> for Shelf {
                 .map(NodeAnswer::Found)
                 .map_err(|_| StanzaErrorCondition::InternalServerError.into())
         })
+    }
+
+    fn delete_node<'a>(
+        &'a self,
+        _: &'a AccountKey,
+        _: &'a str,
+        _: &'a mut <RedbStorage as Storage>::Write,
+        _: &'a dyn HostLookup,
+        _: &'a dyn SessionLookup,
+    ) -> ExtensionFuture<'a, Result<Option<Effects<GlobalChunkAllocator>>, HandlerError>> {
+        Box::pin(async { Ok(None) })
     }
 }
 

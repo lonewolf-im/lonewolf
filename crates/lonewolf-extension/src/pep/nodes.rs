@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shows the nodes of an account in service discovery, to those who may read them.
+//! Shows the nodes of an account in service discovery, to those who may read them, and deletes them for the operator.
 
 use std::num::NonZeroUsize;
 
@@ -11,14 +11,15 @@ use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, escaped_len, rsm};
 
-use super::Pep;
 use super::requester::{Relation, groups_for, groups_of, pubsub_refusal, relate};
-use crate::ExtensionFuture;
-use crate::delivery::HandlerError;
+use super::{News, Pep};
+use crate::delivery::{HandlerError, HostLookup, SessionLookup};
 use crate::discovery::{AccountNodes, NodeAnswer, Query, QueryKind, item_in};
 use crate::pubsub::{
-    Access, AccessModel, Context, NodeConfig, Refusal, discover_items, discover_node, read_access,
+    Access, AccessModel, Context, NodeConfig, Refusal, Standing, delete, discover_items,
+    discover_node, read_access,
 };
+use crate::{Effects, ExtensionFuture};
 
 /// The most bytes that the entries of one list take when they are written, because another server can refuse a long
 /// stanza.
@@ -126,6 +127,41 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
                 ) => Ok(NodeAnswer::Unknown),
                 Err(refusal) => Err(refusal.into()),
             }
+        })
+    }
+
+    fn delete_node<'a>(
+        &'a self,
+        account: &'a AccountKey,
+        node: &'a str,
+        transaction: &'a mut S::Write,
+        hosts: &'a dyn HostLookup,
+        sessions: &'a dyn SessionLookup,
+    ) -> ExtensionFuture<'a, Result<Option<Effects<A>>, HandlerError>> {
+        Box::pin(async move {
+            let context = Context {
+                service: account.as_str(),
+                profile: self.profile(account)?,
+                standing: &Standing::Owner,
+            };
+            // Does not check whether the account is behind with its notifications, or an account that keeps publishing
+            // could keep its nodes. It cannot create a node meanwhile, so few deletions can wait beyond the limit.
+            let mut applied = match delete(&context, node, transaction).await {
+                Err(Refusal::NodeMissing) => return Ok(None),
+                applied => applied?,
+            };
+            let announcement = self
+                .notifier
+                .prepare(
+                    account,
+                    account.as_str(),
+                    &mut applied,
+                    transaction,
+                    (hosts, sessions),
+                )
+                .await?;
+            let news = announcement.map(|news| (account.clone(), News::Change(news)));
+            Ok(Some(self.effects(None, news)))
         })
     }
 }

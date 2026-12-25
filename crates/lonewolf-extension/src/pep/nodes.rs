@@ -145,7 +145,8 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
                 standing: &Standing::Owner,
             };
             // Does not check whether the account is behind with its notifications, or an account that keeps publishing
-            // could keep its nodes. It cannot create a node meanwhile, so few deletions can wait beyond the limit.
+            // could keep its nodes. It cannot create nodes meanwhile, so at most one deletion for each of its nodes
+            // waits beyond the limit.
             let mut applied = match delete(&context, node, transaction).await {
                 Err(Refusal::NodeMissing) => return Ok(None),
                 applied => applied?,

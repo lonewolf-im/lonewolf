@@ -118,6 +118,7 @@
 # Adjust how much data each account can publish for its clients and contacts, such as avatars and device lists.
 # Keep pep, roster, and disco in this host's extension list when configuring these limits. Use positive integers.
 # Lowering a limit keeps stored data readable, and clients can still remove it.
+# The operator can also list and delete this data with lonewolfctl node list and lonewolfctl node delete.
 # [hosts."example.com".pep]
 # Limit how many nodes one account keeps. Clients use one node for each kind of data.
 # max_nodes = 128

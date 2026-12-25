@@ -256,8 +256,8 @@ fn names(page: Option<NodePage>) -> TestResult<Vec<String>> {
     Ok(page.nodes.into_iter().map(|node| node.node).collect())
 }
 
-fn open_settings() -> TestResult<Vec<u8>> {
-    let config = NodeConfig {
+fn open_settings() -> Vec<u8> {
+    NodeConfig {
         access: AccessModel::Open,
         roster_groups: Vec::new(),
         persist_items: true,
@@ -268,8 +268,8 @@ fn open_settings() -> TestResult<Vec<u8>> {
         notify_retract: true,
         title: String::new(),
         payload_type: String::new(),
-    };
-    Ok(config.encode())
+    }
+    .encode()
 }
 
 fn storage_kind<T>(result: Result<T, NodesError>) -> Option<StorageErrorKind> {
@@ -286,8 +286,8 @@ fn list_pages_the_stored_nodes_and_tells_whether_the_host_runs_personal_eventing
         let alice = key(ALICE)?;
         create_account(&storage, &alice).await?;
         create_node(&storage, &alice, "broken", &[0xff]).await?;
-        create_node(&storage, &alice, "tune", &open_settings()?).await?;
-        create_node(&storage, &alice, "zeal", &open_settings()?).await?;
+        create_node(&storage, &alice, "tune", &open_settings()).await?;
+        create_node(&storage, &alice, "zeal", &open_settings()).await?;
         let read = storage.begin_read().await?;
         let mut bytes = Vec::new();
         for node in ["broken", "tune"] {
@@ -332,7 +332,7 @@ fn a_missing_account_has_no_list_and_no_node_to_delete() -> TestResult {
     run_test(async {
         let storage = storage()?;
         let alice = key(ALICE)?;
-        create_node(&storage, &alice, "left-behind", &open_settings()?).await?;
+        create_node(&storage, &alice, "left-behind", &open_settings()).await?;
         for shelf in [None, Some(Arc::<Shelf>::default())] {
             let router = router(shelf.clone())?;
             let (page, outcome) = serve(&storage, &router, async |admin| {
@@ -359,7 +359,7 @@ fn delete_without_personal_eventing_removes_only_the_named_node() -> TestResult 
         let alice = key(ALICE)?;
         create_account(&storage, &alice).await?;
         create_node(&storage, &alice, "n", &[0xff]).await?;
-        create_node(&storage, &alice, "n/1", &open_settings()?).await?;
+        create_node(&storage, &alice, "n/1", &open_settings()).await?;
 
         let outcomes = serve(&storage, &router, async |admin| {
             Ok::<_, NodesError>([
@@ -395,7 +395,7 @@ fn delete_commits_at_once_and_announces_in_the_turn_of_the_account() -> TestResu
         let router = router(Some(Arc::clone(&shelf)))?;
         let alice = key(ALICE)?;
         create_account(&storage, &alice).await?;
-        create_node(&storage, &alice, "n", &open_settings()?).await?;
+        create_node(&storage, &alice, "n", &open_settings()).await?;
         let ((), earlier) = router
             .handle()
             .order()
@@ -450,7 +450,7 @@ fn a_failed_deletion_keeps_the_node_and_a_failed_announcement_does_not_bring_it_
         ] {
             let storage = storage()?;
             create_account(&storage, &alice).await?;
-            create_node(&storage, &alice, "n", &open_settings()?).await?;
+            create_node(&storage, &alice, "n", &open_settings()).await?;
             let router = router(Some(Arc::new(Shelf {
                 failure: Some(failure),
                 ..Shelf::default()
@@ -467,7 +467,7 @@ fn a_failed_deletion_keeps_the_node_and_a_failed_announcement_does_not_bring_it_
 
         let storage = storage()?;
         create_account(&storage, &alice).await?;
-        create_node(&storage, &alice, "n", &open_settings()?).await?;
+        create_node(&storage, &alice, "n", &open_settings()).await?;
         let router = router(Some(Arc::new(Shelf {
             storage: Some(storage.clone()),
             undeliverable: true,
@@ -491,7 +491,7 @@ fn a_deletion_in_the_queue_runs_even_if_its_caller_goes_away() -> TestResult {
         let router = router(None)?;
         let alice = key(ALICE)?;
         create_account(&storage, &alice).await?;
-        create_node(&storage, &alice, "n", &open_settings()?).await?;
+        create_node(&storage, &alice, "n", &open_settings()).await?;
         let (admin, receiver) = channel();
         {
             let mut deletion = pin!(admin.delete(&alice, "n"));

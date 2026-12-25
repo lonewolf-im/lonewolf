@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::blocking::change_rule;
 use crate::support::federation::peer::RawS2sPeer;
 use crate::support::federation::single::{SingleServer, authenticated};
 use crate::support::federation::{FederatedPair, PairOptions};
@@ -106,6 +107,16 @@ fn receive_other_than_presence(peer: &mut RawS2sPeer) -> TestResult<Element> {
             return Ok(stanza);
         }
     }
+}
+
+/// Checks that nothing but presence reached the peer before the reply to this request.
+fn expect_nothing_more(peer: &mut RawS2sPeer) -> TestResult {
+    peer.send(&format!(
+        "<iq type='get' id='silence' from='b.test' to='a.test'><query xmlns='{INFO}'/></iq>"
+    ))?;
+    let reply = receive_other_than_presence(peer)?;
+    assert_eq!(reply.attribute("id"), Some("silence"), "{reply:?}");
+    Ok(())
 }
 
 #[test]
@@ -268,6 +279,91 @@ fn a_subscribed_contact_that_is_approved_while_online_receives_the_next_item_onc
     let (_, stamp) = check_notification(&peer.receive()?, TO_BOB, &item("tune", "3"))?;
     assert_eq!(stamp, None);
     assert_subscribed(&subscribe_from(&mut peer, BOB)?, "tune", BOB)?;
+    close([alice])?;
+    peer.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn every_client_of_a_contact_gets_the_newest_item_when_there_are_more_than_can_be_asked_at_once()
+-> TestResult {
+    const CLIENTS: usize = 6;
+    let (mut fixture, mut peer, mut alice) = start_with_contact()?;
+    publish(&mut alice, "tune", "1", TUNE)?;
+    let client = |index: usize| format!("bob@b.test/{index}");
+    let nodes = |index: usize| ["tune".to_owned(), format!("x{index}")];
+    for index in 0..CLIENTS {
+        let ver = verification(&nodes(index).each_ref().map(String::as_str));
+        announce_from(&mut peer, &client(index), &ver)?;
+    }
+    let mut asked = Vec::new();
+    let mut told = Vec::new();
+    while told.len() < CLIENTS {
+        let stanza = peer.receive()?;
+        let to = stanza.attribute("to").ok_or("missing address")?.to_owned();
+        if stanza.name == "iq" {
+            let index = to.rsplit('/').next().ok_or("missing resource")?.parse()?;
+            let id = stanza.attribute("id").ok_or("missing id")?;
+            let nodes = nodes(index);
+            answer_from(&mut peer, &to, id, &nodes.each_ref().map(String::as_str))?;
+            asked.push(to);
+        } else {
+            let route = ["alice@a.test", &to, "alice@a.test/desk"];
+            let (_, stamp) = check_notification(&stanza, route, &item("tune", "1"))?;
+            assert!(stamp.is_some());
+            told.push(to);
+        }
+    }
+    for mut reached in [asked, told] {
+        reached.sort_unstable();
+        assert!(reached.into_iter().eq((0..CLIENTS).map(client)));
+    }
+    expect_nothing_more(&mut peer)?;
+    close([alice])?;
+    peer.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn a_contact_that_is_blocked_while_its_client_waits_is_not_asked() -> TestResult {
+    let extensions = format!("{EXTENSIONS}, 'blocking'");
+    let mut fixture = SingleServer::start_bidirectional_with_extensions("", &extensions)?;
+    let mut peer = authenticated(&fixture)?;
+    let mut alice = user(&fixture.suite, "alice")?;
+    for contact in ["carol", "dave", "bob"] {
+        alice.send(&format!(
+            "<presence type='subscribed' to='{contact}@b.test'/>"
+        ))?;
+        barrier(&mut alice)?;
+        peer.send(&format!(
+            "<presence type='subscribe' from='{contact}@b.test' to='alice@a.test'/>"
+        ))?;
+        let approval = peer.receive()?;
+        assert_eq!(approval.attribute("type"), Some("subscribed"));
+    }
+    let mut first = String::new();
+    for client in [
+        "carol@b.test/1",
+        "carol@b.test/2",
+        "dave@b.test/1",
+        "dave@b.test/2",
+    ] {
+        let ver = verification(&[client]);
+        announce_from(&mut peer, client, &ver)?;
+        let id = expect_contact_request(&mut peer, client, &ver)?;
+        if first.is_empty() {
+            first = id;
+        }
+    }
+    let queries =
+        |outcome: &str| format!("lonewolf_pep_capability_queries_total{{outcome=\"{outcome}\"}} 1");
+    announce_from(&mut peer, BOB, &verification(&["tune"]))?;
+    fixture.suite.wait_for_metric(&queries("skipped"))?;
+    change_rule(&mut alice, "block", "bob@b.test")?;
+    answer_from(&mut peer, "carol@b.test/1", &first, &["carol@b.test/1"])?;
+    fixture.suite.wait_for_metric(&queries("verified"))?;
+    fixture.suite.wait_for_metric(&queries("error"))?;
+    expect_nothing_more(&mut peer)?;
     close([alice])?;
     peer.close()?;
     fixture.stop()

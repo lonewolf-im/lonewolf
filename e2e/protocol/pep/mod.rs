@@ -12,6 +12,7 @@ mod nodes;
 mod notifications;
 mod private_data;
 mod publish;
+mod recreation;
 mod retrieve;
 mod s2s;
 mod subscriptions;

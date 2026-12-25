@@ -15,7 +15,10 @@ use lonewolf_auth::server::ScramDecoy;
 use lonewolf_xmpp::jid::{Jid, MAX_PART_LEN};
 use zeroize::Zeroizing;
 
-use crate::account::{Account, AccountError, AccountKey, AccountReads, AccountWrites, NewAccount};
+use crate::account::{
+    Account, AccountError, AccountKey, AccountReads, AccountWrites, NewAccount,
+    clear_personal_eventing,
+};
 use crate::redb::{RedbBackendRead, RedbBackendWrite, storage_error, with_stored_jid};
 use crate::{StorageError, StorageErrorKind};
 
@@ -116,11 +119,11 @@ account_reads!(RedbBackendRead);
 account_reads!(RedbBackendWrite);
 
 impl AccountWrites for RedbBackendWrite {
-    fn create_account(
-        &mut self,
-        account: NewAccount,
-    ) -> impl Future<Output = Result<(), AccountError>> + Send {
+    async fn create_account(&mut self, account: NewAccount) -> Result<(), AccountError> {
+        let key = account.key.clone();
         self.run(move |transaction| create(transaction, account))
+            .await?;
+        Ok(clear_personal_eventing(self, &key).await?)
     }
 
     fn delete_account(

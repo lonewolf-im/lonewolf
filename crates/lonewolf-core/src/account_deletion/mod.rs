@@ -7,12 +7,10 @@ use std::sync::Arc;
 use async_channel::{Receiver, Sender};
 use futures_channel::oneshot;
 use lonewolf_admin::{AccountDeleter, DeleterError};
-use lonewolf_storage::account::{AccountError, AccountKey, AccountWrites};
+use lonewolf_storage::account::{AccountError, AccountKey, AccountWrites, clear_personal_eventing};
 use lonewolf_storage::blocking::BlockingWrites;
-use lonewolf_storage::bookmarks::{BookmarkError, BookmarkWrites};
 use lonewolf_storage::offline::{OfflineError, OfflineWrites};
 use lonewolf_storage::private::{PrivateXmlError, PrivateXmlWrites};
-use lonewolf_storage::pubsub::{PubsubError, PubsubWrites};
 use lonewolf_storage::vcard::{VCardError, VCardWrites};
 use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
 use lonewolf_util::arena::ChunkAllocator;
@@ -119,16 +117,7 @@ async fn delete<A: ChunkAllocator + Clone>(
             PrivateXmlError::Storage(error) => DeleterError::from(error),
             error => DeleterError::Other(Box::new(error)),
         })?;
-    clear_pubsub(&mut transaction, account)
-        .await
-        .map_err(|error| match error {
-            PubsubError::Storage(error) => DeleterError::from(error),
-            error => DeleterError::Other(Box::new(error)),
-        })?;
-    transaction
-        .clear_bookmark_marks(account)
-        .await
-        .map_err(|BookmarkError::Storage(error)| DeleterError::from(error))?;
+    clear_personal_eventing(&mut transaction, account).await?;
     transaction.delete_blocklist(account).await?;
     let ((), mut ticket) = router.order().fix_all(transaction.commit()).await?;
     tracing::info!(
@@ -147,14 +136,6 @@ async fn delete<A: ChunkAllocator + Clone>(
     run_deliveries(late_deliveries, &delivery, account).await;
     drop(ticket);
     Ok(existed)
-}
-
-async fn clear_pubsub<W: PubsubWrites>(
-    transaction: &mut W,
-    account: &AccountKey,
-) -> Result<(), PubsubError> {
-    transaction.clear_pubsub_service(account.as_str()).await?;
-    transaction.clear_pubsub_subscriber(account.as_str()).await
 }
 
 type Deliveries<A> = Vec<(&'static str, Deliver<A>)>;

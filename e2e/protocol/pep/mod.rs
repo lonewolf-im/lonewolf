@@ -12,5 +12,7 @@ mod retrieve;
 mod s2s;
 mod subscriptions;
 
+pub use discovery::account_features;
+
 #[path = "../../support/pep.rs"]
 mod fixtures;

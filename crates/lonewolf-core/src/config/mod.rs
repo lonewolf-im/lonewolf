@@ -250,6 +250,7 @@ impl Default for HostConfig {
                 lonewolf_extension::version::NAME.into(),
                 lonewolf_extension::private::NAME.into(),
                 lonewolf_extension::blocking::NAME.into(),
+                lonewolf_extension::pep::NAME.into(),
             ],
             federation: true,
             options: BTreeMap::new(),

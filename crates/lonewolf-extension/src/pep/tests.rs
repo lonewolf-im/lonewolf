@@ -379,6 +379,7 @@ fn accounts_are_routed_without_a_destination_rule_and_advertise_their_service() 
     assert_eq!(
         pubsub_features(DiscoScope::Account),
         [
+            "",
             "#access-open",
             "#access-presence",
             "#access-roster",

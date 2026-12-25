@@ -52,7 +52,8 @@ const IDENTITY: Identity = Identity {
     name: None,
 };
 const PUBLISH_OPTIONS_FEATURE: &str = "http://jabber.org/protocol/pubsub#publish-options";
-const ACCOUNT_FEATURES: [&str; 28] = [
+const ACCOUNT_FEATURES: [&str; 29] = [
+    NAMESPACE,
     "http://jabber.org/protocol/pubsub#pubsub-on-a-jid",
     "http://jabber.org/protocol/pubsub#publish",
     "http://jabber.org/protocol/pubsub#auto-create",

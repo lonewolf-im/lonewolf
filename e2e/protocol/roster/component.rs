@@ -17,7 +17,7 @@ const ALICE: &str = "alice@localhost";
 pub(crate) const DESK: &str = "alice@localhost/desk";
 const PHONE: &str = "alice@localhost/phone";
 
-fn attach(suite: &C2sSuite) -> TestResult<ComponentClient> {
+pub(super) fn attach(suite: &C2sSuite) -> TestResult<ComponentClient> {
     ComponentClient::authenticated(suite, DOMAIN, "component-test-secret-0001")
 }
 

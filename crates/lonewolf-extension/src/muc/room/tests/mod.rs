@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::future::Future;
 use std::num::NonZeroUsize;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::task::{Context, Waker};
@@ -1781,11 +1781,11 @@ fn leave_waits_for_mailbox_space() {
     fill_mailbox(&world);
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..RELIABLE_HEADROOM {
-        let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(BOB)));
+        let mut deliver = pin!(world.registry.deliver(ROOM, leave(BOB)));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
 
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
+    let mut deliver = pin!(world.registry.deliver(ROOM, leave(ALICE)));
     assert!(deliver.as_mut().poll(&mut context).is_pending());
     assert_eq!(
         world.registry.queued(ROOM),
@@ -1820,7 +1820,7 @@ fn reliable_send_completes_while_refusable_commands_are_refused() {
         };
         assert_eq!(refused.refusal, Refusal::Full);
     }
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
+    let mut deliver = pin!(world.registry.deliver(ROOM, leave(ALICE)));
     assert!(
         deliver.as_mut().poll(&mut context).is_ready(),
         "the leave used the headroom"
@@ -1880,7 +1880,7 @@ fn room_with_a_full_mailbox(world: &World) {
     }
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..RELIABLE_HEADROOM {
-        let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(BOB)));
+        let mut deliver = pin!(world.registry.deliver(ROOM, leave(BOB)));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
     assert_eq!(
@@ -2170,7 +2170,7 @@ fn forced_destroy_proceeds_when_the_record_delete_fails() {
 #[test]
 fn leave_for_an_absent_room_needs_nothing() {
     let world = World::new(64, 8);
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
+    let mut deliver = pin!(world.registry.deliver(ROOM, leave(ALICE)));
     let mut context = Context::from_waker(Waker::noop());
     assert!(deliver.as_mut().poll(&mut context).is_ready());
     assert_eq!(world.registry.entries(), 0);
@@ -2923,10 +2923,10 @@ fn i7_no_lock_is_held_while_waiting_and_exit_follows_an_empty_mailbox() {
     fill_mailbox(&world);
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..RELIABLE_HEADROOM {
-        let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(BOB)));
+        let mut deliver = pin!(world.registry.deliver(ROOM, leave(BOB)));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
+    let mut deliver = pin!(world.registry.deliver(ROOM, leave(ALICE)));
     assert!(deliver.as_mut().poll(&mut context).is_pending());
     assert!(world.registry.is_unlocked(ROOM));
     world.step();
@@ -3460,7 +3460,7 @@ fn leaves_are_charged_when_the_room_budget_is_full() {
     assert_eq!(refused.refusal, Refusal::Full);
 
     let mut context = Context::from_waker(Waker::noop());
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
+    let mut deliver = pin!(world.registry.deliver(ROOM, leave(ALICE)));
     assert!(deliver.as_mut().poll(&mut context).is_ready());
     assert!(
         world.registry.queued_bytes(ROOM).unwrap() > cost,
@@ -3478,7 +3478,7 @@ fn a_closed_mailbox_releases_a_delivered_command() {
     world.outbound.kill();
 
     let mut context = Context::from_waker(Waker::noop());
-    let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(ALICE)));
+    let mut deliver = pin!(world.registry.deliver(ROOM, leave(ALICE)));
     assert!(deliver.as_mut().poll(&mut context).is_ready());
     assert_eq!(world.registry.queued_bytes(ROOM), Some(0));
     assert_eq!(world.registry.service_queued_bytes(), 0);
@@ -3501,7 +3501,7 @@ fn a_cancelled_deliver_returns_its_charge() {
     fill_mailbox(&world);
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..RELIABLE_HEADROOM {
-        let mut deliver = Box::pin(world.registry.deliver(ROOM, leave(BOB)));
+        let mut deliver = pin!(world.registry.deliver(ROOM, leave(BOB)));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
     let (room, service) = (
@@ -3572,7 +3572,7 @@ fn every_charge_returns_after_every_room_is_destroyed() {
     for room in ["a", "b"] {
         let leaver = if room == "a" { ALICE } else { BOB };
         let mut context = Context::from_waker(Waker::noop());
-        let mut deliver = Box::pin(world.registry.deliver(room, leave(leaver)));
+        let mut deliver = pin!(world.registry.deliver(room, leave(leaver)));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
     world.send_to("c", leave(CAROL)).unwrap();

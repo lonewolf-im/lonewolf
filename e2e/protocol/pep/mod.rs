@@ -18,6 +18,7 @@ mod s2s;
 mod subscriptions;
 
 pub use discovery::account_features;
+pub use fixtures::write_transactions;
 
 #[path = "../../support/pep.rs"]
 mod fixtures;

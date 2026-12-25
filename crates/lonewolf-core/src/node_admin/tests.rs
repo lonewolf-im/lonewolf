@@ -30,8 +30,8 @@ use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::{Jid, JidRef};
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, rsm};
 use parking_lot::Mutex as PlMutex;
-use redb::Database;
 use redb::backends::InMemoryBackend;
+use redb::{Database, TableDefinition};
 
 use super::{NodeAdmin, channel, run};
 use crate::config::Config;
@@ -43,6 +43,7 @@ use crate::test_time::timeout;
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const ALICE: &str = "alice@localhost";
+const ACCOUNTS: TableDefinition<&str, &[u8]> = TableDefinition::new("lonewolf_accounts");
 const QUOTA: PubsubQuota = PubsubQuota {
     max_nodes: NonZeroUsize::MAX,
     max_bytes: NonZeroUsize::MAX,
@@ -272,9 +273,9 @@ fn open_settings() -> Vec<u8> {
     .encode()
 }
 
-fn storage_kind<T>(result: Result<T, NodesError>) -> Option<StorageErrorKind> {
+fn storage_failure<T>(result: Result<T, NodesError>) -> Option<(StorageErrorKind, &'static str)> {
     match result {
-        Err(NodesError::Storage(error)) => Some(error.kind()),
+        Err(NodesError::Storage { error, operation }) => Some((error.kind(), operation)),
         _ => None,
     }
 }
@@ -441,10 +442,10 @@ fn a_failed_deletion_keeps_the_node_and_a_failed_announcement_does_not_bring_it_
                 operation: "test",
             },
         };
-        for (failure, kind) in [
+        for (failure, expected) in [
             (
                 internal(FailureKind::Storage(StorageErrorKind::Unavailable)),
-                Some(StorageErrorKind::Unavailable),
+                Some((StorageErrorKind::Unavailable, "test")),
             ),
             (StanzaErrorCondition::InternalServerError.into(), None),
         ] {
@@ -460,7 +461,7 @@ fn a_failed_deletion_keeps_the_node_and_a_failed_announcement_does_not_bring_it_
             })
             .await;
             assert!(result.is_err());
-            assert_eq!(storage_kind(result), kind);
+            assert_eq!(storage_failure(result), expected);
             assert_eq!(stored(&storage, &alice).await?, ["n"]);
             router.shutdown().await?;
         }
@@ -479,6 +480,32 @@ fn a_failed_deletion_keeps_the_node_and_a_failed_announcement_does_not_bring_it_
         .await?;
         assert_eq!(outcome, NodeDeleted::Done);
         assert!(stored(&storage, &alice).await?.is_empty());
+        router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_storage_failure_names_the_operation_that_failed() -> TestResult {
+    run_test(async {
+        let storage = storage()?;
+        let router = router(None)?;
+        let alice = key(ALICE)?;
+        let raw = storage.as_ref().begin_write()?;
+        raw.open_table(ACCOUNTS)?.insert(ALICE, &[0xff][..])?;
+        raw.commit()?;
+
+        let (page, outcome) = serve(&storage, &router, async |admin| {
+            (
+                admin.nodes(&alice, None, NonZeroUsize::MIN).await,
+                admin.delete(&alice, "n").await,
+            )
+        })
+        .await;
+
+        let unreadable = Some((StorageErrorKind::CorruptData, "node_account_read"));
+        assert_eq!(storage_failure(page), unreadable);
+        assert_eq!(storage_failure(outcome), unreadable);
         router.shutdown().await?;
         Ok(())
     })

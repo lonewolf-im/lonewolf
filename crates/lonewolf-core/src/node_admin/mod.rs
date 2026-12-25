@@ -130,11 +130,16 @@ async fn list<A: ChunkAllocator + Clone>(
     storage: &RedbStorage,
     router: &RouterHandle<A>,
 ) -> Result<Option<NodePage>, NodesError> {
-    let read = storage.begin_read().await?;
+    let read = storage
+        .begin_read()
+        .await
+        .map_err(storage_error("node_list_begin"))?;
     if !account_exists(&read, account).await? {
         return Ok(None);
     }
-    let nodes = stored_nodes(&read, account, after, limit).await?;
+    let nodes = stored_nodes(&read, account, after, limit)
+        .await
+        .map_err(storage_error("node_list_read"))?;
     Ok(Some(NodePage {
         configured: router.account_nodes(account.domain()).is_some(),
         nodes: nodes.into_iter().map(eventing_node).collect(),
@@ -149,7 +154,10 @@ async fn delete<A: ChunkAllocator + Clone>(
     router: &RouterHandle<A>,
     allocator: &A,
 ) -> Result<NodeDeleted, NodesError> {
-    let mut transaction = storage.begin_write().await?;
+    let mut transaction = storage
+        .begin_write()
+        .await
+        .map_err(storage_error("node_deletion_begin"))?;
     if !account_exists(&transaction, account).await? {
         return Ok(NodeDeleted::AccountNotFound);
     }
@@ -165,7 +173,8 @@ async fn delete<A: ChunkAllocator + Clone>(
         let ((), mut ticket) = router
             .order()
             .fix(effects.accounts, transaction.commit())
-            .await?;
+            .await
+            .map_err(storage_error("node_deletion_commit"))?;
         log_deletion(account, node);
         ticket.turn().await;
         if (effects.deliver)(&delivery).await.is_err() {
@@ -178,10 +187,16 @@ async fn delete<A: ChunkAllocator + Clone>(
             );
         }
     } else {
-        if !delete_stored_node(&mut transaction, account, node).await? {
+        if !delete_stored_node(&mut transaction, account, node)
+            .await
+            .map_err(storage_error("node_deletion_write"))?
+        {
             return Ok(NodeDeleted::NodeNotFound);
         }
-        transaction.commit().await?;
+        transaction
+            .commit()
+            .await
+            .map_err(storage_error("node_deletion_commit"))?;
         log_deletion(account, node);
     }
     Ok(NodeDeleted::Done)
@@ -193,7 +208,7 @@ async fn account_exists(
 ) -> Result<bool, NodesError> {
     match transaction.account(account).await {
         Ok(account) => Ok(account.is_some()),
-        Err(AccountError::Storage(error)) => Err(error.into()),
+        Err(AccountError::Storage(error)) => Err(storage_error("node_account_read")(error)),
         Err(error) => Err(NodesError::Other(Box::new(error))),
     }
 }
@@ -222,10 +237,14 @@ fn handler_error(error: HandlerError) -> NodesError {
     match error.failure() {
         Some(Failure {
             kind: FailureKind::Storage(kind),
-            ..
-        }) => NodesError::Storage(StorageError::new(kind)),
+            operation,
+        }) => storage_error(operation)(StorageError::new(kind)),
         _ => nodes_error("personal eventing could not delete the node"),
     }
+}
+
+fn storage_error(operation: &'static str) -> impl FnOnce(StorageError) -> NodesError {
+    move |error| NodesError::Storage { error, operation }
 }
 
 fn nodes_error(message: &'static str) -> NodesError {

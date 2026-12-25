@@ -1749,9 +1749,10 @@ impl EventingNodes for FakeNodes {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push((account.as_str().into(), node.into()));
-        let outcome = self
-            .outcome
-            .map_err(|kind| NodesError::Storage(StorageError::new(kind)));
+        let outcome = self.outcome.map_err(|kind| NodesError::Storage {
+            error: StorageError::new(kind),
+            operation: "test",
+        });
         Box::pin(std::future::ready(outcome))
     }
 }

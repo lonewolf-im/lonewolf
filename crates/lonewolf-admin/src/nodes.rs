@@ -65,7 +65,10 @@ pub enum NodeDeleted {
 #[derive(Debug)]
 pub enum NodesError {
     /// The store failed; the `CommitUnknown` kind means the deletion may have committed.
-    Storage(StorageError),
+    Storage {
+        error: StorageError,
+        operation: &'static str,
+    },
     /// A failure before anything changed.
     Other(Box<dyn Error + Send + Sync>),
 }
@@ -73,7 +76,9 @@ pub enum NodesError {
 impl fmt::Display for NodesError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Storage(error) => write!(formatter, "node storage failed: {error}"),
+            Self::Storage { error, operation } => {
+                write!(formatter, "node storage failed in {operation}: {error}")
+            }
             Self::Other(error) => write!(formatter, "node request failed: {error}"),
         }
     }
@@ -82,15 +87,9 @@ impl fmt::Display for NodesError {
 impl Error for NodesError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Storage(error) => Some(error),
+            Self::Storage { error, .. } => Some(error),
             Self::Other(error) => Some(error.as_ref()),
         }
-    }
-}
-
-impl From<StorageError> for NodesError {
-    fn from(error: StorageError) -> Self {
-        Self::Storage(error)
     }
 }
 
@@ -121,7 +120,8 @@ pub(crate) async fn list(
         mut nodes,
     } = source
         .nodes(account, after.as_deref(), lookahead)
-        .await?
+        .await
+        .map_err(|error| ApiError::from_nodes(error, account))?
         .ok_or_else(ApiError::not_found)?;
     let has_more = nodes.len() > limit;
     nodes.truncate(limit);
@@ -166,7 +166,10 @@ pub(crate) mod tests {
     impl Failure {
         fn error(self) -> NodesError {
             match self {
-                Self::Storage(kind) => NodesError::Storage(StorageError::new(kind)),
+                Self::Storage(kind) => NodesError::Storage {
+                    error: StorageError::new(kind),
+                    operation: "test",
+                },
                 Self::Other => NodesError::Other("node admin is unavailable".into()),
             }
         }

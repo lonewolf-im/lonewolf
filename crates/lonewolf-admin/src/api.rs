@@ -199,7 +199,11 @@ async fn delete_node<S: Storage>(
     NodePath { account, node }: NodePath,
 ) -> Result<Response, ApiError> {
     let nodes = api.nodes.as_deref().ok_or_else(nodes_inactive)?;
-    match nodes.delete(&account, &node).await? {
+    let outcome = nodes
+        .delete(&account, &node)
+        .await
+        .map_err(|error| ApiError::from_nodes(error, &account))?;
+    match outcome {
         NodeDeleted::Done => Ok(empty()),
         NodeDeleted::AccountNotFound => Err(ApiError::not_found()),
         NodeDeleted::NodeNotFound => Err(ApiError::new(StatusCode::NOT_FOUND, "node_not_found")),
@@ -700,6 +704,43 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    fn storage(kind: StorageErrorKind) -> Self {
+        match kind {
+            StorageErrorKind::Unavailable => {
+                Self::new(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
+            }
+            StorageErrorKind::CommitUnknown => {
+                Self::new(StatusCode::INTERNAL_SERVER_ERROR, "commit_unknown")
+            }
+            _ => Self::internal(),
+        }
+    }
+
+    /// Logs the failure, because the reply names neither the operation nor the account.
+    pub(crate) fn from_nodes(error: NodesError, account: &AccountKey) -> Self {
+        match error {
+            NodesError::Storage { error, operation } => {
+                tracing::error!(
+                    kind = ?error.kind(),
+                    operation,
+                    account_jid = ?account.as_str(),
+                    "node storage operation failed"
+                );
+                Self::storage(error.kind())
+            }
+            NodesError::Other(error) => {
+                tracing::error!(
+                    error = %error,
+                    account_jid = ?account.as_str(),
+                    "node request failed"
+                );
+                Self::internal()
+            }
+        }
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         response(
@@ -720,15 +761,7 @@ impl From<AccountError> for ApiError {
             }
             AccountError::Storage(error) => {
                 tracing::error!(kind = ?error.kind(), "admin storage operation failed");
-                match error.kind() {
-                    StorageErrorKind::Unavailable => {
-                        Self::new(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
-                    }
-                    StorageErrorKind::CommitUnknown => {
-                        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "commit_unknown")
-                    }
-                    _ => Self::internal(),
-                }
+                Self::storage(error.kind())
             }
         }
     }
@@ -758,18 +791,6 @@ impl From<RoomsError> for ApiError {
             RoomsError::Storage(error) => Self::from(error),
             RoomsError::Other(error) => {
                 tracing::error!(error = %error, "room request failed");
-                Self::internal()
-            }
-        }
-    }
-}
-
-impl From<NodesError> for ApiError {
-    fn from(error: NodesError) -> Self {
-        match error {
-            NodesError::Storage(error) => Self::from(error),
-            NodesError::Other(error) => {
-                tracing::error!(error = %error, "node request failed");
                 Self::internal()
             }
         }

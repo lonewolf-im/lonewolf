@@ -41,6 +41,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: RoomCommand,
     },
+    #[command(about = "Manage the personal eventing nodes of accounts")]
+    Node {
+        #[command(subcommand)]
+        command: NodeCommand,
+    },
 }
 
 #[derive(Subcommand)]
@@ -100,6 +105,27 @@ pub(crate) enum RoomCommand {
         jid: String,
         #[arg(long, value_name = "TEXT", help = "Reason sent to the occupants")]
         reason: Option<String>,
+        #[arg(long, help = "Skip deletion confirmation")]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+pub(crate) enum NodeCommand {
+    #[command(about = "List the nodes of an account")]
+    List {
+        jid: String,
+        #[arg(long, value_name = "COUNT", help = "Maximum nodes to print")]
+        limit: Option<NonZeroUsize>,
+    },
+    #[command(about = "Delete a node with its items and tell its subscribers")]
+    Delete {
+        jid: String,
+        #[arg(
+            allow_hyphen_values = true,
+            help = "Name of the node, quoted as the list prints it"
+        )]
+        node: String,
         #[arg(long, help = "Skip deletion confirmation")]
         yes: bool,
     },

@@ -18,29 +18,31 @@ use std::time::{Duration, UNIX_EPOCH};
 use compio::runtime::Runtime;
 use futures_channel::oneshot;
 use lonewolf_admin::{
-    ConferenceRoom, ConferenceRoomState, ConferenceRooms, RecordDeleter, RoomDestroyed, RoomPage,
-    RoomSummary, RoomsError, RoomsFuture, S2sConnection, S2sConnections, S2sDirection, S2sTlsMode,
-    Server,
+    ConferenceRoom, ConferenceRoomState, ConferenceRooms, EventingNode, EventingNodes, NodeDeleted,
+    NodePage, NodesError, NodesFuture, RecordDeleter, RoomDestroyed, RoomPage, RoomSummary,
+    RoomsError, RoomsFuture, S2sConnection, S2sConnections, S2sDirection, S2sTlsMode, Server,
 };
+use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::{RedbStorage, StorageError, StorageErrorKind};
 use serde_json::{Value, json};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
 fn with_admin_server(test: impl FnOnce(&Path) -> TestResult) -> TestResult {
-    with_admin_server_and_sources(None, None, test)
+    with_admin_server_and_sources(None, None, None, test)
 }
 
 fn with_admin_server_and_s2s(
     source: Option<Arc<dyn S2sConnections>>,
     test: impl FnOnce(&Path) -> TestResult,
 ) -> TestResult {
-    with_admin_server_and_sources(source, None, test)
+    with_admin_server_and_sources(source, None, None, test)
 }
 
 fn with_admin_server_and_sources(
     s2s: Option<Arc<dyn S2sConnections>>,
     rooms: Option<Arc<dyn ConferenceRooms>>,
+    nodes: Option<Arc<dyn EventingNodes>>,
     test: impl FnOnce(&Path) -> TestResult,
 ) -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -56,7 +58,7 @@ fn with_admin_server_and_sources(
                 Arc::new(RecordDeleter::new(storage)),
                 s2s,
                 rooms,
-                None,
+                nodes,
             )?;
             ready.send(()).map_err(io::Error::other)?;
             server
@@ -1195,7 +1197,7 @@ impl ConferenceRooms for FakeRooms {
 
 fn with_rooms(rooms: &Arc<FakeRooms>, test: impl FnOnce(&Path) -> TestResult) -> TestResult {
     let rooms: Arc<dyn ConferenceRooms> = Arc::clone(rooms) as _;
-    with_admin_server_and_sources(None, Some(rooms), test)
+    with_admin_server_and_sources(None, Some(rooms), None, test)
 }
 
 fn conference_room(room: &str, state: ConferenceRoomState) -> ConferenceRoom {
@@ -1674,5 +1676,374 @@ fn room_destroy_refuses_an_overlong_reason_locally() -> TestResult {
             json!({"error":{"code":code}})
         );
     }
+    Ok(())
+}
+
+struct FakeNodes {
+    configured: bool,
+    nodes: Vec<EventingNode>,
+    outcome: Result<NodeDeleted, StorageErrorKind>,
+    deletions: Mutex<Vec<(String, String)>>,
+}
+
+impl FakeNodes {
+    fn listing(configured: bool, nodes: Vec<EventingNode>) -> Arc<Self> {
+        Arc::new(Self {
+            configured,
+            nodes,
+            outcome: Ok(NodeDeleted::Done),
+            deletions: Mutex::default(),
+        })
+    }
+
+    fn deleting(outcome: Result<NodeDeleted, StorageErrorKind>) -> Arc<Self> {
+        Arc::new(Self {
+            configured: true,
+            nodes: Vec::new(),
+            outcome,
+            deletions: Mutex::default(),
+        })
+    }
+
+    fn deleted(&self) -> Vec<String> {
+        let mut deletions = self
+            .deletions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut *deletions)
+            .into_iter()
+            .map(|(account, node)| {
+                assert_eq!(account, "alice@localhost");
+                node
+            })
+            .collect()
+    }
+}
+
+impl EventingNodes for FakeNodes {
+    fn nodes<'a>(
+        &'a self,
+        account: &'a AccountKey,
+        after: Option<&'a str>,
+        limit: NonZeroUsize,
+    ) -> NodesFuture<'a, Option<NodePage>> {
+        let page = (account.as_str() == "alice@localhost").then(|| NodePage {
+            configured: self.configured,
+            nodes: self
+                .nodes
+                .iter()
+                .filter(|node| after.is_none_or(|after| &*node.node > after))
+                .take(limit.get())
+                .cloned()
+                .collect(),
+        });
+        Box::pin(std::future::ready(Ok(page)))
+    }
+
+    fn delete<'a>(
+        &'a self,
+        account: &'a AccountKey,
+        node: &'a str,
+    ) -> NodesFuture<'a, NodeDeleted> {
+        self.deletions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((account.as_str().into(), node.into()));
+        let outcome = self
+            .outcome
+            .map_err(|kind| NodesError::Storage(StorageError::new(kind)));
+        Box::pin(std::future::ready(outcome))
+    }
+}
+
+fn with_nodes(nodes: &Arc<FakeNodes>, test: impl FnOnce(&Path) -> TestResult) -> TestResult {
+    let nodes: Arc<dyn EventingNodes> = Arc::clone(nodes) as _;
+    with_admin_server_and_sources(None, None, Some(nodes), test)
+}
+
+fn eventing_node(
+    node: &str,
+    access_model: Option<&'static str>,
+    items: u32,
+    bytes: u64,
+) -> EventingNode {
+    EventingNode {
+        node: node.into(),
+        access_model,
+        items,
+        bytes,
+    }
+}
+
+const HOSTILE_NODE: &str = "it's\n\u{1b}]0;x\u{7}\u{9b}2J\u{202e}";
+
+#[test]
+fn node_list_prints_a_table_and_json_that_cannot_control_the_terminal() -> TestResult {
+    let nodes = FakeNodes::listing(
+        true,
+        vec![
+            eventing_node("a b#c%/d", None, 0, 12),
+            eventing_node(HOSTILE_NODE, Some("whitelist"), 1024, 4_194_304),
+            eventing_node("urn:xmpp:avatar:data", Some("open"), 1, 2048),
+        ],
+    );
+    with_nodes(&nodes, |directory| {
+        let plain = ctl(directory, &["node", "list", "Alice@LOCALHOST"], None)?;
+        assert!(
+            plain.status.success(),
+            "{}",
+            String::from_utf8_lossy(&plain.stderr)
+        );
+        assert!(plain.stderr.is_empty());
+        assert_eq!(
+            std::str::from_utf8(&plain.stdout)?,
+            concat!(
+                "ACCESS     ITEMS  SIZE    NODE\n",
+                "-          0      12B     'a b#c%/d'\n",
+                r"whitelist  1024   4.0MiB  $'it\'s\012\033]0;x\007\302\2332J\342\200\256'",
+                "\n",
+                "open       1      2.0KiB  urn:xmpp:avatar:data\n",
+            )
+        );
+        let output = ctl(
+            directory,
+            &["--json", "node", "list", "alice@localhost"],
+            None,
+        )?;
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            std::str::from_utf8(&output.stdout)?,
+            concat!(
+                r#"{"configured":true,"nodes":["#,
+                r#"{"node":"a b#c%/d","access_model":null,"items":0,"bytes":12},"#,
+                r#"{"node":"it's\n\u001b]0;x\u0007\u009b2J\u202e","access_model":"whitelist","items":1024,"bytes":4194304},"#,
+                r#"{"node":"urn:xmpp:avatar:data","access_model":"open","items":1,"bytes":2048}"#,
+                "]}\n"
+            )
+        );
+        let listing: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(listing["nodes"][1]["node"], HOSTILE_NODE);
+        Ok(())
+    })
+}
+
+fn node_row(node: &str) -> Value {
+    json!({"node":node, "access_model":"presence", "items":1, "bytes":10})
+}
+
+#[test]
+fn node_list_follows_pages_and_honors_total_limit() -> TestResult {
+    let rows = [node_row("a"), node_row("b/c#d"), node_row("e")];
+    let mut first = rows[0].clone();
+    first["future_field"] = json!("ignored");
+    let output = scripted_listing(
+        &["node", "list"],
+        &["alice@localhost", "--limit", "3", "--json"],
+        &[
+            (
+                "/v1/accounts/alice%40localhost/nodes?limit=3",
+                200,
+                json!({"configured":true,"nodes":[first,rows[1]],"next_cursor":"b/c#d"}),
+            ),
+            (
+                "/v1/accounts/alice%40localhost/nodes?limit=1&after=b%2Fc%23d",
+                200,
+                json!({"configured":true,"nodes":[rows[2]],"next_cursor":"e"}),
+            ),
+        ],
+    )?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout)?,
+        json!({"configured":true,"nodes":rows})
+    );
+    Ok(())
+}
+
+#[test]
+fn node_list_notes_a_host_without_personal_eventing() -> TestResult {
+    let nodes = FakeNodes::listing(false, vec![eventing_node("n", Some("open"), 1, 10)]);
+    with_nodes(&nodes, |directory| {
+        let plain = ctl(directory, &["node", "list", "alice@localhost"], None)?;
+        assert_eq!(plain.status.code(), Some(0));
+        assert_eq!(
+            std::str::from_utf8(&plain.stderr)?,
+            "note: the host of alice@localhost does not run personal eventing; showing stored nodes only\n"
+        );
+        assert_eq!(
+            std::str::from_utf8(&plain.stdout)?,
+            "ACCESS  ITEMS  SIZE  NODE\nopen    1      10B   n\n"
+        );
+        let output = ctl(
+            directory,
+            &["node", "list", "alice@localhost", "--json"],
+            None,
+        )?;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stdout)?["configured"],
+            json!(false)
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn node_delete_passes_every_name_on_unchanged() -> TestResult {
+    let nodes = FakeNodes::deleting(Ok(NodeDeleted::Done));
+    with_nodes(&nodes, |directory| {
+        let longest = "n".repeat(255);
+        for node in [
+            "http://jabber.org/protocol/tune",
+            "a/../b//",
+            "..",
+            "a#b?c&d=e",
+            "100% %2F %zz+",
+            " ",
+            "-x",
+            "--unknown",
+            "caf\u{e9}",
+            HOSTILE_NODE,
+            &longest,
+        ] {
+            let args = ["node", "delete", "Alice@localhost", node, "--yes"];
+            let plain = ctl(directory, &args, None)?;
+            assert_eq!(plain.status.code(), Some(0), "{node:?}");
+            assert!(plain.stdout.is_empty());
+            assert!(plain.stderr.is_empty());
+            assert_eq!(nodes.deleted(), [node]);
+        }
+
+        let args = ["--json", "node", "delete", "--yes", "alice@localhost"];
+        let output = ctl(directory, &[&args[..], &["--", "--yes"]].concat(), None)?;
+        assert_eq!(output.status.code(), Some(0));
+        assert!(output.stderr.is_empty());
+        assert_eq!(output.stdout, b"{\"ok\":true}\n");
+        assert_eq!(nodes.deleted(), ["--yes"]);
+        Ok(())
+    })
+}
+
+#[test]
+fn node_delete_requires_confirmation_without_yes() -> TestResult {
+    let nodes = FakeNodes::deleting(Ok(NodeDeleted::Done));
+    with_nodes(&nodes, |directory| {
+        let output = ctl(
+            directory,
+            &["node", "delete", "alice@localhost", HOSTILE_NODE],
+            None,
+        )?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            output.stderr,
+            b"deletion requires a terminal confirmation or --yes\n"
+        );
+        Ok(())
+    })?;
+    assert!(nodes.deleted().is_empty());
+    Ok(())
+}
+
+#[test]
+fn node_delete_refuses_a_name_that_no_node_has_locally() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let longest = "\u{e9}".repeat(127);
+    let oversized = "\u{e9}".repeat(128);
+    for (node, code) in [
+        ("", "invalid_node"),
+        (&oversized, "invalid_node"),
+        (&longest, "connection_failed"),
+    ] {
+        let mut args = vec!["--socket", "missing.sock", "node", "delete"];
+        args.extend(["alice@localhost", node, "--yes"]);
+        let plain = ctl(directory.path(), &args, None)?;
+        assert_eq!(plain.status.code(), Some(1), "{code}");
+        assert!(plain.stdout.is_empty());
+        if code == "invalid_node" {
+            assert_eq!(plain.stderr, b"node name must contain 1 to 255 bytes\n");
+        }
+        args.push("--json");
+        let output = ctl(directory.path(), &args, None)?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output.stderr)?,
+            json!({"error":{"code":code}})
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn node_commands_tell_their_failures_apart_without_repeating_the_name() -> TestResult {
+    let list = ["node", "list", "bob@localhost"];
+    let delete = ["node", "delete", "alice@localhost", HOSTILE_NODE, "--yes"];
+    let missing_account = (&delete[..], "not_found", "account not found\n");
+    for (outcome, (args, code, message)) in [
+        (
+            Ok(NodeDeleted::Done),
+            (&list[..], "not_found", "account not found\n"),
+        ),
+        (Ok(NodeDeleted::AccountNotFound), missing_account),
+        (
+            Ok(NodeDeleted::NodeNotFound),
+            (&delete[..], "node_not_found", "node not found\n"),
+        ),
+        (
+            Err(StorageErrorKind::Unavailable),
+            (
+                &delete[..],
+                "storage_unavailable",
+                "storage is unavailable\n",
+            ),
+        ),
+        (
+            Err(StorageErrorKind::CommitUnknown),
+            (&delete[..], "commit_unknown", "change outcome is unknown\n"),
+        ),
+    ] {
+        with_nodes(&FakeNodes::deleting(outcome), |directory| {
+            assert_ctl_error(directory, args, code, message)
+        })?;
+    }
+    with_admin_server(|directory| {
+        for args in [&list[..], &delete[..]] {
+            assert_ctl_error(
+                directory,
+                args,
+                "nodes_inactive",
+                "node administration is not available on this server\n",
+            )?;
+        }
+        assert_ctl_error(
+            directory,
+            &["node", "list", "localhost"],
+            "invalid_jid",
+            "invalid bare JID\n",
+        )
+    })
+}
+
+fn assert_ctl_error(directory: &Path, args: &[&str], code: &str, message: &str) -> TestResult {
+    let plain = ctl(directory, args, None)?;
+    assert_eq!(plain.status.code(), Some(1), "{code}");
+    assert!(plain.stdout.is_empty());
+    assert_eq!(String::from_utf8_lossy(&plain.stderr), message);
+
+    let output = ctl(directory, &[args, &["--json"]].concat(), None)?;
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stderr)?,
+        json!({"error":{"code":code}})
+    );
     Ok(())
 }

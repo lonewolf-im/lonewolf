@@ -597,7 +597,7 @@ Clients choose the names of nodes, so a name can hold spaces, quotes and invisib
 
 A client that publishes to the node again also creates it again. To stop an account for good, delete the account.
 
-The command tells a missing account from a missing node. If the node cannot be removed from storage, nothing changes and the command reports the error.
+The command tells a missing account from a missing node. If the node cannot be removed from storage, nothing changes and the command reports the error. The exception is `change outcome is unknown`: the node can then be gone without anyone having been told, and a later `node delete` can report `node not found`.
 
 Example tests: [Node list](../e2e/protocol/pep/operator.rs#L60); [Deletion](../e2e/protocol/pep/operator.rs#L104); [Deletion while the user is offline](../e2e/protocol/pep/operator.rs#L141); [Personal eventing turned off](../e2e/protocol/pep/operator.rs#L168); [Names that need escaping](../e2e/protocol/pep/operator.rs#L202); [Missing account or node](../e2e/protocol/pep/operator.rs#L226); [Deletion with 32 waiting changes](../crates/lonewolf-extension/src/pep/notify/tests.rs#L610); [List command](../e2e/admin/cli.rs#L1782); [Delete command](../e2e/admin/cli.rs#L1900)
 

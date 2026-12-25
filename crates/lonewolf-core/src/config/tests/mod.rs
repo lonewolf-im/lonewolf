@@ -25,8 +25,9 @@ mod limits;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-const DEFAULT_EXTENSIONS: [&str; 9] = [
+const DEFAULT_EXTENSIONS: [&str; 10] = [
     "roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking",
+    "pep",
 ];
 
 fn config_file(contents: &str) -> io::Result<tempfile::NamedTempFile> {
@@ -878,7 +879,7 @@ fn reference_configuration_settings_match_documented_defaults() -> TestResult {
             federation: true,
             extensions: DEFAULT_EXTENSIONS
                 .into_iter()
-                .chain(["muc", "pep"])
+                .chain(["muc"])
                 .map(String::from)
                 .collect(),
             options: BTreeMap::from([
@@ -1002,7 +1003,7 @@ fn reference_configuration_extensions_enable_for_each_host() -> TestResult {
     assert_eq!(loaded.hosts["localhost"].extensions, DEFAULT_EXTENSIONS);
     assert_eq!(
         loaded.hosts["example.com"].extensions,
-        [DEFAULT_EXTENSIONS.as_slice(), &["muc", "pep"]].concat()
+        [DEFAULT_EXTENSIONS.as_slice(), &["muc"]].concat()
     );
     let mut extensions = Extensions::<GlobalChunkAllocator, RedbStorage>::default();
     for factory in lonewolf_extension::builtin(env!("CARGO_PKG_VERSION")) {

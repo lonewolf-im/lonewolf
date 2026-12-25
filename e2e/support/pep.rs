@@ -49,6 +49,11 @@ pub fn user(suite: &C2sSuite, name: &str) -> TestResult<Client> {
     suite.connect(name, PASSWORD, "desk")
 }
 
+/// How many write transactions the server opened.
+pub fn write_transactions(suite: &C2sSuite) -> TestResult<u64> {
+    suite.metric_value("lonewolf_storage_write_wait_duration_seconds_count{store=\"primary\"}")
+}
+
 pub fn request(kind: &str, to: Option<&str>, actions: &str) -> String {
     request_in(PUBSUB, kind, to, actions)
 }
@@ -89,6 +94,17 @@ pub fn receive_other_than_presence(client: &mut Client) -> TestResult<Element> {
             return Ok(stanza);
         }
     }
+}
+
+/// Receives the reply to a request and the notification that it causes, which can come in either order.
+pub fn receive_reply_and_message(client: &mut Client) -> TestResult<(Element, Element)> {
+    let first = receive_other_than_presence(client)?;
+    let second = receive_other_than_presence(client)?;
+    Ok(if first.name == "iq" {
+        (first, second)
+    } else {
+        (second, first)
+    })
 }
 
 /// Returns the ID of the next request, which must ask `to` for the content of `ver`.
@@ -256,7 +272,20 @@ pub fn want(
 }
 
 pub fn item(node: &str, id: &str) -> String {
-    format!("<items node='{node}'><item id='{id}'>{STORED_TUNE}</item></items>")
+    item_with(node, id, TUNE)
+}
+
+/// The content of a notification of an item that was published with this payload.
+pub fn item_with(node: &str, id: &str, payload: &str) -> String {
+    format!(
+        "<items node='{node}'><item id='{id}'>{}</item></items>",
+        stored(payload)
+    )
+}
+
+/// A payload as the server keeps it.
+pub fn stored(payload: &str) -> String {
+    payload.replacen(" xmlns=", " xml:lang='' xml:space='default' xmlns=", 1)
 }
 
 pub fn retraction(node: &str, id: &str) -> String {
@@ -404,13 +433,7 @@ pub fn subscribe_to_items(
     let [owner, jid, _] = route;
     let actions = subscription("subscribe", node, jid);
     client.send(&request_in(PUBSUB, "set", Some(owner), &actions))?;
-    let first = receive_other_than_presence(client)?;
-    let second = receive_other_than_presence(client)?;
-    let (reply, message) = if first.name == "iq" {
-        (first, second)
-    } else {
-        (second, first)
-    };
+    let (reply, message) = receive_reply_and_message(client)?;
     assert_subscribed(&reply, node, jid)?;
     let (_, stamp) = check_notification(&message, route, content)?;
     stamp.ok_or_else(|| format!("no stamp: {content}").into())
@@ -528,6 +551,10 @@ pub fn publish_with(
         "set",
         &format!("{}{options}", publishing(node, id, payload)),
     )?;
+    assert_published(&reply, node, id)
+}
+
+pub fn assert_published(reply: &Element, node: &str, id: &str) -> TestResult {
     assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
     let [pubsub] = reply.children.as_slice() else {
         return Err(format!("expected one payload: {reply:?}").into());

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 
 use ::redb::backends::InMemoryBackend;
 use ::redb::{
@@ -9,6 +9,7 @@ use ::redb::{
     TableDefinition, Value,
 };
 use futures_executor::block_on;
+use lonewolf_auth::scram::{ScramCredentials, ScramVerifier, ScramVerifierData};
 
 use super::redb::{ITEM_ORDER, ITEMS, NODES, SERVICES, SUBSCRIBERS, SUBSCRIPTIONS};
 use super::{
@@ -16,13 +17,15 @@ use super::{
     NewPubsubItem, PubsubError, PubsubItemPage, PubsubPageLimits, PubsubPut, PubsubQuota,
     PubsubReads, PubsubUsage, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
-use crate::account::{AccountReads, AccountWrites};
+use crate::account::{AccountError, AccountReads, AccountWrites, NewAccount};
+use crate::bookmarks::{BookmarkReads, BookmarkSource};
 use crate::tests::{TestResult, assert_storage_error, key, new_account, write};
 use crate::{RedbBackend, RedbStorage, Storage, StorageErrorKind, WriteTransaction};
 
 const SERVICE: &str = "a@x";
 const NODE: &str = "urn:example:node";
 const PUBLISHER: &str = "a@x/desk";
+const SOURCES: [BookmarkSource; 2] = [BookmarkSource::PrivateXml, BookmarkSource::LegacyNode];
 const PUBLISHED_AT: i64 = 1_700_000_000;
 
 const QUOTA: PubsubQuota = PubsubQuota {
@@ -255,6 +258,8 @@ on_each_backend!(
     clearing_a_service_spares_services_that_share_its_prefix,
     clearing_a_subscriber_ends_the_subscriptions_of_all_its_addresses,
     a_subscriber_with_many_subscriptions_is_cleared_completely,
+    a_new_account_inherits_nothing_that_was_left_for_its_address,
+    a_refused_creation_of_an_account_clears_nothing,
     changes_to_a_missing_node_are_refused_or_report_nothing,
     a_dropped_write_leaves_every_row_unchanged,
 );
@@ -1260,6 +1265,97 @@ fn a_subscriber_with_many_subscriptions_is_cleared_completely<S: Storage + AsRef
         let reader = storage.begin_read().await?;
         assert!(all_subscriptions(&reader, SERVICE, NODE).await?.is_empty());
         assert_counters_match_rows(&storage).await
+    })
+}
+
+async fn seed_address(writer: &mut impl WriteTransaction, address: &str) -> TestResult {
+    seed_neighbours(writer, address).await?;
+    for jid in [address.to_owned(), format!("{address}/desk")] {
+        writer
+            .put_pubsub_subscription("c@x", "n", &jid, b"value", QUOTA)
+            .await?;
+    }
+    let owner = key(address)?;
+    for source in SOURCES {
+        writer.mark_bookmarks_imported(&owner, source).await?;
+    }
+    Ok(())
+}
+
+fn a_new_account_inherits_nothing_that_was_left_for_its_address<S: Storage + AsRef<Database>>(
+    storage: S,
+) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        writer.create_pubsub_node("c@x", "n", b"", QUOTA).await?;
+        seed_address(&mut writer, "b@x").await?;
+        writer.commit().await?;
+        let without = rows(&storage)?;
+
+        let mut writer = storage.begin_write().await?;
+        seed_address(&mut writer, SERVICE).await?;
+        writer.commit().await?;
+        assert_ne!(rows(&storage)?, without);
+
+        let mut dropped = storage.begin_write().await?;
+        dropped.create_account(new_account(SERVICE, 1)?).await?;
+        drop(dropped);
+        assert_ne!(rows(&storage)?, without);
+
+        let mut writer = storage.begin_write().await?;
+        writer.create_account(new_account(SERVICE, 1)?).await?;
+        writer.commit().await?;
+        assert_eq!(rows(&storage)?, without);
+        assert_counters_match_rows(&storage).await?;
+        let reader = storage.begin_read().await?;
+        for source in SOURCES {
+            assert!(!reader.bookmarks_imported(&key(SERVICE)?, source).await?);
+            assert!(reader.bookmarks_imported(&key("b@x")?, source).await?);
+        }
+        Ok(())
+    })
+}
+
+fn a_refused_creation_of_an_account_clears_nothing<S: Storage + AsRef<Database>>(
+    storage: S,
+) -> TestResult {
+    block_on(async {
+        let mut writer = storage.begin_write().await?;
+        writer.create_account(new_account(SERVICE, 1)?).await?;
+        writer.create_pubsub_node("c@x", "n", b"", QUOTA).await?;
+        for address in [SERVICE, "b@x"] {
+            seed_address(&mut writer, address).await?;
+        }
+        writer.commit().await?;
+        let before = rows(&storage)?;
+
+        let unsupported = NewAccount {
+            key: key("b@x")?,
+            credentials: ScramCredentials::new(ScramVerifier::Sha256(ScramVerifierData::new(
+                [1; 16],
+                NonZeroU32::MIN.saturating_add(4095),
+                [2; 32],
+                [3; 32],
+            ))),
+        };
+        let mut writer = storage.begin_write().await?;
+        assert!(matches!(
+            writer.create_account(new_account(SERVICE, 2)?).await,
+            Err(AccountError::AlreadyExists)
+        ));
+        assert!(matches!(
+            writer.create_account(unsupported).await,
+            Err(AccountError::UnsupportedIterations)
+        ));
+        writer.commit().await?;
+        assert_eq!(rows(&storage)?, before);
+        let reader = storage.begin_read().await?;
+        for address in [SERVICE, "b@x"] {
+            for source in SOURCES {
+                assert!(reader.bookmarks_imported(&key(address)?, source).await?);
+            }
+        }
+        Ok(())
     })
 }
 

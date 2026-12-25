@@ -29,7 +29,9 @@
 # Remove version to stop telling clients and other servers which Lonewolf release this host runs.
 # Removing blocking disables blocklist commands and enforcement.
 # Add blocking again to enforce the stored lists.
-# extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking"]
+# Remove pep to stop clients from storing data here for their contacts and other devices, such as avatars.
+# Data that they already stored stays in the database.
+# extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking", "pep"]
 
 # Quote domain names that contain dots in TOML table headers.
 # The domain below is an example.
@@ -39,8 +41,8 @@
 # federation = true
 
 # Stored profiles are public to authenticated local users and users of federated domains.
-# The list below is an example that also enables muc and pep, which are off by default.
-# extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking", "muc", "pep"]
+# The list below is an example that also enables muc, which is off by default.
+# extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking", "pep", "muc"]
 
 # Adjust roster limits to bound stored contacts and requests awaiting approval.
 # Keep roster in this host's extension list when configuring these limits.

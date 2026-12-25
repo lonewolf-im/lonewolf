@@ -5,6 +5,7 @@ use std::fs;
 use lonewolf_extension::discovery::INFO_NAMESPACE;
 
 use super::{addressed, change_rule, host_reader, mutations};
+use crate::pep::account_features;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier, mutually_subscribe};
 
 fn expect_server_feature(client: &mut Client, domain: &str, count: usize) -> TestResult {
@@ -21,9 +22,12 @@ fn expect_server_feature(client: &mut Client, domain: &str, count: usize) -> Tes
         Some(format!("alice@{domain}/desk").as_str())
     );
     let query = reply.child(INFO_NAMESPACE, "query")?;
-    let identity = query.child(INFO_NAMESPACE, "identity")?;
-    assert_eq!(identity.attribute("category"), Some("server"));
-    assert_eq!(identity.attribute("type"), Some("im"));
+    assert!(
+        query.children.iter().any(|child| {
+            child.attribute("category") == Some("server") && child.attribute("type") == Some("im")
+        }),
+        "{query:?}"
+    );
     let features = query.children.iter().filter(|child| {
         child.namespace == INFO_NAMESPACE
             && child.name == "feature"
@@ -77,7 +81,8 @@ fn blocking_is_default_and_advertised_per_host() -> TestResult {
     let mut bob = suite.connect("bob", PASSWORD, "desk")?;
     mutually_subscribe(&mut alice, "alice", &mut bob, "bob")?;
     bob.send("<iq type='get' to='alice@localhost' id='account'><query xmlns='http://jabber.org/protocol/disco#info'/></iq>")?;
-    bob.expect_xml("<iq xmlns='jabber:client' type='result' id='account' from='alice@localhost' to='bob@localhost/desk'><query xmlns='http://jabber.org/protocol/disco#info'><identity category='account' type='registered'/><feature var='http://jabber.org/protocol/disco#info'/><feature var='http://jabber.org/protocol/disco#items'/><feature var='urn:xmpp:ping'/><feature var='vcard-temp'/></query></iq>")?;
+    let eventing = account_features();
+    bob.expect_xml(&format!("<iq xmlns='jabber:client' type='result' id='account' from='alice@localhost' to='bob@localhost/desk'><query xmlns='http://jabber.org/protocol/disco#info'><identity category='account' type='registered'/><identity category='pubsub' type='pep'/><feature var='http://jabber.org/protocol/disco#info'/><feature var='http://jabber.org/protocol/disco#items'/>{eventing}<feature var='urn:xmpp:ping'/><feature var='vcard-temp'/></query></iq>"))?;
     for mut client in [alice, bob, enabled, disabled] {
         client.close()?;
     }

@@ -79,7 +79,7 @@ fn discovery(
 
 #[test]
 fn discovery_advertises_carbons_on_the_server_only() -> TestResult {
-    let suite = C2sSuite::start()?;
+    let suite = C2sSuite::with_extensions("'disco', 'carbons'")?;
     suite.create_account("alice", PASSWORD)?;
     let mut desk = suite.connect("alice", PASSWORD, "desk")?;
     discovery(
@@ -87,16 +87,14 @@ fn discovery_advertises_carbons_on_the_server_only() -> TestResult {
         "alice@localhost/desk",
         "localhost",
         true,
-        &format!(
-            "<feature var='jabber:iq:private'/><feature var='jabber:iq:roster'/><feature var='jabber:iq:version'/><feature var='msgoffline'/><feature var='urn:xmpp:blocking'/>{FEATURES}<feature var='urn:xmpp:ping'/><feature var='vcard-temp'/>"
-        ),
+        FEATURES,
     )?;
     discovery(
         &mut desk,
         "alice@localhost/desk",
         "alice@localhost",
         true,
-        "<feature var='urn:xmpp:ping'/><feature var='vcard-temp'/>",
+        "",
     )?;
     desk.close()
 }

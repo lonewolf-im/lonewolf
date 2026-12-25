@@ -7,8 +7,8 @@ use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, TestResult, mutually_subscribe};
 
 use super::fixtures::{
-    TUNE, close, configure, create, expect_silence, publish, publishing, receive_raw, regroup,
-    request, suite, user,
+    PUBSUB, STORED_TUNE, TUNE, close, configure, create, expect_items, expect_silence, publish,
+    publishing, receive_raw, regroup, request, suite, user,
 };
 
 const DISCO_INFO: &str = "http://jabber.org/protocol/disco#info";
@@ -26,11 +26,9 @@ fn info(client: &mut Client, target: &str) -> TestResult<Element> {
     reply.children.pop().ok_or_else(|| "missing query".into())
 }
 
-#[test]
-fn accounts_and_the_server_advertise_personal_eventing() -> TestResult {
-    let suite = suite("")?;
-    let mut alice = user(&suite, "alice")?;
-    let features: String = [
+/// What service discovery lists for every account that has personal eventing.
+pub fn account_features() -> String {
+    let features = [
         "access-open",
         "access-presence",
         "access-roster",
@@ -60,8 +58,16 @@ fn accounts_and_the_server_advertise_personal_eventing() -> TestResult {
         "rsm",
         "subscribe",
     ]
-    .map(|feature| format!("<feature var='http://jabber.org/protocol/pubsub#{feature}'/>"))
+    .map(|feature| format!("<feature var='{PUBSUB}#{feature}'/>"))
     .concat();
+    format!("<feature var='{PUBSUB}'/>{features}")
+}
+
+#[test]
+fn accounts_and_the_server_advertise_personal_eventing() -> TestResult {
+    let suite = suite("")?;
+    let mut alice = user(&suite, "alice")?;
+    let features = account_features();
     info(&mut alice, "alice@localhost")?.assert_xml(&format!(
         "<query xmlns='{DISCO_INFO}'><identity category='account' type='registered'/><identity category='pubsub' type='pep'/><feature var='{DISCO_INFO}'/><feature var='http://jabber.org/protocol/disco#items'/>{features}</query>"
     ))?;
@@ -72,8 +78,33 @@ fn accounts_and_the_server_advertise_personal_eventing() -> TestResult {
 }
 
 #[test]
-fn a_host_without_the_extension_has_no_personal_eventing() -> TestResult {
+fn a_host_that_sets_no_extensions_has_personal_eventing() -> TestResult {
     let suite = C2sSuite::start()?;
+    let mut alice = user(&suite, "alice")?;
+    for target in [ALICE, "localhost"] {
+        let info = info(&mut alice, target)?;
+        assert!(
+            info.children.iter().any(|child| {
+                child.attribute("category") == Some("pubsub")
+                    && child.attribute("type") == Some("pep")
+            }),
+            "{info:?}"
+        );
+    }
+    publish(&mut alice, "tune", "1", TUNE)?;
+    expect_items(
+        &mut alice,
+        "tune",
+        &format!("<item id='1'>{STORED_TUNE}</item>"),
+    )?;
+    alice.close()
+}
+
+#[test]
+fn a_host_that_leaves_the_extension_out_has_no_personal_eventing() -> TestResult {
+    let suite = C2sSuite::with_extensions(
+        "'roster', 'offline', 'disco', 'ping', 'vcard', 'carbons', 'version', 'private', 'blocking'",
+    )?;
     let mut alice = user(&suite, "alice")?;
     for target in ["alice@localhost", "localhost"] {
         let info = info(&mut alice, target)?;

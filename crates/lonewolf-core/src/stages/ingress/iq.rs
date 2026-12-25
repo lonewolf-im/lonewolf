@@ -1073,6 +1073,27 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
         stage.allocator,
         origin.session(),
     );
+    let liveness = origin.session().map(|session| session.liveness());
+    let refused = handler
+        .refuse_set(
+            request_context(
+                &answer.request,
+                &answer.arena,
+                answer.sender,
+                &discovery,
+                &delivery,
+                None,
+            )?,
+            stage.storage,
+            &delivery,
+        )
+        .await;
+    if let Err(error) = refused {
+        if liveness.as_ref().is_some_and(|session| !session.is_alive()) {
+            return Ok(IqDisposition::Done);
+        }
+        return Ok(refused_set(origin, answer, error, target_account.as_ref()));
+    }
     let mut transaction = stage.storage.begin_write().await.map_err(|error| {
         origin.report(
             storage_failure(error, "iq_set_begin_write"),
@@ -1080,7 +1101,6 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
         );
         StageFailure
     })?;
-    let liveness = origin.session().map(|session| session.liveness());
     if liveness.as_ref().is_some_and(|session| !session.is_alive()) {
         return Ok(IqDisposition::Done);
     }
@@ -1206,13 +1226,22 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
         }
         Err(error) => {
             drop(transaction);
-            if let Some(failure) = error.handler_error().failure() {
-                origin.report(failure, diagnostic_account(origin, target_account.as_ref()));
-            }
-            answer.reply = Err(error);
-            Ok(IqDisposition::Answer(answer))
+            Ok(refused_set(origin, answer, error, target_account.as_ref()))
         }
     }
+}
+
+fn refused_set<A: ChunkAllocator + Clone>(
+    origin: &Origin<'_, A>,
+    mut answer: IqAnswer<A>,
+    error: IqError,
+    target: Option<&AccountKey>,
+) -> IqDisposition<A> {
+    if let Some(failure) = error.handler_error().failure() {
+        origin.report(failure, diagnostic_account(origin, target));
+    }
+    answer.reply = Err(error);
+    IqDisposition::Answer(answer)
 }
 
 fn request_context<'a, A: ChunkAllocator + Clone>(

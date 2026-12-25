@@ -329,6 +329,33 @@ impl Harness {
         Ok(reply.map(|(xml, _)| xml))
     }
 
+    /// Asks for a `set` without a write transaction.
+    async fn refuse_early(
+        &self,
+        namespace: &str,
+        [sender, target]: [&str; 2],
+        actions: &str,
+    ) -> TestResult<Result<(), IqError>> {
+        let mut identities = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+        let sender = Jid::parse_in(sender, &mut identities)?;
+        let target = Jid::parse_in(target, &mut identities)?;
+        let payload = parse(&format!("<pubsub xmlns='{namespace}'>{actions}</pubsub>")).await?;
+        let request = IqRequest {
+            sender: sender.resolve(&identities)?,
+            target: target.resolve(&identities)?,
+            discovery: &Discovery::default(),
+            sessions: &NoRouting,
+            requester: None,
+            lang: None,
+            space: None,
+            payload: payload.value().resolve(payload.arena())?,
+        };
+        Ok(self
+            .handler(IqRequestType::Set, namespace)?
+            .refuse_set(request, &self.storage, &NoRouting)
+            .await)
+    }
+
     async fn usage(&self) -> TestResult<PubsubUsage> {
         let transaction = self.storage.begin_read().await?;
         Ok(transaction.pubsub_usage(ALICE).await?)
@@ -379,6 +406,7 @@ fn accounts_are_routed_without_a_destination_rule_and_advertise_their_service() 
     assert_eq!(
         pubsub_features(DiscoScope::Account),
         [
+            "",
             "#access-open",
             "#access-presence",
             "#access-roster",
@@ -769,6 +797,12 @@ fn everyone_else_sees_no_service_whatever_the_request() -> TestResult {
                     Err(hidden()),
                     "{sender}: {actions}"
                 );
+                if kind == IqRequestType::Set {
+                    for target in [ALICE, "nobody@example.com"] {
+                        let early = test.refuse_early(namespace, [sender, target], actions);
+                        assert_eq!(early.await?, Err(hidden()), "{sender}: {target}: {actions}");
+                    }
+                }
                 TestResult::Ok(())
             };
             for node in ["presence", "roster", "whitelist", "broken", "missing"] {
@@ -856,8 +890,43 @@ fn a_stranger_reads_an_open_node_and_needs_a_presence_subscription_for_more() ->
                 test.ask(IqRequestType::Set, STRANGER, &subscribe).await?,
                 refused(Refusal::PresenceRequired)
             );
+            for (target, expected) in [
+                (ALICE, refused(Refusal::PresenceRequired)),
+                ("nobody@example.com", Err(hidden())),
+            ] {
+                let early = test.refuse_early(NAMESPACE, [STRANGER, target], &subscribe);
+                assert_eq!(early.await?, expected, "{target}");
+            }
         }
         assert_eq!(test.usage().await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn only_strangers_are_refused_before_the_write_transaction() -> TestResult {
+    block_on(async {
+        let test = Harness::new(None).await?;
+        test.publish_everywhere().await?;
+        for sender in [DESK, CONTACT, "both@remote.example/desk"] {
+            for (namespace, actions) in [
+                (NAMESPACE, PUBLISH.to_owned()),
+                (NAMESPACE, "<publish/>".into()),
+                (
+                    NAMESPACE,
+                    format!("<subscribe node='whitelist' jid='{sender}'/>"),
+                ),
+                (
+                    NAMESPACE,
+                    format!("<unsubscribe node='open' jid='{sender}'/>"),
+                ),
+                (OWNER_NAMESPACE, DELETE.into()),
+            ] {
+                let early = test.refuse_early(namespace, [sender, ALICE], &actions);
+                assert_eq!(early.await?, Ok(()), "{sender}: {actions}");
+            }
+        }
+        assert!(test.requests()?.iter().all(|line| line.contains("publish")));
         Ok(())
     })
 }
@@ -879,6 +948,28 @@ fn a_session_of_a_deleted_account_cannot_leave_a_subscription_behind() -> TestRe
             Err(hidden())
         );
         assert_eq!(test.usage().await?, before);
+        Ok(())
+    })
+}
+
+#[test]
+fn an_open_node_is_hidden_from_strangers_when_either_account_is_gone() -> TestResult {
+    block_on(async {
+        for account in [ALICE, "stranger@example.com"] {
+            let test = Harness::new(None).await?;
+            test.publish_everywhere().await?;
+            let mut transaction = test.storage.begin_write().await?;
+            transaction.delete_account(&key(account)?).await?;
+            transaction.commit().await?;
+            let subscribe = format!("<subscribe node='open' jid='{STRANGER}'/>");
+            let early = test.refuse_early(NAMESPACE, [STRANGER, ALICE], &subscribe);
+            assert_eq!(early.await?, Err(hidden()), "{account}");
+            assert_eq!(
+                test.ask(IqRequestType::Set, STRANGER, &subscribe).await?,
+                Err(hidden()),
+                "{account}"
+            );
+        }
         Ok(())
     })
 }

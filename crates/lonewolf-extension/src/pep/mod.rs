@@ -8,7 +8,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
-use lonewolf_storage::pubsub::PubsubQuota;
+use lonewolf_storage::pubsub::{PubsubQuota, PubsubReads};
+use lonewolf_storage::roster::RosterReads;
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::JidRef;
@@ -42,7 +43,7 @@ mod requester;
 use interest::{Directory, InterestSink, Introduction, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Newcomer, Notifier};
-use requester::{Groups, groups_for, read_request, relate};
+use requester::{Groups, Relation, groups_for, is_owner, read_request, relate};
 
 pub const NAME: &str = "pep";
 
@@ -52,7 +53,8 @@ const IDENTITY: Identity = Identity {
     name: None,
 };
 const PUBLISH_OPTIONS_FEATURE: &str = "http://jabber.org/protocol/pubsub#publish-options";
-const ACCOUNT_FEATURES: [&str; 28] = [
+const ACCOUNT_FEATURES: [&str; 29] = [
+    NAMESPACE,
     "http://jabber.org/protocol/pubsub#pubsub-on-a-jid",
     "http://jabber.org/protocol/pubsub#publish",
     "http://jabber.org/protocol/pubsub#auto-create",
@@ -479,6 +481,42 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
         Err(Denial::Hidden.into())
     }
 
+    fn refuse_set<'a>(
+        &'a self,
+        request: IqRequest<'a, A>,
+        storage: &'a S,
+        hosts: &'a dyn HostLookup,
+    ) -> ExtensionFuture<'a, Result<(), IqError>> {
+        Box::pin(async move {
+            let refusal = async {
+                let owner = owner(request.target).ok()?;
+                if is_owner(&owner, request.sender) {
+                    return None;
+                }
+                let snapshot = storage.begin_read().await.ok()?;
+                let relation = relate(&owner, request.sender, &snapshot).await.ok()?;
+                if relation != Relation::Other {
+                    return None;
+                }
+                let profile = self.profile(&owner).ok()?;
+                let envelope = Envelope::read(request.payload);
+                let operation = operation_of(&envelope);
+                let parties = (&owner, request.sender, relation);
+                let denial = authorize_set(parties, envelope, profile, hosts, &snapshot)
+                    .await
+                    .err()?;
+                // The write transaction reports a failed read.
+                (denial.outcome() != RequestOutcome::Failed).then_some((operation, denial))
+            }
+            .await;
+            let Some((operation, denial)) = refusal else {
+                return Ok(());
+            };
+            self.metrics.request(operation, denial.outcome());
+            Err(denial.into())
+        })
+    }
+
     fn set<'a>(
         &'a self,
         request: IqRequest<'a, A>,
@@ -491,25 +529,16 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
             let operation = operation_of(&envelope);
             let result = async {
                 let owner = owner(request.target)?;
-                // Storage accepts any service key, so only this keeps a late write from outliving the account.
-                require_account(&owner, transaction).await?;
                 let relation = relate(&owner, request.sender, transaction).await?;
                 let profile = self.profile(&owner)?;
-                let action = read_request(envelope, IqRequestType::Set, relation, profile)?;
-                let groups = match &action {
-                    Request::Subscribe(wanted) => {
-                        // A session can outlive its account for a moment, and must not leave a subscription behind.
-                        if hosts.is_local_host(request.sender.domainpart()) {
-                            let requester = AccountKey::try_from(request.sender.bare())
-                                .map_err(|_| Denial::Hidden)?;
-                            require_account(&requester, transaction).await?;
-                        }
-                        groups_for(&owner, request.sender, relation, wanted.node, transaction)
-                            .await?
-                            .ok_or(Denial::Hidden)?
-                    }
-                    _ => Groups::new(),
-                };
+                let (action, groups) = authorize_set(
+                    (&owner, request.sender, relation),
+                    envelope,
+                    profile,
+                    hosts,
+                    transaction,
+                )
+                .await?;
                 let groups: Vec<_> = groups.iter().map(|group| &**group).collect();
                 let context = Context {
                     service: owner.as_str(),
@@ -590,6 +619,40 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
 
 fn owner(target: JidRef<'_>) -> Result<AccountKey, Refusal> {
     AccountKey::try_from(target).map_err(|_| Refusal::Internal)
+}
+
+/// Reads a `set` and refuses every stranger, so that the answer is the same before the write transaction and inside it.
+async fn authorize_set<'a, R, T>(
+    (owner, sender, relation): (&AccountKey, JidRef<'_>, Relation),
+    envelope: Result<Envelope<'a, R>, Refusal>,
+    profile: &Profile,
+    hosts: &dyn HostLookup,
+    transaction: &T,
+) -> Result<(Request<'a, R>, Groups), Denial>
+where
+    R: ArenaRead,
+    T: AccountReads + PubsubReads + RosterReads,
+{
+    // Storage accepts any service key, so only this keeps a late write from outliving the account.
+    require_account(owner, transaction).await?;
+    let action = read_request(envelope, IqRequestType::Set, relation, profile)?;
+    let groups = match &action {
+        Request::Subscribe(wanted) => {
+            // A session can outlive its account for a moment, and must not leave a subscription behind.
+            if hosts.is_local_host(sender.domainpart()) {
+                let requester = AccountKey::try_from(sender.bare()).map_err(|_| Denial::Hidden)?;
+                require_account(&requester, transaction).await?;
+            }
+            groups_for(owner, sender, relation, wanted.node, transaction)
+                .await?
+                .ok_or(Denial::Hidden)?
+        }
+        _ => Groups::new(),
+    };
+    if relation == Relation::Other {
+        return Err(Refusal::PresenceRequired.into());
+    }
+    Ok((action, groups))
 }
 
 async fn require_account<T: AccountReads>(

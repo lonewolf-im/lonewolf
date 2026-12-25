@@ -9,8 +9,10 @@ use std::num::NonZeroUsize;
 
 use lonewolf_auth::scram::{ScramCredentials, ScramHash, ScramVerifier};
 
-use crate::StorageError;
+use crate::bookmarks::{BookmarkError, BookmarkWrites};
 use crate::error::domain_error;
+use crate::pubsub::{PubsubError, PubsubWrites};
+use crate::{StorageError, StorageErrorKind};
 
 mod key;
 
@@ -78,6 +80,9 @@ pub trait AccountReads {
 pub trait AccountWrites {
     /// Creates the account and its credentials without replacement.
     ///
+    /// Clears personal eventing for the key, because a release without it leaves that data behind when it deletes an
+    /// account.
+    ///
     /// # Errors
     ///
     /// Returns [`AccountError::AlreadyExists`] if the key exists,
@@ -111,6 +116,38 @@ pub trait AccountWrites {
         key: &AccountKey,
         credentials: ScramCredentials,
     ) -> impl Future<Output = Result<(), AccountError>> + Send;
+}
+
+/// Removes what personal eventing keeps for an address, with its subscriptions to the nodes of others.
+///
+/// Drop the transaction after an error to abort every change.
+///
+/// # Errors
+///
+/// Returns the error of the storage operation that failed.
+pub async fn clear_personal_eventing<W: PubsubWrites + BookmarkWrites>(
+    transaction: &mut W,
+    key: &AccountKey,
+) -> Result<(), StorageError> {
+    transaction
+        .clear_pubsub_service(key.as_str())
+        .await
+        .map_err(pubsub_failure)?;
+    transaction
+        .clear_pubsub_subscriber(key.as_str())
+        .await
+        .map_err(pubsub_failure)?;
+    transaction
+        .clear_bookmark_marks(key)
+        .await
+        .map_err(|BookmarkError::Storage(error)| error)
+}
+
+fn pubsub_failure(error: PubsubError) -> StorageError {
+    match error {
+        PubsubError::Storage(error) => error,
+        error => StorageError::with_source(StorageErrorKind::Other, error),
+    }
 }
 
 domain_error!(AccountError, "account storage failed", {

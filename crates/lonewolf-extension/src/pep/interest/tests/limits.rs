@@ -7,7 +7,7 @@ use crate::caps::SHA_1;
 use crate::pep::interest::directory::{Admission, Answer, Query, Sighting};
 
 const EVICTED: &str = "pep_tracking_evictions_total";
-const TINY: Limits = Limits {
+pub(super) const TINY: Limits = Limits {
     contact_resources: 2,
     account_resources: 4,
     server_resources: 6,
@@ -17,15 +17,16 @@ const TINY: Limits = Limits {
     contact_queries: 2,
     domain_queries: 4,
     session_queries: 2,
+    slot: REQUEST_TIMEOUT,
 };
 
-struct Bench {
+pub(super) struct Bench {
     metrics: Arc<PepMetrics>,
-    directory: Arc<Directory>,
+    pub(super) directory: Arc<Directory>,
 }
 
 impl Bench {
-    fn new(limits: Limits) -> Self {
+    pub(super) fn new(limits: Limits) -> Self {
         let metrics = Arc::<PepMetrics>::default();
         Self {
             directory: Arc::new(Directory::with_limits(Arc::clone(&metrics), limits)),
@@ -33,7 +34,7 @@ impl Bench {
         }
     }
 
-    fn sight(&self, account: Option<&str>, jid: &str, ver: Option<&str>) -> Sighting {
+    pub(super) fn sight(&self, account: Option<&str>, jid: &str, ver: Option<&str>) -> Sighting {
         self.sight_hashed(account, jid, SHA_1, ver)
     }
 
@@ -48,7 +49,7 @@ impl Bench {
     }
 
     /// Records presence as if the roster said this about the contact. Without an account, `jid` is a session.
-    fn sight_as(
+    pub(super) fn sight_as(
         &self,
         account: Option<&str>,
         jid: &str,
@@ -78,7 +79,7 @@ impl Bench {
         }
     }
 
-    fn ask(&self, account: Option<&str>, jid: &str, ver: &str) -> Option<Query> {
+    pub(super) fn ask(&self, account: Option<&str>, jid: &str, ver: &str) -> Option<Query> {
         match self.sight(account, jid, Some(ver)) {
             Sighting::Ask(query) => Some(query),
             _ => None,
@@ -100,7 +101,7 @@ impl Bench {
         self.sample(&format!("{EVICTED}{{reason=\"{reason}\"}}"))
     }
 
-    fn sample(&self, series: &str) -> u64 {
+    pub(super) fn sample(&self, series: &str) -> u64 {
         sample(&self.metrics, series)
     }
 }
@@ -117,6 +118,7 @@ fn the_default_limits_are_the_documented_ones() {
     assert_eq!(limits.contact_queries, 2);
     assert_eq!(limits.domain_queries, 16);
     assert_eq!(limits.session_queries, 4);
+    assert_eq!(limits.slot, Duration::from_secs(20));
 }
 
 #[test]
@@ -189,7 +191,7 @@ fn a_contact_that_may_not_see_the_account_gives_way_to_one_that_may() {
 }
 
 #[test]
-fn a_held_contact_that_finds_no_room_for_its_request_is_asked_the_next_time() {
+fn a_held_contact_that_finds_no_room_for_its_request_is_asked_when_another_one_ends() {
     let bench = Bench::new(Limits {
         contact_resources: 3,
         ..TINY
@@ -198,21 +200,22 @@ fn a_held_contact_that_finds_no_room_for_its_request_is_asked_the_next_time() {
     for jid in &held {
         bench.sight_as(Some(ALICE), jid, SHA_1, Some(jid), false);
     }
+    let mut met = Introduction::default();
+    bench.directory.introduce(ALICE, BOB, "a", &mut met);
+    bench.directory.introduce(ALICE, BOB, "b", &mut met);
+    assert!(met.known.is_empty());
+    assert_eq!(met.queries.len(), 2);
     let mut asked = Vec::new();
-    for (node, expected) in [("a", 2), ("b", 1), ("c", 0)] {
-        let mut met = Introduction::default();
-        bench.directory.introduce(ALICE, BOB, node, &mut met);
-        assert!(met.known.is_empty());
-        assert_eq!(met.queries.len(), expected);
-        for mut query in met.queries {
-            let wanted = if asked.is_empty() { "other" } else { node };
-            asked.push(query.target.to.to_string());
-            query.settle(Answer::Learned(vec![wanted.into()]));
-        }
+    while let Some(mut query) = met.queries.pop() {
+        let wanted = if asked.is_empty() { "other" } else { "a" };
+        asked.push(query.target.to.to_string());
+        query.settle(Answer::Learned(vec![wanted.into()]));
+        met.queries.append(&mut query.others.queries);
     }
+    asked.sort_unstable();
     assert_eq!(asked, held);
     let owed = held.map(|jid| bench.directory.take_owed(ALICE, &jid));
-    assert_eq!(owed, [None, Some("a".into()), Some("b".into())]);
+    assert_eq!(owed, [Some("a".into()), None, Some("a".into())]);
 }
 
 #[test]
@@ -692,25 +695,33 @@ fn a_request_counts_for_the_resource_that_it_moved_to() {
         assert!(bench.ask(Some(ALICE), &resource(2), "other").is_none());
     }
     assert!(query.settle(Answer::Failed(QueryOutcome::Error)).is_some());
-    assert!(bench.ask(Some(ALICE), &resource(2), "other").is_some());
+    let next = query.others.queries.pop().unwrap();
+    assert_eq!(*next.target.to, resource(2));
 }
 
 #[test]
-fn a_skipped_resource_loses_its_interest_and_is_asked_the_next_time() {
+fn a_resource_that_waits_for_room_keeps_its_earlier_interest_until_it_is_asked() {
     let bench = Bench::new(Limits {
         session_queries: 1,
         ..TINY
     });
     bench.learn(DESK, "a");
-    let query = bench.ask(None, PHONE, "b");
+    let mut query = bench.ask(None, PHONE, "b").unwrap();
     assert!(bench.ask(None, DESK, "c").is_none());
-    let mut found = Vec::new();
-    bench
-        .directory
-        .wanting((ALICE, ALICE), "a", None, &mut found);
-    assert!(found.is_empty());
-    drop(query);
-    assert!(bench.ask(None, DESK, "c").is_some());
+    let wants = || {
+        let mut found = Vec::new();
+        bench
+            .directory
+            .wanting((ALICE, ALICE), "a", None, &mut found);
+        !found.is_empty()
+    };
+    assert!(wants());
+    query.settle(Answer::Learned(Vec::new()));
+    let mut next = query.others.queries.pop().unwrap();
+    assert_eq!(*next.target.to, *DESK);
+    assert!(wants());
+    next.settle(Answer::Failed(QueryOutcome::Error));
+    assert!(!wants());
 }
 
 #[test]

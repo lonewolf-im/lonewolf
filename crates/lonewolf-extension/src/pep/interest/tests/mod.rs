@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod limits;
+mod waiting;
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
+use std::thread;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -193,10 +195,14 @@ struct Harness {
 
 impl Harness {
     fn new() -> TestResult<Self> {
+        Self::with_limits(Limits::DEFAULT)
+    }
+
+    fn with_limits(limits: Limits) -> TestResult<Self> {
         let files = tempfile::tempdir()?;
         let storage = RedbStorage::open(files.path().join("pep.redb"))?;
         let metrics = Arc::<PepMetrics>::default();
-        let directory = Arc::new(Directory::new(Arc::clone(&metrics)));
+        let directory = Arc::new(Directory::with_limits(Arc::clone(&metrics), limits));
         let sink = Arc::<RecordingSink>::default();
         let pool = LocalPool::new();
         let harness = Self {
@@ -259,6 +265,16 @@ impl Harness {
         })
     }
 
+    /// Runs detached work until all of it waits for an answer.
+    fn run(&mut self) {
+        self.pool.run_until_stalled();
+        while self.directory.in_flight() != self.wire.asked.borrow().len() {
+            // A thread of the storage has yet to finish a read.
+            thread::yield_now();
+            self.pool.run_until_stalled();
+        }
+    }
+
     fn session(&mut self, session: &str, event: SessionEvent<'_, G>) -> TestResult {
         let mut arena = Arena::<G>::try_new(Default::default())?;
         let jid = Jid::parse_in(session, &mut arena)?;
@@ -271,7 +287,7 @@ impl Harness {
                 .session_changed(change, &self.storage, &self.wire),
         )
         .map_err(|_| "failed session observer")?;
-        self.pool.run_until_stalled();
+        self.run();
         Ok(())
     }
 
@@ -312,7 +328,7 @@ impl Harness {
                 .contact_presence(presence, &self.storage, &self.wire),
         )
         .map_err(|_| "failed contact presence observer")?;
-        self.pool.run_until_stalled();
+        self.run();
         Ok(())
     }
 
@@ -328,7 +344,7 @@ impl Harness {
     fn answer(&mut self, reply: Reply) {
         let asked = self.wire.asked.borrow_mut().remove(0);
         asked.reply.try_send(reply).unwrap();
-        self.pool.run_until_stalled();
+        self.run();
     }
 
     /// Answers the oldest request with a result that lists `features`.

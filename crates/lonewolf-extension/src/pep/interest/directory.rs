@@ -5,11 +5,13 @@ use std::hash::{BuildHasher, RandomState};
 use std::mem;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use parking_lot::{Mutex, MutexGuard};
 
-use super::Tracked;
 use super::line::Line;
+use super::room::{Marks, Room, Shares};
+use super::{REQUEST_TIMEOUT, Tracked};
 use crate::caps::{Announced, MAX_WANTED_NODES, SHA_1};
 use crate::pep::metrics::{EvictionReason, Origin, PepMetrics, QueryOutcome};
 
@@ -47,6 +49,8 @@ pub(super) struct Limits {
     pub(super) domain_queries: usize,
     /// Requests for an account's own sessions.
     pub(super) session_queries: usize,
+    /// How long a request keeps its slot when someone else wants it.
+    pub(super) slot: Duration,
 }
 
 impl Nodes {
@@ -95,7 +99,25 @@ impl Limits {
         contact_queries: 2,
         domain_queries: 16,
         session_queries: 4,
+        slot: REQUEST_TIMEOUT,
     };
+
+    fn shares(&self, origin: Origin) -> Shares {
+        match origin {
+            Origin::Local => Shares {
+                total: self.queries,
+                account: self.session_queries,
+                contact: usize::MAX,
+                domain: usize::MAX,
+            },
+            Origin::Remote => Shares {
+                total: self.queries,
+                account: self.account_queries,
+                contact: self.contact_queries,
+                domain: self.domain_queries,
+            },
+        }
+    }
 }
 
 /// The available resources that personal eventing knows, and the nodes that each one wants.
@@ -116,7 +138,11 @@ struct State {
     tracked: [usize; Origin::ALL.len()],
     cache: HashMap<Arc<str>, Nodes>,
     flights: BTreeMap<u64, Flight>,
-    /// Turns the owner and the name of a node into a short mark.
+    /// By origin.
+    rooms: [Room; Origin::ALL.len()],
+    /// The resources that wait for room and can use the answer to another one, by verification string.
+    unasked: BTreeSet<(Arc<str>, u64)>,
+    /// Turns the owner and the name of a node, or an address, into a short mark.
     marks: RandomState,
 }
 
@@ -126,6 +152,8 @@ struct Account {
     peers: HashMap<Box<str>, Vec<u64>>,
     /// The resources of contacts, those that give way first in front.
     contacts: BTreeSet<Rank>,
+    /// By origin, the turn in which a resource was last asked. The others get no earlier one than this.
+    served: [u64; Origin::ALL.len()],
 }
 
 /// Whether the contact may see the account's presence, the last refresh, and the resource.
@@ -153,12 +181,18 @@ struct News {
     receipt: Receipt,
 }
 
-/// A place in the line of a request.
 #[derive(Clone, Copy)]
-struct Wait {
-    flight: u64,
-    line: usize,
-    place: u64,
+enum Wait {
+    /// For the answer to a request in flight, at this place in one of its lines.
+    Answer {
+        flight: u64,
+        line: usize,
+        place: u64,
+        /// The turn to wait for room with, if the request ends without an answer.
+        turn: u64,
+    },
+    /// For room to send a request.
+    Room,
 }
 
 #[derive(Clone)]
@@ -169,11 +203,11 @@ struct Name {
 }
 
 impl Name {
-    /// Who shares the requests in flight with it: the account of a session, or the domain of a contact.
-    fn group(&self) -> &str {
-        match self.origin {
-            Origin::Local => &self.account,
-            Origin::Remote => domain(&self.jid),
+    fn marks(&self, marks: &RandomState) -> Marks {
+        Marks {
+            account: marks.hash_one(&self.account),
+            contact: marks.hash_one((&self.account, bare(&self.jid))),
+            domain: marks.hash_one(domain(&self.jid)),
         }
     }
 
@@ -192,7 +226,7 @@ struct Announcement {
 
 /// One request in flight. It holds one of the server's slots until it is settled or dropped.
 struct Flight {
-    /// The verification string that the answer must match. Without one, the answer is good only for the asked resource.
+    /// The verification string that the answer must match. Without one, nobody else can join the request.
     ver: Option<Arc<str>>,
     asked: u64,
     name: Name,
@@ -207,7 +241,7 @@ struct Flight {
 
 enum Turn {
     Ask(Target),
-    /// The first resource in line was not asked. It moved to the second line or was skipped.
+    /// The first resource in line was not asked. It moved to the second line or waits for room.
     Passed,
     Over,
 }
@@ -240,9 +274,12 @@ pub(super) struct Report {
 pub(super) enum Answer {
     Learned(Vec<Box<str>>),
     Failed(QueryOutcome),
+    /// The resource was not asked, because the roster no longer lets the contact see the account's presence. Holds
+    /// what the roster says instead, as in [`Admission`], or nothing when the contact must not be tracked.
+    Withdrawn(Option<bool>),
 }
 
-/// What is known about resources that were held, and the requests to send for the others.
+/// What is known about resources that were held or waited, and the requests to send for the others.
 #[derive(Default)]
 pub(in crate::pep) struct Introduction {
     pub(super) known: Vec<Report>,
@@ -255,9 +292,16 @@ pub(super) struct Query {
     flight: u64,
     pub(super) ver: Option<Arc<str>>,
     pub(super) target: Target,
+    /// Whether the resource waited, so that the roster may have changed since it was read.
+    pub(super) has_waited: bool,
+    /// How long the request has kept its slot.
+    pub(super) held: Duration,
+    /// What the last settlement did for resources that waited for something else.
+    pub(super) others: Introduction,
 }
 
 pub(super) struct Target {
+    pub(super) origin: Origin,
     pub(super) from: Box<str>,
     pub(super) to: Arc<str>,
     pub(super) node: String,
@@ -298,6 +342,8 @@ impl Directory {
     pub(super) fn with_limits(metrics: Arc<PepMetrics>, limits: Limits) -> Self {
         Self {
             state: Mutex::new(State {
+                rooms: Origin::ALL.map(|origin| Room::new(limits.shares(origin))),
+                unasked: BTreeSet::new(),
                 limits,
                 metrics,
                 last_number: 0,
@@ -431,35 +477,68 @@ impl Directory {
             if let Some(resource) = state.resources.get_mut(&id) {
                 resource.owed = Some(node.into());
             }
-            let outcome = state.announce(id, &announcement.hash, announcement.announced());
-            let Some(resource) = state.resources.get_mut(&id) else {
-                continue;
-            };
-            if resource.announcement.is_none() {
-                // Without room for a request, the next item tries again.
-                resource.announcement = Some(announcement);
-                state.hold(id, true);
-                continue;
-            }
-            match outcome {
-                Announce::Known(nodes) => introduction.known.extend(nodes.map(|nodes| Report {
-                    origin: Origin::Remote,
-                    account: Arc::clone(&resource.name.account),
-                    resource: Arc::clone(&resource.name.jid),
-                    nodes,
-                })),
-                Announce::Ask {
-                    flight,
-                    ver,
-                    target,
-                } => introduction.queries.push(Query {
-                    directory: Arc::clone(self),
-                    flight,
-                    ver,
-                    target,
-                }),
-            }
+            let announce = state.announce(id, &announcement.hash, announcement.announced());
+            self.add(introduction, &state, id, announce);
         }
+    }
+
+    fn add(
+        self: &Arc<Self>,
+        introduction: &mut Introduction,
+        state: &State,
+        id: u64,
+        announce: Announce,
+    ) {
+        match announce {
+            Announce::Known(nodes) => introduction
+                .known
+                .extend(nodes.and_then(|nodes| state.report(id, nodes))),
+            Announce::Ask(start) => introduction.queries.push(self.query(start)),
+        }
+    }
+
+    fn query(self: &Arc<Self>, start: Start) -> Query {
+        let Start {
+            flight,
+            ver,
+            target,
+            has_waited,
+        } = start;
+        Query {
+            directory: Arc::clone(self),
+            flight,
+            ver,
+            target,
+            has_waited,
+            held: Duration::ZERO,
+            others: Introduction::default(),
+        }
+    }
+
+    /// Asks the resources that waited for room and have it now.
+    ///
+    /// Some get their answer from the cache instead, because the lock is released while an answer is shared.
+    fn admit<'a>(
+        self: &'a Arc<Self>,
+        mut state: MutexGuard<'a, State>,
+        introduction: &mut Introduction,
+    ) {
+        loop {
+            for _ in 0..BATCH {
+                let Some(id) = state.next_with_room() else {
+                    return;
+                };
+                let announce = state.look_again(id);
+                self.add(introduction, &state, id, announce);
+            }
+            state = self.yield_lock(state);
+        }
+    }
+
+    fn yield_lock<'a>(&'a self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+        // A plain unlock lets this thread take the lock again before those that wait for it.
+        MutexGuard::unlock_fair(state);
+        self.state.lock()
     }
 
     /// Records available presence.
@@ -513,16 +592,7 @@ impl Directory {
         }
         match state.announce(id, hash, announced) {
             Announce::Known(added) => Sighting::Known(added),
-            Announce::Ask {
-                flight,
-                ver,
-                target,
-            } => Sighting::Ask(Query {
-                directory: Arc::clone(self),
-                flight,
-                ver,
-                target,
-            }),
+            Announce::Ask(start) => Sighting::Ask(self.query(start)),
         }
     }
 
@@ -541,6 +611,40 @@ impl Directory {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn in_flight(&self) -> usize {
+        self.state.lock().flights.len()
+    }
+
+    /// Caches an answer without telling the resources that wait for it, like another thread that is still sharing it.
+    #[cfg(test)]
+    pub(super) fn cache(&self, ver: &str, node: &str) {
+        let nodes = Nodes::new([node].into_iter());
+        self.state.lock().cache(&ver.into(), &nodes);
+    }
+
+    /// The resources that wait although their request fits, found without the order that they wait in.
+    #[cfg(test)]
+    pub(super) fn left_waiting(&self) -> Vec<Arc<str>> {
+        let state = self.state.lock();
+        let waiting = state.resources.values();
+        waiting
+            .filter(|resource| matches!(resource.wait, Some(Wait::Room)))
+            .filter(|resource| state.fits(&resource.name))
+            .map(|resource| Arc::clone(&resource.name.jid))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_empty(&self) -> bool {
+        let state = self.state.lock();
+        state.resources.is_empty()
+            && state.accounts.is_empty()
+            && state.flights.is_empty()
+            && state.unasked.is_empty()
+            && state.rooms.iter().all(Room::is_empty)
+    }
+
     pub(super) fn forget(&self, account: &str) {
         let mut state = self.state.lock();
         state.epoch += 1;
@@ -553,9 +657,18 @@ impl Directory {
         for id in ids {
             state.remove(id);
         }
-        for flight in state.flights.values_mut() {
+        let State {
+            flights,
+            rooms,
+            marks,
+            ..
+        } = &mut *state;
+        for (number, flight) in flights {
             if *flight.name.account == *account {
                 flight.name.forget_account();
+                let room = &mut rooms[flight.name.origin as usize];
+                room.free(*number);
+                room.take(*number, flight.name.marks(marks));
             }
         }
     }
@@ -569,56 +682,72 @@ impl Query {
             Answer::Learned(nodes) => {
                 Some(self.share(&Nodes::new(nodes.iter().map(|node| &**node))))
             }
-            Answer::Failed(outcome) => {
-                self.directory.state.lock().fail(self.flight, outcome);
-                loop {
-                    let mut state = self.directory.state.lock();
-                    for _ in 0..BATCH {
-                        match state.next_turn(self.flight) {
-                            Turn::Ask(target) => {
-                                self.target = target;
-                                return None;
-                            }
-                            Turn::Passed => {}
-                            Turn::Over => {
-                                state.flights.remove(&self.flight);
-                                return Some(Vec::new());
-                            }
-                        }
-                    }
-                    // A plain unlock lets this thread take the lock again before those that wait for it.
-                    MutexGuard::unlock_fair(state);
-                }
+            Answer::Failed(outcome) => self.move_on(|state, flight| state.fail(flight, outcome)),
+            Answer::Withdrawn(subscriber) => {
+                self.move_on(|state, flight| state.withdraw(flight, subscriber))
             }
         }
     }
 
-    fn share(&self, nodes: &Nodes) -> Vec<Report> {
-        let mut state = self.directory.state.lock();
-        let metrics = Arc::clone(&state.metrics);
-        let flight = state.flights.remove(&self.flight);
+    fn move_on(&mut self, give_up: impl FnOnce(&mut State, u64)) -> Option<Vec<Report>> {
+        let directory = Arc::clone(&self.directory);
+        let mut state = directory.state.lock();
+        give_up(&mut state, self.flight);
+        let gives_way = self.held >= state.limits.slot && state.is_slot_wanted(self.flight);
+        if gives_way {
+            state.close(self.flight);
+        }
+        loop {
+            for _ in 0..BATCH {
+                if gives_way && let Some(id) = state.first_in_line(self.flight) {
+                    let announce = state.look_again(id);
+                    directory.add(&mut self.others, &state, id, announce);
+                    continue;
+                }
+                match state.next_turn(self.flight) {
+                    Turn::Ask(target) => {
+                        self.target = target;
+                        self.has_waited = true;
+                        directory.admit(state, &mut self.others);
+                        return None;
+                    }
+                    Turn::Passed => {}
+                    Turn::Over => {
+                        state.end_flight(self.flight);
+                        directory.admit(state, &mut self.others);
+                        return Some(Vec::new());
+                    }
+                }
+            }
+            state = directory.yield_lock(state);
+        }
+    }
+
+    fn share(&mut self, nodes: &Nodes) -> Vec<Report> {
+        let directory = Arc::clone(&self.directory);
+        let mut reports = Vec::new();
+        let mut state = directory.state.lock();
         if let Some(ver) = &self.ver {
             state.cache(ver, nodes);
-        }
-        drop(state);
-        let waiting = flight.map(Flight::into_waiting).unwrap_or_default();
-        let mut reports = Vec::with_capacity(waiting.len());
-        self.release(&waiting, |state, id| {
-            if let Some(added) = state.learn(id, nodes)
-                && let Some(resource) = state.resources.get(&id)
-            {
-                let Name {
-                    origin,
-                    account,
-                    jid,
-                } = resource.name.clone();
-                reports.push(Report {
-                    origin,
-                    account,
-                    resource: jid,
-                    nodes: added,
-                });
+            // While the request is in flight, nobody else starts to wait for room with this string.
+            loop {
+                let unasked = state.unasked_with(ver);
+                for id in &unasked {
+                    reports.extend(state.learn_and_report(*id, nodes));
+                }
+                if unasked.len() < BATCH {
+                    break;
+                }
+                state = directory.yield_lock(state);
             }
+        }
+        let metrics = Arc::clone(&state.metrics);
+        let flight = state.end_flight(self.flight);
+        directory.admit(state, &mut self.others);
+        let waiting = flight.map(Flight::into_waiting).unwrap_or_default();
+        reports.reserve(waiting.len());
+        self.release(&waiting, |state, id| {
+            reports.extend(state.learn_and_report(id, nodes));
         });
         metrics.query(if self.ver.is_some() {
             QueryOutcome::Verified
@@ -645,7 +774,7 @@ impl Query {
 
 impl Drop for Query {
     fn drop(&mut self) {
-        let flight = self.directory.state.lock().flights.remove(&self.flight);
+        let flight = self.directory.state.lock().end_flight(self.flight);
         self.release(
             &flight.map(Flight::into_waiting).unwrap_or_default(),
             State::skip,
@@ -655,11 +784,14 @@ impl Drop for Query {
 
 enum Announce {
     Known(Option<Nodes>),
-    Ask {
-        flight: u64,
-        ver: Option<Arc<str>>,
-        target: Target,
-    },
+    Ask(Start),
+}
+
+struct Start {
+    flight: u64,
+    ver: Option<Arc<str>>,
+    target: Target,
+    has_waited: bool,
 }
 
 impl Announcement {
@@ -677,6 +809,11 @@ impl Announcement {
             node: &self.node,
             ver: &self.ver,
         }
+    }
+
+    /// The verification string, when an answer for it can be checked and shared.
+    fn shared_ver(&self) -> Option<&Arc<str>> {
+        (*self.hash == *SHA_1).then_some(&self.ver)
     }
 }
 
@@ -697,6 +834,7 @@ impl Resource {
         } = &self.name;
         let announcement = self.announcement.as_ref()?;
         Some(Target {
+            origin: *origin,
             from: match origin {
                 Origin::Local => domain(account).into(),
                 Origin::Remote => Box::from(&**account),
@@ -863,47 +1001,68 @@ impl State {
     }
 
     fn announce(&mut self, id: u64, hash: &str, announced: Announced<'_>) -> Announce {
-        let unchanged = self
-            .resources
-            .get(&id)
-            .and_then(|resource| resource.announcement.as_ref())
+        let Some(resource) = self.resources.get(&id) else {
+            return Announce::Known(None);
+        };
+        let unchanged = resource
+            .announcement
+            .as_ref()
             .is_some_and(|earlier| *earlier.hash == *hash && *earlier.ver == *announced.ver);
         if unchanged {
-            return Announce::Known(None);
+            let has_room = matches!(resource.wait, Some(Wait::Room)) && self.fits(&resource.name);
+            return if has_room {
+                self.look_again(id)
+            } else {
+                Announce::Known(None)
+            };
         }
         self.leave(id);
-        let cached = (hash == SHA_1)
-            .then(|| self.cache.get_key_value(announced.ver))
-            .flatten()
-            .map(|(ver, nodes)| (Arc::clone(ver), nodes.clone()));
-        let shared = (hash == SHA_1)
-            .then(|| {
-                self.flights
-                    .iter()
-                    .find(|(_, flight)| flight.ver.as_deref() == Some(announced.ver))
-            })
-            .flatten()
-            .map(|(number, _)| *number);
+        if let Some(resource) = self.resources.get_mut(&id) {
+            resource.announcement = Some(Announcement::new(hash, announced));
+        }
+        let announce = self.look_for_answer(id, None);
+        if self.waits_for_room(id) {
+            self.metrics.query(QueryOutcome::Skipped);
+        }
+        announce
+    }
+
+    /// Gives a resource that waits another chance to get its answer. Without one it keeps its turn.
+    fn look_again(&mut self, id: u64) -> Announce {
+        let turn = self.leave(id);
+        self.look_for_answer(id, turn)
+    }
+
+    /// Finds out what the resource wants from the cache or from a request, its own or that of another resource. When
+    /// there is no room for its own, it waits with this turn or with a new one.
+    fn look_for_answer(&mut self, id: u64, turn: Option<u64>) -> Announce {
         let Some(resource) = self.resources.get_mut(&id) else {
             return Announce::Known(None);
         };
-        let mut announcement = Announcement::new(hash, announced);
-        if let Some((ver, nodes)) = cached {
-            announcement.ver = ver;
-            resource.announcement = Some(announcement);
-            return Announce::Known(self.learn(id, &nodes));
-        }
-        if let Some(number) = shared {
-            resource.announcement = Some(announcement);
-            self.join(id, number, FIRST_LINE);
+        let Some(announcement) = &mut resource.announcement else {
             return Announce::Known(None);
+        };
+        let ver = announcement.shared_ver().cloned();
+        if let Some(ver) = &ver {
+            if let Some((ver, nodes)) = self.cache.get_key_value(ver) {
+                announcement.ver = Arc::clone(ver);
+                let nodes = nodes.clone();
+                return Announce::Known(self.learn(id, &nodes));
+            }
+            let shared = self
+                .flights
+                .iter()
+                .find(|(_, flight)| flight.ver.as_ref() == Some(ver))
+                .map(|(number, _)| *number);
+            if let Some(number) = shared {
+                self.join(id, number, FIRST_LINE, turn);
+                return Announce::Known(None);
+            }
         }
         let name = resource.name.clone();
-        let ver = (hash == SHA_1).then(|| Arc::clone(&announcement.ver));
-        resource.announcement = Some(announcement);
         let target = resource.target();
-        let Some(target) = target.filter(|_| self.has_share(&name, None)) else {
-            self.skip(id);
+        let Some(target) = target.filter(|_| self.fits(&name)) else {
+            self.wait_for_room(id, turn);
             return Announce::Known(None);
         };
         let number = self.number();
@@ -918,82 +1077,168 @@ impl State {
                 failed: Vec::new(),
             },
         );
-        self.join(id, number, FIRST_LINE);
-        Announce::Ask {
+        self.join(id, number, FIRST_LINE, turn);
+        self.take_slot(number);
+        Announce::Ask(Start {
             flight: number,
             ver,
             target,
+            has_waited: turn.is_some(),
+        })
+    }
+
+    /// Whether there is room for one more request in the share of `name`.
+    fn fits(&self, name: &Name) -> bool {
+        self.rooms[name.origin as usize].fits(name.marks(&self.marks), None)
+    }
+
+    /// Counts the request for the resource that it asks now, whose account goes behind the others that wait.
+    fn take_slot(&mut self, number: u64) {
+        let served = self.number();
+        let Some(flight) = self.flights.get(&number) else {
+            return;
+        };
+        let marks = flight.name.marks(&self.marks);
+        let origin = flight.name.origin as usize;
+        for room in &mut self.rooms {
+            room.free(number);
+        }
+        self.rooms[origin].take(number, marks);
+        self.rooms[origin].serve(marks, served);
+        if let Some(account) = self.accounts.get_mut(&flight.name.account) {
+            account.served[origin] = served;
         }
     }
 
-    /// Whether there is room for one more request in the share of `name`, not counting `flight`.
-    fn has_share(&self, name: &Name, flight: Option<u64>) -> bool {
-        let mut total = 0;
-        let mut account = 0;
-        let mut contact = 0;
-        let mut group = 0;
-        for (number, other) in &self.flights {
-            if flight == Some(*number) || other.name.origin != name.origin {
-                continue;
-            }
-            total += 1;
-            group += usize::from(other.name.group() == name.group());
-            if other.name.account == name.account {
-                account += 1;
-                contact += usize::from(bare(&other.name.jid) == bare(&name.jid));
-            }
-        }
-        total < self.limits.queries
-            && match name.origin {
-                Origin::Local => group < self.limits.session_queries,
-                Origin::Remote => {
-                    account < self.limits.account_queries
-                        && contact < self.limits.contact_queries
-                        && group < self.limits.domain_queries
-                }
-            }
+    fn end_flight(&mut self, number: u64) -> Option<Flight> {
+        let flight = self.flights.remove(&number)?;
+        self.rooms[flight.name.origin as usize].free(number);
+        Some(flight)
     }
 
-    fn waits_for(&self, id: u64, flight: u64) -> bool {
+    /// Lets nobody join the request anymore. It keeps its slot, so that no newcomer gets it before those that wait.
+    fn close(&mut self, number: u64) {
+        if let Some(flight) = self.flights.get_mut(&number) {
+            flight.ver = None;
+        }
+    }
+
+    /// Whether a resource that waits for room could be asked in the slot of this request.
+    fn is_slot_wanted(&self, number: u64) -> bool {
+        self.flights.get(&number).is_some_and(|flight| {
+            self.rooms[flight.name.origin as usize]
+                .next(Some(number))
+                .is_some()
+        })
+    }
+
+    fn next_with_room(&self) -> Option<u64> {
+        self.rooms.iter().find_map(|room| room.next(None))
+    }
+
+    fn first_in_line(&self, number: u64) -> Option<u64> {
+        let flight = self.flights.get(&number)?;
+        flight.lines.iter().find_map(Line::first)
+    }
+
+    /// Up to a batch of the resources that wait for room to ask for this verification string.
+    fn unasked_with(&self, ver: &Arc<str>) -> Vec<u64> {
+        self.unasked
+            .range((Arc::clone(ver), 0)..=(Arc::clone(ver), u64::MAX))
+            .map(|(_, id)| *id)
+            .take(BATCH)
+            .collect()
+    }
+
+    fn waits_for(&self, id: u64, number: u64) -> bool {
         self.resources
             .get(&id)
-            .and_then(|resource| resource.wait)
-            .is_some_and(|wait| wait.flight == flight)
+            .is_some_and(|resource| match resource.wait {
+                Some(Wait::Answer { flight, .. }) => flight == number,
+                Some(Wait::Room) | None => false,
+            })
     }
 
-    fn join(&mut self, id: u64, number: u64, line: usize) {
+    fn waits_for_room(&self, id: u64) -> bool {
+        self.resources
+            .get(&id)
+            .is_some_and(|resource| matches!(resource.wait, Some(Wait::Room)))
+    }
+
+    fn join(&mut self, id: u64, number: u64, line: usize, turn: Option<u64>) {
         let place = self.number();
         if let Some(resource) = self.resources.get_mut(&id)
             && let Some(flight) = self.flights.get_mut(&number)
         {
             flight.lines[line].join(&resource.name.account, place, id);
-            resource.wait = Some(Wait {
+            resource.wait = Some(Wait::Answer {
                 flight: number,
                 line,
                 place,
+                turn: turn.unwrap_or(place),
             });
+        }
+    }
+
+    fn wait_for_room(&mut self, id: u64, turn: Option<u64>) {
+        let number = self.number();
+        let Some(resource) = self.resources.get_mut(&id) else {
+            return;
+        };
+        let origin = resource.name.origin as usize;
+        let served = self
+            .accounts
+            .get(&resource.name.account)
+            .map_or(0, |account| account.served[origin]);
+        let turn = turn.unwrap_or(number).max(served);
+        self.rooms[origin].wait(resource.name.marks(&self.marks), id, turn);
+        resource.wait = Some(Wait::Room);
+        let announcement = resource.announcement.as_ref();
+        if let Some(ver) = announcement.and_then(Announcement::shared_ver) {
+            self.unasked.insert((Arc::clone(ver), id));
         }
     }
 
     /// Gives up on the asked resource.
     fn fail(&mut self, number: u64, outcome: QueryOutcome) {
         self.metrics.query(outcome);
-        let end = self.number();
-        let Some(flight) = self.flights.get_mut(&number) else {
-            return;
-        };
-        if flight.name.origin == Origin::Remote
+        if let Some(flight) = self.flights.get_mut(&number)
+            && flight.name.origin == Origin::Remote
             && flight.failed.len() < MAX_FAILED
             && !flight.has_failed(&flight.name)
         {
             flight.failed.push(domain(&flight.name.jid).into());
         }
+        if let Some(asked) = self.end_turn(number) {
+            self.lose(asked);
+        }
+    }
+
+    /// Treats the asked resource like one that the roster was just read for.
+    fn withdraw(&mut self, number: u64, subscriber: Option<bool>) {
+        let Some(asked) = self.end_turn(number) else {
+            return;
+        };
+        if subscriber.is_none() {
+            self.remove(asked);
+            return;
+        }
+        self.leave(asked);
+        if let Some(resource) = self.resources.get_mut(&asked) {
+            resource.nodes = Nodes::default();
+            resource.owed = None;
+        }
+        self.hold(asked, true);
+    }
+
+    /// Returns the asked resource if it still waits for the answer.
+    fn end_turn(&mut self, number: u64) -> Option<u64> {
+        let end = self.number();
+        let flight = self.flights.get_mut(&number)?;
         flight.lines[flight.turn].pass(&flight.name.account, end);
         flight.end_turn();
         let asked = flight.asked;
-        if self.waits_for(asked, number) {
-            self.lose(asked);
-        }
+        self.waits_for(asked, number).then_some(asked)
     }
 
     /// Looks at the first resource in line, and asks it in the slot of the request if it can be asked now.
@@ -1013,7 +1258,8 @@ impl State {
         };
         let name = resource.name.clone();
         let has_failed = flight.has_failed(&name);
-        let has_share = self.has_share(&name, Some(number));
+        let has_share =
+            self.rooms[name.origin as usize].fits(name.marks(&self.marks), Some(number));
         let moves = line == FIRST_LINE && (has_failed || !has_share);
         let target = resource.target().filter(|_| has_share && !moves);
         if let Some(target) = target {
@@ -1021,13 +1267,15 @@ impl State {
                 flight.asked = id;
                 flight.name = name;
             }
+            self.take_slot(number);
             return Turn::Ask(target);
         }
+        let turn = self.leave(id);
         if moves {
-            self.leave(id);
-            self.join(id, number, SECOND_LINE);
+            self.join(id, number, SECOND_LINE, turn);
         } else {
-            self.skip(id);
+            self.metrics.query(QueryOutcome::Skipped);
+            self.wait_for_room(id, turn);
         }
         if !has_share {
             let end = self.number();
@@ -1038,12 +1286,29 @@ impl State {
         Turn::Passed
     }
 
-    fn leave(&mut self, id: u64) {
-        if let Some(resource) = self.resources.get_mut(&id)
-            && let Some(wait) = resource.wait.take()
-            && let Some(flight) = self.flights.get_mut(&wait.flight)
-        {
-            flight.lines[wait.line].leave(&resource.name.account, wait.place);
+    /// Returns the turn that the resource gives up.
+    fn leave(&mut self, id: u64) -> Option<u64> {
+        let resource = self.resources.get_mut(&id)?;
+        match resource.wait.take()? {
+            Wait::Answer {
+                flight,
+                line,
+                place,
+                turn,
+            } => {
+                if let Some(flight) = self.flights.get_mut(&flight) {
+                    flight.lines[line].leave(&resource.name.account, place);
+                }
+                Some(turn)
+            }
+            Wait::Room => {
+                let announcement = resource.announcement.as_ref();
+                if let Some(ver) = announcement.and_then(Announcement::shared_ver) {
+                    self.unasked.remove(&(Arc::clone(ver), id));
+                }
+                let account = resource.name.marks(&self.marks).account;
+                self.rooms[resource.name.origin as usize].leave(account, id)
+            }
         }
     }
 
@@ -1064,13 +1329,32 @@ impl State {
 
     /// Returns the nodes that the resource did not want before.
     fn learn(&mut self, id: u64, nodes: &Nodes) -> Option<Nodes> {
+        self.leave(id);
         let resource = self.resources.get_mut(&id)?;
-        resource.wait = None;
         let earlier = mem::replace(&mut resource.nodes, nodes.clone());
         let owed = resource.owed.take();
         resource.owed = owed.filter(|node| resource.wants(node));
         let added = nodes.added_to(&earlier);
         (!added.is_empty()).then_some(added)
+    }
+
+    fn learn_and_report(&mut self, id: u64, nodes: &Nodes) -> Option<Report> {
+        let added = self.learn(id, nodes)?;
+        self.report(id, added)
+    }
+
+    fn report(&self, id: u64, nodes: Nodes) -> Option<Report> {
+        let Name {
+            origin,
+            account,
+            jid,
+        } = self.resources.get(&id)?.name.clone();
+        Some(Report {
+            origin,
+            account,
+            resource: jid,
+            nodes,
+        })
     }
 
     /// Keeps `nodes` for other resources, unless every cached entry is in use.
@@ -1235,6 +1519,59 @@ mod tests {
             assert!(state.flights[&query.flight].failed.len() <= 32);
         }
         assert!(directory.state.lock().flights.is_empty());
+    }
+
+    #[test]
+    fn a_request_that_ends_tells_a_client_that_waits_for_room_what_is_cached_by_now() {
+        for answer in [
+            Answer::Failed(QueryOutcome::Timeout),
+            Answer::Learned(["m".into()].into()),
+        ] {
+            let limits = Limits {
+                queries: 1,
+                ..Limits::DEFAULT
+            };
+            let directory = Arc::new(Directory::with_limits(Arc::default(), limits));
+            let Sighting::Ask(mut query) = sight(&directory, "alice@example.com", BOB, "v") else {
+                panic!("not asked");
+            };
+            sight(&directory, "carol@example.com", BOB, "w");
+            directory.cache("w", "n");
+            query.settle(answer);
+            let told: Vec<_> = query
+                .others
+                .known
+                .iter()
+                .map(|report| &*report.account)
+                .collect();
+            assert_eq!(told, ["carol@example.com"]);
+        }
+    }
+
+    #[test]
+    fn a_request_that_gives_way_tells_what_another_one_learned_meanwhile() {
+        let limits = Limits {
+            queries: 1,
+            slot: Duration::ZERO,
+            ..Limits::DEFAULT
+        };
+        let directory = Arc::new(Directory::with_limits(Arc::default(), limits));
+        let Sighting::Ask(mut query) = sight(&directory, "alice@example.com", BOB, "v") else {
+            panic!("not asked");
+        };
+        sight(&directory, "carol@example.com", BOB, "v");
+        sight(&directory, "dave@example.com", BOB, "w");
+        directory.cache("v", "n");
+        query.settle(Answer::Failed(QueryOutcome::Timeout));
+        let others = &query.others;
+        let told: Vec<_> = others.known.iter().map(|report| &*report.account).collect();
+        assert_eq!(told, ["carol@example.com"]);
+        let next: Vec<_> = others
+            .queries
+            .iter()
+            .map(|next| &*next.target.from)
+            .collect();
+        assert_eq!(next, ["dave@example.com"]);
     }
 
     #[test]

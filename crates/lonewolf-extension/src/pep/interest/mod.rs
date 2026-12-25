@@ -2,9 +2,12 @@
 
 //! Learns which nodes each available resource wants, from the capabilities in its presence (XEP-0060 §9.2).
 
+use std::mem;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::roster::{RosterError, RosterJid, RosterReads, SubscriptionState};
 use lonewolf_storage::{Storage, StorageErrorKind};
@@ -30,6 +33,7 @@ use crate::{Deliver, Effects, ExtensionFuture};
 
 mod directory;
 mod line;
+mod room;
 
 use directory::{Admission, Answer, Query, Report, Sighting, Target};
 pub(super) use directory::{Directory, Introduction, NewItem, Receipt};
@@ -280,22 +284,30 @@ async fn is_subscriber<S: Storage>(
 }
 
 /// Asks one resource after another until one answers for all that wait, then reports what they want.
+///
+/// Also sends the requests that find room when one of these ends, so that no refused work can leave them behind.
 async fn resolve<A: ChunkAllocator, S: Storage>(
-    mut query: Query,
+    query: Query,
     sink: &dyn InterestSink<A, S>,
     storage: &S,
     delivery: &dyn DeliveryHandle<A>,
 ) -> Result<(), DeliveryError> {
-    let reports = loop {
-        let answer = ask(&query, delivery).await;
-        if let Some(reports) = query.settle(answer) {
-            break reports;
-        }
-    };
+    let mut asked = FuturesUnordered::new();
+    asked.push(ask(query, storage, delivery));
     let mut result = Ok(());
-    for report in &reports {
-        if let Err(error) = deliver(report, sink, storage, delivery).await {
-            result = Err(error);
+    while let Some((mut query, answer)) = asked.next().await {
+        let reports = query.settle(answer);
+        let others = mem::take(&mut query.others);
+        for query in others.queries {
+            asked.push(ask(query, storage, delivery));
+        }
+        if reports.is_none() {
+            asked.push(ask(query, storage, delivery));
+        }
+        for report in reports.iter().flatten().chain(&others.known) {
+            if let Err(error) = deliver(report, sink, storage, delivery).await {
+                result = Err(error);
+            }
         }
     }
     result
@@ -324,7 +336,48 @@ async fn deliver<A: ChunkAllocator, S: Storage>(
         .await
 }
 
-async fn ask<A: ChunkAllocator>(query: &Query, delivery: &dyn DeliveryHandle<A>) -> Answer {
+/// Returns the request with the answer to it.
+async fn ask<A: ChunkAllocator, S: Storage>(
+    mut query: Query,
+    storage: &S,
+    delivery: &dyn DeliveryHandle<A>,
+) -> (Query, Answer) {
+    let started = Instant::now();
+    let answer = match withdrawn(&query, storage, delivery).await {
+        Some(answer) => answer,
+        None => send(&query, delivery).await,
+    };
+    query.held += started.elapsed();
+    (query, answer)
+}
+
+/// Reads the roster again for a contact that waited, because the account may have stopped sharing its presence.
+async fn withdrawn<A: ChunkAllocator, S: Storage>(
+    query: &Query,
+    storage: &S,
+    delivery: &dyn DeliveryHandle<A>,
+) -> Option<Answer> {
+    let Target {
+        origin, from, to, ..
+    } = &query.target;
+    if !query.has_waited || *origin == Origin::Local {
+        return None;
+    }
+    let subscriber = async {
+        let mut arena = delivery.arena()?;
+        let account = tracked_jid(from, &mut arena)?;
+        let resource = tracked_jid(to, &mut arena)?;
+        let account = AccountKey::try_from(account.resolve(&arena)?).map_err(|_| DeliveryError)?;
+        Ok(is_subscriber(&account, resource.resolve(&arena)?, storage).await)
+    };
+    match subscriber.await {
+        Ok(Some(true)) => None,
+        Ok(subscriber) => Some(Answer::Withdrawn(subscriber)),
+        Err(DeliveryError) => Some(Answer::Failed(QueryOutcome::Error)),
+    }
+}
+
+async fn send<A: ChunkAllocator>(query: &Query, delivery: &dyn DeliveryHandle<A>) -> Answer {
     let started = Instant::now();
     let reply = match delivery
         .arena()
@@ -343,6 +396,7 @@ async fn ask<A: ChunkAllocator>(query: &Query, delivery: &dyn DeliveryHandle<A>)
         outcome = match &answer {
             Answer::Learned(_) => "learned",
             Answer::Failed(outcome) => outcome.as_str(),
+            Answer::Withdrawn(_) => "withdrawn",
         },
         latency_ms = elapsed.as_millis() as u64,
         "capability request finished"

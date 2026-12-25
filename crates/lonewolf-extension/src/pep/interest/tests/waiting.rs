@@ -1,0 +1,728 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::collections::BTreeMap;
+
+use super::limits::{Bench, TINY};
+use super::*;
+use crate::pep::interest::directory::{Answer, Query};
+
+const TIMEOUT: Answer = Answer::Failed(QueryOutcome::Timeout);
+
+/// A directory whose requests stay in flight until the test ends them.
+struct Requests {
+    bench: Bench,
+    in_flight: Vec<Query>,
+    /// Everyone who was ever asked, in this order.
+    asked: Vec<String>,
+    told: Vec<String>,
+}
+
+impl Requests {
+    fn new(limits: Limits) -> Self {
+        Self {
+            bench: Bench::new(limits),
+            in_flight: Vec::new(),
+            asked: Vec::new(),
+            told: Vec::new(),
+        }
+    }
+
+    /// Announces capabilities. Without an account, `jid` is a session.
+    fn announce(&mut self, account: Option<&str>, jid: &str, ver: &str) {
+        let query = self.bench.ask(account, jid, ver);
+        self.send(query);
+    }
+
+    fn send(&mut self, queries: impl IntoIterator<Item = Query>) {
+        for query in queries {
+            self.asked.push(query.target.to.to_string());
+            self.in_flight.push(query);
+        }
+        self.check();
+    }
+
+    /// Ends the request that is in flight for the longest time.
+    fn end_first(&mut self, answer: Answer) {
+        self.end(0, answer);
+    }
+
+    /// Ends the request to this resource.
+    fn end_of(&mut self, jid: &str, answer: Answer) {
+        self.end(self.position(jid).unwrap(), answer);
+    }
+
+    fn end(&mut self, index: usize, answer: Answer) {
+        let mut query = self.in_flight.remove(index);
+        if matches!(answer, Answer::Failed(QueryOutcome::Timeout)) {
+            query.held += REQUEST_TIMEOUT;
+        }
+        let reports = query.settle(answer);
+        let others = std::mem::take(&mut query.others);
+        if reports.is_none() {
+            self.send([query]);
+        }
+        self.send(others.queries);
+        for report in reports.iter().flatten().chain(&others.known) {
+            let nodes: Vec<_> = report.nodes.iter().collect();
+            self.told
+                .push(format!("{}: {}", report.resource, nodes.join(" ")));
+        }
+        assert!(self.bench.directory.left_waiting().is_empty());
+    }
+
+    /// Lets every request that is in flight now time out.
+    fn time_out_all(&mut self) {
+        for _ in 0..self.in_flight.len() {
+            self.end_first(TIMEOUT);
+        }
+    }
+
+    fn position(&self, jid: &str) -> Option<usize> {
+        self.in_flight
+            .iter()
+            .position(|query| *query.target.to == *jid)
+    }
+
+    fn is_asked(&self, jid: &str) -> bool {
+        self.position(jid).is_some()
+    }
+
+    fn count(&self, holds: impl Fn(&Query) -> bool) -> usize {
+        self.in_flight.iter().filter(|query| holds(query)).count()
+    }
+
+    fn check(&self) {
+        let limits = Limits::DEFAULT;
+        let mut shares = BTreeMap::<_, usize>::new();
+        for query in &self.in_flight {
+            let to = query.target.to.split_once('/').unwrap().0;
+            let (keys, most) = match query.target.origin {
+                Origin::Local => (
+                    [("sessions", ""), ("sessions of", to), ("", "")],
+                    [limits.queries, limits.session_queries, usize::MAX],
+                ),
+                Origin::Remote => (
+                    [
+                        ("contacts", ""),
+                        ("contacts of", &*query.target.from),
+                        ("domain", to.split_once('@').unwrap().1),
+                    ],
+                    [
+                        limits.queries,
+                        limits.account_queries,
+                        limits.domain_queries,
+                    ],
+                ),
+            };
+            for (key, most) in keys.into_iter().zip(most) {
+                let count = shares.entry(key).or_default();
+                *count += 1;
+                assert!(*count <= most, "{key:?}");
+            }
+            let of_contact = self.count(|other| {
+                other.target.from == query.target.from
+                    && other.target.to.split_once('/').unwrap().0 == to
+            });
+            assert!(
+                query.target.origin == Origin::Local || of_contact <= limits.contact_queries,
+                "{to}"
+            );
+        }
+    }
+}
+
+fn learned(node: &str) -> Answer {
+    Answer::Learned(vec![node.into()])
+}
+
+fn user(index: usize) -> String {
+    format!("user{index}@example.com")
+}
+
+fn session(index: usize) -> String {
+    format!("user{index}@example.com/desk")
+}
+
+#[test]
+fn an_account_learns_the_interest_of_all_clients_without_a_new_presence() -> TestResult {
+    let mut test = Harness::new()?;
+    let nodes = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let client = |index: usize| format!("c{}@remote.example/{index}", index / 3);
+    for (index, node) in nodes.into_iter().enumerate() {
+        let contact = format!("c{}@remote.example", index / 3);
+        test.subscribe(ALICE, &contact, SubscriptionState::Both)?;
+        let available = ContactPresenceKind::Available;
+        test.remote(ALICE, &client(index), available, &sha1(&[node]))?;
+    }
+    assert_eq!(test.requests().len(), 4);
+    for answered in 0..nodes.len() {
+        let request = test.requests()[0].clone();
+        let node = nodes
+            .into_iter()
+            .find(|node| request.contains(&ver(&[node])));
+        test.answer_with(&features(&[node.unwrap()]));
+        let left = nodes.len() - answered - 1;
+        assert!(test.requests().len() <= 4);
+        assert_eq!(test.requests().is_empty(), left == 0);
+    }
+    let mut told = test.sink.take();
+    told.sort_unstable();
+    let expected = nodes.into_iter().enumerate();
+    let expected = expected.map(|(index, node)| format!("{ALICE} sees {}: {node}", client(index)));
+    assert!(told.into_iter().eq(expected));
+    assert_eq!(test.sample(&queries("verified")), 9);
+    Ok(())
+}
+
+#[test]
+fn contacts_that_never_answer_do_not_keep_others_of_the_account_from_being_asked() {
+    let mut requests = Requests::new(Limits::DEFAULT);
+    for index in 0..100 {
+        let silent = format!("c{index}@silent.example/desk");
+        requests.announce(Some(ALICE), &silent, &silent);
+    }
+    requests.announce(Some(ALICE), BOB_DESK, "v");
+    assert_eq!(requests.in_flight.len(), 4);
+    assert!(!requests.is_asked(BOB_DESK));
+    for ended in 1.. {
+        requests.end_first(TIMEOUT);
+        if requests.is_asked(BOB_DESK) {
+            assert_eq!(ended, 2);
+            break;
+        }
+    }
+    requests.end_of(BOB_DESK, learned("a"));
+    assert_eq!(requests.told, [format!("{BOB_DESK}: a")]);
+}
+
+#[test]
+fn every_account_is_asked_after_a_restart_in_the_order_of_arrival() {
+    let mut requests = Requests::new(Limits::DEFAULT);
+    let sessions: Vec<_> = (0..200).map(session).collect();
+    for session in &sessions {
+        requests.announce(None, session, session);
+    }
+    assert_eq!(requests.in_flight.len(), 32);
+    while let Some(query) = requests.in_flight.first() {
+        let node = query.target.to.to_string();
+        requests.end_first(learned(&node));
+    }
+    assert_eq!(requests.asked, sessions);
+    let told: Vec<_> = sessions.iter().map(|jid| format!("{jid}: {jid}")).collect();
+    assert_eq!(requests.told, told);
+    for index in 0..200 {
+        requests.bench.directory.forget(&user(index));
+    }
+    assert!(requests.bench.directory.is_empty());
+}
+
+#[test]
+fn a_domain_that_never_answers_leaves_room_for_the_others() {
+    let mut requests = Requests::new(Limits::DEFAULT);
+    let silent = |index: usize| format!("eve{index}@silent.example/desk");
+    let healthy = |index: usize| format!("bob{index}@healthy.example/desk");
+    for index in 0..1_000 {
+        requests.announce(Some(&user(index)), &silent(index), &silent(index));
+    }
+    for index in 0..1_000 {
+        requests.announce(Some(&user(index)), &healthy(index), &healthy(index));
+    }
+    let held = |requests: &Requests, domain: &str| {
+        requests.count(|query| query.target.to.contains(domain))
+    };
+    for answered in 0..1_000 {
+        assert_eq!(held(&requests, "silent"), 16);
+        assert_eq!(held(&requests, "healthy"), 16.min(1_000 - answered));
+        requests.end_of(&healthy(answered), learned("a"));
+    }
+    assert_eq!(requests.told.len(), 1_000);
+}
+
+#[test]
+fn an_account_waits_for_one_request_of_each_account_ahead_of_it_at_most() {
+    for (accounts, rounds) in [(8, 1), (32, 2), (100, 4), (320, 11)] {
+        let mut requests = Requests::new(Limits::DEFAULT);
+        for client in 0..10 {
+            for account in 0..accounts {
+                let session = format!("{}/{client}", user(account));
+                requests.announce(None, &session, &session);
+            }
+        }
+        let honest = "carol@example.com/desk";
+        requests.announce(None, honest, "v");
+        let mut waited = 0;
+        while !requests.is_asked(honest) {
+            requests.time_out_all();
+            waited += 1;
+        }
+        assert_eq!(waited, rounds, "{accounts} accounts");
+    }
+}
+
+#[test]
+fn a_request_with_many_silent_clients_gives_way_after_one_timeout() {
+    let mut requests = Requests::new(Limits::DEFAULT);
+    for client in 0..32 {
+        for account in 0..8 {
+            let jid = format!("eve{client}@d{account}.example/desk");
+            let ver = format!("{account}/{}", client % 4);
+            requests.announce(Some(&user(account)), &jid, &ver);
+        }
+    }
+    assert_eq!(requests.in_flight.len(), 32);
+    requests.announce(Some(ALICE), BOB_DESK, "v");
+    for _ in 0..8 {
+        requests.end_first(TIMEOUT);
+        assert!(!requests.is_asked(BOB_DESK));
+    }
+    requests.end_first(TIMEOUT);
+    assert!(requests.is_asked(BOB_DESK));
+    assert_eq!(requests.in_flight.len(), 32);
+}
+
+#[test]
+fn a_request_that_fails_early_keeps_its_slot_for_the_clients_that_wait_for_it() {
+    let mut requests = Requests::new(Limits {
+        session_queries: 1,
+        ..Limits::DEFAULT
+    });
+    requests.announce(None, DESK, "v");
+    requests.announce(None, PHONE, "v");
+    let tablet = "alice@example.com/tablet";
+    requests.announce(None, tablet, "w");
+    requests.end_first(Answer::Failed(QueryOutcome::Error));
+    assert_eq!(requests.asked, [DESK, PHONE]);
+    requests.end_first(TIMEOUT);
+    assert_eq!(requests.asked, [DESK, PHONE, tablet]);
+}
+
+#[test]
+fn a_client_whose_request_gave_way_is_asked_before_those_that_came_later() {
+    let mut requests = Requests::new(Limits {
+        queries: 1,
+        ..Limits::DEFAULT
+    });
+    requests.announce(None, &session(0), "v");
+    requests.announce(None, &session(1), "v");
+    requests.announce(None, &session(2), "w");
+    for index in 3..40 {
+        requests.announce(None, &session(index), "v");
+    }
+    for _ in 1..40 {
+        requests.end_first(TIMEOUT);
+    }
+    let expected: Vec<_> = (0..40).map(session).collect();
+    assert_eq!(requests.asked, expected);
+    requests.end_first(TIMEOUT);
+    assert!(requests.in_flight.is_empty());
+}
+
+#[test]
+fn clients_that_come_back_after_every_failure_do_not_overtake_one_that_waits() {
+    const SILENT: usize = 64;
+    let mut requests = Requests::new(Limits::DEFAULT);
+    let mut round = 0;
+    let announce = |requests: &mut Requests, round: usize| {
+        for index in 0..SILENT {
+            let ver = format!("{}", (index + round) % 40);
+            requests.announce(None, &session(index), &ver);
+        }
+    };
+    announce(&mut requests, round);
+    let honest = "carol@example.com/desk";
+    requests.announce(None, honest, "39");
+    while !requests.is_asked(honest) {
+        requests.time_out_all();
+        round += 1;
+        assert!(round <= 3, "never asked");
+        announce(&mut requests, round);
+    }
+}
+
+#[test]
+fn a_client_that_failed_is_not_asked_again() {
+    let mut requests = Requests::new(Limits::DEFAULT);
+    let mut expected = Vec::new();
+    for account in 0..20 {
+        for client in 0..8 {
+            let contact = format!("c{client}@d{account}.example/desk");
+            requests.announce(Some(&user(account)), &contact, &format!("{}", client % 5));
+            expected.push(contact);
+            let session = format!("{}/{client}", user(account));
+            requests.announce(None, &session, &format!("{}", client % 5));
+            expected.push(session);
+        }
+    }
+    while !requests.in_flight.is_empty() {
+        requests.end_first(TIMEOUT);
+    }
+    requests.asked.sort_unstable();
+    expected.sort_unstable();
+    assert_eq!(requests.asked, expected);
+    assert!(requests.told.is_empty());
+}
+
+#[test]
+fn one_answer_serves_clients_that_wait_for_room_too() {
+    let mut requests = Requests::new(Limits::DEFAULT);
+    for index in 0..4 {
+        requests.announce(None, &format!("{ALICE}/{index}"), &format!("{index}"));
+    }
+    requests.announce(None, DESK, "v");
+    let carol = "carol@example.com/desk";
+    requests.announce(None, carol, "v");
+    assert!(!requests.is_asked(DESK));
+    assert_eq!(requests.in_flight.len(), 5);
+    requests.end_of(carol, learned("a"));
+    assert_eq!(requests.told, [format!("{DESK}: a"), format!("{carol}: a")]);
+    requests.time_out_all();
+    assert_eq!(requests.asked.len(), 5);
+}
+
+#[test]
+fn one_answer_serves_many_clients_that_wait_for_room_even_when_it_is_not_cached() {
+    const CLIENTS: usize = 600;
+    let mut requests = Requests::new(Limits {
+        cached: 0,
+        ..Limits::DEFAULT
+    });
+    for index in 0..32 {
+        requests.announce(None, &session(index), &format!("{index}"));
+    }
+    for index in 32..32 + CLIENTS {
+        requests.announce(None, &session(index), "v");
+    }
+    requests.end_first(TIMEOUT);
+    assert_eq!(requests.asked.len(), 33);
+    requests.end_of(&session(32), learned("a"));
+    assert_eq!(requests.told.len(), CLIENTS);
+    requests.time_out_all();
+    assert_eq!(requests.asked.len(), 33);
+}
+
+#[test]
+fn an_account_keeps_its_turn_when_more_of_its_clients_wait() {
+    let mut requests = Requests::new(Limits {
+        queries: 1,
+        ..Limits::DEFAULT
+    });
+    let clients = [
+        "carol@example.com/desk",
+        DESK,
+        "dave@example.com/desk",
+        PHONE,
+    ];
+    for client in clients {
+        requests.announce(None, client, client);
+    }
+    while !requests.in_flight.is_empty() {
+        requests.end_first(TIMEOUT);
+    }
+    assert_eq!(requests.asked, clients);
+}
+
+#[test]
+fn a_client_keeps_its_turn_when_it_joins_a_request_that_then_gives_way() {
+    let mut requests = Requests::new(Limits {
+        queries: 2,
+        ..Limits::DEFAULT
+    });
+    for (index, ver) in ["a", "b", "v", "v", "w", "x"].into_iter().enumerate() {
+        requests.announce(None, &session(index), ver);
+    }
+    for index in [0, 1, 2] {
+        requests.end_of(&session(index), TIMEOUT);
+    }
+    assert_eq!(requests.asked, [0, 1, 2, 4, 3].map(session));
+}
+
+#[test]
+fn a_request_that_nobody_else_waits_for_goes_on_in_its_own_order() {
+    let mut requests = Requests::new(Limits::DEFAULT);
+    for index in 0..10 {
+        let silent = format!("eve{index}@silent.example/desk");
+        requests.announce(Some(&user(index)), &silent, "v");
+    }
+    requests.announce(None, DESK, "v");
+    requests.end_first(TIMEOUT);
+    assert!(requests.is_asked(DESK));
+}
+
+#[test]
+fn a_request_gives_way_to_another_client_once_its_time_is_up() -> TestResult {
+    let mut test = Harness::with_limits(Limits {
+        queries: 1,
+        slot: Duration::from_nanos(1),
+        ..Limits::DEFAULT
+    })?;
+    for (client, node) in [(DESK, "a"), (PHONE, "b"), ("carol@example.com/desk", "a")] {
+        test.local(client, PresenceTransition::Initial, &sha1(&[node]))?;
+    }
+    test.answer(Err(DeliveryError));
+    assert_eq!(
+        test.requests(),
+        [request_xml("example.com", PHONE, &ver(&["b"]))]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_client_that_waits_for_room_is_told_what_the_cache_knows_by_now() -> TestResult {
+    let mut test = Harness::with_limits(Limits {
+        queries: 1,
+        ..Limits::DEFAULT
+    })?;
+    for (client, node) in [(DESK, "a"), (PHONE, "b")] {
+        test.local(client, PresenceTransition::Initial, &sha1(&[node]))?;
+    }
+    test.directory.cache(&ver(&["b"]), "b");
+    test.answer(Err(DeliveryError));
+    assert_eq!(test.sink.take(), [format!("{PHONE}: b")]);
+    assert!(test.requests().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_client_that_leaves_while_it_waits_is_not_asked() {
+    let mut requests = Requests::new(Limits::DEFAULT);
+    let client = |index: usize| format!("{ALICE}/{index}");
+    for index in 0..10 {
+        requests.announce(None, &client(index), &client(index));
+    }
+    let directory = Arc::clone(&requests.bench.directory);
+    directory.end(ALICE, &client(4));
+    requests.announce(None, &client(5), "changed");
+    requests.bench.sight(None, &client(6), None);
+    directory.end(ALICE, &client(7));
+    requests.announce(None, &client(7), "again");
+    requests.announce(None, &client(8), &client(8));
+    let mut nodes = Vec::new();
+    while let Some(query) = requests.in_flight.first() {
+        nodes.push(query.target.node.replace(&format!("{CLIENT}#"), ""));
+        requests.end_first(TIMEOUT);
+    }
+    let old = [0, 1, 2, 3, 8, 9].map(client);
+    let expected = [&old[..], &["changed".into(), "again".into()]].concat();
+    assert_eq!(nodes, expected);
+    directory.forget(ALICE);
+    assert!(directory.is_empty());
+}
+
+#[test]
+fn a_deleted_account_leaves_no_client_that_waits() {
+    let mut requests = Requests::new(Limits::DEFAULT);
+    for index in 0..8 {
+        let jid = format!("{ALICE}/{index}");
+        requests.announce(None, &jid, &jid);
+        let jid = format!("c{index}@remote.example/desk");
+        requests.announce(Some(ALICE), &jid, "sha-1 of all");
+        requests.announce(Some(ALICE), &format!("{jid}/2"), &jid);
+    }
+    let directory = Arc::clone(&requests.bench.directory);
+    directory.forget(ALICE);
+    let asked = requests.asked.len();
+    for _ in 0..asked {
+        requests.end_first(TIMEOUT);
+    }
+    assert_eq!(requests.asked.len(), asked);
+    assert!(directory.is_empty());
+}
+
+#[test]
+fn requests_that_are_dropped_leave_no_slot_behind() {
+    let mut requests = Requests::new(Limits::DEFAULT);
+    for index in 0..100 {
+        requests.announce(None, &session(index), &format!("{}", index % 40));
+    }
+    requests.in_flight.clear();
+    let directory = Arc::clone(&requests.bench.directory);
+    assert_eq!(directory.in_flight(), 0);
+    for index in 0..100 {
+        directory.end(&user(index), &session(index));
+    }
+    assert!(directory.is_empty());
+}
+
+#[test]
+fn the_domains_of_an_account_take_turns_and_so_do_the_contacts_of_a_domain() {
+    let mut requests = Requests::new(Limits {
+        account_queries: 1,
+        ..Limits::DEFAULT
+    });
+    for jid in [
+        "a@one.example/0",
+        "a@one.example/1",
+        "a@one.example/2",
+        "b@one.example/0",
+        "b@one.example/1",
+        "c@two.example/0",
+        "c@two.example/1",
+    ] {
+        requests.announce(Some(ALICE), jid, jid);
+    }
+    while !requests.in_flight.is_empty() {
+        requests.end_first(TIMEOUT);
+    }
+    assert_eq!(
+        requests.asked,
+        [
+            "a@one.example/0",
+            "a@one.example/1",
+            "c@two.example/0",
+            "b@one.example/0",
+            "c@two.example/1",
+            "a@one.example/2",
+            "b@one.example/1",
+        ]
+    );
+}
+
+#[test]
+fn a_contact_that_the_account_no_longer_shares_its_presence_with_is_not_asked() -> TestResult {
+    for (state, tracked) in [
+        (SubscriptionState::To, true),
+        (SubscriptionState::None, false),
+    ] {
+        let mut test = Harness::new()?;
+        let clients = ["a", "b", "c", "d"].map(|node| (format!("{BOB}/{node}"), node));
+        for (jid, node) in &clients {
+            let available = ContactPresenceKind::Available;
+            test.remote(ALICE, jid, available, &sha1(&[node]))?;
+        }
+        assert_eq!(test.requests().len(), 2);
+        test.subscribe(ALICE, BOB, state)?;
+        test.answer_with(&features(&["a"]));
+        assert_eq!(test.requests().len(), 1);
+        test.answer(Err(DeliveryError));
+        assert!(test.requests().is_empty());
+        for (jid, _) in &clients[2..] {
+            assert_eq!(test.directory.is_available(ALICE, jid), tracked);
+        }
+        assert_eq!(test.sink.take().len(), 1);
+        assert_eq!(test.sample(&queries("error")), 1);
+
+        test.subscribe(ALICE, BOB, SubscriptionState::Both)?;
+        let mut introduction = Introduction::default();
+        test.directory.introduce(ALICE, BOB, "c", &mut introduction);
+        assert_eq!(introduction.queries.len(), if tracked { 2 } else { 0 });
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_lost_its_subscription_starts_again_like_a_new_one() {
+    let bench = Bench::new(Limits::DEFAULT);
+    let ask = |ver: &str| bench.ask(Some(ALICE), BOB_DESK, ver).unwrap();
+    ask("v").settle(learned("a"));
+    let wanting = || {
+        let mut found = Vec::new();
+        let peer = (ALICE, BOB);
+        bench.directory.wanting(peer, "a", None, &mut found);
+        found.len()
+    };
+    let mut query = ask("w");
+    assert_eq!(wanting(), 1);
+    query.settle(Answer::Withdrawn(Some(false)));
+    assert_eq!(wanting(), 0);
+
+    let mut introduction = Introduction::default();
+    bench
+        .directory
+        .introduce(ALICE, BOB, "a", &mut introduction);
+    let mut query = introduction.queries.pop().unwrap();
+    query.settle(Answer::Withdrawn(Some(false)));
+    assert_eq!(ask("w").settle(learned("a")).unwrap().len(), 1);
+    assert_eq!(bench.directory.take_owed(ALICE, BOB_DESK), None);
+}
+
+#[test]
+fn a_contact_that_waits_for_the_answer_of_another_client_is_checked_before_it_is_asked()
+-> TestResult {
+    let mut test = Harness::new()?;
+    test.local(DESK, PresenceTransition::Initial, &sha1(&["a"]))?;
+    let available = ContactPresenceKind::Available;
+    test.remote(ALICE, BOB_DESK, available, &sha1(&["a"]))?;
+    test.local(PHONE, PresenceTransition::Initial, &sha1(&["a"]))?;
+    test.subscribe(ALICE, BOB, SubscriptionState::None)?;
+    test.answer(Err(DeliveryError));
+    assert!(!test.directory.is_available(ALICE, BOB_DESK));
+    assert_eq!(
+        test.requests(),
+        [request_xml("example.com", PHONE, &ver(&["a"]))]
+    );
+    Ok(())
+}
+
+#[test]
+fn limits_hold_and_nobody_waits_beside_free_room_whatever_happens() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut random = |below: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % below as u64) as usize
+    };
+    for round in 0..20 {
+        let mut requests = Requests::new(Limits::DEFAULT);
+        let (accounts, domains, vers) = (1 + random(60), 1 + random(6), 1 + random(400));
+        let mut created = vec![0; accounts];
+        for _ in 0..1_500 {
+            let index = random(accounts);
+            let account = user(1_000 * index + created[index]);
+            let ver = format!("{}", random(vers));
+            let jid = if random(3) == 0 {
+                format!("{account}/{}", random(6))
+            } else {
+                format!("c{}@d{}.example/{}", random(4), random(domains), random(4))
+            };
+            let is_session = jid.starts_with(&account);
+            match random(12) {
+                0 => requests.bench.directory.end(&account, &jid),
+                1 => {
+                    requests.bench.directory.forget(&account);
+                    created[index] += 1;
+                }
+                2..=4 if !requests.in_flight.is_empty() => {
+                    let index = random(requests.in_flight.len());
+                    let answer = match random(4) {
+                        0 => learned(&ver),
+                        1 => Answer::Failed(QueryOutcome::Error),
+                        2 => Answer::Withdrawn(None),
+                        _ => TIMEOUT,
+                    };
+                    requests.end(index, answer);
+                }
+                _ => requests.announce((!is_session).then_some(&*account), &jid, &ver),
+            }
+            assert!(requests.bench.directory.left_waiting().is_empty());
+            assert_eq!(
+                requests.bench.directory.in_flight(),
+                requests.in_flight.len()
+            );
+        }
+        for (index, created) in created.into_iter().enumerate() {
+            let account = user(1_000 * index + created);
+            requests.bench.directory.forget(&account);
+        }
+        while !requests.in_flight.is_empty() {
+            requests.end_first(TIMEOUT);
+        }
+        assert!(requests.bench.directory.is_empty(), "round {round}");
+    }
+}
+
+#[test]
+fn presence_with_the_same_capabilities_keeps_the_turn_of_a_client_that_waits() {
+    let mut requests = Requests::new(Limits { queries: 1, ..TINY });
+    for index in 0..4 {
+        requests.announce(None, &session(index), &format!("{index}"));
+    }
+    for index in [1, 2, 1] {
+        requests.announce(None, &session(index), &format!("{index}"));
+    }
+    while !requests.in_flight.is_empty() {
+        requests.end_first(TIMEOUT);
+    }
+    assert_eq!(requests.asked, [0, 1, 2, 3].map(session));
+    assert_eq!(requests.bench.sample(&queries("skipped")), 3);
+}

@@ -275,7 +275,10 @@ fn outcome(text: &mut String, report: &RunReport) {
         let _ = writeln!(text, "- {label}: {value}");
     };
     let percent = |part: u64, total: u64| {
-        format_value(Unit::Ratio, (total > 0).then(|| part as f64 / total as f64))
+        format_value(
+            Unit::Ratio,
+            (total > 0).then_some(part as f64 / total as f64),
+        )
     };
     match report.config.scenario {
         ScenarioConfig::Idle { .. } => {

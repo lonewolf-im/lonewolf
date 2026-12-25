@@ -66,7 +66,7 @@ impl LatencyHistogram {
         HistogramReport {
             count,
             min_us: self.minimum,
-            mean_us: (count > 0).then(|| self.sum_us as f64 / count as f64),
+            mean_us: (count > 0).then_some(self.sum_us as f64 / count as f64),
             p50_us: quantile(0.5),
             p95_us: quantile(0.95),
             p99_us: quantile(0.99),

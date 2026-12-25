@@ -159,7 +159,11 @@ pub fn start_with_contact() -> TestResult<(SingleServer, RawS2sPeer, Client)> {
     alice.send("<presence type='subscribe' to='bob@b.test'/>")?;
     let request = peer.receive()?;
     assert_eq!(request.attribute("type"), Some("subscribe"), "{request:?}");
-    peer.send("<presence type='subscribed' from='bob@b.test' to='alice@a.test'/>")?;
+    peer.send(&format!(
+        "<presence type='subscribed' from='bob@b.test' to='alice@a.test'/><iq type='get' id='settled' from='b.test' to='a.test'><query xmlns='{INFO}'/></iq>"
+    ))?;
+    let settled = peer.receive()?;
+    assert_eq!(settled.attribute("id"), Some("settled"), "{settled:?}");
     Ok((fixture, peer, alice))
 }
 

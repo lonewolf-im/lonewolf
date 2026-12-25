@@ -21,8 +21,6 @@ use lonewolf_extension::delivery::{
 use lonewolf_extension::message::MessageHandler;
 use lonewolf_extension::service::Sent;
 use lonewolf_extension::{Deliver, Effects, ExtensionFuture};
-#[cfg(test)]
-use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::offline::OfflineSequence;
 use lonewolf_storage::roster::RosterJid;

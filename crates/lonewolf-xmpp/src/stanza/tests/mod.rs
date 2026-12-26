@@ -2459,6 +2459,50 @@ fn clone_without_stream_leaves_out_only_bindings_of_the_stream_namespace()
 }
 
 #[test]
+fn cloned_children_share_storage_and_stay_within_the_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (stanza, arena) = parsed_stanza(
+        "<message xmlns:x='urn:x' xmlns:y='urn:y'><body>stream:hi</body><x:a><y:b/></x:a><skip/><x:a/></message>",
+    )?;
+    let view = stanza.resolve(&arena)?;
+    let mut separate = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
+    let mut expected = Vec::new();
+    for child in view.children()? {
+        let child = child?;
+        if child.name() == "skip" {
+            continue;
+        }
+        let mut xml = String::new();
+        child
+            .clone_without_stream_in(&mut separate)?
+            .resolve(&separate)?
+            .write_xml(&mut xml)?;
+        expected.push(xml);
+    }
+    let limit = expected.iter().map(String::len).sum();
+    for (limit, fits) in [(limit, true), (limit - 1, false)] {
+        let mut shared = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
+        let children = view.clone_children_without_stream_in(
+            |child| child.name() != "skip",
+            limit,
+            &mut shared,
+        )?;
+        assert_eq!(children.is_some(), fits);
+        assert!(shared.stats().used_bytes < separate.stats().used_bytes);
+        let mut written = Vec::new();
+        for child in children.into_iter().flatten() {
+            let mut xml = String::new();
+            child.resolve(&shared)?.write_xml(&mut xml)?;
+            written.push(xml);
+        }
+        if fits {
+            assert_eq!(written, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn detached_copy_keeps_only_the_declarations_inside_the_element()
 -> Result<(), Box<dyn std::error::Error>> {
     let (stanza, arena) = parsed_stanza(

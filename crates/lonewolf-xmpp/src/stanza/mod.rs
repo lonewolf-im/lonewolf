@@ -295,6 +295,23 @@ pub struct WrittenExtent {
     pub declarations: usize,
 }
 
+/// Counts written bytes and fails once the count passes `limit`.
+struct Counter {
+    len: usize,
+    limit: usize,
+}
+
+impl fmt::Write for Counter {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        self.len = self
+            .len
+            .checked_add(value.len())
+            .filter(|len| *len <= self.limit)
+            .ok_or(fmt::Error)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteError {
     Access(HandleError),
@@ -866,6 +883,45 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         .build_validated()
     }
 
+    /// Copies the children that `keep` accepts, without any binding of the stream namespace.
+    ///
+    /// Returns `None` as soon as the copies take more than `limit` bytes as the children of a stanza without
+    /// declarations. The copies share their bindings, but each of them declares on its own what it needs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::Access`] for an unresolved handle or
+    /// [`BuildError::Allocation`] if allocation fails.
+    pub fn clone_children_without_stream_in<A: ChunkAllocator>(
+        &self,
+        mut keep: impl FnMut(&ElementRef<'a, R>) -> bool,
+        limit: usize,
+        arena: &mut Arena<A>,
+    ) -> Result<Option<Vec<Element>>, BuildError> {
+        let mut copies = NamespaceCopies::without_stream();
+        let mut counter = Counter { len: 0, limit };
+        let mut children = Vec::new();
+        for child in self.children()? {
+            let child = child?;
+            if !keep(&child) {
+                continue;
+            }
+            let copy = child.clone_with_namespaces(arena, &mut copies)?;
+            let namespace = Some(self.namespace().as_str());
+            match copy.resolve(&*arena)?.write_in(
+                &mut counter,
+                namespace,
+                &mut Scope::default(),
+                None,
+            ) {
+                Ok(()) => children.push(copy),
+                Err(WriteError::Output(_)) => return Ok(None),
+                Err(WriteError::Access(error)) => return Err(error.into()),
+            }
+        }
+        Ok(Some(children))
+    }
+
     /// Counts the bytes of [`Self::write_xml_as`] and stops once the count passes `limit`.
     ///
     /// Returns `limit + 1` for a longer stanza.
@@ -895,20 +951,6 @@ impl<'a, R: ArenaRead> StanzaRef<'a, R> {
         namespace: StanzaNamespace,
         limit: usize,
     ) -> Result<WrittenExtent, WriteError> {
-        struct Counter {
-            len: usize,
-            limit: usize,
-        }
-        impl fmt::Write for Counter {
-            fn write_str(&mut self, value: &str) -> fmt::Result {
-                self.len = self
-                    .len
-                    .checked_add(value.len())
-                    .filter(|len| *len <= self.limit)
-                    .ok_or(fmt::Error)?;
-                Ok(())
-            }
-        }
         let mut counter = Counter { len: 0, limit };
         let mut scope = Scope::measuring();
         match self.write_scoped(namespace, &mut counter, &mut scope) {

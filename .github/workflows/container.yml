@@ -1,0 +1,32 @@
+name: Container
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - name: Log in to GitHub Container registry
+      uses: docker/login-action@4
+      with:
+        registry: ghcr.io
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    - name: Set up QEMU
+      uses: docker/setup-qemu-action@v4
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v4
+    - name: Build and push image
+      uses: docker/build-push-action@7
+      with:
+        push: true
+        platforms:
+          - linux/arm64
+          - linux/amd64
+        tags:
+          - ghcr.io/lonewolf:latest
+          - ghcr.io/lonewolf:${{ github.ref }}

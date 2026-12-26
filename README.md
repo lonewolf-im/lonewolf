@@ -72,6 +72,35 @@ takes.
 You'll need Linux or macOS, Git, a [stable Rust toolchain](https://rust-lang.org/tools/install/),
 a C compiler such as GCC or Clang, and an [XMPP client](https://xmpp.org/software/) to chat with.
 
+### Docker
+
+```toml
+[xmpp]
+[hosts."xmpp.example.com"]
+federation = true
+
+[hosts."xmpp.example.com".tls]
+provider = "letsencrypt"
+
+[letsencrypt]
+listen = ["0.0.0.0:5280"]
+```
+
+```yaml
+services:
+  lonewolf:
+    image: ghcr.io/lonewolf-im/lonewolf:latest
+    ports:
+      - 127.0.0.1:5280:5280
+      - 5222:5222
+      - 5269:5269
+    volumes:
+      - ./data:/app/data
+      - ./run:/app/run
+      - ./certs:/app/certs
+      - ./lonewolf.toml:/app/lonewolf.toml:ro
+```
+
 ### 1. Build it
 
 ```sh

@@ -1,0 +1,23 @@
+services:
+  lonewolf:
+    image: ghcr.io/lonewolf-im/lonewolf:latest
+    ports:
+      - 127.0.0.1:5222:5222
+    configs:
+      - source: lonewolf_toml
+        target: /lonewolf.toml
+    volumes:
+      - data:/app/data
+      - run:/app/run
+      - certs:/app/certs
+
+configs:
+  lonewolf_toml:
+    content: |
+      [[c2s.listeners]]
+      address = "0.0.0.0:5222"
+
+volumes:
+  data:
+  run:
+  certs:

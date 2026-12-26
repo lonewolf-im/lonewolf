@@ -242,6 +242,8 @@ struct Flight {
     turn: usize,
     /// Domains of contacts that failed to answer.
     failed: Vec<Box<str>>,
+    /// The answer, while it is being shared.
+    learned: Option<Nodes>,
 }
 
 enum Turn {
@@ -719,7 +721,15 @@ impl Query {
         loop {
             {
                 let mut state = directory.state.lock();
+                let known = state.known(self.flight);
                 for _ in 0..BATCH {
+                    if let Some(nodes) = &known
+                        && let Some(id) = state.first_in_line(self.flight)
+                    {
+                        let report = state.learn_and_report(id, nodes);
+                        self.others.known.extend(report);
+                        continue;
+                    }
                     if gives_way && let Some(id) = state.first_in_line(self.flight) {
                         let announce = state.look_again(id);
                         directory.add(&mut self.others, &state, id, announce);
@@ -754,6 +764,9 @@ impl Query {
                 let mut state = directory.state.lock();
                 if let Some(ver) = &self.ver {
                     state.cache(ver, nodes);
+                    if let Some(flight) = state.flights.get_mut(&self.flight) {
+                        flight.learned = Some(nodes.clone());
+                    }
                 }
                 for _ in 0..BATCH {
                     let Some(id) = state.next_to_tell(self.flight, self.ver.as_ref()) else {
@@ -1105,6 +1118,7 @@ impl State {
                 lines: Default::default(),
                 turn: FIRST_LINE,
                 failed: Vec::new(),
+                learned: None,
             },
         );
         self.join(id, number, FIRST_LINE, turn);
@@ -1171,6 +1185,14 @@ impl State {
         })
     }
 
+    /// The answer to this request, when another one for the same string has it and is still sharing it.
+    fn known(&self, number: u64) -> Option<Nodes> {
+        let ver = self.flights.get(&number)?.ver.as_ref()?;
+        let same = self.flights.values();
+        let mut same = same.filter(|flight| flight.ver.as_ref() == Some(ver));
+        same.find_map(|flight| flight.learned.clone())
+    }
+
     fn waits_for(&self, id: u64, number: u64) -> bool {
         self.resources
             .get(&id)
@@ -1220,7 +1242,7 @@ impl State {
         }
     }
 
-    /// Gives up on the asked resource.
+    /// Gives up on the asked resource, unless its answer is known by now. Then it stays in line to be told.
     fn fail(&mut self, number: u64, outcome: QueryOutcome) {
         self.metrics.query(outcome);
         if let Some(flight) = self.flights.get_mut(&number)
@@ -1230,7 +1252,10 @@ impl State {
         {
             flight.failed.push(domain(&flight.name.jid).into());
         }
-        if let Some(asked) = self.end_turn(number) {
+        let is_known = self.known(number).is_some();
+        if let Some(asked) = self.end_turn(number)
+            && !is_known
+        {
             self.lose(asked);
         }
     }

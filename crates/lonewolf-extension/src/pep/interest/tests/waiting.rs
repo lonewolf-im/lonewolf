@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeMap;
+use std::pin::pin;
+use std::task::{Context, Waker};
 
 use super::limits::{Bench, TINY};
 use super::*;
@@ -542,6 +544,59 @@ fn requests_for_one_hash_can_end_in_any_order() {
             };
             assert!(nodes.iter().eq(["a"]));
         }
+    }
+}
+
+#[test]
+fn a_request_that_fails_while_another_one_shares_the_answer_loses_nobody() {
+    let client = |index: usize| format!("c{index}@d{index}.example/desk");
+    for (cached, outcome) in [
+        (0, QueryOutcome::Timeout),
+        (0, QueryOutcome::Error),
+        (8, QueryOutcome::Timeout),
+        (8, QueryOutcome::Error),
+    ] {
+        let mut requests = Requests::new(Limits {
+            queries: 2,
+            cached,
+            ..Limits::DEFAULT
+        });
+        let joined = 4 + BATCH;
+        let everyone = 2..joined + 2;
+        requests.announce(Some(&user(0)), &client(0), "x");
+        requests.announce(Some(&user(1)), &client(1), "y");
+        for index in 2..joined {
+            requests.announce(Some(&user(index)), &client(index), "v");
+        }
+        requests.end_first(TIMEOUT);
+        requests.end_first(TIMEOUT);
+        for index in joined..joined + 2 {
+            requests.announce(Some(&user(index)), &client(index), "v");
+        }
+        assert_eq!(requests.asked, [0, 1, 2, 3].map(client));
+
+        let mut query = requests.in_flight.pop().unwrap();
+        let reports = {
+            let mut finish = pin!(query.finish(learned("a")));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(finish.as_mut().poll(&mut context).is_pending());
+            requests.end_of(&client(2), Answer::Failed(outcome));
+            for index in [2, joined, joined + 1] {
+                assert!(requests.told.contains(&format!("{}: a", client(index))));
+                assert!(!requests.is_asked(&client(index)));
+            }
+            block_on(finish)
+        };
+        for report in reports.iter().flatten().chain(&query.others.known) {
+            requests.told.push(format!("{}: a", report.resource));
+        }
+        requests.time_out_all();
+        requests.told.sort_unstable();
+        let mut told: Vec<_> = everyone
+            .map(|index| format!("{}: a", client(index)))
+            .collect();
+        told.sort_unstable();
+        assert_eq!(requests.told, told);
     }
 }
 

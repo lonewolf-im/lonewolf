@@ -6,6 +6,7 @@ use std::task::{Context, Waker};
 
 use super::limits::{Bench, TINY};
 use super::*;
+use crate::caps::SHA_1;
 use crate::pep::interest::directory::{Answer, Query};
 
 const TIMEOUT: Answer = Answer::Failed(QueryOutcome::Timeout);
@@ -526,14 +527,21 @@ fn requests_for_one_hash_can_end_in_any_order() {
         requests.announce(Some(&user(7)), &client(7), "x");
         assert!(!requests.is_asked(&client(7)));
 
-        requests.end_of(&client(5 - first), late());
+        let late = late();
+        let is_withdrawn = matches!(late, Answer::Withdrawn(_));
+        requests.end_of(&client(5 - first), late);
         assert_eq!(told(&requests), everyone);
         for index in 2..6 {
             let (account, client) = (user(index), client(index));
             let mut nodes = vec!["a".into(), "b".into()];
             let directory = &requests.bench.directory;
             directory.retain_wanted(&account, &client, &mut nodes);
-            assert_eq!(nodes, ["a".into()]);
+            let kept: &[_] = if is_withdrawn && index == 5 - first {
+                &[]
+            } else {
+                &["a".into()]
+            };
+            assert_eq!(nodes, kept);
         }
         requests.announce(Some(&user(8)), &client(8), "y");
         assert_eq!(requests.asked, [0, 1, 2, 3, 6, 7].map(client));
@@ -867,6 +875,169 @@ fn a_contact_that_waited_and_was_never_asked_is_checked_after_a_new_hash_too() -
         assert!(!test.directory.is_available(ALICE, BOB_DESK));
     }
     Ok(())
+}
+
+#[test]
+fn a_contact_that_waited_is_checked_for_each_of_two_presences_in_a_row() -> TestResult {
+    for (state, tracked) in [
+        (SubscriptionState::To, true),
+        (SubscriptionState::None, false),
+    ] {
+        let mut test = Harness::new()?;
+        test.local(DESK, PresenceTransition::Initial, &sha1(&["a"]))?;
+        let available = ContactPresenceKind::Available;
+        test.remote(ALICE, BOB_DESK, available, &sha1(&["a"]))?;
+        test.answer_with(&features(&["a"]));
+        test.subscribe(ALICE, BOB, state)?;
+        for node in ["b", "c"] {
+            test.receive(ALICE, BOB_DESK, available, &sha1(&[node]))?;
+        }
+        test.run();
+        assert!(test.requests().is_empty());
+        assert_eq!(test.directory.is_available(ALICE, BOB_DESK), tracked);
+        assert_eq!(test.wanting("a"), [DESK].map(Arc::from));
+        test.remote(ALICE, BOB_DESK, available, &sha1(&["d"]))?;
+        assert!(test.requests().is_empty());
+    }
+    Ok(())
+}
+
+/// Two of Bob's clients wait for the same hash and get a request each, the second one for `BOB/d`.
+fn ask_two_that_waited(requests: &mut Requests) -> [Query; 2] {
+    for (client, ver) in [("a", "a"), ("b", "b"), ("c", "v"), ("d", "v")] {
+        requests.announce(Some(ALICE), &format!("{BOB}/{client}"), ver);
+    }
+    requests.end_first(TIMEOUT);
+    requests.end_first(TIMEOUT);
+    let asked = std::mem::take(&mut requests.in_flight);
+    let asked: [Query; 2] = asked.try_into().ok().unwrap();
+    assert!(asked.iter().all(|query| query.target.needs_check));
+    asked
+}
+
+/// Whether the server would ask the resource for another hash without a look at the roster.
+fn is_admitted(requests: &Requests, jid: &str) -> bool {
+    let sighting = requests
+        .bench
+        .sight_as(Some(ALICE), jid, SHA_1, Some("other"), false);
+    matches!(sighting, Sighting::Ask(query) if !query.target.needs_check)
+}
+
+#[test]
+fn a_contact_that_waited_is_not_asked_unchecked_whatever_happens_during_the_check() {
+    type Event = fn(&mut Requests, Query, &str);
+    let events: [Event; 5] = [
+        |_, other, _| drop(other),
+        |requests, mut other, client| {
+            other.settle(learned("a"));
+            let wanted = &mut vec!["a".into()];
+            requests
+                .bench
+                .directory
+                .retain_wanted(ALICE, client, wanted);
+            assert_eq!(wanted.len(), 1);
+        },
+        |requests, mut other, client| {
+            other.settle(Answer::Failed(QueryOutcome::Error));
+            requests.announce(Some(ALICE), client, "w");
+            assert!(requests.in_flight[0].target.needs_check);
+        },
+        |requests, other, client| {
+            requests.announce(Some(ALICE), client, "w");
+            assert!(requests.in_flight.is_empty());
+            drop(other);
+        },
+        |requests, _, client| {
+            requests.bench.sight(Some(ALICE), client, None);
+        },
+    ];
+    for (event, result) in events
+        .into_iter()
+        .flat_map(|event| [None, Some(false)].map(|result| (event, result)))
+    {
+        let mut requests = Requests::new(Limits::DEFAULT);
+        let [mut checked, other] = ask_two_that_waited(&mut requests);
+        let client = checked.target.to.clone();
+        event(&mut requests, other, &client);
+        checked.settle(Answer::Withdrawn(result));
+        requests.in_flight.clear();
+        assert_eq!(
+            requests.bench.directory.is_available(ALICE, &client),
+            result.is_some()
+        );
+        assert!(!is_admitted(&requests, &client));
+    }
+}
+
+#[test]
+fn a_roster_check_counts_for_the_time_before_it_began() {
+    let client = &format!("{BOB}/c");
+    let mut requests = Requests::new(Limits::DEFAULT);
+    let [mut checked, mut other] = ask_two_that_waited(&mut requests);
+    requests.announce(Some(ALICE), client, "w");
+    checked.pass_check();
+    other.settle(TIMEOUT);
+    let asked = other.others.queries.pop().unwrap();
+    assert_eq!(&*asked.target.to, client);
+    assert!(asked.target.needs_check);
+    asked.pass_check();
+    checked.settle(TIMEOUT);
+    assert!(is_admitted(&requests, client));
+}
+
+#[test]
+fn an_old_roster_check_does_not_undo_a_newer_admission() {
+    let client = &format!("{BOB}/c");
+    let admissions: [fn(&mut Requests, &str); 4] = [
+        |requests, client| {
+            requests.announce(Some(ALICE), client, "w");
+            requests.in_flight[0].pass_check();
+        },
+        |requests, client| {
+            requests.bench.directory.end(ALICE, client);
+            requests.announce(Some(ALICE), client, "w");
+        },
+        |requests, client| {
+            requests.announce(Some(ALICE), client, "w");
+            requests.end_first(Answer::Withdrawn(Some(false)));
+            requests.announce(Some(ALICE), client, "x");
+        },
+        |requests, client| {
+            requests.announce(Some(ALICE), client, "w");
+            requests.end_first(Answer::Withdrawn(Some(false)));
+            let mut introduction = Introduction::default();
+            let directory = &requests.bench.directory;
+            directory.introduce(ALICE, BOB, "n", &mut introduction);
+            requests.send(introduction.queries);
+        },
+    ];
+    for (admit, result) in admissions
+        .into_iter()
+        .flat_map(|admit| [None, Some(false)].map(|result| (admit, result)))
+    {
+        let mut requests = Requests::new(Limits::DEFAULT);
+        let [mut checked, mut other] = ask_two_that_waited(&mut requests);
+        other.settle(TIMEOUT);
+        admit(&mut requests, client);
+        assert!(requests.is_asked(client));
+        checked.settle(Answer::Withdrawn(result));
+        requests.end_of(client, learned("a"));
+        assert_eq!(requests.told, [format!("{client}: a")]);
+    }
+}
+
+#[test]
+fn two_roster_checks_that_disagree_lead_to_another_one() {
+    let client = &format!("{BOB}/c");
+    let mut requests = Requests::new(Limits::DEFAULT);
+    let [mut checked, mut other] = ask_two_that_waited(&mut requests);
+    other.settle(TIMEOUT);
+    requests.announce(Some(ALICE), client, "w");
+    requests.in_flight[0].pass_check();
+    checked.settle(Answer::Withdrawn(None));
+    requests.end_of(client, TIMEOUT);
+    assert!(requests.bench.directory.is_available(ALICE, client));
+    assert!(!is_admitted(&requests, client));
 }
 
 #[test]

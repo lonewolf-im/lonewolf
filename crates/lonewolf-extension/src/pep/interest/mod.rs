@@ -408,10 +408,10 @@ async fn withdrawn<A: ChunkAllocator, S: Storage>(
         origin,
         from,
         to,
-        has_waited,
+        needs_check,
         ..
     } = &query.target;
-    if !has_waited || *origin == Origin::Local {
+    if !needs_check || *origin == Origin::Local {
         return None;
     }
     let subscriber = async {
@@ -422,7 +422,10 @@ async fn withdrawn<A: ChunkAllocator, S: Storage>(
         Ok(is_subscriber(&account, resource.resolve(&arena)?, storage).await)
     };
     match subscriber.await {
-        Ok(Some(true)) => None,
+        Ok(Some(true)) => {
+            query.pass_check();
+            None
+        }
         Ok(subscriber) => Some(Answer::Withdrawn(subscriber)),
         Err(DeliveryError) => Some(Answer::Failed(QueryOutcome::Error)),
     }

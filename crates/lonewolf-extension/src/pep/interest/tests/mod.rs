@@ -314,6 +314,19 @@ impl Harness {
         kind: ContactPresenceKind,
         capabilities: &str,
     ) -> TestResult {
+        self.receive(account, from, kind, capabilities)?;
+        self.run();
+        Ok(())
+    }
+
+    /// Handles presence and leaves the detached work for later.
+    fn receive(
+        &self,
+        account: &str,
+        from: &str,
+        kind: ContactPresenceKind,
+        capabilities: &str,
+    ) -> TestResult {
         let stanza = stanza(&format!(
             "<presence from='{from}' to='{account}'>{capabilities}</presence>"
         ));
@@ -328,7 +341,6 @@ impl Harness {
                 .contact_presence(presence, &self.storage, &self.wire),
         )
         .map_err(|_| "failed contact presence observer")?;
-        self.run();
         Ok(())
     }
 

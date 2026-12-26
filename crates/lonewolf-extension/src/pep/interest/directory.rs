@@ -169,8 +169,11 @@ struct Resource {
     nodes: Nodes,
     /// Set for a contact that may not see the account's presence. It is not asked for anything until it may.
     held: bool,
-    /// Whether it waited and was not asked since, so that the roster may have changed since it was read.
-    has_waited: bool,
+    /// When it last began to wait before it could be asked, as a number of [`State::number`].
+    waited: u64,
+    /// When it was last admitted, because the roster let the contact see the account's presence. After a later wait,
+    /// the roster is read again before the resource is asked.
+    admitted: u64,
     /// Since its last new announcement.
     #[cfg(test)]
     moves: usize,
@@ -310,7 +313,10 @@ pub(super) struct Target {
     pub(super) from: Box<str>,
     pub(super) to: Arc<str>,
     pub(super) node: String,
-    pub(super) has_waited: bool,
+    /// Whether the roster must be read before a contact is asked.
+    pub(super) needs_check: bool,
+    /// When the resource got its turn, as a number of [`State::number`].
+    since: u64,
 }
 
 /// A new item of a node, for the full JIDs that subscribed to the node.
@@ -687,6 +693,16 @@ impl Directory {
 }
 
 impl Query {
+    /// Records that the roster still lets the contact see the account's presence.
+    pub(super) fn pass_check(&self) {
+        let state = &mut *self.directory.state.lock();
+        if let Some(flight) = state.flights.get(&self.flight)
+            && let Some(resource) = state.resources.get_mut(&flight.asked)
+        {
+            resource.admitted = resource.admitted.max(self.target.since);
+        }
+    }
+
     /// Ends the request, or turns it into one for the next resource that waits for the same answer.
     /// Returns what to report when the request is over.
     pub(super) async fn finish(&mut self, answer: Answer) -> Option<Vec<Report>> {
@@ -700,7 +716,8 @@ impl Query {
                     .await
             }
             Answer::Withdrawn(subscriber) => {
-                self.move_on(|state, flight| state.withdraw(flight, subscriber))
+                let since = self.target.since;
+                self.move_on(|state, flight| state.withdraw(flight, since, subscriber))
                     .await
             }
         }
@@ -851,14 +868,13 @@ impl Resource {
 
     fn wait_for(&mut self, wait: Wait) {
         self.wait = Some(wait);
-        self.has_waited = true;
         #[cfg(test)]
         {
             self.moves += 1;
         }
     }
 
-    fn target(&self) -> Option<Target> {
+    fn target(&self, since: u64) -> Option<Target> {
         let Name {
             origin,
             account,
@@ -873,7 +889,8 @@ impl Resource {
             },
             to: Arc::clone(jid),
             node: format!("{}#{}", announcement.node, announcement.ver),
-            has_waited: self.has_waited,
+            needs_check: self.waited > self.admitted,
+            since,
         })
     }
 }
@@ -915,9 +932,11 @@ impl State {
     /// Returns the announcement when it no longer counts, because the resource was held and is not anymore.
     fn hold(&mut self, id: u64, held: bool) -> Option<Announcement> {
         let mut announcement = None;
+        let number = self.number();
         self.change_rank(id, |resource| {
             if mem::replace(&mut resource.held, held) && !held {
                 announcement = resource.announcement.take();
+                resource.admitted = number;
             }
         });
         announcement
@@ -975,7 +994,8 @@ impl State {
                 wait: None,
                 nodes: Nodes::default(),
                 held,
-                has_waited: false,
+                waited: 0,
+                admitted: id,
                 #[cfg(test)]
                 moves: 0,
                 owed: None,
@@ -1099,11 +1119,12 @@ impl State {
                 .map(|(number, _)| *number);
             if let Some(number) = shared.filter(|_| turn.is_none()) {
                 self.join(id, number, FIRST_LINE, turn);
+                self.delay(id);
                 return Announce::Known(None);
             }
         }
         let name = resource.name.clone();
-        let target = resource.target();
+        let target = resource.target(self.last_number);
         let Some(target) = target.filter(|_| self.fits(&name)) else {
             self.wait_for_room(id, turn);
             return Announce::Known(None);
@@ -1150,9 +1171,6 @@ impl State {
         self.rooms[origin].serve(marks, served);
         if let Some(account) = self.accounts.get_mut(&flight.name.account) {
             account.served[origin] = served;
-        }
-        if let Some(resource) = self.resources.get_mut(&flight.asked) {
-            resource.has_waited = false;
         }
     }
 
@@ -1223,7 +1241,16 @@ impl State {
         }
     }
 
+    /// Records that the resource waits, so that the roster may change before it is asked.
+    fn delay(&mut self, id: u64) {
+        let number = self.number();
+        if let Some(resource) = self.resources.get_mut(&id) {
+            resource.waited = number;
+        }
+    }
+
     fn wait_for_room(&mut self, id: u64, turn: Option<u64>) {
+        self.delay(id);
         let number = self.number();
         let Some(resource) = self.resources.get_mut(&id) else {
             return;
@@ -1260,11 +1287,18 @@ impl State {
         }
     }
 
-    /// Treats the asked resource like one that the roster was just read for.
-    fn withdraw(&mut self, number: u64, subscriber: Option<bool>) {
-        let Some(asked) = self.end_turn(number) else {
+    /// Treats the asked resource like one that the roster was just read for, also when it announced something else
+    /// since. If it was admitted in the meantime, either read can be the newer one, so the next request needs another.
+    fn withdraw(&mut self, number: u64, since: u64, subscriber: Option<bool>) {
+        self.end_turn(number);
+        let Some(asked) = self.flights.get(&number).map(|flight| flight.asked) else {
             return;
         };
+        let resource = self.resources.get(&asked);
+        if resource.is_some_and(|resource| resource.admitted > since) {
+            self.delay(asked);
+            return;
+        }
         if subscriber.is_none() {
             self.remove(asked);
             return;
@@ -1307,7 +1341,8 @@ impl State {
         let has_share =
             self.rooms[name.origin as usize].fits(name.marks(&self.marks), Some(number));
         let moves = line == FIRST_LINE && (has_failed || !has_share);
-        let target = resource.target().filter(|_| has_share && !moves);
+        let target = resource.target(self.last_number);
+        let target = target.filter(|_| has_share && !moves);
         if let Some(target) = target {
             if let Some(flight) = self.flights.get_mut(&number) {
                 flight.asked = id;
@@ -1361,9 +1396,7 @@ impl State {
     fn skip(&mut self, id: u64) {
         self.metrics.query(QueryOutcome::Skipped);
         self.lose(id);
-        if let Some(resource) = self.resources.get_mut(&id) {
-            resource.has_waited = true;
-        }
+        self.delay(id);
     }
 
     /// Leaves the resource without interest until its next presence with capabilities.

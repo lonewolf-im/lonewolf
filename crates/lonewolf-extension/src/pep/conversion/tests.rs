@@ -13,6 +13,7 @@ use lonewolf_storage::private::{PrivateXmlChange, PrivateXmlQuota, PrivateXmlWri
 use lonewolf_storage::pubsub::{NewPubsubItem, PubsubQuota, PubsubReads, PubsubWrites};
 use lonewolf_storage::{RedbStorage, WriteTransaction};
 use lonewolf_xmpp::jid::Jid;
+use proptest::prelude::*;
 
 use super::*;
 use crate::bookmarks::COMPAT_FEATURE;
@@ -1419,5 +1420,82 @@ fn the_work_on_large_rooms_yields_only_outside_the_write_transaction() -> TestRe
     imported?;
     let large = parsed.iter().filter(|bytes| **bytes > READABLE_BYTES);
     assert_eq!(large.count(), 3, "{parsed:?}");
+    Ok(())
+}
+
+/// Publishes a room if the server takes it, saves a list that changes it, and checks that every read still works.
+fn check_that_a_changed_room_is_readable(account: &Account, payload: &str) -> TestResult<bool> {
+    let publish =
+        format!("<publish node='{NATIVE_NODE}'><item id='a@r'>{payload}</item></publish>");
+    let is_accepted = matches!(account.0.set_in(NAMESPACE, PHONE, &publish), Ok(Ok(_)));
+    for name in ["B", "&lt;&quot;"] {
+        let fields = format!("autojoin='true' name='{name}'><nick>n</nick><password>p</password>");
+        account.save(&format!("<conference jid='a@r' {fields}</conference>"))??;
+        let list = account.read()??;
+        assert!(list.contains("<password>p</password>"));
+        let items = format!("<items node='{NATIVE_NODE}'/>");
+        let query = ["pubsub", NAMESPACE];
+        let kind = IqRequestType::Get;
+        block_on(account.request(&account.0.registry, kind, [PHONE, ALICE], query, &items))??;
+        let payload = &account.native()?[0].1;
+        block_on(parse_payload(payload)).map_err(|error| format!("{error:?}"))?;
+    }
+    Ok(is_accepted)
+}
+
+/// A payload near several limits of a parser at once.
+fn crowded([declarations, directives, attributes, depth]: [usize; 4], prefix: &str) -> String {
+    let declared: String = (0..declarations)
+        .map(|index| format!(" xmlns:p{index}='urn:p{index}'"))
+        .collect();
+    let directives: String = (0..directives)
+        .map(|index| format!(" xml:a{index}=''"))
+        .collect();
+    let attributes: String = (0..attributes)
+        .map(|index| format!(" a{index}=''"))
+        .collect();
+    let (open, close) = ("<a>".repeat(depth), "</a>".repeat(depth));
+    let (tag, own) = match prefix {
+        "" => ("conference".into(), format!("xmlns='{NATIVE_NODE}'")),
+        prefix => (
+            format!("{prefix}:conference"),
+            format!("xmlns='urn:own' xmlns:{prefix}='{NATIVE_NODE}'"),
+        ),
+    };
+    let colon = if prefix.is_empty() { "" } else { ":" };
+    format!(
+        "<{tag} {own}{declared}{directives}><{prefix}{colon}extensions><b{attributes}/>{open}{close}</{prefix}{colon}extensions></{tag}>"
+    )
+}
+
+#[test]
+fn a_room_at_the_limits_of_a_parser_can_be_read_after_a_list_changed_it() -> TestResult {
+    let account = Account::new(None)?;
+    for counts in [
+        [0, 252, 0, 0],
+        [60, 192, 0, 0],
+        [60, 0, 255, 0],
+        [0, 0, 0, 123],
+    ] {
+        for prefix in ["", "b"] {
+            let payload = crowded(counts, prefix);
+            assert!(
+                check_that_a_changed_room_is_readable(&account, &payload)?,
+                "{counts:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "runs in the XMPP property workflow"]
+fn property_a_room_that_a_list_changed_can_be_read() -> TestResult {
+    let account = Account::new(None)?;
+    let counts = [0..=66_usize, 0..=256, 0..=256, 0..=123];
+    proptest!(|(counts in counts, prefix in prop::sample::select(&["", "b"]))| {
+        let payload = crowded(counts, prefix);
+        check_that_a_changed_room_is_readable(&account, &payload).expect("a readable room");
+    });
     Ok(())
 }

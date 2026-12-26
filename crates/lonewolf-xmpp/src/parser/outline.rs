@@ -17,7 +17,8 @@ pub struct Outline<'a, const N: usize> {
     pub prefix: &'a str,
     /// The namespace declarations of the root, each after a space.
     pub declarations: String,
-    /// The `xml:` attributes of the root, each after a space.
+    /// The `xml:lang` and `xml:space` of the root, each after a space. A start tag has a limit of attributes, so any
+    /// others would leave no room for what a caller adds.
     pub directives: String,
     pub start_tag: &'a str,
     /// Empty when the start tag closes the root.
@@ -92,7 +93,7 @@ impl<'a, const N: usize> Outline<'a, N> {
             let name = attribute.key.into_inner();
             let kept = if attribute.key.as_namespace_binding().is_some() {
                 &mut self.declarations
-            } else if name.starts_with("xml:") {
+            } else if matches!(name, "xml:lang" | "xml:space") {
                 &mut self.directives
             } else {
                 continue;

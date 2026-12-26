@@ -70,6 +70,14 @@ pub trait PrivateXmlReads {
         namespace: &str,
         name: &str,
     ) -> impl Future<Output = Result<Option<StoredPrivateXml>, PrivateXmlError>> + Send;
+
+    /// Returns `NoAccount` or `QuotaExceeded` when [`PrivateXmlWrites::update_private_xml`] would do so.
+    fn check_private_xml(
+        &self,
+        owner: &AccountKey,
+        changes: &[PrivateXmlChange<'_>],
+        quota: PrivateXmlQuota,
+    ) -> impl Future<Output = Result<(), PrivateXmlError>> + Send;
 }
 
 /// Drop the transaction after a [`PrivateXmlError::Storage`] error to abort every change.

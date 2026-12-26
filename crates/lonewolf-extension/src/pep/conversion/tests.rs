@@ -21,7 +21,7 @@ use crate::iq::{IqRequestType, IqScope};
 use crate::observer::{SessionChange, SessionEvent};
 use crate::pep::notify::tests::{Harness, Refused};
 use crate::pep::stored_nodes;
-use crate::pep::tests::{TestRegistry, exchange, key};
+use crate::pep::tests::{TestRegistry, exchange_while, key};
 use crate::presence::PresenceTransition;
 use crate::private::NAMESPACE as PRIVATE;
 use crate::pubsub::{AccessModel, NAMESPACE, NodeConfig, OWNER_NAMESPACE, PARSED_BYTES};
@@ -40,6 +40,11 @@ const LISTED_URL: &str =
     r#"<url xmlns="storage:bookmarks" name="Folger" url="https://folger.edu/"/>"#;
 
 struct Account(Harness);
+
+/// For a request that must not open a write transaction.
+async fn no_write() -> TestResult {
+    Err("opened a write transaction".into())
+}
 
 fn room(jid: &str, name: &str) -> String {
     format!("<conference jid='{jid}' name='{name}'/>")
@@ -114,18 +119,39 @@ impl Account {
         [name, namespace]: [&str; 2],
         content: &str,
     ) -> TestResult<Result<String, Refused>> {
+        let nothing = async || Ok(());
+        self.request_while(
+            registry,
+            kind,
+            addresses,
+            [name, namespace],
+            content,
+            nothing,
+        )
+        .await
+    }
+
+    async fn request_while(
+        &self,
+        registry: &TestRegistry,
+        kind: IqRequestType,
+        addresses: [&str; 2],
+        [name, namespace]: [&str; 2],
+        content: &str,
+        meanwhile: impl AsyncFnOnce() -> TestResult,
+    ) -> TestResult<Result<String, Refused>> {
         let handler = registry
             .iq()
             .find(IqScope::Account, kind, namespace, name)
             .ok_or("missing route")?;
-        let reply = exchange(
+        let reply = exchange_while(
             handler.as_ref(),
             kind,
             addresses,
             &format!("<{name} xmlns='{namespace}'>{content}</{name}>"),
             &self.0.storage,
-            &*self.0.wire,
-            &*self.0.wire,
+            (&*self.0.wire, &*self.0.wire),
+            meanwhile,
         )
         .await?;
         Ok(reply
@@ -135,6 +161,22 @@ impl Account {
 
     fn save(&self, rooms: &str) -> TestResult<Result<String, Refused>> {
         self.ask(IqRequestType::Set, &list(rooms))
+    }
+
+    /// Saves a list, with `meanwhile` right before the write transaction opens.
+    fn save_while(
+        &self,
+        rooms: &str,
+        meanwhile: impl AsyncFnOnce() -> TestResult,
+    ) -> TestResult<Result<String, Refused>> {
+        block_on(self.request_while(
+            &self.0.registry,
+            IqRequestType::Set,
+            [DESK, ALICE],
+            ["query", PRIVATE],
+            &list(rooms),
+            meanwhile,
+        ))
     }
 
     fn read(&self) -> TestResult<Result<String, Refused>> {
@@ -640,6 +682,113 @@ fn a_list_that_is_refused_changes_nothing() -> TestResult {
 }
 
 #[test]
+fn a_list_is_refused_for_what_it_says_before_a_stored_room_is_read() -> TestResult {
+    let options = "max_items = 4\nmax_item_bytes = 1000";
+    let long = format!("{}@r", "r".repeat(MAX_PUBSUB_ITEM_ID_BYTES));
+    for rooms in [
+        "<conference name='no address'/>",
+        &room(&long, "A"),
+        &numbered(0..5, room),
+        &room("b@r", &"\"".repeat(200)),
+    ] {
+        let account = Account::new(Some(options))?;
+        account.publish("a@r", &native("A"))?;
+        PARSED_BYTES.set(0);
+        assert!(account.save_while(rooms, no_write)?.is_err());
+        assert_eq!(PARSED_BYTES.get(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_list_that_changes_nothing_opens_no_write_transaction() -> TestResult {
+    let account = Account::new(None)?;
+    let rooms = room("a@r", "A") + URL;
+    account.publish("a@r", &native("A"))?;
+    account.store_rooms(&rooms)?;
+    assert!(account.save_while(&rooms, no_write).is_err());
+    assert!(!account.is_marked()?);
+    account.save(&rooms)??;
+    assert!(account.is_marked()?);
+    for _ in 0..2 {
+        account.save_while(&rooms, no_write)??;
+    }
+
+    account.save(&room("a@r", "A"))??;
+    assert!(!account.stored()?.ok_or("missing list")?.contains("url"));
+    account.save("")??;
+    account.save_while("", no_write)??;
+    assert!(account.native()?.is_empty());
+    let samples = account.samples()?;
+    let saves = r#"legacy_requests_total{method="private_xml",operation="write",outcome="ok"} 6"#;
+    assert!(samples.contains(&saves.into()), "{samples:?}");
+    let unchanged = r#"changes_total{source="private_xml",change="unchanged"} 4"#;
+    assert!(samples.contains(&unchanged.into()), "{samples:?}");
+    Ok(())
+}
+
+/// A room with an element that no list shows.
+fn extended(jid: &str, name: &str) -> String {
+    format!(
+        "<publish node='{NATIVE_NODE}'><item id='{jid}'><conference xmlns='{NATIVE_NODE}' name='{name}'><extensions><note xmlns='urn:n'/></extensions></conference></item></publish>"
+    )
+}
+
+#[test]
+fn a_list_that_waited_ends_like_one_that_came_later() -> TestResult {
+    const OWNER: &str = OWNER_NAMESPACE;
+    let node = format!("node='{NATIVE_NODE}'");
+    let two_items = format!(
+        "<configure {node}><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var='pubsub#max_items'><value>2</value></field></x></configure>"
+    );
+    let meanwhile = [
+        vec![(NAMESPACE, extended("b@r", "B"))],
+        vec![(NAMESPACE, extended("a@r", "A"))],
+        vec![(NAMESPACE, extended("c@r", "C"))],
+        vec![(
+            NAMESPACE,
+            format!("<retract {node}><item id='b@r'/></retract>"),
+        )],
+        vec![
+            (OWNER, format!("<delete {node}/>")),
+            (NAMESPACE, extended("a@r", "A")),
+            (NAMESPACE, extended("b@r", "B")),
+        ],
+        vec![(OWNER, format!("<purge {node}/>"))],
+        vec![(OWNER, two_items)],
+        Vec::new(),
+    ];
+    let list = room("a@r", "A") + &room("b@r", "Renamed") + &room("d@r", "D");
+    for requests in meanwhile {
+        let make = || -> TestResult<Account> {
+            let account = Account::new(None)?;
+            account.publish("a@r", &native("A"))?;
+            account.publish("b@r", &native("B"))?;
+            account.store_rooms(&room("c@r", "C"))?;
+            Ok(account)
+        };
+        let change = async |account: &Account| -> TestResult {
+            for (namespace, action) in &requests {
+                let (registry, query) = (&account.0.registry, ["pubsub", *namespace]);
+                account
+                    .request(registry, IqRequestType::Set, [PHONE, ALICE], query, action)
+                    .await??;
+            }
+            if requests.is_empty() {
+                account.bind(PHONE).await?;
+            }
+            Ok(())
+        };
+        let (waited, later) = (make()?, make()?);
+        let saved = waited.save_while(&list, async || change(&waited).await)?;
+        block_on(change(&later))?;
+        assert_eq!(saved, later.save(&list)?, "{requests:?}");
+        assert_eq!(waited.kept()?, later.kept()?, "{requests:?}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_list_that_private_storage_refuses_changes_no_bookmark() -> TestResult {
     let account = Account::new(None)?;
     account.0.online(PHONE, WANTED)?;
@@ -664,10 +813,12 @@ fn a_list_that_private_storage_refuses_changes_no_bookmark() -> TestResult {
     account.0.run()?;
     let before = account.kept()?;
 
+    PARSED_BYTES.set(0);
     assert_eq!(
-        account.save(&room("b@r", "B"))?,
+        account.save_while(&room("b@r", "B"), no_write)?,
         Err(Refused("resource-constraint"))
     );
+    assert_eq!(PARSED_BYTES.get(), 0);
     assert!(account.0.run()?.is_empty());
     assert_eq!(account.kept()?, before);
     assert!(account.samples()?.is_empty());
@@ -683,7 +834,8 @@ fn a_long_list_makes_the_account_wait_until_it_is_announced() -> TestResult {
     let before = account.kept()?;
     for list in [&rooms, &(rooms.clone() + &room("b@r", "B"))] {
         PARSED_BYTES.set(0);
-        assert_eq!(account.save(list)?, Err(Refused("resource-constraint")));
+        let saved = account.save_while(list, no_write)?;
+        assert_eq!(saved, Err(Refused("resource-constraint")));
         assert_eq!(PARSED_BYTES.get(), 0);
     }
     assert_eq!(account.kept()?, before);
@@ -694,6 +846,23 @@ fn a_long_list_makes_the_account_wait_until_it_is_announced() -> TestResult {
     assert_eq!(account.0.run()?, expected);
     account.save(&(rooms + &room("b@r", "B")))??;
     assert_eq!(account.0.run()?, [news(PHONE, "b@r", "B")]);
+
+    let account = Account::new(None)?;
+    account.0.online(PHONE, &["urn:x"])?;
+    let publish = "<publish node='urn:x'><item id='1'><x xmlns='urn:x'/></item></publish>";
+    let saved = account.save_while(&room("a@r", "A"), async || {
+        for _ in 0..32 {
+            let query = ["pubsub", NAMESPACE];
+            let addresses = [DESK, ALICE];
+            let (registry, kind) = (&account.0.registry, IqRequestType::Set);
+            account
+                .request(registry, kind, addresses, query, publish)
+                .await??;
+        }
+        Ok(())
+    })?;
+    assert_eq!(saved, Err(Refused("resource-constraint")));
+    assert_eq!(account.native()?, []);
     Ok(())
 }
 
@@ -1059,7 +1228,7 @@ fn a_long_announcement_lets_the_other_work_of_the_server_go_on() -> TestResult {
     let mut context = std::task::Context::from_waker(Waker::noop());
     let mut sent = Vec::new();
     while notify.as_mut().poll(&mut context).is_pending() {
-        sent.push(account.0.sent().len());
+        sent.extend(Some(account.0.sent().len()).filter(|messages| *messages > 0));
     }
     assert_eq!(sent, [32, 32, 32, 4]);
     Ok(())
@@ -1126,6 +1295,7 @@ fn heavy_rooms_are_parsed_only_to_announce_them_and_one_at_a_time() -> TestResul
     };
     let (saved, parsed) = parsed_by_poll(ask(IqRequestType::Set));
     saved??;
+    assert_eq!(parsed.len(), 4, "one for each room");
     assert!(parsed.iter().sum::<usize>() < 2_000, "{parsed:?}");
     let stored = account.native()?;
     assert!(stored.iter().all(|(_, payload)| *payload == heavy("B")));
@@ -1186,5 +1356,68 @@ fn a_large_room_changes_only_if_a_parser_can_read_the_result() -> TestResult {
         assert_eq!(saved.map(|_| ()), expected);
         assert_eq!(account.native()?[0].1, large(name));
     }
+    Ok(())
+}
+
+#[test]
+fn the_work_on_large_rooms_yields_only_outside_the_write_transaction() -> TestResult {
+    let account = Account::new(Some("max_item_bytes = 1000000"))?;
+    account.save(&numbered(0..3, room))??;
+    let content = format!(
+        "><extensions>{}</extensions></conference>",
+        "<a/>".repeat(20_000)
+    );
+    account.write(async |transaction| {
+        for index in 0..3 {
+            put(
+                transaction,
+                &format!("r{index}@rooms.example"),
+                &native("A").replace("/>", &content),
+            )
+            .await?;
+        }
+        Ok(())
+    })?;
+    let publish = extended("a@r", "A");
+    let polls_that_write = |name: &str, is_changed: bool| -> TestResult<usize> {
+        let registry = &account.0.registry;
+        let list = list(&numbered(0..3, room).replace("'A'", name));
+        let (saved, parsed) = parsed_by_poll(account.request_while(
+            registry,
+            IqRequestType::Set,
+            [DESK, ALICE],
+            ["query", PRIVATE],
+            &list,
+            async || {
+                if is_changed {
+                    let query = ["pubsub", NAMESPACE];
+                    account
+                        .request(
+                            registry,
+                            IqRequestType::Set,
+                            [PHONE, ALICE],
+                            query,
+                            &publish,
+                        )
+                        .await??;
+                }
+                Ok(())
+            },
+        ));
+        saved??;
+        let large = parsed.iter().filter(|bytes| **bytes > READABLE_BYTES);
+        Ok(large.count())
+    };
+    assert_eq!(polls_that_write("'B'", false)?, 3);
+    // The write transaction must not stay open for longer than the work takes.
+    assert_eq!(polls_that_write("'C'", true)?, 4);
+
+    let account = Account::new(Some("max_item_bytes = 1000000"))?;
+    let name = "n".repeat(READABLE_BYTES);
+    account.store_rooms(&numbered(0..3, room).replace("'A'", &format!("'{name}'")))?;
+    let (imported, parsed) = parsed_by_poll(account.bind(DESK));
+    imported?;
+    let large = parsed.iter().filter(|bytes| **bytes > READABLE_BYTES);
+    assert_eq!(large.count(), 3, "{parsed:?}");
     Ok(())
 }

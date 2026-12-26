@@ -10,6 +10,7 @@ use lonewolf_xmpp::stanza::{Element, ElementRef};
 
 use crate::delivery::{HandlerError, HostLookup};
 use crate::iq::IqRequest;
+use crate::pep::ListPlan;
 use crate::{Effects, ExtensionFuture, HostOptions};
 
 /// Keeps the bookmark list in the private XML of an account the same as its other bookmarks.
@@ -23,6 +24,14 @@ pub(crate) trait PrivateBookmarks<A: ChunkAllocator, S: Storage>: Send + Sync {
         response: &'a mut Arena<A>,
     ) -> ExtensionFuture<'a, Result<Element, HandlerError>>;
 
+    /// Finds out what `list` changes about the bookmarks that `snapshot` shows. Returns `None` when they are the same.
+    fn plan<'a>(
+        &'a self,
+        owner: &'a AccountKey,
+        list: &'a ElementRef<'a, Arena<A>>,
+        snapshot: &'a S::Read,
+    ) -> ExtensionFuture<'a, Result<Option<ListPlan>, HandlerError>>;
+
     /// Makes the bookmarks those of `list`, which `request` saves as private XML in the same transaction. Drop the
     /// transaction when this fails.
     fn replace<'a>(
@@ -30,6 +39,7 @@ pub(crate) trait PrivateBookmarks<A: ChunkAllocator, S: Storage>: Send + Sync {
         owner: &'a AccountKey,
         request: &'a IqRequest<'a, A>,
         list: &'a ElementRef<'a, Arena<A>>,
+        plan: ListPlan,
         transaction: &'a mut S::Write,
         hosts: &'a dyn HostLookup,
     ) -> ExtensionFuture<'a, Result<Effects<A>, HandlerError>>;

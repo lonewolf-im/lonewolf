@@ -12,7 +12,7 @@ use lonewolf_storage::pubsub::{PubsubQuota, PubsubReads};
 use lonewolf_storage::roster::RosterReads;
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
-use lonewolf_util::core_dispatcher::yield_to_runtime;
+use lonewolf_util::core_dispatcher::yield_to_input;
 use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, StanzaErrorText};
 use prometheus_client::collector::Collector;
@@ -45,6 +45,7 @@ mod operator;
 mod requester;
 
 use conversion::BookmarkImport;
+pub(crate) use conversion::ListPlan;
 use interest::{Directory, InterestSink, Introduction, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Newcomer, Notifier};
@@ -213,17 +214,34 @@ const WORK_BETWEEN_YIELDS: usize = 32_768;
 /// What a small payload costs, because each one takes work whatever its size.
 const LEAST_WORK: usize = 1_024;
 
-#[derive(Default)]
 struct Pace {
     work: usize,
+    limit: usize,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            work: 0,
+            limit: WORK_BETWEEN_YIELDS,
+        }
+    }
 }
 
 impl Pace {
+    /// Never yields, because every other write of the server waits for a write transaction.
+    const fn within_a_write() -> Self {
+        Self {
+            work: 0,
+            limit: usize::MAX,
+        }
+    }
+
     async fn spend(&mut self, bytes: usize) {
         self.work += bytes.max(LEAST_WORK);
-        if self.work >= WORK_BETWEEN_YIELDS {
+        if self.work >= self.limit {
             self.work = 0;
-            yield_to_runtime().await;
+            yield_to_input().await;
         }
     }
 }

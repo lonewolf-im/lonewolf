@@ -6,11 +6,12 @@
 //! Never log a list, a room or what a room holds, because bookmarks can name private rooms and hold their passwords.
 
 use std::collections::HashMap;
+use std::mem::take;
 
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::bookmarks::{BookmarkError, BookmarkReads, BookmarkSource, BookmarkWrites};
 use lonewolf_storage::private::{PrivateXmlError, PrivateXmlReads};
-use lonewolf_storage::pubsub::{MAX_PUBSUB_ITEM_ID_BYTES, StoredPubsubItem};
+use lonewolf_storage::pubsub::{MAX_PUBSUB_ITEM_ID_BYTES, PubsubReads, StoredPubsubItem};
 use lonewolf_storage::{Storage, StorageErrorKind};
 use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::Parsed;
@@ -71,7 +72,10 @@ impl From<Denial> for ListRefusal {
 
 impl From<Refusal> for ListRefusal {
     fn from(refusal: Refusal) -> Self {
-        Self::Denied(refusal.into())
+        match refusal {
+            Refusal::PayloadTooBig { limit } => Self::RoomTooBig { limit },
+            refusal => Self::Denied(refusal.into()),
+        }
     }
 }
 
@@ -211,27 +215,68 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
         })
     }
 
+    fn plan<'a>(
+        &'a self,
+        owner: &'a AccountKey,
+        list: &'a ElementRef<'a, Arena<A>>,
+        snapshot: &'a S::Read,
+    ) -> ExtensionFuture<'a, Result<Option<ListPlan>, HandlerError>> {
+        Box::pin(async move {
+            let plan = async {
+                let plan = self
+                    .plan_list(owner, list, snapshot, Pace::default())
+                    .await?;
+                let is_change = plan.changes_a_room() || !is_imported(owner, snapshot).await?;
+                Ok((is_change, plan))
+            };
+            let (is_change, plan) = plan.await.map_err(|refusal| self.refuse_list(refusal))?;
+            if !is_change {
+                count_list(plan.tally, &self.metrics);
+            }
+            Ok(is_change.then_some(plan))
+        })
+    }
+
     fn replace<'a>(
         &'a self,
         owner: &'a AccountKey,
         request: &'a IqRequest<'a, A>,
         list: &'a ElementRef<'a, Arena<A>>,
+        plan: ListPlan,
         transaction: &'a mut S::Write,
         hosts: &'a dyn HostLookup,
     ) -> ExtensionFuture<'a, Result<Effects<A>, HandlerError>> {
         Box::pin(async move {
-            self.replace_rooms(owner, request, list, transaction, hosts)
+            self.replace_rooms(owner, request, list, plan, transaction, hosts)
                 .await
-                .map_err(|refusal| {
-                    self.metrics.legacy_request(
-                        Method::PrivateXml,
-                        LegacyOperation::Write,
-                        refusal.outcome(),
-                    );
-                    refusal.into()
-                })
+                .map_err(|refusal| self.refuse_list(refusal))
         })
     }
+}
+
+/// What a list changes about the rooms that a transaction showed.
+pub(crate) struct ListPlan {
+    item_limit: usize,
+    items: Vec<StoredPubsubItem>,
+    removed: Vec<String>,
+    /// The id and the payload of each new or changed item.
+    published: Vec<(String, String)>,
+    tally: Tally,
+}
+
+impl ListPlan {
+    fn changes_a_room(&self) -> bool {
+        !self.removed.is_empty() || !self.published.is_empty()
+    }
+}
+
+fn count_list(tally: Tally, metrics: &PepMetrics) {
+    metrics.legacy_request(
+        Method::PrivateXml,
+        LegacyOperation::Write,
+        LegacyOutcome::Ok,
+    );
+    tally.record(ChangeSource::PrivateXml, metrics);
 }
 
 impl<S: Storage> Pep<S> {
@@ -277,31 +322,43 @@ impl<S: Storage> Pep<S> {
         })
     }
 
-    async fn replace_rooms<A: ChunkAllocator>(
+    fn refuse_list(&self, refusal: ListRefusal) -> HandlerError {
+        self.metrics.legacy_request(
+            Method::PrivateXml,
+            LegacyOperation::Write,
+            refusal.outcome(),
+        );
+        refusal.into()
+    }
+
+    /// Refuses a list for all that it says alone before it reads a room, because an account can have many large ones.
+    async fn plan_list<A: ChunkAllocator, T: PubsubReads>(
         &self,
         owner: &AccountKey,
-        request: &IqRequest<'_, A>,
         list: &ElementRef<'_, Arena<A>>,
-        transaction: &mut S::Write,
-        hosts: &dyn HostLookup,
-    ) -> Result<Effects<A>, ListRefusal> {
-        // Every other write of the server waits for this one, so refuse it before the costly part.
+        transaction: &T,
+        mut pace: Pace,
+    ) -> Result<ListPlan, ListRefusal> {
         if self.notifier.is_behind(owner) {
             return Err(Denial::Behind.into());
         }
         let list = read_legacy(list, ListMode::Strict)?;
-        let context = self.owned(owner)?;
-        let limit = item_limit(&context, NATIVE_NODE, transaction).await?;
-        if list.rooms().len() > limit {
-            return Err(ListRefusal::TooManyRooms { limit });
-        }
         if !list.rooms().iter().all(has_valid_id) {
             return Err(ListRefusal::AddressTooLong);
+        }
+        let context = self.owned(owner)?;
+        let item_limit = item_limit(&context, NATIVE_NODE, transaction).await?;
+        if list.rooms().len() > item_limit {
+            return Err(ListRefusal::TooManyRooms { limit: item_limit });
+        }
+        for room in list.rooms() {
+            write_room(room, None, context.profile)?;
         }
         let items = every_item(&context, NATIVE_NODE, transaction).await?;
         let mut native = Vec::with_capacity(items.len());
         for item in &items {
             native.push(Room::load(item).await?);
+            pace.spend(item.payload.len()).await;
         }
         let rooms: Vec<_> = native.iter().map(Room::bookmark).collect();
         let LegacyWrite { changes, unchanged } = legacy_changes(&list, &rooms);
@@ -317,27 +374,56 @@ impl<S: Storage> Pep<S> {
                 Change::Add(room) => (room, None),
                 Change::Replace(room) => (room, payloads.get(room.jid).copied()),
                 Change::Remove(id) => {
-                    removed.push(*id);
+                    removed.push((*id).into());
                     continue;
                 }
             };
-            let payload = encode_room(room, old, context.profile)
-                .await
-                .map_err(|refusal| match refusal {
-                    Refusal::PayloadTooBig { limit } => ListRefusal::RoomTooBig { limit },
-                    refusal => refusal.into(),
-                })?;
+            let payload = encode_room(room, old, context.profile).await?;
+            pace.spend(payload.len()).await;
             match old {
                 None => tally.added += 1,
                 Some(_) => tally.replaced += 1,
             }
-            published.push((room.jid, payload));
+            published.push((room.jid.into(), payload));
         }
         tally.removed = removed.len();
-        let changes = Edit {
-            node: NATIVE_NODE,
+        Ok(ListPlan {
+            item_limit,
+            items,
             removed,
             published,
+            tally,
+        })
+    }
+
+    async fn replace_rooms<A: ChunkAllocator>(
+        &self,
+        owner: &AccountKey,
+        request: &IqRequest<'_, A>,
+        list: &ElementRef<'_, Arena<A>>,
+        mut plan: ListPlan,
+        transaction: &mut S::Write,
+        hosts: &dyn HostLookup,
+    ) -> Result<Effects<A>, ListRefusal> {
+        if self.notifier.is_behind(owner) {
+            return Err(Denial::Behind.into());
+        }
+        let context = self.owned(owner)?;
+        // Sequence numbers start again when a node is deleted, so only the items themselves show that none changed.
+        if plan.item_limit != item_limit(&context, NATIVE_NODE, transaction).await?
+            || plan.items != every_item(&context, NATIVE_NODE, transaction).await?
+        {
+            let pace = Pace::within_a_write();
+            plan = self.plan_list(owner, list, transaction, pace).await?;
+        }
+        let tally = plan.tally;
+        let published = plan.published.iter_mut();
+        let changes = Edit {
+            node: NATIVE_NODE,
+            removed: plan.removed.iter().map(String::as_str).collect(),
+            published: published
+                .map(|(id, payload)| (id.as_str(), take(payload)))
+                .collect(),
             publisher: request.sender.as_str(),
             published_at: unix_now(),
         };
@@ -362,17 +448,7 @@ impl<S: Storage> Pep<S> {
             )
             .await?;
         let news = announcement.map(|news| (owner.clone(), News::Change(news)));
-        Ok(self.effects(
-            move |metrics| {
-                metrics.legacy_request(
-                    Method::PrivateXml,
-                    LegacyOperation::Write,
-                    LegacyOutcome::Ok,
-                );
-                tally.record(ChangeSource::PrivateXml, metrics);
-            },
-            news,
-        ))
+        Ok(self.effects(move |metrics| count_list(tally, metrics), news))
     }
 
     /// The service of the account, for a change that the server makes in the name of its owner.
@@ -412,8 +488,7 @@ fn has_valid_id(room: &Bookmark<'_>) -> bool {
     room.jid.len() <= MAX_PUBSUB_ITEM_ID_BYTES
 }
 
-/// Returns the payload to store for a room, which keeps the `<extensions/>` of the old one.
-async fn encode_room(
+fn write_room(
     room: &Bookmark<'_>,
     old: Option<&NativePayload<'_>>,
     profile: &Profile,
@@ -423,6 +498,16 @@ async fn encode_room(
     if payload.len() > limit {
         return Err(Refusal::PayloadTooBig { limit });
     }
+    Ok(payload)
+}
+
+/// Returns the payload to store for a room, which keeps the `<extensions/>` of the old one.
+async fn encode_room(
+    room: &Bookmark<'_>,
+    old: Option<&NativePayload<'_>>,
+    profile: &Profile,
+) -> Result<String, Refusal> {
+    let payload = write_room(room, old, profile)?;
     if payload.len() > READABLE_BYTES {
         parse_payload(&payload).await.map_err(|error| match error {
             Unreadable::Corrupt => Refusal::PayloadTooComplex,

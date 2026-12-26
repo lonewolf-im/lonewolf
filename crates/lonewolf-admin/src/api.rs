@@ -1313,6 +1313,15 @@ mod tests {
         ) -> Result<Option<StoredPrivateXml>, PrivateXmlError> {
             unreachable!()
         }
+
+        async fn check_private_xml(
+            &self,
+            _: &AccountKey,
+            _: &[PrivateXmlChange<'_>],
+            _: PrivateXmlQuota,
+        ) -> Result<(), PrivateXmlError> {
+            unreachable!()
+        }
     }
 
     impl PrivateXmlWrites for MemoryTransaction {

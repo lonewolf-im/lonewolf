@@ -194,10 +194,12 @@ pub(crate) fn private_xml_quota_counts_items_and_bytes_and_rejections_change_not
             vec![remove("urn:a", "a"), put("urn:c", "c", "ccccc")],
             vec![put("urn:a", "a", "aaaaaaaaaaa")],
         ] {
-            assert!(matches!(
+            for refused in [
+                writer.check_private_xml(&owner, &changes, limits).await,
                 writer.update_private_xml(&owner, &changes, limits).await,
-                Err(PrivateXmlError::QuotaExceeded)
-            ));
+            ] {
+                assert!(matches!(refused, Err(PrivateXmlError::QuotaExceeded)));
+            }
             assert_eq!(
                 stored(&writer, &owner, "urn:a", "a").await?.as_deref(),
                 Some("aaaa")
@@ -208,15 +210,26 @@ pub(crate) fn private_xml_quota_counts_items_and_bytes_and_rejections_change_not
             );
             assert!(stored(&writer, &owner, "urn:c", "c").await?.is_none());
         }
-        writer
-            .update_private_xml(
-                &owner,
-                &[remove("urn:a", "a"), put("urn:c", "c", "cccc")],
-                limits,
-            )
-            .await?;
+        let fitting = [remove("urn:a", "a"), put("urn:c", "c", "cccc")];
+        writer.check_private_xml(&owner, &fitting, limits).await?;
+        writer.update_private_xml(&owner, &fitting, limits).await?;
         writer.commit().await?;
         let reader = storage.begin_read().await?;
+        for changes in [
+            [put("urn:b", "b", "b"), put("urn:b", "b", "bbbbbbb")],
+            [remove("urn:x", "x"), put("urn:d", "d", "")],
+        ] {
+            assert!(matches!(
+                reader.check_private_xml(&owner, &changes, limits).await,
+                Err(PrivateXmlError::QuotaExceeded)
+            ));
+        }
+        assert!(matches!(
+            reader
+                .check_private_xml(&key("nobody@example.com")?, &[], limits)
+                .await,
+            Err(PrivateXmlError::NoAccount)
+        ));
         assert!(stored(&reader, &owner, "urn:a", "a").await?.is_none());
         assert_eq!(
             stored(&reader, &owner, "urn:c", "c").await?.as_deref(),

@@ -3,7 +3,10 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::num::NonZeroUsize;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Waker};
+use std::time::Duration;
 
 use futures_executor::block_on;
 use lonewolf_auth::scram::{
@@ -17,14 +20,15 @@ use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{Parsed, ParserConfig, parse_element};
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, StanzaErrorText};
 
-use super::{NAME, NAMESPACE, PrivateFactory};
+use super::{NAME, NAMESPACE, Private, PrivateFactory};
 use crate::delivery::{
     BoundResource, DeliveryError, Failure, FailureKind, HostLookup, SessionLookup,
 };
 use crate::discovery::{DiscoScope, Discovery};
+use crate::iq::tests::run_set;
 use crate::iq::{
     IqDestinationRule, IqError, IqErrorPayload, IqHandler, IqRequest, IqRequestType, IqScope,
-    Requester, XmlSpace,
+    PreparedSet, Requester, XmlSpace,
 };
 use crate::{EnableError, ExtensionFuture, ExtensionRegistry, Extensions, HostSelection};
 use crate::{RegistrationError, presence::PresenceRequestType};
@@ -171,41 +175,58 @@ impl Harness {
         lang: Option<&str>,
         space: Option<XmlSpace>,
     ) -> TestResult<Result<(), IqError>> {
+        let nothing = async || Ok(());
+        self.set_while([sender, target], query, (lang, space), nothing)
+            .await
+    }
+
+    /// Fails when the request opens a write transaction.
+    async fn set_without_writing(&self, query: &str) -> TestResult<Result<(), IqError>> {
+        let fail = async || Err("opened a write transaction".into());
+        self.set_while([DESK, ALICE], query, (None, None), fail)
+            .await
+    }
+
+    async fn set_while(
+        &self,
+        [sender, target]: [&str; 2],
+        query: &str,
+        (lang, space): (Option<&str>, Option<XmlSpace>),
+        meanwhile: impl AsyncFnOnce() -> TestResult,
+    ) -> TestResult<Result<(), IqError>> {
         let mut identities = arena()?;
         let sender_jid = Jid::parse_in(sender, &mut identities)?;
         let target_jid = Jid::parse_in(target, &mut identities)?;
         let payload = parse(query).await?;
         let discovery = Discovery::default();
         let handler = self.handler(target)?;
-        let mut transaction = self.storage.begin_write().await?;
         let mut response = arena()?;
-        let result = handler
-            .set(
-                IqRequest {
-                    sender: sender_jid.resolve(&identities)?,
-                    target: target_jid.resolve(&identities)?,
-                    discovery: &discovery,
-                    sessions: &NoLookups,
-                    requester: None,
-                    lang,
-                    space,
-                    payload: payload.value().resolve(payload.arena())?,
-                },
-                &mut transaction,
-                &NoLookups,
-                &mut response,
-            )
-            .await;
-        Ok(match result {
-            Ok(reply) => {
-                assert!(reply.payload.is_none());
-                assert!(reply.effects.accounts.is_empty());
-                assert!(reply.results.is_empty());
-                transaction.commit().await?;
-                Ok(())
-            }
-            Err(error) => Err(error),
-        })
+        let request = || -> TestResult<_> {
+            Ok(IqRequest {
+                sender: sender_jid.resolve(&identities)?,
+                target: target_jid.resolve(&identities)?,
+                discovery: &discovery,
+                sessions: &NoLookups,
+                requester: None,
+                lang,
+                space,
+                payload: payload.value().resolve(payload.arena())?,
+            })
+        };
+        let result = run_set(
+            &*handler,
+            request,
+            &self.storage,
+            &NoLookups,
+            &mut response,
+            meanwhile,
+        )
+        .await?;
+        Ok(result.map(|reply| {
+            assert!(reply.payload.is_none());
+            assert!(reply.effects.accounts.is_empty());
+            assert!(reply.results.is_empty());
+        }))
     }
 
     async fn get(
@@ -927,6 +948,97 @@ fn deleted_owner_accounts_answer_service_unavailable() -> TestResult {
             ),
             StanzaErrorCondition::ServiceUnavailable,
         )?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_set_that_storage_need_not_take_opens_no_write_transaction() -> TestResult {
+    const TWO: &str =
+        "<query xmlns='jabber:iq:private'><a xmlns='urn:a'>1</a><b xmlns='urn:b'/></query>";
+    block_on(async {
+        let test = Harness::new(&[("example.com", Some("max_items = 1"))]).await?;
+        assert!(test.set_without_writing(TWO).await.is_err());
+        test.set(DESK, ALICE, TWO, None, None)
+            .await
+            .and_then(accepted)?;
+        test.set_without_writing(TWO).await.and_then(accepted)?;
+        rejected(
+            test.set_without_writing(EXODUS).await?,
+            StanzaErrorCondition::ResourceConstraint,
+        )?;
+        let changed = TWO.replace('1', "2");
+        assert!(test.set_without_writing(&changed).await.is_err());
+        Ok(())
+    })
+}
+
+#[test]
+fn a_save_waits_until_the_one_before_it_of_the_same_account_is_stored() -> TestResult {
+    block_on(async {
+        let test = Harness::new(&[("example.com", None)]).await?;
+        let private = Private::<GlobalChunkAllocator, RedbStorage> {
+            quotas: BTreeMap::new(),
+            link: Arc::default(),
+            saves: Arc::default(),
+        };
+        let mut identities = arena()?;
+        let alice = Jid::parse_in(DESK, &mut identities)?;
+        let bob = Jid::parse_in("bob@example.com/desk", &mut identities)?;
+        let payload = parse(EXODUS).await?;
+        let discovery = Discovery::default();
+        let request = |sender: Jid| -> TestResult<_> {
+            let sender = sender.resolve(&identities)?;
+            Ok(IqRequest {
+                sender,
+                target: sender.bare(),
+                discovery: &discovery,
+                sessions: &NoLookups,
+                requester: None,
+                lang: None,
+                space: None,
+                payload: payload.value().resolve(payload.arena())?,
+            })
+        };
+        let mut scratch = [arena()?, arena()?, arena()?, arena()?];
+        let [first, second, third, other] = &mut scratch;
+        let storage = &test.storage;
+        let prepare = |sender, scratch| -> TestResult<_> {
+            let prepared = private.prepare(request(sender)?, storage, scratch);
+            Ok(Box::pin(prepared))
+        };
+        let waits = |save: Pin<&mut dyn Future<Output = _>>| {
+            std::thread::sleep(Duration::from_millis(1));
+            save.poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        };
+
+        let first = prepare(alice, first)?.await;
+        let Ok(PreparedSet::Planned(first)) = first else {
+            return Err("nothing to save".into());
+        };
+        let mut second = prepare(alice, second)?;
+        let mut third = prepare(alice, third)?;
+        for _ in 0..10 {
+            assert!(waits(second.as_mut()) && waits(third.as_mut()));
+        }
+        let other = prepare(bob, other)?.await;
+        assert!(matches!(other, Ok(PreparedSet::Planned(_))));
+
+        let mut transaction = storage.begin_write().await?;
+        let effects = first
+            .apply(&mut transaction, &NoLookups)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(waits(second.as_mut()));
+        transaction.commit().await?;
+        drop(effects);
+        assert!(matches!(second.await, Ok(PreparedSet::Unchanged)));
+
+        drop(other);
+        assert_eq!(private.saves.len(), 1);
+        drop(third);
+        assert_eq!(private.saves.len(), 0);
         Ok(())
     })
 }

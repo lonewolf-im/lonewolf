@@ -33,6 +33,7 @@ pub mod delivery;
 mod detached;
 pub mod disco;
 pub mod discovery;
+mod gates;
 pub mod iq;
 pub mod message;
 mod metrics;

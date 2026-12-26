@@ -125,6 +125,7 @@ forward_writes! {
 forward_reads! {
     PrivateXmlReads {
         fn private_xml(&self, owner: &AccountKey, namespace: &str, name: &str) -> Result<Option<StoredPrivateXml>, PrivateXmlError>;
+        fn check_private_xml(&self, owner: &AccountKey, changes: &[PrivateXmlChange<'_>], quota: PrivateXmlQuota) -> Result<(), PrivateXmlError>;
     }
 }
 

@@ -198,6 +198,15 @@ impl PrivateXmlReads for FailedCommit {
     ) -> Result<Option<StoredPrivateXml>, PrivateXmlError> {
         unreachable!("commit test cannot use storage operations")
     }
+
+    async fn check_private_xml(
+        &self,
+        _: &AccountKey,
+        _: &[PrivateXmlChange<'_>],
+        _: PrivateXmlQuota,
+    ) -> Result<(), PrivateXmlError> {
+        unreachable!("commit test cannot use storage operations")
+    }
 }
 
 impl PrivateXmlWrites for FailedCommit {

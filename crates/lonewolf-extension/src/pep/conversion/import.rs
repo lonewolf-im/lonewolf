@@ -10,7 +10,7 @@ use lonewolf_storage::{Storage, WriteTransaction};
 use lonewolf_util::arena::ChunkAllocator;
 
 use super::super::metrics::{ChangeSource, ImportOutcome, Method};
-use super::super::{News, Pep, storage_refusal, unix_now};
+use super::super::{News, Pace, Pep, storage_refusal, unix_now};
 use super::{
     Document, LIST_DECODE, StoredList, Tally, encode_room, has_valid_id, is_imported, load_list,
     mark_imported, stored_list,
@@ -67,12 +67,14 @@ impl Candidates {
         let list = document.value().resolve(document.arena())?;
         let list = read_legacy(&list, ListMode::Lenient).map_err(|_| Refusal::Internal)?;
         let mut rooms = Vec::with_capacity(list.rooms().len());
+        let mut pace = Pace::default();
         for room in list.rooms() {
             let payload = match encode_room(room, None, profile).await {
                 Ok(payload) => has_valid_id(room).then_some(payload),
                 Err(Refusal::PayloadTooBig { .. } | Refusal::PayloadTooComplex) => None,
                 Err(refusal) => return Err(refusal),
             };
+            pace.spend(payload.as_ref().map_or(0, String::len)).await;
             rooms.push((room.jid.into(), payload));
         }
         Ok(Self {

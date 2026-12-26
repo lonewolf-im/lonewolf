@@ -24,6 +24,7 @@ use super::metrics::{NotificationKind, PepMetrics};
 use super::{Pace, Profiles};
 use crate::Deliver;
 use crate::delivery::{DeliveryError, DeliveryHandle, FailureKind, HostLookup, SessionLookup};
+use crate::gates::Gates;
 use crate::pubsub::{
     Access, AccessModel, Addressing, Applied, Event, NodeConfig, Notice, Refusal, SendLastItem,
     Standing, is_announced, notification_in, parse_payload, random_id, read_access, subscribers,
@@ -31,11 +32,9 @@ use crate::pubsub::{
 use crate::service::Sent;
 
 mod catch_ups;
-mod gates;
 mod lanes;
 
 use catch_ups::{CatchUp, CatchUps, Walker};
-use gates::Gates;
 use lanes::{Lane, Lanes};
 
 /// Accepts every stored roster, so that a lowered limit cannot change who may read a node.
@@ -62,6 +61,7 @@ pub(super) struct Notifier<S> {
     metrics: Arc<PepMetrics>,
     /// Set before the server accepts connections.
     storage: Arc<OnceLock<S>>,
+    /// Entered to read what an account shows and send it, so that nobody gets an older state after a newer one.
     gates: Arc<Gates>,
     lanes: Arc<Lanes>,
     catch_ups: Arc<CatchUps>,

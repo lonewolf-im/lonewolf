@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use ::redb::{ReadableTable, TableDefinition, WriteTransaction};
 
 use super::{
-    PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
-    StoredPrivateXml,
+    PrivateXmlChange, PrivateXmlEntry, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads,
+    PrivateXmlWrites, StoredPrivateXml,
 };
 use crate::account::AccountKey;
 use crate::account::redb::account_exists;
@@ -66,6 +66,31 @@ macro_rules! private_reads {
                         .map_err(storage_error)?
                         .map(|record| read_record(record.value()))
                         .transpose()
+                })
+                .await
+            }
+
+            async fn private_xml_entries(
+                &self,
+                owner: &AccountKey,
+            ) -> Result<Vec<PrivateXmlEntry>, PrivateXmlError> {
+                let owner = Box::<str>::from(owner.as_str());
+                self.read(move |transaction| {
+                    let table = transaction.open_table(ELEMENTS).map_err(storage_error)?;
+                    let end = owner_end(&owner);
+                    table
+                        .range((owner.as_ref(), "", "")..(end.as_str(), "", ""))
+                        .map_err(storage_error)?
+                        .map(|entry| {
+                            let (key, value) = entry.map_err(storage_error)?;
+                            let (_, namespace, name) = key.value();
+                            Ok(PrivateXmlEntry {
+                                namespace: namespace.into(),
+                                name: name.into(),
+                                bytes: value.value().len(),
+                            })
+                        })
+                        .collect()
                 })
                 .await
             }

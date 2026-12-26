@@ -13,8 +13,8 @@ use crate::offline::{
     OfflineError, OfflinePage, OfflineReads, OfflineSequence, OfflineWrites, StoredMessage,
 };
 use crate::private::{
-    PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
-    StoredPrivateXml,
+    PrivateXmlChange, PrivateXmlEntry, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads,
+    PrivateXmlWrites, StoredPrivateXml,
 };
 use crate::pubsub::{
     NewPubsubItem, PubsubError, PubsubItemIdPage, PubsubItemPage, PubsubPageLimits, PubsubPut,
@@ -125,6 +125,7 @@ forward_writes! {
 forward_reads! {
     PrivateXmlReads {
         fn private_xml(&self, owner: &AccountKey, namespace: &str, name: &str) -> Result<Option<StoredPrivateXml>, PrivateXmlError>;
+        fn private_xml_entries(&self, owner: &AccountKey) -> Result<Vec<PrivateXmlEntry>, PrivateXmlError>;
     }
 }
 

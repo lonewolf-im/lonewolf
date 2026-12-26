@@ -7,8 +7,8 @@ use futures_executor::block_on;
 
 use super::redb::ELEMENTS;
 use super::{
-    PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
-    StoredPrivateXml,
+    PrivateXmlChange, PrivateXmlEntry, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads,
+    PrivateXmlWrites, StoredPrivateXml,
 };
 use crate::account::AccountWrites;
 use crate::redb::tests::storage;
@@ -28,6 +28,12 @@ fn private_xml_debug_and_errors_omit_private_content() {
         xml: Some(private),
     };
     assert_eq!(format!("{change:?}"), "PrivateXmlChange { .. }");
+    let entry = PrivateXmlEntry {
+        namespace: change.namespace.into(),
+        name: change.name.into(),
+        bytes: private.len(),
+    };
+    assert_eq!(format!("{entry:?}"), "PrivateXmlEntry { .. }");
     assert_eq!(PrivateXmlQuota::default().max_items.get(), 50);
     assert_eq!(PrivateXmlQuota::default().max_bytes.get(), 2_097_152);
     for error in [

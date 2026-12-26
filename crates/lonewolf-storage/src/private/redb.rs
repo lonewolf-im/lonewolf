@@ -59,7 +59,7 @@ macro_rules! private_reads {
                 name: &str,
             ) -> Result<Option<StoredPrivateXml>, PrivateXmlError> {
                 let key = ElementKey::new(owner.as_str(), namespace, name);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(ELEMENTS).map_err(storage_error)?;
                     table
                         .get(key.parts())

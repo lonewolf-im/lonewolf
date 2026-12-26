@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use compio::runtime::Runtime;
+use futures_channel::oneshot;
 use futures_util::FutureExt;
 use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
@@ -19,11 +20,11 @@ use lonewolf_extension::delivery::{
 };
 use lonewolf_extension::offline::Offline;
 use lonewolf_extension::{Effects, Extensions};
-use lonewolf_storage::account::{AccountKey, AccountWrites, NewAccount};
+use lonewolf_storage::account::{AccountKey, AccountReads, AccountWrites, NewAccount};
 use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
 use lonewolf_storage::offline::{OfflineReads, OfflineWrites};
 use lonewolf_storage::roster::RosterJid;
-use lonewolf_storage::{RedbStorage, Storage, WriteTransaction};
+use lonewolf_storage::{RedbStorage, RedbWrite, Storage, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{ParserConfig, StreamEvent, XmppParser};
@@ -527,6 +528,23 @@ pub(super) fn account(value: &str) -> TestResult<AccountKey> {
     Ok(AccountKey::try_from(jid.resolve(&arena)?)?)
 }
 
+/// Returns a write transaction that creates `owner`.
+pub(super) async fn creating(storage: &RedbStorage, owner: &AccountKey) -> TestResult<RedbWrite> {
+    let mut transaction = storage.begin_write().await?;
+    transaction
+        .create_account(NewAccount {
+            key: owner.clone(),
+            credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new(
+                [11; 16],
+                SCRAM_POLICY_ITERATIONS,
+                [12; 20],
+                [13; 20],
+            ))),
+        })
+        .await?;
+    Ok(transaction)
+}
+
 #[test]
 fn a_change_committed_after_its_caller_is_gone_still_delivers_in_order() -> TestResult {
     Runtime::new()?.block_on(async {
@@ -549,24 +567,67 @@ fn a_change_committed_after_its_caller_is_gone_still_delivers_in_order() -> Test
         let committed = commit_and_deliver(
             work.start(),
             Arc::clone(&order),
-            storage.begin_write().await?,
+            creating(&storage, &alice).await?,
             effects,
             NoDelivery,
             None,
             EffectsDiagnostics {
-                identity: crate::delivery::EffectsIdentity::Account(alice),
+                identity: crate::delivery::EffectsIdentity::Account(alice.clone()),
                 commit_operation: "iq_set_commit",
                 delivery_operation: "iq_set_effects",
             },
         );
         drop(committed);
-        drop(compio::time::timeout(Duration::from_secs(5), storage.begin_write()).await??);
+        let stored = compio::time::timeout(Duration::from_secs(5), storage.begin_write()).await??;
+        assert!(stored.account(&alice).await?.is_some());
+        drop(stored);
         assert!(!ran.get(), "effects ran before their turn");
         assert!(work.drain().now_or_never().is_none());
 
         drop(ahead);
         compio::time::timeout(Duration::from_secs(5), work.drain()).await?;
         assert!(ran.get(), "effects were lost with their caller");
+        Ok(())
+    })
+}
+
+#[test]
+fn an_unchanged_transaction_stays_open_until_it_has_its_ticket() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let directory = tempfile::tempdir()?;
+        let storage = RedbStorage::open(directory.path().join("lonewolf.dat"))?;
+        let order = Order::new();
+        let (release, held) = oneshot::channel::<()>();
+        let mut other = Box::pin(order.fix(Vec::new(), held));
+        assert!(other.as_mut().now_or_never().is_none());
+
+        let mut work = WorkGroup::new();
+        let pending = commit_and_deliver(
+            work.start(),
+            Arc::clone(&order),
+            storage.begin_write().await?,
+            Effects::none(),
+            NoDelivery,
+            None,
+            EffectsDiagnostics {
+                identity: crate::delivery::EffectsIdentity::Server("example.com".into()),
+                commit_operation: "iq_set_commit",
+                delivery_operation: "iq_set_effects",
+            },
+        );
+        let mut next = Box::pin(storage.begin_write());
+        assert!(
+            compio::time::timeout(Duration::from_millis(100), next.as_mut())
+                .await
+                .is_err(),
+            "another change could commit first"
+        );
+
+        release.send(()).map_err(|()| "the order was not held")?;
+        other.await?;
+        drop(compio::time::timeout(Duration::from_secs(5), next).await??);
+        compio::time::timeout(Duration::from_secs(5), work.drain()).await?;
+        assert!(matches!(pending.finished().await, Some(Ok(_))));
         Ok(())
     })
 }

@@ -147,7 +147,10 @@ where
 {
     let mut transaction = storage.begin_write().await?;
     let value = operation(&mut transaction).await.map_err(Into::into)?;
-    transaction.commit().await?;
+    // Like the server, so that tests lose a write that does not count as a change.
+    if transaction.has_changes() {
+        transaction.commit().await?;
+    }
     Ok(value)
 }
 

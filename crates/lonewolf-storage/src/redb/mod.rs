@@ -6,7 +6,7 @@ use std::num::NonZeroUsize;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use ::redb::backends::FileBackend;
@@ -123,6 +123,7 @@ pub struct RedbBackendWrite {
     inner: Arc<Inner>,
     transaction: Arc<RedbWriteTransaction>,
     writes: BlockingExecutor,
+    changed: AtomicBool,
     _writer: MutexGuardArc<()>,
     metrics: Arc<StoreMetrics>,
 }
@@ -270,6 +271,7 @@ impl Storage for RedbBackend {
             inner: Arc::clone(&self.inner),
             transaction: Arc::new(transaction),
             writes: self.inner.writes.clone(),
+            changed: AtomicBool::new(false),
             _writer: writer,
             metrics: Arc::clone(&self.inner.metrics),
         })
@@ -281,7 +283,7 @@ impl Storage for RedbBackend {
 }
 
 impl RedbBackendRead {
-    pub(crate) fn run<T: Send + 'static>(
+    pub(crate) fn read<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&RedbReadTransaction) -> T + Send + 'static,
     ) -> impl Future<Output = T> + Send {
@@ -304,7 +306,17 @@ impl RedbBackendWrite {
         })
     }
 
+    /// Counts as a change, whatever the operation does.
     pub(crate) fn run<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&RedbWriteTransaction) -> T + Send + 'static,
+    ) -> impl Future<Output = T> + Send {
+        self.changed.store(true, Ordering::Relaxed);
+        self.read(operation)
+    }
+
+    /// Runs an operation that must not write, because the caller can drop the transaction afterwards.
+    pub(crate) fn read<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&RedbWriteTransaction) -> T + Send + 'static,
     ) -> impl Future<Output = T> + Send {
@@ -317,10 +329,15 @@ impl ReadTransaction for RedbBackendRead {}
 impl ReadTransaction for RedbBackendWrite {}
 
 impl WriteTransaction for RedbBackendWrite {
+    fn has_changes(&self) -> bool {
+        self.changed.load(Ordering::Relaxed)
+    }
+
     async fn commit_observed(self, mut observer: impl CommitObserver) -> Result<(), StorageError> {
         let Self {
             transaction,
             writes,
+            changed: _,
             _writer,
             metrics,
             inner,

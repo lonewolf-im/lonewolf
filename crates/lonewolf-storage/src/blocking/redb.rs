@@ -64,7 +64,7 @@ macro_rules! blocking_reads {
         impl BlockingReads for $handle {
             async fn blocklist(&self, owner: &AccountKey) -> Result<Vec<RosterJid>, BlockError> {
                 let owner = owner.clone();
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(ITEMS).map_err(storage_error)?;
                     load_rules(&table, owner.as_str()).map_err(BlockError::from)
                 })
@@ -78,7 +78,7 @@ macro_rules! blocking_reads {
             ) -> Result<bool, BlockError> {
                 let owner = owner.clone();
                 let peer = LookupJid::new(peer);
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(ITEMS).map_err(storage_error)?;
                     peer.is_blocked(&table, owner.as_str())
                         .map_err(BlockError::from)

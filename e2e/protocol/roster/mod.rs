@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod access;
+mod commits;
 pub(crate) mod component;
 mod pending_limits;
 mod s2s;

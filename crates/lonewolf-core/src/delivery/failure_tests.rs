@@ -20,11 +20,13 @@ use lonewolf_storage::private::{
 };
 use lonewolf_storage::roster::*;
 use lonewolf_storage::vcard::{StoredVCard, VCardError, VCardQuota, VCardReads, VCardWrites};
-use lonewolf_storage::{ReadTransaction, StorageError, StorageErrorKind, WriteTransaction};
+use lonewolf_storage::{
+    ReadTransaction, Storage, StorageError, StorageErrorKind, WriteTransaction,
+};
 use lonewolf_util::arena::GlobalChunkAllocator;
 use lonewolf_xmpp::jid::JidRef;
 
-use super::tests::{NoDelivery, TestResult, account};
+use super::tests::{NoDelivery, TestResult, account, creating};
 use super::*;
 
 pub(crate) const SENSITIVE_SOURCE: &str = "seeded-password-XML-IP-stream-id-client-stanza-id";
@@ -520,12 +522,12 @@ fn detached_effect_failure_keeps_category_and_finishes_after_requester_cancellat
             let pending = commit_and_deliver(
                 group.start(),
                 Order::new(),
-                storage.begin_write().await?,
+                creating(&storage, &owner).await?,
                 effects,
                 NoDelivery,
                 None,
                 EffectsDiagnostics {
-                    identity: crate::delivery::EffectsIdentity::Account(owner),
+                    identity: crate::delivery::EffectsIdentity::Account(owner.clone()),
                     commit_operation: "presence_subscription_commit",
                     delivery_operation: "presence_subscription_effects",
                 },
@@ -533,6 +535,8 @@ fn detached_effect_failure_keeps_category_and_finishes_after_requester_cancellat
             let pending = (!cancel).then_some(pending);
             release.send(()).map_err(|_| "effect owner was cancelled")?;
             compio::time::timeout(Duration::from_secs(5), group.drain()).await?;
+            let stored = storage.begin_read().await?;
+            assert!(stored.account(&owner).await?.is_some());
             if let Some(pending) = pending {
                 let Some(Err(EffectsError::Delivery(failure))) = pending.finished().await else {
                     return Err("failed effects must report a delivery error".into());

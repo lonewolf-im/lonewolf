@@ -38,7 +38,7 @@ macro_rules! offline_reads {
                 owner: &AccountKey,
             ) -> impl Future<Output = Result<Vec<StoredMessage>, OfflineError>> + Send {
                 let owner = Box::<str>::from(owner.as_str());
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(MESSAGES).map_err(storage_error)?;
                     read_messages(&table, &owner)
                 })
@@ -49,7 +49,7 @@ macro_rules! offline_reads {
                 owner: &AccountKey,
             ) -> impl Future<Output = Result<Option<OfflineSequence>, OfflineError>> + Send {
                 let owner = Box::<str>::from(owner.as_str());
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(MESSAGES).map_err(storage_error)?;
                     let last = table
                         .range((owner.as_ref(), 0)..=(owner.as_ref(), u64::MAX))
@@ -70,7 +70,7 @@ macro_rules! offline_reads {
                 mut page: OfflinePage,
             ) -> impl Future<Output = Result<OfflinePage, OfflineError>> + Send {
                 let owner = Box::<str>::from(owner.as_str());
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     page.start_read();
                     let first = after.map_or(Some(0), |sequence| sequence.get().checked_add(1));
                     let Some(first) = first.filter(|first| *first <= through.get()) else {
@@ -107,7 +107,7 @@ macro_rules! offline_reads {
                 owner: &AccountKey,
             ) -> impl Future<Output = Result<usize, OfflineError>> + Send {
                 let owner = Box::<str>::from(owner.as_str());
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(MESSAGES).map_err(storage_error)?;
                     let mut count = 0;
                     for entry in table
@@ -127,7 +127,7 @@ macro_rules! offline_reads {
                 sequence: OfflineSequence,
             ) -> impl Future<Output = Result<bool, OfflineError>> + Send {
                 let owner = owner.clone();
-                self.run(move |transaction| {
+                self.read(move |transaction| {
                     let table = transaction.open_table(MESSAGES).map_err(storage_error)?;
                     let record = table
                         .get((owner.as_str(), sequence.get()))

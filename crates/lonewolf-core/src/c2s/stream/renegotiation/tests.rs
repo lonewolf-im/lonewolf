@@ -278,7 +278,7 @@ fn pinned_adapter_accepts_coalesced_finished_and_first_encrypted_renegotiation()
     let io = ScriptIo::default();
     let hello = client_flight(&mut fixture.client, &io)?;
     let acceptor = TlsAcceptor::from(Arc::clone(&fixture.server));
-    let mut acceptance = Box::pin(acceptor.accept(io.clone()));
+    let mut acceptance = std::pin::pin!(acceptor.accept(io.clone()));
     let mut cx = Context::from_waker(Waker::noop());
     assert!(acceptance.as_mut().poll(&mut cx).is_pending());
     let server_flight = consume_server(&mut fixture.client, &io)?;
@@ -647,7 +647,7 @@ fn pending_cancellation_eof_and_ordinary_errors_keep_record_progress() -> TestRe
                 received.extend_from_slice(&output[..count]);
             }
             {
-                let mut cancelled = Box::pin(guard.read(&mut output));
+                let mut cancelled = std::pin::pin!(guard.read(&mut output));
                 assert!(poll!(cancelled.as_mut()).is_pending());
             }
             let state = (guard.header, guard.header_used, guard.remaining);

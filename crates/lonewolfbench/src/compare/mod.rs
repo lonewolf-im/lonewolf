@@ -251,7 +251,7 @@ fn metrics(run: &RunReport) -> Vec<Metric> {
     let c = &run.counters;
     let r = &run.rates;
     let count = |value: u64| Some(value as f64);
-    let ratio = |part: u64, total: u64| (total > 0).then(|| part as f64 / total as f64);
+    let ratio = |part: u64, total: u64| (total > 0).then_some(part as f64 / total as f64);
     match run.config.scenario {
         ScenarioConfig::Idle { .. } => {
             add(

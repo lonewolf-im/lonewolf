@@ -605,7 +605,7 @@ fn panicked_work_wakes_its_drain_and_preserves_the_panic() {
     let count = Arc::new(WakeCount(AtomicUsize::new(0)));
     let waker = waker(Arc::clone(&count));
     let mut context = Context::from_waker(&waker);
-    let mut drain = Box::pin(group.drain());
+    let mut drain = std::pin::pin!(group.drain());
     assert!(matches!(
         std::future::Future::poll(drain.as_mut(), &mut context),
         Poll::Pending

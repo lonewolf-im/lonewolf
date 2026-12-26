@@ -231,7 +231,7 @@ fn closing_repolls_a_preserved_token_wait_without_a_timer_wakeup() -> TestResult
         drop(wait);
         reader.closing();
         assert!(matches!(
-            poll!(Box::pin(reader.next_event()).as_mut()),
+            poll!(pin!(reader.next_event())),
             Poll::Ready(Ok(Some(StreamEvent::Stanza(_))))
         ));
         assert!(matches!(
@@ -480,7 +480,7 @@ fn first_stanza_wait_is_counted_once_before_close_aborts_it() -> TestResult {
         assert!(metrics.render()?.contains(sample));
         drop(waiting);
         reader.closing();
-        assert!(matches!(poll!(Box::pin(reader.next_event()).as_mut()), Poll::Ready(Ok(Some(StreamEvent::Stanza(_))))));
+        assert!(matches!(poll!(pin!(reader.next_event())), Poll::Ready(Ok(Some(StreamEvent::Stanza(_))))));
         assert!(matches!(reader.next_event().await, Ok(Some(StreamEvent::StreamEnd))));
         assert!(metrics.render()?.contains(sample));
         Ok(())

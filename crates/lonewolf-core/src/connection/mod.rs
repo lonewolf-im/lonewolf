@@ -479,7 +479,7 @@ where
     }
     .boxed_local()
     .shared();
-    let mut shutdown_wait = Box::pin(shutdown.clone());
+    let mut shutdown_wait = pin!(shutdown.clone());
     let mut active = FuturesUnordered::new();
     let mut accept = Box::pin(accept_next(None));
     let result = loop {

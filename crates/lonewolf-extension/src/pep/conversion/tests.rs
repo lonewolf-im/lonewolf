@@ -758,6 +758,8 @@ fn a_list_that_waited_ends_like_one_that_came_later() -> TestResult {
         vec![(NAMESPACE, extended("b@r", "B"))],
         vec![(NAMESPACE, extended("a@r", "A"))],
         vec![(NAMESPACE, extended("c@r", "C"))],
+        vec![(NAMESPACE, extended("d@r", "D"))],
+        vec![(NAMESPACE, extended("d@r", "Other"))],
         vec![(
             NAMESPACE,
             format!("<retract {node}><item id='b@r'/></retract>"),

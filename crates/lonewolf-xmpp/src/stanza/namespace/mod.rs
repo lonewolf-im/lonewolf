@@ -58,6 +58,16 @@ fn is_stanza_namespace(namespace: &str) -> bool {
     )
 }
 
+/// Returns the bytes that the writer spends on a declaration.
+pub(crate) fn declaration_len(prefix: &str, namespace: &str) -> usize {
+    let name = if prefix.is_empty() {
+        0
+    } else {
+        prefix.len() + 1
+    };
+    " xmlns=\"\"".len() + name + xml::escaped_len(namespace, true)
+}
+
 /// Remembers copies of source storage; it cannot outlive the borrow of the source it copies.
 #[derive(Default)]
 pub(super) struct NamespaceCopies<'s> {
@@ -213,6 +223,28 @@ impl NamespaceContext {
         Ok(())
     }
 
+    /// Adds a binding that every other binding of the chain shadows, and returns the stored URI.
+    ///
+    /// Every context that shares the chain gains the binding. An empty context stays empty.
+    pub(crate) fn bind_outermost<A: ChunkAllocator>(
+        self,
+        prefix: &str,
+        namespace: &str,
+        arena: &mut Arena<A>,
+    ) -> Result<Handle<str>, BuildError> {
+        let namespace = arena.try_alloc_str(namespace)?;
+        let mut outermost = Self::default();
+        outermost.bind_stored(prefix, namespace, arena)?;
+        let mut current = self;
+        while let Some(handle) = current.0 {
+            current = arena.get(handle)?.parent;
+            if current.0.is_none() {
+                arena.get_mut(handle)?.parent = outermost;
+            }
+        }
+        Ok(namespace)
+    }
+
     /// Returns the stored URI that this context binds to `prefix`.
     pub(crate) fn namespace_of(
         self,
@@ -251,12 +283,7 @@ impl NamespaceContext {
                 seen.push(prefix);
                 let namespace = arena.get(binding.namespace)?;
                 if outside || namespace == STREAM_NAMESPACE {
-                    let name = if prefix.is_empty() {
-                        0
-                    } else {
-                        prefix.len() + 1
-                    };
-                    bytes += " xmlns=\"\"".len() + name + xml::escaped_len(namespace, true);
+                    bytes += declaration_len(prefix, namespace);
                 }
             }
             current = binding.parent;

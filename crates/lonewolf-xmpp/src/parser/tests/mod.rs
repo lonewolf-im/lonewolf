@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod header;
 mod properties;
 mod refusal;
 
@@ -647,7 +648,7 @@ fn stanza_writers_preserve_header_aliases_and_stanza_namespace_bindings() -> Tes
                 ),
             ] {
                 let input = format!(
-                    "{opening}<message xmlns:w='urn:types'><payload xmlns='urn:x' type='w:Example'/></message>"
+                    "{opening}<message xmlns:w='urn:types'><payload xmlns='urn:x' type='w:Example' kind='{prefix}:stream'/></message>"
                 );
                 let mut parser = XmppParser::new(
                     Fragmented::new(input.as_bytes(), chunk),
@@ -3097,7 +3098,7 @@ fn element_root_preserves_stream_alias_with_an_empty_default_namespace() -> Test
 fn stream_alias_context_survives_restart_and_parser_destruction() -> TestResult {
     block_on(async {
         for chunk in [1, usize::MAX] {
-            let input = "<s:stream xmlns:s='http://etherx.jabber.org/streams' xmlns='jabber:client'><message/><success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/><next:stream xmlns:next='http://etherx.jabber.org/streams' xmlns='jabber:client'><message/>";
+            let input = "<s:stream xmlns:s='http://etherx.jabber.org/streams' xmlns='jabber:client'><message kind='s:stream'/><success xmlns='urn:ietf:params:xml:ns:xmpp-sasl' kind='s:stream'/><next:stream xmlns:next='http://etherx.jabber.org/streams' xmlns='jabber:client'><message kind='next:stream'/>";
             let mut parser = XmppParser::new(
                 Fragmented::new(input.as_bytes(), chunk),
                 config(4096)?,
@@ -3229,11 +3230,7 @@ fn opaque_qnames_keep_namespace_context_through_writers_and_copies() -> TestResu
                     next.value()
                         .resolve(next.arena())?
                         .write_xml(&mut next_output)?;
-                    assert_root_namespace_binding(
-                        &next_output,
-                        prefix,
-                        Some(crate::stanza::STREAM_NAMESPACE),
-                    )?;
+                    assert_root_namespace_binding(&next_output, prefix, None)?;
                     drop(parser);
                     drop(arena);
                     output.clear();
@@ -3951,7 +3948,7 @@ fn stream_language_and_iq_language_keep_payload_overrides_separate() -> TestResu
 }
 
 #[test]
-fn stream_space_is_raw_root_context_and_survives_forwarding() -> TestResult {
+fn root_space_is_raw_and_a_defined_stream_space_is_its_default() -> TestResult {
     block_on(async {
         let values = [
             None,
@@ -3963,6 +3960,7 @@ fn stream_space_is_raw_root_context_and_survives_forwarding() -> TestResult {
             Some(" preserve "),
         ];
         for stream in values {
+            let inherited = stream.filter(|space| matches!(*space, "default" | "preserve"));
             for iq in values {
                 for payload in [None, Some("default"), Some("preserve")] {
                     let input = format!(
@@ -3979,7 +3977,7 @@ fn stream_space_is_raw_root_context_and_survives_forwarding() -> TestResult {
                     open(&mut parser).await?;
                     let parsed = stanza(&mut parser).await?;
                     let view = parsed.value().resolve(parsed.arena())?;
-                    let expected = iq.or(stream);
+                    let expected = iq.or(inherited);
                     assert_eq!(view.attribute("space", XML_NAMESPACE)?, expected);
                     let query = view.child("query", "urn:test")?.ok_or("query")?;
                     assert_eq!(query.attribute("space", XML_NAMESPACE)?, payload);
@@ -4010,7 +4008,7 @@ fn stream_space_is_raw_root_context_and_survives_forwarding() -> TestResult {
                         next.value()
                             .resolve(next.arena())?
                             .attribute("space", XML_NAMESPACE)?,
-                        stream
+                        inherited
                     );
                 }
             }
@@ -4051,8 +4049,9 @@ fn inherited_space_obeys_wire_attribute_and_arena_limits() -> TestResult {
         let large = "a".repeat(2048);
         for (stream, explicit, succeeds) in [
             (None, "", true),
-            (Some(large.as_str()), "", false),
+            (Some(large.as_str()), "", true),
             (Some(large.as_str()), " xml:space='default'", true),
+            (None, &format!(" xml:space='{large}'"), false),
         ] {
             let input = format!(
                 "{}<message extra='{large}'{explicit}/>",

@@ -10,6 +10,7 @@ use quick_xml::name::{
 };
 use smallvec::SmallVec;
 
+use super::header::HeaderPrefixes;
 use super::{MAX_ATTRIBUTES_PER_ELEMENT, ParseError};
 use crate::stanza::incoming::{Frame, RawEnvelope};
 use crate::stanza::namespace::NamespaceContext;
@@ -231,6 +232,7 @@ pub(super) struct FrameContext<'a> {
     /// The enclosing element's bindings and how many they hold.
     pub(super) parent: Option<(NamespaceContext, usize)>,
     pub(super) limit: usize,
+    pub(super) header: &'a mut HeaderPrefixes,
 }
 
 pub(super) fn frame<A: ChunkAllocator>(
@@ -245,6 +247,7 @@ pub(super) fn frame<A: ChunkAllocator>(
         stream_space,
         parent,
         limit,
+        header,
     } = context;
     let (name, namespace) = element(resolver, start)?;
     let stanza = if root {
@@ -279,16 +282,11 @@ pub(super) fn frame<A: ChunkAllocator>(
         let content = content_namespace(resolver)?;
         xml::validate_text(content).map_err(|_| ParseError::NotWellFormed)?;
         namespaces.bind("", content, arena)?;
-        stored += 1;
-        for (prefix, namespace) in resolver.bindings() {
-            if let PrefixDeclaration::Named(prefix) = prefix
-                && !matches!(prefix, "xml" | "xmlns")
-            {
-                let namespace = namespace.into_inner();
-                xml::validate_text(namespace).map_err(|_| ParseError::NotWellFormed)?;
-                namespaces.bind(prefix, namespace, arena)?;
-                stored += 1;
-            }
+        // The limit covers the declarations of the stream header even if the stanza does not use them.
+        stored += 1 + named(resolver.bindings()).count();
+        for (prefix, namespace) in named(resolver.bindings_of(resolver.level())) {
+            xml::validate_text(namespace).map_err(|_| ParseError::NotWellFormed)?;
+            namespaces.bind(prefix, namespace, arena)?;
         }
     }
     let mut frame = if let Some((namespace, kind)) = stanza {
@@ -298,7 +296,11 @@ pub(super) fn frame<A: ChunkAllocator>(
             .name()
             .prefix()
             .map_or("", |prefix| prefix.into_inner());
-        match shared_namespace(&namespaces, prefix, namespace, arena) {
+        let shared = match shared_namespace(&namespaces, prefix, namespace, arena) {
+            None => header.declare(prefix, resolver, namespaces, arena)?,
+            stored => stored,
+        };
+        match shared {
             Some(handle) => Frame::element_with_namespace(name, handle, arena)?,
             None => Frame::element(name, namespace, arena)?,
         }
@@ -318,9 +320,16 @@ pub(super) fn frame<A: ChunkAllocator>(
         has_lang |= name == "lang" && namespace == XML_NAMESPACE;
         has_space |= name == "space" && namespace == XML_NAMESPACE;
         let shared = match attribute.key.prefix() {
-            Some(prefix) => shared_namespace(&namespaces, prefix.into_inner(), namespace, arena),
+            Some(prefix) => {
+                let prefix = prefix.into_inner();
+                match shared_namespace(&namespaces, prefix, namespace, arena) {
+                    None => header.declare(prefix, resolver, namespaces, arena)?,
+                    stored => stored,
+                }
+            }
             None => None,
         };
+        header.declare_in_text(&value, resolver, namespaces, arena)?;
         match shared {
             Some(handle) => frame.attribute_with_namespace(name, handle, &value, arena),
             None => frame.attribute(name, namespace, &value, arena),
@@ -343,6 +352,18 @@ pub(super) fn frame<A: ChunkAllocator>(
         frame.attribute("space", XML_NAMESPACE, space, arena)?;
     }
     Ok((frame, stored))
+}
+
+/// Leaves out the default namespace and the prefixes that XML itself binds.
+pub(super) fn named<'a>(
+    bindings: impl Iterator<Item = (PrefixDeclaration<'a>, Namespace<'a>)>,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    bindings.filter_map(|(prefix, namespace)| match prefix {
+        PrefixDeclaration::Named(prefix) if !matches!(prefix, "xml" | "xmlns") => {
+            Some((prefix, namespace.into_inner()))
+        }
+        _ => None,
+    })
 }
 
 /// Finds the URI that the context stores for `prefix`.

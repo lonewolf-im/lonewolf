@@ -835,7 +835,7 @@ fn stored_stanzas_with_children_in_another_stanza_namespace_still_replay() -> Te
             flush_and_ack(&fixture, &mut outbox).await?;
             assert_eq!(
                 outbox.writer.written,
-                [format!("<message xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:client\" to=\"bob@localhost\" id=\"stored\">{content}</message>")]
+                [format!("<message xmlns=\"jabber:client\" to=\"bob@localhost\" id=\"stored\">{content}</message>")]
             );
 
             let request = format!(
@@ -3154,7 +3154,9 @@ fn iq_context_reaches_get_set_and_missing_account_handlers() -> TestResult {
                 let handler = Arc::new(IqContextObservation {
                     path,
                     lang: iq_lang.or(stream_lang.filter(|lang| !lang.is_empty())),
-                    space: iq_space.or(stream_space).map(XmlSpace::from_attribute),
+                    space: iq_space
+                        .or(stream_space.filter(|space| matches!(*space, "default" | "preserve")))
+                        .map(XmlSpace::from_attribute),
                     payload_lang,
                     payload_space,
                     calls: AtomicUsize::new(0),

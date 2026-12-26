@@ -927,7 +927,7 @@ fn a_stanza_that_a_component_could_not_echo_is_refused_before_the_queue() -> Tes
         let registry = registry(ComponentBalancing::Source, 1, 4, 262_144)?;
         let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
         assert_eq!(
-            registry.enqueue("muc.localhost", peer_stanza(61).await?),
+            registry.enqueue("muc.localhost", peer_stanza(62).await?),
             Err(EnqueueError::NamespaceLimit)
         );
         assert_eq!(registry.inner.snapshot().stanzas, 0);
@@ -937,7 +937,7 @@ fn a_stanza_that_a_component_could_not_echo_is_refused_before_the_queue() -> Tes
             "lonewolf_component_admission_rejections_total{reason=\"namespace_limit\"} 1",
         )?;
         registry
-            .enqueue("muc.localhost", peer_stanza(60).await?)
+            .enqueue("muc.localhost", peer_stanza(61).await?)
             .map_err(|error| format!("{error:?}"))?;
         let delivered = link.next().await.ok_or("stanza")?;
         let mut echo = Vec::new();

@@ -19,6 +19,8 @@ const BOB: &str = "bob@other.example/phone";
 const HECATE: &str = "hecate@other.example/desk";
 const HECATEWITCH: &str = "room@conference.localhost/hecate";
 const ALLOWED: usize = INGRESS_NAMESPACE_BINDINGS - STREAM_HEADER_NAMESPACE_BINDINGS;
+/// A room does not count the stream's prefix in a message that does not use it.
+const ROOM_ALLOWED: usize = ALLOWED + 1;
 /// What [`with_stream_attributes`] may declare. A copy adds 11 declarations to it.
 const COPY_ALLOWED: usize = ALLOWED - 9;
 /// The most that a copy declares on a link, with the stream header. It can declare the default namespace three times more
@@ -377,8 +379,8 @@ fn the_limit_applies_to_the_copy_that_the_room_sends() {
 
 #[test]
 fn every_copy_of_a_message_with_all_that_a_client_may_declare_fits_the_next_hop() {
-    for sender in [(SERVER, HEATH), (CLIENT, CAROL)] {
-        for content in every_shape(ALLOWED) {
+    for (sender, allowed) in [((SERVER, HEATH), ROOM_ALLOWED), ((CLIENT, CAROL), ALLOWED)] {
+        for content in every_shape(allowed) {
             let h = open_to_all();
             h.send(join(sender.1, HEATHWITCH)).unwrap();
             h.delivered();
@@ -417,7 +419,7 @@ fn a_message_past_the_declaration_limit_is_refused_and_changes_nothing() {
 
         for text in [Text::Groupchat, Text::Subject] {
             let in_copy = with_stream_attributes(text.copy_allowed() + 1);
-            for content in every_shape(ALLOWED + 1).into_iter().chain([in_copy]) {
+            for content in every_shape(ROOM_ALLOWED + 1).into_iter().chain([in_copy]) {
                 let result = send_text(&h, sender, text, "over", &content);
                 assert_eq!(h.service_queued_bytes(), pending);
                 assert_policy_violation(&h, result, sender.1, "over");

@@ -300,8 +300,8 @@ fn iq_answers_refused_for_their_declarations_are_replaced_by_a_payload_free_erro
             assert_eq!(error.children()?.count(), 2);
         }
         for xml in [
-            format!("<message type='chat' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{crowded}><body>text</body></message>"),
-            format!("<presence from='bob@example.com/phone' to='alice@remote.test/desk'{crowded}/>"),
+            format!("<message type='chat' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{crowded}><x xmlns='urn:test'/></message>"),
+            format!("<presence from='bob@example.com/phone' to='alice@remote.test/desk'{crowded}><x xmlns='urn:test'/></presence>"),
             format!("<iq type='get' from='bob@example.com/phone' to='alice@remote.test/desk' id='answer'{crowded}><query xmlns='urn:test'/></iq>"),
         ] {
             reply.send(parsed(&xml).await?);

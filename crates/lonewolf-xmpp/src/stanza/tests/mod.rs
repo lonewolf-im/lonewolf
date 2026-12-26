@@ -2421,7 +2421,7 @@ fn stanza_error_condition_names_round_trip_and_unknown_names_are_not_conditions(
 fn clone_without_stream_leaves_out_only_bindings_of_the_stream_namespace()
 -> Result<(), Box<dyn std::error::Error>> {
     let (stanza, arena) = parsed_stanza(
-        "<message xmlns:x='urn:x'><body>hi</body><x:a><x:b/></x:a><c xmlns='urn:c'><d/></c><e xmlns:stream='urn:other'/></message>",
+        "<message xmlns:x='urn:x'><body>stream:hi</body><x:a><x:b/></x:a><c xmlns='urn:c'><d/></c><e xmlns:stream='urn:other'/></message>",
     )?;
     let view = stanza.resolve(&arena)?;
     let mut copies = Arena::try_new(ArenaConfig::default())?;
@@ -2441,7 +2441,7 @@ fn clone_without_stream_leaves_out_only_bindings_of_the_stream_namespace()
     }
     let stream = " xmlns:stream=\"http://etherx.jabber.org/streams\"";
     let expected = [
-        "<body xmlns:x=\"urn:x\" xmlns=\"jabber:client\">hi</body>",
+        "<body xmlns:x=\"urn:x\" xmlns=\"jabber:client\">stream:hi</body>",
         "<x:a xmlns:x=\"urn:x\" xmlns=\"jabber:client\"><x:b/></x:a>",
         "<c xmlns=\"urn:c\" xmlns:x=\"urn:x\"><d/></c>",
         "<e xmlns:stream=\"urn:other\" xmlns:x=\"urn:x\" xmlns=\"jabber:client\"/>",
@@ -2455,6 +2455,50 @@ fn clone_without_stream_leaves_out_only_bindings_of_the_stream_namespace()
         );
     }
     assert!(written[0].0.contains(stream), "{}", written[0].0);
+    Ok(())
+}
+
+#[test]
+fn cloned_children_share_storage_and_stay_within_the_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (stanza, arena) = parsed_stanza(
+        "<message xmlns:x='urn:x' xmlns:y='urn:y'><body>stream:hi</body><x:a><y:b/></x:a><skip/><x:a/></message>",
+    )?;
+    let view = stanza.resolve(&arena)?;
+    let mut separate = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
+    let mut expected = Vec::new();
+    for child in view.children()? {
+        let child = child?;
+        if child.name() == "skip" {
+            continue;
+        }
+        let mut xml = String::new();
+        child
+            .clone_without_stream_in(&mut separate)?
+            .resolve(&separate)?
+            .write_xml(&mut xml)?;
+        expected.push(xml);
+    }
+    let limit = expected.iter().map(String::len).sum();
+    for (limit, fits) in [(limit, true), (limit - 1, false)] {
+        let mut shared = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
+        let children = view.clone_children_without_stream_in(
+            |child| child.name() != "skip",
+            limit,
+            &mut shared,
+        )?;
+        assert_eq!(children.is_some(), fits);
+        assert!(shared.stats().used_bytes < separate.stats().used_bytes);
+        let mut written = Vec::new();
+        for child in children.into_iter().flatten() {
+            let mut xml = String::new();
+            child.resolve(&shared)?.write_xml(&mut xml)?;
+            written.push(xml);
+        }
+        if fits {
+            assert_eq!(written, expected);
+        }
+    }
     Ok(())
 }
 

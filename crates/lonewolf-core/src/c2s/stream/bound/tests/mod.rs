@@ -41,6 +41,7 @@ mod presence_bounds;
 mod remote;
 mod replay_budget;
 mod replay_policy;
+mod roster;
 mod session_iq;
 mod stop;
 mod vcard;

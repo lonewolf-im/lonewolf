@@ -1066,6 +1066,21 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
             .ok_or(StageFailure)?,
     );
     let delivery = RouterDelivery::new(stage.router, stage.allocator, origin.session());
+    let liveness = origin.session().map(|session| session.liveness());
+    if let Err(condition) = handler.refuse_set(request_context(
+        &answer.request,
+        &answer.arena,
+        answer.sender,
+        &discovery,
+        &delivery,
+        None,
+    )?) {
+        if liveness.as_ref().is_some_and(|session| !session.is_alive()) {
+            return Ok(IqDisposition::Done);
+        }
+        answer.reply = Err(condition.into());
+        return Ok(IqDisposition::Answer(answer));
+    }
     let mut transaction = stage.storage.begin_write().await.map_err(|error| {
         origin.report(
             storage_failure(error, "iq_set_begin_write"),
@@ -1073,7 +1088,6 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
         );
         StageFailure
     })?;
-    let liveness = origin.session().map(|session| session.liveness());
     if liveness.as_ref().is_some_and(|session| !session.is_alive()) {
         return Ok(IqDisposition::Done);
     }

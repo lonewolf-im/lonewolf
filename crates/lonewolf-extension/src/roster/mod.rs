@@ -17,7 +17,7 @@ use lonewolf_storage::roster::{
 };
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::JidRef;
-use lonewolf_xmpp::stanza::StanzaErrorCondition;
+use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition};
 use serde::Deserialize;
 
 use crate::account::AccountHandler;
@@ -25,7 +25,9 @@ use crate::delivery::{
     DeliveryError, DeliveryHandle, Failure, FailureKind, HandlerError, HostLookup, SessionTag,
 };
 use crate::discovery::DiscoScope;
-use crate::iq::{IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope};
+use crate::iq::{
+    IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope,
+};
 use crate::presence::{
     PresenceAudience, PresenceFuture, PresenceHandler, PresenceRequest, PresenceRequestType,
     PresenceTransition, PresenceUpdate, ReceiveFuture, SendFuture,
@@ -167,12 +169,20 @@ async fn require_account(
     }
 }
 
+fn require_owner<A: ChunkAllocator>(
+    request: &IqRequest<'_, A>,
+) -> Result<(), StanzaErrorCondition> {
+    if request.target == request.sender.bare() {
+        Ok(())
+    } else {
+        Err(StanzaErrorCondition::Forbidden)
+    }
+}
+
 fn owner_of<A: ChunkAllocator>(
     request: &IqRequest<'_, A>,
 ) -> Result<AccountKey, StanzaErrorCondition> {
-    if request.target != request.sender.bare() {
-        return Err(StanzaErrorCondition::Forbidden);
-    }
+    require_owner(request)?;
     AccountKey::try_from(request.sender.bare())
         .map_err(|_| StanzaErrorCondition::InternalServerError)
 }
@@ -301,6 +311,19 @@ where
             });
             Ok(IqReply::new(payload, effects))
         })
+    }
+
+    fn get_missing_account(
+        &self,
+        request: IqRequest<'_, A>,
+        _response: &mut Arena<A>,
+    ) -> Result<Option<Element>, IqError> {
+        require_owner(&request)?;
+        Err(StanzaErrorCondition::ServiceUnavailable.into())
+    }
+
+    fn refuse_set(&self, request: IqRequest<'_, A>) -> Result<(), StanzaErrorCondition> {
+        require_owner(&request)
     }
 
     fn set<'a>(

@@ -187,6 +187,11 @@ pub trait IqHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         Err(StanzaErrorCondition::ServiceUnavailable.into())
     }
 
+    /// Refuses a `set` that the request alone shows to be forbidden, so that it opens no write transaction.
+    fn refuse_set(&self, _request: IqRequest<'_, A>) -> Result<(), StanzaErrorCondition> {
+        Ok(())
+    }
+
     /// Applies a `set` inside the transaction; the reply and the effects follow its commit.
     fn set<'a>(
         &'a self,

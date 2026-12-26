@@ -37,6 +37,14 @@
 
     <release>
       <Version>
+        <revision>0.4.4</revision>
+        <created>2026-12-26</created>
+        <file-release rdf:resource="https://github.com/lonewolf-im/lonewolf/archive/refs/tags/v0.4.4.tar.gz"/>
+      </Version>
+    </release>
+
+    <release>
+      <Version>
         <revision>0.4.3</revision>
         <created>2026-12-22</created>
         <file-release rdf:resource="https://github.com/lonewolf-im/lonewolf/archive/refs/tags/v0.4.3.tar.gz"/>
@@ -325,7 +333,7 @@
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>0.2.0</xmpp:version>
         <xmpp:since>0.3.0</xmpp:since>
-        <xmpp:note xml:lang="en">S2S feature and bidi limits advertisements with per-connection peer byte limits. C2S announcements are not supported. Peer idle advice does not trigger keepalives. The size limit assumed for peers that announce none is not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">S2S feature and bidi limits advertisements with per-connection peer byte limits. C2S announcements are not supported. Peer idle advice does not trigger keepalives.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
   </Project>

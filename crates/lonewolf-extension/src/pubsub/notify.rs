@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::{EVENT_NAMESPACE, Event, NodeConfig};
-use crate::detached::{self, Corrupt};
+use crate::detached::{self, Unreadable};
 
 pub const ADDRESS_NAMESPACE: &str = "http://jabber.org/protocol/address";
 pub const DELAY_NAMESPACE: &str = "urn:xmpp:delay";
@@ -142,9 +142,13 @@ pub fn notification_in<A: ChunkAllocator>(
 /// Loads the payload of a stored item.
 pub(crate) async fn parse_payload(
     xml: &str,
-) -> Result<Parsed<Element, GlobalChunkAllocator>, Corrupt> {
+) -> Result<Parsed<Element, GlobalChunkAllocator>, Unreadable> {
     // The stored length bounds the parser, because an item can be larger than the limit for new ones.
-    detached::parse(xml, NonZeroUsize::new(xml.len()).ok_or(Corrupt)?).await
+    detached::parse(
+        xml,
+        NonZeroUsize::new(xml.len()).ok_or(Unreadable::Corrupt)?,
+    )
+    .await
 }
 
 fn node_change<A: ChunkAllocator>(

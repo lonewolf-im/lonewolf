@@ -9,9 +9,14 @@ use std::fmt;
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef, NodeRef};
 
+mod link;
+
+pub(crate) use link::{Link, PrivateBookmarks};
+
 pub const NATIVE_NODE: &str = "urn:xmpp:bookmarks:1";
 /// The namespace of the legacy element and the name of the legacy node.
 pub const LEGACY_NAMESPACE: &str = "storage:bookmarks";
+pub const LEGACY_ELEMENT: &str = "storage";
 pub const COMPAT_FEATURE: &str = "urn:xmpp:bookmarks:1#compat";
 pub const COMPAT_PEP_FEATURE: &str = "urn:xmpp:bookmarks:1#compat-pep";
 
@@ -29,18 +34,27 @@ impl fmt::Debug for Bookmark<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Bookmark")
-            .field("jid", &self.jid)
             .field("autojoin", &self.autojoin)
             .finish_non_exhaustive()
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Change<'a> {
     Add(Bookmark<'a>),
     /// The new payload keeps the `<extensions/>` of the stored one.
     Replace(Bookmark<'a>),
     Remove(&'a str),
+}
+
+impl fmt::Debug for Change<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Add(_) => "Add(..)",
+            Self::Replace(_) => "Replace(..)",
+            Self::Remove(_) => "Remove(..)",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,11 +120,15 @@ impl From<HandleError> for ListError {
     }
 }
 
+pub fn is_legacy_list<R: ArenaRead>(element: &ElementRef<'_, R>) -> bool {
+    element.name() == LEGACY_ELEMENT && element.namespace() == LEGACY_NAMESPACE
+}
+
 pub fn read_legacy<'a, R: ArenaRead>(
     storage: &ElementRef<'a, R>,
     mode: ListMode,
 ) -> Result<LegacyList<'a, R>, ListError> {
-    if storage.name() != "storage" || storage.namespace() != LEGACY_NAMESPACE {
+    if !is_legacy_list(storage) {
         return Err(ListError::NotALegacyList);
     }
     let mut rooms = Vec::new();
@@ -199,7 +217,7 @@ pub fn legacy_view<'b, A: ChunkAllocator, R: ArenaRead>(
             }
         }
     }
-    let mut builder = Element::builder_in("storage", LEGACY_NAMESPACE, arena)?;
+    let mut builder = Element::builder_in(LEGACY_ELEMENT, LEGACY_NAMESPACE, arena)?;
     for child in children {
         builder = builder.child(child)?;
     }

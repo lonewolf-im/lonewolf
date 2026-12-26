@@ -15,12 +15,14 @@ use super::{
     ConfigChange, ConfigForm, Create, Event, Items, NAMESPACE, NodeConfig, Profile, Publish,
     Refusal, Retract, Standing, parse_payload, read_access,
 };
-use crate::detached::{self, EncodeError, Inherited};
+use crate::detached::{self, EncodeError, Inherited, Unreadable};
 use crate::discovery::{Identity, info_in, item_in as entry_in, items_with_set_in};
 use crate::iq::XmlSpace;
 
+mod edit;
 mod subscriptions;
 
+pub(crate) use edit::{Edit, Edited, edit, every_item, item_limit};
 pub(crate) use subscriptions::subscribers;
 pub use subscriptions::{Subscribed, subscribe, unsubscribe};
 
@@ -743,7 +745,7 @@ async fn create_node<T: PubsubWrites>(
 }
 
 /// Checks a payload and returns the XML to store, which keeps the language and the space directive around it.
-async fn encode_payload<A: ChunkAllocator>(
+pub(crate) async fn encode_payload<A: ChunkAllocator>(
     payload: &ElementRef<'_, Arena<A>>,
     inherited: Inherited<'_>,
     profile: &Profile,
@@ -824,12 +826,19 @@ async fn unused_id<T: PubsubReads>(
     }
 }
 
-async fn stored_payload(
+pub(crate) async fn stored_payload(
     item: &StoredPubsubItem,
 ) -> Result<Parsed<Element, GlobalChunkAllocator>, Refusal> {
     parse_payload(&item.payload)
         .await
-        .map_err(|_| Refusal::corrupt("pubsub_item_decode"))
+        .map_err(|error| unreadable(error, "pubsub_item_decode"))
+}
+
+pub(crate) fn unreadable(error: Unreadable, operation: &'static str) -> Refusal {
+    match error {
+        Unreadable::Corrupt => Refusal::corrupt(operation),
+        Unreadable::Overloaded => Refusal::Overloaded,
+    }
 }
 
 fn count(limit: NonZeroU32) -> NonZeroUsize {
@@ -865,7 +874,7 @@ fn encode_refusal(error: EncodeError) -> Refusal {
     }
 }
 
-fn build_refusal(error: BuildError, exceeded: Refusal) -> Refusal {
+pub(crate) fn build_refusal(error: BuildError, exceeded: Refusal) -> Refusal {
     match error {
         error if error.exceeds_stanza_limit() => exceeded,
         BuildError::Allocation(_) => Refusal::Overloaded,

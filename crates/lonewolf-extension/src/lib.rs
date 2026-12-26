@@ -428,6 +428,7 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for Shared<A, S> {
 pub fn builtin<A: ChunkAllocator, S: Storage>(
     server_version: &'static str,
 ) -> [Box<dyn ExtensionFactory<A, S>>; 11] {
+    let bookmarks = Arc::<bookmarks::Link<A, S>>::default();
     [
         Box::new(roster::RosterFactory),
         Box::new(vcard::VCardFactory),
@@ -436,10 +437,10 @@ pub fn builtin<A: ChunkAllocator, S: Storage>(
         Box::new(Shared(Arc::new(ping::Ping))),
         Box::new(Shared(Arc::new(carbons::Carbons))),
         Box::new(version::VersionFactory::new(server_version)),
-        Box::new(private::PrivateFactory),
+        Box::new(private::PrivateFactory::linked(Arc::clone(&bookmarks))),
         Box::new(Shared(Arc::new(blocking::Blocking))),
         Box::new(muc::MucFactory),
-        Box::new(pep::PepFactory),
+        Box::new(pep::PepFactory::linked(bookmarks)),
     ]
 }
 

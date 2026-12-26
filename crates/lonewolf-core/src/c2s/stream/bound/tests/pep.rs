@@ -63,7 +63,7 @@ fn a_personal_eventing_write_counts_as_done_only_once_it_commits() -> TestResult
         let mut extensions = Extensions::default();
         extensions.register_factory(Box::new(RosterFactory))?;
         extensions.register(Arc::new(Disco))?;
-        extensions.register_factory(Box::new(PepFactory))?;
+        extensions.register_factory(Box::new(PepFactory::default()))?;
         let registry = extensions.enable_host("localhost", ["roster", "disco", "pep"])?;
         let handler = registry
             .iq()

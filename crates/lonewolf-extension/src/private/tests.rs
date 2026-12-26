@@ -86,7 +86,7 @@ fn serialize(element: Element, arena: &Arena<GlobalChunkAllocator>) -> TestResul
 
 fn catalog() -> TestResult<TestExtensions> {
     let mut catalog = TestExtensions::default();
-    catalog.register_factory(Box::new(PrivateFactory))?;
+    catalog.register_factory(Box::new(PrivateFactory::default()))?;
     Ok(catalog)
 }
 

@@ -120,7 +120,7 @@ fn private_xml_set_replaces_removes_and_keeps_other_elements() -> TestResult {
         None,
         DESK,
         &query(
-            "<storage xmlns='storage:bookmarks' xml:lang='' xml:space='default'><conference jid='room@conference.example' autojoin='true'/></storage>",
+            "<storage xmlns='storage:bookmarks'><conference jid='room@conference.example' autojoin='true'/></storage>",
         ),
     )?;
     let notes = query(

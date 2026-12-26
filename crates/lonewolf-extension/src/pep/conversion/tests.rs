@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: Apache-2.0
+
+use std::error::Error;
+use std::num::NonZeroUsize;
+use std::pin::pin;
+use std::task::Waker;
+
+use futures_executor::block_on;
+use lonewolf_storage::private::{PrivateXmlChange, PrivateXmlQuota, PrivateXmlWrites};
+use lonewolf_storage::pubsub::{NewPubsubItem, PubsubQuota, PubsubWrites};
+use lonewolf_storage::{RedbStorage, WriteTransaction};
+
+use super::*;
+use crate::bookmarks::COMPAT_FEATURE;
+use crate::discovery::DiscoScope;
+use crate::iq::{IqRequestType, IqScope};
+use crate::pep::notify::tests::{Harness, Refused};
+use crate::pep::tests::{TestRegistry, exchange, key};
+use crate::presence::PresenceTransition;
+use crate::private::NAMESPACE as PRIVATE;
+use crate::pubsub::{AccessModel, NAMESPACE, NodeConfig};
+use crate::{Extensions, HostSelection};
+
+type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+
+const ALICE: &str = "alice@example.com";
+const DESK: &str = "alice@example.com/desk";
+const PHONE: &str = "alice@example.com/phone";
+const WANTED: &[&str] = &[NATIVE_NODE];
+const URL: &str = "<url name='Folger' url='https://folger.edu/'/>";
+const LISTED_URL: &str =
+    r#"<url xmlns="storage:bookmarks" name="Folger" url="https://folger.edu/"/>"#;
+
+struct Account(Harness);
+
+/// A room of a legacy list, as a client writes it.
+fn room(jid: &str, name: &str) -> String {
+    format!("<conference jid='{jid}' name='{name}'/>")
+}
+
+/// The same room in the list that a client reads.
+fn listed(jid: &str, name: &str) -> String {
+    format!(r#"<conference name="{name}" jid="{jid}"/>"#)
+}
+
+/// The same room as the payload of its native item.
+fn native(name: &str) -> String {
+    format!(r#"<conference xmlns="{NATIVE_NODE}" name="{name}" xml:lang="" xml:space="default"/>"#)
+}
+
+fn list(rooms: &str) -> String {
+    format!("<storage xmlns='{LEGACY_NAMESPACE}'>{rooms}</storage>")
+}
+
+fn view(rooms: &str) -> String {
+    let list = match rooms {
+        "" => format!(r#"<storage xmlns="{LEGACY_NAMESPACE}"/>"#),
+        rooms => format!(r#"<storage xmlns="{LEGACY_NAMESPACE}">{rooms}</storage>"#),
+    };
+    format!(r#"<query xmlns="{PRIVATE}">{list}</query>"#)
+}
+
+fn numbered(rooms: std::ops::Range<usize>, write: fn(&str, &str) -> String) -> String {
+    rooms
+        .map(|index| write(&format!("r{index}@rooms.example"), "A"))
+        .collect()
+}
+
+/// The notification of an item that a list published.
+fn news(to: &str, jid: &str, name: &str) -> String {
+    format!(
+        r#"{to}: <items node="{NATIVE_NODE}"><item id="{jid}">{}</item></items>"#,
+        native(name)
+    )
+}
+
+impl Account {
+    fn new(options: Option<&str>) -> TestResult<Self> {
+        let account = Self(Harness::with(
+            &["roster", "disco", "private", "pep"],
+            options,
+        )?);
+        account.0.wire.bound.borrow_mut().extend([DESK, PHONE]);
+        Ok(account)
+    }
+
+    fn ask(&self, kind: IqRequestType, query: &str) -> TestResult<Result<String, Refused>> {
+        self.ask_in(&self.0.registry, DESK, kind, query)
+    }
+
+    fn ask_in(
+        &self,
+        registry: &TestRegistry,
+        sender: &str,
+        kind: IqRequestType,
+        query: &str,
+    ) -> TestResult<Result<String, Refused>> {
+        let handler = registry
+            .iq()
+            .find(IqScope::Account, kind, PRIVATE, "query")
+            .ok_or("missing route")?;
+        let reply = block_on(exchange(
+            handler.as_ref(),
+            kind,
+            [sender, sender.split('/').next().unwrap_or_default()],
+            &format!("<query xmlns='{PRIVATE}'>{query}</query>"),
+            &self.0.storage,
+            &*self.0.wire,
+            &*self.0.wire,
+        ))?;
+        Ok(reply
+            .map(|(xml, _)| xml)
+            .map_err(|error| Refused(error.condition().as_str())))
+    }
+
+    fn save(&self, rooms: &str) -> TestResult<Result<String, Refused>> {
+        self.ask(IqRequestType::Set, &list(rooms))
+    }
+
+    fn read(&self) -> TestResult<Result<String, Refused>> {
+        self.ask(IqRequestType::Get, &list(""))
+    }
+
+    /// Stores the list as a server without the conversion does.
+    fn store(&self, xml: &str) -> TestResult {
+        self.write(async |transaction| {
+            let change = PrivateXmlChange {
+                namespace: LEGACY_NAMESPACE,
+                name: LEGACY_ELEMENT,
+                xml: Some(xml),
+            };
+            transaction
+                .update_private_xml(&key(ALICE)?, &[change], PrivateXmlQuota::default())
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn store_rooms(&self, rooms: &str) -> TestResult {
+        self.store(&stored_xml(rooms))
+    }
+
+    fn write(
+        &self,
+        change: impl AsyncFnOnce(&mut <RedbStorage as Storage>::Write) -> TestResult,
+    ) -> TestResult {
+        block_on(async {
+            let mut transaction = self.0.storage.begin_write().await?;
+            change(&mut transaction).await?;
+            transaction.commit().await?;
+            Ok(())
+        })
+    }
+
+    fn native(&self) -> TestResult<Vec<(String, String)>> {
+        let items = block_on(async {
+            let transaction = self.0.storage.begin_read().await?;
+            let profile = crate::pep::PepOptions::default().profile();
+            let context = Context {
+                service: ALICE,
+                profile: &profile,
+                standing: &Standing::Owner,
+            };
+            every_item(&context, NATIVE_NODE, &transaction)
+                .await
+                .map_err(|refusal| Box::<dyn Error>::from(format!("{refusal:?}")))
+        })?;
+        Ok(items
+            .into_iter()
+            .map(|item| (item.id, item.payload))
+            .collect())
+    }
+
+    fn native_ids(&self) -> TestResult<Vec<String>> {
+        Ok(self.native()?.into_iter().map(|(id, _)| id).collect())
+    }
+
+    fn config(&self) -> TestResult<NodeConfig> {
+        let node = block_on(async {
+            let transaction = self.0.storage.begin_read().await?;
+            TestResult::Ok(transaction.pubsub_node(ALICE, NATIVE_NODE).await?)
+        })?;
+        NodeConfig::decode(&node.ok_or("missing node")?.record)
+            .ok_or_else(|| "broken record".into())
+    }
+
+    fn is_marked(&self) -> TestResult<bool> {
+        block_on(async {
+            let transaction = self.0.storage.begin_read().await?;
+            Ok(transaction
+                .bookmarks_imported(&key(ALICE)?, BookmarkSource::PrivateXml)
+                .await?)
+        })
+    }
+
+    fn stored(&self) -> TestResult<Option<Box<str>>> {
+        block_on(async {
+            let transaction = self.0.storage.begin_read().await?;
+            let stored = transaction
+                .private_xml(&key(ALICE)?, LEGACY_NAMESPACE, LEGACY_ELEMENT)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            Ok(stored.map(|stored| stored.xml))
+        })
+    }
+
+    /// The bookmark samples that are not zero.
+    fn samples(&self) -> TestResult<Vec<String>> {
+        let mut registry = prometheus_client::registry::Registry::default();
+        for source in self.0.registry.collectors() {
+            registry.register_collector(source.collector());
+        }
+        let mut output = String::new();
+        prometheus_client::encoding::text::encode(&mut output, &registry)?;
+        Ok(output
+            .lines()
+            .filter_map(|line| line.strip_prefix("pep_bookmark_"))
+            .map(String::from)
+            .collect())
+    }
+}
+
+/// The state that a refusal or a failure must not change.
+#[derive(Debug, Eq, PartialEq)]
+struct Kept {
+    stored: Option<Box<str>>,
+    native: Vec<(String, String)>,
+    is_marked: bool,
+}
+
+impl Account {
+    fn kept(&self) -> TestResult<Kept> {
+        Ok(Kept {
+            stored: self.stored()?,
+            native: self.native()?,
+            is_marked: self.is_marked()?,
+        })
+    }
+
+    /// Creates the native node as a server without its own rules for bookmarks could have, with one room in it.
+    fn open_node(&self, access: AccessModel) -> TestResult {
+        let mut config = crate::pep::PepOptions::default().profile().defaults;
+        config.access = access;
+        config.title = "Rooms".into();
+        config.max_items = crate::pubsub::MaxItems::Max;
+        self.write(async |transaction| {
+            transaction
+                .create_pubsub_node(ALICE, NATIVE_NODE, &config.encode(), UNLIMITED)
+                .await?;
+            put(transaction, "old@r", &native("Old")).await
+        })
+    }
+
+    fn publish(&self, jid: &str, payload: &str) -> TestResult {
+        let publish =
+            format!("<publish node='{NATIVE_NODE}'><item id='{jid}'>{payload}</item></publish>");
+        self.0.set_in(NAMESPACE, PHONE, &publish)??;
+        Ok(())
+    }
+}
+
+const UNLIMITED: PubsubQuota = PubsubQuota {
+    max_nodes: NonZeroUsize::MAX,
+    max_bytes: NonZeroUsize::MAX,
+    max_subscriptions: NonZeroUsize::MAX,
+};
+
+async fn put(
+    transaction: &mut <RedbStorage as Storage>::Write,
+    id: &str,
+    payload: &str,
+) -> TestResult {
+    let item = NewPubsubItem {
+        id,
+        publisher: DESK,
+        published_at: 0,
+        payload,
+    };
+    transaction
+        .put_pubsub_item(ALICE, NATIVE_NODE, item, NonZeroUsize::MAX, UNLIMITED)
+        .await?;
+    Ok(())
+}
+
+/// A list as private XML stores it.
+fn stored_xml(rooms: &str) -> String {
+    format!(
+        r#"<storage xmlns="{LEGACY_NAMESPACE}" xml:lang="" xml:space="default">{rooms}</storage>"#
+    )
+}
+
+#[test]
+fn a_saved_list_changes_only_the_rooms_that_differ() -> TestResult {
+    let account = Account::new(None)?;
+    account.0.online(PHONE, WANTED)?;
+    let all = room("a@r", "A") + &room("b@r", "B") + &room("c@r", "C") + URL;
+    account.save(&all)??;
+    assert_eq!(
+        account.0.run()?,
+        [
+            news(PHONE, "a@r", "A"),
+            news(PHONE, "b@r", "B"),
+            news(PHONE, "c@r", "C"),
+        ]
+    );
+    let extended = format!(
+        "<publish node='{NATIVE_NODE}'><item id='b@r'><conference xmlns='{NATIVE_NODE}' name='B' xml:lang='es' xml:space='preserve'><extensions><note xmlns='urn:n'> x </note></extensions></conference></item></publish>"
+    );
+    account.0.set_in(NAMESPACE, PHONE, &extended)??;
+    account.0.run()?;
+
+    let changed = room("d@r", "D") + &room("b@r", "Renamed") + URL;
+    account.save(&changed)??;
+    let renamed = format!(
+        r#"<conference xmlns="{NATIVE_NODE}" name="Renamed" xml:lang="es" xml:space="preserve"><extensions><note xmlns="urn:n"> x </note></extensions></conference>"#
+    );
+    assert_eq!(
+        account.0.run()?,
+        [
+            format!(
+                r#"{PHONE}: <items node="{NATIVE_NODE}"><retract id="a@r"/><retract id="c@r"/></items>"#
+            ),
+            news(PHONE, "d@r", "D"),
+            format!(
+                r#"{PHONE}: <items node="{NATIVE_NODE}"><item id="b@r">{renamed}</item></items>"#
+            ),
+        ]
+    );
+    assert_eq!(
+        account.native()?,
+        [
+            ("d@r".into(), native("D")),
+            (
+                "b@r".into(),
+                renamed.replace(
+                    "<extensions>",
+                    &format!(r#"<extensions xmlns="{NATIVE_NODE}">"#)
+                )
+            )
+        ]
+    );
+    let expected = view(&(listed("d@r", "D") + &listed("b@r", "Renamed") + LISTED_URL));
+    assert_eq!(account.read()??, expected);
+
+    account.save(&changed)??;
+    assert!(account.0.run()?.is_empty());
+    assert_eq!(
+        account.samples()?,
+        [
+            r#"legacy_requests_total{method="private_xml",operation="read",outcome="ok"} 1"#,
+            r#"legacy_requests_total{method="private_xml",operation="write",outcome="ok"} 3"#,
+            r#"changes_total{source="private_xml",change="added"} 4"#,
+            r#"changes_total{source="private_xml",change="replaced"} 1"#,
+            r#"changes_total{source="private_xml",change="removed"} 2"#,
+            r#"changes_total{source="private_xml",change="unchanged"} 2"#,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_last_of_two_lists_in_one_request_counts() -> TestResult {
+    let account = Account::new(None)?;
+    let both = list(&room("a@r", "A")) + "<n xmlns='urn:n'/>" + &list(&room("b@r", "B"));
+    account.ask(IqRequestType::Set, &both)??;
+    assert_eq!(account.native_ids()?, ["b@r"]);
+    assert_eq!(account.read()??, view(&listed("b@r", "B")));
+    assert_eq!(
+        account.stored()?.as_deref(),
+        Some(&*stored_xml(r#"<conference jid="b@r" name="B"/>"#))
+    );
+    Ok(())
+}
+
+#[test]
+fn an_empty_list_removes_every_bookmark() -> TestResult {
+    let account = Account::new(None)?;
+    account.0.online(PHONE, WANTED)?;
+    account.save(&(room("a@r", "A") + &room("b@r", "B") + URL))??;
+    account.publish("c@r", &native("C"))?;
+    account.0.run()?;
+
+    account.save("")??;
+    assert_eq!(
+        account.0.run()?,
+        [format!(
+            r#"{PHONE}: <items node="{NATIVE_NODE}"><retract id="a@r"/><retract id="b@r"/><retract id="c@r"/></items>"#
+        )]
+    );
+    assert!(account.native()?.is_empty());
+    assert_eq!(account.stored()?, None);
+    assert_eq!(account.read()??, view(""));
+
+    account.save("")??;
+    assert!(account.0.run()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_full_account_can_still_close_its_node() -> TestResult {
+    let account = Account::new(Some("max_bytes = 1"))?;
+    account.open_node(AccessModel::Open)?;
+    account.save(&room("old@r", "Old"))??;
+    assert_eq!(account.config()?.access, AccessModel::Whitelist);
+    Ok(())
+}
+
+#[test]
+fn a_list_is_never_a_part_of_the_bookmarks_when_one_cannot_be_read() -> TestResult {
+    let failure = Err(Refused("internal-server-error"));
+
+    let account = Account::new(None)?;
+    account.save(&room("a@r", "A"))??;
+    account.write(async |transaction| put(transaction, "b@r", "<conference").await)?;
+    assert_eq!(account.read()?, failure);
+    let before = account.stored()?;
+    assert_eq!(account.save(&room("a@r", "Renamed"))?, failure);
+    assert_eq!(account.stored()?, before);
+
+    let account = Account::new(None)?;
+    account.store_rooms(&room("a@r", "A"))?;
+    account.0.create_unreadable(NATIVE_NODE)?;
+    assert_eq!(account.read()??, view(&listed("a@r", "A")));
+    assert_eq!(account.save(&room("a@r", "A"))?, failure);
+
+    assert_eq!(
+        account.samples()?,
+        [
+            r#"legacy_requests_total{method="private_xml",operation="read",outcome="ok"} 1"#,
+            r#"legacy_requests_total{method="private_xml",operation="write",outcome="failed"} 1"#,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_list_that_is_refused_changes_nothing() -> TestResult {
+    let long = format!("{}@rooms.example", "r".repeat(MAX_PUBSUB_ITEM_ID_BYTES));
+    let big = room("b@r", &"n".repeat(300));
+    let cases = [
+        (
+            "",
+            "<conference name='no address'/>".to_owned(),
+            "bad-request",
+            "invalid",
+        ),
+        (
+            "max_items = 3",
+            numbered(0..4, room),
+            "resource-constraint",
+            "limit",
+        ),
+        ("max_item_bytes = 200", big, "resource-constraint", "limit"),
+        (
+            "max_bytes = 700",
+            numbered(0..9, room),
+            "resource-constraint",
+            "limit",
+        ),
+        ("", room(&long, "A"), "resource-constraint", "limit"),
+    ];
+    for (options, rooms, condition, outcome) in cases {
+        for is_marked in [false, true] {
+            let account = Account::new(Some(options))?;
+            account.0.online(PHONE, WANTED)?;
+            account.publish("a@r", &native("A"))?;
+            if is_marked {
+                account.save(&(room("a@r", "A") + URL))??;
+            }
+            account.0.run()?;
+            let before = account.kept()?;
+            let shown = account.read()??;
+
+            assert_eq!(
+                account.save(&(room("a@r", "Renamed") + &rooms))?,
+                Err(Refused(condition)),
+                "{options}"
+            );
+            assert!(account.0.run()?.is_empty());
+            assert_eq!(account.kept()?, before);
+            assert_eq!(account.read()??, shown);
+            let refused = format!(
+                r#"legacy_requests_total{{method="private_xml",operation="write",outcome="{outcome}"}} 1"#
+            );
+            assert!(account.samples()?.contains(&refused));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_list_that_private_storage_refuses_changes_no_bookmark() -> TestResult {
+    let account = Account::new(None)?;
+    account.0.online(PHONE, WANTED)?;
+    account.publish("a@r", &native("A"))?;
+    account.write(async |transaction| {
+        let names: Vec<_> = (0..PrivateXmlQuota::default().max_items.get())
+            .map(|index| format!("e{index}"))
+            .collect();
+        let changes: Vec<_> = names
+            .iter()
+            .map(|name| PrivateXmlChange {
+                namespace: "urn:e",
+                name,
+                xml: Some("<e/>"),
+            })
+            .collect();
+        transaction
+            .update_private_xml(&key(ALICE)?, &changes, PrivateXmlQuota::default())
+            .await?;
+        Ok(())
+    })?;
+    account.0.run()?;
+    let before = account.kept()?;
+
+    assert_eq!(
+        account.save(&room("b@r", "B"))?,
+        Err(Refused("resource-constraint"))
+    );
+    assert!(account.0.run()?.is_empty());
+    assert_eq!(account.kept()?, before);
+    assert!(account.samples()?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_long_list_makes_the_account_wait_until_it_is_announced() -> TestResult {
+    let account = Account::new(None)?;
+    account.0.online(PHONE, WANTED)?;
+    let rooms = numbered(0..32, room);
+    account.save(&rooms)??;
+    let before = account.kept()?;
+    let refused = Err(Refused("resource-constraint"));
+    assert_eq!(account.save(&(rooms.clone() + &room("b@r", "B")))?, refused);
+    assert_eq!(account.kept()?, before);
+    account.save(&rooms)??;
+
+    let expected: Vec<_> = (0..32)
+        .map(|index| news(PHONE, &format!("r{index}@rooms.example"), "A"))
+        .collect();
+    assert_eq!(account.0.run()?, expected);
+    account.save(&(rooms + &room("b@r", "B")))??;
+    assert_eq!(account.0.run()?, [news(PHONE, "b@r", "B")]);
+    Ok(())
+}
+
+#[test]
+fn a_subscribed_resource_that_comes_online_gets_every_room_of_a_list_once() -> TestResult {
+    for last_item_comes_first in [false, true] {
+        let account = Account::new(None)?;
+        account.save(&room("a@r", "A"))??;
+        let settings = [("send_last_published_item", "on_sub_and_presence")];
+        account.0.configure(NATIVE_NODE, &settings)?;
+        account.0.follow(NATIVE_NODE, PHONE)?;
+        account.0.run()?;
+
+        account
+            .0
+            .presence(PHONE, PresenceTransition::Initial, WANTED)?;
+        let request = account.0.next_work().ok_or("missing request")?;
+        let rooms = ["a@r", "b@r", "c@r"].map(|jid| room(jid, "New"));
+        account.save(&rooms.concat())??;
+        let notify = account.0.next_work().ok_or("missing notifications")?;
+        block_on(request(&*account.0.wire))?;
+        let [a, b, c] = ["a@r", "b@r", "c@r"].map(|jid| news(PHONE, jid, "New"));
+        let expected = if last_item_comes_first {
+            let late = news(&format!("{PHONE} late"), "c@r", "New");
+            assert_eq!(account.0.run()?, [late]);
+            vec![a, b]
+        } else {
+            vec![a, b, c]
+        };
+        block_on(notify(&*account.0.wire))?;
+        assert_eq!(account.0.run()?, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_host_with_both_extensions_converts() -> TestResult {
+    let mut catalog = Extensions::default();
+    for factory in crate::builtin("0.0.0") {
+        catalog.register_factory(factory)?;
+    }
+    let names = |names: &[&str]| -> Vec<String> { names.iter().copied().map(Into::into).collect() };
+    let hosts = [
+        (
+            "both.example",
+            names(&["pep", "private", "roster", "disco"]),
+        ),
+        ("private.example", names(&["private", "disco"])),
+        ("pep.example", names(&["roster", "disco", "pep"])),
+    ];
+    let options = Default::default();
+    let selections = hosts.each_ref().map(|(domain, extensions)| HostSelection {
+        domain,
+        extensions,
+        options: &options,
+    });
+    let registries = catalog.enable(&selections)?;
+    let converting: Vec<_> = registries
+        .iter()
+        .filter(|(_, registry)| {
+            let features = registry.discovery().features(DiscoScope::Account);
+            features.contains(&COMPAT_FEATURE)
+        })
+        .map(|(domain, _)| domain.as_str())
+        .collect();
+    assert_eq!(converting, ["both.example"]);
+
+    let account = Account::new(None)?;
+    let rooms = r#"<conference jid="a@r"/><conference name="No address"/>"#;
+    for (domain, expected) in [
+        ("both.example", Err(Refused("bad-request"))),
+        ("private.example", Ok(stored_xml(rooms))),
+    ] {
+        let (registry, bare) = (&registries[domain], format!("alice@{domain}"));
+        account.0.create_account(&bare)?;
+        let ask =
+            |kind, rooms| account.ask_in(registry, &format!("{bare}/desk"), kind, &list(rooms));
+        let shown = match ask(IqRequestType::Set, rooms)? {
+            Ok(_) => ask(IqRequestType::Get, "")?,
+            refused => refused,
+        };
+        let expected = expected.map(|list| format!(r#"<query xmlns="{PRIVATE}">{list}</query>"#));
+        assert_eq!(shown, expected, "{domain}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_long_announcement_lets_the_other_work_of_the_server_go_on() -> TestResult {
+    let account = Account::new(None)?;
+    account.0.online(PHONE, WANTED)?;
+    account.save(&numbered(0..100, room))??;
+    let notify = account.0.next_work().ok_or("missing notifications")?;
+    let mut notify = pin!(notify(&*account.0.wire));
+    let mut context = std::task::Context::from_waker(Waker::noop());
+    let mut sent = Vec::new();
+    while notify.as_mut().poll(&mut context).is_pending() {
+        sent.push(account.0.sent().len());
+    }
+    assert_eq!(sent, [32, 32, 32, 4]);
+    Ok(())
+}
+
+#[test]
+fn a_list_too_large_for_one_reply_is_an_error() -> TestResult {
+    let account = Account::new(None)?;
+    account.save(&room("a@r", "A"))??;
+    account.write(async |transaction| {
+        for index in 0..10 {
+            put(
+                transaction,
+                &format!("r{index}@r"),
+                &native(&"n".repeat(1_000_000)),
+            )
+            .await?;
+        }
+        Ok(())
+    })?;
+    assert_eq!(account.read()?, Err(Refused("resource-constraint")));
+    let limit = r#"legacy_requests_total{method="private_xml",operation="read",outcome="limit"} 1"#;
+    assert!(account.samples()?.contains(&limit.into()));
+    Ok(())
+}

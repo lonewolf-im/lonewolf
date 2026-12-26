@@ -5,7 +5,9 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 
-use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator, GlobalChunkAllocator};
+use lonewolf_util::arena::{
+    Arena, ArenaConfig, ArenaError, ArenaRead, ChunkAllocator, GlobalChunkAllocator,
+};
 use lonewolf_xmpp::parser::{
     ParseError, Parsed, ParserConfig, parse_element, parse_stored_document,
 };
@@ -35,8 +37,24 @@ pub(crate) enum SpaceError {
     Access,
 }
 
+/// Why a stored document has no element.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct Corrupt;
+pub(crate) enum Unreadable {
+    Corrupt,
+    /// The server had no memory left, so the document can be fine.
+    Overloaded,
+}
+
+impl From<ParseError> for Unreadable {
+    fn from(error: ParseError) -> Self {
+        match error {
+            ParseError::Build(BuildError::Allocation(ArenaError::Allocation(_))) => {
+                Self::Overloaded
+            }
+            _ => Self::Corrupt,
+        }
+    }
+}
 
 struct BoundedOutput {
     bytes: usize,
@@ -184,7 +202,7 @@ pub(crate) async fn encode<A: ChunkAllocator>(
 pub(crate) async fn parse(
     xml: &str,
     ceiling: NonZeroUsize,
-) -> Result<Parsed<Element, GlobalChunkAllocator>, Corrupt> {
+) -> Result<Parsed<Element, GlobalChunkAllocator>, Unreadable> {
     let parsed = parse_stored_document(
         xml.as_bytes(),
         ParserConfig {
@@ -193,14 +211,13 @@ pub(crate) async fn parse(
         },
         GlobalChunkAllocator,
     )
-    .await
-    .map_err(|_| Corrupt)?;
+    .await?;
     let root = parsed
         .value()
         .resolve(parsed.arena())
-        .map_err(|_| Corrupt)?;
+        .map_err(|_| Unreadable::Corrupt)?;
     if !has_context(&root) {
-        return Err(Corrupt);
+        return Err(Unreadable::Corrupt);
     }
     Ok(parsed)
 }
@@ -233,7 +250,25 @@ async fn parse_document(
 mod tests {
     use std::fmt::Write;
 
-    use super::BoundedOutput;
+    use lonewolf_util::arena::{AllocationError, ArenaError};
+    use lonewolf_xmpp::parser::ParseError;
+    use lonewolf_xmpp::stanza::BuildError;
+
+    use super::{BoundedOutput, Unreadable};
+
+    #[test]
+    fn a_document_is_not_corrupt_when_the_memory_ran_out() {
+        for (error, expected) in [
+            (
+                ArenaError::Allocation(AllocationError::Exhausted),
+                Unreadable::Overloaded,
+            ),
+            (ArenaError::ArenaLimitExceeded, Unreadable::Corrupt),
+        ] {
+            let error = ParseError::Build(BuildError::Allocation(error));
+            assert_eq!(Unreadable::from(error), expected);
+        }
+    }
 
     #[test]
     fn checked_length_overflow_rejects_before_append() {

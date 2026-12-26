@@ -15,6 +15,7 @@ use lonewolf_xmpp::stanza::{
 };
 use serde::Deserialize;
 
+use crate::bookmarks::{Link, is_legacy_list};
 use crate::delivery::{Failure, FailureKind, HandlerError, HostLookup};
 use crate::detached::{self, EncodeError, Inherited};
 use crate::discovery::DiscoScope;
@@ -31,7 +32,21 @@ pub const NAMESPACE: &str = "jabber:iq:private";
 
 const STREAM_NAMESPACE: &str = "http://etherx.jabber.org/streams";
 
-pub struct PrivateFactory;
+pub struct PrivateFactory<A, S> {
+    link: Arc<Link<A, S>>,
+}
+
+impl<A, S> Default for PrivateFactory<A, S> {
+    fn default() -> Self {
+        Self::linked(Arc::default())
+    }
+}
+
+impl<A, S> PrivateFactory<A, S> {
+    pub(crate) fn linked(link: Arc<Link<A, S>>) -> Self {
+        Self { link }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -50,7 +65,7 @@ impl Default for PrivateOptions {
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PrivateFactory {
+impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PrivateFactory<A, S> {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -68,21 +83,26 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PrivateFactory {
                 );
             }
         }
-        Ok(Arc::new(Private { quotas }))
+        self.link.store_private(hosts);
+        Ok(Arc::new(Private {
+            quotas,
+            link: Arc::clone(&self.link),
+        }))
     }
 }
 
-struct Private {
+struct Private<A, S> {
     quotas: BTreeMap<Box<str>, PrivateXmlQuota>,
+    link: Arc<Link<A, S>>,
 }
 
-impl Private {
+impl<A, S> Private<A, S> {
     fn quota(&self, owner: &AccountKey) -> PrivateXmlQuota {
         self.quotas.get(owner.domain()).copied().unwrap_or_default()
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Private {
+impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Private<A, S> {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -116,7 +136,7 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Private {
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Private {
+impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Private<A, S> {
     fn get<'a>(
         &'a self,
         request: IqRequest<'a, A>,
@@ -136,15 +156,13 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Private {
                         return Err(described(StanzaErrorCondition::NotAcceptable, NO_ELEMENT));
                     }
                 };
-                let stored = transaction
-                    .private_xml(&owner, element.namespace(), element.name())
-                    .await
-                    .map_err(|error| storage_error(error, "private_xml_read"))?;
-                let child = match stored {
-                    Some(stored) => decode(&stored.xml, &element, response).await?,
-                    None => Element::builder_in(element.name(), element.namespace(), response)
-                        .and_then(|builder| builder.build())
-                        .map_err(build_error)?,
+                let bookmarks = self
+                    .link
+                    .bookmarks(owner.domain())
+                    .filter(|_| is_legacy_list(&element));
+                let child = match bookmarks {
+                    Some(bookmarks) => bookmarks.read(&owner, transaction, response).await?,
+                    None => stored(&owner, &element, transaction, response).await?,
                 };
                 let query = Element::builder_in("query", NAMESPACE, response)
                     .and_then(|builder| builder.child(child))
@@ -171,7 +189,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Private {
         &'a self,
         request: IqRequest<'a, A>,
         transaction: &'a mut S::Write,
-        _hosts: &'a dyn HostLookup,
+        hosts: &'a dyn HostLookup,
         response: &'a mut Arena<A>,
     ) -> IqFuture<'a, A> {
         Box::pin(async move {
@@ -214,14 +232,26 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Private {
                         xml: document.as_deref(),
                     })
                     .collect::<Vec<_>>();
-                transaction
-                    .update_private_xml(&owner, &changes, quota)
-                    .await
-                    .map_err(|error| match error {
-                        PrivateXmlError::QuotaExceeded => quota_error(quota),
-                        error => storage_error(error, "private_xml_write"),
-                    })?;
-                Ok(IqReply::new(None, Effects::none()))
+                // The last element with a name is the one that stays stored.
+                let list = elements.iter().rfind(|element| is_legacy_list(element));
+                let effects = match self.link.bookmarks(owner.domain()).zip(list) {
+                    Some((bookmarks, list)) => {
+                        bookmarks
+                            .replace(&owner, &request, list, transaction, hosts)
+                            .await?
+                    }
+                    None => Effects::none(),
+                };
+                if !are_stored(&owner, &changes, transaction).await {
+                    transaction
+                        .update_private_xml(&owner, &changes, quota)
+                        .await
+                        .map_err(|error| match error {
+                            PrivateXmlError::QuotaExceeded => quota_error(quota),
+                            error => storage_error(error, "private_xml_write"),
+                        })?;
+                }
+                Ok(IqReply::new(None, effects))
             }
             .await;
             result.map_err(IqError::without_payload)
@@ -301,6 +331,48 @@ fn inherited<'a, A: ChunkAllocator>(
         lang: lang.or(request.lang),
         space: space.map(XmlSpace::from_attribute).or(request.space),
     })
+}
+
+async fn stored<A: ChunkAllocator, T: PrivateXmlReads>(
+    owner: &AccountKey,
+    requested: &ElementRef<'_, Arena<A>>,
+    transaction: &T,
+    response: &mut Arena<A>,
+) -> Result<Element, HandlerError> {
+    let stored = transaction
+        .private_xml(owner, requested.namespace(), requested.name())
+        .await
+        .map_err(|error| storage_error(error, "private_xml_read"))?;
+    match stored {
+        Some(stored) => decode(&stored.xml, requested, response).await,
+        None => Element::builder_in(requested.name(), requested.namespace(), response)
+            .and_then(|builder| builder.build())
+            .map_err(build_error),
+    }
+}
+
+/// Whether every element is stored already as the client sent it, so that saving it again costs no commit.
+///
+/// Stops at the first difference, so it reads little more than what the client sent. An element that cannot be read can
+/// still be replaced.
+async fn are_stored<T: PrivateXmlReads>(
+    owner: &AccountKey,
+    changes: &[PrivateXmlChange<'_>],
+    transaction: &T,
+) -> bool {
+    for change in changes {
+        let stored = transaction
+            .private_xml(owner, change.namespace, change.name)
+            .await;
+        let is_stored = stored.is_ok_and(|stored| match (stored, change.xml) {
+            (Some(stored), Some(xml)) => *stored.xml == *xml,
+            _ => false,
+        });
+        if !is_stored {
+            return false;
+        }
+    }
+    true
 }
 
 async fn decode<A: ChunkAllocator, R: ArenaRead>(

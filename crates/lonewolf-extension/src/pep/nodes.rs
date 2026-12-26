@@ -162,7 +162,7 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
                 )
                 .await?;
             let news = announcement.map(|news| (account.clone(), News::Change(news)));
-            Ok(Some(self.effects(None, news)))
+            Ok(Some(self.effects(|_| {}, news)))
         })
     }
 }

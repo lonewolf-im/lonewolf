@@ -15,7 +15,10 @@ mod ops;
 mod protocol;
 
 pub(crate) use notify::parse_payload;
-pub(crate) use ops::{random_id, subscribers};
+pub(crate) use ops::{
+    Edit, Edited, build_refusal, edit, encode_payload, every_item, item_limit, random_id,
+    stored_payload, subscribers, unreadable,
+};
 
 pub use access::{Access, read_access};
 pub use config::{

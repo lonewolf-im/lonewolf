@@ -498,7 +498,7 @@ fn markup_characters_in_a_field_survive_a_round_trip() -> TestResult {
 }
 
 #[test]
-fn debug_output_omits_the_name_nick_and_password() {
+fn debug_output_omits_what_names_or_opens_a_room() {
     let bookmark = Bookmark {
         name: Some("private name"),
         autojoin: true,
@@ -506,8 +506,11 @@ fn debug_output_omits_the_name_nick_and_password() {
         password: Some("private password"),
         ..room(COUNCIL)
     };
-    assert_eq!(
-        format!("{:?}", Change::Replace(bookmark)),
-        format!("Replace(Bookmark {{ jid: {COUNCIL:?}, autojoin: true, .. }})")
-    );
+    assert_eq!(format!("{bookmark:?}"), "Bookmark { autojoin: true, .. }");
+    let changes = [
+        Change::Add(bookmark),
+        Change::Replace(bookmark),
+        Change::Remove(COUNCIL),
+    ];
+    assert_eq!(format!("{changes:?}"), "[Add(..), Replace(..), Remove(..)]");
 }

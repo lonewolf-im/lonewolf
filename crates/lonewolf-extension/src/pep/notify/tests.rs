@@ -53,7 +53,7 @@ const CAROL_DESK: &str = "carol@example.com/desk";
 
 /// Collects detached work until the test runs it.
 #[derive(Default)]
-struct Wire {
+pub(in crate::pep) struct Wire {
     /// The capabilities of each resource, for one request.
     answers: RefCell<HashMap<String, RoutedStanza<G>>>,
     detached: RefCell<VecDeque<Deliver<G>>>,
@@ -63,7 +63,7 @@ struct Wire {
     /// Holds the next message until the test answers it.
     held: RefCell<Option<async_channel::Receiver<()>>>,
     /// The full JIDs that have a session.
-    bound: RefCell<Vec<&'static str>>,
+    pub(in crate::pep) bound: RefCell<Vec<&'static str>>,
 }
 
 impl SessionLookup for Wire {
@@ -173,10 +173,10 @@ impl DeliveryHandle<G> for Wire {
     }
 }
 
-struct Harness {
-    storage: RedbStorage,
-    registry: TestRegistry,
-    wire: Rc<Wire>,
+pub(in crate::pep) struct Harness {
+    pub(in crate::pep) storage: RedbStorage,
+    pub(in crate::pep) registry: TestRegistry,
+    pub(in crate::pep) wire: Rc<Wire>,
     /// Whether clients that want the same nodes share the answer of the first one.
     shared: Cell<bool>,
     _files: tempfile::TempDir,
@@ -185,8 +185,12 @@ struct Harness {
 impl Harness {
     /// Alice and Carol have accounts and share presence with each other. Alice shares hers with Bob too.
     fn new() -> TestResult<Self> {
+        Self::with(&["roster", "disco", "pep"], None)
+    }
+
+    pub(in crate::pep) fn with(extensions: &[&str], options: Option<&str>) -> TestResult<Self> {
         let files = tempfile::tempdir()?;
-        let registry = enable(&["roster", "disco", "pep"], &[("example.com", None)])?
+        let registry = enable(extensions, &[("example.com", options)])?
             .remove("example.com")
             .ok_or("missing host")?;
         let harness = Self {
@@ -208,7 +212,7 @@ impl Harness {
         Ok(harness)
     }
 
-    fn create_account(&self, account: &str) -> TestResult {
+    pub(in crate::pep) fn create_account(&self, account: &str) -> TestResult {
         block_on(async {
             let mut transaction = self.storage.begin_write().await?;
             transaction
@@ -229,7 +233,7 @@ impl Harness {
         })
     }
 
-    fn subscribe(
+    pub(in crate::pep) fn subscribe(
         &self,
         account: &str,
         jid: &str,
@@ -255,7 +259,7 @@ impl Harness {
         })
     }
 
-    fn presence(
+    pub(in crate::pep) fn presence(
         &self,
         session: &str,
         transition: PresenceTransition,
@@ -326,17 +330,21 @@ impl Harness {
         )
     }
 
-    fn online(&self, session: &str, wants: &[&str]) -> TestResult<Vec<String>> {
+    pub(in crate::pep) fn online(&self, session: &str, wants: &[&str]) -> TestResult<Vec<String>> {
         self.presence(session, PresenceTransition::Initial, wants)?;
         self.run()
     }
 
-    fn contact_online(&self, from: &str, wants: &[&str]) -> TestResult<Vec<String>> {
+    pub(in crate::pep) fn contact_online(
+        &self,
+        from: &str,
+        wants: &[&str],
+    ) -> TestResult<Vec<String>> {
         self.contact_presence(ALICE, from, ContactPresenceKind::Available, wants)?;
         self.run()
     }
 
-    fn set_in(
+    pub(in crate::pep) fn set_in(
         &self,
         namespace: &str,
         sender: &str,
@@ -372,7 +380,7 @@ impl Harness {
             .map_err(|error| Refused(error.condition().as_str())))
     }
 
-    fn create_unreadable(&self, node: &str) -> TestResult {
+    pub(in crate::pep) fn create_unreadable(&self, node: &str) -> TestResult {
         block_on(async {
             let mut transaction = self.storage.begin_write().await?;
             let quota = PepOptions::default().profile().quota;
@@ -386,7 +394,7 @@ impl Harness {
 
     /// Deletes a node of Alice for the operator. Returns the accounts whose turn the effects took, or `None` for a
     /// missing node.
-    fn take_down(&self, node: &str) -> TestResult<Option<Vec<AccountKey>>> {
+    pub(in crate::pep) fn take_down(&self, node: &str) -> TestResult<Option<Vec<AccountKey>>> {
         let nodes = self.registry.account_nodes().ok_or("missing provider")?;
         block_on(async {
             let mut transaction = self.storage.begin_write().await?;
@@ -409,7 +417,11 @@ impl Harness {
         })
     }
 
-    fn publish(&self, node: &str, item: &str) -> TestResult<Result<Vec<AccountKey>, Refused>> {
+    pub(in crate::pep) fn publish(
+        &self,
+        node: &str,
+        item: &str,
+    ) -> TestResult<Result<Vec<AccountKey>, Refused>> {
         self.publish_as(DESK, node, item)
     }
 
@@ -429,7 +441,7 @@ impl Harness {
     }
 
     /// Subscribes an address of `jid` to a node of Alice.
-    fn follow(&self, node: &str, jid: &str) -> TestResult {
+    pub(in crate::pep) fn follow(&self, node: &str, jid: &str) -> TestResult {
         let subscribe = format!("<subscribe node='{node}' jid='{jid}'/>");
         self.set_at(ALICE, NAMESPACE, jid, &subscribe)??;
         Ok(())
@@ -444,7 +456,7 @@ impl Harness {
         })
     }
 
-    fn followers(&self, node: &str) -> TestResult<Vec<String>> {
+    pub(in crate::pep) fn followers(&self, node: &str) -> TestResult<Vec<String>> {
         let rows = block_on(async {
             let transaction = self.storage.begin_read().await?;
             TestResult::Ok(
@@ -456,7 +468,7 @@ impl Harness {
         Ok(rows.into_iter().map(|(jid, _)| jid).collect())
     }
 
-    fn configure(&self, node: &str, fields: &[(&str, &str)]) -> TestResult {
+    pub(in crate::pep) fn configure(&self, node: &str, fields: &[(&str, &str)]) -> TestResult {
         let fields: String = fields
             .iter()
             .map(|(name, value)| {
@@ -468,7 +480,7 @@ impl Harness {
     }
 
     /// Runs all detached work and returns what it sent.
-    fn run(&self) -> TestResult<Vec<String>> {
+    pub(in crate::pep) fn run(&self) -> TestResult<Vec<String>> {
         while let Some(work) = self.next_work() {
             block_on(work(&*self.wire))?;
         }
@@ -483,11 +495,11 @@ impl Harness {
         Ok(())
     }
 
-    fn next_work(&self) -> Option<Deliver<G>> {
+    pub(in crate::pep) fn next_work(&self) -> Option<Deliver<G>> {
         self.wire.detached.borrow_mut().pop_front()
     }
 
-    fn sent(&self) -> Vec<String> {
+    pub(in crate::pep) fn sent(&self) -> Vec<String> {
         self.wire.sent.take()
     }
 
@@ -517,7 +529,7 @@ impl Harness {
         })
     }
 
-    fn sample(&self, name: &str) -> TestResult<u64> {
+    pub(in crate::pep) fn sample(&self, name: &str) -> TestResult<u64> {
         let mut registry = prometheus_client::registry::Registry::default();
         for source in self.registry.collectors() {
             registry.register_collector(source.collector());
@@ -532,7 +544,7 @@ impl Harness {
 }
 
 #[derive(Debug, Eq, PartialEq)]
-struct Refused(&'static str);
+pub(in crate::pep) struct Refused(pub(in crate::pep) &'static str);
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -1055,4 +1055,4 @@ fn bare(jid: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

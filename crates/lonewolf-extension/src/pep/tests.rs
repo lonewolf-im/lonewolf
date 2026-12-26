@@ -26,8 +26,7 @@ use crate::delivery::{
 };
 use crate::discovery::Discovery;
 use crate::iq::IqErrorPayload;
-use crate::roster::RosterFactory;
-use crate::{EnableError, ExtensionFuture, ExtensionRegistry, Extensions, HostSelection, Shared};
+use crate::{EnableError, ExtensionFuture, ExtensionRegistry, Extensions, HostSelection};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 pub(super) type TestRegistry = ExtensionRegistry<GlobalChunkAllocator, RedbStorage>;
@@ -134,11 +133,7 @@ pub(super) fn enable(
     settings: &[(&str, Option<&str>)],
 ) -> Result<BTreeMap<String, TestRegistry>, EnableError> {
     let mut catalog = Extensions::default();
-    for factory in [
-        Box::new(PepFactory) as Box<dyn ExtensionFactory<_, _>>,
-        Box::new(RosterFactory),
-        Box::new(Shared(Arc::new(disco::Disco))),
-    ] {
+    for factory in crate::builtin("0.0.0") {
         catalog
             .register_factory(factory)
             .expect("distinct extensions");
@@ -208,7 +203,7 @@ pub(super) async fn exchange(
             let reply = handler
                 .set(request, &mut transaction, &NoRouting, &mut response)
                 .await;
-            if reply.is_ok() {
+            if reply.is_ok() && transaction.has_changes() {
                 transaction.commit().await?;
             }
             reply

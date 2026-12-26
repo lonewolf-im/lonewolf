@@ -67,6 +67,11 @@ pub trait WriteTransaction:
     + RosterWrites
     + VCardWrites
 {
+    /// False only when a commit would store nothing, so that the caller can drop the transaction instead.
+    fn has_changes(&self) -> bool {
+        true
+    }
+
     /// # Errors
     ///
     /// [`crate::StorageErrorKind::CommitUnknown`] means the writes may have landed.

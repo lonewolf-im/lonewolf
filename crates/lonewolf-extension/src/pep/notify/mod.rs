@@ -361,7 +361,8 @@ impl<S: Storage> Notifier<S> {
                 ..
             } = audience;
             for (place, (kind, notice, stored)) in notices.iter().enumerate() {
-                if !admitted {
+                // A deletion waits for this turn while it holds up every write of the server.
+                if !admitted || self.gates.is_closed(owner.as_str()) {
                     break;
                 }
                 if let Some(stored) = stored

@@ -1338,6 +1338,46 @@ fn a_payload_that_needs_no_check_is_always_readable() {
 }
 
 #[test]
+fn a_deleted_account_announces_no_more_of_a_list() -> TestResult {
+    let account = Account::new(None)?;
+    account.0.online(PHONE, WANTED)?;
+    for index in 0..4 {
+        account.publish(&format!("r{index}@rooms.example"), &heavy("A"))?;
+    }
+    account.0.run()?;
+    account.save(&numbered(0..4, room).replace("'A'", "'B'"))??;
+    let announce = account.0.next_work().ok_or("missing notifications")?;
+    let mut announce = pin!(announce(&*account.0.wire));
+    let mut context = std::task::Context::from_waker(Waker::noop());
+    assert!(announce.as_mut().poll(&mut context).is_pending());
+    assert_eq!(account.0.sent().len(), 1);
+
+    block_on(async {
+        let alice = key(ALICE)?;
+        let before = std::sync::Arc::new(account.0.storage.begin_read().await?);
+        let mut transaction = account.0.storage.begin_write().await?;
+        let handlers = account.0.registry.account_handlers().iter();
+        let mut waited = 0;
+        for (_, handler) in handlers.filter(|(name, _)| *name == crate::pep::NAME) {
+            let before = std::sync::Arc::clone(&before);
+            let mut deletion =
+                handler.forget_account(&mut transaction, &alice, before, &*account.0.wire);
+            if deletion.as_mut().poll(&mut context).is_ready() {
+                continue;
+            }
+            waited += 1;
+            PARSED_BYTES.set(0);
+            while announce.as_mut().poll(&mut context).is_pending() {}
+            assert!(deletion.as_mut().poll(&mut context).is_ready());
+        }
+        assert_eq!(waited, 1);
+        assert_eq!(PARSED_BYTES.get(), 0);
+        assert!(account.0.sent().is_empty());
+        Ok(())
+    })
+}
+
+#[test]
 fn a_large_room_changes_only_if_a_parser_can_read_the_result() -> TestResult {
     for (elements, is_readable) in [(28_000, true), (60_000, false)] {
         let account = Account::new(Some("max_item_bytes = 1000000"))?;

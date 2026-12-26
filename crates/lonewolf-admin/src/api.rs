@@ -827,8 +827,8 @@ mod tests {
         OfflineError, OfflinePage, OfflineReads, OfflineSequence, OfflineWrites, StoredMessage,
     };
     use lonewolf_storage::private::{
-        PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
-        StoredPrivateXml,
+        PrivateXmlChange, PrivateXmlEntry, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads,
+        PrivateXmlWrites, StoredPrivateXml,
     };
     use lonewolf_storage::pubsub::{
         NewPubsubItem, PubsubError, PubsubItemIdPage, PubsubItemPage, PubsubPageLimits, PubsubPut,
@@ -1311,6 +1311,13 @@ mod tests {
             _: &str,
             _: &str,
         ) -> Result<Option<StoredPrivateXml>, PrivateXmlError> {
+            unreachable!()
+        }
+
+        async fn private_xml_entries(
+            &self,
+            _: &AccountKey,
+        ) -> Result<Vec<PrivateXmlEntry>, PrivateXmlError> {
             unreachable!()
         }
     }

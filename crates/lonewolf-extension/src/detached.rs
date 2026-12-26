@@ -38,6 +38,11 @@ pub(crate) enum SpaceError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Corrupt;
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WRITTEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct BoundedOutput {
     bytes: usize,
     limit: usize,
@@ -57,6 +62,8 @@ impl fmt::Write for BoundedOutput {
         };
         if let Some(output) = &mut self.output {
             output.push_str(value);
+            #[cfg(test)]
+            WRITTEN_BYTES.with(|total| total.set(total.get() + value.len()));
         }
         self.bytes = bytes;
         Ok(())
@@ -93,8 +100,8 @@ pub(crate) fn check_space<R: ArenaRead>(element: &ElementRef<'_, R>) -> Result<(
 /// written inside it and none of the stream namespace, then proves that [`parse`] accepts the result and that `check`
 /// holds for the parsed root.
 ///
-/// The size limit applies before any copy is made, to the element less the root declarations that the document leaves
-/// out, and again to the final document.
+/// `ceiling` applies before any copy is made, to the element less the root declarations that the document leaves out.
+/// The lower of `limit` and `ceiling` applies to the document while it is written.
 pub(crate) async fn encode<A: ChunkAllocator>(
     element: &ElementRef<'_, Arena<A>>,
     inherited: Inherited<'_>,
@@ -113,18 +120,19 @@ pub(crate) async fn encode<A: ChunkAllocator>(
     if root_space.is_none() && inherited.space == Some(XmlSpace::Invalid) {
         return Err(EncodeError::InheritedSpace);
     }
-    let limit = limit.min(ceiling.get());
     let left_out = element
         .detached_declaration_bytes()
         .map_err(|_| EncodeError::Internal)?;
     let mut output = BoundedOutput {
         bytes: 0,
-        limit: limit.saturating_add(left_out),
+        limit: ceiling.get().saturating_add(left_out),
         exceeded: false,
         output: None,
     };
     output.write(element).map_err(|error| match error {
-        EncodeError::TooLarge { .. } => EncodeError::TooLarge { limit },
+        EncodeError::TooLarge { .. } => EncodeError::TooLarge {
+            limit: ceiling.get(),
+        },
         error => error,
     })?;
     let lang_missing = element
@@ -133,7 +141,7 @@ pub(crate) async fn encode<A: ChunkAllocator>(
         .is_none();
     output.output = Some(String::with_capacity(output.bytes));
     output.bytes = 0;
-    output.limit = limit;
+    output.limit = limit.min(ceiling.get());
     let mut builder = element
         .to_builder_detached_in(scratch)
         .map_err(EncodeError::Build)?;

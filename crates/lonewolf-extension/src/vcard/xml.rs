@@ -71,7 +71,7 @@ pub(super) async fn encode<A: ChunkAllocator>(
             space: inherited_space,
         },
         quota.max_bytes.get(),
-        CEILING,
+        quota.max_bytes.min(CEILING),
         scratch,
         |root| validate(root).is_ok(),
     )

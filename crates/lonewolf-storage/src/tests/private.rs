@@ -7,7 +7,8 @@ use futures_executor::block_on;
 use super::{TestResult, key, new_account};
 use crate::account::{AccountKey, AccountWrites};
 use crate::private::{
-    PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
+    PrivateXmlChange, PrivateXmlEntry, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads,
+    PrivateXmlWrites,
 };
 use crate::{Storage, WriteTransaction};
 
@@ -118,6 +119,61 @@ pub(crate) fn private_xml_round_trip_isolates_owners_namespaces_and_names<S: Sto
                     .is_none()
             );
         }
+        Ok(())
+    })
+}
+
+pub(crate) fn private_xml_entries_list_the_elements_of_one_owner_with_their_sizes<S: Storage>(
+    storage: S,
+) -> TestResult {
+    block_on(async {
+        let alice = key("alice@example.com")?;
+        let mut writer = storage.begin_write().await?;
+        for name in [
+            "alice2@example.com",
+            "alice@example.com",
+            "alice@example.com.au",
+        ] {
+            writer.create_account(new_account(name, 10)?).await?;
+            writer
+                .update_private_xml(
+                    &key(name)?,
+                    &[
+                        put("urn:test:prefs", "prefs", PREFS),
+                        put("urn:a", "b", "Å"),
+                        put("urn:a", "a", "aaa"),
+                    ],
+                    PrivateXmlQuota::default(),
+                )
+                .await?;
+        }
+        writer
+            .update_private_xml(
+                &alice,
+                &[remove("urn:a", "a"), put("urn:a", "c", "c")],
+                PrivateXmlQuota::default(),
+            )
+            .await?;
+        let entry = |namespace: &str, name: &str, bytes| PrivateXmlEntry {
+            namespace: namespace.into(),
+            name: name.into(),
+            bytes,
+        };
+        let expected = [
+            entry("urn:a", "b", 2),
+            entry("urn:a", "c", 1),
+            entry("urn:test:prefs", "prefs", PREFS.len()),
+        ];
+        assert_eq!(writer.private_xml_entries(&alice).await?, expected);
+        writer.commit().await?;
+        let reader = storage.begin_read().await?;
+        assert_eq!(reader.private_xml_entries(&alice).await?, expected);
+        assert!(
+            reader
+                .private_xml_entries(&key("missing@example.com")?)
+                .await?
+                .is_empty()
+        );
         Ok(())
     })
 }

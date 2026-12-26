@@ -202,7 +202,7 @@ pub async fn configuration<A: ChunkAllocator, T: PubsubReads>(
         .await?
         .ok_or(Refusal::NodeMissing)?;
     config
-        .form_in(context.profile, response)
+        .form_in(context.profile.access_models_of(node), response)
         .and_then(|form| configuration_in(Some(node), form, response))
         .map_err(reply_refusal)
 }
@@ -212,10 +212,10 @@ pub fn default_configuration<A: ChunkAllocator>(
     response: &mut Arena<A>,
 ) -> Result<Element, Refusal> {
     require_owner(context)?;
-    context
-        .profile
+    let profile = context.profile;
+    profile
         .defaults
-        .form_in(context.profile, response)
+        .form_in(profile.access_models, response)
         .and_then(|form| configuration_in(None, form, response))
         .map_err(reply_refusal)
 }
@@ -742,7 +742,7 @@ async fn read_node<T: PubsubReads>(
     Ok(Some((stored, config)))
 }
 
-/// Creates a node with the default configuration and `change` over it.
+/// Creates a node with its default configuration and `change` over it.
 async fn create_node<T: PubsubWrites>(
     context: &Context<'_>,
     node: &str,
@@ -752,7 +752,7 @@ async fn create_node<T: PubsubWrites>(
     let Context {
         service, profile, ..
     } = *context;
-    let mut config = profile.defaults.clone();
+    let mut config = profile.defaults_of(node).clone();
     change.apply(&mut config);
     transaction
         .create_pubsub_node(service, node, &config.encode(), profile.quota)

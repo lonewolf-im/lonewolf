@@ -4,6 +4,7 @@
 //! delivers the events that an operation returns.
 
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::slice;
 
 use lonewolf_storage::pubsub::PubsubQuota;
 
@@ -44,11 +45,31 @@ pub const ERRORS_NAMESPACE: &str = "http://jabber.org/protocol/pubsub#errors";
 pub struct Profile {
     pub defaults: NodeConfig,
     pub access_models: &'static [AccessModel],
+    /// The nodes that start with a configuration of their own, and take only its access model.
+    pub reserved: Vec<(&'static str, NodeConfig)>,
     /// Caps the items of every node, and is what `max` stands for.
     pub max_items: NonZeroU32,
     /// Counts the payload as it is stored.
     pub max_item_bytes: NonZeroUsize,
     pub quota: PubsubQuota,
+}
+
+impl Profile {
+    fn reserved(&self, node: &str) -> Option<&NodeConfig> {
+        self.reserved
+            .iter()
+            .find_map(|(name, config)| (*name == node).then_some(config))
+    }
+
+    /// The configuration of a new node.
+    fn defaults_of(&self, node: &str) -> &NodeConfig {
+        self.reserved(node).unwrap_or(&self.defaults)
+    }
+
+    fn access_models_of(&self, node: &str) -> &[AccessModel] {
+        self.reserved(node)
+            .map_or(self.access_models, |config| slice::from_ref(&config.access))
+    }
 }
 
 /// How the requester relates to the service.

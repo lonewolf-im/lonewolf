@@ -11,7 +11,7 @@ use lonewolf_util::arena::GlobalChunkAllocator;
 use lonewolf_xmpp::jid::Jid;
 
 use super::*;
-use crate::pubsub::config::tests::{parse, profile};
+use crate::pubsub::config::tests::{parse, presence_config, profile};
 use crate::pubsub::{
     AccessModel, Configure, Envelope, MaxItems, NAMESPACE, NODE_CONFIG_FORM_TYPE, OWNER_NAMESPACE,
     Request, SendLastItem,
@@ -556,7 +556,7 @@ fn a_configuration_form_shows_the_node_or_the_defaults() -> TestResult {
     service.create("n", &field("title", "Musings"))?;
     let form = |config: &NodeConfig| -> TestResult<String> {
         let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
-        let form = config.form_in(&service.profile, &mut arena)?;
+        let form = config.form_in(service.profile.access_models, &mut arena)?;
         let mut xml = String::new();
         form.resolve(&arena)?.write_xml(&mut xml)?;
         Ok(xml)
@@ -583,6 +583,68 @@ fn a_configuration_form_shows_the_node_or_the_defaults() -> TestResult {
         service.form(&Standing::Owner, Some("missing"))?,
         Err(Refusal::NodeMissing)
     );
+    Ok(())
+}
+
+#[test]
+fn a_reserved_node_starts_with_its_configuration_and_takes_only_its_access_model() -> TestResult {
+    let mut service = Service::new()?;
+    let reserved = NodeConfig {
+        access: AccessModel::Whitelist,
+        max_items: MaxItems::Max,
+        ..presence_config()
+    };
+    service.profile.reserved = vec![("private", reserved.clone())];
+    let access = |model| field("access_model", model);
+    let publish_with = |node: &str, model| {
+        let form = submit(&access(model)).replace("node_config", "publish-options");
+        service.write(
+            &Standing::Owner,
+            &format!("<publish node='{node}'><item id='1'><a xmlns='urn:a'/></item></publish><publish-options>{form}</publish-options>"),
+        )
+    };
+    let create_with = |model| {
+        let form = submit(&access(model));
+        service.write(
+            &Standing::Owner,
+            &format!("<create node='private'/><configure>{form}</configure>"),
+        )
+    };
+    let unsupported = Some(Refusal::UnsupportedAccessModel);
+
+    for model in ["open", "presence", "roster"] {
+        assert_eq!(
+            publish_with("private", model)?.err(),
+            unsupported,
+            "{model}"
+        );
+        assert_eq!(create_with(model)?.err(), unsupported, "{model}");
+    }
+    assert_eq!(service.config("private")?, None);
+    service.publish("private", "1", "<a xmlns='urn:a'/>")?;
+    assert_eq!(service.config("private")?, Some(reserved.clone()));
+    assert!(publish_with("private", "whitelist")?.is_ok());
+
+    for model in ["open", "presence", "roster"] {
+        let configured = service.configure("private", &access(model))?;
+        assert_eq!(configured.err(), unsupported, "{model}");
+    }
+    let changed = format!("{}{}", access("whitelist"), field("title", "Rooms"));
+    assert_eq!(service.configure("private", &changed)?, Ok(Vec::new()));
+    let titled = NodeConfig {
+        title: "Rooms".into(),
+        ..reserved
+    };
+    assert_eq!(service.config("private")?, Some(titled));
+    let form = service
+        .form(&Standing::Owner, Some("private"))?
+        .map_err(|refusal| format!("{refusal:?}"))?;
+    let offered = r#"<value>whitelist</value><option label="whitelist"><value>whitelist</value></option></field>"#;
+    assert!(form.contains(offered), "{form}");
+
+    assert!(publish_with("other", "open")?.is_ok());
+    let other = service.config("other")?.ok_or("missing node")?;
+    assert_eq!(other.access, AccessModel::Open);
     Ok(())
 }
 

@@ -48,7 +48,7 @@ fn owner_refusal_of(actions: &str) -> TestResult<Refusal> {
 fn config_change(fields: &str) -> TestResult<ConfigChange> {
     let parsed = parse(&form(NODE_CONFIG_FORM_TYPE, fields))?;
     let form = parsed.value().resolve(parsed.arena())?;
-    ConfigChange::read(&form, NODE_CONFIG_FORM_TYPE, &profile())
+    ConfigChange::read(&form, NODE_CONFIG_FORM_TYPE, &AccessModel::ALL)
         .map_err(|refusal| format!("{refusal:?}").into())
 }
 

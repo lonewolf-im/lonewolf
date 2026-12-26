@@ -8,6 +8,7 @@ mod binding;
 mod component;
 mod direct_tls;
 mod extensions;
+mod header_prefixes;
 mod lifecycle;
 mod metrics;
 mod observers;

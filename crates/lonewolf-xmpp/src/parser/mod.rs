@@ -23,10 +23,12 @@ use crate::stanza::{
 };
 
 mod discard;
+mod header;
 mod input;
 mod names;
 
 use discard::Discard;
+use header::HeaderPrefixes;
 use input::{InputLimit, LimitedReader};
 
 /// Applies separately to the XML declaration, stream header, and stream footer.
@@ -39,10 +41,12 @@ pub const MAX_ATTRIBUTES_PER_ELEMENT: usize = 256;
 pub const MAX_NAMESPACE_BINDINGS: usize = 64;
 /// Counts the declarations of a stream header, which a stanza's declarations come on top of.
 pub const STREAM_HEADER_NAMESPACE_BINDINGS: usize = 2;
+/// Limits the bytes that a stanza spends on declaring the prefixes that it uses from its stream header.
+pub const MAX_HEADER_DECLARATION_BYTES: usize = 512;
 /// Leaves room for what the writer adds to an accepted stanza.
 ///
-/// A stanza root repeats the stream header declarations, and the server adds nested elements such as
-/// a delay or stanza ID and the wrappers of a forwarded copy.
+/// A stanza root repeats the stream header declarations that the stanza uses, and the server adds nested
+/// elements such as a delay or stanza ID and the wrappers of a forwarded copy.
 pub const NAMESPACE_BINDING_MARGIN: usize = 8;
 /// The limit for stanzas that clients send, so that their serialized form parses again.
 pub const INGRESS_NAMESPACE_BINDINGS: usize = MAX_NAMESPACE_BINDINGS - NAMESPACE_BINDING_MARGIN;
@@ -148,6 +152,7 @@ pub enum ParseError {
     Build(BuildError),
     SizeLimitExceeded { limit: usize },
     TooManyAttributes,
+    HeaderDeclarationsTooLong,
     NotWellFormed,
     InvalidNamespace,
     BadNamespacePrefix,
@@ -176,7 +181,7 @@ impl ParseError {
     /// A shortage of the memory that all stanzas share is not such an excess.
     pub fn exceeds_stanza_limit(&self) -> bool {
         match self {
-            Self::TooManyAttributes => true,
+            Self::TooManyAttributes | Self::HeaderDeclarationsTooLong => true,
             Self::Build(error) => error.exceeds_stanza_limit(),
             error => error.exceeds_namespace_limit(),
         }
@@ -211,6 +216,7 @@ pub struct XmppParser<R, A: ChunkAllocator> {
     refuse_excess: bool,
     stream_lang: String,
     stream_space: Option<String>,
+    header: HeaderPrefixes,
     root_explicit_attributes: bool,
     phase: Phase,
     failed: bool,
@@ -328,6 +334,7 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
             refuse_excess: false,
             stream_lang: String::new(),
             stream_space: None,
+            header: HeaderPrefixes::default(),
             root_explicit_attributes: false,
             phase: Phase::Initial,
             failed: false,
@@ -421,6 +428,7 @@ impl<R, A: ChunkAllocator> XmppParser<R, A> {
         self.namespaces = namespace_resolver(self.max_namespace_bindings);
         self.stream_lang.clear();
         self.stream_space = None;
+        self.header = HeaderPrefixes::default();
         self.root_explicit_attributes = false;
         self.phase = Phase::Initial;
         Ok(self)
@@ -466,6 +474,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
         self.frames.clear();
         self.open.clear();
         self.run_depth = 0;
+        self.header.start_stanza();
         if result.is_ok() {
             if self.scratch.capacity() > MAX_RETAINED_BUFFER_BYTES {
                 self.scratch = Vec::with_capacity(RETAINED_BUFFER_RESERVE_BYTES);
@@ -602,6 +611,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                 stream_space: None,
                 parent: None,
                 limit: self.max_namespace_bindings,
+                header: &mut self.header,
             },
         )?;
         let Completed::Element(value) = header.finish(&mut arena, &mut self.text)? else {
@@ -623,6 +633,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
             .attribute("space", XML_NAMESPACE)
             .map_err(BuildError::from)?
             .map(str::to_owned);
+        self.header = HeaderPrefixes::new(&self.namespaces);
         self.phase = Phase::Open;
         self.reader
             .get_mut()
@@ -681,6 +692,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
                 stream_space: self.stream_space.as_deref(),
                 parent,
                 limit: self.max_namespace_bindings,
+                header: &mut self.header,
             },
         )?;
         if root {
@@ -820,6 +832,8 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
         count_node(&mut partial.nodes)?;
         let frame = self.frames.last_mut().ok_or(ParseError::UnexpectedEvent)?;
         let arena = partial.arena.as_mut().ok_or(ParseError::UnexpectedEvent)?;
+        self.header
+            .declare_in_text(&self.text, &self.namespaces, frame.namespaces(), arena)?;
         frame.text(&self.text, arena).map_err(|error| {
             if matches!(error, BuildError::InvalidText) {
                 ParseError::NotWellFormed
@@ -1073,6 +1087,9 @@ impl fmt::Display for ParseError {
             Self::Build(_) => "cannot build incoming XML element",
             Self::SizeLimitExceeded { .. } => "XML input exceeds the byte limit",
             Self::TooManyAttributes => "too many XML attributes",
+            Self::HeaderDeclarationsTooLong => {
+                "too many bytes of stream header declarations in use"
+            }
             Self::InvalidNamespace => "invalid XML namespace",
             Self::BadNamespacePrefix => "content namespace element uses a prefix",
             Self::UnboundNamespacePrefix => "unbound XML namespace prefix",

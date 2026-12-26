@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod header;
 mod properties;
 mod refusal;
 
@@ -647,7 +648,7 @@ fn stanza_writers_preserve_header_aliases_and_stanza_namespace_bindings() -> Tes
                 ),
             ] {
                 let input = format!(
-                    "{opening}<message xmlns:w='urn:types'><payload xmlns='urn:x' type='w:Example'/></message>"
+                    "{opening}<message xmlns:w='urn:types'><payload xmlns='urn:x' type='w:Example' kind='{prefix}:stream'/></message>"
                 );
                 let mut parser = XmppParser::new(
                     Fragmented::new(input.as_bytes(), chunk),
@@ -3097,7 +3098,7 @@ fn element_root_preserves_stream_alias_with_an_empty_default_namespace() -> Test
 fn stream_alias_context_survives_restart_and_parser_destruction() -> TestResult {
     block_on(async {
         for chunk in [1, usize::MAX] {
-            let input = "<s:stream xmlns:s='http://etherx.jabber.org/streams' xmlns='jabber:client'><message/><success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/><next:stream xmlns:next='http://etherx.jabber.org/streams' xmlns='jabber:client'><message/>";
+            let input = "<s:stream xmlns:s='http://etherx.jabber.org/streams' xmlns='jabber:client'><message kind='s:stream'/><success xmlns='urn:ietf:params:xml:ns:xmpp-sasl' kind='s:stream'/><next:stream xmlns:next='http://etherx.jabber.org/streams' xmlns='jabber:client'><message kind='next:stream'/>";
             let mut parser = XmppParser::new(
                 Fragmented::new(input.as_bytes(), chunk),
                 config(4096)?,
@@ -3229,11 +3230,7 @@ fn opaque_qnames_keep_namespace_context_through_writers_and_copies() -> TestResu
                     next.value()
                         .resolve(next.arena())?
                         .write_xml(&mut next_output)?;
-                    assert_root_namespace_binding(
-                        &next_output,
-                        prefix,
-                        Some(crate::stanza::STREAM_NAMESPACE),
-                    )?;
+                    assert_root_namespace_binding(&next_output, prefix, None)?;
                     drop(parser);
                     drop(arena);
                     output.clear();

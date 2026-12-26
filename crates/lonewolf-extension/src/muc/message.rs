@@ -104,7 +104,7 @@ impl From<HandleError> for CopyRefusal {
 }
 
 /// Refuses a message that is longer than `max` bytes, has more than one element per 32 bytes of `max`,
-/// or declares more namespaces than a client may send.
+/// or has more namespace declarations in scope than the limit for clients.
 pub(super) fn check_limits<R: ArenaRead>(
     view: &StanzaRef<'_, R>,
     max: usize,

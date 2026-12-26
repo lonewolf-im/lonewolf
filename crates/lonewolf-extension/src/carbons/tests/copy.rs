@@ -118,7 +118,7 @@ fn sent_copies_wrap_the_original_for_each_target() -> TestResult {
     let before = serialize(&original)?;
     assert_copies(
         &copies(&original, MessageRole::Sent, None)?,
-        r#"<message xmlns:stream="http://etherx.jabber.org/streams" xmlns="jabber:client" from="alice@localhost/desk" to="bob@localhost" id="x" type="chat"><body>hi</body></message>"#,
+        r#"<message xmlns="jabber:client" from="alice@localhost/desk" to="bob@localhost" id="x" type="chat"><body>hi</body></message>"#,
         MessageRole::Sent,
         r#" type="chat""#,
     )?;
@@ -133,7 +133,7 @@ fn received_copies_keep_the_routed_stanza_and_its_archive_id() -> TestResult {
     )?;
     assert_copies(
         &copies(&original, MessageRole::Received, Some(ArchiveId::new(7)))?,
-        r#"<message xmlns:stream="http://etherx.jabber.org/streams" xmlns="jabber:client" from="bob@localhost/desk" to="alice@localhost" type="chat"><body>hi</body><stanza-id xmlns="urn:xmpp:sid:0" id="42" by="alice@localhost"/></message>"#,
+        r#"<message xmlns="jabber:client" from="bob@localhost/desk" to="alice@localhost" type="chat"><body>hi</body><stanza-id xmlns="urn:xmpp:sid:0" id="42" by="alice@localhost"/></message>"#,
         MessageRole::Received,
         r#" type="chat""#,
     )
@@ -154,9 +154,7 @@ fn wrapper_types_follow_the_original() -> TestResult {
             "<body/>"
         };
         let original = parse(&format!("<message type='{kind}'>{body}</message>"))?;
-        let inner = format!(
-            r#"<message xmlns:stream="http://etherx.jabber.org/streams" xmlns="jabber:client" type="{kind}">{body}</message>"#
-        );
+        let inner = format!(r#"<message xmlns="jabber:client" type="{kind}">{body}</message>"#);
         for role in [MessageRole::Sent, MessageRole::Received] {
             assert_copies(&copies(&original, role, None)?, &inner, role, wrapper_type)?;
         }
@@ -164,7 +162,7 @@ fn wrapper_types_follow_the_original() -> TestResult {
     let original = parse("<message/>")?;
     assert_copies(
         &copies(&original, MessageRole::Sent, None)?,
-        r#"<message xmlns:stream="http://etherx.jabber.org/streams" xmlns="jabber:client"/>"#,
+        r#"<message xmlns="jabber:client"/>"#,
         MessageRole::Sent,
         "",
     )
@@ -175,7 +173,7 @@ fn copies_keep_namespaces_language_attributes_and_child_order() -> TestResult {
     let original = parse(
         "<message xmlns:p='urn:opaque' from='alice@localhost/desk' to='bob@remote' id='a&amp;b' type='chat' xml:lang='es' p:flag='v&amp;q'><p:before p:attr='x'>first<p:child/>last</p:before><body>hi</body><thread parent='a'>t</thread><p:after/></message>",
     )?;
-    let inner = r#"<message xmlns:p="urn:opaque" xmlns:stream="http://etherx.jabber.org/streams" xmlns="jabber:client" from="alice@localhost/desk" to="bob@remote" id="a&amp;b" type="chat" xml:lang="es" p:flag="v&amp;q"><p:before p:attr="x">first<p:child/>last</p:before><body>hi</body><thread parent="a">t</thread><p:after/></message>"#;
+    let inner = r#"<message xmlns:p="urn:opaque" xmlns="jabber:client" from="alice@localhost/desk" to="bob@remote" id="a&amp;b" type="chat" xml:lang="es" p:flag="v&amp;q"><p:before p:attr="x">first<p:child/>last</p:before><body>hi</body><thread parent="a">t</thread><p:after/></message>"#;
     for role in [MessageRole::Sent, MessageRole::Received] {
         assert_copies(
             &copies(&original, role, None)?,
@@ -200,9 +198,8 @@ fn sent_copies_replace_owner_and_local_recipient_archive_ids() -> TestResult {
             } else {
                 ""
             };
-            let inner = format!(
-                r#"<message xmlns:stream="http://etherx.jabber.org/streams" xmlns="jabber:client" to="{to}">{kept}{stamp}</message>"#
-            );
+            let inner =
+                format!(r#"<message xmlns="jabber:client" to="{to}">{kept}{stamp}</message>"#);
             assert_copies(
                 &copies(&original, MessageRole::Sent, archived)?,
                 &inner,
@@ -215,7 +212,7 @@ fn sent_copies_replace_owner_and_local_recipient_archive_ids() -> TestResult {
     for to in ["bob@remote", "bob@remote/desk"] {
         let original = parse(&format!("<message to='{to}'>{payload}</message>"))?;
         let inner = format!(
-            r#"<message xmlns:stream="http://etherx.jabber.org/streams" xmlns="jabber:client" to="{to}"><stanza-id xmlns="urn:xmpp:sid:0" id="recipient" by="bob@localhost"/>{kept}</message>"#
+            r#"<message xmlns="jabber:client" to="{to}"><stanza-id xmlns="urn:xmpp:sid:0" id="recipient" by="bob@localhost"/>{kept}</message>"#
         );
         assert_copies(
             &copies(&original, MessageRole::Sent, None)?,
@@ -228,9 +225,7 @@ fn sent_copies_replace_owner_and_local_recipient_archive_ids() -> TestResult {
     let original = parse(&format!("<message>{payload}</message>"))?;
     assert_copies(
         &copies(&original, MessageRole::Sent, None)?,
-        &format!(
-            r#"<message xmlns:stream="http://etherx.jabber.org/streams" xmlns="jabber:client">{payload}</message>"#
-        ),
+        &format!(r#"<message xmlns="jabber:client">{payload}</message>"#),
         MessageRole::Sent,
         "",
     )

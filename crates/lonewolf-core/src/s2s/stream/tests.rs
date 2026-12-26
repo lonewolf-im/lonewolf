@@ -1008,7 +1008,7 @@ fn writer_buffers_stanzas_and_flushes_send_and_one_footer() -> TestResult {
         success(writer.flush().await)?;
         assert_eq!(
             output.0.borrow().as_slice(),
-            br#"<stream:features/><message xmlns:stream="http://etherx.jabber.org/streams" xmlns="jabber:server" from="peer.test" to="local.test"><body>hello</body></message>"#
+            br#"<stream:features/><message xmlns="jabber:server" from="peer.test" to="local.test"><body>hello</body></message>"#
         );
         for condition in [None, Some(StreamErrorCondition::HostUnknown)] {
             let output = Output::default();

@@ -709,7 +709,7 @@ fn iq_errors_carry_the_full_client_address_in_every_form() -> TestResult {
                     .map_err(|error| format!("{error:?}"))?;
                 assert_eq!(
                     session.outbox.writer.written.last(),
-                    Some(&format!("<iq xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:client\" from=\"alice@localhost/phone\" to=\"bob@localhost/desk\" id=\"a\" type=\"error\"><vCard xmlns=\"vcard-temp\">{PROFILE}</vCard><error type=\"cancel\">{error}</error></iq>")),
+                    Some(&format!("<iq xmlns=\"jabber:client\" from=\"alice@localhost/phone\" to=\"bob@localhost/desk\" id=\"a\" type=\"error\"><vCard xmlns=\"vcard-temp\">{PROFILE}</vCard><error type=\"cancel\">{error}</error></iq>")),
                     "case {index}, {kind}"
                 );
             }

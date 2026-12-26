@@ -36,6 +36,7 @@ pub(crate) fn classify_parse_error(error: &ParseError) -> ParseFailure<'_> {
     match error {
         ParseError::SizeLimitExceeded { .. } => ParseFailure::SizeLimit,
         ParseError::TooManyAttributes
+        | ParseError::HeaderDeclarationsTooLong
         | ParseError::Build(BuildError::TreeLimitExceeded)
         | ParseError::Build(BuildError::Allocation(ArenaError::ArenaLimitExceeded)) => {
             ParseFailure::ParserLimit

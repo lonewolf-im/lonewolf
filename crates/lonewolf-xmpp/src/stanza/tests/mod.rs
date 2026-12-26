@@ -2421,7 +2421,7 @@ fn stanza_error_condition_names_round_trip_and_unknown_names_are_not_conditions(
 fn clone_without_stream_leaves_out_only_bindings_of_the_stream_namespace()
 -> Result<(), Box<dyn std::error::Error>> {
     let (stanza, arena) = parsed_stanza(
-        "<message xmlns:x='urn:x'><body>hi</body><x:a><x:b/></x:a><c xmlns='urn:c'><d/></c><e xmlns:stream='urn:other'/></message>",
+        "<message xmlns:x='urn:x'><body>stream:hi</body><x:a><x:b/></x:a><c xmlns='urn:c'><d/></c><e xmlns:stream='urn:other'/></message>",
     )?;
     let view = stanza.resolve(&arena)?;
     let mut copies = Arena::try_new(ArenaConfig::default())?;
@@ -2441,7 +2441,7 @@ fn clone_without_stream_leaves_out_only_bindings_of_the_stream_namespace()
     }
     let stream = " xmlns:stream=\"http://etherx.jabber.org/streams\"";
     let expected = [
-        "<body xmlns:x=\"urn:x\" xmlns=\"jabber:client\">hi</body>",
+        "<body xmlns:x=\"urn:x\" xmlns=\"jabber:client\">stream:hi</body>",
         "<x:a xmlns:x=\"urn:x\" xmlns=\"jabber:client\"><x:b/></x:a>",
         "<c xmlns=\"urn:c\" xmlns:x=\"urn:x\"><d/></c>",
         "<e xmlns:stream=\"urn:other\" xmlns:x=\"urn:x\" xmlns=\"jabber:client\"/>",

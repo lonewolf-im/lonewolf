@@ -835,7 +835,7 @@ fn stored_stanzas_with_children_in_another_stanza_namespace_still_replay() -> Te
             flush_and_ack(&fixture, &mut outbox).await?;
             assert_eq!(
                 outbox.writer.written,
-                [format!("<message xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:client\" to=\"bob@localhost\" id=\"stored\">{content}</message>")]
+                [format!("<message xmlns=\"jabber:client\" to=\"bob@localhost\" id=\"stored\">{content}</message>")]
             );
 
             let request = format!(

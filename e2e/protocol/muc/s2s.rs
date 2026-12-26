@@ -4148,7 +4148,9 @@ fn messages_at_the_declaration_limit_reach_every_server_and_one_past_it_is_refus
     let body = |extension: &str| format!("<body>{BODY}</body>{extension}");
     let topic = |extension: &str| format!("<subject>Fire Burn{extension}</subject>");
     let at_limit = crowd(CLIENT_DECLARATIONS);
-    let past_limit = crowd(CLIENT_DECLARATIONS + 1);
+    // Another server can send one declaration more than a client.
+    let at_remote_limit = crowd(CLIENT_DECLARATIONS + 1);
+    let past_limit = crowd(CLIENT_DECLARATIONS + 2);
     // The copy of a message with these is at the limit. The copy of a subject declares one more.
     let with_attributes = with_stream_attributes(45);
     let past_limit_with_attributes = with_stream_attributes(46);
@@ -4180,8 +4182,8 @@ fn messages_at_the_declaration_limit_reach_every_server_and_one_past_it_is_refus
     let local_body = around_a_prefixed_element("body");
     let local_topic = around_a_prefixed_element("subject");
     for (content, local) in [
-        (body(&at_limit), &local_body),
-        (topic(&at_limit), &local_topic),
+        (body(&at_remote_limit), &local_body),
+        (topic(&at_remote_limit), &local_topic),
     ] {
         peer.send(&format!(
             "<message type='groupchat' from='{CHARLIE}' to='{room}' id='remote'>{content}</message>"
@@ -4248,7 +4250,7 @@ fn messages_at_the_declaration_limit_reach_every_server_and_one_past_it_is_refus
         hecate.expect_xml(&remote(expected))?;
     }
     for (from, id, content) in [
-        (secondwitch, "remote", &body(&at_limit)),
+        (secondwitch, "remote", &body(&at_remote_limit)),
         (firstwitch, "local", &local_body),
     ] {
         let kept = message(from, hecate_jid, id, content);

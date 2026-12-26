@@ -2,25 +2,33 @@
 
 //! The node `storage:bookmarks`, where a client keeps its bookmarks as one item with a list (XEP-0048 §3).
 
+use std::mem::take;
+
 use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::bookmarks::BookmarkSource;
+use lonewolf_storage::pubsub::{PubsubReads, StoredPubsubItem};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
-use lonewolf_xmpp::stanza::ElementRef;
+use lonewolf_xmpp::stanza::{Element, ElementRef};
 
-use super::super::metrics::{LegacyOperation, Operation, PepMetrics, RequestOutcome};
+use super::super::metrics::{
+    LegacyOperation, LegacyOutcome, Operation, PepMetrics, RequestOutcome,
+};
+use super::super::requester::pubsub_refusal;
 use super::super::{Denial, Pace, Pep, news_of, require_account, storage_refusal};
-use super::{ListFault, ListPlan, count_list};
-use crate::bookmarks::{LEGACY_NAMESPACE, is_legacy_list};
+use super::{ListFault, ListPlan, View, count_list};
+use crate::bookmarks::{LEGACY_NAMESPACE, NATIVE_NODE, is_legacy_list};
 use crate::delivery::{HostLookup, SessionLookup};
 use crate::gates::Turn;
 use crate::iq::{IqError, IqFuture, IqReply, PlannedSet, PreparedSet};
 use crate::pubsub::{
-    Action, Envelope, Publication, Publish, Request, close_node, encode_publication,
-    publish_encoded,
+    Action, Envelope, Items, Publication, Publish, Refusal, Request, close_node,
+    encode_publication, publish_encoded, retrieve, retrieve_showing,
 };
 
 const SOURCE: BookmarkSource = BookmarkSource::LegacyNode;
+/// The item that XEP-0048 keeps the list in.
+const CURRENT: &str = "current";
 
 /// The publish of a list, planned before the write transaction.
 struct ListPublish<'a, A: ChunkAllocator, S> {
@@ -98,6 +106,49 @@ impl<S: Storage> Pep<S> {
         })))
     }
 
+    /// Answers the owner who asks for items of the node. The newest item shows all bookmarks, and the client finds it
+    /// even when it was never published.
+    pub(in crate::pep) async fn retrieve_list<A: ChunkAllocator>(
+        &self,
+        owner: &AccountKey,
+        request: &Items<'_>,
+        transaction: &S::Read,
+        response: &mut Arena<A>,
+    ) -> Result<Element, Denial> {
+        let context = self.owned(owner)?;
+        let is_asked = |id: &str| request.ids.is_empty() || request.ids.contains(&id);
+        let (newest, stored) = match last_item(owner, LEGACY_NAMESPACE, transaction).await? {
+            Some(mut item) => {
+                let stored = take(&mut item.payload).into_boxed_str();
+                (item, Some(Ok(stored)))
+            }
+            None if is_asked(CURRENT) && has_rooms(owner, transaction).await? => {
+                (unpublished(), None)
+            }
+            None => return Ok(retrieve(&context, request, transaction, response).await?),
+        };
+        let mut is_shown = false;
+        let show = async |response: &mut Arena<A>| {
+            is_shown = true;
+            let view = View {
+                owner,
+                context,
+                source: SOURCE,
+                stored,
+            };
+            view.build_in(transaction, response).await
+        };
+        let reply = retrieve_showing(&context, request, &newest, show, transaction, response).await;
+        if is_shown {
+            let outcome = reply
+                .as_ref()
+                .map_or_else(|denial| denial.outcome().into(), |_| LegacyOutcome::Ok);
+            self.metrics
+                .legacy_request(SOURCE, LegacyOperation::Read, outcome);
+        }
+        reply
+    }
+
     fn refuse_publish(&self, denial: Denial) -> IqError {
         let outcome = denial.outcome();
         self.metrics.request(Operation::Publish, outcome);
@@ -167,4 +218,34 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for ListPublish<'_, A, S> {
             Ok(IqReply::new(reply, pep.effects(count, news)))
         })
     }
+}
+
+/// The item that shows the bookmarks of an account that published no list. Storage gives no item this sequence number.
+fn unpublished() -> StoredPubsubItem {
+    StoredPubsubItem {
+        sequence: 0,
+        id: CURRENT.into(),
+        publisher: String::new(),
+        published_at: 0,
+        payload: String::new(),
+    }
+}
+
+async fn last_item<T: PubsubReads>(
+    owner: &AccountKey,
+    node: &str,
+    transaction: &T,
+) -> Result<Option<StoredPubsubItem>, Refusal> {
+    transaction
+        .pubsub_last_item(owner.as_str(), node)
+        .await
+        .map_err(|error| pubsub_refusal(&error))
+}
+
+async fn has_rooms<T: PubsubReads>(owner: &AccountKey, transaction: &T) -> Result<bool, Refusal> {
+    let node = transaction
+        .pubsub_node(owner.as_str(), NATIVE_NODE)
+        .await
+        .map_err(|error| pubsub_refusal(&error))?;
+    Ok(node.is_some_and(|node| node.items > 0))
 }

@@ -44,6 +44,28 @@ impl Account {
             .await
     }
 
+    /// Asks for items of the legacy node and returns what the reply holds.
+    fn items_as(&self, sender: &str, items: &str) -> TestResult<Result<String, Refused>> {
+        let (registry, kind) = (&self.0.registry, IqRequestType::Get);
+        let query = ["pubsub", NAMESPACE];
+        let request = self.request(registry, kind, [sender, ALICE], query, items);
+        let (start, end) = (format!(r#"<pubsub xmlns="{NAMESPACE}">"#), "</pubsub>");
+        Ok(block_on(request)?.map(|reply| {
+            let content = reply.strip_prefix(&start);
+            let content = content.and_then(|reply| reply.strip_suffix(end));
+            content.unwrap_or(&reply).to_owned()
+        }))
+    }
+
+    fn read_node(&self) -> TestResult<Result<String, Refused>> {
+        self.items_as(DESK, &format!("<items node='{LEGACY_NAMESPACE}'/>"))
+    }
+
+    fn change_node(&self, namespace: &str, action: &str) -> TestResult {
+        self.0.set_in(namespace, PHONE, action)??;
+        Ok(())
+    }
+
     fn legacy(&self) -> TestResult<Vec<(String, String)>> {
         self.items(LEGACY_NAMESPACE)
     }
@@ -405,6 +427,236 @@ fn the_lists_of_an_account_are_saved_in_turns_whatever_their_method() -> TestRes
         let rooms = account.native()?;
         assert_eq!(rooms.len(), 3);
         assert!(rooms.iter().all(|(_, room)| *room == native("C")));
+    }
+    Ok(())
+}
+
+/// The answer to a request for items, with one item for each list.
+fn shown(items: &[(&str, &str)]) -> String {
+    let items: String = items
+        .iter()
+        .map(|(id, list)| format!(r#"<item id="{id}">{list}</item>"#))
+        .collect();
+    format!(r#"<items node="{LEGACY_NAMESPACE}">{items}</items>"#)
+}
+
+fn no_items() -> String {
+    format!(r#"<items node="{LEGACY_NAMESPACE}"/>"#)
+}
+
+/// A list as a client reads it.
+fn bare_list(rooms: &str) -> String {
+    format!(r#"<storage xmlns="{LEGACY_NAMESPACE}">{rooms}</storage>"#)
+}
+
+#[test]
+fn an_account_that_published_no_list_reads_its_native_rooms_as_one() -> TestResult {
+    let account = Account::new(None)?;
+    let missing = Err(Refused("item-not-found"));
+    assert_eq!(account.read_node()?, missing);
+    account.publish("a@r", &native("A"))?;
+    account.publish("b@r", &native("B"))?;
+
+    let list = bare_list(&(listed("a@r", "A") + &listed("b@r", "B")));
+    let only = shown(&[(CURRENT, &list)]);
+    assert_eq!(account.read_node()??, only);
+    let ask = |attributes: &str, ids: &str, after: &str| {
+        let items = format!("<items node='{LEGACY_NAMESPACE}'{attributes}>{ids}</items>{after}");
+        account.items_as(DESK, &items)
+    };
+    let current = format!("<item id='{CURRENT}'/>");
+    assert_eq!(ask(" max_items='1'", "", "")??, only);
+    assert_eq!(ask("", &current, "")??, only);
+    assert_eq!(ask("", &format!("<item id='x'/>{current}"), "")??, only);
+    assert_eq!(ask("", "<item id='x'/>", "")?, missing);
+    let paged = |set: &str| {
+        let set = format!("<set xmlns='http://jabber.org/protocol/rsm'>{set}</set>");
+        ask("", "", &set)
+    };
+    let all = paged("<max>5</max>")??;
+    assert!(all.starts_with(&only), "{all}");
+    assert!(
+        all.ends_with(r#"<first index="0">0</first><last>0</last><count>1</count></set>"#),
+        "{all}"
+    );
+    let none = paged("<max>5</max><before>0</before>")??;
+    assert!(none.starts_with(&no_items()), "{none}");
+    let counted = paged("<max>0</max>")??;
+    assert!(
+        counted.contains("<count>1</count>") && !counted.contains("storage xmlns"),
+        "{counted}"
+    );
+
+    assert_eq!(account.legacy()?, []);
+    assert_eq!(account.marks()?, [false, false]);
+    let samples = account.samples()?;
+    assert_eq!(
+        samples,
+        [r#"legacy_requests_total{method="legacy_node",operation="read",outcome="ok"} 5"#]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_read_of_the_node_shows_the_native_rooms_and_the_other_entries_that_it_stored() -> TestResult {
+    const OWNER: &str = OWNER_NAMESPACE;
+    let account = Account::new(None)?;
+    account.publish_list(&(URL.to_owned() + &room("a@r", "A") + "<note xmlns='urn:n'/>"))??;
+    let stored = account.legacy()?;
+    account.publish("b@r", &native("B"))?;
+    account.publish("a@r", &native("Renamed"))?;
+    let others = LISTED_URL.to_owned() + r#"<note xmlns="urn:n"/>"#;
+    let rooms = listed("b@r", "B") + &listed("a@r", "Renamed");
+    let list = bare_list(&(rooms.clone() + &others));
+    assert_eq!(account.read_node()??, shown(&[(CURRENT, &list)]));
+    assert_eq!(account.legacy()?, stored);
+    assert_eq!(account.read()??, view(&rooms));
+
+    account.save(&(room("c@r", "C") + "<url name='Other' url='https://other.example/'/>"))??;
+    let list = bare_list(&(listed("c@r", "C") + &others));
+    assert_eq!(account.read_node()??, shown(&[(CURRENT, &list)]));
+
+    let node = format!("node='{LEGACY_NAMESPACE}'");
+    let native_rooms = shown(&[(CURRENT, &bare_list(&listed("c@r", "C")))]);
+    for (namespace, removal) in [
+        (
+            NAMESPACE,
+            format!("<retract {node}><item id='{CURRENT}'/></retract>"),
+        ),
+        (OWNER, format!("<purge {node}/>")),
+        (OWNER, format!("<delete {node}/>")),
+    ] {
+        account.publish_list(&(room("c@r", "C") + URL))??;
+        account.change_node(namespace, &removal)?;
+        assert_eq!(account.native()?, [("c@r".into(), native("C"))]);
+        assert_eq!(account.read_node()??, native_rooms, "{removal}");
+    }
+    account.publish_list(&(room("c@r", "C") + URL))??;
+    account.0.take_down(LEGACY_NAMESPACE)?;
+    assert_eq!(account.read_node()??, native_rooms);
+    account.0.take_down(NATIVE_NODE)?;
+    assert_eq!(account.read_node()?, Err(Refused("item-not-found")));
+    account.change_node(NAMESPACE, &format!("<create {node}/>"))?;
+    assert_eq!(account.read_node()??, no_items());
+    Ok(())
+}
+
+#[test]
+fn only_the_newest_item_of_the_node_shows_the_native_rooms() -> TestResult {
+    let account = Account::new(None)?;
+    account.publish("a@r", &native("A"))?;
+    let old = stored_xml(&room("old@r", "Old"));
+    let current = stored_xml(LISTED_URL);
+    account.open(LEGACY_NAMESPACE, AccessModel::Whitelist, ("x", &old))?;
+    account.write(async |transaction| {
+        put_in(transaction, LEGACY_NAMESPACE, CURRENT, &current).await
+    })?;
+
+    let old = old.replace('\'', "\"");
+    let list = bare_list(&(listed("a@r", "A") + LISTED_URL));
+    assert_eq!(
+        account.read_node()??,
+        shown(&[("x", &old), (CURRENT, &list)])
+    );
+    let ask = |ids: &[&str]| {
+        let ids: String = ids.iter().map(|id| format!("<item id='{id}'/>")).collect();
+        account.items_as(
+            DESK,
+            &format!("<items node='{LEGACY_NAMESPACE}'>{ids}</items>"),
+        )
+    };
+    assert_eq!(ask(&[CURRENT])??, shown(&[(CURRENT, &list)]));
+    let samples = account.samples()?;
+    assert_eq!(ask(&["x"])??, shown(&[("x", &old)]));
+    assert_eq!(account.samples()?, samples);
+    Ok(())
+}
+
+#[test]
+fn a_read_of_the_node_before_the_import_shows_the_rooms_that_are_still_to_come() -> TestResult {
+    let account = Account::new(None)?;
+    let stored =
+        room("a@r", "Stored") + URL + "<conference name='no address'/>" + &room("b@r", "B");
+    account.open(
+        LEGACY_NAMESPACE,
+        AccessModel::Presence,
+        ("x", &stored_xml(&stored)),
+    )?;
+    account.publish("a@r", &native("Native"))?;
+    let list = bare_list(&(listed("a@r", "Native") + &listed("b@r", "B") + LISTED_URL));
+    assert_eq!(account.read_node()??, shown(&[("x", &list)]));
+    assert_eq!(account.native_ids()?, ["a@r"]);
+    Ok(())
+}
+
+#[test]
+fn a_read_of_the_node_is_never_a_part_of_the_bookmarks_when_one_cannot_be_read() -> TestResult {
+    let failure = Err(Refused("internal-server-error"));
+    let account = Account::new(None)?;
+    account.publish("a@r", &native("A"))?;
+    account.write(async |transaction| put(transaction, "b@r", "<conference").await)?;
+    assert_eq!(account.read_node()?, failure);
+    let before = account.kept()?;
+    assert_eq!(account.publish_list(&room("a@r", "Renamed"))?, failure);
+    assert_eq!(account.kept()?, before);
+
+    for unreadable in ["<storage", &native("A")] {
+        let account = Account::new(None)?;
+        account.publish("a@r", &native("A"))?;
+        account.open(
+            LEGACY_NAMESPACE,
+            AccessModel::Whitelist,
+            (CURRENT, unreadable),
+        )?;
+        assert_eq!(account.read_node()?, failure);
+        account.write(async |transaction| {
+            let alice = key(ALICE)?;
+            transaction
+                .mark_bookmarks_imported(&alice, BookmarkSource::LegacyNode)
+                .await?;
+            Ok(())
+        })?;
+        let list = bare_list(&listed("a@r", "A"));
+        assert_eq!(account.read_node()??, shown(&[(CURRENT, &list)]));
+        assert_eq!(
+            account.samples()?,
+            [
+                r#"legacy_requests_total{method="legacy_node",operation="read",outcome="ok"} 1"#,
+                r#"legacy_requests_total{method="legacy_node",operation="read",outcome="failed"} 1"#,
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_reads_no_list_and_learns_nothing_of_it() -> TestResult {
+    let account = Account::new(None)?;
+    account.publish("a@r", &native("A"))?;
+    let items = |node: &str| format!("<items node='{node}'/>");
+    for contact in [BOB_DESK, CAROL_DESK] {
+        let missing = account.items_as(contact, &items("missing"))?;
+        assert_eq!(missing, Err(Refused("item-not-found")));
+        assert_eq!(
+            account.items_as(contact, &items(LEGACY_NAMESPACE))?,
+            missing
+        );
+    }
+    for access in [
+        AccessModel::Open,
+        AccessModel::Presence,
+        AccessModel::Whitelist,
+    ] {
+        let account = Account::new(None)?;
+        account.publish("a@r", &native("A"))?;
+        let stored = stored_xml(&room("old@r", "Old"));
+        account.open(LEGACY_NAMESPACE, access, (CURRENT, &stored))?;
+        for contact in [BOB_DESK, CAROL_DESK] {
+            let closed = Err(Refused("not-allowed"));
+            assert_eq!(account.items_as(contact, &items(LEGACY_NAMESPACE))?, closed);
+        }
+        assert!(account.samples()?.is_empty());
+        assert!(account.read_node()??.contains("old@r"));
     }
     Ok(())
 }

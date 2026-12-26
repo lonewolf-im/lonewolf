@@ -569,6 +569,12 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                     standing: &relation.standing(&groups),
                 };
                 let payload = match action {
+                    Request::Items(items)
+                        if relation == Relation::Owner && items.node == LEGACY_NAMESPACE =>
+                    {
+                        self.retrieve_list(&owner, &items, transaction, response)
+                            .await?
+                    }
                     Request::Items(items) => {
                         retrieve(&context, &items, transaction, response).await?
                     }

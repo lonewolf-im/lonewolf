@@ -204,7 +204,16 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
         response: &'a mut Arena<A>,
     ) -> ExtensionFuture<'a, Result<Element, HandlerError>> {
         Box::pin(async move {
-            let list = self.view(owner, transaction, response).await;
+            let list = async {
+                let view = View {
+                    owner,
+                    context: self.owned(owner)?,
+                    source: BookmarkSource::PrivateXml,
+                    stored: stored_list(owner, transaction).await?,
+                };
+                view.build_in(transaction, response).await
+            };
+            let list = list.await;
             let outcome = list
                 .as_ref()
                 .map_or_else(|denial| denial.outcome().into(), |_| LegacyOutcome::Ok);
@@ -287,29 +296,35 @@ fn count_list(source: BookmarkSource, tally: Tally, metrics: &PepMetrics) {
     tally.record(source.into(), metrics);
 }
 
-impl<S: Storage> Pep<S> {
-    async fn view<A: ChunkAllocator>(
+/// The list that the clients of one method see: the native rooms, and what else that method stored.
+struct View<'a> {
+    owner: &'a AccountKey,
+    context: Context<'a>,
+    source: BookmarkSource,
+    stored: Option<StoredList>,
+}
+
+impl View<'_> {
+    /// Fails when any part of the list cannot be read. A client that got a shorter list would save it and so remove the
+    /// rest.
+    async fn build_in<A: ChunkAllocator, T: PubsubReads + BookmarkReads>(
         &self,
-        owner: &AccountKey,
-        transaction: &S::Read,
+        transaction: &T,
         response: &mut Arena<A>,
     ) -> Result<Element, Denial> {
-        let items = every_item(&self.owned(owner)?, NATIVE_NODE, transaction).await?;
+        let items = every_item(&self.context, NATIVE_NODE, transaction).await?;
         let mut native = Vec::with_capacity(items.len());
         let mut pace = Pace::default();
         for item in &items {
             native.push(Room::load(item).await?);
             pace.spend(item.payload.len()).await;
         }
-        let document = match stored_list(owner, transaction).await? {
-            Some(xml) => match load_list(&xml).await {
+        let is_imported = is_imported(self.owner, self.source, transaction).await?;
+        let document = match &self.stored {
+            Some(xml) => match load_list(xml).await {
                 Ok(document) => Some(document),
                 // The import left out this list, so the native rooms are all that there are.
-                Err(Unreadable::Corrupt)
-                    if is_imported(owner, BookmarkSource::PrivateXml, transaction).await? =>
-                {
-                    None
-                }
+                Err(Unreadable::Corrupt) if is_imported => None,
                 Err(error) => return Err(unreadable(error, LIST_DECODE).into()),
             },
             None => None,
@@ -321,7 +336,7 @@ impl<S: Storage> Pep<S> {
             .map_err(Refusal::from)?;
         let mut rooms: Vec<_> = native.iter().map(Room::bookmark).collect();
         if let Some(stored) = &stored
-            && !is_imported(owner, BookmarkSource::PrivateXml, transaction).await?
+            && !is_imported
         {
             let list = read_legacy(stored, ListMode::Lenient)?;
             rooms.extend(import_rooms(&list, native.iter().map(|room| room.id)).rooms);
@@ -333,7 +348,9 @@ impl<S: Storage> Pep<S> {
             }
         })
     }
+}
 
+impl<S: Storage> Pep<S> {
     fn refuse_list(&self, denial: Denial) -> HandlerError {
         self.metrics.legacy_request(
             BookmarkSource::PrivateXml,

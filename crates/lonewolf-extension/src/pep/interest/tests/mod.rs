@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod limits;
+mod waiting;
 
 use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::rc::Rc;
+use std::thread;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -36,6 +38,7 @@ const PHONE: &str = "alice@example.com/phone";
 const CAROL: &str = "carol@example.com";
 const BOB: &str = "bob@remote.example";
 const BOB_DESK: &str = "bob@remote.example/desk";
+const DAVE: &str = "dave@remote.example";
 const CLIENT: &str = "https://client.example";
 
 fn key(value: &str) -> AccountKey {
@@ -104,12 +107,19 @@ struct Asked {
     reply: async_channel::Sender<Reply>,
 }
 
+/// A resource, and the signal that ends the read before its request is sent.
+type Reading = (String, async_channel::Receiver<()>);
+
 /// Runs detached work and holds every request until the test answers it.
 #[derive(Clone)]
 struct Wire {
     spawner: LocalSpawner,
     asked: Rc<RefCell<Vec<Asked>>>,
     full: Rc<Cell<bool>>,
+    /// Like the lock that orders the deliveries of the whole server. Some requests hold it while they read.
+    order: Rc<async_lock::Mutex<()>>,
+    /// The request that holds that lock while it reads.
+    reading: Rc<RefCell<Option<Reading>>>,
 }
 
 impl HostLookup for Wire {
@@ -132,8 +142,16 @@ impl DeliveryHandle<G> for Wire {
         let mut xml = String::new();
         request.resolve().unwrap().write_xml(&mut xml).unwrap();
         let (reply, replied) = async_channel::bounded(1);
+        let mut reading = self.reading.borrow_mut();
+        let reading = reading.take_if(|(resource, _)| xml.contains(&**resource));
         self.asked.borrow_mut().push(Asked { xml, reply });
-        Box::pin(async move { replied.recv().await.unwrap_or(Err(DeliveryError)) })
+        Box::pin(async move {
+            if let Some((_, done)) = reading {
+                let _order = self.order.lock().await;
+                let _ = done.recv().await;
+            }
+            replied.recv().await.unwrap_or(Err(DeliveryError))
+        })
     }
 
     fn detach(&self, work: Deliver<G>) -> Result<(), DeliveryError> {
@@ -193,10 +211,14 @@ struct Harness {
 
 impl Harness {
     fn new() -> TestResult<Self> {
+        Self::with_limits(Limits::DEFAULT)
+    }
+
+    fn with_limits(limits: Limits) -> TestResult<Self> {
         let files = tempfile::tempdir()?;
         let storage = RedbStorage::open(files.path().join("pep.redb"))?;
         let metrics = Arc::<PepMetrics>::default();
-        let directory = Arc::new(Directory::new(Arc::clone(&metrics)));
+        let directory = Arc::new(Directory::with_limits(Arc::clone(&metrics), limits));
         let sink = Arc::<RecordingSink>::default();
         let pool = LocalPool::new();
         let harness = Self {
@@ -209,6 +231,8 @@ impl Harness {
                 spawner: pool.spawner(),
                 asked: Rc::default(),
                 full: Rc::default(),
+                order: Rc::new(async_lock::Mutex::new(())),
+                reading: Rc::default(),
             },
             pool,
             _files: files,
@@ -259,6 +283,16 @@ impl Harness {
         })
     }
 
+    /// Runs detached work until all of it waits for an answer.
+    fn run(&mut self) {
+        self.pool.run_until_stalled();
+        while self.directory.in_flight() != self.wire.asked.borrow().len() {
+            // A thread of the storage has yet to finish a read.
+            thread::yield_now();
+            self.pool.run_until_stalled();
+        }
+    }
+
     fn session(&mut self, session: &str, event: SessionEvent<'_, G>) -> TestResult {
         let mut arena = Arena::<G>::try_new(Default::default())?;
         let jid = Jid::parse_in(session, &mut arena)?;
@@ -271,7 +305,7 @@ impl Harness {
                 .session_changed(change, &self.storage, &self.wire),
         )
         .map_err(|_| "failed session observer")?;
-        self.pool.run_until_stalled();
+        self.run();
         Ok(())
     }
 
@@ -298,6 +332,19 @@ impl Harness {
         kind: ContactPresenceKind,
         capabilities: &str,
     ) -> TestResult {
+        self.receive(account, from, kind, capabilities)?;
+        self.run();
+        Ok(())
+    }
+
+    /// Handles presence and leaves the detached work for later.
+    fn receive(
+        &self,
+        account: &str,
+        from: &str,
+        kind: ContactPresenceKind,
+        capabilities: &str,
+    ) -> TestResult {
         let stanza = stanza(&format!(
             "<presence from='{from}' to='{account}'>{capabilities}</presence>"
         ));
@@ -312,7 +359,20 @@ impl Harness {
                 .contact_presence(presence, &self.storage, &self.wire),
         )
         .map_err(|_| "failed contact presence observer")?;
-        self.pool.run_until_stalled();
+        Ok(())
+    }
+
+    /// Publishes an item that Bob and Dave may read.
+    fn publish(&mut self, node: &str) -> TestResult {
+        self.observer.start(&self.storage);
+        let mut introduction = Introduction::default();
+        for contact in [BOB, DAVE] {
+            self.directory
+                .introduce(ALICE, contact, node, &mut introduction);
+        }
+        block_on(self.observer.introduce(introduction, &self.wire))
+            .map_err(|_| "failed introduction")?;
+        self.run();
         Ok(())
     }
 
@@ -328,14 +388,19 @@ impl Harness {
     fn answer(&mut self, reply: Reply) {
         let asked = self.wire.asked.borrow_mut().remove(0);
         asked.reply.try_send(reply).unwrap();
-        self.pool.run_until_stalled();
+        self.run();
+    }
+
+    /// Takes the request to this resource.
+    fn take_request(&self, resource: &str) -> Asked {
+        let mut asked = self.wire.asked.borrow_mut();
+        let place = asked.iter().position(|asked| asked.xml.contains(resource));
+        asked.remove(place.unwrap())
     }
 
     /// Answers the oldest request with a result that lists `features`.
     fn answer_with(&mut self, features: &str) {
-        self.answer(Ok(stanza(&format!(
-            "<iq type='result' id='caps'><query xmlns='{INFO_NAMESPACE}'>{features}</query></iq>"
-        ))));
+        self.answer(Ok(result(features)));
     }
 
     fn wanting(&self, node: &str) -> Vec<Arc<str>> {
@@ -350,6 +415,12 @@ impl Harness {
     fn sample(&self, series: &str) -> u64 {
         sample(&self.metrics, series)
     }
+}
+
+fn result(features: &str) -> RoutedStanza<G> {
+    stanza(&format!(
+        "<iq type='result' id='caps'><query xmlns='{INFO_NAMESPACE}'>{features}</query></iq>"
+    ))
 }
 
 /// The value of a sample, which is zero when it is not exported.

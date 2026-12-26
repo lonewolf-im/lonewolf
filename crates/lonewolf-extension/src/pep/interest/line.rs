@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Resources that wait for the same answer. Their accounts take turns, however many resources each one has.
@@ -9,7 +9,7 @@ use std::sync::Arc;
 #[derive(Default)]
 pub(super) struct Line {
     turns: BTreeMap<u64, Arc<str>>,
-    accounts: HashMap<Arc<str>, Waiting>,
+    accounts: BTreeMap<Arc<str>, Waiting>,
 }
 
 struct Waiting {
@@ -62,11 +62,5 @@ impl Line {
 
     pub(super) fn is_empty(&self) -> bool {
         self.accounts.is_empty()
-    }
-
-    pub(super) fn into_ids(self) -> impl Iterator<Item = u64> {
-        self.accounts
-            .into_values()
-            .flat_map(|waiting| waiting.resources.into_values())
     }
 }

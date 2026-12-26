@@ -18,8 +18,8 @@ mod protocol;
 pub(crate) use notify::PARSED_BYTES;
 pub(crate) use notify::parse_payload;
 pub(crate) use ops::{
-    Edit, Edited, build_refusal, edit, encode_payload, every_item, every_item_id, item_limit,
-    random_id, stored_payload, subscribers, unreadable,
+    Edit, Edited, build_refusal, edit, every_item, every_item_id, item_limit, random_id,
+    subscribers, unreadable,
 };
 
 pub use access::{Access, read_access};

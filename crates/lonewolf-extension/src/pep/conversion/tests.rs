@@ -3,14 +3,14 @@
 use std::error::Error;
 use std::num::NonZeroUsize;
 use std::pin::pin;
-use std::task::Waker;
+use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use futures_executor::block_on;
 use futures_util::future::join_all;
 use lonewolf_storage::account::AccountWrites;
 use lonewolf_storage::private::{PrivateXmlChange, PrivateXmlQuota, PrivateXmlWrites};
-use lonewolf_storage::pubsub::{NewPubsubItem, PubsubQuota, PubsubWrites};
+use lonewolf_storage::pubsub::{NewPubsubItem, PubsubQuota, PubsubReads, PubsubWrites};
 use lonewolf_storage::{RedbStorage, WriteTransaction};
 use lonewolf_xmpp::jid::Jid;
 
@@ -24,7 +24,7 @@ use crate::pep::stored_nodes;
 use crate::pep::tests::{TestRegistry, exchange, key};
 use crate::presence::PresenceTransition;
 use crate::private::NAMESPACE as PRIVATE;
-use crate::pubsub::{AccessModel, NAMESPACE, NodeConfig, OWNER_NAMESPACE};
+use crate::pubsub::{AccessModel, NAMESPACE, NodeConfig, OWNER_NAMESPACE, PARSED_BYTES};
 use crate::{Extensions, HostSelection};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -378,16 +378,7 @@ fn a_saved_list_changes_only_the_rooms_that_differ() -> TestResult {
     );
     assert_eq!(
         account.native()?,
-        [
-            ("d@r".into(), native("D")),
-            (
-                "b@r".into(),
-                renamed.replace(
-                    "<extensions>",
-                    &format!(r#"<extensions xmlns="{NATIVE_NODE}">"#)
-                )
-            )
-        ]
+        [("d@r".into(), native("D")), ("b@r".into(), renamed)]
     );
     let expected = view(&(listed("d@r", "D") + &listed("b@r", "Renamed") + LISTED_URL));
     assert_eq!(account.read()??, expected);
@@ -690,10 +681,12 @@ fn a_long_list_makes_the_account_wait_until_it_is_announced() -> TestResult {
     let rooms = numbered(0..32, room);
     account.save(&rooms)??;
     let before = account.kept()?;
-    let refused = Err(Refused("resource-constraint"));
-    assert_eq!(account.save(&(rooms.clone() + &room("b@r", "B")))?, refused);
+    for list in [&rooms, &(rooms.clone() + &room("b@r", "B"))] {
+        PARSED_BYTES.set(0);
+        assert_eq!(account.save(list)?, Err(Refused("resource-constraint")));
+        assert_eq!(PARSED_BYTES.get(), 0);
+    }
     assert_eq!(account.kept()?, before);
-    account.save(&rooms)??;
 
     let expected: Vec<_> = (0..32)
         .map(|index| news(PHONE, &format!("r{index}@rooms.example"), "A"))
@@ -1090,5 +1083,108 @@ fn a_list_too_large_for_one_reply_is_an_error() -> TestResult {
     assert_eq!(account.read()?, Err(Refused("resource-constraint")));
     let limit = r#"legacy_requests_total{method="private_xml",operation="read",outcome="limit"} 1"#;
     assert!(account.samples()?.contains(&limit.into()));
+    Ok(())
+}
+
+/// A payload of almost 64 KiB, nearly all of it in `<extensions/>`.
+fn heavy(name: &str) -> String {
+    let extensions = "<a/>".repeat(16_000);
+    format!(
+        r#"<conference xmlns="{NATIVE_NODE}" name="{name}" xml:lang="" xml:space="default"><extensions>{extensions}</extensions></conference>"#
+    )
+}
+
+/// Returns how many bytes each poll parsed, without the polls that parsed nothing.
+fn parsed_by_poll<T>(future: impl Future<Output = T>) -> (T, Vec<usize>) {
+    let mut future = pin!(future);
+    let mut context = std::task::Context::from_waker(Waker::noop());
+    let mut parsed = Vec::new();
+    PARSED_BYTES.set(0);
+    loop {
+        let result = future.as_mut().poll(&mut context);
+        parsed.extend(Some(PARSED_BYTES.replace(0)).filter(|bytes| *bytes > 0));
+        if let Poll::Ready(value) = result {
+            return (value, parsed);
+        }
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn heavy_rooms_are_parsed_only_to_announce_them_and_one_at_a_time() -> TestResult {
+    let account = Account::new(None)?;
+    account.0.online(PHONE, WANTED)?;
+    account.0.online(DESK, WANTED)?;
+    for index in 0..4 {
+        account.publish(&format!("r{index}@rooms.example"), &heavy("A"))?;
+    }
+    account.0.run()?;
+    let list = list(&numbered(0..4, room).replace("'A'", "'B'"));
+    let ask = |kind| {
+        let (registry, query) = (&account.0.registry, ["query", PRIVATE]);
+        account.request(registry, kind, [DESK, ALICE], query, &list)
+    };
+    let (saved, parsed) = parsed_by_poll(ask(IqRequestType::Set));
+    saved??;
+    assert!(parsed.iter().sum::<usize>() < 2_000, "{parsed:?}");
+    let stored = account.native()?;
+    assert!(stored.iter().all(|(_, payload)| *payload == heavy("B")));
+
+    let (read, parsed) = parsed_by_poll(ask(IqRequestType::Get));
+    read??;
+    assert_eq!(
+        parsed.len(),
+        4 + 1,
+        "one for each room and one for the stored list"
+    );
+    assert!(parsed.iter().sum::<usize>() < 2_000, "{parsed:?}");
+
+    let announce = account.0.next_work().ok_or("missing notifications")?;
+    let (announced, parsed) = parsed_by_poll(announce(&*account.0.wire));
+    announced?;
+    assert_eq!(account.0.sent().len(), 8);
+    assert_eq!(parsed, [heavy("B").len(); 4]);
+    Ok(())
+}
+
+#[test]
+fn a_payload_that_needs_no_check_is_always_readable() {
+    let many: String = (0..200).map(|index| format!(" a{index}=''")).collect();
+    for dense in [
+        "<a/>",
+        "<a/>x",
+        "<a>x</a>x",
+        "<a b=''/>",
+        "<a xmlns='b'/>",
+        "<a xmlns:b='c'/>",
+        &format!("<a{many}/>"),
+    ] {
+        let (start, end) = (r#"<a xml:lang="" xml:space="default">"#, "</a>");
+        let count = (READABLE_BYTES - start.len() - end.len()) / dense.len();
+        let payload = format!("{start}{}{end}", dense.repeat(count));
+        assert!(block_on(parse_payload(&payload)).is_ok(), "{dense}");
+    }
+}
+
+#[test]
+fn a_large_room_changes_only_if_a_parser_can_read_the_result() -> TestResult {
+    for (elements, is_readable) in [(28_000, true), (60_000, false)] {
+        let account = Account::new(Some("max_item_bytes = 1000000"))?;
+        let extensions = "<a/>".repeat(elements);
+        let content = format!("><extensions>{extensions}</extensions></conference>");
+        let large = |name| native(name).replace("/>", &content);
+        account.save(&room("a@r", "A"))??;
+        account.write(async |transaction| put(transaction, "a@r", &large("A")).await)?;
+        assert_eq!(block_on(parse_payload(&large("A"))).is_ok(), is_readable);
+
+        let saved = account.save(&room("a@r", "B"))?;
+        let (expected, name) = if is_readable {
+            (Ok(()), "B")
+        } else {
+            (Err(Refused("resource-constraint")), "A")
+        };
+        assert_eq!(saved.map(|_| ()), expected);
+        assert_eq!(account.native()?[0].1, large(name));
+    }
     Ok(())
 }

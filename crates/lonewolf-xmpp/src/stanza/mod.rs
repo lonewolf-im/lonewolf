@@ -25,7 +25,7 @@ pub use element::{AttributeRef, Element, ElementBuilder, ElementRef, NodeRef};
 pub use error::{StanzaError, StanzaErrorClass, StanzaErrorText, error_element_in};
 pub use incoming::{RejectedStanza, StanzaRejection};
 pub use routed::{CopyError, RoutedStanza};
-pub use xml::{escaped_attribute_chars, escaped_len, is_xml_text};
+pub use xml::{escape, escaped_attribute_chars, escaped_len, is_xml_text};
 
 use element::{Attribute, AttributesBuilder, ElementFrame};
 use namespace::{ContextView, NamespaceContext, NamespaceCopies, Rescope, Scope};

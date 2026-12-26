@@ -747,7 +747,7 @@ async fn create_node<T: PubsubWrites>(
 }
 
 /// Checks a payload and returns the XML to store, which keeps the language and the space directive around it.
-pub(crate) async fn encode_payload<A: ChunkAllocator>(
+async fn encode_payload<A: ChunkAllocator>(
     payload: &ElementRef<'_, Arena<A>>,
     inherited: Inherited<'_>,
     profile: &Profile,
@@ -828,7 +828,7 @@ async fn unused_id<T: PubsubReads>(
     }
 }
 
-pub(crate) async fn stored_payload(
+async fn stored_payload(
     item: &StoredPubsubItem,
 ) -> Result<Parsed<Element, GlobalChunkAllocator>, Refusal> {
     parse_payload(&item.payload)

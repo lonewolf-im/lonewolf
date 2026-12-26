@@ -10,29 +10,27 @@ use std::collections::HashMap;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::bookmarks::{BookmarkError, BookmarkReads, BookmarkSource, BookmarkWrites};
 use lonewolf_storage::private::{PrivateXmlError, PrivateXmlReads};
-use lonewolf_storage::pubsub::{MAX_PUBSUB_ITEM_ID_BYTES, PubsubReads, StoredPubsubItem};
+use lonewolf_storage::pubsub::{MAX_PUBSUB_ITEM_ID_BYTES, StoredPubsubItem};
 use lonewolf_storage::{Storage, StorageErrorKind};
 use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::Parsed;
-use lonewolf_xmpp::stanza::{
-    Element, ElementRef, StanzaErrorCondition, StanzaErrorText, XML_NAMESPACE,
-};
+use lonewolf_xmpp::stanza::{Element, ElementRef, StanzaErrorCondition, StanzaErrorText};
 
 use super::metrics::{
     BookmarkChange, ChangeSource, LegacyOperation, LegacyOutcome, Method, PepMetrics,
 };
-use super::{Denial, News, Pep, RequestOutcome, storage_refusal, unix_now};
+use super::{Denial, News, Pace, Pep, RequestOutcome, storage_refusal, unix_now};
 use crate::bookmarks::{
     Bookmark, Change, LEGACY_ELEMENT, LEGACY_NAMESPACE, LegacyWrite, ListError, ListMode,
-    NATIVE_NODE, PrivateBookmarks, import_rooms, is_legacy_list, legacy_changes, legacy_view,
-    native_payload, read_legacy, read_native,
+    NATIVE_NODE, NativePayload, PrivateBookmarks, import_rooms, is_legacy_list, legacy_changes,
+    legacy_view, native_payload, read_legacy, read_native,
 };
 use crate::delivery::{HandlerError, HostLookup};
-use crate::detached::{Inherited, Unreadable};
-use crate::iq::{IqRequest, XmlSpace};
+use crate::detached::Unreadable;
+use crate::iq::IqRequest;
 use crate::pubsub::{
-    Context, Edit, Edited, Profile, Refusal, Standing, build_refusal, edit, encode_payload,
-    every_item, item_limit, parse_payload, stored_payload, unreadable,
+    Context, Edit, Edited, Profile, Refusal, Standing, build_refusal, edit, every_item, item_limit,
+    parse_payload, unreadable,
 };
 use crate::{Effects, ExtensionFuture};
 
@@ -45,6 +43,10 @@ type Document = Parsed<Element, GlobalChunkAllocator>;
 type StoredList = Result<Box<str>, Unreadable>;
 
 const LIST_DECODE: &str = "private_xml_decode";
+const ITEM_DECODE: &str = "pubsub_item_decode";
+
+/// A payload of this size stays within the limits of a parser, however many elements it has.
+const READABLE_BYTES: usize = 65_536;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ListRefusal {
@@ -145,28 +147,34 @@ impl ListRefusal {
     }
 }
 
-/// A native item with the fields that a list shows, without the memory of its parsed payload.
-struct Room {
-    item: StoredPubsubItem,
+/// A native item with the fields that a list shows.
+struct Room<'a> {
+    id: &'a str,
+    payload: NativePayload<'a>,
     name: Option<Box<str>>,
     autojoin: bool,
     nick: Option<Box<str>>,
     password: Option<Box<str>>,
 }
 
-impl Room {
-    async fn load(item: StoredPubsubItem) -> Result<Self, Refusal> {
-        let payload = stored_payload(&item).await?;
+impl<'a> Room<'a> {
+    async fn load(item: &'a StoredPubsubItem) -> Result<Self, Refusal> {
+        let payload = NativePayload::read(&item.payload)
+            .map_err(|error| unreadable(error.into(), ITEM_DECODE))?;
+        let fields = parse_payload(&payload.shared_fields())
+            .await
+            .map_err(|error| unreadable(error, ITEM_DECODE))?;
         let Bookmark {
             name,
             autojoin,
             nick,
             password,
             ..
-        } = read_native(&item.id, &payload.value().resolve(payload.arena())?)?;
+        } = read_native(&item.id, &fields.value().resolve(fields.arena())?)?;
         let [name, nick, password] = [name, nick, password].map(|field| field.map(Box::from));
         Ok(Self {
-            item,
+            id: &item.id,
+            payload,
             name,
             autojoin,
             nick,
@@ -176,7 +184,7 @@ impl Room {
 
     fn bookmark(&self) -> Bookmark<'_> {
         Bookmark {
-            jid: &self.item.id,
+            jid: self.id,
             name: self.name.as_deref(),
             autojoin: self.autojoin,
             nick: self.nick.as_deref(),
@@ -233,7 +241,13 @@ impl<S: Storage> Pep<S> {
         transaction: &S::Read,
         response: &mut Arena<A>,
     ) -> Result<Element, ListRefusal> {
-        let native = native_rooms(&self.owned(owner)?, transaction).await?;
+        let items = every_item(&self.owned(owner)?, NATIVE_NODE, transaction).await?;
+        let mut native = Vec::with_capacity(items.len());
+        let mut pace = Pace::default();
+        for item in &items {
+            native.push(Room::load(item).await?);
+            pace.spend(item.payload.len()).await;
+        }
         let document = match stored_list(owner, transaction).await? {
             Some(xml) => match load_list(&xml).await {
                 Ok(document) => Some(document),
@@ -253,7 +267,7 @@ impl<S: Storage> Pep<S> {
             && !is_imported(owner, transaction).await?
         {
             let list = read_legacy(stored, ListMode::Lenient)?;
-            rooms.extend(import_rooms(&list, native.iter().map(|room| &*room.item.id)).rooms);
+            rooms.extend(import_rooms(&list, native.iter().map(|room| room.id)).rooms);
         }
         legacy_view(rooms, stored.as_ref(), response).map_err(|error| {
             match build_refusal(error, Refusal::ReplyTooComplex) {
@@ -271,6 +285,10 @@ impl<S: Storage> Pep<S> {
         transaction: &mut S::Write,
         hosts: &dyn HostLookup,
     ) -> Result<Effects<A>, ListRefusal> {
+        // Every other write of the server waits for this one, so refuse it before the costly part.
+        if self.notifier.is_behind(owner) {
+            return Err(Denial::Behind.into());
+        }
         let list = read_legacy(list, ListMode::Strict)?;
         let context = self.owned(owner)?;
         let limit = item_limit(&context, NATIVE_NODE, transaction).await?;
@@ -280,16 +298,14 @@ impl<S: Storage> Pep<S> {
         if !list.rooms().iter().all(has_valid_id) {
             return Err(ListRefusal::AddressTooLong);
         }
-        let native = native_rooms(&context, transaction).await?;
+        let items = every_item(&context, NATIVE_NODE, transaction).await?;
+        let mut native = Vec::with_capacity(items.len());
+        for item in &items {
+            native.push(Room::load(item).await?);
+        }
         let rooms: Vec<_> = native.iter().map(Room::bookmark).collect();
         let LegacyWrite { changes, unchanged } = legacy_changes(&list, &rooms);
-        if !changes.is_empty() && self.notifier.is_behind(owner) {
-            return Err(Denial::Behind.into());
-        }
-        let items: HashMap<_, _> = native
-            .iter()
-            .map(|room| (&*room.item.id, &room.item))
-            .collect();
+        let payloads: HashMap<_, _> = native.iter().map(|room| (room.id, &room.payload)).collect();
         let mut tally = Tally {
             unchanged,
             ..Tally::default()
@@ -299,7 +315,7 @@ impl<S: Storage> Pep<S> {
         for change in &changes {
             let (room, old) = match change {
                 Change::Add(room) => (room, None),
-                Change::Replace(room) => (room, items.get(room.jid).copied()),
+                Change::Replace(room) => (room, payloads.get(room.jid).copied()),
                 Change::Remove(id) => {
                     removed.push(*id);
                     continue;
@@ -396,47 +412,24 @@ fn has_valid_id(room: &Bookmark<'_>) -> bool {
     room.jid.len() <= MAX_PUBSUB_ITEM_ID_BYTES
 }
 
-/// The rooms of the native node, oldest first.
-async fn native_rooms<T: PubsubReads>(
-    context: &Context<'_>,
-    transaction: &T,
-) -> Result<Vec<Room>, Refusal> {
-    let items = every_item(context, NATIVE_NODE, transaction).await?;
-    let mut rooms = Vec::with_capacity(items.len());
-    for item in items {
-        rooms.push(Room::load(item).await?);
-    }
-    Ok(rooms)
-}
-
-/// Returns the payload to store for a room, which keeps the `<extensions/>` of the old one in its language and space.
+/// Returns the payload to store for a room, which keeps the `<extensions/>` of the old one.
 async fn encode_room(
     room: &Bookmark<'_>,
-    old: Option<&StoredPubsubItem>,
+    old: Option<&NativePayload<'_>>,
     profile: &Profile,
 ) -> Result<String, Refusal> {
-    let old = match old {
-        Some(item) => Some(stored_payload(item).await?),
-        None => None,
-    };
-    let old = old
-        .as_ref()
-        .map(|old| old.value().resolve(old.arena()))
-        .transpose()?;
-    let inherited = match &old {
-        Some(old) => Inherited {
-            lang: old.attribute("lang", XML_NAMESPACE)?,
-            space: old
-                .attribute("space", XML_NAMESPACE)?
-                .map(XmlSpace::from_attribute),
-        },
-        None => Inherited::default(),
-    };
-    let arena = || Arena::try_new(Default::default()).map_err(|_| Refusal::Overloaded);
-    let (mut arena, mut scratch) = (arena()?, arena()?);
-    let payload = native_payload(room, old.as_ref(), &mut arena)
-        .map_err(|error| build_refusal(error, Refusal::PayloadTooComplex))?;
-    encode_payload(&payload.resolve(&arena)?, inherited, profile, &mut scratch).await
+    let payload = native_payload(room, old).map_err(|_| Refusal::Internal)?;
+    let limit = profile.max_item_bytes.get();
+    if payload.len() > limit {
+        return Err(Refusal::PayloadTooBig { limit });
+    }
+    if payload.len() > READABLE_BYTES {
+        parse_payload(&payload).await.map_err(|error| match error {
+            Unreadable::Corrupt => Refusal::PayloadTooComplex,
+            Unreadable::Overloaded => Refusal::Overloaded,
+        })?;
+    }
+    Ok(payload)
 }
 
 /// Loads a stored list, or fails when no client can have meant it as one.

@@ -10,8 +10,10 @@ use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef, NodeRef};
 
 mod link;
+mod native;
 
 pub(crate) use link::{Link, PrivateBookmarks};
+pub use native::{NativePayload, native_payload};
 
 pub const NATIVE_NODE: &str = "urn:xmpp:bookmarks:1";
 /// The namespace of the legacy element and the name of the legacy node.
@@ -176,22 +178,6 @@ pub fn read_native<'a, R: ArenaRead>(
     })
 }
 
-/// Keeps the `<extensions/>` of the `old` payload.
-pub fn native_payload<A: ChunkAllocator, R: ArenaRead>(
-    room: &Bookmark<'_>,
-    old: Option<&ElementRef<'_, R>>,
-    arena: &mut Arena<A>,
-) -> Result<Element, BuildError> {
-    let extensions = match old {
-        Some(old) => old
-            .child("extensions", NATIVE_NODE)?
-            .map(|extensions| extensions.clone_without_stream_in(arena))
-            .transpose()?,
-        None => None,
-    };
-    conference(NATIVE_NODE, None, room, extensions, arena)
-}
-
 /// Lists `items` in the given order, then the elements of `stored` that are not rooms.
 pub fn legacy_view<'b, A: ChunkAllocator, R: ArenaRead>(
     items: impl IntoIterator<Item = Bookmark<'b>>,
@@ -200,13 +186,7 @@ pub fn legacy_view<'b, A: ChunkAllocator, R: ArenaRead>(
 ) -> Result<Element, BuildError> {
     let mut children = Vec::new();
     for room in items {
-        children.push(conference(
-            LEGACY_NAMESPACE,
-            Some(room.jid),
-            &room,
-            None,
-            arena,
-        )?);
+        children.push(conference(&room, arena)?);
     }
     if let Some(stored) = stored {
         for node in stored.children()? {
@@ -310,32 +290,28 @@ fn child_text<'a, R: ArenaRead>(
     })
 }
 
+/// The room as a legacy list shows it.
 fn conference<A: ChunkAllocator>(
-    namespace: &str,
-    jid: Option<&str>,
     room: &Bookmark<'_>,
-    extensions: Option<Element>,
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
     let nick = room
         .nick
-        .map(|nick| text_element("nick", namespace, nick, arena))
+        .map(|nick| text_element("nick", LEGACY_NAMESPACE, nick, arena))
         .transpose()?;
     let password = room
         .password
-        .map(|password| text_element("password", namespace, password, arena))
+        .map(|password| text_element("password", LEGACY_NAMESPACE, password, arena))
         .transpose()?;
-    let mut builder = Element::builder_in("conference", namespace, arena)?;
+    let mut builder = Element::builder_in("conference", LEGACY_NAMESPACE, arena)?;
     if let Some(name) = room.name {
         builder = builder.attribute("name", "", name)?;
     }
     if room.autojoin {
         builder = builder.attribute("autojoin", "", "true")?;
     }
-    if let Some(jid) = jid {
-        builder = builder.attribute("jid", "", jid)?;
-    }
-    for child in [nick, password, extensions].into_iter().flatten() {
+    builder = builder.attribute("jid", "", room.jid)?;
+    for child in [nick, password].into_iter().flatten() {
         builder = builder.child(child)?;
     }
     builder.build()

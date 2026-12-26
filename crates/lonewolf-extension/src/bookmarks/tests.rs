@@ -6,11 +6,11 @@ use std::num::NonZeroUsize;
 use futures_executor::block_on;
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::{Parsed, ParserConfig, parse_element};
-use lonewolf_xmpp::stanza::{Element, ElementRef, NodeRef};
+use lonewolf_xmpp::stanza::{Element, ElementRef, NodeRef, XML_NAMESPACE};
 
 use super::{
-    Bookmark, Change, LEGACY_NAMESPACE, ListError, ListMode, NATIVE_NODE, import_rooms,
-    legacy_changes, legacy_view, native_payload, read_legacy, read_native,
+    Bookmark, Change, LEGACY_NAMESPACE, ListError, ListMode, NATIVE_NODE, NativePayload,
+    import_rooms, legacy_changes, legacy_view, native_payload, read_legacy, read_native,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -159,11 +159,9 @@ fn autojoin_is_true_only_for_its_two_true_spellings() -> TestResult {
 
 fn round_trip(legacy: &Document) -> TestResult<(Document, Document)> {
     let list = read_legacy(&root(legacy)?, ListMode::Strict)?;
-    let mut natives = arena()?;
     let mut payloads = Vec::new();
     for room in list.rooms() {
-        let payload = native_payload(room, NO_ELEMENT, &mut natives)?;
-        payloads.push((room.jid, written(payload, &natives)?));
+        payloads.push((room.jid, parse(&native_payload(room, None)?)?));
     }
     let mut items = Vec::new();
     for (id, payload) in &payloads {
@@ -223,7 +221,7 @@ fn the_native_payload_and_the_view_have_the_shape_of_their_formats() -> TestResu
         (payload.name(), payload.namespace()),
         ("conference", NATIVE_NODE)
     );
-    assert_eq!(payload.attributes()?.count(), 2);
+    assert_eq!(payload.attributes()?.count(), 4);
     assert_eq!(payload.attribute("autojoin", "")?, Some("true"));
     let children: Vec<_> = elements(&payload)?
         .iter()
@@ -246,12 +244,10 @@ fn the_native_payload_and_the_view_have_the_shape_of_their_formats() -> TestResu
 
 #[test]
 fn an_unset_name_and_a_false_autojoin_are_left_out() -> TestResult {
-    let mut arena = arena()?;
-    let payload = native_payload(&room(COUNCIL), NO_ELEMENT, &mut arena)?;
-    let payload = written(payload, &arena)?;
-    let payload = root(&payload)?;
-    assert_eq!(payload.attributes()?.count(), 0);
-    assert!(payload.children()?.next().is_none());
+    assert_eq!(
+        native_payload(&room(COUNCIL), None)?,
+        r#"<conference xmlns="urn:xmpp:bookmarks:1" xml:lang="" xml:space="default"/>"#
+    );
     Ok(())
 }
 
@@ -296,40 +292,86 @@ fn a_repeated_address_keeps_only_the_last_room() -> TestResult {
     Ok(())
 }
 
+/// The `<extensions/>` that a parser finds in a payload.
+fn extensions(payload: &Document) -> TestResult<Option<String>> {
+    let Some(extensions) = root(payload)?.child("extensions", NATIVE_NODE)? else {
+        return Ok(None);
+    };
+    let mut xml = String::new();
+    extensions.write_xml(&mut xml)?;
+    Ok(Some(xml))
+}
+
 #[test]
 fn a_new_payload_keeps_the_extensions_of_the_old_one() -> TestResult {
-    let old = parse(&format!(
-        "<conference xmlns='{NATIVE_NODE}' name='old'><nick>old</nick>\
-         <extensions><x xmlns='urn:example' flag='1'><y>kept</y></x></extensions></conference>"
-    ))?;
-    let mut arena = arena()?;
-    let new = Bookmark {
-        name: Some("new"),
-        ..room(COUNCIL)
-    };
-    let payload = native_payload(&new, Some(&root(&old)?), &mut arena)?;
-    let payload = written(payload, &arena)?;
-    let payload = root(&payload)?;
-    assert_eq!(read_native(COUNCIL, &payload)?, new);
-
-    let mut kept = String::new();
-    payload
-        .child("extensions", NATIVE_NODE)?
-        .ok_or("no extensions")?
-        .write_xml(&mut kept)?;
-    let mut original = String::new();
-    root(&old)?
-        .child("extensions", NATIVE_NODE)?
-        .ok_or("no extensions")?
-        .write_xml(&mut original)?;
-    assert_eq!(kept, original);
+    let new = [
+        room(COUNCIL),
+        Bookmark {
+            name: Some("a \"new\" <name>"),
+            nick: Some(""),
+            password: Some("<&>"),
+            ..room(COUNCIL)
+        },
+    ];
+    let nested = "<extensions><nick>no</nick><password>no</password></extensions><nick>no</nick>";
+    for old in [
+        "<conference xmlns='N' name='old'><nick>old</nick><extensions><x xmlns='urn:x' flag='1'><y>kept</y></x></extensions></conference>",
+        "<conference xmlns='N' xmlns:e='urn:\"e' xml:lang='es'><extensions><e:x e:a='1' b='e:q'>&lt;&#x9;</e:x></extensions><nick>old</nick></conference>",
+        "<conference xmlns='N'><extensions xmlns:e='urn:&quot;e'><e:x xmlns:e='urn:f'/><e:y/></extensions></conference>",
+        "<b:conference xmlns='urn:x' xmlns:b='N'><b:nick>old</b:nick><b:extensions><x/><b:nick>no</b:nick></b:extensions></b:conference>",
+        "<conference xmlns='N'><extensions>NESTED</extensions><password>old</password></conference>",
+        "<conference xmlns='N'><extensions xmlns='urn:x'/><extensions/><extensions><x/></extensions></conference>",
+        "<conference xmlns='N'><nick><b/></nick><nick>second</nick><x>NESTED</x></conference>",
+        "<conference xmlns='N' name=\"it's\" autojoin='1'/>",
+    ] {
+        let old = old.replace("'N'", &format!("'{NATIVE_NODE}'"));
+        let old = old.replace("NESTED", nested);
+        let (payload, parsed) = (NativePayload::read(&old)?, parse(&old)?);
+        let shared = payload.shared_fields();
+        assert!(!shared.contains("<b/>"), "a nick with elements has no text");
+        let shared = parse(&shared)?;
+        let (shared, parsed_root) = (root(&shared)?, root(&parsed)?);
+        assert!(shared.child("extensions", NATIVE_NODE)?.is_none());
+        assert_eq!(
+            read_native(COUNCIL, &shared)?,
+            read_native(COUNCIL, &parsed_root)?,
+            "{old}"
+        );
+        for new in &new {
+            let written = parse(&native_payload(new, Some(&payload))?)?;
+            let written_root = root(&written)?;
+            assert_eq!(read_native(COUNCIL, &written_root)?, *new, "{old}");
+            assert_eq!(extensions(&written)?, extensions(&parsed)?, "{old}");
+            let lang = written_root.attribute("lang", XML_NAMESPACE)?;
+            assert_eq!(lang, parsed_root.attribute("lang", XML_NAMESPACE)?);
+        }
+    }
     Ok(())
+}
+
+#[test]
+fn a_payload_with_broken_markup_is_an_error() {
+    for broken in [
+        "",
+        "text",
+        "<conference",
+        "<conference>",
+        "<conference><extensions></conference>",
+        "<conference><extensions><a></b></extensions></conference>",
+        "<conference><extensions><!-- --></extensions></conference>",
+        "<conference/> ",
+        "<conference></conference><conference/>",
+        "<x:conference/>",
+        "<conference><x:nick/></conference>",
+    ] {
+        assert!(NativePayload::read(broken).is_err(), "{broken}");
+    }
 }
 
 #[test]
 fn a_native_item_with_another_payload_is_a_room_with_no_fields() -> TestResult {
     for xml in [
-        "<other xmlns='urn:xmpp:bookmarks:1' name='a' autojoin='true'/>",
+        "<other xmlns='urn:xmpp:bookmarks:1' name='a' autojoin='true'><extensions/></other>",
         "<conference xmlns='storage:bookmarks' name='a' autojoin='true'><nick>n</nick></conference>",
     ] {
         let document = parse(xml)?;
@@ -338,6 +380,8 @@ fn a_native_item_with_another_payload_is_a_room_with_no_fields() -> TestResult {
             room(COUNCIL),
             "{xml}"
         );
+        let payload = native_payload(&room(COUNCIL), Some(&NativePayload::read(xml)?))?;
+        assert_eq!(payload, native_payload(&room(COUNCIL), None)?);
     }
     Ok(())
 }

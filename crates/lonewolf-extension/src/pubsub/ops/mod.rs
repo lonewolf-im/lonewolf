@@ -22,7 +22,7 @@ use crate::iq::XmlSpace;
 mod edit;
 mod subscriptions;
 
-pub(crate) use edit::{Edit, Edited, edit, every_item, every_item_id, item_limit};
+pub(crate) use edit::{Edit, Edited, close_node, edit, every_item, every_item_id, item_limit};
 pub(crate) use subscriptions::subscribers;
 pub use subscriptions::{Subscribed, subscribe, unsubscribe};
 
@@ -85,22 +85,78 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
     transaction: &mut T,
     response: &mut Arena<A>,
 ) -> Result<Applied, Refusal> {
-    let profile = context.profile;
+    let config = published_under(context, request, transaction).await?;
+    let payload = encode_publication(context, request, publication, response).await?;
+    store_publication(
+        context,
+        request,
+        publication,
+        (&config, payload),
+        transaction,
+        response,
+    )
+    .await
+}
+
+/// Publishes like [`publish`], with the payload that [`encode_publication`] returned.
+pub(crate) async fn publish_encoded<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
+    context: &Context<'_>,
+    request: &Publish<'_, Arena<A>>,
+    publication: Publication<'_>,
+    payload: String,
+    transaction: &mut T,
+    response: &mut Arena<A>,
+) -> Result<Applied, Refusal> {
+    let config = published_under(context, request, transaction).await?;
+    store_publication(
+        context,
+        request,
+        publication,
+        (&config, payload),
+        transaction,
+        response,
+    )
+    .await
+}
+
+/// The configuration of the node, which this creates when there is none.
+async fn published_under<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
+    context: &Context<'_>,
+    request: &Publish<'_, Arena<A>>,
+    transaction: &mut T,
+) -> Result<NodeConfig, Refusal> {
     require_owner(context)?;
-    let config = match read_node(context, request.node, transaction).await? {
-        Some((_, config)) => {
-            if !request.options.is_met_by(&config) {
-                return Err(Refusal::PreconditionNotMet);
-            }
-            config
+    match read_node(context, request.node, transaction).await? {
+        Some((_, config)) if !request.options.is_met_by(&config) => {
+            Err(Refusal::PreconditionNotMet)
         }
-        None => create_node(context, request.node, &request.options, transaction).await?,
-    };
+        Some((_, config)) => Ok(config),
+        None => create_node(context, request.node, &request.options, transaction).await,
+    }
+}
+
+/// Checks the payload of a publish and returns the XML to store.
+pub(crate) async fn encode_publication<A: ChunkAllocator>(
+    context: &Context<'_>,
+    request: &Publish<'_, Arena<A>>,
+    publication: Publication<'_>,
+    scratch: &mut Arena<A>,
+) -> Result<String, Refusal> {
     let inherited = Inherited {
         lang: request.lang.or(publication.lang),
         space: request.space.or(publication.space),
     };
-    let payload = encode_payload(&request.payload, inherited, profile, response).await?;
+    encode_payload(&request.payload, inherited, context.profile, scratch).await
+}
+
+async fn store_publication<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
+    context: &Context<'_>,
+    request: &Publish<'_, Arena<A>>,
+    publication: Publication<'_>,
+    (config, payload): (&NodeConfig, String),
+    transaction: &mut T,
+    response: &mut Arena<A>,
+) -> Result<Applied, Refusal> {
     let generated;
     let id = match request.item {
         Some(id) => id,
@@ -115,14 +171,14 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
         published_at: publication.published_at,
         payload: &payload,
     };
-    let events = put_item(context, request.node, &config, item, transaction).await?;
+    let events = put_item(context, request.node, config, item, transaction).await?;
     let reply = published_in(request.node, id, response).map_err(reply_refusal)?;
     Ok(Applied {
         node: request.node.into(),
         payload: Some(reply),
         events,
         published: vec![payload],
-        config: Some(config),
+        config: Some(config.clone()),
         former_subscribers: Vec::new(),
     })
 }

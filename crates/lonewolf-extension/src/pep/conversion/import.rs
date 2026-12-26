@@ -4,13 +4,13 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use lonewolf_storage::account::AccountKey;
-use lonewolf_storage::bookmarks::BookmarkReads;
+use lonewolf_storage::bookmarks::{BookmarkReads, BookmarkSource};
 use lonewolf_storage::private::PrivateXmlReads;
 use lonewolf_storage::{Storage, WriteTransaction};
 use lonewolf_util::arena::ChunkAllocator;
 
-use super::super::metrics::{ChangeSource, ImportOutcome, Method};
-use super::super::{Denial, News, Pace, Pep, storage_refusal, unix_now};
+use super::super::metrics::{ChangeSource, ImportOutcome};
+use super::super::{Denial, Pace, Pep, news_of, storage_refusal, unix_now};
 use super::{
     Document, LIST_DECODE, ListFault, StoredList, Tally, encode_room, has_valid_id, is_imported,
     load_list, mark_imported, stored_list,
@@ -44,7 +44,7 @@ impl<A: ChunkAllocator, S: Storage> SessionObserver<A, S> for BookmarkImport<S> 
                 Err(denial) => {
                     self.0
                         .metrics
-                        .bookmark_import(Method::PrivateXml, ImportOutcome::Failed);
+                        .bookmark_import(BookmarkSource::PrivateXml, ImportOutcome::Failed);
                     log_failure(&owner, denial);
                     Ok(())
                 }
@@ -161,7 +161,7 @@ impl<S: Storage> Pep<S> {
         tally.added = applied.published.len();
         left_out -= tally.added;
         tally.skipped = skipped + left_out;
-        mark_imported(owner, &mut transaction).await?;
+        mark_imported(owner, BookmarkSource::PrivateXml, &mut transaction).await?;
         let announcement = self
             .notifier
             .prepare(
@@ -189,13 +189,12 @@ impl<S: Storage> Pep<S> {
                 "bookmark import reached a limit"
             );
         }
-        let news = announcement.map(|news| (owner.clone(), News::Change(news)));
         Ok(Some(self.effects(
             move |metrics| {
-                metrics.bookmark_import(Method::PrivateXml, outcome);
+                metrics.bookmark_import(BookmarkSource::PrivateXml, outcome);
                 tally.record(ChangeSource::Import, metrics);
             },
-            news,
+            news_of(owner, announcement),
         )))
     }
 }
@@ -205,7 +204,7 @@ async fn pending_list<T: BookmarkReads + PrivateXmlReads>(
     owner: &AccountKey,
     transaction: &T,
 ) -> Result<Option<StoredList>, Refusal> {
-    if is_imported(owner, transaction).await? {
+    if is_imported(owner, BookmarkSource::PrivateXml, transaction).await? {
         return Ok(None);
     }
     stored_list(owner, transaction).await

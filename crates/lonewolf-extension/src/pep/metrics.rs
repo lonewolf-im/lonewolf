@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use lonewolf_storage::bookmarks::BookmarkSource;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
 use prometheus_client::metrics::MetricType;
@@ -112,6 +113,15 @@ label! {
     }
 }
 
+impl From<BookmarkSource> for Method {
+    fn from(source: BookmarkSource) -> Self {
+        match source {
+            BookmarkSource::PrivateXml => Self::PrivateXml,
+            BookmarkSource::LegacyNode => Self::LegacyNode,
+        }
+    }
+}
+
 label! {
     pub(super) LegacyOperation {
         Read => "read",
@@ -147,6 +157,15 @@ label! {
         PrivateXml => "private_xml",
         LegacyNode => "legacy_node",
         Import => "import",
+    }
+}
+
+impl From<BookmarkSource> for ChangeSource {
+    fn from(source: BookmarkSource) -> Self {
+        match source {
+            BookmarkSource::PrivateXml => Self::PrivateXml,
+            BookmarkSource::LegacyNode => Self::LegacyNode,
+        }
     }
 }
 
@@ -206,11 +225,11 @@ impl PepMetrics {
 
     pub(super) fn legacy_request(
         &self,
-        method: Method,
+        source: BookmarkSource,
         operation: LegacyOperation,
         outcome: LegacyOutcome,
     ) {
-        self.legacy_requests[method as usize][operation as usize][outcome as usize]
+        self.legacy_requests[Method::from(source) as usize][operation as usize][outcome as usize]
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -224,8 +243,9 @@ impl PepMetrics {
             .fetch_add(rooms as u64, Ordering::Relaxed);
     }
 
-    pub(super) fn bookmark_import(&self, source: Method, outcome: ImportOutcome) {
-        self.bookmark_imports[source as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
+    pub(super) fn bookmark_import(&self, source: BookmarkSource, outcome: ImportOutcome) {
+        self.bookmark_imports[Method::from(source) as usize][outcome as usize]
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn set_tracked(&self, origin: Origin, resources: usize) {

@@ -22,8 +22,9 @@ use crate::account::AccountHandler;
 use crate::bookmarks::{COMPAT_FEATURE, LEGACY_NAMESPACE, Link, NATIVE_NODE};
 use crate::delivery::{DeliveryFuture, DeliveryHandle, HandlerError, HostLookup};
 use crate::discovery::{DiscoScope, Identity};
+use crate::gates::Gates;
 use crate::iq::{
-    IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope,
+    IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope, PreparedSet,
 };
 use crate::pubsub::{
     AccessModel, Action, Configure, Context, Envelope, MaxItems, NAMESPACE, NodeConfig,
@@ -195,6 +196,7 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory<A, S> 
             directory,
             metrics,
             storage,
+            saves: self.link.saves(),
         });
         self.link.keep_bookmarks(hosts, pep.clone());
         Ok(Arc::new(PepExtension {
@@ -258,6 +260,8 @@ struct Pep<S> {
     metrics: Arc<PepMetrics>,
     /// Set before the server accepts connections.
     storage: Arc<OnceLock<S>>,
+    /// The turns of the requests that replace every bookmark of an account.
+    saves: Arc<Gates>,
 }
 
 impl<S: Storage> CollectorSource for Pep<S> {
@@ -435,8 +439,18 @@ struct Answer {
 }
 
 enum News {
-    Change(Announcement),
+    /// The changes of one request, each to another node.
+    Changes(Vec<Announcement>),
     Subscription(Newcomer),
+}
+
+/// What to send for changes, if anyone hears of them.
+fn news_of(
+    owner: &AccountKey,
+    announcements: impl IntoIterator<Item = Announcement>,
+) -> Option<(AccountKey, News)> {
+    let announcements: Vec<_> = announcements.into_iter().collect();
+    (!announcements.is_empty()).then(|| (owner.clone(), News::Changes(announcements)))
 }
 
 fn operation(action: Action) -> Operation {
@@ -500,7 +514,7 @@ impl<S: Storage> Pep<S> {
         let pep = self.clone();
         // The turn of the owner keeps the notifications of several sessions in the order of their commits.
         let accounts = match &news {
-            Some((owner, News::Change(_))) => vec![owner.clone()],
+            Some((owner, News::Changes(_))) => vec![owner.clone()],
             Some((_, News::Subscription(_))) | None => Vec::new(),
         };
         // Effects run only after the commit, so a write that fails to commit is neither counted nor announced.
@@ -508,9 +522,11 @@ impl<S: Storage> Pep<S> {
             count(&pep.metrics);
             let mut introduction = Introduction::default();
             match news {
-                Some((owner, News::Change(announcement))) => {
-                    pep.notifier
-                        .announce(&owner, announcement, &mut introduction, delivery);
+                Some((owner, News::Changes(announcements))) => {
+                    for announcement in announcements {
+                        pep.notifier
+                            .announce(&owner, announcement, &mut introduction, delivery);
+                    }
                 }
                 Some((owner, News::Subscription(newcomer))) => {
                     pep.notifier.greet(&owner, newcomer, delivery);
@@ -625,6 +641,33 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
         })
     }
 
+    fn prepare_set<'a, 'f>(
+        &'a self,
+        request: IqRequest<'a, A>,
+        storage: &'f S,
+        hosts: &'f dyn HostLookup,
+        response: &'f mut Arena<A>,
+    ) -> ExtensionFuture<'f, Result<PreparedSet<'a, A, S>, IqError>>
+    where
+        'a: 'f,
+    {
+        Box::pin(async move {
+            let owner = owner(request.target).ok();
+            let Some(owner) = owner.filter(|owner| is_owner(owner, request.sender)) else {
+                self.refuse_set(request, storage, hosts).await?;
+                return Ok(PreparedSet::Unplanned);
+            };
+            let parties = (publication(&request), request.sessions);
+            match self.published_list(&owner, request.payload) {
+                Some(list) => {
+                    self.prepare_list(owner, parties, list, storage, response)
+                        .await
+                }
+                None => Ok(PreparedSet::Unplanned),
+            }
+        })
+    }
+
     fn set<'a>(
         &'a self,
         request: IqRequest<'a, A>,
@@ -633,6 +676,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
         response: &'a mut Arena<A>,
     ) -> IqFuture<'a, A> {
         Box::pin(async move {
+            let publication = publication(&request);
             let envelope = Envelope::read(request.payload);
             let operation = operation_of(&envelope);
             let result = async {
@@ -674,21 +718,14 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                         });
                     }
                     _ if self.notifier.is_behind(&owner) => return Err(Denial::Behind),
-                    Request::Publish(publish_request) => {
-                        let publication = Publication {
-                            publisher: request.sender.as_str(),
-                            published_at: unix_now(),
-                            lang: request.lang,
-                            space: request.space,
-                        };
-                        publish(
-                            &context,
-                            &publish_request,
-                            publication,
-                            transaction,
-                            response,
-                        )
-                        .await?
+                    // Only a planned publish keeps the bookmarks and their list the same.
+                    Request::Publish(wanted)
+                        if relation == Relation::Owner && wanted.node == LEGACY_NAMESPACE =>
+                    {
+                        return Err(Refusal::Internal.into());
+                    }
+                    Request::Publish(wanted) => {
+                        publish(&context, &wanted, publication, transaction, response).await?
                     }
                     Request::Retract(retraction) => {
                         retract(&context, &retraction, transaction).await?
@@ -716,7 +753,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                     .await?;
                 Ok(Answer {
                     payload: applied.payload,
-                    news: announcement.map(|announcement| (owner, News::Change(announcement))),
+                    news: news_of(&owner, announcement),
                 })
             }
             .await;
@@ -772,6 +809,15 @@ async fn require_account<T: AccountReads>(
         Ok(None) => Err(Denial::Hidden),
         Err(AccountError::Storage(error)) => Err(storage_refusal(&error, "account_read").into()),
         Err(_) => Err(Refusal::Internal.into()),
+    }
+}
+
+fn publication<'a, A: ChunkAllocator>(request: &IqRequest<'a, A>) -> Publication<'a> {
+    Publication {
+        publisher: request.sender.as_str(),
+        published_at: unix_now(),
+        lang: request.lang,
+        space: request.space,
     }
 }
 

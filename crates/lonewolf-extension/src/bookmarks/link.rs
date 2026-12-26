@@ -9,6 +9,7 @@ use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::stanza::{Element, ElementRef};
 
 use crate::delivery::{HandlerError, HostLookup};
+use crate::gates::Gates;
 use crate::iq::IqRequest;
 use crate::pep::ListPlan;
 use crate::{Effects, ExtensionFuture, HostOptions};
@@ -52,6 +53,7 @@ type Hosts = BTreeSet<Box<str>>;
 pub(crate) struct Link<A, S> {
     private: OnceLock<Hosts>,
     bookmarks: OnceLock<(Hosts, Arc<dyn PrivateBookmarks<A, S>>)>,
+    saves: Arc<Gates>,
 }
 
 impl<A, S> Default for Link<A, S> {
@@ -59,7 +61,16 @@ impl<A, S> Default for Link<A, S> {
         Self {
             private: OnceLock::new(),
             bookmarks: OnceLock::new(),
+            saves: Arc::default(),
         }
+    }
+}
+
+impl<A, S> Link<A, S> {
+    /// Lets one save of an account at a time wait for the write transaction, whichever extension it is for. So the
+    /// writes of others never wait for all of its sessions, and only one save keeps what it planned in memory.
+    pub(crate) fn saves(&self) -> Arc<Gates> {
+        Arc::clone(&self.saves)
     }
 }
 

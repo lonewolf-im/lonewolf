@@ -12,7 +12,7 @@ use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, escaped_len, rsm};
 
 use super::requester::{Relation, groups_for, groups_of, pubsub_refusal, relate};
-use super::{News, Pep};
+use super::{Pep, news_of};
 use crate::delivery::{HandlerError, HostLookup, SessionLookup};
 use crate::discovery::{AccountNodes, NodeAnswer, Query, QueryKind, item_in};
 use crate::pubsub::{
@@ -164,8 +164,7 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
                     (hosts, Some(sessions)),
                 )
                 .await?;
-            let news = announcement.map(|news| (account.clone(), News::Change(news)));
-            Ok(Some(self.effects(|_| {}, news)))
+            Ok(Some(self.effects(|_| {}, news_of(account, announcement))))
         })
     }
 }

@@ -91,7 +91,7 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PrivateFactory<A,
         Ok(Arc::new(Private {
             quotas,
             link: Arc::clone(&self.link),
-            saves: Arc::default(),
+            saves: self.link.saves(),
         }))
     }
 }
@@ -99,8 +99,6 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PrivateFactory<A,
 struct Private<A, S> {
     quotas: BTreeMap<Box<str>, PrivateXmlQuota>,
     link: Arc<Link<A, S>>,
-    /// Lets one save of an account at a time wait for the write transaction, so that the writes of others never wait
-    /// for all of its sessions.
     saves: Arc<Gates>,
 }
 

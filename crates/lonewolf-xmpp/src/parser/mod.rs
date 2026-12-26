@@ -25,9 +25,12 @@ use crate::stanza::{
 mod discard;
 mod input;
 mod names;
+mod outline;
 
 use discard::Discard;
 use input::{InputLimit, LimitedReader};
+
+pub use outline::{Child, Outline};
 
 /// Applies separately to the XML declaration, stream header, and stream footer.
 pub const MAX_STREAM_HEADER_BYTES: usize = 16 * 1024;

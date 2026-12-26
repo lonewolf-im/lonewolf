@@ -63,7 +63,8 @@ pub(crate) fn text_char(ch: char) -> bool {
     matches!(ch, '\t' | '\n' | '\r' | '\u{20}'..='\u{d7ff}' | '\u{e000}'..='\u{fffd}' | '\u{10000}'..='\u{10ffff}')
 }
 
-pub(super) fn escape(output: &mut impl fmt::Write, text: &str, attribute: bool) -> fmt::Result {
+/// Writes `text` as the serializer does, as text or as an attribute value.
+pub fn escape(output: &mut impl fmt::Write, text: &str, attribute: bool) -> fmt::Result {
     let mut start = 0;
     for (index, ch) in text.char_indices() {
         let Some(replacement) = escape_replacement(ch, attribute) else {

@@ -4,8 +4,9 @@
 //! delivers the events that an operation returns.
 
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::slice;
 
-use lonewolf_storage::pubsub::PubsubQuota;
+use lonewolf_storage::pubsub::{PubsubQuota, StoredPubsubNode};
 
 mod access;
 mod config;
@@ -13,8 +14,13 @@ mod notify;
 mod ops;
 mod protocol;
 
+#[cfg(test)]
+pub(crate) use notify::PARSED_BYTES;
 pub(crate) use notify::parse_payload;
-pub(crate) use ops::{random_id, subscribers};
+pub(crate) use ops::{
+    Edit, Edited, build_refusal, edit, every_item, every_item_id, item_limit, random_id,
+    subscribers, unreadable,
+};
 
 pub use access::{Access, read_access};
 pub use config::{
@@ -44,11 +50,41 @@ pub const ERRORS_NAMESPACE: &str = "http://jabber.org/protocol/pubsub#errors";
 pub struct Profile {
     pub defaults: NodeConfig,
     pub access_models: &'static [AccessModel],
+    /// The nodes that start with a configuration of their own, and take only its access model.
+    pub reserved: Vec<(&'static str, NodeConfig)>,
     /// Caps the items of every node, and is what `max` stands for.
     pub max_items: NonZeroU32,
     /// Counts the payload as it is stored.
     pub max_item_bytes: NonZeroUsize,
     pub quota: PubsubQuota,
+}
+
+impl Profile {
+    fn reserved(&self, node: &str) -> Option<&NodeConfig> {
+        self.reserved
+            .iter()
+            .find_map(|(name, config)| (*name == node).then_some(config))
+    }
+
+    /// The configuration of a new node.
+    fn defaults_of(&self, node: &str) -> &NodeConfig {
+        self.reserved(node).unwrap_or(&self.defaults)
+    }
+
+    /// The configuration of a stored node, or `None` when it cannot be read. A reserved node has its own access model,
+    /// whatever its record says, because an earlier version let clients change it.
+    pub fn stored_config(&self, stored: &StoredPubsubNode) -> Option<NodeConfig> {
+        let mut config = NodeConfig::decode(&stored.record)?;
+        if let Some(reserved) = self.reserved(&stored.node) {
+            config.access = reserved.access;
+        }
+        Some(config)
+    }
+
+    fn access_models_of(&self, node: &str) -> &[AccessModel] {
+        self.reserved(node)
+            .map_or(self.access_models, |config| slice::from_ref(&config.access))
+    }
 }
 
 /// How the requester relates to the service.

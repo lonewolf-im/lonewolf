@@ -17,6 +17,15 @@ pub struct PrivateXmlQuota {
     pub max_bytes: NonZeroUsize,
 }
 
+impl PrivateXmlQuota {
+    /// Whether an account can go from `before` to `after`, each a number of elements and their bytes. An account above
+    /// the quota can still change what it has, if it does not grow.
+    pub fn allows(&self, before: (usize, usize), after: (usize, usize)) -> bool {
+        after.0 <= self.max_items.get().max(before.0)
+            && after.1 <= self.max_bytes.get().max(before.1)
+    }
+}
+
 impl Default for PrivateXmlQuota {
     fn default() -> Self {
         Self {

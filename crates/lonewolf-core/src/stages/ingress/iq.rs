@@ -6,8 +6,8 @@ use lonewolf_extension::Effects;
 use lonewolf_extension::delivery::{Failure, FailureKind};
 use lonewolf_extension::discovery::Discovery;
 use lonewolf_extension::iq::{
-    IqError, IqErrorPayload, IqHandler, IqReply, IqRequest, IqRequestType, IqScope, Requester,
-    SessionIqHandler, XmlSpace,
+    IqError, IqErrorPayload, IqHandler, IqReply, IqRequest, IqRequestType, IqScope, PreparedSet,
+    Requester, SessionIqHandler, XmlSpace,
 };
 use lonewolf_extension::policy::Verdict;
 use lonewolf_extension::presence::PresenceRequestType;
@@ -1074,25 +1074,41 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
         origin.session(),
     );
     let liveness = origin.session().map(|session| session.liveness());
-    let refused = handler
-        .refuse_set(
-            request_context(
-                &answer.request,
-                &answer.arena,
-                answer.sender,
-                &discovery,
+    let (planned, early) = {
+        let prepared = handler
+            .prepare_set(
+                request_context(
+                    &answer.request,
+                    &answer.arena,
+                    answer.sender,
+                    &discovery,
+                    &delivery,
+                    None,
+                )?,
+                stage.storage,
                 &delivery,
-                None,
-            )?,
-            stage.storage,
-            &delivery,
-        )
-        .await;
-    if let Err(error) = refused {
-        if liveness.as_ref().is_some_and(|session| !session.is_alive()) {
-            return Ok(IqDisposition::Done);
+                &mut answer.response,
+            )
+            .await;
+        match prepared {
+            Ok(PreparedSet::Unplanned) => (None, None),
+            Ok(PreparedSet::Planned(planned)) => (Some(planned), None),
+            Ok(PreparedSet::Unchanged) => (None, Some(Ok(()))),
+            Err(error) => (None, Some(Err(error))),
         }
-        return Ok(refused_set(origin, answer, error, target_account.as_ref()));
+    };
+    if liveness.as_ref().is_some_and(|session| !session.is_alive()) {
+        return Ok(IqDisposition::Done);
+    }
+    if let Some(early) = early {
+        drop(planned);
+        return Ok(match early {
+            Ok(()) => {
+                answer.reply = Ok(None);
+                IqDisposition::Answer(answer)
+            }
+            Err(error) => refused_set(origin, answer, error, target_account.as_ref()),
+        });
     }
     let mut transaction = stage.storage.begin_write().await.map_err(|error| {
         origin.report(
@@ -1130,6 +1146,7 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
         )
         .await?;
         if verdict != Verdict::Allow {
+            drop(planned);
             let input = match answer.sender {
                 Some(sender) => IqInput::Owned {
                     request: answer.request,
@@ -1144,9 +1161,14 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
     if liveness.as_ref().is_some_and(|session| !session.is_alive()) {
         return Ok(IqDisposition::Done);
     }
-    let reply = match require_iq_account(&transaction, target_account.as_ref()).await {
-        Err(error) => Err(error.into()),
-        Ok(()) => {
+    let account = require_iq_account(&transaction, target_account.as_ref()).await;
+    let reply = match (account, planned) {
+        (Err(error), _) => Err(error.into()),
+        (Ok(()), Some(planned)) => planned
+            .apply(&mut transaction, &delivery)
+            .await
+            .map(|effects| IqReply::new(None, effects)),
+        (Ok(()), None) => {
             handler
                 .set(
                     request_context(

@@ -26,8 +26,8 @@ use crate::delivery::{
 };
 use crate::discovery::Discovery;
 use crate::iq::IqErrorPayload;
-use crate::roster::RosterFactory;
-use crate::{EnableError, ExtensionFuture, ExtensionRegistry, Extensions, HostSelection, Shared};
+use crate::iq::tests::run_set;
+use crate::{EnableError, ExtensionFuture, ExtensionRegistry, Extensions, HostSelection};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 pub(super) type TestRegistry = ExtensionRegistry<GlobalChunkAllocator, RedbStorage>;
@@ -134,11 +134,7 @@ pub(super) fn enable(
     settings: &[(&str, Option<&str>)],
 ) -> Result<BTreeMap<String, TestRegistry>, EnableError> {
     let mut catalog = Extensions::default();
-    for factory in [
-        Box::new(PepFactory) as Box<dyn ExtensionFactory<_, _>>,
-        Box::new(RosterFactory),
-        Box::new(Shared(Arc::new(disco::Disco))),
-    ] {
+    for factory in crate::builtin("0.0.0") {
         catalog
             .register_factory(factory)
             .expect("distinct extensions");
@@ -176,42 +172,63 @@ const ALL: [&str; 3] = ["roster", "disco", "pep"];
 pub(super) async fn exchange(
     handler: &dyn IqHandler<GlobalChunkAllocator, RedbStorage>,
     kind: IqRequestType,
-    [sender, target]: [&str; 2],
+    addresses: [&str; 2],
     payload: &str,
     storage: &RedbStorage,
     sessions: &dyn SessionLookup,
     delivery: &dyn DeliveryHandle<GlobalChunkAllocator>,
+) -> TestResult<Result<(String, Vec<AccountKey>), IqError>> {
+    let routing = (sessions, delivery);
+    let nothing = async || Ok(());
+    exchange_while(handler, kind, addresses, payload, storage, routing, nothing).await
+}
+
+/// Does an exchange, with `meanwhile` between the look at the snapshot and the write transaction of a `set`.
+pub(super) async fn exchange_while(
+    handler: &dyn IqHandler<GlobalChunkAllocator, RedbStorage>,
+    kind: IqRequestType,
+    [sender, target]: [&str; 2],
+    payload: &str,
+    storage: &RedbStorage,
+    (sessions, delivery): (
+        &dyn SessionLookup,
+        &dyn DeliveryHandle<GlobalChunkAllocator>,
+    ),
+    meanwhile: impl AsyncFnOnce() -> TestResult,
 ) -> TestResult<Result<(String, Vec<AccountKey>), IqError>> {
     let mut identities = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
     let sender = Jid::parse_in(sender, &mut identities)?;
     let target = Jid::parse_in(target, &mut identities)?;
     let payload = parse(payload).await?;
     let discovery = Discovery::default();
-    let request = IqRequest {
-        sender: sender.resolve(&identities)?,
-        target: target.resolve(&identities)?,
-        discovery: &discovery,
-        sessions,
-        requester: None,
-        lang: None,
-        space: None,
-        payload: payload.value().resolve(payload.arena())?,
+    let request = || -> TestResult<_> {
+        Ok(IqRequest {
+            sender: sender.resolve(&identities)?,
+            target: target.resolve(&identities)?,
+            discovery: &discovery,
+            sessions,
+            requester: None,
+            lang: None,
+            space: None,
+            payload: payload.value().resolve(payload.arena())?,
+        })
     };
     let mut response = Arena::try_new(Default::default())?;
     let reply = match kind {
         IqRequestType::Get => {
             let transaction = storage.begin_read().await?;
-            handler.get(request, &transaction, &mut response).await
+            handler.get(request()?, &transaction, &mut response).await
         }
         IqRequestType::Set => {
-            let mut transaction = storage.begin_write().await?;
-            let reply = handler
-                .set(request, &mut transaction, &NoRouting, &mut response)
-                .await;
-            if reply.is_ok() {
-                transaction.commit().await?;
-            }
-            reply
+            run_set(
+                handler,
+                request,
+                storage,
+                &NoRouting,
+                &mut response,
+                meanwhile,
+            )
+            .await?
         }
     };
     let reply = match reply {

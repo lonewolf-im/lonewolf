@@ -19,11 +19,12 @@ use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
 
-use super::Profiles;
 use super::interest::{Directory, Introduction, NewItem, Receipt, Tracked, tracked_jid};
 use super::metrics::{NotificationKind, PepMetrics};
+use super::{Pace, Profiles};
 use crate::Deliver;
 use crate::delivery::{DeliveryError, DeliveryHandle, FailureKind, HostLookup, SessionLookup};
+use crate::gates::Gates;
 use crate::pubsub::{
     Access, AccessModel, Addressing, Applied, Event, NodeConfig, Notice, Refusal, SendLastItem,
     Standing, is_announced, notification_in, parse_payload, random_id, read_access, subscribers,
@@ -31,11 +32,9 @@ use crate::pubsub::{
 use crate::service::Sent;
 
 mod catch_ups;
-mod gates;
 mod lanes;
 
 use catch_ups::{CatchUp, CatchUps, Walker};
-use gates::Gates;
 use lanes::{Lane, Lanes};
 
 /// Accepts every stored roster, so that a lowered limit cannot change who may read a node.
@@ -62,6 +61,7 @@ pub(super) struct Notifier<S> {
     metrics: Arc<PepMetrics>,
     /// Set before the server accepts connections.
     storage: Arc<OnceLock<S>>,
+    /// Entered to read what an account shows and send it, so that nobody gets an older state after a newer one.
     gates: Arc<Gates>,
     lanes: Arc<Lanes>,
     catch_ups: Arc<CatchUps>,
@@ -70,10 +70,21 @@ pub(super) struct Notifier<S> {
 /// The changes of one request that are announced, all to the same node.
 struct Changes {
     events: Vec<Event>,
-    /// The stored XML of a published item, unless the node sends its items empty.
-    payload: Option<String>,
+    /// The stored XML of each published item, in the order of `events`, unless the node sends its items empty.
+    payloads: Vec<String>,
     /// The session that made the request.
     requester: Box<str>,
+}
+
+impl Changes {
+    /// How many places they take among the changes that wait, so that a list of new items cannot hide as one change.
+    fn weight(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|event| is_item(event))
+            .count()
+            .max(1)
+    }
 }
 
 /// Changes that are not committed yet, with the owner and the contacts that may hear of them. The resources that want
@@ -143,14 +154,14 @@ impl<S: Storage> Notifier<S> {
 
     /// Works out what to announce. Reads the roster in the transaction of the change, so that nobody is left out who
     /// could read the node at that time. Removes the subscriptions that can no longer get anything, also when nothing is
-    /// announced.
+    /// announced. Without `sessions`, those of clients of this server that are offline stay until the next change.
     pub(super) async fn prepare<T: PubsubReads + PubsubWrites + RosterReads>(
         &self,
         owner: &AccountKey,
         requester: &str,
         applied: &mut Applied,
         transaction: &mut T,
-        (hosts, sessions): (&dyn HostLookup, &dyn SessionLookup),
+        (hosts, sessions): (&dyn HostLookup, Option<&dyn SessionLookup>),
     ) -> Result<Option<Announcement>, Refusal> {
         let config = applied.config.as_ref();
         let mut events = std::mem::take(&mut applied.events);
@@ -198,18 +209,20 @@ impl<S: Storage> Notifier<S> {
                 );
             }
             let mut lost = subscriptions.rest();
-            for audience in audience
-                .iter_mut()
-                .filter(|audience| !audience.subscribed.is_empty())
-            {
-                let subscriber = match &audience.contact {
-                    None => owner,
-                    Some(contact) if hosts.is_local_host(contact.domain()) => {
-                        &AccountKey::try_from(contact).map_err(|_| Refusal::Internal)?
-                    }
-                    Some(_) => continue,
-                };
-                retain_bound(&mut audience.subscribed, &mut lost, subscriber, sessions).await?;
+            if let Some(sessions) = sessions {
+                for audience in audience
+                    .iter_mut()
+                    .filter(|audience| !audience.subscribed.is_empty())
+                {
+                    let subscriber = match &audience.contact {
+                        None => owner,
+                        Some(contact) if hosts.is_local_host(contact.domain()) => {
+                            &AccountKey::try_from(contact).map_err(|_| Refusal::Internal)?
+                        }
+                        Some(_) => continue,
+                    };
+                    retain_bound(&mut audience.subscribed, &mut lost, subscriber, sessions).await?;
+                }
             }
             if !is_deleted {
                 for jid in lost {
@@ -220,24 +233,20 @@ impl<S: Storage> Notifier<S> {
                 }
             }
         }
-        let payload = match events.first() {
-            None => return Ok(None),
-            Some(Event::Published { item, .. })
-                if config.is_some_and(|config| config.deliver_payloads) =>
-            {
-                transaction
-                    .pubsub_item(owner.as_str(), &node, item)
-                    .await
-                    .map_err(|error| pubsub_failure(&error, "pubsub_item_read"))?
-                    .map(|item| item.payload)
-            }
-            Some(_) => None,
+        if events.is_empty() {
+            return Ok(None);
+        }
+        let delivers = config.is_some_and(|config| config.deliver_payloads);
+        let payloads = if delivers && events.iter().any(is_item) {
+            std::mem::take(&mut applied.published)
+        } else {
+            Vec::new()
         };
         Ok(Some(Announcement {
             node,
             changes: Changes {
                 events,
-                payload,
+                payloads,
                 requester: requester.into(),
             },
             audience,
@@ -257,7 +266,7 @@ impl<S: Storage> Notifier<S> {
             changes,
             mut audience,
         } = announcement;
-        let is_published = matches!(changes.events.first(), Some(Event::Published { .. }));
+        let is_published = changes.events.iter().any(is_item);
         for Audience {
             contact,
             wanting,
@@ -312,18 +321,23 @@ impl<S: Storage> Notifier<S> {
         Job { changes, audience }: Job,
         delivery: &dyn DeliveryHandle<A>,
     ) {
-        let payload = match &changes.payload {
-            Some(stored) => match payload(stored).await {
-                Ok(payload) => Some(payload),
-                Err(failure) => return failure.log(owner),
-            },
-            None => None,
-        };
+        let mut payloads = changes.payloads.iter();
         let notices: Vec<_> = changes
             .events
             .iter()
-            .flat_map(|event| notices(event, payload.as_ref()))
+            .flat_map(notices)
+            .map(|(kind, notice)| {
+                let is_item = kind == NotificationKind::Item;
+                (kind, notice, is_item.then(|| payloads.next()).flatten())
+            })
             .collect();
+        // Only this one can also come as the last item of the node.
+        let newest = notices
+            .iter()
+            .rposition(|(kind, ..)| *kind == NotificationKind::Item);
+        // Only one at a time, because a parsed payload can take 50 times the memory of the stored one.
+        let mut parsed = None;
+        let mut pace = Pace::default();
         // A deleted node has no access model anymore, and one created again under its name can have another one.
         let node = changes.events.iter().find_map(|event| match event {
             Event::Deleted { .. } => None,
@@ -346,12 +360,26 @@ impl<S: Storage> Notifier<S> {
                 receipts,
                 ..
             } = audience;
-            let resources = wanting.iter().chain(&subscribed);
-            for resource in resources.filter(|_| admitted) {
-                let receipt = receipts.iter().find(|(jid, _)| jid == resource);
-                let receipt = receipt.map(|(_, receipt)| receipt);
-                for (kind, notice) in &notices {
-                    let receipt = receipt.filter(|_| *kind == NotificationKind::Item);
+            for (place, (kind, notice, stored)) in notices.iter().enumerate() {
+                // A deletion waits for this turn while it holds up every write of the server.
+                if !admitted || self.gates.is_closed(owner.as_str()) {
+                    break;
+                }
+                if let Some(stored) = stored
+                    && parsed.as_ref().is_none_or(|(of, _)| *of != place)
+                {
+                    drop(parsed.take());
+                    match payload(stored).await {
+                        Ok(payload) => parsed = Some((place, payload)),
+                        Err(failure) => return failure.log(owner),
+                    }
+                }
+                let payload = parsed.as_ref().filter(|(of, _)| *of == place);
+                let notice = &notice.with_payload(payload.map(|(_, payload)| payload));
+                for resource in wanting.iter().chain(&subscribed) {
+                    let receipt = receipts.iter().find(|(jid, _)| jid == resource);
+                    let receipt = receipt.filter(|_| Some(place) == newest);
+                    let receipt = receipt.map(|(_, receipt)| receipt);
                     if receipt.is_some_and(Receipt::is_received) {
                         continue;
                     }
@@ -361,6 +389,8 @@ impl<S: Storage> Notifier<S> {
                     if let Some(receipt) = receipt.filter(|_| is_handed_over) {
                         receipt.receive();
                     }
+                    // The resource drops what does not fit its queue, so let it write some of it first.
+                    pace.spend(stored.map_or(0, String::len)).await;
                 }
             }
             drop(turn);
@@ -398,7 +428,7 @@ impl<S: Storage> Notifier<S> {
             return Ok(true);
         };
         if let Some(entry) = entry
-            && !stored_config(owner, node, &transaction)
+            && !stored_config(&self.profiles, owner, node, &transaction)
                 .await?
                 .is_some_and(|config| admits(&config, &entry))
         {
@@ -650,6 +680,7 @@ impl<S: Storage> Notifier<S> {
         for node in nodes {
             let occasion = occasion(node);
             match last_item(
+                &self.profiles,
                 owner,
                 node,
                 entry.as_ref(),
@@ -901,27 +932,35 @@ async fn has_subscription<T: PubsubReads>(
 }
 
 async fn stored_config<T: PubsubReads>(
+    profiles: &Profiles,
     owner: &AccountKey,
     node: &str,
     transaction: &T,
 ) -> Result<Option<NodeConfig>, ReadFailure> {
+    let Some(profile) = profiles.get(owner.domain()) else {
+        return Ok(None);
+    };
     transaction
         .pubsub_node(owner.as_str(), node)
         .await
         .map_err(|error| pubsub_failure(&error, "pubsub_node_read"))?
-        .map(|stored| NodeConfig::decode(&stored.record).ok_or(corrupt("pubsub_node_decode")))
+        .map(|stored| {
+            let config = profile.stored_config(&stored);
+            config.ok_or(corrupt("pubsub_node_decode"))
+        })
         .transpose()
 }
 
 /// The newest item of a node that sends it on this occasion, for the owner or for a contact that may read the node.
 async fn last_item<T: PubsubReads>(
+    profiles: &Profiles,
     owner: &AccountKey,
     node: &str,
     contact: Option<&RosterItem>,
     (resource, occasion): (&str, &Occasion),
     transaction: &T,
 ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
-    let Some(config) = stored_config(owner, node, transaction).await? else {
+    let Some(config) = stored_config(profiles, owner, node, transaction).await? else {
         return Ok(None);
     };
     if !config.deliver_notifications
@@ -966,17 +1005,19 @@ fn node_of(event: &Event) -> &str {
     }
 }
 
-fn notices<'a>(
-    event: &'a Event,
-    payload: Option<&'a Payload>,
-) -> Vec<(NotificationKind, Notice<'a>)> {
+fn is_item(event: &Event) -> bool {
+    matches!(event, Event::Published { .. })
+}
+
+/// Leaves out the payload of a published item.
+fn notices(event: &Event) -> Vec<(NotificationKind, Notice<'_>)> {
     match event {
         Event::Published { node, item, .. } => vec![(
             NotificationKind::Item,
             Notice::Item {
                 node,
                 item,
-                payload,
+                payload: None,
                 delayed_from: None,
             },
         )],
@@ -1030,4 +1071,4 @@ fn bare(jid: &str) -> &str {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

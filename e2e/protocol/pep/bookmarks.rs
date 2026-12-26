@@ -4,9 +4,10 @@ use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, mutually_subscribe};
 
 use super::fixtures::{
-    PUBSUB, TUNE, ask_at, assert_published, assert_refused, check_notification, close,
-    expect_items, expect_news, expect_settings, item, item_with, publish, publish_options,
-    publishing, receive_reply_and_message, request, retraction, stored, user, want,
+    PUBSUB, Refusal, TUNE, ask_at, assert_published, assert_refused, check_notification, close,
+    configuration, creation, expect_items, expect_news, expect_owner_refusal, expect_refusal,
+    expect_settings, item, item_with, publish, publish_options, publishing,
+    receive_reply_and_message, request, retraction, stored, user, want,
 };
 
 const NODE: &str = "urn:xmpp:bookmarks:1";
@@ -104,4 +105,35 @@ fn bookmarks_follow_every_device_of_the_account_and_stay_hidden_from_a_contact()
     publish(&mut desk, "end", "1", TUNE)?;
     expect_news(&mut bob, [ALICE, BOB, DESK], &item("end", "1"))?;
     close([desk, phone, tablet, bob])
+}
+
+#[test]
+fn a_client_cannot_open_the_bookmarks_to_others() -> TestResult {
+    const UNSUPPORTED: Refusal<'_> = ("modify", "not-acceptable", Some("unsupported-access-model"));
+
+    let suite = C2sSuite::start()?;
+    let mut alice = user(&suite, "alice")?;
+    let play = bookmark("The Play&apos;s the Thing");
+    let publishing = publishing(NODE, PLAY, &play);
+    for model in ["open", "presence", "roster"] {
+        let access = [("pubsub#access_model", model)];
+        let publish = format!("{publishing}{}", publish_options(&access));
+        expect_refusal(&mut alice, "set", &publish, UNSUPPORTED)?;
+        expect_refusal(&mut alice, "set", &creation(NODE, &access), UNSUPPORTED)?;
+    }
+
+    publish(&mut alice, NODE, PLAY, &play)?;
+    let private: [(&str, &[&str]); 4] = [
+        ("pubsub#persist_items", &["1"]),
+        ("pubsub#max_items", &["max"]),
+        ("pubsub#send_last_published_item", &["never"]),
+        ("pubsub#access_model", &["whitelist"]),
+    ];
+    expect_settings(&mut alice, NODE, &private)?;
+    for model in ["open", "presence", "roster"] {
+        let access = configuration(NODE, &[("pubsub#access_model", model)]);
+        expect_owner_refusal(&mut alice, "set", &access, UNSUPPORTED)?;
+    }
+    expect_settings(&mut alice, NODE, &private)?;
+    close([alice])
 }

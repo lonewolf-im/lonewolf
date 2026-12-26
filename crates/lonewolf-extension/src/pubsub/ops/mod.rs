@@ -8,19 +8,21 @@ use lonewolf_storage::pubsub::{
 };
 use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::Parsed;
-use lonewolf_xmpp::stanza::{BuildError, Element, escaped_len, rsm};
+use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef, escaped_len, rsm};
 
 use super::protocol::{MAX_REPLY_ITEMS, configuration_in, item_in, published_in, retrieved_in};
 use super::{
     ConfigChange, ConfigForm, Create, Event, Items, NAMESPACE, NodeConfig, Profile, Publish,
     Refusal, Retract, Standing, parse_payload, read_access,
 };
-use crate::detached::{self, EncodeError, Inherited};
+use crate::detached::{self, EncodeError, Inherited, Unreadable};
 use crate::discovery::{Identity, info_in, item_in as entry_in, items_with_set_in};
 use crate::iq::XmlSpace;
 
+mod edit;
 mod subscriptions;
 
+pub(crate) use edit::{Edit, Edited, edit, every_item, every_item_id, item_limit};
 pub(crate) use subscriptions::subscribers;
 pub use subscriptions::{Subscribed, subscribe, unsubscribe};
 
@@ -64,6 +66,8 @@ pub struct Applied {
     pub node: String,
     pub payload: Option<Element>,
     pub events: Vec<Event>,
+    /// The stored XML of each published item, in the order of `events`.
+    pub published: Vec<String>,
     /// Decides who hears of the events: the configuration that a deleted node had, or else the one that is stored now.
     /// `None` when the stored one cannot be read.
     pub config: Option<NodeConfig>,
@@ -81,9 +85,7 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
     transaction: &mut T,
     response: &mut Arena<A>,
 ) -> Result<Applied, Refusal> {
-    let Context {
-        service, profile, ..
-    } = *context;
+    let profile = context.profile;
     require_owner(context)?;
     let config = match read_node(context, request.node, transaction).await? {
         Some((_, config)) => {
@@ -94,21 +96,11 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
         }
         None => create_node(context, request.node, &request.options, transaction).await?,
     };
-    let payload = detached::encode(
-        &request.payload,
-        Inherited {
-            lang: request.lang.or(publication.lang),
-            space: request.space.or(publication.space),
-        },
-        profile.max_item_bytes.get(),
-        Some(profile.max_item_bytes),
-        response,
-        |root| {
-            root.name() == request.payload.name() && root.namespace() == request.payload.namespace()
-        },
-    )
-    .await
-    .map_err(encode_refusal)?;
+    let inherited = Inherited {
+        lang: request.lang.or(publication.lang),
+        space: request.space.or(publication.space),
+    };
+    let payload = encode_payload(&request.payload, inherited, profile, response).await?;
     let generated;
     let id = match request.item {
         Some(id) => id,
@@ -117,33 +109,19 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
             &generated
         }
     };
-    let put = transaction
-        .put_pubsub_item(
-            service,
-            request.node,
-            NewPubsubItem {
-                id,
-                publisher: publication.publisher,
-                published_at: publication.published_at,
-                payload: &payload,
-            },
-            count(config.item_limit(profile.max_items)),
-            profile.quota,
-        )
-        .await
-        .map_err(|error| refusal(error, &profile.quota, "pubsub_item_write"))?;
-    let mut events = vec![Event::Published {
-        node: request.node.into(),
-        item: id.into(),
-        publisher: publication.publisher.into(),
+    let item = NewPubsubItem {
+        id,
+        publisher: publication.publisher,
         published_at: publication.published_at,
-    }];
-    events.extend(evicted(request.node, put.evicted));
-    let payload = published_in(request.node, id, response).map_err(reply_refusal)?;
+        payload: &payload,
+    };
+    let events = put_item(context, request.node, &config, item, transaction).await?;
+    let reply = published_in(request.node, id, response).map_err(reply_refusal)?;
     Ok(Applied {
         node: request.node.into(),
-        payload: Some(payload),
+        payload: Some(reply),
         events,
+        published: vec![payload],
         config: Some(config),
         former_subscribers: Vec::new(),
     })
@@ -170,6 +148,7 @@ pub async fn retract<T: PubsubReads + PubsubWrites>(
             items: vec![request.item.into()],
             notify: request.notify,
         }],
+        published: Vec::new(),
         config: stored_config(context, request.node, transaction).await?,
         former_subscribers: Vec::new(),
     })
@@ -186,6 +165,7 @@ pub async fn create<T: PubsubWrites>(
         node: request.node.into(),
         payload: None,
         events: Vec::new(),
+        published: Vec::new(),
         config: Some(config),
         former_subscribers: Vec::new(),
     })
@@ -202,7 +182,7 @@ pub async fn configuration<A: ChunkAllocator, T: PubsubReads>(
         .await?
         .ok_or(Refusal::NodeMissing)?;
     config
-        .form_in(context.profile, response)
+        .form_in(context.profile.access_models_of(node), response)
         .and_then(|form| configuration_in(Some(node), form, response))
         .map_err(reply_refusal)
 }
@@ -212,10 +192,10 @@ pub fn default_configuration<A: ChunkAllocator>(
     response: &mut Arena<A>,
 ) -> Result<Element, Refusal> {
     require_owner(context)?;
-    context
-        .profile
+    let profile = context.profile;
+    profile
         .defaults
-        .form_in(context.profile, response)
+        .form_in(profile.access_models, response)
         .and_then(|form| configuration_in(None, form, response))
         .map_err(reply_refusal)
 }
@@ -259,6 +239,7 @@ pub async fn configure<T: PubsubReads + PubsubWrites>(
         node: node.into(),
         payload: None,
         events,
+        published: Vec::new(),
         config: Some(config),
         former_subscribers: Vec::new(),
     })
@@ -284,6 +265,7 @@ pub async fn delete<T: PubsubReads + PubsubWrites>(
         node: node.into(),
         payload: None,
         events: vec![Event::Deleted { node: node.into() }],
+        published: Vec::new(),
         config,
         former_subscribers,
     })
@@ -307,7 +289,8 @@ pub async fn purge<T: PubsubReads + PubsubWrites>(
         node: node.into(),
         payload: None,
         events: vec![Event::Purged { node: node.into() }],
-        config: NodeConfig::decode(&stored.record),
+        published: Vec::new(),
+        config: context.profile.stored_config(&stored),
         former_subscribers: Vec::new(),
     })
 }
@@ -726,7 +709,7 @@ async fn stored_config<T: PubsubReads>(
 ) -> Result<Option<NodeConfig>, Refusal> {
     Ok(stored_node(context, node, transaction)
         .await?
-        .and_then(|stored| NodeConfig::decode(&stored.record)))
+        .and_then(|stored| context.profile.stored_config(&stored)))
 }
 
 async fn read_node<T: PubsubReads>(
@@ -737,12 +720,14 @@ async fn read_node<T: PubsubReads>(
     let Some(stored) = stored_node(context, node, transaction).await? else {
         return Ok(None);
     };
-    let config =
-        NodeConfig::decode(&stored.record).ok_or(Refusal::corrupt("pubsub_node_decode"))?;
+    let config = context
+        .profile
+        .stored_config(&stored)
+        .ok_or(Refusal::corrupt("pubsub_node_decode"))?;
     Ok(Some((stored, config)))
 }
 
-/// Creates a node with the default configuration and `change` over it.
+/// Creates a node with its default configuration and `change` over it.
 async fn create_node<T: PubsubWrites>(
     context: &Context<'_>,
     node: &str,
@@ -752,13 +737,63 @@ async fn create_node<T: PubsubWrites>(
     let Context {
         service, profile, ..
     } = *context;
-    let mut config = profile.defaults.clone();
+    let mut config = profile.defaults_of(node).clone();
     change.apply(&mut config);
     transaction
         .create_pubsub_node(service, node, &config.encode(), profile.quota)
         .await
         .map_err(|error| refusal(error, &profile.quota, "pubsub_node_write"))?;
     Ok(config)
+}
+
+/// Checks a payload and returns the XML to store, which keeps the language and the space directive around it.
+async fn encode_payload<A: ChunkAllocator>(
+    payload: &ElementRef<'_, Arena<A>>,
+    inherited: Inherited<'_>,
+    profile: &Profile,
+    scratch: &mut Arena<A>,
+) -> Result<String, Refusal> {
+    detached::encode(
+        payload,
+        inherited,
+        profile.max_item_bytes.get(),
+        Some(profile.max_item_bytes),
+        scratch,
+        |root| root.name() == payload.name() && root.namespace() == payload.namespace(),
+    )
+    .await
+    .map_err(encode_refusal)
+}
+
+/// Stores an item with an encoded payload and returns what changed.
+async fn put_item<T: PubsubWrites>(
+    context: &Context<'_>,
+    node: &str,
+    config: &NodeConfig,
+    item: NewPubsubItem<'_>,
+    transaction: &mut T,
+) -> Result<Vec<Event>, Refusal> {
+    let Context {
+        service, profile, ..
+    } = *context;
+    let mut events = vec![Event::Published {
+        node: node.into(),
+        item: item.id.into(),
+        publisher: item.publisher.into(),
+        published_at: item.published_at,
+    }];
+    let put = transaction
+        .put_pubsub_item(
+            service,
+            node,
+            item,
+            count(config.item_limit(profile.max_items)),
+            profile.quota,
+        )
+        .await
+        .map_err(|error| refusal(error, &profile.quota, "pubsub_item_write"))?;
+    events.extend(evicted(node, put.evicted));
+    Ok(events)
 }
 
 fn evicted(node: &str, items: Vec<String>) -> Option<Event> {
@@ -798,7 +833,14 @@ async fn stored_payload(
 ) -> Result<Parsed<Element, GlobalChunkAllocator>, Refusal> {
     parse_payload(&item.payload)
         .await
-        .map_err(|_| Refusal::corrupt("pubsub_item_decode"))
+        .map_err(|error| unreadable(error, "pubsub_item_decode"))
+}
+
+pub(crate) fn unreadable(error: Unreadable, operation: &'static str) -> Refusal {
+    match error {
+        Unreadable::Corrupt => Refusal::corrupt(operation),
+        Unreadable::Overloaded => Refusal::Overloaded,
+    }
 }
 
 fn count(limit: NonZeroU32) -> NonZeroUsize {
@@ -834,7 +876,7 @@ fn encode_refusal(error: EncodeError) -> Refusal {
     }
 }
 
-fn build_refusal(error: BuildError, exceeded: Refusal) -> Refusal {
+pub(crate) fn build_refusal(error: BuildError, exceeded: Refusal) -> Refusal {
     match error {
         error if error.exceeds_stanza_limit() => exceeded,
         BuildError::Allocation(_) => Refusal::Overloaded,

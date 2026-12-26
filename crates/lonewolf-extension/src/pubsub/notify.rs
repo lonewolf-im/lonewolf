@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
 use super::{EVENT_NAMESPACE, Event, NodeConfig};
-use crate::detached::{self, Corrupt};
+use crate::detached::{self, Unreadable};
 
 pub const ADDRESS_NAMESPACE: &str = "http://jabber.org/protocol/address";
 pub const DELAY_NAMESPACE: &str = "urn:xmpp:delay";
@@ -41,6 +41,19 @@ pub enum Notice<'a> {
     Delete {
         node: &'a str,
     },
+}
+
+impl<'a> Notice<'a> {
+    /// The same notice, with this payload if it is one of an item.
+    pub(crate) fn with_payload(
+        mut self,
+        new: Option<&'a Parsed<Element, GlobalChunkAllocator>>,
+    ) -> Self {
+        if let Self::Item { payload, .. } = &mut self {
+            *payload = new;
+        }
+        self
+    }
 }
 
 /// The JIDs belong to the arena of the notification.
@@ -142,9 +155,20 @@ pub fn notification_in<A: ChunkAllocator>(
 /// Loads the payload of a stored item.
 pub(crate) async fn parse_payload(
     xml: &str,
-) -> Result<Parsed<Element, GlobalChunkAllocator>, Corrupt> {
+) -> Result<Parsed<Element, GlobalChunkAllocator>, Unreadable> {
+    #[cfg(test)]
+    PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + xml.len()));
     // The stored length bounds the parser, because an item can be larger than the limit for new ones.
-    detached::parse(xml, NonZeroUsize::new(xml.len()).ok_or(Corrupt)?).await
+    detached::parse(
+        xml,
+        NonZeroUsize::new(xml.len()).ok_or(Unreadable::Corrupt)?,
+    )
+    .await
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn node_change<A: ChunkAllocator>(

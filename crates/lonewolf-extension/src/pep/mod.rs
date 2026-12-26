@@ -12,12 +12,14 @@ use lonewolf_storage::pubsub::{PubsubQuota, PubsubReads};
 use lonewolf_storage::roster::RosterReads;
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
+use lonewolf_util::core_dispatcher::yield_to_input;
 use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, StanzaErrorText};
 use prometheus_client::collector::Collector;
 use serde::Deserialize;
 
 use crate::account::AccountHandler;
+use crate::bookmarks::{COMPAT_FEATURE, Link, NATIVE_NODE};
 use crate::delivery::{DeliveryFuture, DeliveryHandle, HandlerError, HostLookup};
 use crate::discovery::{DiscoScope, Identity};
 use crate::iq::{
@@ -34,6 +36,7 @@ use crate::{
     OptionsError, RegistrationError, Slots, disco, roster,
 };
 
+mod conversion;
 mod interest;
 mod metrics;
 mod nodes;
@@ -41,6 +44,8 @@ mod notify;
 mod operator;
 mod requester;
 
+use conversion::BookmarkImport;
+pub(crate) use conversion::ListPlan;
 use interest::{Directory, InterestSink, Introduction, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Newcomer, Notifier};
@@ -88,7 +93,21 @@ const ACCOUNT_FEATURES: [&str; 29] = [
 ];
 const MAX_NODE_SUBSCRIPTIONS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
-pub struct PepFactory;
+pub struct PepFactory<A, S> {
+    link: Arc<Link<A, S>>,
+}
+
+impl<A, S> Default for PepFactory<A, S> {
+    fn default() -> Self {
+        Self::linked(Arc::default())
+    }
+}
+
+impl<A, S> PepFactory<A, S> {
+    pub(crate) fn linked(link: Arc<Link<A, S>>) -> Self {
+        Self { link }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -112,20 +131,29 @@ impl Default for PepOptions {
 
 impl PepOptions {
     fn profile(&self) -> Profile {
+        let defaults = NodeConfig {
+            access: AccessModel::Presence,
+            roster_groups: Vec::new(),
+            persist_items: true,
+            max_items: MaxItems::Count(NonZeroU32::MIN),
+            send_last_item: SendLastItem::OnSubAndPresence,
+            deliver_notifications: true,
+            deliver_payloads: true,
+            notify_retract: false,
+            title: String::new(),
+            payload_type: String::new(),
+        };
+        // The options of XEP-0402 §3.3, so that no client can show the rooms of an account to its contacts.
+        let bookmarks = NodeConfig {
+            access: AccessModel::Whitelist,
+            max_items: MaxItems::Max,
+            send_last_item: SendLastItem::Never,
+            ..defaults.clone()
+        };
         Profile {
-            defaults: NodeConfig {
-                access: AccessModel::Presence,
-                roster_groups: Vec::new(),
-                persist_items: true,
-                max_items: MaxItems::Count(NonZeroU32::MIN),
-                send_last_item: SendLastItem::OnSubAndPresence,
-                deliver_notifications: true,
-                deliver_payloads: true,
-                notify_retract: false,
-                title: String::new(),
-                payload_type: String::new(),
-            },
+            defaults,
             access_models: &AccessModel::ALL,
+            reserved: vec![(NATIVE_NODE, bookmarks)],
             max_items: self.max_items,
             max_item_bytes: self.max_item_bytes,
             quota: PubsubQuota {
@@ -137,7 +165,7 @@ impl PepOptions {
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory {
+impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory<A, S> {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -152,7 +180,7 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory {
         let metrics = Arc::<PepMetrics>::default();
         let directory = Arc::new(Directory::new(Arc::clone(&metrics)));
         let storage = Arc::<OnceLock<S>>::default();
-        Ok(Arc::new(Pep {
+        let pep = Arc::new(Pep {
             notifier: Arc::new(Notifier::<S>::new(
                 Arc::clone(&profiles),
                 Arc::clone(&directory),
@@ -163,12 +191,60 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory {
             directory,
             metrics,
             storage,
+        });
+        self.link.keep_bookmarks(hosts, pep.clone());
+        Ok(Arc::new(PepExtension {
+            pep,
+            link: Arc::clone(&self.link),
         }))
     }
 }
 
+/// Holds the link apart from the service, which the link holds.
+struct PepExtension<A, S> {
+    pep: Arc<Pep<S>>,
+    link: Arc<Link<A, S>>,
+}
+
 /// The settings of every host that enables the extension.
 type Profiles = BTreeMap<Box<str>, Profile>;
+
+/// The bytes of stored payloads that one task goes through before others have their turn.
+const WORK_BETWEEN_YIELDS: usize = 32_768;
+/// What a small payload costs, because each one takes work whatever its size.
+const LEAST_WORK: usize = 1_024;
+
+struct Pace {
+    work: usize,
+    limit: usize,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            work: 0,
+            limit: WORK_BETWEEN_YIELDS,
+        }
+    }
+}
+
+impl Pace {
+    /// Never yields, because every other write of the server waits for a write transaction.
+    const fn within_a_write() -> Self {
+        Self {
+            work: 0,
+            limit: usize::MAX,
+        }
+    }
+
+    async fn spend(&mut self, bytes: usize) {
+        self.work += bytes.max(LEAST_WORK);
+        if self.work >= self.limit {
+            self.work = 0;
+            yield_to_input().await;
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Pep<S> {
@@ -186,7 +262,7 @@ impl<S: Storage> CollectorSource for Pep<S> {
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep<S> {
+impl<A: ChunkAllocator, S: Storage> Extension<A, S> for PepExtension<A, S> {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -197,9 +273,10 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep<S> {
 
     fn register(
         self: Arc<Self>,
-        _host: &str,
+        host: &str,
         slots: &mut Slots<'_, A, S>,
     ) -> Result<(), RegistrationError> {
+        let pep = &self.pep;
         // No destination rule: it would tell a stranger that the request is forbidden instead of hiding the service.
         for namespace in [NAMESPACE, OWNER_NAMESPACE] {
             for kind in [IqRequestType::Get, IqRequestType::Set] {
@@ -210,7 +287,7 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep<S> {
                         namespace,
                         name: "pubsub",
                     },
-                    self.clone(),
+                    pep.clone(),
                 )?;
             }
         }
@@ -218,15 +295,19 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for Pep<S> {
         for feature in ACCOUNT_FEATURES {
             slots.disco_feature(DiscoScope::Account, feature);
         }
+        if self.link.stores_private(host) {
+            slots.disco_feature(DiscoScope::Account, COMPAT_FEATURE);
+            slots.session_observer(Arc::new(BookmarkImport(pep.clone())));
+        }
         slots.disco_identity(DiscoScope::Server, IDENTITY);
         slots.disco_feature(DiscoScope::Server, PUBLISH_OPTIONS_FEATURE);
-        let observer = Arc::new(self.observer());
+        let observer = Arc::new(pep.observer());
         slots.session_observer(observer.clone());
         slots.contact_presence_observer(observer.clone());
         slots.account(observer);
-        slots.account(self.clone());
-        slots.account_nodes(self.clone())?;
-        slots.collector(self);
+        slots.account(pep.clone());
+        slots.account_nodes(pep.clone())?;
+        slots.collector(pep.clone());
         Ok(())
     }
 }
@@ -271,16 +352,25 @@ impl From<Refusal> for Denial {
     }
 }
 
+impl From<Denial> for HandlerError {
+    fn from(denial: Denial) -> Self {
+        match denial {
+            Denial::Hidden => StanzaErrorCondition::ServiceUnavailable.into(),
+            Denial::Behind => Self::described(
+                StanzaErrorCondition::ResourceConstraint,
+                StanzaErrorText::Static("Too many notifications of earlier changes are waiting."),
+            ),
+            Denial::Refused(refusal) => refusal.into(),
+        }
+    }
+}
+
 impl From<Denial> for IqError {
     fn from(denial: Denial) -> Self {
         match denial {
             // The same error, payload included, that the server gives for an account that does not exist.
             Denial::Hidden => StanzaErrorCondition::ServiceUnavailable.into(),
-            Denial::Behind => Self::without_payload(HandlerError::described(
-                StanzaErrorCondition::ResourceConstraint,
-                StanzaErrorText::Static("Too many notifications of earlier changes are waiting."),
-            )),
-            Denial::Refused(refusal) => Self::without_payload(refusal.into()),
+            denial => Self::without_payload(denial.into()),
         }
     }
 }
@@ -391,13 +481,13 @@ impl<S: Storage> Pep<S> {
         let Answer { payload, news } = result.inspect_err(|denial| {
             self.metrics.request(operation, denial.outcome());
         })?;
-        Ok(IqReply::new(payload, self.effects(Some(operation), news)))
+        let count = move |metrics: &PepMetrics| metrics.request(operation, RequestOutcome::Ok);
+        Ok(IqReply::new(payload, self.effects(count, news)))
     }
 
-    /// Announces the news. The operator makes no pubsub request, so there is no operation to count then.
     fn effects<A: ChunkAllocator>(
         &self,
-        operation: Option<Operation>,
+        count: impl FnOnce(&PepMetrics) + 'static,
         news: Option<(AccountKey, News)>,
     ) -> Effects<A> {
         let pep = self.clone();
@@ -408,9 +498,7 @@ impl<S: Storage> Pep<S> {
         };
         // Effects run only after the commit, so a write that fails to commit is neither counted nor announced.
         Effects::new(accounts, move |delivery| {
-            if let Some(operation) = operation {
-                pep.metrics.request(operation, RequestOutcome::Ok);
-            }
+            count(&pep.metrics);
             let mut introduction = Introduction::default();
             match news {
                 Some((owner, News::Change(announcement))) => {
@@ -444,7 +532,8 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                 let action = read_request(envelope, IqRequestType::Get, relation, profile)?;
                 let groups = match &action {
                     Request::Items(items) => {
-                        groups_for(&owner, request.sender, relation, items.node, transaction)
+                        let node = (profile, items.node);
+                        groups_for(&owner, request.sender, relation, node, transaction)
                             .await?
                             .ok_or(Denial::Hidden)?
                     }
@@ -615,7 +704,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                         request.sender.as_str(),
                         &mut applied,
                         transaction,
-                        (hosts, request.sessions),
+                        (hosts, Some(request.sessions)),
                     )
                     .await?;
                 Ok(Answer {
@@ -655,7 +744,7 @@ where
                 let requester = AccountKey::try_from(sender.bare()).map_err(|_| Denial::Hidden)?;
                 require_account(&requester, transaction).await?;
             }
-            groups_for(owner, sender, relation, wanted.node, transaction)
+            groups_for(owner, sender, relation, (profile, wanted.node), transaction)
                 .await?
                 .ok_or(Denial::Hidden)?
         }

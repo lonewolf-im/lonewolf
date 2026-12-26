@@ -489,6 +489,43 @@ impl<'a, R: ArenaRead> ElementRef<'a, R> {
             .build()
     }
 
+    /// Copies the element with its namespace declarations, but without its attributes and without any binding of the
+    /// stream namespace. Its children are `first`, which must be in `arena`, and then copies of the child elements that
+    /// `keep` accepts.
+    pub fn clone_with_children_in<A: ChunkAllocator>(
+        &self,
+        first: impl IntoIterator<Item = Element>,
+        keep: impl Fn(&Self) -> bool,
+        arena: &mut Arena<A>,
+    ) -> Result<Element, BuildError> {
+        let mut copies = NamespaceCopies::without_stream();
+        let namespaces = self
+            .data
+            .namespaces
+            .clone_in(self.arena, arena, &mut copies)?;
+        let name = Name::copied(self.name, self.namespace, &mut copies, arena)?;
+        let mut children = SliceBuilder::new();
+        for child in first {
+            children.push(Node::Element(child), arena)?;
+        }
+        for node in self.children()? {
+            if let NodeRef::Element(child) = node?
+                && keep(&child)
+            {
+                let child = child.clone_with_namespaces(arena, &mut copies)?;
+                children.push(Node::Element(child), arena)?;
+            }
+        }
+        ElementBuilder {
+            arena,
+            name,
+            namespaces,
+            attributes: AttributesBuilder::new(),
+            children,
+        }
+        .build()
+    }
+
     /// Copies all content before applying edits, keeping only the namespace declarations written on this element and
     /// its descendants, and none of the stream namespace.
     ///

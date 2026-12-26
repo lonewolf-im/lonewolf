@@ -18,13 +18,16 @@ use std::task::{Context, Poll};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use compio::runtime::{JoinHandle, Runtime};
+use compio::runtime::{JoinHandle, Runtime, RuntimeBuilder};
 use futures_channel::oneshot;
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Either, Shared, poll_fn, select};
 use futures_util::stream::{FuturesUnordered, StreamExt};
 
 use crate::race::race;
+
+/// How many turns a worker gives to its ready tasks before it looks for input again.
+const TURNS_BETWEEN_INPUT: usize = 61;
 
 thread_local! {
     static CURRENT_WORKER: Cell<Option<usize>> = const { Cell::new(None) };
@@ -405,6 +408,16 @@ pub async fn yield_to_runtime() {
     .await;
 }
 
+/// Lets the tasks of this worker that wait for a connection or for storage run too.
+///
+/// One [`yield_to_runtime`] is not enough for them, because the caller is ready again at once and a worker looks for
+/// input only between longer runs of ready tasks.
+pub async fn yield_to_input() {
+    for _ in 0..TURNS_BETWEEN_INPUT {
+        yield_to_runtime().await;
+    }
+}
+
 fn request_stop(workers: &mut [Worker], deadline: Instant) {
     for worker in workers {
         if let Some(stop) = worker.stop.take() {
@@ -463,7 +476,9 @@ fn create_runtime(worker: WorkerInfo) -> io::Result<Runtime> {
     }
     #[cfg(not(target_os = "linux"))]
     let _ = worker;
-    Runtime::new()
+    RuntimeBuilder::new()
+        .event_interval(TURNS_BETWEEN_INPUT)
+        .build()
 }
 
 #[cfg(test)]

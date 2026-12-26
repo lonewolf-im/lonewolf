@@ -9,9 +9,16 @@ use std::fmt;
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef, NodeRef};
 
+mod link;
+mod native;
+
+pub(crate) use link::{Link, PrivateBookmarks};
+pub use native::{NativePayload, native_payload};
+
 pub const NATIVE_NODE: &str = "urn:xmpp:bookmarks:1";
 /// The namespace of the legacy element and the name of the legacy node.
 pub const LEGACY_NAMESPACE: &str = "storage:bookmarks";
+pub const LEGACY_ELEMENT: &str = "storage";
 pub const COMPAT_FEATURE: &str = "urn:xmpp:bookmarks:1#compat";
 pub const COMPAT_PEP_FEATURE: &str = "urn:xmpp:bookmarks:1#compat-pep";
 
@@ -29,18 +36,27 @@ impl fmt::Debug for Bookmark<'_> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Bookmark")
-            .field("jid", &self.jid)
             .field("autojoin", &self.autojoin)
             .finish_non_exhaustive()
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub enum Change<'a> {
     Add(Bookmark<'a>),
     /// The new payload keeps the `<extensions/>` of the stored one.
     Replace(Bookmark<'a>),
     Remove(&'a str),
+}
+
+impl fmt::Debug for Change<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Add(_) => "Add(..)",
+            Self::Replace(_) => "Replace(..)",
+            Self::Remove(_) => "Remove(..)",
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -106,11 +122,15 @@ impl From<HandleError> for ListError {
     }
 }
 
+pub fn is_legacy_list<R: ArenaRead>(element: &ElementRef<'_, R>) -> bool {
+    element.name() == LEGACY_ELEMENT && element.namespace() == LEGACY_NAMESPACE
+}
+
 pub fn read_legacy<'a, R: ArenaRead>(
     storage: &ElementRef<'a, R>,
     mode: ListMode,
 ) -> Result<LegacyList<'a, R>, ListError> {
-    if storage.name() != "storage" || storage.namespace() != LEGACY_NAMESPACE {
+    if !is_legacy_list(storage) {
         return Err(ListError::NotALegacyList);
     }
     let mut rooms = Vec::new();
@@ -158,49 +178,21 @@ pub fn read_native<'a, R: ArenaRead>(
     })
 }
 
-/// Keeps the `<extensions/>` of the `old` payload.
-pub fn native_payload<A: ChunkAllocator, R: ArenaRead>(
-    room: &Bookmark<'_>,
-    old: Option<&ElementRef<'_, R>>,
-    arena: &mut Arena<A>,
-) -> Result<Element, BuildError> {
-    let extensions = match old {
-        Some(old) => old
-            .child("extensions", NATIVE_NODE)?
-            .map(|extensions| extensions.clone_without_stream_in(arena))
-            .transpose()?,
-        None => None,
-    };
-    conference(NATIVE_NODE, None, room, extensions, arena)
-}
-
 /// Lists `items` in the given order, then the elements of `stored` that are not rooms.
 pub fn legacy_view<'b, A: ChunkAllocator, R: ArenaRead>(
     items: impl IntoIterator<Item = Bookmark<'b>>,
     stored: Option<&ElementRef<'_, R>>,
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
-    let mut children = Vec::new();
+    let mut rooms = Vec::new();
     for room in items {
-        children.push(conference(
-            LEGACY_NAMESPACE,
-            Some(room.jid),
-            &room,
-            None,
-            arena,
-        )?);
+        rooms.push(conference(&room, arena)?);
     }
     if let Some(stored) = stored {
-        for node in stored.children()? {
-            if let NodeRef::Element(child) = node?
-                && !is_legacy_room(&child)
-            {
-                children.push(child.clone_without_stream_in(arena)?);
-            }
-        }
+        return stored.clone_with_children_in(rooms, |child| !is_legacy_room(child), arena);
     }
-    let mut builder = Element::builder_in("storage", LEGACY_NAMESPACE, arena)?;
-    for child in children {
+    let mut builder = Element::builder_in(LEGACY_ELEMENT, LEGACY_NAMESPACE, arena)?;
+    for child in rooms {
         builder = builder.child(child)?;
     }
     builder.build()
@@ -292,32 +284,28 @@ fn child_text<'a, R: ArenaRead>(
     })
 }
 
+/// The room as a legacy list shows it.
 fn conference<A: ChunkAllocator>(
-    namespace: &str,
-    jid: Option<&str>,
     room: &Bookmark<'_>,
-    extensions: Option<Element>,
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
     let nick = room
         .nick
-        .map(|nick| text_element("nick", namespace, nick, arena))
+        .map(|nick| text_element("nick", LEGACY_NAMESPACE, nick, arena))
         .transpose()?;
     let password = room
         .password
-        .map(|password| text_element("password", namespace, password, arena))
+        .map(|password| text_element("password", LEGACY_NAMESPACE, password, arena))
         .transpose()?;
-    let mut builder = Element::builder_in("conference", namespace, arena)?;
+    let mut builder = Element::builder_in("conference", LEGACY_NAMESPACE, arena)?;
     if let Some(name) = room.name {
         builder = builder.attribute("name", "", name)?;
     }
     if room.autojoin {
         builder = builder.attribute("autojoin", "", "true")?;
     }
-    if let Some(jid) = jid {
-        builder = builder.attribute("jid", "", jid)?;
-    }
-    for child in [nick, password, extensions].into_iter().flatten() {
+    builder = builder.attribute("jid", "", room.jid)?;
+    for child in [nick, password].into_iter().flatten() {
         builder = builder.child(child)?;
     }
     builder.build()

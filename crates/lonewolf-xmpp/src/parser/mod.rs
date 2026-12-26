@@ -43,6 +43,10 @@ pub const MAX_NAMESPACE_BINDINGS: usize = 64;
 pub const STREAM_HEADER_NAMESPACE_BINDINGS: usize = 2;
 /// Limits the bytes that a stanza spends on declaring the prefixes that it uses from its stream header.
 pub const MAX_HEADER_DECLARATION_BYTES: usize = 512;
+/// The longest language of a stream header that its stanzas take over.
+///
+/// RFC 5646 asks for at least 35 bytes, and the rest leaves room for extensions.
+pub const MAX_HEADER_LANG_BYTES: usize = 64;
 /// Leaves room for what the writer adds to an accepted stanza.
 ///
 /// A stanza root repeats the stream header declarations that the stanza uses, and the server adds nested
@@ -215,7 +219,7 @@ pub struct XmppParser<R, A: ChunkAllocator> {
     accept_foreign_children: bool,
     refuse_excess: bool,
     stream_lang: String,
-    stream_space: Option<String>,
+    stream_space: Option<&'static str>,
     header: HeaderPrefixes,
     root_explicit_attributes: bool,
     phase: Phase,
@@ -619,20 +623,23 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
         };
         let content_namespace = names::content_namespace(&self.namespaces)?.into();
         let explicit_attributes = has_explicit_attributes(start)?;
-        if let Some(lang) = value
-            .resolve(&arena)
-            .map_err(BuildError::from)?
+        let root = value.resolve(&arena).map_err(BuildError::from)?;
+        if let Some(lang) = root
             .attribute("lang", XML_NAMESPACE)
             .map_err(BuildError::from)?
+            .filter(|lang| lang.len() <= MAX_HEADER_LANG_BYTES)
         {
             self.stream_lang.push_str(lang);
         }
-        self.stream_space = value
-            .resolve(&arena)
-            .map_err(BuildError::from)?
+        self.stream_space = match root
             .attribute("space", XML_NAMESPACE)
             .map_err(BuildError::from)?
-            .map(str::to_owned);
+        {
+            Some("default") => Some("default"),
+            Some("preserve") => Some("preserve"),
+            // XML gives other values no meaning and allows ignoring them.
+            _ => None,
+        };
         self.header = HeaderPrefixes::new(&self.namespaces);
         self.phase = Phase::Open;
         self.reader
@@ -689,7 +696,7 @@ impl<R: AsyncBufRead + Unpin, A: ChunkAllocator + Clone> XmppParser<R, A> {
             names::FrameContext {
                 root,
                 stream_lang: &self.stream_lang,
-                stream_space: self.stream_space.as_deref(),
+                stream_space: self.stream_space,
                 parent,
                 limit: self.max_namespace_bindings,
                 header: &mut self.header,

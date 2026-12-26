@@ -295,19 +295,14 @@ impl RawS2sPeer {
         Ok(())
     }
     pub fn restart(self, from: &str, to: &str) -> TestResult<Self> {
-        self.restart_declaring(from, to, "")
+        self.restart_with(from, to, "")
     }
-    /// Restarts the stream with namespace `declarations` on its header.
-    pub fn restart_declaring(
-        mut self,
-        from: &str,
-        to: &str,
-        declarations: &str,
-    ) -> TestResult<Self> {
+    /// Restarts the stream with `attributes` added to its header.
+    pub fn restart_with(mut self, from: &str, to: &str, attributes: &str) -> TestResult<Self> {
         self.from = from.into();
         self.to = to.into();
         self.stream = self.stream.restart();
-        let header = opening(from, to).replace('>', &format!(" {declarations}>"));
+        let header = opening(from, to).replace('>', &format!(" {attributes}>"));
         assert_header(&self.stream.open_with(&header)?, to, from);
         let features = self.stream.features()?;
         features.assert_xml(&format!(

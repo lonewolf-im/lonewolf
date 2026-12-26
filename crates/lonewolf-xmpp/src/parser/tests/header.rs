@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
-use crate::parser::MAX_HEADER_DECLARATION_BYTES;
+use crate::parser::{MAX_HEADER_DECLARATION_BYTES, MAX_HEADER_LANG_BYTES};
 
-/// Writes every stanza of a stream whose header has `declarations`, or `None` for a stanza over a limit.
-fn written(declarations: &str, stanzas: &str) -> TestResult<Vec<Option<String>>> {
+/// Writes every stanza of a stream whose header has `attributes`, or `None` for a stanza over a limit.
+fn written(attributes: &str, stanzas: &str) -> TestResult<Vec<Option<String>>> {
     block_on(async {
         let input = format!(
-            "{} {declarations}>{stanzas}{CLOSE}",
+            "{} {attributes}>{stanzas}{CLOSE}",
             OPEN.trim_end_matches('>')
         );
         let mut parser = XmppParser::new(input.as_bytes(), config(65_536)?, GlobalChunkAllocator)
@@ -174,6 +174,55 @@ fn the_limit_on_header_declarations_counts_the_bytes_that_are_written() -> TestR
         let header = format!("xmlns:a='{}'", "&amp;".repeat(count));
         let written = written(&header, "<message><a:x/></message>")?;
         assert_eq!(written[0].is_some(), accepted, "{count}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stanza_takes_over_the_header_language_up_to_its_limit() -> TestResult {
+    let longest = "l".repeat(MAX_HEADER_LANG_BYTES);
+    let longer = "l".repeat(MAX_HEADER_LANG_BYTES + 1);
+    for (header, inherited) in [
+        ("es", " xml:lang=\"es\"".to_owned()),
+        (&longest, format!(" xml:lang=\"{longest}\"")),
+        (&longer, String::new()),
+    ] {
+        assert_eq!(
+            written(
+                &format!("xml:lang='{header}'"),
+                &format!("<message/><message xml:lang='{longer}'/><message xml:lang=''/>")
+            )?,
+            [
+                format!("<message xmlns=\"jabber:client\"{inherited}/>"),
+                format!("<message xmlns=\"jabber:client\" xml:lang=\"{longer}\"/>"),
+                "<message xmlns=\"jabber:client\" xml:lang=\"\"/>".into(),
+            ]
+            .map(Some)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stanza_takes_over_only_the_header_space_values_that_xml_defines() -> TestResult {
+    for (header, inherited) in [
+        ("default", " xml:space=\"default\""),
+        ("preserve", " xml:space=\"preserve\""),
+        ("Preserve", ""),
+        ("preserve ", ""),
+        ("", ""),
+    ] {
+        assert_eq!(
+            written(
+                &format!("xml:space='{header}'"),
+                "<message/><message xml:space='other'/>"
+            )?,
+            [
+                format!("<message xmlns=\"jabber:client\"{inherited}/>"),
+                "<message xmlns=\"jabber:client\" xml:space=\"other\"/>".into(),
+            ]
+            .map(Some)
+        );
     }
     Ok(())
 }

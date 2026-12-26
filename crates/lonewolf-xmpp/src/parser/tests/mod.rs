@@ -3948,7 +3948,7 @@ fn stream_language_and_iq_language_keep_payload_overrides_separate() -> TestResu
 }
 
 #[test]
-fn stream_space_is_raw_root_context_and_survives_forwarding() -> TestResult {
+fn root_space_is_raw_and_a_defined_stream_space_is_its_default() -> TestResult {
     block_on(async {
         let values = [
             None,
@@ -3960,6 +3960,7 @@ fn stream_space_is_raw_root_context_and_survives_forwarding() -> TestResult {
             Some(" preserve "),
         ];
         for stream in values {
+            let inherited = stream.filter(|space| matches!(*space, "default" | "preserve"));
             for iq in values {
                 for payload in [None, Some("default"), Some("preserve")] {
                     let input = format!(
@@ -3976,7 +3977,7 @@ fn stream_space_is_raw_root_context_and_survives_forwarding() -> TestResult {
                     open(&mut parser).await?;
                     let parsed = stanza(&mut parser).await?;
                     let view = parsed.value().resolve(parsed.arena())?;
-                    let expected = iq.or(stream);
+                    let expected = iq.or(inherited);
                     assert_eq!(view.attribute("space", XML_NAMESPACE)?, expected);
                     let query = view.child("query", "urn:test")?.ok_or("query")?;
                     assert_eq!(query.attribute("space", XML_NAMESPACE)?, payload);
@@ -4007,7 +4008,7 @@ fn stream_space_is_raw_root_context_and_survives_forwarding() -> TestResult {
                         next.value()
                             .resolve(next.arena())?
                             .attribute("space", XML_NAMESPACE)?,
-                        stream
+                        inherited
                     );
                 }
             }
@@ -4048,8 +4049,9 @@ fn inherited_space_obeys_wire_attribute_and_arena_limits() -> TestResult {
         let large = "a".repeat(2048);
         for (stream, explicit, succeeds) in [
             (None, "", true),
-            (Some(large.as_str()), "", false),
+            (Some(large.as_str()), "", true),
             (Some(large.as_str()), " xml:space='default'", true),
+            (None, &format!(" xml:space='{large}'"), false),
         ] {
             let input = format!(
                 "{}<message extra='{large}'{explicit}/>",

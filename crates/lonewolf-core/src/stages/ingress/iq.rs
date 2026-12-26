@@ -1164,10 +1164,11 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
     let account = require_iq_account(&transaction, target_account.as_ref()).await;
     let reply = match (account, planned) {
         (Err(error), _) => Err(error.into()),
-        (Ok(()), Some(planned)) => planned
-            .apply(&mut transaction, &delivery)
-            .await
-            .map(|effects| IqReply::new(None, effects)),
+        (Ok(()), Some(planned)) => {
+            planned
+                .apply(&mut transaction, &delivery, &mut answer.response)
+                .await
+        }
         (Ok(()), None) => {
             handler
                 .set(

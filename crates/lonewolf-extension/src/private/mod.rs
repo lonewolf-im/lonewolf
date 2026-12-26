@@ -252,10 +252,38 @@ fn elements<'a, R: ArenaRead>(
     Ok(elements)
 }
 
+#[cfg(test)]
+thread_local! {
+    static NAMESPACES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps the last element with each name and namespace, in reverse order.
+fn last_elements<'a, R: ArenaRead>(elements: Vec<ElementRef<'a, R>>) -> Vec<ElementRef<'a, R>> {
+    // The same address and length mean the same text, so a shared declaration is read only once.
+    let mut addresses = BTreeMap::new();
+    let mut namespaces = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    elements
+        .into_iter()
+        .rev()
+        .filter(|element| {
+            let namespace = element.namespace();
+            let id = *addresses
+                .entry((namespace.as_ptr(), namespace.len()))
+                .or_insert_with(|| {
+                    #[cfg(test)]
+                    NAMESPACES_READ.with(|total| total.set(total.get() + 1));
+                    let next = namespaces.len();
+                    *namespaces.entry(namespace).or_insert(next)
+                });
+            seen.insert((element.name(), id))
+        })
+        .collect()
+}
+
 /// Pairs each element that changes with its document, or with `None` to remove it.
 ///
-/// Only the last element with a name and namespace is encoded. Fails as soon as the documents together cannot fit,
-/// whatever they replace.
+/// Fails as soon as the documents together cannot fit, whatever they replace.
 async fn documents<'a, A: ChunkAllocator>(
     elements: Vec<ElementRef<'a, Arena<A>>>,
     stored: &[PrivateXmlEntry],
@@ -273,13 +301,9 @@ async fn documents<'a, A: ChunkAllocator>(
         .iter()
         .map(|entry| (&*entry.name, &*entry.namespace))
         .collect::<BTreeSet<_>>();
-    let mut seen = BTreeSet::new();
     let mut documents = Vec::new();
-    for element in elements.into_iter().rev() {
+    for element in last_elements(elements) {
         let key = (element.name(), element.namespace());
-        if !seen.insert(key) {
-            continue;
-        }
         if is_empty(&element)? {
             if stored.contains(&key) {
                 documents.push((element, None));
@@ -287,14 +311,9 @@ async fn documents<'a, A: ChunkAllocator>(
             continue;
         }
         items = items.checked_sub(1).ok_or_else(|| quota_error(quota))?;
-        let document = detached::encode(
-            &element,
-            inherited,
-            bytes,
-            NonZeroUsize::MAX,
-            scratch,
-            |root| (root.name(), root.namespace()) == key,
-        )
+        let document = detached::encode(&element, inherited, bytes, None, scratch, |root| {
+            (root.name(), root.namespace()) == key
+        })
         .await
         .map_err(|error| encode_error(error, quota))?;
         bytes -= document.len();

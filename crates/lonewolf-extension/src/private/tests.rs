@@ -19,7 +19,7 @@ use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{Parsed, ParserConfig, parse_element};
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, StanzaErrorText};
 
-use super::{NAME, NAMESPACE, PrivateFactory};
+use super::{NAME, NAMESPACE, NAMESPACES_READ, PrivateFactory};
 use crate::delivery::{
     BoundResource, DeliveryError, Failure, FailureKind, HostLookup, SessionLookup,
 };
@@ -901,6 +901,26 @@ fn only_the_last_of_repeated_elements_counts_toward_the_quota() -> TestResult {
         }
         above_quota(test.save(&[("a", "4"), ("a", &large)]).await?, 1, limit)?;
         assert_eq!(test.stored().await?, [document("a", "3")]);
+        Ok(())
+    })
+}
+
+#[test]
+fn repeated_elements_match_by_name_and_namespace_whatever_their_prefix() -> TestResult {
+    block_on(async {
+        let test = Harness::limited(50, 10_000).await?;
+        let query = "<query xmlns='jabber:iq:private' xmlns:p='urn:one' xmlns:q='urn:two' xmlns:r='urn:one'>\
+             <p:a>1</p:a><q:a>2</q:a><p:b>3</p:b><r:a>4</r:a><q:a>5</q:a><p:a>6</p:a><p:a>7</p:a></query>";
+        let before = NAMESPACES_READ.get();
+        test.set(DESK, ALICE, query, None, None)
+            .await
+            .and_then(accepted)?;
+        assert_eq!(NAMESPACES_READ.get() - before, 3);
+        let stored = test.stored().await?;
+        assert_eq!(stored.len(), 3);
+        for (document, text) in stored.iter().zip([">7<", ">3<", ">5<"]) {
+            assert!(document.contains(text), "{document}");
+        }
         Ok(())
     })
 }

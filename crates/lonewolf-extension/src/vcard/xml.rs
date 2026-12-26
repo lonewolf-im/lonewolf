@@ -64,14 +64,15 @@ pub(super) async fn encode<A: ChunkAllocator>(
         ProfileError::Invalid => invalid_profile(),
         ProfileError::Access => HandlerError::from(StanzaErrorCondition::InternalServerError),
     })?;
+    let limit = quota.max_bytes.min(CEILING);
     detached::encode(
         payload,
         Inherited {
             lang: inherited_lang,
             space: inherited_space,
         },
-        quota.max_bytes.get(),
-        quota.max_bytes.min(CEILING),
+        limit.get(),
+        Some(limit),
         scratch,
         |root| validate(root).is_ok(),
     )

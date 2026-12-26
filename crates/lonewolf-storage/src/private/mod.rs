@@ -55,6 +55,22 @@ impl fmt::Debug for StoredPrivateXml {
     }
 }
 
+#[derive(Eq, PartialEq)]
+pub struct PrivateXmlEntry {
+    pub namespace: Box<str>,
+    pub name: Box<str>,
+    /// Counts the stored XML, as [`PrivateXmlQuota::max_bytes`] does.
+    pub bytes: usize,
+}
+
+impl fmt::Debug for PrivateXmlEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PrivateXmlEntry")
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug)]
 pub enum PrivateXmlError {
     NoAccount,
@@ -70,6 +86,12 @@ pub trait PrivateXmlReads {
         namespace: &str,
         name: &str,
     ) -> impl Future<Output = Result<Option<StoredPrivateXml>, PrivateXmlError>> + Send;
+
+    /// Lists every stored element without its XML, and nothing for a missing account.
+    fn private_xml_entries(
+        &self,
+        owner: &AccountKey,
+    ) -> impl Future<Output = Result<Vec<PrivateXmlEntry>, PrivateXmlError>> + Send;
 }
 
 /// Drop the transaction after a [`PrivateXmlError::Storage`] error to abort every change.

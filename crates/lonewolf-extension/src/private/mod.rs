@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::private::{
-    PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
+    PrivateXmlChange, PrivateXmlEntry, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads,
+    PrivateXmlWrites,
 };
 use lonewolf_storage::{Storage, StorageErrorKind};
 use lonewolf_util::arena::{Arena, ArenaError, ArenaRead, ChunkAllocator};
@@ -182,32 +183,14 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Private {
                     return Err(described(StanzaErrorCondition::NotAcceptable, NO_ELEMENT));
                 }
                 let quota = self.quota(&owner);
-                let inherited = inherited(&request)?;
-                let mut documents = Vec::with_capacity(elements.len());
-                for element in &elements {
-                    let document = if is_empty(element)? {
-                        None
-                    } else {
-                        let document = detached::encode(
-                            element,
-                            inherited,
-                            usize::MAX,
-                            NonZeroUsize::MAX,
-                            response,
-                            |root| {
-                                root.name() == element.name()
-                                    && root.namespace() == element.namespace()
-                            },
-                        )
-                        .await
-                        .map_err(encode_error)?;
-                        Some(document)
-                    };
-                    documents.push(document);
-                }
-                let changes = elements
+                let stored = transaction
+                    .private_xml_entries(&owner)
+                    .await
+                    .map_err(|error| storage_error(error, "private_xml_read"))?;
+                let documents =
+                    documents(elements, &stored, inherited(&request)?, quota, response).await?;
+                let changes = documents
                     .iter()
-                    .zip(&documents)
                     .map(|(element, document)| PrivateXmlChange {
                         namespace: element.namespace(),
                         name: element.name(),
@@ -267,6 +250,76 @@ fn elements<'a, R: ArenaRead>(
         }
     }
     Ok(elements)
+}
+
+#[cfg(test)]
+thread_local! {
+    static NAMESPACES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps the last element with each name and namespace, in reverse order.
+fn last_elements<'a, R: ArenaRead>(elements: Vec<ElementRef<'a, R>>) -> Vec<ElementRef<'a, R>> {
+    // The same address and length mean the same text, so a shared declaration is read only once.
+    let mut addresses = BTreeMap::new();
+    let mut namespaces = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    elements
+        .into_iter()
+        .rev()
+        .filter(|element| {
+            let namespace = element.namespace();
+            let id = *addresses
+                .entry((namespace.as_ptr(), namespace.len()))
+                .or_insert_with(|| {
+                    #[cfg(test)]
+                    NAMESPACES_READ.with(|total| total.set(total.get() + 1));
+                    let next = namespaces.len();
+                    *namespaces.entry(namespace).or_insert(next)
+                });
+            seen.insert((element.name(), id))
+        })
+        .collect()
+}
+
+/// Pairs each element that changes with its document, or with `None` to remove it.
+///
+/// Fails as soon as the documents together cannot fit, whatever they replace.
+async fn documents<'a, A: ChunkAllocator>(
+    elements: Vec<ElementRef<'a, Arena<A>>>,
+    stored: &[PrivateXmlEntry],
+    inherited: Inherited<'_>,
+    quota: PrivateXmlQuota,
+    scratch: &mut Arena<A>,
+) -> Result<Vec<(ElementRef<'a, Arena<A>>, Option<String>)>, HandlerError> {
+    // An account above a lowered quota can still store what does not make it grow.
+    let mut items = quota.max_items.get().max(stored.len());
+    let mut bytes = stored
+        .iter()
+        .fold(0usize, |total, entry| total.saturating_add(entry.bytes))
+        .max(quota.max_bytes.get());
+    let stored = stored
+        .iter()
+        .map(|entry| (&*entry.name, &*entry.namespace))
+        .collect::<BTreeSet<_>>();
+    let mut documents = Vec::new();
+    for element in last_elements(elements) {
+        let key = (element.name(), element.namespace());
+        if is_empty(&element)? {
+            if stored.contains(&key) {
+                documents.push((element, None));
+            }
+            continue;
+        }
+        items = items.checked_sub(1).ok_or_else(|| quota_error(quota))?;
+        let document = detached::encode(&element, inherited, bytes, None, scratch, |root| {
+            (root.name(), root.namespace()) == key
+        })
+        .await
+        .map_err(|error| encode_error(error, quota))?;
+        bytes -= document.len();
+        documents.push((element, Some(document)));
+    }
+    Ok(documents)
 }
 
 fn reserved(namespace: &str) -> bool {
@@ -344,14 +397,12 @@ fn quota_error(quota: PrivateXmlQuota) -> HandlerError {
     )
 }
 
-fn encode_error(error: EncodeError) -> HandlerError {
+fn encode_error(error: EncodeError, quota: PrivateXmlQuota) -> HandlerError {
     match error {
         EncodeError::InvalidSpace | EncodeError::InheritedSpace => {
             described(StanzaErrorCondition::BadRequest, SPACE)
         }
-        EncodeError::TooLarge { .. } => {
-            build_error(BuildError::Allocation(ArenaError::CapacityOverflow))
-        }
+        EncodeError::TooLarge { .. } => quota_error(quota),
         EncodeError::TooManyAttributes => described(
             StanzaErrorCondition::ResourceConstraint,
             "Private XML has too many XML attributes. Reduce the attributes of the stored element.",

@@ -10,17 +10,20 @@ use lonewolf_auth::scram::{
     SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
 };
 use lonewolf_storage::account::{AccountKey, AccountWrites, NewAccount};
-use lonewolf_storage::private::{PrivateXmlError, PrivateXmlReads};
+use lonewolf_storage::private::{
+    PrivateXmlEntry, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads,
+};
 use lonewolf_storage::{RedbStorage, Storage, StorageError, StorageErrorKind, WriteTransaction};
 use lonewolf_util::arena::{Arena, ArenaConfig, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::parser::{Parsed, ParserConfig, parse_element};
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, StanzaErrorText};
 
-use super::{NAME, NAMESPACE, PrivateFactory};
+use super::{NAME, NAMESPACE, NAMESPACES_READ, PrivateFactory};
 use crate::delivery::{
     BoundResource, DeliveryError, Failure, FailureKind, HostLookup, SessionLookup,
 };
+use crate::detached::{Inherited, WRITTEN_BYTES};
 use crate::discovery::{DiscoScope, Discovery};
 use crate::iq::{
     IqDestinationRule, IqError, IqErrorPayload, IqHandler, IqRequest, IqRequestType, IqScope,
@@ -763,6 +766,280 @@ fn limits_follow_the_owners_host_and_report_exact_texts() -> TestResult {
             format!(
                 "<query xmlns=\"jabber:iq:private\"><a xmlns=\"urn:a\" xml:lang=\"\" xml:space=\"default\">{smaller}</a></query>"
             )
+        );
+        Ok(())
+    })
+}
+
+impl Harness {
+    async fn limited(max_items: usize, max_bytes: usize) -> TestResult<Self> {
+        let mut test = Self::new(&[]).await?;
+        test.limit(max_items, max_bytes)?;
+        Ok(test)
+    }
+
+    fn limit(&mut self, max_items: usize, max_bytes: usize) -> TestResult {
+        let options = format!("max_items = {max_items}\nmax_bytes = {max_bytes}");
+        self.registries = enable(&[("example.com", Some(&options))])?;
+        Ok(())
+    }
+
+    async fn save(&self, elements: &[(&str, &str)]) -> TestResult<Result<(), IqError>> {
+        let elements = elements
+            .iter()
+            .map(|(name, text)| format!("<{name} xmlns='urn:test'>{text}</{name}>"))
+            .collect::<String>();
+        let query = format!("<query xmlns='jabber:iq:private'>{elements}</query>");
+        self.set(DESK, ALICE, &query, None, None).await
+    }
+
+    async fn stored(&self) -> TestResult<Vec<String>> {
+        let transaction = self.storage.begin_read().await?;
+        let mut documents = Vec::new();
+        for entry in transaction.private_xml_entries(&key(ALICE)?).await? {
+            let stored = transaction
+                .private_xml(&key(ALICE)?, &entry.namespace, &entry.name)
+                .await?
+                .ok_or("missing document")?;
+            assert_eq!(stored.xml.len(), entry.bytes);
+            documents.push(stored.xml.into());
+        }
+        Ok(documents)
+    }
+}
+
+fn document(name: &str, text: &str) -> String {
+    format!("<{name} xmlns=\"urn:test\" xml:lang=\"\" xml:space=\"default\">{text}</{name}>")
+}
+
+fn above_quota(result: Result<(), IqError>, max_items: usize, max_bytes: usize) -> TestResult {
+    let error = rejected(result, StanzaErrorCondition::ResourceConstraint)?;
+    assert_eq!(
+        text(&error),
+        StanzaErrorText::TwoLimits {
+            parts: &[
+                "Private XML storage for this account is limited to ",
+                " elements and ",
+                " bytes. Remove stored elements or store less XML.",
+            ],
+            values: [max_items, max_bytes],
+        }
+    );
+    Ok(())
+}
+
+#[test]
+fn a_set_above_the_byte_limit_stops_encoding_and_stores_nothing() -> TestResult {
+    block_on(async {
+        let limit = 2 * document("a", "1234567890").len();
+        let test = Harness::limited(50, limit).await?;
+        let large = "x".repeat(limit);
+        let cases: [&[(&str, &str)]; 4] = [
+            &[("a", &large)],
+            &[("a", "1"), ("b", &large), ("c", "1")],
+            &[("a", "1234567890"), ("b", "1234567890"), ("c", "1")],
+            &[("a", &large), ("b", &large), ("c", &large), ("d", &large)],
+        ];
+        for elements in cases {
+            let before = WRITTEN_BYTES.get();
+            above_quota(test.save(elements).await?, 50, limit)?;
+            assert!(WRITTEN_BYTES.get() - before <= limit);
+            assert!(test.stored().await?.is_empty());
+        }
+        test.save(&[("a", "1234567890"), ("b", "1234567890")])
+            .await
+            .and_then(accepted)?;
+        assert_eq!(
+            test.stored().await?,
+            [document("a", "1234567890"), document("b", "1234567890")]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_set_above_the_element_limit_stops_encoding_and_stores_nothing() -> TestResult {
+    block_on(async {
+        let test = Harness::limited(2, 10_000).await?;
+        let before = WRITTEN_BYTES.get();
+        above_quota(
+            test.save(&[("a", "1"), ("b", "1"), ("c", "1"), ("d", "1")])
+                .await?,
+            2,
+            10_000,
+        )?;
+        assert_eq!(WRITTEN_BYTES.get() - before, 2 * document("a", "1").len());
+        assert!(test.stored().await?.is_empty());
+        test.save(&[("a", "1"), ("b", "1")])
+            .await
+            .and_then(accepted)?;
+        assert_eq!(test.stored().await?.len(), 2);
+        Ok(())
+    })
+}
+
+#[test]
+fn only_the_last_of_repeated_elements_counts_toward_the_quota() -> TestResult {
+    block_on(async {
+        let limit = document("a", "1234567890").len();
+        let test = Harness::limited(1, limit).await?;
+        let large = "x".repeat(limit);
+        for (elements, expected) in [
+            (
+                &[("a", "abcdefghij"), ("a", "1234567890")][..],
+                vec![document("a", "1234567890")],
+            ),
+            (&[("a", &large), ("a", "2")], vec![document("a", "2")]),
+            (&[("a", &large), ("a", "")], vec![]),
+            (
+                &[("a", ""), ("a", &large), ("a", "3")],
+                vec![document("a", "3")],
+            ),
+        ] {
+            test.save(elements).await.and_then(accepted)?;
+            assert_eq!(test.stored().await?, expected);
+        }
+        above_quota(test.save(&[("a", "4"), ("a", &large)]).await?, 1, limit)?;
+        assert_eq!(test.stored().await?, [document("a", "3")]);
+        Ok(())
+    })
+}
+
+#[test]
+fn repeated_elements_match_by_name_and_namespace_whatever_their_prefix() -> TestResult {
+    block_on(async {
+        let test = Harness::limited(50, 10_000).await?;
+        let query = "<query xmlns='jabber:iq:private' xmlns:p='urn:one' xmlns:q='urn:two' xmlns:r='urn:one'>\
+             <p:a>1</p:a><q:a>2</q:a><p:b>3</p:b><r:a>4</r:a><q:a>5</q:a><p:a>6</p:a><p:a>7</p:a></query>";
+        let before = NAMESPACES_READ.get();
+        test.set(DESK, ALICE, query, None, None)
+            .await
+            .and_then(accepted)?;
+        assert_eq!(NAMESPACES_READ.get() - before, 3);
+        let stored = test.stored().await?;
+        assert_eq!(stored.len(), 3);
+        for (document, text) in stored.iter().zip([">7<", ">3<", ">5<"]) {
+            assert!(document.contains(text), "{document}");
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn removed_and_replaced_elements_make_room_in_the_same_set() -> TestResult {
+    block_on(async {
+        let limit = document("a", "1234567890").len();
+        let test = Harness::limited(1, limit).await?;
+        for (elements, stored) in [
+            (&[("a", "1234567890")][..], "a"),
+            (&[("a", "1234567890")], "a"),
+            (&[("a", ""), ("b", "1234567890")], "b"),
+            (&[("a", "1234567890"), ("b", "")], "a"),
+        ] {
+            test.save(elements).await.and_then(accepted)?;
+            assert_eq!(test.stored().await?, [document(stored, "1234567890")]);
+        }
+        above_quota(test.save(&[("b", "1")]).await?, 1, limit)?;
+        assert_eq!(test.stored().await?, [document("a", "1234567890")]);
+        Ok(())
+    })
+}
+
+#[test]
+fn accounts_above_a_lowered_quota_can_store_what_does_not_grow() -> TestResult {
+    block_on(async {
+        let mut test = Harness::limited(3, 10_000).await?;
+        test.save(&[("a", "1234567890"), ("b", "1234567890"), ("c", "123456789")])
+            .await
+            .and_then(accepted)?;
+        test.limit(1, 60)?;
+        test.save(&[("a", "abcdefghij"), ("b", "abcdefghij"), ("c", "abcdefghi")])
+            .await
+            .and_then(accepted)?;
+        for elements in [
+            &[("d", "1")][..],
+            &[("c", "1234567890")],
+            &[("a", "1"), ("b", "1"), ("c", "1"), ("d", "1")],
+        ] {
+            above_quota(test.save(elements).await?, 1, 60)?;
+        }
+        test.save(&[("a", ""), ("d", "1234567890"), ("c", "1")])
+            .await
+            .and_then(accepted)?;
+        assert_eq!(
+            test.stored().await?,
+            [
+                document("b", "abcdefghij"),
+                document("c", "1"),
+                document("d", "1234567890"),
+            ]
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn the_byte_limit_counts_the_stored_form_of_an_element() -> TestResult {
+    block_on(async {
+        let prefix = "a-long-prefix".repeat(5);
+        let query = format!(
+            "<query xmlns='jabber:iq:private' xmlns:{prefix}='urn:b'><a xmlns='urn:a'><{prefix}:b>1</{prefix}:b></a></query>"
+        );
+        let expected = "<a xmlns=\"urn:a\" xml:lang=\"\" xml:space=\"default\"><ns0:b xmlns:ns0=\"urn:b\">1</ns0:b></a>";
+        for (max_bytes, fits) in [(expected.len(), true), (expected.len() - 1, false)] {
+            let test = Harness::limited(1, max_bytes).await?;
+            let result = test.set(DESK, ALICE, &query, None, None).await?;
+            if fits {
+                accepted(result)?;
+                assert_eq!(test.stored().await?, [expected]);
+            } else {
+                above_quota(result, 1, max_bytes)?;
+                assert!(test.stored().await?.is_empty());
+            }
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn only_changes_that_apply_are_kept() -> TestResult {
+    block_on(async {
+        let request = parse(
+            "<query xmlns='jabber:iq:private'><a xmlns='urn:a'>1</a><a xmlns='urn:a'>2</a><b xmlns='urn:b'/><b xmlns='urn:b'/><c xmlns='urn:c'/><b xmlns='urn:c'/><d xmlns='urn:d'>1</d><d xmlns='urn:d'/></query>",
+        )
+        .await?;
+        let request = request.value().resolve(request.arena())?;
+        let stored = [("urn:b", "b"), ("urn:d", "c")].map(|(namespace, name)| PrivateXmlEntry {
+            namespace: namespace.into(),
+            name: name.into(),
+            bytes: 1,
+        });
+        let documents = super::documents(
+            super::elements(&request).map_err(|error| format!("{error:?}"))?,
+            &stored,
+            Inherited::default(),
+            PrivateXmlQuota::default(),
+            &mut arena()?,
+        )
+        .await
+        .map_err(|error| format!("{error:?}"))?;
+        assert_eq!(
+            documents
+                .iter()
+                .map(|(element, document)| (
+                    element.namespace(),
+                    element.name(),
+                    document.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("urn:b", "b", None),
+                (
+                    "urn:a",
+                    "a",
+                    Some("<a xmlns=\"urn:a\" xml:lang=\"\" xml:space=\"default\">2</a>")
+                ),
+            ]
         );
         Ok(())
     })

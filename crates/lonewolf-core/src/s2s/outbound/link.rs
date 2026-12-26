@@ -20,8 +20,8 @@ use crate::s2s::connections::ConnectionFacts;
 use crate::s2s::ingress::{self, InboundPeer, IngressContext, receive};
 use crate::s2s::metrics::{ConnectionGauge, Direction, StreamClose};
 use crate::s2s::revocation::CheckPhase;
-use crate::s2s::stream::S2sError;
 use crate::s2s::stream::traffic::{IdleClock, SystemIdleClock};
+use crate::s2s::stream::{S2sError, limits};
 use crate::s2s::validity::{LinkValidity, MonitorLog, ValidityMonitor, supervise};
 
 const CLOSE_BUDGET: Duration = Duration::from_secs(6);
@@ -115,30 +115,32 @@ pub(super) async fn write<A: ChunkAllocator + Clone, W: AsyncWrite + Unpin>(
         }
         return Ok(outcome);
     };
-    if let Some(maximum) = writer.peer_limits().max_bytes {
-        match crate::s2s::stream::limits::stanza_fits(&view, maximum).await {
-            Ok(false) => {
-                let state = inner.state.lock();
-                if state.flush_expired() {
-                    return Err(StreamClose::Shutdown);
-                }
-                if let Err(reason) = validity.check(crate::clock::wall_now()) {
-                    return Err(validity.record_invalidation(reason));
-                }
-                drop(queued.reservation.take());
-                queued.write_outcome_recorded = true;
-                inner.metrics.peer_size_rejected();
-                return Ok(WriteOutcome::PeerSizeRejected);
+    let maximum = writer
+        .peer_limits()
+        .max_bytes
+        .unwrap_or(limits::ASSUMED_MAX_BYTES);
+    match limits::stanza_fits(&view, maximum).await {
+        Ok(false) => {
+            let state = inner.state.lock();
+            if state.flush_expired() {
+                return Err(StreamClose::Shutdown);
             }
-            Err(_) => {
-                let outcome = discard(inner, queued, validity)?;
-                if flush {
-                    flush_buffered(writer, inner, validity, buffered).await?;
-                }
-                return Ok(outcome);
+            if let Err(reason) = validity.check(crate::clock::wall_now()) {
+                return Err(validity.record_invalidation(reason));
             }
-            Ok(true) => {}
+            drop(queued.reservation.take());
+            queued.write_outcome_recorded = true;
+            inner.metrics.peer_size_rejected();
+            return Ok(WriteOutcome::PeerSizeRejected);
         }
+        Err(_) => {
+            let outcome = discard(inner, queued, validity)?;
+            if flush {
+                flush_buffered(writer, inner, validity, buffered).await?;
+            }
+            return Ok(outcome);
+        }
+        Ok(true) => {}
     }
     let kind = view.kind();
     let timeout = Duration::from_secs(inner.limits.stalled_write_timeout_secs.get());

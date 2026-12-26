@@ -325,7 +325,7 @@
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>0.2.0</xmpp:version>
         <xmpp:since>0.3.0</xmpp:since>
-        <xmpp:note xml:lang="en">S2S feature and bidi limits advertisements with per-connection peer byte limits. C2S announcements are not supported. Peer idle advice does not trigger keepalives.</xmpp:note>
+        <xmpp:note xml:lang="en">S2S feature and bidi limits advertisements with per-connection peer byte limits. C2S announcements are not supported. Peer idle advice does not trigger keepalives. The size limit assumed for peers that announce none is not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
   </Project>

@@ -752,6 +752,8 @@ fn a_list_that_waited_ends_like_one_that_came_later() -> TestResult {
     let two_items = format!(
         "<configure {node}><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var='pubsub#max_items'><value>2</value></field></x></configure>"
     );
+    let text = "t".repeat(65_536 - 150);
+    let almost_too_big = extended("b@r", "B").replace("/></ext", &format!(">{text}</note></ext"));
     let meanwhile = [
         vec![(NAMESPACE, extended("b@r", "B"))],
         vec![(NAMESPACE, extended("a@r", "A"))],
@@ -767,9 +769,11 @@ fn a_list_that_waited_ends_like_one_that_came_later() -> TestResult {
         ],
         vec![(OWNER, format!("<purge {node}/>"))],
         vec![(OWNER, two_items)],
+        vec![(NAMESPACE, almost_too_big)],
         Vec::new(),
     ];
     let list = room("a@r", "A") + &room("b@r", "Renamed") + &room("d@r", "D");
+    let mut refused = 0;
     for requests in meanwhile {
         let make = || -> TestResult<Account> {
             let account = Account::new(None)?;
@@ -795,7 +799,9 @@ fn a_list_that_waited_ends_like_one_that_came_later() -> TestResult {
         block_on(change(&later))?;
         assert_eq!(saved, later.save(&list)?, "{requests:?}");
         assert_eq!(waited.kept()?, later.kept()?, "{requests:?}");
+        refused += usize::from(saved.is_err());
     }
+    assert_eq!(refused, 2);
     Ok(())
 }
 
@@ -1418,50 +1424,41 @@ fn the_work_on_large_rooms_yields_only_outside_the_write_transaction() -> TestRe
         "><extensions>{}</extensions></conference>",
         "<a/>".repeat(20_000)
     );
-    account.write(async |transaction| {
-        for index in 0..3 {
-            put(
-                transaction,
-                &format!("r{index}@rooms.example"),
-                &native("A").replace("/>", &content),
-            )
-            .await?;
+    let store = async |transaction: &mut _, rooms: std::ops::Range<usize>| -> TestResult {
+        for index in rooms {
+            let payload = native("A").replace("/>", &content);
+            put(transaction, &format!("r{index}@rooms.example"), &payload).await?;
         }
         Ok(())
-    })?;
-    let publish = extended("a@r", "A");
-    let polls_that_write = |name: &str, is_changed: bool| -> TestResult<usize> {
-        let registry = &account.0.registry;
-        let list = list(&numbered(0..3, room).replace("'A'", name));
+    };
+    account.write(async |transaction| store(transaction, 0..3).await)?;
+    let named = |name| list(&numbered(0..3, room).replace("'A'", name));
+    // Returns the large rooms that each poll parsed.
+    let rooms_by_poll = |list: &str, changed: std::ops::Range<usize>| -> TestResult<Vec<usize>> {
         let (saved, parsed) = parsed_by_poll(account.request_while(
-            registry,
+            &account.0.registry,
             IqRequestType::Set,
             [DESK, ALICE],
             ["query", PRIVATE],
-            &list,
+            list,
             async || {
-                if is_changed {
-                    let query = ["pubsub", NAMESPACE];
-                    account
-                        .request(
-                            registry,
-                            IqRequestType::Set,
-                            [PHONE, ALICE],
-                            query,
-                            &publish,
-                        )
-                        .await??;
-                }
+                let mut transaction = account.0.storage.begin_write().await?;
+                store(&mut transaction, changed).await?;
+                transaction.commit().await?;
                 Ok(())
             },
         ));
         saved??;
-        let large = parsed.iter().filter(|bytes| **bytes > READABLE_BYTES);
-        Ok(large.count())
+        let rooms = parsed.iter().map(|bytes| bytes / content.len());
+        Ok(rooms.filter(|rooms| *rooms > 0).collect())
     };
-    assert_eq!(polls_that_write("'B'", false)?, 3);
-    // The write transaction must not stay open for longer than the work takes.
-    assert_eq!(polls_that_write("'C'", true)?, 4);
+    assert_eq!(rooms_by_poll(&named("'B'"), 0..0)?, [1, 1, 1]);
+    // The write transaction repeats only the work on the rooms that changed, and must not stay open for longer.
+    assert_eq!(rooms_by_poll(&named("'C'"), 0..1)?, [1, 1, 1, 1]);
+    assert_eq!(rooms_by_poll(&named("'D'"), 0..3)?, [1, 1, 1, 3]);
+    let name = "n".repeat(content.len());
+    let with_another = list(&(numbered(0..3, room).replace("'A'", "'E'") + &room("a@r", &name)));
+    assert_eq!(rooms_by_poll(&with_another, 0..1)?, [1, 1, 1, 1, 1]);
 
     let account = Account::new(Some("max_item_bytes = 1000000"))?;
     let name = "n".repeat(READABLE_BYTES);

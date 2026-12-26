@@ -5,7 +5,7 @@
 //!
 //! Never log a list, a room or what a room holds, because bookmarks can name private rooms and hold their passwords.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::mem::take;
 
 use lonewolf_storage::account::AccountKey;
@@ -22,9 +22,9 @@ use super::metrics::{
 };
 use super::{Denial, News, Pace, Pep, RequestOutcome, storage_refusal, unix_now};
 use crate::bookmarks::{
-    Bookmark, Change, LEGACY_ELEMENT, LEGACY_NAMESPACE, LegacyWrite, ListError, ListMode,
-    NATIVE_NODE, NativePayload, PrivateBookmarks, import_rooms, is_legacy_list, legacy_changes,
-    legacy_view, native_payload, read_legacy, read_native,
+    Bookmark, Change, LEGACY_ELEMENT, LEGACY_NAMESPACE, ListError, ListMode, NATIVE_NODE,
+    NativePayload, PrivateBookmarks, import_rooms, is_legacy_list, legacy_changes, legacy_view,
+    native_payload, read_legacy, read_native,
 };
 use crate::delivery::{HandlerError, HostLookup};
 use crate::detached::Unreadable;
@@ -224,7 +224,7 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
         Box::pin(async move {
             let plan = async {
                 let plan = self
-                    .plan_list(owner, list, snapshot, Pace::default())
+                    .plan_list(owner, list, ListPlan::default(), snapshot, Pace::default())
                     .await?;
                 let is_change = plan.changes_a_room() || !is_imported(owner, snapshot).await?;
                 Ok((is_change, plan))
@@ -255,8 +255,8 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
 }
 
 /// What a list changes about the rooms that a transaction showed.
+#[derive(Default)]
 pub(crate) struct ListPlan {
-    item_limit: usize,
     items: Vec<StoredPubsubItem>,
     removed: Vec<String>,
     /// The id and the payload of each new or changed item.
@@ -332,10 +332,14 @@ impl<S: Storage> Pep<S> {
     }
 
     /// Refuses a list for all that it says alone before it reads a room, because an account can have many large ones.
+    ///
+    /// What a list does to a room depends on no other room, so those that did not change since the `earlier` plan of the
+    /// same list take no more work.
     async fn plan_list<A: ChunkAllocator, T: PubsubReads>(
         &self,
         owner: &AccountKey,
         list: &ElementRef<'_, Arena<A>>,
+        earlier: ListPlan,
         transaction: &T,
         mut pace: Pace,
     ) -> Result<ListPlan, ListRefusal> {
@@ -347,48 +351,56 @@ impl<S: Storage> Pep<S> {
             return Err(ListRefusal::AddressTooLong);
         }
         let context = self.owned(owner)?;
-        let item_limit = item_limit(&context, NATIVE_NODE, transaction).await?;
-        if list.rooms().len() > item_limit {
-            return Err(ListRefusal::TooManyRooms { limit: item_limit });
+        let limit = item_limit(&context, NATIVE_NODE, transaction).await?;
+        if list.rooms().len() > limit {
+            return Err(ListRefusal::TooManyRooms { limit });
         }
         for room in list.rooms() {
             write_room(room, None, context.profile)?;
         }
         let items = every_item(&context, NATIVE_NODE, transaction).await?;
-        let mut native = Vec::with_capacity(items.len());
-        for item in &items {
+        // Sequence numbers start again when a node is deleted, so only whole items show what is still the same.
+        let before: HashMap<_, _> = earlier.items.iter().map(|item| (&*item.id, item)).collect();
+        let now: HashMap<_, _> = items.iter().map(|item| (&*item.id, item)).collect();
+        let is_same = |id: &str| before.get(id) == now.get(id);
+        let mut native = Vec::new();
+        for item in items.iter().filter(|item| !is_same(&item.id)) {
             native.push(Room::load(item).await?);
             pace.spend(item.payload.len()).await;
         }
         let rooms: Vec<_> = native.iter().map(Room::bookmark).collect();
-        let LegacyWrite { changes, unchanged } = legacy_changes(&list, &rooms);
-        let payloads: HashMap<_, _> = native.iter().map(|room| (room.id, &room.payload)).collect();
-        let mut tally = Tally {
-            unchanged,
-            ..Tally::default()
-        };
-        let mut removed = Vec::new();
-        let mut published = Vec::new();
-        for change in &changes {
-            let (room, old) = match change {
-                Change::Add(room) => (room, None),
-                Change::Replace(room) => (room, payloads.get(room.jid).copied()),
-                Change::Remove(id) => {
-                    removed.push((*id).into());
-                    continue;
-                }
+        let old: HashMap<_, _> = native.iter().map(|room| (room.id, &room.payload)).collect();
+        let earlier = earlier.published.into_iter();
+        let mut payloads: HashMap<_, _> = earlier.filter(|(id, _)| is_same(id)).collect();
+        for change in legacy_changes(&list, &rooms).changes {
+            let room = match change {
+                Change::Remove(_) => continue,
+                // It only looks new, because an item that is still the same is not read again.
+                Change::Add(room) if now.contains_key(room.jid) => continue,
+                Change::Add(room) if payloads.contains_key(room.jid) => continue,
+                Change::Add(room) | Change::Replace(room) => room,
             };
-            let payload = encode_room(room, old, context.profile).await?;
+            let old = old.get(room.jid).copied();
+            let payload = encode_room(&room, old, context.profile).await?;
             pace.spend(payload.len()).await;
-            match old {
-                None => tally.added += 1,
-                Some(_) => tally.replaced += 1,
-            }
-            published.push((room.jid.into(), payload));
+            payloads.insert(room.jid.into(), payload);
         }
-        tally.removed = removed.len();
+        let listed: HashSet<_> = list.rooms().iter().map(|room| room.jid).collect();
+        let ids = items.iter().map(|item| &item.id);
+        let removed: Vec<_> = ids.filter(|id| !listed.contains(&***id)).cloned().collect();
+        let rooms = list.rooms().iter();
+        let published: Vec<_> = rooms
+            .filter_map(|room| payloads.remove_entry(room.jid))
+            .collect();
+        let replaced = items.len() - removed.len() - (list.rooms().len() - published.len());
+        let tally = Tally {
+            added: published.len() - replaced,
+            replaced,
+            removed: removed.len(),
+            unchanged: list.rooms().len() - published.len(),
+            skipped: 0,
+        };
         Ok(ListPlan {
-            item_limit,
             items,
             removed,
             published,
@@ -401,21 +413,14 @@ impl<S: Storage> Pep<S> {
         owner: &AccountKey,
         request: &IqRequest<'_, A>,
         list: &ElementRef<'_, Arena<A>>,
-        mut plan: ListPlan,
+        plan: ListPlan,
         transaction: &mut S::Write,
         hosts: &dyn HostLookup,
     ) -> Result<Effects<A>, ListRefusal> {
-        if self.notifier.is_behind(owner) {
-            return Err(Denial::Behind.into());
-        }
+        let mut plan = self
+            .plan_list(owner, list, plan, transaction, Pace::within_a_write())
+            .await?;
         let context = self.owned(owner)?;
-        // Sequence numbers start again when a node is deleted, so only the items themselves show that none changed.
-        if plan.item_limit != item_limit(&context, NATIVE_NODE, transaction).await?
-            || plan.items != every_item(&context, NATIVE_NODE, transaction).await?
-        {
-            let pace = Pace::within_a_write();
-            plan = self.plan_list(owner, list, transaction, pace).await?;
-        }
         let tally = plan.tally;
         let published = plan.published.iter_mut();
         let changes = Edit {

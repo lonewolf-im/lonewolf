@@ -10,10 +10,10 @@ use lonewolf_storage::{Storage, WriteTransaction};
 use lonewolf_util::arena::ChunkAllocator;
 
 use super::super::metrics::{ChangeSource, ImportOutcome, Method};
-use super::super::{News, Pace, Pep, storage_refusal, unix_now};
+use super::super::{Denial, News, Pace, Pep, storage_refusal, unix_now};
 use super::{
-    Document, LIST_DECODE, StoredList, Tally, encode_room, has_valid_id, is_imported, load_list,
-    mark_imported, stored_list,
+    Document, LIST_DECODE, ListFault, StoredList, Tally, encode_room, has_valid_id, is_imported,
+    load_list, mark_imported, stored_list,
 };
 use crate::Effects;
 use crate::bookmarks::{ListMode, NATIVE_NODE, read_legacy};
@@ -41,11 +41,11 @@ impl<A: ChunkAllocator, S: Storage> SessionObserver<A, S> for BookmarkImport<S> 
             match self.0.import(&owner, storage, delivery).await {
                 Ok(Some(effects)) => (effects.deliver)(delivery).await,
                 Ok(None) => Ok(()),
-                Err(refusal) => {
+                Err(denial) => {
                     self.0
                         .metrics
                         .bookmark_import(Method::PrivateXml, ImportOutcome::Failed);
-                    log_failure(&owner, refusal);
+                    log_failure(&owner, denial);
                     Ok(())
                 }
             }
@@ -63,16 +63,22 @@ struct Candidates {
 }
 
 impl Candidates {
-    async fn read(document: &Document, profile: &Profile) -> Result<Self, Refusal> {
-        let list = document.value().resolve(document.arena())?;
+    async fn read(document: &Document, profile: &Profile) -> Result<Self, Denial> {
+        let list = document
+            .value()
+            .resolve(document.arena())
+            .map_err(Refusal::from)?;
         let list = read_legacy(&list, ListMode::Lenient).map_err(|_| Refusal::Internal)?;
         let mut rooms = Vec::with_capacity(list.rooms().len());
         let mut pace = Pace::default();
         for room in list.rooms() {
             let payload = match encode_room(room, None, profile).await {
                 Ok(payload) => has_valid_id(room).then_some(payload),
-                Err(Refusal::PayloadTooBig { .. } | Refusal::PayloadTooComplex) => None,
-                Err(refusal) => return Err(refusal),
+                Err(
+                    Denial::List(ListFault::RoomTooBig { .. })
+                    | Denial::Refused(Refusal::PayloadTooComplex),
+                ) => None,
+                Err(denial) => return Err(denial),
             };
             pace.spend(payload.as_ref().map_or(0, String::len)).await;
             rooms.push((room.jid.into(), payload));
@@ -92,7 +98,7 @@ impl<S: Storage> Pep<S> {
         owner: &AccountKey,
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
-    ) -> Result<Option<Effects<A>>, Refusal> {
+    ) -> Result<Option<Effects<A>>, Denial> {
         let snapshot = storage
             .begin_read()
             .await
@@ -108,10 +114,12 @@ impl<S: Storage> Pep<S> {
             Ok(document) => Candidates::read(&document, context.profile).await?,
             // No later attempt can read it either.
             Err(error @ Unreadable::Corrupt) => {
-                log_failure(owner, unreadable(error, LIST_DECODE));
+                log_failure(owner, unreadable(error, LIST_DECODE).into());
                 Candidates::default()
             }
-            Err(error @ Unreadable::Overloaded) => return Err(unreadable(error, LIST_DECODE)),
+            Err(error @ Unreadable::Overloaded) => {
+                return Err(unreadable(error, LIST_DECODE).into());
+            }
         };
 
         let mut transaction = storage
@@ -203,9 +211,11 @@ async fn pending_list<T: BookmarkReads + PrivateXmlReads>(
     stored_list(owner, transaction).await
 }
 
-fn log_failure(owner: &AccountKey, refusal: Refusal) {
-    let (failure_kind, operation) = match refusal {
-        Refusal::Storage { kind, operation } => (FailureKind::Storage(kind).as_str(), operation),
+fn log_failure(owner: &AccountKey, denial: Denial) {
+    let (failure_kind, operation) = match denial {
+        Denial::Refused(Refusal::Storage { kind, operation }) => {
+            (FailureKind::Storage(kind).as_str(), operation)
+        }
         _ => ("internal", "bookmark_import"),
     };
     tracing::error!(

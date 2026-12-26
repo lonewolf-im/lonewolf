@@ -44,8 +44,8 @@ mod notify;
 mod operator;
 mod requester;
 
-use conversion::BookmarkImport;
 pub(crate) use conversion::ListPlan;
+use conversion::{BookmarkImport, ListFault};
 use interest::{Directory, InterestSink, Introduction, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Newcomer, Notifier};
@@ -343,6 +343,7 @@ enum Denial {
     Hidden,
     /// The account changes its nodes faster than its subscribers can be notified.
     Behind,
+    List(ListFault),
     Refused(Refusal),
 }
 
@@ -360,6 +361,7 @@ impl From<Denial> for HandlerError {
                 StanzaErrorCondition::ResourceConstraint,
                 StanzaErrorText::Static("Too many notifications of earlier changes are waiting."),
             ),
+            Denial::List(fault) => fault.into(),
             Denial::Refused(refusal) => refusal.into(),
         }
     }
@@ -380,6 +382,7 @@ impl Denial {
         let refusal = match self {
             Self::Hidden => return RequestOutcome::Hidden,
             Self::Behind => return RequestOutcome::Limit,
+            Self::List(fault) => return fault.outcome(),
             Self::Refused(refusal) => refusal,
         };
         match refusal {

@@ -129,6 +129,19 @@ label! {
     }
 }
 
+impl From<RequestOutcome> for LegacyOutcome {
+    fn from(outcome: RequestOutcome) -> Self {
+        match outcome {
+            RequestOutcome::Ok => Self::Ok,
+            RequestOutcome::Invalid => Self::Invalid,
+            RequestOutcome::Limit => Self::Limit,
+            RequestOutcome::Refused | RequestOutcome::Hidden | RequestOutcome::Failed => {
+                Self::Failed
+            }
+        }
+    }
+}
+
 label! {
     pub(super) ChangeSource {
         PrivateXml => "private_xml",

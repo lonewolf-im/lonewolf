@@ -49,8 +49,9 @@ const ITEM_DECODE: &str = "pubsub_item_decode";
 /// A payload of this size stays within the limits of a parser, however many elements it has.
 const READABLE_BYTES: usize = 65_536;
 
+/// What is wrong with a bookmark list.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ListRefusal {
+pub(super) enum ListFault {
     MissingAddress,
     TooManyRooms {
         limit: usize,
@@ -60,36 +61,26 @@ enum ListRefusal {
         limit: usize,
     },
     /// The whole list does not fit the memory of one reply.
-    ListTooBig,
-    Denied(Denial),
+    TooBig,
 }
 
-impl From<Denial> for ListRefusal {
-    fn from(denial: Denial) -> Self {
-        Self::Denied(denial)
+impl From<ListFault> for Denial {
+    fn from(fault: ListFault) -> Self {
+        Self::List(fault)
     }
 }
 
-impl From<Refusal> for ListRefusal {
-    fn from(refusal: Refusal) -> Self {
-        match refusal {
-            Refusal::PayloadTooBig { limit } => Self::RoomTooBig { limit },
-            refusal => Self::Denied(refusal.into()),
-        }
-    }
-}
-
-impl From<ListError> for ListRefusal {
+impl From<ListError> for Denial {
     fn from(error: ListError) -> Self {
         match error {
-            ListError::MissingAddress => Self::MissingAddress,
+            ListError::MissingAddress => ListFault::MissingAddress.into(),
             ListError::NotALegacyList | ListError::Access(_) => Refusal::Internal.into(),
         }
     }
 }
 
-impl From<ListRefusal> for HandlerError {
-    fn from(refusal: ListRefusal) -> Self {
+impl From<ListFault> for HandlerError {
+    fn from(fault: ListFault) -> Self {
         let limit = |prefix, max, suffix| {
             Self::described(
                 StanzaErrorCondition::ResourceConstraint,
@@ -100,53 +91,44 @@ impl From<ListRefusal> for HandlerError {
                 },
             )
         };
-        match refusal {
-            ListRefusal::MissingAddress => Self::described(
+        match fault {
+            ListFault::MissingAddress => Self::described(
                 StanzaErrorCondition::BadRequest,
                 StanzaErrorText::Static("Give each bookmarked room an address."),
             ),
-            ListRefusal::TooManyRooms { limit: max } => limit(
+            ListFault::TooManyRooms { limit: max } => limit(
                 "The bookmark list is limited to ",
                 max,
                 " rooms. Remove rooms before adding another one.",
             ),
-            ListRefusal::AddressTooLong => limit(
+            ListFault::AddressTooLong => limit(
                 "The address of a bookmarked room is limited to ",
                 MAX_PUBSUB_ITEM_ID_BYTES,
                 " bytes.",
             ),
-            ListRefusal::RoomTooBig { limit: max } => limit(
+            ListFault::RoomTooBig { limit: max } => limit(
                 "A bookmark exceeds the ",
                 max,
                 "-byte limit. Use a shorter name, nickname or password.",
             ),
-            ListRefusal::ListTooBig => Self::described(
+            ListFault::TooBig => Self::described(
                 StanzaErrorCondition::ResourceConstraint,
                 StanzaErrorText::Static(
                     "The bookmark list is too large for one reply. Remove bookmarks first.",
                 ),
             ),
-            ListRefusal::Denied(denial) => denial.into(),
         }
     }
 }
 
-impl ListRefusal {
-    fn outcome(self) -> LegacyOutcome {
+impl ListFault {
+    pub(super) fn outcome(self) -> RequestOutcome {
         match self {
-            Self::MissingAddress => LegacyOutcome::Invalid,
+            Self::MissingAddress => RequestOutcome::Invalid,
             Self::TooManyRooms { .. }
             | Self::AddressTooLong
             | Self::RoomTooBig { .. }
-            | Self::ListTooBig => LegacyOutcome::Limit,
-            Self::Denied(denial) => match denial.outcome() {
-                RequestOutcome::Invalid => LegacyOutcome::Invalid,
-                RequestOutcome::Limit => LegacyOutcome::Limit,
-                RequestOutcome::Ok
-                | RequestOutcome::Refused
-                | RequestOutcome::Hidden
-                | RequestOutcome::Failed => LegacyOutcome::Failed,
-            },
+            | Self::TooBig => RequestOutcome::Limit,
         }
     }
 }
@@ -208,7 +190,7 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
             let list = self.view(owner, transaction, response).await;
             let outcome = list
                 .as_ref()
-                .map_or_else(|refusal| refusal.outcome(), |_| LegacyOutcome::Ok);
+                .map_or_else(|denial| denial.outcome().into(), |_| LegacyOutcome::Ok);
             self.metrics
                 .legacy_request(Method::PrivateXml, LegacyOperation::Read, outcome);
             list.map_err(HandlerError::from)
@@ -229,7 +211,7 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
                 let is_change = plan.changes_a_room() || !is_imported(owner, snapshot).await?;
                 Ok((is_change, plan))
             };
-            let (is_change, plan) = plan.await.map_err(|refusal| self.refuse_list(refusal))?;
+            let (is_change, plan) = plan.await.map_err(|denial| self.refuse_list(denial))?;
             if !is_change {
                 count_list(plan.tally, &self.metrics);
             }
@@ -249,7 +231,7 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
         Box::pin(async move {
             self.replace_rooms(owner, request, list, plan, transaction, hosts)
                 .await
-                .map_err(|refusal| self.refuse_list(refusal))
+                .map_err(|denial| self.refuse_list(denial))
         })
     }
 }
@@ -285,7 +267,7 @@ impl<S: Storage> Pep<S> {
         owner: &AccountKey,
         transaction: &S::Read,
         response: &mut Arena<A>,
-    ) -> Result<Element, ListRefusal> {
+    ) -> Result<Element, Denial> {
         let items = every_item(&self.owned(owner)?, NATIVE_NODE, transaction).await?;
         let mut native = Vec::with_capacity(items.len());
         let mut pace = Pace::default();
@@ -316,19 +298,19 @@ impl<S: Storage> Pep<S> {
         }
         legacy_view(rooms, stored.as_ref(), response).map_err(|error| {
             match build_refusal(error, Refusal::ReplyTooComplex) {
-                Refusal::ReplyTooComplex => ListRefusal::ListTooBig,
+                Refusal::ReplyTooComplex => ListFault::TooBig.into(),
                 refusal => refusal.into(),
             }
         })
     }
 
-    fn refuse_list(&self, refusal: ListRefusal) -> HandlerError {
+    fn refuse_list(&self, denial: Denial) -> HandlerError {
         self.metrics.legacy_request(
             Method::PrivateXml,
             LegacyOperation::Write,
-            refusal.outcome(),
+            denial.outcome().into(),
         );
-        refusal.into()
+        denial.into()
     }
 
     /// Refuses a list for all that it says alone before it reads a room, because an account can have many large ones.
@@ -342,18 +324,18 @@ impl<S: Storage> Pep<S> {
         earlier: ListPlan,
         transaction: &T,
         mut pace: Pace,
-    ) -> Result<ListPlan, ListRefusal> {
+    ) -> Result<ListPlan, Denial> {
         if self.notifier.is_behind(owner) {
-            return Err(Denial::Behind.into());
+            return Err(Denial::Behind);
         }
         let list = read_legacy(list, ListMode::Strict)?;
         if !list.rooms().iter().all(has_valid_id) {
-            return Err(ListRefusal::AddressTooLong);
+            return Err(ListFault::AddressTooLong.into());
         }
         let context = self.owned(owner)?;
         let limit = item_limit(&context, NATIVE_NODE, transaction).await?;
         if list.rooms().len() > limit {
-            return Err(ListRefusal::TooManyRooms { limit });
+            return Err(ListFault::TooManyRooms { limit }.into());
         }
         for room in list.rooms() {
             write_room(room, None, context.profile)?;
@@ -416,7 +398,7 @@ impl<S: Storage> Pep<S> {
         plan: ListPlan,
         transaction: &mut S::Write,
         hosts: &dyn HostLookup,
-    ) -> Result<Effects<A>, ListRefusal> {
+    ) -> Result<Effects<A>, Denial> {
         let mut plan = self
             .plan_list(owner, list, plan, transaction, Pace::within_a_write())
             .await?;
@@ -497,11 +479,11 @@ fn write_room(
     room: &Bookmark<'_>,
     old: Option<&NativePayload<'_>>,
     profile: &Profile,
-) -> Result<String, Refusal> {
+) -> Result<String, Denial> {
     let payload = native_payload(room, old).map_err(|_| Refusal::Internal)?;
     let limit = profile.max_item_bytes.get();
     if payload.len() > limit {
-        return Err(Refusal::PayloadTooBig { limit });
+        return Err(ListFault::RoomTooBig { limit }.into());
     }
     Ok(payload)
 }
@@ -511,7 +493,7 @@ async fn encode_room(
     room: &Bookmark<'_>,
     old: Option<&NativePayload<'_>>,
     profile: &Profile,
-) -> Result<String, Refusal> {
+) -> Result<String, Denial> {
     let payload = write_room(room, old, profile)?;
     if payload.len() > READABLE_BYTES {
         parse_payload(&payload).await.map_err(|error| match error {

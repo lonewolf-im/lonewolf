@@ -267,6 +267,7 @@ struct IqCall {
     request: Arena<GlobalChunkAllocator>,
     response: Arena<GlobalChunkAllocator>,
     sender: Jid,
+    target: Jid,
     query: Element,
 }
 
@@ -279,12 +280,20 @@ impl IqCall {
         Self::build("", Some(ver))
     }
 
+    fn to(mut self, target: &str) -> Self {
+        self.target =
+            Jid::parse_in(target, &mut self.request).unwrap_or_else(|error| panic!("{error}"));
+        self
+    }
+
     fn build(item_jid: &str, ver: Option<&str>) -> Self {
         let mut request =
             Arena::try_new(ArenaConfig::default()).unwrap_or_else(|error| panic!("{error}"));
         let response =
             Arena::try_new(ArenaConfig::default()).unwrap_or_else(|error| panic!("{error}"));
         let sender = Jid::parse_in("alice@example.com/desk", &mut request)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let target = Jid::parse_in("alice@example.com", &mut request)
             .unwrap_or_else(|error| panic!("{error}"));
         let item = (!item_jid.is_empty()).then(|| {
             Element::builder_in("item", NAMESPACE, &mut request)
@@ -309,6 +318,7 @@ impl IqCall {
             request,
             response,
             sender,
+            target,
             query,
         }
     }
@@ -323,6 +333,10 @@ impl IqCall {
             .sender
             .resolve(&self.request)
             .unwrap_or_else(|error| panic!("{error}"));
+        let target = self
+            .target
+            .resolve(&self.request)
+            .unwrap_or_else(|error| panic!("{error}"));
         let payload = self
             .query
             .resolve(&self.request)
@@ -330,7 +344,7 @@ impl IqCall {
         let discovery = Discovery::default();
         let request = IqRequest {
             sender,
-            target: sender.bare(),
+            target,
             discovery: &discovery,
             sessions: &NoSessions,
             requester: (kind == IqRequestType::Get).then_some(Requester::Owner),
@@ -665,6 +679,25 @@ fn roster_set_from_a_deleted_account_is_forbidden() {
     assert!(delivery.pushes.borrow().is_empty());
     handle_iq(&roster, IqRequestType::Get, "", &delivery)
         .unwrap_or_else(|error| panic!("{error:?}"));
+}
+
+#[test]
+fn the_handler_itself_refuses_the_roster_of_another_account() {
+    let (_directory, roster) = roster();
+    for name in ["alice@example.com", "bob@example.com"] {
+        create_account(&roster, &account(name));
+    }
+    let delivery = RecordingDelivery::default();
+    for (kind, item) in [
+        (IqRequestType::Get, ""),
+        (IqRequestType::Set, "carol@example.com"),
+    ] {
+        let mut call = IqCall::new(item).to("bob@example.com");
+        let error = block_on(call.handle(&roster, kind, &delivery))
+            .err()
+            .unwrap_or_else(|| panic!("{kind:?} was accepted"));
+        assert_eq!(error.condition(), StanzaErrorCondition::Forbidden);
+    }
 }
 
 #[test]

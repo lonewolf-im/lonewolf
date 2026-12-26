@@ -850,6 +850,35 @@ fn a_contact_that_was_asked_after_it_waited_is_tracked_like_any_other() -> TestR
 }
 
 #[test]
+fn clients_beside_the_places_of_refused_requests_are_asked_at_the_next_event() -> TestResult {
+    let publish = |test: &mut Harness| test.publish("n");
+    let announce = |test: &mut Harness| {
+        test.local(DESK, PresenceTransition::Initial, &sha1(&["z"]))?;
+        assert_eq!(test.requests().len(), 3);
+        test.answer(Err(DeliveryError));
+        Ok(())
+    };
+    let events: [fn(&mut Harness) -> TestResult; 2] = [publish, announce];
+    for event in events {
+        let mut test = Harness::new()?;
+        test.subscribe(ALICE, BOB, SubscriptionState::To)?;
+        for node in ["a", "b", "c", "d"] {
+            let jid = format!("{BOB}/{node}");
+            let available = ContactPresenceKind::Available;
+            test.remote(ALICE, &jid, available, &sha1(&[node]))?;
+        }
+        test.subscribe(ALICE, BOB, SubscriptionState::Both)?;
+        test.wire.full.set(true);
+        test.publish("n")?;
+        assert!(test.requests().is_empty());
+        test.wire.full.set(false);
+        event(&mut test)?;
+        assert_eq!(test.requests().len(), 2);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_few_stanzas_do_not_move_the_same_clients_again_and_again() {
     const WAITING: usize = 200;
     const CYCLES: usize = 10;

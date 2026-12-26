@@ -118,6 +118,7 @@ impl<A: ChunkAllocator, S: Storage> Observer<A, S> {
                 }
                 Sighting::Ask(query) => {
                     self.ask(query, storage, delivery);
+                    self.ask_overlooked(storage, delivery);
                     return Ok(());
                 }
             }
@@ -138,19 +139,37 @@ impl<A: ChunkAllocator, S: Storage> Observer<A, S> {
         for report in &introduction.known {
             deliver(report, &*self.sink, storage, delivery).await?;
         }
+        self.ask_overlooked(storage, delivery);
         Ok(())
     }
 
     fn ask(&self, query: Query, storage: &S, delivery: &dyn DeliveryHandle<A>) {
-        let sink = Arc::clone(&self.sink);
-        let storage = storage.clone();
-        let introduction = Introduction {
+        // Without room for the work, the dropped request leaves the resource without interest.
+        self.detach(storage, delivery, move || Introduction {
             queries: vec![query],
             ..Introduction::default()
-        };
-        // Without room for the work, the dropped request leaves the resource without interest.
+        });
+    }
+
+    /// Refused work frees its slot without a look at those that wait for it. They stay where they are until the server
+    /// has room for the work.
+    fn ask_overlooked(&self, storage: &S, delivery: &dyn DeliveryHandle<A>) {
+        if self.directory.has_overlooked() {
+            let directory = Arc::clone(&self.directory);
+            self.detach(storage, delivery, move || directory.overlooked());
+        }
+    }
+
+    fn detach(
+        &self,
+        storage: &S,
+        delivery: &dyn DeliveryHandle<A>,
+        introduction: impl FnOnce() -> Introduction + 'static,
+    ) {
+        let sink = Arc::clone(&self.sink);
+        let storage = storage.clone();
         let _ = delivery.detach(Box::new(move |delivery| {
-            Box::pin(async move { resolve(introduction, &*sink, &storage, delivery).await })
+            Box::pin(async move { resolve(introduction(), &*sink, &storage, delivery).await })
         }));
     }
 }

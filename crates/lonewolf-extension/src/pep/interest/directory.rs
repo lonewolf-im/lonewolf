@@ -531,6 +531,17 @@ impl Directory {
         }
     }
 
+    /// Whether a resource waits although there is room, because the server refused the work of an earlier request.
+    pub(super) fn has_overlooked(&self) -> bool {
+        self.state.lock().next_with_room().is_some()
+    }
+
+    pub(super) fn overlooked(self: &Arc<Self>) -> Introduction {
+        let mut introduction = Introduction::default();
+        self.admit(&mut self.state.lock(), &mut introduction);
+        introduction
+    }
+
     /// Records available presence.
     pub(super) fn sight(
         self: &Arc<Self>,

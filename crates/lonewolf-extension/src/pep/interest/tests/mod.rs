@@ -332,6 +332,18 @@ impl Harness {
         Ok(())
     }
 
+    /// Publishes an item that Bob may read.
+    fn publish(&mut self, node: &str) -> TestResult {
+        self.observer.start(&self.storage);
+        let mut introduction = Introduction::default();
+        self.directory
+            .introduce(ALICE, BOB, node, &mut introduction);
+        block_on(self.observer.introduce(introduction, &self.wire))
+            .map_err(|_| "failed introduction")?;
+        self.run();
+        Ok(())
+    }
+
     fn requests(&self) -> Vec<String> {
         self.wire
             .asked

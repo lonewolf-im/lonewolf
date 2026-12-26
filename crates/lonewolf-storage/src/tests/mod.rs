@@ -229,6 +229,7 @@ macro_rules! storage_contract_tests {
             vcard::vcard_missing_accounts_reject_replacement_and_allow_repeated_removal,
             vcard::vcard_concurrent_writers_observe_only_complete_documents,
             private::private_xml_round_trip_isolates_owners_namespaces_and_names,
+            private::private_xml_entries_list_the_elements_of_one_owner_with_their_sizes,
             private::private_xml_updates_apply_in_order_and_the_last_change_wins,
             private::private_xml_quota_counts_items_and_bytes_and_rejections_change_nothing,
             private::private_xml_over_quota_accounts_can_shrink_but_not_grow,

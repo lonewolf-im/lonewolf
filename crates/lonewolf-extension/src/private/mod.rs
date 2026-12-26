@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::private::{
-    PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
+    PrivateXmlChange, PrivateXmlEntry, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads,
+    PrivateXmlWrites,
 };
 use lonewolf_storage::{Storage, StorageErrorKind};
 use lonewolf_util::arena::{Arena, ArenaError, ArenaRead, ChunkAllocator};
@@ -218,77 +219,57 @@ impl<A: ChunkAllocator, S: Storage> Private<A, S> {
         scratch: &mut Arena<A>,
     ) -> Result<PreparedSet<'a, A, S>, HandlerError> {
         let owner = owner(&request)?;
-        let sent = elements(&request.payload)?;
-        if sent.is_empty() {
-            return Err(described(StanzaErrorCondition::NotAcceptable, NO_ELEMENT));
-        }
         let quota = self.quota(&owner);
-        let inherited = inherited(&request)?;
-        let mut elements = Vec::with_capacity(sent.len());
-        for element in sent {
-            let document = if is_empty(&element)? {
-                None
-            } else {
-                let document = detached::encode(
-                    &element,
-                    inherited,
-                    usize::MAX,
-                    NonZeroUsize::MAX,
-                    scratch,
-                    |root| root.name() == element.name() && root.namespace() == element.namespace(),
-                )
-                .await
-                .map_err(encode_error)?;
-                Some(document)
-            };
-            elements.push((element, document));
-        }
-
+        // A set that waits holds nothing but its request.
         let turn = self.saves.wait(&owner).await;
         let snapshot = storage
             .begin_read()
             .await
             .map_err(|error| failure(error.kind(), "private_xml_begin_read"))?;
-        let changes = changes(&elements);
-        snapshot
-            .check_private_xml(&owner, &changes, quota)
+        let elements = elements(&request.payload)?;
+        if elements.is_empty() {
+            return Err(described(StanzaErrorCondition::NotAcceptable, NO_ELEMENT));
+        }
+        let stored = snapshot
+            .private_xml_entries(&owner)
             .await
-            .map_err(|error| write_error(error, quota))?;
-        // The last element with a name is the one that stays stored.
-        let place = elements
-            .iter()
-            .rposition(|(element, _)| is_legacy_list(element));
-        let list = match self.link.bookmarks(owner.domain()).zip(place) {
-            Some((bookmarks, place)) => bookmarks
-                .plan(&owner, &elements[place].0, &snapshot)
+            .map_err(|error| storage_error(error, "private_xml_read"))?;
+        let documents = documents(elements, &stored, inherited(&request)?, quota, scratch).await?;
+        let list = match self.link.bookmarks(owner.domain()).zip(list(&request)?) {
+            Some((bookmarks, list)) => bookmarks
+                .plan(&owner, &list, &snapshot)
                 .await?
-                .map(|plan| (bookmarks, place, plan)),
+                .map(|plan| (bookmarks, list, plan)),
             None => None,
         };
-        if list.is_none() && are_stored(&owner, &changes, &snapshot).await {
+        if list.is_none() && are_stored(&owner, &changes(&documents), &snapshot).await {
             return Ok(PreparedSet::Unchanged);
         }
         Ok(PreparedSet::Planned(Box::new(Save {
             request,
             owner,
             quota,
-            elements,
+            documents,
             list,
             turn,
         })))
     }
 }
 
-/// An element that a client saves, with the document to store unless the element is empty.
-type Saved<'a, A> = (ElementRef<'a, Arena<A>>, Option<String>);
+/// An element that changes, with the document to store or `None` to remove it.
+type Changed<'a, A> = (ElementRef<'a, Arena<A>>, Option<String>);
 
 struct Save<'a, A: ChunkAllocator, S: Storage> {
     request: IqRequest<'a, A>,
     owner: AccountKey,
     quota: PrivateXmlQuota,
-    elements: Vec<Saved<'a, A>>,
-    /// Set when the bookmark list, which has this place among the elements, changes the bookmarks.
-    list: Option<(&'a dyn PrivateBookmarks<A, S>, usize, ListPlan)>,
+    documents: Vec<Changed<'a, A>>,
+    /// Set when the bookmark list of the request changes the bookmarks.
+    list: Option<(
+        &'a dyn PrivateBookmarks<A, S>,
+        ElementRef<'a, Arena<A>>,
+        ListPlan,
+    )>,
     turn: Turn,
 }
 
@@ -306,28 +287,21 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for Save<'_, A, S> {
                 request,
                 owner,
                 quota,
-                elements,
+                documents,
                 list,
                 turn,
             } = *self;
             let Effects {
                 accounts, deliver, ..
             } = match list {
-                Some((bookmarks, place, plan)) => bookmarks
-                    .replace(
-                        &owner,
-                        &request,
-                        &elements[place].0,
-                        plan,
-                        transaction,
-                        hosts,
-                    )
+                Some((bookmarks, list, plan)) => bookmarks
+                    .replace(&owner, &request, &list, plan, transaction, hosts)
                     .await
                     .map_err(IqError::without_payload)?,
                 None => Effects::none(),
             };
             transaction
-                .update_private_xml(&owner, &changes(&elements), quota)
+                .update_private_xml(&owner, &changes(&documents), quota)
                 .await
                 .map_err(|error| IqError::without_payload(write_error(error, quota)))?;
             Ok(Effects::new(accounts, move |delivery| {
@@ -339,8 +313,8 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for Save<'_, A, S> {
     }
 }
 
-fn changes<'a, A: ChunkAllocator>(elements: &'a [Saved<'_, A>]) -> Vec<PrivateXmlChange<'a>> {
-    elements
+fn changes<'a, A: ChunkAllocator>(documents: &'a [Changed<'_, A>]) -> Vec<PrivateXmlChange<'a>> {
+    documents
         .iter()
         .map(|(element, document)| PrivateXmlChange {
             namespace: element.namespace(),
@@ -388,6 +362,95 @@ fn elements<'a, R: ArenaRead>(
         }
     }
     Ok(elements)
+}
+
+/// The last bookmark list of a set, which is the one that stays stored. An empty one counts too, because it removes the
+/// bookmarks even when no list is stored.
+fn list<'a, A: ChunkAllocator>(
+    request: &IqRequest<'a, A>,
+) -> Result<Option<ElementRef<'a, Arena<A>>>, HandlerError> {
+    let elements = elements(&request.payload)?;
+    Ok(elements.into_iter().rfind(is_legacy_list))
+}
+
+#[cfg(test)]
+thread_local! {
+    static NAMESPACES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Keeps the last element with each name and namespace, in reverse order.
+fn last_elements<'a, R: ArenaRead>(elements: Vec<ElementRef<'a, R>>) -> Vec<ElementRef<'a, R>> {
+    // The same address and length mean the same text, so a shared declaration is read only once.
+    let mut addresses = BTreeMap::new();
+    let mut namespaces = BTreeMap::new();
+    let mut seen = BTreeSet::new();
+    elements
+        .into_iter()
+        .rev()
+        .filter(|element| {
+            let namespace = element.namespace();
+            let id = *addresses
+                .entry((namespace.as_ptr(), namespace.len()))
+                .or_insert_with(|| {
+                    #[cfg(test)]
+                    NAMESPACES_READ.with(|total| total.set(total.get() + 1));
+                    let next = namespaces.len();
+                    *namespaces.entry(namespace).or_insert(next)
+                });
+            seen.insert((element.name(), id))
+        })
+        .collect()
+}
+
+/// Pairs each element that changes with its document, or with `None` to remove it.
+///
+/// Fails as soon as the documents together cannot fit, whatever they replace, and in the end when storage would refuse
+/// them.
+async fn documents<'a, A: ChunkAllocator>(
+    elements: Vec<ElementRef<'a, Arena<A>>>,
+    stored: &[PrivateXmlEntry],
+    inherited: Inherited<'_>,
+    quota: PrivateXmlQuota,
+    scratch: &mut Arena<A>,
+) -> Result<Vec<Changed<'a, A>>, HandlerError> {
+    let before = stored.iter().fold((0, 0usize), |(items, bytes), entry| {
+        (items + 1, bytes.saturating_add(entry.bytes))
+    });
+    let mut after = before;
+    // An account above a lowered quota can still store what does not make it grow.
+    let mut items = quota.max_items.get().max(before.0);
+    let mut bytes = quota.max_bytes.get().max(before.1);
+    let stored = stored
+        .iter()
+        .map(|entry| ((&*entry.name, &*entry.namespace), entry.bytes))
+        .collect::<BTreeMap<_, _>>();
+    let mut documents = Vec::new();
+    for element in last_elements(elements) {
+        let key = (element.name(), element.namespace());
+        let replaced = stored.get(&key);
+        if let Some(bytes) = replaced {
+            after = (after.0 - 1, after.1 - bytes);
+        }
+        if is_empty(&element)? {
+            if replaced.is_some() {
+                documents.push((element, None));
+            }
+            continue;
+        }
+        items = items.checked_sub(1).ok_or_else(|| quota_error(quota))?;
+        let document = detached::encode(&element, inherited, bytes, None, scratch, |root| {
+            (root.name(), root.namespace()) == key
+        })
+        .await
+        .map_err(|error| encode_error(error, quota))?;
+        bytes -= document.len();
+        after = (after.0 + 1, after.1.saturating_add(document.len()));
+        documents.push((element, Some(document)));
+    }
+    if !quota.allows(before, after) {
+        return Err(quota_error(quota));
+    }
+    Ok(documents)
 }
 
 fn reserved(namespace: &str) -> bool {
@@ -503,14 +566,12 @@ fn quota_error(quota: PrivateXmlQuota) -> HandlerError {
     )
 }
 
-fn encode_error(error: EncodeError) -> HandlerError {
+fn encode_error(error: EncodeError, quota: PrivateXmlQuota) -> HandlerError {
     match error {
         EncodeError::InvalidSpace | EncodeError::InheritedSpace => {
             described(StanzaErrorCondition::BadRequest, SPACE)
         }
-        EncodeError::TooLarge { .. } => {
-            build_error(BuildError::Allocation(ArenaError::CapacityOverflow))
-        }
+        EncodeError::TooLarge { .. } => quota_error(quota),
         EncodeError::TooManyAttributes => described(
             StanzaErrorCondition::ResourceConstraint,
             "Private XML has too many XML attributes. Reduce the attributes of the stored element.",

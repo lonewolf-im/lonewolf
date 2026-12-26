@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use ::redb::{ReadableTable, TableDefinition, WriteTransaction};
 
 use super::{
-    PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
-    StoredPrivateXml,
+    PrivateXmlChange, PrivateXmlEntry, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads,
+    PrivateXmlWrites, StoredPrivateXml,
 };
 use crate::account::AccountKey;
-use crate::account::redb::{ACCOUNTS, account_exists};
+use crate::account::redb::account_exists;
 use crate::redb::{RedbBackendRead, RedbBackendWrite, storage_error};
 use crate::{StorageError, StorageErrorKind};
 
@@ -70,33 +70,27 @@ macro_rules! private_reads {
                 .await
             }
 
-            async fn check_private_xml(
+            async fn private_xml_entries(
                 &self,
                 owner: &AccountKey,
-                changes: &[PrivateXmlChange<'_>],
-                quota: PrivateXmlQuota,
-            ) -> Result<(), PrivateXmlError> {
+            ) -> Result<Vec<PrivateXmlEntry>, PrivateXmlError> {
                 let owner = Box::<str>::from(owner.as_str());
-                let changes = changes
-                    .iter()
-                    .map(|change| {
-                        (
-                            ElementKey::new(&owner, change.namespace, change.name),
-                            change.xml.map(str::len),
-                        )
-                    })
-                    .collect::<Vec<_>>();
                 self.read(move |transaction| {
-                    let accounts = transaction.open_table(ACCOUNTS).map_err(storage_error)?;
-                    if accounts.get(&*owner).map_err(storage_error)?.is_none() {
-                        return Err(PrivateXmlError::NoAccount);
-                    }
                     let table = transaction.open_table(ELEMENTS).map_err(storage_error)?;
-                    let last: BTreeMap<_, _> = changes
-                        .iter()
-                        .map(|(key, bytes)| (key.parts(), *bytes))
-                        .collect();
-                    check_quota(&table, &owner, last, quota)
+                    let end = owner_end(&owner);
+                    table
+                        .range((owner.as_ref(), "", "")..(end.as_str(), "", ""))
+                        .map_err(storage_error)?
+                        .map(|entry| {
+                            let (key, value) = entry.map_err(storage_error)?;
+                            let (_, namespace, name) = key.value();
+                            Ok(PrivateXmlEntry {
+                                namespace: namespace.into(),
+                                name: name.into(),
+                                bytes: value.value().len(),
+                            })
+                        })
+                        .collect()
                 })
                 .await
             }
@@ -133,8 +127,23 @@ impl PrivateXmlWrites for RedbBackendWrite {
             for (key, xml) in &changes {
                 last.insert(key.parts(), xml.as_deref());
             }
-            let sizes = last.iter().map(|(key, xml)| (*key, xml.map(str::len)));
-            check_quota(&table, &owner, sizes, quota)?;
+            let before = usage(&table, &owner)?;
+            let (mut items, mut bytes) = before;
+            for (key, xml) in &last {
+                if let Some(old) = table.get(*key).map_err(storage_error)? {
+                    items = items.checked_sub(1).ok_or_else(corrupt)?;
+                    bytes = bytes.checked_sub(old.value().len()).ok_or_else(corrupt)?;
+                }
+                if let Some(xml) = xml {
+                    items = items.checked_add(1).ok_or(PrivateXmlError::QuotaExceeded)?;
+                    bytes = bytes
+                        .checked_add(xml.len())
+                        .ok_or(PrivateXmlError::QuotaExceeded)?;
+                }
+            }
+            if !quota.allows(before, (items, bytes)) {
+                return Err(PrivateXmlError::QuotaExceeded);
+            }
             for (key, xml) in last {
                 match xml {
                     Some(xml) => {
@@ -165,38 +174,6 @@ impl PrivateXmlWrites for RedbBackendWrite {
         })
         .await
     }
-}
-
-/// Takes the new size of each changed element, or `None` for one that goes.
-fn check_quota<'k, T>(
-    table: &T,
-    owner: &str,
-    changes: impl IntoIterator<Item = ((&'k str, &'k str, &'k str), Option<usize>)>,
-    quota: PrivateXmlQuota,
-) -> Result<(), PrivateXmlError>
-where
-    T: ReadableTable<(&'static str, &'static str, &'static str), &'static [u8]>,
-{
-    let (before_items, before_bytes) = usage(table, owner)?;
-    let (mut items, mut bytes) = (before_items, before_bytes);
-    for (key, new) in changes {
-        if let Some(old) = table.get(key).map_err(storage_error)? {
-            items = items.checked_sub(1).ok_or_else(corrupt)?;
-            bytes = bytes.checked_sub(old.value().len()).ok_or_else(corrupt)?;
-        }
-        if let Some(new) = new {
-            items = items.checked_add(1).ok_or(PrivateXmlError::QuotaExceeded)?;
-            bytes = bytes
-                .checked_add(new)
-                .ok_or(PrivateXmlError::QuotaExceeded)?;
-        }
-    }
-    if (items > quota.max_items.get() && items > before_items)
-        || (bytes > quota.max_bytes.get() && bytes > before_bytes)
-    {
-        return Err(PrivateXmlError::QuotaExceeded);
-    }
-    Ok(())
 }
 
 fn usage<T: ReadableTable<(&'static str, &'static str, &'static str), &'static [u8]>>(

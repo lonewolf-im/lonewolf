@@ -757,7 +757,7 @@ async fn encode_payload<A: ChunkAllocator>(
         payload,
         inherited,
         profile.max_item_bytes.get(),
-        profile.max_item_bytes,
+        Some(profile.max_item_bytes),
         scratch,
         |root| root.name() == payload.name() && root.namespace() == payload.namespace(),
     )

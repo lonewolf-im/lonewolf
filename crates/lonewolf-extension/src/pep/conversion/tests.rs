@@ -477,6 +477,17 @@ fn an_empty_list_removes_every_bookmark() -> TestResult {
 
     account.save("")??;
     assert!(account.0.run()?.is_empty());
+
+    account.publish("d@r", &native("D"))?;
+    account.0.run()?;
+    account.save("")??;
+    assert_eq!(
+        account.0.run()?,
+        [format!(
+            r#"{PHONE}: <items node="{NATIVE_NODE}"><retract id="d@r"/></items>"#
+        )]
+    );
+    assert!(account.native()?.is_empty());
     Ok(())
 }
 

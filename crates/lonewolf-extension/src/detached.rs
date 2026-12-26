@@ -56,6 +56,11 @@ impl From<ParseError> for Unreadable {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WRITTEN_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 struct BoundedOutput {
     bytes: usize,
     limit: usize,
@@ -76,6 +81,8 @@ impl fmt::Write for BoundedOutput {
         if let Some(output) = &mut self.output {
             output.push_str(value);
         }
+        #[cfg(test)]
+        WRITTEN_BYTES.with(|total| total.set(total.get() + value.len()));
         self.bytes = bytes;
         Ok(())
     }
@@ -111,13 +118,13 @@ pub(crate) fn check_space<R: ArenaRead>(element: &ElementRef<'_, R>) -> Result<(
 /// written inside it and none of the stream namespace, then proves that [`parse`] accepts the result and that `check`
 /// holds for the parsed root.
 ///
-/// The size limit applies before any copy is made, to the element less the root declarations that the document leaves
-/// out, and again to the final document.
+/// `ceiling` applies before any copy is made, to the element less the root declarations that the document leaves out.
+/// Without a `ceiling`, the element is not measured first. `limit` applies to the document while it is written.
 pub(crate) async fn encode<A: ChunkAllocator>(
     element: &ElementRef<'_, Arena<A>>,
     inherited: Inherited<'_>,
     limit: usize,
-    ceiling: NonZeroUsize,
+    ceiling: Option<NonZeroUsize>,
     scratch: &mut Arena<A>,
     check: impl FnOnce(&ElementRef<'_, Arena<GlobalChunkAllocator>>) -> bool,
 ) -> Result<String, EncodeError> {
@@ -131,25 +138,29 @@ pub(crate) async fn encode<A: ChunkAllocator>(
     if root_space.is_none() && inherited.space == Some(XmlSpace::Invalid) {
         return Err(EncodeError::InheritedSpace);
     }
-    let limit = limit.min(ceiling.get());
-    let left_out = element
-        .detached_declaration_bytes()
-        .map_err(|_| EncodeError::Internal)?;
     let mut output = BoundedOutput {
         bytes: 0,
-        limit: limit.saturating_add(left_out),
+        limit,
         exceeded: false,
         output: None,
     };
-    output.write(element).map_err(|error| match error {
-        EncodeError::TooLarge { .. } => EncodeError::TooLarge { limit },
-        error => error,
-    })?;
+    if let Some(ceiling) = ceiling {
+        let left_out = element
+            .detached_declaration_bytes()
+            .map_err(|_| EncodeError::Internal)?;
+        output.limit = ceiling.get().saturating_add(left_out);
+        output.write(element).map_err(|error| match error {
+            EncodeError::TooLarge { .. } => EncodeError::TooLarge {
+                limit: ceiling.get(),
+            },
+            error => error,
+        })?;
+    }
     let lang_missing = element
         .attribute("lang", XML_NAMESPACE)
         .map_err(|_| EncodeError::Internal)?
         .is_none();
-    output.output = Some(String::with_capacity(output.bytes));
+    output.output = Some(String::with_capacity(output.bytes.min(limit)));
     output.bytes = 0;
     output.limit = limit;
     let mut builder = element
@@ -176,6 +187,7 @@ pub(crate) async fn encode<A: ChunkAllocator>(
         .map_err(|_| EncodeError::Internal)?;
     output.write(&materialized)?;
     let document = output.output.ok_or(EncodeError::Internal)?;
+    let ceiling = ceiling.unwrap_or(NonZeroUsize::MAX);
     let parsed = parse_document(&document, ceiling)
         .await
         .map_err(|error| match error {
@@ -248,13 +260,18 @@ async fn parse_document(
 
 #[cfg(test)]
 mod tests {
+    use std::error::Error;
     use std::fmt::Write;
+    use std::num::NonZeroUsize;
 
-    use lonewolf_util::arena::{AllocationError, ArenaError};
+    use futures_executor::block_on;
+    use lonewolf_util::arena::{
+        AllocationError, Arena, ArenaConfig, ArenaError, GlobalChunkAllocator,
+    };
     use lonewolf_xmpp::parser::ParseError;
     use lonewolf_xmpp::stanza::BuildError;
 
-    use super::{BoundedOutput, Unreadable};
+    use super::{BoundedOutput, Inherited, Unreadable, encode, parse_document};
 
     #[test]
     fn a_document_is_not_corrupt_when_the_memory_ran_out() {
@@ -268,6 +285,32 @@ mod tests {
             let error = ParseError::Build(BuildError::Allocation(error));
             assert_eq!(Unreadable::from(error), expected);
         }
+    }
+
+    #[test]
+    fn the_space_reserved_up_front_stays_within_the_limit() -> Result<(), Box<dyn Error>> {
+        block_on(async {
+            let prefix = "p".repeat(1_000);
+            let sent = format!("<query xmlns:{prefix}='urn:test'><{prefix}:a/></query>");
+            let parsed = parse_document(&sent, NonZeroUsize::MAX).await?;
+            let query = parsed.value().resolve(parsed.arena())?;
+            let element = query.child("a", "urn:test")?.ok_or("missing element")?;
+            for ceiling in [None, NonZeroUsize::new(10_000)] {
+                let mut scratch = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())?;
+                let document = encode(
+                    &element,
+                    Inherited::default(),
+                    500,
+                    ceiling,
+                    &mut scratch,
+                    |_| true,
+                )
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+                assert!(document.capacity() <= 500);
+            }
+            Ok(())
+        })
     }
 
     #[test]

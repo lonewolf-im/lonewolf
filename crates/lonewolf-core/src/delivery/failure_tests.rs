@@ -16,8 +16,8 @@ use lonewolf_storage::muc::{
 };
 use lonewolf_storage::offline::*;
 use lonewolf_storage::private::{
-    PrivateXmlChange, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads, PrivateXmlWrites,
-    StoredPrivateXml,
+    PrivateXmlChange, PrivateXmlEntry, PrivateXmlError, PrivateXmlQuota, PrivateXmlReads,
+    PrivateXmlWrites, StoredPrivateXml,
 };
 use lonewolf_storage::pubsub::{
     NewPubsubItem, PubsubError, PubsubItemIdPage, PubsubItemPage, PubsubPageLimits, PubsubPut,
@@ -199,12 +199,10 @@ impl PrivateXmlReads for FailedCommit {
         unreachable!("commit test cannot use storage operations")
     }
 
-    async fn check_private_xml(
+    async fn private_xml_entries(
         &self,
         _: &AccountKey,
-        _: &[PrivateXmlChange<'_>],
-        _: PrivateXmlQuota,
-    ) -> Result<(), PrivateXmlError> {
+    ) -> Result<Vec<PrivateXmlEntry>, PrivateXmlError> {
         unreachable!("commit test cannot use storage operations")
     }
 }

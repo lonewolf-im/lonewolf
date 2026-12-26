@@ -492,6 +492,9 @@ fn non_blocklist_traits_forward_unchanged() -> TestResult {
                 .private_xml(&owner, private.namespace, private.name)
                 .await?
         );
+        let entries = reader.private_xml_entries(&owner).await?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries, inner.private_xml_entries(&owner).await?);
         assert_eq!(
             reader.roster_subscription(&owner, &contact.jid).await?,
             Some(subscription),

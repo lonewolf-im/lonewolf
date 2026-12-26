@@ -6,20 +6,20 @@ use super::*;
 use crate::pubsub::ERRORS_NAMESPACE;
 
 /// The item where clients keep their list.
-const CURRENT: &str = "current";
+pub(super) const CURRENT: &str = "current";
 
 fn publish_of(id: &str, payload: &str) -> String {
     format!("<publish node='{LEGACY_NAMESPACE}'><item id='{id}'>{payload}</item></publish>")
 }
 
-/// The notification of a list that a client published.
-fn list_news(to: &str, rooms: &str) -> String {
+/// The notification of a list.
+pub(super) fn list_news(to: &str, rooms: &str) -> String {
     let list = stored_xml(rooms);
     format!(r#"{to}: <items node="{LEGACY_NAMESPACE}"><item id="{CURRENT}">{list}</item></items>"#)
 }
 
 impl Account {
-    fn publish_list(&self, rooms: &str) -> TestResult<Result<String, Refused>> {
+    pub(super) fn publish_list(&self, rooms: &str) -> TestResult<Result<String, Refused>> {
         self.publish_list_while(rooms, async || Ok(()))
     }
 
@@ -57,11 +57,11 @@ impl Account {
         }))
     }
 
-    fn read_node(&self) -> TestResult<Result<String, Refused>> {
+    pub(super) fn read_node(&self) -> TestResult<Result<String, Refused>> {
         self.items_as(DESK, &format!("<items node='{LEGACY_NAMESPACE}'/>"))
     }
 
-    fn change_node(&self, namespace: &str, action: &str) -> TestResult {
+    pub(super) fn change_node(&self, namespace: &str, action: &str) -> TestResult {
         self.0.set_in(namespace, PHONE, action)??;
         Ok(())
     }
@@ -125,6 +125,7 @@ fn a_published_list_changes_only_the_rooms_that_differ() -> TestResult {
         account.samples()?,
         [
             r#"legacy_requests_total{method="legacy_node",operation="write",outcome="ok"} 3"#,
+            r#"legacy_requests_total{method="legacy_node",operation="notify",outcome="ok"} 1"#,
             r#"changes_total{source="legacy_node",change="added"} 3"#,
             r#"changes_total{source="legacy_node",change="replaced"} 1"#,
             r#"changes_total{source="legacy_node",change="removed"} 1"#,
@@ -445,7 +446,7 @@ fn no_items() -> String {
 }
 
 /// A list as a client reads it.
-fn bare_list(rooms: &str) -> String {
+pub(super) fn bare_list(rooms: &str) -> String {
     format!(r#"<storage xmlns="{LEGACY_NAMESPACE}">{rooms}</storage>"#)
 }
 

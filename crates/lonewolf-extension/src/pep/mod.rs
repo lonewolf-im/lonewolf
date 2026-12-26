@@ -20,7 +20,7 @@ use prometheus_client::collector::Collector;
 use serde::Deserialize;
 
 use crate::account::AccountHandler;
-use crate::bookmarks::{COMPAT_FEATURE, LEGACY_NAMESPACE, Link, NATIVE_NODE};
+use crate::bookmarks::{COMPAT_FEATURE, COMPAT_PEP_FEATURE, LEGACY_NAMESPACE, Link, NATIVE_NODE};
 use crate::delivery::{DeliveryFuture, DeliveryHandle, HandlerError, HostLookup};
 use crate::discovery::{DiscoScope, Identity};
 use crate::gates::Gates;
@@ -62,7 +62,7 @@ const IDENTITY: Identity = Identity {
     name: None,
 };
 const PUBLISH_OPTIONS_FEATURE: &str = "http://jabber.org/protocol/pubsub#publish-options";
-const ACCOUNT_FEATURES: [&str; 29] = [
+const ACCOUNT_FEATURES: [&str; 30] = [
     NAMESPACE,
     "http://jabber.org/protocol/pubsub#pubsub-on-a-jid",
     "http://jabber.org/protocol/pubsub#publish",
@@ -92,6 +92,7 @@ const ACCOUNT_FEATURES: [&str; 29] = [
     "http://jabber.org/protocol/pubsub#last-published",
     "http://jabber.org/protocol/pubsub#presence-notifications",
     "http://jabber.org/protocol/pubsub#presence-subscribe",
+    COMPAT_PEP_FEATURE,
 ];
 const MAX_NODE_SUBSCRIPTIONS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 

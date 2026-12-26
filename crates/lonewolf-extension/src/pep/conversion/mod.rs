@@ -39,6 +39,7 @@ mod import;
 mod node;
 
 pub(super) use import::BookmarkImport;
+pub(super) use node::ListItem;
 
 type Document = Parsed<Element, GlobalChunkAllocator>;
 /// The text of a stored list, unless it is not even text.
@@ -185,6 +186,13 @@ impl<'a> Room<'a> {
         })
     }
 
+    /// The bytes of what a list shows of the room.
+    fn text_len(&self) -> usize {
+        let fields = [&self.name, &self.nick, &self.password];
+        let fields = fields.into_iter().flatten().map(|field| field.len());
+        self.id.len() + fields.sum::<usize>()
+    }
+
     fn bookmark(&self) -> Bookmark<'_> {
         Bookmark {
             jid: self.id,
@@ -211,7 +219,7 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
                     source: BookmarkSource::PrivateXml,
                     stored: stored_list(owner, transaction).await?,
                 };
-                view.build_in(transaction, response).await
+                view.build_in(transaction, |_| Ok(()), response).await
             };
             let list = list.await;
             let outcome = list
@@ -306,17 +314,22 @@ struct View<'a> {
 
 impl View<'_> {
     /// Fails when any part of the list cannot be read. A client that got a shorter list would save it and so remove the
-    /// rest.
+    /// rest. `check` gets the bytes of text of the native rooms after each one, and can stop the work with an error.
     async fn build_in<A: ChunkAllocator, T: PubsubReads + BookmarkReads>(
         &self,
         transaction: &T,
+        check: impl Fn(usize) -> Result<(), Denial>,
         response: &mut Arena<A>,
     ) -> Result<Element, Denial> {
         let items = every_item(&self.context, NATIVE_NODE, transaction).await?;
         let mut native = Vec::with_capacity(items.len());
         let mut pace = Pace::default();
+        let mut text = 0;
         for item in &items {
-            native.push(Room::load(item).await?);
+            let room = Room::load(item).await?;
+            text += room.text_len();
+            native.push(room);
+            check(text)?;
             pace.spend(item.payload.len()).await;
         }
         let is_imported = is_imported(self.owner, self.source, transaction).await?;

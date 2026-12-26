@@ -75,6 +75,18 @@ struct Candidates {
 }
 
 impl Candidates {
+    async fn load(owner: &AccountKey, xml: &StoredList, profile: &Profile) -> Result<Self, Denial> {
+        match load_list(xml).await {
+            Ok(document) => Self::read(&document, profile).await,
+            // No later attempt can read it either.
+            Err(error @ Unreadable::Corrupt) => {
+                log_failure(owner, unreadable(error, LIST_DECODE).into());
+                Ok(Self::default())
+            }
+            Err(error @ Unreadable::Overloaded) => Err(unreadable(error, LIST_DECODE).into()),
+        }
+    }
+
     async fn read(document: &Document, profile: &Profile) -> Result<Self, Denial> {
         let list = document
             .value()
@@ -123,17 +135,7 @@ impl<S: Storage> Pep<S> {
         };
         let context = self.owned(owner)?;
         // Every other write of the server waits while a write transaction is open, so this comes first.
-        let mut candidates = match load_list(&xml).await {
-            Ok(document) => Candidates::read(&document, context.profile).await?,
-            // No later attempt can read it either.
-            Err(error @ Unreadable::Corrupt) => {
-                log_failure(owner, unreadable(error, LIST_DECODE).into());
-                Candidates::default()
-            }
-            Err(error @ Unreadable::Overloaded) => {
-                return Err(unreadable(error, LIST_DECODE).into());
-            }
-        };
+        let mut candidates = Candidates::load(owner, &xml, context.profile).await?;
 
         let mut transaction = storage
             .begin_write()

@@ -28,7 +28,7 @@ pub(super) struct Lane {
 impl Lanes {
     pub(super) fn is_full(&self, account: &AccountKey) -> bool {
         self.waiting.lock().get(account).is_some_and(|jobs| {
-            let changes: usize = jobs.iter().map(|job| job.changes.weight()).sum();
+            let changes: usize = jobs.iter().map(Job::weight).sum();
             changes >= MAX_WAITING_CHANGES
         })
     }
@@ -37,6 +37,10 @@ impl Lanes {
     pub(super) fn push(self: &Arc<Self>, account: &AccountKey, job: Job) -> Option<Lane> {
         let mut waiting = self.waiting.lock();
         if let Some(jobs) = waiting.get_mut(account) {
+            if matches!(job, Job::List { .. }) {
+                // One list is enough, because it shows the state at the time when it is sent.
+                jobs.retain(|job| !matches!(job, Job::List { .. }));
+            }
             jobs.push_back(job);
             return None;
         }

@@ -51,6 +51,8 @@ label! {
         Retract => "retract",
         Delete => "delete",
         Purge => "purge",
+        /// All bookmarks of the account in one item.
+        BookmarkList => "bookmark_list",
     }
 }
 

@@ -6,24 +6,26 @@ use std::mem::take;
 
 use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
-use lonewolf_storage::bookmarks::BookmarkSource;
+use lonewolf_storage::bookmarks::{BookmarkReads, BookmarkSource};
 use lonewolf_storage::pubsub::{PubsubReads, StoredPubsubItem};
-use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::stanza::{Element, ElementRef};
 
 use super::super::metrics::{
     LegacyOperation, LegacyOutcome, Operation, PepMetrics, RequestOutcome,
 };
+use super::super::notify::Announcement;
 use super::super::requester::pubsub_refusal;
 use super::super::{Denial, Pace, Pep, news_of, require_account, storage_refusal};
-use super::{ListFault, ListPlan, View, count_list};
+use super::{ListFault, ListPlan, StoredList, View, count_list};
 use crate::bookmarks::{LEGACY_NAMESPACE, NATIVE_NODE, is_legacy_list};
 use crate::delivery::{HostLookup, SessionLookup};
+use crate::detached::Inherited;
 use crate::gates::Turn;
 use crate::iq::{IqError, IqFuture, IqReply, PlannedSet, PreparedSet};
 use crate::pubsub::{
-    Action, Envelope, Items, Publication, Publish, Refusal, Request, close_node,
-    encode_publication, publish_encoded, retrieve, retrieve_showing,
+    Action, Context, Envelope, Items, Profile, Publication, Publish, Refusal, Request, Standing,
+    close_node, encode_payload, encode_publication, publish_encoded, retrieve, retrieve_showing,
 };
 
 const SOURCE: BookmarkSource = BookmarkSource::LegacyNode;
@@ -117,15 +119,11 @@ impl<S: Storage> Pep<S> {
     ) -> Result<Element, Denial> {
         let context = self.owned(owner)?;
         let is_asked = |id: &str| request.ids.is_empty() || request.ids.contains(&id);
-        let (newest, stored) = match last_item(owner, LEGACY_NAMESPACE, transaction).await? {
-            Some(mut item) => {
-                let stored = take(&mut item.payload).into_boxed_str();
-                (item, Some(Ok(stored)))
-            }
-            None if is_asked(CURRENT) && has_rooms(owner, transaction).await? => {
-                (unpublished(), None)
-            }
-            None => return Ok(retrieve(&context, request, transaction, response).await?),
+        let newest = ListItem::find(owner, transaction).await?;
+        let Some(ListItem { item, stored }) =
+            newest.filter(|newest| newest.stored.is_some() || is_asked(CURRENT))
+        else {
+            return Ok(retrieve(&context, request, transaction, response).await?);
         };
         let mut is_shown = false;
         let show = async |response: &mut Arena<A>| {
@@ -136,9 +134,9 @@ impl<S: Storage> Pep<S> {
                 source: SOURCE,
                 stored,
             };
-            view.build_in(transaction, response).await
+            view.build_in(transaction, |_| Ok(()), response).await
         };
-        let reply = retrieve_showing(&context, request, &newest, show, transaction, response).await;
+        let reply = retrieve_showing(&context, request, &item, show, transaction, response).await;
         if is_shown {
             let outcome = reply
                 .as_ref()
@@ -197,16 +195,17 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for ListPublish<'_, A, S> {
                     response,
                 )
                 .await?;
-                let mut announcements = Vec::new();
-                for applied in [&mut item, &mut rooms] {
-                    let routing = (hosts, Some(sessions));
-                    let announcement = pep
-                        .notifier
-                        .prepare(&owner, publisher, applied, transaction, routing)
-                        .await?;
-                    announcements.extend(announcement);
-                }
-                Ok((item.payload, news_of(&owner, announcements), tally))
+                let notifier = &pep.notifier;
+                let routing = (hosts, Some(sessions));
+                let list = notifier
+                    .prepare(&owner, publisher, &mut item, transaction, routing)
+                    .await?;
+                let rooms = notifier
+                    .prepare(&owner, publisher, &mut rooms, transaction, routing)
+                    .await?;
+                let rooms = rooms.map(Announcement::without_list);
+                let news = news_of(&owner, list.into_iter().chain(rooms));
+                Ok((item.payload, news, tally))
             };
             let (reply, news, tally) = result.await.map_err(|denial| pep.refuse_publish(denial))?;
             let count = move |metrics: &PepMetrics| {
@@ -220,15 +219,92 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for ListPublish<'_, A, S> {
     }
 }
 
-/// The item that shows the bookmarks of an account that published no list. Storage gives no item this sequence number.
-fn unpublished() -> StoredPubsubItem {
-    StoredPubsubItem {
-        sequence: 0,
-        id: CURRENT.into(),
-        publisher: String::new(),
-        published_at: 0,
-        payload: String::new(),
+/// The item that shows all bookmarks of an account.
+pub(in crate::pep) struct ListItem {
+    /// Without its payload. The newest item of the node, or a made-up one when the account published no list.
+    pub(in crate::pep) item: StoredPubsubItem,
+    stored: Option<StoredList>,
+}
+
+/// The item of an account without bookmarks.
+impl Default for ListItem {
+    fn default() -> Self {
+        Self {
+            item: StoredPubsubItem {
+                // Storage gives this number to no item.
+                sequence: 0,
+                id: CURRENT.into(),
+                publisher: String::new(),
+                published_at: 0,
+                payload: String::new(),
+            },
+            stored: None,
+        }
     }
+}
+
+impl ListItem {
+    /// Returns nothing when neither node holds an item. The item names who published last to either node.
+    pub(in crate::pep) async fn find<T: PubsubReads>(
+        owner: &AccountKey,
+        transaction: &T,
+    ) -> Result<Option<Self>, Refusal> {
+        let mut found = last_item(owner, LEGACY_NAMESPACE, transaction)
+            .await?
+            .map(|mut item| Self {
+                stored: Some(Ok(take(&mut item.payload).into())),
+                item,
+            });
+        if let Some(room) = last_item(owner, NATIVE_NODE, transaction).await? {
+            let list = found.get_or_insert_default();
+            if room.published_at >= list.item.published_at {
+                list.item.publisher = room.publisher;
+                list.item.published_at = room.published_at;
+            }
+        }
+        Ok(found)
+    }
+
+    /// Fills in the payload that a client could publish as this list, and refuses one that the service would not take.
+    pub(in crate::pep) async fn build<T: BookmarkReads + PubsubReads>(
+        self,
+        owner: &AccountKey,
+        profile: &Profile,
+        is_deleted: impl Fn() -> bool,
+        transaction: &T,
+    ) -> Result<StoredPubsubItem, Denial> {
+        let view = View {
+            owner,
+            context: Context {
+                service: owner.as_str(),
+                profile,
+                standing: &Standing::Owner,
+            },
+            source: SOURCE,
+            stored: self.stored,
+        };
+        let check = |text| {
+            if is_deleted() {
+                Err(Denial::Hidden)
+            } else if text > profile.max_item_bytes.get() {
+                Err(ListFault::TooBig.into())
+            } else {
+                Ok(())
+            }
+        };
+        let mut arena = scratch()?;
+        let list = view.build_in(transaction, check, &mut arena).await?;
+        let list = list.resolve(&arena).map_err(Refusal::from)?;
+        let payload = encode_payload(&list, Inherited::default(), profile, &mut scratch()?).await?;
+        Ok(StoredPubsubItem {
+            payload,
+            ..self.item
+        })
+    }
+}
+
+fn scratch() -> Result<Arena<GlobalChunkAllocator>, Refusal> {
+    Arena::try_new(ArenaConfig::default()).map_err(|_| Refusal::Overloaded)
 }
 
 pub(super) async fn last_item<T: PubsubReads>(
@@ -240,12 +316,4 @@ pub(super) async fn last_item<T: PubsubReads>(
         .pubsub_last_item(owner.as_str(), node)
         .await
         .map_err(|error| pubsub_refusal(&error))
-}
-
-async fn has_rooms<T: PubsubReads>(owner: &AccountKey, transaction: &T) -> Result<bool, Refusal> {
-    let node = transaction
-        .pubsub_node(owner.as_str(), NATIVE_NODE)
-        .await
-        .map_err(|error| pubsub_refusal(&error))?;
-    Ok(node.is_some_and(|node| node.items > 0))
 }

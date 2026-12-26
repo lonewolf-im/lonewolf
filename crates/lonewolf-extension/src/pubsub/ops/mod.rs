@@ -871,7 +871,7 @@ async fn create_node<T: PubsubWrites>(
 }
 
 /// Checks a payload and returns the XML to store, which keeps the language and the space directive around it.
-async fn encode_payload<A: ChunkAllocator>(
+pub(crate) async fn encode_payload<A: ChunkAllocator>(
     payload: &ElementRef<'_, Arena<A>>,
     inherited: Inherited<'_>,
     profile: &Profile,

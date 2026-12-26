@@ -18,8 +18,9 @@ mod protocol;
 pub(crate) use notify::PARSED_BYTES;
 pub(crate) use notify::parse_payload;
 pub(crate) use ops::{
-    Edit, Edited, build_refusal, close_node, edit, encode_publication, every_item, every_item_id,
-    item_limit, publish_encoded, random_id, retrieve_showing, subscribers, unreadable,
+    Edit, Edited, build_refusal, close_node, edit, encode_payload, encode_publication, every_item,
+    every_item_id, item_limit, publish_encoded, random_id, retrieve_showing, subscribers,
+    unreadable,
 };
 
 pub use access::{Access, read_access};
@@ -67,7 +68,7 @@ impl Profile {
     }
 
     /// The configuration of a new node.
-    fn defaults_of(&self, node: &str) -> &NodeConfig {
+    pub(crate) fn defaults_of(&self, node: &str) -> &NodeConfig {
         self.reserved(node).unwrap_or(&self.defaults)
     }
 

@@ -16,7 +16,7 @@ use lonewolf_xmpp::jid::Jid;
 use proptest::prelude::*;
 
 use super::*;
-use crate::bookmarks::COMPAT_FEATURE;
+use crate::bookmarks::{COMPAT_FEATURE, COMPAT_PEP_FEATURE};
 use crate::discovery::DiscoScope;
 use crate::iq::{IqRequestType, IqScope};
 use crate::observer::{SessionChange, SessionEvent};
@@ -29,6 +29,7 @@ use crate::pubsub::{AccessModel, NAMESPACE, NodeConfig, OWNER_NAMESPACE, PARSED_
 use crate::{Extensions, HostSelection};
 
 mod node;
+mod notify;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -1258,15 +1259,18 @@ fn only_a_host_with_both_extensions_converts() -> TestResult {
         options: &options,
     });
     let registries = catalog.enable(&selections)?;
-    let converting: Vec<_> = registries
-        .iter()
-        .filter(|(_, registry)| {
-            let features = registry.discovery().features(DiscoScope::Account);
-            features.contains(&COMPAT_FEATURE)
-        })
-        .map(|(domain, _)| domain.as_str())
-        .collect();
-    assert_eq!(converting, ["both.example"]);
+    let announcing = |feature| -> Vec<_> {
+        let hosts = hosts.iter().map(|(domain, _)| *domain);
+        hosts
+            .filter(|domain| {
+                let discovery = registries[*domain].discovery();
+                discovery.features(DiscoScope::Account).contains(&feature)
+            })
+            .collect()
+    };
+    assert_eq!(announcing(COMPAT_FEATURE), ["both.example"]);
+    let with_node = ["both.example", "pep.example"];
+    assert_eq!(announcing(COMPAT_PEP_FEATURE), with_node);
 
     let account = Account::new(None)?;
     let rooms = r#"<conference jid="a@r"/><conference name="No address"/>"#;

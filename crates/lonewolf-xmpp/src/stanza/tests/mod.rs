@@ -2550,6 +2550,47 @@ fn detached_copy_keeps_only_the_declarations_inside_the_element()
 }
 
 #[test]
+fn clone_with_children_keeps_the_accepted_children_after_the_given_ones()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (stanza, arena) = parsed_stanza(
+        "<message><l xmlns='urn:l' xmlns:x='urn:x' a='1'>text<x:b x:c='2'/><d/><x:e><x:f/></x:e></l></message>",
+    )?;
+    let view = stanza.resolve(&arena)?;
+    let list = view.child("l", "urn:l")?.ok_or("missing child")?;
+    let mut copies = Arena::try_new(ArenaConfig::default())?;
+    let first = Element::builder_in("g", "urn:l", &mut copies)?.build()?;
+    let copy = list.clone_with_children_in([first], |child| child.name() != "d", &mut copies)?;
+    let mut xml = String::new();
+    copy.resolve(&copies)?.write_xml(&mut xml)?;
+    assert_eq!(
+        xml,
+        r#"<l xmlns:x="urn:x" xmlns="urn:l"><g/><x:b x:c="2"/><x:e><x:f/></x:e></l>"#
+    );
+    let other =
+        Element::builder_in("g", "urn:l", &mut Arena::try_new(ArenaConfig::default())?)?.build()?;
+    assert!(
+        list.clone_with_children_in([other], |_| true, &mut copies)
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn clone_with_children_takes_no_more_memory_than_a_whole_clone()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (stanza, arena) =
+        parsed_stanza("<message><l xmlns='urn:l' xmlns:x='urn:x'><x:b/><c/><x:d/></l></message>")?;
+    let view = stanza.resolve(&arena)?;
+    let list = view.child("l", "urn:l")?.ok_or("missing child")?;
+    let mut whole = Arena::try_new(ArenaConfig::default())?;
+    list.clone_without_stream_in(&mut whole)?;
+    let mut copies = Arena::try_new(ArenaConfig::default())?;
+    list.clone_with_children_in([], |_| true, &mut copies)?;
+    assert_eq!(copies.stats().used_bytes, whole.stats().used_bytes);
+    Ok(())
+}
+
+#[test]
 fn clone_without_stream_keeps_names_in_the_stream_namespace_under_a_generated_prefix()
 -> Result<(), Box<dyn std::error::Error>> {
     let (stanza, arena) =

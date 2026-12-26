@@ -10,7 +10,7 @@ use lonewolf_xmpp::stanza::data_form::{
 };
 use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef};
 
-use super::{Profile, Refusal};
+use super::Refusal;
 use crate::record::{RecordError, field, framed, utf8};
 
 pub const NODE_CONFIG_FORM_TYPE: &str = "http://jabber.org/protocol/pubsub#node_config";
@@ -239,10 +239,10 @@ impl NodeConfig {
         vec![value]
     }
 
-    /// Builds the configuration form with the current values.
+    /// Builds the configuration form with the current values, which offers `access_models`.
     pub fn form_in<A: ChunkAllocator>(
         &self,
-        profile: &Profile,
+        access_models: &[AccessModel],
         arena: &mut Arena<A>,
     ) -> Result<Element, BuildError> {
         let mut fields = Vec::with_capacity(Setting::ALL.len() + 1);
@@ -252,7 +252,7 @@ impl NodeConfig {
             for value in self.values(setting) {
                 children.push(value_in(&value, arena)?);
             }
-            for option in self.offered(setting, profile) {
+            for option in self.offered(setting, access_models) {
                 children.push(option_in(option, option, arena)?);
             }
             let mut field = Element::builder_in("field", data_form::NAMESPACE, arena)?
@@ -273,13 +273,9 @@ impl NodeConfig {
     }
 
     /// The values that a list field offers.
-    fn offered<'a>(&'a self, setting: Setting, profile: &Profile) -> Vec<&'a str> {
+    fn offered<'a>(&'a self, setting: Setting, access_models: &[AccessModel]) -> Vec<&'a str> {
         match setting {
-            Setting::AccessModel => profile
-                .access_models
-                .iter()
-                .map(|model| model.value())
-                .collect(),
+            Setting::AccessModel => access_models.iter().map(|model| model.value()).collect(),
             // The service does not know which other groups there are.
             Setting::RosterGroups => self.roster_groups.iter().map(String::as_str).collect(),
             Setting::SendLastItem => SendLastItem::ALL.map(SendLastItem::value).into(),
@@ -304,7 +300,7 @@ impl NodeConfig {
 
     /// Skips settings with unknown tags, so that a record from a later version still decodes. None for a record that
     /// lacks a setting or holds a value that no form could have set.
-    pub fn decode(record: &[u8]) -> Option<Self> {
+    pub(in crate::pubsub) fn decode(record: &[u8]) -> Option<Self> {
         ConfigChange::from_record(record).ok()?.complete()
     }
 }
@@ -328,11 +324,11 @@ pub struct ConfigChange {
 
 impl ConfigChange {
     /// Reads a submitted form that must name `wanted` as its form type. A field that is unknown, that repeats or that
-    /// holds a value the service does not allow makes the whole form unacceptable.
+    /// holds a value the service does not allow makes the whole form unacceptable. The node takes `access_models`.
     pub fn read<R: ArenaRead>(
         form: &ElementRef<'_, R>,
         wanted: &str,
-        profile: &Profile,
+        access_models: &[AccessModel],
     ) -> Result<Self, Refusal> {
         if form_type(form).map_err(|error| refusal(error, Refusal::Malformed))? != Some(wanted) {
             return Err(Refusal::Malformed);
@@ -343,7 +339,7 @@ impl ConfigChange {
             let setting = Setting::named(var).ok_or(FormError::Malformed)?;
             if setting == Setting::AccessModel
                 && !AccessModel::parse(single(values)?)
-                    .is_some_and(|model| profile.access_models.contains(&model))
+                    .is_some_and(|model| access_models.contains(&model))
             {
                 unacceptable = Refusal::UnsupportedAccessModel;
                 return Err(FormError::Malformed);

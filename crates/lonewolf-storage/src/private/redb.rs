@@ -127,8 +127,8 @@ impl PrivateXmlWrites for RedbBackendWrite {
             for (key, xml) in &changes {
                 last.insert(key.parts(), xml.as_deref());
             }
-            let (before_items, before_bytes) = usage(&table, &owner)?;
-            let (mut items, mut bytes) = (before_items, before_bytes);
+            let before = usage(&table, &owner)?;
+            let (mut items, mut bytes) = before;
             for (key, xml) in &last {
                 if let Some(old) = table.get(*key).map_err(storage_error)? {
                     items = items.checked_sub(1).ok_or_else(corrupt)?;
@@ -141,9 +141,7 @@ impl PrivateXmlWrites for RedbBackendWrite {
                         .ok_or(PrivateXmlError::QuotaExceeded)?;
                 }
             }
-            if (items > quota.max_items.get() && items > before_items)
-                || (bytes > quota.max_bytes.get() && bytes > before_bytes)
-            {
+            if !quota.allows(before, (items, bytes)) {
                 return Err(PrivateXmlError::QuotaExceeded);
             }
             for (key, xml) in last {

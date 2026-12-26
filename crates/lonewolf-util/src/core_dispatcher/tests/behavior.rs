@@ -16,7 +16,7 @@ use compio::io::{AsyncReadExt, AsyncWriteExt};
 use compio::net::TcpListener;
 use compio::time::{sleep, timeout};
 
-use crate::core_dispatcher::{CoreDispatcher, TaskError, current_worker_index};
+use crate::core_dispatcher::{CoreDispatcher, TaskError, current_worker_index, yield_to_input};
 use compio::runtime::Runtime;
 use futures_channel::oneshot;
 
@@ -119,6 +119,37 @@ fn local_futures_and_child_tasks_stay_on_the_selected_worker() -> TestResult {
                 .await?;
             assert_eq!(again.await?, worker_thread);
         }
+        dispatcher.shutdown(TIMEOUT).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_busy_task_that_yields_to_input_lets_a_connection_go_on() -> TestResult {
+    run_test(async {
+        let dispatcher = dispatcher()?;
+        let task = dispatcher
+            .handle()
+            .dispatch_at(0, |_| async {
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let mut client = std::net::TcpStream::connect(listener.local_addr()?)?;
+                let (mut server, _) = listener.accept().await?;
+                client.write_all(b"x")?;
+                let received = Rc::new(Cell::new(false));
+                let is_received = Rc::clone(&received);
+                let reading = compio::runtime::spawn(async move {
+                    let BufResult(result, _) = server.read_exact([0]).await;
+                    is_received.set(result.is_ok());
+                });
+                for _ in 0..3 {
+                    yield_to_input().await;
+                }
+                let result = received.get();
+                assert!(reading.await.is_ok());
+                Ok::<_, io::Error>(result)
+            })
+            .await?;
+        assert!(task.await??);
         dispatcher.shutdown(TIMEOUT).await?;
         Ok(())
     })

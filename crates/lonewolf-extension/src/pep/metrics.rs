@@ -104,6 +104,61 @@ label! {
     }
 }
 
+label! {
+    /// How a client keeps its bookmarks in the format of XEP-0048.
+    pub(super) Method {
+        PrivateXml => "private_xml",
+        LegacyNode => "legacy_node",
+    }
+}
+
+label! {
+    pub(super) LegacyOperation {
+        Read => "read",
+        Write => "write",
+        Notify => "notify",
+    }
+}
+
+label! {
+    pub(super) LegacyOutcome {
+        Ok => "ok",
+        Invalid => "invalid",
+        Limit => "limit",
+        Failed => "failed",
+    }
+}
+
+label! {
+    pub(super) ChangeSource {
+        PrivateXml => "private_xml",
+        LegacyNode => "legacy_node",
+        Import => "import",
+    }
+}
+
+label! {
+    pub(super) BookmarkChange {
+        Added => "added",
+        Replaced => "replaced",
+        Removed => "removed",
+        Unchanged => "unchanged",
+        /// The import left out the room.
+        Skipped => "skipped",
+    }
+}
+
+label! {
+    pub(super) ImportOutcome {
+        Imported => "imported",
+        /// The list held no room that the account lacked.
+        Nothing => "nothing",
+        /// A limit left out at least one room.
+        Limit => "limit",
+        Failed => "failed",
+    }
+}
+
 /// The samples of every host of the server together.
 #[derive(Default)]
 pub(super) struct PepMetrics {
@@ -113,6 +168,10 @@ pub(super) struct PepMetrics {
     capability_cache_entries: AtomicU64,
     tracked_resources: [AtomicU64; Origin::ALL.len()],
     tracking_evictions: [AtomicU64; EvictionReason::ALL.len()],
+    legacy_requests:
+        [[[AtomicU64; LegacyOutcome::ALL.len()]; LegacyOperation::ALL.len()]; Method::ALL.len()],
+    bookmark_changes: [[AtomicU64; BookmarkChange::ALL.len()]; ChangeSource::ALL.len()],
+    bookmark_imports: [[AtomicU64; ImportOutcome::ALL.len()]; Method::ALL.len()],
 }
 
 impl PepMetrics {
@@ -130,6 +189,30 @@ impl PepMetrics {
 
     pub(super) fn eviction(&self, reason: EvictionReason) {
         self.tracking_evictions[reason as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn legacy_request(
+        &self,
+        method: Method,
+        operation: LegacyOperation,
+        outcome: LegacyOutcome,
+    ) {
+        self.legacy_requests[method as usize][operation as usize][outcome as usize]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn bookmark_changes(
+        &self,
+        source: ChangeSource,
+        change: BookmarkChange,
+        rooms: usize,
+    ) {
+        self.bookmark_changes[source as usize][change as usize]
+            .fetch_add(rooms as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn bookmark_import(&self, source: Method, outcome: ImportOutcome) {
+        self.bookmark_imports[source as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn set_tracked(&self, origin: Origin, resources: usize) {
@@ -224,6 +307,55 @@ impl Collector for PepCollector {
                     [("reason", reason.as_str())],
                     metrics.tracking_evictions[reason as usize].load(Ordering::Relaxed),
                 )
+            }),
+        )?;
+        encode_counter(
+            &mut encoder,
+            "pep_bookmark_legacy_requests",
+            "Reads, writes and notifications of a bookmark list in the format of XEP-0048, by method, operation and outcome.",
+            Method::ALL.into_iter().flat_map(|method| {
+                LegacyOperation::ALL.into_iter().flat_map(move |operation| {
+                    LegacyOutcome::ALL.map(|outcome| {
+                        (
+                            [
+                                ("method", method.as_str()),
+                                ("operation", operation.as_str()),
+                                ("outcome", outcome.as_str()),
+                            ],
+                            metrics.legacy_requests[method as usize][operation as usize]
+                                [outcome as usize]
+                                .load(Ordering::Relaxed),
+                        )
+                    })
+                })
+            }),
+        )?;
+        encode_counter(
+            &mut encoder,
+            "pep_bookmark_changes",
+            "Bookmarks that a list or an import compared with the native ones, by source and change.",
+            ChangeSource::ALL.into_iter().flat_map(|source| {
+                BookmarkChange::ALL.map(|change| {
+                    (
+                        [("source", source.as_str()), ("change", change.as_str())],
+                        metrics.bookmark_changes[source as usize][change as usize]
+                            .load(Ordering::Relaxed),
+                    )
+                })
+            }),
+        )?;
+        encode_counter(
+            &mut encoder,
+            "pep_bookmark_imports",
+            "Imports of a stored bookmark list, by source and outcome.",
+            Method::ALL.into_iter().flat_map(|source| {
+                ImportOutcome::ALL.map(|outcome| {
+                    (
+                        [("source", source.as_str()), ("outcome", outcome.as_str())],
+                        metrics.bookmark_imports[source as usize][outcome as usize]
+                            .load(Ordering::Relaxed),
+                    )
+                })
             }),
         )
     }

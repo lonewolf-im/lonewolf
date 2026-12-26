@@ -180,7 +180,7 @@
         <xmpp:status>complete</xmpp:status>
         <xmpp:version>1.2</xmpp:version>
         <xmpp:since>0.3.0</xmpp:since>
-        <xmpp:note xml:lang="en">Stores private XML for the account owner's own clients, with per-account limits. Requests from other users and federated servers are refused, and so are reserved namespaces.</xmpp:note>
+        <xmpp:note xml:lang="en">Stores private XML for the account owner's own clients, with per-account limits. Requests from other users and federated servers are refused, and so are reserved namespaces. On hosts with personal eventing, the bookmark element shows the native bookmarks. This view is not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -356,6 +356,14 @@
         <xmpp:version>1.1.0</xmpp:version>
         <xmpp:since>0.3.0</xmpp:since>
         <xmpp:note xml:lang="en">Outbound federation discovers STARTTLS and direct TLS together through SRV records, or uses explicit routes. Dedicated direct-TLS client listeners select configured hosts through SNI; direct-TLS federation listeners also accept registered services with covering certificates.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0402.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:version>1.2.0</xmpp:version>
+        <xmpp:note xml:lang="en">Keeps native bookmarks and the bookmark list in private XML the same, and imports lists that were stored before. Only the account owner can read the node. Does not convert the list in the storage:bookmarks node, URL entries, or unknown parts of a room. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

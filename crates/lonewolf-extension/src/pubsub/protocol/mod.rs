@@ -12,7 +12,7 @@ use lonewolf_xmpp::stanza::{
 };
 
 use super::{
-    ConfigChange, ERRORS_NAMESPACE, NAMESPACE, NODE_CONFIG_FORM_TYPE, OWNER_NAMESPACE,
+    AccessModel, ConfigChange, ERRORS_NAMESPACE, NAMESPACE, NODE_CONFIG_FORM_TYPE, OWNER_NAMESPACE,
     PUBLISH_OPTIONS_FORM_TYPE, Profile,
 };
 use crate::delivery::{Failure, FailureKind, HandlerError};
@@ -237,7 +237,11 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
         let options = match &self.options {
             Some(options) => {
                 let form = data_form(options)?.ok_or(Refusal::Malformed)?;
-                submitted(&form, PUBLISH_OPTIONS_FORM_TYPE, profile)?
+                submitted(
+                    &form,
+                    PUBLISH_OPTIONS_FORM_TYPE,
+                    profile.access_models_of(node),
+                )?
             }
             None => ConfigChange::default(),
         };
@@ -309,7 +313,7 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
             None => None,
         };
         let change = match form {
-            Some(form) => submitted(&form, NODE_CONFIG_FORM_TYPE, profile)?,
+            Some(form) => submitted(&form, NODE_CONFIG_FORM_TYPE, profile.access_models_of(node))?,
             None => ConfigChange::default(),
         };
         Ok(Create { node, change })
@@ -322,7 +326,7 @@ impl<'a, R: ArenaRead> Envelope<'a, R> {
             Some(form) => Some(ConfigForm::Submit(submitted(
                 &form,
                 NODE_CONFIG_FORM_TYPE,
-                profile,
+                profile.access_models_of(node),
             )?)),
             None => None,
         };
@@ -434,12 +438,12 @@ fn data_form<'a, R: ArenaRead>(
 fn submitted<R: ArenaRead>(
     form: &ElementRef<'_, R>,
     form_type: &str,
-    profile: &Profile,
+    access_models: &[AccessModel],
 ) -> Result<ConfigChange, Refusal> {
     if form.attribute("type", "")? != Some("submit") {
         return Err(Refusal::Malformed);
     }
-    ConfigChange::read(form, form_type, profile)
+    ConfigChange::read(form, form_type, access_models)
 }
 
 /// Answers a publish with the id of its item.

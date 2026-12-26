@@ -9,6 +9,7 @@ use lonewolf_util::arena::GlobalChunkAllocator;
 use lonewolf_xmpp::parser::{Parsed, ParserConfig, parse_element};
 
 use super::*;
+use crate::pubsub::Profile;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
@@ -31,6 +32,7 @@ pub(in crate::pubsub) fn profile() -> Profile {
     Profile {
         defaults: presence_config(),
         access_models: &AccessModel::ALL,
+        reserved: Vec::new(),
         max_items: const { NonZeroU32::new(1_024).unwrap() },
         max_item_bytes: const { NonZeroUsize::new(65_536).unwrap() },
         quota: PubsubQuota {
@@ -55,7 +57,7 @@ pub(in crate::pubsub) fn parse(xml: &str) -> TestResult<Parsed<Element, GlobalCh
 fn read(xml: &str, wanted: &str, profile: &Profile) -> TestResult<Result<ConfigChange, Refusal>> {
     let parsed = parse(xml)?;
     let form = parsed.value().resolve(parsed.arena())?;
-    Ok(ConfigChange::read(&form, wanted, profile))
+    Ok(ConfigChange::read(&form, wanted, profile.access_models))
 }
 
 fn options(fields: &str) -> String {
@@ -108,7 +110,7 @@ fn configs() -> Vec<NodeConfig> {
 fn a_configuration_round_trips_through_its_form() -> TestResult {
     for config in configs() {
         let mut arena = Arena::try_new(Default::default())?;
-        let form = config.form_in(&profile(), &mut arena)?;
+        let form = config.form_in(&AccessModel::ALL, &mut arena)?;
         let mut xml = String::new();
         form.resolve(&arena)?.write_xml(&mut xml)?;
         let change = read(&xml, NODE_CONFIG_FORM_TYPE, &profile())?.map_err(|_| "refused form")?;
@@ -125,7 +127,7 @@ fn the_form_offers_only_the_access_models_of_the_service() -> TestResult {
         ..profile()
     };
     let mut arena = Arena::try_new(Default::default())?;
-    let form = presence_config().form_in(&profile, &mut arena)?;
+    let form = presence_config().form_in(profile.access_models, &mut arena)?;
     let mut xml = String::new();
     form.resolve(&arena)?.write_xml(&mut xml)?;
     assert!(xml.starts_with(concat!(
@@ -149,7 +151,7 @@ fn the_form_offers_only_the_access_models_of_the_service() -> TestResult {
 #[test]
 fn the_form_describes_every_setting_and_its_choices() -> TestResult {
     let mut arena = Arena::try_new(Default::default())?;
-    let form = customized().form_in(&profile(), &mut arena)?;
+    let form = customized().form_in(&AccessModel::ALL, &mut arena)?;
     let mut xml = String::new();
     form.resolve(&arena)?.write_xml(&mut xml)?;
     assert_eq!(
@@ -269,7 +271,7 @@ fn deletions_are_always_notified_and_no_record_says_so() -> TestResult {
     let mut arena = Arena::try_new(Default::default())?;
     let mut xml = String::new();
     config
-        .form_in(&profile(), &mut arena)?
+        .form_in(&AccessModel::ALL, &mut arena)?
         .resolve(&arena)?
         .write_xml(&mut xml)?;
     assert!(

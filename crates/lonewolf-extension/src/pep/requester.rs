@@ -11,9 +11,7 @@ use lonewolf_xmpp::jid::JidRef;
 use super::notify::ANY_ROSTER;
 use super::{Denial, storage_refusal};
 use crate::iq::IqRequestType;
-use crate::pubsub::{
-    AccessModel, Action, Envelope, NodeConfig, Profile, Refusal, Request, Standing,
-};
+use crate::pubsub::{AccessModel, Action, Envelope, Profile, Refusal, Request, Standing};
 
 /// The groups in which the owner put a contact.
 pub(super) type Groups = Vec<Box<str>>;
@@ -109,7 +107,7 @@ pub(super) async fn groups_for<T: PubsubReads + RosterReads>(
     owner: &AccountKey,
     sender: JidRef<'_>,
     relation: Relation,
-    node: &str,
+    (profile, node): (&Profile, &str),
     transaction: &T,
 ) -> Result<Option<Groups>, Refusal> {
     if relation == Relation::Owner {
@@ -119,7 +117,7 @@ pub(super) async fn groups_for<T: PubsubReads + RosterReads>(
         .pubsub_node(owner.as_str(), node)
         .await
         .map_err(|error| pubsub_refusal(&error))?
-        .and_then(|stored| NodeConfig::decode(&stored.record))
+        .and_then(|stored| profile.stored_config(&stored))
         .map(|config| config.access);
     match (relation, access) {
         (Relation::Other, access) if access != Some(AccessModel::Open) => Ok(None),

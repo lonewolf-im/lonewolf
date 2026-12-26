@@ -9,11 +9,11 @@ use compio::runtime::Runtime;
 use futures_channel::oneshot;
 use futures_util::poll;
 use lonewolf_extension::delivery::{FailureKind, HostLookup};
-use lonewolf_extension::iq::IqFuture;
+use lonewolf_extension::iq::{IqError, IqFuture, PreparedSet};
 use lonewolf_extension::message::StoreFuture;
 use lonewolf_extension::presence::{PresenceFuture, PresenceHandler};
 use lonewolf_extension::{
-    Effects, Extension, Extensions, REPLAY_PAGE_BYTES, RegistrationError, Slots,
+    Effects, Extension, ExtensionFuture, Extensions, REPLAY_PAGE_BYTES, RegistrationError, Slots,
 };
 use lonewolf_storage::account::AccountWrites;
 use lonewolf_storage::offline::{OfflinePage, OfflineReads, OfflineWrites};
@@ -24,6 +24,7 @@ use super::tests::{ControlledWriter, Fixture, routed_presence};
 use super::*;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
+type Prepared<'a> = PreparedSet<'a, GlobalChunkAllocator, RedbStorage>;
 type TestSession<'a> = BoundSession<'a, GlobalChunkAllocator, ControlledWriter>;
 
 #[derive(Clone, Copy)]
@@ -31,6 +32,8 @@ enum Outcome {
     Commit,
     Reject,
     Discard,
+    /// Found before the write transaction.
+    Unchanged,
 }
 
 #[derive(Clone, Copy)]
@@ -136,6 +139,24 @@ impl IqHandler<GlobalChunkAllocator, RedbStorage> for Gate {
             Ok(IqReply::new(None, Effects::none()))
         })
     }
+    fn prepare_set<'a, 'f>(
+        &'a self,
+        _: IqRequest<'a, GlobalChunkAllocator>,
+        _: &'f RedbStorage,
+        _: &'f dyn HostLookup,
+        _: &'f mut Arena<GlobalChunkAllocator>,
+    ) -> ExtensionFuture<'f, Result<Prepared<'a>, IqError>>
+    where
+        'a: 'f,
+    {
+        Box::pin(async move {
+            if !matches!(self.outcome, Outcome::Unchanged) {
+                return Ok(PreparedSet::Unplanned);
+            }
+            self.wait().await;
+            Ok(PreparedSet::Unchanged)
+        })
+    }
     fn set<'a>(
         &'a self,
         request: IqRequest<'a, GlobalChunkAllocator>,
@@ -170,7 +191,7 @@ impl MessageHandler<GlobalChunkAllocator, RedbStorage> for Gate {
             match self.outcome {
                 Outcome::Commit => Ok(StoreOutcome::Stored(sequence)),
                 Outcome::Discard => Ok(StoreOutcome::Discarded),
-                Outcome::Reject => Err(Self::error("offline_push")),
+                Outcome::Reject | Outcome::Unchanged => Err(Self::error("offline_push")),
             }
         })
     }
@@ -509,6 +530,51 @@ fn cancellation_during_blocked_output_obeys_the_precommit_handoff_boundary() -> 
             drop(fixture.storage.begin_write().await?);
             assert_eq!(fixture.count().await?, usize::from(handoff));
             assert!(session.outbox.queue.is_empty());
+            drop(session);
+            fixture.finish().await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn an_unchanged_set_ends_while_another_write_is_open_or_with_its_session() -> TestResult {
+    Runtime::new()?.block_on(async {
+        for is_answered in [true, false] {
+            let fixture = Fixture::new(&[]).await?;
+            let (gate, entered, release) = Gate::new(Outcome::Unchanged);
+            let fixture = enable(fixture, &gate)?;
+            let (mut session, _, output_release) = session(&fixture, false).await?;
+            let (request, mut arena) =
+                parsed("<iq type='set' id='unchanged'><query xmlns='urn:test:iq'/></iq>")
+                    .await?
+                    .into_parts();
+            let sender = Jid::parse_in("bob@localhost/preparing", &mut arena)?;
+            let mut operation = Box::pin(session.handle_iq_set(
+                request,
+                sender,
+                arena,
+                Arena::try_new(Default::default())?,
+                gate.clone(),
+                Some(fixture.registration.account().clone()),
+            ));
+            let write = fixture.storage.begin_write().await?;
+            drive(operation.as_mut(), entered).await??;
+            if is_answered {
+                release.send(()).map_err(|_| "preparation cancelled")?;
+                compio::time::timeout(Duration::from_secs(5), operation)
+                    .await?
+                    .map_err(|e| format!("{e:?}"))?;
+                output_release.send(()).map_err(|_| "output was replaced")?;
+                session.outbox.flush().await.map_err(|e| format!("{e:?}"))?;
+                assert_eq!(session.outbox.writer.written.len(), 1);
+                assert!(session.outbox.writer.written[0].contains("type=\"result\""));
+            } else {
+                drop(operation);
+                assert!(release.send(()).is_err());
+            }
+            drop(write);
+            assert_eq!(gate.completed.load(Ordering::Acquire), is_answered);
             drop(session);
             fixture.finish().await?;
         }

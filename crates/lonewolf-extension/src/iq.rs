@@ -164,6 +164,29 @@ impl From<StanzaErrorCondition> for IqError {
 
 pub type IqFuture<'a, A> = ExtensionFuture<'a, Result<IqReply<A>, IqError>>;
 
+/// What is left of a `set` after [`IqHandler::prepare_set`].
+pub enum PreparedSet<'a, A: ChunkAllocator, S: Storage> {
+    /// [`IqHandler::set`] does everything.
+    Unplanned,
+    /// The answer is an empty result, and no write transaction opens.
+    ///
+    /// Only the owner of the target may get it, because the privacy rules of the two parties are checked later.
+    Unchanged,
+    Planned(Box<dyn PlannedSet<A, S> + 'a>),
+}
+
+/// The part of a `set` that needs the write transaction. The answer is an empty result.
+pub trait PlannedSet<A: ChunkAllocator, S: Storage> {
+    /// Does what [`IqHandler::set`] does. Must check that what the plan relies on still holds.
+    fn apply<'a>(
+        self: Box<Self>,
+        transaction: &'a mut S::Write,
+        hosts: &'a dyn HostLookup,
+    ) -> ExtensionFuture<'a, Result<Effects<A>, IqError>>
+    where
+        Self: 'a;
+}
+
 /// Every future runs on the connection worker and can be cancelled on shutdown.
 /// Handlers authorize `request.target` against `request.sender` themselves.
 pub trait IqHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
@@ -197,6 +220,25 @@ pub trait IqHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         _hosts: &'a dyn HostLookup,
     ) -> ExtensionFuture<'a, Result<(), IqError>> {
         Box::pin(async { Ok(()) })
+    }
+
+    /// Does the part of a `set` that needs no write transaction, because every other write of the server waits for one.
+    ///
+    /// An error refuses the request. `response` is free for scratch work.
+    fn prepare_set<'a, 'f>(
+        &'a self,
+        request: IqRequest<'a, A>,
+        storage: &'f S,
+        hosts: &'f dyn HostLookup,
+        _response: &'f mut Arena<A>,
+    ) -> ExtensionFuture<'f, Result<PreparedSet<'a, A, S>, IqError>>
+    where
+        'a: 'f,
+    {
+        Box::pin(async move {
+            self.refuse_set(request, storage, hosts).await?;
+            Ok(PreparedSet::Unplanned)
+        })
     }
 
     /// Applies a `set` inside the transaction; the reply and the effects follow its commit.
@@ -367,10 +409,53 @@ impl<A: ChunkAllocator, S: Storage> IqRegistry<A, S> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{IqError, IqErrorPayload, XmlSpace};
-    use crate::delivery::{Failure, FailureKind, HandlerError};
+pub(crate) mod tests {
+    use lonewolf_storage::{Storage, WriteTransaction};
+    use lonewolf_util::arena::{Arena, ChunkAllocator};
     use lonewolf_xmpp::stanza::StanzaErrorCondition;
+
+    use super::{IqError, IqErrorPayload, IqHandler, IqReply, IqRequest, PreparedSet, XmlSpace};
+    use crate::Effects;
+    use crate::delivery::{Failure, FailureKind, HandlerError, HostLookup};
+
+    type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+    /// Runs a `set` as the server does until its commit is over. `meanwhile` runs before the write transaction opens.
+    pub(crate) async fn run_set<'a, A: ChunkAllocator, S: Storage>(
+        handler: &'a dyn IqHandler<A, S>,
+        request: impl Fn() -> TestResult<IqRequest<'a, A>>,
+        storage: &S,
+        hosts: &dyn HostLookup,
+        response: &mut Arena<A>,
+        meanwhile: impl AsyncFnOnce() -> TestResult,
+    ) -> TestResult<Result<IqReply<A>, IqError>> {
+        let prepared = handler
+            .prepare_set(request()?, storage, hosts, response)
+            .await;
+        let planned = match prepared {
+            Ok(PreparedSet::Unplanned) => None,
+            Ok(PreparedSet::Planned(planned)) => Some(planned),
+            Ok(PreparedSet::Unchanged) => return Ok(Ok(IqReply::new(None, Effects::none()))),
+            Err(error) => return Ok(Err(error)),
+        };
+        meanwhile().await?;
+        let mut transaction = storage.begin_write().await?;
+        let reply = match planned {
+            Some(planned) => planned
+                .apply(&mut transaction, hosts)
+                .await
+                .map(|effects| IqReply::new(None, effects)),
+            None => {
+                handler
+                    .set(request()?, &mut transaction, hosts, response)
+                    .await
+            }
+        };
+        if reply.is_ok() && transaction.has_changes() {
+            transaction.commit().await?;
+        }
+        Ok(reply)
+    }
 
     #[test]
     fn iq_error_payload_policy_preserves_condition_and_failure() {

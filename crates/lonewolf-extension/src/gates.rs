@@ -6,18 +6,18 @@ use std::sync::Arc;
 use async_lock::MutexGuardArc;
 use lonewolf_storage::account::AccountKey;
 
-/// Lets one task at a time read what an account shows and send it, so that nobody gets an older state after a newer
-/// one. Accounts never wait for each other, because a deletion waits here while it holds up every write of the server.
+/// Lets one task at a time do a kind of work for an account. Accounts never wait for each other, because a deletion can
+/// wait here while it holds up every write of the server.
 #[derive(Default)]
-pub(super) struct Gates {
-    /// The lock of each account that a task sends or waits for, with the number of these tasks.
+pub(crate) struct Gates {
+    /// The lock of each account that a task works or waits for, with the number of these tasks.
     locks: parking_lot::Mutex<HashMap<AccountKey, (Lock, usize)>>,
     /// The accounts that are being deleted, with the number of deletions that are not over.
     closed: parking_lot::Mutex<HashMap<AccountKey, usize>>,
 }
 
 /// Keeps an account closed until it is dropped.
-pub(super) struct Closed {
+pub(crate) struct Closed {
     gates: Arc<Gates>,
     account: AccountKey,
 }
@@ -25,31 +25,31 @@ pub(super) struct Closed {
 type Lock = Arc<async_lock::Mutex<()>>;
 
 /// The fields drop in this order, so that the lock is free before it can leave the map.
-pub(super) struct Turn<'a> {
+pub(crate) struct Turn {
     _guard: MutexGuardArc<()>,
-    _place: Place<'a>,
+    _place: Place,
 }
 
 /// Keeps the lock of an account in the map.
-struct Place<'a> {
-    gates: &'a Gates,
-    account: &'a AccountKey,
+struct Place {
+    gates: Arc<Gates>,
+    account: AccountKey,
 }
 
 impl Gates {
-    /// Waits until no one else sends for the account. Returns `None` while the account is being deleted.
-    pub(super) async fn enter<'a>(&'a self, account: &'a AccountKey) -> Option<Turn<'a>> {
+    /// Waits like [`Self::wait`]. Returns `None` while the account is being deleted.
+    pub(crate) async fn enter(self: &Arc<Self>, account: &AccountKey) -> Option<Turn> {
         let turn = self.wait(account).await;
         (!self.is_closed(account.as_str())).then_some(turn)
     }
 
-    pub(super) fn is_closed(&self, account: &str) -> bool {
+    pub(crate) fn is_closed(&self, account: &str) -> bool {
         let closed = self.closed.lock();
         closed.keys().any(|deleted| deleted.as_str() == account)
     }
 
     /// Lets no one in for the account anymore and waits for who is already in.
-    pub(super) async fn close(self: &Arc<Self>, account: &AccountKey) -> Closed {
+    pub(crate) async fn close(self: &Arc<Self>, account: &AccountKey) -> Closed {
         *self.closed.lock().entry(account.clone()).or_default() += 1;
         let closed = Closed {
             gates: Arc::clone(self),
@@ -59,7 +59,8 @@ impl Gates {
         closed
     }
 
-    async fn wait<'a>(&'a self, account: &'a AccountKey) -> Turn<'a> {
+    /// Waits until no one else works for the account.
+    pub(crate) async fn wait(self: &Arc<Self>, account: &AccountKey) -> Turn {
         let lock = {
             let mut locks = self.locks.lock();
             let (lock, tasks) = locks.entry(account.clone()).or_default();
@@ -67,8 +68,8 @@ impl Gates {
             Arc::clone(lock)
         };
         let place = Place {
-            gates: self,
-            account,
+            gates: Arc::clone(self),
+            account: account.clone(),
         };
         Turn {
             _guard: lock.lock_arc().await,
@@ -77,18 +78,18 @@ impl Gates {
     }
 
     #[cfg(test)]
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.locks.lock().len()
     }
 }
 
-impl Drop for Place<'_> {
+impl Drop for Place {
     fn drop(&mut self) {
         let mut locks = self.gates.locks.lock();
-        if let Some((_, tasks)) = locks.get_mut(self.account) {
+        if let Some((_, tasks)) = locks.get_mut(&self.account) {
             *tasks -= 1;
             if *tasks == 0 {
-                locks.remove(self.account);
+                locks.remove(&self.account);
             }
         }
     }

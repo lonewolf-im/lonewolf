@@ -4,16 +4,21 @@ use std::error::Error;
 use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::task::Waker;
+use std::time::Duration;
 
 use futures_executor::block_on;
+use futures_util::future::join_all;
+use lonewolf_storage::account::AccountWrites;
 use lonewolf_storage::private::{PrivateXmlChange, PrivateXmlQuota, PrivateXmlWrites};
 use lonewolf_storage::pubsub::{NewPubsubItem, PubsubQuota, PubsubWrites};
 use lonewolf_storage::{RedbStorage, WriteTransaction};
+use lonewolf_xmpp::jid::Jid;
 
 use super::*;
 use crate::bookmarks::COMPAT_FEATURE;
 use crate::discovery::DiscoScope;
 use crate::iq::{IqRequestType, IqScope};
+use crate::observer::{SessionChange, SessionEvent};
 use crate::pep::notify::tests::{Harness, Refused};
 use crate::pep::tests::{TestRegistry, exchange, key};
 use crate::presence::PresenceTransition;
@@ -26,6 +31,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 const ALICE: &str = "alice@example.com";
 const DESK: &str = "alice@example.com/desk";
 const PHONE: &str = "alice@example.com/phone";
+const BOB_DESK: &str = "bob@remote.example/desk";
+const CAROL_DESK: &str = "carol@example.com/desk";
 const WANTED: &[&str] = &[NATIVE_NODE];
 const URL: &str = "<url name='Folger' url='https://folger.edu/'/>";
 const LISTED_URL: &str =
@@ -33,7 +40,6 @@ const LISTED_URL: &str =
 
 struct Account(Harness);
 
-/// A room of a legacy list, as a client writes it.
 fn room(jid: &str, name: &str) -> String {
     format!("<conference jid='{jid}' name='{name}'/>")
 }
@@ -152,6 +158,21 @@ impl Account {
         })
     }
 
+    async fn bind(&self, session: &str) -> TestResult {
+        let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+        let session = Jid::parse_in(session, &mut arena)?;
+        let change = SessionChange {
+            session: session.resolve(&arena)?,
+            event: SessionEvent::Bound,
+        };
+        for (_, observer) in self.0.registry.session_observers() {
+            observer
+                .session_changed(change, &self.0.storage, &*self.0.wire)
+                .await?;
+        }
+        Ok(())
+    }
+
     fn native(&self) -> TestResult<Vec<(String, String)>> {
         let items = block_on(async {
             let transaction = self.0.storage.begin_read().await?;
@@ -204,7 +225,6 @@ impl Account {
         })
     }
 
-    /// The bookmark samples that are not zero.
     fn samples(&self) -> TestResult<Vec<String>> {
         let mut registry = prometheus_client::registry::Registry::default();
         for source in self.0.registry.collectors() {
@@ -255,6 +275,12 @@ impl Account {
         let publish =
             format!("<publish node='{NATIVE_NODE}'><item id='{jid}'>{payload}</item></publish>");
         self.0.set_in(NAMESPACE, PHONE, &publish)??;
+        Ok(())
+    }
+
+    fn retract(&self, jid: &str) -> TestResult {
+        let retract = format!("<retract node='{NATIVE_NODE}'><item id='{jid}'/></retract>");
+        self.0.set_in(NAMESPACE, PHONE, &retract)??;
         Ok(())
     }
 }
@@ -397,11 +423,73 @@ fn an_empty_list_removes_every_bookmark() -> TestResult {
 }
 
 #[test]
+fn no_contact_hears_of_or_reads_what_a_list_or_an_import_adds() -> TestResult {
+    let save = |account: &Account| {
+        account.save(&(room("old@r", "Old") + &room("a@r", "A")))??;
+        Ok(())
+    };
+    let save_unchanged = |account: &Account| {
+        account.save(&room("old@r", "Old"))??;
+        Ok(())
+    };
+    let import = |account: &Account| {
+        account.store_rooms(&room("a@r", "A"))?;
+        block_on(account.bind(DESK))
+    };
+    type Change = fn(&Account) -> TestResult;
+    let changes: [(Change, &[&str]); 3] =
+        [(save, &["a@r"]), (save_unchanged, &[]), (import, &["a@r"])];
+    for access in [AccessModel::Presence, AccessModel::Open] {
+        for (change, added) in changes {
+            let account = Account::new(None)?;
+            account.open_node(access)?;
+            account.0.wire.bound.borrow_mut().push(CAROL_DESK);
+            for contact in [BOB_DESK, CAROL_DESK] {
+                account.0.contact_online(contact, WANTED)?;
+                account.0.follow(NATIVE_NODE, contact)?;
+            }
+            account.0.online(PHONE, WANTED)?;
+            account.0.run()?;
+
+            change(&account)?;
+            let expected: Vec<_> = added.iter().map(|jid| news(PHONE, jid, "A")).collect();
+            assert_eq!(account.0.run()?, expected, "{access:?}");
+            let config = account.config()?;
+            assert_eq!(config.access, AccessModel::Whitelist);
+            assert_eq!(config.title, "Rooms");
+            assert_eq!(account.0.followers(NATIVE_NODE)?, [""; 0]);
+            assert_eq!(account.native()?[0], ("old@r".into(), native("Old")));
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_full_account_can_still_close_its_node() -> TestResult {
     let account = Account::new(Some("max_bytes = 1"))?;
     account.open_node(AccessModel::Open)?;
     account.save(&room("old@r", "Old"))??;
     assert_eq!(account.config()?.access, AccessModel::Whitelist);
+    Ok(())
+}
+
+#[test]
+fn a_list_before_the_import_shows_the_rooms_that_are_still_to_come() -> TestResult {
+    let account = Account::new(None)?;
+    let stored =
+        room("a@r", "Stored") + URL + "<conference name='no address'/>" + &room("b@r", "B");
+    account.store_rooms(&stored)?;
+    account.publish("c@r", &native("C"))?;
+    account.publish("a@r", &native("Native"))?;
+    let expected =
+        view(&(listed("c@r", "C") + &listed("a@r", "Native") + &listed("b@r", "B") + LISTED_URL));
+    assert_eq!(account.read()??, expected);
+    assert!(!account.is_marked()?);
+    assert_eq!(account.native_ids()?, ["c@r", "a@r"]);
+
+    block_on(account.bind(DESK))?;
+    assert_eq!(account.read()??, expected);
+    assert_eq!(account.native_ids()?, ["c@r", "a@r", "b@r"]);
     Ok(())
 }
 
@@ -541,6 +629,274 @@ fn a_long_list_makes_the_account_wait_until_it_is_announced() -> TestResult {
     assert_eq!(account.0.run()?, expected);
     account.save(&(rooms + &room("b@r", "B")))??;
     assert_eq!(account.0.run()?, [news(PHONE, "b@r", "B")]);
+    Ok(())
+}
+
+#[test]
+fn a_stored_list_that_cannot_be_read_hides_no_bookmark() -> TestResult {
+    let other = stored_xml("")
+        .replace("storage xmlns", "other xmlns")
+        .replace("</storage", "</other");
+    for unreadable in ["<storage", &other] {
+        let account = Account::new(None)?;
+        account.publish("a@r", &native("A"))?;
+        account.store(unreadable)?;
+        assert_eq!(account.read()?, Err(Refused("internal-server-error")));
+
+        block_on(account.bind(DESK))?;
+        assert!(account.is_marked()?);
+        assert_eq!(account.stored()?.as_deref(), Some(unreadable));
+        assert_eq!(account.read()??, view(&listed("a@r", "A")));
+        assert_eq!(
+            account.samples()?,
+            [
+                r#"legacy_requests_total{method="private_xml",operation="read",outcome="ok"} 1"#,
+                r#"legacy_requests_total{method="private_xml",operation="read",outcome="failed"} 1"#,
+                r#"imports_total{source="private_xml",outcome="nothing"} 1"#,
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_import_adds_the_missing_rooms_once_and_keeps_the_stored_list() -> TestResult {
+    let account = Account::new(None)?;
+    account.0.online(PHONE, WANTED)?;
+    account.publish("b@r", &native("Native"))?;
+    account.0.run()?;
+    let stored = room("a@r", "Overwritten")
+        + &room("a@r", "A")
+        + &room("b@r", "Stored")
+        + "<conference name='no address'/>"
+        + URL
+        + &room("c@r", "C");
+    account.store_rooms(&stored)?;
+
+    block_on(account.bind(DESK))?;
+    let expected = [
+        ("b@r".into(), native("Native")),
+        ("a@r".into(), native("A")),
+        ("c@r".into(), native("C")),
+    ];
+    assert_eq!(account.native()?, expected);
+    assert_eq!(
+        account.0.run()?,
+        [news(PHONE, "a@r", "A"), news(PHONE, "c@r", "C")]
+    );
+    assert_eq!(account.stored()?, Some(stored_xml(&stored).into()));
+    assert_eq!(account.config()?.access, AccessModel::Whitelist);
+
+    account.retract("c@r")?;
+    account.0.run()?;
+    block_on(account.bind(DESK))?;
+    assert_eq!(account.native()?, expected[..2]);
+    assert!(account.0.run()?.is_empty());
+    assert_eq!(
+        account.samples()?,
+        [
+            r#"changes_total{source="import",change="added"} 2"#,
+            r#"changes_total{source="import",change="unchanged"} 1"#,
+            r#"changes_total{source="import",change="skipped"} 1"#,
+            r#"imports_total{source="private_xml",outcome="imported"} 1"#,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn the_import_leaves_out_what_exceeds_a_limit_and_ends() -> TestResult {
+    let long = format!("{}@rooms.example", "r".repeat(MAX_PUBSUB_ITEM_ID_BYTES));
+    let big = room("a@r", "A") + &room("big@r", &"n".repeat(300)) + &room("b@r", "B");
+    let cases = [
+        (
+            "max_items = 3",
+            numbered(0..5, room),
+            vec!["n@r", "r0@rooms.example", "r1@rooms.example"],
+            3,
+        ),
+        ("max_items = 1", room("a@r", "A"), vec!["n@r"], 1),
+        ("max_item_bytes = 200", big, vec!["n@r", "a@r", "b@r"], 1),
+        (
+            "",
+            room(&long, "A") + &room("b@r", "B"),
+            vec!["n@r", "b@r"],
+            1,
+        ),
+    ];
+    for (options, stored, expected, skipped) in cases {
+        let account = Account::new(Some(options))?;
+        account.publish("n@r", &native("N"))?;
+        account.store_rooms(&stored)?;
+        block_on(account.bind(DESK))?;
+        assert_eq!(account.native_ids()?, expected, "{options}");
+        assert!(account.is_marked()?);
+        assert_eq!(account.stored()?, Some(stored_xml(&stored).into()));
+        let samples = account.samples()?;
+        for sample in [
+            format!(r#"changes_total{{source="import",change="skipped"}} {skipped}"#),
+            LIMIT.into(),
+        ] {
+            assert!(samples.contains(&sample), "{samples:?}");
+        }
+    }
+
+    let account = Account::new(Some("max_bytes = 1000"))?;
+    account.store_rooms(&numbered(0..9, room))?;
+    block_on(account.bind(DESK))?;
+    let added = account.native_ids()?.len();
+    assert!((1..9).contains(&added), "{added}");
+    assert!(account.is_marked()?);
+    let samples = account.samples()?;
+    for sample in [
+        format!(r#"changes_total{{source="import",change="added"}} {added}"#),
+        format!(
+            r#"changes_total{{source="import",change="skipped"}} {}"#,
+            9 - added
+        ),
+        LIMIT.into(),
+    ] {
+        assert!(samples.contains(&sample), "{samples:?}");
+    }
+
+    let account = Account::new(Some("max_nodes = 1"))?;
+    account.0.publish("other", "1")??;
+    account.store_rooms(&room("a@r", "A"))?;
+    block_on(account.bind(DESK))?;
+    assert!(account.native()?.is_empty());
+    assert!(account.is_marked()?);
+    assert!(account.samples()?.contains(&LIMIT.into()));
+    Ok(())
+}
+
+const LIMIT: &str = r#"imports_total{source="private_xml",outcome="limit"} 1"#;
+
+#[test]
+fn an_import_that_fails_is_tried_again_at_the_next_session() -> TestResult {
+    let account = Account::new(None)?;
+    account.store_rooms(&room("a@r", "A"))?;
+    account.0.create_unreadable(NATIVE_NODE)?;
+    let before = account.kept()?;
+    block_on(account.bind(DESK))?;
+    assert_eq!(account.kept()?, before);
+
+    account.0.take_down(NATIVE_NODE)?;
+    block_on(account.bind(DESK))?;
+    assert_eq!(account.native_ids()?, ["a@r"]);
+    assert_eq!(
+        account.samples()?,
+        [
+            r#"changes_total{source="import",change="added"} 1"#,
+            r#"imports_total{source="private_xml",outcome="imported"} 1"#,
+            r#"imports_total{source="private_xml",outcome="failed"} 1"#,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_account_without_a_list_needs_no_import_and_no_node() -> TestResult {
+    let account = Account::new(None)?;
+    block_on(account.bind(DESK))?;
+    assert!(!account.is_marked()?);
+    assert!(account.samples()?.is_empty());
+    account.save("")??;
+    assert!(account.config().is_err());
+    Ok(())
+}
+
+#[test]
+fn a_node_that_the_operator_deletes_does_not_come_back() -> TestResult {
+    let account = Account::new(None)?;
+    account.save(&(room("a@r", "A") + URL))??;
+    account.0.take_down(NATIVE_NODE)?;
+    let without_rooms = view(LISTED_URL);
+    assert_eq!(account.read()??, without_rooms);
+    block_on(account.bind(DESK))?;
+    assert_eq!(account.read()??, without_rooms);
+    assert!(account.native()?.is_empty());
+    account.save(&room("b@r", "B"))??;
+    assert_eq!(account.native_ids()?, ["b@r"]);
+    assert_eq!(account.config()?.access, AccessModel::Whitelist);
+
+    let account = Account::new(None)?;
+    account.store_rooms(&(room("a@r", "A") + URL))?;
+    account.publish("n@r", &native("N"))?;
+    account.0.take_down(NATIVE_NODE)?;
+    let still_to_come = listed("a@r", "A") + LISTED_URL;
+    assert_eq!(account.read()??, view(&still_to_come));
+    Ok(())
+}
+
+#[test]
+fn sessions_that_start_together_import_once() -> TestResult {
+    let account = Account::new(None)?;
+    account.0.online(PHONE, WANTED)?;
+    account.store_rooms(&numbered(0..20, room))?;
+    for started in block_on(join_all((0..8).map(|_| account.bind(DESK)))) {
+        started?;
+    }
+    assert_eq!(account.0.run()?.len(), 20);
+    assert_eq!(account.native_ids()?.len(), 20);
+    assert_eq!(
+        account.samples()?,
+        [
+            r#"changes_total{source="import",change="added"} 20"#,
+            r#"imports_total{source="private_xml",outcome="imported"} 1"#,
+        ]
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Meanwhile {
+    Replaced,
+    Imported,
+    Deleted,
+}
+
+#[test]
+fn an_import_that_waited_does_not_bring_back_what_a_client_removed() -> TestResult {
+    for meanwhile in [Meanwhile::Replaced, Meanwhile::Imported, Meanwhile::Deleted] {
+        let account = Account::new(None)?;
+        account.store_rooms(&room("a@r", "A"))?;
+        block_on(async {
+            let mut transaction = account.0.storage.begin_write().await?;
+            let mut import = pin!(account.bind(DESK));
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(1));
+                let mut context = std::task::Context::from_waker(Waker::noop());
+                assert!(import.as_mut().poll(&mut context).is_pending());
+            }
+            let alice = key(ALICE)?;
+            match meanwhile {
+                Meanwhile::Replaced => {
+                    let xml = stored_xml("<conference jid='b@r'/>");
+                    let change = PrivateXmlChange {
+                        namespace: LEGACY_NAMESPACE,
+                        name: LEGACY_ELEMENT,
+                        xml: Some(&xml),
+                    };
+                    transaction
+                        .update_private_xml(&alice, &[change], PrivateXmlQuota::default())
+                        .await?;
+                }
+                Meanwhile::Imported => {
+                    transaction
+                        .mark_bookmarks_imported(&alice, BookmarkSource::PrivateXml)
+                        .await?;
+                }
+                Meanwhile::Deleted => {
+                    transaction.clear_private_xml(&alice).await?;
+                    transaction.delete_account(&alice).await?;
+                }
+            }
+            transaction.commit().await?;
+            import.await
+        })?;
+        assert!(account.native()?.is_empty(), "{meanwhile:?}");
+        assert!(account.samples()?.is_empty(), "{meanwhile:?}");
+    }
     Ok(())
 }
 

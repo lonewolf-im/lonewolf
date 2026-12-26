@@ -176,3 +176,19 @@ pub(crate) async fn every_item<T: PubsubReads>(
     items.reverse();
     Ok(items)
 }
+
+/// The ids of all items, newest first.
+pub(crate) async fn every_item_id<T: PubsubReads>(
+    context: &Context<'_>,
+    node: &str,
+    transaction: &T,
+) -> Result<Vec<String>, Refusal> {
+    let found = transaction
+        .pubsub_item_ids_before(context.service, node, None, NO_LIMIT, NO_LIMIT)
+        .await
+        .map_err(|error| refusal(error, &context.profile.quota, "pubsub_item_read"))?;
+    if !found.complete {
+        return Err(Refusal::Internal);
+    }
+    Ok(found.items.into_iter().map(|(_, id)| id).collect())
+}

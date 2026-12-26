@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::fs;
+
+use crate::private::seed;
 use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, mutually_subscribe};
 
@@ -280,6 +283,75 @@ fn a_contact_hears_nothing_of_a_saved_list() -> TestResult {
 }
 
 #[test]
+fn a_list_stored_without_personal_eventing_is_imported_once_and_kept() -> TestResult {
+    const WITHOUT: &str = "extensions = ['disco', 'private']";
+    let with = format!("extensions = [{EXTENSIONS}, 'private']");
+    let mut suite = C2sSuite::with_hosts(&format!("[hosts.localhost]\n{WITHOUT}"))?;
+    let config = suite.fixture_path().join("lonewolf.toml");
+    let switch = |suite: &mut C2sSuite, from: &str, to: &str| -> TestResult<Client> {
+        let text = fs::read_to_string(&config)?;
+        assert!(text.contains(from));
+        fs::write(&config, text.replace(from, to))?;
+        suite.restart()?;
+        suite.connect("alice", PASSWORD, "desk")
+    };
+    let rooms = [
+        room("a@r", "A"),
+        URL.into(),
+        room("b@r", "B"),
+        room("c@r", "C"),
+    ]
+    .concat();
+    let as_stored = stored(&list(&rooms));
+
+    let mut alice = user(&suite, "alice")?;
+    assert!(!advertises_conversion(&mut alice)?);
+    save(&mut alice, &rooms)?;
+    expect_element(&mut alice, &list(""), &as_stored)?;
+    alice.close()?;
+
+    let mut alice = switch(&mut suite, WITHOUT, &with)?;
+    let [a, b, c] = [("a@r", "A"), ("b@r", "B"), ("c@r", "C")].map(|(jid, name)| kept(jid, name));
+    expect_items(&mut alice, NATIVE, &[&*a, &b, &c].concat())?;
+    retract(&mut alice, NATIVE, "b@r")?;
+    alice.close()?;
+
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    expect_items(&mut alice, NATIVE, &[a, c].concat())?;
+    let shown = [room("a@r", "A"), room("c@r", "C"), URL.into()].concat();
+    expect_list(&mut alice, &shown)?;
+    alice.close()?;
+
+    let mut alice = switch(&mut suite, &with, WITHOUT)?;
+    expect_element(&mut alice, &list(""), &as_stored)?;
+    alice.close()?;
+    suite.stop()
+}
+
+#[test]
+fn a_stored_list_that_is_no_text_hides_no_bookmark() -> TestResult {
+    let mut suite =
+        C2sSuite::with_extensions_and_setup(&format!("{EXTENSIONS}, 'private'"), |path| {
+            seed(path, ALICE, &[(LEGACY, "storage", b"\xff\xfe")])
+        })?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    expect_list(&mut alice, "")?;
+    publish(&mut alice, NATIVE, PLAY, &native("The Play"))?;
+    expect_list(&mut alice, &room(PLAY, "The Play"))?;
+    expect_samples(
+        &suite,
+        &[
+            r#"legacy_requests_total{method="private_xml",operation="read",outcome="ok"} 2"#,
+            r#"imports_total{source="private_xml",outcome="nothing"} 1"#,
+        ],
+    )?;
+    save(&mut alice, &room(ORCHARD, "Orchard"))?;
+    expect_list(&mut alice, &room(ORCHARD, "Orchard"))?;
+    alice.close()?;
+    suite.stop()
+}
+
+#[test]
 fn the_conversion_is_counted_by_method_and_outcome() -> TestResult {
     let mut suite = suite("max_items = 2")?;
     let mut desk = user(&suite, "alice")?;
@@ -307,6 +379,31 @@ fn the_conversion_is_counted_by_method_and_outcome() -> TestResult {
     expect_samples(&suite, &samples)?;
     desk.close()?;
 
+    let config = suite.fixture_path().join("lonewolf.toml");
+    let with = fs::read_to_string(&config)?;
+    fs::write(
+        &config,
+        with.replace(EXTENSIONS, "'disco'")
+            .replace("[hosts.localhost.pep]\nmax_items = 2", ""),
+    )?;
+    suite.restart()?;
+    suite.create_account("carol", PASSWORD)?;
+    let mut carol = suite.connect("carol", PASSWORD, "desk")?;
+    save(
+        &mut carol,
+        &format!("{a}<conference/>{b}{}", room("c@r", "C")),
+    )?;
+    carol.close()?;
+    fs::write(&config, with)?;
+    suite.restart()?;
+    let mut carol = suite.connect("carol", PASSWORD, "desk")?;
+    let samples = [
+        r#"changes_total{source="import",change="added"} 2"#,
+        r#"changes_total{source="import",change="skipped"} 2"#,
+        r#"imports_total{source="private_xml",outcome="limit"} 1"#,
+    ];
+    expect_samples(&suite, &samples)?;
+    carol.close()?;
     suite.stop()
 }
 

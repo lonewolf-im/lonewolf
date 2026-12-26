@@ -158,7 +158,7 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
                     account.as_str(),
                     &mut applied,
                     transaction,
-                    (hosts, sessions),
+                    (hosts, Some(sessions)),
                 )
                 .await?;
             let news = announcement.map(|news| (account.clone(), News::Change(news)));

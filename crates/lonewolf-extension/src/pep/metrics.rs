@@ -148,6 +148,17 @@ label! {
     }
 }
 
+label! {
+    pub(super) ImportOutcome {
+        Imported => "imported",
+        /// The list held no room that the account lacked.
+        Nothing => "nothing",
+        /// A limit left out at least one room.
+        Limit => "limit",
+        Failed => "failed",
+    }
+}
+
 /// The samples of every host of the server together.
 #[derive(Default)]
 pub(super) struct PepMetrics {
@@ -160,6 +171,7 @@ pub(super) struct PepMetrics {
     legacy_requests:
         [[[AtomicU64; LegacyOutcome::ALL.len()]; LegacyOperation::ALL.len()]; Method::ALL.len()],
     bookmark_changes: [[AtomicU64; BookmarkChange::ALL.len()]; ChangeSource::ALL.len()],
+    bookmark_imports: [[AtomicU64; ImportOutcome::ALL.len()]; Method::ALL.len()],
 }
 
 impl PepMetrics {
@@ -197,6 +209,10 @@ impl PepMetrics {
     ) {
         self.bookmark_changes[source as usize][change as usize]
             .fetch_add(rooms as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn bookmark_import(&self, source: Method, outcome: ImportOutcome) {
+        self.bookmark_imports[source as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn set_tracked(&self, origin: Origin, resources: usize) {
@@ -323,6 +339,20 @@ impl Collector for PepCollector {
                     (
                         [("source", source.as_str()), ("change", change.as_str())],
                         metrics.bookmark_changes[source as usize][change as usize]
+                            .load(Ordering::Relaxed),
+                    )
+                })
+            }),
+        )?;
+        encode_counter(
+            &mut encoder,
+            "pep_bookmark_imports",
+            "Imports of a stored bookmark list, by source and outcome.",
+            Method::ALL.into_iter().flat_map(|source| {
+                ImportOutcome::ALL.map(|outcome| {
+                    (
+                        [("source", source.as_str()), ("outcome", outcome.as_str())],
+                        metrics.bookmark_imports[source as usize][outcome as usize]
                             .load(Ordering::Relaxed),
                     )
                 })

@@ -36,13 +36,16 @@ use crate::pubsub::{
 };
 use crate::{Effects, ExtensionFuture};
 
+mod import;
+
+pub(super) use import::BookmarkImport;
+
 type Document = Parsed<Element, GlobalChunkAllocator>;
 /// The text of a stored list, unless it is not even text.
 type StoredList = Result<Box<str>, Unreadable>;
 
 const LIST_DECODE: &str = "private_xml_decode";
 
-/// Why a bookmark list is not read or replaced.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ListRefusal {
     MissingAddress,
@@ -339,7 +342,7 @@ impl<S: Storage> Pep<S> {
                 request.sender.as_str(),
                 &mut applied,
                 transaction,
-                (hosts, request.sessions),
+                (hosts, Some(request.sessions)),
             )
             .await?;
         let news = announcement.map(|news| (owner.clone(), News::Change(news)));
@@ -366,7 +369,6 @@ impl<S: Storage> Pep<S> {
     }
 }
 
-/// What happened to the rooms of one list.
 #[derive(Clone, Copy, Default)]
 struct Tally {
     added: usize,

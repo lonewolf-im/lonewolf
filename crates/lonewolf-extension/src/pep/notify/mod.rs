@@ -156,14 +156,14 @@ impl<S: Storage> Notifier<S> {
 
     /// Works out what to announce. Reads the roster in the transaction of the change, so that nobody is left out who
     /// could read the node at that time. Removes the subscriptions that can no longer get anything, also when nothing is
-    /// announced.
+    /// announced. Without `sessions`, those of clients of this server that are offline stay until the next change.
     pub(super) async fn prepare<T: PubsubReads + PubsubWrites + RosterReads>(
         &self,
         owner: &AccountKey,
         requester: &str,
         applied: &mut Applied,
         transaction: &mut T,
-        (hosts, sessions): (&dyn HostLookup, &dyn SessionLookup),
+        (hosts, sessions): (&dyn HostLookup, Option<&dyn SessionLookup>),
     ) -> Result<Option<Announcement>, Refusal> {
         let config = applied.config.as_ref();
         let mut events = std::mem::take(&mut applied.events);
@@ -211,18 +211,20 @@ impl<S: Storage> Notifier<S> {
                 );
             }
             let mut lost = subscriptions.rest();
-            for audience in audience
-                .iter_mut()
-                .filter(|audience| !audience.subscribed.is_empty())
-            {
-                let subscriber = match &audience.contact {
-                    None => owner,
-                    Some(contact) if hosts.is_local_host(contact.domain()) => {
-                        &AccountKey::try_from(contact).map_err(|_| Refusal::Internal)?
-                    }
-                    Some(_) => continue,
-                };
-                retain_bound(&mut audience.subscribed, &mut lost, subscriber, sessions).await?;
+            if let Some(sessions) = sessions {
+                for audience in audience
+                    .iter_mut()
+                    .filter(|audience| !audience.subscribed.is_empty())
+                {
+                    let subscriber = match &audience.contact {
+                        None => owner,
+                        Some(contact) if hosts.is_local_host(contact.domain()) => {
+                            &AccountKey::try_from(contact).map_err(|_| Refusal::Internal)?
+                        }
+                        Some(_) => continue,
+                    };
+                    retain_bound(&mut audience.subscribed, &mut lost, subscriber, sessions).await?;
+                }
             }
             if !is_deleted {
                 for jid in lost {

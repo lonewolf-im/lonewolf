@@ -43,6 +43,7 @@ mod notify;
 mod operator;
 mod requester;
 
+use conversion::BookmarkImport;
 use interest::{Directory, InterestSink, Introduction, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Newcomer, Notifier};
@@ -257,6 +258,7 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for PepExtension<A, S> {
         }
         if self.link.stores_private(host) {
             slots.disco_feature(DiscoScope::Account, COMPAT_FEATURE);
+            slots.session_observer(Arc::new(BookmarkImport(pep.clone())));
         }
         slots.disco_identity(DiscoScope::Server, IDENTITY);
         slots.disco_feature(DiscoScope::Server, PUBLISH_OPTIONS_FEATURE);
@@ -444,7 +446,6 @@ impl<S: Storage> Pep<S> {
         Ok(IqReply::new(payload, self.effects(count, news)))
     }
 
-    /// Counts what was done and announces the news.
     fn effects<A: ChunkAllocator>(
         &self,
         count: impl FnOnce(&PepMetrics) + 'static,
@@ -663,7 +664,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                         request.sender.as_str(),
                         &mut applied,
                         transaction,
-                        (hosts, request.sessions),
+                        (hosts, Some(request.sessions)),
                     )
                     .await?;
                 Ok(Answer {

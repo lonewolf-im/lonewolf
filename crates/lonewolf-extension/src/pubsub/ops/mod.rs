@@ -22,7 +22,7 @@ use crate::iq::XmlSpace;
 mod edit;
 mod subscriptions;
 
-pub(crate) use edit::{Edit, Edited, edit, every_item, item_limit};
+pub(crate) use edit::{Edit, Edited, edit, every_item, every_item_id, item_limit};
 pub(crate) use subscriptions::subscribers;
 pub use subscriptions::{Subscribed, subscribe, unsubscribe};
 

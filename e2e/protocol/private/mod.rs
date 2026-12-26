@@ -7,6 +7,8 @@ use std::fs;
 use crate::support::xml::STREAM_NAMESPACE;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, barrier, declarations};
 
+pub use fixtures::seed;
+
 #[path = "../../support/private.rs"]
 mod fixtures;
 

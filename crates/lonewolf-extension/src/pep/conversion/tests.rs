@@ -37,8 +37,7 @@ const BOB_DESK: &str = "bob@remote.example/desk";
 const CAROL_DESK: &str = "carol@example.com/desk";
 const WANTED: &[&str] = &[NATIVE_NODE];
 const URL: &str = "<url name='Folger' url='https://folger.edu/'/>";
-const LISTED_URL: &str =
-    r#"<url xmlns="storage:bookmarks" name="Folger" url="https://folger.edu/"/>"#;
+const LISTED_URL: &str = r#"<url name="Folger" url="https://folger.edu/"/>"#;
 
 struct Account(Harness);
 

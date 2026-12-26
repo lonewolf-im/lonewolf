@@ -184,21 +184,15 @@ pub fn legacy_view<'b, A: ChunkAllocator, R: ArenaRead>(
     stored: Option<&ElementRef<'_, R>>,
     arena: &mut Arena<A>,
 ) -> Result<Element, BuildError> {
-    let mut children = Vec::new();
+    let mut rooms = Vec::new();
     for room in items {
-        children.push(conference(&room, arena)?);
+        rooms.push(conference(&room, arena)?);
     }
     if let Some(stored) = stored {
-        for node in stored.children()? {
-            if let NodeRef::Element(child) = node?
-                && !is_legacy_room(&child)
-            {
-                children.push(child.clone_without_stream_in(arena)?);
-            }
-        }
+        return stored.clone_with_children_in(rooms, |child| !is_legacy_room(child), arena);
     }
     let mut builder = Element::builder_in(LEGACY_ELEMENT, LEGACY_NAMESPACE, arena)?;
-    for child in children {
+    for child in rooms {
         builder = builder.child(child)?;
     }
     builder.build()

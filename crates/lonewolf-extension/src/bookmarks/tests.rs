@@ -419,6 +419,26 @@ fn the_view_lists_the_native_items_and_keeps_only_other_stored_children() -> Tes
 }
 
 #[test]
+fn a_view_writes_the_other_elements_as_the_list_does() -> TestResult {
+    let others = r#"<x:note xmlns:x="urn:x" x:for="a"/>"#;
+    let shared = r#"<x:note x:for="a"/><x:note><n xmlns="urn:n"/></x:note><url name="Works"/>"#;
+    for (declared, others) in [("", others), (r#" xmlns:x="urn:x""#, shared)] {
+        let head = format!(r#"<storage{declared} xmlns="{LEGACY_NAMESPACE}""#);
+        let list = format!(r#"{head} xml:lang="en"><conference jid="b@r"/> {others}</storage>"#);
+        let list = parse(&list)?;
+        let mut arena = arena()?;
+        let view = legacy_view([room("a@r")], Some(&root(&list)?), &mut arena)?;
+        let mut xml = String::new();
+        view.resolve(&arena)?.write_xml(&mut xml)?;
+        assert_eq!(
+            xml,
+            format!(r#"{head}><conference jid="a@r"/>{others}</storage>"#)
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_legacy_write_adds_replaces_and_removes_only_what_differs() -> TestResult {
     let jids: Vec<String> = (0..10)
         .map(|index| format!("{index}@example.org"))

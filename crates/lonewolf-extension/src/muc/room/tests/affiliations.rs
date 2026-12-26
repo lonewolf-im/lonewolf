@@ -1060,7 +1060,7 @@ fn a_full_mailbox_still_forgets_before_its_next_command() {
     let mut context = Context::from_waker(Waker::noop());
     for _ in 0..RELIABLE_HEADROOM {
         let command = whole_list(ALICE, Affiliation::Admin);
-        let mut deliver = Box::pin(world.registry.deliver(ROOM, command));
+        let mut deliver = std::pin::pin!(world.registry.deliver(ROOM, command));
         assert!(deliver.as_mut().poll(&mut context).is_ready());
     }
     let full = Some(ROOM_MAILBOX + RELIABLE_HEADROOM);

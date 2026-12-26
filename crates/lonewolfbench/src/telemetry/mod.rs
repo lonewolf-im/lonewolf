@@ -299,7 +299,7 @@ impl Population {
     }
     fn mean(&self) -> SampledValue {
         SampledValue {
-            value: (self.count > 0).then(|| self.sum / self.count as f64),
+            value: (self.count > 0).then_some(self.sum / self.count as f64),
             sample_count: self.count,
             start_offset_ns: self.start,
             end_offset_ns: self.end,
@@ -820,7 +820,7 @@ fn host_steal() -> Option<f64> {
             .ok()?;
         // sysconf has no pointer arguments and reports failure with -1.
         let hz = unsafe { nix::libc::sysconf(nix::libc::_SC_CLK_TCK) };
-        (hz > 0).then(|| ticks as f64 / hz as f64)
+        (hz > 0).then_some(ticks as f64 / hz as f64)
     }
     #[cfg(not(target_os = "linux"))]
     {

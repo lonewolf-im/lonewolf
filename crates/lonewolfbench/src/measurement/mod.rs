@@ -36,7 +36,7 @@ impl MeasurementResult {
         topology: LedgerTopology,
     ) -> RateReport {
         let seconds = window.as_secs_f64();
-        let rate = |count| (seconds > 0.0).then(|| count as f64 / seconds);
+        let rate = |count| (seconds > 0.0).then_some(count as f64 / seconds);
         let c = &self.counters;
         let messages = matches!(topology, LedgerTopology::Messages { .. });
         RateReport {

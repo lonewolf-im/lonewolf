@@ -52,8 +52,8 @@ fn advance_before_and_after_registration_reaches_original_deadlines() -> TestRes
 fn advance_wakes_multiple_sleepers_and_drop_unregisters() -> TestResult {
     let clock = clock()?;
     let now = clock.now();
-    let mut first = Box::pin(clock.sleep(Duration::from_secs(5), false));
-    let mut second = Box::pin(clock.sleep(Duration::from_secs(10), false));
+    let mut first = pin!(clock.sleep(Duration::from_secs(5), false));
+    let mut second = pin!(clock.sleep(Duration::from_secs(10), false));
     let mut cancelled = Box::pin(clock.sleep(Duration::from_secs(15), true));
     assert!(poll_timer(first.as_mut()).is_pending());
     assert!(poll_timer(second.as_mut()).is_pending());

@@ -542,7 +542,7 @@ fn assert_profile_due(recorded: Option<&str>, configured: Option<&str>, due: u64
     let script = make_script(std::slice::from_ref(&record), vec![Step::Hold], usize::MAX);
     script.clock.manual.set(true);
     let status = snapshots(std::slice::from_ref(&record));
-    let mut driver = Box::pin(drive(
+    let mut driver = std::pin::pin!(drive(
         &script.store,
         &script,
         &script.clock,
@@ -1189,7 +1189,7 @@ fn co_ready_stop_blocks_local_publication_and_clock_jumps_preserve_publication_i
         &status,
         None,
     );
-    let mut driver = Box::pin(driver);
+    let mut driver = std::pin::pin!(driver);
     script.clock.manual.set(true);
     assert!(driver.as_mut().now_or_never().is_none());
     assert_eq!(script.published.get(), 0);

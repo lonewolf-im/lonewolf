@@ -4,7 +4,7 @@
     unreachable_pub,
     reason = "Test targets compile shared fixtures as private modules."
 )]
-#![expect(
+#![allow(
     clippy::cognitive_complexity,
     reason = "Keep each test scenario and its assertions together."
 )]

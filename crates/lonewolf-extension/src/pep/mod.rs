@@ -19,7 +19,7 @@ use prometheus_client::collector::Collector;
 use serde::Deserialize;
 
 use crate::account::AccountHandler;
-use crate::bookmarks::{COMPAT_FEATURE, Link, NATIVE_NODE};
+use crate::bookmarks::{COMPAT_FEATURE, LEGACY_NAMESPACE, Link, NATIVE_NODE};
 use crate::delivery::{DeliveryFuture, DeliveryHandle, HandlerError, HostLookup};
 use crate::discovery::{DiscoScope, Identity};
 use crate::iq::{
@@ -143,17 +143,21 @@ impl PepOptions {
             title: String::new(),
             payload_type: String::new(),
         };
-        // The options of XEP-0402 §3.3, so that no client can show the rooms of an account to its contacts.
-        let bookmarks = NodeConfig {
+        // Private, so that no client can show the rooms of an account to its contacts.
+        let bookmark_list = NodeConfig {
             access: AccessModel::Whitelist,
+            ..defaults.clone()
+        };
+        // The options of XEP-0402 §3.3.
+        let bookmarks = NodeConfig {
             max_items: MaxItems::Max,
             send_last_item: SendLastItem::Never,
-            ..defaults.clone()
+            ..bookmark_list.clone()
         };
         Profile {
             defaults,
             access_models: &AccessModel::ALL,
-            reserved: vec![(NATIVE_NODE, bookmarks)],
+            reserved: vec![(NATIVE_NODE, bookmarks), (LEGACY_NAMESPACE, bookmark_list)],
             max_items: self.max_items,
             max_item_bytes: self.max_item_bytes,
             quota: PubsubQuota {

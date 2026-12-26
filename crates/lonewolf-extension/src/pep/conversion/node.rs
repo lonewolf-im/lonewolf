@@ -231,7 +231,7 @@ fn unpublished() -> StoredPubsubItem {
     }
 }
 
-async fn last_item<T: PubsubReads>(
+pub(super) async fn last_item<T: PubsubReads>(
     owner: &AccountKey,
     node: &str,
     transaction: &T,

@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
+use lonewolf_storage::bookmarks::BookmarkSource;
 use lonewolf_storage::pubsub::{PubsubQuota, PubsubReads};
 use lonewolf_storage::roster::RosterReads;
 use lonewolf_storage::{Storage, StorageError};
@@ -303,10 +304,15 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for PepExtension<A, S> {
         for feature in ACCOUNT_FEATURES {
             slots.disco_feature(DiscoScope::Account, feature);
         }
+        let mut sources: &[_] = &[BookmarkSource::LegacyNode];
         if self.link.stores_private(host) {
             slots.disco_feature(DiscoScope::Account, COMPAT_FEATURE);
-            slots.session_observer(Arc::new(BookmarkImport(pep.clone())));
+            sources = &[BookmarkSource::PrivateXml, BookmarkSource::LegacyNode];
         }
+        slots.session_observer(Arc::new(BookmarkImport {
+            pep: pep.clone(),
+            sources,
+        }));
         slots.disco_identity(DiscoScope::Server, IDENTITY);
         slots.disco_feature(DiscoScope::Server, PUBLISH_OPTIONS_FEATURE);
         let observer = Arc::new(pep.observer());

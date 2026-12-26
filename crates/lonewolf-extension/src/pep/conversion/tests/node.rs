@@ -660,3 +660,180 @@ fn a_contact_reads_no_list_and_learns_nothing_of_it() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn the_import_of_the_node_comes_after_private_xml_and_only_adds() -> TestResult {
+    for access in [AccessModel::Presence, AccessModel::Open] {
+        let account = Account::new(None)?;
+        account.0.wire.bound.borrow_mut().push(CAROL_DESK);
+        let rooms = [
+            ("a@r", "Node"),
+            ("b@r", "Node"),
+            ("c@r", "Node"),
+            ("d@r", "Node"),
+        ];
+        let rooms: String = rooms.iter().map(|(jid, name)| room(jid, name)).collect();
+        let stored = stored_xml(&(rooms + "<conference name='no address'/>" + URL));
+        account.open(LEGACY_NAMESPACE, access, ("x", &stored))?;
+        account.store_rooms(&(room("b@r", "Private") + &room("c@r", "Private")))?;
+        account.publish("a@r", &native("Native"))?;
+        for contact in [BOB_DESK, CAROL_DESK] {
+            account
+                .0
+                .contact_online(contact, &[NATIVE_NODE, LEGACY_NAMESPACE])?;
+        }
+        account.0.online(PHONE, WANTED)?;
+
+        block_on(account.bind(DESK))?;
+        let kept = |names: [&str; 4]| -> Vec<(String, String)> {
+            let ids = ["a@r", "b@r", "c@r", "d@r"];
+            let rooms = ids.into_iter().zip(names);
+            rooms.map(|(id, name)| (id.into(), native(name))).collect()
+        };
+        let expected = kept(["Native", "Private", "Private", "Node"]);
+        assert_eq!(account.native()?, expected);
+        assert_eq!(
+            account.0.run()?,
+            [
+                news(PHONE, "b@r", "Private"),
+                news(PHONE, "c@r", "Private"),
+                news(PHONE, "d@r", "Node"),
+            ],
+            "{access:?}"
+        );
+        assert_eq!(account.legacy()?, [("x".into(), stored)]);
+        assert_eq!(account.marks()?, [true, true]);
+        assert_eq!(
+            account.config_of(LEGACY_NAMESPACE)?.access,
+            AccessModel::Whitelist
+        );
+
+        account.retract("d@r")?;
+        account.0.run()?;
+        block_on(account.bind(DESK))?;
+        assert_eq!(account.native()?, expected[..3]);
+        assert!(account.0.run()?.is_empty());
+        assert_eq!(
+            account.samples()?,
+            [
+                r#"changes_total{source="import",change="added"} 3"#,
+                r#"changes_total{source="import",change="unchanged"} 3"#,
+                r#"changes_total{source="import",change="skipped"} 1"#,
+                r#"imports_total{source="private_xml",outcome="imported"} 1"#,
+                r#"imports_total{source="legacy_node",outcome="imported"} 1"#,
+            ]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_host_without_private_xml_imports_the_node_too() -> TestResult {
+    let account = Account(Harness::with(&["roster", "disco", "pep"], None)?);
+    let stored = stored_xml(&(room("a@r", "A") + &room("b@r", "B")));
+    account.open(LEGACY_NAMESPACE, AccessModel::Presence, (CURRENT, &stored))?;
+    block_on(account.bind(DESK))?;
+    assert_eq!(account.native_ids()?, ["a@r", "b@r"]);
+    assert_eq!(account.marks()?, [false, true]);
+    Ok(())
+}
+
+#[test]
+fn an_item_that_is_no_list_is_not_imported_and_hides_no_bookmark() -> TestResult {
+    for other in [
+        "<storage",
+        &native("Other"),
+        &stored_xml("").replace("bookmarks", "notes"),
+    ] {
+        let account = Account::new(None)?;
+        account.publish("a@r", &native("A"))?;
+        account.open(LEGACY_NAMESPACE, AccessModel::Presence, (CURRENT, other))?;
+        block_on(account.bind(DESK))?;
+        assert_eq!(account.native_ids()?, ["a@r"]);
+        assert_eq!(account.legacy()?, [(CURRENT.into(), other.into())]);
+        assert_eq!(account.marks()?, [false, true]);
+        let list = bare_list(&listed("a@r", "A"));
+        assert_eq!(account.read_node()??, shown(&[(CURRENT, &list)]));
+        let nothing = r#"imports_total{source="legacy_node",outcome="nothing"} 1"#;
+        assert!(account.samples()?.contains(&nothing.into()));
+    }
+    Ok(())
+}
+
+#[test]
+fn the_node_waits_until_private_xml_is_imported() -> TestResult {
+    let account = Account::new(None)?;
+    let stored = stored_xml(&(room("a@r", "Node") + &room("b@r", "Node")));
+    account.open(LEGACY_NAMESPACE, AccessModel::Whitelist, (CURRENT, &stored))?;
+    account.store_rooms(&room("a@r", "Private"))?;
+    account.0.create_unreadable(NATIVE_NODE)?;
+    let before = account.kept()?;
+    block_on(account.bind(DESK))?;
+    assert_eq!(account.kept()?, before);
+    assert_eq!(
+        account.samples()?,
+        [r#"imports_total{source="private_xml",outcome="failed"} 1"#]
+    );
+
+    account.0.take_down(NATIVE_NODE)?;
+    block_on(account.bind(DESK))?;
+    let expected = [("a@r", "Private"), ("b@r", "Node")];
+    let expected = expected.map(|(id, name)| (id.to_owned(), native(name)));
+    assert_eq!(account.native()?, expected);
+    assert_eq!(account.marks()?, [true, true]);
+    Ok(())
+}
+
+#[test]
+fn an_import_of_the_node_that_waited_does_not_bring_back_what_a_client_removed() -> TestResult {
+    enum Meanwhile {
+        Replaced,
+        Retracted,
+        Imported,
+        Deleted,
+    }
+    for meanwhile in [
+        Meanwhile::Replaced,
+        Meanwhile::Retracted,
+        Meanwhile::Imported,
+        Meanwhile::Deleted,
+    ] {
+        let account = Account::new(None)?;
+        let stored = stored_xml(&room("a@r", "A"));
+        account.open(LEGACY_NAMESPACE, AccessModel::Whitelist, (CURRENT, &stored))?;
+        block_on(async {
+            let mut transaction = account.0.storage.begin_write().await?;
+            let mut import = pin!(account.bind(DESK));
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(1));
+                assert!(import.as_mut().now_or_never().is_none());
+            }
+            let alice = key(ALICE)?;
+            match meanwhile {
+                Meanwhile::Replaced => {
+                    let stored = stored_xml(&room("b@r", "B"));
+                    put_in(&mut transaction, LEGACY_NAMESPACE, CURRENT, &stored).await?;
+                }
+                Meanwhile::Retracted => {
+                    transaction
+                        .remove_pubsub_item(ALICE, LEGACY_NAMESPACE, CURRENT)
+                        .await?;
+                }
+                Meanwhile::Imported => {
+                    transaction
+                        .mark_bookmarks_imported(&alice, BookmarkSource::LegacyNode)
+                        .await?;
+                }
+                Meanwhile::Deleted => {
+                    transaction.clear_pubsub_service(ALICE).await?;
+                    transaction.delete_account(&alice).await?;
+                }
+            }
+            transaction.commit().await?;
+            import.await
+        })?;
+        assert_eq!(account.native()?, []);
+        assert!(account.samples()?.is_empty());
+    }
+    Ok(())
+}

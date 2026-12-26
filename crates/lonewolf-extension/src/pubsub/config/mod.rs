@@ -300,7 +300,7 @@ impl NodeConfig {
 
     /// Skips settings with unknown tags, so that a record from a later version still decodes. None for a record that
     /// lacks a setting or holds a value that no form could have set.
-    pub fn decode(record: &[u8]) -> Option<Self> {
+    pub(in crate::pubsub) fn decode(record: &[u8]) -> Option<Self> {
         ConfigChange::from_record(record).ok()?.complete()
     }
 }

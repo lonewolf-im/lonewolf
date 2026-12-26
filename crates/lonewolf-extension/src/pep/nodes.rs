@@ -16,8 +16,8 @@ use super::{News, Pep};
 use crate::delivery::{HandlerError, HostLookup, SessionLookup};
 use crate::discovery::{AccountNodes, NodeAnswer, Query, QueryKind, item_in};
 use crate::pubsub::{
-    Access, AccessModel, Context, NodeConfig, Refusal, Standing, delete, discover_items,
-    discover_node, read_access,
+    Access, AccessModel, Context, Refusal, Standing, delete, discover_items, discover_node,
+    read_access,
 };
 use crate::{Effects, ExtensionFuture};
 
@@ -41,6 +41,7 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
         Box::pin(async move {
             let service = account.as_str();
             let relation = relate(account, sender, transaction).await?;
+            let profile = self.profile(account)?;
             let mut groups = None;
             let mut after = None;
             let mut room = MAX_LIST_BYTES;
@@ -55,7 +56,7 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
                 }
                 for stored in nodes {
                     read += service.len() + stored.node.len() + stored.record.len();
-                    let config = NodeConfig::decode(&stored.record);
+                    let config = profile.stored_config(&stored);
                     let is_by_group = config
                         .as_ref()
                         .is_some_and(|config| config.access == AccessModel::Roster);
@@ -100,15 +101,17 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
             let Some(node) = query.node else {
                 return Ok(NodeAnswer::Unknown);
             };
+            let profile = self.profile(account)?;
             let relation = relate(account, sender, transaction).await?;
-            let Some(groups) = groups_for(account, sender, relation, node, transaction).await?
+            let Some(groups) =
+                groups_for(account, sender, relation, (profile, node), transaction).await?
             else {
                 return Ok(NodeAnswer::Unknown);
             };
             let groups: Vec<_> = groups.iter().map(|group| &**group).collect();
             let context = Context {
                 service: account.as_str(),
-                profile: self.profile(account)?,
+                profile,
                 standing: &relation.standing(&groups),
             };
             let found = match query.kind {

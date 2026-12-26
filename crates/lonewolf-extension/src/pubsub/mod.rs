@@ -6,7 +6,7 @@
 use std::num::{NonZeroU32, NonZeroUsize};
 use std::slice;
 
-use lonewolf_storage::pubsub::PubsubQuota;
+use lonewolf_storage::pubsub::{PubsubQuota, StoredPubsubNode};
 
 mod access;
 mod config;
@@ -67,6 +67,16 @@ impl Profile {
     /// The configuration of a new node.
     fn defaults_of(&self, node: &str) -> &NodeConfig {
         self.reserved(node).unwrap_or(&self.defaults)
+    }
+
+    /// The configuration of a stored node, or `None` when it cannot be read. A reserved node has its own access model,
+    /// whatever its record says, because an earlier version let clients change it.
+    pub fn stored_config(&self, stored: &StoredPubsubNode) -> Option<NodeConfig> {
+        let mut config = NodeConfig::decode(&stored.record)?;
+        if let Some(reserved) = self.reserved(&stored.node) {
+            config.access = reserved.access;
+        }
+        Some(config)
     }
 
     fn access_models_of(&self, node: &str) -> &[AccessModel] {

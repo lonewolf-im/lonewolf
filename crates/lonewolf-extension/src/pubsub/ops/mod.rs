@@ -290,7 +290,7 @@ pub async fn purge<T: PubsubReads + PubsubWrites>(
         payload: None,
         events: vec![Event::Purged { node: node.into() }],
         published: Vec::new(),
-        config: NodeConfig::decode(&stored.record),
+        config: context.profile.stored_config(&stored),
         former_subscribers: Vec::new(),
     })
 }
@@ -709,7 +709,7 @@ async fn stored_config<T: PubsubReads>(
 ) -> Result<Option<NodeConfig>, Refusal> {
     Ok(stored_node(context, node, transaction)
         .await?
-        .and_then(|stored| NodeConfig::decode(&stored.record)))
+        .and_then(|stored| context.profile.stored_config(&stored)))
 }
 
 async fn read_node<T: PubsubReads>(
@@ -720,8 +720,10 @@ async fn read_node<T: PubsubReads>(
     let Some(stored) = stored_node(context, node, transaction).await? else {
         return Ok(None);
     };
-    let config =
-        NodeConfig::decode(&stored.record).ok_or(Refusal::corrupt("pubsub_node_decode"))?;
+    let config = context
+        .profile
+        .stored_config(&stored)
+        .ok_or(Refusal::corrupt("pubsub_node_decode"))?;
     Ok(Some((stored, config)))
 }
 

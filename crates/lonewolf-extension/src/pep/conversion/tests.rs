@@ -20,10 +20,11 @@ use crate::discovery::DiscoScope;
 use crate::iq::{IqRequestType, IqScope};
 use crate::observer::{SessionChange, SessionEvent};
 use crate::pep::notify::tests::{Harness, Refused};
+use crate::pep::stored_nodes;
 use crate::pep::tests::{TestRegistry, exchange, key};
 use crate::presence::PresenceTransition;
 use crate::private::NAMESPACE as PRIVATE;
-use crate::pubsub::{AccessModel, NAMESPACE, NodeConfig};
+use crate::pubsub::{AccessModel, NAMESPACE, NodeConfig, OWNER_NAMESPACE};
 use crate::{Extensions, HostSelection};
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -101,19 +102,32 @@ impl Account {
         kind: IqRequestType,
         query: &str,
     ) -> TestResult<Result<String, Refused>> {
+        let owner = sender.split('/').next().unwrap_or_default();
+        block_on(self.request(registry, kind, [sender, owner], ["query", PRIVATE], query))
+    }
+
+    async fn request(
+        &self,
+        registry: &TestRegistry,
+        kind: IqRequestType,
+        addresses: [&str; 2],
+        [name, namespace]: [&str; 2],
+        content: &str,
+    ) -> TestResult<Result<String, Refused>> {
         let handler = registry
             .iq()
-            .find(IqScope::Account, kind, PRIVATE, "query")
+            .find(IqScope::Account, kind, namespace, name)
             .ok_or("missing route")?;
-        let reply = block_on(exchange(
+        let reply = exchange(
             handler.as_ref(),
             kind,
-            [sender, sender.split('/').next().unwrap_or_default()],
-            &format!("<query xmlns='{PRIVATE}'>{query}</query>"),
+            addresses,
+            &format!("<{name} xmlns='{namespace}'>{content}</{name}>"),
             &self.0.storage,
             &*self.0.wire,
             &*self.0.wire,
-        ))?;
+        )
+        .await?;
         Ok(reply
             .map(|(xml, _)| xml)
             .map_err(|error| Refused(error.condition().as_str())))
@@ -196,12 +210,16 @@ impl Account {
         Ok(self.native()?.into_iter().map(|(id, _)| id).collect())
     }
 
+    /// The configuration as it is stored, whatever the rules for a native node say.
     fn config(&self) -> TestResult<NodeConfig> {
         let node = block_on(async {
             let transaction = self.0.storage.begin_read().await?;
             TestResult::Ok(transaction.pubsub_node(ALICE, NATIVE_NODE).await?)
         })?;
-        NodeConfig::decode(&node.ok_or("missing node")?.record)
+        let mut profile = crate::pep::PepOptions::default().profile();
+        profile.reserved = Default::default();
+        profile
+            .stored_config(&node.ok_or("missing node")?)
             .ok_or_else(|| "broken record".into())
     }
 
@@ -257,7 +275,8 @@ impl Account {
         })
     }
 
-    /// Creates the native node as a server without its own rules for bookmarks could have, with one room in it.
+    /// Creates the native node as a server without its own rules for bookmarks could have, with one room in it and
+    /// contacts that subscribed.
     fn open_node(&self, access: AccessModel) -> TestResult {
         let mut config = crate::pep::PepOptions::default().profile().defaults;
         config.access = access;
@@ -267,6 +286,11 @@ impl Account {
             transaction
                 .create_pubsub_node(ALICE, NATIVE_NODE, &config.encode(), UNLIMITED)
                 .await?;
+            for contact in [BOB_DESK, CAROL_DESK] {
+                transaction
+                    .put_pubsub_subscription(ALICE, NATIVE_NODE, contact, b"", UNLIMITED)
+                    .await?;
+            }
             put(transaction, "old@r", &native("Old")).await
         })
     }
@@ -446,10 +470,8 @@ fn no_contact_hears_of_or_reads_what_a_list_or_an_import_adds() -> TestResult {
             account.0.wire.bound.borrow_mut().push(CAROL_DESK);
             for contact in [BOB_DESK, CAROL_DESK] {
                 account.0.contact_online(contact, WANTED)?;
-                account.0.follow(NATIVE_NODE, contact)?;
             }
             account.0.online(PHONE, WANTED)?;
-            account.0.run()?;
 
             change(&account)?;
             let expected: Vec<_> = added.iter().map(|jid| news(PHONE, jid, "A")).collect();
@@ -460,6 +482,56 @@ fn no_contact_hears_of_or_reads_what_a_list_or_an_import_adds() -> TestResult {
             assert_eq!(account.0.followers(NATIVE_NODE)?, [""; 0]);
             assert_eq!(account.native()?[0], ("old@r".into(), native("Old")));
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_node_that_was_open_before_shows_nothing_to_a_contact() -> TestResult {
+    use IqRequestType::{Get, Set};
+    const WHITELIST: &str = r#"var="pubsub#access_model"><value>whitelist</value><option label="whitelist"><value>whitelist</value></option></field>"#;
+    let items = format!("<items node='{NATIVE_NODE}'/>");
+    let form = format!("<configure node='{NATIVE_NODE}'/>");
+    let publish = format!(
+        "<publish node='{NATIVE_NODE}'><item id='a@r'>{}</item></publish><publish-options><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#publish-options</value></field><field var='pubsub#access_model'><value>whitelist</value></field></x></publish-options>",
+        native("A")
+    );
+    let closed = Err(Refused("not-allowed"));
+    for (extensions, access) in [
+        (&["roster", "disco", "pep"][..], AccessModel::Presence),
+        (&["roster", "disco", "private", "pep"], AccessModel::Open),
+        (&["roster", "disco", "pep"], AccessModel::Roster),
+    ] {
+        let account = Account(Harness::with(extensions, None)?);
+        *account.0.wire.bound.borrow_mut() = vec![PHONE, CAROL_DESK];
+        account.open_node(access)?;
+        let ask = |kind, sender, namespace, action: &str| {
+            let registry = &account.0.registry;
+            let request = ["pubsub", namespace];
+            block_on(account.request(registry, kind, [sender, ALICE], request, action))
+        };
+        for contact in [BOB_DESK, CAROL_DESK] {
+            assert_eq!(account.0.contact_online(contact, WANTED)?, [""; 0]);
+            assert_eq!(ask(Get, contact, NAMESPACE, &items)?, closed);
+            let subscribe = format!("<subscribe node='{NATIVE_NODE}' jid='{contact}'/>");
+            assert_eq!(ask(Set, contact, NAMESPACE, &subscribe)?, closed);
+        }
+        let form = ask(Get, PHONE, OWNER_NAMESPACE, &form)??;
+        assert!(form.contains(WHITELIST), "{form}");
+        let listed = block_on(async {
+            let transaction = account.0.storage.begin_read().await?;
+            let limit = NonZeroUsize::MIN;
+            stored_nodes(&transaction, &key(ALICE)?, None, limit)
+                .await
+                .map_err(Box::<dyn Error>::from)
+        })?;
+        assert_eq!(listed[0].access, Some(AccessModel::Whitelist));
+
+        account.0.online(PHONE, WANTED)?;
+        ask(Set, PHONE, NAMESPACE, &publish)??;
+        assert_eq!(account.0.run()?, [news(PHONE, "a@r", "A")]);
+        assert_eq!(account.0.followers(NATIVE_NODE)?, [""; 0]);
+        assert_eq!(account.config()?.access, access);
     }
     Ok(())
 }

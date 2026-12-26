@@ -111,23 +111,19 @@ fn stopped(applied: Applied, refusal: Refusal) -> Result<Edited, Refusal> {
     }
 }
 
-/// Gives a reserved node its access model and keeps the rest of the configuration.
+/// Stores the access model of a reserved node when its record has another one, and keeps the rest of the record.
 async fn close<T: PubsubWrites>(
     context: &Context<'_>,
     stored: StoredPubsubNode,
-    mut config: NodeConfig,
+    config: NodeConfig,
     transaction: &mut T,
 ) -> Result<NodeConfig, Refusal> {
     let Context {
         service, profile, ..
     } = *context;
-    let Some(reserved) = profile.reserved(&stored.node) else {
-        return Ok(config);
-    };
-    if config.access == reserved.access {
+    if NodeConfig::decode(&stored.record).is_some_and(|old| old.access == config.access) {
         return Ok(config);
     }
-    config.access = reserved.access;
     // An account without a byte left must be able to close its node too.
     let quota = PubsubQuota {
         max_bytes: NO_LIMIT,

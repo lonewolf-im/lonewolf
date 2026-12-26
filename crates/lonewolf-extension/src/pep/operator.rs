@@ -6,7 +6,8 @@ use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::pubsub::{PubsubError, PubsubReads, PubsubWrites, StoredPubsubNode};
 use lonewolf_storage::{StorageError, StorageErrorKind};
 
-use crate::pubsub::{AccessModel, NodeConfig};
+use super::PepOptions;
+use crate::pubsub::{AccessModel, Profile};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StoredNode {
@@ -17,10 +18,10 @@ pub struct StoredNode {
     pub bytes: u64,
 }
 
-impl From<StoredPubsubNode> for StoredNode {
-    fn from(stored: StoredPubsubNode) -> Self {
+impl StoredNode {
+    fn new(stored: StoredPubsubNode, profile: &Profile) -> Self {
         Self {
-            access: NodeConfig::decode(&stored.record).map(|config| config.access),
+            access: profile.stored_config(&stored).map(|config| config.access),
             node: stored.node,
             items: stored.items,
             bytes: stored.bytes,
@@ -44,7 +45,12 @@ pub async fn stored_nodes(
         .pubsub_nodes_after(account.as_str(), after, limit)
         .await
         .map_err(storage_error)?;
-    Ok(nodes.into_iter().map(StoredNode::from).collect())
+    // The options of a host do not change who may read a node.
+    let profile = PepOptions::default().profile();
+    Ok(nodes
+        .into_iter()
+        .map(|stored| StoredNode::new(stored, &profile))
+        .collect())
 }
 
 /// Deletes a node of an account whose host does not run this extension, so that nobody has to be told. Returns whether

@@ -420,7 +420,7 @@ impl<S: Storage> Notifier<S> {
             return Ok(true);
         };
         if let Some(entry) = entry
-            && !stored_config(owner, node, &transaction)
+            && !stored_config(&self.profiles, owner, node, &transaction)
                 .await?
                 .is_some_and(|config| admits(&config, &entry))
         {
@@ -672,6 +672,7 @@ impl<S: Storage> Notifier<S> {
         for node in nodes {
             let occasion = occasion(node);
             match last_item(
+                &self.profiles,
                 owner,
                 node,
                 entry.as_ref(),
@@ -923,27 +924,35 @@ async fn has_subscription<T: PubsubReads>(
 }
 
 async fn stored_config<T: PubsubReads>(
+    profiles: &Profiles,
     owner: &AccountKey,
     node: &str,
     transaction: &T,
 ) -> Result<Option<NodeConfig>, ReadFailure> {
+    let Some(profile) = profiles.get(owner.domain()) else {
+        return Ok(None);
+    };
     transaction
         .pubsub_node(owner.as_str(), node)
         .await
         .map_err(|error| pubsub_failure(&error, "pubsub_node_read"))?
-        .map(|stored| NodeConfig::decode(&stored.record).ok_or(corrupt("pubsub_node_decode")))
+        .map(|stored| {
+            let config = profile.stored_config(&stored);
+            config.ok_or(corrupt("pubsub_node_decode"))
+        })
         .transpose()
 }
 
 /// The newest item of a node that sends it on this occasion, for the owner or for a contact that may read the node.
 async fn last_item<T: PubsubReads>(
+    profiles: &Profiles,
     owner: &AccountKey,
     node: &str,
     contact: Option<&RosterItem>,
     (resource, occasion): (&str, &Occasion),
     transaction: &T,
 ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
-    let Some(config) = stored_config(owner, node, transaction).await? else {
+    let Some(config) = stored_config(profiles, owner, node, transaction).await? else {
         return Ok(None);
     };
     if !config.deliver_notifications

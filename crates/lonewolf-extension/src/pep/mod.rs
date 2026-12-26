@@ -493,7 +493,8 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                 let action = read_request(envelope, IqRequestType::Get, relation, profile)?;
                 let groups = match &action {
                     Request::Items(items) => {
-                        groups_for(&owner, request.sender, relation, items.node, transaction)
+                        let node = (profile, items.node);
+                        groups_for(&owner, request.sender, relation, node, transaction)
                             .await?
                             .ok_or(Denial::Hidden)?
                     }
@@ -704,7 +705,7 @@ where
                 let requester = AccountKey::try_from(sender.bare()).map_err(|_| Denial::Hidden)?;
                 require_account(&requester, transaction).await?;
             }
-            groups_for(owner, sender, relation, wanted.node, transaction)
+            groups_for(owner, sender, relation, (profile, wanted.node), transaction)
                 .await?
                 .ok_or(Denial::Hidden)?
         }

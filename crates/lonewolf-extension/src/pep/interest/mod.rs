@@ -2,10 +2,8 @@
 
 //! Learns which nodes each available resource wants, from the capabilities in its presence (XEP-0060 §9.2).
 
-use std::future::poll_fn;
 use std::mem;
 use std::sync::{Arc, OnceLock};
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
@@ -14,6 +12,7 @@ use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::roster::{RosterError, RosterJid, RosterReads, SubscriptionState};
 use lonewolf_storage::{Storage, StorageErrorKind};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::core_dispatcher::yield_to_runtime;
 use lonewolf_xmpp::jid::{Jid, JidError, JidRef};
 use lonewolf_xmpp::stanza::{
     BuildError, Element, IqType, RoutedStanza, Stanza, StanzaNamespace, StanzaType,
@@ -308,56 +307,73 @@ async fn is_subscriber<S: Storage>(
     }
 }
 
+/// What a detached task does. Each step can take long, so none may wait for another one.
+enum Step {
+    Ask(Query),
+    Tell(Vec<Report>),
+}
+
 /// Asks one resource after another until one answers for all that wait, then reports what they want.
 ///
-/// Also sends the requests that find room when one of these ends, so that no refused work can leave them behind.
+/// Also sends the requests that find room when one of these ends, so that no refused work can leave them behind. A
+/// request can hold a lock that the whole server needs, so nothing is awaited here except all steps together.
 async fn resolve<A: ChunkAllocator, S: Storage>(
     introduction: Introduction,
     sink: &dyn InterestSink<A, S>,
     storage: &S,
     delivery: &dyn DeliveryHandle<A>,
 ) -> Result<(), DeliveryError> {
-    let Introduction {
-        mut known,
-        mut queries,
-    } = introduction;
-    let mut asked = FuturesUnordered::new();
+    let mut running = FuturesUnordered::new();
+    let mut next = introduction;
     let mut result = Ok(());
     loop {
-        for query in queries.drain(..) {
-            asked.push(ask(query, storage, delivery));
-        }
-        for batch in known.chunks(BATCH) {
-            for report in batch {
-                if let Err(error) = deliver(report, sink, storage, delivery).await {
-                    result = Err(error);
-                }
-            }
-            yield_now().await;
-        }
-        let Some((mut query, answer)) = asked.next().await else {
+        let Introduction { known, queries } = next;
+        let told = (!known.is_empty()).then_some(Step::Tell(known));
+        let steps = queries.into_iter().map(Step::Ask).chain(told);
+        running.extend(steps.map(|step| take(step, sink, storage, delivery)));
+        let Some(taken) = running.next().await else {
             return result;
         };
-        let reports = query.finish(answer).await;
-        Introduction { known, queries } = mem::take(&mut query.others);
-        match reports {
-            Some(reports) => known.extend(reports),
-            None => queries.push(query),
-        }
+        next = taken.unwrap_or_else(|error| {
+            result = Err(error);
+            Introduction::default()
+        });
     }
 }
 
-/// Lets the other tasks of this worker run.
-async fn yield_now() {
-    let mut has_yielded = false;
-    poll_fn(|context| {
-        if mem::replace(&mut has_yielded, true) {
-            return Poll::Ready(());
+/// Returns what to do next.
+async fn take<A: ChunkAllocator, S: Storage>(
+    step: Step,
+    sink: &dyn InterestSink<A, S>,
+    storage: &S,
+    delivery: &dyn DeliveryHandle<A>,
+) -> Result<Introduction, DeliveryError> {
+    match step {
+        Step::Ask(query) => {
+            let (mut query, answer) = ask(query, storage, delivery).await;
+            let reports = query.finish(answer).await;
+            let mut next = mem::take(&mut query.others);
+            match reports {
+                Some(reports) => next.known.extend(reports),
+                None => next.queries.push(query),
+            }
+            // The answers to many requests of this task can arrive at once.
+            yield_to_runtime().await;
+            Ok(next)
         }
-        context.waker().wake_by_ref();
-        Poll::Pending
-    })
-    .await;
+        Step::Tell(reports) => {
+            let mut result = Ok(Introduction::default());
+            for batch in reports.chunks(BATCH) {
+                for report in batch {
+                    if let Err(error) = deliver(report, sink, storage, delivery).await {
+                        result = Err(error);
+                    }
+                }
+                yield_to_runtime().await;
+            }
+            result
+        }
+    }
 }
 
 async fn deliver<A: ChunkAllocator, S: Storage>(

@@ -679,11 +679,53 @@ fn a_long_list_of_clients_is_told_in_turns_with_other_work() -> TestResult {
     test.wire.spawner.spawn_local(async move {
         while seen.borrow().iter().sum::<usize>() < CLIENTS {
             seen.borrow_mut().push(sink.take().len());
-            yield_now().await;
+            yield_to_runtime().await;
         }
     })?;
     test.answer_with(&features(&["a"]));
     assert!(told.borrow().iter().all(|told| *told <= BATCH));
+    Ok(())
+}
+
+#[test]
+fn answers_that_arrive_at_once_are_shared_in_turns_with_other_work() -> TestResult {
+    let bob = ["a", "b", "c", "d"].map(|node| (BOB, node));
+    let clients = [bob, ["e", "f", "g", "h"].map(|node| (DAVE, node))].concat();
+    let mut test = Harness::new()?;
+    test.subscribe(ALICE, BOB, SubscriptionState::To)?;
+    test.subscribe(ALICE, DAVE, SubscriptionState::To)?;
+    for (contact, node) in &clients {
+        let available = ContactPresenceKind::Available;
+        let jid = format!("{contact}/{node}");
+        test.remote(ALICE, &jid, available, &sha1(&[node]))?;
+    }
+    test.subscribe(ALICE, BOB, SubscriptionState::Both)?;
+    test.subscribe(ALICE, DAVE, SubscriptionState::Both)?;
+    test.wire.full.set(true);
+    test.publish("n")?;
+    test.wire.full.set(false);
+    test.publish("n")?;
+    let asked: Vec<_> = test.wire.asked.borrow_mut().drain(..).collect();
+    assert_eq!(asked.len(), 4);
+    for Asked { xml, reply } in asked {
+        let node = clients.iter().find(|(_, node)| xml.contains(&ver(&[node])));
+        let answer = result(&features(&[node.unwrap().1]));
+        reply.try_send(Ok(answer)).unwrap();
+    }
+    let known = Rc::new(RefCell::new(vec![0]));
+    let (directory, seen) = (Arc::clone(&test.directory), Rc::clone(&known));
+    test.wire.spawner.spawn_local(async move {
+        while seen.borrow().last() != Some(&4) {
+            let mut wanting = Vec::new();
+            for (contact, node) in &clients {
+                directory.wanting((ALICE, contact), node, None, &mut wanting);
+            }
+            seen.borrow_mut().push(wanting.len());
+            yield_to_runtime().await;
+        }
+    })?;
+    test.run();
+    assert!(known.borrow().contains(&2), "{known:?}");
     Ok(())
 }
 
@@ -1204,4 +1246,49 @@ fn presence_with_the_same_capabilities_keeps_the_turn_of_a_client_that_waits() {
     }
     assert_eq!(requests.asked, [0, 1, 2, 3].map(session));
     assert_eq!(requests.bench.sample(&queries("skipped")), 3);
+}
+
+#[test]
+fn a_request_that_holds_the_order_of_the_server_goes_on_while_clients_are_told() -> TestResult {
+    const CLIENTS: usize = 12 * BATCH;
+    for (is_telling, most_told) in [(false, 0), (true, CLIENTS / 2)] {
+        let mut test = Harness::new()?;
+        let initial = PresenceTransition::Initial;
+        for (client, node) in [("0", "v"), ("1", "x"), ("2", "y"), ("3", "z")] {
+            test.local(&format!("{ALICE}/{client}"), initial, &sha1(&[node]))?;
+        }
+        let carol = "carol@example.com/desk";
+        test.local(carol, initial, &sha1(&["v"]))?;
+        let available = ContactPresenceKind::Available;
+        test.remote(ALICE, BOB_DESK, available, &sha1(&["v"]))?;
+        let last = format!("{ALICE}/4");
+        test.local(&last, initial, &sha1(&["n"]))?;
+        test.answer(Err(DeliveryError));
+        for index in 0..CLIENTS {
+            test.local(&session(index), initial, &sha1(&["n"]))?;
+        }
+
+        let (done, reading) = async_channel::bounded(1);
+        *test.wire.reading.borrow_mut() = Some((BOB_DESK.into(), reading));
+        let asked = test.take_request(carol);
+        asked.reply.try_send(Err(DeliveryError)).unwrap();
+        test.run();
+        assert!(test.wire.order.try_lock().is_none());
+        let asked = test.take_request(&last);
+        let answer = result(&features(&["n"]));
+        asked.reply.try_send(Ok(answer)).unwrap();
+        let (sink, order) = (Arc::clone(&test.sink), Rc::clone(&test.wire.order));
+        test.wire.spawner.spawn_local(async move {
+            let told = || sink.0.lock().len();
+            while is_telling && told() == 0 {
+                yield_to_runtime().await;
+            }
+            done.try_send(()).unwrap();
+            let _order = order.lock().await;
+            assert!(told() <= most_told, "{}", told());
+        })?;
+        test.run();
+        assert_eq!(test.sink.take().len(), CLIENTS + 1);
+    }
+    Ok(())
 }

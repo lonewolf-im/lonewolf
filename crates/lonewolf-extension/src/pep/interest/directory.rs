@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use lonewolf_util::core_dispatcher::yield_to_runtime;
 use parking_lot::{Mutex, MutexGuard};
 
 use super::line::Line;
 use super::room::{Marks, Room, Shares};
-use super::{REQUEST_TIMEOUT, Tracked, yield_now};
+use super::{REQUEST_TIMEOUT, Tracked};
 use crate::caps::{Announced, MAX_WANTED_NODES, SHA_1};
 use crate::pep::metrics::{EvictionReason, Origin, PepMetrics, QueryOutcome};
 
@@ -769,7 +770,7 @@ impl Query {
                 // A plain unlock lets this thread take the lock again before those that wait for it.
                 MutexGuard::unlock_fair(state);
             }
-            yield_now().await;
+            yield_to_runtime().await;
         }
     }
 
@@ -801,7 +802,7 @@ impl Query {
                 // A plain unlock lets this thread take the lock again before those that wait for it.
                 MutexGuard::unlock_fair(state);
             }
-            yield_now().await;
+            yield_to_runtime().await;
         }
     }
 }

@@ -38,6 +38,7 @@ const PHONE: &str = "alice@example.com/phone";
 const CAROL: &str = "carol@example.com";
 const BOB: &str = "bob@remote.example";
 const BOB_DESK: &str = "bob@remote.example/desk";
+const DAVE: &str = "dave@remote.example";
 const CLIENT: &str = "https://client.example";
 
 fn key(value: &str) -> AccountKey {
@@ -106,12 +107,19 @@ struct Asked {
     reply: async_channel::Sender<Reply>,
 }
 
+/// A resource, and the signal that ends the read before its request is sent.
+type Reading = (String, async_channel::Receiver<()>);
+
 /// Runs detached work and holds every request until the test answers it.
 #[derive(Clone)]
 struct Wire {
     spawner: LocalSpawner,
     asked: Rc<RefCell<Vec<Asked>>>,
     full: Rc<Cell<bool>>,
+    /// Like the lock that orders the deliveries of the whole server. Some requests hold it while they read.
+    order: Rc<async_lock::Mutex<()>>,
+    /// The request that holds that lock while it reads.
+    reading: Rc<RefCell<Option<Reading>>>,
 }
 
 impl HostLookup for Wire {
@@ -134,8 +142,16 @@ impl DeliveryHandle<G> for Wire {
         let mut xml = String::new();
         request.resolve().unwrap().write_xml(&mut xml).unwrap();
         let (reply, replied) = async_channel::bounded(1);
+        let mut reading = self.reading.borrow_mut();
+        let reading = reading.take_if(|(resource, _)| xml.contains(&**resource));
         self.asked.borrow_mut().push(Asked { xml, reply });
-        Box::pin(async move { replied.recv().await.unwrap_or(Err(DeliveryError)) })
+        Box::pin(async move {
+            if let Some((_, done)) = reading {
+                let _order = self.order.lock().await;
+                let _ = done.recv().await;
+            }
+            replied.recv().await.unwrap_or(Err(DeliveryError))
+        })
     }
 
     fn detach(&self, work: Deliver<G>) -> Result<(), DeliveryError> {
@@ -215,6 +231,8 @@ impl Harness {
                 spawner: pool.spawner(),
                 asked: Rc::default(),
                 full: Rc::default(),
+                order: Rc::new(async_lock::Mutex::new(())),
+                reading: Rc::default(),
             },
             pool,
             _files: files,
@@ -344,12 +362,14 @@ impl Harness {
         Ok(())
     }
 
-    /// Publishes an item that Bob may read.
+    /// Publishes an item that Bob and Dave may read.
     fn publish(&mut self, node: &str) -> TestResult {
         self.observer.start(&self.storage);
         let mut introduction = Introduction::default();
-        self.directory
-            .introduce(ALICE, BOB, node, &mut introduction);
+        for contact in [BOB, DAVE] {
+            self.directory
+                .introduce(ALICE, contact, node, &mut introduction);
+        }
         block_on(self.observer.introduce(introduction, &self.wire))
             .map_err(|_| "failed introduction")?;
         self.run();
@@ -371,11 +391,16 @@ impl Harness {
         self.run();
     }
 
+    /// Takes the request to this resource.
+    fn take_request(&self, resource: &str) -> Asked {
+        let mut asked = self.wire.asked.borrow_mut();
+        let place = asked.iter().position(|asked| asked.xml.contains(resource));
+        asked.remove(place.unwrap())
+    }
+
     /// Answers the oldest request with a result that lists `features`.
     fn answer_with(&mut self, features: &str) {
-        self.answer(Ok(stanza(&format!(
-            "<iq type='result' id='caps'><query xmlns='{INFO_NAMESPACE}'>{features}</query></iq>"
-        ))));
+        self.answer(Ok(result(features)));
     }
 
     fn wanting(&self, node: &str) -> Vec<Arc<str>> {
@@ -390,6 +415,12 @@ impl Harness {
     fn sample(&self, series: &str) -> u64 {
         sample(&self.metrics, series)
     }
+}
+
+fn result(features: &str) -> RoutedStanza<G> {
+    stanza(&format!(
+        "<iq type='result' id='caps'><query xmlns='{INFO_NAMESPACE}'>{features}</query></iq>"
+    ))
 }
 
 /// The value of a sample, which is zero when it is not exported.

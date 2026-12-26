@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// How many requests may be in flight.
 #[derive(Clone, Copy)]
@@ -27,10 +27,10 @@ pub(super) struct Room {
     shares: Shares,
     /// By request.
     taken: Vec<(u64, Marks)>,
-    accounts: HashMap<u64, Waiting>,
+    accounts: BTreeMap<u64, Waiting>,
     /// The accounts by turn. Those that wait for a single domain are kept apart by domain, so that a full domain is passed
     /// over in one step, however many accounts wait for it. Two full domains leave no room for any other request.
-    orders: HashMap<Option<u64>, BTreeMap<u64, u64>>,
+    orders: BTreeMap<Option<u64>, BTreeMap<u64, u64>>,
     /// The first turn of each order.
     heads: BTreeMap<u64, Option<u64>>,
 }
@@ -64,8 +64,8 @@ impl Room {
         Self {
             shares,
             taken: Vec::new(),
-            accounts: HashMap::new(),
-            orders: HashMap::new(),
+            accounts: BTreeMap::new(),
+            orders: BTreeMap::new(),
             heads: BTreeMap::new(),
         }
     }
@@ -139,16 +139,16 @@ impl Room {
         Some(turn)
     }
 
-    /// The next resource whose request fits when `except` is over.
+    /// The next resource whose request fits.
     ///
     /// The accounts that it passes over one by one have several requests in flight each, so there are few of them.
-    pub(super) fn next(&self, except: Option<u64>) -> Option<u64> {
-        if self.heads.is_empty() || self.count(except, |_| true) >= self.shares.total {
+    pub(super) fn next(&self) -> Option<u64> {
+        if self.heads.is_empty() || self.taken.len() >= self.shares.total {
             return None;
         }
-        let accounts = self.full(except, |marks| marks.account, self.shares.account);
-        let contacts = self.full(except, |marks| marks.contact, self.shares.contact);
-        let domains = self.full(except, |marks| marks.domain, self.shares.domain);
+        let accounts = self.full(|marks| marks.account, self.shares.account);
+        let contacts = self.full(|marks| marks.contact, self.shares.contact);
+        let domains = self.full(|marks| marks.domain, self.shares.domain);
         let mut next: Option<(u64, u64)> = None;
         for (head, domain) in &self.heads {
             if next.is_some_and(|(turn, _)| turn < *head) {
@@ -178,12 +178,12 @@ impl Room {
     }
 
     /// The marks that have used up their share.
-    fn full(&self, except: Option<u64>, mark: impl Fn(&Marks) -> u64, share: usize) -> Vec<u64> {
+    fn full(&self, mark: impl Fn(&Marks) -> u64, share: usize) -> Vec<u64> {
         let mut full = Vec::new();
         for (_, taken) in &self.taken {
             let mark_of_taken = mark(taken);
             if !full.contains(&mark_of_taken)
-                && self.count(except, |other| mark(other) == mark_of_taken) >= share
+                && self.count(None, |other| mark(other) == mark_of_taken) >= share
             {
                 full.push(mark_of_taken);
             }
@@ -276,7 +276,7 @@ mod tests {
             room.wait(marks(also_full, 20), also_full, 2);
             room.wait(marks(one, 10), one, turns[0]);
             room.wait(marks(other, 20), other, turns[1]);
-            assert_eq!(room.next(None), Some(first));
+            assert_eq!(room.next(), Some(first));
         }
     }
 }

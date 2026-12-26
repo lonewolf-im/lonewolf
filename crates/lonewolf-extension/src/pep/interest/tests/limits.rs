@@ -661,20 +661,17 @@ fn an_account_created_again_starts_clean_while_an_old_request_is_in_flight() {
 
 #[test]
 fn a_request_that_moves_to_another_resource_stays_within_its_share() {
-    let bench = Bench::new(TINY);
-    let mut held: Vec<_> = ["bob@a.example/1", "bob@a.example/2", "eve@a.example/1"]
-        .into_iter()
-        .map(|jid| bench.ask(Some(ALICE), jid, jid).unwrap())
-        .collect();
-    let fail_with_a_waiting_contact = || {
+    let others = ["bob@a.example/1", "bob@a.example/2", "eve@a.example/1"];
+    for (others, has_share) in [(&others[..], false), (&others[..2], true)] {
+        let bench = Bench::new(TINY);
+        let ask = |jid: &&str| bench.ask(Some(ALICE), jid, jid).unwrap();
+        let _held: Vec<_> = others.iter().map(ask).collect();
         let mut query = bench.ask(None, DESK, "v").unwrap();
         assert!(bench.ask(Some(ALICE), BOB_DESK, "v").is_none());
-        query.settle(Answer::Failed(QueryOutcome::Error)).is_some()
-    };
-    assert!(fail_with_a_waiting_contact());
-    assert_eq!(bench.sample(&queries("skipped")), 1);
-    held.pop();
-    assert!(!fail_with_a_waiting_contact());
+        let is_over = query.settle(Answer::Failed(QueryOutcome::Error)).is_some();
+        assert_eq!(is_over, !has_share);
+        assert_eq!(bench.sample(&queries("skipped")), u64::from(!has_share));
+    }
 }
 
 #[test]

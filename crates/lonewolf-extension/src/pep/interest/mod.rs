@@ -2,8 +2,10 @@
 
 //! Learns which nodes each available resource wants, from the capabilities in its presence (XEP-0060 §9.2).
 
+use std::future::poll_fn;
 use std::mem;
 use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt as _;
@@ -35,7 +37,7 @@ mod directory;
 mod line;
 mod room;
 
-use directory::{Admission, Answer, Query, Report, Sighting, Target};
+use directory::{Admission, Answer, BATCH, Query, Report, Sighting, Target};
 pub(super) use directory::{Directory, Introduction, NewItem, Receipt};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
@@ -142,9 +144,13 @@ impl<A: ChunkAllocator, S: Storage> Observer<A, S> {
     fn ask(&self, query: Query, storage: &S, delivery: &dyn DeliveryHandle<A>) {
         let sink = Arc::clone(&self.sink);
         let storage = storage.clone();
+        let introduction = Introduction {
+            queries: vec![query],
+            ..Introduction::default()
+        };
         // Without room for the work, the dropped request leaves the resource without interest.
         let _ = delivery.detach(Box::new(move |delivery| {
-            Box::pin(async move { resolve(query, &*sink, &storage, delivery).await })
+            Box::pin(async move { resolve(introduction, &*sink, &storage, delivery).await })
         }));
     }
 }
@@ -287,30 +293,52 @@ async fn is_subscriber<S: Storage>(
 ///
 /// Also sends the requests that find room when one of these ends, so that no refused work can leave them behind.
 async fn resolve<A: ChunkAllocator, S: Storage>(
-    query: Query,
+    introduction: Introduction,
     sink: &dyn InterestSink<A, S>,
     storage: &S,
     delivery: &dyn DeliveryHandle<A>,
 ) -> Result<(), DeliveryError> {
+    let Introduction {
+        mut known,
+        mut queries,
+    } = introduction;
     let mut asked = FuturesUnordered::new();
-    asked.push(ask(query, storage, delivery));
     let mut result = Ok(());
-    while let Some((mut query, answer)) = asked.next().await {
-        let reports = query.settle(answer);
-        let others = mem::take(&mut query.others);
-        for query in others.queries {
+    loop {
+        for query in queries.drain(..) {
             asked.push(ask(query, storage, delivery));
         }
-        if reports.is_none() {
-            asked.push(ask(query, storage, delivery));
-        }
-        for report in reports.iter().flatten().chain(&others.known) {
-            if let Err(error) = deliver(report, sink, storage, delivery).await {
-                result = Err(error);
+        for batch in known.chunks(BATCH) {
+            for report in batch {
+                if let Err(error) = deliver(report, sink, storage, delivery).await {
+                    result = Err(error);
+                }
             }
+            yield_now().await;
+        }
+        let Some((mut query, answer)) = asked.next().await else {
+            return result;
+        };
+        let reports = query.finish(answer).await;
+        Introduction { known, queries } = mem::take(&mut query.others);
+        match reports {
+            Some(reports) => known.extend(reports),
+            None => queries.push(query),
         }
     }
-    result
+}
+
+/// Lets the other tasks of this worker run.
+async fn yield_now() {
+    let mut has_yielded = false;
+    poll_fn(|context| {
+        if mem::replace(&mut has_yielded, true) {
+            return Poll::Ready(());
+        }
+        context.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await;
 }
 
 async fn deliver<A: ChunkAllocator, S: Storage>(

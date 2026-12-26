@@ -11,7 +11,7 @@ use parking_lot::{Mutex, MutexGuard};
 
 use super::line::Line;
 use super::room::{Marks, Room, Shares};
-use super::{REQUEST_TIMEOUT, Tracked};
+use super::{REQUEST_TIMEOUT, Tracked, yield_now};
 use crate::caps::{Announced, MAX_WANTED_NODES, SHA_1};
 use crate::pep::metrics::{EvictionReason, Origin, PepMetrics, QueryOutcome};
 
@@ -25,7 +25,7 @@ pub(super) struct Nodes(Arc<str>);
 const NAME_END: char = '\0';
 
 /// How many waiting resources are handled before the lock is released.
-const BATCH: usize = 256;
+pub(super) const BATCH: usize = 256;
 
 /// How many domains that failed a request remembers.
 const MAX_FAILED: usize = 32;
@@ -49,7 +49,7 @@ pub(super) struct Limits {
     pub(super) domain_queries: usize,
     /// Requests for an account's own sessions.
     pub(super) session_queries: usize,
-    /// How long a request keeps its slot when someone else wants it.
+    /// How long a request keeps its slot for all that wait for the same answer.
     pub(super) slot: Duration,
 }
 
@@ -169,6 +169,9 @@ struct Resource {
     nodes: Nodes,
     /// Set for a contact that may not see the account's presence. It is not asked for anything until it may.
     held: bool,
+    /// Since its last new announcement.
+    #[cfg(test)]
+    moves: usize,
     /// A node with an item that was published before the resource was asked what it wants.
     owed: Option<Box<str>>,
     /// For the nodes that it subscribed to before the server knew that it also wants them.
@@ -517,28 +520,16 @@ impl Directory {
 
     /// Asks the resources that waited for room and have it now.
     ///
-    /// Some get their answer from the cache instead, because the lock is released while an answer is shared.
-    fn admit<'a>(
-        self: &'a Arc<Self>,
-        mut state: MutexGuard<'a, State>,
-        introduction: &mut Introduction,
-    ) {
-        loop {
-            for _ in 0..BATCH {
-                let Some(id) = state.next_with_room() else {
-                    return;
-                };
-                let announce = state.look_again(id);
-                self.add(introduction, &state, id, announce);
-            }
-            state = self.yield_lock(state);
+    /// There are fewer slots than a batch has resources. The rest of a full batch got an answer that another task is
+    /// still sharing, and that task comes back here when it is done.
+    fn admit(self: &Arc<Self>, state: &mut State, introduction: &mut Introduction) {
+        for _ in 0..BATCH {
+            let Some(id) = state.next_with_room() else {
+                return;
+            };
+            let announce = state.look_again(id);
+            self.add(introduction, state, id, announce);
         }
-    }
-
-    fn yield_lock<'a>(&'a self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
-        // A plain unlock lets this thread take the lock again before those that wait for it.
-        MutexGuard::unlock_fair(state);
-        self.state.lock()
     }
 
     /// Records available presence.
@@ -623,6 +614,15 @@ impl Directory {
         self.state.lock().cache(&ver.into(), &nodes);
     }
 
+    /// The most moves of a resource since its last new announcement.
+    #[cfg(test)]
+    pub(super) fn most_moves(&self) -> usize {
+        let state = self.state.lock();
+        // The first wait is where the resource starts, not a move.
+        let moves = state.resources.values().map(|resource| resource.moves);
+        moves.max().unwrap_or_default().saturating_sub(1)
+    }
+
     /// The resources that wait although their request fits, found without the order that they wait in.
     #[cfg(test)]
     pub(super) fn left_waiting(&self) -> Vec<Arc<str>> {
@@ -677,108 +677,110 @@ impl Directory {
 impl Query {
     /// Ends the request, or turns it into one for the next resource that waits for the same answer.
     /// Returns what to report when the request is over.
-    pub(super) fn settle(&mut self, answer: Answer) -> Option<Vec<Report>> {
+    pub(super) async fn finish(&mut self, answer: Answer) -> Option<Vec<Report>> {
         match answer {
             Answer::Learned(nodes) => {
-                Some(self.share(&Nodes::new(nodes.iter().map(|node| &**node))))
+                let nodes = Nodes::new(nodes.iter().map(|node| &**node));
+                Some(self.share(&nodes).await)
             }
-            Answer::Failed(outcome) => self.move_on(|state, flight| state.fail(flight, outcome)),
+            Answer::Failed(outcome) => {
+                self.move_on(|state, flight| state.fail(flight, outcome))
+                    .await
+            }
             Answer::Withdrawn(subscriber) => {
                 self.move_on(|state, flight| state.withdraw(flight, subscriber))
+                    .await
             }
         }
     }
 
-    fn move_on(&mut self, give_up: impl FnOnce(&mut State, u64)) -> Option<Vec<Report>> {
+    #[cfg(test)]
+    pub(super) fn settle(&mut self, answer: Answer) -> Option<Vec<Report>> {
+        futures_executor::block_on(self.finish(answer))
+    }
+
+    async fn move_on(&mut self, give_up: impl FnOnce(&mut State, u64)) -> Option<Vec<Report>> {
         let directory = Arc::clone(&self.directory);
-        let mut state = directory.state.lock();
-        give_up(&mut state, self.flight);
-        let gives_way = self.held >= state.limits.slot && state.is_slot_wanted(self.flight);
-        if gives_way {
-            state.close(self.flight);
-        }
+        let gives_way = {
+            let mut state = directory.state.lock();
+            give_up(&mut state, self.flight);
+            self.held >= state.limits.slot
+        };
         loop {
-            for _ in 0..BATCH {
-                if gives_way && let Some(id) = state.first_in_line(self.flight) {
-                    let announce = state.look_again(id);
-                    directory.add(&mut self.others, &state, id, announce);
-                    continue;
-                }
-                match state.next_turn(self.flight) {
-                    Turn::Ask(target) => {
-                        self.target = target;
-                        self.has_waited = true;
-                        directory.admit(state, &mut self.others);
-                        return None;
+            {
+                let mut state = directory.state.lock();
+                for _ in 0..BATCH {
+                    if gives_way && let Some(id) = state.first_in_line(self.flight) {
+                        let announce = state.look_again(id);
+                        directory.add(&mut self.others, &state, id, announce);
+                        continue;
                     }
-                    Turn::Passed => {}
-                    Turn::Over => {
-                        state.end_flight(self.flight);
-                        directory.admit(state, &mut self.others);
-                        return Some(Vec::new());
+                    match state.next_turn(self.flight) {
+                        Turn::Ask(target) => {
+                            self.target = target;
+                            self.has_waited = true;
+                            directory.admit(&mut state, &mut self.others);
+                            return None;
+                        }
+                        Turn::Passed => {}
+                        Turn::Over => {
+                            state.end_flight(self.flight);
+                            directory.admit(&mut state, &mut self.others);
+                            return Some(Vec::new());
+                        }
                     }
                 }
+                // A plain unlock lets this thread take the lock again before those that wait for it.
+                MutexGuard::unlock_fair(state);
             }
-            state = directory.yield_lock(state);
+            yield_now().await;
         }
     }
 
-    fn share(&mut self, nodes: &Nodes) -> Vec<Report> {
+    async fn share(&mut self, nodes: &Nodes) -> Vec<Report> {
         let directory = Arc::clone(&self.directory);
         let mut reports = Vec::new();
-        let mut state = directory.state.lock();
-        if let Some(ver) = &self.ver {
-            state.cache(ver, nodes);
-            // While the request is in flight, nobody else starts to wait for room with this string.
-            loop {
-                let unasked = state.unasked_with(ver);
-                for id in &unasked {
-                    reports.extend(state.learn_and_report(*id, nodes));
+        loop {
+            {
+                let mut state = directory.state.lock();
+                if let Some(ver) = &self.ver {
+                    state.cache(ver, nodes);
                 }
-                if unasked.len() < BATCH {
-                    break;
+                for _ in 0..BATCH {
+                    let Some(id) = state.next_to_tell(self.flight, self.ver.as_ref()) else {
+                        state.metrics.query(if self.ver.is_some() {
+                            QueryOutcome::Verified
+                        } else {
+                            QueryOutcome::UnsupportedHash
+                        });
+                        state.end_flight(self.flight);
+                        directory.admit(&mut state, &mut self.others);
+                        return reports;
+                    };
+                    reports.extend(state.learn_and_report(id, nodes));
                 }
-                state = directory.yield_lock(state);
+                // A plain unlock lets this thread take the lock again before those that wait for it.
+                MutexGuard::unlock_fair(state);
             }
-        }
-        let metrics = Arc::clone(&state.metrics);
-        let flight = state.end_flight(self.flight);
-        directory.admit(state, &mut self.others);
-        let waiting = flight.map(Flight::into_waiting).unwrap_or_default();
-        reports.reserve(waiting.len());
-        self.release(&waiting, |state, id| {
-            reports.extend(state.learn_and_report(id, nodes));
-        });
-        metrics.query(if self.ver.is_some() {
-            QueryOutcome::Verified
-        } else {
-            QueryOutcome::UnsupportedHash
-        });
-        reports
-    }
-
-    /// Calls `each` for every resource that still waits for a request that is over.
-    fn release(&self, waiting: &[u64], mut each: impl FnMut(&mut State, u64)) {
-        for batch in waiting.chunks(BATCH) {
-            let mut state = self.directory.state.lock();
-            for id in batch {
-                if state.waits_for(*id, self.flight) {
-                    each(&mut state, *id);
-                }
-            }
-            // A plain unlock lets this thread take the lock again before those that wait for it.
-            MutexGuard::unlock_fair(state);
+            yield_now().await;
         }
     }
 }
 
 impl Drop for Query {
     fn drop(&mut self) {
-        let flight = self.directory.state.lock().end_flight(self.flight);
-        self.release(
-            &flight.map(Flight::into_waiting).unwrap_or_default(),
-            State::skip,
-        );
+        loop {
+            let mut state = self.directory.state.lock();
+            for _ in 0..BATCH {
+                let Some(id) = state.first_in_line(self.flight) else {
+                    state.end_flight(self.flight);
+                    return;
+                };
+                state.skip(id);
+            }
+            // A plain unlock lets this thread take the lock again before those that wait for it.
+            MutexGuard::unlock_fair(state);
+        }
     }
 }
 
@@ -824,6 +826,14 @@ impl Resource {
 
     fn wants(&self, node: &str) -> bool {
         self.nodes.iter().any(|wanted| wanted == node)
+    }
+
+    fn wait_for(&mut self, wait: Wait) {
+        self.wait = Some(wait);
+        #[cfg(test)]
+        {
+            self.moves += 1;
+        }
     }
 
     fn target(&self) -> Option<Target> {
@@ -942,6 +952,8 @@ impl State {
                 wait: None,
                 nodes: Nodes::default(),
                 held,
+                #[cfg(test)]
+                moves: 0,
                 owed: None,
                 news: Vec::new(),
             },
@@ -1019,6 +1031,10 @@ impl State {
         self.leave(id);
         if let Some(resource) = self.resources.get_mut(&id) {
             resource.announcement = Some(Announcement::new(hash, announced));
+            #[cfg(test)]
+            {
+                resource.moves = 0;
+            }
         }
         let announce = self.look_for_answer(id, None);
         if self.waits_for_room(id) {
@@ -1035,6 +1051,9 @@ impl State {
 
     /// Finds out what the resource wants from the cache or from a request, its own or that of another resource. When
     /// there is no room for its own, it waits with this turn or with a new one.
+    ///
+    /// A resource that waited before does not join the request of another one. Otherwise a few failures could move
+    /// everyone who waits back and forth.
     fn look_for_answer(&mut self, id: u64, turn: Option<u64>) -> Announce {
         let Some(resource) = self.resources.get_mut(&id) else {
             return Announce::Known(None);
@@ -1054,7 +1073,7 @@ impl State {
                 .iter()
                 .find(|(_, flight)| flight.ver.as_ref() == Some(ver))
                 .map(|(number, _)| *number);
-            if let Some(number) = shared {
+            if let Some(number) = shared.filter(|_| turn.is_none()) {
                 self.join(id, number, FIRST_LINE, turn);
                 return Announce::Known(None);
             }
@@ -1110,30 +1129,14 @@ impl State {
         }
     }
 
-    fn end_flight(&mut self, number: u64) -> Option<Flight> {
-        let flight = self.flights.remove(&number)?;
-        self.rooms[flight.name.origin as usize].free(number);
-        Some(flight)
-    }
-
-    /// Lets nobody join the request anymore. It keeps its slot, so that no newcomer gets it before those that wait.
-    fn close(&mut self, number: u64) {
-        if let Some(flight) = self.flights.get_mut(&number) {
-            flight.ver = None;
+    fn end_flight(&mut self, number: u64) {
+        if let Some(flight) = self.flights.remove(&number) {
+            self.rooms[flight.name.origin as usize].free(number);
         }
     }
 
-    /// Whether a resource that waits for room could be asked in the slot of this request.
-    fn is_slot_wanted(&self, number: u64) -> bool {
-        self.flights.get(&number).is_some_and(|flight| {
-            self.rooms[flight.name.origin as usize]
-                .next(Some(number))
-                .is_some()
-        })
-    }
-
     fn next_with_room(&self) -> Option<u64> {
-        self.rooms.iter().find_map(|room| room.next(None))
+        self.rooms.iter().find_map(Room::next)
     }
 
     fn first_in_line(&self, number: u64) -> Option<u64> {
@@ -1141,13 +1144,18 @@ impl State {
         flight.lines.iter().find_map(Line::first)
     }
 
-    /// Up to a batch of the resources that wait for room to ask for this verification string.
-    fn unasked_with(&self, ver: &Arc<str>) -> Vec<u64> {
-        self.unasked
-            .range((Arc::clone(ver), 0)..=(Arc::clone(ver), u64::MAX))
-            .map(|(_, id)| *id)
-            .take(BATCH)
-            .collect()
+    /// The next resource that can use the answer to this request. Others may have been asked for the same string.
+    fn next_to_tell(&self, number: u64, ver: Option<&Arc<str>>) -> Option<u64> {
+        self.first_in_line(number).or_else(|| {
+            let ver = ver?;
+            let waiting = self.unasked.range((Arc::clone(ver), 0)..).next();
+            let waiting = waiting.filter(|(waiting, _)| waiting == ver);
+            waiting.map(|(_, id)| *id).or_else(|| {
+                let same = self.flights.iter();
+                let mut same = same.filter(|(_, flight)| flight.ver.as_ref() == Some(ver));
+                same.find_map(|(number, _)| self.first_in_line(*number))
+            })
+        })
     }
 
     fn waits_for(&self, id: u64, number: u64) -> bool {
@@ -1171,7 +1179,7 @@ impl State {
             && let Some(flight) = self.flights.get_mut(&number)
         {
             flight.lines[line].join(&resource.name.account, place, id);
-            resource.wait = Some(Wait::Answer {
+            resource.wait_for(Wait::Answer {
                 flight: number,
                 line,
                 place,
@@ -1192,7 +1200,7 @@ impl State {
             .map_or(0, |account| account.served[origin]);
         let turn = turn.unwrap_or(number).max(served);
         self.rooms[origin].wait(resource.name.marks(&self.marks), id, turn);
-        resource.wait = Some(Wait::Room);
+        resource.wait_for(Wait::Room);
         let announcement = resource.announcement.as_ref();
         if let Some(ver) = announcement.and_then(Announcement::shared_ver) {
             self.unasked.insert((Arc::clone(ver), id));
@@ -1359,6 +1367,9 @@ impl State {
 
     /// Keeps `nodes` for other resources, unless every cached entry is in use.
     fn cache(&mut self, ver: &Arc<str>, nodes: &Nodes) {
+        if self.cache.contains_key(ver) {
+            return;
+        }
         if self.cache.len() >= self.limits.cached {
             let unused = self
                 .cache
@@ -1376,10 +1387,6 @@ impl State {
 }
 
 impl Flight {
-    fn into_waiting(self) -> Vec<u64> {
-        self.lines.into_iter().flat_map(Line::into_ids).collect()
-    }
-
     fn has_failed(&self, name: &Name) -> bool {
         let domain = domain(&name.jid);
         self.failed.iter().any(|failed| **failed == *domain)
@@ -1401,6 +1408,9 @@ fn domain(jid: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+
     use lonewolf_storage::account::AccountKey;
     use lonewolf_util::arena::{Arena, GlobalChunkAllocator};
     use lonewolf_xmpp::jid::Jid;
@@ -1576,19 +1586,41 @@ mod tests {
 
     #[test]
     fn a_resource_that_moves_on_while_an_outcome_is_shared_does_not_get_it() {
-        let directory = Arc::new(Directory::new(Arc::default()));
-        let Sighting::Ask(query) = sight(&directory, "alice@example.com", BOB, "v") else {
-            panic!("not asked");
-        };
-        sight(&directory, "carol@example.com", BOB, "v");
-        let flight = directory.state.lock().flights.remove(&query.flight);
-        let moved = sight(&directory, "alice@example.com", BOB, "w");
-        assert!(matches!(moved, Sighting::Ask(_)));
-        let mut told = 0;
-        query.release(
-            &flight.map(Flight::into_waiting).unwrap_or_default(),
-            |_, _| told += 1,
-        );
-        assert_eq!(told, 1);
+        for answer in [
+            Answer::Failed(QueryOutcome::Timeout),
+            Answer::Learned(["n".into()].into()),
+        ] {
+            let limits = Limits {
+                queries: 1,
+                slot: Duration::ZERO,
+                ..Limits::DEFAULT
+            };
+            let directory = Arc::new(Directory::with_limits(Arc::default(), limits));
+            let account = |index: usize| format!("user{index}@example.com");
+            let Sighting::Ask(mut query) = sight(&directory, &account(0), BOB, "v") else {
+                panic!("not asked");
+            };
+            for index in 1..=2 * BATCH {
+                sight(&directory, &account(index), BOB, "v");
+            }
+            let last = account(2 * BATCH);
+            {
+                let mut finish = pin!(query.finish(answer));
+                let mut context = Context::from_waker(Waker::noop());
+                assert!(finish.as_mut().poll(&mut context).is_pending());
+                sight(&directory, &last, BOB, "w");
+                while finish.as_mut().poll(&mut context).is_pending() {}
+            }
+            assert!(
+                directory
+                    .wanting((&last, "bob@remote.example"), "n", None, &mut Vec::new())
+                    .is_empty()
+            );
+            let state = directory.state.lock();
+            let id = state.find(&last, BOB).unwrap();
+            let resource = &state.resources[&id];
+            assert_eq!(&*resource.announcement.as_ref().unwrap().ver, "w");
+            assert!(resource.wait.is_some());
+        }
     }
 }

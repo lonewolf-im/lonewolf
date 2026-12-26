@@ -68,6 +68,7 @@ impl Requests {
                 .push(format!("{}: {}", report.resource, nodes.join(" ")));
         }
         assert!(self.bench.directory.left_waiting().is_empty());
+        assert!(self.bench.directory.most_moves() <= 3);
     }
 
     /// Lets every request that is in flight now time out.
@@ -318,6 +319,24 @@ fn a_client_whose_request_gave_way_is_asked_before_those_that_came_later() {
 }
 
 #[test]
+fn a_client_in_the_second_line_keeps_its_turn_when_the_request_ends() {
+    let mut requests = Requests::new(Limits {
+        queries: 1,
+        ..Limits::DEFAULT
+    });
+    let contact = |index: usize| format!("c{index}@d{index}.example/desk");
+    requests.announce(Some(&user(0)), &contact(0), "x");
+    requests.announce(None, DESK, "v");
+    requests.announce(Some(&user(1)), &contact(1), "v");
+    requests.announce(Some(&user(2)), &contact(2), "w");
+    requests.announce(None, PHONE, "v");
+    requests.end_of(DESK, Answer::Failed(QueryOutcome::Error));
+    requests.end_of(PHONE, TIMEOUT);
+    requests.end_of(&contact(0), TIMEOUT);
+    assert!(requests.is_asked(&contact(1)));
+}
+
+#[test]
 fn clients_that_come_back_after_every_failure_do_not_overtake_one_that_waits() {
     const SILENT: usize = 64;
     let mut requests = Requests::new(Limits::DEFAULT);
@@ -374,7 +393,7 @@ fn one_answer_serves_clients_that_wait_for_room_too() {
     assert!(!requests.is_asked(DESK));
     assert_eq!(requests.in_flight.len(), 5);
     requests.end_of(carol, learned("a"));
-    assert_eq!(requests.told, [format!("{DESK}: a"), format!("{carol}: a")]);
+    assert_eq!(requests.told, [format!("{carol}: a"), format!("{DESK}: a")]);
     requests.time_out_all();
     assert_eq!(requests.asked.len(), 5);
 }
@@ -422,7 +441,7 @@ fn an_account_keeps_its_turn_when_more_of_its_clients_wait() {
 }
 
 #[test]
-fn a_client_keeps_its_turn_when_it_joins_a_request_that_then_gives_way() {
+fn a_client_that_waits_for_room_is_asked_in_its_turn_although_its_hash_is_in_flight() {
     let mut requests = Requests::new(Limits {
         queries: 2,
         ..Limits::DEFAULT
@@ -430,22 +449,125 @@ fn a_client_keeps_its_turn_when_it_joins_a_request_that_then_gives_way() {
     for (index, ver) in ["a", "b", "v", "v", "w", "x"].into_iter().enumerate() {
         requests.announce(None, &session(index), ver);
     }
-    for index in [0, 1, 2] {
-        requests.end_of(&session(index), TIMEOUT);
-    }
-    assert_eq!(requests.asked, [0, 1, 2, 4, 3].map(session));
+    requests.end_first(TIMEOUT);
+    requests.end_first(TIMEOUT);
+    assert_eq!(requests.asked, [0, 1, 2, 3].map(session));
+    requests.announce(None, &session(6), "v");
+    requests.end_first(Answer::Failed(QueryOutcome::Error));
+    assert_eq!(requests.asked, [0, 1, 2, 3, 6].map(session));
 }
 
 #[test]
-fn a_request_that_nobody_else_waits_for_goes_on_in_its_own_order() {
-    let mut requests = Requests::new(Limits::DEFAULT);
-    for index in 0..10 {
-        let silent = format!("eve{index}@silent.example/desk");
-        requests.announce(Some(&user(index)), &silent, "v");
+fn silent_accounts_with_one_hash_delay_others_like_those_with_different_ones() {
+    for (accounts, rounds) in [(8, 1), (32, 1), (33, 2), (100, 4), (320, 10)] {
+        for ver in ["v", "w"] {
+            let mut requests = Requests::new(Limits::DEFAULT);
+            for account in 0..accounts {
+                requests.announce(None, &session(account), "v");
+            }
+            assert_eq!(requests.in_flight.len(), 1);
+            for account in accounts..accounts + 31 {
+                requests.announce(None, &session(account), &session(account));
+            }
+            let honest = "carol@example.com/desk";
+            requests.announce(None, honest, ver);
+            let mut waited = 0;
+            while !requests.is_asked(honest) {
+                requests.time_out_all();
+                waited += 1;
+            }
+            assert_eq!(waited, rounds, "{accounts} accounts, {ver}");
+        }
     }
-    requests.announce(None, DESK, "v");
+}
+
+#[test]
+fn requests_for_one_hash_can_end_in_any_order() {
+    let client = |index: usize| format!("c{index}@d{index}.example/desk");
+    let late: [fn() -> Answer; 6] = [
+        || learned("a"),
+        || learned("b"),
+        || TIMEOUT,
+        || Answer::Failed(QueryOutcome::Error),
+        || Answer::Withdrawn(None),
+        || Answer::Withdrawn(Some(false)),
+    ];
+    for (cached, first, late) in [0, 8]
+        .into_iter()
+        .flat_map(|cached| [2, 3].map(|first| (cached, first)))
+        .flat_map(|(cached, first)| late.map(|late| (cached, first, late)))
+    {
+        let mut requests = Requests::new(Limits {
+            queries: 2,
+            cached,
+            ..Limits::DEFAULT
+        });
+        for index in 0..5 {
+            let ver = ["x", "y", "v", "v", "v"][index];
+            requests.announce(Some(&user(index)), &client(index), ver);
+        }
+        requests.end_first(TIMEOUT);
+        requests.end_first(TIMEOUT);
+        requests.announce(Some(&user(5)), &client(5), "v");
+        assert_eq!(requests.asked, [0, 1, 2, 3].map(client));
+
+        requests.end_of(&client(first), learned("a"));
+        let told = |requests: &Requests| {
+            let mut told = requests.told.clone();
+            told.sort_unstable();
+            told
+        };
+        let everyone = [2, 3, 4, 5].map(|index| format!("{}: a", client(index)));
+        assert_eq!(told(&requests), everyone);
+        assert_eq!(requests.bench.directory.in_flight(), 1);
+        requests.announce(Some(&user(6)), &client(6), "w");
+        requests.announce(Some(&user(7)), &client(7), "x");
+        assert!(!requests.is_asked(&client(7)));
+
+        requests.end_of(&client(5 - first), late());
+        assert_eq!(told(&requests), everyone);
+        for index in 2..6 {
+            let (account, client) = (user(index), client(index));
+            let mut nodes = vec!["a".into(), "b".into()];
+            let directory = &requests.bench.directory;
+            directory.retain_wanted(&account, &client, &mut nodes);
+            assert_eq!(nodes, ["a".into()]);
+        }
+        requests.announce(Some(&user(8)), &client(8), "y");
+        assert_eq!(requests.asked, [0, 1, 2, 3, 6, 7].map(client));
+        if cached > 0 {
+            let late = requests.bench.sight(Some(&user(9)), &client(9), Some("v"));
+            let Sighting::Known(Some(nodes)) = late else {
+                panic!("not known");
+            };
+            assert!(nodes.iter().eq(["a"]));
+        }
+    }
+}
+
+#[test]
+fn a_failure_leaves_the_other_request_for_the_hash_alone() {
+    let mut requests = Requests::new(Limits {
+        queries: 2,
+        ..Limits::DEFAULT
+    });
+    for (index, ver) in ["x", "y", "v", "v", "v"].into_iter().enumerate() {
+        requests.announce(None, &session(index), ver);
+    }
     requests.end_first(TIMEOUT);
-    assert!(requests.is_asked(DESK));
+    requests.end_first(TIMEOUT);
+    requests.announce(None, &session(5), "v");
+    requests.end_of(&session(2), Answer::Failed(QueryOutcome::Error));
+    assert_eq!(requests.asked, [0, 1, 2, 3, 5].map(session));
+    requests.end_of(&session(5), TIMEOUT);
+    requests.end_of(&session(3), learned("a"));
+    assert_eq!(
+        requests.told,
+        [3, 4].map(|index| format!("{}: a", session(index)))
+    );
+    requests.end_of(&session(4), TIMEOUT);
+    assert_eq!(requests.told.len(), 2);
+    assert!(requests.in_flight.is_empty());
 }
 
 #[test]
@@ -479,6 +601,26 @@ fn a_client_that_waits_for_room_is_told_what_the_cache_knows_by_now() -> TestRes
     test.answer(Err(DeliveryError));
     assert_eq!(test.sink.take(), [format!("{PHONE}: b")]);
     assert!(test.requests().is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_long_list_of_clients_is_told_in_turns_with_other_work() -> TestResult {
+    const CLIENTS: usize = 3 * BATCH;
+    let mut test = Harness::new()?;
+    for index in 0..CLIENTS {
+        test.local(&session(index), PresenceTransition::Initial, &sha1(&["a"]))?;
+    }
+    let told = Rc::new(RefCell::new(Vec::new()));
+    let (sink, seen) = (Arc::clone(&test.sink), Rc::clone(&told));
+    test.wire.spawner.spawn_local(async move {
+        while seen.borrow().iter().sum::<usize>() < CLIENTS {
+            seen.borrow_mut().push(sink.take().len());
+            yield_now().await;
+        }
+    })?;
+    test.answer_with(&features(&["a"]));
+    assert!(told.borrow().iter().all(|told| *told <= BATCH));
     Ok(())
 }
 
@@ -651,6 +793,34 @@ fn a_contact_that_waits_for_the_answer_of_another_client_is_checked_before_it_is
         [request_xml("example.com", PHONE, &ver(&["a"]))]
     );
     Ok(())
+}
+
+#[test]
+fn a_few_stanzas_do_not_move_the_same_clients_again_and_again() {
+    const WAITING: usize = 200;
+    const CYCLES: usize = 10;
+    let mut requests = Requests::new(Limits::DEFAULT);
+    let filler = |index: usize| format!("f@d{index}.example/desk");
+    for index in 0..32 {
+        requests.announce(Some(&user(index)), &filler(index), &filler(index));
+    }
+    let local = |index: usize| format!("mallory@example.com/{index}");
+    requests.announce(None, &local(0), "v");
+    for index in 0..WAITING {
+        let jid = format!("c{index}@many.example/desk");
+        requests.announce(Some(&user(1_000 + index)), &jid, "v");
+    }
+    for cycle in 0..CYCLES {
+        for (asked, next) in [(0, 1), (1, 0)] {
+            requests.announce(None, &local(next), "v");
+            requests.end_of(&local(asked), Answer::Failed(QueryOutcome::Error));
+        }
+        requests.end_of(&filler(cycle), learned("a"));
+        let fresh = filler(32 + cycle);
+        requests.announce(Some(&user(cycle)), &fresh, &fresh);
+    }
+    let moved = requests.bench.sample(&queries("skipped"));
+    assert!(moved <= (WAITING + CYCLES) as u64, "{moved} moves");
 }
 
 #[test]

@@ -796,6 +796,60 @@ fn a_contact_that_waits_for_the_answer_of_another_client_is_checked_before_it_is
 }
 
 #[test]
+fn a_contact_that_waited_and_was_never_asked_is_checked_after_a_new_hash_too() -> TestResult {
+    for is_answered in [false, true] {
+        let mut test = Harness::new()?;
+        test.local(DESK, PresenceTransition::Initial, &sha1(&["a"]))?;
+        let available = ContactPresenceKind::Available;
+        test.remote(ALICE, BOB_DESK, available, &sha1(&["a"]))?;
+        if is_answered {
+            test.answer_with(&features(&["a"]));
+        }
+        let earlier = test.requests();
+        test.subscribe(ALICE, BOB, SubscriptionState::None)?;
+        test.remote(ALICE, BOB_DESK, available, &sha1(&["b"]))?;
+        assert_eq!(test.requests(), earlier);
+        assert!(!test.directory.is_available(ALICE, BOB_DESK));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_whose_request_was_refused_is_checked_before_it_is_asked() -> TestResult {
+    let mut test = Harness::new()?;
+    let available = ContactPresenceKind::Available;
+    test.wire.full.set(true);
+    test.remote(ALICE, BOB_DESK, available, &sha1(&["a"]))?;
+    test.wire.full.set(false);
+    test.subscribe(ALICE, BOB, SubscriptionState::None)?;
+    test.remote(ALICE, BOB_DESK, available, &sha1(&["b"]))?;
+    assert!(test.requests().is_empty());
+    assert!(!test.directory.is_available(ALICE, BOB_DESK));
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_was_asked_after_it_waited_is_tracked_like_any_other() -> TestResult {
+    let mut test = Harness::new()?;
+    let available = ContactPresenceKind::Available;
+    for node in ["a", "b", "c"] {
+        let jid = format!("{BOB}/{node}");
+        test.remote(ALICE, &jid, available, &sha1(&[node]))?;
+    }
+    for node in ["a", "b", "c"] {
+        test.answer_with(&features(&[node]));
+    }
+    assert_eq!(test.sink.take().len(), 3);
+    test.subscribe(ALICE, BOB, SubscriptionState::None)?;
+    for node in ["a", "c"] {
+        let jid = format!("{BOB}/{node}");
+        test.remote(ALICE, &jid, available, &sha1(&[node, "z"]))?;
+    }
+    assert_eq!(test.requests().len(), 2);
+    Ok(())
+}
+
+#[test]
 fn a_few_stanzas_do_not_move_the_same_clients_again_and_again() {
     const WAITING: usize = 200;
     const CYCLES: usize = 10;

@@ -169,6 +169,8 @@ struct Resource {
     nodes: Nodes,
     /// Set for a contact that may not see the account's presence. It is not asked for anything until it may.
     held: bool,
+    /// Whether it waited and was not asked since, so that the roster may have changed since it was read.
+    has_waited: bool,
     /// Since its last new announcement.
     #[cfg(test)]
     moves: usize,
@@ -295,8 +297,6 @@ pub(super) struct Query {
     flight: u64,
     pub(super) ver: Option<Arc<str>>,
     pub(super) target: Target,
-    /// Whether the resource waited, so that the roster may have changed since it was read.
-    pub(super) has_waited: bool,
     /// How long the request has kept its slot.
     pub(super) held: Duration,
     /// What the last settlement did for resources that waited for something else.
@@ -308,6 +308,7 @@ pub(super) struct Target {
     pub(super) from: Box<str>,
     pub(super) to: Arc<str>,
     pub(super) node: String,
+    pub(super) has_waited: bool,
 }
 
 /// A new item of a node, for the full JIDs that subscribed to the node.
@@ -505,14 +506,12 @@ impl Directory {
             flight,
             ver,
             target,
-            has_waited,
         } = start;
         Query {
             directory: Arc::clone(self),
             flight,
             ver,
             target,
-            has_waited,
             held: Duration::ZERO,
             others: Introduction::default(),
         }
@@ -718,7 +717,6 @@ impl Query {
                     match state.next_turn(self.flight) {
                         Turn::Ask(target) => {
                             self.target = target;
-                            self.has_waited = true;
                             directory.admit(&mut state, &mut self.others);
                             return None;
                         }
@@ -793,7 +791,6 @@ struct Start {
     flight: u64,
     ver: Option<Arc<str>>,
     target: Target,
-    has_waited: bool,
 }
 
 impl Announcement {
@@ -830,6 +827,7 @@ impl Resource {
 
     fn wait_for(&mut self, wait: Wait) {
         self.wait = Some(wait);
+        self.has_waited = true;
         #[cfg(test)]
         {
             self.moves += 1;
@@ -851,6 +849,7 @@ impl Resource {
             },
             to: Arc::clone(jid),
             node: format!("{}#{}", announcement.node, announcement.ver),
+            has_waited: self.has_waited,
         })
     }
 }
@@ -952,6 +951,7 @@ impl State {
                 wait: None,
                 nodes: Nodes::default(),
                 held,
+                has_waited: false,
                 #[cfg(test)]
                 moves: 0,
                 owed: None,
@@ -1102,7 +1102,6 @@ impl State {
             flight: number,
             ver,
             target,
-            has_waited: turn.is_some(),
         })
     }
 
@@ -1126,6 +1125,9 @@ impl State {
         self.rooms[origin].serve(marks, served);
         if let Some(account) = self.accounts.get_mut(&flight.name.account) {
             account.served[origin] = served;
+        }
+        if let Some(resource) = self.resources.get_mut(&flight.asked) {
+            resource.has_waited = false;
         }
     }
 
@@ -1323,6 +1325,9 @@ impl State {
     fn skip(&mut self, id: u64) {
         self.metrics.query(QueryOutcome::Skipped);
         self.lose(id);
+        if let Some(resource) = self.resources.get_mut(&id) {
+            resource.has_waited = true;
+        }
     }
 
     /// Leaves the resource without interest until its next presence with capabilities.

@@ -386,9 +386,13 @@ async fn withdrawn<A: ChunkAllocator, S: Storage>(
     delivery: &dyn DeliveryHandle<A>,
 ) -> Option<Answer> {
     let Target {
-        origin, from, to, ..
+        origin,
+        from,
+        to,
+        has_waited,
+        ..
     } = &query.target;
-    if !query.has_waited || *origin == Origin::Local {
+    if !has_waited || *origin == Origin::Local {
         return None;
     }
     let subscriber = async {

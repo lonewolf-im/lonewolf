@@ -36,7 +36,7 @@ use crate::observer::{ContactPresence, ContactPresenceKind, SessionChange, Sessi
 use crate::pep::PepOptions;
 use crate::pep::tests::{TestRegistry, contact, enable, exchange, key};
 use crate::presence::PresenceTransition;
-use crate::pubsub::{DELAY_NAMESPACE, EVENT_NAMESPACE, NAMESPACE, OWNER_NAMESPACE};
+use crate::pubsub::{DELAY_NAMESPACE, EVENT_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, PARSED_BYTES};
 use crate::service::Sent;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -903,6 +903,20 @@ fn a_long_eviction_is_split_into_several_retractions() -> TestResult {
 }
 
 #[test]
+fn an_item_is_parsed_once_for_everyone_who_hears_of_it() -> TestResult {
+    let test = Harness::new()?;
+    test.online(PHONE, &["n"])?;
+    test.online(CAROL_DESK, &["n"])?;
+    test.contact_online(BOB_DESK, &["n"])?;
+    test.publish("n", "1")??;
+    PARSED_BYTES.set(0);
+    assert_eq!(test.run()?.len(), 3);
+    let stored = r#"<a xmlns="urn:a" xml:lang="" xml:space="default"/>"#;
+    assert_eq!(PARSED_BYTES.get(), stored.len());
+    Ok(())
+}
+
+#[test]
 fn an_account_that_is_being_deleted_sends_and_gets_nothing() -> TestResult {
     let test = Harness::new()?;
     test.publish("n", "1")??;
@@ -994,7 +1008,7 @@ fn long_item_ids_are_retracted_in_messages_that_other_servers_accept() -> TestRe
     let owner = format!("{}@example.com", "a".repeat(1_000));
     let resource = |jid: &str| format!("{jid}/{}", "&".repeat(1_023));
     let mut retracted = Vec::new();
-    for (_, notice) in notices(&event, &mut std::iter::empty()) {
+    for (_, notice) in notices(&event) {
         let message = message(
             &key(&owner)?,
             &resource(BOB),

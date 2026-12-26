@@ -12,6 +12,7 @@ use lonewolf_storage::pubsub::{PubsubQuota, PubsubReads};
 use lonewolf_storage::roster::RosterReads;
 use lonewolf_storage::{Storage, StorageError};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
+use lonewolf_util::core_dispatcher::yield_to_runtime;
 use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition, StanzaErrorText};
 use prometheus_client::collector::Collector;
@@ -206,6 +207,26 @@ struct PepExtension<A, S> {
 
 /// The settings of every host that enables the extension.
 type Profiles = BTreeMap<Box<str>, Profile>;
+
+/// The bytes of stored payloads that one task goes through before others have their turn.
+const WORK_BETWEEN_YIELDS: usize = 32_768;
+/// What a small payload costs, because each one takes work whatever its size.
+const LEAST_WORK: usize = 1_024;
+
+#[derive(Default)]
+struct Pace {
+    work: usize,
+}
+
+impl Pace {
+    async fn spend(&mut self, bytes: usize) {
+        self.work += bytes.max(LEAST_WORK);
+        if self.work >= WORK_BETWEEN_YIELDS {
+            self.work = 0;
+            yield_to_runtime().await;
+        }
+    }
+}
 
 #[derive(Clone)]
 struct Pep<S> {

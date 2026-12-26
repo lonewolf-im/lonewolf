@@ -19,9 +19,9 @@ use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
 
-use super::Profiles;
 use super::interest::{Directory, Introduction, NewItem, Receipt, Tracked, tracked_jid};
 use super::metrics::{NotificationKind, PepMetrics};
+use super::{Pace, Profiles};
 use crate::Deliver;
 use crate::delivery::{DeliveryError, DeliveryHandle, FailureKind, HostLookup, SessionLookup};
 use crate::pubsub::{
@@ -49,8 +49,6 @@ const MAX_RETRACTIONS: usize = 64;
 /// Bytes of the written item ids in one message. Some servers close the stream after a stanza of more than 128 KiB,
 /// and the addresses and the node name can add about 20 KiB.
 const MAX_RETRACTION_BYTES: usize = 32_768;
-
-const NOTICES_BETWEEN_YIELDS: usize = 32;
 
 /// Contacts and nodes that a resource gets to before others have their turn.
 const MAX_WORK: usize = 128;
@@ -323,23 +321,23 @@ impl<S: Storage> Notifier<S> {
         Job { changes, audience }: Job,
         delivery: &dyn DeliveryHandle<A>,
     ) {
-        let mut payloads = Vec::with_capacity(changes.payloads.len());
-        for stored in &changes.payloads {
-            match payload(stored).await {
-                Ok(payload) => payloads.push(payload),
-                Err(failure) => return failure.log(owner),
-            }
-        }
-        let mut published = payloads.iter();
+        let mut payloads = changes.payloads.iter();
         let notices: Vec<_> = changes
             .events
             .iter()
-            .flat_map(|event| notices(event, &mut published))
+            .flat_map(notices)
+            .map(|(kind, notice)| {
+                let is_item = kind == NotificationKind::Item;
+                (kind, notice, is_item.then(|| payloads.next()).flatten())
+            })
             .collect();
         // Only this one can also come as the last item of the node.
         let newest = notices
             .iter()
-            .rposition(|(kind, _)| *kind == NotificationKind::Item);
+            .rposition(|(kind, ..)| *kind == NotificationKind::Item);
+        // Only one at a time, because a parsed payload can take 50 times the memory of the stored one.
+        let mut parsed = None;
+        let mut pace = Pace::default();
         // A deleted node has no access model anymore, and one created again under its name can have another one.
         let node = changes.events.iter().find_map(|event| match event {
             Event::Deleted { .. } => None,
@@ -362,13 +360,25 @@ impl<S: Storage> Notifier<S> {
                 receipts,
                 ..
             } = audience;
-            let resources = wanting.iter().chain(&subscribed);
-            let mut sent = 0;
-            for resource in resources.filter(|_| admitted) {
-                let receipt = receipts.iter().find(|(jid, _)| jid == resource);
-                let receipt = receipt.map(|(_, receipt)| receipt);
-                for (place, (kind, notice)) in notices.iter().enumerate() {
+            for (place, (kind, notice, stored)) in notices.iter().enumerate() {
+                if !admitted {
+                    break;
+                }
+                if let Some(stored) = stored
+                    && parsed.as_ref().is_none_or(|(of, _)| *of != place)
+                {
+                    drop(parsed.take());
+                    match payload(stored).await {
+                        Ok(payload) => parsed = Some((place, payload)),
+                        Err(failure) => return failure.log(owner),
+                    }
+                }
+                let payload = parsed.as_ref().filter(|(of, _)| *of == place);
+                let notice = &notice.with_payload(payload.map(|(_, payload)| payload));
+                for resource in wanting.iter().chain(&subscribed) {
+                    let receipt = receipts.iter().find(|(jid, _)| jid == resource);
                     let receipt = receipt.filter(|_| Some(place) == newest);
+                    let receipt = receipt.map(|(_, receipt)| receipt);
                     if receipt.is_some_and(Receipt::is_received) {
                         continue;
                     }
@@ -378,11 +388,8 @@ impl<S: Storage> Notifier<S> {
                     if let Some(receipt) = receipt.filter(|_| is_handed_over) {
                         receipt.receive();
                     }
-                    sent += 1;
                     // The resource drops what does not fit its queue, so let it write some of it first.
-                    if sent % NOTICES_BETWEEN_YIELDS == 0 {
-                        yield_to_runtime().await;
-                    }
+                    pace.spend(stored.map_or(0, String::len)).await;
                 }
             }
             drop(turn);
@@ -1001,18 +1008,15 @@ fn is_item(event: &Event) -> bool {
     matches!(event, Event::Published { .. })
 }
 
-/// Takes the payload of a published item from `published`, which is empty when the node sends its items without one.
-fn notices<'a>(
-    event: &'a Event,
-    published: &mut impl Iterator<Item = &'a Payload>,
-) -> Vec<(NotificationKind, Notice<'a>)> {
+/// Leaves out the payload of a published item.
+fn notices(event: &Event) -> Vec<(NotificationKind, Notice<'_>)> {
     match event {
         Event::Published { node, item, .. } => vec![(
             NotificationKind::Item,
             Notice::Item {
                 node,
                 item,
-                payload: published.next(),
+                payload: None,
                 delayed_from: None,
             },
         )],

@@ -14,6 +14,8 @@ mod notify;
 mod ops;
 mod protocol;
 
+#[cfg(test)]
+pub(crate) use notify::PARSED_BYTES;
 pub(crate) use notify::parse_payload;
 pub(crate) use ops::{
     Edit, Edited, build_refusal, edit, encode_payload, every_item, every_item_id, item_limit,

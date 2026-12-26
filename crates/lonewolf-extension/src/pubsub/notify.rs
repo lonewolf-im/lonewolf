@@ -43,6 +43,19 @@ pub enum Notice<'a> {
     },
 }
 
+impl<'a> Notice<'a> {
+    /// The same notice, with this payload if it is one of an item.
+    pub(crate) fn with_payload(
+        mut self,
+        new: Option<&'a Parsed<Element, GlobalChunkAllocator>>,
+    ) -> Self {
+        if let Self::Item { payload, .. } = &mut self {
+            *payload = new;
+        }
+        self
+    }
+}
+
 /// The JIDs belong to the arena of the notification.
 #[derive(Clone, Copy)]
 pub struct Addressing<'a> {
@@ -143,12 +156,19 @@ pub fn notification_in<A: ChunkAllocator>(
 pub(crate) async fn parse_payload(
     xml: &str,
 ) -> Result<Parsed<Element, GlobalChunkAllocator>, Unreadable> {
+    #[cfg(test)]
+    PARSED_BYTES.with(|bytes| bytes.set(bytes.get() + xml.len()));
     // The stored length bounds the parser, because an item can be larger than the limit for new ones.
     detached::parse(
         xml,
         NonZeroUsize::new(xml.len()).ok_or(Unreadable::Corrupt)?,
     )
     .await
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static PARSED_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn node_change<A: ChunkAllocator>(

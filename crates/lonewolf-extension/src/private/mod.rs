@@ -235,13 +235,18 @@ impl<A: ChunkAllocator, S: Storage> Private<A, S> {
             .await
             .map_err(|error| storage_error(error, "private_xml_read"))?;
         let documents = documents(elements, &stored, inherited(&request)?, quota, scratch).await?;
-        let list = match self.link.bookmarks(owner.domain()).zip(list(&request)?) {
-            Some((bookmarks, list)) => bookmarks
-                .plan(&owner, &list, &snapshot)
-                .await?
-                .map(|plan| (bookmarks, list, plan)),
-            None => None,
-        };
+        let list =
+            match self.link.bookmarks(owner.domain()).zip(list(&request)?) {
+                Some((bookmarks, element)) => bookmarks
+                    .plan(&owner, &element, &snapshot)
+                    .await?
+                    .map(|plan| PlannedList {
+                        bookmarks,
+                        element,
+                        plan,
+                    }),
+                None => None,
+            };
         if list.is_none() && are_stored(&owner, &changes(&documents), &snapshot).await {
             return Ok(PreparedSet::Unchanged);
         }
@@ -265,12 +270,14 @@ struct Save<'a, A: ChunkAllocator, S: Storage> {
     quota: PrivateXmlQuota,
     documents: Vec<Changed<'a, A>>,
     /// Set when the bookmark list of the request changes the bookmarks.
-    list: Option<(
-        &'a dyn PrivateBookmarks<A, S>,
-        ElementRef<'a, Arena<A>>,
-        ListPlan,
-    )>,
+    list: Option<PlannedList<'a, A, S>>,
     turn: Turn,
+}
+
+struct PlannedList<'a, A: ChunkAllocator, S: Storage> {
+    bookmarks: &'a dyn PrivateBookmarks<A, S>,
+    element: ElementRef<'a, Arena<A>>,
+    plan: ListPlan,
 }
 
 impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for Save<'_, A, S> {
@@ -294,8 +301,12 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for Save<'_, A, S> {
             let Effects {
                 accounts, deliver, ..
             } = match list {
-                Some((bookmarks, list, plan)) => bookmarks
-                    .replace(&owner, &request, &list, plan, transaction, hosts)
+                Some(PlannedList {
+                    bookmarks,
+                    element,
+                    plan,
+                }) => bookmarks
+                    .replace(&owner, &request, &element, plan, transaction, hosts)
                     .await
                     .map_err(IqError::without_payload)?,
                 None => Effects::none(),

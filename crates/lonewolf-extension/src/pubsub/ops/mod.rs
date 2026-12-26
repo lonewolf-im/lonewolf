@@ -101,7 +101,7 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
             space: request.space.or(publication.space),
         },
         profile.max_item_bytes.get(),
-        profile.max_item_bytes,
+        Some(profile.max_item_bytes),
         response,
         |root| {
             root.name() == request.payload.name() && root.namespace() == request.payload.namespace()

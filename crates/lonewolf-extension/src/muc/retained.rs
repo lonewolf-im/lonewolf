@@ -125,7 +125,7 @@ pub(super) async fn retain<A: ChunkAllocator, R: ArenaRead>(
         &root,
         Inherited { lang, space: None },
         limit.get(),
-        limit,
+        Some(limit),
         scratch,
         |root| root.name() == "retained",
     )

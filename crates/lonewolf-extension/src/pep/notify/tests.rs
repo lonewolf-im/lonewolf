@@ -982,7 +982,7 @@ fn long_item_ids_are_retracted_in_messages_that_other_servers_accept() -> TestRe
     let owner = format!("{}@example.com", "a".repeat(1_000));
     let resource = |jid: &str| format!("{jid}/{}", "&".repeat(1_023));
     let mut retracted = Vec::new();
-    for (_, notice) in notices(&event, None) {
+    for (_, notice) in notices(&event, &mut std::iter::empty()) {
         let message = message(
             &key(&owner)?,
             &resource(BOB),

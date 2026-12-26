@@ -50,6 +50,8 @@ const MAX_RETRACTIONS: usize = 64;
 /// and the addresses and the node name can add about 20 KiB.
 const MAX_RETRACTION_BYTES: usize = 32_768;
 
+const NOTICES_BETWEEN_YIELDS: usize = 32;
+
 /// Contacts and nodes that a resource gets to before others have their turn.
 const MAX_WORK: usize = 128;
 
@@ -70,10 +72,21 @@ pub(super) struct Notifier<S> {
 /// The changes of one request that are announced, all to the same node.
 struct Changes {
     events: Vec<Event>,
-    /// The stored XML of a published item, unless the node sends its items empty.
-    payload: Option<String>,
+    /// The stored XML of each published item, in the order of `events`, unless the node sends its items empty.
+    payloads: Vec<String>,
     /// The session that made the request.
     requester: Box<str>,
+}
+
+impl Changes {
+    /// How many places they take among the changes that wait, so that a list of new items cannot hide as one change.
+    fn weight(&self) -> usize {
+        self.events
+            .iter()
+            .filter(|event| is_item(event))
+            .count()
+            .max(1)
+    }
 }
 
 /// Changes that are not committed yet, with the owner and the contacts that may hear of them. The resources that want
@@ -220,24 +233,20 @@ impl<S: Storage> Notifier<S> {
                 }
             }
         }
-        let payload = match events.first() {
-            None => return Ok(None),
-            Some(Event::Published { item, .. })
-                if config.is_some_and(|config| config.deliver_payloads) =>
-            {
-                transaction
-                    .pubsub_item(owner.as_str(), &node, item)
-                    .await
-                    .map_err(|error| pubsub_failure(&error, "pubsub_item_read"))?
-                    .map(|item| item.payload)
-            }
-            Some(_) => None,
+        if events.is_empty() {
+            return Ok(None);
+        }
+        let delivers = config.is_some_and(|config| config.deliver_payloads);
+        let payloads = if delivers && events.iter().any(is_item) {
+            std::mem::take(&mut applied.published)
+        } else {
+            Vec::new()
         };
         Ok(Some(Announcement {
             node,
             changes: Changes {
                 events,
-                payload,
+                payloads,
                 requester: requester.into(),
             },
             audience,
@@ -257,7 +266,7 @@ impl<S: Storage> Notifier<S> {
             changes,
             mut audience,
         } = announcement;
-        let is_published = matches!(changes.events.first(), Some(Event::Published { .. }));
+        let is_published = changes.events.iter().any(is_item);
         for Audience {
             contact,
             wanting,
@@ -312,18 +321,23 @@ impl<S: Storage> Notifier<S> {
         Job { changes, audience }: Job,
         delivery: &dyn DeliveryHandle<A>,
     ) {
-        let payload = match &changes.payload {
-            Some(stored) => match payload(stored).await {
-                Ok(payload) => Some(payload),
+        let mut payloads = Vec::with_capacity(changes.payloads.len());
+        for stored in &changes.payloads {
+            match payload(stored).await {
+                Ok(payload) => payloads.push(payload),
                 Err(failure) => return failure.log(owner),
-            },
-            None => None,
-        };
+            }
+        }
+        let mut published = payloads.iter();
         let notices: Vec<_> = changes
             .events
             .iter()
-            .flat_map(|event| notices(event, payload.as_ref()))
+            .flat_map(|event| notices(event, &mut published))
             .collect();
+        // Only this one can also come as the last item of the node.
+        let newest = notices
+            .iter()
+            .rposition(|(kind, _)| *kind == NotificationKind::Item);
         // A deleted node has no access model anymore, and one created again under its name can have another one.
         let node = changes.events.iter().find_map(|event| match event {
             Event::Deleted { .. } => None,
@@ -347,11 +361,12 @@ impl<S: Storage> Notifier<S> {
                 ..
             } = audience;
             let resources = wanting.iter().chain(&subscribed);
+            let mut sent = 0;
             for resource in resources.filter(|_| admitted) {
                 let receipt = receipts.iter().find(|(jid, _)| jid == resource);
                 let receipt = receipt.map(|(_, receipt)| receipt);
-                for (kind, notice) in &notices {
-                    let receipt = receipt.filter(|_| *kind == NotificationKind::Item);
+                for (place, (kind, notice)) in notices.iter().enumerate() {
+                    let receipt = receipt.filter(|_| Some(place) == newest);
                     if receipt.is_some_and(Receipt::is_received) {
                         continue;
                     }
@@ -360,6 +375,11 @@ impl<S: Storage> Notifier<S> {
                         .await;
                     if let Some(receipt) = receipt.filter(|_| is_handed_over) {
                         receipt.receive();
+                    }
+                    sent += 1;
+                    // The resource drops what does not fit its queue, so let it write some of it first.
+                    if sent % NOTICES_BETWEEN_YIELDS == 0 {
+                        yield_to_runtime().await;
                     }
                 }
             }
@@ -966,9 +986,14 @@ fn node_of(event: &Event) -> &str {
     }
 }
 
+fn is_item(event: &Event) -> bool {
+    matches!(event, Event::Published { .. })
+}
+
+/// Takes the payload of a published item from `published`, which is empty when the node sends its items without one.
 fn notices<'a>(
     event: &'a Event,
-    payload: Option<&'a Payload>,
+    published: &mut impl Iterator<Item = &'a Payload>,
 ) -> Vec<(NotificationKind, Notice<'a>)> {
     match event {
         Event::Published { node, item, .. } => vec![(
@@ -976,7 +1001,7 @@ fn notices<'a>(
             Notice::Item {
                 node,
                 item,
-                payload,
+                payload: published.next(),
                 delayed_from: None,
             },
         )],

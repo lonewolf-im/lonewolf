@@ -8,7 +8,7 @@ use lonewolf_storage::pubsub::{
 };
 use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::parser::Parsed;
-use lonewolf_xmpp::stanza::{BuildError, Element, escaped_len, rsm};
+use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef, escaped_len, rsm};
 
 use super::protocol::{MAX_REPLY_ITEMS, configuration_in, item_in, published_in, retrieved_in};
 use super::{
@@ -64,6 +64,8 @@ pub struct Applied {
     pub node: String,
     pub payload: Option<Element>,
     pub events: Vec<Event>,
+    /// The stored XML of each published item, in the order of `events`.
+    pub published: Vec<String>,
     /// Decides who hears of the events: the configuration that a deleted node had, or else the one that is stored now.
     /// `None` when the stored one cannot be read.
     pub config: Option<NodeConfig>,
@@ -81,9 +83,7 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
     transaction: &mut T,
     response: &mut Arena<A>,
 ) -> Result<Applied, Refusal> {
-    let Context {
-        service, profile, ..
-    } = *context;
+    let profile = context.profile;
     require_owner(context)?;
     let config = match read_node(context, request.node, transaction).await? {
         Some((_, config)) => {
@@ -94,21 +94,11 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
         }
         None => create_node(context, request.node, &request.options, transaction).await?,
     };
-    let payload = detached::encode(
-        &request.payload,
-        Inherited {
-            lang: request.lang.or(publication.lang),
-            space: request.space.or(publication.space),
-        },
-        profile.max_item_bytes.get(),
-        profile.max_item_bytes,
-        response,
-        |root| {
-            root.name() == request.payload.name() && root.namespace() == request.payload.namespace()
-        },
-    )
-    .await
-    .map_err(encode_refusal)?;
+    let inherited = Inherited {
+        lang: request.lang.or(publication.lang),
+        space: request.space.or(publication.space),
+    };
+    let payload = encode_payload(&request.payload, inherited, profile, response).await?;
     let generated;
     let id = match request.item {
         Some(id) => id,
@@ -117,33 +107,19 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
             &generated
         }
     };
-    let put = transaction
-        .put_pubsub_item(
-            service,
-            request.node,
-            NewPubsubItem {
-                id,
-                publisher: publication.publisher,
-                published_at: publication.published_at,
-                payload: &payload,
-            },
-            count(config.item_limit(profile.max_items)),
-            profile.quota,
-        )
-        .await
-        .map_err(|error| refusal(error, &profile.quota, "pubsub_item_write"))?;
-    let mut events = vec![Event::Published {
-        node: request.node.into(),
-        item: id.into(),
-        publisher: publication.publisher.into(),
+    let item = NewPubsubItem {
+        id,
+        publisher: publication.publisher,
         published_at: publication.published_at,
-    }];
-    events.extend(evicted(request.node, put.evicted));
-    let payload = published_in(request.node, id, response).map_err(reply_refusal)?;
+        payload: &payload,
+    };
+    let events = put_item(context, request.node, &config, item, transaction).await?;
+    let reply = published_in(request.node, id, response).map_err(reply_refusal)?;
     Ok(Applied {
         node: request.node.into(),
-        payload: Some(payload),
+        payload: Some(reply),
         events,
+        published: vec![payload],
         config: Some(config),
         former_subscribers: Vec::new(),
     })
@@ -170,6 +146,7 @@ pub async fn retract<T: PubsubReads + PubsubWrites>(
             items: vec![request.item.into()],
             notify: request.notify,
         }],
+        published: Vec::new(),
         config: stored_config(context, request.node, transaction).await?,
         former_subscribers: Vec::new(),
     })
@@ -186,6 +163,7 @@ pub async fn create<T: PubsubWrites>(
         node: request.node.into(),
         payload: None,
         events: Vec::new(),
+        published: Vec::new(),
         config: Some(config),
         former_subscribers: Vec::new(),
     })
@@ -259,6 +237,7 @@ pub async fn configure<T: PubsubReads + PubsubWrites>(
         node: node.into(),
         payload: None,
         events,
+        published: Vec::new(),
         config: Some(config),
         former_subscribers: Vec::new(),
     })
@@ -284,6 +263,7 @@ pub async fn delete<T: PubsubReads + PubsubWrites>(
         node: node.into(),
         payload: None,
         events: vec![Event::Deleted { node: node.into() }],
+        published: Vec::new(),
         config,
         former_subscribers,
     })
@@ -307,6 +287,7 @@ pub async fn purge<T: PubsubReads + PubsubWrites>(
         node: node.into(),
         payload: None,
         events: vec![Event::Purged { node: node.into() }],
+        published: Vec::new(),
         config: NodeConfig::decode(&stored.record),
         former_subscribers: Vec::new(),
     })
@@ -759,6 +740,56 @@ async fn create_node<T: PubsubWrites>(
         .await
         .map_err(|error| refusal(error, &profile.quota, "pubsub_node_write"))?;
     Ok(config)
+}
+
+/// Checks a payload and returns the XML to store, which keeps the language and the space directive around it.
+async fn encode_payload<A: ChunkAllocator>(
+    payload: &ElementRef<'_, Arena<A>>,
+    inherited: Inherited<'_>,
+    profile: &Profile,
+    scratch: &mut Arena<A>,
+) -> Result<String, Refusal> {
+    detached::encode(
+        payload,
+        inherited,
+        profile.max_item_bytes.get(),
+        profile.max_item_bytes,
+        scratch,
+        |root| root.name() == payload.name() && root.namespace() == payload.namespace(),
+    )
+    .await
+    .map_err(encode_refusal)
+}
+
+/// Stores an item with an encoded payload and returns what changed.
+async fn put_item<T: PubsubWrites>(
+    context: &Context<'_>,
+    node: &str,
+    config: &NodeConfig,
+    item: NewPubsubItem<'_>,
+    transaction: &mut T,
+) -> Result<Vec<Event>, Refusal> {
+    let Context {
+        service, profile, ..
+    } = *context;
+    let mut events = vec![Event::Published {
+        node: node.into(),
+        item: item.id.into(),
+        publisher: item.publisher.into(),
+        published_at: item.published_at,
+    }];
+    let put = transaction
+        .put_pubsub_item(
+            service,
+            node,
+            item,
+            count(config.item_limit(profile.max_items)),
+            profile.quota,
+        )
+        .await
+        .map_err(|error| refusal(error, &profile.quota, "pubsub_item_write"))?;
+    events.extend(evicted(node, put.evicted));
+    Ok(events)
 }
 
 fn evicted(node: &str, items: Vec<String>) -> Option<Event> {

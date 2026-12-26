@@ -8,8 +8,8 @@ use parking_lot::Mutex;
 
 use super::Job;
 
-/// The waiting jobs from which on an account gets no new ones.
-const MAX_WAITING_JOBS: usize = 32;
+/// The waiting changes from which on an account gets no new ones.
+const MAX_WAITING_CHANGES: usize = 32;
 
 /// The notifications of each account that are not sent yet, in the order of the changes.
 #[derive(Default)]
@@ -27,10 +27,10 @@ pub(super) struct Lane {
 
 impl Lanes {
     pub(super) fn is_full(&self, account: &AccountKey) -> bool {
-        self.waiting
-            .lock()
-            .get(account)
-            .is_some_and(|jobs| jobs.len() >= MAX_WAITING_JOBS)
+        self.waiting.lock().get(account).is_some_and(|jobs| {
+            let changes: usize = jobs.iter().map(|job| job.changes.weight()).sum();
+            changes >= MAX_WAITING_CHANGES
+        })
     }
 
     /// Returns the lane when nobody works off the jobs of the account yet.

@@ -96,6 +96,13 @@ fn a_change_that_no_native_client_hears_of_still_brings_the_list() -> TestResult
     assert_eq!(account.0.run()?, [list_news(DESK, &rooms)]);
     account.retract("a@r")?;
     assert_eq!(account.0.run()?, [list_news(DESK, &listed("b@r", "B"))]);
+
+    account
+        .0
+        .presence(DESK, PresenceTransition::Unavailable, &[])?;
+    account.0.online(PHONE, WANTED)?;
+    account.publish("b@r", &native("Quiet"))?;
+    assert!(account.0.next_work().is_none());
     Ok(())
 }
 
@@ -366,13 +373,17 @@ fn a_resource_that_comes_online_gets_the_list_of_now_as_the_last_item() -> TestR
 }
 
 #[test]
-fn a_new_subscription_of_the_account_gets_the_list_of_now() -> TestResult {
+fn a_subscribed_resource_gets_the_list_of_now_and_then_the_published_ones() -> TestResult {
     let account = Account::new(None)?;
     account.publish_list(&room("a@r", "A"))??;
     account.publish("b@r", &native("B"))?;
     account.0.follow(LEGACY_NAMESPACE, DESK)?;
     let rooms = listed("a@r", "A") + &listed("b@r", "B");
     assert_eq!(account.0.run()?, [late(&list_news(DESK, &rooms))]);
+    account.publish("c@r", &native("C"))?;
+    assert!(account.0.run()?.is_empty());
+    account.publish_list(&rooms)??;
+    assert_eq!(account.0.run()?, [list_news(DESK, &rooms)]);
     Ok(())
 }
 
@@ -477,5 +488,21 @@ fn a_long_list_lets_the_other_work_of_the_server_go_on() -> TestResult {
     assert_eq!(account.0.sent(), [list]);
     assert!(parsed.len() >= 4, "{parsed:?}");
     assert!(parsed.iter().sum::<usize>() < 4_000, "{parsed:?}");
+    Ok(())
+}
+
+#[test]
+fn a_list_that_cannot_go_out_is_given_up_early() -> TestResult {
+    let account = with_reader(None)?;
+    let nick = "n".repeat(40_000);
+    let payload = format!("<conference xmlns='{NATIVE_NODE}'><nick>{nick}</nick></conference>");
+    for index in 0..10 {
+        account.publish(&format!("r{index}@rooms.example"), &payload)?;
+    }
+    let announce = account.0.next_work().ok_or("missing notifications")?;
+    let (announced, parsed) = parsed_by_poll(announce(&*account.0.wire));
+    announced?;
+    assert_eq!(parsed.len(), 2, "two rooms exceed the limit");
+    assert_eq!(account.lists_built()?, [notified("limit") + "1"]);
     Ok(())
 }

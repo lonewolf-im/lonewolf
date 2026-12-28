@@ -2799,3 +2799,34 @@ fn the_deletion_of_another_node_does_not_decide_who_hears_of_a_change() -> TestR
     assert_eq!(test.run()?, expected);
     Ok(())
 }
+
+#[test]
+fn a_subscribed_client_gets_only_the_newest_waiting_item_when_the_last_one_comes_first()
+-> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for comes_first in [false, true] {
+            let test = Harness::new()?;
+            test.wire.bound.borrow_mut().push(client);
+            test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+            test.configure("n", &[("max_items", "2")])?;
+            appear(&test, client, PresenceTransition::Initial, &["n"])?;
+            let request = test.next_work().ok_or("missing request")?;
+            test.follow("n", client)?;
+            assert!(test.run()?.is_empty());
+            test.publish("n", "1")??;
+            test.publish("n", "2")??;
+            let notify = test.next_work().ok_or("missing notifications")?;
+            if comes_first {
+                block_on(request(&*test.wire))?;
+                assert_eq!(test.run()?, [last_item(client, "n", "2")]);
+                block_on(notify(&*test.wire))?;
+                assert_eq!(test.sent(), [""; 0]);
+            } else {
+                block_on(notify(&*test.wire))?;
+                block_on(request(&*test.wire))?;
+                assert_eq!(test.run()?, ["1", "2"].map(|id| item(client, "n", id)));
+            }
+        }
+    }
+    Ok(())
+}

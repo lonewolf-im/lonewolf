@@ -3,9 +3,11 @@
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, mutually_subscribe};
 
 use super::fixtures::{
-    EXTENSIONS, INFO, NOT_FOUND, PUBSUB, Refusal, TUNE, ask_at, assert_refused, close,
-    expect_items, expect_news, expect_refusal, expect_settings, item_with, manage, publish,
-    publish_options, publish_with, publishing, retract, retraction, user, want,
+    CLIENT_NODE, EXTENSIONS, INFO, NOT_FOUND, PUBSUB, Refusal, TUNE, answer, ask_at,
+    assert_refused, capabilities, check_notification, close, expect_items, expect_news,
+    expect_refusal, expect_request, expect_settings, item_with, manage, publish, publish_options,
+    publish_with, publishing, receive_other_than_presence, request, retract, retraction,
+    subscribe_to_items, user, want,
 };
 use super::private_bookmarks::{
     ALICE, BOB, DESK, LEGACY, NATIVE, PHONE, URL, expect_list, expect_no_more_news, expect_samples,
@@ -114,6 +116,35 @@ fn clients_of_the_legacy_node_get_the_whole_list_after_each_change() -> TestResu
     let tablet_jid = "alice@localhost/tablet";
     want(&mut tablet, tablet_jid, &[LEGACY], &[(ALICE, DESK, all)])?;
     close([desk, phone, tablet])
+}
+
+#[test]
+fn a_subscribed_client_saves_no_list_that_misses_an_earlier_native_change() -> TestResult {
+    let suite = suite("")?;
+    let mut desk = user(&suite, "alice")?;
+    let [a, b, c, d] =
+        [("a@r", "A"), ("b@r", "B"), ("c@r", "C"), ("d@r", "D")].map(|(jid, name)| room(jid, name));
+    publish_list(&mut desk, &a)?;
+    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
+    subscribe_to_items(&mut phone, NEWS, LEGACY, &list_news(&a))?;
+    let presence = capabilities(Some("sha-256"), CLIENT_NODE, "v");
+    phone.send(&format!("<presence>{presence}</presence>"))?;
+    let id = expect_request(&mut phone, PHONE, "v")?;
+
+    publish_list(&mut desk, &b)?;
+    expect_news(&mut phone, NEWS, &list_news(&b))?;
+    publish(&mut desk, NATIVE, "c@r", &native("C"))?;
+    answer(&mut phone, "localhost", &id, &[LEGACY])?;
+    let known = b + &c;
+    let news = receive_other_than_presence(&mut phone)?;
+    check_notification(&news, NEWS, &list_news(&known))?;
+
+    let save = publishing(LEGACY, CURRENT, &list(&(known + &d)));
+    phone.send(&request("set", None, &save))?;
+    // The same list can come again before the reply.
+    while receive_other_than_presence(&mut phone)?.name != "iq" {}
+    let rooms = kept("b@r", "B") + &kept("c@r", "C") + &kept("d@r", "D");
+    expect_items(&mut desk, NATIVE, &rooms)
 }
 
 #[test]

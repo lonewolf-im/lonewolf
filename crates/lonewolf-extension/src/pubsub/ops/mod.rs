@@ -900,12 +900,7 @@ async fn put_item<T: PubsubWrites>(
     let Context {
         service, profile, ..
     } = *context;
-    let mut events = vec![Event::Published {
-        node: node.into(),
-        item: item.id.into(),
-        publisher: item.publisher.into(),
-        published_at: item.published_at,
-    }];
+    let (id, publisher, published_at) = (item.id, item.publisher, item.published_at);
     let put = transaction
         .put_pubsub_item(
             service,
@@ -916,6 +911,13 @@ async fn put_item<T: PubsubWrites>(
         )
         .await
         .map_err(|error| refusal(error, &profile.quota, "pubsub_item_write"))?;
+    let mut events = vec![Event::Published {
+        node: node.into(),
+        sequence: put.sequence,
+        item: id.into(),
+        publisher: publisher.into(),
+        published_at,
+    }];
     events.extend(evicted(node, put.evicted));
     Ok(events)
 }

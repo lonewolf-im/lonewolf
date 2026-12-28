@@ -104,6 +104,8 @@ pub struct PubsubUsage {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PubsubPut {
+    /// The sequence number that the item got.
+    pub sequence: u64,
     pub replaced: bool,
     /// The ids of the items removed to fit the item limit, oldest first.
     pub evicted: Vec<String>,

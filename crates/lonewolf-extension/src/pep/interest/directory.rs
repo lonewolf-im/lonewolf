@@ -322,9 +322,18 @@ pub(super) struct Target {
     since: u64,
 }
 
+/// Tells an item of a node from all others that the node ever had, also when they have the same id.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::pep) struct Version {
+    pub(in crate::pep) sequence: u64,
+    /// A node that is created again counts from the start.
+    pub(in crate::pep) published_at: i64,
+}
+
 /// A new item of a node, for the full JIDs that subscribed to the node.
 #[derive(Clone, Copy)]
 pub(in crate::pep) struct NewItem<'a> {
+    pub(in crate::pep) version: Version,
     pub(in crate::pep) owner: &'a str,
     pub(in crate::pep) subscribed: &'a [Arc<str>],
 }
@@ -333,6 +342,7 @@ pub(in crate::pep) struct NewItem<'a> {
 #[derive(Clone)]
 pub(in crate::pep) struct Receipt {
     number: u64,
+    version: Version,
     /// The newest item of the node that the resource got either way.
     received: Arc<AtomicU64>,
 }
@@ -346,6 +356,10 @@ impl Receipt {
     /// Whether the resource got this item or a newer one.
     pub(in crate::pep) fn is_received(&self) -> bool {
         self.received.load(Ordering::Relaxed) >= self.number
+    }
+
+    pub(in crate::pep) fn is_for(&self, version: Version) -> bool {
+        self.version == version
     }
 }
 
@@ -402,7 +416,12 @@ impl Directory {
             if wants {
                 out.push(Arc::clone(&resource.name.jid));
             }
-            let Some(NewItem { owner, subscribed }) = item else {
+            let Some(NewItem {
+                version,
+                owner,
+                subscribed,
+            }) = item
+            else {
                 continue;
             };
             let mark = marks.hash_one((owner, node));
@@ -419,6 +438,7 @@ impl Directory {
             }
             let receipt = Receipt {
                 number,
+                version,
                 received: earlier.map_or_else(Arc::default, |earlier| earlier.received),
             };
             resource.news.push(News {
@@ -1594,7 +1614,12 @@ mod tests {
         let account = "alice@example.com";
         let directory = Arc::new(Directory::new(Arc::default()));
         let query = sight(&directory, account, BOB, "v");
+        let version = Version {
+            sequence: 1,
+            published_at: 0,
+        };
         let item = NewItem {
+            version,
             owner: account,
             subscribed: &[BOB.into()],
         };

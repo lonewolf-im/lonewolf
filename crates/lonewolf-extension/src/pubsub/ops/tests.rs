@@ -446,6 +446,7 @@ fn a_publish_creates_the_node_and_reports_the_item() -> TestResult {
         events,
         [Event::Published {
             node: "n".into(),
+            sequence: 1,
             item: "current".into(),
             publisher: PUBLISHER.into(),
             published_at: 7,

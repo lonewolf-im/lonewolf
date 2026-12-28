@@ -104,6 +104,8 @@ pub enum Standing<'a> {
 pub enum Event {
     Published {
         node: String,
+        /// The number that the item got in the node.
+        sequence: u64,
         item: String,
         publisher: String,
         published_at: i64,

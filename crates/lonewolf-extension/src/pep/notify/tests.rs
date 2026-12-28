@@ -2534,3 +2534,71 @@ fn a_client_that_comes_back_and_subscribes_again_gets_no_older_item() -> TestRes
     }
     Ok(())
 }
+
+#[test]
+fn an_item_that_was_not_announced_reaches_a_subscribed_client_as_the_last_one() -> TestResult {
+    let set =
+        |test: &Harness, delivers| test.configure("n", &[("deliver_notifications", delivers)]);
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for (newest, setting, is_sent) in [
+            ("1", "on_sub_and_presence", true),
+            ("2", "on_sub_and_presence", true),
+            ("2", "on_sub", false),
+            ("2", "never", false),
+        ] {
+            let test = Harness::new()?;
+            test.wire.bound.borrow_mut().push(client);
+            test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+            test.configure("n", &[("send_last_published_item", setting)])?;
+            appear(&test, client, PresenceTransition::Initial, &["n"])?;
+            let request = test.next_work().ok_or("missing request")?;
+            test.follow("n", client)?;
+            assert!(test.run()?.is_empty());
+            test.publish("n", "1")??;
+            assert_eq!(test.run()?, [item(client, "n", "1")]);
+            set(&test, "false")?;
+            test.publish("n", newest)??;
+            set(&test, "true")?;
+            block_on(request(&*test.wire))?;
+            let expected = is_sent.then(|| last_item(client, "n", newest));
+            assert_eq!(test.run()?, Vec::from_iter(expected), "{client} {setting}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_item_of_an_earlier_node_does_not_hold_back_the_last_one_of_a_node_with_its_name() -> TestResult
+{
+    let test = Harness::new()?;
+    test.wire.bound.borrow_mut().push(PHONE);
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.presence(PHONE, PresenceTransition::Initial, &["n"])?;
+    let request = test.next_work().ok_or("missing request")?;
+    test.follow("n", PHONE)?;
+    assert!(test.run()?.is_empty());
+    test.publish("n", "1")??;
+    assert_eq!(test.run()?, [item(PHONE, "n", "1")]);
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    let deletion = format!("{PHONE}: <delete node=\"n\"/>");
+    assert_eq!(test.run()?, [deletion]);
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    block_on(async {
+        let mut transaction = test.storage.begin_write().await?;
+        let quota = PepOptions::default().profile().quota;
+        let item = NewPubsubItem {
+            id: "2",
+            publisher: DESK,
+            published_at: 0,
+            payload: r#"<a xmlns="urn:a" xml:lang="" xml:space="default"/>"#,
+        };
+        transaction
+            .put_pubsub_item(ALICE, "n", item, NonZeroUsize::MIN, quota)
+            .await?;
+        transaction.commit().await?;
+        TestResult::Ok(())
+    })?;
+    block_on(request(&*test.wire))?;
+    assert_eq!(test.run()?, [last_item(PHONE, "n", "2")]);
+    Ok(())
+}

@@ -21,7 +21,7 @@ use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
 
 use super::conversion::ListItem;
-use super::interest::{Directory, Introduction, NewItem, Receipt, Tracked, tracked_jid};
+use super::interest::{Directory, Introduction, NewItem, Receipt, Tracked, Version, tracked_jid};
 use super::metrics::{LegacyOperation, LegacyOutcome, NotificationKind, PepMetrics};
 use super::{Denial, Pace, Profiles};
 use crate::Deliver;
@@ -300,7 +300,17 @@ impl<S: Storage> Notifier<S> {
         if changes.events.is_empty() {
             audience.clear();
         }
-        let is_published = changes.events.iter().any(is_item);
+        let newest = changes.events.iter().rev().find_map(|event| match event {
+            Event::Published {
+                sequence,
+                published_at,
+                ..
+            } => Some(Version {
+                sequence: *sequence,
+                published_at: *published_at,
+            }),
+            _ => None,
+        });
         let number = self.directory.number();
         for Audience {
             contact,
@@ -313,11 +323,15 @@ impl<S: Storage> Notifier<S> {
             let peer = contact.as_ref().map_or(owner, RosterJid::as_str);
             let account = self.tracking_account(owner, contact.as_ref());
             let is_remote = account != peer;
-            let item = is_published.then_some(NewItem { owner, subscribed });
+            let item = newest.map(|version| NewItem {
+                version,
+                owner,
+                subscribed,
+            });
             *receipts = self
                 .directory
                 .wanting((account, peer), &node, item, wanting);
-            if is_remote && is_published {
+            if is_remote && newest.is_some() {
                 self.directory.introduce(owner, peer, &node, introduction);
             }
             subscribed.retain(|jid| !wanting.contains(jid));
@@ -995,7 +1009,7 @@ enum Occasion {
     Presence {
         /// The item was held back for this resource, so it gets it whatever the node says.
         is_owed: bool,
-        /// Set when a subscription could bring the item too. Then only what the resource already got counts.
+        /// Set when a subscription could bring the newest announced item too.
         receipt: Option<Receipt>,
     },
     Subscription,
@@ -1007,9 +1021,24 @@ impl Occasion {
             Self::Presence {
                 receipt: Some(receipt),
                 ..
-            } => !receipt.is_received(),
+            } if !receipt.is_received() => true,
             Self::Presence { is_owed, .. } => *is_owed || setting == SendLastItem::OnSubAndPresence,
             Self::Subscription => setting != SendLastItem::Never,
+        }
+    }
+
+    /// Whether the resource already got this item in its notification.
+    fn has_brought(&self, item: &StoredPubsubItem) -> bool {
+        let version = Version {
+            sequence: item.sequence,
+            published_at: item.published_at,
+        };
+        match self {
+            Self::Presence {
+                receipt: Some(receipt),
+                ..
+            } => receipt.is_received() && receipt.is_for(version),
+            _ => false,
         }
     }
 }
@@ -1209,14 +1238,14 @@ async fn last_item<T: PubsubReads>(
     owner: &AccountKey,
     node: &str,
     contact: Option<&RosterItem>,
-    recipient: (&str, &Occasion),
+    (resource, occasion): (&str, &Occasion),
     transaction: &T,
 ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
     let Some(config) = stored_config(profiles, owner, node, transaction).await? else {
         return Ok(None);
     };
     if !contact.is_none_or(|contact| admits(&config, contact))
-        || !is_due(owner, node, &config, recipient, transaction).await?
+        || !is_due(owner, node, &config, (resource, occasion), transaction).await?
     {
         return Ok(None);
     }
@@ -1227,6 +1256,9 @@ async fn last_item<T: PubsubReads>(
     else {
         return Ok(None);
     };
+    if occasion.has_brought(&item) {
+        return Ok(None);
+    }
     let payload = if config.deliver_payloads {
         Some(payload(&item.payload).await?)
     } else {

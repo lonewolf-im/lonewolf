@@ -268,6 +268,25 @@ fn another_payload_is_refused_as_an_invalid_one() -> TestResult {
 }
 
 #[test]
+fn another_payload_is_refused_while_a_list_is_being_saved() -> TestResult {
+    let account = Account::new(None)?;
+    let publish = publish_of(CURRENT, &native("A"));
+    account.save_while(&room("a@r", "A"), async || {
+        let mut refused = pin!(account.send_while(PHONE, &publish, no_write));
+        for _ in 0..1_000 {
+            if let Some(refused) = refused.as_mut().now_or_never() {
+                assert_eq!(refused?, Err(Refused("bad-request")));
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Err("the payload waits for its turn".into())
+    })??;
+    assert_eq!(account.native_ids()?, ["a@r"]);
+    Ok(())
+}
+
+#[test]
 fn a_published_list_is_refused_before_a_stored_room_is_read() -> TestResult {
     let options = "max_items = 4\nmax_item_bytes = 1000";
     let long = format!("{}@r", "r".repeat(MAX_PUBSUB_ITEM_ID_BYTES));
@@ -417,7 +436,8 @@ fn the_lists_of_an_account_are_saved_in_turns_whatever_their_method() -> TestRes
             }
         });
         account.save_by(first, &list("'B'"), async || {
-            for _ in 0..20 {
+            // Without turns, the later one ends within these polls.
+            for _ in 0..100 {
                 std::thread::sleep(Duration::from_millis(1));
                 assert!(later.as_mut().now_or_never().is_none());
             }

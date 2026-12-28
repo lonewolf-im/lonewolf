@@ -70,12 +70,12 @@ impl<S: Storage> Pep<S> {
         storage: &S,
         scratch: &mut Arena<A>,
     ) -> Result<PreparedSet<'a, A, S>, IqError> {
+        if !is_legacy_list(&publish.payload) {
+            return Err(self.refuse_publish(ListFault::NotAList.into()));
+        }
         // A publish that waits holds nothing but its request.
         let turn = self.saves.wait(&owner).await;
         let plan = async {
-            if !is_legacy_list(&publish.payload) {
-                return Err(ListFault::NotAList.into());
-            }
             let snapshot = storage
                 .begin_read()
                 .await

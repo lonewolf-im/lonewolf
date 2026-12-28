@@ -207,7 +207,7 @@ fn relaying_a_stanza_that_the_next_hop_would_reject_for_its_declarations_is_refu
 {
     run(async {
         let manager = manager(S2sLimits::default())?;
-        let refused = peer_stanza(61).await?;
+        let refused = peer_stanza(62).await?;
         assert!(matches!(
             manager.admit("localhost", "remote.test", refused),
             Err(RemoteError::TooManyNamespaces)
@@ -217,7 +217,7 @@ fn relaying_a_stanza_that_the_next_hop_would_reject_for_its_declarations_is_refu
             render(&manager.inner.metrics)?
                 .contains("s2s_admission_rejections_total{reason=\"namespace_limit\"} 1")
         );
-        let accepted = peer_stanza(60).await?;
+        let accepted = peer_stanza(61).await?;
         assert!(
             manager
                 .admit("localhost", "remote.test", accepted)

@@ -127,7 +127,7 @@ mod tests {
         )?;
         assert_eq!(
             output,
-            "<message xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:client\" to=\"bob@localhost\"><body>hi</body><delay xmlns=\"urn:xmpp:delay\" from=\"muc.example\" stamp=\"2001-01-01T00:00:00Z\"/><delay xmlns=\"urn:xmpp:delay\" stamp=\"2002-01-01T00:00:00Z\"/><delay xmlns=\"urn:other\" from=\"localhost\"/></message>"
+            "<message xmlns=\"jabber:client\" to=\"bob@localhost\"><body>hi</body><delay xmlns=\"urn:xmpp:delay\" from=\"muc.example\" stamp=\"2001-01-01T00:00:00Z\"/><delay xmlns=\"urn:xmpp:delay\" stamp=\"2002-01-01T00:00:00Z\"/><delay xmlns=\"urn:other\" from=\"localhost\"/></message>"
         );
         Ok(())
     }
@@ -137,10 +137,7 @@ mod tests {
         let output = discarded(
             "<presence><delay xmlns='urn:xmpp:delay' from='LocalHost.' stamp='2000-01-01T00:00:00Z'/></presence>",
         )?;
-        assert_eq!(
-            output,
-            "<presence xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:client\"/>"
-        );
+        assert_eq!(output, "<presence xmlns=\"jabber:client\"/>");
         Ok(())
     }
 
@@ -149,7 +146,7 @@ mod tests {
         let xml = "<message><delay xmlns='urn:xmpp:delay' from='room@localhost' stamp='2000-01-01T00:00:00Z'/><delay xmlns='urn:xmpp:delay' from='localhost/admin' stamp='2000-01-01T00:00:00Z'/></message>";
         assert_eq!(
             discarded(xml)?,
-            "<message xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:client\"><delay xmlns=\"urn:xmpp:delay\" from=\"room@localhost\" stamp=\"2000-01-01T00:00:00Z\"/><delay xmlns=\"urn:xmpp:delay\" from=\"localhost/admin\" stamp=\"2000-01-01T00:00:00Z\"/></message>"
+            "<message xmlns=\"jabber:client\"><delay xmlns=\"urn:xmpp:delay\" from=\"room@localhost\" stamp=\"2000-01-01T00:00:00Z\"/><delay xmlns=\"urn:xmpp:delay\" from=\"localhost/admin\" stamp=\"2000-01-01T00:00:00Z\"/></message>"
         );
         Ok(())
     }

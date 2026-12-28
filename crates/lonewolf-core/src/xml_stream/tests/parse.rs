@@ -18,6 +18,10 @@ fn classification_preserves_parser_limits_and_distinct_xml_failures() {
         ),
         (ParseError::TooManyAttributes, ParseFailure::ParserLimit),
         (
+            ParseError::HeaderDeclarationsTooLong,
+            ParseFailure::ParserLimit,
+        ),
+        (
             ParseError::Build(BuildError::TreeLimitExceeded),
             ParseFailure::ParserLimit,
         ),

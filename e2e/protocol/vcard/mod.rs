@@ -564,10 +564,12 @@ fn vcard_language_space_context_is_detached_from_later_retrieval_stream() -> Tes
         (
             " xml:space='invalid'",
             "",
-            " xml:space='default'",
+            " xml:space='preserve'",
             "",
-            "default",
+            "preserve",
         ),
+        (" xml:space='invalid'", "", "", "", "default"),
+        (" xml:space=''", "", "", "", "default"),
         ("", " xml:space=''", " xml:space='preserve'", "", "preserve"),
     ] {
         let mut writer = Client::secure(&suite)?;
@@ -591,18 +593,12 @@ fn vcard_language_space_context_is_detached_from_later_retrieval_stream() -> Tes
         assert_eq!(field.text, "  nested  ");
         writer.close()?;
     }
-    for (stream, iq) in [
-        (" xml:space='invalid'", ""),
-        (" xml:space=''", ""),
-        ("", " xml:space='invalid'"),
-        ("", " xml:space='' "),
-    ] {
+    for iq in [" xml:space='invalid'", " xml:space='' "] {
         let before = own_card(&mut reader, "reader")?;
         let mut writer = Client::secure(&suite)?;
         writer.authenticate("alice", PASSWORD)?;
         let mut writer = writer.restart();
-        writer.open_with(&OPEN.replace('>', &format!("{stream}>")))?;
-        writer.features()?;
+        writer.open()?;
         writer.bind(Some("writer"))?;
         writer.send(&format!("<iq type='set' id='invalid'{iq}><vCard xmlns='vcard-temp'><FN>{MARKER}</FN></vCard></iq>"))?;
         omitted_error(&mut writer, "invalid", "bad-request", "modify")?;

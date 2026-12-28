@@ -693,13 +693,13 @@ fn literal_xml_anchors() -> TestResult {
             let output = oracle(&case, target)??;
             let root = match target {
                 StanzaNamespace::Client => {
-                    "<message xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:client\" from=\"a@example.org/r\" to=\"b@example.net\""
+                    "<message xmlns=\"jabber:client\" from=\"a@example.org/r\" to=\"b@example.net\""
                 }
                 StanzaNamespace::Server => {
-                    "<message xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:server\" from=\"a@example.org/r\" to=\"b@example.net\""
+                    "<message xmlns=\"jabber:server\" from=\"a@example.org/r\" to=\"b@example.net\""
                 }
                 StanzaNamespace::ComponentAccept => {
-                    "<message xmlns:stream=\"http://etherx.jabber.org/streams\" xmlns=\"jabber:component:accept\" from=\"a@example.org/r\" to=\"b@example.net\""
+                    "<message xmlns=\"jabber:component:accept\" from=\"a@example.org/r\" to=\"b@example.net\""
                 }
             };
             assert_eq!(
@@ -783,8 +783,13 @@ fn assert_stream_header_bindings(xml: &str) -> TestResult {
                     }
                     _ => return Err("unexpected element".into()),
                 }
+                assert!(matches!(
+                    reader
+                        .resolver()
+                        .resolve_prefix(QName("stream:value").prefix(), true),
+                    ResolveResult::Unknown(_)
+                ));
                 for (name, expected) in [
-                    ("stream:value", STREAM_NAMESPACE),
                     ("s:value", STREAM_NAMESPACE),
                     ("db:value", "jabber:server:dialback"),
                 ] {

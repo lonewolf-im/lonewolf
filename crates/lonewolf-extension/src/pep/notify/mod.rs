@@ -441,7 +441,14 @@ impl<S: Storage> Notifier<S> {
         transaction: &T,
     ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
         let config = self.list_config(owner, transaction).await?;
-        if !is_due(owner, LEGACY_NAMESPACE, &config, recipient, transaction).await? {
+        let is_due = match recipient.1 {
+            // Other methods change the list without a new item, so what the resource already got does not count.
+            Occasion::Presence {
+                receipt: Some(_), ..
+            } => config.deliver_notifications,
+            _ => is_due(owner, LEGACY_NAMESPACE, &config, recipient, transaction).await?,
+        };
+        if !is_due {
             return Ok(None);
         }
         match ListItem::find(owner, transaction).await? {

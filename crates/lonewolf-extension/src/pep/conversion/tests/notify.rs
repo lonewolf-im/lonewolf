@@ -508,6 +508,38 @@ fn a_list_that_cannot_go_out_is_given_up_early() -> TestResult {
 }
 
 #[test]
+fn a_subscribed_resource_that_comes_online_gets_the_changes_after_a_published_list() -> TestResult {
+    for setting in ["never", "on_sub", "on_sub_and_presence"] {
+        for wanted_first in [LISTS, &["other"]] {
+            let account = Account::new(None)?;
+            account.publish_list(&room("a@r", "A"))??;
+            let last = [("send_last_published_item", setting)];
+            account.0.configure(LEGACY_NAMESPACE, &last)?;
+            account.0.follow(LEGACY_NAMESPACE, DESK)?;
+            account.0.run()?;
+            let presence = |transition, wants| account.0.presence(DESK, transition, wants);
+            presence(PresenceTransition::Initial, wanted_first)?;
+            let request = account.0.next_work().ok_or("missing request")?;
+            account.publish_list(&listed("b@r", "B"))??;
+            assert_eq!(account.0.run()?, [list_news(DESK, &listed("b@r", "B"))]);
+
+            account.publish("c@r", &native("C"))?;
+            block_on(request(&*account.0.wire))?;
+            if wanted_first != LISTS {
+                assert!(account.0.run()?.is_empty());
+                account.publish("c@r", &native("D"))?;
+                presence(PresenceTransition::Update, LISTS)?;
+            }
+            let name = if wanted_first == LISTS { "C" } else { "D" };
+            let rooms = listed("b@r", "B") + &listed("c@r", name);
+            let expected = [late(&list_news(DESK, &rooms))];
+            assert_eq!(account.0.run()?, expected, "{setting} {wanted_first:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn a_list_that_is_published_while_the_last_items_go_out_is_not_lost() -> TestResult {
     let account = Account::new(None)?;
     account.0.publish("a", "1")??;

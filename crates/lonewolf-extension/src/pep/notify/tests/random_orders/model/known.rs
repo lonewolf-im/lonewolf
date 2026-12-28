@@ -14,7 +14,8 @@ pub(in super::super) enum Circumstance {
     HeardOtherwise,
     /// The change removed an item before the client began to hear of the node, but the service still sent the item.
     RemovedBefore,
-    /// The newest item came as the last one, and after it the service still sent this older change.
+    /// The newest item came as the last one, and after it the service still sent this older change. The client asked when
+    /// it looked who gets one of them, or got both for the same subscription.
     AfterLastItem,
     /// The change also announced an item, and that notification did not come either. The node was deleted, and the client
     /// heard of that.
@@ -43,6 +44,12 @@ impl World {
         };
     }
 
+    /// Whether the client was known to ask when the effects of the change ran. If so, the service sends it the change,
+    /// also if it stopped asking since then.
+    pub(super) fn was_asking(&self, change: Change) -> bool {
+        self.past[change - 1].effects.is_known_to_ask
+    }
+
     /// Whether the service sends the change to the client: it does if the client asked when the effects ran, or if this
     /// subscription is the one that it had at the change. Without one, any that ended with the node counts.
     fn is_sent_to(&self, change: Change, subscription: Option<usize>) -> bool {
@@ -54,7 +61,7 @@ impl World {
                 deletion.is_some_and(|deletion| deletion.interests.subscription.is_some())
             }
         };
-        past.effects.is_known_to_ask || (past.interests.subscription.is_some() && is_same)
+        self.was_asking(change) || (past.interests.subscription.is_some() && is_same)
     }
 
     /// The same for a change that waited. A client that came later does not get it after a last item.

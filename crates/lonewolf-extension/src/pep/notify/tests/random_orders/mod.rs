@@ -55,7 +55,7 @@ const KNOWN: [Known; 5] = [
     },
     Known {
         circumstance: Circumstance::AfterLastItem,
-        reason: "a change that waits comes after a newer last item to a client that asks again",
+        reason: "a change that waits comes after a newer last item to a client that asks again or just subscribed",
         example: round(Changes, PHONE, Whole, 107_820),
     },
     Known {

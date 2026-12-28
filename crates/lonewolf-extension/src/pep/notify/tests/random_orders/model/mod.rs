@@ -82,8 +82,9 @@ pub(super) struct View {
     shares_presence: bool,
     /// The last change that it could see.
     change: Change,
-    /// The visit of the client in which the work began to look.
+    /// The visit of the client in which the work began to look, and whether it was known to ask then.
     visit: usize,
+    is_known_to_ask: bool,
 }
 
 /// A time in which the client hears of the node without a break.
@@ -138,6 +139,10 @@ struct Heard {
     change: Change,
     is_item: bool,
     is_last: bool,
+    /// Whether the client was known to ask when the service looked who does.
+    was_asking: bool,
+    /// The one that the client had when the service looked last.
+    subscription: Option<usize>,
     /// Whether the rules of the service explain it even if it came after a newer item.
     is_known: bool,
 }
@@ -264,6 +269,7 @@ impl World {
             shares_presence: self.shares_presence,
             change: self.past.len(),
             visit: self.visits,
+            is_known_to_ask: self.is_known_to_ask,
         }
     }
 
@@ -271,6 +277,7 @@ impl World {
     pub(super) fn view_since(&self, earlier: View) -> View {
         View {
             visit: earlier.visit,
+            is_known_to_ask: earlier.is_known_to_ask,
             ..self.view()
         }
     }
@@ -562,10 +569,17 @@ impl World {
         if self.is_contact && !is_last && !self.was_approved(change, view) {
             self.blame(FaultKind::BeforeApproval, change);
         }
+        let was_asking = if is_last {
+            view.is_known_to_ask
+        } else {
+            self.was_asking(change)
+        };
         self.heard.push(Heard {
             change,
             is_item: !is_removal,
             is_last,
+            was_asking,
+            subscription: view.subscription,
             is_known: !is_last && self.is_still_sent(change, view),
         });
         if is_last {
@@ -693,7 +707,11 @@ impl World {
         {
             let later = self.heard[place..].iter();
             let late: Vec<_> = later.filter(|it| it.change < newest.change).collect();
-            let is_known = newest.is_last && !late.is_empty() && late.iter().all(|it| it.is_known);
+            let is_explained = |it: &&Heard| {
+                let is_asking = it.was_asking || newest.was_asking;
+                it.is_known && (is_asking || it.subscription == newest.subscription)
+            };
+            let is_known = newest.is_last && !late.is_empty() && late.iter().all(is_explained);
             let change = late.last().map_or(self.last_notified.0, |it| it.change);
             self.faults.push(Fault {
                 kind: FaultKind::EndsOlder,

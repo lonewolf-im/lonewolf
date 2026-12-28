@@ -25,7 +25,8 @@ use lonewolf_xmpp::jid::Jid;
 use sha1::{Digest, Sha1};
 
 use super::*;
-use crate::caps::tests::stanza;
+use crate::Effects;
+use crate::caps::tests::{parse_stanza, stanza};
 use crate::delivery::{
     BoundResource, DeliveryFuture, HostLookup, IqResponseFuture, SessionLookup, SessionTag,
     StanzaFactory,
@@ -34,10 +35,14 @@ use crate::discovery::INFO_NAMESPACE;
 use crate::iq::{IqRequestType, IqScope};
 use crate::observer::{ContactPresence, ContactPresenceKind, SessionChange, SessionEvent};
 use crate::pep::PepOptions;
-use crate::pep::tests::{TestRegistry, contact, enable, exchange, key};
+use crate::pep::tests::{TestRegistry, commit_while, contact, enable, key};
 use crate::presence::PresenceTransition;
-use crate::pubsub::{DELAY_NAMESPACE, EVENT_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, PARSED_BYTES};
+use crate::pubsub::{
+    ADDRESS_NAMESPACE, DELAY_NAMESPACE, EVENT_NAMESPACE, NAMESPACE, OWNER_NAMESPACE, PARSED_BYTES,
+};
 use crate::service::Sent;
+
+mod random_orders;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type G = GlobalChunkAllocator;
@@ -56,9 +61,13 @@ const CAROL_DESK: &str = "carol@example.com/desk";
 pub(in crate::pep) struct Wire {
     /// The capabilities of each resource, for one request.
     answers: RefCell<HashMap<String, RoutedStanza<G>>>,
+    /// If set, every request gets the nodes that it names itself as its answer, and is kept here.
+    asked: RefCell<Option<Vec<String>>>,
     detached: RefCell<VecDeque<Deliver<G>>>,
     full: Cell<bool>,
     sent: RefCell<Vec<String>>,
+    /// Who caused each message in `sent`, as the message tells its recipient.
+    causes: RefCell<Vec<String>>,
     outcome: Cell<Option<Sent>>,
     /// Holds the next message until the test answers it.
     held: RefCell<Option<async_channel::Receiver<()>>>,
@@ -96,7 +105,16 @@ impl DeliveryHandle<G> for Wire {
     }
 
     fn request_iq<'a>(&'a self, request: RoutedStanza<G>, _: Duration) -> IqResponseFuture<'a, G> {
-        let to = request.resolve().unwrap().to().unwrap().unwrap();
+        let view = request.resolve().unwrap();
+        if let Some(asked) = &mut *self.asked.borrow_mut() {
+            let query = view.child("query", INFO_NAMESPACE).unwrap().unwrap();
+            let node = query.attribute("node", "").unwrap().unwrap();
+            let (_, wants) = node.split_once('#').unwrap();
+            asked.push(wants.to_owned());
+            let answer = capabilities(wants.split('+'));
+            return Box::pin(async move { Ok(parse_stanza(&answer).await) });
+        }
+        let to = view.to().unwrap().unwrap();
         let answer = self.answers.borrow_mut().remove(to.as_str());
         Box::pin(async move { answer.ok_or(DeliveryError) })
     }
@@ -127,6 +145,11 @@ impl DeliveryHandle<G> for Wire {
             };
             let to = view.to().unwrap().unwrap();
             self.sent.borrow_mut().push(format!("{to}{late}: {event}"));
+            let addresses = view.child("addresses", ADDRESS_NAMESPACE).unwrap();
+            let address = addresses.and_then(|it| it.child("address", ADDRESS_NAMESPACE).unwrap());
+            let cause = address.and_then(|it| it.attribute("jid", "").unwrap());
+            self.causes.borrow_mut().push(cause.unwrap().to_owned());
+            stop(Point::Sent).await;
             self.outcome.get().unwrap_or(Sent::Delivered)
         })
     }
@@ -306,17 +329,10 @@ impl Harness {
     }
 
     fn announce(&self, resource: &str, wants: &[&str]) -> String {
-        let features: String = wants
-            .iter()
-            .map(|node| format!("<feature var='{node}+notify'/>"))
-            .collect();
-        let answer = stanza(&format!(
-            "<iq type='result' id='caps'><query xmlns='{INFO_NAMESPACE}'>{features}</query></iq>"
-        ));
-        self.wire
-            .answers
-            .borrow_mut()
-            .insert(resource.into(), answer);
+        self.wire.answers.borrow_mut().insert(
+            resource.into(),
+            stanza(&capabilities(wants.iter().copied())),
+        );
         let (hash, ver) = if self.shared.get() {
             let features: String = wants.iter().map(|node| format!("{node}+notify<")).collect();
             ("sha-1", STANDARD.encode(Sha1::digest(features)))
@@ -360,23 +376,39 @@ impl Harness {
         sender: &str,
         actions: &str,
     ) -> TestResult<Result<Vec<AccountKey>, Refused>> {
+        let effects = match self.commit_at(owner, namespace, sender, actions)? {
+            Ok(effects) => effects,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        block_on((effects.deliver)(&*self.wire))?;
+        Ok(Ok(effects.accounts))
+    }
+
+    /// Makes a request and leaves its effects to the caller.
+    fn commit_at(
+        &self,
+        owner: &str,
+        namespace: &str,
+        sender: &str,
+        actions: &str,
+    ) -> TestResult<Result<Effects<G>, Refused>> {
         let kind = IqRequestType::Set;
         let handler = self
             .registry
             .iq()
             .find(IqScope::Account, kind, namespace, "pubsub")
             .ok_or("missing route")?;
-        let reply = block_on(exchange(
+        let reply = block_on(commit_while(
             handler.as_ref(),
             kind,
             [sender, owner],
             &format!("<pubsub xmlns='{namespace}'>{actions}</pubsub>"),
             &self.storage,
             &*self.wire,
-            &*self.wire,
+            async || Ok(()),
         ))?;
         Ok(reply
-            .map(|(_, accounts)| accounts)
+            .map(|(_, effects)| effects)
             .map_err(|error| Refused(error.condition().as_str())))
     }
 
@@ -581,6 +613,14 @@ impl std::fmt::Display for Refused {
 }
 
 impl Error for Refused {}
+
+/// The answer of a client that wants these nodes.
+fn capabilities<'a>(wants: impl Iterator<Item = &'a str>) -> String {
+    let features: String = wants
+        .map(|node| format!("<feature var='{node}+notify'/>"))
+        .collect();
+    format!("<iq type='result' id='caps'><query xmlns='{INFO_NAMESPACE}'>{features}</query></iq>")
+}
 
 fn item(to: &str, node: &str, item: &str) -> String {
     format!(

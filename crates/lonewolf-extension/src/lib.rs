@@ -51,6 +51,8 @@ pub mod roster;
 pub mod service;
 mod slots;
 #[cfg(test)]
+mod steps;
+#[cfg(test)]
 mod test_allocator;
 pub mod vcard;
 pub mod version;

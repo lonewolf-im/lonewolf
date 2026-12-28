@@ -187,7 +187,7 @@ pub(super) async fn exchange(
 pub(super) async fn exchange_while(
     handler: &dyn IqHandler<GlobalChunkAllocator, RedbStorage>,
     kind: IqRequestType,
-    [sender, target]: [&str; 2],
+    addresses: [&str; 2],
     payload: &str,
     storage: &RedbStorage,
     (sessions, delivery): (
@@ -196,6 +196,29 @@ pub(super) async fn exchange_while(
     ),
     meanwhile: impl AsyncFnOnce() -> TestResult,
 ) -> TestResult<Result<(String, Vec<AccountKey>), IqError>> {
+    let reply = commit_while(
+        handler, kind, addresses, payload, storage, sessions, meanwhile,
+    );
+    let (xml, effects) = match reply.await? {
+        Ok(reply) => reply,
+        Err(error) => return Ok(Err(error)),
+    };
+    (effects.deliver)(delivery)
+        .await
+        .map_err(|_| "failed effects")?;
+    Ok(Ok((xml, effects.accounts)))
+}
+
+/// Does an exchange until its commit is over, and returns the effects that are still to run.
+pub(super) async fn commit_while(
+    handler: &dyn IqHandler<GlobalChunkAllocator, RedbStorage>,
+    kind: IqRequestType,
+    [sender, target]: [&str; 2],
+    payload: &str,
+    storage: &RedbStorage,
+    sessions: &dyn SessionLookup,
+    meanwhile: impl AsyncFnOnce() -> TestResult,
+) -> TestResult<Result<(String, Effects<GlobalChunkAllocator>), IqError>> {
     let mut identities = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
     let sender = Jid::parse_in(sender, &mut identities)?;
     let target = Jid::parse_in(target, &mut identities)?;
@@ -235,15 +258,12 @@ pub(super) async fn exchange_while(
         Ok(reply) => reply,
         Err(error) => return Ok(Err(error)),
     };
-    (reply.effects.deliver)(delivery)
-        .await
-        .map_err(|_| "failed effects")?;
     assert!(reply.results.is_empty());
     let mut xml = String::new();
     if let Some(payload) = reply.payload {
         payload.resolve(&response)?.write_xml(&mut xml)?;
     }
-    Ok(Ok((xml, reply.effects.accounts)))
+    Ok(Ok((xml, reply.effects)))
 }
 
 struct Harness {

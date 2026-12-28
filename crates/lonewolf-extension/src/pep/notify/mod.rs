@@ -128,6 +128,8 @@ impl Newcomer {
 
 enum Job {
     Changes {
+        /// Tells which sessions began after the changes were announced.
+        number: u64,
         changes: Changes,
         audience: Vec<Audience>,
     },
@@ -299,6 +301,7 @@ impl<S: Storage> Notifier<S> {
             audience.clear();
         }
         let is_published = changes.events.iter().any(is_item);
+        let number = self.directory.number();
         for Audience {
             contact,
             wanting,
@@ -308,10 +311,8 @@ impl<S: Storage> Notifier<S> {
         {
             let owner = owner.as_str();
             let peer = contact.as_ref().map_or(owner, RosterJid::as_str);
-            let is_remote = contact
-                .as_ref()
-                .is_some_and(|contact| !self.profiles.contains_key(contact.domain()));
-            let account = if is_remote { owner } else { peer };
+            let account = self.tracking_account(owner, contact.as_ref());
+            let is_remote = account != peer;
             let item = is_published.then_some(NewItem { owner, subscribed });
             *receipts = self
                 .directory
@@ -328,7 +329,11 @@ impl<S: Storage> Notifier<S> {
         let list = is_needed.then(|| Job::List {
             requester: changes.requester.clone(),
         });
-        let changes = (!audience.is_empty()).then_some(Job::Changes { changes, audience });
+        let changes = (!audience.is_empty()).then_some(Job::Changes {
+            number,
+            changes,
+            audience,
+        });
         let mut lane = None;
         for job in changes.into_iter().chain(list) {
             lane = lane.or(self.lanes.push(owner, job));
@@ -349,11 +354,22 @@ impl<S: Storage> Notifier<S> {
         }
     }
 
+    /// The account under which the directory tracks the resources of a contact, or those of the owner without one.
+    fn tracking_account<'a>(&self, owner: &'a str, contact: Option<&'a RosterJid>) -> &'a str {
+        contact
+            .filter(|contact| self.profiles.contains_key(contact.domain()))
+            .map_or(owner, RosterJid::as_str)
+    }
+
     async fn work_off<A: ChunkAllocator>(&self, mut lane: Lane, delivery: &dyn DeliveryHandle<A>) {
         while let Some(job) = lane.next() {
             match job {
-                Job::Changes { changes, audience } => {
-                    self.fan_out(&lane.account, changes, audience, delivery)
+                Job::Changes {
+                    number,
+                    changes,
+                    audience,
+                } => {
+                    self.fan_out(&lane.account, (number, changes), audience, delivery)
                         .await;
                 }
                 Job::List { requester } => {
@@ -499,7 +515,7 @@ impl<S: Storage> Notifier<S> {
     async fn fan_out<A: ChunkAllocator>(
         &self,
         owner: &AccountKey,
-        changes: Changes,
+        (number, changes): (u64, Changes),
         audience: Vec<Audience>,
         delivery: &dyn DeliveryHandle<A>,
     ) {
@@ -520,28 +536,35 @@ impl<S: Storage> Notifier<S> {
         // Only one at a time, because a parsed payload can take 50 times the memory of the stored one.
         let mut parsed = None;
         let mut pace = Pace::default();
+        let Some(event) = changes.events.first() else {
+            return;
+        };
+        let node = node_of(event);
         // A deleted node has no access model anymore, and one created again under its name can have another one.
-        let node = changes.events.iter().find_map(|event| match event {
-            Event::Deleted { .. } => None,
-            event => Some(node_of(event)),
-        });
+        let is_deleted = matches!(event, Event::Deleted { .. });
         for mut audience in audience {
             let Some(turn) = self.gates.enter(owner).await else {
                 return;
             };
             let admitted = self
-                .still_admits(owner, &mut audience, node)
+                .still_admits(owner, &mut audience, (!is_deleted).then_some(node))
                 .await
                 .unwrap_or_else(|failure| {
                     failure.log(owner);
                     false
                 });
             let Audience {
-                wanting,
-                subscribed,
+                contact,
+                mut wanting,
+                mut subscribed,
                 receipts,
-                ..
             } = audience;
+            let account = self.tracking_account(owner.as_str(), contact.as_ref());
+            for resources in [&mut wanting, &mut subscribed] {
+                let node = (owner.as_str(), node);
+                self.directory
+                    .retain_unaware(account, node, number, resources);
+            }
             for (place, (kind, notice, stored)) in notices.iter().enumerate() {
                 // A deletion waits for this turn while it holds up every write of the server.
                 if !admitted || self.gates.is_closed(owner.as_str()) {
@@ -737,7 +760,7 @@ impl<S: Storage> Notifier<S> {
             self.send_last_items(
                 &owner,
                 contact.as_ref(),
-                catch_up,
+                (account, catch_up),
                 |_| Occasion::Subscription,
                 storage,
                 delivery,
@@ -835,24 +858,27 @@ impl<S: Storage> Notifier<S> {
             is_owed: owed.as_deref() == Some(node),
             receipt: self.directory.take_receipt(resource, owner.as_str(), node),
         };
-        self.send_last_items(owner, contact, catch_up, occasion, storage, delivery)
+        let recipient = (account, catch_up);
+        self.send_last_items(owner, contact, recipient, occasion, storage, delivery)
             .await
     }
 
-    /// Call it only while no one else sends for the owner.
+    /// Call it only while no one else sends for the owner, with the account that the directory tracks the resource under.
     async fn send_last_items<A: ChunkAllocator>(
         &self,
         owner: &AccountKey,
         contact: Option<&RosterJid>,
-        CatchUp {
-            resource, nodes, ..
-        }: &CatchUp,
+        (account, catch_up): (&AccountKey, &CatchUp),
         occasion: impl Fn(&str) -> Occasion,
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<usize, ReadFailure> {
+        let CatchUp {
+            resource, nodes, ..
+        } = catch_up;
         // Before the snapshot, because a later receipt can stand for an item that the snapshot does not show.
         let occasions: Vec<_> = nodes.iter().map(|node| occasion(node)).collect();
+        let number = self.directory.number();
         let transaction = read(storage).await?;
         let entry = match contact {
             None => None,
@@ -896,13 +922,21 @@ impl<S: Storage> Notifier<S> {
                             delivery,
                         )
                         .await;
+                    if !is_handed_over {
+                        continue;
+                    }
                     if let Occasion::Presence {
                         receipt: Some(receipt),
                         ..
                     } = occasion
-                        && is_handed_over
                     {
                         receipt.receive();
+                    }
+                    // The list of bookmarks follows every change that waits, so none has to be held back for it.
+                    if **node != *LEGACY_NAMESPACE && self.lanes.is_busy(owner) {
+                        let recipient = (account.as_str(), &**resource);
+                        self.directory
+                            .show(recipient, (owner.as_str(), node), number);
                     }
                 }
                 Err(failure) => failure.log(owner),

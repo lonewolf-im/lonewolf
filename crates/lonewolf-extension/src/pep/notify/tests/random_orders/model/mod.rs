@@ -68,6 +68,8 @@ pub(super) enum FaultKind {
     OutOfOrder,
     /// The client may not have the item, or may not hear that it is gone, by the last check before the message.
     NotAdmitted,
+    /// The change is from before the approval of the contact. Last items do not count.
+    BeforeApproval,
 }
 
 /// What a piece of work could see when it looked at storage.
@@ -113,6 +115,8 @@ struct Past {
     node: usize,
     /// Whether contacts could read the node. For a deletion, until then.
     is_open: bool,
+    /// Whether the contact was approved. The owner shares presence with it only then.
+    is_approved: bool,
     /// Whether it announced an item that the client may have.
     announces_item: bool,
     /// The change that removed the item, if the client could hear of it.
@@ -386,6 +390,7 @@ impl World {
         self.past.push(Past {
             node: self.nodes,
             is_open: self.node.as_ref().is_some_and(|node| node.settings.is_open),
+            is_approved: self.shares_presence,
             announces_item: false,
             removed_by: None,
             interests: self.interests,
@@ -554,6 +559,9 @@ impl World {
             self.blame(FaultKind::NotAdmitted, change);
         }
         let is_last = matches!(kind, Kind::Item { is_last: true, .. });
+        if self.is_contact && !is_last && !self.was_approved(change, view) {
+            self.blame(FaultKind::BeforeApproval, change);
+        }
         self.heard.push(Heard {
             change,
             is_item: !is_removal,
@@ -604,6 +612,14 @@ impl World {
         let was_open = deletion.is_some_and(|deletion| deletion.is_open);
         let is_open = was_open || view.node == Some(past.node);
         past.is_open && is_open && view.shares_presence
+    }
+
+    /// A contact gets nothing from before its approval, also when the node was deleted before it.
+    fn was_approved(&self, change: Change, view: View) -> bool {
+        let past = &self.past[change - 1];
+        let is_there = view.node == Some(past.node);
+        let deletion = self.deletion_of(past.node).filter(|_| !is_there);
+        past.is_approved && deletion.is_none_or(|deletion| deletion.is_approved)
     }
 
     fn is_gone(&self, node: usize) -> bool {

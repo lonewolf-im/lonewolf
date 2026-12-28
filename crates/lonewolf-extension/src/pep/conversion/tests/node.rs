@@ -3,6 +3,9 @@
 use futures_util::FutureExt;
 
 use super::*;
+use crate::discovery::Discovery;
+use crate::iq::{IqRequest, PreparedSet};
+use crate::pep::tests::{NoRouting, parse};
 use crate::pubsub::ERRORS_NAMESPACE;
 
 /// The item where clients keep their list.
@@ -449,6 +452,61 @@ fn the_lists_of_an_account_are_saved_in_turns_whatever_their_method() -> TestRes
         assert_eq!(rooms.len(), 3);
         assert!(rooms.iter().all(|(_, room)| *room == native("C")));
     }
+    Ok(())
+}
+
+#[test]
+fn a_published_list_keeps_its_turn_until_the_commit() -> TestResult {
+    let account = Account::new(None)?;
+    let handler = (account.0.registry.iq())
+        .find(IqScope::Account, IqRequestType::Set, NAMESPACE, "pubsub")
+        .ok_or("missing route")?;
+    let storage = &account.0.storage;
+    let mut identities = Arena::<GlobalChunkAllocator>::try_new(Default::default())?;
+    let sender = Jid::parse_in(DESK, &mut identities)?;
+    let discovery = Discovery::default();
+    let mut response = Arena::try_new(Default::default())?;
+    let first = publish_of(CURRENT, &list(&room("a@r", "A")));
+    let next = publish_of(CURRENT, &list(&room("b@r", "B")));
+    block_on(async {
+        let payload = parse(&format!("<pubsub xmlns='{NAMESPACE}'>{first}</pubsub>")).await?;
+        let sender = sender.resolve(&identities)?;
+        let request = IqRequest {
+            sender,
+            target: sender.bare(),
+            discovery: &discovery,
+            sessions: &*account.0.wire,
+            requester: None,
+            lang: None,
+            space: None,
+            payload: payload.value().resolve(payload.arena())?,
+        };
+        let prepared = handler.prepare_set(request, storage, &NoRouting, &mut response);
+        let Ok(PreparedSet::Planned(first)) = prepared.await else {
+            return Err("nothing to save".into());
+        };
+        let mut transaction = storage.begin_write().await?;
+        let reply = first.apply(&mut transaction, &NoRouting, &mut response);
+        let reply = reply.await.map_err(|error| format!("{error:?}"))?;
+
+        let is_prepared = std::cell::Cell::new(false);
+        let mut next = pin!(account.send_while(PHONE, &next, async || {
+            is_prepared.set(true);
+            Ok(())
+        }));
+        // Without the turn, the next publish is prepared within these polls.
+        for _ in 0..100 {
+            std::thread::sleep(Duration::from_millis(1));
+            assert!(next.as_mut().now_or_never().is_none());
+            assert!(!is_prepared.get());
+        }
+        transaction.commit().await?;
+        drop(reply);
+        next.await??;
+        assert!(is_prepared.get());
+        TestResult::Ok(())
+    })?;
+    assert_eq!(account.native_ids()?, ["b@r"]);
     Ok(())
 }
 

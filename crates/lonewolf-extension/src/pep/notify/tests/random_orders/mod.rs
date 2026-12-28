@@ -94,7 +94,7 @@ fn is_known(fault: &Fault) -> bool {
 fn check(rounds: impl IntoIterator<Item = Round>) -> TestResult {
     let mut failed: Vec<(Round, Played)> = Vec::new();
     for round in rounds {
-        let mut played = round.play()?;
+        let mut played = round.play();
         played.faults.retain(|fault| !is_known(fault));
         if !played.faults.is_empty() {
             failed.push((round, played));
@@ -141,21 +141,20 @@ fn rounds_that_found_a_fault_pass() -> TestResult {
 }
 
 #[test]
-fn known_faults_still_happen() -> TestResult {
+fn known_faults_still_happen() {
     for Known {
         circumstance,
         reason,
         example,
     } in KNOWN
     {
-        let faults = example.play()?.faults;
+        let faults = example.play().faults;
         let mut faults = faults.iter();
         assert!(
             faults.any(|fault| fault.circumstances.contains(&circumstance)),
             "{example:?} does not show anymore that {reason}"
         );
     }
-    Ok(())
 }
 
 #[test]

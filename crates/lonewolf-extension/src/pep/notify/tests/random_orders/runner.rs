@@ -4,6 +4,7 @@
 
 use std::collections::VecDeque;
 use std::future::poll_fn;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::task::Poll;
 
 use futures_executor::block_on;
@@ -62,7 +63,16 @@ struct Runner<'a> {
 }
 
 impl Round {
-    pub(super) fn play(self) -> TestResult<Played> {
+    /// Names the round if it cannot be played to its end.
+    pub(super) fn play(self) -> Played {
+        match catch_unwind(AssertUnwindSafe(|| self.try_play())) {
+            Ok(Ok(played)) => played,
+            Ok(Err(error)) => panic!("{self:?} ended with an error: {error:?}"),
+            Err(_) => panic!("{self:?} ended with a failed assertion"),
+        }
+    }
+
+    fn try_play(self) -> TestResult<Played> {
         let test = Harness::new()?;
         *test.wire.asked.borrow_mut() = Some(Vec::new());
         test.wire.bound.borrow_mut().push(self.client);

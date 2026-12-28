@@ -395,8 +395,17 @@ impl Harness {
     /// Deletes a node of Alice for the operator. Returns the accounts whose turn the effects took, or `None` for a
     /// missing node.
     pub(in crate::pep) fn take_down(&self, node: &str) -> TestResult<Option<Vec<AccountKey>>> {
+        self.take_down_slowly(node, || Ok(()))
+    }
+
+    /// Does the same, with other work between the commit and the effects.
+    fn take_down_slowly(
+        &self,
+        node: &str,
+        meanwhile: impl FnOnce() -> TestResult,
+    ) -> TestResult<Option<Vec<AccountKey>>> {
         let nodes = self.registry.account_nodes().ok_or("missing provider")?;
-        block_on(async {
+        let effects = block_on(async {
             let mut transaction = self.storage.begin_write().await?;
             let effects = nodes
                 .delete_node(
@@ -408,13 +417,15 @@ impl Harness {
                 )
                 .await
                 .map_err(|error| format!("{error:?}"))?;
-            let Some(effects) = effects else {
-                return Ok(None);
-            };
             transaction.commit().await?;
-            (effects.deliver)(&*self.wire).await?;
-            Ok(Some(effects.accounts))
-        })
+            TestResult::Ok(effects)
+        })?;
+        let Some(effects) = effects else {
+            return Ok(None);
+        };
+        meanwhile()?;
+        block_on((effects.deliver)(&*self.wire))?;
+        Ok(Some(effects.accounts))
     }
 
     pub(in crate::pep) fn publish(
@@ -2600,5 +2611,191 @@ fn an_item_of_an_earlier_node_does_not_hold_back_the_last_one_of_a_node_with_its
     })?;
     block_on(request(&*test.wire))?;
     assert_eq!(test.run()?, [last_item(PHONE, "n", "2")]);
+    Ok(())
+}
+
+const PURGE: (&str, &str) = (OWNER_NAMESPACE, "<purge node='n'/>");
+const RETRACT: (&str, &str) = (
+    NAMESPACE,
+    "<retract node='n' notify='true'><item id='1'/></retract>",
+);
+
+fn purge(to: &str) -> String {
+    format!("{to}: <purge node=\"n\"/>")
+}
+
+fn deletion(to: &str) -> String {
+    format!("{to}: <delete node=\"n\"/>")
+}
+
+/// A node with one item, whose contacts can read it, and clients that ask for it or only subscribed to it.
+fn followed_node(clients: &[&'static str], is_subscribed: bool) -> TestResult<Harness> {
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    let wants = if is_subscribed { "other" } else { "n" };
+    for client in clients {
+        test.wire.bound.borrow_mut().push(client);
+        appear(&test, client, PresenceTransition::Initial, &[wants])?;
+        if is_subscribed {
+            test.follow("n", client)?;
+        }
+    }
+    test.run()?;
+    Ok(test)
+}
+
+#[test]
+fn a_change_without_an_item_is_announced_also_when_the_node_is_deleted_right_after_it() -> TestResult
+{
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for is_subscribed in [false, true] {
+            for ((namespace, change), notice) in [
+                (PURGE, purge(client)),
+                (RETRACT, retraction(client, "n", 1..2)),
+            ] {
+                let expected = [notice, deletion(client)];
+
+                let test = followed_node(&[client], is_subscribed)?;
+                test.set_in(namespace, DESK, change)??;
+                test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+                assert_eq!(test.run()?, expected, "at once {is_subscribed}");
+
+                let test = followed_node(&[client], is_subscribed)?;
+                test.set_in(namespace, DESK, change)??;
+                let mut sent = Vec::new();
+                test.take_down_slowly("n", || {
+                    sent = test.run()?;
+                    Ok(())
+                })?;
+                sent.extend(test.run()?);
+                assert_eq!(sent, expected, "between {is_subscribed}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_could_not_read_a_node_until_its_deletion_does_not_hear_of_an_earlier_change()
+-> TestResult {
+    type Change = fn(&Harness) -> TestResult;
+    let close: Change = |test| test.configure("n", &[("access_model", "whitelist")]);
+    let end: Change = |test| test.subscribe(ALICE, BOB, SubscriptionState::To, &[]);
+    let move_out: Change = |test| test.subscribe(ALICE, BOB, SubscriptionState::Both, &["Work"]);
+    for (loss, is_after) in [(close, false), (end, false), (move_out, false), (end, true)] {
+        for is_subscribed in [false, true] {
+            for (namespace, change) in [PURGE, RETRACT] {
+                let test = Harness::new()?;
+                test.subscribe(ALICE, BOB, SubscriptionState::Both, &["Friends"])?;
+                test.publish("n", "1")??;
+                let settings = [
+                    ("access_model", "roster"),
+                    ("roster_groups_allowed", "Friends"),
+                ];
+                test.configure("n", &settings)?;
+                let wants = if is_subscribed { "other" } else { "n" };
+                test.contact_online(BOB_DESK, &[wants])?;
+                if is_subscribed {
+                    test.follow("n", BOB_DESK)?;
+                    test.run()?;
+                }
+                test.set_in(namespace, DESK, change)??;
+                if !is_after {
+                    loss(&test)?;
+                }
+                test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+                if is_after {
+                    loss(&test)?;
+                }
+                assert_eq!(test.run()?, [""; 0], "{is_after} {is_subscribed} {change}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_that_ended_its_subscription_before_a_deletion_does_not_hear_of_an_earlier_change()
+-> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        let test = followed_node(&[client], true)?;
+        test.set_in(PURGE.0, DESK, PURGE.1)??;
+        test.clear_subscriber(bare(client))?;
+        test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+        assert_eq!(test.run()?, [""; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_from_before_a_deletion_is_checked_against_the_deleted_node() -> TestResult {
+    for could_read in [false, true] {
+        let test = followed_node(&[BOB_DESK], false)?;
+        test.set_in(PURGE.0, DESK, PURGE.1)??;
+        if !could_read {
+            test.configure("n", &[("access_model", "whitelist")])?;
+        }
+        test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        if could_read {
+            test.configure("n", &[("access_model", "whitelist")])?;
+        }
+        let expected = [purge(BOB_DESK), deletion(BOB_DESK)];
+        let expected = if could_read { &expected[..] } else { &[] };
+        assert_eq!(test.run()?, expected);
+
+        test.configure("n", &[("access_model", "presence")])?;
+        test.set_in(PURGE.0, DESK, PURGE.1)??;
+        assert_eq!(test.run()?, [purge(BOB_DESK)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_deletion_that_failed_does_not_decide_who_hears_of_a_change() -> TestResult {
+    for is_closed in [false, true] {
+        let test = followed_node(&[BOB_DESK], false)?;
+        test.set_in(PURGE.0, DESK, PURGE.1)??;
+        let nodes = test.registry.account_nodes().ok_or("missing provider")?;
+        block_on(async {
+            let mut transaction = test.storage.begin_write().await?;
+            let wire = &*test.wire;
+            let alice = key(ALICE)?;
+            let deletion = nodes.delete_node(&alice, "n", &mut transaction, wire, wire);
+            let effects = deletion.await.map_err(|error| format!("{error:?}"))?;
+            assert!(effects.is_some());
+            TestResult::Ok(())
+        })?;
+        if is_closed {
+            test.configure("n", &[("access_model", "whitelist")])?;
+        }
+        let expected = (!is_closed).then(|| purge(BOB_DESK));
+        assert_eq!(test.run()?, Vec::from_iter(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_is_checked_against_the_first_of_two_deletions_that_follow_it() -> TestResult {
+    let test = followed_node(&[BOB_DESK], false)?;
+    test.set_in(PURGE.0, DESK, PURGE.1)??;
+    test.configure("n", &[("access_model", "whitelist")])?;
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    assert_eq!(test.run()?, [deletion(BOB_DESK)]);
+    Ok(())
+}
+
+#[test]
+fn the_deletion_of_another_node_does_not_decide_who_hears_of_a_change() -> TestResult {
+    let test = followed_node(&[BOB_DESK], false)?;
+    test.set_in(NAMESPACE, DESK, "<create node='m'/>")??;
+    test.configure("m", &[("access_model", "whitelist")])?;
+    for change in [PURGE.1, "<delete node='m'/>", PURGE.1, "<delete node='n'/>"] {
+        test.set_in(OWNER_NAMESPACE, DESK, change)??;
+    }
+    let expected = [purge(BOB_DESK), purge(BOB_DESK), deletion(BOB_DESK)];
+    assert_eq!(test.run()?, expected);
     Ok(())
 }

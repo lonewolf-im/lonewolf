@@ -35,9 +35,11 @@ use crate::pubsub::{
 use crate::service::Sent;
 
 mod catch_ups;
+mod endings;
 mod lanes;
 
 use catch_ups::{CatchUp, CatchUps, Walker};
+use endings::{Ending, Endings};
 use lanes::{Lane, Lanes};
 
 /// Accepts every stored roster, so that a lowered limit cannot change who may read a node.
@@ -67,6 +69,7 @@ pub(super) struct Notifier<S> {
     /// Entered to read what an account shows and send it, so that nobody gets an older state after a newer one.
     gates: Arc<Gates>,
     lanes: Arc<Lanes>,
+    endings: Arc<Endings>,
     catch_ups: Arc<CatchUps>,
 }
 
@@ -96,6 +99,7 @@ pub(super) struct Announcement {
     node: String,
     changes: Changes,
     audience: Vec<Audience>,
+    ending: Option<Ending>,
     /// The rooms of the account changed, and nothing else tells it to the clients that keep them as a list.
     needs_list: bool,
 }
@@ -132,6 +136,8 @@ enum Job {
         number: u64,
         changes: Changes,
         audience: Vec<Audience>,
+        /// Set for a deletion. The changes before it need it until the deletion has its turn.
+        _ending: Option<Ending>,
     },
     /// The bookmarks of the account as one list, which is built only when its turn comes.
     List { requester: Box<str> },
@@ -171,6 +177,7 @@ impl<S: Storage> Notifier<S> {
             storage,
             gates: Arc::default(),
             lanes: Arc::default(),
+            endings: Arc::default(),
             catch_ups: Arc::default(),
         }
     }
@@ -265,6 +272,15 @@ impl<S: Storage> Notifier<S> {
         if events.is_empty() && !needs_list {
             return Ok(None);
         }
+        let ending = is_deleted.then(|| {
+            let readers = audience.iter().flat_map(|audience| {
+                let contact = audience.contact.as_ref().map(RosterJid::as_str);
+                contact
+                    .into_iter()
+                    .chain(audience.subscribed.iter().map(|jid| &**jid))
+            });
+            self.endings.add(owner, &node, readers)
+        });
         let delivers = config.is_some_and(|config| config.deliver_payloads);
         let payloads = if delivers && events.iter().any(is_item) {
             std::mem::take(&mut applied.published)
@@ -279,6 +295,7 @@ impl<S: Storage> Notifier<S> {
                 requester: requester.into(),
             },
             audience,
+            ending,
             needs_list,
         }))
     }
@@ -295,6 +312,7 @@ impl<S: Storage> Notifier<S> {
             node,
             changes,
             mut audience,
+            ending,
             needs_list,
         } = announcement;
         if changes.events.is_empty() {
@@ -343,10 +361,13 @@ impl<S: Storage> Notifier<S> {
         let list = is_needed.then(|| Job::List {
             requester: changes.requester.clone(),
         });
-        let changes = (!audience.is_empty()).then_some(Job::Changes {
+        // Without the ending, an earlier change would be checked against a later node with the same name.
+        let ends = ending.is_some() && self.lanes.is_busy(owner);
+        let changes = (ends || !audience.is_empty()).then_some(Job::Changes {
             number,
             changes,
             audience,
+            _ending: ending,
         });
         let mut lane = None;
         for job in changes.into_iter().chain(list) {
@@ -382,6 +403,7 @@ impl<S: Storage> Notifier<S> {
                     number,
                     changes,
                     audience,
+                    ..
                 } => {
                     self.fan_out(&lane.account, (number, changes), audience, delivery)
                         .await;
@@ -554,14 +576,12 @@ impl<S: Storage> Notifier<S> {
             return;
         };
         let node = node_of(event);
-        // A deleted node has no access model anymore, and one created again under its name can have another one.
-        let is_deleted = matches!(event, Event::Deleted { .. });
         for mut audience in audience {
             let Some(turn) = self.gates.enter(owner).await else {
                 return;
             };
             let admitted = self
-                .still_admits(owner, &mut audience, (!is_deleted).then_some(node))
+                .still_admits(owner, &mut audience, (node, &changes.events))
                 .await
                 .unwrap_or_else(|failure| {
                     failure.log(owner);
@@ -617,8 +637,7 @@ impl<S: Storage> Notifier<S> {
         }
     }
 
-    /// Whether the audience may hear of the node now. Drops the resources whose subscription ended. Without a node,
-    /// only the presence subscription of the contact counts.
+    /// Whether the audience may hear of these changes of the node now. Drops the resources whose subscription ended.
     async fn still_admits(
         &self,
         owner: &AccountKey,
@@ -627,7 +646,7 @@ impl<S: Storage> Notifier<S> {
             subscribed,
             ..
         }: &mut Audience,
-        node: Option<&str>,
+        (node, events): (&str, &[Event]),
     ) -> Result<bool, ReadFailure> {
         if contact.is_none() && subscribed.is_empty() {
             return Ok(true);
@@ -643,9 +662,18 @@ impl<S: Storage> Notifier<S> {
                 entry => entry,
             },
         };
-        let Some(node) = node else {
+        // A deleted node has no access model anymore, and one created again under its name can have another one.
+        if matches!(events, [Event::Deleted { .. }, ..]) {
             return Ok(true);
-        };
+        }
+        // No contact gets an item after its node is gone.
+        if !events.iter().any(is_item)
+            && let Some(readers) = self.endings.readers(owner, node)
+        {
+            subscribed.retain(|jid| readers.contains(jid));
+            let contact = contact.as_ref();
+            return Ok(contact.is_none_or(|contact| readers.contains(contact.as_str())));
+        }
         if let Some(entry) = entry
             && !stored_config(&self.profiles, owner, node, &transaction)
                 .await?

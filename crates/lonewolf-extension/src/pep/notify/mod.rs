@@ -584,9 +584,6 @@ impl<S: Storage> Notifier<S> {
         let Some(event) = changes.events.first() else {
             return;
         };
-        let Some(storage) = self.storage.get() else {
-            return;
-        };
         let node = node_of(event);
         for mut audience in audience {
             let Some(turn) = self.gates.enter(owner).await else {
@@ -642,32 +639,6 @@ impl<S: Storage> Notifier<S> {
                     }
                     // The resource drops what does not fit its queue, so let it write some of it first.
                     pace.spend(stored.map_or(0, String::len)).await;
-                }
-            }
-            for resource in &wanting {
-                if !admitted || self.gates.is_closed(owner.as_str()) {
-                    break;
-                }
-                let of = (owner.as_str(), node);
-                if !self.directory.is_ahead((account, resource), of, number) {
-                    continue;
-                }
-                parsed = None;
-                // It got the last item before these older changes, so it gets it once more.
-                let nodes = [node.into()];
-                let sent = self.send_last_items(
-                    owner,
-                    contact.as_ref(),
-                    (account, resource, &nodes),
-                    |_| Occasion::Presence {
-                        is_owed: true,
-                        receipt: None,
-                    },
-                    storage,
-                    delivery,
-                );
-                if let Err(failure) = sent.await {
-                    failure.log(owner);
                 }
             }
             drop(turn);
@@ -844,7 +815,7 @@ impl<S: Storage> Notifier<S> {
             self.send_last_items(
                 &owner,
                 contact.as_ref(),
-                (account.as_str(), &catch_up.resource, &catch_up.nodes),
+                (account, catch_up),
                 |_| Occasion::Subscription,
                 storage,
                 delivery,
@@ -942,7 +913,7 @@ impl<S: Storage> Notifier<S> {
             is_owed: owed.as_deref() == Some(node),
             receipt: self.directory.take_receipt(resource, owner.as_str(), node),
         };
-        let recipient = (account.as_str(), &*catch_up.resource, &*catch_up.nodes);
+        let recipient = (account, catch_up);
         self.send_last_items(owner, contact, recipient, occasion, storage, delivery)
             .await
     }
@@ -952,11 +923,14 @@ impl<S: Storage> Notifier<S> {
         &self,
         owner: &AccountKey,
         contact: Option<&RosterJid>,
-        (account, resource, nodes): (&str, &str, &[Box<str>]),
+        (account, catch_up): (&AccountKey, &CatchUp),
         occasion: impl Fn(&str) -> Occasion,
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<usize, ReadFailure> {
+        let CatchUp {
+            resource, nodes, ..
+        } = catch_up;
         // Before the snapshot, because a later receipt can stand for an item that the snapshot does not show.
         let occasions: Vec<_> = nodes.iter().map(|node| occasion(node)).collect();
         let number = self.directory.number();
@@ -969,7 +943,7 @@ impl<S: Storage> Notifier<S> {
             },
         };
         for (node, occasion) in nodes.iter().zip(&occasions) {
-            let recipient = (resource, occasion);
+            let recipient = (&**resource, occasion);
             let found = if entry.is_none() && **node == *LEGACY_NAMESPACE {
                 self.last_list(owner, recipient, &transaction).await
             } else {
@@ -1015,8 +989,9 @@ impl<S: Storage> Notifier<S> {
                     }
                     // The list of bookmarks follows every change that waits, so none has to be held back for it.
                     if **node != *LEGACY_NAMESPACE && self.lanes.is_busy(owner) {
+                        let recipient = (account.as_str(), &**resource);
                         self.directory
-                            .show((account, resource), (owner.as_str(), node), number);
+                            .show(recipient, (owner.as_str(), node), number);
                     }
                 }
                 Err(failure) => failure.log(owner),

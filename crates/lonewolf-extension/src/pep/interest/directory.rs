@@ -184,8 +184,6 @@ struct Resource {
     news: Vec<News>,
     /// The marks of the nodes whose last item it got while earlier changes still waited.
     shown: Vec<u64>,
-    /// When it last began to want a node, as a number of [`State::number`].
-    began: u64,
 }
 
 /// The newest item of the node with this mark.
@@ -492,21 +490,6 @@ impl Directory {
             shown.remove(0);
         }
         shown.push(mark);
-    }
-
-    /// Whether a resource that wanted the owner's node at the change with this number stopped to want it, began again,
-    /// and got the last item, which is newer. Can also be true when it only began to want another node.
-    pub(in crate::pep) fn is_ahead(
-        &self,
-        (account, resource): (&str, &str),
-        (owner, node): (&str, &str),
-        change: u64,
-    ) -> bool {
-        let state = self.state.lock();
-        let mark = state.marks.hash_one((owner, node));
-        let id = state.find(account, resource);
-        id.and_then(|id| state.resources.get(&id))
-            .is_some_and(|resource| resource.began > change && resource.shown.contains(&mark))
     }
 
     /// Drops the resources whose session began after the change with this number and already got the last item of the
@@ -1087,7 +1070,6 @@ impl State {
                 #[cfg(test)]
                 moves: 0,
                 owed: None,
-                began: 0,
                 news: Vec::new(),
                 shown: Vec::new(),
             },
@@ -1502,17 +1484,12 @@ impl State {
     /// Returns the nodes that the resource did not want before.
     fn learn(&mut self, id: u64, nodes: &Nodes) -> Option<Nodes> {
         self.leave(id);
-        let number = self.number();
         let resource = self.resources.get_mut(&id)?;
         let earlier = mem::replace(&mut resource.nodes, nodes.clone());
         let owed = resource.owed.take();
         resource.owed = owed.filter(|node| resource.wants(node));
         let added = nodes.added_to(&earlier);
-        if added.is_empty() {
-            return None;
-        }
-        resource.began = number;
-        Some(added)
+        (!added.is_empty()).then_some(added)
     }
 
     fn learn_and_report(&mut self, id: u64, nodes: &Nodes) -> Option<Report> {

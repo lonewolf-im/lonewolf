@@ -23,8 +23,8 @@ mod edit;
 mod subscriptions;
 
 pub(crate) use edit::{Edit, Edited, close_node, edit, every_item, every_item_id, item_limit};
-pub(crate) use subscriptions::subscribers;
 pub use subscriptions::{Subscribed, subscribe, unsubscribe};
+pub(crate) use subscriptions::{subscribers, subscription_number};
 
 /// The most bytes of payloads and ids that one reply holds, as they are written, because another server can refuse a
 /// long stanza. The newest item is returned even when it is larger.
@@ -308,8 +308,8 @@ pub async fn delete<T: PubsubReads + PubsubWrites>(
 ) -> Result<Applied, Refusal> {
     require_owner(context)?;
     let config = stored_config(context, node, transaction).await?;
-    let former_subscribers =
-        subscribers(context.service, node, &context.profile.quota, transaction).await?;
+    let former = subscribers(context.service, node, &context.profile.quota, transaction).await?;
+    let former_subscribers = former.into_iter().map(|(jid, _)| jid).collect();
     let removed = transaction
         .delete_pubsub_node(context.service, node)
         .await
@@ -900,12 +900,7 @@ async fn put_item<T: PubsubWrites>(
     let Context {
         service, profile, ..
     } = *context;
-    let mut events = vec![Event::Published {
-        node: node.into(),
-        item: item.id.into(),
-        publisher: item.publisher.into(),
-        published_at: item.published_at,
-    }];
+    let (id, publisher, published_at) = (item.id, item.publisher, item.published_at);
     let put = transaction
         .put_pubsub_item(
             service,
@@ -916,6 +911,13 @@ async fn put_item<T: PubsubWrites>(
         )
         .await
         .map_err(|error| refusal(error, &profile.quota, "pubsub_item_write"))?;
+    let mut events = vec![Event::Published {
+        node: node.into(),
+        sequence: put.sequence,
+        item: id.into(),
+        publisher: publisher.into(),
+        published_at,
+    }];
     events.extend(evicted(node, put.evicted));
     Ok(events)
 }

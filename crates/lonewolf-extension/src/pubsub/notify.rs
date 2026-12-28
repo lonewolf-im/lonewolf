@@ -333,6 +333,7 @@ mod tests {
         let node = || "n".to_owned();
         let published = Event::Published {
             node: node(),
+            sequence: 1,
             item: "i".into(),
             publisher: "juliet@capulet.example/balcony".into(),
             published_at: 0,

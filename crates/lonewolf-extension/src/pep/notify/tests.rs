@@ -395,8 +395,17 @@ impl Harness {
     /// Deletes a node of Alice for the operator. Returns the accounts whose turn the effects took, or `None` for a
     /// missing node.
     pub(in crate::pep) fn take_down(&self, node: &str) -> TestResult<Option<Vec<AccountKey>>> {
+        self.take_down_slowly(node, || Ok(()))
+    }
+
+    /// Does the same, with other work between the commit and the effects.
+    fn take_down_slowly(
+        &self,
+        node: &str,
+        meanwhile: impl FnOnce() -> TestResult,
+    ) -> TestResult<Option<Vec<AccountKey>>> {
         let nodes = self.registry.account_nodes().ok_or("missing provider")?;
-        block_on(async {
+        let effects = block_on(async {
             let mut transaction = self.storage.begin_write().await?;
             let effects = nodes
                 .delete_node(
@@ -408,13 +417,15 @@ impl Harness {
                 )
                 .await
                 .map_err(|error| format!("{error:?}"))?;
-            let Some(effects) = effects else {
-                return Ok(None);
-            };
             transaction.commit().await?;
-            (effects.deliver)(&*self.wire).await?;
-            Ok(Some(effects.accounts))
-        })
+            TestResult::Ok(effects)
+        })?;
+        let Some(effects) = effects else {
+            return Ok(None);
+        };
+        meanwhile()?;
+        block_on((effects.deliver)(&*self.wire))?;
+        Ok(Some(effects.accounts))
     }
 
     pub(in crate::pep) fn publish(
@@ -2239,5 +2250,796 @@ fn a_client_that_subscribes_to_many_nodes_waits_for_as_many_as_it_could_want() -
             .collect();
         assert_eq!(test.run()?, expected);
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Return {
+    Leave,
+    Appear,
+    PublishAgain,
+    Notify,
+    Answer,
+    CatchUp,
+}
+
+impl Return {
+    /// Every order in which the client leaves, comes back, answers and catches up one after the other.
+    fn orders() -> Vec<Vec<Self>> {
+        let mut orders = vec![vec![Self::Leave, Self::Appear, Self::Answer, Self::CatchUp]];
+        for step in [Self::PublishAgain, Self::Notify] {
+            let longer = orders.iter().flat_map(|order| {
+                (0..=order.len()).map(move |place| {
+                    let mut order = order.clone();
+                    order.insert(place, step);
+                    order
+                })
+            });
+            orders = longer.collect();
+        }
+        orders
+    }
+}
+
+/// Makes a client available or unavailable to Alice, whichever server it uses.
+fn appear(
+    test: &Harness,
+    client: &str,
+    transition: PresenceTransition,
+    wants: &[&str],
+) -> TestResult {
+    if client != BOB_DESK {
+        return test.presence(client, transition, wants);
+    }
+    let kind = match transition {
+        PresenceTransition::Unavailable => ContactPresenceKind::Unavailable,
+        _ => ContactPresenceKind::Available,
+    };
+    test.contact_presence(ALICE, client, kind, wants)
+}
+
+/// Publishes for a client that then leaves and comes back. Returns the ids that it received.
+fn come_back_in_order(
+    client: &'static str,
+    (wants, is_subscribed): (&[&str], bool),
+    setting: &str,
+    steps: &[Return],
+) -> TestResult<String> {
+    let test = Harness::new()?;
+    test.wire.bound.borrow_mut().push(client);
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.configure("n", &[("send_last_published_item", setting)])?;
+    appear(&test, client, PresenceTransition::Initial, wants)?;
+    if is_subscribed {
+        test.follow("n", client)?;
+    }
+    assert!(test.run()?.is_empty());
+
+    test.publish("n", "1")??;
+    let mut notify = test.next_work();
+    let (mut request, mut catch_up) = (None, None);
+    let newest = || test.wire.detached.borrow_mut().pop_back();
+    for step in steps {
+        let work = match step {
+            Return::Leave => {
+                appear(&test, client, PresenceTransition::Unavailable, &[])?;
+                None
+            }
+            Return::Appear => {
+                appear(&test, client, PresenceTransition::Initial, wants)?;
+                request = newest();
+                None
+            }
+            Return::PublishAgain => {
+                test.publish("n", "2")??;
+                None
+            }
+            Return::Notify => notify.take(),
+            Return::Answer => request.take(),
+            Return::CatchUp => catch_up.take(),
+        };
+        if let Some(work) = work {
+            block_on(work(&*test.wire))?;
+        }
+        if *step == Return::Answer {
+            catch_up = newest();
+        }
+    }
+    let id = |message: String| message.split_once("item id=\"")?.1.chars().next();
+    Ok(test.run()?.into_iter().filter_map(id).collect())
+}
+
+#[test]
+fn a_client_that_comes_back_never_ends_up_with_an_older_item_in_any_order_of_events() -> TestResult
+{
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for is_subscribed in [false, true] {
+            for setting in ["never", "on_sub", "on_sub_and_presence"] {
+                for steps in Return::orders() {
+                    let interest = (&["n"][..], is_subscribed);
+                    let received = come_back_in_order(client, interest, setting, &steps)?;
+                    let case = format!("{client} {is_subscribed} {setting} {steps:?} {received}");
+                    assert!(!received.contains("21"), "{case}");
+                    let place = |step| steps.iter().position(|other| *other == step);
+                    let was_away = (place(Return::Leave)..place(Return::Answer))
+                        .contains(&place(Return::PublishAgain));
+                    let sends_last = setting == "on_sub_and_presence";
+                    if is_subscribed || sends_last || !was_away {
+                        assert!(received.ends_with('2'), "{case}");
+                    }
+                    if !is_subscribed && !sends_last {
+                        assert!(received.starts_with('1'), "{case}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_that_only_subscribed_gets_every_waiting_item_after_it_comes_back() -> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for setting in ["never", "on_sub_and_presence"] {
+            for steps in Return::orders() {
+                let interest = (&["other"][..], true);
+                let received = come_back_in_order(client, interest, setting, &steps)?;
+                assert_eq!(received, "12", "{client} {setting} {steps:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_waiting_change_does_not_undo_the_last_item_of_a_client_that_came_back() -> TestResult {
+    for (namespace, change, notice) in [
+        (
+            NAMESPACE,
+            "<retract node='n' notify='true'><item id='1'/></retract>",
+            "<items node=\"n\"><retract id=\"1\"/></items>",
+        ),
+        (OWNER_NAMESPACE, "<purge node='n'/>", "<purge node=\"n\"/>"),
+        (
+            OWNER_NAMESPACE,
+            "<delete node='n'/>",
+            "<delete node=\"n\"/>",
+        ),
+    ] {
+        for client in [PHONE, CAROL_DESK, BOB_DESK] {
+            for is_published_again in [false, true] {
+                let test = Harness::new()?;
+                test.publish("n", "1")??;
+                appear(&test, client, PresenceTransition::Initial, &["n"])?;
+                assert_eq!(test.run()?, [last_item(client, "n", "1")]);
+                test.set_in(namespace, DESK, change)??;
+                let notify = test.next_work().ok_or("missing notification")?;
+                appear(&test, client, PresenceTransition::Unavailable, &[])?;
+                appear(&test, client, PresenceTransition::Initial, &["n"])?;
+                if is_published_again {
+                    test.publish("n", "1")??;
+                }
+                let mut sent = test.run()?;
+                block_on(notify(&*test.wire))?;
+                sent.extend(test.sent());
+                let expected = if is_published_again {
+                    last_item(client, "n", "1")
+                } else {
+                    format!("{client}: {notice}")
+                };
+                assert_eq!(sent, [expected]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_refused_last_item_does_not_hold_back_the_waiting_ones() -> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        let test = Harness::new()?;
+        appear(&test, client, PresenceTransition::Initial, &["n"])?;
+        test.run()?;
+        test.publish("n", "1")??;
+        let notify = test.next_work().ok_or("missing notification")?;
+        appear(&test, client, PresenceTransition::Unavailable, &[])?;
+        appear(&test, client, PresenceTransition::Initial, &["n"])?;
+        test.wire.outcome.set(Some(Sent::Busy));
+        assert_eq!(test.run()?, [last_item(client, "n", "1")]);
+        test.wire.outcome.set(None);
+        block_on(notify(&*test.wire))?;
+        assert_eq!(test.sent(), [item(client, "n", "1")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_last_item_does_not_hold_back_the_waiting_items_of_another_node() -> TestResult {
+    let test = Harness::new()?;
+    test.publish("m", "1")??;
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.configure("n", &[("send_last_published_item", "never")])?;
+    let wants = &["m", "n"];
+    let late = [last_item(BOB_DESK, "m", "1")];
+    assert_eq!(test.contact_online(BOB_DESK, wants)?, late);
+    test.publish("n", "1")??;
+    let notify = test.next_work().ok_or("missing notification")?;
+    appear(&test, BOB_DESK, PresenceTransition::Unavailable, &[])?;
+    assert_eq!(test.contact_online(BOB_DESK, wants)?, late);
+    block_on(notify(&*test.wire))?;
+    assert_eq!(test.sent(), [item(BOB_DESK, "n", "1")]);
+    Ok(())
+}
+
+#[test]
+fn a_client_that_stays_online_gets_every_waiting_item_after_a_last_one() -> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for wants_first in [false, true] {
+            let test = Harness::new()?;
+            test.wire.bound.borrow_mut().push(client);
+            test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+            test.configure("n", &[("max_items", "2")])?;
+            let wants: &[_] = if wants_first { &["n"] } else { &["other"] };
+            appear(&test, client, PresenceTransition::Initial, wants)?;
+            if !wants_first {
+                test.follow("n", client)?;
+            }
+            assert!(test.run()?.is_empty());
+            test.publish("n", "1")??;
+            test.publish("n", "2")??;
+            let notify = test.next_work().ok_or("missing notifications")?;
+            if wants_first {
+                test.follow("n", client)?;
+            } else {
+                appear(&test, client, PresenceTransition::Update, &["n", "other"])?;
+            }
+            assert_eq!(test.run()?, [last_item(client, "n", "2")]);
+            block_on(notify(&*test.wire))?;
+            assert_eq!(test.sent(), ["1", "2"].map(|id| item(client, "n", id)));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_that_the_server_stopped_tracking_still_gets_what_waits() -> TestResult {
+    for comes_back in [false, true] {
+        let test = Harness::new()?;
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        test.configure("n", &[("send_last_published_item", "never")])?;
+        assert!(test.contact_online(BOB_DESK, &["n"])?.is_empty());
+        test.publish("n", "1")??;
+        let notify = test.next_work().ok_or("missing notification")?;
+        for index in 0..8 {
+            let other = format!("{BOB}/{index}");
+            assert!(test.contact_online(&other, &["other"])?.is_empty());
+        }
+        if comes_back {
+            assert!(test.contact_online(BOB_DESK, &["n"])?.is_empty());
+        }
+        block_on(notify(&*test.wire))?;
+        assert_eq!(test.sent(), [item(BOB_DESK, "n", "1")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_that_comes_back_and_subscribes_again_gets_no_older_item() -> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        let test = Harness::new()?;
+        test.wire.bound.borrow_mut().push(client);
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        appear(&test, client, PresenceTransition::Initial, &["other"])?;
+        test.follow("n", client)?;
+        assert!(test.run()?.is_empty());
+        test.publish("n", "1")??;
+        let notify = test.next_work().ok_or("missing notification")?;
+        appear(&test, client, PresenceTransition::Unavailable, &[])?;
+        test.clear_subscriber(bare(client))?;
+        test.publish("n", "2")??;
+        appear(&test, client, PresenceTransition::Initial, &["other"])?;
+        test.follow("n", client)?;
+        assert_eq!(test.run()?, [last_item(client, "n", "2")]);
+        block_on(notify(&*test.wire))?;
+        assert!(test.sent().is_empty(), "{client}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_item_that_was_not_announced_reaches_a_subscribed_client_as_the_last_one() -> TestResult {
+    let set =
+        |test: &Harness, delivers| test.configure("n", &[("deliver_notifications", delivers)]);
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for (newest, setting, is_sent) in [
+            ("1", "on_sub_and_presence", true),
+            ("2", "on_sub_and_presence", true),
+            ("2", "on_sub", false),
+            ("2", "never", false),
+        ] {
+            let test = Harness::new()?;
+            test.wire.bound.borrow_mut().push(client);
+            test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+            test.configure("n", &[("send_last_published_item", setting)])?;
+            appear(&test, client, PresenceTransition::Initial, &["n"])?;
+            let request = test.next_work().ok_or("missing request")?;
+            test.follow("n", client)?;
+            assert!(test.run()?.is_empty());
+            test.publish("n", "1")??;
+            assert_eq!(test.run()?, [item(client, "n", "1")]);
+            set(&test, "false")?;
+            test.publish("n", newest)??;
+            set(&test, "true")?;
+            block_on(request(&*test.wire))?;
+            let expected = is_sent.then(|| last_item(client, "n", newest));
+            assert_eq!(test.run()?, Vec::from_iter(expected), "{client} {setting}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn an_item_of_an_earlier_node_does_not_hold_back_the_last_one_of_a_node_with_its_name() -> TestResult
+{
+    let test = Harness::new()?;
+    test.wire.bound.borrow_mut().push(PHONE);
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.presence(PHONE, PresenceTransition::Initial, &["n"])?;
+    let request = test.next_work().ok_or("missing request")?;
+    test.follow("n", PHONE)?;
+    assert!(test.run()?.is_empty());
+    test.publish("n", "1")??;
+    assert_eq!(test.run()?, [item(PHONE, "n", "1")]);
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    let deletion = format!("{PHONE}: <delete node=\"n\"/>");
+    assert_eq!(test.run()?, [deletion]);
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    block_on(async {
+        let mut transaction = test.storage.begin_write().await?;
+        let quota = PepOptions::default().profile().quota;
+        let item = NewPubsubItem {
+            id: "2",
+            publisher: DESK,
+            published_at: 0,
+            payload: r#"<a xmlns="urn:a" xml:lang="" xml:space="default"/>"#,
+        };
+        transaction
+            .put_pubsub_item(ALICE, "n", item, NonZeroUsize::MIN, quota)
+            .await?;
+        transaction.commit().await?;
+        TestResult::Ok(())
+    })?;
+    block_on(request(&*test.wire))?;
+    assert_eq!(test.run()?, [last_item(PHONE, "n", "2")]);
+    Ok(())
+}
+
+const PURGE: (&str, &str) = (OWNER_NAMESPACE, "<purge node='n'/>");
+const RETRACT: (&str, &str) = (
+    NAMESPACE,
+    "<retract node='n' notify='true'><item id='1'/></retract>",
+);
+
+fn purge(to: &str) -> String {
+    format!("{to}: <purge node=\"n\"/>")
+}
+
+fn deletion(to: &str) -> String {
+    format!("{to}: <delete node=\"n\"/>")
+}
+
+/// A node with one item, whose contacts can read it, and clients that ask for it or only subscribed to it.
+fn followed_node(clients: &[&'static str], is_subscribed: bool) -> TestResult<Harness> {
+    let test = Harness::new()?;
+    test.publish("n", "1")??;
+    let wants = if is_subscribed { "other" } else { "n" };
+    for client in clients {
+        test.wire.bound.borrow_mut().push(client);
+        appear(&test, client, PresenceTransition::Initial, &[wants])?;
+        if is_subscribed {
+            test.follow("n", client)?;
+        }
+    }
+    test.run()?;
+    Ok(test)
+}
+
+#[test]
+fn a_change_without_an_item_is_announced_also_when_the_node_is_deleted_right_after_it() -> TestResult
+{
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for is_subscribed in [false, true] {
+            for ((namespace, change), notice) in [
+                (PURGE, purge(client)),
+                (RETRACT, retraction(client, "n", 1..2)),
+            ] {
+                let expected = [notice, deletion(client)];
+
+                let test = followed_node(&[client], is_subscribed)?;
+                test.set_in(namespace, DESK, change)??;
+                test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+                assert_eq!(test.run()?, expected, "at once {is_subscribed}");
+
+                let test = followed_node(&[client], is_subscribed)?;
+                test.set_in(namespace, DESK, change)??;
+                let mut sent = Vec::new();
+                test.take_down_slowly("n", || {
+                    sent = test.run()?;
+                    Ok(())
+                })?;
+                sent.extend(test.run()?);
+                assert_eq!(sent, expected, "between {is_subscribed}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_could_not_read_a_node_until_its_deletion_does_not_hear_of_an_earlier_change()
+-> TestResult {
+    type Change = fn(&Harness) -> TestResult;
+    let close: Change = |test| test.configure("n", &[("access_model", "whitelist")]);
+    let end: Change = |test| test.subscribe(ALICE, BOB, SubscriptionState::To, &[]);
+    let move_out: Change = |test| test.subscribe(ALICE, BOB, SubscriptionState::Both, &["Work"]);
+    for (loss, is_after) in [(close, false), (end, false), (move_out, false), (end, true)] {
+        for is_subscribed in [false, true] {
+            for (namespace, change) in [PURGE, RETRACT] {
+                let test = Harness::new()?;
+                test.subscribe(ALICE, BOB, SubscriptionState::Both, &["Friends"])?;
+                test.publish("n", "1")??;
+                let settings = [
+                    ("access_model", "roster"),
+                    ("roster_groups_allowed", "Friends"),
+                ];
+                test.configure("n", &settings)?;
+                let wants = if is_subscribed { "other" } else { "n" };
+                test.contact_online(BOB_DESK, &[wants])?;
+                if is_subscribed {
+                    test.follow("n", BOB_DESK)?;
+                    test.run()?;
+                }
+                test.set_in(namespace, DESK, change)??;
+                if !is_after {
+                    loss(&test)?;
+                }
+                test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+                if is_after {
+                    loss(&test)?;
+                }
+                assert_eq!(test.run()?, [""; 0], "{is_after} {is_subscribed} {change}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_that_ended_its_subscription_before_a_deletion_does_not_hear_of_an_earlier_change()
+-> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        let test = followed_node(&[client], true)?;
+        test.set_in(PURGE.0, DESK, PURGE.1)??;
+        test.clear_subscriber(bare(client))?;
+        test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+        assert_eq!(test.run()?, [""; 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_from_before_a_deletion_is_checked_against_the_deleted_node() -> TestResult {
+    for could_read in [false, true] {
+        let test = followed_node(&[BOB_DESK], false)?;
+        test.set_in(PURGE.0, DESK, PURGE.1)??;
+        if !could_read {
+            test.configure("n", &[("access_model", "whitelist")])?;
+        }
+        test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        if could_read {
+            test.configure("n", &[("access_model", "whitelist")])?;
+        }
+        let expected = [purge(BOB_DESK), deletion(BOB_DESK)];
+        let expected = if could_read { &expected[..] } else { &[] };
+        assert_eq!(test.run()?, expected);
+
+        test.configure("n", &[("access_model", "presence")])?;
+        test.set_in(PURGE.0, DESK, PURGE.1)??;
+        assert_eq!(test.run()?, [purge(BOB_DESK)]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_deletion_that_failed_does_not_decide_who_hears_of_a_change() -> TestResult {
+    for is_closed in [false, true] {
+        let test = followed_node(&[BOB_DESK], false)?;
+        test.set_in(PURGE.0, DESK, PURGE.1)??;
+        let nodes = test.registry.account_nodes().ok_or("missing provider")?;
+        block_on(async {
+            let mut transaction = test.storage.begin_write().await?;
+            let wire = &*test.wire;
+            let alice = key(ALICE)?;
+            let deletion = nodes.delete_node(&alice, "n", &mut transaction, wire, wire);
+            let effects = deletion.await.map_err(|error| format!("{error:?}"))?;
+            assert!(effects.is_some());
+            TestResult::Ok(())
+        })?;
+        if is_closed {
+            test.configure("n", &[("access_model", "whitelist")])?;
+        }
+        let expected = (!is_closed).then(|| purge(BOB_DESK));
+        assert_eq!(test.run()?, Vec::from_iter(expected));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_change_is_checked_against_the_first_of_two_deletions_that_follow_it() -> TestResult {
+    let test = followed_node(&[BOB_DESK], false)?;
+    test.set_in(PURGE.0, DESK, PURGE.1)??;
+    test.configure("n", &[("access_model", "whitelist")])?;
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    assert_eq!(test.run()?, [deletion(BOB_DESK)]);
+    Ok(())
+}
+
+#[test]
+fn the_deletion_of_another_node_does_not_decide_who_hears_of_a_change() -> TestResult {
+    let test = followed_node(&[BOB_DESK], false)?;
+    test.set_in(NAMESPACE, DESK, "<create node='m'/>")??;
+    test.configure("m", &[("access_model", "whitelist")])?;
+    for change in [PURGE.1, "<delete node='m'/>", PURGE.1, "<delete node='n'/>"] {
+        test.set_in(OWNER_NAMESPACE, DESK, change)??;
+    }
+    let expected = [purge(BOB_DESK), purge(BOB_DESK), deletion(BOB_DESK)];
+    assert_eq!(test.run()?, expected);
+    Ok(())
+}
+
+#[test]
+fn a_subscribed_client_gets_only_the_newest_waiting_item_when_the_last_one_comes_first()
+-> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for comes_first in [false, true] {
+            let test = Harness::new()?;
+            test.wire.bound.borrow_mut().push(client);
+            test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+            test.configure("n", &[("max_items", "2")])?;
+            appear(&test, client, PresenceTransition::Initial, &["n"])?;
+            let request = test.next_work().ok_or("missing request")?;
+            test.follow("n", client)?;
+            assert!(test.run()?.is_empty());
+            test.publish("n", "1")??;
+            test.publish("n", "2")??;
+            let notify = test.next_work().ok_or("missing notifications")?;
+            if comes_first {
+                block_on(request(&*test.wire))?;
+                assert_eq!(test.run()?, [last_item(client, "n", "2")]);
+                block_on(notify(&*test.wire))?;
+                assert_eq!(test.sent(), [""; 0]);
+            } else {
+                block_on(notify(&*test.wire))?;
+                block_on(request(&*test.wire))?;
+                assert_eq!(test.run()?, ["1", "2"].map(|id| item(client, "n", id)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn unfollow(test: &Harness, node: &str, jid: &str) -> TestResult {
+    let unsubscribe = format!("<unsubscribe node='{node}' jid='{jid}'/>");
+    test.set_at(ALICE, NAMESPACE, jid, &unsubscribe)??;
+    Ok(())
+}
+
+#[test]
+fn a_client_that_subscribes_again_gets_nothing_from_before() -> TestResult {
+    type Ending = fn(&Harness, &str) -> TestResult;
+    let unsubscribe: Ending = |test, client| unfollow(test, "n", client);
+    let displace: Ending = |test, client| {
+        (0..4).try_for_each(|index| {
+            let other = format!("{}/{index}", bare(client));
+            let subscribe = format!("<subscribe node='n' jid='{other}'/>");
+            test.set_at(ALICE, NAMESPACE, client, &subscribe)??;
+            Ok(())
+        })
+    };
+    let clear: Ending = |test, client| test.clear_subscriber(bare(client));
+    let delete: Ending = |test, _| {
+        test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        Ok(())
+    };
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for is_online in [false, true] {
+            for (place, ending) in [unsubscribe, displace, clear, delete]
+                .into_iter()
+                .enumerate()
+            {
+                for change in [None, Some(PURGE), Some(RETRACT)] {
+                    let test = Harness::new()?;
+                    test.wire.bound.borrow_mut().push(client);
+                    test.publish("n", "1")??;
+                    if is_online {
+                        appear(&test, client, PresenceTransition::Initial, &["other"])?;
+                    }
+                    test.follow("n", client)?;
+                    assert_eq!(test.run()?, [last_item(client, "n", "1")]);
+                    match change {
+                        Some((namespace, change)) => {
+                            test.set_in(namespace, DESK, change)??;
+                        }
+                        None => {
+                            test.publish("n", "1")??;
+                        }
+                    }
+                    let notify = test.next_work().ok_or("missing notification")?;
+                    ending(&test, client)?;
+                    test.publish("n", "2")??;
+                    test.follow("n", client)?;
+                    let mut sent = test.run()?;
+                    block_on(notify(&*test.wire))?;
+                    sent.extend(test.sent());
+                    sent.retain(|sent| sent.starts_with(client));
+                    let case = format!("{client} {is_online} {place} {change:?}");
+                    assert_eq!(sent, [last_item(client, "n", "2")], "{case}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_that_subscribes_again_during_a_notification_gets_nothing_older_than_the_last_item()
+-> TestResult {
+    for is_sent_to_another in [false, true] {
+        let test = Harness::new()?;
+        test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+        if is_sent_to_another {
+            test.online(PHONE, &["n"])?;
+        }
+        test.follow("n", BOB_DESK)?;
+        assert!(test.run()?.is_empty());
+        test.publish("n", "1")??;
+        let notify = test.next_work().ok_or("missing notification")?;
+        let mut greeting = None;
+        test.while_sending(notify, || {
+            unfollow(&test, "n", BOB_DESK)?;
+            test.publish("n", "2")??;
+            test.follow("n", BOB_DESK)?;
+            let newest = test.wire.detached.borrow_mut().pop_back();
+            let work = greeting.insert(newest.ok_or("missing last item")?(&*test.wire));
+            assert!(waits(Pin::new(work)));
+            Ok(())
+        })?;
+        block_on(greeting.ok_or("missing last item")?)?;
+        let mut sent = test.run()?;
+        sent.retain(|sent| sent.starts_with(BOB));
+        let mut expected = vec![last_item(BOB_DESK, "n", "2")];
+        if !is_sent_to_another {
+            expected.insert(0, item(BOB_DESK, "n", "1"));
+        }
+        assert_eq!(sent, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_that_subscribes_again_and_asks_for_the_node_ends_up_with_the_newest_item() -> TestResult
+{
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        let test = followed_node(&[client], false)?;
+        test.follow("n", client)?;
+        test.run()?;
+        test.publish("n", "2")??;
+        let notify = test.next_work().ok_or("missing notifications")?;
+        unfollow(&test, "n", client)?;
+        test.publish("n", "3")??;
+        test.follow("n", client)?;
+        assert_eq!(test.run()?, [last_item(client, "n", "3")]);
+        block_on(notify(&*test.wire))?;
+        assert_eq!(test.sent(), ["2", "3"].map(|id| item(client, "n", id)));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_that_stays_subscribed_gets_every_waiting_item_whatever_it_requests() -> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        let test = followed_node(&[client], true)?;
+        test.publish("n", "2")??;
+        let notify = test.next_work().ok_or("missing notifications")?;
+        test.follow("n", client)?;
+        let unsubscribe = format!("<unsubscribe node='n' jid='{}'/>", bare(client));
+        let refused = test.set_at(ALICE, NAMESPACE, client, &unsubscribe)?;
+        assert!(refused.is_err());
+        test.publish("n", "3")??;
+        test.follow("n", client)?;
+        assert!(test.run()?.is_empty());
+        block_on(notify(&*test.wire))?;
+        assert_eq!(test.sent(), ["2", "3"].map(|id| item(client, "n", id)));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_gets_only_the_items_of_the_node_that_is_there_now() -> TestResult {
+    const DELETE: (&str, &str) = (OWNER_NAMESPACE, "<delete node='n'/>");
+    const CREATE: (&str, &str) = (NAMESPACE, "<create node='n'/>");
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for is_created_by_publish in [false, true] {
+            for change in [None, Some(PURGE), Some(RETRACT)] {
+                let test = followed_node(&[client], false)?;
+                let mut expected = Vec::new();
+                for id in ["1", "2", "3"] {
+                    test.publish("n", id)??;
+                    if client == PHONE || id == "3" {
+                        expected.push(item(client, "n", id));
+                    }
+                    if id == "3" {
+                        continue;
+                    }
+                    if let Some((namespace, change)) = change {
+                        test.set_in(
+                            namespace,
+                            DESK,
+                            &change.replace("id='1'", &format!("id='{id}'")),
+                        )??;
+                        let id = id.parse()?;
+                        expected.push(match namespace {
+                            OWNER_NAMESPACE => purge(client),
+                            _ => retraction(client, "n", id..id + 1),
+                        });
+                    }
+                    test.set_in(DELETE.0, DESK, DELETE.1)??;
+                    expected.push(deletion(client));
+                    if !is_created_by_publish {
+                        test.set_in(CREATE.0, DESK, CREATE.1)??;
+                    }
+                }
+                assert_eq!(test.run()?, expected, "{is_created_by_publish} {change:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_gets_an_item_while_a_deletion_of_its_node_is_not_committed() -> TestResult {
+    for client in [CAROL_DESK, BOB_DESK] {
+        let test = followed_node(&[client], false)?;
+        test.publish("n", "2")??;
+        let nodes = test.registry.account_nodes().ok_or("missing provider")?;
+        let (alice, wire) = (key(ALICE)?, &*test.wire);
+        let mut transaction = block_on(test.storage.begin_write())?;
+        let deletion = nodes.delete_node(&alice, "n", &mut transaction, wire, wire);
+        let effects = block_on(deletion).map_err(|error| format!("{error:?}"))?;
+        assert!(effects.is_some());
+        assert_eq!(test.run()?, [item(client, "n", "2")]);
+        drop((effects, transaction));
+        test.publish("n", "3")??;
+        assert_eq!(test.run()?, [item(client, "n", "3")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_clients_of_the_owner_that_ask_for_a_node_get_its_items_also_after_it_is_gone() -> TestResult
+{
+    let test = followed_node(&[TABLET], true)?;
+    assert_eq!(test.online(PHONE, &["n"])?, [last_item(PHONE, "n", "1")]);
+    test.publish("n", "2")??;
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    test.publish("n", "3")??;
+    let mut sent = test.run()?;
+    sent.retain(|sent| sent.starts_with(PHONE));
+    let items = ["2", "3"].map(|id| item(PHONE, "n", id));
+    assert_eq!(sent, [items[0].clone(), deletion(PHONE), items[1].clone()]);
     Ok(())
 }

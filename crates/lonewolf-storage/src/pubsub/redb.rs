@@ -424,6 +424,7 @@ impl PubsubWrites for RedbBackendWrite {
             rows.insert(&id, sequence, &row)?;
             open.store()?;
             Ok(PubsubPut {
+                sequence,
                 replaced: old.is_some(),
                 evicted: oldest.ids,
             })

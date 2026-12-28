@@ -3043,3 +3043,89 @@ fn the_clients_of_the_owner_that_ask_for_a_node_get_its_items_also_after_it_is_g
     assert_eq!(sent, [items[0].clone(), deletion(PHONE), items[1].clone()]);
     Ok(())
 }
+
+#[test]
+fn a_client_that_asks_for_a_node_again_ends_up_with_the_newest_item() -> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for setting in ["on_sub_and_presence", "on_sub", "never"] {
+            for change in [None, Some(PURGE), Some(RETRACT)] {
+                let test = followed_node(&[client], false)?;
+                test.configure(
+                    "n",
+                    &[("max_items", "3"), ("send_last_published_item", setting)],
+                )?;
+                let waiting = match change {
+                    None => {
+                        test.publish("n", "2")??;
+                        item(client, "n", "2")
+                    }
+                    Some((namespace, change)) => {
+                        test.set_in(namespace, DESK, change)??;
+                        if namespace == OWNER_NAMESPACE {
+                            purge(client)
+                        } else {
+                            retraction(client, "n", 1..2)
+                        }
+                    }
+                };
+                let notify = test.next_work().ok_or("missing notifications")?;
+                appear(&test, client, PresenceTransition::Update, &["other"])?;
+                assert!(test.run()?.is_empty());
+                test.publish("n", "3")??;
+                if setting == "on_sub" {
+                    test.follow("n", client)?;
+                }
+                appear(&test, client, PresenceTransition::Update, &["n"])?;
+                let newest = (setting != "never").then(|| last_item(client, "n", "3"));
+                assert_eq!(test.run()?, Vec::from_iter(newest.clone()));
+
+                block_on(notify(&*test.wire))?;
+                let expected: Vec<_> = [waiting].into_iter().chain(newest).collect();
+                assert_eq!(test.sent(), expected, "{setting} {change:?}");
+
+                test.publish("n", "4")??;
+                assert_eq!(test.run()?, [item(client, "n", "4")]);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_that_stops_asking_for_another_node_gets_a_waiting_item_once() -> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        let test = followed_node(&[client], false)?;
+        test.publish("n", "2")??;
+        let notify = test.next_work().ok_or("missing notifications")?;
+        appear(&test, client, PresenceTransition::Update, &["n", "other"])?;
+        appear(&test, client, PresenceTransition::Update, &["n"])?;
+        assert!(test.run()?.is_empty());
+        block_on(notify(&*test.wire))?;
+        assert_eq!(test.sent(), [item(client, "n", "2")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn a_client_that_asks_for_a_node_again_gets_its_item_after_the_deletion_of_the_old_one()
+-> TestResult {
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        let test = followed_node(&[client], false)?;
+        test.publish("n", "2")??;
+        let notify = test.next_work().ok_or("missing notifications")?;
+        test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+        appear(&test, client, PresenceTransition::Update, &["other"])?;
+        assert!(test.run()?.is_empty());
+        test.publish("n", "3")??;
+        appear(&test, client, PresenceTransition::Update, &["n"])?;
+        let newest = last_item(client, "n", "3");
+        assert_eq!(test.run()?, std::slice::from_ref(&newest));
+        block_on(notify(&*test.wire))?;
+        let mut expected = vec![deletion(client), newest.clone()];
+        if client == PHONE {
+            expected.splice(0..0, [item(client, "n", "2"), newest]);
+        }
+        assert_eq!(test.sent(), expected);
+    }
+    Ok(())
+}

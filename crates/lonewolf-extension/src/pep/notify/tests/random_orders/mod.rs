@@ -7,6 +7,8 @@
 //! - A contact only gets what both the settings of the change and those of now let it read. For the notice that items of a
 //!   deleted node are gone, the settings right before the deletion count as those of now.
 //! - A contact gets nothing from before its approval, except the last item.
+//! - A client that neither asks nor is subscribed gets nothing. Only a change that waited when it stopped asking still
+//!   comes.
 //! - A client that got an item hears of its announced removal, also when the node is deleted right after.
 
 mod events;

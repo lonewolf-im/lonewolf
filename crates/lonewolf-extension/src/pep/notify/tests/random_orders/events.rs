@@ -50,9 +50,9 @@ pub(super) enum Event {
     Delete,
     DeleteAndCreate,
     Configure(Setting),
-    /// The owner starts or stops to share presence with the contact.
+    /// The owner starts or stops sharing presence with the contact.
     SharePresence,
-    /// The client starts or stops to ask for the node.
+    /// The client starts or stops asking for the node.
     Ask,
     Subscribe,
     /// The client leaves or comes back.

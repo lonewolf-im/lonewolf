@@ -70,6 +70,8 @@ pub(super) enum FaultKind {
     NotAdmitted,
     /// The change is from before the approval of the contact. Last items do not count.
     BeforeApproval,
+    /// The client neither asked for the node nor still had the subscription that it had at the change.
+    Unasked,
 }
 
 /// What a piece of work could see when it looked at storage.
@@ -569,11 +571,15 @@ impl World {
         if self.is_contact && !is_last && !self.was_approved(change, view) {
             self.blame(FaultKind::BeforeApproval, change);
         }
-        let was_asking = if is_last {
-            view.is_known_to_ask
+        let (was_asking, is_subscribed) = if is_last {
+            (view.is_known_to_ask, view.subscription.is_some())
         } else {
-            self.was_asking(change)
+            let is_subscribed = self.is_still_subscribed(change, view.subscription);
+            (self.was_asking(change), is_subscribed)
         };
+        if !(was_asking || is_subscribed) {
+            self.blame(FaultKind::Unasked, change);
+        }
         self.heard.push(Heard {
             change,
             is_item: !is_removal,

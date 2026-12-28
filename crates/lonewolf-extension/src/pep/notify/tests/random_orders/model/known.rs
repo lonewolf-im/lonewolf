@@ -50,9 +50,9 @@ impl World {
         self.past[change - 1].effects.is_known_to_ask
     }
 
-    /// Whether the service sends the change to the client: it does if the client asked when the effects ran, or if this
-    /// subscription is the one that it had at the change. Without one, any that ended with the node counts.
-    fn is_sent_to(&self, change: Change, subscription: Option<usize>) -> bool {
+    /// Whether this subscription is the one that the client had at the change. Without one, any that ended with the node
+    /// counts.
+    pub(super) fn is_still_subscribed(&self, change: Change, subscription: Option<usize>) -> bool {
         let past = &self.past[change - 1];
         let is_same = match subscription {
             Some(_) => subscription == past.interests.subscription,
@@ -61,7 +61,12 @@ impl World {
                 deletion.is_some_and(|deletion| deletion.interests.subscription.is_some())
             }
         };
-        self.was_asking(change) || (past.interests.subscription.is_some() && is_same)
+        past.interests.subscription.is_some() && is_same
+    }
+
+    /// Whether the service sends the change to the client, which has this subscription.
+    fn is_sent_to(&self, change: Change, subscription: Option<usize>) -> bool {
+        self.was_asking(change) || self.is_still_subscribed(change, subscription)
     }
 
     /// The same for a change that waited. A client that came later does not get it after a last item.

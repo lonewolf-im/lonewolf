@@ -3,12 +3,15 @@
 use crate::support::component::ComponentClient;
 use crate::support::federation::peer::RawS2sPeer;
 use crate::support::federation::single::{SingleServer, encrypted};
-use crate::support::xml::Element;
+use crate::support::xml::{Element, STREAM_NAMESPACE};
 use crate::support::{Client, PASSWORD, TestResult};
 
 const DECLARATIONS: &str = "xmlns:used='urn:used' xmlns:unused='urn:unused'";
 const COMPONENT: &str = "rooms.a.test";
 const SECRET: &str = "component-test-secret-0001";
+const STANZA_ERRORS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
+/// The most bytes that a stanza can declare from its stream header.
+const DECLARATION_LIMIT: usize = 512;
 
 trait Stream {
     fn send(&mut self, xml: &str) -> TestResult;
@@ -129,12 +132,12 @@ fn component(fixture: &SingleServer, attributes: &str) -> TestResult<ComponentCl
     Ok(component)
 }
 
-fn client(fixture: &SingleServer, attributes: &str) -> TestResult<Client> {
+fn client(fixture: &SingleServer, prefix: &str, attributes: &str) -> TestResult<Client> {
     let mut client = Client::secure(&fixture.suite)?;
     client.authenticate("bob", PASSWORD)?;
     let mut client = client.restart();
     client.open_with(&format!(
-        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client' version='1.0' {attributes} to='a.test'>"
+        "<{prefix}:stream xmlns:{prefix}='{STREAM_NAMESPACE}' xmlns='jabber:client' version='1.0' {attributes} to='a.test'>"
     ))?;
     client.features()?;
     client.bind(Some("phone"))?;
@@ -156,6 +159,96 @@ fn a_stanza_from_a_component_keeps_only_the_header_prefixes_that_it_uses() -> Te
     let mut component = component(&fixture, DECLARATIONS)?;
     exchange(&fixture, &mut component, COMPONENT)?;
     component.close()?;
+    fixture.stop()
+}
+
+/// Sends a message to Alice whose only use of a header prefix is `prefix` in an attribute value.
+fn send_using(stream: &mut impl Stream, domain: &str, prefix: &str, id: &str) -> TestResult {
+    stream.send(&format!(
+        "<message type='chat' from='bob@{domain}/phone' to='alice@a.test/desk' id='{id}'><x xmlns='urn:x' kind='{prefix}:v'/></message>"
+    ))
+}
+
+/// Two header declarations, one that takes the limit in a stanza and one that takes a byte more.
+fn declarations_around_the_limit() -> String {
+    [("fits", DECLARATION_LIMIT), ("over", DECLARATION_LIMIT + 1)]
+        .map(|(prefix, bytes)| {
+            let namespace = "u".repeat(bytes - format!(" xmlns:{prefix}=\"\"").len());
+            format!(" xmlns:{prefix}='{namespace}'")
+        })
+        .concat()
+}
+
+fn assert_only_the_stanza_over_the_limit_is_refused(
+    fixture: &SingleServer,
+    stream: &mut impl Stream,
+    domain: &str,
+) -> TestResult {
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+    send_using(stream, domain, "fits", "fits")?;
+    let message = alice.receive()?;
+    assert_eq!(message.attribute("id"), Some("fits"));
+    message.resolve_qname("fits:v")?;
+
+    send_using(stream, domain, "over", "over")?;
+    let refusal = stream.receive()?;
+    assert_eq!(refusal.name, "message");
+    assert_eq!(refusal.attribute("type"), Some("error"));
+    assert_eq!(refusal.attribute("id"), Some("over"));
+    refusal.children[0].child(STANZA_ERRORS, "policy-violation")?;
+
+    send_using(stream, domain, "fits", "next")?;
+    assert_eq!(alice.receive()?.attribute("id"), Some("next"));
+    alice.close()
+}
+
+#[test]
+fn a_stanza_from_another_server_over_the_limit_on_header_declarations_is_refused_alone()
+-> TestResult {
+    let mut fixture = start()?;
+    let mut peer = federated(&fixture, &declarations_around_the_limit())?;
+    assert_only_the_stanza_over_the_limit_is_refused(&fixture, &mut peer, "b.test")?;
+    peer.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn a_stanza_from_a_component_over_the_limit_on_header_declarations_is_refused_alone() -> TestResult
+{
+    let mut fixture = start()?;
+    let mut component = component(&fixture, &declarations_around_the_limit())?;
+    assert_only_the_stanza_over_the_limit_is_refused(&fixture, &mut component, COMPONENT)?;
+    component.close()?;
+    fixture.stop()
+}
+
+/// A stream prefix, the only one that a client can declare on its header, whose declaration takes `bytes`.
+fn stream_prefix(bytes: usize) -> String {
+    "s".repeat(bytes - format!(" xmlns:=\"{STREAM_NAMESPACE}\"").len())
+}
+
+#[test]
+fn a_stanza_from_a_client_at_the_limit_on_header_declarations_is_delivered() -> TestResult {
+    let mut fixture = start()?;
+    let mut alice = fixture.suite.connect("alice", PASSWORD, "desk")?;
+    let prefix = stream_prefix(DECLARATION_LIMIT);
+    let mut bob = client(&fixture, &prefix, "")?;
+    send_using(&mut bob, "a.test", &prefix, "fits")?;
+    let message = alice.receive()?;
+    assert_eq!(message.attribute("id"), Some("fits"));
+    message.resolve_qname(&format!("{prefix}:v"))?;
+    bob.close_with_footer(&format!("</{prefix}:stream>"))?;
+    alice.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn a_stanza_from_a_client_over_the_limit_on_header_declarations_closes_its_stream() -> TestResult {
+    let mut fixture = start()?;
+    let prefix = stream_prefix(DECLARATION_LIMIT + 1);
+    let mut bob = client(&fixture, &prefix, "")?;
+    send_using(&mut bob, "a.test", &prefix, "over")?;
+    bob.expect_stream_error("policy-violation")?;
     fixture.stop()
 }
 
@@ -234,24 +327,26 @@ fn a_stanza_from_another_server_takes_over_a_usable_header_language() -> TestRes
 
 #[test]
 fn a_stanza_from_a_component_takes_over_a_usable_header_language() -> TestResult {
-    let mut fixture = start()?;
     for (attributes, lang, space) in languages() {
+        let mut fixture = start()?;
         let mut component = component(&fixture, &attributes)?;
         assert_language(&fixture, &mut component, COMPONENT, lang.as_deref(), space)?;
         component.close()?;
+        fixture.stop()?;
     }
-    fixture.stop()
+    Ok(())
 }
 
 #[test]
 fn a_stanza_from_a_client_takes_over_a_usable_header_language() -> TestResult {
-    let mut fixture = start()?;
     for (attributes, lang, space) in languages() {
-        let mut client = client(&fixture, &attributes)?;
+        let mut fixture = start()?;
+        let mut client = client(&fixture, "stream", &attributes)?;
         assert_language(&fixture, &mut client, "a.test", lang.as_deref(), space)?;
         client.close()?;
+        fixture.stop()?;
     }
-    fixture.stop()
+    Ok(())
 }
 
 #[test]
@@ -259,7 +354,7 @@ fn a_stored_document_takes_over_a_usable_header_language() -> TestResult {
     let mut fixture = start()?;
     let mut reader = fixture.suite.connect("bob", PASSWORD, "reader")?;
     for (attributes, lang, space) in languages() {
-        let mut client = client(&fixture, &attributes)?;
+        let mut client = client(&fixture, "stream", &attributes)?;
         for (set, get, path) in [
             (
                 "<vCard xmlns='vcard-temp'><FN>Bob</FN></vCard>",

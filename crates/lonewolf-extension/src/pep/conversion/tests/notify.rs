@@ -563,3 +563,36 @@ fn a_list_that_is_published_while_the_last_items_go_out_is_not_lost() -> TestRes
     assert_eq!(account.0.run()?.last(), Some(&newest));
     Ok(())
 }
+
+#[test]
+fn the_newest_list_follows_a_waiting_one_to_a_session_that_came_back() -> TestResult {
+    let changes: [fn(&Account) -> TestResult; 2] = [
+        |account| account.publish("c@r", &native("C")),
+        |account| {
+            account.publish_list(&listed("c@r", "C"))??;
+            Ok(())
+        },
+    ];
+    for (change, rooms) in changes
+        .into_iter()
+        .zip([listed("b@r", "B") + &listed("c@r", "C"), listed("c@r", "C")])
+    {
+        let account = with_reader(None)?;
+        account.publish_list(&listed("b@r", "B"))??;
+        let notify = account.0.next_work().ok_or("missing notification")?;
+        let presence = |transition, wants| account.0.presence(DESK, transition, wants);
+        presence(PresenceTransition::Unavailable, &[])?;
+        presence(PresenceTransition::Initial, LISTS)?;
+        change(&account)?;
+        assert_eq!(account.0.run()?, [late(&list_news(DESK, &rooms))]);
+        block_on(notify(&*account.0.wire))?;
+        assert_eq!(
+            account.0.sent(),
+            [
+                list_news(DESK, &listed("b@r", "B")),
+                list_news(DESK, &rooms)
+            ]
+        );
+    }
+    Ok(())
+}

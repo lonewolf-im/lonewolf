@@ -26,6 +26,11 @@ pub(super) struct Lane {
 }
 
 impl Lanes {
+    /// Whether something of the account waits or is being sent.
+    pub(super) fn is_busy(&self, account: &AccountKey) -> bool {
+        self.waiting.lock().contains_key(account)
+    }
+
     pub(super) fn is_full(&self, account: &AccountKey) -> bool {
         self.waiting.lock().get(account).is_some_and(|jobs| {
             let changes: usize = jobs.iter().map(Job::weight).sum();

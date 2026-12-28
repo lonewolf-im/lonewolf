@@ -322,7 +322,10 @@ impl<S: Storage> Notifier<S> {
             subscribed.retain(|jid| !wanting.contains(jid));
         }
         audience.retain(|audience| !audience.wanting.is_empty() || !audience.subscribed.is_empty());
-        let list = (needs_list && !self.list_readers(owner).is_empty()).then(|| Job::List {
+        // A waiting list can reach a new session after a newer last item, so the list of now has to follow it.
+        let follows = (needs_list || node == LEGACY_NAMESPACE) && self.lanes.is_busy(owner);
+        let is_needed = follows || (needs_list && !self.list_readers(owner).is_empty());
+        let list = is_needed.then(|| Job::List {
             requester: changes.requester.clone(),
         });
         let changes = (!audience.is_empty()).then_some(Job::Changes { changes, audience });

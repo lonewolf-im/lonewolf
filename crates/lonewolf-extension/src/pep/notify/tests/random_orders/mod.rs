@@ -67,13 +67,65 @@ const KNOWN: [Known; 5] = [
     },
 ];
 
+struct Found {
+    round: Round,
+    /// The lines of its log that make it find the fault, with all messages that the client gets.
+    shows: &'static [&'static str],
+}
+
 /// Rounds that found a fault, or would find one if the service had one rule less. To play a failed round alone, add it
 /// here and run `rounds_that_found_a_fault_pass`.
-const FOUND: [Round; 4] = [
-    round(Changes, PHONE, Whole, 33),
-    round(Subscribes, PHONE, Whole, 1515),
-    round(Stays, BOB_DESK, Whole, 521),
-    round(Changes, PHONE, Whole, 782),
+const FOUND: [Found; 6] = [
+    Found {
+        round: round(Changes, PHONE, Whole, 33),
+        shows: &[
+            "effects of change 5",
+            "change 6: publish 6",
+            "asked for n+3",
+            r#"[News { change: 6, kind: Item { id: "6", is_last: true } }]"#,
+        ],
+    },
+    Found {
+        round: round(Subscribes, PHONE, Whole, 1515),
+        shows: &[
+            "subscribe",
+            "change 2: delete",
+            "change 4: publish a",
+            "subscribe",
+            r#"[News { change: 4, kind: Item { id: "a", is_last: true } }]"#,
+        ],
+    },
+    Found {
+        round: round(Stays, BOB_DESK, Whole, 521),
+        shows: &["change 2: delete", "[News { change: 2, kind: Deletion }]"],
+    },
+    Found {
+        round: round(Changes, PHONE, Whole, 782),
+        shows: &[
+            "subscribe",
+            "change 2: publish a",
+            "unsubscribe",
+            "effects of change 2",
+            "asked for n+3",
+            r#"[News { change: 2, kind: Item { id: "a", is_last: true } }]"#,
+        ],
+    },
+    Found {
+        round: round(Changes, BOB_DESK, Whole, 905),
+        shows: &["asked for n+3", "leave", "change 2: publish b"],
+    },
+    Found {
+        round: round(Subscribes, BOB_DESK, Steps, 740),
+        shows: &[
+            "subscribe",
+            "change 5: publish a",
+            r#"[News { change: 6, kind: Item { id: "a", is_last: true } }]"#,
+            "change 7: publish 7",
+            "unsubscribe",
+            "subscribe",
+            r#"[News { change: 7, kind: Item { id: "7", is_last: true } }]"#,
+        ],
+    },
 ];
 
 const fn round(follower: Follower, client: &'static str, pace: Pace, seed: u64) -> Round {
@@ -137,7 +189,14 @@ fn a_client_hears_of_a_node_while_pieces_of_work_take_turns() -> TestResult {
 
 #[test]
 fn rounds_that_found_a_fault_pass() -> TestResult {
-    check(FOUND)
+    check(FOUND.map(|found| found.round))?;
+    for Found { round, shows } in FOUND {
+        let log = round.play().log;
+        let mut shown = log.clone();
+        shown.retain(|line| line.starts_with('[') || shows.contains(&line.as_str()));
+        assert_eq!(shown, shows, "{round:?} is another round now: {log:#?}");
+    }
+    Ok(())
 }
 
 #[test]

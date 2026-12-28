@@ -53,9 +53,7 @@ pub async fn subscribe<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
         });
     }
     let mut held = held_by(context, request.node, requester, transaction).await?;
-    let number = held
-        .last()
-        .map_or(0, |(_, latest)| latest.map_or(0, |n| n.saturating_add(1)));
+    let number = next_number(held.last().map(|(_, number)| *number))?;
     held.truncate((held.len() + 1).saturating_sub(MAX_SUBSCRIPTIONS_PER_SUBSCRIBER));
     for (oldest, _) in held {
         transaction
@@ -105,18 +103,33 @@ pub async fn unsubscribe<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
     }
 }
 
-/// The addresses that have a stored subscription to the node.
+/// A number above `latest`. The lower half is random, so that no later subscription of an address looks like an earlier
+/// one that ended.
+fn next_number(latest: Option<u64>) -> Result<u64, Refusal> {
+    let mut random = [0; size_of::<u32>()];
+    getrandom::fill(&mut random).map_err(|_| Refusal::Internal)?;
+    let place = latest.map_or(0, |latest| (latest >> u32::BITS).saturating_add(1));
+    Ok(place << u32::BITS | u64::from(u32::from_be_bytes(random)))
+}
+
+/// The number that a subscription is stored with. A value that is no number counts as the oldest.
+pub(crate) fn subscription_number(value: Vec<u8>) -> u64 {
+    value.try_into().map_or(0, u64::from_be_bytes)
+}
+
+/// The addresses that have a stored subscription to the node, with its number.
 pub(crate) async fn subscribers<T: PubsubReads>(
     service: &str,
     node: &str,
     quota: &PubsubQuota,
     transaction: &T,
-) -> Result<Vec<String>, Refusal> {
+) -> Result<Vec<(String, u64)>, Refusal> {
     let rows = transaction
         .pubsub_subscriptions_after(service, node, None, quota.max_subscriptions)
         .await
         .map_err(|error| refusal(error, quota, "pubsub_subscription_read"))?;
-    Ok(rows.into_iter().map(|(jid, _)| jid).collect())
+    let numbered = |(jid, value)| (jid, subscription_number(value));
+    Ok(rows.into_iter().map(numbered).collect())
 }
 
 /// The normalized form of an address with the bare JID of the requester.
@@ -133,13 +146,13 @@ fn own_address<A: ChunkAllocator>(
     Ok((jid.bare().as_str() == requester.bare().as_str()).then(|| jid.as_str().to_owned()))
 }
 
-/// The subscriptions of the requester with their numbers, oldest first. A value that is no number counts as the oldest.
+/// The subscriptions of the requester with their numbers, oldest first.
 async fn held_by<T: PubsubReads>(
     context: &Context<'_>,
     node: &str,
     requester: JidRef<'_>,
     transaction: &T,
-) -> Result<Vec<(String, Option<u64>)>, Refusal> {
+) -> Result<Vec<(String, u64)>, Refusal> {
     let bare = requester.bare();
     let bare = bare.as_str();
     let own = transaction
@@ -164,7 +177,7 @@ async fn held_by<T: PubsubReads>(
                 .into_iter()
                 .take_while(|(jid, _)| jid.starts_with(&prefix)),
         )
-        .map(|(jid, value)| (jid, value.try_into().ok().map(u64::from_be_bytes)))
+        .map(|(jid, value)| (jid, subscription_number(value)))
         .collect();
     held.sort_unstable_by_key(|(_, number)| *number);
     Ok(held)

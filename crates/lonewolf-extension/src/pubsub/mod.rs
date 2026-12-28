@@ -20,7 +20,7 @@ pub(crate) use notify::parse_payload;
 pub(crate) use ops::{
     Edit, Edited, build_refusal, close_node, edit, encode_payload, encode_publication, every_item,
     every_item_id, item_limit, publish_encoded, random_id, retrieve_showing, subscribers,
-    unreadable,
+    subscription_number, unreadable,
 };
 
 pub use access::{Access, read_access};

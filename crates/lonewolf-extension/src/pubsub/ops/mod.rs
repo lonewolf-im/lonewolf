@@ -23,8 +23,8 @@ mod edit;
 mod subscriptions;
 
 pub(crate) use edit::{Edit, Edited, close_node, edit, every_item, every_item_id, item_limit};
-pub(crate) use subscriptions::subscribers;
 pub use subscriptions::{Subscribed, subscribe, unsubscribe};
+pub(crate) use subscriptions::{subscribers, subscription_number};
 
 /// The most bytes of payloads and ids that one reply holds, as they are written, because another server can refuse a
 /// long stanza. The newest item is returned even when it is larger.
@@ -308,8 +308,8 @@ pub async fn delete<T: PubsubReads + PubsubWrites>(
 ) -> Result<Applied, Refusal> {
     require_owner(context)?;
     let config = stored_config(context, node, transaction).await?;
-    let former_subscribers =
-        subscribers(context.service, node, &context.profile.quota, transaction).await?;
+    let former = subscribers(context.service, node, &context.profile.quota, transaction).await?;
+    let former_subscribers = former.into_iter().map(|(jid, _)| jid).collect();
     let removed = transaction
         .delete_pubsub_node(context.service, node)
         .await

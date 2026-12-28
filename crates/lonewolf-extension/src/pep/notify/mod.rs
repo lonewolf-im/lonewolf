@@ -31,6 +31,7 @@ use crate::gates::Gates;
 use crate::pubsub::{
     Access, AccessModel, Addressing, Applied, Event, NodeConfig, Notice, Refusal, SendLastItem,
     Standing, is_announced, notification_in, parse_payload, random_id, read_access, subscribers,
+    subscription_number,
 };
 use crate::service::Sent;
 
@@ -80,6 +81,8 @@ struct Changes {
     payloads: Vec<String>,
     /// The session that made the request.
     requester: Box<str>,
+    /// The numbers of the subscriptions to the node at that time, or none for its deletion, which ended them.
+    subscriptions: Vec<u64>,
 }
 
 impl Changes {
@@ -210,6 +213,7 @@ impl<S: Storage> Notifier<S> {
             subscribed: Vec::new(),
             receipts: Vec::new(),
         }];
+        let mut numbers = Vec::new();
         // Unreadable settings do not tell who lost access, so contacts hear nothing and keep their subscriptions.
         if let Some(config) = config {
             let addresses = if is_deleted {
@@ -217,7 +221,10 @@ impl<S: Storage> Notifier<S> {
             } else {
                 let profile = self.profiles.get(owner.domain());
                 let quota = &profile.ok_or(Refusal::Internal)?.quota;
-                subscribers(owner.as_str(), &node, quota, transaction).await?
+                let subscribers = subscribers(owner.as_str(), &node, quota, transaction).await?;
+                let addresses;
+                (addresses, numbers) = subscribers.into_iter().unzip();
+                addresses
             };
             if events.is_empty() && addresses.is_empty() && !needs_list {
                 return Ok(None);
@@ -293,6 +300,7 @@ impl<S: Storage> Notifier<S> {
                 events,
                 payloads,
                 requester: requester.into(),
+                subscriptions: numbers,
             },
             audience,
             ending,
@@ -581,7 +589,7 @@ impl<S: Storage> Notifier<S> {
                 return;
             };
             let admitted = self
-                .still_admits(owner, &mut audience, (node, &changes.events))
+                .still_admits(owner, &mut audience, (node, &changes))
                 .await
                 .unwrap_or_else(|failure| {
                     failure.log(owner);
@@ -646,7 +654,7 @@ impl<S: Storage> Notifier<S> {
             subscribed,
             ..
         }: &mut Audience,
-        (node, events): (&str, &[Event]),
+        (node, changes): (&str, &Changes),
     ) -> Result<bool, ReadFailure> {
         if contact.is_none() && subscribed.is_empty() {
             return Ok(true);
@@ -662,28 +670,32 @@ impl<S: Storage> Notifier<S> {
                 entry => entry,
             },
         };
+        let events = &changes.events;
         // A deleted node has no access model anymore, and one created again under its name can have another one.
-        if matches!(events, [Event::Deleted { .. }, ..]) {
-            return Ok(true);
-        }
+        let is_deletion = matches!(events[..], [Event::Deleted { .. }, ..]);
         // No contact gets an item after its node is gone.
-        if !events.iter().any(is_item)
-            && let Some(readers) = self.endings.readers(owner, node)
-        {
-            subscribed.retain(|jid| readers.contains(jid));
-            let contact = contact.as_ref();
-            return Ok(contact.is_none_or(|contact| readers.contains(contact.as_str())));
-        }
+        let readers = (!is_deletion && !events.iter().any(is_item))
+            .then(|| self.endings.readers(owner, node))
+            .flatten();
         if let Some(entry) = entry
-            && !stored_config(&self.profiles, owner, node, &transaction)
-                .await?
-                .is_some_and(|config| admits(&config, &entry))
+            && !is_deletion
+            && !match &readers {
+                Some(readers) => readers.contains(entry.jid.as_str()),
+                None => stored_config(&self.profiles, owner, node, &transaction)
+                    .await?
+                    .is_some_and(|config| admits(&config, &entry)),
+            }
         {
             return Ok(false);
         }
         let mut kept = 0;
         while let Some(jid) = subscribed.get(kept) {
-            if has_subscription(owner, node, jid, &transaction).await? {
+            let is_kept = match subscription(owner, node, jid, &transaction).await? {
+                // One that began after the change brings the newest item, so nothing older may follow it.
+                Some(number) => changes.subscriptions.contains(&number),
+                None => is_deletion || readers.as_ref().is_some_and(|it| it.contains(jid)),
+            };
+            if is_kept {
                 kept += 1;
             } else {
                 subscribed.remove(kept);
@@ -1210,17 +1222,18 @@ fn admits(config: &NodeConfig, contact: &RosterItem) -> bool {
         && read_access(config, &Standing::Contact { groups: &groups }) == Access::Granted
 }
 
-async fn has_subscription<T: PubsubReads>(
+/// The number of the subscription of an address, if it has one.
+async fn subscription<T: PubsubReads>(
     owner: &AccountKey,
     node: &str,
     jid: &str,
     transaction: &T,
-) -> Result<bool, ReadFailure> {
+) -> Result<Option<u64>, ReadFailure> {
     let subscription = transaction
         .pubsub_subscription(owner.as_str(), node, jid)
         .await
         .map_err(|error| pubsub_failure(&error, "pubsub_subscription_read"))?;
-    Ok(subscription.is_some())
+    Ok(subscription.map(subscription_number))
 }
 
 async fn stored_config<T: PubsubReads>(
@@ -1256,7 +1269,10 @@ async fn is_due<T: PubsubReads>(
     }
     match occasion {
         Occasion::Presence { .. } => Ok(true),
-        Occasion::Subscription => has_subscription(owner, node, resource, transaction).await,
+        Occasion::Subscription => {
+            let subscription = subscription(owner, node, resource, transaction).await?;
+            Ok(subscription.is_some())
+        }
     }
 }
 

@@ -139,7 +139,7 @@ enum Job {
         number: u64,
         changes: Changes,
         audience: Vec<Audience>,
-        /// Set for a deletion. The changes before it need it until the deletion has its turn.
+        /// Set for a deletion, to check it and the changes before it.
         _ending: Option<Ending>,
     },
     /// The bookmarks of the account as one list, which is built only when its turn comes.
@@ -207,6 +207,7 @@ impl<S: Storage> Notifier<S> {
         events.retain(|event| is_announced(event, config));
         let node = std::mem::take(&mut applied.node);
         let is_deleted = matches!(events.first(), Some(Event::Deleted { .. }));
+        self.endings.confirm(owner);
         let mut audience = vec![Audience {
             contact: None,
             wanting: Vec::new(),
@@ -670,15 +671,15 @@ impl<S: Storage> Notifier<S> {
                 entry => entry,
             },
         };
-        let events = &changes.events;
+        let has_item = changes.events.iter().any(is_item);
+        let readers = self.endings.readers(owner, node);
+        // No contact gets an item after its node is gone, also when a new one has the name.
+        if has_item && entry.is_some() && readers.as_ref().is_some_and(|it| it.is_committed()) {
+            return Ok(false);
+        }
         // A deleted node has no access model anymore, and one created again under its name can have another one.
-        let is_deletion = matches!(events[..], [Event::Deleted { .. }, ..]);
-        // No contact gets an item after its node is gone.
-        let readers = (!is_deletion && !events.iter().any(is_item))
-            .then(|| self.endings.readers(owner, node))
-            .flatten();
+        let readers = readers.filter(|_| !has_item);
         if let Some(entry) = entry
-            && !is_deletion
             && !match &readers {
                 Some(readers) => readers.contains(entry.jid.as_str()),
                 None => stored_config(&self.profiles, owner, node, &transaction)
@@ -693,7 +694,7 @@ impl<S: Storage> Notifier<S> {
             let is_kept = match subscription(owner, node, jid, &transaction).await? {
                 // One that began after the change brings the newest item, so nothing older may follow it.
                 Some(number) => changes.subscriptions.contains(&number),
-                None => is_deletion || readers.as_ref().is_some_and(|it| it.contains(jid)),
+                None => readers.as_ref().is_some_and(|it| it.contains(jid)),
             };
             if is_kept {
                 kept += 1;

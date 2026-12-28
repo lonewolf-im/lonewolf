@@ -2967,3 +2967,79 @@ fn a_client_that_stays_subscribed_gets_every_waiting_item_whatever_it_requests()
     }
     Ok(())
 }
+
+#[test]
+fn a_contact_gets_only_the_items_of_the_node_that_is_there_now() -> TestResult {
+    const DELETE: (&str, &str) = (OWNER_NAMESPACE, "<delete node='n'/>");
+    const CREATE: (&str, &str) = (NAMESPACE, "<create node='n'/>");
+    for client in [PHONE, CAROL_DESK, BOB_DESK] {
+        for is_created_by_publish in [false, true] {
+            for change in [None, Some(PURGE), Some(RETRACT)] {
+                let test = followed_node(&[client], false)?;
+                let mut expected = Vec::new();
+                for id in ["1", "2", "3"] {
+                    test.publish("n", id)??;
+                    if client == PHONE || id == "3" {
+                        expected.push(item(client, "n", id));
+                    }
+                    if id == "3" {
+                        continue;
+                    }
+                    if let Some((namespace, change)) = change {
+                        test.set_in(
+                            namespace,
+                            DESK,
+                            &change.replace("id='1'", &format!("id='{id}'")),
+                        )??;
+                        let id = id.parse()?;
+                        expected.push(match namespace {
+                            OWNER_NAMESPACE => purge(client),
+                            _ => retraction(client, "n", id..id + 1),
+                        });
+                    }
+                    test.set_in(DELETE.0, DESK, DELETE.1)??;
+                    expected.push(deletion(client));
+                    if !is_created_by_publish {
+                        test.set_in(CREATE.0, DESK, CREATE.1)??;
+                    }
+                }
+                assert_eq!(test.run()?, expected, "{is_created_by_publish} {change:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_gets_an_item_while_a_deletion_of_its_node_is_not_committed() -> TestResult {
+    for client in [CAROL_DESK, BOB_DESK] {
+        let test = followed_node(&[client], false)?;
+        test.publish("n", "2")??;
+        let nodes = test.registry.account_nodes().ok_or("missing provider")?;
+        let (alice, wire) = (key(ALICE)?, &*test.wire);
+        let mut transaction = block_on(test.storage.begin_write())?;
+        let deletion = nodes.delete_node(&alice, "n", &mut transaction, wire, wire);
+        let effects = block_on(deletion).map_err(|error| format!("{error:?}"))?;
+        assert!(effects.is_some());
+        assert_eq!(test.run()?, [item(client, "n", "2")]);
+        drop((effects, transaction));
+        test.publish("n", "3")??;
+        assert_eq!(test.run()?, [item(client, "n", "3")]);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_clients_of_the_owner_that_ask_for_a_node_get_its_items_also_after_it_is_gone() -> TestResult
+{
+    let test = followed_node(&[TABLET], true)?;
+    assert_eq!(test.online(PHONE, &["n"])?, [last_item(PHONE, "n", "1")]);
+    test.publish("n", "2")??;
+    test.set_in(OWNER_NAMESPACE, DESK, "<delete node='n'/>")??;
+    test.publish("n", "3")??;
+    let mut sent = test.run()?;
+    sent.retain(|sent| sent.starts_with(PHONE));
+    let items = ["2", "3"].map(|id| item(PHONE, "n", id));
+    assert_eq!(sent, [items[0].clone(), deletion(PHONE), items[1].clone()]);
+    Ok(())
+}

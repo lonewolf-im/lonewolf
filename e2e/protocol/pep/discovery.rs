@@ -69,7 +69,7 @@ fn accounts_and_the_server_advertise_personal_eventing() -> TestResult {
     let mut alice = user(&suite, "alice")?;
     let features = account_features();
     info(&mut alice, "alice@localhost")?.assert_xml(&format!(
-        "<query xmlns='{DISCO_INFO}'><identity category='account' type='registered'/><identity category='pubsub' type='pep'/><feature var='{DISCO_INFO}'/><feature var='http://jabber.org/protocol/disco#items'/>{features}</query>"
+        "<query xmlns='{DISCO_INFO}'><identity category='account' type='registered'/><identity category='pubsub' type='pep'/><feature var='{DISCO_INFO}'/><feature var='http://jabber.org/protocol/disco#items'/>{features}<feature var='urn:xmpp:bookmarks:1#compat-pep'/></query>"
     ))?;
     info(&mut alice, "localhost")?.assert_xml(&format!(
         "<query xmlns='{DISCO_INFO}'><identity category='pubsub' type='pep'/><identity category='server' type='im'/><feature var='{DISCO_INFO}'/><feature var='http://jabber.org/protocol/disco#items'/><feature var='http://jabber.org/protocol/pubsub#publish-options'/><feature var='jabber:iq:roster'/></query>"

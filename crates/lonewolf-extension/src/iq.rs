@@ -175,14 +175,15 @@ pub enum PreparedSet<'a, A: ChunkAllocator, S: Storage> {
     Planned(Box<dyn PlannedSet<A, S> + 'a>),
 }
 
-/// The part of a `set` that needs the write transaction. The answer is an empty result.
+/// The part of a `set` that needs the write transaction.
 pub trait PlannedSet<A: ChunkAllocator, S: Storage> {
     /// Does what [`IqHandler::set`] does. Must check that what the plan relies on still holds.
     fn apply<'a>(
         self: Box<Self>,
         transaction: &'a mut S::Write,
         hosts: &'a dyn HostLookup,
-    ) -> ExtensionFuture<'a, Result<Effects<A>, IqError>>
+        response: &'a mut Arena<A>,
+    ) -> IqFuture<'a, A>
     where
         Self: 'a;
 }
@@ -441,10 +442,7 @@ pub(crate) mod tests {
         meanwhile().await?;
         let mut transaction = storage.begin_write().await?;
         let reply = match planned {
-            Some(planned) => planned
-                .apply(&mut transaction, hosts)
-                .await
-                .map(|effects| IqReply::new(None, effects)),
+            Some(planned) => planned.apply(&mut transaction, hosts, response).await,
             None => {
                 handler
                     .set(request()?, &mut transaction, hosts, response)

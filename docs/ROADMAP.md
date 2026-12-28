@@ -176,10 +176,10 @@ Version 0.3.0 includes direct TLS (XEP-0368) and Private XML Storage (XEP-0049),
 which clients can use for legacy bookmarks. Personal eventing (XEP-0163), with the
 parts of XEP-0060, XEP-0115 and XEP-0223 that it needs, is implemented and on by
 default, but not in a release yet. Clients can use it for avatars and native
-bookmarks, which Lonewolf keeps the same as the legacy list in private XML
-(XEP-0402). The conversions for older avatars and for the legacy list in personal
-eventing remain to be implemented, so these features do not establish the full
-milestone. Extend MAM to room archives with room-specific access rules.
+bookmarks, which Lonewolf keeps the same as the legacy lists in private XML and
+in personal eventing (XEP-0402 and XEP-0048). The conversion for older avatars
+remains to be implemented, so these features do not establish the full milestone.
+Extend MAM to room archives with room-specific access rules.
 
 | XEP | Required scope | Basis |
 | --- | --- | --- |

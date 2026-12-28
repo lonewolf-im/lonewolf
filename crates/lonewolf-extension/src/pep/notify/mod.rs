@@ -8,6 +8,7 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 
 use lonewolf_storage::account::AccountKey;
+use lonewolf_storage::bookmarks::{BookmarkReads, BookmarkSource};
 use lonewolf_storage::pubsub::{PubsubError, PubsubReads, PubsubWrites, StoredPubsubItem};
 use lonewolf_storage::roster::{
     RosterError, RosterItem, RosterJid, RosterQuota, RosterReads, SubscriptionState,
@@ -19,10 +20,12 @@ use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
 
+use super::conversion::ListItem;
 use super::interest::{Directory, Introduction, NewItem, Receipt, Tracked, tracked_jid};
-use super::metrics::{NotificationKind, PepMetrics};
-use super::{Pace, Profiles};
+use super::metrics::{LegacyOperation, LegacyOutcome, NotificationKind, PepMetrics};
+use super::{Denial, Pace, Profiles};
 use crate::Deliver;
+use crate::bookmarks::{LEGACY_NAMESPACE, NATIVE_NODE};
 use crate::delivery::{DeliveryError, DeliveryHandle, FailureKind, HostLookup, SessionLookup};
 use crate::gates::Gates;
 use crate::pubsub::{
@@ -93,6 +96,16 @@ pub(super) struct Announcement {
     node: String,
     changes: Changes,
     audience: Vec<Audience>,
+    /// The rooms of the account changed, and nothing else tells it to the clients that keep them as a list.
+    needs_list: bool,
+}
+
+impl Announcement {
+    /// The same changes, for a request that is announced as a list itself.
+    pub(super) fn without_list(mut self) -> Self {
+        self.needs_list = false;
+        self
+    }
 }
 
 /// A full JID that got a subscription to a node.
@@ -113,9 +126,22 @@ impl Newcomer {
     }
 }
 
-struct Job {
-    changes: Changes,
-    audience: Vec<Audience>,
+enum Job {
+    Changes {
+        changes: Changes,
+        audience: Vec<Audience>,
+    },
+    /// The bookmarks of the account as one list, which is built only when its turn comes.
+    List { requester: Box<str> },
+}
+
+impl Job {
+    fn weight(&self) -> usize {
+        match self {
+            Self::Changes { changes, .. } => changes.weight(),
+            Self::List { .. } => 0,
+        }
+    }
 }
 
 struct Audience {
@@ -165,6 +191,7 @@ impl<S: Storage> Notifier<S> {
     ) -> Result<Option<Announcement>, Refusal> {
         let config = applied.config.as_ref();
         let mut events = std::mem::take(&mut applied.events);
+        let needs_list = applied.node == NATIVE_NODE && !events.is_empty();
         events.retain(|event| is_announced(event, config));
         let node = std::mem::take(&mut applied.node);
         let is_deleted = matches!(events.first(), Some(Event::Deleted { .. }));
@@ -183,7 +210,7 @@ impl<S: Storage> Notifier<S> {
                 let quota = &profile.ok_or(Refusal::Internal)?.quota;
                 subscribers(owner.as_str(), &node, quota, transaction).await?
             };
-            if events.is_empty() && addresses.is_empty() {
+            if events.is_empty() && addresses.is_empty() && !needs_list {
                 return Ok(None);
             }
             let mut subscriptions = Subscriptions::new(addresses);
@@ -233,7 +260,7 @@ impl<S: Storage> Notifier<S> {
                 }
             }
         }
-        if events.is_empty() {
+        if events.is_empty() && !needs_list {
             return Ok(None);
         }
         let delivers = config.is_some_and(|config| config.deliver_payloads);
@@ -250,6 +277,7 @@ impl<S: Storage> Notifier<S> {
                 requester: requester.into(),
             },
             audience,
+            needs_list,
         }))
     }
 
@@ -265,7 +293,11 @@ impl<S: Storage> Notifier<S> {
             node,
             changes,
             mut audience,
+            needs_list,
         } = announcement;
+        if changes.events.is_empty() {
+            audience.clear();
+        }
         let is_published = changes.events.iter().any(is_item);
         for Audience {
             contact,
@@ -290,10 +322,18 @@ impl<S: Storage> Notifier<S> {
             subscribed.retain(|jid| !wanting.contains(jid));
         }
         audience.retain(|audience| !audience.wanting.is_empty() || !audience.subscribed.is_empty());
-        if audience.is_empty() {
-            return;
+        // A waiting list can reach a new session after a newer last item, so the list of now has to follow it.
+        let follows = (needs_list || node == LEGACY_NAMESPACE) && self.lanes.is_busy(owner);
+        let is_needed = follows || (needs_list && !self.list_readers(owner).is_empty());
+        let list = is_needed.then(|| Job::List {
+            requester: changes.requester.clone(),
+        });
+        let changes = (!audience.is_empty()).then_some(Job::Changes { changes, audience });
+        let mut lane = None;
+        for job in changes.into_iter().chain(list) {
+            lane = lane.or(self.lanes.push(owner, job));
         }
-        let Some(lane) = self.lanes.push(owner, Job { changes, audience }) else {
+        let Some(lane) = lane else {
             return;
         };
         let notifier = Arc::clone(self);
@@ -311,14 +351,156 @@ impl<S: Storage> Notifier<S> {
 
     async fn work_off<A: ChunkAllocator>(&self, mut lane: Lane, delivery: &dyn DeliveryHandle<A>) {
         while let Some(job) = lane.next() {
-            self.fan_out(&lane.account, job, delivery).await;
+            match job {
+                Job::Changes { changes, audience } => {
+                    self.fan_out(&lane.account, changes, audience, delivery)
+                        .await;
+                }
+                Job::List { requester } => {
+                    self.send_list(&lane.account, &requester, delivery).await;
+                }
+            }
+        }
+    }
+
+    /// The resources of the account itself that keep its bookmarks as a list.
+    fn list_readers(&self, owner: &AccountKey) -> Vec<Arc<str>> {
+        let owner = owner.as_str();
+        let mut readers = Vec::new();
+        self.directory
+            .wanting((owner, owner), LEGACY_NAMESPACE, None, &mut readers);
+        readers
+    }
+
+    async fn send_list<A: ChunkAllocator>(
+        &self,
+        owner: &AccountKey,
+        requester: &str,
+        delivery: &dyn DeliveryHandle<A>,
+    ) {
+        let Some(turn) = self.gates.enter(owner).await else {
+            return;
+        };
+        let readers = self.list_readers(owner);
+        if readers.is_empty() {
+            return;
+        }
+        let list = async {
+            let Some(storage) = self.storage.get() else {
+                return Ok(None);
+            };
+            let transaction = read(storage).await?;
+            let config = self.list_config(owner, &transaction).await?;
+            if !config.deliver_notifications {
+                return Ok(None);
+            }
+            let item = ListItem::find(owner, &transaction).await?;
+            // Without any bookmark left, the clients still have to hear of it.
+            let item = item.unwrap_or_default();
+            self.list(owner, item, &config, &transaction).await
+        };
+        match list.await {
+            Ok(Some((item, payload))) => {
+                let notice = Notice::Item {
+                    node: LEGACY_NAMESPACE,
+                    item: &item.id,
+                    payload: payload.as_ref(),
+                    delayed_from: None,
+                };
+                for resource in &readers {
+                    let kind = NotificationKind::BookmarkList;
+                    self.send(owner, resource, requester, kind, &notice, delivery)
+                        .await;
+                }
+            }
+            Ok(None) => {}
+            Err(failure) => failure.log(owner),
+        }
+        drop(turn);
+        yield_to_runtime().await;
+    }
+
+    /// The configuration of the node that holds the list, whether the node exists or not.
+    async fn list_config<T: PubsubReads>(
+        &self,
+        owner: &AccountKey,
+        transaction: &T,
+    ) -> Result<NodeConfig, ReadFailure> {
+        let stored = stored_config(&self.profiles, owner, LEGACY_NAMESPACE, transaction).await?;
+        stored
+            .or_else(|| {
+                let profile = self.profiles.get(owner.domain())?;
+                Some(profile.defaults_of(LEGACY_NAMESPACE).clone())
+            })
+            .ok_or(corrupt("pubsub_node_decode"))
+    }
+
+    /// The last item of the node that holds the list, for a resource of the account itself. A client that got the list
+    /// that was published last would save it, and so undo every later change.
+    async fn last_list<T: BookmarkReads + PubsubReads>(
+        &self,
+        owner: &AccountKey,
+        recipient: (&str, &Occasion),
+        transaction: &T,
+    ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
+        let config = self.list_config(owner, transaction).await?;
+        let is_due = match recipient.1 {
+            // Other methods change the list without a new item, so what the resource already got does not count.
+            Occasion::Presence {
+                receipt: Some(_), ..
+            } => config.deliver_notifications,
+            _ => is_due(owner, LEGACY_NAMESPACE, &config, recipient, transaction).await?,
+        };
+        if !is_due {
+            return Ok(None);
+        }
+        match ListItem::find(owner, transaction).await? {
+            Some(item) => self.list(owner, item, &config, transaction).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Builds the list of an item. Returns `None` when no item can hold it.
+    async fn list<T: BookmarkReads + PubsubReads>(
+        &self,
+        owner: &AccountKey,
+        item: ListItem,
+        config: &NodeConfig,
+        transaction: &T,
+    ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
+        if !config.deliver_payloads {
+            return Ok(Some((item.item, None)));
+        }
+        let Some(profile) = self.profiles.get(owner.domain()) else {
+            return Ok(None);
+        };
+        // A deletion waits for this turn while it holds up every write of the server.
+        let is_deleted = || self.gates.is_closed(owner.as_str());
+        let item = item.build(owner, profile, is_deleted, transaction).await;
+        if is_deleted() {
+            return Ok(None);
+        }
+        let outcome = item
+            .as_ref()
+            .map_or_else(|denial| denial.outcome().into(), |_| LegacyOutcome::Ok);
+        self.metrics
+            .legacy_request(BookmarkSource::LegacyNode, LegacyOperation::Notify, outcome);
+        match item {
+            Ok(item) => {
+                let payload = payload(&item.payload).await?;
+                Ok(Some((item, Some(payload))))
+            }
+            Err(_) if outcome == LegacyOutcome::Limit => Ok(None),
+            Err(Denial::Refused(refusal)) => Err(refusal.into()),
+            Err(_) => Err(Refusal::Internal.into()),
         }
     }
 
     async fn fan_out<A: ChunkAllocator>(
         &self,
         owner: &AccountKey,
-        Job { changes, audience }: Job,
+        changes: Changes,
+        audience: Vec<Audience>,
         delivery: &dyn DeliveryHandle<A>,
     ) {
         let mut payloads = changes.payloads.iter();
@@ -669,6 +851,8 @@ impl<S: Storage> Notifier<S> {
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<usize, ReadFailure> {
+        // Before the snapshot, because a later receipt can stand for an item that the snapshot does not show.
+        let occasions: Vec<_> = nodes.iter().map(|node| occasion(node)).collect();
         let transaction = read(storage).await?;
         let entry = match contact {
             None => None,
@@ -677,18 +861,23 @@ impl<S: Storage> Notifier<S> {
                 entry => entry,
             },
         };
-        for node in nodes {
-            let occasion = occasion(node);
-            match last_item(
-                &self.profiles,
-                owner,
-                node,
-                entry.as_ref(),
-                (resource, &occasion),
-                &transaction,
-            )
-            .await
-            {
+        for (node, occasion) in nodes.iter().zip(&occasions) {
+            let recipient = (&**resource, occasion);
+            let found = if entry.is_none() && **node == *LEGACY_NAMESPACE {
+                self.last_list(owner, recipient, &transaction).await
+            } else {
+                let contact = entry.as_ref();
+                last_item(
+                    &self.profiles,
+                    owner,
+                    node,
+                    contact,
+                    recipient,
+                    &transaction,
+                )
+                .await
+            };
+            match found {
                 Ok(None) => {}
                 Ok(Some((item, payload))) => {
                     let notice = Notice::Item {
@@ -710,7 +899,7 @@ impl<S: Storage> Notifier<S> {
                     if let Occasion::Presence {
                         receipt: Some(receipt),
                         ..
-                    } = &occasion
+                    } = occasion
                         && is_handed_over
                     {
                         receipt.receive();
@@ -861,6 +1050,18 @@ impl From<ReadFailure> for Refusal {
     }
 }
 
+impl From<Refusal> for ReadFailure {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Storage { kind, operation } => Self { kind, operation },
+            _ => Self {
+                kind: StorageErrorKind::Other,
+                operation: "bookmark_list_build",
+            },
+        }
+    }
+}
+
 fn pubsub_failure(error: &PubsubError, operation: &'static str) -> ReadFailure {
     let kind = match error {
         PubsubError::Storage(error) => error.kind(),
@@ -951,26 +1152,37 @@ async fn stored_config<T: PubsubReads>(
         .transpose()
 }
 
+/// Whether a node with this configuration sends its last item to the resource on this occasion.
+async fn is_due<T: PubsubReads>(
+    owner: &AccountKey,
+    node: &str,
+    config: &NodeConfig,
+    (resource, occasion): (&str, &Occasion),
+    transaction: &T,
+) -> Result<bool, ReadFailure> {
+    if !config.deliver_notifications || !occasion.calls_for(config.send_last_item) {
+        return Ok(false);
+    }
+    match occasion {
+        Occasion::Presence { .. } => Ok(true),
+        Occasion::Subscription => has_subscription(owner, node, resource, transaction).await,
+    }
+}
+
 /// The newest item of a node that sends it on this occasion, for the owner or for a contact that may read the node.
 async fn last_item<T: PubsubReads>(
     profiles: &Profiles,
     owner: &AccountKey,
     node: &str,
     contact: Option<&RosterItem>,
-    (resource, occasion): (&str, &Occasion),
+    recipient: (&str, &Occasion),
     transaction: &T,
 ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
     let Some(config) = stored_config(profiles, owner, node, transaction).await? else {
         return Ok(None);
     };
-    if !config.deliver_notifications
-        || !occasion.calls_for(config.send_last_item)
-        || !contact.is_none_or(|contact| admits(&config, contact))
-    {
-        return Ok(None);
-    }
-    if matches!(occasion, Occasion::Subscription)
-        && !has_subscription(owner, node, resource, transaction).await?
+    if !contact.is_none_or(|contact| admits(&config, contact))
+        || !is_due(owner, node, &config, recipient, transaction).await?
     {
         return Ok(None);
     }

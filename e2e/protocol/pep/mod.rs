@@ -7,6 +7,7 @@ mod capabilities;
 mod discovery;
 mod keys;
 mod last_item;
+mod legacy_bookmarks;
 mod metrics;
 mod nodes;
 mod notifications;

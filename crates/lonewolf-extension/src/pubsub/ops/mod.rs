@@ -22,7 +22,7 @@ use crate::iq::XmlSpace;
 mod edit;
 mod subscriptions;
 
-pub(crate) use edit::{Edit, Edited, edit, every_item, every_item_id, item_limit};
+pub(crate) use edit::{Edit, Edited, close_node, edit, every_item, every_item_id, item_limit};
 pub(crate) use subscriptions::subscribers;
 pub use subscriptions::{Subscribed, subscribe, unsubscribe};
 
@@ -85,22 +85,78 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
     transaction: &mut T,
     response: &mut Arena<A>,
 ) -> Result<Applied, Refusal> {
-    let profile = context.profile;
+    let config = published_under(context, request, transaction).await?;
+    let payload = encode_publication(context, request, publication, response).await?;
+    store_publication(
+        context,
+        request,
+        publication,
+        (&config, payload),
+        transaction,
+        response,
+    )
+    .await
+}
+
+/// Publishes like [`publish`], with the payload that [`encode_publication`] returned.
+pub(crate) async fn publish_encoded<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
+    context: &Context<'_>,
+    request: &Publish<'_, Arena<A>>,
+    publication: Publication<'_>,
+    payload: String,
+    transaction: &mut T,
+    response: &mut Arena<A>,
+) -> Result<Applied, Refusal> {
+    let config = published_under(context, request, transaction).await?;
+    store_publication(
+        context,
+        request,
+        publication,
+        (&config, payload),
+        transaction,
+        response,
+    )
+    .await
+}
+
+/// The configuration of the node, which this creates when there is none.
+async fn published_under<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
+    context: &Context<'_>,
+    request: &Publish<'_, Arena<A>>,
+    transaction: &mut T,
+) -> Result<NodeConfig, Refusal> {
     require_owner(context)?;
-    let config = match read_node(context, request.node, transaction).await? {
-        Some((_, config)) => {
-            if !request.options.is_met_by(&config) {
-                return Err(Refusal::PreconditionNotMet);
-            }
-            config
+    match read_node(context, request.node, transaction).await? {
+        Some((_, config)) if !request.options.is_met_by(&config) => {
+            Err(Refusal::PreconditionNotMet)
         }
-        None => create_node(context, request.node, &request.options, transaction).await?,
-    };
+        Some((_, config)) => Ok(config),
+        None => create_node(context, request.node, &request.options, transaction).await,
+    }
+}
+
+/// Checks the payload of a publish and returns the XML to store.
+pub(crate) async fn encode_publication<A: ChunkAllocator>(
+    context: &Context<'_>,
+    request: &Publish<'_, Arena<A>>,
+    publication: Publication<'_>,
+    scratch: &mut Arena<A>,
+) -> Result<String, Refusal> {
     let inherited = Inherited {
         lang: request.lang.or(publication.lang),
         space: request.space.or(publication.space),
     };
-    let payload = encode_payload(&request.payload, inherited, profile, response).await?;
+    encode_payload(&request.payload, inherited, context.profile, scratch).await
+}
+
+async fn store_publication<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
+    context: &Context<'_>,
+    request: &Publish<'_, Arena<A>>,
+    publication: Publication<'_>,
+    (config, payload): (&NodeConfig, String),
+    transaction: &mut T,
+    response: &mut Arena<A>,
+) -> Result<Applied, Refusal> {
     let generated;
     let id = match request.item {
         Some(id) => id,
@@ -115,14 +171,14 @@ pub async fn publish<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
         published_at: publication.published_at,
         payload: &payload,
     };
-    let events = put_item(context, request.node, &config, item, transaction).await?;
+    let events = put_item(context, request.node, config, item, transaction).await?;
     let reply = published_in(request.node, id, response).map_err(reply_refusal)?;
     Ok(Applied {
         node: request.node.into(),
         payload: Some(reply),
         events,
         published: vec![payload],
-        config: Some(config),
+        config: Some(config.clone()),
         former_subscribers: Vec::new(),
     })
 }
@@ -303,18 +359,59 @@ pub async fn retrieve<A: ChunkAllocator, T: PubsubReads>(
     response: &mut Arena<A>,
 ) -> Result<Element, Refusal> {
     let stored = readable_node(context, request.node, transaction).await?;
-    let window = Window::of(
-        request.paging,
-        request.max_items.filter(|_| request.ids.is_empty()),
-    )?;
-    let mut page = if request.ids.is_empty() {
-        newest(context, request.node, &stored, window, transaction).await?
-    } else {
-        wanted(context, request, window, transaction).await?
+    let window = Window::of_items(request)?;
+    let mut page = asked(context, request, &stored, window, transaction).await?;
+    page.reply_in(request.node, window, None, response).await
+}
+
+/// Retrieves like [`retrieve`] for the owner, but the item `newest` has the payload that `show` builds. It must be the
+/// newest one of the node. A node without items, or no node, counts as one that holds only this item.
+///
+/// Calls `show` only when the reply holds the item.
+pub(crate) async fn retrieve_showing<A: ChunkAllocator, T: PubsubReads, E: From<Refusal>>(
+    context: &Context<'_>,
+    request: &Items<'_>,
+    newest: &StoredPubsubItem,
+    show: impl AsyncFnOnce(&mut Arena<A>) -> Result<Element, E>,
+    transaction: &T,
+    response: &mut Arena<A>,
+) -> Result<Element, E> {
+    require_owner(context)?;
+    let window = Window::of_items(request)?;
+    let mut page = match read_node(context, request.node, transaction).await? {
+        Some((stored, _)) if stored.items > 0 => {
+            asked(context, request, &stored, window, transaction).await?
+        }
+        _ => {
+            let mut page = Page::new(window, ITEM_MARKUP);
+            page.count = Some(1);
+            if window.holds(newest) {
+                page.offer(newest.clone());
+            }
+            page
+        }
     };
-    let items = page.decode_in(response).await?;
-    let set = page.set_in(window, response).map_err(reply_refusal)?;
-    retrieved_in(request.node, items.into_iter().rev(), set, response).map_err(reply_refusal)
+    let is_newest = |item: &StoredPubsubItem| item.sequence == newest.sequence;
+    let shown = if page.items.first().is_some_and(is_newest) {
+        Some(show(response).await?)
+    } else {
+        None
+    };
+    Ok(page.reply_in(request.node, window, shown, response).await?)
+}
+
+async fn asked<T: PubsubReads>(
+    context: &Context<'_>,
+    request: &Items<'_>,
+    stored: &StoredPubsubNode,
+    window: Window,
+    transaction: &T,
+) -> Result<Page, Refusal> {
+    if request.ids.is_empty() {
+        newest(context, request.node, stored, window, transaction).await
+    } else {
+        wanted(context, request, window, transaction).await
+    }
 }
 
 pub async fn discover_node<A: ChunkAllocator, T: PubsubReads>(
@@ -360,6 +457,15 @@ struct Window {
 }
 
 impl Window {
+    fn of_items(request: &Items<'_>) -> Result<Self, Refusal> {
+        let max_items = request.max_items.filter(|_| request.ids.is_empty());
+        Self::of(request.paging, max_items)
+    }
+
+    fn holds(self, item: &StoredPubsubItem) -> bool {
+        self.before.is_none_or(|before| item.sequence < before)
+    }
+
     fn of(
         paging: Option<rsm::Request<'_>>,
         max_items: Option<NonZeroU32>,
@@ -445,13 +551,31 @@ impl Page {
         self.overhead + escaped_len(&item.id, true) + item.payload.len()
     }
 
-    /// Decodes the items and drops the oldest ones when their elements take too much memory.
+    async fn reply_in<A: ChunkAllocator>(
+        &mut self,
+        node: &str,
+        window: Window,
+        shown: Option<Element>,
+        response: &mut Arena<A>,
+    ) -> Result<Element, Refusal> {
+        let items = self.decode_in(shown, response).await?;
+        let set = self.set_in(window, response).map_err(reply_refusal)?;
+        retrieved_in(node, items.into_iter().rev(), set, response).map_err(reply_refusal)
+    }
+
+    /// Decodes the items and drops the oldest ones when their elements take too much memory. The newest one has the
+    /// payload `shown` if there is one.
     async fn decode_in<A: ChunkAllocator>(
         &mut self,
+        mut shown: Option<Element>,
         response: &mut Arena<A>,
     ) -> Result<Vec<Element>, Refusal> {
         let mut decoded = Vec::with_capacity(self.items.len());
         for item in &self.items {
+            if let Some(payload) = shown.take() {
+                decoded.push(item_in(&item.id, payload, response).map_err(reply_refusal)?);
+                continue;
+            }
             let payload = stored_payload(item).await?;
             let memory = response.stats().reserved_bytes + payload.arena().stats().reserved_bytes;
             if memory > MAX_REPLY_MEMORY && !decoded.is_empty() {
@@ -586,7 +710,7 @@ async fn wanted<T: PubsubReads>(
         };
         read += row_len(context, request.node, &item);
         count += 1;
-        if window.before.is_none_or(|before| item.sequence < before) {
+        if window.holds(&item) {
             page.offer(item);
         }
     }
@@ -747,7 +871,7 @@ async fn create_node<T: PubsubWrites>(
 }
 
 /// Checks a payload and returns the XML to store, which keeps the language and the space directive around it.
-async fn encode_payload<A: ChunkAllocator>(
+pub(crate) async fn encode_payload<A: ChunkAllocator>(
     payload: &ElementRef<'_, Arena<A>>,
     inherited: Inherited<'_>,
     profile: &Profile,

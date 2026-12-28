@@ -495,6 +495,23 @@ impl Harness {
         Ok(())
     }
 
+    /// Runs `work`, with `meanwhile` while its first message is on its way.
+    pub(in crate::pep) fn while_sending(
+        &self,
+        work: Deliver<G>,
+        meanwhile: impl FnOnce() -> TestResult,
+    ) -> TestResult {
+        let (release, held) = async_channel::bounded(1);
+        *self.wire.held.borrow_mut() = Some(held);
+        let mut work = pin!(work(&*self.wire));
+        while self.wire.held.borrow().is_some() {
+            assert!(waits(work.as_mut()));
+        }
+        meanwhile()?;
+        release.try_send(())?;
+        Ok(block_on(work)?)
+    }
+
     pub(in crate::pep) fn next_work(&self) -> Option<Deliver<G>> {
         self.wire.detached.borrow_mut().pop_front()
     }
@@ -1592,6 +1609,44 @@ fn a_new_item_waits_for_a_last_item_that_is_on_its_way() -> TestResult {
         test.sent(),
         [last_item(PHONE, "n", "1"), item(PHONE, "n", "2")]
     );
+    Ok(())
+}
+
+#[test]
+fn an_item_that_is_published_while_the_last_items_go_out_is_not_lost() -> TestResult {
+    for resource in [PHONE, CAROL_DESK, BOB_DESK] {
+        for is_notified in [false, true] {
+            let test = Harness::new()?;
+            test.wire.bound.borrow_mut().push(resource);
+            test.publish("a", "1")??;
+            test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
+            if resource == BOB_DESK {
+                let wants = &["a", "n"];
+                test.contact_presence(ALICE, resource, ContactPresenceKind::Available, wants)?;
+            } else {
+                test.presence(resource, PresenceTransition::Initial, &["a", "n"])?;
+            }
+            let request = test.next_work().ok_or("missing request")?;
+            test.follow("n", resource)?;
+            assert!(test.run()?.is_empty());
+            test.publish("n", "1")??;
+            let mut received = if is_notified { test.run()? } else { Vec::new() };
+            block_on(request(&*test.wire))?;
+            let walk = test.wire.detached.borrow_mut().pop_back();
+            test.while_sending(walk.ok_or("missing catch-up")?, || {
+                test.publish("n", "2")??;
+                Ok(())
+            })?;
+            received.extend(test.run()?);
+            received.retain(|message| message.contains("node=\"n\""));
+            let first = if is_notified { item } else { last_item };
+            assert_eq!(
+                received,
+                [first(resource, "n", "1"), item(resource, "n", "2")],
+                "{resource} {is_notified}"
+            );
+        }
+    }
     Ok(())
 }
 

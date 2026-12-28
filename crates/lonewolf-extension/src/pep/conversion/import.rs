@@ -4,27 +4,35 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use lonewolf_storage::account::AccountKey;
-use lonewolf_storage::bookmarks::BookmarkReads;
+use lonewolf_storage::bookmarks::{BookmarkReads, BookmarkSource};
 use lonewolf_storage::private::PrivateXmlReads;
+use lonewolf_storage::pubsub::PubsubReads;
 use lonewolf_storage::{Storage, WriteTransaction};
 use lonewolf_util::arena::ChunkAllocator;
 
-use super::super::metrics::{ChangeSource, ImportOutcome, Method};
-use super::super::{News, Pace, Pep, storage_refusal, unix_now};
+use super::super::metrics::{ChangeSource, ImportOutcome};
+use super::super::{Denial, Pace, Pep, news_of, storage_refusal, unix_now};
+use super::node::last_item;
 use super::{
-    Document, LIST_DECODE, StoredList, Tally, encode_room, has_valid_id, is_imported, load_list,
-    mark_imported, stored_list,
+    Document, LIST_DECODE, ListFault, StoredList, Tally, encode_room, has_valid_id, is_imported,
+    load_list, mark_imported, stored_list,
 };
 use crate::Effects;
-use crate::bookmarks::{ListMode, NATIVE_NODE, read_legacy};
+use crate::bookmarks::{LEGACY_NAMESPACE, ListMode, NATIVE_NODE, read_legacy};
 use crate::delivery::{DeliveryError, DeliveryFuture, DeliveryHandle, FailureKind};
 use crate::detached::Unreadable;
 use crate::observer::{SessionChange, SessionEvent, SessionObserver};
-use crate::pubsub::{Edit, Edited, Profile, Refusal, edit, every_item_id, item_limit, unreadable};
+use crate::pubsub::{
+    Edit, Edited, Profile, Refusal, close_node, edit, every_item_id, item_limit, unreadable,
+};
 
-/// Adds the bookmarks that private XML stored before to the native ones, once for each account, when a session starts.
-/// The session waits for it, so that its first request finds all bookmarks.
-pub(in crate::pep) struct BookmarkImport<S>(pub(in crate::pep) Arc<Pep<S>>);
+/// Adds the bookmarks of the lists stored before to the native ones, once for each account and method, when a session
+/// starts. The session waits for it, so that its first request finds all bookmarks.
+pub(in crate::pep) struct BookmarkImport<S> {
+    pub(in crate::pep) pep: Arc<Pep<S>>,
+    /// The first one that holds a room decides about its fields.
+    pub(in crate::pep) sources: &'static [BookmarkSource],
+}
 
 impl<A: ChunkAllocator, S: Storage> SessionObserver<A, S> for BookmarkImport<S> {
     fn session_changed<'a>(
@@ -38,17 +46,21 @@ impl<A: ChunkAllocator, S: Storage> SessionObserver<A, S> for BookmarkImport<S> 
                 return Ok(());
             }
             let owner = AccountKey::try_from(change.session.bare()).map_err(|_| DeliveryError)?;
-            match self.0.import(&owner, storage, delivery).await {
-                Ok(Some(effects)) => (effects.deliver)(delivery).await,
-                Ok(None) => Ok(()),
-                Err(refusal) => {
-                    self.0
-                        .metrics
-                        .bookmark_import(Method::PrivateXml, ImportOutcome::Failed);
-                    log_failure(&owner, refusal);
-                    Ok(())
+            for source in self.sources {
+                match self.pep.import(&owner, *source, storage, delivery).await {
+                    Ok(Some(effects)) => (effects.deliver)(delivery).await?,
+                    Ok(None) => {}
+                    Err(denial) => {
+                        self.pep
+                            .metrics
+                            .bookmark_import(*source, ImportOutcome::Failed);
+                        log_failure(&owner, denial);
+                        // A later list must not bring a room that this one holds with other fields.
+                        break;
+                    }
                 }
             }
+            Ok(())
         })
     }
 }
@@ -63,16 +75,34 @@ struct Candidates {
 }
 
 impl Candidates {
-    async fn read(document: &Document, profile: &Profile) -> Result<Self, Refusal> {
-        let list = document.value().resolve(document.arena())?;
+    async fn load(owner: &AccountKey, xml: &StoredList, profile: &Profile) -> Result<Self, Denial> {
+        match load_list(xml).await {
+            Ok(document) => Self::read(&document, profile).await,
+            // No later attempt can read it either.
+            Err(error @ Unreadable::Corrupt) => {
+                log_failure(owner, unreadable(error, LIST_DECODE).into());
+                Ok(Self::default())
+            }
+            Err(error @ Unreadable::Overloaded) => Err(unreadable(error, LIST_DECODE).into()),
+        }
+    }
+
+    async fn read(document: &Document, profile: &Profile) -> Result<Self, Denial> {
+        let list = document
+            .value()
+            .resolve(document.arena())
+            .map_err(Refusal::from)?;
         let list = read_legacy(&list, ListMode::Lenient).map_err(|_| Refusal::Internal)?;
         let mut rooms = Vec::with_capacity(list.rooms().len());
         let mut pace = Pace::default();
         for room in list.rooms() {
             let payload = match encode_room(room, None, profile).await {
                 Ok(payload) => has_valid_id(room).then_some(payload),
-                Err(Refusal::PayloadTooBig { .. } | Refusal::PayloadTooComplex) => None,
-                Err(refusal) => return Err(refusal),
+                Err(
+                    Denial::List(ListFault::RoomTooBig { .. })
+                    | Denial::Refused(Refusal::PayloadTooComplex),
+                ) => None,
+                Err(denial) => return Err(denial),
             };
             pace.spend(payload.as_ref().map_or(0, String::len)).await;
             rooms.push((room.jid.into(), payload));
@@ -90,36 +120,29 @@ impl<S: Storage> Pep<S> {
     async fn import<A: ChunkAllocator>(
         &self,
         owner: &AccountKey,
+        source: BookmarkSource,
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
-    ) -> Result<Option<Effects<A>>, Refusal> {
+    ) -> Result<Option<Effects<A>>, Denial> {
         let snapshot = storage
             .begin_read()
             .await
             .map_err(|error| storage_refusal(&error, "bookmark_import_read"))?;
-        let pending = pending_list(owner, &snapshot).await?;
+        let pending = pending_list(owner, source, &snapshot).await?;
         drop(snapshot);
         let Some(xml) = pending else {
             return Ok(None);
         };
         let context = self.owned(owner)?;
         // Every other write of the server waits while a write transaction is open, so this comes first.
-        let mut candidates = match load_list(&xml).await {
-            Ok(document) => Candidates::read(&document, context.profile).await?,
-            // No later attempt can read it either.
-            Err(error @ Unreadable::Corrupt) => {
-                log_failure(owner, unreadable(error, LIST_DECODE));
-                Candidates::default()
-            }
-            Err(error @ Unreadable::Overloaded) => return Err(unreadable(error, LIST_DECODE)),
-        };
+        let mut candidates = Candidates::load(owner, &xml, context.profile).await?;
 
         let mut transaction = storage
             .begin_write()
             .await
             .map_err(|error| storage_refusal(&error, "bookmark_import_write"))?;
         // Meanwhile another session can have imported or replaced the list, or the account can be gone.
-        if pending_list(owner, &transaction).await? != Some(xml) {
+        if pending_list(owner, source, &transaction).await? != Some(xml) {
             return Ok(None);
         }
         let skipped = candidates.skipped;
@@ -153,7 +176,10 @@ impl<S: Storage> Pep<S> {
         tally.added = applied.published.len();
         left_out -= tally.added;
         tally.skipped = skipped + left_out;
-        mark_imported(owner, &mut transaction).await?;
+        if source == BookmarkSource::LegacyNode {
+            close_node(&context, LEGACY_NAMESPACE, &mut transaction).await?;
+        }
+        mark_imported(owner, source, &mut transaction).await?;
         let announcement = self
             .notifier
             .prepare(
@@ -181,31 +207,39 @@ impl<S: Storage> Pep<S> {
                 "bookmark import reached a limit"
             );
         }
-        let news = announcement.map(|news| (owner.clone(), News::Change(news)));
         Ok(Some(self.effects(
             move |metrics| {
-                metrics.bookmark_import(Method::PrivateXml, outcome);
+                metrics.bookmark_import(source, outcome);
                 tally.record(ChangeSource::Import, metrics);
             },
-            news,
+            news_of(owner, announcement),
         )))
     }
 }
 
 /// The stored list, unless the account needs no import anymore.
-async fn pending_list<T: BookmarkReads + PrivateXmlReads>(
+async fn pending_list<T: BookmarkReads + PrivateXmlReads + PubsubReads>(
     owner: &AccountKey,
+    source: BookmarkSource,
     transaction: &T,
 ) -> Result<Option<StoredList>, Refusal> {
-    if is_imported(owner, transaction).await? {
+    if is_imported(owner, source, transaction).await? {
         return Ok(None);
     }
-    stored_list(owner, transaction).await
+    match source {
+        BookmarkSource::PrivateXml => stored_list(owner, transaction).await,
+        BookmarkSource::LegacyNode => {
+            let item = last_item(owner, LEGACY_NAMESPACE, transaction).await?;
+            Ok(item.map(|item| Ok(item.payload.into())))
+        }
+    }
 }
 
-fn log_failure(owner: &AccountKey, refusal: Refusal) {
-    let (failure_kind, operation) = match refusal {
-        Refusal::Storage { kind, operation } => (FailureKind::Storage(kind).as_str(), operation),
+fn log_failure(owner: &AccountKey, denial: Denial) {
+    let (failure_kind, operation) = match denial {
+        Denial::Refused(Refusal::Storage { kind, operation }) => {
+            (FailureKind::Storage(kind).as_str(), operation)
+        }
         _ => ("internal", "bookmark_import"),
     };
     tracing::error!(

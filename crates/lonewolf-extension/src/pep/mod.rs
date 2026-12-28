@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
+use lonewolf_storage::bookmarks::BookmarkSource;
 use lonewolf_storage::pubsub::{PubsubQuota, PubsubReads};
 use lonewolf_storage::roster::RosterReads;
 use lonewolf_storage::{Storage, StorageError};
@@ -19,11 +20,12 @@ use prometheus_client::collector::Collector;
 use serde::Deserialize;
 
 use crate::account::AccountHandler;
-use crate::bookmarks::{COMPAT_FEATURE, Link, NATIVE_NODE};
+use crate::bookmarks::{COMPAT_FEATURE, COMPAT_PEP_FEATURE, LEGACY_NAMESPACE, Link, NATIVE_NODE};
 use crate::delivery::{DeliveryFuture, DeliveryHandle, HandlerError, HostLookup};
 use crate::discovery::{DiscoScope, Identity};
+use crate::gates::Gates;
 use crate::iq::{
-    IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope,
+    IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestType, IqRoute, IqScope, PreparedSet,
 };
 use crate::pubsub::{
     AccessModel, Action, Configure, Context, Envelope, MaxItems, NAMESPACE, NodeConfig,
@@ -44,8 +46,8 @@ mod notify;
 mod operator;
 mod requester;
 
-use conversion::BookmarkImport;
 pub(crate) use conversion::ListPlan;
+use conversion::{BookmarkImport, ListFault};
 use interest::{Directory, InterestSink, Introduction, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Newcomer, Notifier};
@@ -60,7 +62,7 @@ const IDENTITY: Identity = Identity {
     name: None,
 };
 const PUBLISH_OPTIONS_FEATURE: &str = "http://jabber.org/protocol/pubsub#publish-options";
-const ACCOUNT_FEATURES: [&str; 29] = [
+const ACCOUNT_FEATURES: [&str; 30] = [
     NAMESPACE,
     "http://jabber.org/protocol/pubsub#pubsub-on-a-jid",
     "http://jabber.org/protocol/pubsub#publish",
@@ -90,6 +92,7 @@ const ACCOUNT_FEATURES: [&str; 29] = [
     "http://jabber.org/protocol/pubsub#last-published",
     "http://jabber.org/protocol/pubsub#presence-notifications",
     "http://jabber.org/protocol/pubsub#presence-subscribe",
+    COMPAT_PEP_FEATURE,
 ];
 const MAX_NODE_SUBSCRIPTIONS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
@@ -143,17 +146,21 @@ impl PepOptions {
             title: String::new(),
             payload_type: String::new(),
         };
-        // The options of XEP-0402 §3.3, so that no client can show the rooms of an account to its contacts.
-        let bookmarks = NodeConfig {
+        // Private, so that no client can show the rooms of an account to its contacts.
+        let bookmark_list = NodeConfig {
             access: AccessModel::Whitelist,
+            ..defaults.clone()
+        };
+        // The options of XEP-0402 §3.3.
+        let bookmarks = NodeConfig {
             max_items: MaxItems::Max,
             send_last_item: SendLastItem::Never,
-            ..defaults.clone()
+            ..bookmark_list.clone()
         };
         Profile {
             defaults,
             access_models: &AccessModel::ALL,
-            reserved: vec![(NATIVE_NODE, bookmarks)],
+            reserved: vec![(NATIVE_NODE, bookmarks), (LEGACY_NAMESPACE, bookmark_list)],
             max_items: self.max_items,
             max_item_bytes: self.max_item_bytes,
             quota: PubsubQuota {
@@ -191,6 +198,7 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory<A, S> 
             directory,
             metrics,
             storage,
+            saves: self.link.saves(),
         });
         self.link.keep_bookmarks(hosts, pep.clone());
         Ok(Arc::new(PepExtension {
@@ -254,6 +262,8 @@ struct Pep<S> {
     metrics: Arc<PepMetrics>,
     /// Set before the server accepts connections.
     storage: Arc<OnceLock<S>>,
+    /// The turns of the requests that replace every bookmark of an account.
+    saves: Arc<Gates>,
 }
 
 impl<S: Storage> CollectorSource for Pep<S> {
@@ -295,10 +305,15 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for PepExtension<A, S> {
         for feature in ACCOUNT_FEATURES {
             slots.disco_feature(DiscoScope::Account, feature);
         }
+        let mut sources: &[_] = &[BookmarkSource::LegacyNode];
         if self.link.stores_private(host) {
             slots.disco_feature(DiscoScope::Account, COMPAT_FEATURE);
-            slots.session_observer(Arc::new(BookmarkImport(pep.clone())));
+            sources = &[BookmarkSource::PrivateXml, BookmarkSource::LegacyNode];
         }
+        slots.session_observer(Arc::new(BookmarkImport {
+            pep: pep.clone(),
+            sources,
+        }));
         slots.disco_identity(DiscoScope::Server, IDENTITY);
         slots.disco_feature(DiscoScope::Server, PUBLISH_OPTIONS_FEATURE);
         let observer = Arc::new(pep.observer());
@@ -343,6 +358,7 @@ enum Denial {
     Hidden,
     /// The account changes its nodes faster than its subscribers can be notified.
     Behind,
+    List(ListFault),
     Refused(Refusal),
 }
 
@@ -360,6 +376,7 @@ impl From<Denial> for HandlerError {
                 StanzaErrorCondition::ResourceConstraint,
                 StanzaErrorText::Static("Too many notifications of earlier changes are waiting."),
             ),
+            Denial::List(fault) => fault.into(),
             Denial::Refused(refusal) => refusal.into(),
         }
     }
@@ -380,6 +397,7 @@ impl Denial {
         let refusal = match self {
             Self::Hidden => return RequestOutcome::Hidden,
             Self::Behind => return RequestOutcome::Limit,
+            Self::List(fault) => return fault.outcome(),
             Self::Refused(refusal) => refusal,
         };
         match refusal {
@@ -428,8 +446,18 @@ struct Answer {
 }
 
 enum News {
-    Change(Announcement),
+    /// The changes of one request, each to another node.
+    Changes(Vec<Announcement>),
     Subscription(Newcomer),
+}
+
+/// What to send for changes, if anyone hears of them.
+fn news_of(
+    owner: &AccountKey,
+    announcements: impl IntoIterator<Item = Announcement>,
+) -> Option<(AccountKey, News)> {
+    let announcements: Vec<_> = announcements.into_iter().collect();
+    (!announcements.is_empty()).then(|| (owner.clone(), News::Changes(announcements)))
 }
 
 fn operation(action: Action) -> Operation {
@@ -493,7 +521,7 @@ impl<S: Storage> Pep<S> {
         let pep = self.clone();
         // The turn of the owner keeps the notifications of several sessions in the order of their commits.
         let accounts = match &news {
-            Some((owner, News::Change(_))) => vec![owner.clone()],
+            Some((owner, News::Changes(_))) => vec![owner.clone()],
             Some((_, News::Subscription(_))) | None => Vec::new(),
         };
         // Effects run only after the commit, so a write that fails to commit is neither counted nor announced.
@@ -501,9 +529,11 @@ impl<S: Storage> Pep<S> {
             count(&pep.metrics);
             let mut introduction = Introduction::default();
             match news {
-                Some((owner, News::Change(announcement))) => {
-                    pep.notifier
-                        .announce(&owner, announcement, &mut introduction, delivery);
+                Some((owner, News::Changes(announcements))) => {
+                    for announcement in announcements {
+                        pep.notifier
+                            .announce(&owner, announcement, &mut introduction, delivery);
+                    }
                 }
                 Some((owner, News::Subscription(newcomer))) => {
                     pep.notifier.greet(&owner, newcomer, delivery);
@@ -546,6 +576,12 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                     standing: &relation.standing(&groups),
                 };
                 let payload = match action {
+                    Request::Items(items)
+                        if relation == Relation::Owner && items.node == LEGACY_NAMESPACE =>
+                    {
+                        self.retrieve_list(&owner, &items, transaction, response)
+                            .await?
+                    }
                     Request::Items(items) => {
                         retrieve(&context, &items, transaction, response).await?
                     }
@@ -618,6 +654,33 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
         })
     }
 
+    fn prepare_set<'a, 'f>(
+        &'a self,
+        request: IqRequest<'a, A>,
+        storage: &'f S,
+        hosts: &'f dyn HostLookup,
+        response: &'f mut Arena<A>,
+    ) -> ExtensionFuture<'f, Result<PreparedSet<'a, A, S>, IqError>>
+    where
+        'a: 'f,
+    {
+        Box::pin(async move {
+            let owner = owner(request.target).ok();
+            let Some(owner) = owner.filter(|owner| is_owner(owner, request.sender)) else {
+                self.refuse_set(request, storage, hosts).await?;
+                return Ok(PreparedSet::Unplanned);
+            };
+            let parties = (publication(&request), request.sessions);
+            match self.published_list(&owner, request.payload) {
+                Some(list) => {
+                    self.prepare_list(owner, parties, list, storage, response)
+                        .await
+                }
+                None => Ok(PreparedSet::Unplanned),
+            }
+        })
+    }
+
     fn set<'a>(
         &'a self,
         request: IqRequest<'a, A>,
@@ -626,6 +689,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
         response: &'a mut Arena<A>,
     ) -> IqFuture<'a, A> {
         Box::pin(async move {
+            let publication = publication(&request);
             let envelope = Envelope::read(request.payload);
             let operation = operation_of(&envelope);
             let result = async {
@@ -667,21 +731,14 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                         });
                     }
                     _ if self.notifier.is_behind(&owner) => return Err(Denial::Behind),
-                    Request::Publish(publish_request) => {
-                        let publication = Publication {
-                            publisher: request.sender.as_str(),
-                            published_at: unix_now(),
-                            lang: request.lang,
-                            space: request.space,
-                        };
-                        publish(
-                            &context,
-                            &publish_request,
-                            publication,
-                            transaction,
-                            response,
-                        )
-                        .await?
+                    // Only a planned publish keeps the bookmarks and their list the same.
+                    Request::Publish(wanted)
+                        if relation == Relation::Owner && wanted.node == LEGACY_NAMESPACE =>
+                    {
+                        return Err(Refusal::Internal.into());
+                    }
+                    Request::Publish(wanted) => {
+                        publish(&context, &wanted, publication, transaction, response).await?
                     }
                     Request::Retract(retraction) => {
                         retract(&context, &retraction, transaction).await?
@@ -709,7 +766,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                     .await?;
                 Ok(Answer {
                     payload: applied.payload,
-                    news: announcement.map(|announcement| (owner, News::Change(announcement))),
+                    news: news_of(&owner, announcement),
                 })
             }
             .await;
@@ -765,6 +822,15 @@ async fn require_account<T: AccountReads>(
         Ok(None) => Err(Denial::Hidden),
         Err(AccountError::Storage(error)) => Err(storage_refusal(&error, "account_read").into()),
         Err(_) => Err(Refusal::Internal.into()),
+    }
+}
+
+fn publication<'a, A: ChunkAllocator>(request: &IqRequest<'a, A>) -> Publication<'a> {
+    Publication {
+        publisher: request.sender.as_str(),
+        published_at: unix_now(),
+        lang: request.lang,
+        space: request.space,
     }
 }
 

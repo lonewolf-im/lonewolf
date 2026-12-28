@@ -82,7 +82,7 @@ fn blocking_is_default_and_advertised_per_host() -> TestResult {
     mutually_subscribe(&mut alice, "alice", &mut bob, "bob")?;
     bob.send("<iq type='get' to='alice@localhost' id='account'><query xmlns='http://jabber.org/protocol/disco#info'/></iq>")?;
     let eventing = account_features();
-    bob.expect_xml(&format!("<iq xmlns='jabber:client' type='result' id='account' from='alice@localhost' to='bob@localhost/desk'><query xmlns='http://jabber.org/protocol/disco#info'><identity category='account' type='registered'/><identity category='pubsub' type='pep'/><feature var='http://jabber.org/protocol/disco#info'/><feature var='http://jabber.org/protocol/disco#items'/>{eventing}<feature var='urn:xmpp:bookmarks:1#compat'/><feature var='urn:xmpp:ping'/><feature var='vcard-temp'/></query></iq>"))?;
+    bob.expect_xml(&format!("<iq xmlns='jabber:client' type='result' id='account' from='alice@localhost' to='bob@localhost/desk'><query xmlns='http://jabber.org/protocol/disco#info'><identity category='account' type='registered'/><identity category='pubsub' type='pep'/><feature var='http://jabber.org/protocol/disco#info'/><feature var='http://jabber.org/protocol/disco#items'/>{eventing}<feature var='urn:xmpp:bookmarks:1#compat'/><feature var='urn:xmpp:bookmarks:1#compat-pep'/><feature var='urn:xmpp:ping'/><feature var='vcard-temp'/></query></iq>"))?;
     for mut client in [alice, bob, enabled, disabled] {
         client.close()?;
     }

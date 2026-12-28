@@ -45,7 +45,7 @@ const DEFAULT: &str = "<default/>";
 const DELETE: &str = "<delete node='n'/>";
 const PURGE: &str = "<purge node='n'/>";
 
-struct NoRouting;
+pub(super) struct NoRouting;
 
 impl HostLookup for NoRouting {
     fn is_local_host(&self, domain: &str) -> bool {
@@ -117,7 +117,7 @@ pub(super) fn contact(value: &str) -> TestResult<RosterJid> {
     Ok(RosterJid::from(jid.resolve(&arena)?))
 }
 
-async fn parse(xml: &str) -> TestResult<Parsed<Element, GlobalChunkAllocator>> {
+pub(super) async fn parse(xml: &str) -> TestResult<Parsed<Element, GlobalChunkAllocator>> {
     Ok(parse_element(
         xml.as_bytes(),
         ParserConfig {

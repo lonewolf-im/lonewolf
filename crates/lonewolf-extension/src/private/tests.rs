@@ -1328,13 +1328,14 @@ fn a_save_waits_until_the_one_before_it_of_the_same_account_is_stored() -> TestR
         assert!(matches!(other, Ok(PreparedSet::Planned(_))));
 
         let mut transaction = storage.begin_write().await?;
-        let effects = first
-            .apply(&mut transaction, &NoLookups)
+        let mut response = arena()?;
+        let reply = first
+            .apply(&mut transaction, &NoLookups, &mut response)
             .await
             .map_err(|error| format!("{error:?}"))?;
         assert!(waits(second.as_mut()));
         transaction.commit().await?;
-        drop(effects);
+        drop(reply);
         assert!(matches!(second.await, Ok(PreparedSet::Unchanged)));
 
         drop(other);

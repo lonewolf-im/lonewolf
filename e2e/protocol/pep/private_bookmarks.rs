@@ -12,40 +12,41 @@ use super::fixtures::{
     retraction, stored, user, want,
 };
 
-const NATIVE: &str = "urn:xmpp:bookmarks:1";
-const LEGACY: &str = "storage:bookmarks";
+pub(super) const NATIVE: &str = "urn:xmpp:bookmarks:1";
+pub(super) const LEGACY: &str = "storage:bookmarks";
 const PRIVATE: &str = "jabber:iq:private";
 const CLIENT: &str = "jabber:client";
 const STANZAS: &str = "urn:ietf:params:xml:ns:xmpp-stanzas";
-const ALICE: &str = "alice@localhost";
-const DESK: &str = "alice@localhost/desk";
-const PHONE: &str = "alice@localhost/phone";
-const BOB: &str = "bob@localhost/desk";
+pub(super) const ALICE: &str = "alice@localhost";
+pub(super) const DESK: &str = "alice@localhost/desk";
+pub(super) const PHONE: &str = "alice@localhost/phone";
+pub(super) const BOB: &str = "bob@localhost/desk";
 const PLAY: &str = "theplay@conference.shakespeare.lit";
 const ORCHARD: &str = "orchard@conference.shakespeare.lit";
-const URL: &str = "<url name='Complete Works' url='http://the-tech.mit.edu/Shakespeare/'/>";
+pub(super) const URL: &str =
+    "<url name='Complete Works' url='http://the-tech.mit.edu/Shakespeare/'/>";
 const FULL: &str = "<conference jid='theplay@conference.shakespeare.lit' name='The Play' autojoin='true'><nick>JC</nick><password>Gl0b3</password></conference>";
 
-fn suite(options: &str) -> TestResult<C2sSuite> {
+pub(super) fn suite(options: &str) -> TestResult<C2sSuite> {
     C2sSuite::with_hosts(&format!(
         "[hosts.localhost]\nextensions = [{EXTENSIONS}, 'private']\n[hosts.localhost.pep]\n{options}"
     ))
 }
 
-fn list(rooms: &str) -> String {
+pub(super) fn list(rooms: &str) -> String {
     format!("<storage xmlns='{LEGACY}'>{rooms}</storage>")
 }
 
-fn room(jid: &str, name: &str) -> String {
+pub(super) fn room(jid: &str, name: &str) -> String {
     format!("<conference jid='{jid}' name='{name}'/>")
 }
 
-fn native(name: &str) -> String {
+pub(super) fn native(name: &str) -> String {
     format!("<conference xmlns='{NATIVE}' name='{name}'/>")
 }
 
 /// The item of a room as the server keeps it.
-fn kept(jid: &str, name: &str) -> String {
+pub(super) fn kept(jid: &str, name: &str) -> String {
     format!("<item id='{jid}'>{}</item>", stored(&native(name)))
 }
 
@@ -59,7 +60,7 @@ fn ask(client: &mut Client, kind: &str, elements: &str) -> TestResult<Element> {
     Ok(reply)
 }
 
-fn save(client: &mut Client, rooms: &str) -> TestResult {
+pub(super) fn save(client: &mut Client, rooms: &str) -> TestResult {
     let reply = ask(client, "set", &list(rooms))?;
     assert_eq!(reply.attribute("type"), Some("result"), "{reply:?}");
     assert!(reply.children.is_empty(), "{reply:?}");
@@ -80,12 +81,12 @@ fn expect_element(client: &mut Client, requested: &str, element: &str) -> TestRe
         .assert_xml(&format!("<query xmlns='{PRIVATE}'>{element}</query>"))
 }
 
-fn expect_list(client: &mut Client, rooms: &str) -> TestResult {
+pub(super) fn expect_list(client: &mut Client, rooms: &str) -> TestResult {
     expect_element(client, &list(""), &list(rooms))
 }
 
 /// Expects no other change of the bookmarks, because the notifications of an account come in the order of its changes.
-fn expect_no_more_news(desk: &mut Client, client: &mut Client, to: &str) -> TestResult {
+pub(super) fn expect_no_more_news(desk: &mut Client, client: &mut Client, to: &str) -> TestResult {
     publish(desk, "end", "1", TUNE)?;
     expect_news(client, [ALICE, to, DESK], &item("end", "1"))?;
     Ok(())
@@ -408,7 +409,7 @@ fn the_conversion_is_counted_by_method_and_outcome() -> TestResult {
 }
 
 /// Expects these samples of the conversion and no others.
-fn expect_samples(suite: &C2sSuite, samples: &[&str]) -> TestResult {
+pub(super) fn expect_samples(suite: &C2sSuite, samples: &[&str]) -> TestResult {
     let found = |body: &str| {
         body.lines()
             .filter_map(|line| line.strip_prefix("lonewolf_pep_bookmark_"))

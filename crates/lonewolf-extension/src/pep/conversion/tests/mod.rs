@@ -16,7 +16,7 @@ use lonewolf_xmpp::jid::Jid;
 use proptest::prelude::*;
 
 use super::*;
-use crate::bookmarks::COMPAT_FEATURE;
+use crate::bookmarks::{COMPAT_FEATURE, COMPAT_PEP_FEATURE};
 use crate::discovery::DiscoScope;
 use crate::iq::{IqRequestType, IqScope};
 use crate::observer::{SessionChange, SessionEvent};
@@ -28,6 +28,9 @@ use crate::private::NAMESPACE as PRIVATE;
 use crate::pubsub::{AccessModel, NAMESPACE, NodeConfig, OWNER_NAMESPACE, PARSED_BYTES};
 use crate::{Extensions, HostSelection};
 
+mod node;
+mod notify;
+
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 const ALICE: &str = "alice@example.com";
@@ -38,6 +41,8 @@ const CAROL_DESK: &str = "carol@example.com/desk";
 const WANTED: &[&str] = &[NATIVE_NODE];
 const URL: &str = "<url name='Folger' url='https://folger.edu/'/>";
 const LISTED_URL: &str = r#"<url name="Folger" url="https://folger.edu/"/>"#;
+
+const SOURCES: [BookmarkSource; 2] = [BookmarkSource::PrivateXml, BookmarkSource::LegacyNode];
 
 struct Account(Harness);
 
@@ -179,6 +184,18 @@ impl Account {
         ))
     }
 
+    fn save_by(
+        &self,
+        source: BookmarkSource,
+        rooms: &str,
+        meanwhile: impl AsyncFnOnce() -> TestResult,
+    ) -> TestResult<Result<String, Refused>> {
+        match source {
+            BookmarkSource::PrivateXml => self.save_while(rooms, meanwhile),
+            BookmarkSource::LegacyNode => self.publish_list_while(rooms, meanwhile),
+        }
+    }
+
     fn read(&self) -> TestResult<Result<String, Refused>> {
         self.ask(IqRequestType::Get, &list(""))
     }
@@ -230,6 +247,11 @@ impl Account {
     }
 
     fn native(&self) -> TestResult<Vec<(String, String)>> {
+        self.items(NATIVE_NODE)
+    }
+
+    /// The id and the payload of every item of a node, oldest first.
+    fn items(&self, node: &str) -> TestResult<Vec<(String, String)>> {
         let items = block_on(async {
             let transaction = self.0.storage.begin_read().await?;
             let profile = crate::pep::PepOptions::default().profile();
@@ -238,7 +260,7 @@ impl Account {
                 profile: &profile,
                 standing: &Standing::Owner,
             };
-            every_item(&context, NATIVE_NODE, &transaction)
+            every_item(&context, node, &transaction)
                 .await
                 .map_err(|refusal| Box::<dyn Error>::from(format!("{refusal:?}")))
         })?;
@@ -252,11 +274,15 @@ impl Account {
         Ok(self.native()?.into_iter().map(|(id, _)| id).collect())
     }
 
-    /// The configuration as it is stored, whatever the rules for a native node say.
     fn config(&self) -> TestResult<NodeConfig> {
+        self.config_of(NATIVE_NODE)
+    }
+
+    /// The configuration as it is stored, whatever the rules for a bookmark node say.
+    fn config_of(&self, node: &str) -> TestResult<NodeConfig> {
         let node = block_on(async {
             let transaction = self.0.storage.begin_read().await?;
-            TestResult::Ok(transaction.pubsub_node(ALICE, NATIVE_NODE).await?)
+            TestResult::Ok(transaction.pubsub_node(ALICE, node).await?)
         })?;
         let mut profile = crate::pep::PepOptions::default().profile();
         profile.reserved = Default::default();
@@ -266,11 +292,18 @@ impl Account {
     }
 
     fn is_marked(&self) -> TestResult<bool> {
+        Ok(self.marks()?[0])
+    }
+
+    /// Whether private XML and the legacy node are marked.
+    fn marks(&self) -> TestResult<[bool; 2]> {
         block_on(async {
             let transaction = self.0.storage.begin_read().await?;
-            Ok(transaction
-                .bookmarks_imported(&key(ALICE)?, BookmarkSource::PrivateXml)
-                .await?)
+            let mut marks = [false; 2];
+            for (mark, source) in marks.iter_mut().zip(SOURCES) {
+                *mark = transaction.bookmarks_imported(&key(ALICE)?, source).await?;
+            }
+            Ok(marks)
         })
     }
 
@@ -305,7 +338,8 @@ impl Account {
 struct Kept {
     stored: Option<Box<str>>,
     native: Vec<(String, String)>,
-    is_marked: bool,
+    legacy: Vec<(String, String)>,
+    marks: [bool; 2],
 }
 
 impl Account {
@@ -313,27 +347,32 @@ impl Account {
         Ok(Kept {
             stored: self.stored()?,
             native: self.native()?,
-            is_marked: self.is_marked()?,
+            legacy: self.items(LEGACY_NAMESPACE)?,
+            marks: self.marks()?,
         })
     }
 
     /// Creates the native node as a server without its own rules for bookmarks could have, with one room in it and
     /// contacts that subscribed.
     fn open_node(&self, access: AccessModel) -> TestResult {
+        self.open(NATIVE_NODE, access, ("old@r", &native("Old")))
+    }
+
+    fn open(&self, node: &str, access: AccessModel, (id, payload): (&str, &str)) -> TestResult {
         let mut config = crate::pep::PepOptions::default().profile().defaults;
         config.access = access;
         config.title = "Rooms".into();
         config.max_items = crate::pubsub::MaxItems::Max;
         self.write(async |transaction| {
             transaction
-                .create_pubsub_node(ALICE, NATIVE_NODE, &config.encode(), UNLIMITED)
+                .create_pubsub_node(ALICE, node, &config.encode(), UNLIMITED)
                 .await?;
             for contact in [BOB_DESK, CAROL_DESK] {
                 transaction
-                    .put_pubsub_subscription(ALICE, NATIVE_NODE, contact, b"", UNLIMITED)
+                    .put_pubsub_subscription(ALICE, node, contact, b"", UNLIMITED)
                     .await?;
             }
-            put(transaction, "old@r", &native("Old")).await
+            put_in(transaction, node, id, payload).await
         })
     }
 
@@ -362,6 +401,15 @@ async fn put(
     id: &str,
     payload: &str,
 ) -> TestResult {
+    put_in(transaction, NATIVE_NODE, id, payload).await
+}
+
+async fn put_in(
+    transaction: &mut <RedbStorage as Storage>::Write,
+    node: &str,
+    id: &str,
+    payload: &str,
+) -> TestResult {
     let item = NewPubsubItem {
         id,
         publisher: DESK,
@@ -369,7 +417,7 @@ async fn put(
         payload,
     };
     transaction
-        .put_pubsub_item(ALICE, NATIVE_NODE, item, NonZeroUsize::MAX, UNLIMITED)
+        .put_pubsub_item(ALICE, node, item, NonZeroUsize::MAX, UNLIMITED)
         .await?;
     Ok(())
 }
@@ -776,7 +824,10 @@ fn a_list_that_waited_ends_like_one_that_came_later() -> TestResult {
     ];
     let list = room("a@r", "A") + &room("b@r", "Renamed") + &room("d@r", "D");
     let mut refused = 0;
-    for requests in meanwhile {
+    let cases = meanwhile
+        .iter()
+        .flat_map(|requests| SOURCES.map(|source| (source, requests)));
+    for (source, requests) in cases {
         let make = || -> TestResult<Account> {
             let account = Account::new(None)?;
             account.publish("a@r", &native("A"))?;
@@ -785,7 +836,7 @@ fn a_list_that_waited_ends_like_one_that_came_later() -> TestResult {
             Ok(account)
         };
         let change = async |account: &Account| -> TestResult {
-            for (namespace, action) in &requests {
+            for (namespace, action) in requests {
                 let (registry, query) = (&account.0.registry, ["pubsub", *namespace]);
                 account
                     .request(registry, IqRequestType::Set, [PHONE, ALICE], query, action)
@@ -797,13 +848,14 @@ fn a_list_that_waited_ends_like_one_that_came_later() -> TestResult {
             Ok(())
         };
         let (waited, later) = (make()?, make()?);
-        let saved = waited.save_while(&list, async || change(&waited).await)?;
+        let saved = waited.save_by(source, &list, async || change(&waited).await)?;
         block_on(change(&later))?;
-        assert_eq!(saved, later.save(&list)?, "{requests:?}");
-        assert_eq!(waited.kept()?, later.kept()?, "{requests:?}");
+        let expected = later.save_by(source, &list, async || Ok(()))?;
+        assert_eq!(saved, expected, "{source:?} {requests:?}");
+        assert_eq!(waited.kept()?, later.kept()?, "{source:?} {requests:?}");
         refused += usize::from(saved.is_err());
     }
-    assert_eq!(refused, 2);
+    assert_eq!(refused, 4);
     Ok(())
 }
 
@@ -1207,15 +1259,18 @@ fn only_a_host_with_both_extensions_converts() -> TestResult {
         options: &options,
     });
     let registries = catalog.enable(&selections)?;
-    let converting: Vec<_> = registries
-        .iter()
-        .filter(|(_, registry)| {
-            let features = registry.discovery().features(DiscoScope::Account);
-            features.contains(&COMPAT_FEATURE)
-        })
-        .map(|(domain, _)| domain.as_str())
-        .collect();
-    assert_eq!(converting, ["both.example"]);
+    let announcing = |feature| -> Vec<_> {
+        let hosts = hosts.iter().map(|(domain, _)| *domain);
+        hosts
+            .filter(|domain| {
+                let discovery = registries[*domain].discovery();
+                discovery.features(DiscoScope::Account).contains(&feature)
+            })
+            .collect()
+    };
+    assert_eq!(announcing(COMPAT_FEATURE), ["both.example"]);
+    let with_node = ["both.example", "pep.example"];
+    assert_eq!(announcing(COMPAT_PEP_FEATURE), with_node);
 
     let account = Account::new(None)?;
     let rooms = r#"<conference jid="a@r"/><conference name="No address"/>"#;

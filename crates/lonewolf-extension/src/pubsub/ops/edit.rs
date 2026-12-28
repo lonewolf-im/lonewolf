@@ -111,6 +111,18 @@ fn stopped(applied: Applied, refusal: Refusal) -> Result<Edited, Refusal> {
     }
 }
 
+/// Stores the access model of a reserved node, when the node exists with another one.
+pub(crate) async fn close_node<T: PubsubReads + PubsubWrites>(
+    context: &Context<'_>,
+    node: &str,
+    transaction: &mut T,
+) -> Result<(), Refusal> {
+    if let Some((stored, config)) = read_node(context, node, transaction).await? {
+        close(context, stored, config, transaction).await?;
+    }
+    Ok(())
+}
+
 /// Stores the access model of a reserved node when its record has another one, and keeps the rest of the record.
 async fn close<T: PubsubWrites>(
     context: &Context<'_>,

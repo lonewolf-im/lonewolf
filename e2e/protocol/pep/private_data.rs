@@ -4,7 +4,7 @@ use crate::support::{C2sSuite, PASSWORD, TestResult, mutually_subscribe};
 
 use super::fixtures::{
     PUBSUB, TUNE, ask_at, assert_refused, close, expect_items, expect_news, expect_settings, item,
-    item_with, publish, publish_options, publish_with, stored, user, want,
+    item_with, publish, publish_options, publish_with, user, want,
 };
 
 const NODE: &str = "storage:bookmarks";
@@ -43,7 +43,7 @@ fn private_data_reaches_the_devices_of_the_account_and_nobody_else() -> TestResu
         ],
     )?;
     let mut tablet = suite.connect("alice", PASSWORD, "tablet")?;
-    let kept = format!("<item id='current'>{}</item>", stored(DATA));
+    let kept = format!("<item id='current'>{DATA}</item>");
     expect_items(&mut tablet, NODE, &kept)?;
 
     let all = format!("<items node='{NODE}'/>");

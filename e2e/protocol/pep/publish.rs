@@ -87,7 +87,7 @@ fn a_node_keeps_as_many_of_the_newest_items_as_it_is_configured_for() -> TestRes
 fn publish_options_configure_a_new_node_and_guard_an_existing_one() -> TestResult {
     let suite = suite("")?;
     let mut alice = user(&suite, "alice")?;
-    let node = "storage:bookmarks";
+    let node = "notes";
     let private = publish_options(&[
         ("pubsub#persist_items", "true"),
         ("pubsub#access_model", "whitelist"),

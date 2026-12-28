@@ -176,6 +176,14 @@
     </implements>
     <implements>
       <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0048.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:version>1.2</xmpp:version>
+        <xmpp:note xml:lang="en">Clients that keep one bookmark list, in the storage:bookmarks node or in private XML, share their rooms with clients of native bookmarks. Clients that ask for the node are sent the whole list after a change, unless it exceeds the size limit of an item. Unknown parts of a room are not kept. Not in a release yet.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0049.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:version>1.2</xmpp:version>
@@ -363,7 +371,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0402.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.2.0</xmpp:version>
-        <xmpp:note xml:lang="en">Keeps native bookmarks and the bookmark list in private XML the same, and imports lists that were stored before. Only the account owner can read the node. Does not convert the list in the storage:bookmarks node, URL entries, or unknown parts of a room. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Keeps native bookmarks the same as the older lists in private XML and in the storage:bookmarks node, and imports lists that were stored before. Only the account owner can read the nodes. Does not convert URL entries or unknown parts of a room. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

@@ -91,7 +91,7 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PrivateFactory<A,
         Ok(Arc::new(Private {
             quotas,
             link: Arc::clone(&self.link),
-            saves: Arc::default(),
+            saves: self.link.saves(),
         }))
     }
 }
@@ -99,8 +99,6 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PrivateFactory<A,
 struct Private<A, S> {
     quotas: BTreeMap<Box<str>, PrivateXmlQuota>,
     link: Arc<Link<A, S>>,
-    /// Lets one save of an account at a time wait for the write transaction, so that the writes of others never wait
-    /// for all of its sessions.
     saves: Arc<Gates>,
 }
 
@@ -285,7 +283,8 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for Save<'_, A, S> {
         self: Box<Self>,
         transaction: &'a mut S::Write,
         hosts: &'a dyn HostLookup,
-    ) -> ExtensionFuture<'a, Result<Effects<A>, IqError>>
+        _response: &'a mut Arena<A>,
+    ) -> IqFuture<'a, A>
     where
         Self: 'a,
     {
@@ -315,11 +314,12 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for Save<'_, A, S> {
                 .update_private_xml(&owner, &changes(&documents), quota)
                 .await
                 .map_err(|error| IqError::without_payload(write_error(error, quota)))?;
-            Ok(Effects::new(accounts, move |delivery| {
+            let effects = Effects::new(accounts, move |delivery| {
                 // The effects follow the commit, so the next save of the account finds this one stored.
                 drop(turn);
                 deliver(delivery)
-            }))
+            });
+            Ok(IqReply::new(None, effects))
         })
     }
 }

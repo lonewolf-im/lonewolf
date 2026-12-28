@@ -841,6 +841,8 @@ impl<S: Storage> Notifier<S> {
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<usize, ReadFailure> {
+        // Before the snapshot, because a later receipt can stand for an item that the snapshot does not show.
+        let occasions: Vec<_> = nodes.iter().map(|node| occasion(node)).collect();
         let transaction = read(storage).await?;
         let entry = match contact {
             None => None,
@@ -849,9 +851,8 @@ impl<S: Storage> Notifier<S> {
                 entry => entry,
             },
         };
-        for node in nodes {
-            let occasion = occasion(node);
-            let recipient = (&**resource, &occasion);
+        for (node, occasion) in nodes.iter().zip(&occasions) {
+            let recipient = (&**resource, occasion);
             let found = if entry.is_none() && **node == *LEGACY_NAMESPACE {
                 self.last_list(owner, recipient, &transaction).await
             } else {
@@ -888,7 +889,7 @@ impl<S: Storage> Notifier<S> {
                     if let Occasion::Presence {
                         receipt: Some(receipt),
                         ..
-                    } = &occasion
+                    } = occasion
                         && is_handed_over
                     {
                         receipt.receive();

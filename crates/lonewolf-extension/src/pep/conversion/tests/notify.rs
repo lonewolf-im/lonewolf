@@ -506,3 +506,28 @@ fn a_list_that_cannot_go_out_is_given_up_early() -> TestResult {
     assert_eq!(account.lists_built()?, [notified("limit") + "1"]);
     Ok(())
 }
+
+#[test]
+fn a_list_that_is_published_while_the_last_items_go_out_is_not_lost() -> TestResult {
+    let account = Account::new(None)?;
+    account.0.publish("a", "1")??;
+    account.publish_list(&room("a@r", "A"))??;
+    account.0.follow(LEGACY_NAMESPACE, DESK)?;
+    account.0.run()?;
+    let wants = &["a", LEGACY_NAMESPACE];
+    account
+        .0
+        .presence(DESK, PresenceTransition::Initial, wants)?;
+    let request = account.0.next_work().ok_or("missing request")?;
+    account.publish_list(&room("b@r", "B"))??;
+    account.0.run()?;
+    block_on(request(&*account.0.wire))?;
+    let walk = account.0.next_work().ok_or("missing catch-up")?;
+    account.0.while_sending(walk, || {
+        account.publish_list(&listed("c@r", "C"))??;
+        Ok(())
+    })?;
+    let newest = list_news(DESK, &listed("c@r", "C"));
+    assert_eq!(account.0.run()?.last(), Some(&newest));
+    Ok(())
+}

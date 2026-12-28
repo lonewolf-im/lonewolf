@@ -34,6 +34,8 @@ use crate::pubsub::{
     subscription_number,
 };
 use crate::service::Sent;
+#[cfg(test)]
+use crate::steps::{Point, stop};
 
 mod catch_ups;
 mod endings;
@@ -1190,10 +1192,15 @@ const fn corrupt(operation: &'static str) -> ReadFailure {
 }
 
 async fn read<S: Storage>(storage: &S) -> Result<S::Read, ReadFailure> {
-    storage.begin_read().await.map_err(|error| ReadFailure {
+    #[cfg(test)]
+    stop(Point::BeforeSnapshot).await;
+    let transaction = storage.begin_read().await.map_err(|error| ReadFailure {
         kind: error.kind(),
         operation: "pep_notification_read",
-    })
+    })?;
+    #[cfg(test)]
+    stop(Point::AfterSnapshot).await;
+    Ok(transaction)
 }
 
 /// The roster entry of a contact that has a presence subscription to the owner.

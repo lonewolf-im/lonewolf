@@ -71,6 +71,8 @@ impl Gates {
             gates: Arc::clone(self),
             account: account.clone(),
         };
+        #[cfg(test)]
+        crate::steps::stop_while_locked(&lock).await;
         Turn {
             _guard: lock.lock_arc().await,
             _place: place,

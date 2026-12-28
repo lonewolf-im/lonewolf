@@ -14,24 +14,26 @@ const PSI: &str = "<identity xml:lang='en' category='client' name='Psi 0.11' typ
 
 /// The stanza as it arrives on a client stream.
 pub(crate) fn stanza(xml: &str) -> RoutedStanza<GlobalChunkAllocator> {
-    block_on(async {
-        let input = format!(
-            "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'>{xml}"
-        );
-        let config = ParserConfig {
-            max_stanza_bytes: NonZeroUsize::new(1_048_576).unwrap(),
-            arena: ArenaConfig::default(),
-        };
-        let mut parser = XmppParser::new(input.as_bytes(), config, GlobalChunkAllocator);
-        assert!(matches!(
-            parser.next_event().await.unwrap(),
-            Some(StreamEvent::StreamStart { .. })
-        ));
-        let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await.unwrap() else {
-            panic!("expected a stanza");
-        };
-        RoutedStanza::from_parsed(parsed)
-    })
+    block_on(parse_stanza(xml))
+}
+
+pub(crate) async fn parse_stanza(xml: &str) -> RoutedStanza<GlobalChunkAllocator> {
+    let input = format!(
+        "<stream:stream xmlns:stream='http://etherx.jabber.org/streams' xmlns='jabber:client'>{xml}"
+    );
+    let config = ParserConfig {
+        max_stanza_bytes: NonZeroUsize::new(1_048_576).unwrap(),
+        arena: ArenaConfig::default(),
+    };
+    let mut parser = XmppParser::new(input.as_bytes(), config, GlobalChunkAllocator);
+    assert!(matches!(
+        parser.next_event().await.unwrap(),
+        Some(StreamEvent::StreamStart { .. })
+    ));
+    let Some(StreamEvent::Stanza(parsed)) = parser.next_event().await.unwrap() else {
+        panic!("expected a stanza");
+    };
+    RoutedStanza::from_parsed(parsed)
 }
 
 fn answer(content: &str) -> RoutedStanza<GlobalChunkAllocator> {

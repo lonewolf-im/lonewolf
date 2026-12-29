@@ -51,6 +51,13 @@ pub enum SubscriptionState {
     Both,
 }
 
+impl SubscriptionState {
+    /// Whether the contact gets the presence of the owner.
+    pub const fn gets_presence(self) -> bool {
+        matches!(self, Self::From | Self::Both)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RosterSubscription {
     pub state: SubscriptionState,
@@ -83,6 +90,16 @@ impl fmt::Debug for RosterItem {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("RosterItem").finish_non_exhaustive()
     }
+}
+
+/// A contact that gets the presence of the owner.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ApprovedContact {
+    pub item: RosterItem,
+    /// The roster version of the write that last gave it the presence. Zero if that was before versions were recorded.
+    pub approved: RosterVersion,
+    /// The roster version of the write that last changed its groups, or the one of the approval if that is later.
+    pub regrouped: RosterVersion,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -135,6 +152,14 @@ pub trait RosterReads {
         jid: &RosterJid,
         quota: RosterQuota,
     ) -> impl Future<Output = Result<Option<RosterItem>, RosterError>> + Send;
+
+    /// Returns `None` for a contact that does not get the presence of the owner.
+    fn approved_contact(
+        &self,
+        owner: &AccountKey,
+        jid: &RosterJid,
+        quota: RosterQuota,
+    ) -> impl Future<Output = Result<Option<ApprovedContact>, RosterError>> + Send;
 
     fn roster_version(
         &self,

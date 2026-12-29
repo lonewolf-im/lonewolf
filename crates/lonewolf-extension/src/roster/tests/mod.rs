@@ -1382,6 +1382,14 @@ impl RosterReads for FailingReads {
     ) -> Result<Option<PendingSubscription>, RosterError> {
         Err(read_failure(self.0).into())
     }
+    async fn approved_contact(
+        &self,
+        _: &AccountKey,
+        _: &RosterJid,
+        _: lonewolf_storage::roster::RosterQuota,
+    ) -> Result<Option<lonewolf_storage::roster::ApprovedContact>, RosterError> {
+        Err(read_failure(self.0).into())
+    }
     async fn roster_version(
         &self,
         _: &AccountKey,

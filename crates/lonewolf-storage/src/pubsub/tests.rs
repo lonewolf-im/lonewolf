@@ -64,9 +64,8 @@ fn stored(sequence: u64, id: &str, payload: &str) -> StoredPubsubItem {
     }
 }
 
-fn put(sequence: u64, replaced: bool, evicted: &[&str]) -> PubsubPut {
+fn put(replaced: bool, evicted: &[&str]) -> PubsubPut {
     PubsubPut {
-        sequence,
         replaced,
         evicted: evicted.iter().copied().map(str::to_owned).collect(),
     }
@@ -239,6 +238,7 @@ macro_rules! on_each_backend {
 
 on_each_backend!(
     a_node_is_created_once_per_service,
+    a_node_keeps_its_number_and_the_next_one_with_its_name_has_another,
     creating_a_node_above_the_node_limit_changes_nothing,
     nodes_are_read_in_node_order_and_paged_by_node_id,
     a_new_item_on_a_full_node_removes_the_oldest_items,
@@ -309,6 +309,47 @@ fn a_node_is_created_once_per_service<S: Storage + AsRef<Database>>(storage: S) 
         assert!(reader.pubsub_node(SERVICE, "urn").await?.is_none());
         assert!(reader.pubsub_node("a@", NODE).await?.is_none());
         assert_counters_match_rows(&storage).await
+    })
+}
+
+fn a_node_keeps_its_number_and_the_next_one_with_its_name_has_another(
+    storage: impl Storage,
+) -> TestResult {
+    block_on(async {
+        let number = async || {
+            let reader = storage.begin_read().await?;
+            let node = reader.pubsub_node(SERVICE, NODE).await?;
+            TestResult::Ok(node.ok_or("missing node")?.number)
+        };
+        let mut writer = storage.begin_write().await?;
+        writer
+            .create_pubsub_node(SERVICE, NODE, b"record", QUOTA)
+            .await?;
+        writer.commit().await?;
+        let first = number().await?;
+
+        let mut writer = storage.begin_write().await?;
+        writer
+            .put_pubsub_item(SERVICE, NODE, item("a", "x"), count(1), QUOTA)
+            .await?;
+        writer
+            .put_pubsub_subscription(SERVICE, NODE, "b@x/desk", b"value", QUOTA)
+            .await?;
+        writer
+            .update_pubsub_node(SERVICE, NODE, b"other", count(2), QUOTA)
+            .await?;
+        writer.purge_pubsub_node(SERVICE, NODE).await?;
+        writer.commit().await?;
+        assert_eq!(number().await?, first);
+
+        let mut writer = storage.begin_write().await?;
+        assert!(writer.delete_pubsub_node(SERVICE, NODE).await?);
+        writer
+            .create_pubsub_node(SERVICE, NODE, b"record", QUOTA)
+            .await?;
+        writer.commit().await?;
+        assert_ne!(number().await?, first);
+        Ok(())
     })
 }
 
@@ -389,19 +430,19 @@ fn a_new_item_on_a_full_node_removes_the_oldest_items<S: Storage + AsRef<Databas
     block_on(async {
         let mut writer = storage.begin_write().await?;
         writer.create_pubsub_node(SERVICE, NODE, b"", QUOTA).await?;
-        for (sequence, id) in (1..).zip(["z", "y", "x"]) {
+        for id in ["z", "y", "x"] {
             assert_eq!(
                 writer
                     .put_pubsub_item(SERVICE, NODE, item(id, "<a/>"), count(3), QUOTA)
                     .await?,
-                put(sequence, false, &[])
+                put(false, &[])
             );
         }
         assert_eq!(
             writer
                 .put_pubsub_item(SERVICE, NODE, item("w", "<a/>"), count(3), QUOTA)
                 .await?,
-            put(4, false, &["z"])
+            put(false, &["z"])
         );
         assert_eq!(
             ids(&all_items(&writer, SERVICE, NODE).await?),
@@ -416,13 +457,13 @@ fn a_new_item_on_a_full_node_removes_the_oldest_items<S: Storage + AsRef<Databas
             writer
                 .put_pubsub_item(SERVICE, NODE, item("v", "<a/>"), count(2), QUOTA)
                 .await?,
-            put(5, false, &["y", "x"])
+            put(false, &["y", "x"])
         );
         assert_eq!(
             writer
                 .put_pubsub_item(SERVICE, NODE, item("u", "<a/>"), NonZeroUsize::MIN, QUOTA)
                 .await?,
-            put(6, false, &["w", "v"])
+            put(false, &["w", "v"])
         );
         writer.commit().await?;
         assert_eq!(
@@ -447,7 +488,7 @@ fn an_existing_id_replaces_the_item_and_makes_it_the_newest<S: Storage + AsRef<D
             writer
                 .put_pubsub_item(SERVICE, NODE, item("a", "<longer/>"), count(3), QUOTA)
                 .await?,
-            put(4, true, &[])
+            put(true, &[])
         );
         writer.commit().await?;
 
@@ -481,7 +522,7 @@ fn an_existing_id_replaces_the_item_and_makes_it_the_newest<S: Storage + AsRef<D
             writer
                 .put_pubsub_item(SERVICE, NODE, item("a", "<b/>"), NonZeroUsize::MIN, QUOTA)
                 .await?,
-            put(5, true, &[])
+            put(true, &[])
         );
         writer.commit().await?;
         assert_counters_match_rows(&storage).await
@@ -636,13 +677,13 @@ fn a_service_at_its_byte_limit_accepts_smaller_and_equal_replacements<
                 writer
                     .put_pubsub_item(SERVICE, NODE, item("a", "<b/>"), count(9), quota)
                     .await?,
-                put(3, true, &[])
+                put(true, &[])
             );
             assert_eq!(
                 writer
                     .put_pubsub_item(SERVICE, NODE, item("c", "<c/>"), count(2), quota)
                     .await?,
-                put(4, false, &["b"])
+                put(false, &["b"])
             );
             writer
                 .update_pubsub_node(SERVICE, NODE, b"recorD", count(9), quota)
@@ -1070,7 +1111,7 @@ fn data_over_a_lowered_quota_stays_readable_and_removable<S: Storage + AsRef<Dat
             writer
                 .put_pubsub_item(SERVICE, "n1", item("c", "<a/>"), count(2), lowered)
                 .await?,
-            put(4, false, &["", "a"])
+            put(false, &["", "a"])
         );
         assert!(
             !writer
@@ -1515,6 +1556,7 @@ fn debug_output_omits_node_records_and_payloads() {
         node: "n".to_owned(),
         record: b"private record".to_vec(),
         items: 1,
+        number: 1,
         bytes: 2,
     };
     assert_eq!(

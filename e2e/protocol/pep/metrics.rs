@@ -69,11 +69,12 @@ fn notifications_are_counted_by_kind_and_outcome() -> TestResult {
     let suite = C2sSuite::with_extensions(&format!("{EXTENSIONS}, 'blocking'"))?;
     let mut alice = user(&suite, "alice")?;
     let mut bob = user(&suite, "bob")?;
+    // Bob gets no notification of this item, however late it goes out, because he is approved after it.
+    publish(&mut alice, "tune", "1", TUNE)?;
     mutually_subscribe(&mut alice, "alice", &mut bob, "bob")?;
     let sample = |kind, outcome| {
         format!("lonewolf_pep_notifications_total{{kind=\"{kind}\",outcome=\"{outcome}\"}} 1")
     };
-    publish(&mut alice, "tune", "1", TUNE)?;
     let to_bob = [
         "alice@localhost",
         "bob@localhost/desk",

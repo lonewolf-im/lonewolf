@@ -40,7 +40,7 @@ pub(crate) fn initialize(transaction: &WriteTransaction) -> Result<(), StorageEr
     Ok(())
 }
 
-const COUNTERS_BYTES: usize = 24;
+const COUNTERS_BYTES: usize = 32;
 
 #[derive(Default)]
 struct NodeCounters {
@@ -49,6 +49,8 @@ struct NodeCounters {
     bytes: u64,
     /// Survives the removal of the newest item, so no later item reuses its number.
     last_sequence: u64,
+    /// The one of [`StoredPubsubNode`], which never changes.
+    number: u64,
 }
 
 impl NodeCounters {
@@ -56,12 +58,14 @@ impl NodeCounters {
         let (items, rest) = row.split_first_chunk()?;
         let (subscriptions, rest) = rest.split_first_chunk()?;
         let (bytes, rest) = rest.split_first_chunk()?;
-        let (last_sequence, record) = rest.split_first_chunk()?;
+        let (last_sequence, rest) = rest.split_first_chunk()?;
+        let (number, record) = rest.split_first_chunk()?;
         let counters = Self {
             items: u32::from_be_bytes(*items),
             subscriptions: u32::from_be_bytes(*subscriptions),
             bytes: u64::from_be_bytes(*bytes),
             last_sequence: u64::from_be_bytes(*last_sequence),
+            number: u64::from_be_bytes(*number),
         };
         Some((counters, record))
     }
@@ -70,7 +74,8 @@ impl NodeCounters {
         row[..4].copy_from_slice(&self.items.to_be_bytes());
         row[4..8].copy_from_slice(&self.subscriptions.to_be_bytes());
         row[8..16].copy_from_slice(&self.bytes.to_be_bytes());
-        row[16..COUNTERS_BYTES].copy_from_slice(&self.last_sequence.to_be_bytes());
+        row[16..24].copy_from_slice(&self.last_sequence.to_be_bytes());
+        row[24..COUNTERS_BYTES].copy_from_slice(&self.number.to_be_bytes());
     }
 }
 
@@ -318,6 +323,8 @@ impl PubsubWrites for RedbBackendWrite {
         let mut row = Vec::with_capacity(COUNTERS_BYTES + record.len());
         row.extend_from_slice(&[0; COUNTERS_BYTES]);
         row.extend_from_slice(record);
+        let number = getrandom::u64()
+            .map_err(|error| StorageError::with_source(StorageErrorKind::Other, error))?;
         self.run(move |transaction| {
             let nodes = transaction.open_table(NODES).map_err(storage_error)?;
             if nodes
@@ -335,7 +342,10 @@ impl PubsubWrites for RedbBackendWrite {
                 nodes,
                 services,
                 key: (&service, &node),
-                counters: NodeCounters::default(),
+                counters: NodeCounters {
+                    number,
+                    ..NodeCounters::default()
+                },
                 row,
                 usage,
             };
@@ -424,7 +434,6 @@ impl PubsubWrites for RedbBackendWrite {
             rows.insert(&id, sequence, &row)?;
             open.store()?;
             Ok(PubsubPut {
-                sequence,
                 replaced: old.is_some(),
                 evicted: oldest.ids,
             })
@@ -930,6 +939,7 @@ fn stored_node(node: &str, row: &[u8]) -> Result<StoredPubsubNode, PubsubError> 
         node: node.to_owned(),
         record: record.to_vec(),
         items: counters.items,
+        number: counters.number,
         bytes: counters.bytes,
     })
 }

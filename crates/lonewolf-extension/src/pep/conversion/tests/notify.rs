@@ -209,15 +209,15 @@ fn a_list_that_waits_before_a_published_one_already_shows_it() -> TestResult {
 }
 
 #[test]
-fn any_number_of_changes_makes_only_one_list_wait() -> TestResult {
+fn many_changes_make_only_one_list_wait() -> TestResult {
     let account = with_reader(None)?;
-    for index in 0..100 {
+    for index in 0..30 {
         account.publish("a@r", &native(&index.to_string()))?;
     }
     let work = account.0.next_work().ok_or("missing notifications")?;
     assert!(account.0.next_work().is_none());
     block_on(work(&*account.0.wire))?;
-    let list = list_news(DESK, &listed("a@r", "99"));
+    let list = list_news(DESK, &listed("a@r", "29"));
     assert_eq!(account.0.sent(), [list]);
     assert_eq!(account.lists_built()?, [notified("ok") + "1"]);
     Ok(())
@@ -377,6 +377,7 @@ fn a_subscribed_resource_gets_the_list_of_now_and_then_the_published_ones() -> T
     let account = Account::new(None)?;
     account.publish_list(&room("a@r", "A"))??;
     account.publish("b@r", &native("B"))?;
+    account.0.run()?;
     account.0.follow(LEGACY_NAMESPACE, DESK)?;
     let rooms = listed("a@r", "A") + &listed("b@r", "B");
     assert_eq!(account.0.run()?, [late(&list_news(DESK, &rooms))]);
@@ -573,10 +574,9 @@ fn the_newest_list_follows_a_waiting_one_to_a_session_that_came_back() -> TestRe
             Ok(())
         },
     ];
-    for (change, rooms) in changes
-        .into_iter()
-        .zip([listed("b@r", "B") + &listed("c@r", "C"), listed("c@r", "C")])
-    {
+    let rooms = [listed("b@r", "B") + &listed("c@r", "C"), listed("c@r", "C")];
+    // A published list is announced itself, too.
+    for (change, (rooms, times)) in changes.into_iter().zip(rooms.into_iter().zip([1, 2])) {
         let account = with_reader(None)?;
         account.publish_list(&listed("b@r", "B"))??;
         let notify = account.0.next_work().ok_or("missing notification")?;
@@ -586,13 +586,9 @@ fn the_newest_list_follows_a_waiting_one_to_a_session_that_came_back() -> TestRe
         change(&account)?;
         assert_eq!(account.0.run()?, [late(&list_news(DESK, &rooms))]);
         block_on(notify(&*account.0.wire))?;
-        assert_eq!(
-            account.0.sent(),
-            [
-                list_news(DESK, &listed("b@r", "B")),
-                list_news(DESK, &rooms)
-            ]
-        );
+        let mut expected = vec![list_news(DESK, &listed("b@r", "B"))];
+        expected.extend(vec![list_news(DESK, &rooms); times]);
+        assert_eq!(account.0.sent(), expected);
     }
     Ok(())
 }

@@ -406,8 +406,7 @@ impl Harness {
     fn wanting(&self, node: &str) -> Vec<Arc<str>> {
         let mut found = Vec::new();
         for peer in [ALICE, BOB] {
-            self.directory
-                .wanting((ALICE, peer), node, None, &mut found);
+            self.directory.wanting((ALICE, peer), node, &mut found);
         }
         found
     }

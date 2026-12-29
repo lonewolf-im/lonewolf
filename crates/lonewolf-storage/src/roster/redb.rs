@@ -7,9 +7,9 @@ use std::ops::Bound;
 use ::redb::{ReadableTable, TableDefinition, WriteTransaction};
 
 use super::{
-    MAX_GROUPS_PER_ITEM, PendingPage, PendingSubscription, RosterError, RosterItem, RosterJid,
-    RosterMutation, RosterQuota, RosterReads, RosterSnapshot, RosterSubscription, RosterVersion,
-    RosterWrites,
+    ApprovedContact, MAX_GROUPS_PER_ITEM, PendingPage, PendingSubscription, RosterError,
+    RosterItem, RosterJid, RosterMutation, RosterQuota, RosterReads, RosterSnapshot,
+    RosterSubscription, RosterVersion, RosterWrites,
 };
 use crate::account::AccountKey;
 use crate::account::redb::account_exists;
@@ -24,12 +24,16 @@ pub(crate) const ITEMS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("lonewolf_roster_items");
 pub(crate) const VERSIONS: TableDefinition<&str, u64> =
     TableDefinition::new("lonewolf_roster_versions");
+/// By the key of an item, the roster versions of [`ApprovedContact`].
+pub(crate) const APPROVALS: TableDefinition<&str, (u64, u64)> =
+    TableDefinition::new("lonewolf_roster_approvals");
 pub(crate) const PENDING: TableDefinition<&str, &[u8]> =
     TableDefinition::new("lonewolf_roster_pending_subscriptions");
 
 pub(crate) fn initialize(transaction: &WriteTransaction) -> Result<(), StorageError> {
     transaction.open_table(ITEMS).map_err(storage_error)?;
     transaction.open_table(VERSIONS).map_err(storage_error)?;
+    transaction.open_table(APPROVALS).map_err(storage_error)?;
     transaction.open_table(PENDING).map_err(storage_error)?;
     Ok(())
 }
@@ -61,6 +65,31 @@ macro_rules! roster_reads {
                 self.read(move |transaction| {
                     let table = transaction.open_table(ITEMS).map_err(storage_error)?;
                     read_item(&table, &key, jid, quota)
+                })
+            }
+
+            fn approved_contact(
+                &self,
+                owner: &AccountKey,
+                jid: &RosterJid,
+                quota: RosterQuota,
+            ) -> impl Future<Output = Result<Option<ApprovedContact>, RosterError>> + Send {
+                let key = item_key(owner, jid);
+                let jid = jid.clone();
+                self.read(move |transaction| {
+                    let items = transaction.open_table(ITEMS).map_err(storage_error)?;
+                    let item = read_item(&items, &key, jid, quota)?;
+                    let Some(item) = item.filter(|item| item.subscription.state.gets_presence()) else {
+                        return Ok(None);
+                    };
+                    let approvals = transaction.open_table(APPROVALS).map_err(storage_error)?;
+                    let versions = approvals.get(key.as_ref()).map_err(storage_error)?;
+                    let (approved, regrouped) = versions.map_or((0, 0), |versions| versions.value());
+                    Ok(Some(ApprovedContact {
+                        item,
+                        approved: RosterVersion(approved),
+                        regrouped: RosterVersion(regrouped),
+                    }))
                 })
             }
 
@@ -203,12 +232,20 @@ impl RosterWrites for RedbBackendWrite {
         let key = item_key(owner, &item.jid);
         let owner = Box::<str>::from(owner.as_str());
         self.run(move |transaction| {
-            transaction
-                .open_table(ITEMS)
-                .map_err(storage_error)?
+            let mut items = transaction.open_table(ITEMS).map_err(storage_error)?;
+            let old = items
                 .insert(key.as_ref(), encoded.as_slice())
                 .map_err(storage_error)?;
-            advance_version(transaction, &owner)
+            let old = old.as_ref().map_or(&[][..], |old| old.value());
+            let version = advance_version(transaction, &owner)?;
+            if gets_presence(&encoded) {
+                if !gets_presence(old) {
+                    approve(transaction, &key, version)?;
+                } else if encoded_groups(old) != encoded_groups(&encoded) {
+                    regroup(transaction, &key, version)?;
+                }
+            }
+            Ok(version)
         })
         .await
     }
@@ -265,6 +302,7 @@ impl RosterWrites for RedbBackendWrite {
                 };
                 decode_subscription(record.value())?
             };
+            forget_approval(transaction, &key)?;
             Ok(Some(RosterMutation {
                 version: advance_version(transaction, &owner)?,
                 value,
@@ -510,6 +548,11 @@ fn clear_roster(transaction: &WriteTransaction, owner: &str) -> Result<(), Roste
         .retain_in(start.as_ref()..end.as_ref(), |_, _| false)
         .map_err(storage_error)?;
     transaction
+        .open_table(APPROVALS)
+        .map_err(storage_error)?
+        .retain_in(start.as_ref()..end.as_ref(), |_, _| false)
+        .map_err(storage_error)?;
+    transaction
         .open_table(VERSIONS)
         .map_err(storage_error)?
         .remove(owner)
@@ -530,6 +573,7 @@ fn remove(
         };
         decode_item(jid, record.value())?
     };
+    forget_approval(transaction, &key)?;
     let version = advance_version(transaction, owner)?;
     Ok(Some(RosterMutation {
         version,
@@ -622,7 +666,48 @@ fn copy_subscription(
     bytes[..2].copy_from_slice(&encode_subscription(subscription));
     drop(reserved);
     drop(table);
-    advance_version(transaction, owner).map(Some)
+    let version = advance_version(transaction, owner)?;
+    if subscription.state.gets_presence() && !old.state.gets_presence() {
+        approve(transaction, key, version)?;
+    }
+    Ok(Some(version))
+}
+
+/// An item that cannot be read counts as one of a contact without approval, so that its contact gets less and not more.
+fn gets_presence(item: &[u8]) -> bool {
+    decode_subscription(item).is_ok_and(|subscription| subscription.state.gets_presence())
+}
+
+fn approve(
+    transaction: &WriteTransaction,
+    key: &str,
+    RosterVersion(version): RosterVersion,
+) -> Result<(), RosterError> {
+    let mut approvals = transaction.open_table(APPROVALS).map_err(storage_error)?;
+    approvals
+        .insert(key, (version, version))
+        .map_err(storage_error)?;
+    Ok(())
+}
+
+fn regroup(
+    transaction: &WriteTransaction,
+    key: &str,
+    RosterVersion(version): RosterVersion,
+) -> Result<(), RosterError> {
+    let mut approvals = transaction.open_table(APPROVALS).map_err(storage_error)?;
+    let versions = approvals.get(key).map_err(storage_error)?;
+    let approved = versions.map_or(0, |versions| versions.value().0);
+    approvals
+        .insert(key, (approved, version))
+        .map_err(storage_error)?;
+    Ok(())
+}
+
+fn forget_approval(transaction: &WriteTransaction, key: &str) -> Result<(), RosterError> {
+    let mut approvals = transaction.open_table(APPROVALS).map_err(storage_error)?;
+    approvals.remove(key).map_err(storage_error)?;
+    Ok(())
 }
 
 fn admit_item<I: ReadableTable<&'static str, &'static [u8]>>(
@@ -724,22 +809,26 @@ fn decode_subscription(bytes: &[u8]) -> Result<RosterSubscription, RosterError> 
     })
 }
 
-fn check_item(mut bytes: &[u8], quota: RosterQuota) -> Result<(), RosterError> {
+fn check_item(bytes: &[u8], quota: RosterQuota) -> Result<(), RosterError> {
     if bytes.len() > quota.max_bytes.get() {
         return Err(RosterError::QuotaExceeded);
     }
-    take_byte(&mut bytes)?;
-    take_byte(&mut bytes)?;
-    let len = take_u32(&mut bytes)?;
-    if len != u32::MAX {
-        bytes = bytes
-            .get(len as usize..)
-            .ok_or_else(|| StorageError::new(StorageErrorKind::CorruptData))?;
-    }
-    if take_u32(&mut bytes)? as usize > MAX_GROUPS_PER_ITEM {
+    let mut groups =
+        encoded_groups(bytes).ok_or_else(|| StorageError::new(StorageErrorKind::CorruptData))?;
+    if take_u32(&mut groups)? as usize > MAX_GROUPS_PER_ITEM {
         return Err(RosterError::QuotaExceeded);
     }
     Ok(())
+}
+
+/// The part of an item from the number of its groups on.
+fn encoded_groups(mut item: &[u8]) -> Option<&[u8]> {
+    take_byte(&mut item).ok()?;
+    take_byte(&mut item).ok()?;
+    match take_u32(&mut item).ok()? {
+        u32::MAX => Some(item),
+        name => item.get(name as usize..),
+    }
 }
 
 fn encode_item(item: &RosterItem) -> Result<Vec<u8>, RosterError> {

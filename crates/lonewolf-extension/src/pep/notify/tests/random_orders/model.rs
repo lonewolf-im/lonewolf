@@ -1,15 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! What the owner did with the node, and what the client is due and holds. Only `known` knows how the service works.
+//! What the owner did with the node, and what the client is due and holds.
 
 use std::mem;
 
-use super::events::{LastItem, Setting};
-use known::Effects;
-
-mod known;
-
-pub(super) use known::Circumstance;
+use super::events::{Access, LastItem, Setting};
 
 /// The number of a change that the owner made. An item has the number of the change that published it.
 pub(super) type Change = usize;
@@ -55,7 +50,6 @@ pub(super) struct Fault {
     pub(super) kind: FaultKind,
     /// The change that the client did not hear of, or that it heard of too late or without a right to.
     pub(super) change: Change,
-    pub(super) circumstances: Vec<Circumstance>,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -70,7 +64,7 @@ pub(super) enum FaultKind {
     NotAdmitted,
     /// The change is from before the approval of the contact. Last items do not count.
     BeforeApproval,
-    /// The client neither asked for the node nor still had the subscription that it had at the change.
+    /// The client neither asked for the node nor was subscribed to it, by the last look before the message.
     Unasked,
 }
 
@@ -80,13 +74,18 @@ pub(super) struct View {
     /// The node, if the client could read it.
     node: Option<usize>,
     span: Option<Span>,
-    subscription: Option<usize>,
-    shares_presence: bool,
-    /// The last change that it could see.
-    change: Change,
-    /// The visit of the client in which the work began to look, and whether it was known to ask then.
-    visit: usize,
+    is_subscribed: bool,
+    approval: Option<usize>,
+    groups: Groups,
+    /// Whether the client was known to ask when the work began to look, or when it looked again.
     is_known_to_ask: bool,
+}
+
+/// Each time that the contact moves into the group or out of it has its own number.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct Groups {
+    number: usize,
+    is_in_group: bool,
 }
 
 /// A time in which the client hears of the node without a break.
@@ -98,7 +97,7 @@ struct Span {
 }
 
 struct Settings {
-    is_open: bool,
+    access: Access,
     notifies: bool,
     retracts: bool,
     max_items: usize,
@@ -116,52 +115,22 @@ struct Node {
 /// What is known of a change after it.
 struct Past {
     node: usize,
-    /// Whether contacts could read the node. For a deletion, until then.
-    is_open: bool,
-    /// Whether the contact was approved. The owner shares presence with it only then.
-    is_approved: bool,
+    /// Which contacts could read the node. For a deletion, until then.
+    access: Access,
+    /// Those of the contact at the change.
+    approval: Option<usize>,
+    groups: Groups,
     /// Whether it announced an item that the client may have.
     announces_item: bool,
     /// The change that removed the item, if the client could hear of it.
     removed_by: Option<Change>,
-    /// Those of the client at the change.
-    interests: Interests,
-    effects: Effects,
-}
-
-/// Each time that the client begins to ask or subscribes has its own number.
-#[derive(Clone, Copy, Default)]
-struct Interests {
-    asking: Option<usize>,
-    subscription: Option<usize>,
-}
-
-/// A message that the client got.
-struct Heard {
-    change: Change,
-    is_item: bool,
-    is_last: bool,
-    /// Whether the client was known to ask when the service looked who does.
-    was_asking: bool,
-    /// The one that the client had when the service looked last.
-    subscription: Option<usize>,
-    /// Whether the rules of the service explain it even if it came after a newer item.
-    is_known: bool,
+    /// Whether the client was subscribed at the change.
+    is_subscribed: bool,
 }
 
 struct Debt {
     change: Change,
     due: Due,
-    origin: Origin,
-    is_overtaken: bool,
-}
-
-#[derive(Clone, Copy)]
-enum Origin {
-    /// The client heard of the node at the change.
-    Change,
-    /// It did not, but got an item that the change removed. `is_known` if the rules of the service explain it.
-    LateItem { is_known: bool },
 }
 
 pub(super) struct World {
@@ -170,34 +139,28 @@ pub(super) struct World {
     nodes: usize,
     /// By number, from 1.
     past: Vec<Past>,
-    shares_presence: bool,
-    /// The client only counts as asking when the server knows it.
-    interests: Interests,
+    /// The owner shares presence with a contact only while it is approved. Each approval has its own number.
+    approval: Option<usize>,
+    groups: Groups,
+    /// Whether the client asks and the server knows it.
+    asks: bool,
+    is_subscribed: bool,
     /// The last thing that the server learned about whether the client asks.
     is_known_to_ask: bool,
-    /// Whether the client announced something that the server did not learn yet.
-    is_being_asked: bool,
-    /// Whether an item was published while the client was subscribed and being asked. The last item that it gets for
-    /// asking stands for it and for those that followed it.
-    has_promise: bool,
     is_online: bool,
-    visits: usize,
-    /// Counts the interests and the spans.
+    /// Counts the approvals and the spans.
     beginnings: usize,
     /// Set while the client asks or is subscribed, and may hear of the node.
     span: Option<Span>,
     due: Vec<Debt>,
-    heard: Vec<Heard>,
+    /// Every item that the client got.
+    got: Vec<Change>,
     /// The newest item that the client got since it came. Nothing counts while it is away.
     newest_since_it_came: Change,
-    /// Whether the client got a last item that the service began to read since the client came.
-    has_last_item: bool,
     /// The items that the client holds, in the order in which they came.
     held: Vec<(String, Change)>,
     /// The change of the last message that is no last item, and whether it was about removed items.
     last_notified: (Change, bool),
-    /// The nodes of whose deletion the client heard.
-    known_deletions: Vec<usize>,
     faults: Vec<Fault>,
 }
 
@@ -208,22 +171,19 @@ impl World {
             node: None,
             nodes: 0,
             past: Vec::new(),
-            shares_presence: true,
-            interests: Interests::default(),
+            approval: Some(0),
+            groups: Groups::default(),
+            asks: false,
+            is_subscribed: false,
             is_known_to_ask: false,
-            is_being_asked: false,
-            has_promise: false,
             is_online: false,
-            visits: 0,
             beginnings: 0,
             span: None,
             due: Vec::new(),
-            heard: Vec::new(),
+            got: Vec::new(),
             newest_since_it_came: 0,
-            has_last_item: false,
             held: Vec::new(),
             last_notified: (0, false),
-            known_deletions: Vec::new(),
             faults: Vec::new(),
         }
     }
@@ -237,11 +197,15 @@ impl World {
     }
 
     pub(super) fn is_subscribed(&self) -> bool {
-        self.interests.subscription.is_some()
+        self.is_subscribed
     }
 
     pub(super) fn shares_presence(&self) -> bool {
-        self.shares_presence
+        self.approval.is_some()
+    }
+
+    pub(super) fn is_in_group(&self) -> bool {
+        self.groups.is_in_group
     }
 
     pub(super) fn next_change(&self) -> Change {
@@ -267,10 +231,9 @@ impl World {
         View {
             node: node.map(|node| node.number),
             span: self.span,
-            subscription: self.interests.subscription,
-            shares_presence: self.shares_presence,
-            change: self.past.len(),
-            visit: self.visits,
+            is_subscribed: self.is_subscribed,
+            approval: self.approval,
+            groups: self.groups,
             is_known_to_ask: self.is_known_to_ask,
         }
     }
@@ -278,20 +241,21 @@ impl World {
     /// The view of work that looked, after it began to do so with an earlier view.
     pub(super) fn view_since(&self, earlier: View) -> View {
         View {
-            visit: earlier.visit,
             is_known_to_ask: earlier.is_known_to_ask,
             ..self.view()
         }
     }
 
-    /// Whether the client may hear of the node, or of the next one with its name.
-    fn may_hear(&self) -> bool {
-        let is_open = self.node.as_ref().is_none_or(|node| node.settings.is_open);
-        !self.is_contact || (self.shares_presence && is_open)
+    /// The work looks who asks after it read storage, too.
+    pub(super) fn look_again(&self, view: &mut View) {
+        view.is_known_to_ask |= self.is_known_to_ask;
     }
 
-    fn asks(&self) -> bool {
-        self.interests.asking.is_some()
+    /// Whether the client may hear of the node, or of the next one with its name.
+    fn may_hear(&self) -> bool {
+        let mut node = self.node.iter();
+        let is_open = node.all(|node| self.groups.are_admitted_by(node.settings.access));
+        !self.is_contact || (self.approval.is_some() && is_open)
     }
 
     fn next_beginning(&mut self) -> usize {
@@ -300,7 +264,7 @@ impl World {
     }
 
     fn settle(&mut self) {
-        if !(self.asks() || self.is_subscribed()) || !self.may_hear() {
+        if !(self.asks || self.is_subscribed) || !self.may_hear() {
             self.span = None;
         } else if self.span.is_none() {
             self.span = Some(Span {
@@ -362,7 +326,7 @@ impl World {
         let deleted = mem::take(&mut node.items);
         self.remove(change, deleted, true);
         self.node = None;
-        self.interests.subscription = None;
+        self.is_subscribed = false;
         // Nobody is due an item of a node that is gone, but everybody still hears what was removed before.
         self.due.retain(|debt| debt.due == Due::Removal);
         self.settle();
@@ -372,7 +336,7 @@ impl World {
         let change = self.commit();
         let Some(node) = &mut self.node else { return };
         match setting {
-            Setting::Open(is_open) => node.settings.is_open = is_open,
+            Setting::Access(access) => node.settings.access = access,
             Setting::Notifies(notifies) => node.settings.notifies = notifies,
             Setting::Retracts(retracts) => node.settings.retracts = retracts,
             Setting::MaxItems(max_items) => node.settings.max_items = max_items,
@@ -389,7 +353,24 @@ impl World {
     }
 
     pub(super) fn share_presence(&mut self, is_shared: bool) {
-        self.shares_presence = is_shared;
+        self.approval = is_shared.then(|| self.next_beginning());
+        self.forgive_last_items(None);
+        self.stop_if_unheard();
+    }
+
+    pub(super) fn move_contact(&mut self, is_in_group: bool) {
+        self.groups = Groups {
+            number: self.groups.number + 1,
+            is_in_group,
+        };
+        // Nothing tells anymore whether the contact could read a node that is gone and that only the group could read.
+        let nodes: Vec<_> = (1..=self.nodes)
+            .filter(|node| {
+                let deletion = self.deletion_of(*node);
+                deletion.is_some_and(|deletion| deletion.access == Access::OneGroup)
+            })
+            .collect();
+        self.forgive_changes_of(|node| nodes.contains(&node));
         self.forgive_last_items(None);
         self.stop_if_unheard();
     }
@@ -398,21 +379,22 @@ impl World {
         self.end_unreadable_subscription();
         self.past.push(Past {
             node: self.nodes,
-            is_open: self.node.as_ref().is_some_and(|node| node.settings.is_open),
-            is_approved: self.shares_presence,
+            access: self
+                .node
+                .as_ref()
+                .map_or(Access::Nobody, |node| node.settings.access),
+            approval: self.approval,
+            groups: self.groups,
             announces_item: false,
             removed_by: None,
-            interests: self.interests,
-            effects: Effects::default(),
+            is_subscribed: self.is_subscribed,
         });
         self.past.len()
     }
 
     /// Every change of the node does this for a contact that may not read it anymore.
     fn end_unreadable_subscription(&mut self) {
-        if !self.may_hear() {
-            self.interests.subscription = None;
-        }
+        self.is_subscribed &= self.may_hear();
         self.settle();
     }
 
@@ -437,8 +419,7 @@ impl World {
 impl World {
     /// The client told that it does not ask for the node, or told again that it does. The server did not ask it yet.
     pub(super) fn announce(&mut self) {
-        self.interests.asking = None;
-        self.is_being_asked = true;
+        self.asks = false;
         self.forgive_last_items(Some(Interest::Asking));
         self.stop_if_unheard();
         // A subscription is to this node and not to earlier ones with its name.
@@ -457,16 +438,12 @@ impl World {
     pub(super) fn leave(&mut self) {
         self.is_known_to_ask = false;
         self.announce();
-        self.is_being_asked = false;
-        self.has_promise = false;
         self.is_online = false;
         self.newest_since_it_came = 0;
-        self.has_last_item = false;
     }
 
     pub(super) fn come(&mut self) {
         self.is_online = true;
-        self.visits += 1;
         self.announce();
     }
 
@@ -474,9 +451,8 @@ impl World {
     pub(super) fn learn(&mut self, asks: bool) {
         let is_news = asks && !self.is_known_to_ask;
         self.is_known_to_ask = asks;
-        self.is_being_asked = false;
+        self.asks = asks;
         if asks {
-            self.interests.asking = Some(self.next_beginning());
             self.take_interest();
         }
         if is_news {
@@ -485,13 +461,13 @@ impl World {
     }
 
     pub(super) fn subscribe(&mut self) {
-        self.interests.subscription = Some(self.next_beginning());
+        self.is_subscribed = true;
         self.take_interest();
         self.owe_last_item(Interest::Subscription);
     }
 
     pub(super) fn unsubscribe(&mut self) {
-        self.interests.subscription = None;
+        self.is_subscribed = false;
         self.forgive_last_items(Some(Interest::Subscription));
         self.stop_if_unheard();
     }
@@ -515,12 +491,7 @@ impl World {
 impl World {
     fn owe(&mut self, change: Change, due: Due) {
         if self.hears() {
-            self.due.push(Debt {
-                change,
-                due,
-                origin: Origin::Change,
-                is_overtaken: false,
-            });
+            self.due.push(Debt { change, due });
         }
     }
 
@@ -571,43 +542,19 @@ impl World {
         if self.is_contact && !is_last && !self.was_approved(change, view) {
             self.blame(FaultKind::BeforeApproval, change);
         }
-        let (was_asking, is_subscribed) = if is_last {
-            (view.is_known_to_ask, view.subscription.is_some())
-        } else {
-            let is_subscribed = self.is_still_subscribed(change, view.subscription);
-            (self.was_asking(change), is_subscribed)
-        };
-        if !(was_asking || is_subscribed) {
+        if !(view.is_known_to_ask || self.was_subscribed(change, view)) {
             self.blame(FaultKind::Unasked, change);
         }
-        self.heard.push(Heard {
-            change,
-            is_item: !is_removal,
-            is_last,
-            was_asking,
-            subscription: view.subscription,
-            is_known: !is_last && self.is_still_sent(change, view),
-        });
-        if is_last {
-            self.has_promise &= self.interests.asking <= self.interests.subscription;
-            self.has_last_item |= self.is_online && view.visit == self.visits;
-            for debt in &mut self.due {
-                debt.is_overtaken |= debt.change <= view.change;
-            }
-        } else {
+        if !is_last {
             if (change, is_removal) <= self.last_notified {
                 self.blame(FaultKind::OutOfOrder, change);
             }
             self.last_notified = (change, is_removal);
         }
         match kind {
-            Kind::Item { id, is_last } => self.receive_item(change, id, is_last, view),
+            Kind::Item { id, .. } => self.receive_item(change, id, view),
             Kind::Retraction(ids) => self.held.retain(|(id, _)| !ids.contains(id)),
-            Kind::Purge => self.held.clear(),
-            Kind::Deletion => {
-                self.held.clear();
-                self.known_deletions.push(self.past[change - 1].node);
-            }
+            Kind::Purge | Kind::Deletion => self.held.clear(),
         }
         self.due.retain(|debt| match debt.due {
             Due::Item => is_removal || debt.change != change,
@@ -620,7 +567,8 @@ impl World {
     /// count for the last item.
     fn admits_item(&self, item: Change, is_last: bool, view: View) -> bool {
         let past = &self.past[item - 1];
-        (is_last || past.is_open) && view.node == Some(past.node)
+        let was_open = view.groups.are_admitted_by(past.access);
+        (is_last || was_open) && view.node == Some(past.node)
     }
 
     /// A contact hears that items are gone if the settings of the change let it read the node, and also those of now, or
@@ -628,18 +576,25 @@ impl World {
     fn admits_removal(&self, change: Change, view: View) -> bool {
         let past = &self.past[change - 1];
         // The node can go after the view, and then those before its deletion count.
-        let deletion = self.deletion_of(past.node);
-        let was_open = deletion.is_some_and(|deletion| deletion.is_open);
+        let was_open = self.deletion_of(past.node).is_some_and(|deletion| {
+            let has_same_groups = deletion.groups == view.groups;
+            view.groups.are_admitted_by(deletion.access)
+                && (has_same_groups || deletion.access == Access::Everyone)
+        });
         let is_open = was_open || view.node == Some(past.node);
-        past.is_open && is_open && view.shares_presence
+        view.groups.are_admitted_by(past.access) && is_open && view.approval.is_some()
     }
 
-    /// A contact gets nothing from before its approval, also when the node was deleted before it.
+    /// Whether the client had a subscription to the node of the change, or had one until the node was deleted.
+    fn was_subscribed(&self, change: Change, view: View) -> bool {
+        let node = self.past[change - 1].node;
+        let deletion = self.deletion_of(node).filter(|_| view.node != Some(node));
+        deletion.map_or(view.is_subscribed, |deletion| deletion.is_subscribed)
+    }
+
+    /// A contact gets nothing from before its approval, also when it was approved before that too.
     fn was_approved(&self, change: Change, view: View) -> bool {
-        let past = &self.past[change - 1];
-        let is_there = view.node == Some(past.node);
-        let deletion = self.deletion_of(past.node).filter(|_| !is_there);
-        past.is_approved && deletion.is_none_or(|deletion| deletion.is_approved)
+        view.approval.is_some() && self.past[change - 1].approval == view.approval
     }
 
     fn is_gone(&self, node: usize) -> bool {
@@ -651,7 +606,8 @@ impl World {
         changes.find(|past| past.node == node && self.is_gone(node))
     }
 
-    fn receive_item(&mut self, item: Change, id: String, is_last: bool, view: View) {
+    fn receive_item(&mut self, item: Change, id: String, view: View) {
+        self.got.push(item);
         let past = &self.past[item - 1];
         let is_due = |removal| {
             let mut due = self.due.iter();
@@ -659,17 +615,14 @@ impl World {
         };
         if let Some(removal) = past.removed_by
             // What was read before the client began to hear of the node belongs to what it heard before.
-            && let Some(span) = self.span.filter(|_| self.span == view.span)
-            && (self.asks() || past.node == self.nodes)
+            && self.hears()
+            && self.span == view.span
+            && (self.asks || past.node == self.nodes)
             && !is_due(removal)
         {
             self.due.push(Debt {
                 change: removal,
                 due: Due::Removal,
-                origin: Origin::LateItem {
-                    is_known: !is_last && removal <= span.after && self.is_still_sent(item, view),
-                },
-                is_overtaken: false,
             });
         }
         if self.is_online {
@@ -682,11 +635,7 @@ impl World {
 
 impl World {
     fn blame(&mut self, kind: FaultKind, change: Change) {
-        self.faults.push(Fault {
-            kind,
-            change,
-            circumstances: Vec::new(),
-        });
+        self.faults.push(Fault { kind, change });
     }
 
     /// Nothing waits anymore, so what the client is due must have come.
@@ -695,39 +644,30 @@ impl World {
         let is_there = |change: Change| items.iter().any(|(_, item)| *item == change);
         self.due
             .retain(|debt| !matches!(debt.due, Due::LastItem(_)) || is_there(debt.change));
-        let items = self.heard.iter().enumerate().filter(|(_, it)| {
-            it.is_item && is_there(it.change) && self.past[it.change - 1].announces_item
-        });
-        let newest = items.max_by_key(|(place, it)| (it.change, *place));
+        let got = self.got.iter().copied();
+        let newest = got
+            .filter(|item| is_there(*item) && self.past[item - 1].announces_item)
+            .max();
         for debt in mem::take(&mut self.due) {
-            self.faults.push(Fault {
-                kind: FaultKind::Missed(debt.due),
-                change: debt.change,
-                circumstances: self.circumstances(&debt),
-            });
+            self.blame(FaultKind::Missed(debt.due), debt.change);
         }
         let last = self.held.last().map(|(_, item)| *item);
-        if let Some((place, newest)) = newest
+        if let Some(newest) = newest
             && self.hears()
-            && last < Some(newest.change)
+            && last < Some(newest)
         {
-            let later = self.heard[place..].iter();
-            let late: Vec<_> = later.filter(|it| it.change < newest.change).collect();
-            let is_explained = |it: &&Heard| {
-                let is_asking = it.was_asking || newest.was_asking;
-                it.is_known && (is_asking || it.subscription == newest.subscription)
-            };
-            let is_known = newest.is_last && !late.is_empty() && late.iter().all(is_explained);
-            let change = late.last().map_or(self.last_notified.0, |it| it.change);
-            self.faults.push(Fault {
-                kind: FaultKind::EndsOlder,
-                change,
-                circumstances: is_known
-                    .then_some(Circumstance::AfterLastItem)
-                    .into_iter()
-                    .collect(),
-            });
-            self.heard.clear();
+            self.blame(FaultKind::EndsOlder, last.unwrap_or(newest));
+            self.got.clear();
+        }
+    }
+}
+
+impl Groups {
+    fn are_admitted_by(self, access: Access) -> bool {
+        match access {
+            Access::Nobody => false,
+            Access::Everyone => true,
+            Access::OneGroup => self.is_in_group,
         }
     }
 }
@@ -735,7 +675,7 @@ impl World {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            is_open: true,
+            access: Access::Everyone,
             notifies: true,
             retracts: false,
             max_items: 1,

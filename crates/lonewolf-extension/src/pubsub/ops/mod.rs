@@ -24,7 +24,7 @@ mod subscriptions;
 
 pub(crate) use edit::{Edit, Edited, close_node, edit, every_item, every_item_id, item_limit};
 pub use subscriptions::{Subscribed, subscribe, unsubscribe};
-pub(crate) use subscriptions::{subscribers, subscription_number};
+pub(crate) use subscriptions::{subscribed_resources, subscribers};
 
 /// The most bytes of payloads and ids that one reply holds, as they are written, because another server can refuse a
 /// long stanza. The newest item is returned even when it is larger.
@@ -71,8 +71,15 @@ pub struct Applied {
     /// Decides who hears of the events: the configuration that a deleted node had, or else the one that is stored now.
     /// `None` when the stored one cannot be read.
     pub config: Option<NodeConfig>,
-    /// The addresses that had a subscription to a deleted node, because storage does not have them anymore.
-    pub former_subscribers: Vec<String>,
+    /// Set for a deletion, because storage does not have the node anymore.
+    pub former: Option<FormerNode>,
+}
+
+pub struct FormerNode {
+    /// The one that storage gave to the node.
+    pub number: u64,
+    /// The addresses that had a subscription.
+    pub subscribers: Vec<String>,
 }
 
 /// Stores one item and creates its node when there is none.
@@ -179,7 +186,7 @@ async fn store_publication<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
         events,
         published: vec![payload],
         config: Some(config.clone()),
-        former_subscribers: Vec::new(),
+        former: None,
     })
 }
 
@@ -206,7 +213,7 @@ pub async fn retract<T: PubsubReads + PubsubWrites>(
         }],
         published: Vec::new(),
         config: stored_config(context, request.node, transaction).await?,
-        former_subscribers: Vec::new(),
+        former: None,
     })
 }
 
@@ -223,7 +230,7 @@ pub async fn create<T: PubsubWrites>(
         events: Vec::new(),
         published: Vec::new(),
         config: Some(config),
-        former_subscribers: Vec::new(),
+        former: None,
     })
 }
 
@@ -297,7 +304,7 @@ pub async fn configure<T: PubsubReads + PubsubWrites>(
         events,
         published: Vec::new(),
         config: Some(config),
-        former_subscribers: Vec::new(),
+        former: None,
     })
 }
 
@@ -307,23 +314,25 @@ pub async fn delete<T: PubsubReads + PubsubWrites>(
     transaction: &mut T,
 ) -> Result<Applied, Refusal> {
     require_owner(context)?;
-    let config = stored_config(context, node, transaction).await?;
-    let former = subscribers(context.service, node, &context.profile.quota, transaction).await?;
-    let former_subscribers = former.into_iter().map(|(jid, _)| jid).collect();
-    let removed = transaction
+    let stored = stored_node(context, node, transaction)
+        .await?
+        .ok_or(Refusal::NodeMissing)?;
+    let former = FormerNode {
+        number: stored.number,
+        subscribers: subscribers(context.service, node, &context.profile.quota, transaction)
+            .await?,
+    };
+    transaction
         .delete_pubsub_node(context.service, node)
         .await
         .map_err(|error| refusal(error, &context.profile.quota, "pubsub_node_write"))?;
-    if !removed {
-        return Err(Refusal::NodeMissing);
-    }
     Ok(Applied {
         node: node.into(),
         payload: None,
         events: vec![Event::Deleted { node: node.into() }],
         published: Vec::new(),
-        config,
-        former_subscribers,
+        config: context.profile.stored_config(&stored),
+        former: Some(former),
     })
 }
 
@@ -347,7 +356,7 @@ pub async fn purge<T: PubsubReads + PubsubWrites>(
         events: vec![Event::Purged { node: node.into() }],
         published: Vec::new(),
         config: context.profile.stored_config(&stored),
-        former_subscribers: Vec::new(),
+        former: None,
     })
 }
 
@@ -900,7 +909,12 @@ async fn put_item<T: PubsubWrites>(
     let Context {
         service, profile, ..
     } = *context;
-    let (id, publisher, published_at) = (item.id, item.publisher, item.published_at);
+    let mut events = vec![Event::Published {
+        node: node.into(),
+        item: item.id.into(),
+        publisher: item.publisher.into(),
+        published_at: item.published_at,
+    }];
     let put = transaction
         .put_pubsub_item(
             service,
@@ -911,13 +925,6 @@ async fn put_item<T: PubsubWrites>(
         )
         .await
         .map_err(|error| refusal(error, &profile.quota, "pubsub_item_write"))?;
-    let mut events = vec![Event::Published {
-        node: node.into(),
-        sequence: put.sequence,
-        item: id.into(),
-        publisher: publisher.into(),
-        published_at,
-    }];
     events.extend(evicted(node, put.evicted));
     Ok(events)
 }

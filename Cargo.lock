@@ -1574,6 +1574,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "prometheus-client",
  "proptest",
+ "redb",
  "serde",
  "sha1",
  "stringprep",

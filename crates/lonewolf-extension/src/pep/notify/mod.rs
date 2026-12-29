@@ -3,37 +3,41 @@
 //! Tells the resources that want a node or subscribed to it about its changes, and gives its last item to those that
 //! become available or subscribe (XEP-0163 §4). Who may hear of a change is checked again right before each message.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
+use std::iter;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::bookmarks::{BookmarkReads, BookmarkSource};
-use lonewolf_storage::pubsub::{PubsubError, PubsubReads, PubsubWrites, StoredPubsubItem};
+use lonewolf_storage::pubsub::{
+    PubsubError, PubsubReads, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
+};
 use lonewolf_storage::roster::{
-    RosterError, RosterItem, RosterJid, RosterQuota, RosterReads, SubscriptionState,
+    RosterError, RosterItem, RosterJid, RosterQuota, RosterReads, RosterVersion, SubscriptionState,
 };
 use lonewolf_storage::{Storage, StorageErrorKind};
-use lonewolf_util::arena::{ChunkAllocator, GlobalChunkAllocator};
+use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_util::core_dispatcher::yield_to_runtime;
 use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
 
 use super::conversion::ListItem;
-use super::interest::{Directory, Introduction, NewItem, Receipt, Tracked, Version, tracked_jid};
+use super::interest::{Directory, Introduction, Observer, Tracked, tracked_jid};
 use super::metrics::{LegacyOperation, LegacyOutcome, NotificationKind, PepMetrics};
 use super::{Denial, Pace, Profiles};
 use crate::Deliver;
 use crate::bookmarks::{LEGACY_NAMESPACE, NATIVE_NODE};
-use crate::delivery::{DeliveryError, DeliveryHandle, FailureKind, HostLookup, SessionLookup};
+use crate::delivery::{
+    BoundResource, DeliveryError, DeliveryHandle, FailureKind, HostLookup, SessionLookup,
+};
 use crate::gates::Gates;
 use crate::pubsub::{
     Access, AccessModel, Addressing, Applied, Event, NodeConfig, Notice, Refusal, SendLastItem,
-    Standing, is_announced, notification_in, parse_payload, random_id, read_access, subscribers,
-    subscription_number,
+    Standing, is_announced, notification_in, parse_payload, random_id, read_access,
+    subscribed_resources, subscribers,
 };
-use crate::service::Sent;
 #[cfg(test)]
 use crate::steps::{Point, stop};
 
@@ -42,7 +46,7 @@ mod endings;
 mod lanes;
 
 use catch_ups::{CatchUp, CatchUps, Walker};
-use endings::{Ending, Endings};
+use endings::{Deletion, Ending, Endings};
 use lanes::{Lane, Lanes};
 
 /// Accepts every stored roster, so that a lowered limit cannot change who may read a node.
@@ -76,18 +80,28 @@ pub(super) struct Notifier<S> {
     catch_ups: Arc<CatchUps>,
 }
 
-/// The changes of one request that are announced, all to the same node.
+/// The changes of one request that are announced, all to the same node. Who hears of them is known only at their turn.
 struct Changes {
+    /// The one that storage gave to the node.
+    number: u64,
+    /// The settings of the node after the changes, or before its deletion. `None` when they could not be read.
+    config: Option<NodeConfig>,
+    /// The version of the owner's roster at that time. A contact that was approved later hears nothing.
+    roster: RosterVersion,
     events: Vec<Event>,
     /// The stored XML of each published item, in the order of `events`, unless the node sends its items empty.
     payloads: Vec<String>,
     /// The session that made the request.
     requester: Box<str>,
-    /// The numbers of the subscriptions to the node at that time, or none for its deletion, which ended them.
-    subscriptions: Vec<u64>,
+    /// Set for a deletion, to check it and the changes before it.
+    _ending: Option<Ending>,
 }
 
 impl Changes {
+    fn node(&self) -> Option<&str> {
+        self.events.first().map(node_of)
+    }
+
     /// How many places they take among the changes that wait, so that a list of new items cannot hide as one change.
     fn weight(&self) -> usize {
         self.events
@@ -98,13 +112,9 @@ impl Changes {
     }
 }
 
-/// Changes that are not committed yet, with the owner and the contacts that may hear of them. The resources that want
-/// the node are not known yet.
+/// Changes that are not committed yet.
 pub(super) struct Announcement {
-    node: String,
     changes: Changes,
-    audience: Vec<Audience>,
-    ending: Option<Ending>,
     /// The rooms of the account changed, and nothing else tells it to the clients that keep them as a list.
     needs_list: bool,
 }
@@ -136,36 +146,66 @@ impl Newcomer {
 }
 
 enum Job {
-    Changes {
-        /// Tells which sessions began after the changes were announced.
-        number: u64,
-        changes: Changes,
-        audience: Vec<Audience>,
-        /// Set for a deletion, to check it and the changes before it.
-        _ending: Option<Ending>,
-    },
+    Changes(Changes),
     /// The bookmarks of the account as one list, which is built only when its turn comes.
-    List { requester: Box<str> },
+    List {
+        requester: Box<str>,
+    },
 }
 
 impl Job {
     fn weight(&self) -> usize {
         match self {
-            Self::Changes { changes, .. } => changes.weight(),
+            Self::Changes(changes) => changes.weight(),
             Self::List { .. } => 0,
         }
     }
 }
 
+/// The resources of the account itself or of one contact that hear of changes at their turn.
 struct Audience {
-    /// `None` for the account itself.
-    contact: Option<RosterJid>,
-    /// The resources that asked for the node in their capabilities.
+    is_own: bool,
+    /// Whether the node is still the one that changed.
+    has_node: bool,
+    /// Those that asked for the node in their capabilities.
     wanting: Vec<Arc<str>>,
     /// Those that only a subscription names.
-    subscribed: Vec<Arc<str>>,
-    /// For the resources of either list that could also get a new item as the last one.
-    receipts: Vec<(Arc<str>, Receipt)>,
+    subscribed: Vec<String>,
+}
+
+impl Audience {
+    /// An item of a node that is gone reaches only the resources of the account itself that want it.
+    fn recipients(&self, kind: NotificationKind) -> impl Iterator<Item = &str> {
+        let is_withheld = kind == NotificationKind::Item && !self.has_node;
+        let wanting = self
+            .wanting
+            .iter()
+            .filter(move |_| self.is_own || !is_withheld);
+        let subscribed = self.subscribed.iter().filter(move |_| !is_withheld);
+        wanting
+            .map(|jid| &**jid)
+            .chain(subscribed.map(String::as_str))
+    }
+}
+
+/// Which full JIDs of a subscriber can still get something.
+enum Reach {
+    Nobody,
+    Everyone,
+    Bound(Vec<BoundResource>),
+}
+
+impl Reach {
+    /// A subscribed bare JID gets what its resources want without one, so it does not need a session.
+    fn includes(&self, jid: &str) -> bool {
+        match (self, jid.split_once('/')) {
+            (Self::Nobody, _) => false,
+            (Self::Everyone, _) | (Self::Bound(_), None) => true,
+            (Self::Bound(sessions), Some((_, resource))) => sessions
+                .iter()
+                .any(|session| *session.resource == *resource),
+        }
+    }
 }
 
 impl<S: Storage> Notifier<S> {
@@ -192,9 +232,10 @@ impl<S: Storage> Notifier<S> {
         self.lanes.is_full(owner)
     }
 
-    /// Works out what to announce. Reads the roster in the transaction of the change, so that nobody is left out who
-    /// could read the node at that time. Removes the subscriptions that can no longer get anything, also when nothing is
+    /// Works out what to announce. Removes the subscriptions that can no longer get anything, also when nothing is
     /// announced. Without `sessions`, those of clients of this server that are offline stay until the next change.
+    ///
+    /// Reads the roster only for the contacts that subscribed, because the whole server waits for this transaction.
     pub(super) async fn prepare<T: PubsubReads + PubsubWrites + RosterReads>(
         &self,
         owner: &AccountKey,
@@ -203,110 +244,83 @@ impl<S: Storage> Notifier<S> {
         transaction: &mut T,
         (hosts, sessions): (&dyn HostLookup, Option<&dyn SessionLookup>),
     ) -> Result<Option<Announcement>, Refusal> {
-        let config = applied.config.as_ref();
+        let config = applied.config.take();
         let mut events = std::mem::take(&mut applied.events);
         let needs_list = applied.node == NATIVE_NODE && !events.is_empty();
-        events.retain(|event| is_announced(event, config));
+        events.retain(|event| is_announced(event, config.as_ref()));
         let node = std::mem::take(&mut applied.node);
-        let is_deleted = matches!(events.first(), Some(Event::Deleted { .. }));
-        self.endings.confirm(owner);
-        let mut audience = vec![Audience {
-            contact: None,
-            wanting: Vec::new(),
-            subscribed: Vec::new(),
-            receipts: Vec::new(),
-        }];
-        let mut numbers = Vec::new();
+        let mut former = applied.former.take();
+        let mut subscribed = Vec::new();
         // Unreadable settings do not tell who lost access, so contacts hear nothing and keep their subscriptions.
-        if let Some(config) = config {
-            let addresses = if is_deleted {
-                std::mem::take(&mut applied.former_subscribers)
-            } else {
-                let profile = self.profiles.get(owner.domain());
-                let quota = &profile.ok_or(Refusal::Internal)?.quota;
-                let subscribers = subscribers(owner.as_str(), &node, quota, transaction).await?;
-                let addresses;
-                (addresses, numbers) = subscribers.into_iter().unzip();
-                addresses
-            };
-            if events.is_empty() && addresses.is_empty() && !needs_list {
-                return Ok(None);
-            }
-            let mut subscriptions = Subscriptions::new(addresses);
-            audience[0].subscribed = subscriptions.take(owner.as_str());
-            if config.access != AccessModel::Whitelist {
-                let contacts = transaction
-                    .roster(owner, ANY_ROSTER)
-                    .await
-                    .map_err(|error| roster_failure(&error, "roster_read"))?
-                    .items;
-                audience.extend(
-                    contacts
-                        .into_iter()
-                        .filter(|contact| {
-                            admits(config, contact) && contact.jid.as_str() != owner.as_str()
-                        })
-                        .map(|contact| Audience {
-                            wanting: Vec::new(),
-                            subscribed: subscriptions.take(contact.jid.as_str()),
-                            receipts: Vec::new(),
-                            contact: Some(contact.jid),
-                        }),
-                );
-            }
-            let mut lost = subscriptions.rest();
-            if let Some(sessions) = sessions {
-                for audience in audience
-                    .iter_mut()
-                    .filter(|audience| !audience.subscribed.is_empty())
-                {
-                    let subscriber = match &audience.contact {
-                        None => owner,
-                        Some(contact) if hosts.is_local_host(contact.domain()) => {
-                            &AccountKey::try_from(contact).map_err(|_| Refusal::Internal)?
-                        }
-                        Some(_) => continue,
-                    };
-                    retain_bound(&mut audience.subscribed, &mut lost, subscriber, sessions).await?;
+        if let Some(config) = &config {
+            let addresses = match &mut former {
+                Some(former) => std::mem::take(&mut former.subscribers),
+                None => {
+                    let profile = self.profiles.get(owner.domain());
+                    let quota = &profile.ok_or(Refusal::Internal)?.quota;
+                    subscribers(owner.as_str(), &node, quota, transaction).await?
                 }
-            }
-            if !is_deleted {
-                for jid in lost {
-                    transaction
-                        .remove_pubsub_subscription(owner.as_str(), &node, &jid)
-                        .await
-                        .map_err(|error| pubsub_failure(&error, "pubsub_subscription_write"))?;
+            };
+            let mut reach = (String::new(), Reach::Nobody);
+            for jid in addresses {
+                let subscriber = bare(&jid);
+                if reach.0 != subscriber {
+                    let found = reach_of(owner, subscriber, config, transaction, (hosts, sessions));
+                    reach = (subscriber.to_owned(), found.await?);
+                }
+                match (reach.1.includes(&jid), &former) {
+                    (true, Some(_)) if jid.contains('/') => subscribed.push(jid),
+                    (false, None) => {
+                        transaction
+                            .remove_pubsub_subscription(owner.as_str(), &node, &jid)
+                            .await
+                            .map_err(|error| pubsub_failure(&error, "pubsub_subscription_write"))?;
+                    }
+                    _ => {}
                 }
             }
         }
         if events.is_empty() && !needs_list {
             return Ok(None);
         }
-        let ending = is_deleted.then(|| {
-            let readers = audience.iter().flat_map(|audience| {
-                let contact = audience.contact.as_ref().map(RosterJid::as_str);
-                contact
-                    .into_iter()
-                    .chain(audience.subscribed.iter().map(|jid| &**jid))
-            });
-            self.endings.add(owner, &node, readers)
+        let roster = transaction
+            .roster_version(owner)
+            .await
+            .map_err(|error| roster_failure(&error, "roster_read"))?;
+        let number = match &former {
+            Some(former) => former.number,
+            None => transaction
+                .pubsub_node(owner.as_str(), &node)
+                .await
+                .map_err(|error| pubsub_failure(&error, "pubsub_node_read"))?
+                .map_or(0, |stored| stored.number),
+        };
+        let ending = former.map(|_| {
+            let deletion = Deletion {
+                config: config.clone(),
+                roster,
+                subscribed,
+            };
+            self.endings.add(number, deletion)
         });
-        let delivers = config.is_some_and(|config| config.deliver_payloads);
+        let delivers = config
+            .as_ref()
+            .is_some_and(|config| config.deliver_payloads);
         let payloads = if delivers && events.iter().any(is_item) {
             std::mem::take(&mut applied.published)
         } else {
             Vec::new()
         };
         Ok(Some(Announcement {
-            node,
             changes: Changes {
+                number,
+                config,
+                roster,
                 events,
                 payloads,
                 requester: requester.into(),
-                subscriptions: numbers,
+                _ending: ending,
             },
-            audience,
-            ending,
             needs_list,
         }))
     }
@@ -316,70 +330,21 @@ impl<S: Storage> Notifier<S> {
         self: &Arc<Self>,
         owner: &AccountKey,
         announcement: Announcement,
-        introduction: &mut Introduction,
+        observer: Observer<A, S>,
         delivery: &dyn DeliveryHandle<A>,
     ) {
         let Announcement {
-            node,
             changes,
-            mut audience,
-            ending,
             needs_list,
         } = announcement;
-        if changes.events.is_empty() {
-            audience.clear();
-        }
-        let newest = changes.events.iter().rev().find_map(|event| match event {
-            Event::Published {
-                sequence,
-                published_at,
-                ..
-            } => Some(Version {
-                sequence: *sequence,
-                published_at: *published_at,
-            }),
-            _ => None,
-        });
-        let number = self.directory.number();
-        for Audience {
-            contact,
-            wanting,
-            subscribed,
-            receipts,
-        } in &mut audience
-        {
-            let owner = owner.as_str();
-            let peer = contact.as_ref().map_or(owner, RosterJid::as_str);
-            let account = self.tracking_account(owner, contact.as_ref());
-            let is_remote = account != peer;
-            let item = newest.map(|version| NewItem {
-                version,
-                owner,
-                subscribed,
-            });
-            *receipts = self
-                .directory
-                .wanting((account, peer), &node, item, wanting);
-            if is_remote && newest.is_some() {
-                self.directory.introduce(owner, peer, &node, introduction);
-            }
-            subscribed.retain(|jid| !wanting.contains(jid));
-        }
-        audience.retain(|audience| !audience.wanting.is_empty() || !audience.subscribed.is_empty());
         // A waiting list can reach a new session after a newer last item, so the list of now has to follow it.
-        let follows = (needs_list || node == LEGACY_NAMESPACE) && self.lanes.is_busy(owner);
+        let follows =
+            (needs_list || changes.node() == Some(LEGACY_NAMESPACE)) && self.lanes.is_busy(owner);
         let is_needed = follows || (needs_list && !self.list_readers(owner).is_empty());
         let list = is_needed.then(|| Job::List {
             requester: changes.requester.clone(),
         });
-        // Without the ending, an earlier change would be checked against a later node with the same name.
-        let ends = ending.is_some() && self.lanes.is_busy(owner);
-        let changes = (ends || !audience.is_empty()).then_some(Job::Changes {
-            number,
-            changes,
-            audience,
-            _ending: ending,
-        });
+        let changes = (!changes.events.is_empty()).then_some(Job::Changes(changes));
         let mut lane = None;
         for job in changes.into_iter().chain(list) {
             lane = lane.or(self.lanes.push(owner, job));
@@ -389,10 +354,7 @@ impl<S: Storage> Notifier<S> {
         };
         let notifier = Arc::clone(self);
         let work: Deliver<A> = Box::new(move |delivery| {
-            Box::pin(async move {
-                notifier.work_off(lane, delivery).await;
-                Ok(())
-            })
+            Box::pin(async move { notifier.work_off(lane, &observer, delivery).await })
         });
         // Sending here instead would keep the publisher and every later delivery to the owner waiting.
         if delivery.detach(work).is_err() {
@@ -407,23 +369,25 @@ impl<S: Storage> Notifier<S> {
             .map_or(owner, RosterJid::as_str)
     }
 
-    async fn work_off<A: ChunkAllocator>(&self, mut lane: Lane, delivery: &dyn DeliveryHandle<A>) {
+    async fn work_off<A: ChunkAllocator>(
+        &self,
+        mut lane: Lane,
+        observer: &Observer<A, S>,
+        delivery: &dyn DeliveryHandle<A>,
+    ) -> Result<(), DeliveryError> {
+        let mut result = Ok(());
         while let Some(job) = lane.next() {
             match job {
-                Job::Changes {
-                    number,
-                    changes,
-                    audience,
-                    ..
-                } => {
-                    self.fan_out(&lane.account, (number, changes), audience, delivery)
-                        .await;
+                Job::Changes(changes) => {
+                    let sent = self.fan_out(&lane.account, &changes, observer, delivery);
+                    result = sent.await.and(result);
                 }
                 Job::List { requester } => {
                     self.send_list(&lane.account, &requester, delivery).await;
                 }
             }
         }
+        result
     }
 
     /// The resources of the account itself that keep its bookmarks as a list.
@@ -431,7 +395,7 @@ impl<S: Storage> Notifier<S> {
         let owner = owner.as_str();
         let mut readers = Vec::new();
         self.directory
-            .wanting((owner, owner), LEGACY_NAMESPACE, None, &mut readers);
+            .wanting((owner, owner), LEGACY_NAMESPACE, &mut readers);
         readers
     }
 
@@ -503,17 +467,15 @@ impl<S: Storage> Notifier<S> {
     async fn last_list<T: BookmarkReads + PubsubReads>(
         &self,
         owner: &AccountKey,
-        recipient: (&str, &Occasion),
+        recipient: (&str, Occasion),
         transaction: &T,
     ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
         let config = self.list_config(owner, transaction).await?;
-        let is_due = match recipient.1 {
-            // Other methods change the list without a new item, so what the resource already got does not count.
-            Occasion::Presence {
-                receipt: Some(_), ..
-            } => config.deliver_notifications,
-            _ => is_due(owner, LEGACY_NAMESPACE, &config, recipient, transaction).await?,
-        };
+        let node = LEGACY_NAMESPACE;
+        // Other methods change the list without a new item, so a subscription alone does not bring what they changed.
+        let is_due = is_due(owner, node, &config, recipient, transaction).await?
+            || (config.deliver_notifications
+                && has_subscription(owner, node, recipient.0, transaction).await?);
         if !is_due {
             return Ok(None);
         }
@@ -562,10 +524,13 @@ impl<S: Storage> Notifier<S> {
     async fn fan_out<A: ChunkAllocator>(
         &self,
         owner: &AccountKey,
-        (number, changes): (u64, Changes),
-        audience: Vec<Audience>,
+        changes: &Changes,
+        observer: &Observer<A, S>,
         delivery: &dyn DeliveryHandle<A>,
-    ) {
+    ) -> Result<(), DeliveryError> {
+        let Some(node) = changes.node() else {
+            return Ok(());
+        };
         let mut payloads = changes.payloads.iter();
         let notices: Vec<_> = changes
             .events
@@ -576,44 +541,38 @@ impl<S: Storage> Notifier<S> {
                 (kind, notice, is_item.then(|| payloads.next()).flatten())
             })
             .collect();
-        // Only this one can also come as the last item of the node.
-        let newest = notices
-            .iter()
-            .rposition(|(kind, ..)| *kind == NotificationKind::Item);
+        let has_item = changes.events.iter().any(is_item);
+        let contacts = self
+            .contacts(owner, (node, changes))
+            .await
+            .unwrap_or_else(|failure| {
+                failure.log(owner);
+                Vec::new()
+            });
+        let mut introduction = Introduction::default();
         // Only one at a time, because a parsed payload can take 50 times the memory of the stored one.
         let mut parsed = None;
         let mut pace = Pace::default();
-        let Some(event) = changes.events.first() else {
-            return;
-        };
-        let node = node_of(event);
-        for mut audience in audience {
+        for contact in iter::once(None).chain(contacts.iter().map(Some)) {
             let Some(turn) = self.gates.enter(owner).await else {
-                return;
+                return Ok(());
             };
-            let admitted = self
-                .still_admits(owner, &mut audience, (node, &changes))
-                .await
-                .unwrap_or_else(|failure| {
-                    failure.log(owner);
-                    false
-                });
-            let Audience {
-                contact,
-                mut wanting,
-                mut subscribed,
-                receipts,
-            } = audience;
-            let account = self.tracking_account(owner.as_str(), contact.as_ref());
-            for resources in [&mut wanting, &mut subscribed] {
-                let node = (owner.as_str(), node);
+            let audience = self.audience(owner, contact, (node, changes)).await;
+            if let Some(contact) = contact.map(RosterJid::as_str)
+                && has_item
+                && audience.has_node
+            {
                 self.directory
-                    .retain_unaware(account, node, number, resources);
+                    .introduce(owner.as_str(), contact, node, &mut introduction);
             }
             for (place, (kind, notice, stored)) in notices.iter().enumerate() {
                 // A deletion waits for this turn while it holds up every write of the server.
-                if !admitted || self.gates.is_closed(owner.as_str()) {
+                if self.gates.is_closed(owner.as_str()) {
                     break;
+                }
+                let mut recipients = audience.recipients(*kind).peekable();
+                if recipients.peek().is_none() {
+                    continue;
                 }
                 if let Some(stored) = stored
                     && parsed.as_ref().is_none_or(|(of, _)| *of != place)
@@ -621,24 +580,17 @@ impl<S: Storage> Notifier<S> {
                     drop(parsed.take());
                     match payload(stored).await {
                         Ok(payload) => parsed = Some((place, payload)),
-                        Err(failure) => return failure.log(owner),
+                        Err(failure) => {
+                            failure.log(owner);
+                            return Ok(());
+                        }
                     }
                 }
                 let payload = parsed.as_ref().filter(|(of, _)| *of == place);
                 let notice = &notice.with_payload(payload.map(|(_, payload)| payload));
-                for resource in wanting.iter().chain(&subscribed) {
-                    let receipt = receipts.iter().find(|(jid, _)| jid == resource);
-                    let receipt = receipt.filter(|_| Some(place) == newest);
-                    let receipt = receipt.map(|(_, receipt)| receipt);
-                    if receipt.is_some_and(Receipt::is_received) {
-                        continue;
-                    }
-                    let is_handed_over = self
-                        .send(owner, resource, &changes.requester, *kind, notice, delivery)
+                for resource in recipients {
+                    self.send(owner, resource, &changes.requester, *kind, notice, delivery)
                         .await;
-                    if let Some(receipt) = receipt.filter(|_| is_handed_over) {
-                        receipt.receive();
-                    }
                     // The resource drops what does not fit its queue, so let it write some of it first.
                     pace.spend(stored.map_or(0, String::len)).await;
                 }
@@ -646,65 +598,156 @@ impl<S: Storage> Notifier<S> {
             drop(turn);
             yield_to_runtime().await;
         }
+        observer.introduce(introduction, delivery).await
     }
 
-    /// Whether the audience may hear of these changes of the node now. Drops the resources whose subscription ended.
-    async fn still_admits(
+    /// The contacts that the settings at the time of the changes admit and that have a resource to tell.
+    async fn contacts(
         &self,
         owner: &AccountKey,
-        Audience {
-            contact,
-            subscribed,
-            ..
-        }: &mut Audience,
         (node, changes): (&str, &Changes),
-    ) -> Result<bool, ReadFailure> {
-        if contact.is_none() && subscribed.is_empty() {
-            return Ok(true);
-        }
-        let Some(storage) = self.storage.get() else {
-            return Ok(false);
+    ) -> Result<Vec<RosterJid>, ReadFailure> {
+        let config = changes.config.as_ref();
+        let config = config.filter(|config| config.access != AccessModel::Whitelist);
+        let (Some(config), Some(storage)) = (config, self.storage.get()) else {
+            return Ok(Vec::new());
+        };
+        let roster = read(storage).await?.roster(owner, ANY_ROSTER).await;
+        let mut contacts: Vec<_> = roster
+            .map_err(|error| roster_failure(&error, "roster_read"))?
+            .items
+            .into_iter()
+            .filter(|contact| admits(config, contact) && contact.jid.as_str() != owner.as_str())
+            .map(|contact| contact.jid)
+            .collect();
+        let is_concerned = |contact: &mut RosterJid| {
+            let account = self.tracking_account(owner.as_str(), Some(contact));
+            self.directory.concerns((account, contact.as_str()), node)
+        };
+        let mut concerned: Vec<_> = contacts.extract_if(.., is_concerned).collect();
+        let subscribed = self.subscribed(owner, (node, changes)).await?;
+        let subscribed: HashSet<_> = subscribed.iter().map(|jid| bare(jid)).collect();
+        // Asks again, because a client can go from a subscription to asking for the node while storage is read.
+        concerned.extend(contacts.extract_if(.., |contact| {
+            subscribed.contains(contact.as_str()) || is_concerned(contact)
+        }));
+        Ok(concerned)
+    }
+
+    /// The addresses with a subscription to the node that changed, or those that had one until it was deleted.
+    async fn subscribed(
+        &self,
+        owner: &AccountKey,
+        (node, changes): (&str, &Changes),
+    ) -> Result<Vec<String>, ReadFailure> {
+        let (Some(storage), Some(profile)) =
+            (self.storage.get(), self.profiles.get(owner.domain()))
+        else {
+            return Ok(Vec::new());
         };
         let transaction = read(storage).await?;
-        let entry = match contact {
-            None => None,
-            Some(contact) => match subscriber(owner, contact, &transaction).await? {
-                None => return Ok(false),
-                entry => entry,
-            },
-        };
-        let has_item = changes.events.iter().any(is_item);
-        let readers = self.endings.readers(owner, node);
-        // No contact gets an item after its node is gone, also when a new one has the name.
-        if has_item && entry.is_some() && readers.as_ref().is_some_and(|it| it.is_committed()) {
-            return Ok(false);
-        }
-        // A deleted node has no access model anymore, and one created again under its name can have another one.
-        let readers = readers.filter(|_| !has_item);
-        if let Some(entry) = entry
-            && !match &readers {
-                Some(readers) => readers.contains(entry.jid.as_str()),
-                None => stored_config(&self.profiles, owner, node, &transaction)
-                    .await?
-                    .is_some_and(|config| admits(&config, &entry)),
-            }
+        if stored_node(owner, node, changes.number, &transaction)
+            .await?
+            .is_some()
         {
-            return Ok(false);
+            return Ok(subscribers(owner.as_str(), node, &profile.quota, &transaction).await?);
         }
-        let mut kept = 0;
-        while let Some(jid) = subscribed.get(kept) {
-            let is_kept = match subscription(owner, node, jid, &transaction).await? {
-                // One that began after the change brings the newest item, so nothing older may follow it.
-                Some(number) => changes.subscriptions.contains(&number),
-                None => readers.as_ref().is_some_and(|it| it.contains(jid)),
-            };
-            if is_kept {
-                kept += 1;
-            } else {
-                subscribed.remove(kept);
+        let deletion = self.endings.get(changes.number);
+        Ok(deletion.map_or_else(Vec::new, |deletion| deletion.subscribed.clone()))
+    }
+
+    /// Who hears of the changes now. Call it only while no one else sends for the owner.
+    async fn audience(
+        &self,
+        owner: &AccountKey,
+        contact: Option<&RosterJid>,
+        (node, changes): (&str, &Changes),
+    ) -> Audience {
+        let peer = contact.map_or(owner.as_str(), RosterJid::as_str);
+        let resources = (self.tracking_account(owner.as_str(), contact), peer);
+        let mut wanting = Vec::new();
+        self.directory.wanting(resources, node, &mut wanting);
+        let admitted = self
+            .admission(owner, contact, (node, changes))
+            .await
+            .unwrap_or_else(|failure| {
+                failure.log(owner);
+                None
+            });
+        if admitted.is_none() && contact.is_some() {
+            wanting.clear();
+        } else {
+            // Asks again, because a client can go from a subscription to asking for the node while storage is read.
+            self.directory.wanting(resources, node, &mut wanting);
+        }
+        let (has_node, mut subscribed) = admitted.unwrap_or_default();
+        subscribed.retain(|jid| !wanting.iter().any(|wanting| **wanting == **jid));
+        Audience {
+            is_own: contact.is_none(),
+            has_node,
+            wanting,
+            subscribed,
+        }
+    }
+
+    /// Whether the node is still the one that changed, and the full JIDs with a subscription to it. Returns `None` when
+    /// the contact may not hear of the changes.
+    async fn admission(
+        &self,
+        owner: &AccountKey,
+        contact: Option<&RosterJid>,
+        (node, changes): (&str, &Changes),
+    ) -> Result<Option<(bool, Vec<String>)>, ReadFailure> {
+        let Some(storage) = self.storage.get() else {
+            return Ok(None);
+        };
+        let transaction = read(storage).await?;
+        let peer = contact.map_or(owner.as_str(), RosterJid::as_str);
+        let mut entry = None;
+        if let Some(contact) = contact {
+            entry = transaction
+                .approved_contact(owner, contact, ANY_ROSTER)
+                .await
+                .map_err(|error| roster_failure(&error, "roster_read"))?
+                .filter(|entry| entry.approved <= changes.roster);
+            if entry.is_none() {
+                return Ok(None);
             }
         }
-        Ok(true)
+        let admits = |config: Option<&NodeConfig>| {
+            let mut entry = entry.iter();
+            entry.all(|entry| config.is_some_and(|config| admits(config, &entry.item)))
+        };
+        if !admits(changes.config.as_ref()) {
+            return Ok(None);
+        }
+        if let Some(stored) = stored_node(owner, node, changes.number, &transaction).await? {
+            if entry.is_some() {
+                let profile = self.profiles.get(owner.domain());
+                let config = profile.and_then(|profile| profile.stored_config(&stored));
+                if !admits(Some(&config.ok_or(corrupt("pubsub_node_decode"))?)) {
+                    return Ok(None);
+                }
+            }
+            let subscribed = subscribed_resources((owner.as_str(), node), peer, &transaction)
+                .await
+                .map_err(|error| pubsub_failure(&error, "pubsub_subscription_read"))?;
+            let subscribed = subscribed.into_iter().map(|(jid, _)| jid).collect();
+            return Ok(Some((true, subscribed)));
+        }
+        let Some(deletion) = self.endings.get(changes.number) else {
+            return Ok(None);
+        };
+        // A contact that moved into an allowed group after the deletion could never read the node.
+        let by_group = |config: &NodeConfig| config.access == AccessModel::Roster;
+        if !admits(deletion.config.as_ref())
+            || (deletion.config.as_ref().is_some_and(by_group)
+                && entry.is_some_and(|entry| entry.regrouped > deletion.roster))
+        {
+            return Ok(None);
+        }
+        let subscribed = deletion.subscribed.iter().filter(|jid| bare(jid) == peer);
+        Ok(Some((false, subscribed.cloned().collect())))
     }
 
     /// Gives the last items of `nodes` to a resource, detached from the session that sent its presence.
@@ -817,7 +860,7 @@ impl<S: Storage> Notifier<S> {
             self.send_last_items(
                 &owner,
                 contact.as_ref(),
-                (account, catch_up),
+                catch_up,
                 |_| Occasion::Subscription,
                 storage,
                 delivery,
@@ -906,26 +949,22 @@ impl<S: Storage> Notifier<S> {
         if catch_up.nodes.is_empty() {
             return Ok(0);
         }
-        let catch_up = &*catch_up;
         let owed = self
             .directory
             .take_owed(account.as_str(), &catch_up.resource);
-        let resource = (account.as_str(), &*catch_up.resource);
         let occasion = |node: &str| Occasion::Presence {
             is_owed: owed.as_deref() == Some(node),
-            receipt: self.directory.take_receipt(resource, owner.as_str(), node),
         };
-        let recipient = (account, catch_up);
-        self.send_last_items(owner, contact, recipient, occasion, storage, delivery)
+        self.send_last_items(owner, contact, catch_up, occasion, storage, delivery)
             .await
     }
 
-    /// Call it only while no one else sends for the owner, with the account that the directory tracks the resource under.
+    /// Call it only while no one else sends for the owner.
     async fn send_last_items<A: ChunkAllocator>(
         &self,
         owner: &AccountKey,
         contact: Option<&RosterJid>,
-        (account, catch_up): (&AccountKey, &CatchUp),
+        catch_up: &CatchUp,
         occasion: impl Fn(&str) -> Occasion,
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
@@ -933,9 +972,6 @@ impl<S: Storage> Notifier<S> {
         let CatchUp {
             resource, nodes, ..
         } = catch_up;
-        // Before the snapshot, because a later receipt can stand for an item that the snapshot does not show.
-        let occasions: Vec<_> = nodes.iter().map(|node| occasion(node)).collect();
-        let number = self.directory.number();
         let transaction = read(storage).await?;
         let entry = match contact {
             None => None,
@@ -944,8 +980,8 @@ impl<S: Storage> Notifier<S> {
                 entry => entry,
             },
         };
-        for (node, occasion) in nodes.iter().zip(&occasions) {
-            let recipient = (&**resource, occasion);
+        for node in nodes {
+            let recipient = (&**resource, occasion(node));
             let found = if entry.is_none() && **node == *LEGACY_NAMESPACE {
                 self.last_list(owner, recipient, &transaction).await
             } else {
@@ -969,32 +1005,15 @@ impl<S: Storage> Notifier<S> {
                         payload: payload.as_ref(),
                         delayed_from: Some(item.published_at),
                     };
-                    let is_handed_over = self
-                        .send(
-                            owner,
-                            resource,
-                            &item.publisher,
-                            NotificationKind::LastItem,
-                            &notice,
-                            delivery,
-                        )
-                        .await;
-                    if !is_handed_over {
-                        continue;
-                    }
-                    if let Occasion::Presence {
-                        receipt: Some(receipt),
-                        ..
-                    } = occasion
-                    {
-                        receipt.receive();
-                    }
-                    // The list of bookmarks follows every change that waits, so none has to be held back for it.
-                    if **node != *LEGACY_NAMESPACE && self.lanes.is_busy(owner) {
-                        let recipient = (account.as_str(), &**resource);
-                        self.directory
-                            .show(recipient, (owner.as_str(), node), number);
-                    }
+                    self.send(
+                        owner,
+                        resource,
+                        &item.publisher,
+                        NotificationKind::LastItem,
+                        &notice,
+                        delivery,
+                    )
+                    .await;
                 }
                 Err(failure) => failure.log(owner),
             }
@@ -1002,7 +1021,7 @@ impl<S: Storage> Notifier<S> {
         Ok(nodes.len())
     }
 
-    /// Returns whether the message was handed over. Call it only while no one else sends for the owner.
+    /// Call it only while no one else sends for the owner.
     async fn send<A: ChunkAllocator>(
         &self,
         owner: &AccountKey,
@@ -1011,16 +1030,15 @@ impl<S: Storage> Notifier<S> {
         kind: NotificationKind,
         notice: &Notice<'_>,
         delivery: &dyn DeliveryHandle<A>,
-    ) -> bool {
+    ) {
         // The blocklist of a deleted account is gone, so it can no longer hold anything back.
         if self.gates.is_closed(bare(resource)) {
-            return false;
+            return;
         }
         match message(owner, resource, reply_to, notice, delivery) {
             Ok(message) => {
                 let sent = delivery.account_headline(message).await;
                 self.metrics.notification(kind, sent.into());
-                sent == Sent::Delivered
             }
             Err(DeliveryError) => {
                 tracing::error!(
@@ -1029,7 +1047,6 @@ impl<S: Storage> Notifier<S> {
                     account_jid = ?owner.as_str(),
                     "internal operation failed"
                 );
-                false
             }
         }
     }
@@ -1048,89 +1065,55 @@ impl<S: Storage> Notifier<S> {
 }
 
 /// Why a resource gets the last item of a node.
+#[derive(Clone, Copy)]
 enum Occasion {
     Presence {
         /// The item was held back for this resource, so it gets it whatever the node says.
         is_owed: bool,
-        /// Set when a subscription could bring the newest announced item too.
-        receipt: Option<Receipt>,
     },
     Subscription,
 }
 
 impl Occasion {
-    fn calls_for(&self, setting: SendLastItem) -> bool {
+    fn calls_for(self, setting: SendLastItem) -> bool {
         match self {
-            Self::Presence {
-                receipt: Some(receipt),
-                ..
-            } if !receipt.is_received() => true,
-            Self::Presence { is_owed, .. } => *is_owed || setting == SendLastItem::OnSubAndPresence,
+            Self::Presence { is_owed } => is_owed || setting == SendLastItem::OnSubAndPresence,
             Self::Subscription => setting != SendLastItem::Never,
         }
     }
-
-    /// Whether the resource already got this item in its notification.
-    fn has_brought(&self, item: &StoredPubsubItem) -> bool {
-        let version = Version {
-            sequence: item.sequence,
-            published_at: item.published_at,
-        };
-        match self {
-            Self::Presence {
-                receipt: Some(receipt),
-                ..
-            } => receipt.is_received() && receipt.is_for(version),
-            _ => false,
-        }
-    }
 }
 
-/// The addresses with a subscription to a node, by bare JID.
-struct Subscriptions(HashMap<String, Vec<Arc<str>>>);
-
-impl Subscriptions {
-    fn new(addresses: Vec<String>) -> Self {
-        let mut subscriptions = HashMap::<_, Vec<_>>::new();
-        for jid in addresses {
-            subscriptions
-                .entry(bare(&jid).to_owned())
-                .or_default()
-                .push(jid.into());
+/// Which full JIDs of a subscriber can get something that a node with this configuration announces.
+async fn reach_of<T: RosterReads>(
+    owner: &AccountKey,
+    subscriber: &str,
+    config: &NodeConfig,
+    transaction: &T,
+    (hosts, sessions): (&dyn HostLookup, Option<&dyn SessionLookup>),
+) -> Result<Reach, Refusal> {
+    let local;
+    let account = if subscriber == owner.as_str() {
+        owner
+    } else {
+        let mut arena = Arena::<GlobalChunkAllocator>::try_new(Default::default())
+            .map_err(|_| Refusal::Overloaded)?;
+        let jid = tracked_jid(subscriber, &mut arena).map_err(|_| Refusal::Internal)?;
+        let contact = RosterJid::from(jid.resolve(&arena).map_err(|_| Refusal::Internal)?);
+        let entry = self::subscriber(owner, &contact, transaction).await?;
+        if !entry.is_some_and(|entry| admits(config, &entry)) {
+            return Ok(Reach::Nobody);
         }
-        Self(subscriptions)
-    }
-
-    /// The full JIDs of `jid`. A subscribed bare JID gets what its resources want without one.
-    fn take(&mut self, jid: &str) -> Vec<Arc<str>> {
-        let mut addresses = self.0.remove(jid).unwrap_or_default();
-        addresses.retain(|address| address.contains('/'));
-        addresses
-    }
-
-    fn rest(self) -> Vec<Arc<str>> {
-        self.0.into_values().flatten().collect()
-    }
-}
-
-/// Moves the full JIDs that have no session to `lost`.
-async fn retain_bound(
-    addresses: &mut Vec<Arc<str>>,
-    lost: &mut Vec<Arc<str>>,
-    account: &AccountKey,
-    sessions: &dyn SessionLookup,
-) -> Result<(), Refusal> {
-    let bound = sessions
-        .resources(account)
-        .await
-        .map_err(|_| Refusal::Internal)?;
-    lost.extend(addresses.extract_if(.., |address| {
-        let resource = address.split_once('/').map(|(_, resource)| resource);
-        !bound
-            .iter()
-            .any(|session| Some(&*session.resource) == resource)
-    }));
-    Ok(())
+        if !hosts.is_local_host(contact.domain()) {
+            return Ok(Reach::Everyone);
+        }
+        local = AccountKey::try_from(&contact).map_err(|_| Refusal::Internal)?;
+        &local
+    };
+    let Some(sessions) = sessions else {
+        return Ok(Reach::Everyone);
+    };
+    let bound = sessions.resources(account).await;
+    bound.map(Reach::Bound).map_err(|_| Refusal::Internal)
 }
 
 /// Why something that storage holds could not be used.
@@ -1213,35 +1196,41 @@ async fn subscriber<T: RosterReads>(
         .roster_item(owner, contact, ANY_ROSTER)
         .await
         .map_err(|error| roster_failure(&error, "roster_read"))?;
-    Ok(entry.filter(is_subscribed))
-}
-
-fn is_subscribed(contact: &RosterItem) -> bool {
-    matches!(
-        contact.subscription.state,
-        SubscriptionState::From | SubscriptionState::Both
-    )
+    Ok(entry.filter(|entry| entry.subscription.state.gets_presence()))
 }
 
 /// An open node needs the subscription too, because a stranger gets no notifications.
 fn admits(config: &NodeConfig, contact: &RosterItem) -> bool {
     let groups: Vec<_> = contact.groups.iter().map(|group| &**group).collect();
-    is_subscribed(contact)
+    contact.subscription.state.gets_presence()
         && read_access(config, &Standing::Contact { groups: &groups }) == Access::Granted
 }
 
-/// The number of the subscription of an address, if it has one.
-async fn subscription<T: PubsubReads>(
+async fn has_subscription<T: PubsubReads>(
     owner: &AccountKey,
     node: &str,
     jid: &str,
     transaction: &T,
-) -> Result<Option<u64>, ReadFailure> {
+) -> Result<bool, ReadFailure> {
     let subscription = transaction
         .pubsub_subscription(owner.as_str(), node, jid)
         .await
         .map_err(|error| pubsub_failure(&error, "pubsub_subscription_read"))?;
-    Ok(subscription.map(subscription_number))
+    Ok(subscription.is_some())
+}
+
+/// The node with this name if it is still the one with this number.
+async fn stored_node<T: PubsubReads>(
+    owner: &AccountKey,
+    node: &str,
+    number: u64,
+    transaction: &T,
+) -> Result<Option<StoredPubsubNode>, ReadFailure> {
+    let stored = transaction
+        .pubsub_node(owner.as_str(), node)
+        .await
+        .map_err(|error| pubsub_failure(&error, "pubsub_node_read"))?;
+    Ok(stored.filter(|stored| stored.number == number))
 }
 
 async fn stored_config<T: PubsubReads>(
@@ -1269,7 +1258,7 @@ async fn is_due<T: PubsubReads>(
     owner: &AccountKey,
     node: &str,
     config: &NodeConfig,
-    (resource, occasion): (&str, &Occasion),
+    (resource, occasion): (&str, Occasion),
     transaction: &T,
 ) -> Result<bool, ReadFailure> {
     if !config.deliver_notifications || !occasion.calls_for(config.send_last_item) {
@@ -1277,10 +1266,7 @@ async fn is_due<T: PubsubReads>(
     }
     match occasion {
         Occasion::Presence { .. } => Ok(true),
-        Occasion::Subscription => {
-            let subscription = subscription(owner, node, resource, transaction).await?;
-            Ok(subscription.is_some())
-        }
+        Occasion::Subscription => has_subscription(owner, node, resource, transaction).await,
     }
 }
 
@@ -1290,7 +1276,7 @@ async fn last_item<T: PubsubReads>(
     owner: &AccountKey,
     node: &str,
     contact: Option<&RosterItem>,
-    (resource, occasion): (&str, &Occasion),
+    (resource, occasion): (&str, Occasion),
     transaction: &T,
 ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
     let Some(config) = stored_config(profiles, owner, node, transaction).await? else {
@@ -1308,9 +1294,6 @@ async fn last_item<T: PubsubReads>(
     else {
         return Ok(None);
     };
-    if occasion.has_brought(&item) {
-        return Ok(None);
-    }
     let payload = if config.deliver_payloads {
         Some(payload(&item.payload).await?)
     } else {

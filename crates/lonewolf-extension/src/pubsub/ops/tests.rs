@@ -446,7 +446,6 @@ fn a_publish_creates_the_node_and_reports_the_item() -> TestResult {
         events,
         [Event::Published {
             node: "n".into(),
-            sequence: 1,
             item: "current".into(),
             publisher: PUBLISHER.into(),
             published_at: 7,
@@ -1783,17 +1782,20 @@ fn subscriptions_of_contacts_leave_half_of_the_bytes_to_the_owner() -> TestResul
 }
 
 #[test]
-fn a_deletion_names_the_subscribers_that_storage_forgets() -> TestResult {
+fn a_deletion_names_the_node_and_the_subscribers_that_storage_forgets() -> TestResult {
     let service = shared(8)?;
     service.subscribe("n", "friend@denmark.example/desk")?;
-    let former = block_on(async {
+    let (number, former) = block_on(async {
         let mut transaction = service.storage.begin_write().await?;
+        let stored = transaction.pubsub_node(SERVICE, "n").await?;
         let applied = delete(&service.context(&Standing::Owner), "n", &mut transaction)
             .await
             .map_err(|refusal| format!("{refusal:?}"))?;
-        TestResult::Ok(applied.former_subscribers)
+        TestResult::Ok((stored.map(|stored| stored.number), applied.former))
     })?;
-    assert_eq!(former, ["friend@denmark.example/desk"]);
+    let former = former.ok_or("not deleted")?;
+    assert_eq!(Some(former.number), number);
+    assert_eq!(former.subscribers, ["friend@denmark.example/desk"]);
     Ok(())
 }
 

@@ -10,8 +10,11 @@ use futures_executor::block_on;
 use lonewolf_util::arena::{Arena, ArenaConfig};
 use lonewolf_xmpp::jid::Jid;
 
-use super::redb::{ITEMS, PENDING};
-use super::{PendingPage, PendingSubscription, RosterJid, RosterReads, RosterWrites};
+use super::redb::{APPROVALS, ITEMS, PENDING};
+use super::{
+    PendingPage, PendingSubscription, RosterJid, RosterReads, RosterSubscription, RosterWrites,
+    SubscriptionState,
+};
 use crate::account::AccountWrites;
 use crate::redb::tests::storage;
 use crate::tests::{TestResult, assert_storage_error, item, jid, key, new_account, read, write};
@@ -699,4 +702,171 @@ fn default_roster_byte_quota_admits_two_mib_and_rejects_further_growth() -> Test
         tx.commit().await?;
         Ok::<_, Box<dyn Error>>(())
     })
+}
+
+fn in_state(state: SubscriptionState) -> RosterSubscription {
+    RosterSubscription {
+        state,
+        ..RosterSubscription::default()
+    }
+}
+
+/// The versions of the approval of Bob and of its last change of groups, if it is approved.
+async fn approval(transaction: &impl RosterReads) -> TestResult<Option<(u64, u64)>> {
+    let owner = key("alice@example.com")?;
+    let contact = transaction
+        .approved_contact(&owner, &jid("bob@example.com")?, RosterQuota::default())
+        .await?;
+    Ok(contact.map(|contact| (contact.approved.get(), contact.regrouped.get())))
+}
+
+fn has_no_approvals(storage: &RedbStorage) -> TestResult<bool> {
+    let transaction = storage.as_ref().begin_read()?;
+    Ok(transaction.open_table(APPROVALS)?.iter()?.next().is_none())
+}
+
+enum Change {
+    Put(
+        SubscriptionState,
+        Option<&'static str>,
+        &'static [&'static str],
+    ),
+    Set(SubscriptionState),
+    Transition(SubscriptionState, SubscriptionState),
+    RemoveSubscription,
+    RemoveItem,
+}
+
+#[test]
+fn an_approval_has_the_version_of_its_write_until_the_contact_loses_the_presence() -> TestResult {
+    use Change::{Put, RemoveItem, RemoveSubscription, Set, Transition};
+    use SubscriptionState::{Both, From, None as Neither, To};
+
+    let storage = storage()?;
+    let owner = key("alice@example.com")?;
+    let bob = jid("bob@example.com")?;
+    block_on(async {
+        let account = new_account(owner.as_str(), 10)?;
+        write(&storage, async |tx| tx.create_account(account).await).await?;
+        let changes = [
+            (Put(To, None, &[]), None),
+            (Put(Both, None, &[]), Some((2, 2))),
+            (Put(Both, Some("Bob"), &[]), Some((2, 2))),
+            (Put(From, None, &[]), Some((2, 2))),
+            (Put(From, None, &["Work"]), Some((2, 5))),
+            (Put(Both, Some("Bob"), &["Work"]), Some((2, 5))),
+            (Put(To, None, &["Work"]), None),
+            (Put(Both, None, &["Work"]), Some((8, 8))),
+            (Set(To), None),
+            (Set(Both), Some((10, 10))),
+            (Set(From), Some((10, 10))),
+            (Put(From, None, &[]), Some((10, 12))),
+            (Transition(From, Neither), None),
+            (Transition(Neither, From), Some((14, 14))),
+            (RemoveSubscription, None),
+            (Put(From, None, &[]), Some((16, 16))),
+            (RemoveItem, None),
+            (Put(From, None, &[]), Some((18, 18))),
+        ];
+        for (change, expected) in changes {
+            let is_removal = matches!(change, RemoveSubscription | RemoveItem);
+            let before = storage.begin_read().await?;
+            let mut writer = storage.begin_write().await?;
+            match change {
+                Put(state, name, groups) => {
+                    let mut item = item(bob.as_str(), name, groups)?;
+                    item.subscription = in_state(state);
+                    writer
+                        .put_roster_item(&owner, &item, RosterQuota::default())
+                        .await?;
+                }
+                Set(state) => {
+                    writer
+                        .set_roster_subscription(&before, &owner, &bob, in_state(state))
+                        .await?;
+                }
+                Transition(from, to) => {
+                    writer
+                        .transition_roster_subscription(&owner, &bob, in_state(from), in_state(to))
+                        .await?;
+                }
+                RemoveSubscription => {
+                    writer.remove_roster_subscription(&owner, &bob).await?;
+                }
+                RemoveItem => {
+                    writer.remove_roster_item(&owner, &bob).await?;
+                }
+            }
+            let version = writer.roster_version(&owner).await?;
+            assert_eq!(approval(&writer).await?, expected, "{version:?}");
+            writer.commit().await?;
+            assert_eq!(approval(&storage.begin_read().await?).await?, expected);
+            assert!(!is_removal || has_no_approvals(&storage)?);
+        }
+
+        let mut writer = storage.begin_write().await?;
+        writer.clear_roster(&owner).await?;
+        writer.commit().await?;
+        assert_eq!(approval(&storage.begin_read().await?).await?, None);
+        Ok::<_, Box<dyn Error>>(())
+    })?;
+    assert!(has_no_approvals(&storage)?);
+    Ok(())
+}
+
+#[test]
+fn an_approval_that_is_not_committed_leaves_the_earlier_one() -> TestResult {
+    let storage = storage()?;
+    let owner = key("alice@example.com")?;
+    block_on(async {
+        let account = new_account(owner.as_str(), 10)?;
+        write(&storage, async |tx| tx.create_account(account).await).await?;
+        let mut item = item("bob@example.com", None, &[])?;
+        for is_committed in [true, false] {
+            let mut writer = storage.begin_write().await?;
+            for state in [SubscriptionState::To, SubscriptionState::Both] {
+                item.subscription = in_state(state);
+                writer
+                    .put_roster_item(&owner, &item, RosterQuota::default())
+                    .await?;
+            }
+            if is_committed {
+                writer.commit().await?;
+            }
+            assert_eq!(approval(&storage.begin_read().await?).await?, Some((2, 2)));
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_contact_from_before_approvals_were_kept_counts_as_approved_before_every_version() -> TestResult
+{
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("storage.redb");
+    let owner = key("alice@example.com")?;
+    let mut bob = item("bob@example.com", None, &["Work"])?;
+    bob.subscription = in_state(SubscriptionState::Both);
+    let storage = RedbStorage::open(&path)?;
+    let account = new_account(owner.as_str(), 10)?;
+    block_on(write(&storage, async |tx| tx.create_account(account).await))?;
+    block_on(write(&storage, async |tx| {
+        tx.put_roster_item(&owner, &bob, RosterQuota::default())
+            .await
+    }))?;
+    let transaction = storage.as_ref().begin_write()?;
+    assert!(transaction.delete_table(APPROVALS)?);
+    transaction.commit()?;
+    drop(storage);
+
+    let storage = RedbStorage::open(&path)?;
+    let approved = |storage| block_on(read(storage, async |tx| approval(tx).await));
+    assert_eq!(approved(&storage)?, Some((0, 0)));
+    bob.groups.clear();
+    block_on(write(&storage, async |tx| {
+        tx.put_roster_item(&owner, &bob, RosterQuota::default())
+            .await
+    }))?;
+    assert_eq!(approved(&storage)?, Some((0, 2)));
+    Ok(())
 }

@@ -21,8 +21,9 @@ use crate::pubsub::{
     PubsubQuota, PubsubReads, PubsubUsage, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
 use crate::roster::{
-    PendingPage, PendingSubscription, RosterError, RosterItem, RosterJid, RosterMutation,
-    RosterQuota, RosterReads, RosterSnapshot, RosterSubscription, RosterVersion, RosterWrites,
+    ApprovedContact, PendingPage, PendingSubscription, RosterError, RosterItem, RosterJid,
+    RosterMutation, RosterQuota, RosterReads, RosterSnapshot, RosterSubscription, RosterVersion,
+    RosterWrites,
 };
 use crate::vcard::{StoredVCard, VCardError, VCardQuota, VCardReads, VCardWrites};
 
@@ -169,6 +170,7 @@ forward_reads! {
     RosterReads {
         fn roster(&self, owner: &AccountKey, quota: RosterQuota) -> Result<RosterSnapshot, RosterError>;
         fn roster_item(&self, owner: &AccountKey, jid: &RosterJid, quota: RosterQuota) -> Result<Option<RosterItem>, RosterError>;
+        fn approved_contact(&self, owner: &AccountKey, jid: &RosterJid, quota: RosterQuota) -> Result<Option<ApprovedContact>, RosterError>;
         fn roster_version(&self, owner: &AccountKey) -> Result<RosterVersion, RosterError>;
         fn roster_subscription(&self, owner: &AccountKey, jid: &RosterJid) -> Result<Option<RosterSubscription>, RosterError>;
         fn next_roster_subscription(&self, owner: &AccountKey, after: Option<&RosterJid>) -> Result<Option<(RosterJid, RosterSubscription)>, RosterError>;

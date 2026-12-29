@@ -16,6 +16,9 @@ use super::events::{Event, Events, Follower, Setting};
 use super::model::{Change, Fault, Kind, News, View, World};
 use crate::delivery::DeliveryFuture;
 
+/// The one that can read the node when not every contact can.
+const GROUP: &str = "Close";
+
 /// How the work that waits runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Pace {
@@ -45,6 +48,8 @@ struct Task<'a> {
     view: View,
     /// Whether it waits for the account since the last step of another task.
     is_blocked: bool,
+    /// Whether it looks who asks when it goes on, because it stopped right after it read storage.
+    looks_again: bool,
 }
 
 struct Runner<'a> {
@@ -104,7 +109,7 @@ impl Runner<'_> {
     fn play(&mut self, events: &Events) -> TestResult {
         self.apply(Event::DeleteAndCreate)?;
         for _ in 0..self.random.random_range(0..4) {
-            let setting = Setting::draw(&mut self.random);
+            let setting = Setting::draw(self.round.follower, &mut self.random);
             self.apply(Event::Configure(setting))?;
         }
         self.apply(Event::Leave)?;
@@ -119,11 +124,11 @@ impl Runner<'_> {
             match self.round.follower {
                 Follower::Stays => {}
                 Follower::Subscribes => self.apply(Event::Subscribe)?,
-                Follower::Changes if !self.is_online => {
+                Follower::Changes | Follower::Moves if !self.is_online => {
                     self.wants = true;
                     self.apply(Event::Leave)?;
                 }
-                Follower::Changes => {
+                Follower::Changes | Follower::Moves => {
                     self.wants = false;
                     self.apply(Event::Ask)?;
                 }
@@ -170,10 +175,21 @@ impl Runner<'_> {
             }
             Event::Configure(setting) if self.world.has_node() => {
                 let (name, value) = setting.field();
-                self.change(&format!("{setting:?}"), OWNER_NAMESPACE, &format!("<configure node='n'><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var='pubsub#{name}'><value>{value}</value></field></x></configure>"))?;
+                self.change(&format!("{setting:?}"), OWNER_NAMESPACE, &format!("<configure node='n'><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE' type='hidden'><value>http://jabber.org/protocol/pubsub#node_config</value></field><field var='pubsub#{name}'><value>{value}</value></field><field var='pubsub#roster_groups_allowed'><value>{GROUP}</value></field></x></configure>"))?;
                 self.world.configure(setting);
             }
-            Event::SharePresence => self.share_presence()?,
+            Event::SharePresence if self.round.client != PHONE => {
+                let is_shared = !self.world.shares_presence();
+                self.log.push(format!("share presence: {is_shared}"));
+                self.world.share_presence(is_shared);
+                self.write_contact()?;
+            }
+            Event::MoveContact => {
+                let is_in_group = !self.world.is_in_group();
+                self.log.push(format!("is in the group: {is_in_group}"));
+                self.world.move_contact(is_in_group);
+                self.write_contact()?;
+            }
             Event::Ask if self.is_online => {
                 self.wants = !self.wants;
                 self.announce(PresenceTransition::Update)?;
@@ -205,7 +221,11 @@ impl Runner<'_> {
                     self.work()?;
                 }
             }
-            Event::Purge | Event::Delete | Event::Configure(_) | Event::Ask => {}
+            Event::Purge
+            | Event::Delete
+            | Event::Configure(_)
+            | Event::Ask
+            | Event::SharePresence => {}
         }
         Ok(())
     }
@@ -223,16 +243,16 @@ impl Runner<'_> {
     fn subscribe(&mut self) -> TestResult {
         let client = self.round.client;
         let is_subscribed = self.world.is_subscribed();
-        let action = if is_subscribed {
-            "unsubscribe"
+        let (action, is_allowed) = if is_subscribed {
+            ("unsubscribe", self.world.shares_presence())
         } else {
-            "subscribe"
+            ("subscribe", self.world.may_read())
         };
         let request = format!("<{action} node='n' jid='{client}'/>");
         let effects = self.test.commit_at(ALICE, NAMESPACE, client, &request)?;
         assert_eq!(
             effects.is_ok(),
-            self.world.may_read(),
+            is_allowed,
             "{action} after {:#?}",
             self.log
         );
@@ -248,17 +268,19 @@ impl Runner<'_> {
         Ok(())
     }
 
-    fn share_presence(&mut self) -> TestResult {
-        let is_shared = !self.world.shares_presence();
-        let (contact, state) = match (self.round.client, is_shared) {
-            (PHONE, _) => return Ok(()),
-            (_, false) => (bare(self.round.client), SubscriptionState::To),
-            (_, true) => (bare(self.round.client), SubscriptionState::Both),
+    fn write_contact(&self) -> TestResult {
+        let state = if self.world.shares_presence() {
+            SubscriptionState::Both
+        } else {
+            SubscriptionState::To
         };
-        self.log.push(format!("share presence: {is_shared}"));
-        self.test.subscribe(ALICE, contact, state, &[])?;
-        self.world.share_presence(is_shared);
-        Ok(())
+        let groups: &[&str] = if self.world.is_in_group() {
+            &[GROUP]
+        } else {
+            &[]
+        };
+        let contact = bare(self.round.client);
+        self.test.subscribe(ALICE, contact, state, groups)
     }
 
     fn announce(&mut self, transition: PresenceTransition) -> TestResult {
@@ -279,7 +301,6 @@ impl Runner<'_> {
         };
         if let Some(change) = change {
             self.log.push(format!("effects of change {change}"));
-            self.world.run_effects(change);
         } else {
             self.log.push("effects of a subscription".into());
         }
@@ -315,6 +336,7 @@ impl Runner<'_> {
                 work: work(&*test.wire),
                 view: self.world.view(),
                 is_blocked: false,
+                looks_again: false,
             });
         }
         let ready: Vec<_> = (0..self.tasks.len())
@@ -325,6 +347,9 @@ impl Runner<'_> {
         }
         let place = ready[self.random.random_range(0..ready.len())];
         let task = &mut self.tasks[place];
+        if task.looks_again {
+            self.world.look_again(&mut task.view);
+        }
         let work = &mut task.work;
         let stopped = match self.round.pace {
             Pace::Whole => {
@@ -345,6 +370,7 @@ impl Runner<'_> {
             Some(point) => format!("work {point:?}"),
         });
         let view = task.view;
+        task.looks_again = stopped == Some(Point::AfterSnapshot);
         match stopped {
             None => drop(self.tasks.remove(place)),
             Some(Point::Locked) => task.is_blocked = true,

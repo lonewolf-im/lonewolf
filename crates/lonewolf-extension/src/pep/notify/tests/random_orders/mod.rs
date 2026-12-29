@@ -4,11 +4,11 @@
 //!
 //! - Every announced change comes, in order, to a client that asks for the node or is subscribed without a break.
 //! - When nothing waits anymore, no older item has replaced the newest announced one that the client got.
-//! - A contact only gets what both the settings of the change and those of now let it read. For the notice that items of a
-//!   deleted node are gone, the settings right before the deletion count as those of now.
+//! - A contact only gets what both the settings of the change and the present ones let it read, with its present groups.
+//!   For the notice that items of a deleted node are gone, the settings right before the deletion count as the present
+//!   ones. If only a group could read that node, the groups of the contact must be older than the deletion.
 //! - A contact gets nothing from before its approval, except the last item.
-//! - A client that neither asks nor is subscribed gets nothing. Only a change that waited when it stopped asking still
-//!   comes.
+//! - A client that neither asks nor is subscribed gets nothing.
 //! - A client that got an item hears of its announced removal, also when the node is deleted right after.
 
 mod events;
@@ -21,51 +21,27 @@ use proptest::prelude::*;
 use proptest::sample::select;
 
 use super::{BOB_DESK, CAROL_DESK, PHONE, TestResult};
-use events::Follower::{self, Changes, Stays, Subscribes};
-use model::{Circumstance, Fault};
+use events::Follower::{self, Changes, Moves, Stays, Subscribes};
+use model::Fault;
 use runner::Pace::{self, Steps, Whole};
 use runner::{Played, Round};
 
-const FOLLOWERS: [Follower; 3] = [Stays, Subscribes, Changes];
-/// One of the owner, one of a contact on this server, and one of a contact on another server.
-const CLIENTS: [&str; 3] = [PHONE, CAROL_DESK, BOB_DESK];
-/// For each follower and each client.
-const ROUNDS: u64 = 100;
-
-/// A fault that the service still has.
-struct Known {
-    circumstance: Circumstance,
-    reason: &'static str,
-    example: Round,
-}
-
-const KNOWN: [Known; 5] = [
-    Known {
-        circumstance: Circumstance::Overtaken,
-        reason: "after a last item, the changes that it already shows are left out if they still wait",
-        example: round(Subscribes, PHONE, Whole, 113_398),
-    },
-    Known {
-        circumstance: Circumstance::HeardOtherwise,
-        reason: "a change that waits is lost when the client begins to hear of the node in another way",
-        example: round(Changes, PHONE, Whole, 112_559),
-    },
-    Known {
-        circumstance: Circumstance::RemovedBefore,
-        reason: "an item that waits comes to a client that asks again, but the notice of its removal does not",
-        example: round(Changes, PHONE, Whole, 110_317),
-    },
-    Known {
-        circumstance: Circumstance::AfterLastItem,
-        reason: "a change that waits comes after a newer last item to a client that asks again or just subscribed",
-        example: round(Changes, PHONE, Whole, 107_820),
-    },
-    Known {
-        circumstance: Circumstance::WithItemOfDeletedNode,
-        reason: "with the item of a deleted node, the notice of the items that it displaced is left out",
-        example: round(Stays, BOB_DESK, Whole, 101_558),
-    },
+/// The client of the owner, one of a contact on this server, and one of a contact on another server.
+const PAIRS: [(Follower, &str); 11] = [
+    (Stays, PHONE),
+    (Stays, CAROL_DESK),
+    (Stays, BOB_DESK),
+    (Subscribes, PHONE),
+    (Subscribes, CAROL_DESK),
+    (Subscribes, BOB_DESK),
+    (Changes, PHONE),
+    (Changes, CAROL_DESK),
+    (Changes, BOB_DESK),
+    (Moves, CAROL_DESK),
+    (Moves, BOB_DESK),
 ];
+/// For each pair.
+const ROUNDS: u64 = 100;
 
 struct Found {
     round: Round,
@@ -75,7 +51,7 @@ struct Found {
 
 /// Rounds that found a fault, or would find one if the service had one rule less. To play a failed round alone, add it
 /// here and run `rounds_that_found_a_fault_pass`.
-const FOUND: [Found; 6] = [
+const FOUND: [Found; 11] = [
     Found {
         round: round(Changes, PHONE, Whole, 33),
         shows: &[
@@ -83,6 +59,8 @@ const FOUND: [Found; 6] = [
             "change 6: publish 6",
             "asked for n+3",
             r#"[News { change: 6, kind: Item { id: "6", is_last: true } }]"#,
+            "[News { change: 5, kind: Deletion }]",
+            r#"[News { change: 6, kind: Item { id: "6", is_last: false } }]"#,
         ],
     },
     Found {
@@ -93,6 +71,8 @@ const FOUND: [Found; 6] = [
             "change 4: publish a",
             "subscribe",
             r#"[News { change: 4, kind: Item { id: "a", is_last: true } }]"#,
+            "[News { change: 2, kind: Deletion }]",
+            r#"[News { change: 4, kind: Item { id: "a", is_last: false } }]"#,
         ],
     },
     Found {
@@ -119,11 +99,79 @@ const FOUND: [Found; 6] = [
         shows: &[
             "subscribe",
             "change 5: publish a",
-            r#"[News { change: 6, kind: Item { id: "a", is_last: true } }]"#,
             "change 7: publish 7",
             "unsubscribe",
             "subscribe",
+            r#"[News { change: 6, kind: Item { id: "a", is_last: true } }]"#,
             r#"[News { change: 7, kind: Item { id: "7", is_last: true } }]"#,
+            r#"[News { change: 4, kind: Item { id: "4", is_last: false } }]"#,
+            r#"[News { change: 5, kind: Item { id: "a", is_last: false } }]"#,
+            r#"[News { change: 6, kind: Item { id: "a", is_last: false } }]"#,
+            r#"[News { change: 7, kind: Item { id: "7", is_last: false } }]"#,
+        ],
+    },
+    Found {
+        round: round(Changes, BOB_DESK, Steps, 3403),
+        shows: &[
+            "change 2: publish a",
+            "change 3: purge",
+            "subscribe",
+            "leave",
+            r#"[News { change: 2, kind: Item { id: "a", is_last: false } }]"#,
+            "[News { change: 3, kind: Purge }]",
+        ],
+    },
+    Found {
+        round: round(Changes, CAROL_DESK, Steps, 632),
+        shows: &[
+            "change 4: publish b",
+            "subscribe",
+            "change 5: publish b",
+            "unsubscribe",
+            "change 6: publish b",
+            "subscribe",
+            r#"announce ["2"]"#,
+            "leave",
+            r#"[News { change: 3, kind: Item { id: "3", is_last: false } }]"#,
+            r#"[News { change: 4, kind: Item { id: "b", is_last: false } }]"#,
+            r#"[News { change: 5, kind: Item { id: "b", is_last: false } }]"#,
+            r#"[News { change: 6, kind: Item { id: "b", is_last: false } }]"#,
+            r#"[News { change: 7, kind: Item { id: "7", is_last: false } }]"#,
+            r#"[News { change: 8, kind: Retraction(["7"]) }]"#,
+            r#"[News { change: 9, kind: Item { id: "a", is_last: false } }]"#,
+            r#"[News { change: 10, kind: Retraction(["a"]) }]"#,
+        ],
+    },
+    Found {
+        round: round(Changes, CAROL_DESK, Steps, 4628),
+        shows: &[
+            "change 2: purge",
+            "subscribe",
+            "leave",
+            "[News { change: 2, kind: Purge }]",
+            r#"[News { change: 3, kind: Item { id: "b", is_last: false } }]"#,
+            "[News { change: 4, kind: Purge }]",
+        ],
+    },
+    Found {
+        round: round(Stays, BOB_DESK, Whole, 16035),
+        shows: &[
+            "change 5: Access(Nobody)",
+            "change 6: publish b",
+            "change 7: delete",
+            "change 8: publish a",
+            r#"[News { change: 8, kind: Item { id: "a", is_last: false } }]"#,
+        ],
+    },
+    Found {
+        round: round(Stays, BOB_DESK, Whole, 294),
+        shows: &[
+            "change 3: publish 3",
+            "change 5: delete",
+            "effects of change 4",
+            r#"[News { change: 4, kind: Retraction(["3"]) }]"#,
+            "effects of change 5",
+            "[News { change: 5, kind: Deletion }]",
         ],
     },
 ];
@@ -137,17 +185,11 @@ const fn round(follower: Follower, client: &'static str, pace: Pace, seed: u64) 
     }
 }
 
-fn is_known(fault: &Fault) -> bool {
-    let mut known = KNOWN.iter();
-    known.any(|known| fault.circumstances.contains(&known.circumstance))
-}
-
-/// Fails with the shortest of the rounds that have a fault that is not known.
+/// Fails with the shortest of the rounds that have a fault.
 fn check(rounds: impl IntoIterator<Item = Round>) -> TestResult {
     let mut failed: Vec<(Round, Played)> = Vec::new();
     for round in rounds {
-        let mut played = round.play();
-        played.faults.retain(|fault| !is_known(fault));
+        let played = round.play();
         if !played.faults.is_empty() {
             failed.push((round, played));
         }
@@ -158,7 +200,7 @@ fn check(rounds: impl IntoIterator<Item = Round>) -> TestResult {
             "{} rounds failed. This is the shortest. Add it to `FOUND` to play it alone.\n{round:?}\n",
             failed.len()
         );
-        for Fault { kind, change, .. } in faults {
+        for Fault { kind, change } in faults {
             writeln!(report, "  fault: {kind:?} of change {change}")?;
         }
         for line in log {
@@ -170,9 +212,7 @@ fn check(rounds: impl IntoIterator<Item = Round>) -> TestResult {
 }
 
 fn fixed_rounds(pace: Pace) -> impl Iterator<Item = Round> {
-    let pairs = FOLLOWERS.map(|follower| CLIENTS.map(|client| (follower, client)));
-    let pairs = pairs.into_iter().flatten();
-    pairs.flat_map(move |(follower, client)| {
+    PAIRS.into_iter().flat_map(move |(follower, client)| {
         (0..ROUNDS).map(move |seed| round(follower, client, pace, seed))
     })
 }
@@ -200,33 +240,11 @@ fn rounds_that_found_a_fault_pass() -> TestResult {
 }
 
 #[test]
-fn known_faults_still_happen() {
-    for Known {
-        circumstance,
-        reason,
-        example,
-    } in KNOWN
-    {
-        let faults = example.play().faults;
-        let mut faults = faults.iter();
-        assert!(
-            faults.any(|fault| fault.circumstances.contains(&circumstance)),
-            "{example:?} does not show anymore that {reason}"
-        );
-    }
-}
-
-#[test]
 #[ignore = "runs in the XMPP property workflow"]
 fn property_a_client_hears_of_a_node_in_any_order_of_events() {
-    let parts = (
-        select(&FOLLOWERS),
-        select(&CLIENTS),
-        select(&[Whole, Steps]),
-        any::<u64>(),
-    );
+    let parts = (select(&PAIRS), select(&[Whole, Steps]), any::<u64>());
     let rounds =
-        parts.prop_map(|(follower, client, pace, seed)| round(follower, client, pace, seed));
+        parts.prop_map(|((follower, client), pace, seed)| round(follower, client, pace, seed));
     proptest!(|(round in rounds.no_shrink())| {
         check([round]).expect("play the round");
     });

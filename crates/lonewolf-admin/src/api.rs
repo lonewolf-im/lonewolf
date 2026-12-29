@@ -1108,6 +1108,15 @@ mod tests {
         ) -> Result<Option<roster::PendingSubscription>, roster::RosterError> {
             unreachable!()
         }
+
+        async fn approved_contact(
+            &self,
+            _: &AccountKey,
+            _: &roster::RosterJid,
+            _: roster::RosterQuota,
+        ) -> Result<Option<roster::ApprovedContact>, roster::RosterError> {
+            unreachable!()
+        }
         async fn roster_version(
             &self,
             _: &AccountKey,

@@ -136,6 +136,8 @@ This happens when you remove `pep` from the list or return to a release without 
 
 When `pep` is back, clients see the shared bookmarks from before it was gone. Lonewolf imports the list of an account only once, so it usually ignores a list that a client saved in private XML meanwhile.
 
+A release without personal eventing that deletes an account leaves the user's bookmarks in the database. If it then creates an account with the same name, the new user finds them after the next upgrade, with any room passwords in them, until you delete the account and create it once more with the newer release. That also deletes what the new user stored. A release with personal eventing does not have this problem, even on a host without `pep`.
+
 ## Troubleshooting
 
 Lonewolf stops when it cannot use its certificate state, and prints the state path with the cause:

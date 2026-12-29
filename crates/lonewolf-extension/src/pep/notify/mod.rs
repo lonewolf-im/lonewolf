@@ -544,13 +544,13 @@ impl<S: Storage> Notifier<S> {
                 failure.log(owner);
                 Vec::new()
             });
-        let mut introduction = Introduction::default();
+        let mut result = Ok(());
         // Only one at a time, because a parsed payload can take 50 times the memory of the stored one.
         let mut parsed = None;
         let mut pace = Pace::default();
         for contact in iter::once(None).chain(contacts.iter().map(Some)) {
             let Some(turn) = self.gates.enter(owner).await else {
-                return Ok(());
+                return result;
             };
             let audience = self.audience(owner, contact, (node, changes)).await;
             if audience.is_own && has_item && node == LEGACY_NAMESPACE {
@@ -561,8 +561,14 @@ impl<S: Storage> Notifier<S> {
                 && has_item
                 && audience.has_node
             {
+                let mut introduction = Introduction::default();
                 self.directory
                     .introduce(owner.as_str(), contact, node, &mut introduction);
+                // Before the messages, because no one reads the roster again before these requests.
+                if !introduction.is_empty() {
+                    let introduced = observer.introduce(introduction, delivery).await;
+                    result = result.and(introduced);
+                }
             }
             for (place, (kind, notice, stored)) in notices.iter().enumerate() {
                 // A deletion waits for this turn while it holds up every write of the server.
@@ -581,7 +587,7 @@ impl<S: Storage> Notifier<S> {
                         Ok(payload) => parsed = Some((place, payload)),
                         Err(failure) => {
                             failure.log(owner);
-                            return Ok(());
+                            return result;
                         }
                     }
                 }
@@ -597,7 +603,9 @@ impl<S: Storage> Notifier<S> {
             drop(turn);
             yield_to_runtime().await;
         }
-        observer.introduce(introduction, delivery).await
+        // Asks those that still wait because the server had no room for the work of an earlier request.
+        let introduced = observer.introduce(Introduction::default(), delivery);
+        result.and(introduced.await)
     }
 
     /// The contacts that the settings at the time of the changes admit and that have a resource to tell.

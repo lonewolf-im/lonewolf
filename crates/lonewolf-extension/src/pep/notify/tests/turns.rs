@@ -73,6 +73,27 @@ fn a_change_goes_to_the_clients_that_are_there_at_its_turn() -> TestResult {
 }
 
 #[test]
+fn a_contact_that_was_approved_while_online_is_asked_only_while_it_is_approved() -> TestResult {
+    let test = followed_node(&[CAROL_DESK], false)?;
+    test.subscribe(ALICE, BOB, SubscriptionState::To, &[])?;
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["n"])?;
+    test.subscribe(ALICE, BOB, SubscriptionState::Both, &[])?;
+    *test.wire.asked.borrow_mut() = Some(Vec::new());
+    test.publish("n", "2")??;
+    let notify = test.next_work().ok_or("missing notification")?;
+    test.while_sending(notify, || {
+        let ask = test.next_work().ok_or("not asked at its turn")?;
+        block_on(ask(&*test.wire))?;
+        let asked = test.wire.asked.replace(Some(Vec::new()));
+        assert_eq!(asked, Some(vec!["n".to_owned()]));
+        test.subscribe(ALICE, BOB, SubscriptionState::To, &[])
+    })?;
+    assert_eq!(test.run()?, [item(CAROL_DESK, "n", "2")]);
+    assert_eq!(test.wire.asked.take(), Some(Vec::new()));
+    Ok(())
+}
+
+#[test]
 fn a_client_that_goes_from_a_subscription_to_asking_or_back_misses_no_item() -> TestResult {
     for client in [PHONE, CAROL_DESK, BOB_DESK] {
         for is_subscribed in [false, true] {

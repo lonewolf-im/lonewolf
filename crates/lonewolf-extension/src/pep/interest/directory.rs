@@ -291,6 +291,12 @@ pub(in crate::pep) struct Introduction {
     pub(super) queries: Vec<Query>,
 }
 
+impl Introduction {
+    pub(in crate::pep) fn is_empty(&self) -> bool {
+        self.known.is_empty() && self.queries.is_empty()
+    }
+}
+
 /// A request to send. Dropping it before it is settled frees its slot and leaves its resources without interest.
 pub(super) struct Query {
     directory: Arc<Directory>,

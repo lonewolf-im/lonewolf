@@ -284,14 +284,23 @@ fn a_client_that_lost_its_interest_gets_no_waiting_last_item() -> TestResult {
             } else {
                 assert_eq!(test.come_back(client)?, [""; 0]);
             }
-            let work = test.idle()?;
+            let mut work = test.idle()?;
             if is_subscribed {
                 unfollow(&test, "n", client)?;
             } else {
                 appear(&test, client, PresenceTransition::Unavailable, &[])?;
             }
             drop(effects);
-            block_on(work)?;
+            let mut context = Context::from_waker(Waker::noop());
+            let mut reads = 0;
+            loop {
+                let (polled, stopped) = step(|| work.as_mut().poll(&mut context));
+                reads += usize::from(stopped == Some(Point::BeforeSnapshot));
+                if polled.is_ready() {
+                    break;
+                }
+            }
+            assert_eq!(reads, usize::from(is_subscribed), "{client}");
             assert_eq!(test.run()?, [""; 0], "{client} {is_subscribed}");
         }
     }

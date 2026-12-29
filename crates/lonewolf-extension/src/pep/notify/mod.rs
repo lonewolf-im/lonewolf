@@ -1021,6 +1021,9 @@ impl<S: Storage> Notifier<S> {
             let account = self.tracking_account(owner.as_str(), contact);
             self.directory.retain_wanted(account, &resource, &mut nodes);
         }
+        if nodes.is_empty() {
+            return Ok(());
+        }
         let recipient = (&*resource, &*nodes);
         self.send_last_items(owner, contact, recipient, |_| occasion, storage, delivery)
             .await?;

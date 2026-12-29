@@ -74,7 +74,7 @@ fn expect_refused(client: &mut Client, rooms: &str, condition: &str) -> TestResu
     Ok(error.child(STANZAS, "text")?.text.clone())
 }
 
-fn expect_element(client: &mut Client, requested: &str, element: &str) -> TestResult {
+pub(super) fn expect_element(client: &mut Client, requested: &str, element: &str) -> TestResult {
     let reply = ask(client, "get", requested)?;
     reply
         .child(PRIVATE, "query")?
@@ -92,16 +92,30 @@ pub(super) fn expect_no_more_news(desk: &mut Client, client: &mut Client, to: &s
     Ok(())
 }
 
-fn advertises_conversion(client: &mut Client) -> TestResult<bool> {
+/// The conversions that an account announces.
+pub(super) fn conversions(client: &mut Client, account: &str) -> TestResult<Vec<String>> {
     client.send(&format!(
-        "<iq type='get' id='info' to='{ALICE}'><query xmlns='{INFO}'/></iq>"
+        "<iq type='get' id='info' to='{account}'><query xmlns='{INFO}'/></iq>"
     ))?;
     let reply = client.receive()?;
-    let info = reply.child(INFO, "query")?;
-    Ok(info
-        .children
-        .iter()
-        .any(|child| child.attribute("var") == Some("urn:xmpp:bookmarks:1#compat")))
+    let features = reply.child(INFO, "query")?.children.iter();
+    Ok(features
+        .filter_map(|child| {
+            child
+                .attribute("var")?
+                .strip_prefix("urn:xmpp:bookmarks:1#")
+        })
+        .map(String::from)
+        .collect())
+}
+
+/// Restarts the server on the same data after a change of its configuration.
+pub(super) fn reconfigure(suite: &mut C2sSuite, from: &str, to: &str) -> TestResult {
+    let config = suite.fixture_path().join("lonewolf.toml");
+    let text = fs::read_to_string(&config)?;
+    assert!(text.contains(from), "{text}");
+    fs::write(&config, text.replace(from, to))?;
+    suite.restart()
 }
 
 #[test]
@@ -110,7 +124,6 @@ fn clients_of_private_xml_and_of_the_native_node_share_their_rooms() -> TestResu
     let mut desk = user(&suite, "alice")?;
     let mut phone = suite.connect("alice", PASSWORD, "phone")?;
     want(&mut phone, PHONE, &[NATIVE, "end"], &[])?;
-    assert!(advertises_conversion(&mut desk)?);
     expect_list(&mut desk, "")?;
 
     save(
@@ -288,44 +301,42 @@ fn a_list_stored_without_personal_eventing_is_imported_once_and_kept() -> TestRe
     const WITHOUT: &str = "extensions = ['disco', 'private']";
     let with = format!("extensions = [{EXTENSIONS}, 'private']");
     let mut suite = C2sSuite::with_hosts(&format!("[hosts.localhost]\n{WITHOUT}"))?;
-    let config = suite.fixture_path().join("lonewolf.toml");
-    let switch = |suite: &mut C2sSuite, from: &str, to: &str| -> TestResult<Client> {
-        let text = fs::read_to_string(&config)?;
-        assert!(text.contains(from));
-        fs::write(&config, text.replace(from, to))?;
-        suite.restart()?;
-        suite.connect("alice", PASSWORD, "desk")
-    };
-    let rooms = [
-        room("a@r", "A"),
-        URL.into(),
-        room("b@r", "B"),
-        room("c@r", "C"),
-    ]
-    .concat();
-    let as_stored = stored(&list(&rooms));
+    let [a, b, c] = [("a@r", "A"), ("b@r", "B"), ("c@r", "C")];
+    let rooms = [a, b, c].map(|(jid, name)| room(jid, name));
+    let items = [a, b, c].map(|(jid, name)| kept(jid, name));
+    let as_saved = [&*rooms[0], URL, &rooms[1], &rooms[2]].concat();
+    let as_stored = stored(&list(&as_saved));
 
-    let mut alice = user(&suite, "alice")?;
-    assert!(!advertises_conversion(&mut alice)?);
-    save(&mut alice, &rooms)?;
-    expect_element(&mut alice, &list(""), &as_stored)?;
-    alice.close()?;
+    let mut desk = user(&suite, "alice")?;
+    save(&mut desk, &as_saved)?;
+    expect_element(&mut desk, &list(""), &as_stored)?;
+    desk.close()?;
 
-    let mut alice = switch(&mut suite, WITHOUT, &with)?;
-    let [a, b, c] = [("a@r", "A"), ("b@r", "B"), ("c@r", "C")].map(|(jid, name)| kept(jid, name));
-    expect_items(&mut alice, NATIVE, &[&*a, &b, &c].concat())?;
-    retract(&mut alice, NATIVE, "b@r")?;
-    alice.close()?;
+    reconfigure(&mut suite, WITHOUT, &with)?;
+    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
+    expect_items(&mut phone, NATIVE, &items.concat())?;
+    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
+    expect_list(&mut desk, &(rooms.concat() + URL))?;
+    retract(&mut phone, NATIVE, "b@r")?;
+    close([phone, desk])?;
 
-    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
-    expect_items(&mut alice, NATIVE, &[a, c].concat())?;
-    let shown = [room("a@r", "A"), room("c@r", "C"), URL.into()].concat();
-    expect_list(&mut alice, &shown)?;
-    alice.close()?;
+    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
+    expect_items(&mut phone, NATIVE, &[&*items[0], &items[2]].concat())?;
+    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
+    expect_list(&mut desk, &[&*rooms[0], &rooms[2], URL].concat())?;
+    close([phone, desk])?;
 
-    let mut alice = switch(&mut suite, &with, WITHOUT)?;
-    expect_element(&mut alice, &list(""), &as_stored)?;
-    alice.close()?;
+    reconfigure(&mut suite, &with, WITHOUT)?;
+    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
+    expect_element(&mut desk, &list(""), &as_stored)?;
+    save(&mut desk, &room("d@r", "D"))?;
+    desk.close()?;
+
+    reconfigure(&mut suite, WITHOUT, &with)?;
+    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
+    expect_items(&mut desk, NATIVE, &[&*items[0], &items[2]].concat())?;
+    expect_list(&mut desk, &[&*rooms[0], &rooms[2]].concat())?;
+    desk.close()?;
     suite.stop()
 }
 

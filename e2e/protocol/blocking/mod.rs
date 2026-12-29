@@ -52,7 +52,7 @@ fn acknowledge_push(client: &mut Client, to: &str, command: &str, peers: &[&str]
     client.send(&format!("<iq type='result' id='{}'/>", escape(id)))
 }
 
-fn host_reader(suite: &C2sSuite, domain: &'static str) -> TestResult<Client> {
+pub fn host_reader(suite: &C2sSuite, domain: &'static str) -> TestResult<Client> {
     use crate::support::OPEN;
     use rustls::pki_types::ServerName;
     use std::sync::Arc;

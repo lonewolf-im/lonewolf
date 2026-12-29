@@ -3,31 +3,30 @@
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, mutually_subscribe};
 
 use super::fixtures::{
-    CLIENT_NODE, EXTENSIONS, INFO, NOT_FOUND, PUBSUB, Refusal, TUNE, answer, ask_at,
-    assert_refused, capabilities, check_notification, close, expect_items, expect_news,
-    expect_refusal, expect_request, expect_settings, item_with, manage, publish, publish_options,
-    publish_with, publishing, receive_other_than_presence, request, retract, retraction,
-    subscribe_to_items, user, want,
+    CLIENT_NODE, EXTENSIONS, NOT_FOUND, PUBSUB, Refusal, TUNE, answer, ask_at, assert_refused,
+    capabilities, check_notification, close, expect_items, expect_news, expect_refusal,
+    expect_request, expect_settings, item_with, manage, publish, publish_options, publish_with,
+    publishing, receive_other_than_presence, request, retract, retraction, subscribe_to_items,
+    user, want,
 };
 use super::private_bookmarks::{
-    ALICE, BOB, DESK, LEGACY, NATIVE, PHONE, URL, expect_list, expect_no_more_news, expect_samples,
-    kept, list, native, room, save, suite,
+    ALICE, BOB, DESK, LEGACY, NATIVE, PHONE, URL, conversions, expect_list, expect_no_more_news,
+    expect_samples, kept, list, native, room, save, suite,
 };
 
-const CURRENT: &str = "current";
-const COMPAT_PEP: &str = "urn:xmpp:bookmarks:1#compat-pep";
+pub(super) const CURRENT: &str = "current";
 const NO_SUCH_ACCESS: Refusal<'_> = ("modify", "not-acceptable", Some("unsupported-access-model"));
 const NEWS: [&str; 3] = [ALICE, PHONE, DESK];
 
-fn publish_list(client: &mut Client, entries: &str) -> TestResult {
+pub(super) fn publish_list(client: &mut Client, entries: &str) -> TestResult {
     publish(client, LEGACY, CURRENT, &list(entries))
 }
 
-fn list_news(entries: &str) -> String {
+pub(super) fn list_news(entries: &str) -> String {
     item_with(LEGACY, CURRENT, &list(entries))
 }
 
-fn expect_node(client: &mut Client, entries: &str) -> TestResult {
+pub(super) fn expect_node(client: &mut Client, entries: &str) -> TestResult {
     let item = format!("<item id='{CURRENT}'>{}</item>", list(entries));
     expect_items(client, LEGACY, &item)
 }
@@ -282,17 +281,7 @@ fn a_list_above_the_size_limit_of_an_item_is_read_whole_but_not_sent() -> TestRe
 fn every_host_with_personal_eventing_converts_the_legacy_node() -> TestResult {
     let mut suite = C2sSuite::with_extensions(EXTENSIONS)?;
     let mut desk = user(&suite, "alice")?;
-    desk.send(&format!(
-        "<iq type='get' id='info' to='{ALICE}'><query xmlns='{INFO}'/></iq>"
-    ))?;
-    let reply = desk.receive()?;
-    let features = &reply.child(INFO, "query")?.children;
-    let is_announced = |feature| {
-        let mut features = features.iter().map(|child| child.attribute("var"));
-        features.any(|var| var == Some(feature))
-    };
-    assert!(is_announced(COMPAT_PEP));
-    assert!(!is_announced("urn:xmpp:bookmarks:1#compat"));
+    assert_eq!(conversions(&mut desk, ALICE)?, ["compat-pep"]);
 
     publish_list(&mut desk, &(room("a@r", "A") + URL))?;
     publish(&mut desk, NATIVE, "b@r", &native("B"))?;

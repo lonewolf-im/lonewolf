@@ -30,9 +30,12 @@ pub fn read_access(config: &NodeConfig, standing: &Standing<'_>) -> Access {
         | (AccessModel::Presence, Standing::Contact { .. }) => Access::Granted,
         (AccessModel::Presence, Standing::Other) => Access::PresenceRequired,
         (AccessModel::Roster, Standing::Contact { groups })
-            if groups
-                .iter()
-                .any(|group| config.roster_groups.iter().any(|allowed| allowed == group)) =>
+            if groups.iter().any(|group| {
+                config
+                    .roster_groups
+                    .binary_search_by(|allowed| allowed.as_str().cmp(group))
+                    .is_ok()
+            }) =>
         {
             Access::Granted
         }
@@ -43,6 +46,8 @@ pub fn read_access(config: &NodeConfig, standing: &Standing<'_>) -> Access {
 
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
     use crate::pubsub::config::tests::presence_config;
 
@@ -104,6 +109,24 @@ mod tests {
                 "{model:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_node_admits_a_contact_when_one_of_its_groups_has_exactly_an_allowed_name() {
+        let lists = || prop::collection::vec("[aAé]{1,2}", 0..6);
+        proptest!(|(allowed in lists(), groups in lists())| {
+            let submitted = NodeConfig {
+                access: AccessModel::Roster,
+                roster_groups: allowed.clone(),
+                ..presence_config()
+            };
+            let config = NodeConfig::decode(&submitted.encode());
+            let config = config.ok_or(TestCaseError::fail("unreadable"))?;
+            let is_named = groups.iter().any(|group| allowed.contains(group));
+            let groups: Vec<_> = groups.iter().map(String::as_str).collect();
+            let access = read_access(&config, &Standing::Contact { groups: &groups });
+            prop_assert_eq!(access == Access::Granted, is_named);
+        });
     }
 
     #[test]

@@ -76,16 +76,9 @@ pub(super) struct View {
     span: Option<Span>,
     is_subscribed: bool,
     approval: Option<usize>,
-    groups: Groups,
+    membership: Option<usize>,
     /// Whether the client was known to ask when the work began to look, or when it looked again.
     is_known_to_ask: bool,
-}
-
-/// Each time that the contact moves into the group or out of it has its own number.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct Groups {
-    number: usize,
-    is_in_group: bool,
 }
 
 /// A time in which the client hears of the node without a break.
@@ -119,7 +112,7 @@ struct Past {
     access: Access,
     /// Those of the contact at the change.
     approval: Option<usize>,
-    groups: Groups,
+    membership: Option<usize>,
     /// Whether it announced an item that the client may have.
     announces_item: bool,
     /// The change that removed the item, if the client could hear of it.
@@ -141,14 +134,15 @@ pub(super) struct World {
     past: Vec<Past>,
     /// The owner shares presence with a contact only while it is approved. Each approval has its own number.
     approval: Option<usize>,
-    groups: Groups,
+    /// Set while the contact is in the group. Each time has its own number.
+    membership: Option<usize>,
     /// Whether the client asks and the server knows it.
     asks: bool,
     is_subscribed: bool,
     /// The last thing that the server learned about whether the client asks.
     is_known_to_ask: bool,
     is_online: bool,
-    /// Counts the approvals and the spans.
+    /// Counts the approvals, the memberships and the spans.
     beginnings: usize,
     /// Set while the client asks or is subscribed, and may hear of the node.
     span: Option<Span>,
@@ -172,7 +166,7 @@ impl World {
             nodes: 0,
             past: Vec::new(),
             approval: Some(0),
-            groups: Groups::default(),
+            membership: None,
             asks: false,
             is_subscribed: false,
             is_known_to_ask: false,
@@ -205,7 +199,7 @@ impl World {
     }
 
     pub(super) fn is_in_group(&self) -> bool {
-        self.groups.is_in_group
+        self.membership.is_some()
     }
 
     pub(super) fn next_change(&self) -> Change {
@@ -233,7 +227,7 @@ impl World {
             span: self.span,
             is_subscribed: self.is_subscribed,
             approval: self.approval,
-            groups: self.groups,
+            membership: self.membership,
             is_known_to_ask: self.is_known_to_ask,
         }
     }
@@ -254,7 +248,7 @@ impl World {
     /// Whether the client may hear of the node, or of the next one with its name.
     fn may_hear(&self) -> bool {
         let mut node = self.node.iter();
-        let is_open = node.all(|node| self.groups.are_admitted_by(node.settings.access));
+        let is_open = node.all(|node| node.settings.access.admits(self.membership));
         !self.is_contact || (self.approval.is_some() && is_open)
     }
 
@@ -359,18 +353,15 @@ impl World {
     }
 
     pub(super) fn move_contact(&mut self, is_in_group: bool) {
-        self.groups = Groups {
-            number: self.groups.number + 1,
-            is_in_group,
-        };
-        // Nothing tells anymore whether the contact could read a node that is gone and that only the group could read.
-        let nodes: Vec<_> = (1..=self.nodes)
-            .filter(|node| {
-                let deletion = self.deletion_of(*node);
-                deletion.is_some_and(|deletion| deletion.access == Access::OneGroup)
-            })
-            .collect();
-        self.forgive_changes_of(|node| nodes.contains(&node));
+        self.membership = is_in_group.then(|| self.next_beginning());
+        let view = self.view();
+        let mut due = mem::take(&mut self.due);
+        due.retain(|debt| {
+            let past = &self.past[debt.change - 1];
+            let deletion = self.deletion_of(past.node);
+            past.could_be_read(view) && deletion.is_none_or(|past| past.could_be_read(view))
+        });
+        self.due = due;
         self.forgive_last_items(None);
         self.stop_if_unheard();
     }
@@ -384,7 +375,7 @@ impl World {
                 .as_ref()
                 .map_or(Access::Nobody, |node| node.settings.access),
             approval: self.approval,
-            groups: self.groups,
+            membership: self.membership,
             announces_item: false,
             removed_by: None,
             is_subscribed: self.is_subscribed,
@@ -567,8 +558,7 @@ impl World {
     /// count for the last item.
     fn admits_item(&self, item: Change, is_last: bool, view: View) -> bool {
         let past = &self.past[item - 1];
-        let was_open = view.groups.are_admitted_by(past.access);
-        (is_last || was_open) && view.node == Some(past.node)
+        (is_last || past.could_be_read(view)) && view.node == Some(past.node)
     }
 
     /// A contact hears that items are gone if the settings of the change let it read the node, and also those of now, or
@@ -576,13 +566,10 @@ impl World {
     fn admits_removal(&self, change: Change, view: View) -> bool {
         let past = &self.past[change - 1];
         // The node can go after the view, and then those before its deletion count.
-        let was_open = self.deletion_of(past.node).is_some_and(|deletion| {
-            let has_same_groups = deletion.groups == view.groups;
-            view.groups.are_admitted_by(deletion.access)
-                && (has_same_groups || deletion.access == Access::Everyone)
-        });
-        let is_open = was_open || view.node == Some(past.node);
-        view.groups.are_admitted_by(past.access) && is_open && view.approval.is_some()
+        let deletion = self.deletion_of(past.node);
+        let is_open = deletion.is_some_and(|deletion| deletion.could_be_read(view))
+            || view.node == Some(past.node);
+        past.could_be_read(view) && is_open && view.approval.is_some()
     }
 
     /// Whether the client had a subscription to the node of the change, or had one until the node was deleted.
@@ -619,6 +606,7 @@ impl World {
             && self.span == view.span
             && (self.asks || past.node == self.nodes)
             && !is_due(removal)
+            && (!self.is_contact || self.admits_removal(removal, self.view()))
         {
             self.due.push(Debt {
                 change: removal,
@@ -638,6 +626,12 @@ impl World {
         self.faults.push(Fault { kind, change });
     }
 
+    /// Whether the client may still hear of an item that was announced to it.
+    fn is_announced(&self, item: Change) -> bool {
+        let past = &self.past[item - 1];
+        past.announces_item && (!self.is_contact || past.could_be_read(self.view()))
+    }
+
     /// Nothing waits anymore, so what the client is due must have come.
     pub(super) fn rest(&mut self) {
         let items = self.node.as_ref().map_or(&[][..], |node| &node.items);
@@ -646,7 +640,7 @@ impl World {
             .retain(|debt| !matches!(debt.due, Due::LastItem(_)) || is_there(debt.change));
         let got = self.got.iter().copied();
         let newest = got
-            .filter(|item| is_there(*item) && self.past[item - 1].announces_item)
+            .filter(|item| is_there(*item) && self.is_announced(*item))
             .max();
         for debt in mem::take(&mut self.due) {
             self.blame(FaultKind::Missed(debt.due), debt.change);
@@ -662,13 +656,22 @@ impl World {
     }
 }
 
-impl Groups {
-    fn are_admitted_by(self, access: Access) -> bool {
-        match access {
-            Access::Nobody => false,
-            Access::Everyone => true,
-            Access::OneGroup => self.is_in_group,
+impl Access {
+    fn admits(self, membership: Option<usize>) -> bool {
+        match self {
+            Self::Nobody => false,
+            Self::Everyone => true,
+            Self::OneGroup => membership.is_some(),
         }
+    }
+}
+
+impl Past {
+    /// Whether the contact could read the node. The group counts only while the contact has not left it since.
+    fn could_be_read(&self, view: View) -> bool {
+        let is_still_member = self.membership == view.membership;
+        self.access
+            .admits(self.membership.filter(|_| is_still_member))
     }
 }
 

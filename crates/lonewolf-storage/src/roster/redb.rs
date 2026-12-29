@@ -24,8 +24,8 @@ pub(crate) const ITEMS: TableDefinition<&str, &[u8]> =
     TableDefinition::new("lonewolf_roster_items");
 pub(crate) const VERSIONS: TableDefinition<&str, u64> =
     TableDefinition::new("lonewolf_roster_versions");
-/// By the key of an item, the roster versions of [`ApprovedContact`].
-pub(crate) const APPROVALS: TableDefinition<&str, (u64, u64)> =
+/// By the key of an item, the roster versions of [`ApprovedContact`]: of its approval and of its groups.
+pub(crate) const APPROVALS: TableDefinition<&str, (u64, Vec<u64>)> =
     TableDefinition::new("lonewolf_roster_approvals");
 pub(crate) const PENDING: TableDefinition<&str, &[u8]> =
     TableDefinition::new("lonewolf_roster_pending_subscriptions");
@@ -84,11 +84,11 @@ macro_rules! roster_reads {
                     };
                     let approvals = transaction.open_table(APPROVALS).map_err(storage_error)?;
                     let versions = approvals.get(key.as_ref()).map_err(storage_error)?;
-                    let (approved, regrouped) = versions.map_or((0, 0), |versions| versions.value());
+                    let (approved, grouped) = versions.map(|versions| versions.value()).unwrap_or_default();
                     Ok(Some(ApprovedContact {
                         item,
                         approved: RosterVersion(approved),
-                        regrouped: RosterVersion(regrouped),
+                        grouped,
                     }))
                 })
             }
@@ -242,7 +242,7 @@ impl RosterWrites for RedbBackendWrite {
                 if !gets_presence(old) {
                     approve(transaction, &key, version)?;
                 } else if encoded_groups(old) != encoded_groups(&encoded) {
-                    regroup(transaction, &key, version)?;
+                    regroup(transaction, &key, (old, &encoded), version)?;
                 }
             }
             Ok(version)
@@ -685,21 +685,30 @@ fn approve(
 ) -> Result<(), RosterError> {
     let mut approvals = transaction.open_table(APPROVALS).map_err(storage_error)?;
     approvals
-        .insert(key, (version, version))
+        .insert(key, (version, Vec::new()))
         .map_err(storage_error)?;
     Ok(())
 }
 
+/// A group that the contact was in before keeps its version, whatever its place was.
 fn regroup(
     transaction: &WriteTransaction,
     key: &str,
+    (old, new): (&[u8], &[u8]),
     RosterVersion(version): RosterVersion,
 ) -> Result<(), RosterError> {
     let mut approvals = transaction.open_table(APPROVALS).map_err(storage_error)?;
     let versions = approvals.get(key).map_err(storage_error)?;
-    let approved = versions.map_or(0, |versions| versions.value().0);
+    let (approved, grouped) = versions
+        .map(|versions| versions.value())
+        .unwrap_or_default();
+    let since = |group: &[u8]| match group_names(old).position(|old| old == group) {
+        Some(place) => grouped.get(place).copied().unwrap_or(approved),
+        None => version,
+    };
+    let grouped = group_names(new).map(since).collect();
     approvals
-        .insert(key, (approved, version))
+        .insert(key, (approved, grouped))
         .map_err(storage_error)?;
     Ok(())
 }
@@ -829,6 +838,15 @@ fn encoded_groups(mut item: &[u8]) -> Option<&[u8]> {
         u32::MAX => Some(item),
         name => item.get(name as usize..),
     }
+}
+
+fn group_names(item: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let names = encoded_groups(item).and_then(|groups| groups.get(size_of::<u32>()..));
+    let mut names = names.unwrap_or_default();
+    std::iter::from_fn(move || {
+        let len = take_u32(&mut names).ok()?;
+        names.split_off(..len as usize)
+    })
 }
 
 fn encode_item(item: &RosterItem) -> Result<Vec<u8>, RosterError> {

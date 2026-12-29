@@ -721,18 +721,20 @@ impl<S: Storage> Notifier<S> {
                 return Ok(None);
             }
         }
-        let admits = |config: Option<&NodeConfig>| {
-            let mut entry = entry.iter();
-            entry.all(|entry| config.is_some_and(|config| admits(config, &entry.item)))
+        // A group that the contact got later does not count, because it could not read the node with it.
+        let could_read = |config: Option<&NodeConfig>, at: RosterVersion| {
+            entry.as_ref().is_none_or(|entry| {
+                config.is_some_and(|config| admits_groups(config, entry.groups_since(at)))
+            })
         };
-        if !admits(changes.config.as_ref()) {
+        if !could_read(changes.config.as_ref(), changes.roster) {
             return Ok(None);
         }
         if let Some(stored) = stored_node(owner, node, changes.number, &transaction).await? {
-            if entry.is_some() {
+            if let Some(entry) = &entry {
                 let profile = self.profiles.get(owner.domain());
                 let config = profile.and_then(|profile| profile.stored_config(&stored));
-                if !admits(Some(&config.ok_or(corrupt("pubsub_node_decode"))?)) {
+                if !admits(&config.ok_or(corrupt("pubsub_node_decode"))?, &entry.item) {
                     return Ok(None);
                 }
             }
@@ -745,12 +747,7 @@ impl<S: Storage> Notifier<S> {
         let Some(deletion) = self.endings.get(changes.number) else {
             return Ok(None);
         };
-        // A contact that moved into an allowed group after the deletion could never read the node.
-        let by_group = |config: &NodeConfig| config.access == AccessModel::Roster;
-        if !admits(deletion.config.as_ref())
-            || (deletion.config.as_ref().is_some_and(by_group)
-                && entry.is_some_and(|entry| entry.regrouped > deletion.roster))
-        {
+        if !could_read(deletion.config.as_ref(), deletion.roster) {
             return Ok(None);
         }
         let subscribed = deletion.subscribed.iter().filter(|jid| bare(jid) == peer);
@@ -1216,9 +1213,14 @@ async fn subscriber<T: RosterReads>(
 
 /// An open node needs the subscription too, because a stranger gets no notifications.
 fn admits(config: &NodeConfig, contact: &RosterItem) -> bool {
-    let groups: Vec<_> = contact.groups.iter().map(|group| &**group).collect();
     contact.subscription.state.gets_presence()
-        && read_access(config, &Standing::Contact { groups: &groups }) == Access::Granted
+        && admits_groups(config, contact.groups.iter().map(|group| &**group))
+}
+
+/// Whether a contact with these groups may read the node if it gets the presence of the owner.
+fn admits_groups<'a>(config: &NodeConfig, groups: impl Iterator<Item = &'a str>) -> bool {
+    let groups: Vec<_> = groups.collect();
+    read_access(config, &Standing::Contact { groups: &groups }) == Access::Granted
 }
 
 async fn has_subscription<T: PubsubReads>(

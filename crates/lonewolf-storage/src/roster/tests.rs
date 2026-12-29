@@ -3,6 +3,7 @@
 use crate::roster::RosterQuota;
 
 use std::error::Error;
+use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 
 use ::redb::{ReadableDatabase, ReadableTable};
@@ -12,8 +13,8 @@ use lonewolf_xmpp::jid::Jid;
 
 use super::redb::{APPROVALS, ITEMS, PENDING};
 use super::{
-    PendingPage, PendingSubscription, RosterJid, RosterReads, RosterSubscription, RosterWrites,
-    SubscriptionState,
+    PendingPage, PendingSubscription, RosterJid, RosterReads, RosterSubscription, RosterVersion,
+    RosterWrites, SubscriptionState,
 };
 use crate::account::AccountWrites;
 use crate::redb::tests::storage;
@@ -711,13 +712,27 @@ fn in_state(state: SubscriptionState) -> RosterSubscription {
     }
 }
 
-/// The versions of the approval of Bob and of its last change of groups, if it is approved.
-async fn approval(transaction: &impl RosterReads) -> TestResult<Option<(u64, u64)>> {
+/// The version of the approval of Bob and the one of each of its groups, such as `2 Work=2 Family=5`, if it is approved.
+async fn approval(transaction: &impl RosterReads) -> TestResult<Option<String>> {
     let owner = key("alice@example.com")?;
     let contact = transaction
         .approved_contact(&owner, &jid("bob@example.com")?, RosterQuota::default())
         .await?;
-    Ok(contact.map(|contact| (contact.approved.get(), contact.regrouped.get())))
+    let Some(contact) = contact else {
+        return Ok(None);
+    };
+    let last = transaction.roster_version(&owner).await?.get();
+    let mut versions = contact.approved.get().to_string();
+    for group in &contact.item.groups {
+        let is_in = |version: &u64| {
+            let mut groups = contact.groups_since(RosterVersion::new(*version));
+            groups.any(|held| held == &**group)
+        };
+        let since = (0..=last).find(is_in).ok_or("missing version")?;
+        assert!((since..=last).all(|version| is_in(&version)));
+        write!(versions, " {group}={since}")?;
+    }
+    Ok(Some(versions))
 }
 
 fn has_no_approvals(storage: &RedbStorage) -> TestResult<bool> {
@@ -738,7 +753,8 @@ enum Change {
 }
 
 #[test]
-fn an_approval_has_the_version_of_its_write_until_the_contact_loses_the_presence() -> TestResult {
+fn an_approval_and_each_group_have_the_version_of_their_write_until_the_contact_loses_them()
+-> TestResult {
     use Change::{Put, RemoveItem, RemoveSubscription, Set, Transition};
     use SubscriptionState::{Both, From, None as Neither, To};
 
@@ -749,24 +765,47 @@ fn an_approval_has_the_version_of_its_write_until_the_contact_loses_the_presence
         let account = new_account(owner.as_str(), 10)?;
         write(&storage, async |tx| tx.create_account(account).await).await?;
         let changes = [
-            (Put(To, None, &[]), None),
-            (Put(Both, None, &[]), Some((2, 2))),
-            (Put(Both, Some("Bob"), &[]), Some((2, 2))),
-            (Put(From, None, &[]), Some((2, 2))),
-            (Put(From, None, &["Work"]), Some((2, 5))),
-            (Put(Both, Some("Bob"), &["Work"]), Some((2, 5))),
             (Put(To, None, &["Work"]), None),
-            (Put(Both, None, &["Work"]), Some((8, 8))),
+            (Put(Both, None, &["Work"]), Some("2 Work=2")),
+            (Put(Both, Some("Bob"), &["Work"]), Some("2 Work=2")),
+            (Put(From, None, &["Work"]), Some("2 Work=2")),
+            (
+                Put(From, None, &["Family", "Work"]),
+                Some("2 Family=5 Work=2"),
+            ),
+            (
+                Put(Both, None, &["Work", "Family"]),
+                Some("2 Work=2 Family=5"),
+            ),
+            (
+                Put(Both, None, &["Work", "Chess", "Family"]),
+                Some("2 Work=2 Chess=7 Family=5"),
+            ),
+            (Put(Both, None, &["Family"]), Some("2 Family=5")),
+            (
+                Put(Both, None, &["Family", "Work"]),
+                Some("2 Family=5 Work=9"),
+            ),
+            (Put(Both, None, &["work"]), Some("2 work=10")),
+            (Put(Both, None, &[]), Some("2")),
+            (Put(Both, None, &["Work"]), Some("2 Work=12")),
+            (Put(To, None, &["Work"]), None),
+            (Put(Both, None, &["Work"]), Some("14 Work=14")),
             (Set(To), None),
-            (Set(Both), Some((10, 10))),
-            (Set(From), Some((10, 10))),
-            (Put(From, None, &[]), Some((10, 12))),
+            (Put(To, None, &["Work", "Family"]), None),
+            (Set(Both), Some("17 Work=17 Family=17")),
+            (Put(Both, None, &["Family"]), Some("17 Family=17")),
+            (Set(From), Some("17 Family=17")),
+            (
+                Put(From, None, &["Work", "Family"]),
+                Some("17 Work=20 Family=17"),
+            ),
             (Transition(From, Neither), None),
-            (Transition(Neither, From), Some((14, 14))),
+            (Transition(Neither, From), Some("22 Work=22 Family=22")),
             (RemoveSubscription, None),
-            (Put(From, None, &[]), Some((16, 16))),
+            (Put(From, None, &["Work"]), Some("24 Work=24")),
             (RemoveItem, None),
-            (Put(From, None, &[]), Some((18, 18))),
+            (Put(From, None, &["Work"]), Some("26 Work=26")),
         ];
         for (change, expected) in changes {
             let is_removal = matches!(change, RemoveSubscription | RemoveItem);
@@ -798,9 +837,10 @@ fn an_approval_has_the_version_of_its_write_until_the_contact_loses_the_presence
                 }
             }
             let version = writer.roster_version(&owner).await?;
-            assert_eq!(approval(&writer).await?, expected, "{version:?}");
+            assert_eq!(approval(&writer).await?.as_deref(), expected, "{version:?}");
             writer.commit().await?;
-            assert_eq!(approval(&storage.begin_read().await?).await?, expected);
+            let read = approval(&storage.begin_read().await?).await?;
+            assert_eq!(read.as_deref(), expected);
             assert!(!is_removal || has_no_approvals(&storage)?);
         }
 
@@ -821,10 +861,14 @@ fn an_approval_that_is_not_committed_leaves_the_earlier_one() -> TestResult {
     block_on(async {
         let account = new_account(owner.as_str(), 10)?;
         write(&storage, async |tx| tx.create_account(account).await).await?;
-        let mut item = item("bob@example.com", None, &[])?;
         for is_committed in [true, false] {
             let mut writer = storage.begin_write().await?;
-            for state in [SubscriptionState::To, SubscriptionState::Both] {
+            for (state, groups) in [
+                (SubscriptionState::To, &["Work"][..]),
+                (SubscriptionState::Both, &["Work"]),
+                (SubscriptionState::Both, &["Work", "Family"]),
+            ] {
+                let mut item = item("bob@example.com", None, groups)?;
                 item.subscription = in_state(state);
                 writer
                     .put_roster_item(&owner, &item, RosterQuota::default())
@@ -833,7 +877,10 @@ fn an_approval_that_is_not_committed_leaves_the_earlier_one() -> TestResult {
             if is_committed {
                 writer.commit().await?;
             }
-            assert_eq!(approval(&storage.begin_read().await?).await?, Some((2, 2)));
+            assert_eq!(
+                approval(&storage.begin_read().await?).await?.as_deref(),
+                Some("2 Work=2 Family=3")
+            );
         }
         Ok(())
     })
@@ -860,13 +907,13 @@ fn a_contact_from_before_approvals_were_kept_counts_as_approved_before_every_ver
     drop(storage);
 
     let storage = RedbStorage::open(&path)?;
-    let approved = |storage| block_on(read(storage, async |tx| approval(tx).await));
-    assert_eq!(approved(&storage)?, Some((0, 0)));
-    bob.groups.clear();
+    let present = |storage| block_on(read(storage, async |tx| approval(tx).await));
+    assert_eq!(present(&storage)?.as_deref(), Some("0 Work=0"));
+    bob.groups.insert(0, "Family".into());
     block_on(write(&storage, async |tx| {
         tx.put_roster_item(&owner, &bob, RosterQuota::default())
             .await
     }))?;
-    assert_eq!(approved(&storage)?, Some((0, 2)));
+    assert_eq!(present(&storage)?.as_deref(), Some("0 Family=2 Work=0"));
     Ok(())
 }

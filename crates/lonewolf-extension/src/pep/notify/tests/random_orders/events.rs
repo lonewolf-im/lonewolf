@@ -63,6 +63,8 @@ pub(super) enum Event {
     SharePresence,
     /// The owner puts the contact into the group, or takes it out.
     MoveContact,
+    /// The owner puts the contact into another group too, before the one that counts, or takes it out of that one.
+    ChangeOtherGroup,
     /// The client starts or stops asking for the node.
     Ask,
     Subscribe,
@@ -75,7 +77,7 @@ pub(super) enum Event {
 }
 
 /// How often each event happens. The parameters are drawn too.
-const WEIGHTS: [(Event, usize); 13] = [
+const WEIGHTS: [(Event, usize); 14] = [
     (Event::Publish { id: None }, 6),
     (Event::Work, 6),
     (Event::RunEffects, 3),
@@ -84,6 +86,7 @@ const WEIGHTS: [(Event, usize); 13] = [
     (Event::Leave, 4),
     (Event::Configure(Setting::Notifies(true)), 3),
     (Event::MoveContact, 4),
+    (Event::ChangeOtherGroup, 2),
     (Event::Purge, 2),
     (Event::DeleteAndCreate, 2),
     (Event::Delete, 1),
@@ -115,7 +118,7 @@ impl Events {
         events.retain(|(event, _)| match event {
             Event::Publish { .. } | Event::Work | Event::RunEffects => true,
             Event::Ask => matches!(follower, Follower::Changes | Follower::Moves),
-            Event::MoveContact => follower == Follower::Moves,
+            Event::MoveContact | Event::ChangeOtherGroup => follower == Follower::Moves,
             Event::Subscribe | Event::Leave => follower != Follower::Stays,
             _ => random.random_bool(0.6),
         });
@@ -155,6 +158,9 @@ impl Setting {
         let is_on = random.random();
         match random.random_range(0..6) {
             0 => Self::Access(match (is_on, follower) {
+                (false, Follower::Moves) => {
+                    [Access::Nobody, Access::Everyone][random.random_range(0..2)]
+                }
                 (false, _) => Access::Nobody,
                 (true, Follower::Moves) => Access::OneGroup,
                 (true, _) => Access::Everyone,

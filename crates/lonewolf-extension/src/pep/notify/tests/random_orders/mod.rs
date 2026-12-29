@@ -4,9 +4,10 @@
 //!
 //! - Every announced change comes, in order, to a client that asks for the node or is subscribed without a break.
 //! - When nothing waits anymore, no older item has replaced the newest announced one that the client got.
-//! - A contact only gets what both the settings of the change and the present ones let it read, with its present groups.
-//!   For the notice that items of a deleted node are gone, the settings right before the deletion count as the present
-//!   ones. If only a group could read that node, the groups of the contact must be older than the deletion.
+//! - A contact only gets what both the settings of the change and the present ones let it read. A group counts for the
+//!   settings of the change only if the contact has been in it since then without a break.
+//! - For the notice that items of a deleted node are gone, the settings right before the deletion count as the present
+//!   ones. A group counts for them only if the contact has been in it since the deletion.
 //! - A contact gets nothing from before its approval, except the last item.
 //! - A client that neither asks nor is subscribed gets nothing.
 //! - A client that got an item hears of its announced removal, also when the node is deleted right after.

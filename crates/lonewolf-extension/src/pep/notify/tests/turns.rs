@@ -165,41 +165,120 @@ fn a_contact_that_was_removed_and_approved_again_hears_nothing_from_before() -> 
 }
 
 #[test]
-fn a_contact_that_moves_into_a_group_does_not_hear_of_a_node_that_was_deleted_before() -> TestResult
-{
+fn a_contact_hears_only_what_it_could_read_in_a_group_that_it_has_not_left_since() -> TestResult {
+    let family = &["Family"][..];
+    let work = &["Work"][..];
+    let both = &["Family", "Work"][..];
+    let in_another_order = &["Work", "Family"][..];
+    let cases = [
+        (family, &[both, in_another_order, family][..], true),
+        (in_another_order, &[family], true),
+        (work, &[family], false),
+        (work, &[both], false),
+        (family, &[work], false),
+        (family, &[work, family], false),
+        (both, &[work, in_another_order], false),
+        (family, &[&["Friends"]], false),
+    ];
     for client in [CAROL_DESK, BOB_DESK] {
-        for (access, before, after) in [
-            ("roster", "Work", "Family"),
-            ("roster", "Family", "Family"),
-            ("roster", "Family", "Work"),
-            ("presence", "Work", "Family"),
-        ] {
-            for is_deleted in [false, true] {
+        let contact = bare(client);
+        for (before, moves, has_stayed) in cases {
+            for (access, is_deleted) in [
+                ("roster", false),
+                ("roster", true),
+                ("presence", false),
+                ("presence", true),
+            ] {
                 let test = followed_node(&[client], false)?;
                 let settings = [
                     ("access_model", access),
-                    ("roster_groups_allowed", "Family"),
+                    ("roster_groups_allowed", "Family</value><value>Friends"),
                 ];
                 test.configure("n", &settings)?;
-                let contact = bare(client);
-                test.subscribe(ALICE, contact, SubscriptionState::Both, &[before])?;
+                test.subscribe(ALICE, contact, SubscriptionState::Both, before)?;
                 test.set_in(PURGE.0, DESK, PURGE.1)??;
                 let mut expected = vec![purge(client)];
                 if is_deleted {
                     test.set_in(DELETE.0, DESK, DELETE.1)??;
                     expected.push(deletion(client));
                 }
-                test.subscribe(ALICE, contact, SubscriptionState::Both, &[after])?;
-
-                let could_read_until_the_end = !is_deleted || before == after;
-                let hears = after == "Family" && could_read_until_the_end;
-                if access == "roster" && !hears {
-                    expected.clear();
+                for groups in moves {
+                    test.subscribe(ALICE, contact, SubscriptionState::Both, groups)?;
                 }
-                let case = format!("{client} {access} {before} {after} {is_deleted}");
+                expected.retain(|_| has_stayed || access == "presence");
+                let case = format!("{client} {before:?} {moves:?} {access} {is_deleted}");
                 assert_eq!(test.run()?, expected, "{case}");
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_moves_into_an_allowed_group_gets_no_item_from_before() -> TestResult {
+    let settings = [
+        ("access_model", "roster"),
+        ("roster_groups_allowed", "Family"),
+    ];
+    for client in [CAROL_DESK, BOB_DESK] {
+        for (namespace, change) in [PUBLISH, RETRACT, PURGE] {
+            let test = followed_node(&[client], false)?;
+            test.configure("n", &settings)?;
+            test.subscribe(ALICE, bare(client), SubscriptionState::Both, &["Work"])?;
+            test.publish("n", "1")??;
+            test.set_in(namespace, DESK, change)??;
+            test.subscribe(ALICE, bare(client), SubscriptionState::Both, &["Family"])?;
+            test.publish("n", "3")??;
+            assert_eq!(test.run()?, [item(client, "n", "3")], "{change}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_new_group_of_a_contact_counts_neither_for_earlier_settings_nor_for_an_earlier_deletion()
+-> TestResult {
+    for client in [CAROL_DESK, BOB_DESK] {
+        for (before, after, is_deleted, expected) in [
+            ("roster", "presence", false, None),
+            ("roster", "presence", true, Some(deletion(client))),
+            ("presence", "roster", false, Some(purge(client))),
+            ("presence", "roster", true, None),
+        ] {
+            let test = followed_node(&[client], false)?;
+            let allow = |access| {
+                let family = ("roster_groups_allowed", "Family");
+                test.configure("n", &[("access_model", access), family])
+            };
+            allow(before)?;
+            test.subscribe(ALICE, bare(client), SubscriptionState::Both, &["Work"])?;
+            test.set_in(PURGE.0, DESK, PURGE.1)??;
+            allow(after)?;
+            if is_deleted {
+                test.set_in(DELETE.0, DESK, DELETE.1)??;
+            }
+            test.subscribe(ALICE, bare(client), SubscriptionState::Both, &["Family"])?;
+            let expected: Vec<_> = expected.into_iter().collect();
+            assert_eq!(test.run()?, expected, "{client} {before} {is_deleted}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contact_that_could_read_a_change_hears_of_it_when_a_new_group_lets_it_read_the_node_now()
+-> TestResult {
+    let allow = |group| [("access_model", "roster"), ("roster_groups_allowed", group)];
+    for client in [CAROL_DESK, BOB_DESK] {
+        let test = followed_node(&[client], false)?;
+        let move_to =
+            |groups: &[&str]| test.subscribe(ALICE, bare(client), SubscriptionState::Both, groups);
+        test.configure("n", &allow("Family"))?;
+        move_to(&["Family"])?;
+        test.set_in(PURGE.0, DESK, PURGE.1)??;
+        test.configure("n", &allow("Friends"))?;
+        move_to(&["Family", "Friends"])?;
+        assert_eq!(test.run()?, [purge(client)], "{client}");
     }
     Ok(())
 }

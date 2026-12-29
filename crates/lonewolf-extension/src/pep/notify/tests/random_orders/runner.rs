@@ -62,6 +62,7 @@ struct Runner<'a> {
     effects: VecDeque<(Option<Change>, Deliver<G>)>,
     is_online: bool,
     wants: bool,
+    has_other_group: bool,
     /// Tells the announcements of the client apart, so that a late answer does not count for a newer one.
     announcements: usize,
     log: Vec<String>,
@@ -94,6 +95,7 @@ impl Round {
             effects: VecDeque::new(),
             is_online: false,
             wants: self.follower != Follower::Subscribes,
+            has_other_group: false,
             announcements: 0,
             log: Vec::new(),
         };
@@ -190,6 +192,12 @@ impl Runner<'_> {
                 self.world.move_contact(is_in_group);
                 self.write_contact()?;
             }
+            Event::ChangeOtherGroup => {
+                self.has_other_group = !self.has_other_group;
+                self.log
+                    .push(format!("is in another group: {}", self.has_other_group));
+                self.write_contact()?;
+            }
             Event::Ask if self.is_online => {
                 self.wants = !self.wants;
                 self.announce(PresenceTransition::Update)?;
@@ -274,13 +282,14 @@ impl Runner<'_> {
         } else {
             SubscriptionState::To
         };
-        let groups: &[&str] = if self.world.is_in_group() {
-            &[GROUP]
-        } else {
-            &[]
-        };
+        let groups = [
+            ("Other", self.has_other_group),
+            (GROUP, self.world.is_in_group()),
+        ];
+        let groups = groups.iter().filter(|(_, is_in)| *is_in);
+        let groups: Vec<_> = groups.map(|(group, _)| *group).collect();
         let contact = bare(self.round.client);
-        self.test.subscribe(ALICE, contact, state, groups)
+        self.test.subscribe(ALICE, contact, state, &groups)
     }
 
     fn announce(&mut self, transition: PresenceTransition) -> TestResult {

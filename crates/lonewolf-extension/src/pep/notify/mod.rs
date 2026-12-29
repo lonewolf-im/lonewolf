@@ -170,7 +170,7 @@ impl Job {
 struct LastItem {
     resource: Box<str>,
     /// `None` for a resource of the account itself.
-    contact: Option<RosterJid>,
+    contact: Option<Arc<RosterJid>>,
     occasion: Occasion,
 }
 
@@ -1018,7 +1018,7 @@ impl<S: Storage> Notifier<S> {
         else {
             return Ok(());
         };
-        let contact = contact.as_ref();
+        let contact = contact.as_deref();
         let mut nodes = vec![Box::from(node)];
         if matches!(occasion, Occasion::Presence { .. }) {
             let account = self.tracking_account(owner.as_str(), contact);

@@ -218,6 +218,7 @@ const fn round(follower: Follower, client: &'static str, pace: Pace, seed: u64) 
         follower,
         client,
         pace,
+        has_crowd: false,
         seed,
     }
 }
@@ -250,7 +251,10 @@ fn check(rounds: impl IntoIterator<Item = Round>) -> TestResult {
 
 fn fixed_rounds(pace: Pace) -> impl Iterator<Item = Round> {
     PAIRS.into_iter().flat_map(move |(follower, client)| {
-        (0..ROUNDS).map(move |seed| round(follower, client, pace, seed))
+        (0..ROUNDS).map(move |seed| Round {
+            has_crowd: seed % 2 == 1,
+            ..round(follower, client, pace, seed)
+        })
     })
 }
 
@@ -279,9 +283,16 @@ fn rounds_that_found_a_fault_pass() -> TestResult {
 #[test]
 #[ignore = "runs in the XMPP property workflow"]
 fn property_a_client_hears_of_a_node_in_any_order_of_events() {
-    let parts = (select(&PAIRS), select(&[Whole, Steps]), any::<u64>());
-    let rounds =
-        parts.prop_map(|((follower, client), pace, seed)| round(follower, client, pace, seed));
+    let parts = (
+        select(&PAIRS),
+        select(&[Whole, Steps]),
+        any::<bool>(),
+        any::<u64>(),
+    );
+    let rounds = parts.prop_map(|((follower, client), pace, has_crowd, seed)| Round {
+        has_crowd,
+        ..round(follower, client, pace, seed)
+    });
     proptest!(|(round in rounds.no_shrink())| {
         check([round]).expect("play the round");
     });

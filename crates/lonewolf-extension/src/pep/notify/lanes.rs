@@ -17,8 +17,15 @@ use crate::steps::{Point, note};
 /// The waiting changes from which on an account gets no new ones.
 const MAX_WAITING_CHANGES: usize = 32;
 
-/// How many last items wait for changes of one account.
-pub(super) const MAX_WAITING_LAST_ITEMS: usize = 2_048;
+/// How many last items wait for the resources of an account itself, whatever its contacts do. This limit and the next
+/// ones are small in tests, so that they reach them.
+pub(super) const MAX_OWN_LAST_ITEMS: usize = if cfg!(test) { 4 } else { 512 };
+
+/// How many wait for all contacts of an account together.
+pub(super) const MAX_LAST_ITEMS_OF_CONTACTS: usize = if cfg!(test) { 8 } else { 1_536 };
+
+/// How many wait for the resources of one contact, so that it leaves places for the others.
+pub(super) const MAX_LAST_ITEMS_OF_ONE_CONTACT: usize = if cfg!(test) { 4 } else { 256 };
 
 /// The notifications of each account that are not sent yet, in the order of the changes.
 #[derive(Default)]
@@ -33,6 +40,7 @@ type Accounts = HashMap<AccountKey, Waiting>;
 struct Waiting {
     nodes: HashMap<Arc<str>, Node>,
     jobs: VecDeque<Job>,
+    places: Places,
     has_lane: bool,
     /// Set while the lane waits for a change to be queued or dropped.
     idle: Option<Waker>,
@@ -45,6 +53,18 @@ struct Node {
     /// One for each client and reason, in their order. They become jobs when the last of the changes is over.
     last_items: Vec<LastItem>,
 }
+
+/// The last items that wait, in a node or as a job.
+#[derive(Default)]
+struct Places {
+    own: usize,
+    contacts: usize,
+    /// Those of each contact, whose address they share.
+    of_contact: HashMap<Arc<RosterJid>, usize>,
+}
+
+/// There is no place for one more last item.
+struct Full;
 
 /// Keeps a change known until it is dropped, so that the last items of its node wait for it.
 pub(super) struct Pending {
@@ -61,19 +81,48 @@ pub(super) struct Lane {
 }
 
 impl Waiting {
-    fn last_items(&self) -> usize {
-        let held = self.nodes.values().map(|node| node.last_items.len());
-        let due = self.jobs.iter();
-        let due = due.filter(|job| matches!(job, Job::LastItem(..))).count();
-        held.sum::<usize>() + due
-    }
-
     fn holds_last_items(&self) -> bool {
         self.nodes.values().any(|node| !node.last_items.is_empty())
     }
 
     fn is_over(&self) -> bool {
         self.nodes.is_empty() && self.jobs.is_empty() && !self.has_lane
+    }
+}
+
+impl Places {
+    fn take(&mut self, contact: Option<&RosterJid>) -> Result<Option<Arc<RosterJid>>, Full> {
+        let Some(contact) = contact else {
+            if self.own == MAX_OWN_LAST_ITEMS {
+                return Err(Full);
+            }
+            self.own += 1;
+            return Ok(None);
+        };
+        let known = self.of_contact.get_key_value(contact);
+        let taken = known.map_or(0, |(_, taken)| *taken);
+        if self.contacts == MAX_LAST_ITEMS_OF_CONTACTS || taken == MAX_LAST_ITEMS_OF_ONE_CONTACT {
+            return Err(Full);
+        }
+        let contact =
+            known.map_or_else(|| Arc::new(contact.clone()), |(known, _)| Arc::clone(known));
+        self.contacts += 1;
+        self.of_contact.insert(Arc::clone(&contact), taken + 1);
+        Ok(Some(contact))
+    }
+
+    fn give_back(&mut self, contact: Option<&RosterJid>) {
+        let Some(contact) = contact else {
+            self.own -= 1;
+            return;
+        };
+        self.contacts -= 1;
+        if let Some(taken) = self.of_contact.get_mut(contact) {
+            *taken -= 1;
+            if *taken == 0 {
+                self.of_contact.remove(contact);
+            }
+        }
     }
 }
 
@@ -124,11 +173,10 @@ impl Lanes {
         (resource, occasion): (&str, Occasion),
     ) -> bool {
         let mut accounts = self.accounts.lock();
-        let Some(waiting) = accounts.get_mut(account) else {
+        let Some(Waiting { nodes, places, .. }) = accounts.get_mut(account) else {
             return false;
         };
-        let has_room = waiting.last_items() < MAX_WAITING_LAST_ITEMS;
-        let Some(Node { last_items, .. }) = waiting.nodes.get_mut(node) else {
+        let Some(Node { last_items, .. }) = nodes.get_mut(node) else {
             return false;
         };
         let key = (resource, occasion == Occasion::Subscription);
@@ -141,15 +189,17 @@ impl Lanes {
                 let known = &mut last_items[known].occasion;
                 *known = occasion.max(*known);
             }
-            Err(place) if has_room => {
+            Err(place) => {
+                let Ok(contact) = places.take(contact) else {
+                    return false;
+                };
                 let last_item = LastItem {
                     resource: resource.into(),
-                    contact: contact.cloned(),
+                    contact,
                     occasion,
                 };
                 last_items.insert(place, last_item);
             }
-            Err(_) => return false,
         }
         true
     }
@@ -184,6 +234,7 @@ fn clear(mut accounts: MutexGuard<'_, Accounts>, account: &AccountKey) {
         node.last_items.clear();
     }
     let jobs = take(&mut waiting.jobs);
+    waiting.places = Places::default();
     let idle = waiting.idle.take();
     if waiting.is_over() {
         accounts.remove(account);
@@ -211,6 +262,9 @@ impl Lane {
                 return Poll::Ready(None);
             };
             if let Some(job) = waiting.jobs.pop_front() {
+                if let Job::LastItem(_, last_item) = &job {
+                    waiting.places.give_back(last_item.contact.as_deref());
+                }
                 return Poll::Ready(Some(job));
             }
             if waiting.holds_last_items() {

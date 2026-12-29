@@ -11,6 +11,7 @@ use futures_executor::block_on;
 use proptest::prelude::RngExt as _;
 use proptest::test_runner::{RngAlgorithm, TestRng};
 
+use super::super::lanes::MAX_LAST_ITEMS_OF_ONE_CONTACT;
 use super::super::*;
 use super::events::{Event, Events, Follower, Setting};
 use super::model::{Change, Fault, Kind, News, View, World};
@@ -18,6 +19,7 @@ use crate::delivery::DeliveryFuture;
 
 /// The one that can read the node when not every contact can.
 const GROUP: &str = "Close";
+const CROWD: &str = "dave@remote.example";
 
 /// How the work that waits runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +36,8 @@ pub(super) struct Round {
     pub(super) follower: Follower,
     pub(super) client: &'static str,
     pub(super) pace: Pace,
+    /// Whether another contact comes with more resources than it has places for waiting last items.
+    pub(super) has_crowd: bool,
     pub(super) seed: u64,
 }
 
@@ -65,6 +69,8 @@ struct Runner<'a> {
     has_other_group: bool,
     /// Tells the announcements of the client apart, so that a late answer does not count for a newer one.
     announcements: usize,
+    /// How many resources of the crowd came.
+    crowd: usize,
     log: Vec<String>,
 }
 
@@ -82,6 +88,9 @@ impl Round {
         let test = Harness::new()?;
         *test.wire.asked.borrow_mut() = Some(Vec::new());
         test.wire.bound.borrow_mut().push(self.client);
+        if self.has_crowd {
+            test.subscribe(ALICE, CROWD, SubscriptionState::From, &[GROUP])?;
+        }
         let mut seed = [0; 32];
         seed[..8].copy_from_slice(&self.seed.to_le_bytes());
         let mut random = TestRng::from_seed(RngAlgorithm::ChaCha, &seed);
@@ -97,6 +106,7 @@ impl Round {
             wants: self.follower != Follower::Subscribes,
             has_other_group: false,
             announcements: 0,
+            crowd: 0,
             log: Vec::new(),
         };
         runner.play(&events)?;
@@ -120,6 +130,9 @@ impl Runner<'_> {
         for _ in 0..self.random.random_range(4..20) {
             let event = events.draw(&mut self.random);
             self.apply(event)?;
+            if self.round.has_crowd && self.random.random_bool(0.3) {
+                self.bring_crowd()?;
+            }
             while effects_run_at_once && self.run_effects()? {}
         }
         if !self.world.hears() {
@@ -304,6 +317,18 @@ impl Runner<'_> {
         appear(self.test, self.round.client, transition, wants)
     }
 
+    fn bring_crowd(&mut self) -> TestResult {
+        self.log.push("crowd".into());
+        for _ in 0..=MAX_LAST_ITEMS_OF_ONE_CONTACT {
+            self.crowd += 1;
+            let resource = format!("{CROWD}/{}", self.crowd);
+            let kind = ContactPresenceKind::Available;
+            self.test
+                .contact_presence(ALICE, &resource, kind, &["n", "crowd"])?;
+        }
+        Ok(())
+    }
+
     fn run_effects(&mut self) -> TestResult<bool> {
         let Some((change, effects)) = self.effects.pop_front() else {
             return Ok(false);
@@ -425,6 +450,9 @@ impl Runner<'_> {
         let causes = self.test.wire.causes.take();
         for (message, cause) in self.test.sent().iter().zip(causes) {
             let (to, event) = message.split_once(": ").ok_or("malformed message")?;
+            if to.starts_with(CROWD) {
+                continue;
+            }
             assert_eq!(to.trim_end_matches(" late"), self.round.client);
             let (_, change) = cause.split_once('/').ok_or("missing resource")?;
             let news = News {

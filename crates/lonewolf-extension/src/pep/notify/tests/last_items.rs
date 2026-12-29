@@ -2,6 +2,7 @@
 
 //! A last item goes out after the changes of its node that are not over yet.
 
+use super::lanes::{MAX_LAST_ITEMS_OF_CONTACTS, MAX_LAST_ITEMS_OF_ONE_CONTACT, MAX_OWN_LAST_ITEMS};
 use super::turns::{PUBLISH, ask_for, run_with_a_stop};
 use super::*;
 use crate::steps::step;
@@ -443,42 +444,81 @@ fn a_last_item_goes_out_at_once_when_the_server_has_no_room_for_the_work_that_wa
 }
 
 #[test]
-fn a_last_item_goes_out_at_once_when_too_many_wait_already() -> TestResult {
-    let test = Harness::new()?;
-    let nodes: Vec<_> = (0..32).map(|node| format!("n{node}")).collect();
-    let nodes: Vec<_> = nodes.iter().map(String::as_str).collect();
-    let contacts: Vec<_> = (0..lanes::MAX_WAITING_LAST_ITEMS / nodes.len())
-        .map(|contact| format!("{contact}@remote.example/desk"))
-        .collect();
-    let jids: Vec<_> = contacts.iter().map(|contact| bare(contact)).collect();
-    test.subscribe_all(ALICE, &jids, SubscriptionState::From, &[])?;
-    for node in &nodes {
-        test.publish(node, "1")??;
-        test.run()?;
+fn a_last_item_goes_out_at_once_only_when_too_many_of_the_same_clients_wait() -> TestResult {
+    let own = |place| format!("{ALICE}/{place}");
+    let of_bob = |place| format!("{BOB}/{place}");
+    let of_many = |place| format!("{place}@remote.example/desk");
+    let crowds: [(Vec<_>, _, &[_]); 3] = [
+        ((0..MAX_OWN_LAST_ITEMS).map(own).collect(), PHONE, &CONTACTS),
+        (
+            (0..MAX_LAST_ITEMS_OF_ONE_CONTACT).map(of_bob).collect(),
+            BOB_DESK,
+            &[PHONE, CAROL_DESK],
+        ),
+        (
+            (0..MAX_LAST_ITEMS_OF_CONTACTS).map(of_many).collect(),
+            BOB_DESK,
+            &[PHONE],
+        ),
+    ];
+    for (mut clients, late, others) in crowds {
+        let test = followed_node(&[], false)?;
+        let jids: Vec<_> = clients.iter().map(|client| bare(client)).collect();
+        if late != PHONE {
+            test.subscribe_all(ALICE, &jids, SubscriptionState::From, &[])?;
+        }
+        test.publish("n", "2")??;
+        let notify = test.next_work().ok_or("missing notification")?;
+        for client in &clients {
+            let news = if late == PHONE {
+                test.online(client, &["n"])?
+            } else {
+                test.contact_online(client, &["n"])?
+            };
+            assert_eq!(news, [""; 0]);
+        }
+        assert_eq!(test.come_back(late)?, [last_item(late, "n", "2")]);
+        for client in others {
+            assert_eq!(test.come_back(client)?, [""; 0]);
+        }
+        block_on(notify(&*test.wire))?;
+        let sent = test.run()?;
+        clients.extend(others.iter().map(ToString::to_string));
+        for client in &clients {
+            assert!(sent.contains(&last_item(client, "n", "2")), "{client}");
+        }
+        assert!(!sent.contains(&last_item(late, "n", "2")));
     }
-    for node in &nodes {
-        test.publish(node, "2")??;
-    }
-    let notify = test.next_work().ok_or("missing notifications")?;
-    for contact in contacts.iter().chain(&contacts[..1]) {
-        assert_eq!(test.contact_online(contact, &nodes)?, [""; 0]);
-    }
-    let late = [last_item(BOB_DESK, "n0", "2")];
-    assert_eq!(test.contact_online(BOB_DESK, &["n0"])?, late);
+    Ok(())
+}
 
-    block_on(notify(&*test.wire))?;
-    let sent = test.run()?;
-    for contact in &contacts {
-        let news = |message: fn(&str, &str, &str) -> String| {
-            nodes.iter().map(move |node| message(contact, node, "2"))
+#[test]
+fn the_places_of_last_items_come_back_when_they_go_out_or_are_dropped() -> TestResult {
+    let lanes = Arc::<Lanes>::default();
+    let alice = key(ALICE)?;
+    let _other = lanes.register(&alice, "m");
+    let (bob, carol, dave) = (contact(BOB)?, contact(CAROL)?, contact("dave@example.com")?);
+    for is_dropped in [true, false, false] {
+        let change = lanes.register(&alice, "n");
+        let taken = |contact: Option<&RosterJid>| {
+            let bare = contact.map_or(ALICE, RosterJid::as_str);
+            let mut resources = (0..100).map(|place| format!("{bare}/{place}"));
+            let takes_place = |resource: String| {
+                lanes.defer(&alice, "n", contact, (&resource, Occasion::Subscription))
+            };
+            resources.position(|resource| !takes_place(resource))
         };
-        assert!(news(item).chain(news(last_item)).all(|news| {
-            let received = sent.iter().filter(|sent| **sent == news);
-            received.count() == 1
-        }));
+        assert_eq!(taken(Some(&bob)), Some(MAX_LAST_ITEMS_OF_ONE_CONTACT));
+        assert_eq!(taken(Some(&carol)), Some(MAX_LAST_ITEMS_OF_ONE_CONTACT));
+        assert_eq!(taken(Some(&dave)), Some(0));
+        assert_eq!(taken(None), Some(MAX_OWN_LAST_ITEMS));
+        if is_dropped {
+            lanes.clear(&alice);
+        }
+        drop(change);
+        let mut lane = lanes.lane(&alice).ok_or("taken")?;
+        while block_on(lane.next()).is_some() {}
     }
-    assert!(sent.contains(&item(BOB_DESK, "n0", "2")));
-    assert!(!sent.contains(&late[0]));
     Ok(())
 }
 

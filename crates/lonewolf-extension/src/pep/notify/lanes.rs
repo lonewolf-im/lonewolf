@@ -7,9 +7,10 @@ use std::sync::Arc;
 use std::task::{Poll, Waker};
 
 use lonewolf_storage::account::AccountKey;
+use lonewolf_storage::roster::RosterJid;
 use parking_lot::{Mutex, MutexGuard};
 
-use super::{Job, LastItem};
+use super::{Job, LastItem, Occasion};
 #[cfg(test)]
 use crate::steps::{Point, note};
 
@@ -41,7 +42,7 @@ struct Waiting {
 #[derive(Default)]
 struct Node {
     changes: usize,
-    /// They become jobs when the last of the changes is over.
+    /// One for each client and reason, in their order. They become jobs when the last of the changes is over.
     last_items: Vec<LastItem>,
 }
 
@@ -119,7 +120,8 @@ impl Lanes {
         &self,
         account: &AccountKey,
         node: &str,
-        last_item: impl FnOnce() -> LastItem,
+        contact: Option<&RosterJid>,
+        (resource, occasion): (&str, Occasion),
     ) -> bool {
         let mut accounts = self.accounts.lock();
         let Some(waiting) = accounts.get_mut(account) else {
@@ -129,12 +131,27 @@ impl Lanes {
         let Some(Node { last_items, .. }) = waiting.nodes.get_mut(node) else {
             return false;
         };
-        let last_item = last_item();
-        let is_known = last_items.contains(&last_item);
-        if !is_known && has_room {
-            last_items.push(last_item);
+        let key = (resource, occasion == Occasion::Subscription);
+        let known = last_items.binary_search_by(|known| {
+            let is_subscription = known.occasion == Occasion::Subscription;
+            (&*known.resource, is_subscription).cmp(&key)
+        });
+        match known {
+            Ok(known) => {
+                let known = &mut last_items[known].occasion;
+                *known = occasion.max(*known);
+            }
+            Err(place) if has_room => {
+                let last_item = LastItem {
+                    resource: resource.into(),
+                    contact: contact.cloned(),
+                    occasion,
+                };
+                last_items.insert(place, last_item);
+            }
+            Err(_) => return false,
         }
-        is_known || has_room
+        true
     }
 
     /// Returns `None` when someone works off the jobs of the account already.

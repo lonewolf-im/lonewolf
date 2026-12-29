@@ -167,7 +167,6 @@ impl Job {
 }
 
 /// Who waits for the last item of a node. Everything else is looked up only when it goes out.
-#[derive(Eq, PartialEq)]
 struct LastItem {
     resource: Box<str>,
     /// `None` for a resource of the account itself.
@@ -1103,16 +1102,11 @@ impl<S: Storage> Notifier<S> {
         self: &Arc<Self>,
         owner: &AccountKey,
         contact: Option<&RosterJid>,
-        (node, (resource, occasion)): (&str, (&str, Occasion)),
+        (node, recipient): (&str, (&str, Occasion)),
         delivery: &dyn DeliveryHandle<A>,
     ) -> bool {
-        let last_item = || LastItem {
-            resource: resource.into(),
-            contact: contact.cloned(),
-            occasion,
-        };
         // Without room for the work, it goes out before the changes.
-        self.lanes.defer(owner, node, last_item) && self.start(owner, delivery).is_ok()
+        self.lanes.defer(owner, node, contact, recipient) && self.start(owner, delivery).is_ok()
     }
 
     /// Call it only while no one else sends for the owner.
@@ -1171,7 +1165,7 @@ impl<A: ChunkAllocator, S: Storage> InterestSink<A, S> for Arc<Notifier<S>> {
 }
 
 /// Why a resource gets the last item of a node.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
 enum Occasion {
     Presence {
         /// The resource missed the item or a change of it, so it gets the item whatever the node says.

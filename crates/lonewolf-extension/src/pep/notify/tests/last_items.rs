@@ -8,6 +8,7 @@ use crate::steps::step;
 
 const CLIENTS: [&str; 3] = [PHONE, CAROL_DESK, BOB_DESK];
 const CONTACTS: [&str; 2] = [CAROL_DESK, BOB_DESK];
+const SUBSCRIBED: (&str, Occasion) = (PHONE, Occasion::Subscription);
 
 type Work<'a> = Pin<Box<dyn Future<Output = Result<(), DeliveryError>> + 'a>>;
 
@@ -319,6 +320,27 @@ fn a_last_item_waits_once_for_each_reason() -> TestResult {
 }
 
 #[test]
+fn a_client_that_waits_again_still_gets_the_last_item_that_it_is_owed_once() -> TestResult {
+    let alice = key(ALICE)?;
+    for owed in [[true, false], [false, true]] {
+        let lanes = Arc::<Lanes>::default();
+        let change = lanes.register(&alice, "n");
+        for is_owed in owed {
+            let recipient = (PHONE, Occasion::Presence { is_owed });
+            assert!(lanes.defer(&alice, "n", None, recipient));
+        }
+        drop(change);
+        let mut lane = lanes.lane(&alice).ok_or("taken")?;
+        let Some(Job::LastItem(_, last_item)) = block_on(lane.next()) else {
+            return Err("nothing waits".into());
+        };
+        assert!(last_item.occasion == Occasion::Presence { is_owed: true });
+        assert!(block_on(lane.next()).is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn a_change_holds_back_only_the_last_item_of_its_node() -> TestResult {
     for client in CLIENTS {
         let test = followed_node(&[client], false)?;
@@ -469,14 +491,6 @@ fn a_last_item_waits_for_changes_of_an_earlier_node_with_its_name() -> TestResul
     Ok(())
 }
 
-fn subscribed() -> LastItem {
-    LastItem {
-        resource: PHONE.into(),
-        contact: None,
-        occasion: Occasion::Subscription,
-    }
-}
-
 #[test]
 fn whatever_ends_the_wait_of_a_last_item_wakes_the_work() -> TestResult {
     type End = fn(&Lanes, &AccountKey, Pending) -> Option<Pending>;
@@ -498,7 +512,7 @@ fn whatever_ends_the_wait_of_a_last_item_wakes_the_work() -> TestResult {
         let alice = key(ALICE)?;
         let change = lanes.register(&alice, "n");
         let mut lane = lanes.lane(&alice).ok_or("taken")?;
-        assert!(lanes.defer(&alice, "n", subscribed));
+        assert!(lanes.defer(&alice, "n", None, SUBSCRIBED));
         let turns = Arc::new(Turns {
             worker: thread::current().id(),
             taken: AtomicUsize::default(),
@@ -518,14 +532,14 @@ fn whatever_ends_the_wait_of_a_last_item_wakes_the_work() -> TestResult {
 fn nothing_of_an_account_stays_after_its_changes() -> TestResult {
     let lanes = Arc::<Lanes>::default();
     let alice = key(ALICE)?;
-    assert!(!lanes.defer(&alice, "n", subscribed));
+    assert!(!lanes.defer(&alice, "n", None, SUBSCRIBED));
     drop(lanes.register(&alice, "n"));
     assert!(lanes.is_empty());
 
     let changes = ["n", "n", "m"].map(|node| lanes.register(&alice, node));
     let mut lane = lanes.lane(&alice).ok_or("taken")?;
     for node in ["n", "m"] {
-        assert!(lanes.defer(&alice, node, subscribed));
+        assert!(lanes.defer(&alice, node, None, SUBSCRIBED));
     }
     let [first, second, other] = changes;
     drop(first);
@@ -540,7 +554,7 @@ fn nothing_of_an_account_stays_after_its_changes() -> TestResult {
 
     let change = lanes.register(&alice, "n");
     let lane = lanes.lane(&alice).ok_or("taken")?;
-    assert!(lanes.defer(&alice, "n", subscribed));
+    assert!(lanes.defer(&alice, "n", None, SUBSCRIBED));
     drop(lane);
     drop(change);
     assert!(lanes.is_empty());

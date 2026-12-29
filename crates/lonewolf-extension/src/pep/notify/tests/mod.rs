@@ -5,7 +5,9 @@ use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
-use std::task::{Context, Waker};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Wake, Waker};
+use std::thread::{self, ThreadId};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -1919,6 +1921,49 @@ fn a_resource_with_many_nodes_leaves_turns_to_others() -> TestResult {
             last_item(PHONE, "n00", "1")
         ]
     );
+    Ok(())
+}
+
+/// Counts the turns that work leaves to others. Storage wakes it from other threads, which does not count.
+struct Turns {
+    worker: ThreadId,
+    taken: AtomicUsize,
+}
+
+impl Wake for Turns {
+    fn wake(self: Arc<Self>) {
+        if thread::current().id() == self.worker {
+            self.taken.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+#[test]
+fn a_change_leaves_more_turns_to_others_the_longer_the_roster_is() -> TestResult {
+    let test = Harness::new()?;
+    let mut taken = Vec::new();
+    for hundred in 0..3 {
+        test.publish("n", "1")??;
+        let turns = Arc::new(Turns {
+            worker: thread::current().id(),
+            taken: AtomicUsize::default(),
+        });
+        let waker = Waker::from(Arc::clone(&turns));
+        let mut work = pin!(test.next_work().ok_or("missing notification")?(&*test.wire));
+        while work
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+        {
+            thread::yield_now();
+        }
+        taken.push(turns.taken.load(Ordering::Relaxed));
+        for index in 0..100 {
+            let contact = format!("d{hundred}{index:02}@example.com");
+            test.subscribe(ALICE, &contact, SubscriptionState::Both, &[])?;
+        }
+    }
+    assert!(taken.is_sorted_by(|short, long| short < long), "{taken:?}");
     Ok(())
 }
 

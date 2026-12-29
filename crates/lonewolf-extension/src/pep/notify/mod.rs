@@ -620,13 +620,15 @@ impl<S: Storage> Notifier<S> {
             return Ok(Vec::new());
         };
         let roster = read(storage).await?.roster(owner, ANY_ROSTER).await;
-        let mut contacts: Vec<_> = roster
-            .map_err(|error| roster_failure(&error, "roster_read"))?
-            .items
-            .into_iter()
-            .filter(|contact| admits(config, contact) && contact.jid.as_str() != owner.as_str())
-            .map(|contact| contact.jid)
-            .collect();
+        let roster = roster.map_err(|error| roster_failure(&error, "roster_read"))?;
+        let mut contacts = Vec::new();
+        let mut pace = Pace::default();
+        for contact in roster.items {
+            if admits(config, &contact) && contact.jid.as_str() != owner.as_str() {
+                contacts.push(contact.jid);
+            }
+            pace.spend(0).await;
+        }
         let is_concerned = |contact: &mut RosterJid| {
             let account = self.tracking_account(owner.as_str(), Some(contact));
             self.directory.concerns((account, contact.as_str()), node)

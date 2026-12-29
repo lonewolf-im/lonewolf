@@ -117,7 +117,7 @@ impl Changes {
 /// Changes that are not committed yet.
 pub(super) struct Announcement {
     changes: Changes,
-    /// The rooms of the account changed, and nothing else tells it to the clients that keep them as a list.
+    /// Nothing else tells the rooms of now to the clients that keep them as a list.
     needs_list: bool,
 }
 
@@ -253,8 +253,11 @@ impl<S: Storage> Notifier<S> {
     ) -> Result<Option<Announcement>, Refusal> {
         let config = applied.config.take();
         let mut events = std::mem::take(&mut applied.events);
-        let needs_list = applied.node == NATIVE_NODE && !events.is_empty();
+        let has_new_rooms = applied.node == NATIVE_NODE && !events.is_empty();
         events.retain(|event| is_announced(event, config.as_ref()));
+        // The rooms outlive a published list, so a client that hears that one is gone needs the list of now.
+        let needs_list =
+            has_new_rooms || applied.node == LEGACY_NAMESPACE && !events.iter().all(is_item);
         let node = std::mem::take(&mut applied.node);
         let mut former = applied.former.take();
         let mut subscribed = Vec::new();

@@ -315,21 +315,36 @@ fn a_bookmark_that_cannot_be_read_keeps_the_list_back() -> TestResult {
 }
 
 #[test]
-fn a_change_of_the_legacy_node_alone_brings_no_list() -> TestResult {
-    let account = with_reader(None)?;
-    account.publish_list(&(room("a@r", "A") + URL))??;
-    account.0.run()?;
-    let node = format!("node='{LEGACY_NAMESPACE}'");
-    account.change_node(OWNER, &format!("<purge {node}/>"))?;
-    let purged = format!("{DESK}: <purge node=\"{LEGACY_NAMESPACE}\"/>");
-    assert_eq!(account.0.run()?, [purged]);
-    account
-        .0
-        .configure(LEGACY_NAMESPACE, &[("max_items", "1")])?;
-    account.change_node(OWNER, &format!("<delete {node}/>"))?;
-    assert_eq!(account.0.run()?, [deleted(LEGACY_NAMESPACE)]);
-    assert!(account.lists_built()?.is_empty());
-    assert_eq!(account.native_ids()?, ["a@r"]);
+fn the_list_of_now_follows_the_end_of_the_published_one() -> TestResult {
+    let node = LEGACY_NAMESPACE;
+    for (namespace, action, end) in [
+        (
+            OWNER,
+            format!("<purge node='{node}'/>"),
+            format!("{DESK}: <purge node=\"{node}\"/>"),
+        ),
+        (OWNER, format!("<delete node='{node}'/>"), deleted(node)),
+        (
+            NAMESPACE,
+            format!("<retract node='{node}' notify='true'><item id='{CURRENT}'/></retract>"),
+            format!("{DESK}: <items node=\"{node}\"><retract id=\"{CURRENT}\"/></items>"),
+        ),
+    ] {
+        for is_sent in [true, false] {
+            let account = with_reader(None)?;
+            let list = room("a@r", "A") + URL;
+            account.publish_list(&list)??;
+            let mut expected = vec![list_news(DESK, &list).replace('\'', "\"")];
+            if is_sent {
+                assert_eq!(account.0.run()?, expected);
+                expected.clear();
+            }
+            account.change_node(namespace, &action)?;
+            expected.extend([end.clone(), list_news(DESK, &listed("a@r", "A"))]);
+            assert_eq!(account.0.run()?, expected);
+            assert_eq!(account.lists_built()?, [notified("ok") + "1"]);
+        }
+    }
     Ok(())
 }
 

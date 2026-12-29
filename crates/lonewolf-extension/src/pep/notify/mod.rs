@@ -24,13 +24,14 @@ use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
 
 use super::conversion::ListItem;
-use super::interest::{Directory, Introduction, Observer, Tracked, tracked_jid};
+use super::interest::{Directory, InterestSink, Introduction, Observer, Tracked, tracked_jid};
 use super::metrics::{LegacyOperation, LegacyOutcome, NotificationKind, PepMetrics};
 use super::{Denial, Pace, Profiles};
 use crate::Deliver;
 use crate::bookmarks::{LEGACY_NAMESPACE, NATIVE_NODE};
 use crate::delivery::{
-    BoundResource, DeliveryError, DeliveryHandle, FailureKind, HostLookup, SessionLookup,
+    BoundResource, DeliveryError, DeliveryFuture, DeliveryHandle, FailureKind, HostLookup,
+    SessionLookup,
 };
 use crate::gates::Gates;
 use crate::pubsub::{
@@ -47,7 +48,7 @@ mod lanes;
 
 use catch_ups::{CatchUp, CatchUps, Walker};
 use endings::{Deletion, Ending, Endings};
-use lanes::{Lane, Lanes};
+use lanes::{Lane, Lanes, Pending};
 
 /// Accepts every stored roster, so that a lowered limit cannot change who may read a node.
 pub(super) const ANY_ROSTER: RosterQuota = RosterQuota {
@@ -93,13 +94,14 @@ struct Changes {
     payloads: Vec<String>,
     /// The session that made the request.
     requester: Box<str>,
+    pending: Pending,
     /// Set for a deletion, to check it and the changes before it.
     _ending: Option<Ending>,
 }
 
 impl Changes {
-    fn node(&self) -> Option<&str> {
-        self.events.first().map(node_of)
+    fn node(&self) -> &str {
+        &self.pending.node
     }
 
     /// How many places they take among the changes that wait, so that a list of new items cannot hide as one change.
@@ -151,15 +153,26 @@ enum Job {
     List {
         requester: Box<str>,
     },
+    /// The last item of the node with this name, which waited for changes.
+    LastItem(Arc<str>, LastItem),
 }
 
 impl Job {
     fn weight(&self) -> usize {
         match self {
             Self::Changes(changes) => changes.weight(),
-            Self::List { .. } => 0,
+            Self::List { .. } | Self::LastItem(..) => 0,
         }
     }
+}
+
+/// Who waits for the last item of a node. Everything else is looked up only when it goes out.
+#[derive(Eq, PartialEq)]
+struct LastItem {
+    resource: Box<str>,
+    /// `None` for a resource of the account itself.
+    contact: Option<RosterJid>,
+    occasion: Occasion,
 }
 
 /// The resources of the account itself or of one contact that hear of changes at their turn.
@@ -209,17 +222,12 @@ impl Reach {
 }
 
 impl<S: Storage> Notifier<S> {
-    pub(super) fn new(
-        profiles: Arc<Profiles>,
-        directory: Arc<Directory>,
-        metrics: Arc<PepMetrics>,
-        storage: Arc<OnceLock<S>>,
-    ) -> Self {
+    pub(super) fn new(profiles: Arc<Profiles>, metrics: Arc<PepMetrics>) -> Self {
         Self {
             profiles,
-            directory,
+            directory: Arc::new(Directory::new(Arc::clone(&metrics))),
             metrics,
-            storage,
+            storage: Arc::default(),
             gates: Arc::default(),
             lanes: Arc::default(),
             endings: Arc::default(),
@@ -319,6 +327,7 @@ impl<S: Storage> Notifier<S> {
                 events,
                 payloads,
                 requester: requester.into(),
+                pending: self.lanes.register(owner, &node),
                 _ending: ending,
             },
             needs_list,
@@ -330,36 +339,47 @@ impl<S: Storage> Notifier<S> {
         self: &Arc<Self>,
         owner: &AccountKey,
         announcement: Announcement,
-        observer: Observer<A, S>,
         delivery: &dyn DeliveryHandle<A>,
     ) {
         let Announcement {
             changes,
             needs_list,
         } = announcement;
-        // A waiting list can reach a new session after a newer last item, so the list of now has to follow it.
-        let follows =
-            (needs_list || changes.node() == Some(LEGACY_NAMESPACE)) && self.lanes.is_busy(owner);
-        let is_needed = follows || (needs_list && !self.list_readers(owner).is_empty());
-        let list = is_needed.then(|| Job::List {
+        let list = needs_list.then(|| Job::List {
             requester: changes.requester.clone(),
         });
         let changes = (!changes.events.is_empty()).then_some(Job::Changes(changes));
-        let mut lane = None;
         for job in changes.into_iter().chain(list) {
-            lane = lane.or(self.lanes.push(owner, job));
+            self.lanes.push(owner, job);
         }
-        let Some(lane) = lane else {
-            return;
-        };
-        let notifier = Arc::clone(self);
-        let work: Deliver<A> = Box::new(move |delivery| {
-            Box::pin(async move { notifier.work_off(lane, &observer, delivery).await })
-        });
         // Sending here instead would keep the publisher and every later delivery to the owner waiting.
-        if delivery.detach(work).is_err() {
+        if self.start(owner, delivery).is_err() {
             tracing::warn!(account_jid = ?owner.as_str(), "pep notifications dropped");
         }
+    }
+
+    /// Has the jobs of the account worked off, unless someone does it already. Drops them when the server has no room
+    /// for the work.
+    fn start<A: ChunkAllocator>(
+        self: &Arc<Self>,
+        owner: &AccountKey,
+        delivery: &dyn DeliveryHandle<A>,
+    ) -> Result<(), DeliveryError> {
+        let Some(lane) = self.lanes.lane(owner) else {
+            return Ok(());
+        };
+        let notifier = Arc::clone(self);
+        delivery.detach(Box::new(move |delivery| {
+            Box::pin(async move { notifier.work_off(lane, delivery).await })
+        }))
+    }
+
+    pub(super) fn observer<A: ChunkAllocator>(self: &Arc<Self>) -> Observer<A, S> {
+        Observer::new(
+            Arc::clone(&self.directory),
+            Arc::new(Arc::clone(self)),
+            Arc::clone(&self.storage),
+        )
     }
 
     /// The account under which the directory tracks the resources of a contact, or those of the owner without one.
@@ -370,20 +390,26 @@ impl<S: Storage> Notifier<S> {
     }
 
     async fn work_off<A: ChunkAllocator>(
-        &self,
+        self: &Arc<Self>,
         mut lane: Lane,
-        observer: &Observer<A, S>,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<(), DeliveryError> {
+        let observer = self.observer();
         let mut result = Ok(());
-        while let Some(job) = lane.next() {
+        while let Some(job) = lane.next().await {
             match job {
                 Job::Changes(changes) => {
-                    let sent = self.fan_out(&lane.account, &changes, observer, delivery);
+                    let sent = self.fan_out(&lane.account, &changes, &observer, delivery);
                     result = sent.await.and(result);
                 }
                 Job::List { requester } => {
                     self.send_list(&lane.account, &requester, delivery).await;
+                }
+                Job::LastItem(node, last_item) => {
+                    let sent = self.send_deferred(&lane.account, &node, last_item, delivery);
+                    if let Err(failure) = sent.await {
+                        failure.log(&lane.account);
+                    }
                 }
             }
         }
@@ -462,20 +488,18 @@ impl<S: Storage> Notifier<S> {
             .ok_or(corrupt("pubsub_node_decode"))
     }
 
-    /// The last item of the node that holds the list, for a resource of the account itself. A client that got the list
-    /// that was published last would save it, and so undo every later change.
+    /// The last item of the node that holds the list, for a resource of the account itself, or `None` if it `waits`. A
+    /// client that got the list that was published last would save it, and so undo every later change.
     async fn last_list<T: BookmarkReads + PubsubReads>(
         &self,
         owner: &AccountKey,
-        recipient: (&str, Occasion),
+        config: &NodeConfig,
         transaction: &T,
+        waits: impl FnOnce() -> bool,
     ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
-        let config = self.list_config(owner, transaction).await?;
-        if !is_due(owner, LEGACY_NAMESPACE, &config, recipient, transaction).await? {
-            return Ok(None);
-        }
-        match ListItem::find(owner, transaction).await? {
-            Some(item) => self.list(owner, item, &config, transaction).await,
+        let item = ListItem::find(owner, transaction).await?;
+        match item.filter(|_| !waits()) {
+            Some(item) => self.list(owner, item, config, transaction).await,
             None => Ok(None),
         }
     }
@@ -523,9 +547,7 @@ impl<S: Storage> Notifier<S> {
         observer: &Observer<A, S>,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<(), DeliveryError> {
-        let Some(node) = changes.node() else {
-            return Ok(());
-        };
+        let node = changes.node();
         let mut payloads = changes.payloads.iter();
         let notices: Vec<_> = changes
             .events
@@ -760,7 +782,7 @@ impl<S: Storage> Notifier<S> {
     }
 
     /// Gives the last items of `nodes` to a resource, detached from the session that sent its presence.
-    pub(super) fn catch_up<A: ChunkAllocator>(
+    fn catch_up<A: ChunkAllocator>(
         self: &Arc<Self>,
         tracked: Tracked<'_>,
         nodes: &[&str],
@@ -837,7 +859,7 @@ impl<S: Storage> Notifier<S> {
     }
 
     async fn walk<A: ChunkAllocator>(
-        &self,
+        self: &Arc<Self>,
         mut walker: Walker,
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
@@ -854,7 +876,7 @@ impl<S: Storage> Notifier<S> {
 
     /// Returns whether the resource got everything. Otherwise it needs another turn.
     async fn serve<A: ChunkAllocator>(
-        &self,
+        self: &Arc<Self>,
         account: &AccountKey,
         catch_up: &mut CatchUp,
         storage: &S,
@@ -869,7 +891,7 @@ impl<S: Storage> Notifier<S> {
             self.send_last_items(
                 &owner,
                 contact.as_ref(),
-                catch_up,
+                (&catch_up.resource, &catch_up.nodes),
                 |_| Occasion::Subscription,
                 storage,
                 delivery,
@@ -942,7 +964,7 @@ impl<S: Storage> Notifier<S> {
     /// that the resource does not want anymore. Without a contact, the resource is the owner's own. Returns how many
     /// nodes it read.
     async fn last_items<A: ChunkAllocator>(
-        &self,
+        self: &Arc<Self>,
         owner: &AccountKey,
         contact: Option<&RosterJid>,
         account: &AccountKey,
@@ -972,23 +994,52 @@ impl<S: Storage> Notifier<S> {
         let occasion = |node: &str| Occasion::Presence {
             is_owed: owed.as_deref() == Some(node) || (has_old_list && node == LEGACY_NAMESPACE),
         };
-        self.send_last_items(owner, contact, catch_up, occasion, storage, delivery)
+        let recipient = (&*catch_up.resource, &*catch_up.nodes);
+        self.send_last_items(owner, contact, recipient, occasion, storage, delivery)
             .await
+    }
+
+    /// Sends a last item that waited for changes, if the resource still gets it now.
+    async fn send_deferred<A: ChunkAllocator>(
+        self: &Arc<Self>,
+        owner: &AccountKey,
+        node: &str,
+        last_item: LastItem,
+        delivery: &dyn DeliveryHandle<A>,
+    ) -> Result<(), ReadFailure> {
+        let LastItem {
+            resource,
+            contact,
+            occasion,
+        } = last_item;
+        let (Some(storage), Some(turn)) = (self.storage.get(), self.gates.enter(owner).await)
+        else {
+            return Ok(());
+        };
+        let contact = contact.as_ref();
+        let mut nodes = vec![Box::from(node)];
+        if matches!(occasion, Occasion::Presence { .. }) {
+            let account = self.tracking_account(owner.as_str(), contact);
+            self.directory.retain_wanted(account, &resource, &mut nodes);
+        }
+        let recipient = (&*resource, &*nodes);
+        self.send_last_items(owner, contact, recipient, |_| occasion, storage, delivery)
+            .await?;
+        drop(turn);
+        yield_to_runtime().await;
+        Ok(())
     }
 
     /// Call it only while no one else sends for the owner.
     async fn send_last_items<A: ChunkAllocator>(
-        &self,
+        self: &Arc<Self>,
         owner: &AccountKey,
         contact: Option<&RosterJid>,
-        catch_up: &CatchUp,
+        (resource, nodes): (&str, &[Box<str>]),
         occasion: impl Fn(&str) -> Occasion,
         storage: &S,
         delivery: &dyn DeliveryHandle<A>,
     ) -> Result<usize, ReadFailure> {
-        let CatchUp {
-            resource, nodes, ..
-        } = catch_up;
         let transaction = read(storage).await?;
         let entry = match contact {
             None => None,
@@ -998,22 +1049,31 @@ impl<S: Storage> Notifier<S> {
             },
         };
         for node in nodes {
-            let recipient = (&**resource, occasion(node));
-            let found = if entry.is_none() && **node == *LEGACY_NAMESPACE {
-                self.last_list(owner, recipient, &transaction).await
-            } else {
-                let contact = entry.as_ref();
-                last_item(
-                    &self.profiles,
-                    owner,
-                    node,
-                    contact,
-                    recipient,
-                    &transaction,
-                )
-                .await
+            let occasion = occasion(node);
+            let is_list = contact.is_none() && **node == *LEGACY_NAMESPACE;
+            let found = async {
+                let config = if is_list {
+                    Some(self.list_config(owner, &transaction).await?)
+                } else {
+                    stored_config(&self.profiles, owner, node, &transaction).await?
+                };
+                let is_admitted =
+                    |config: &NodeConfig| entry.as_ref().is_none_or(|entry| admits(config, entry));
+                let Some(config) = config.filter(is_admitted) else {
+                    return Ok(None);
+                };
+                let recipient = (resource, occasion);
+                if !is_due(owner, node, &config, recipient, &transaction).await? {
+                    return Ok(None);
+                }
+                let waits = || self.defer(owner, contact, (node, recipient), delivery);
+                if is_list {
+                    self.last_list(owner, &config, &transaction, waits).await
+                } else {
+                    last_item(owner, node, &config, &transaction, waits).await
+                }
             };
-            match found {
+            match found.await {
                 Ok(None) => {}
                 Ok(Some((item, payload))) => {
                     let notice = Notice::Item {
@@ -1036,6 +1096,23 @@ impl<S: Storage> Notifier<S> {
             }
         }
         Ok(nodes.len())
+    }
+
+    /// Lets a last item wait while a change of its node is not over. Returns whether it waits.
+    fn defer<A: ChunkAllocator>(
+        self: &Arc<Self>,
+        owner: &AccountKey,
+        contact: Option<&RosterJid>,
+        (node, (resource, occasion)): (&str, (&str, Occasion)),
+        delivery: &dyn DeliveryHandle<A>,
+    ) -> bool {
+        let last_item = || LastItem {
+            resource: resource.into(),
+            contact: contact.cloned(),
+            occasion,
+        };
+        // Without room for the work, it goes out before the changes.
+        self.lanes.defer(owner, node, last_item) && self.start(owner, delivery).is_ok()
     }
 
     /// Call it only while no one else sends for the owner.
@@ -1081,8 +1158,20 @@ impl<S: Storage> Notifier<S> {
     }
 }
 
+impl<A: ChunkAllocator, S: Storage> InterestSink<A, S> for Arc<Notifier<S>> {
+    fn interest_added<'a>(
+        &'a self,
+        tracked: Tracked<'a>,
+        nodes: &'a [&'a str],
+        storage: &'a S,
+        delivery: &'a dyn DeliveryHandle<A>,
+    ) -> DeliveryFuture<'a> {
+        Box::pin(async move { self.catch_up(tracked, nodes, storage, delivery) })
+    }
+}
+
 /// Why a resource gets the last item of a node.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum Occasion {
     Presence {
         /// The resource missed the item or a change of it, so it gets the item whatever the node says.
@@ -1292,28 +1381,19 @@ async fn is_due<T: PubsubReads>(
     }
 }
 
-/// The newest item of a node that sends it on this occasion, for the owner or for a contact that may read the node.
+/// The newest item of a node with this configuration, or `None` if it `waits`.
 async fn last_item<T: PubsubReads>(
-    profiles: &Profiles,
     owner: &AccountKey,
     node: &str,
-    contact: Option<&RosterItem>,
-    (resource, occasion): (&str, Occasion),
+    config: &NodeConfig,
     transaction: &T,
+    waits: impl FnOnce() -> bool,
 ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
-    let Some(config) = stored_config(profiles, owner, node, transaction).await? else {
-        return Ok(None);
-    };
-    if !contact.is_none_or(|contact| admits(&config, contact))
-        || !is_due(owner, node, &config, (resource, occasion), transaction).await?
-    {
-        return Ok(None);
-    }
-    let Some(item) = transaction
+    let item = transaction
         .pubsub_last_item(owner.as_str(), node)
         .await
-        .map_err(|error| pubsub_failure(&error, "pubsub_item_read"))?
-    else {
+        .map_err(|error| pubsub_failure(&error, "pubsub_item_read"))?;
+    let Some(item) = item.filter(|_| !waits()) else {
         return Ok(None);
     };
     let payload = if config.deliver_payloads {
@@ -1328,16 +1408,6 @@ async fn payload(xml: &str) -> Result<Payload, ReadFailure> {
     parse_payload(xml)
         .await
         .map_err(|_| corrupt("pubsub_item_decode"))
-}
-
-fn node_of(event: &Event) -> &str {
-    match event {
-        Event::Published { node, .. }
-        | Event::Retracted { node, .. }
-        | Event::Evicted { node, .. }
-        | Event::Purged { node }
-        | Event::Deleted { node } => node,
-    }
 }
 
 fn is_item(event: &Event) -> bool {

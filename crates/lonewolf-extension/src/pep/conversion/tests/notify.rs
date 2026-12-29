@@ -102,7 +102,8 @@ fn a_change_that_no_native_client_hears_of_still_brings_the_list() -> TestResult
         .presence(DESK, PresenceTransition::Unavailable, &[])?;
     account.0.online(PHONE, WANTED)?;
     account.publish("b@r", &native("Quiet"))?;
-    assert!(account.0.next_work().is_none());
+    assert_eq!(account.0.run()?, [""; 0]);
+    assert_eq!(account.lists_built()?, [notified("ok") + "3"]);
     Ok(())
 }
 
@@ -563,7 +564,11 @@ fn a_subscribed_resource_that_comes_online_gets_the_changes_after_a_published_li
             }
             let name = if wanted_first == LISTS { "C" } else { "D" };
             let rooms = listed("b@r", "B") + &listed("c@r", name);
-            let expected = [late(&list_news(DESK, &rooms))];
+            let list = list_news(DESK, &rooms);
+            let mut expected = vec![late(&list)];
+            if wanted_first == LISTS {
+                expected.insert(0, list);
+            }
             assert_eq!(account.0.run()?, expected, "{setting} {wanted_first:?}");
         }
     }
@@ -591,7 +596,7 @@ fn a_list_that_is_published_while_the_last_items_go_out_is_not_lost() -> TestRes
         Ok(())
     })?;
     let newest = list_news(DESK, &listed("c@r", "C"));
-    assert_eq!(account.0.run()?.last(), Some(&newest));
+    assert!(account.0.run()?.ends_with(&[newest.clone(), late(&newest)]));
     Ok(())
 }
 
@@ -604,9 +609,15 @@ fn the_newest_list_follows_a_waiting_one_to_a_session_that_came_back() -> TestRe
             Ok(())
         },
     ];
-    let rooms = [listed("b@r", "B") + &listed("c@r", "C"), listed("c@r", "C")];
-    // A published list is announced itself, too.
-    for (change, (rooms, times)) in changes.into_iter().zip(rooms.into_iter().zip([1, 2])) {
+    let both = listed("b@r", "B") + &listed("c@r", "C");
+    let newest = [both, listed("c@r", "C")].map(|rooms| list_news(DESK, &rooms));
+    let [with_both, with_one] = newest.each_ref();
+    // Only the change of the list itself holds back the last one.
+    let expected = [
+        [late(with_both), with_both.clone()],
+        [with_one.clone(), late(with_one)],
+    ];
+    for (change, expected) in changes.into_iter().zip(expected) {
         let account = with_reader(None)?;
         account.publish_list(&listed("b@r", "B"))??;
         let notify = account.0.next_work().ok_or("missing notification")?;
@@ -614,11 +625,11 @@ fn the_newest_list_follows_a_waiting_one_to_a_session_that_came_back() -> TestRe
         presence(PresenceTransition::Unavailable, &[])?;
         presence(PresenceTransition::Initial, LISTS)?;
         change(&account)?;
-        assert_eq!(account.0.run()?, [late(&list_news(DESK, &rooms))]);
+        assert_eq!(account.0.run()?, [""; 0]);
         block_on(notify(&*account.0.wire))?;
-        let mut expected = vec![list_news(DESK, &listed("b@r", "B"))];
-        expected.extend(vec![list_news(DESK, &rooms); times]);
-        assert_eq!(account.0.sent(), expected);
+        let sent = account.0.sent();
+        assert_eq!(sent[0], list_news(DESK, &listed("b@r", "B")));
+        assert_eq!(sent[1..], expected);
     }
     Ok(())
 }

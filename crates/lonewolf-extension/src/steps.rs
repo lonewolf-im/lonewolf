@@ -14,6 +14,8 @@ pub(crate) enum Point {
     Sent,
     /// Another piece of work holds the lock of the account.
     Locked,
+    /// Until a change is queued or dropped.
+    Idle,
 }
 
 thread_local! {
@@ -42,6 +44,13 @@ pub(crate) async fn stop(point: Point) {
         Poll::Pending
     })
     .await;
+}
+
+/// Tells the test where work stops that goes on only when others wake it.
+pub(crate) fn note(point: Point) {
+    if IN_STEPS.get() {
+        REACHED.set(Some(point));
+    }
 }
 
 /// Stops as long as the lock is taken. The lock itself lets others go first after a time, which no test can repeat.

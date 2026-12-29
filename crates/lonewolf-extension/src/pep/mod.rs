@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroUsize};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
@@ -21,7 +21,7 @@ use serde::Deserialize;
 
 use crate::account::AccountHandler;
 use crate::bookmarks::{COMPAT_FEATURE, COMPAT_PEP_FEATURE, LEGACY_NAMESPACE, Link, NATIVE_NODE};
-use crate::delivery::{DeliveryFuture, DeliveryHandle, HandlerError, HostLookup};
+use crate::delivery::{HandlerError, HostLookup};
 use crate::discovery::{DiscoScope, Identity};
 use crate::gates::Gates;
 use crate::iq::{
@@ -48,7 +48,6 @@ mod requester;
 
 pub(crate) use conversion::ListPlan;
 use conversion::{BookmarkImport, ListFault};
-use interest::{Directory, InterestSink, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Newcomer, Notifier};
 pub use operator::{StoredNode, delete_stored_node, stored_nodes};
@@ -185,19 +184,13 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory<A, S> 
         }
         let profiles = Arc::new(profiles);
         let metrics = Arc::<PepMetrics>::default();
-        let directory = Arc::new(Directory::new(Arc::clone(&metrics)));
-        let storage = Arc::<OnceLock<S>>::default();
         let pep = Arc::new(Pep {
             notifier: Arc::new(Notifier::<S>::new(
                 Arc::clone(&profiles),
-                Arc::clone(&directory),
                 Arc::clone(&metrics),
-                Arc::clone(&storage),
             )),
             profiles,
-            directory,
             metrics,
-            storage,
             saves: self.link.saves(),
         });
         self.link.keep_bookmarks(hosts, pep.clone());
@@ -257,11 +250,8 @@ impl Pace {
 #[derive(Clone)]
 struct Pep<S> {
     profiles: Arc<Profiles>,
-    directory: Arc<Directory>,
     notifier: Arc<Notifier<S>>,
     metrics: Arc<PepMetrics>,
-    /// Set before the server accepts connections.
-    storage: Arc<OnceLock<S>>,
     /// The turns of the requests that replace every bookmark of an account.
     saves: Arc<Gates>,
 }
@@ -316,7 +306,7 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for PepExtension<A, S> {
         }));
         slots.disco_identity(DiscoScope::Server, IDENTITY);
         slots.disco_feature(DiscoScope::Server, PUBLISH_OPTIONS_FEATURE);
-        let observer = Arc::new(pep.observer());
+        let observer = Arc::new(pep.notifier.observer());
         slots.session_observer(observer.clone());
         slots.contact_presence_observer(observer.clone());
         slots.account(observer);
@@ -324,18 +314,6 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for PepExtension<A, S> {
         slots.account_nodes(pep.clone())?;
         slots.collector(pep.clone());
         Ok(())
-    }
-}
-
-impl<A: ChunkAllocator, S: Storage> InterestSink<A, S> for Pep<S> {
-    fn interest_added<'a>(
-        &'a self,
-        tracked: Tracked<'a>,
-        nodes: &'a [&'a str],
-        storage: &'a S,
-        delivery: &'a dyn DeliveryHandle<A>,
-    ) -> DeliveryFuture<'a> {
-        Box::pin(async move { self.notifier.catch_up(tracked, nodes, storage, delivery) })
     }
 }
 
@@ -493,14 +471,6 @@ impl<S: Storage> Pep<S> {
         self.profiles.get(owner.domain()).ok_or(Refusal::Internal)
     }
 
-    fn observer<A: ChunkAllocator>(&self) -> Observer<A, S> {
-        Observer::new(
-            Arc::clone(&self.directory),
-            Arc::new(self.clone()),
-            Arc::clone(&self.storage),
-        )
-    }
-
     fn answer<A: ChunkAllocator>(
         &self,
         operation: Operation,
@@ -530,8 +500,7 @@ impl<S: Storage> Pep<S> {
             match news {
                 Some((owner, News::Changes(announcements))) => {
                     for announcement in announcements {
-                        pep.notifier
-                            .announce(&owner, announcement, pep.observer(), delivery);
+                        pep.notifier.announce(&owner, announcement, delivery);
                     }
                 }
                 Some((owner, News::Subscription(newcomer))) => {

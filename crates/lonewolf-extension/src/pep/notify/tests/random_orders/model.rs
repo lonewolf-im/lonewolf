@@ -30,9 +30,9 @@ pub(super) enum Kind {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Due {
-    /// The item that the change published, in its notification or as the last one.
+    /// The item that the change published, in its notification.
     Item,
-    /// The same item as the last one, or a newer one instead.
+    /// The newest item of the node after the change, or after a later one.
     LastItem(Interest),
     /// That items are gone.
     Removal,
@@ -56,8 +56,14 @@ pub(super) struct Fault {
 pub(super) enum FaultKind {
     /// What the client was due did not come.
     Missed(Due),
-    /// The last thing that the client heard is older than an announced item which it got too and which is still there.
+    /// The last item was not the newest one of the node when the server looked it up.
+    NotNewest,
+    /// The change was made before the server looked up a last item, but the client heard of it after that item.
+    Overtaken,
+    /// The last item that the client got is older than another one which it got too and which is still there.
     EndsOlder,
+    /// The client still has the last item that it got, which was gone before the server looked up a last item for it.
+    EndsGone,
     /// The message came again, or after one about a later change. Last items do not count.
     OutOfOrder,
     /// The client may not have the item, or may not hear that it is gone, by the last check before the message.
@@ -71,6 +77,9 @@ pub(super) enum FaultKind {
 /// What a piece of work could see when it looked at storage.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct View {
+    /// How many changes there were.
+    changes: Change,
+    newest_item: Option<Change>,
     /// The node, if the client could read it.
     node: Option<usize>,
     span: Option<Span>,
@@ -113,15 +122,16 @@ struct Past {
     /// Those of the contact at the change.
     approval: Option<usize>,
     membership: Option<usize>,
-    /// Whether it announced an item that the client may have.
-    announces_item: bool,
-    /// The change that removed the item, if the client could hear of it.
+    /// The change that removed or replaced the item.
+    gone_by: Option<Change>,
+    /// The same change, if it announced the removal and the client could hear of it.
     removed_by: Option<Change>,
     /// Whether the client was subscribed at the change.
     is_subscribed: bool,
 }
 
 struct Debt {
+    /// For a last item, the last change before the client began to ask or subscribed.
     change: Change,
     due: Due,
 }
@@ -141,7 +151,6 @@ pub(super) struct World {
     is_subscribed: bool,
     /// The last thing that the server learned about whether the client asks.
     is_known_to_ask: bool,
-    is_online: bool,
     /// Counts the approvals, the memberships and the spans.
     beginnings: usize,
     /// Set while the client asks or is subscribed, and may hear of the node.
@@ -149,8 +158,8 @@ pub(super) struct World {
     due: Vec<Debt>,
     /// Every item that the client got.
     got: Vec<Change>,
-    /// The newest item that the client got since it came. Nothing counts while it is away.
-    newest_since_it_came: Change,
+    /// The last change that a last item of the client showed.
+    shown: Change,
     /// The items that the client holds, in the order in which they came.
     held: Vec<(String, Change)>,
     /// The change of the last message that is no last item, and whether it was about removed items.
@@ -170,12 +179,11 @@ impl World {
             asks: false,
             is_subscribed: false,
             is_known_to_ask: false,
-            is_online: false,
             beginnings: 0,
             span: None,
             due: Vec::new(),
             got: Vec::new(),
-            newest_since_it_came: 0,
+            shown: 0,
             held: Vec::new(),
             last_notified: (0, false),
             faults: Vec::new(),
@@ -223,6 +231,8 @@ impl World {
     pub(super) fn view(&self) -> View {
         let node = self.node.as_ref().filter(|_| self.may_hear());
         View {
+            changes: self.past.len(),
+            newest_item: node.and_then(|node| Some(node.items.last()?.1)),
             node: node.map(|node| node.number),
             span: self.span,
             is_subscribed: self.is_subscribed,
@@ -289,10 +299,11 @@ impl World {
             self.commit();
         }
         let Some(node) = &mut self.node else { return };
-        node.items.retain(|(old, _)| old != id);
+        for (_, item) in node.items.extract_if(.., |(old, _)| old == id) {
+            self.past[item - 1].gone_by = Some(change);
+        }
         node.items.push((id.to_owned(), change));
         if node.settings.notifies {
-            self.past[change - 1].announces_item = self.may_hear();
             self.owe(change, Due::Item);
         }
         self.displace(change);
@@ -304,6 +315,7 @@ impl World {
         let retracted = node.items.extract_if(.., |(item, _)| item == id).collect();
         let is_announced = notifies || node.settings.retracts;
         self.remove(change, retracted, is_announced);
+        self.forgive_last_items();
     }
 
     pub(super) fn purge(&mut self) {
@@ -312,6 +324,7 @@ impl World {
         let purged = mem::take(&mut node.items);
         let is_announced = node.settings.notifies;
         self.remove(change, purged, is_announced);
+        self.forgive_last_items();
     }
 
     pub(super) fn delete(&mut self) {
@@ -337,7 +350,7 @@ impl World {
             Setting::LastItem(last_item) => node.settings.last_item = last_item,
         }
         let number = node.number;
-        self.forgive_last_items(None);
+        self.forgive_last_items();
         self.end_unreadable_subscription();
         if !self.may_hear() {
             // The client still hears of the end of an earlier node with this name.
@@ -348,7 +361,7 @@ impl World {
 
     pub(super) fn share_presence(&mut self, is_shared: bool) {
         self.approval = is_shared.then(|| self.next_beginning());
-        self.forgive_last_items(None);
+        self.forgive_last_items();
         self.stop_if_unheard();
     }
 
@@ -362,7 +375,7 @@ impl World {
             past.could_be_read(view) && deletion.is_none_or(|past| past.could_be_read(view))
         });
         self.due = due;
-        self.forgive_last_items(None);
+        self.forgive_last_items();
         self.stop_if_unheard();
     }
 
@@ -376,7 +389,7 @@ impl World {
                 .map_or(Access::Nobody, |node| node.settings.access),
             approval: self.approval,
             membership: self.membership,
-            announces_item: false,
+            gone_by: None,
             removed_by: None,
             is_subscribed: self.is_subscribed,
         });
@@ -398,10 +411,13 @@ impl World {
     }
 
     fn remove(&mut self, change: Change, items: Vec<(String, Change)>, is_announced: bool) {
-        if is_announced && self.may_hear() {
-            for (_, item) in items {
-                self.past[item - 1].removed_by = Some(change);
-            }
+        let is_heard = is_announced && self.may_hear();
+        for (_, item) in items {
+            let past = &mut self.past[item - 1];
+            past.gone_by = Some(change);
+            past.removed_by = is_heard.then_some(change);
+        }
+        if is_heard {
             self.owe(change, Due::Removal);
         }
     }
@@ -411,7 +427,7 @@ impl World {
     /// The client told that it does not ask for the node, or told again that it does. The server did not ask it yet.
     pub(super) fn announce(&mut self) {
         self.asks = false;
-        self.forgive_last_items(Some(Interest::Asking));
+        self.forgive_last_items();
         self.stop_if_unheard();
         // A subscription is to this node and not to earlier ones with its name.
         let number = self.nodes;
@@ -428,13 +444,6 @@ impl World {
 
     pub(super) fn leave(&mut self) {
         self.is_known_to_ask = false;
-        self.announce();
-        self.is_online = false;
-        self.newest_since_it_came = 0;
-    }
-
-    pub(super) fn come(&mut self) {
-        self.is_online = true;
         self.announce();
     }
 
@@ -459,7 +468,7 @@ impl World {
 
     pub(super) fn unsubscribe(&mut self) {
         self.is_subscribed = false;
-        self.forgive_last_items(Some(Interest::Subscription));
+        self.forgive_last_items();
         self.stop_if_unheard();
     }
 
@@ -486,32 +495,35 @@ impl World {
         }
     }
 
-    /// The node gives its newest item to a client that begins to ask or subscribes, if it does so at all and the client
-    /// does not have the item.
+    /// The node gives its newest item to a client that begins to ask or subscribes, whatever the client has.
     fn owe_last_item(&mut self, interest: Interest) {
-        let Some(node) = self.node.as_ref().filter(|_| self.may_hear()) else {
-            return;
-        };
-        let is_given = match node.settings.last_item {
-            LastItem::Never => false,
-            LastItem::OnSubscription => interest == Interest::Subscription,
-            LastItem::OnSubscriptionAndPresence => true,
-        };
-        if let Some((_, item)) = node.items.last()
-            && node.settings.notifies
-            && is_given
-            && *item > self.newest_since_it_came
-        {
-            self.owe(*item, Due::LastItem(interest));
+        if self.gives_last_item(interest) {
+            self.owe(self.past.len(), Due::LastItem(interest));
         }
     }
 
-    /// A last item that did not come yet is not due anymore after a change of what decides about it.
-    fn forgive_last_items(&mut self, of: Option<Interest>) {
-        self.due.retain(|debt| match debt.due {
-            Due::LastItem(interest) => of.is_some_and(|of| of != interest),
+    fn gives_last_item(&self, interest: Interest) -> bool {
+        let Some(node) = self.node.as_ref().filter(|_| self.may_hear()) else {
+            return false;
+        };
+        let is_given = match (node.settings.last_item, interest) {
+            (LastItem::Never, _) => false,
+            (_, Interest::Subscription) => self.is_subscribed,
+            (last_item, Interest::Asking) => {
+                self.asks && last_item == LastItem::OnSubscriptionAndPresence
+            }
+        };
+        is_given && node.settings.notifies && !node.items.is_empty()
+    }
+
+    /// A last item that did not come yet is not due anymore after the node would not give one for a moment.
+    fn forgive_last_items(&mut self) {
+        let mut due = mem::take(&mut self.due);
+        due.retain(|debt| match debt.due {
+            Due::LastItem(interest) => self.gives_last_item(interest),
             _ => true,
         });
+        self.due = due;
     }
 
     fn forgive_changes_of(&mut self, is_forgiven: impl Fn(usize) -> bool) {
@@ -536,9 +548,17 @@ impl World {
         if !(view.is_known_to_ask || self.was_subscribed(change, view)) {
             self.blame(FaultKind::Unasked, change);
         }
-        if !is_last {
+        if is_last {
+            if view.newest_item != Some(change) {
+                self.blame(FaultKind::NotNewest, change);
+            }
+            self.shown = self.shown.max(view.changes);
+        } else {
             if (change, is_removal) <= self.last_notified {
                 self.blame(FaultKind::OutOfOrder, change);
+            }
+            if change <= self.shown {
+                self.blame(FaultKind::Overtaken, change);
             }
             self.last_notified = (change, is_removal);
         }
@@ -548,8 +568,8 @@ impl World {
             Kind::Purge | Kind::Deletion => self.held.clear(),
         }
         self.due.retain(|debt| match debt.due {
-            Due::Item => is_removal || debt.change != change,
-            Due::LastItem(_) => is_removal || debt.change > change,
+            Due::Item => is_removal || is_last || debt.change != change,
+            Due::LastItem(_) => !is_last || debt.change > view.changes,
             Due::Removal => !is_removal || debt.change != change,
         });
     }
@@ -613,9 +633,6 @@ impl World {
                 due: Due::Removal,
             });
         }
-        if self.is_online {
-            self.newest_since_it_came = self.newest_since_it_came.max(item);
-        }
         self.held.retain(|(other, _)| *other != id);
         self.held.push((id, item));
     }
@@ -626,32 +643,29 @@ impl World {
         self.faults.push(Fault { kind, change });
     }
 
-    /// Whether the client may still hear of an item that was announced to it.
-    fn is_announced(&self, item: Change) -> bool {
-        let past = &self.past[item - 1];
-        past.announces_item && (!self.is_contact || past.could_be_read(self.view()))
-    }
-
     /// Nothing waits anymore, so what the client is due must have come.
     pub(super) fn rest(&mut self) {
-        let items = self.node.as_ref().map_or(&[][..], |node| &node.items);
-        let is_there = |change: Change| items.iter().any(|(_, item)| *item == change);
-        self.due
-            .retain(|debt| !matches!(debt.due, Due::LastItem(_)) || is_there(debt.change));
-        let got = self.got.iter().copied();
-        let newest = got
-            .filter(|item| is_there(*item) && self.is_announced(*item))
-            .max();
         for debt in mem::take(&mut self.due) {
             self.blame(FaultKind::Missed(debt.due), debt.change);
         }
+        if !self.hears() {
+            return;
+        }
+        let gone_by = |item: Change| self.past[item - 1].gone_by;
         let last = self.held.last().map(|(_, item)| *item);
+        let got = self.got.iter().copied();
+        let newest = got.filter(|item| gone_by(*item).is_none()).max();
+        let is_gone = |item: &Change| gone_by(*item).is_some_and(|change| change <= self.shown);
+        // An older one can stay when a newer one is removed, because a newer one displaces it without a message.
+        let gone = last.filter(|item| self.got.last() == Some(item) && is_gone(item));
         if let Some(newest) = newest
-            && self.hears()
             && last < Some(newest)
         {
             self.blame(FaultKind::EndsOlder, last.unwrap_or(newest));
             self.got.clear();
+        }
+        if let Some(gone) = gone {
+            self.blame(FaultKind::EndsGone, gone);
         }
     }
 }

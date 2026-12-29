@@ -46,7 +46,7 @@ pub(super) struct Played {
 struct Task<'a> {
     work: DeliveryFuture<'a>,
     view: View,
-    /// Whether it waits for the account since the last step of another task.
+    /// Whether it waits since the last step of another task, or since effects ran.
     is_blocked: bool,
     /// Whether it looks who asks when it goes on, because it stopped right after it read storage.
     looks_again: bool,
@@ -214,7 +214,7 @@ impl Runner<'_> {
                 self.is_online = true;
                 self.log.push("come".into());
                 self.announce(PresenceTransition::Initial)?;
-                self.world.come();
+                self.world.announce();
             }
             Event::Subscribe => self.subscribe()?,
             Event::RunEffects => {
@@ -314,8 +314,15 @@ impl Runner<'_> {
             self.log.push("effects of a subscription".into());
         }
         block_on(effects(&*self.test.wire))?;
+        self.unblock();
         self.rest();
         Ok(true)
+    }
+
+    fn unblock(&mut self) {
+        for task in &mut self.tasks {
+            task.is_blocked = false;
+        }
     }
 
     fn rest(&mut self) {
@@ -359,21 +366,21 @@ impl Runner<'_> {
         if task.looks_again {
             self.world.look_again(&mut task.view);
         }
+        let is_whole = self.round.pace == Pace::Whole;
+        if is_whole {
+            task.view = self.world.view();
+        }
         let work = &mut task.work;
-        let stopped = match self.round.pace {
-            Pace::Whole => {
-                task.view = self.world.view();
-                block_on(work)?;
-                None
-            }
-            Pace::Steps => block_on(poll_fn(|context| {
+        let stopped = block_on(poll_fn(|context| {
+            loop {
                 match crate::steps::step(|| work.as_mut().poll(context)) {
-                    (Poll::Ready(result), _) => Poll::Ready(result.map(|()| None)),
-                    (Poll::Pending, None) => Poll::Pending,
-                    (Poll::Pending, point) => Poll::Ready(Ok(point)),
+                    (Poll::Ready(result), _) => return Poll::Ready(result.map(|()| None)),
+                    (Poll::Pending, None) => return Poll::Pending,
+                    (Poll::Pending, Some(point)) if is_whole && point != Point::Idle => {}
+                    (Poll::Pending, point) => return Poll::Ready(Ok(point)),
                 }
-            }))?,
-        };
+            }
+        }))?;
         self.log.push(match stopped {
             None => "work ends".to_owned(),
             Some(point) => format!("work {point:?}"),
@@ -381,16 +388,17 @@ impl Runner<'_> {
         let view = task.view;
         task.looks_again = stopped == Some(Point::AfterSnapshot);
         match stopped {
-            None => drop(self.tasks.remove(place)),
-            Some(Point::Locked) => task.is_blocked = true,
             Some(Point::BeforeSnapshot) => task.view = self.world.view(),
             Some(Point::AfterSnapshot) => task.view = self.world.view_since(task.view),
-            Some(Point::Sent) => {}
+            None | Some(Point::Sent | Point::Locked | Point::Idle) => {}
         }
         if stopped != Some(Point::Locked) {
-            for task in &mut self.tasks {
-                task.is_blocked = false;
-            }
+            self.unblock();
+        }
+        match stopped {
+            None => drop(self.tasks.remove(place)),
+            Some(Point::Locked | Point::Idle) => self.tasks[place].is_blocked = true,
+            Some(_) => {}
         }
         self.receive(view)?;
         self.rest();

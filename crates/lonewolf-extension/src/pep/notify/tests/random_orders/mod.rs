@@ -3,7 +3,9 @@
 //! Plays random orders of events for one client of a node, and compares what it gets with what a small model expects.
 //!
 //! - Every announced change comes, in order, to a client that asks for the node or is subscribed without a break.
-//! - When nothing waits anymore, no older item has replaced the newest announced one that the client got.
+//! - The last item is the newest one of the node, and the client hears of no earlier change after it.
+//! - When nothing waits anymore, no older item has replaced the newest one that the client got, and the client does not
+//!   keep the last one that it got if a last item came to it after that one was gone.
 //! - A contact only gets what both the settings of the change and the present ones let it read. A group counts for the
 //!   settings of the change only if the contact has been in it since then without a break.
 //! - For the notice that items of a deleted node are gone, the settings right before the deletion count as the present
@@ -52,16 +54,16 @@ struct Found {
 
 /// Rounds that found a fault, or would find one if the service had one rule less. To play a failed round alone, add it
 /// here and run `rounds_that_found_a_fault_pass`.
-const FOUND: [Found; 11] = [
+const FOUND: [Found; 14] = [
     Found {
         round: round(Changes, PHONE, Whole, 33),
         shows: &[
             "effects of change 5",
             "change 6: publish 6",
             "asked for n+3",
-            r#"[News { change: 6, kind: Item { id: "6", is_last: true } }]"#,
             "[News { change: 5, kind: Deletion }]",
             r#"[News { change: 6, kind: Item { id: "6", is_last: false } }]"#,
+            r#"[News { change: 6, kind: Item { id: "6", is_last: true } }]"#,
         ],
     },
     Found {
@@ -71,9 +73,9 @@ const FOUND: [Found; 11] = [
             "change 2: delete",
             "change 4: publish a",
             "subscribe",
-            r#"[News { change: 4, kind: Item { id: "a", is_last: true } }]"#,
             "[News { change: 2, kind: Deletion }]",
             r#"[News { change: 4, kind: Item { id: "a", is_last: false } }]"#,
+            r#"[News { change: 4, kind: Item { id: "a", is_last: true } }]"#,
         ],
     },
     Found {
@@ -103,12 +105,11 @@ const FOUND: [Found; 11] = [
             "change 7: publish 7",
             "unsubscribe",
             "subscribe",
-            r#"[News { change: 6, kind: Item { id: "a", is_last: true } }]"#,
-            r#"[News { change: 7, kind: Item { id: "7", is_last: true } }]"#,
             r#"[News { change: 4, kind: Item { id: "4", is_last: false } }]"#,
             r#"[News { change: 5, kind: Item { id: "a", is_last: false } }]"#,
             r#"[News { change: 6, kind: Item { id: "a", is_last: false } }]"#,
             r#"[News { change: 7, kind: Item { id: "7", is_last: false } }]"#,
+            r#"[News { change: 7, kind: Item { id: "7", is_last: true } }]"#,
         ],
     },
     Found {
@@ -173,6 +174,41 @@ const FOUND: [Found; 11] = [
             r#"[News { change: 4, kind: Retraction(["3"]) }]"#,
             "effects of change 5",
             "[News { change: 5, kind: Deletion }]",
+        ],
+    },
+    Found {
+        round: round(Subscribes, PHONE, Whole, 50199),
+        shows: &[
+            "subscribe",
+            "change 3: publish a",
+            "effects of a subscription",
+            "effects of change 3",
+            r#"[News { change: 3, kind: Item { id: "a", is_last: false } }]"#,
+            r#"[News { change: 3, kind: Item { id: "a", is_last: true } }]"#,
+        ],
+    },
+    Found {
+        round: round(Moves, BOB_DESK, Steps, 50110),
+        shows: &[
+            "effects of a subscription",
+            "change 3: publish 3",
+            "effects of change 3",
+            r#"[News { change: 3, kind: Item { id: "3", is_last: false } }]"#,
+            r#"[News { change: 3, kind: Item { id: "3", is_last: true } }]"#,
+        ],
+    },
+    Found {
+        round: round(Moves, CAROL_DESK, Steps, 43225),
+        shows: &[
+            r#"[News { change: 2, kind: Item { id: "2", is_last: false } }]"#,
+            "change 3: delete",
+            "is in the group: true",
+            "change 6: publish 6",
+            "subscribe",
+            "is in the group: false",
+            "is in the group: true",
+            "[News { change: 3, kind: Deletion }]",
+            r#"[News { change: 6, kind: Item { id: "6", is_last: true } }]"#,
         ],
     },
 ];

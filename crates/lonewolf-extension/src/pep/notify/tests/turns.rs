@@ -10,13 +10,18 @@ use super::*;
 use crate::steps::step;
 
 const DELETE: (&str, &str) = (OWNER_NAMESPACE, "<delete node='n'/>");
-const PUBLISH: (&str, &str) = (
+pub(super) const PUBLISH: (&str, &str) = (
     NAMESPACE,
     "<publish node='n'><item id='2'><a xmlns='urn:a'/></item></publish>",
 );
 
 /// Tells the server which node an available client wants now, and leaves the last items for later.
-fn ask_for(test: &Harness, client: &str, transition: PresenceTransition, node: &str) -> TestResult {
+pub(super) fn ask_for(
+    test: &Harness,
+    client: &str,
+    transition: PresenceTransition,
+    node: &str,
+) -> TestResult {
     appear(test, client, transition, &[node])?;
     let query = test.wire.detached.borrow_mut().pop_back();
     block_on(query.ok_or("missing request")?(&*test.wire))?;
@@ -24,7 +29,7 @@ fn ask_for(test: &Harness, client: &str, transition: PresenceTransition, node: &
 }
 
 /// Runs `work`, with `meanwhile` when it stops after `earlier` other stops. Returns whether it stops so often.
-fn run_with_a_stop(
+pub(super) fn run_with_a_stop(
     test: &Harness,
     work: Deliver<G>,
     earlier: usize,

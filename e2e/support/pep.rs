@@ -262,11 +262,17 @@ pub fn want(
             if stanza.name == "iq" {
                 let id = request_id(stanza, "jabber:client", domain(jid), jid, &ver)?;
                 answer(client, domain(jid), &id, &nodes)?;
-            } else if stanza.child(EVENT, "event")?.children[0].attribute("node") == Some(marker) {
-                break;
-            } else {
-                received.push(stanza);
+                continue;
             }
+            let (owner, node, is_last) = origin(&stanza)?;
+            if is_last {
+                // A change that still waited brings the same item before.
+                received.retain(|earlier| origin(earlier).ok() != Some((owner, node, false)));
+                if node == Some(marker) {
+                    break;
+                }
+            }
+            received.push(stanza);
         }
     }
     assert_eq!(received.len(), expected.len(), "{received:?}");
@@ -278,6 +284,13 @@ pub fn want(
             stamp.ok_or_else(|| format!("no stamp: {content}").into())
         })
         .collect()
+}
+
+/// The owner and the node of a notification, and whether it brings the last item.
+fn origin(message: &Element) -> TestResult<(Option<&str>, Option<&str>, bool)> {
+    let node = message.child(EVENT, "event")?.children[0].attribute("node");
+    let is_last = message.child(DELAY, "delay").is_ok();
+    Ok((message.attribute("from"), node, is_last))
 }
 
 pub fn item(node: &str, id: &str) -> String {

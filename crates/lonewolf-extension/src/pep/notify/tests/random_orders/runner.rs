@@ -11,6 +11,7 @@ use futures_executor::block_on;
 use proptest::prelude::RngExt as _;
 use proptest::test_runner::{RngAlgorithm, TestRng};
 
+use super::super::lanes::MAX_LAST_ITEMS_OF_ONE_CONTACT;
 use super::super::*;
 use super::events::{Event, Events, Follower, Setting};
 use super::model::{Change, Fault, Kind, News, View, World};
@@ -18,6 +19,7 @@ use crate::delivery::DeliveryFuture;
 
 /// The one that can read the node when not every contact can.
 const GROUP: &str = "Close";
+const CROWD: &str = "dave@remote.example";
 
 /// How the work that waits runs.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +36,8 @@ pub(super) struct Round {
     pub(super) follower: Follower,
     pub(super) client: &'static str,
     pub(super) pace: Pace,
+    /// Whether another contact comes with more resources than it has places for waiting last items.
+    pub(super) has_crowd: bool,
     pub(super) seed: u64,
 }
 
@@ -46,7 +50,7 @@ pub(super) struct Played {
 struct Task<'a> {
     work: DeliveryFuture<'a>,
     view: View,
-    /// Whether it waits for the account since the last step of another task.
+    /// Whether it waits since the last step of another task, or since effects ran.
     is_blocked: bool,
     /// Whether it looks who asks when it goes on, because it stopped right after it read storage.
     looks_again: bool,
@@ -65,6 +69,8 @@ struct Runner<'a> {
     has_other_group: bool,
     /// Tells the announcements of the client apart, so that a late answer does not count for a newer one.
     announcements: usize,
+    /// How many resources of the crowd came.
+    crowd: usize,
     log: Vec<String>,
 }
 
@@ -82,6 +88,9 @@ impl Round {
         let test = Harness::new()?;
         *test.wire.asked.borrow_mut() = Some(Vec::new());
         test.wire.bound.borrow_mut().push(self.client);
+        if self.has_crowd {
+            test.subscribe(ALICE, CROWD, SubscriptionState::From, &[GROUP])?;
+        }
         let mut seed = [0; 32];
         seed[..8].copy_from_slice(&self.seed.to_le_bytes());
         let mut random = TestRng::from_seed(RngAlgorithm::ChaCha, &seed);
@@ -97,6 +106,7 @@ impl Round {
             wants: self.follower != Follower::Subscribes,
             has_other_group: false,
             announcements: 0,
+            crowd: 0,
             log: Vec::new(),
         };
         runner.play(&events)?;
@@ -120,6 +130,9 @@ impl Runner<'_> {
         for _ in 0..self.random.random_range(4..20) {
             let event = events.draw(&mut self.random);
             self.apply(event)?;
+            if self.round.has_crowd && self.random.random_bool(0.3) {
+                self.bring_crowd()?;
+            }
             while effects_run_at_once && self.run_effects()? {}
         }
         if !self.world.hears() {
@@ -214,7 +227,7 @@ impl Runner<'_> {
                 self.is_online = true;
                 self.log.push("come".into());
                 self.announce(PresenceTransition::Initial)?;
-                self.world.come();
+                self.world.announce();
             }
             Event::Subscribe => self.subscribe()?,
             Event::RunEffects => {
@@ -304,6 +317,18 @@ impl Runner<'_> {
         appear(self.test, self.round.client, transition, wants)
     }
 
+    fn bring_crowd(&mut self) -> TestResult {
+        self.log.push("crowd".into());
+        for _ in 0..=MAX_LAST_ITEMS_OF_ONE_CONTACT {
+            self.crowd += 1;
+            let resource = format!("{CROWD}/{}", self.crowd);
+            let kind = ContactPresenceKind::Available;
+            self.test
+                .contact_presence(ALICE, &resource, kind, &["n", "crowd"])?;
+        }
+        Ok(())
+    }
+
     fn run_effects(&mut self) -> TestResult<bool> {
         let Some((change, effects)) = self.effects.pop_front() else {
             return Ok(false);
@@ -314,8 +339,15 @@ impl Runner<'_> {
             self.log.push("effects of a subscription".into());
         }
         block_on(effects(&*self.test.wire))?;
+        self.unblock();
         self.rest();
         Ok(true)
+    }
+
+    fn unblock(&mut self) {
+        for task in &mut self.tasks {
+            task.is_blocked = false;
+        }
     }
 
     fn rest(&mut self) {
@@ -359,21 +391,21 @@ impl Runner<'_> {
         if task.looks_again {
             self.world.look_again(&mut task.view);
         }
+        let is_whole = self.round.pace == Pace::Whole;
+        if is_whole {
+            task.view = self.world.view();
+        }
         let work = &mut task.work;
-        let stopped = match self.round.pace {
-            Pace::Whole => {
-                task.view = self.world.view();
-                block_on(work)?;
-                None
-            }
-            Pace::Steps => block_on(poll_fn(|context| {
+        let stopped = block_on(poll_fn(|context| {
+            loop {
                 match crate::steps::step(|| work.as_mut().poll(context)) {
-                    (Poll::Ready(result), _) => Poll::Ready(result.map(|()| None)),
-                    (Poll::Pending, None) => Poll::Pending,
-                    (Poll::Pending, point) => Poll::Ready(Ok(point)),
+                    (Poll::Ready(result), _) => return Poll::Ready(result.map(|()| None)),
+                    (Poll::Pending, None) => return Poll::Pending,
+                    (Poll::Pending, Some(point)) if is_whole && point != Point::Idle => {}
+                    (Poll::Pending, point) => return Poll::Ready(Ok(point)),
                 }
-            }))?,
-        };
+            }
+        }))?;
         self.log.push(match stopped {
             None => "work ends".to_owned(),
             Some(point) => format!("work {point:?}"),
@@ -381,16 +413,17 @@ impl Runner<'_> {
         let view = task.view;
         task.looks_again = stopped == Some(Point::AfterSnapshot);
         match stopped {
-            None => drop(self.tasks.remove(place)),
-            Some(Point::Locked) => task.is_blocked = true,
             Some(Point::BeforeSnapshot) => task.view = self.world.view(),
             Some(Point::AfterSnapshot) => task.view = self.world.view_since(task.view),
-            Some(Point::Sent) => {}
+            None | Some(Point::Sent | Point::Locked | Point::Idle) => {}
         }
         if stopped != Some(Point::Locked) {
-            for task in &mut self.tasks {
-                task.is_blocked = false;
-            }
+            self.unblock();
+        }
+        match stopped {
+            None => drop(self.tasks.remove(place)),
+            Some(Point::Locked | Point::Idle) => self.tasks[place].is_blocked = true,
+            Some(_) => {}
         }
         self.receive(view)?;
         self.rest();
@@ -417,6 +450,9 @@ impl Runner<'_> {
         let causes = self.test.wire.causes.take();
         for (message, cause) in self.test.sent().iter().zip(causes) {
             let (to, event) = message.split_once(": ").ok_or("malformed message")?;
+            if to.starts_with(CROWD) {
+                continue;
+            }
             assert_eq!(to.trim_end_matches(" late"), self.round.client);
             let (_, change) = cause.split_once('/').ok_or("missing resource")?;
             let news = News {

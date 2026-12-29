@@ -1207,7 +1207,7 @@ fn an_import_that_waited_does_not_bring_back_what_a_client_removed() -> TestResu
 
 #[test]
 fn a_subscribed_resource_that_comes_online_gets_every_room_of_a_list() -> TestResult {
-    for last_item_comes_first in [false, true] {
+    for asks_first in [false, true] {
         let account = Account::new(None)?;
         account.save(&room("a@r", "A"))??;
         let settings = [("send_last_published_item", "on_sub_and_presence")];
@@ -1223,16 +1223,13 @@ fn a_subscribed_resource_that_comes_online_gets_every_room_of_a_list() -> TestRe
         account.save(&rooms.concat())??;
         let notify = account.0.next_work().ok_or("missing notifications")?;
         block_on(request(&*account.0.wire))?;
-        let announced = ["a@r", "b@r", "c@r"].map(|jid| news(PHONE, jid, "New"));
-        let last = [news(&format!("{PHONE} late"), "c@r", "New")];
-        if last_item_comes_first {
-            assert_eq!(account.0.run()?, last);
+        if asks_first {
+            assert_eq!(account.0.run()?, [""; 0]);
         }
         block_on(notify(&*account.0.wire))?;
-        assert_eq!(account.0.sent(), announced);
-        if !last_item_comes_first {
-            assert_eq!(account.0.run()?, last);
-        }
+        let mut expected = Vec::from(["a@r", "b@r", "c@r"].map(|jid| news(PHONE, jid, "New")));
+        expected.push(news(&format!("{PHONE} late"), "c@r", "New"));
+        assert_eq!(account.0.run()?, expected);
     }
     Ok(())
 }

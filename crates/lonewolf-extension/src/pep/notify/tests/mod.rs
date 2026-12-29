@@ -45,6 +45,7 @@ use crate::pubsub::{
 };
 use crate::service::Sent;
 
+mod last_items;
 mod random_orders;
 mod turns;
 
@@ -661,7 +662,7 @@ fn retraction(to: &str, node: &str, items: impl Iterator<Item = usize>) -> Strin
 }
 
 /// Whether the work is not over yet, after giving storage a moment.
-fn waits(work: Pin<&mut impl Future>) -> bool {
+fn waits(work: Pin<&mut (impl Future + ?Sized)>) -> bool {
     std::thread::sleep(Duration::from_millis(1));
     work.poll(&mut Context::from_waker(Waker::noop()))
         .is_pending()
@@ -1286,7 +1287,7 @@ fn notifications(hears_at_turn: bool, is_second_in_turn: bool) -> &'static [&'st
 
 /// Publishes for a subscribed resource that still has to say that it wants the node. Returns the marks of the items that
 /// it received.
-/// Without an outcome, there is no room to send the notification.
+/// Without an outcome, there is no room to send the notification. A refused last item counts as received.
 fn deliver_in_order(
     (resource, is_held): (&'static str, bool),
     setting: &str,
@@ -1352,10 +1353,9 @@ fn deliver_in_order(
         if *step == Step::Answer {
             catch_up = test.wire.detached.borrow_mut().pop_back();
         }
-        let sent = test.sent();
-        if !is_refused {
-            received.extend(sent);
-        }
+        let mut sent = test.sent();
+        sent.retain(|message| !is_refused || message.contains(" late: "));
+        received.extend(sent);
     }
     received.extend(test.run()?);
     Ok(received
@@ -1447,26 +1447,26 @@ fn a_resource_that_announces_other_capabilities_gets_the_item_in_every_order_of_
 
 #[test]
 fn a_last_item_does_not_replace_the_item_in_a_notification() -> TestResult {
-    for is_refused in [false, true] {
-        let test = Harness::new()?;
-        test.publish("n", "0")??;
-        test.configure("n", &[("notify_retract", "true")])?;
-        test.run()?;
-        test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["n"])?;
-        let request = test.next_work().ok_or("missing request")?;
-        test.follow("n", BOB_DESK)?;
-        assert_eq!(test.run()?, [last_item(BOB_DESK, "n", "0")]);
+    let test = Harness::new()?;
+    test.publish("n", "0")??;
+    test.configure("n", &[("notify_retract", "true")])?;
+    test.run()?;
+    test.contact_presence(ALICE, BOB_DESK, ContactPresenceKind::Available, &["n"])?;
+    let request = test.next_work().ok_or("missing request")?;
+    test.follow("n", BOB_DESK)?;
+    assert_eq!(test.run()?, [last_item(BOB_DESK, "n", "0")]);
 
-        test.publish("n", "1")??;
-        let notify = test.next_work().ok_or("missing notification")?;
-        block_on(request(&*test.wire))?;
-        test.wire.outcome.set(is_refused.then_some(Sent::Busy));
-        assert_eq!(test.run()?, [last_item(BOB_DESK, "n", "1")]);
-        test.wire.outcome.set(None);
-        block_on(notify(&*test.wire))?;
-        let expected = [item(BOB_DESK, "n", "1"), retraction(BOB_DESK, "n", 0..1)];
-        assert_eq!(test.sent(), expected);
-    }
+    test.publish("n", "1")??;
+    let notify = test.next_work().ok_or("missing notification")?;
+    block_on(request(&*test.wire))?;
+    assert_eq!(test.run()?, [""; 0]);
+    block_on(notify(&*test.wire))?;
+    let expected = [
+        item(BOB_DESK, "n", "1"),
+        retraction(BOB_DESK, "n", 0..1),
+        last_item(BOB_DESK, "n", "1"),
+    ];
+    assert_eq!(test.sent(), expected);
     Ok(())
 }
 
@@ -1524,7 +1524,8 @@ fn a_resource_ends_with_the_later_item_in_every_order_of_events() -> TestResult 
                 let received = deliver_in_order(resource, setting, Some(outcome), steps)?;
                 let case = format!("{is_held} {outcome:?} {steps:?} {received:?}");
                 let place = |step| steps.iter().position(|other| *other == step);
-                let is_caught_up = !is_held && place(CatchUp) < place(PublishAgain);
+                let last_item_goes_out = place(CatchUp).max(place(Notify));
+                let is_caught_up = !is_held && last_item_goes_out < place(PublishAgain);
                 let is_second_in_turn = place(PublishAgain) < place(Notify);
                 let is_known_to_ask = !is_held && place(Answer) < place(Notify);
                 let is_subscribed = place(Unsubscribe).is_none_or(|end| Some(end) > place(Notify));
@@ -1540,10 +1541,10 @@ fn a_resource_ends_with_the_later_item_in_every_order_of_events() -> TestResult 
                     [if is_caught_up { "last 1" } else { "last 2" }],
                     "{case}"
                 );
-                // A client that is caught up gets no second chance for an item that its full queue refused.
-                let is_lost = is_caught_up && is_refused && is_second_in_turn;
-                let ends_newest = received.last().is_some_and(|mark| mark.ends_with('2'));
-                assert_eq!(ends_newest, !is_lost, "{case}");
+                assert!(
+                    received.last().is_some_and(|mark| mark.ends_with('2')),
+                    "{case}"
+                );
             }
         }
     }
@@ -1766,14 +1767,11 @@ fn an_item_that_is_published_while_the_last_items_go_out_is_not_lost() -> TestRe
             })?;
             received.extend(test.run()?);
             received.retain(|message| message.contains("node=\"n\""));
-            let mut expected = [last_item, item, item]
-                .into_iter()
-                .zip(["1", "1", "2"])
-                .map(|(message, id)| message(resource, "n", id))
-                .collect::<Vec<_>>();
-            if is_notified {
-                expected.swap(0, 1);
-            }
+            let expected = [
+                item(resource, "n", "1"),
+                item(resource, "n", "2"),
+                last_item(resource, "n", "2"),
+            ];
             assert_eq!(received, expected, "{resource} {is_notified}");
         }
     }
@@ -2625,15 +2623,14 @@ fn a_waiting_change_does_not_undo_the_last_item_of_a_client_that_came_back() -> 
                 if is_published_again {
                     test.publish("n", "1")??;
                 }
-                let mut sent = test.run()?;
+                assert_eq!(test.run()?, [""; 0]);
                 block_on(notify(&*test.wire))?;
-                sent.extend(test.sent());
                 let mut expected = vec![format!("{client}: {notice}")];
                 if is_published_again {
-                    expected.insert(0, last_item(client, "n", "1"));
                     expected.push(item(client, "n", "1"));
+                    expected.push(last_item(client, "n", "1"));
                 }
-                assert_eq!(sent, expected);
+                assert_eq!(test.sent(), expected);
             }
         }
     }
@@ -2641,7 +2638,7 @@ fn a_waiting_change_does_not_undo_the_last_item_of_a_client_that_came_back() -> 
 }
 
 #[test]
-fn a_refused_last_item_does_not_hold_back_the_waiting_ones() -> TestResult {
+fn a_refused_notification_does_not_hold_back_the_last_item() -> TestResult {
     for client in [PHONE, CAROL_DESK, BOB_DESK] {
         let test = Harness::new()?;
         appear(&test, client, PresenceTransition::Initial, &["n"])?;
@@ -2650,11 +2647,11 @@ fn a_refused_last_item_does_not_hold_back_the_waiting_ones() -> TestResult {
         let notify = test.next_work().ok_or("missing notification")?;
         appear(&test, client, PresenceTransition::Unavailable, &[])?;
         appear(&test, client, PresenceTransition::Initial, &["n"])?;
+        assert_eq!(test.run()?, [""; 0]);
         test.wire.outcome.set(Some(Sent::Busy));
-        assert_eq!(test.run()?, [last_item(client, "n", "1")]);
-        test.wire.outcome.set(None);
         block_on(notify(&*test.wire))?;
-        assert_eq!(test.sent(), [item(client, "n", "1")]);
+        let expected = [item(client, "n", "1"), last_item(client, "n", "1")];
+        assert_eq!(test.sent(), expected);
     }
     Ok(())
 }
@@ -2678,7 +2675,7 @@ fn a_last_item_does_not_hold_back_the_waiting_items_of_another_node() -> TestRes
 }
 
 #[test]
-fn a_client_that_stays_online_gets_every_waiting_item_after_a_last_one() -> TestResult {
+fn a_client_that_stays_online_gets_every_waiting_item_before_the_last_one() -> TestResult {
     for client in [PHONE, CAROL_DESK, BOB_DESK] {
         for wants_first in [false, true] {
             let test = Harness::new()?;
@@ -2699,9 +2696,14 @@ fn a_client_that_stays_online_gets_every_waiting_item_after_a_last_one() -> Test
             } else {
                 appear(&test, client, PresenceTransition::Update, &["n", "other"])?;
             }
-            assert_eq!(test.run()?, [last_item(client, "n", "2")]);
+            assert_eq!(test.run()?, [""; 0]);
             block_on(notify(&*test.wire))?;
-            assert_eq!(test.sent(), ["1", "2"].map(|id| item(client, "n", id)));
+            let expected = [
+                item(client, "n", "1"),
+                item(client, "n", "2"),
+                last_item(client, "n", "2"),
+            ];
+            assert_eq!(test.sent(), expected);
         }
     }
     Ok(())
@@ -2746,9 +2748,14 @@ fn a_client_that_comes_back_and_subscribes_again_ends_with_the_newest_item() -> 
         test.publish("n", "2")??;
         appear(&test, client, PresenceTransition::Initial, &["other"])?;
         test.follow("n", client)?;
-        assert_eq!(test.run()?, [last_item(client, "n", "2")]);
+        assert_eq!(test.run()?, [""; 0]);
         block_on(notify(&*test.wire))?;
-        assert_eq!(test.sent(), ["1", "2"].map(|id| item(client, "n", id)));
+        let expected = [
+            item(client, "n", "1"),
+            item(client, "n", "2"),
+            last_item(client, "n", "2"),
+        ];
+        assert_eq!(test.sent(), expected);
     }
     Ok(())
 }
@@ -3010,7 +3017,7 @@ fn the_deletion_of_another_node_does_not_decide_who_hears_of_a_change() -> TestR
 #[test]
 fn a_last_item_leaves_out_none_of_the_waiting_items_of_a_subscribed_client() -> TestResult {
     for client in [PHONE, CAROL_DESK, BOB_DESK] {
-        for comes_first in [false, true] {
+        for asks_first in [false, true] {
             let test = Harness::new()?;
             test.wire.bound.borrow_mut().push(client);
             test.set_in(NAMESPACE, DESK, "<create node='n'/>")??;
@@ -3022,18 +3029,18 @@ fn a_last_item_leaves_out_none_of_the_waiting_items_of_a_subscribed_client() -> 
             test.publish("n", "1")??;
             test.publish("n", "2")??;
             let notify = test.next_work().ok_or("missing notifications")?;
-            let waiting = ["1", "2"].map(|id| item(client, "n", id));
-            let last = [last_item(client, "n", "2")];
-            if comes_first {
+            let [first, second] = ["1", "2"].map(|id| item(client, "n", id));
+            let last = last_item(client, "n", "2");
+            if asks_first {
                 block_on(request(&*test.wire))?;
-                assert_eq!(test.run()?, last);
+                assert_eq!(test.run()?, [""; 0]);
                 block_on(notify(&*test.wire))?;
-                assert_eq!(test.sent(), waiting);
+                assert_eq!(test.sent(), [first, second, last]);
             } else {
                 block_on(notify(&*test.wire))?;
-                assert_eq!(test.sent(), waiting);
+                assert_eq!(test.sent(), [first, second]);
                 block_on(request(&*test.wire))?;
-                assert_eq!(test.run()?, last);
+                assert_eq!(test.run()?, [last]);
             }
         }
     }
@@ -3100,19 +3107,19 @@ fn a_client_that_subscribes_again_gets_what_waits_and_then_the_newest_item() -> 
                     ending(&test, client)?;
                     test.publish("n", "2")??;
                     test.follow("n", client)?;
-                    let mut sent = test.run()?;
+                    assert_eq!(test.run()?, [""; 0]);
                     block_on(notify(&*test.wire))?;
-                    sent.extend(test.sent());
+                    let mut sent = test.sent();
                     sent.retain(|sent| sent.starts_with(client));
                     let waits = match notice {
                         Some(notice) => Some(format!("{client}: {notice}")),
                         None => (!is_deleted).then(|| item(client, "n", "1")),
                     };
                     let deletion = is_deleted.then(|| format!("{client}: <delete node=\"n\"/>"));
-                    let mut expected = vec![last_item(client, "n", "2")];
-                    expected.extend(waits);
+                    let mut expected = Vec::from_iter(waits);
                     expected.extend(deletion);
                     expected.push(item(client, "n", "2"));
+                    expected.push(last_item(client, "n", "2"));
                     let case = format!("{client} {is_online} {place} {change:?}");
                     assert_eq!(sent, expected, "{case}");
                 }
@@ -3165,9 +3172,14 @@ fn a_client_that_subscribes_again_and_asks_for_the_node_ends_up_with_the_newest_
         unfollow(&test, "n", client)?;
         test.publish("n", "3")??;
         test.follow("n", client)?;
-        assert_eq!(test.run()?, [last_item(client, "n", "3")]);
+        assert_eq!(test.run()?, [""; 0]);
         block_on(notify(&*test.wire))?;
-        assert_eq!(test.sent(), ["2", "3"].map(|id| item(client, "n", id)));
+        let expected = [
+            item(client, "n", "2"),
+            item(client, "n", "3"),
+            last_item(client, "n", "3"),
+        ];
+        assert_eq!(test.sent(), expected);
     }
     Ok(())
 }

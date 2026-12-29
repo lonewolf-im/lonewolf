@@ -6,7 +6,7 @@ use std::error::Error;
 use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Wake, Waker};
+use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, ThreadId};
 use std::time::Duration;
 
@@ -272,20 +272,32 @@ impl Harness {
         state: SubscriptionState,
         groups: &[&str],
     ) -> TestResult {
-        let item = RosterItem {
-            jid: contact(jid)?,
-            name: None,
-            groups: groups.iter().copied().map(Box::from).collect(),
-            subscription: RosterSubscription {
-                state,
-                ..RosterSubscription::default()
-            },
-        };
+        self.subscribe_all(account, &[jid], state, groups)
+    }
+
+    fn subscribe_all(
+        &self,
+        account: &str,
+        jids: &[impl AsRef<str>],
+        state: SubscriptionState,
+        groups: &[&str],
+    ) -> TestResult {
         block_on(async {
             let mut transaction = self.storage.begin_write().await?;
-            transaction
-                .put_roster_item(&key(account)?, &item, ANY_ROSTER)
-                .await?;
+            for jid in jids {
+                let item = RosterItem {
+                    jid: contact(jid.as_ref())?,
+                    name: None,
+                    groups: groups.iter().copied().map(Box::from).collect(),
+                    subscription: RosterSubscription {
+                        state,
+                        ..RosterSubscription::default()
+                    },
+                };
+                transaction
+                    .put_roster_item(&key(account)?, &item, ANY_ROSTER)
+                    .await?;
+            }
             transaction.commit().await?;
             Ok(())
         })
@@ -1924,7 +1936,7 @@ fn a_resource_with_many_nodes_leaves_turns_to_others() -> TestResult {
     Ok(())
 }
 
-/// Counts the turns that work leaves to others. Storage wakes it from other threads, which does not count.
+/// Counts how often work wakes itself, as it does to leave others a turn.
 struct Turns {
     worker: ThreadId,
     taken: AtomicUsize,
@@ -1938,32 +1950,57 @@ impl Wake for Turns {
     }
 }
 
-#[test]
-fn a_change_leaves_more_turns_to_others_the_longer_the_roster_is() -> TestResult {
-    let test = Harness::new()?;
-    let mut taken = Vec::new();
-    for hundred in 0..3 {
-        test.publish("n", "1")??;
-        let turns = Arc::new(Turns {
-            worker: thread::current().id(),
-            taken: AtomicUsize::default(),
-        });
-        let waker = Waker::from(Arc::clone(&turns));
-        let mut work = pin!(test.next_work().ok_or("missing notification")?(&*test.wire));
-        while work
-            .as_mut()
-            .poll(&mut Context::from_waker(&waker))
-            .is_pending()
-        {
-            thread::yield_now();
+fn turns_left_by<T>(work: impl Future<Output = T>) -> (T, usize) {
+    let turns = Arc::new(Turns {
+        worker: thread::current().id(),
+        taken: AtomicUsize::default(),
+    });
+    let waker = Waker::from(Arc::clone(&turns));
+    let mut context = Context::from_waker(&waker);
+    let mut work = pin!(work);
+    loop {
+        if let Poll::Ready(result) = work.as_mut().poll(&mut context) {
+            return (result, turns.taken.load(Ordering::Relaxed));
         }
-        taken.push(turns.taken.load(Ordering::Relaxed));
-        for index in 0..100 {
-            let contact = format!("d{hundred}{index:02}@example.com");
-            test.subscribe(ALICE, &contact, SubscriptionState::Both, &[])?;
-        }
+        thread::yield_now();
     }
-    assert!(taken.is_sorted_by(|short, long| short < long), "{taken:?}");
+}
+
+/// How often a change of a node with this access model pauses with 0, 200, 400 and 600 more contacts.
+fn pauses(access_model: &str) -> TestResult<[usize; 4]> {
+    let test = Harness::new()?;
+    test.publish("n", "0")??;
+    test.configure(
+        "n",
+        &[
+            ("access_model", access_model),
+            ("roster_groups_allowed", "Family"),
+        ],
+    )?;
+    test.run()?;
+    let ((), one_pause) = turns_left_by(yield_to_input());
+    let mut pauses = [0; 4];
+    for (step, pauses) in pauses.iter_mut().enumerate() {
+        test.publish("n", "1")??;
+        let work = test.next_work().ok_or("missing notification")?;
+        let (result, turns) = turns_left_by(work(&*test.wire));
+        result?;
+        // Rounds down the few turns that belong to no pause.
+        *pauses = turns / one_pause;
+        let contacts: Vec<_> = (0..200)
+            .map(|index| format!("d{step}{index:03}@example.com"))
+            .collect();
+        test.subscribe_all(ALICE, &contacts, SubscriptionState::Both, &["Work"])?;
+    }
+    Ok(pauses)
+}
+
+#[test]
+fn a_change_pauses_only_while_it_compares_the_groups_of_many_contacts() -> TestResult {
+    assert_eq!(pauses("roster")?, [0, 1, 3, 4]);
+    for access_model in ["presence", "open", "whitelist"] {
+        assert_eq!(pauses(access_model)?, [0; 4], "{access_model}");
+    }
     Ok(())
 }
 

@@ -18,7 +18,7 @@ use lonewolf_storage::roster::{
 };
 use lonewolf_storage::{Storage, StorageErrorKind};
 use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
-use lonewolf_util::core_dispatcher::yield_to_runtime;
+use lonewolf_util::core_dispatcher::{yield_to_input, yield_to_runtime};
 use lonewolf_xmpp::jid::JidRef;
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
@@ -61,7 +61,7 @@ const MAX_RETRACTIONS: usize = 64;
 /// and the addresses and the node name can add about 20 KiB.
 const MAX_RETRACTION_BYTES: usize = 32_768;
 
-/// Contacts and nodes that a resource gets to before others have their turn.
+/// Contacts and nodes that one piece of work gets to before others have their turn.
 const MAX_WORK: usize = 128;
 
 type Payload = Parsed<Element, GlobalChunkAllocator>;
@@ -621,13 +621,16 @@ impl<S: Storage> Notifier<S> {
         };
         let roster = read(storage).await?.roster(owner, ANY_ROSTER).await;
         let roster = roster.map_err(|error| roster_failure(&error, "roster_read"))?;
+        let compares_groups = config.access == AccessModel::Roster;
         let mut contacts = Vec::new();
-        let mut pace = Pace::default();
-        for contact in roster.items {
+        for (place, contact) in roster.items.into_iter().enumerate() {
+            // The other access models decide too fast to be worth a pause, which is long on a busy worker.
+            if compares_groups && place > 0 && place.is_multiple_of(MAX_WORK) {
+                yield_to_input().await;
+            }
             if admits(config, &contact) && contact.jid.as_str() != owner.as_str() {
                 contacts.push(contact.jid);
             }
-            pace.spend(0).await;
         }
         let is_concerned = |contact: &mut RosterJid| {
             let account = self.tracking_account(owner.as_str(), Some(contact));

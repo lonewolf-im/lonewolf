@@ -517,6 +517,14 @@ impl RosterReads for FailedCommit {
     ) -> Result<Option<PendingSubscription>, RosterError> {
         unreachable!("commit test cannot use storage operations")
     }
+    async fn approved_contact(
+        &self,
+        _: &AccountKey,
+        _: &RosterJid,
+        _: RosterQuota,
+    ) -> Result<Option<ApprovedContact>, RosterError> {
+        unreachable!("commit test cannot use storage operations")
+    }
     async fn roster_version(
         &self,
         _: &AccountKey,

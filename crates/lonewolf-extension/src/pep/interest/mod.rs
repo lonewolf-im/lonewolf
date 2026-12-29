@@ -37,7 +37,7 @@ mod line;
 mod room;
 
 use directory::{Admission, Answer, BATCH, Query, Report, Sighting, Target};
-pub(super) use directory::{Directory, Introduction, NewItem, Receipt, Version};
+pub(super) use directory::{Directory, Introduction};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 

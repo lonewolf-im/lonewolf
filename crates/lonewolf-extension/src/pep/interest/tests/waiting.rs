@@ -718,7 +718,7 @@ fn answers_that_arrive_at_once_are_shared_in_turns_with_other_work() -> TestResu
         while seen.borrow().last() != Some(&4) {
             let mut wanting = Vec::new();
             for (contact, node) in &clients {
-                directory.wanting((ALICE, contact), node, None, &mut wanting);
+                directory.wanting((ALICE, contact), node, &mut wanting);
             }
             seen.borrow_mut().push(wanting.len());
             yield_to_runtime().await;
@@ -864,7 +864,7 @@ fn a_contact_that_lost_its_subscription_starts_again_like_a_new_one() {
     let wanting = || {
         let mut found = Vec::new();
         let peer = (ALICE, BOB);
-        bench.directory.wanting(peer, "a", None, &mut found);
+        bench.directory.wanting(peer, "a", &mut found);
         found.len()
     };
     let mut query = ask("w");

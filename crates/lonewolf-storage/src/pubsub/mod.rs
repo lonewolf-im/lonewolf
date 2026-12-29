@@ -28,6 +28,8 @@ pub struct StoredPubsubNode {
     pub node: String,
     pub record: Vec<u8>,
     pub items: u32,
+    /// Random, so it tells the node from earlier and later ones with its name.
+    pub number: u64,
     /// Counts the key and value bytes of the node, its items and its subscriptions.
     pub bytes: u64,
 }
@@ -104,8 +106,6 @@ pub struct PubsubUsage {
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct PubsubPut {
-    /// The sequence number that the item got.
-    pub sequence: u64,
     pub replaced: bool,
     /// The ids of the items removed to fit the item limit, oldest first.
     pub evicted: Vec<String>,

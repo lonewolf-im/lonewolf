@@ -49,7 +49,7 @@ pub(crate) async fn edit<T: PubsubReads + PubsubWrites>(
         events: Vec::new(),
         published: Vec::new(),
         config: None,
-        former_subscribers: Vec::new(),
+        former: None,
     };
     let config = match read_node(context, node, transaction).await? {
         Some((stored, config)) => close(context, stored, config, transaction).await?,

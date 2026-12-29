@@ -48,7 +48,7 @@ mod requester;
 
 pub(crate) use conversion::ListPlan;
 use conversion::{BookmarkImport, ListFault};
-use interest::{Directory, InterestSink, Introduction, Observer, Tracked};
+use interest::{Directory, InterestSink, Observer, Tracked};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Newcomer, Notifier};
 pub use operator::{StoredNode, delete_stored_node, stored_nodes};
@@ -527,12 +527,11 @@ impl<S: Storage> Pep<S> {
         // Effects run only after the commit, so a write that fails to commit is neither counted nor announced.
         Effects::new(accounts, move |delivery| {
             count(&pep.metrics);
-            let mut introduction = Introduction::default();
             match news {
                 Some((owner, News::Changes(announcements))) => {
                     for announcement in announcements {
                         pep.notifier
-                            .announce(&owner, announcement, &mut introduction, delivery);
+                            .announce(&owner, announcement, pep.observer(), delivery);
                     }
                 }
                 Some((owner, News::Subscription(newcomer))) => {
@@ -540,7 +539,7 @@ impl<S: Storage> Pep<S> {
                 }
                 None => {}
             }
-            Box::pin(async move { pep.observer().introduce(introduction, delivery).await })
+            Box::pin(async { Ok(()) })
         })
     }
 }

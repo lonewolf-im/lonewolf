@@ -1206,7 +1206,7 @@ fn an_import_that_waited_does_not_bring_back_what_a_client_removed() -> TestResu
 }
 
 #[test]
-fn a_subscribed_resource_that_comes_online_gets_every_room_of_a_list_once() -> TestResult {
+fn a_subscribed_resource_that_comes_online_gets_every_room_of_a_list() -> TestResult {
     for last_item_comes_first in [false, true] {
         let account = Account::new(None)?;
         account.save(&room("a@r", "A"))??;
@@ -1223,16 +1223,16 @@ fn a_subscribed_resource_that_comes_online_gets_every_room_of_a_list_once() -> T
         account.save(&rooms.concat())??;
         let notify = account.0.next_work().ok_or("missing notifications")?;
         block_on(request(&*account.0.wire))?;
-        let [a, b, c] = ["a@r", "b@r", "c@r"].map(|jid| news(PHONE, jid, "New"));
-        let expected = if last_item_comes_first {
-            let late = news(&format!("{PHONE} late"), "c@r", "New");
-            assert_eq!(account.0.run()?, [late]);
-            vec![a, b]
-        } else {
-            vec![a, b, c]
-        };
+        let announced = ["a@r", "b@r", "c@r"].map(|jid| news(PHONE, jid, "New"));
+        let last = [news(&format!("{PHONE} late"), "c@r", "New")];
+        if last_item_comes_first {
+            assert_eq!(account.0.run()?, last);
+        }
         block_on(notify(&*account.0.wire))?;
-        assert_eq!(account.0.run()?, expected);
+        assert_eq!(account.0.sent(), announced);
+        if !last_item_comes_first {
+            assert_eq!(account.0.run()?, last);
+        }
     }
     Ok(())
 }
@@ -1422,8 +1422,12 @@ fn a_deleted_account_announces_no_more_of_a_list() -> TestResult {
     let announce = account.0.next_work().ok_or("missing notifications")?;
     let mut announce = pin!(announce(&*account.0.wire));
     let mut context = std::task::Context::from_waker(Waker::noop());
-    assert!(announce.as_mut().poll(&mut context).is_pending());
-    assert_eq!(account.0.sent().len(), 1);
+    let mut sent = Vec::new();
+    while sent.is_empty() {
+        assert!(announce.as_mut().poll(&mut context).is_pending());
+        sent = account.0.sent();
+    }
+    assert_eq!(sent.len(), 1);
 
     block_on(async {
         let alice = key(ALICE)?;

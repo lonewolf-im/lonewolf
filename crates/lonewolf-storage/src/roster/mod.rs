@@ -51,6 +51,13 @@ pub enum SubscriptionState {
     Both,
 }
 
+impl SubscriptionState {
+    /// Whether the contact gets the presence of the owner.
+    pub const fn gets_presence(self) -> bool {
+        matches!(self, Self::From | Self::Both)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RosterSubscription {
     pub state: SubscriptionState,
@@ -82,6 +89,28 @@ pub struct RosterItem {
 impl fmt::Debug for RosterItem {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("RosterItem").finish_non_exhaustive()
+    }
+}
+
+/// A contact that gets the presence of the owner.
+#[derive(Debug, Eq, PartialEq)]
+pub struct ApprovedContact {
+    pub item: RosterItem,
+    /// The roster version of the write that last gave it the presence. Zero if that was before versions were recorded.
+    pub approved: RosterVersion,
+    /// By the place of a group in the item, the roster version of the write that last put the contact in it. A group
+    /// without one is as old as the approval.
+    grouped: Vec<u64>,
+}
+
+impl ApprovedContact {
+    /// The groups in which the contact was at this version of the roster and has been since then.
+    pub fn groups_since(&self, version: RosterVersion) -> impl Iterator<Item = &str> {
+        let groups = self.item.groups.iter().enumerate();
+        groups.filter_map(move |(place, group)| {
+            let since = self.grouped.get(place).copied();
+            (since.map_or(self.approved, RosterVersion) <= version).then_some(&**group)
+        })
     }
 }
 
@@ -135,6 +164,14 @@ pub trait RosterReads {
         jid: &RosterJid,
         quota: RosterQuota,
     ) -> impl Future<Output = Result<Option<RosterItem>, RosterError>> + Send;
+
+    /// Returns `None` for a contact that does not get the presence of the owner.
+    fn approved_contact(
+        &self,
+        owner: &AccountKey,
+        jid: &RosterJid,
+        quota: RosterQuota,
+    ) -> impl Future<Output = Result<Option<ApprovedContact>, RosterError>> + Send;
 
     fn roster_version(
         &self,

@@ -119,9 +119,26 @@ fn expect_nothing_more(peer: &mut RawS2sPeer) -> TestResult {
     Ok(())
 }
 
+/// Connects a client of Alice that wants the node `end`, and takes its presence from the peer.
+fn connect_phone(fixture: &SingleServer, peer: &mut RawS2sPeer) -> TestResult<Client> {
+    let mut phone = fixture.suite.connect("alice", PASSWORD, "phone")?;
+    want(&mut phone, "alice@a.test/phone", &["end"], &[])?;
+    expect_nothing_more(peer)?;
+    Ok(phone)
+}
+
+/// Returns when every earlier change of Alice went out.
+fn wait_for_turns(alice: &mut Client, phone: &mut Client, id: &str) -> TestResult {
+    publish(alice, "end", id, TUNE)?;
+    let to_phone = ["alice@a.test", "alice@a.test/phone", "alice@a.test/desk"];
+    expect_news(phone, to_phone, &item("end", id))?;
+    Ok(())
+}
+
 #[test]
 fn a_contact_on_another_server_receives_new_items_and_the_last_one() -> TestResult {
     let (mut fixture, mut peer, mut alice) = start_with_contact()?;
+    let mut phone = connect_phone(&fixture, &mut peer)?;
     let ver = verification(&["tune", "waited"]);
     // The items of a node come in the order of the node names, so this one shows that nothing else is on its way.
     let waited = |peer: &mut RawS2sPeer| -> TestResult {
@@ -131,12 +148,11 @@ fn a_contact_on_another_server_receives_new_items_and_the_last_one() -> TestResu
         Ok(())
     };
     publish(&mut alice, "waited", "1", TUNE)?;
+    wait_for_turns(&mut alice, &mut phone, "1")?;
     announce_from(&mut peer, BOB, &ver)?;
     let id = expect_contact_request(&mut peer, BOB, &ver)?;
     answer_from(&mut peer, BOB, &id, &["tune", "waited"])?;
     waited(&mut peer)?;
-    let mut phone = fixture.suite.connect("alice", PASSWORD, "phone")?;
-    want(&mut phone, "alice@a.test/phone", &["end"], &[])?;
 
     publish(&mut alice, "tune", "1", TUNE)?;
     let (id, stamp) = check_notification(
@@ -160,6 +176,7 @@ fn a_contact_on_another_server_receives_new_items_and_the_last_one() -> TestResu
     expect_silence(&mut phone)?;
 
     publish(&mut alice, "tune", "2", TUNE)?;
+    wait_for_turns(&mut alice, &mut phone, "2")?;
     announce_from(&mut peer, BOB, &ver)?;
     let (_, stamp) = check_notification(
         &receive_other_than_presence(&mut peer)?,
@@ -178,12 +195,7 @@ fn a_contact_on_another_server_receives_new_items_and_the_last_one() -> TestResu
 
     remove_contact(&mut alice, "bob@b.test")?;
     publish(&mut alice, "tune", "4", TUNE)?;
-    publish(&mut alice, "end", "1", TUNE)?;
-    expect_news(
-        &mut phone,
-        ["alice@a.test", "alice@a.test/phone", "alice@a.test/desk"],
-        &item("end", "1"),
-    )?;
+    wait_for_turns(&mut alice, &mut phone, "3")?;
     close([alice, phone])?;
     peer.send(&format!(
         "<iq type='get' id='last' from='b.test' to='a.test'><query xmlns='{INFO}'/></iq>"
@@ -257,7 +269,7 @@ fn a_contact_on_another_server_that_is_approved_while_online_receives_the_next_i
 }
 
 #[test]
-fn a_subscribed_contact_that_is_approved_while_online_receives_the_next_item_once() -> TestResult {
+fn a_subscribed_contact_that_is_approved_while_online_receives_the_next_item() -> TestResult {
     let ver = verification(&["tune"]);
     let (mut fixture, mut peer, mut alice) = approve_while_online(&ver)?;
     send_subscription(&mut peer, BOB)?;
@@ -272,8 +284,8 @@ fn a_subscribed_contact_that_is_approved_while_online_receives_the_next_item_onc
     assert_eq!(stamp, None);
     let id = request.attribute("id").ok_or("missing id")?;
     answer_from(&mut peer, BOB, id, &["tune"])?;
-    let verified = "lonewolf_pep_capability_queries_total{outcome=\"verified\"} 1";
-    fixture.suite.wait_for_metric(verified)?;
+    let (_, stamp) = check_notification(&peer.receive()?, TO_BOB, &item("tune", "2"))?;
+    assert!(stamp.is_some());
 
     publish(&mut alice, "tune", "3", TUNE)?;
     let (_, stamp) = check_notification(&peer.receive()?, TO_BOB, &item("tune", "3"))?;
@@ -289,7 +301,9 @@ fn every_client_of_a_contact_gets_the_newest_item_when_there_are_more_than_can_b
 -> TestResult {
     const CLIENTS: usize = 6;
     let (mut fixture, mut peer, mut alice) = start_with_contact()?;
+    let mut phone = connect_phone(&fixture, &mut peer)?;
     publish(&mut alice, "tune", "1", TUNE)?;
+    wait_for_turns(&mut alice, &mut phone, "1")?;
     let client = |index: usize| format!("bob@b.test/{index}");
     let nodes = |index: usize| ["tune".to_owned(), format!("x{index}")];
     for index in 0..CLIENTS {
@@ -319,7 +333,13 @@ fn every_client_of_a_contact_gets_the_newest_item_when_there_are_more_than_can_b
         assert!(reached.into_iter().eq((0..CLIENTS).map(client)));
     }
     expect_nothing_more(&mut peer)?;
-    close([alice])?;
+    close([alice, phone])?;
+    let presence = peer.receive()?;
+    assert_eq!(
+        presence.attribute("type"),
+        Some("unavailable"),
+        "{presence:?}"
+    );
     peer.close()?;
     fixture.stop()
 }

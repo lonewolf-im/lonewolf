@@ -179,6 +179,9 @@ struct Resource {
     moves: usize,
     /// A node with an item that was published before the resource was asked what it wants.
     owed: Option<Box<str>>,
+    /// Whether a subscription brought it a list of bookmarks while it was asked what it wants. Until it asks for the
+    /// list, it misses the changes that other methods make.
+    has_list: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -383,6 +386,25 @@ impl Directory {
         let mut state = self.state.lock();
         let id = state.find(account, resource)?;
         state.resources.get_mut(&id)?.owed.take()
+    }
+
+    /// Records that these resources of the account get a list of bookmarks only because they subscribed.
+    pub(in crate::pep) fn note_list(&self, account: &str, subscribed: &[String]) {
+        let mut state = self.state.lock();
+        for jid in subscribed {
+            let id = state.find(account, jid);
+            if let Some(resource) = id.and_then(|id| state.resources.get_mut(&id)) {
+                resource.has_list |= resource.wait.is_some();
+            }
+        }
+    }
+
+    /// Whether the resource got a list of bookmarks before the server knew what it wants. Answers once.
+    pub(in crate::pep) fn take_list(&self, account: &str, resource: &str) -> bool {
+        let mut state = self.state.lock();
+        let id = state.find(account, resource);
+        let resource = id.and_then(|id| state.resources.get_mut(&id));
+        resource.is_some_and(|resource| mem::take(&mut resource.has_list))
     }
 
     /// Starts to ask the resources of a contact that were held, because an item was published in `node`. Call it only
@@ -921,6 +943,7 @@ impl State {
                 #[cfg(test)]
                 moves: 0,
                 owed: None,
+                has_list: false,
             },
         );
         self.tracked[origin as usize] += 1;

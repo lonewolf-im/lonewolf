@@ -471,12 +471,7 @@ impl<S: Storage> Notifier<S> {
         transaction: &T,
     ) -> Result<Option<(StoredPubsubItem, Option<Payload>)>, ReadFailure> {
         let config = self.list_config(owner, transaction).await?;
-        let node = LEGACY_NAMESPACE;
-        // Other methods change the list without a new item, so a subscription alone does not bring what they changed.
-        let is_due = is_due(owner, node, &config, recipient, transaction).await?
-            || (config.deliver_notifications
-                && has_subscription(owner, node, recipient.0, transaction).await?);
-        if !is_due {
+        if !is_due(owner, LEGACY_NAMESPACE, &config, recipient, transaction).await? {
             return Ok(None);
         }
         match ListItem::find(owner, transaction).await? {
@@ -558,6 +553,10 @@ impl<S: Storage> Notifier<S> {
                 return Ok(());
             };
             let audience = self.audience(owner, contact, (node, changes)).await;
+            if audience.is_own && has_item && node == LEGACY_NAMESPACE {
+                self.directory
+                    .note_list(owner.as_str(), &audience.subscribed);
+            }
             if let Some(contact) = contact.map(RosterJid::as_str)
                 && has_item
                 && audience.has_node
@@ -952,8 +951,16 @@ impl<S: Storage> Notifier<S> {
         let owed = self
             .directory
             .take_owed(account.as_str(), &catch_up.resource);
+        let has_old_list = contact.is_none()
+            && catch_up
+                .nodes
+                .iter()
+                .any(|node| **node == *LEGACY_NAMESPACE)
+            && self
+                .directory
+                .take_list(account.as_str(), &catch_up.resource);
         let occasion = |node: &str| Occasion::Presence {
-            is_owed: owed.as_deref() == Some(node),
+            is_owed: owed.as_deref() == Some(node) || (has_old_list && node == LEGACY_NAMESPACE),
         };
         self.send_last_items(owner, contact, catch_up, occasion, storage, delivery)
             .await
@@ -1068,7 +1075,7 @@ impl<S: Storage> Notifier<S> {
 #[derive(Clone, Copy)]
 enum Occasion {
     Presence {
-        /// The item was held back for this resource, so it gets it whatever the node says.
+        /// The resource missed the item or a change of it, so it gets the item whatever the node says.
         is_owed: bool,
     },
     Subscription,

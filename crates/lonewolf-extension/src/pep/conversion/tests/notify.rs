@@ -389,6 +389,36 @@ fn a_subscribed_resource_gets_the_list_of_now_and_then_the_published_ones() -> T
 }
 
 #[test]
+fn a_subscription_does_not_bring_the_list_against_the_settings_of_the_node() -> TestResult {
+    let list = late(&list_news(DESK, &listed("a@r", "A")));
+    for (setting, on_subscribing) in [("never", vec![]), ("on_sub", vec![list])] {
+        let account = Account::new(None)?;
+        account.publish_list(&room("a@r", "A"))??;
+        let last = [("send_last_published_item", setting)];
+        account.0.configure(LEGACY_NAMESPACE, &last)?;
+        account.0.run()?;
+        account.0.follow(LEGACY_NAMESPACE, DESK)?;
+        assert_eq!(account.0.run()?, on_subscribing, "{setting}");
+        for wants in [&["other"][..], LISTS, LISTS] {
+            let news = account.0.online(DESK, wants)?;
+            assert_eq!(news, [""; 0], "{setting} {wants:?}");
+            account
+                .0
+                .presence(DESK, PresenceTransition::Unavailable, &[])?;
+        }
+
+        account.0.online(DESK, &["other"])?;
+        account.publish_list(&listed("b@r", "B"))??;
+        assert_eq!(account.0.run()?, [list_news(DESK, &listed("b@r", "B"))]);
+        account
+            .0
+            .presence(DESK, PresenceTransition::Update, LISTS)?;
+        assert_eq!(account.0.run()?, [""; 0], "{setting}");
+    }
+    Ok(())
+}
+
+#[test]
 fn the_list_carries_the_time_of_the_last_change_of_either_node() -> TestResult {
     let account = Account::new(None)?;
     let find = || {

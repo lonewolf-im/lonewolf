@@ -12,8 +12,9 @@ use super::fixtures::{
     EXTENSIONS, INFO, OWNER, PUBSUB, TUNE, announce_from, answer_from, ask_at, assert_refused,
     assert_subscribed, check_notification, close, commits, create, expect_contact_request,
     expect_news, expect_silence, item, item_with, page_of, publish, publishing, receive_raw,
-    remove_contact, request, request_in, retrieve_from, start_with_contact, stored,
-    subscribe_to_items, subscription, unsubscribe, user, verification, want, write_transactions,
+    receive_subscribed_item, remove_contact, request, request_in, retrieve_from,
+    start_with_contact, stored, subscribe_to_items, subscription, unsubscribe, user, verification,
+    want, write_transactions,
 };
 
 const BOB: &str = "bob@b.test/desk";
@@ -231,15 +232,15 @@ fn approve_while_online(ver: &str) -> TestResult<(SingleServer, RawS2sPeer, Clie
     Ok((fixture, peer, alice))
 }
 
-fn send_subscription(peer: &mut RawS2sPeer, jid: &str) -> TestResult {
+fn send_subscription(peer: &mut RawS2sPeer, node: &str, jid: &str) -> TestResult {
     peer.send(&format!(
         "<iq type='set' id='pep' from='{jid}' to='alice@a.test'><pubsub xmlns='{PUBSUB}'>{}</pubsub></iq>",
-        subscription("subscribe", "tune", jid)
+        subscription("subscribe", node, jid)
     ))
 }
 
 fn subscribe_from(peer: &mut RawS2sPeer, jid: &str) -> TestResult<Element> {
-    send_subscription(peer, jid)?;
+    send_subscription(peer, "tune", jid)?;
     receive_other_than_presence(peer)
 }
 
@@ -273,7 +274,7 @@ fn a_contact_on_another_server_that_is_approved_while_online_receives_the_next_i
 fn a_subscribed_contact_that_is_approved_while_online_receives_the_next_item() -> TestResult {
     let ver = verification(&["tune"]);
     let (mut fixture, mut peer, mut alice) = approve_while_online(&ver)?;
-    send_subscription(&mut peer, BOB)?;
+    send_subscription(&mut peer, "tune", BOB)?;
     let [reply, news] = receive_iq_and_message(&mut peer)?;
     assert_subscribed(&reply, "tune", BOB)?;
     let (_, stamp) = check_notification(&news, TO_BOB, &item("tune", "1"))?;
@@ -433,6 +434,17 @@ fn a_node_takes_a_bounded_number_of_subscriptions_and_makes_room_only_for_known_
             "lonewolf_pep_requests_total{{operation=\"subscribe\",outcome=\"{outcome}\"}} {count}"
         ))?;
     }
+
+    // The subscriptions of contacts take turns, so this item comes when the others found none.
+    publish(&mut alice, "settled", "1", TUNE)?;
+    let settled = "u0@b.test/settled";
+    send_subscription(&mut peer, "settled", settled)?;
+    receive_subscribed_item(
+        || receive_other_than_presence(&mut peer),
+        ["alice@a.test", settled, "alice@a.test/desk"],
+        "settled",
+        &item("settled", "1"),
+    )?;
 
     publish(&mut alice, "tune", "1", TUNE)?;
     let mut recipients = Vec::new();

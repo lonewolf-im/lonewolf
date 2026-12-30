@@ -48,6 +48,16 @@ impl Picture {
         })
     }
 
+    /// Reads the payload of a stored item without a parser, which would take many times as long for markup as for text.
+    /// Any markup in it makes the Base64 invalid.
+    pub(crate) fn stored(data: &str) -> Option<Self> {
+        let (_, content) = data.split_once('>')?;
+        let (text, _) = content.rsplit_once("</")?;
+        // The serializer writes a carriage return like this.
+        let lines = text.split("&#xD;").flat_map(str::split_ascii_whitespace);
+        Self::read(lines.collect())
+    }
+
     /// The payload with the data as it is stored.
     pub(crate) fn data(&self) -> String {
         format!(

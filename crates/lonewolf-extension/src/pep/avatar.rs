@@ -4,15 +4,14 @@
 
 use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
-use lonewolf_storage::pubsub::{PubsubReads, PubsubWrites, StoredPubsubItem};
-use lonewolf_util::arena::{ChunkAllocator, GlobalChunkAllocator};
+use lonewolf_storage::pubsub::{PubsubReads, PubsubWrites};
+use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::jid::JidRef;
-use lonewolf_xmpp::parser::Parsed;
-use lonewolf_xmpp::stanza::{Element, NodeRef, StanzaErrorCondition, StanzaErrorText};
+use lonewolf_xmpp::stanza::{NodeRef, StanzaErrorCondition, StanzaErrorText};
 
 use super::requester::{Groups, Relation, groups_of, pubsub_refusal, relate};
 use super::{Denial, Pep, news_of, unix_now};
-use crate::avatar::{Avatars, Picture, base64_in};
+use crate::avatar::{Avatars, Picture};
 use crate::delivery::{HandlerError, HostLookup};
 use crate::detached::Unreadable;
 use crate::iq::IqRequest;
@@ -27,6 +26,8 @@ const METADATA_NODE: &str = "urn:xmpp:avatar:metadata";
 /// The payload that says that there is no avatar.
 const NO_METADATA: &str =
     r#"<metadata xmlns="urn:xmpp:avatar:metadata" xml:lang="" xml:space="default"/>"#;
+/// The most metadata that is parsed. Avatars need far less, and parsing markup is slow.
+const MAX_METADATA_BYTES: usize = 4_096;
 
 impl<A: ChunkAllocator, S: Storage> Avatars<A, S> for Pep<S> {
     fn serves(&self, host: &str) -> bool {
@@ -191,7 +192,8 @@ fn publication<'a>(node: &'a str, item: (&'a str, String), publisher: &'a str) -
     }
 }
 
-/// The id of the avatar, which the newest metadata names. A picture at a URL has no item.
+/// The id of the avatar, which the newest metadata names. A picture at a URL has no item. The id is empty when the
+/// metadata is too large to parse, so that no vCard shows the avatar and the next saved one changes it.
 async fn current<T: PubsubReads>(
     owner: &AccountKey,
     transaction: &T,
@@ -200,8 +202,16 @@ async fn current<T: PubsubReads>(
         .pubsub_last_item(owner.as_str(), METADATA_NODE)
         .await
         .map_err(|error| pubsub_refusal(&error))?;
-    let Some(document) = parse(newest).await? else {
+    let Some(item) = newest else {
         return Ok(None);
+    };
+    if item.payload.len() > MAX_METADATA_BYTES {
+        return Ok(Some(String::new()));
+    }
+    let document = match parse_payload(&item.payload).await {
+        Ok(document) => document,
+        Err(Unreadable::Corrupt) => return Ok(None),
+        Err(Unreadable::Overloaded) => return Err(Refusal::Overloaded),
     };
     for node in document.value().resolve(document.arena())?.children()? {
         if let NodeRef::Element(info) = node?
@@ -225,25 +235,8 @@ async fn stored_picture<T: PubsubReads>(
         .pubsub_item(owner.as_str(), DATA_NODE, id)
         .await
         .map_err(|error| pubsub_refusal(&error))?;
-    let Some(document) = parse(item).await? else {
-        return Ok(None);
-    };
-    let data = document.value().resolve(document.arena())?;
-    let picture = Picture::read(base64_in(&data)?);
+    let picture = item.and_then(|item| Picture::stored(&item.payload));
     Ok(picture.filter(|picture| picture.id.eq_ignore_ascii_case(id)))
-}
-
-async fn parse(
-    item: Option<StoredPubsubItem>,
-) -> Result<Option<Parsed<Element, GlobalChunkAllocator>>, Refusal> {
-    let Some(item) = item else {
-        return Ok(None);
-    };
-    match parse_payload(&item.payload).await {
-        Ok(document) => Ok(Some(document)),
-        Err(Unreadable::Corrupt) => Ok(None),
-        Err(Unreadable::Overloaded) => Err(Refusal::Overloaded),
-    }
 }
 
 #[cfg(test)]

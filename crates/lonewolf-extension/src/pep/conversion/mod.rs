@@ -42,9 +42,6 @@ type Document = Parsed<Element, GlobalChunkAllocator>;
 
 const ITEM_DECODE: &str = "pubsub_item_decode";
 
-/// A payload of this size stays within the limits of a parser, however many elements it has.
-const READABLE_BYTES: usize = 65_536;
-
 static INVALID_PAYLOAD: ApplicationCondition = ApplicationCondition {
     name: "invalid-payload",
     namespace: ERRORS_NAMESPACE,
@@ -399,7 +396,7 @@ impl<S: Storage> Pep<S> {
                 Change::Add(room) | Change::Replace(room) => room,
             };
             let old = old.get(room.jid).copied();
-            let payload = encode_room(&room, old, context.profile).await?;
+            let payload = write_room(&room, old, context.profile)?;
             pace.spend(payload.len()).await;
             payloads.insert(room.jid.into(), payload);
         }
@@ -483,31 +480,17 @@ impl Tally {
     }
 }
 
+/// Returns the payload to store for a room, which keeps the `<extensions/>` of the old one. The limit is so low that a
+/// parser can read every payload below it.
 fn write_room(
     room: &Bookmark<'_>,
     old: Option<&NativePayload<'_>>,
     profile: &Profile,
 ) -> Result<String, Denial> {
     let payload = native_payload(room, old).map_err(|_| Refusal::Internal)?;
-    let limit = profile.max_item_bytes.get();
+    let limit = profile.item_bytes(NATIVE_NODE);
     if payload.len() > limit {
         return Err(ListFault::RoomTooBig { limit }.into());
-    }
-    Ok(payload)
-}
-
-/// Returns the payload to store for a room, which keeps the `<extensions/>` of the old one.
-async fn encode_room(
-    room: &Bookmark<'_>,
-    old: Option<&NativePayload<'_>>,
-    profile: &Profile,
-) -> Result<String, Denial> {
-    let payload = write_room(room, old, profile)?;
-    if payload.len() > READABLE_BYTES {
-        parse_payload(&payload).await.map_err(|error| match error {
-            Unreadable::Corrupt => Refusal::PayloadTooComplex,
-            Unreadable::Overloaded => Refusal::Overloaded,
-        })?;
     }
     Ok(payload)
 }

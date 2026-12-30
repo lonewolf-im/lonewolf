@@ -255,6 +255,31 @@ fn a_refused_publish_changes_nothing() -> TestResult {
 }
 
 #[test]
+fn the_largest_item_fits_a_stanza_and_a_larger_one_gets_an_error() -> TestResult {
+    const LIMIT: usize = 240_000;
+    let suite = suite("")?;
+    let mut alice = user(&suite, "alice")?;
+    let (node, id) = ("n".repeat(255), "i".repeat(1_023));
+    let options = publish_options(&[
+        ("pubsub#persist_items", "true"),
+        ("pubsub#access_model", "presence"),
+    ]);
+    let markup = stored(&id, "").len() - "<item id=''></item>".len() - id.len();
+    let largest = "x".repeat(LIMIT - markup);
+    publish_with(&mut alice, &node, &id, &note(&largest), &options)?;
+    expect_items(&mut alice, &node, &stored(&id, &largest))?;
+    let larger = publishing(&node, &id, &note(&format!("{largest}x")));
+    expect_refusal(
+        &mut alice,
+        "set",
+        &format!("{larger}{options}"),
+        ("modify", "not-acceptable", Some("payload-too-big")),
+    )?;
+    expect_items(&mut alice, &node, &stored(&id, &largest))?;
+    alice.close()
+}
+
+#[test]
 fn a_retract_removes_only_the_named_item() -> TestResult {
     let suite = suite("")?;
     let mut alice = user(&suite, "alice")?;

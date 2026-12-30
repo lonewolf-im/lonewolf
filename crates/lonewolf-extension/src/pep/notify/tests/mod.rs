@@ -709,6 +709,46 @@ fn an_account_with_too_many_waiting_changes_may_make_no_more_until_they_are_sent
 }
 
 #[test]
+fn large_items_that_wait_take_the_places_of_several_small_ones() -> TestResult {
+    let test = Harness::with(
+        &["roster", "disco", "pep"],
+        Some("max_item_bytes = 3000000"),
+    )?;
+    assert!(test.online(PHONE, &["n", "empty"])?.is_empty());
+    let publish = |node: &str, id: usize, bytes: usize| {
+        let payload = format!("<a xmlns='urn:a'>{}</a>", "t".repeat(bytes));
+        let actions = format!("<publish node='{node}'><item id='{id}'>{payload}</item></publish>");
+        test.set_in(NAMESPACE, DESK, &actions)
+    };
+    let refused = Err(Refused("resource-constraint"));
+    let mut next = 0;
+    for (bytes, places) in [
+        (3 * MAX_BYTES_PER_PLACE + 1, 4),
+        (MAX_BYTES_PER_PLACE, 2),
+        (1, 1),
+        (2_900_000, 32),
+    ] {
+        let ids: Vec<_> = (next..).take(32 / places).collect();
+        for id in &ids {
+            publish("n", *id, bytes)??;
+        }
+        next += ids.len();
+        assert_eq!(publish("n", next, bytes)?, refused, "{bytes}");
+        assert_eq!(publish("n", next, 1)?, refused, "{bytes}");
+        assert_eq!(test.run()?.len(), ids.len());
+    }
+
+    test.set_in(NAMESPACE, DESK, "<create node='empty'/>")??;
+    test.configure("empty", &[("deliver_payloads", "0")])?;
+    for id in 0..32 {
+        publish("empty", id, 3 * MAX_BYTES_PER_PLACE)??;
+    }
+    assert_eq!(publish("empty", 32, 1)?, refused);
+    assert_eq!(test.run()?.len(), 32);
+    Ok(())
+}
+
+#[test]
 fn the_operator_deletes_a_node_of_an_account_with_too_many_waiting_changes() -> TestResult {
     let test = Harness::new()?;
     assert!(test.contact_online(BOB_DESK, &["n"])?.is_empty());

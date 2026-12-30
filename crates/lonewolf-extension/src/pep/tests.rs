@@ -121,7 +121,7 @@ pub(super) async fn parse(xml: &str) -> TestResult<Parsed<Element, GlobalChunkAl
     Ok(parse_element(
         xml.as_bytes(),
         ParserConfig {
-            max_stanza_bytes: NonZeroUsize::new(262_144).ok_or("zero maximum")?,
+            max_stanza_bytes: NonZeroUsize::new(4_194_304).ok_or("zero maximum")?,
             arena: Default::default(),
         },
         GlobalChunkAllocator,
@@ -526,7 +526,7 @@ fn a_node_starts_with_the_defaults_of_personal_eventing() {
     );
     assert_eq!(profile.access_models, AccessModel::ALL);
     assert_eq!(profile.max_items.get(), 1_024);
-    assert_eq!(profile.max_item_bytes.get(), 65_536);
+    assert_eq!(profile.max_item_bytes.get(), 240_000);
     assert_eq!(profile.quota.max_nodes.get(), 128);
     assert_eq!(profile.quota.max_bytes.get(), 4_194_304);
 }

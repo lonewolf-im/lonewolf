@@ -7,12 +7,13 @@ use crate::support::federation::{FederatedPair, PairOptions};
 use crate::support::xml::Element;
 use crate::support::{Client, PASSWORD, TestResult, barrier};
 
+use super::avatar::{DATA, PHOTO_BYTES, picture};
 use super::fixtures::{
     EXTENSIONS, INFO, OWNER, PUBSUB, TUNE, announce_from, answer_from, ask_at, assert_refused,
     assert_subscribed, check_notification, close, commits, create, expect_contact_request,
-    expect_news, expect_silence, item, publish, publishing, receive_raw, remove_contact,
-    request_in, retrieve_from, start_with_contact, subscribe_to_items, subscription, unsubscribe,
-    user, verification, want, write_transactions,
+    expect_news, expect_silence, item, item_with, page_of, publish, publishing, receive_raw,
+    remove_contact, request, request_in, retrieve_from, start_with_contact, stored,
+    subscribe_to_items, subscription, unsubscribe, user, verification, want, write_transactions,
 };
 
 const BOB: &str = "bob@b.test/desk";
@@ -458,6 +459,43 @@ fn a_repeated_subscription_from_another_server_is_not_written() -> TestResult {
         assert_eq!(commits(&fixture.suite)?, before + 1);
     }
     close([alice])?;
+    peer.close()?;
+    fixture.stop()
+}
+
+#[test]
+fn a_photo_reaches_a_contact_on_another_server() -> TestResult {
+    const ALICE: &str = "alice@a.test";
+    let (mut fixture, mut peer, mut alice) = start_with_contact()?;
+    let mut phone = connect_phone(&fixture, &mut peer)?;
+    let (id, data) = picture(PHOTO_BYTES);
+    publish(&mut alice, DATA, &id, &data)?;
+    wait_for_turns(&mut alice, &mut phone, "1")?;
+
+    let ver = verification(&[DATA]);
+    announce_from(&mut peer, BOB, &ver)?;
+    let query = expect_contact_request(&mut peer, BOB, &ver)?;
+    answer_from(&mut peer, BOB, &query, &[DATA])?;
+    let last = receive_other_than_presence(&mut peer)?;
+    let (_, stamp) = check_notification(&last, TO_BOB, &item_with(DATA, &id, &data))?;
+    assert!(stamp.is_some());
+
+    let (id, data) = picture(PHOTO_BYTES - 1);
+    publish(&mut alice, DATA, &id, &data)?;
+    let news = receive_other_than_presence(&mut peer)?;
+    let (_, stamp) = check_notification(&news, TO_BOB, &item_with(DATA, &id, &data))?;
+    assert_eq!(stamp, None);
+
+    let wanted = format!("<items node='{DATA}'><item id='{id}'/></items>");
+    let request = request("get", Some(ALICE), &wanted);
+    peer.send(&request.replacen("<iq ", &format!("<iq from='{BOB}' "), 1))?;
+    let page = page_of(receive_other_than_presence(&mut peer)?)?;
+    page.items.assert_xml(&format!(
+        "<items xmlns='{PUBSUB}' node='{DATA}'><item id='{id}'>{}</item></items>",
+        stored(&data)
+    ))?;
+    close([alice, phone])?;
+    expect_nothing_more(&mut peer)?;
     peer.close()?;
     fixture.stop()
 }

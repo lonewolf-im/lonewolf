@@ -1467,6 +1467,52 @@ fn an_item_larger_than_a_reply_gets_a_page_of_its_own() -> TestResult {
 }
 
 #[test]
+fn only_text_makes_an_item_larger_than_its_limit_for_markup() -> TestResult {
+    const LIMIT: usize = 240_000;
+    let mut service = Service::unlimited()?;
+    service.profile.max_item_bytes = NonZeroUsize::new(LIMIT).ok_or("zero")?;
+    service.profile.reserved = vec![("small", service.profile.defaults.clone())];
+    let publish = |node: &str, payload: &str| {
+        let actions = format!("<publish node='{node}'><item id='1'>{payload}</item></publish>");
+        service.write(&Standing::Owner, &actions)
+    };
+    // As it is stored, with `markup` bytes besides the text.
+    let payload = |markup: usize, text: &str| {
+        let (start, end) = (
+            r#"<a xmlns="urn:a" xml:lang="" xml:space="default"><b c=""#,
+            r#""/></a>"#,
+        );
+        let value = "v".repeat(markup - start.len() - end.len());
+        format!("{start}{value}{}{text}</a>", &end[..3])
+    };
+    for (node, limit) in [("n", LIMIT), ("small", MAX_MARKUP_BYTES)] {
+        for text in ["t".repeat(limit - 100), "é".repeat(limit / 2 - 50)] {
+            let largest = payload(100, &text);
+            assert_eq!(largest.len(), limit);
+            assert!(publish(node, &largest)?.is_ok());
+            let items = format!("<items node='{node}'/>");
+            assert!(service.list(&items)?.xml.contains(&text));
+            assert_eq!(
+                publish(node, &payload(101, &text))?.err(),
+                Some(Refusal::PayloadTooBig { limit })
+            );
+        }
+    }
+    for text in ["", &"t".repeat(100_000)] {
+        // An escape counts as markup for all but the character that it stands for.
+        for (escape, most) in [("", MAX_MARKUP_BYTES), ("&lt;", MAX_MARKUP_BYTES - 3)] {
+            let text = format!("{escape}{text}");
+            assert!(publish("n", &payload(most, &text))?.is_ok());
+            assert_eq!(
+                publish("n", &payload(most + 1, &text))?.err(),
+                Some(Refusal::PayloadTooComplex)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn long_item_ids_count_toward_the_bytes_of_a_reply() -> TestResult {
     let service = Service::unlimited()?;
     for id in 0..70 {

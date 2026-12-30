@@ -124,7 +124,7 @@ impl Default for PepOptions {
         Self {
             max_nodes: const { NonZeroUsize::new(128).unwrap() },
             max_items: const { NonZeroU32::new(1_024).unwrap() },
-            max_item_bytes: const { NonZeroUsize::new(65_536).unwrap() },
+            max_item_bytes: const { NonZeroUsize::new(240_000).unwrap() },
             max_bytes: const { NonZeroUsize::new(4_194_304).unwrap() },
         }
     }

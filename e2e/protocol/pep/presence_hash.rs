@@ -6,10 +6,11 @@ use crate::support::{C2sSuite, Client, PASSWORD, TestResult, mutually_subscribe}
 
 use super::fixtures::{
     EXTENSIONS, INFO, close, configure, publish, publish_options, publish_with,
-    receive_other_than_presence, regroup, retrieve, user,
+    receive_other_than_presence, receive_raw, regroup, retrieve, user,
 };
 use super::vcard_photo::{
-    DATA, METADATA, Photo, REMOVALS, answer, assert_photo, publish_avatar, save, start,
+    DATA, METADATA, Photo, REMOVALS, answer, assert_photo, delete_nodes, publish_avatar, save,
+    start,
 };
 
 const UPDATE: &str = "vcard-temp:x:update";
@@ -17,6 +18,9 @@ const ALICE: &str = "alice@localhost";
 const DESK: &str = "alice@localhost/desk";
 const BOB: &str = "bob@localhost/desk";
 const STRANGER: &str = "stranger@localhost/desk";
+const MUC: &str = "http://jabber.org/protocol/muc";
+const ROOM: &str = "coven@conference.localhost";
+const THIRDWITCH: &str = "coven@conference.localhost/thirdwitch";
 const FEATURE: &str = "urn:xmpp:pep-vcard-conversion:0";
 
 /// The forms in which clients speak of their avatar.
@@ -133,15 +137,16 @@ fn presence_has_the_hash_only_when_everyone_it_reaches_may_see_the_avatar() -> T
         .flat_map(|data| models.map(|metadata| (*data, metadata)))
     {
         set_access(&mut alice, data, metadata)?;
-        let both = |allowed: &[&str]| {
+        let when_both = |allowed: &[&str], otherwise: &str| {
             let is_allowed = allowed.contains(&data) && allowed.contains(&metadata);
             if is_allowed {
                 hash(&photo)
             } else {
-                NOTHING.into()
+                otherwise.into()
             }
         };
-        let (broadcast, directed) = (both(&["open", "presence"]), both(&["open"]));
+        let broadcast = when_both(&["open", "presence"], NOTHING);
+        let directed = when_both(&["open"], NO_PHOTO);
         let case = format!("data {data}, metadata {metadata}");
         let seen = announce(&mut alice, None, "", &mut bob)?;
         assert_eq!(seen, broadcast, "{case}");
@@ -164,55 +169,62 @@ fn presence_has_the_hash_only_when_everyone_it_reaches_may_see_the_avatar() -> T
     close([alice, bob, phone, stranger])
 }
 
+/// Each form with the answer for an open avatar, and the answer to contacts for one that only some of them may read.
+fn forms(photo: &Photo) -> [(String, String, String); 12] {
+    let known = &*hash(photo);
+    [
+        (&[][..], known, NOTHING),
+        (&[UNKNOWN], known, UNKNOWN),
+        (&[NO_PHOTO], NO_PHOTO, NO_PHOTO),
+        (&[BLANK_PHOTO], NO_PHOTO, NO_PHOTO),
+        (&[OLD], known, UNKNOWN),
+        (&[known], known, UNKNOWN),
+        (&[NESTED], known, UNKNOWN),
+        (&[OLD, UNKNOWN], known, UNKNOWN),
+        (&[UNKNOWN, OLD], known, UNKNOWN),
+        (&[NO_PHOTO, OLD], NO_PHOTO, NO_PHOTO),
+        (&[OLD, NO_PHOTO], NO_PHOTO, NO_PHOTO),
+        (&[UNKNOWN, UNKNOWN], known, &[UNKNOWN, UNKNOWN].concat()),
+    ]
+    .map(|(sent, shown, hidden)| (sent.concat(), shown.into(), hidden.into()))
+}
+
 #[test]
 fn every_form_of_what_the_client_says_of_its_avatar_has_its_answer() -> TestResult {
     let suite = start("")?;
     let (mut alice, mut bob) = contacts(&suite)?;
+    regroup(&mut alice, "bob@localhost", "Friends")?;
     let photo = Photo::png(900);
-    let known = &*hash(&photo);
-    let old_first = &*[OLD, UNKNOWN].concat();
-    let old_last = &*[UNKNOWN, OLD].concat();
-    let no_photo_first = &*[NO_PHOTO, OLD].concat();
-    let no_photo_last = &*[OLD, NO_PHOTO].concat();
-    let unknown_twice = &*[UNKNOWN, UNKNOWN].concat();
-    let forms = [
-        (NOTHING, known, NOTHING),
-        (UNKNOWN, known, UNKNOWN),
-        (NO_PHOTO, NO_PHOTO, NO_PHOTO),
-        (BLANK_PHOTO, NO_PHOTO, BLANK_PHOTO),
-        (OLD, known, UNKNOWN),
-        (known, known, UNKNOWN),
-        (NESTED, known, UNKNOWN),
-        (old_first, known, UNKNOWN),
-        (old_last, known, UNKNOWN),
-        (no_photo_first, NO_PHOTO, NO_PHOTO),
-        (no_photo_last, NO_PHOTO, NO_PHOTO),
-        (unknown_twice, known, unknown_twice),
-    ];
+    let forms = forms(&photo);
     let targets = [None, Some(BOB)];
 
-    for (sent, _, _) in forms {
+    for (sent, _, _) in &forms {
         for to in targets {
             let seen = announce(&mut alice, to, sent, &mut bob)?;
-            assert_eq!(seen, sent, "to {to:?} without an avatar");
+            assert_eq!(seen, NO_PHOTO, "sent {sent} to {to:?} without an avatar");
         }
     }
     publish_avatar(&mut alice, &photo, "open")?;
-    for (sent, shown, _) in forms {
+    for (sent, shown, _) in &forms {
         for to in targets {
             let seen = announce(&mut alice, to, sent, &mut bob)?;
-            assert_eq!(seen, shown, "sent {sent} to {to:?}");
+            assert_eq!(seen, *shown, "sent {sent} to {to:?}");
         }
     }
-    for (access, to) in [
-        ("whitelist", None),
-        ("roster", None),
-        ("presence", Some(BOB)),
+    for (data, metadata) in [
+        ("whitelist", "open"),
+        ("open", "whitelist"),
+        ("roster", "open"),
+        ("open", "roster"),
+        ("roster", "roster"),
     ] {
-        set_access(&mut alice, access, "open")?;
-        for (sent, _, hidden) in forms {
-            let seen = announce(&mut alice, to, sent, &mut bob)?;
-            assert_eq!(seen, hidden, "sent {sent} to {to:?}, access {access}");
+        set_access(&mut alice, data, metadata)?;
+        for (sent, _, hidden) in &forms {
+            let case = format!("sent {sent}, data {data}, metadata {metadata}");
+            let seen = announce(&mut alice, None, sent, &mut bob)?;
+            assert_eq!(seen, *hidden, "{case}");
+            let seen = announce(&mut alice, Some(BOB), sent, &mut bob)?;
+            assert_eq!(seen, NO_PHOTO, "{case}");
         }
     }
     close([alice, bob])
@@ -288,7 +300,7 @@ fn the_last_presence_keeps_its_hash_for_contacts_only() -> TestResult {
     assert_eq!(seen, hash(&photo));
 
     let seen = announce(&mut alice, Some(STRANGER), "", &mut stranger)?;
-    assert_eq!(seen, NOTHING);
+    assert_eq!(seen, NO_PHOTO);
     assert_eq!(probe(&mut stranger)?, NOTHING);
 
     set_access(&mut alice, "whitelist", "whitelist")?;
@@ -302,7 +314,7 @@ fn the_last_presence_keeps_its_hash_for_contacts_only() -> TestResult {
 fn a_new_avatar_waits_for_the_next_presence() -> TestResult {
     let suite = start("")?;
     let (mut alice, mut bob) = contacts(&suite)?;
-    assert_eq!(announce(&mut alice, None, "", &mut bob)?, NOTHING);
+    assert_eq!(announce(&mut alice, None, "", &mut bob)?, NO_PHOTO);
     for photo in [Photo::png(900), Photo::png(81_003)] {
         save(&mut alice, &photo.element())?;
         assert!(presences(&mut bob)?.is_empty());
@@ -319,28 +331,62 @@ fn a_new_avatar_waits_for_the_next_presence() -> TestResult {
 }
 
 #[test]
-fn every_removal_of_the_avatar_removes_its_hash() -> TestResult {
-    let suite = start("")?;
-    let (mut alice, mut bob) = contacts(&suite)?;
+fn every_removal_of_the_avatar_is_announced_to_contacts_and_rooms() -> TestResult {
+    const ACCOUNT: &str = "alice@a.test";
+    const ROOM: &str = "coven@conference.a.test";
+    const THIRDWITCH: &str = "coven@conference.a.test/thirdwitch";
+    let mut pair = FederatedPair::start(
+        "a.test",
+        "b.test",
+        PairOptions {
+            a_extensions: format!("{EXTENSIONS}, 'vcard', 'muc'"),
+            b_extensions: "'roster'".into(),
+            ..PairOptions::default()
+        },
+    )?;
+    let mut alice = user(&pair.a, "alice")?;
+    let mut bob = user(&pair.a, "bob")?;
+    let mut remote = user(&pair.b, "remote")?;
+    let mut occupant = user(&pair.a, "occupant")?;
+    alice.send("<presence/>")?;
+    for (contact, address) in [(&mut bob, "bob@a.test"), (&mut remote, "remote@b.test")] {
+        contact.send(&format!(
+            "<presence/><presence type='subscribe' to='{ACCOUNT}'/>"
+        ))?;
+        next_presence(&mut alice, |presence| {
+            presence.attribute("type") == Some("subscribe")
+        })?;
+        alice.send(&format!("<presence type='subscribed' to='{address}'/>"))?;
+        next_presence(contact, is_from("alice@a.test/desk"))?;
+    }
+    enter(&mut occupant, ROOM, "occupant")?;
+    unlock(&mut occupant, ROOM, "moderators")?;
+    enter(&mut alice, ROOM, "thirdwitch")?;
+    while alice.receive()?.name != "message" {}
+    next_presence(&mut occupant, is_from(THIRDWITCH))?;
+
     let photo = Photo::png(900);
+    let mut announced = |alice: &mut Client, sent: &str| -> TestResult<[String; 3]> {
+        alice.send(&format!("<presence to='{THIRDWITCH}'>{sent}</presence>"))?;
+        let in_room = next_presence(&mut occupant, is_from(THIRDWITCH))?;
+        Ok([
+            announce(alice, None, sent, &mut bob)?,
+            updates(&next_presence(&mut remote, has_id("seen"))?),
+            updates(&in_room),
+        ])
+    };
     for remove in REMOVALS {
         publish_avatar(&mut alice, &photo, "open")?;
-        assert_eq!(announce(&mut alice, None, "", &mut bob)?, hash(&photo));
-        remove(&suite, &mut alice, &photo)?;
-        for to in [None, Some(BOB)] {
-            for sent in [NOTHING, OLD] {
-                assert_eq!(announce(&mut alice, to, sent, &mut bob)?, sent);
-            }
+        let seen = announced(&mut alice, NOTHING)?;
+        assert!(seen.iter().all(|seen| *seen == hash(&photo)), "{seen:?}");
+        remove(&pair.a, ACCOUNT, &mut alice, &photo)?;
+        for sent in [NOTHING, OLD] {
+            assert_eq!(announced(&mut alice, sent)?, [NO_PHOTO; 3]);
         }
-        for node in [DATA, METADATA] {
-            let node = node.replace(':', "%3A");
-            suite.admin_delete(
-                &format!("/v1/accounts/alice%40localhost/nodes/{node}"),
-                None,
-            )?;
-        }
+        delete_nodes(&pair.a, ACCOUNT)?;
     }
-    close([alice, bob])
+    close([alice, bob, remote, occupant])?;
+    pair.stop()
 }
 
 #[test]
@@ -370,7 +416,7 @@ fn the_photo_and_its_hash_are_of_the_same_stored_picture() -> TestResult {
         let metadata = format!("<metadata xmlns='{METADATA}'>{infos}</metadata>");
         publish_with(&mut alice, METADATA, "listed", &metadata, &access)?;
         assert_photo(&answer(&mut bob, Some(ALICE))?, shown);
-        let expected = shown.map(hash).unwrap_or_default();
+        let expected = shown.map_or(NO_PHOTO.into(), hash);
         assert_eq!(announce(&mut alice, None, "", &mut bob)?, expected);
 
         save(
@@ -387,11 +433,20 @@ fn the_photo_and_its_hash_are_of_the_same_stored_picture() -> TestResult {
     publish_with(&mut alice, METADATA, "listed", &avif.metadata(), &access)?;
     assert_photo(&answer(&mut bob, Some(ALICE))?, None);
     assert_eq!(announce(&mut alice, None, "", &mut bob)?, hash(&avif));
+
+    publish_with(&mut alice, DATA, &png.id, &png.data(), &access)?;
+    let at_url = png.info().replace("/>", " url='https://a.example/a.png'/>");
+    for infos in [at_url, png.info().repeat(60)] {
+        let metadata = format!("<metadata xmlns='{METADATA}'>{infos}</metadata>");
+        publish_with(&mut alice, METADATA, "listed", &metadata, &access)?;
+        assert_photo(&answer(&mut bob, Some(ALICE))?, None);
+        assert_eq!(announce(&mut alice, None, "", &mut bob)?, NO_PHOTO);
+    }
     close([alice, bob])
 }
 
 #[test]
-fn a_presence_that_is_too_large_with_the_hash_is_refused() -> TestResult {
+fn a_presence_that_is_too_large_with_its_photo_is_refused() -> TestResult {
     let suite = start("")?;
     let (mut alice, mut bob) = contacts(&suite)?;
     let with = |count: usize| {
@@ -400,38 +455,49 @@ fn a_presence_that_is_too_large_with_the_hash_is_refused() -> TestResult {
             "<a/>".repeat(count)
         )
     };
-    announce(&mut alice, None, &with(127), &mut bob)?;
     let photo = Photo::png(900);
-    publish_avatar(&mut alice, &photo, "open")?;
-    let seen = announce(&mut alice, None, &with(125), &mut bob)?;
-    assert_eq!(seen, hash(&photo));
+    for expected in [NO_PHOTO, &hash(&photo)] {
+        let seen = announce(&mut alice, None, &with(125), &mut bob)?;
+        assert_eq!(seen, expected);
 
-    presences(&mut alice)?;
-    alice.send(&format!("<presence id='large'>{}</presence>", with(126)))?;
-    let refusal = next_presence(&mut alice, has_id("large"))?;
-    assert_eq!(refusal.attribute("type"), Some("error"), "{refusal:?}");
-    refusal
-        .child("jabber:client", "error")?
-        .child("urn:ietf:params:xml:ns:xmpp-stanzas", "not-acceptable")?;
-    assert!(presences(&mut bob)?.is_empty());
+        presences(&mut alice)?;
+        alice.send(&format!("<presence id='large'>{}</presence>", with(126)))?;
+        let refusal = next_presence(&mut alice, has_id("large"))?;
+        assert_eq!(refusal.attribute("type"), Some("error"), "{refusal:?}");
+        refusal
+            .child("jabber:client", "error")?
+            .child("urn:ietf:params:xml:ns:xmpp-stanzas", "not-acceptable")?;
+        assert!(presences(&mut bob)?.is_empty());
+        publish_avatar(&mut alice, &photo, "open")?;
+    }
     close([alice, bob])
+}
+
+fn enter(client: &mut Client, room: &str, nick: &str) -> TestResult {
+    client.send(&format!(
+        "<presence to='{room}/{nick}'><x xmlns='{MUC}'/></presence>"
+    ))
+}
+
+fn unlock(owner: &mut Client, room: &str, whois: &str) -> TestResult {
+    owner.send(&format!("<iq type='set' to='{room}' id='form'><query xmlns='{MUC}#owner'><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE'><value>{MUC}#roomconfig</value></field><field var='muc#roomconfig_whois'><value>{whois}</value></field></x></query></iq>"))?;
+    while owner.receive()?.attribute("id") != Some("form") {}
+    Ok(())
+}
+
+fn start_with_rooms() -> TestResult<C2sSuite> {
+    C2sSuite::with_hosts(&format!(
+        "[hosts.localhost]\nextensions = [{EXTENSIONS}, 'vcard', 'muc']"
+    ))
 }
 
 #[test]
 fn a_room_shows_only_the_hash_of_an_avatar_that_everyone_may_see() -> TestResult {
-    const NAMESPACE: &str = "http://jabber.org/protocol/muc";
-    let suite = C2sSuite::with_hosts(&format!(
-        "[hosts.localhost]\nextensions = [{EXTENSIONS}, 'vcard', 'muc']"
-    ))?;
+    let suite = start_with_rooms()?;
     let (mut alice, mut bob) = contacts(&suite)?;
     let mut carol = user(&suite, "carol")?;
     let photo = Photo::png(900);
     publish_avatar(&mut alice, &photo, "open")?;
-    let enter = |client: &mut Client, room: &str, nick: &str| {
-        client.send(&format!(
-            "<presence to='{room}/{nick}'><x xmlns='{NAMESPACE}'/></presence>"
-        ))
-    };
     for (room, whois) in [
         ("hidden@conference.localhost", "moderators"),
         ("named@conference.localhost", "anyone"),
@@ -442,8 +508,7 @@ fn a_room_shows_only_the_hash_of_an_avatar_that_everyone_may_see() -> TestResult
         };
         set_access(&mut alice, "open", "open")?;
         enter(&mut carol, room, "carol")?;
-        carol.send(&format!("<iq type='set' to='{room}' id='form'><query xmlns='{NAMESPACE}#owner'><x xmlns='jabber:x:data' type='submit'><field var='FORM_TYPE'><value>{NAMESPACE}#roomconfig</value></field><field var='muc#roomconfig_whois'><value>{whois}</value></field></x></query></iq>"))?;
-        while carol.receive()?.attribute("id") != Some("form") {}
+        unlock(&mut carol, room, whois)?;
         enter(&mut alice, room, "thirdwitch")?;
         assert_eq!(seen(&mut carol)?, hash(&photo));
         assert_eq!(seen(&mut alice)?, hash(&photo));
@@ -452,9 +517,9 @@ fn a_room_shows_only_the_hash_of_an_avatar_that_everyone_may_see() -> TestResult
         assert_eq!(seen(&mut bob)?, hash(&photo));
 
         for (access, sent, expected) in [
-            ("presence", NOTHING, NOTHING),
-            ("presence", OLD, UNKNOWN),
-            ("whitelist", OLD, UNKNOWN),
+            ("presence", NOTHING, NO_PHOTO),
+            ("roster", OLD, NO_PHOTO),
+            ("whitelist", OLD, NO_PHOTO),
             ("open", UNKNOWN, &hash(&photo)),
             ("open", NO_PHOTO, NO_PHOTO),
         ] {
@@ -466,6 +531,41 @@ fn a_room_shows_only_the_hash_of_an_avatar_that_everyone_may_see() -> TestResult
         }
     }
     close([alice, bob, carol])
+}
+
+#[test]
+fn a_room_cannot_tell_a_hidden_avatar_from_none() -> TestResult {
+    let suite = start_with_rooms()?;
+    let mut alice = user(&suite, "alice")?;
+    let mut occupant = user(&suite, "occupant")?;
+    enter(&mut occupant, ROOM, "occupant")?;
+    unlock(&mut occupant, ROOM, "moderators")?;
+    enter(&mut alice, ROOM, "thirdwitch")?;
+    while alice.receive()?.name != "message" {}
+    next_presence(&mut occupant, is_from(THIRDWITCH))?;
+
+    let photo = Photo::png(900);
+    let mut raw = |alice: &mut Client| -> TestResult<Vec<String>> {
+        let forms = forms(&photo).into_iter();
+        let seen = forms.map(|(sent, _, _)| {
+            alice.send(&format!("<presence to='{THIRDWITCH}'>{sent}</presence>"))?;
+            receive_raw(&mut occupant)
+        });
+        seen.collect()
+    };
+    let without = raw(&mut alice)?;
+    assert!(without.iter().all(|seen| *seen == without[0]));
+    assert!(without[0].contains("<photo"), "{}", without[0]);
+    publish_avatar(&mut alice, &photo, "open")?;
+    assert_ne!(raw(&mut alice)?, without);
+    for access in ["presence", "roster", "whitelist"] {
+        for (data, metadata) in [(access, access), (access, "open"), ("open", access)] {
+            set_access(&mut alice, data, metadata)?;
+            let hidden = raw(&mut alice)?;
+            assert_eq!(hidden, without, "data {data}, metadata {metadata}");
+        }
+    }
+    close([alice, occupant])
 }
 
 #[test]
@@ -505,9 +605,10 @@ fn users_of_another_server_get_the_hash_under_the_same_rules() -> TestResult {
 
     let to = Some("stranger@b.test/desk");
     for (access, directed, broadcast) in [
-        ("presence", UNKNOWN, &*hash(&photo)),
+        ("presence", NO_PHOTO, &*hash(&photo)),
         ("open", &hash(&photo), &hash(&photo)),
-        ("whitelist", UNKNOWN, UNKNOWN),
+        ("roster", NO_PHOTO, UNKNOWN),
+        ("whitelist", NO_PHOTO, UNKNOWN),
     ] {
         set_access(&mut alice, access, access)?;
         assert_eq!(announce(&mut alice, to, OLD, &mut stranger)?, directed);
@@ -540,7 +641,8 @@ fn an_account_announces_the_conversion_on_a_host_with_both_extensions() -> TestR
             let is_announced = format!("{reply:?}").contains(FEATURE);
             assert_eq!(is_announced, is_expected, "{extensions}: {reply:?}");
         }
-        assert_eq!(announce(&mut alice, None, OLD, &mut bob)?, OLD);
+        let expected = if is_expected { NO_PHOTO } else { OLD };
+        assert_eq!(announce(&mut alice, None, OLD, &mut bob)?, expected);
         close([alice, bob, stranger])?;
     }
     Ok(())

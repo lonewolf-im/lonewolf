@@ -43,19 +43,19 @@ pub const TEST_TIMEOUT: std::time::Duration = TIMEOUT;
 pub const NAMESPACE: &str = "jabber:component:accept";
 
 pub(crate) fn available_pair(desk: &mut Client, phone: &mut Client) -> TestResult {
-    desk.send("<presence/>")?;
+    desk.send("<presence><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
     desk.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
-    phone.send("<presence/>")?;
+    phone.send("<presence><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
     phone.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     phone.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     desk.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )
 }
 

@@ -671,26 +671,32 @@ fn a_vcard_with_only_a_photo_from_before_is_empty_for_everyone() -> TestResult {
     close([alice, bob])
 }
 
-pub(super) type Removal = fn(&C2sSuite, &mut Client, &Photo) -> TestResult;
+/// Deletes both nodes as the operator and returns the status of each answer.
+pub(super) fn delete_nodes(suite: &C2sSuite, account: &str) -> TestResult<[u16; 2]> {
+    let account = account.replace('@', "%40");
+    let delete = |node: &str| {
+        let node = node.replace(':', "%3A");
+        suite.admin_delete(&format!("/v1/accounts/{account}/nodes/{node}"), None)
+    };
+    Ok([delete(DATA)?.0, delete(METADATA)?.0])
+}
+
+pub(super) type Removal = fn(&C2sSuite, &str, &mut Client, &Photo) -> TestResult;
 
 pub(super) const REMOVALS: [Removal; 10] = [
-    |_, alice, _| publish(alice, METADATA, "none", NO_METADATA),
-    |_, alice, photo| retract(alice, METADATA, &photo.id),
-    |_, alice, photo| retract(alice, DATA, &photo.id),
-    |_, alice, _| manage(alice, &format!("<purge node='{METADATA}'/>")),
-    |_, alice, _| manage(alice, &format!("<purge node='{DATA}'/>")),
-    |_, alice, _| manage(alice, &format!("<delete node='{METADATA}'/>")),
-    |_, alice, _| manage(alice, &format!("<delete node='{DATA}'/>")),
-    |suite, _, _| {
-        for node in [DATA, METADATA] {
-            let node = node.replace(':', "%3A");
-            let target = format!("/v1/accounts/alice%40localhost/nodes/{node}");
-            assert_eq!(suite.admin_delete(&target, None)?.0, 204);
-        }
+    |_, _, alice, _| publish(alice, METADATA, "none", NO_METADATA),
+    |_, _, alice, photo| retract(alice, METADATA, &photo.id),
+    |_, _, alice, photo| retract(alice, DATA, &photo.id),
+    |_, _, alice, _| manage(alice, &format!("<purge node='{METADATA}'/>")),
+    |_, _, alice, _| manage(alice, &format!("<purge node='{DATA}'/>")),
+    |_, _, alice, _| manage(alice, &format!("<delete node='{METADATA}'/>")),
+    |_, _, alice, _| manage(alice, &format!("<delete node='{DATA}'/>")),
+    |suite, account, _, _| {
+        assert_eq!(delete_nodes(suite, account)?, [204, 204]);
         Ok(())
     },
-    |_, alice, _| save(alice, NAME),
-    |_, alice, _| {
+    |_, _, alice, _| save(alice, NAME),
+    |_, _, alice, _| {
         manage(alice, &format!("<delete node='{DATA}'/>"))?;
         save(alice, NAME)
     },
@@ -706,19 +712,11 @@ fn every_removal_of_the_avatar_removes_it_from_the_vcard() -> TestResult {
     for remove in REMOVALS {
         publish_avatar(&mut alice, &photo, "open")?;
         assert_photo(&answer(&mut bob, Some(ALICE))?, Some(&photo));
-        remove(&suite, &mut alice, &photo)?;
+        remove(&suite, ALICE, &mut alice, &photo)?;
         for client in [&mut alice, &mut bob] {
             assert_photo(&answer(client, Some(ALICE))?, None);
         }
-        for node in [DATA, METADATA] {
-            suite.admin_delete(
-                &format!(
-                    "/v1/accounts/alice%40localhost/nodes/{}",
-                    node.replace(':', "%3A")
-                ),
-                None,
-            )?;
-        }
+        delete_nodes(&suite, ALICE)?;
     }
     close([alice, bob])
 }

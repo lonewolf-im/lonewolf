@@ -119,16 +119,6 @@ pub(crate) fn base64_in<R: ArenaRead>(element: &ElementRef<'_, R>) -> Result<Str
     Ok(base64)
 }
 
-/// What the receivers of a presence may know of an avatar.
-pub(crate) enum AvatarHash {
-    /// The vCard shows no avatar to anyone.
-    Missing,
-    /// Not all of them may see the avatar.
-    Hidden,
-    /// In lowercase hexadecimal digits.
-    Known(String),
-}
-
 /// Keeps the avatars of the hosts that it serves.
 pub(crate) trait Avatars<A: ChunkAllocator, S: Storage>: Send + Sync {
     fn serves(&self, host: &str) -> bool;
@@ -141,14 +131,15 @@ pub(crate) trait Avatars<A: ChunkAllocator, S: Storage>: Send + Sync {
         transaction: &'a S::Read,
     ) -> ExtensionFuture<'a, Result<Option<Picture>, HandlerError>>;
 
-    /// The hash of the avatar that [`Self::show`] shows, for a presence of the owner. Does not read the picture, so the
-    /// avatar can still have a content that no vCard shows.
+    /// The hash of the avatar for a presence of the owner, or an empty one when the presence must say that there is no
+    /// avatar. `None` means that it must not say anything of the avatar. Does not read the picture, so the vCard can
+    /// still show none.
     fn hash<'a>(
         &'a self,
         owner: &'a AccountKey,
         scope: PresenceScope,
         transaction: &'a S::Read,
-    ) -> ExtensionFuture<'a, Result<AvatarHash, HandlerError>>;
+    ) -> ExtensionFuture<'a, Result<Option<String>, HandlerError>>;
 
     /// Makes `picture` the avatar of the owner, who sent `request`, or removes the avatar. Drop the transaction when
     /// this fails.

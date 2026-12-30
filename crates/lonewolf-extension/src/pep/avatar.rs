@@ -13,7 +13,7 @@ use lonewolf_xmpp::stanza::{NodeRef, StanzaErrorCondition, StanzaErrorText};
 
 use super::requester::{Groups, Relation, groups_of, pubsub_refusal, relate};
 use super::{Denial, Pep, news_of, unix_now};
-use crate::avatar::{AvatarHash, Avatars, Picture};
+use crate::avatar::{Avatars, Picture};
 use crate::delivery::{HandlerError, HostLookup};
 use crate::detached::Unreadable;
 use crate::iq::IqRequest;
@@ -73,22 +73,20 @@ impl<A: ChunkAllocator, S: Storage> Avatars<A, S> for Pep<S> {
         owner: &'a AccountKey,
         scope: PresenceScope,
         transaction: &'a S::Read,
-    ) -> ExtensionFuture<'a, Result<AvatarHash, HandlerError>> {
+    ) -> ExtensionFuture<'a, Result<Option<String>, HandlerError>> {
         Box::pin(async move {
-            let mut id = match current(owner, transaction).await? {
-                Some(id) if !id.is_empty() => id,
-                _ => return Ok(AvatarHash::Missing),
+            let mut id = current(owner, transaction).await?.unwrap_or_default();
+            let (standing, hidden) = match scope {
+                // Without a group, so that only what every contact may see counts. An empty hash would make some
+                // clients remove the picture for the contacts who may see it.
+                PresenceScope::Broadcast => (Standing::Contact { groups: &[] }, None),
+                PresenceScope::Directed => (Standing::Other, Some(String::new())),
             };
-            let standing = match scope {
-                // Without a group, so that only what every contact may see counts.
-                PresenceScope::Broadcast => Standing::Contact { groups: &[] },
-                PresenceScope::Directed => Standing::Other,
-            };
-            if !self.is_shown_to(owner, &standing, transaction).await? {
-                return Ok(AvatarHash::Hidden);
+            if !id.is_empty() && !self.is_shown_to(owner, &standing, transaction).await? {
+                return Ok(hidden);
             }
             id.make_ascii_lowercase();
-            Ok(AvatarHash::Known(id))
+            Ok(Some(id))
         })
     }
 

@@ -49,7 +49,7 @@ fn client_messages_iqs_and_directed_presence_reach_component_with_original_conte
     )?;
     component.expect_xml("<iq xmlns='jabber:component:accept' type='get' to='room@muc.localhost' from='alice@localhost/desk' id='request'><query xmlns='urn:test'/></iq>")?;
     alice.send("<presence to='room@muc.localhost/a'><status>ready</status></presence>")?;
-    component.expect_xml("<presence xmlns='jabber:component:accept' to='room@muc.localhost/a' from='alice@localhost/desk'><status>ready</status></presence>")?;
+    component.expect_xml("<presence xmlns='jabber:component:accept' to='room@muc.localhost/a' from='alice@localhost/desk'><status>ready</status><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
     metric(&suite, "stanzas_sent_total", "kind=\"message\"", 1)?;
     metric(&suite, "stanzas_sent_total", "kind=\"iq\"", 1)?;
     alice.close()?;

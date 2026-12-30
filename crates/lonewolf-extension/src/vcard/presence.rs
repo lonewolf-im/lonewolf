@@ -10,7 +10,6 @@ use lonewolf_xmpp::stanza::{
 };
 
 use super::VCard;
-use crate::avatar::AvatarHash;
 use crate::presence::{PresenceDecorator, PresenceFuture, PresenceScope};
 
 pub(super) const UPDATE: &str = "x";
@@ -86,15 +85,15 @@ impl<A: ChunkAllocator, S: Storage> PresenceDecorator<A, S> for VCard<A, S> {
                 .resolve(arena)
                 .and_then(|presence| Sent::read(&presence))
                 .map_err(|_| StanzaErrorCondition::InternalServerError)?;
-            let avatar = avatars.hash(owner, scope, transaction).await?;
-            let photo = match &avatar {
-                AvatarHash::Missing => return Ok(None),
-                AvatarHash::Hidden if !sent.hash => return Ok(None),
-                _ if sent.empty_photo => Some(""),
-                AvatarHash::Hidden => None,
-                AvatarHash::Known(hash) => Some(&**hash),
+            let photo = if sent.empty_photo {
+                Some(String::new())
+            } else {
+                avatars.hash(owner, scope, transaction).await?
             };
-            update_in(photo, arena)
+            if photo.is_none() && !sent.hash {
+                return Ok(None);
+            }
+            update_in(photo.as_deref(), arena)
                 .map(Some)
                 .map_err(|_| StanzaErrorCondition::InternalServerError.into())
         })

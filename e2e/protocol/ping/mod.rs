@@ -290,7 +290,7 @@ fn bare_ping_uses_existing_account_authorization() -> TestResult {
     }
     bob.send("<presence to='alice@localhost/desk'/>")?;
     alice.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='alice@localhost/desk'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='alice@localhost/desk'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     alice.send(
         "<iq type='get' to='bob@localhost' id='directed'><ping xmlns='urn:xmpp:ping'/></iq>",
@@ -576,7 +576,7 @@ fn full_jid_ping_preserves_visibility_and_disconnect_errors() -> TestResult {
     }
     bob.send("<presence to='alice@localhost/desk'/>")?;
     alice.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='alice@localhost/desk'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='alice@localhost/desk'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     alice.send(
         "<iq type='get' to='bob@localhost/phone' id='directed'><ping xmlns='urn:xmpp:ping'/></iq>",
@@ -603,7 +603,7 @@ fn full_jid_ping_preserves_visibility_and_disconnect_errors() -> TestResult {
     )?;
     bob.expect_xml("<iq xmlns='jabber:client' type='error' from='alice@localhost/desk' to='bob@localhost/phone' id='reverse'><ping xmlns='urn:xmpp:ping'/><error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error></iq>")?;
     bob.send("<presence><priority>-1</priority></presence>")?;
-    bob.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>-1</priority></presence>")?;
+    bob.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>-1</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
     alice.send(
         "<iq type='get' to='bob@localhost/phone' id='negative'><ping xmlns='urn:xmpp:ping'/></iq>",
     )?;
@@ -611,9 +611,9 @@ fn full_jid_ping_preserves_visibility_and_disconnect_errors() -> TestResult {
     bob.send("<iq type='result' to='alice@localhost/desk' id='negative'/>")?;
     alice.expect_xml("<iq xmlns='jabber:client' type='result' from='bob@localhost/phone' to='alice@localhost/desk' id='negative'/>")?;
     sibling.send("<presence><priority>5</priority></presence>")?;
-    sibling.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>-1</priority></presence>")?;
-    sibling.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/desk' to='bob@localhost'><priority>5</priority></presence>")?;
-    bob.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/desk' to='bob@localhost'><priority>5</priority></presence>")?;
+    sibling.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>-1</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
+    sibling.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/desk' to='bob@localhost'><priority>5</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
+    bob.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/desk' to='bob@localhost'><priority>5</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
     bob.close()?;
     sibling.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost' type='unavailable'/>")?;
     alice.send(

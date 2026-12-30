@@ -59,9 +59,9 @@ pub(crate) fn get_roster(alice: &mut Client) -> TestResult<Element> {
 fn available_alice(suite: &C2sSuite) -> TestResult<Client> {
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
     get_roster(&mut alice)?;
-    alice.send("<presence/>")?;
+    alice.send("<presence><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
     alice.expect_xml(&format!(
-        "<presence xmlns='{CLIENT}' from='{DESK}' to='{ALICE}'/>"
+        "<presence xmlns='{CLIENT}' from='{DESK}' to='{ALICE}'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"
     ))?;
     Ok(alice)
 }
@@ -337,11 +337,11 @@ fn client_denial_and_revocation_reach_the_component(contact: &str) -> TestResult
     let mut phone = suite.connect("alice", PASSWORD, "phone")?;
     phone.send("<presence/>")?;
     phone.expect_xml(&format!(
-        "<presence xmlns='{CLIENT}' from='{DESK}' to='{ALICE}'/>"
+        "<presence xmlns='{CLIENT}' from='{DESK}' to='{ALICE}'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"
     ))?;
     for client in [&mut phone, &mut alice] {
         client.expect_xml(&format!(
-            "<presence xmlns='{CLIENT}' from='{PHONE}' to='{ALICE}'/>"
+            "<presence xmlns='{CLIENT}' from='{PHONE}' to='{ALICE}'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"
         ))?;
     }
     request_from_component(&mut component, contact, "grant")?;
@@ -943,11 +943,11 @@ fn removing_a_component_contact_notifies_the_component(contact: &str) -> TestRes
     let mut phone = suite.connect("alice", PASSWORD, "phone")?;
     phone.send("<presence/>")?;
     phone.expect_xml(&format!(
-        "<presence xmlns='{CLIENT}' from='{DESK}' to='{ALICE}'/>"
+        "<presence xmlns='{CLIENT}' from='{DESK}' to='{ALICE}'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"
     ))?;
     for client in [&mut phone, &mut alice] {
         client.expect_xml(&format!(
-            "<presence xmlns='{CLIENT}' from='{PHONE}' to='{ALICE}'/>"
+            "<presence xmlns='{CLIENT}' from='{PHONE}' to='{ALICE}'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"
         ))?;
     }
     component_presence(&mut component, ALICE, contact, Some("probe"))?;

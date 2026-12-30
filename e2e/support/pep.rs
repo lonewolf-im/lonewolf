@@ -702,12 +702,12 @@ pub fn expect_items(client: &mut Client, node: &str, items: &str) -> TestResult 
     ))
 }
 
-/// Receives one `<iq/>` with the exact bytes that the server wrote.
+/// Receives one `<iq/>` or `<presence/>` with content, with the exact bytes that the server wrote.
 pub fn receive_raw(client: &mut Client) -> TestResult<String> {
     assert!(!client.has_buffered_input());
     let mut raw = Vec::new();
     let mut chunk = [0; 4_096];
-    while !raw.ends_with(b"</iq>") {
+    while !raw.ends_with(b"</iq>") && !raw.ends_with(b"</presence>") {
         let read = client.transport().read(&mut chunk)?;
         if read == 0 {
             return Err("stream ended before the reply".into());

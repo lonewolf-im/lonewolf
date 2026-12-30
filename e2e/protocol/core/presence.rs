@@ -169,7 +169,7 @@ fn directed_unavailable_presence_forgets_the_recipient() -> TestResult {
 
     alice.send("<presence to='bob@localhost/desk'/>")?;
     bob.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost/desk'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost/desk'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     alice.send("<presence to='bob@localhost/desk' type='unavailable'/>")?;
     bob.expect_xml("<presence xmlns='jabber:client' type='unavailable' from='alice@localhost/desk' to='bob@localhost/desk'/>")?;
@@ -190,7 +190,7 @@ fn closing_the_stream_sends_unavailable_to_directed_recipients() -> TestResult {
 
     alice.send("<presence to='bob@localhost/desk'/>")?;
     bob.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost/desk'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost/desk'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     alice.close()?;
 
@@ -276,11 +276,11 @@ fn repeated_directed_presence_and_the_own_account_are_told_once() -> TestResult 
     let mut bob = suite.connect("bob", PASSWORD, "desk")?;
 
     alice.send("<presence to='bob@localhost/desk' id='first'/>")?;
-    bob.expect_xml("<presence xmlns='jabber:client' id='first' from='alice@localhost/desk' to='bob@localhost/desk'/>")?;
+    bob.expect_xml("<presence xmlns='jabber:client' id='first' from='alice@localhost/desk' to='bob@localhost/desk'><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
     alice.send("<presence to='bob@localhost/desk' id='again'/>")?;
-    bob.expect_xml("<presence xmlns='jabber:client' id='again' from='alice@localhost/desk' to='bob@localhost/desk'/>")?;
+    bob.expect_xml("<presence xmlns='jabber:client' id='again' from='alice@localhost/desk' to='bob@localhost/desk'><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
     alice.send("<presence to='alice@localhost/phone' id='self'/>")?;
-    phone.expect_xml("<presence xmlns='jabber:client' id='self' from='alice@localhost/desk' to='alice@localhost/phone'/>")?;
+    phone.expect_xml("<presence xmlns='jabber:client' id='self' from='alice@localhost/desk' to='alice@localhost/phone'><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
 
     alice.close()?;
     bob.expect_xml("<presence xmlns='jabber:client' type='unavailable' from='alice@localhost/desk' to='bob@localhost/desk'/>")?;
@@ -814,7 +814,7 @@ fn presence_broadcasts_omit_client_delays_claiming_the_server() -> TestResult {
     let kept = "<delay xmlns='urn:xmpp:delay' from='muc.example' stamp='2001-01-01T00:00:00Z'/><delay xmlns='urn:xmpp:delay' stamp='2002-01-01T00:00:00Z'/>";
     desk.send(&format!("<presence><delay xmlns='urn:xmpp:delay' from='localhost' stamp='2000-01-01T00:00:00Z'/>{kept}</presence>"))?;
     desk.expect_xml(&format!(
-        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'>{kept}</presence>"
+        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'>{kept}<x xmlns='vcard-temp:x:update'><photo/></x></presence>"
     ))?;
     desk.close()
 }

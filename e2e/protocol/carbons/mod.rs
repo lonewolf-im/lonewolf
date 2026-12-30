@@ -34,9 +34,9 @@ fn disable(client: &mut Client, full: &str) -> TestResult {
 fn available(client: &mut Client, full: &str, priority: i8) -> TestResult {
     let bare = full.split_once('/').ok_or("missing resource")?.0;
     client.send(&format!(
-        "<presence><priority>{priority}</priority></presence>"
+        "<presence><priority>{priority}</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>"
     ))?;
-    client.expect_xml(&format!("<presence xmlns='jabber:client' from='{full}' to='{bare}'><priority>{priority}</priority></presence>"))
+    client.expect_xml(&format!("<presence xmlns='jabber:client' from='{full}' to='{bare}'><priority>{priority}</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>"))
 }
 
 fn sentinel(client: &mut Client, full: &str) -> TestResult {
@@ -231,9 +231,9 @@ fn received_copies_skip_the_routed_resource_for_bare_messages() -> TestResult {
     }
     available(&mut phone, "alice@localhost/phone", 5)?;
     laptop.send("<presence><priority>1</priority></presence>")?;
-    laptop.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'><priority>5</priority></presence>")?;
-    laptop.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/laptop' to='alice@localhost'><priority>1</priority></presence>")?;
-    phone.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/laptop' to='alice@localhost'><priority>1</priority></presence>")?;
+    laptop.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'><priority>5</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
+    laptop.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/laptop' to='alice@localhost'><priority>1</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
+    phone.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/laptop' to='alice@localhost'><priority>1</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
     bob.send("<message to='alice@localhost' type='chat' id='m2'><body>two</body></message>")?;
     phone.expect_xml("<message xmlns='jabber:client' from='bob@localhost/desk' to='alice@localhost' type='chat' id='m2'><body>two</body></message>")?;
     for (client, full) in [
@@ -304,9 +304,9 @@ fn received_copies_skip_every_resource_a_bare_headline_reaches() -> TestResult {
     }
     available(&mut desk, "bob@localhost/desk", 0)?;
     phone.send("<presence><priority>0</priority></presence>")?;
-    phone.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/desk' to='bob@localhost'><priority>0</priority></presence>")?;
-    phone.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>0</priority></presence>")?;
-    desk.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>0</priority></presence>")?;
+    phone.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/desk' to='bob@localhost'><priority>0</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
+    phone.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>0</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
+    desk.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>0</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
 
     alice.send("<message to='bob@localhost' type='headline' id='notice'><active xmlns='http://jabber.org/protocol/chatstates'/></message>")?;
     let original = "<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='headline' id='notice'><active xmlns='http://jabber.org/protocol/chatstates'/></message>";

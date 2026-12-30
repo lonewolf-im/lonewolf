@@ -596,3 +596,82 @@ async fn stopped_preparation_finishes_the_whole_transaction_without_starting_the
     }
     Ok(())
 }
+
+fn pep(groups: usize, accounts_per_group: usize, item_bytes: usize) -> ScenarioConfig {
+    ScenarioConfig::Pep {
+        groups,
+        accounts_per_group,
+        rate_per_second: 1,
+        item_bytes,
+    }
+}
+
+#[test]
+fn server_config_leaves_room_for_the_markup_of_an_item() -> TestResult {
+    let extensions = ["roster", "disco", "pep"].map(String::from);
+    for (item_bytes, limit) in [(1, 1025), (240_000, 241_024)] {
+        let config: toml::Value =
+            toml::from_str(&server_config(64, &extensions, &pep(1, 2, item_bytes)))?;
+        let host = &config["hosts"]["localhost"];
+        assert_eq!(host["pep"]["max_item_bytes"].as_integer(), Some(limit));
+        assert!(host.get("muc").is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn fixture_profile_rejects_publishers_above_the_byte_rate() -> TestResult {
+    let mut config = config()?;
+    for (rate_per_second, accepted) in [(8900, true), (9000, false)] {
+        config.scenario = ScenarioConfig::Pep {
+            groups: 1,
+            accounts_per_group: 2,
+            rate_per_second,
+            item_bytes: 240_000,
+        };
+        assert_eq!(validate_limits(&config).is_ok(), accepted);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn accounts_of_a_group_are_contacts_of_each_other_and_of_nobody_else() -> TestResult {
+    let mut config = config()?;
+    config.scenario = pep(2, 3, 1);
+    let TargetConfig::Local { extensions, .. } = &mut config.target else {
+        return Err("local target".into());
+    };
+    *extensions = ["roster", "disco", "pep"].map(String::from).into();
+    let mut fixture = LocalFixture::prepare(&config, &CpuPool::new(NonZeroUsize::MIN)).await?;
+    let directory = fixture.directory.as_ref().ok_or("directory")?.path();
+    let storage = RedbStorage::open(directory.join("accounts.redb"))?;
+    let read = storage.begin_read().await?;
+    let accounts = read
+        .accounts_after(None, const { NonZeroUsize::new(7).unwrap() })
+        .await?;
+    assert_eq!(accounts.len(), 6);
+    for (index, account) in accounts.iter().enumerate() {
+        let group = &accounts[index / 3 * 3..][..3];
+        let mut contacts: Vec<_> = read
+            .roster(&account.key, RosterQuota::default())
+            .await?
+            .items
+            .into_iter()
+            .map(|item| {
+                assert_eq!(item.subscription.state, SubscriptionState::Both);
+                item.jid.as_str().to_owned()
+            })
+            .collect();
+        contacts.sort_unstable();
+        let expected: Vec<_> = group
+            .iter()
+            .filter(|contact| contact.key != account.key)
+            .map(|contact| contact.key.as_str())
+            .collect();
+        assert_eq!(contacts, expected);
+    }
+    drop(read);
+    drop(storage);
+    fixture.stop(Duration::from_secs(1)).await?;
+    Ok(())
+}

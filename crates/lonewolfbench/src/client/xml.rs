@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::num::NonZeroUsize;
+use std::{
+    fmt::{Display, Write},
+    num::NonZeroUsize,
+};
 
 use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, GlobalChunkAllocator};
 use lonewolf_xmpp::{
@@ -14,8 +17,8 @@ use lonewolf_xmpp::{
 use tokio::io::{AsyncRead, BufReader};
 
 use super::{
-    BenchResult, BodyValidation, CorrelationId, ReceiveRoute, ReceivedEvent, ReceivedKind,
-    RoomRoute, failure,
+    BenchResult, BodyValidation, CorrelationId, PepRoute, ReceiveRoute, ReceivedEvent,
+    ReceivedKind, RoomRoute, failure,
 };
 
 pub(super) const TLS_NS: &str = "urn:ietf:params:xml:ns:xmpp-tls";
@@ -25,6 +28,16 @@ const MUC_NS: &str = "http://jabber.org/protocol/muc";
 const MUC_OWNER_NS: &str = "http://jabber.org/protocol/muc#owner";
 const MUC_USER_NS: &str = "http://jabber.org/protocol/muc#user";
 const ROOM_SETUP_ID: &str = "room-setup";
+const CAPS_NS: &str = "http://jabber.org/protocol/caps";
+const DISCO_INFO_NS: &str = "http://jabber.org/protocol/disco#info";
+const PUBSUB_NS: &str = "http://jabber.org/protocol/pubsub";
+const PUBSUB_EVENT_NS: &str = "http://jabber.org/protocol/pubsub#event";
+const DELAY_NS: &str = "urn:xmpp:delay";
+/// Names the node of each account, its payload and the client in its capabilities.
+const PEP_NODE: &str = "urn:lonewolf:bench:pep";
+/// The hash of [`CAPABILITIES`].
+pub(super) const CAPS_VERSION: &str = "yvraiaXL9cUKhmpoAtMUNqdfOk0=";
+pub(super) const CAPABILITIES: &str = "<identity category='client' type='pc' name='lonewolfbench'/><feature var='http://jabber.org/protocol/caps'/><feature var='http://jabber.org/protocol/disco#info'/><feature var='urn:lonewolf:bench:pep+notify'/>";
 pub(super) type Parser<R> = XmppParser<BufReader<R>, GlobalChunkAllocator>;
 type Event = StreamEvent<GlobalChunkAllocator>;
 
@@ -61,7 +74,6 @@ pub(super) fn escape(output: &mut String, value: &str) -> BenchResult<()> {
             '\'' => output.push_str("&apos;"),
             '"' => output.push_str("&quot;"),
             '\t' | '\n' | '\r' => {
-                use std::fmt::Write;
                 write!(output, "&#{};", u32::from(ch)).map_err(|_| failure("xml_encode"))?;
             }
             ch if ch >= '\u{20}' && ch != '\u{fffe}' && ch != '\u{ffff}' => output.push(ch),
@@ -69,6 +81,43 @@ pub(super) fn escape(output: &mut String, value: &str) -> BenchResult<()> {
         }
     }
     Ok(())
+}
+
+/// Tells the server that this session wants the items of the node.
+pub(crate) fn available() -> String {
+    format!(
+        "<presence><c xmlns='{CAPS_NS}' hash='sha-1' node='{PEP_NODE}' ver='{CAPS_VERSION}'/></presence>"
+    )
+}
+
+/// The reply to the server that asks what the capabilities stand for.
+pub(crate) fn capabilities(domain: &str, id: &str) -> BenchResult<String> {
+    let mut stanza = String::from("<iq type='result' to='");
+    escape(&mut stanza, domain)?;
+    stanza.push_str("' id='");
+    escape(&mut stanza, id)?;
+    write!(
+        stanza,
+        "'><query xmlns='{DISCO_INFO_NS}' node='{PEP_NODE}#{CAPS_VERSION}'>{CAPABILITIES}</query></iq>"
+    )
+    .map_err(|_| failure("xml_encode"))?;
+    Ok(stanza)
+}
+
+/// Gives a node its first item, with an ID that no operation has.
+pub(crate) fn publish_first(payload: &str) -> BenchResult<String> {
+    let mut stanza = String::new();
+    publish(&mut stanza, "first", payload)?;
+    Ok(stanza)
+}
+
+/// The item has the ID of the request, so that its notifications name the operation.
+pub(super) fn publish(stanza: &mut String, id: impl Display, payload: &str) -> BenchResult<()> {
+    write!(
+        stanza,
+        "<iq type='set' id='{id}'><pubsub xmlns='{PUBSUB_NS}'><publish node='{PEP_NODE}'><item id='{id}'><data xmlns='{PEP_NODE}'>{payload}</data></item></publish></pubsub></iq>"
+    )
+    .map_err(|_| failure("xml_encode"))
 }
 
 pub(super) fn stream_header(domain: &str) -> BenchResult<String> {
@@ -480,6 +529,141 @@ fn account_of(nickname: &str) -> Option<u32> {
         .flatten()
 }
 
+/// Returns None for a stanza that the reader drops.
+pub(super) fn pep_received(
+    event: Event,
+    bound_jid: &str,
+    route: &PepRoute,
+) -> BenchResult<Option<ReceivedEvent>> {
+    if let StreamEvent::Stanza(parsed) = &event {
+        let stanza = parsed
+            .value()
+            .resolve(parsed.arena())
+            .map_err(|_| failure("xml_arena"))?;
+        if !stanza.stanza_type().is_error() {
+            return Ok(
+                pep_kind(&stanza, bound_jid, route)?.map(|kind| ReceivedEvent {
+                    at: tokio::time::Instant::now(),
+                    kind,
+                }),
+            );
+        }
+    }
+    received(event, bound_jid, None).map(Some)
+}
+
+fn pep_kind<R: ArenaRead>(
+    stanza: &StanzaRef<'_, R>,
+    bound_jid: &str,
+    route: &PepRoute,
+) -> BenchResult<Option<ReceivedKind>> {
+    let from = stanza
+        .from()
+        .map_err(|_| failure("xml_arena"))?
+        .map(|jid| jid.as_str());
+    let own = bound_jid.split('/').next();
+    let id = stanza.id().map_err(|_| failure("xml_arena"))?;
+    Ok(Some(match stanza.stanza_type() {
+        StanzaType::Presence(PresenceType::Available | PresenceType::Unavailable) => {
+            return Ok(None);
+        }
+        StanzaType::Iq(IqType::Get)
+            if stanza
+                .child("query", DISCO_INFO_NS)
+                .map_err(|_| failure("xml_arena"))?
+                .is_some() =>
+        {
+            ReceivedKind::CapabilitiesRequest {
+                id: id.unwrap_or_default().into(),
+            }
+        }
+        StanzaType::Iq(IqType::Result) if from.is_none() || from == own => {
+            ReceivedKind::Published {
+                correlation: id.and_then(CorrelationId::parse),
+            }
+        }
+        StanzaType::Message(MessageType::Headline) => {
+            match stanza
+                .child("event", PUBSUB_EVENT_NS)
+                .map_err(|_| failure("xml_arena"))?
+            {
+                Some(event) => {
+                    let (correlation, valid) = published_item(&event, route.item_bytes)?;
+                    ReceivedKind::Notification {
+                        correlation,
+                        owner: from.and_then(|from| route.accounts.get(from).copied()),
+                        newest: stanza
+                            .child("delay", DELAY_NS)
+                            .map_err(|_| failure("xml_arena"))?
+                            .is_some(),
+                        valid: valid
+                            && stanza
+                                .to()
+                                .map_err(|_| failure("xml_arena"))?
+                                .is_some_and(|to| to.as_str() == bound_jid),
+                    }
+                }
+                None => ReceivedKind::Unexpected,
+            }
+        }
+        _ => ReceivedKind::Unexpected,
+    }))
+}
+
+/// The operation that published the only item of an event, and whether the node and the payload are right.
+fn published_item<R: ArenaRead>(
+    event: &ElementRef<'_, R>,
+    item_bytes: usize,
+) -> BenchResult<(Option<CorrelationId>, bool)> {
+    let Some(items) = only_child(event, "items", PUBSUB_EVENT_NS)? else {
+        return Ok((None, false));
+    };
+    let Some(item) = only_child(&items, "item", PUBSUB_EVENT_NS)? else {
+        return Ok((None, false));
+    };
+    let valid = attr(&items, "node")? == Some(PEP_NODE)
+        && match only_child(&item, "data", PEP_NODE)? {
+            Some(data) => payload(&data)? == (item_bytes, true),
+            None => false,
+        };
+    Ok((attr(&item, "id")?.and_then(CorrelationId::parse), valid))
+}
+
+fn only_child<'a, R: ArenaRead>(
+    parent: &ElementRef<'a, R>,
+    name: &str,
+    namespace: &str,
+) -> BenchResult<Option<ElementRef<'a, R>>> {
+    let mut children = parent.children().map_err(|_| failure("xml_arena"))?;
+    let child = children
+        .next()
+        .transpose()
+        .map_err(|_| failure("xml_arena"))?;
+    Ok(match (child, children.next()) {
+        (Some(NodeRef::Element(child)), None)
+            if child.name() == name && child.namespace() == namespace =>
+        {
+            Some(child)
+        }
+        _ => None,
+    })
+}
+
+/// The length of the text in an element, and whether the element holds only `x` characters.
+fn payload<R: ArenaRead>(element: &ElementRef<'_, R>) -> BenchResult<(usize, bool)> {
+    Ok(match element.text().map_err(|_| failure("xml_arena"))? {
+        Some(text) => (text.len(), text.bytes().all(|byte| byte == b'x')),
+        None => (
+            0,
+            element
+                .children()
+                .map_err(|_| failure("xml_arena"))?
+                .next()
+                .is_none(),
+        ),
+    })
+}
+
 /// None without a body. Only a single body of `x` characters is `ascii_x`.
 fn body<R: ArenaRead>(stanza: &StanzaRef<'_, R>) -> BenchResult<Option<BodyValidation>> {
     let mut bodies = 0;
@@ -489,16 +673,7 @@ fn body<R: ArenaRead>(stanza: &StanzaRef<'_, R>) -> BenchResult<Option<BodyValid
         let child = child.map_err(|_| failure("xml_arena"))?;
         if child.name() == "body" && child.namespace() == CLIENT_NAMESPACE {
             bodies += 1;
-            let text = child.text().map_err(|_| failure("xml_arena"))?;
-            bytes = text.map_or(0, str::len);
-            valid = match text {
-                Some(text) => text.bytes().all(|byte| byte == b'x'),
-                None => child
-                    .children()
-                    .map_err(|_| failure("xml_arena"))?
-                    .next()
-                    .is_none(),
-            };
+            (bytes, valid) = payload(&child)?;
         }
     }
     Ok((bodies > 0).then_some(BodyValidation {

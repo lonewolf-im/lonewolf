@@ -228,30 +228,30 @@ impl ConnectionSet {
             None => &mut context.accounts,
         };
         let settings = &context.config.measurement;
-        let outcome =
-            establish_accounts(Establish {
-                accounts,
-                target,
-                cpu: &context.cpu,
-                connections: &mut context.connections,
-                deadline: context.setup_deadline,
-                concurrency: settings.connect_concurrency,
-                rate: settings.ramp_rate_per_second,
-                interruption: &mut context.interruption,
-                attempts: &mut context.setup_attempts,
-                failures: &mut context.setup_failures,
-                resource: match context.config.scenario {
-                    crate::config::ScenarioConfig::Messages { .. }
-                    | crate::config::ScenarioConfig::Rooms { .. } => context
-                        .report
-                        .run_id
-                        .as_deref()
-                        .ok_or_else(|| failure("message_nonce"))?,
-                    _ => "bench",
-                },
-                scenario: &context.config.scenario,
-            })
-            .await;
+        let outcome = establish_accounts(Establish {
+            accounts,
+            target,
+            cpu: &context.cpu,
+            connections: &mut context.connections,
+            deadline: context.setup_deadline,
+            concurrency: settings.connect_concurrency,
+            rate: settings.ramp_rate_per_second,
+            interruption: &mut context.interruption,
+            attempts: &mut context.setup_attempts,
+            failures: &mut context.setup_failures,
+            resource: match context.config.scenario {
+                crate::config::ScenarioConfig::Messages { .. }
+                | crate::config::ScenarioConfig::Rooms { .. }
+                | crate::config::ScenarioConfig::Pep { .. } => context
+                    .report
+                    .run_id
+                    .as_deref()
+                    .ok_or_else(|| failure("message_nonce"))?,
+                _ => "bench",
+            },
+            scenario: &context.config.scenario,
+        })
+        .await;
         let first = accounts
             .first()
             .and_then(PreparedAccount::cached_scram_iterations);
@@ -337,6 +337,10 @@ enum Workload {
         layout: Arc<RoomLayout>,
         body_bytes: usize,
     },
+    Pep {
+        setup: Arc<client::MessageSetup>,
+        route: client::PepRoute,
+    },
 }
 
 async fn establish_accounts(setup: Establish<'_>) -> BenchResult<()> {
@@ -411,6 +415,24 @@ async fn establish_accounts(setup: Establish<'_>) -> BenchResult<()> {
                 body_bytes: *body_bytes,
             })
         }
+        crate::config::ScenarioConfig::Pep { item_bytes, .. } => {
+            let setup = Arc::new(client::MessageSetup::publish(Arc::<str>::from(
+                "x".repeat(*item_bytes),
+            ))?);
+            connections.message_payload = Some(setup.payload());
+            let accounts = accounts
+                .iter()
+                .zip(0..)
+                .map(|(account, index)| (account.bare_jid().to_owned(), index))
+                .collect();
+            Some(Workload::Pep {
+                setup,
+                route: client::PepRoute {
+                    accounts: Arc::new(accounts),
+                    item_bytes: *item_bytes,
+                },
+            })
+        }
         _ => None,
     };
     let mut accounts = accounts.iter_mut().enumerate();
@@ -460,6 +482,10 @@ async fn establish_accounts(setup: Establish<'_>) -> BenchResult<()> {
                                         nickname: RoomLayout::nickname(account),
                                         body_bytes,
                                     })?;
+                                }
+                                Some(Workload::Pep { setup, route }) => {
+                                    session.configure_messages(&setup)?;
+                                    session.set_pep_route(route)?;
                                 }
                                 None => {}
                             }

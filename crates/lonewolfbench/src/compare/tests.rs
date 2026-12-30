@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::report::{
-    RESULT_FILE, ReasonCode, RunReason,
+    RESULT_FILE, ReasonCode, RunReason, summary,
     tests::{TestResult, sample_report},
 };
 use std::os::unix::fs::PermissionsExt;
@@ -226,5 +226,104 @@ fn room_comparisons_list_delivery_metrics_and_cpu_per_delivery() -> TestResult {
         let cpu = metric(&report, "ratios.server_cpu_per_delivery_us").ok_or("cpu")?;
         assert_eq!(cpu.baseline, None);
     }
+    Ok(())
+}
+
+#[test]
+fn every_counter_of_a_publish_shows_in_the_summary_and_the_comparison() -> TestResult {
+    let mut run = sample_report("pep")?;
+    run.counters.deliveries_expected = 20_000;
+    run.counters.deliveries_on_time = 15_000;
+    let counters = serde_json::to_value(&run.counters)?;
+    for (name, value) in counters.as_object().ok_or("counters")? {
+        let is_shown = ["replies_", "publishes_", "deliveries_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || ["received_on_time", "unreceived_send_failed"].contains(&name.as_str());
+        if !is_shown {
+            continue;
+        }
+        let mut changed = counters.clone();
+        changed[name] = (value.as_u64().ok_or("count")? * 2 + 100).into();
+        let mut other = run.clone();
+        other.counters = serde_json::from_value(changed)?;
+        let has_row = compare_runs(&run, &other).metrics.iter().any(|metric| {
+            metric.section == Section::Outcome && metric.baseline != metric.candidate
+        });
+        assert!(has_row, "{name}");
+        assert_ne!(summary::render(&run), summary::render(&other), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
+fn pep_comparisons_list_replies_refusals_notifications_and_cpu_per_publish() -> TestResult {
+    let mut run = sample_report("pep")?;
+    run.counters.replies_on_time = 800;
+    run.counters.publishes_refused = 3;
+    run.counters.deliveries_expected = 20_000;
+    run.counters.deliveries_on_time = 15_000;
+    run.rates.window_seconds = Some(60.0);
+    let report = compare_runs(&run, &run);
+    let keys: Vec<_> = report
+        .metrics
+        .iter()
+        .filter(|metric| metric.section != Section::Resources)
+        .map(|metric| metric.key.as_str())
+        .collect();
+    let mut expected = vec![
+        "rates.offered_rate_per_second".to_owned(),
+        "rates.dispatched_in_window_per_second".into(),
+        "counters.driver_skips".into(),
+        "ratios.replies_on_time".into(),
+        "counters.replies_late".into(),
+        "counters.replies_missing".into(),
+        "counters.publishes_refused".into(),
+        "counters.failed".into(),
+        "ratios.on_time".into(),
+        "rates.deliveries_per_second".into(),
+        "ratios.deliveries_on_time".into(),
+        "counters.deliveries_late".into(),
+        "counters.deliveries_missing".into(),
+        "counters.unexpected_disconnects".into(),
+    ];
+    for kind in [
+        "publish_schedule_to_reply",
+        "publish_schedule_to_notification",
+        "message_schedule_to_receive",
+    ] {
+        for quantile in ["p50", "p95", "p99", "max"] {
+            expected.push(format!("latencies.{kind}.{quantile}"));
+        }
+    }
+    expected.push("latencies.dispatch_scheduling_lag.p99".into());
+    assert_eq!(keys, expected);
+    for (key, value) in [
+        ("ratios.replies_on_time", 0.8),
+        ("counters.publishes_refused", 3.0),
+        ("ratios.deliveries_on_time", 0.75),
+        ("ratios.server_cpu_per_publish_us", 37_500.0),
+    ] {
+        assert_eq!(
+            metric(&report, key).ok_or(key)?.baseline,
+            Some(value),
+            "{key}"
+        );
+    }
+    assert!(metric(&report, "ratios.server_cpu_per_delivery_us").is_none());
+
+    let mut other = run.clone();
+    other.config.scenario = ScenarioConfig::Pep {
+        groups: 10,
+        accounts_per_group: 20,
+        rate_per_second: 100,
+        item_bytes: 100_000,
+    };
+    let report = compare_runs(&run, &other);
+    assert!(!report.comparable);
+    assert!(
+        report.refusals[0]
+            .contains("pep with 10 groups of 20 accounts at 100/s and 100000-byte items")
+    );
     Ok(())
 }

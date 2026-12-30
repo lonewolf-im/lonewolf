@@ -25,9 +25,10 @@ pub enum LedgerTopology {
     Churn {
         accounts: NonZeroU32,
     },
-    Rooms {
-        rooms: NonZeroU32,
-        occupants: NonZeroU32,
+    /// Every member of a group gets each operation of the group.
+    Groups {
+        groups: NonZeroU32,
+        members: NonZeroU32,
     },
 }
 
@@ -36,7 +37,7 @@ impl LedgerTopology {
         match self {
             Self::Messages { pairs } => u64::from(pairs.get()) * 2,
             Self::Churn { accounts } => accounts.get().into(),
-            Self::Rooms { rooms, occupants } => u64::from(rooms.get()) * u64::from(occupants.get()),
+            Self::Groups { groups, members } => u64::from(groups.get()) * u64::from(members.get()),
         }
     }
 }
@@ -60,8 +61,8 @@ pub enum RouteIdentity {
     Churn {
         account_index: u32,
     },
-    Room {
-        room: u32,
+    Group {
+        group: u32,
         sender_index: u32,
     },
 }
@@ -157,6 +158,11 @@ pub enum OperationEvent {
         operation: OperationId,
         at: Instant,
     },
+    /// The server refused the operation for now, which ends it.
+    Refused {
+        operation: OperationId,
+        at: Instant,
+    },
     Deadline {
         at: Instant,
     },
@@ -209,6 +215,7 @@ struct Active {
     expired: bool,
     connection_closed: bool,
     send_failed: bool,
+    refused: bool,
     churn_terminal: bool,
 }
 
@@ -350,13 +357,13 @@ impl Ledger {
             LedgerTopology::Churn { accounts } => RouteIdentity::Churn {
                 account_index: (sequence % u64::from(accounts.get())) as u32,
             },
-            LedgerTopology::Rooms { rooms, occupants } => {
-                let rooms = u64::from(rooms.get());
-                let occupants = u64::from(occupants.get());
-                let room = sequence % rooms;
-                RouteIdentity::Room {
-                    room: room as u32,
-                    sender_index: (room * occupants + (sequence / rooms) % occupants) as u32,
+            LedgerTopology::Groups { groups, members } => {
+                let groups = u64::from(groups.get());
+                let members = u64::from(members.get());
+                let group = sequence % groups;
+                RouteIdentity::Group {
+                    group: group as u32,
+                    sender_index: (group * members + (sequence / groups) % members) as u32,
                 }
             }
         })
@@ -435,6 +442,7 @@ impl Ledger {
                 expired: false,
                 connection_closed: false,
                 send_failed: false,
+                refused: false,
                 churn_terminal: false,
             },
         );
@@ -584,9 +592,8 @@ impl Ledger {
                             let sender = (sequence % u64::from(pairs.get())) as u32 * 2;
                             session_index == sender || session_index == sender + 1
                         }
-                        LedgerTopology::Rooms { rooms, occupants } => {
-                            sequence % u64::from(rooms.get())
-                                == u64::from(session_index / occupants)
+                        LedgerTopology::Groups { groups, members } => {
+                            sequence % u64::from(groups.get()) == u64::from(session_index / members)
                         }
                         LedgerTopology::Churn { .. } => false,
                     };
@@ -679,6 +686,17 @@ impl Ledger {
                     Ok(Samples::default())
                 })
             }
+            OperationEvent::Refused { operation, at } => {
+                self.with_active(operation, |this, active| {
+                    this.elapsed(at, active.scheduled)?;
+                    if active.refused || active.receipt.is_some() {
+                        return Err(this.accounting("refusal of a finished operation"));
+                    }
+                    increment(&mut this.counters.publishes_refused, 1, &mut this.reasons)?;
+                    active.refused = true;
+                    Ok(Samples::default())
+                })
+            }
             OperationEvent::ChurnFinished {
                 operation,
                 account_index,
@@ -713,7 +731,7 @@ impl Ledger {
             .ok_or_else(|| self.accounting("event after settlement"))?;
         let result = f(self, &mut active);
         let settled = active.churn_terminal
-            || (active.on_time
+            || ((active.on_time || active.refused)
                 && active.started.is_some()
                 && active.write != WriteOutcome::Pending);
         if settled {
@@ -967,7 +985,7 @@ impl Ledger {
                     if active.write == WriteOutcome::Pending {
                         let _ = increment(&mut self.counters.write_cancelled, 1, &mut self.reasons);
                     }
-                    if !active.on_time {
+                    if !active.on_time && !active.refused {
                         let category = if active.write == WriteOutcome::Failed || active.send_failed
                         {
                             &mut self.counters.unreceived_send_failed
@@ -992,6 +1010,7 @@ impl Ledger {
             c.unreceived_timeout,
             c.unreceived_connection_closed,
             c.unreceived_send_failed,
+            c.publishes_refused,
             c.late_receipts,
             c.duplicates,
             c.unknown_ids,
@@ -1037,7 +1056,7 @@ impl Ledger {
             ])?
             && c.dispatched == sum(&[c.dispatched_in_window, c.dispatched_during_drain])?
             && match self.context.topology {
-                LedgerTopology::Messages { .. } | LedgerTopology::Rooms { .. } => {
+                LedgerTopology::Messages { .. } | LedgerTopology::Groups { .. } => {
                     c.dispatched == sum(&[c.write_succeeded, c.write_failed, c.write_cancelled])?
                         && c.dispatched
                             == sum(&[
@@ -1046,6 +1065,7 @@ impl Ledger {
                                 c.unreceived_connection_closed,
                                 c.unreceived_send_failed,
                                 c.unreceived_cancelled,
+                                c.publishes_refused,
                             ])?
                         && c.received_on_time
                             == sum(&[c.received_in_window, c.received_during_drain])?

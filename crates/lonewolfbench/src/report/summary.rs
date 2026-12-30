@@ -169,6 +169,17 @@ fn overview(text: &mut String, report: &RunReport) {
             count(rate_per_second.into()),
             if persistent { ", persistent" } else { "" }
         ),
+        ScenarioConfig::Pep {
+            groups,
+            accounts_per_group,
+            rate_per_second,
+            item_bytes,
+        } => format!(
+            "{} of {}, {} publishes/s in total, {item_bytes}-byte items",
+            counted(groups, "group", "groups"),
+            counted(accounts_per_group, "account", "accounts"),
+            count(rate_per_second.into())
+        ),
     };
     let m = &report.config.measurement;
     let _ = writeln!(
@@ -248,6 +259,7 @@ fn failure_breakdown(report: &RunReport) -> String {
         ("timed out", c.unreceived_timeout),
         ("lost with their connection", c.unreceived_connection_closed),
         ("failed to send", c.write_failed + c.unreceived_send_failed),
+        ("refused because too many changes wait", c.publishes_refused),
         ("received late", c.late_receipts),
         ("duplicated", c.duplicates),
         ("misrouted", c.wrong_recipient + c.unknown_ids),
@@ -354,7 +366,9 @@ fn outcome(text: &mut String, report: &RunReport) {
             );
             line("Peak concurrent sessions", count(c.peak_connections));
         }
-        ScenarioConfig::Rooms { .. } => {
+        ScenarioConfig::Rooms { .. } | ScenarioConfig::Pep { .. } => {
+            let pep = matches!(report.config.scenario, ScenarioConfig::Pep { .. });
+            let copies = if pep { "Notifications" } else { "Deliveries" };
             line(
                 "Scheduled",
                 format!(
@@ -371,8 +385,28 @@ fn outcome(text: &mut String, report: &RunReport) {
                     per_second(r.dispatched_in_window_per_second)
                 ),
             );
+            if pep {
+                line(
+                    "Replies on time",
+                    format!(
+                        "{}, {} of sent",
+                        count(c.replies_on_time),
+                        percent(c.replies_on_time, c.dispatched)
+                    ),
+                );
+                line("Replies late", count(c.replies_late));
+                line("Replies missing", count(c.replies_missing));
+                line(
+                    "Refused because too many changes wait",
+                    count(c.publishes_refused),
+                );
+            }
             line(
-                "Delivered to every occupant on time",
+                if pep {
+                    "Answered and notified to the whole group on time"
+                } else {
+                    "Delivered to every occupant on time"
+                },
                 format!(
                     "{}, {} of sent ({})",
                     count(c.received_on_time),
@@ -381,7 +415,7 @@ fn outcome(text: &mut String, report: &RunReport) {
                 ),
             );
             line(
-                "Deliveries on time",
+                &format!("{copies} on time"),
                 format!(
                     "{}, {} of expected ({})",
                     count(c.deliveries_on_time),
@@ -389,8 +423,8 @@ fn outcome(text: &mut String, report: &RunReport) {
                     per_second(r.deliveries_per_second)
                 ),
             );
-            line("Deliveries late", count(c.deliveries_late));
-            line("Deliveries missing", count(c.deliveries_missing));
+            line(&format!("{copies} late"), count(c.deliveries_late));
+            line(&format!("{copies} missing"), count(c.deliveries_missing));
             let bytes = c.serialized_stanza_bytes_write_succeeded;
             if bytes > 0 {
                 line(

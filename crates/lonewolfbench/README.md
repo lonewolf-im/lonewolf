@@ -26,6 +26,7 @@ only available on Linux.
 | `idle` | Opens `connections` sessions and keeps them open without sending anything. | Server memory per connection, unexpected disconnects. |
 | `messages` | Opens `pairs` sender and receiver sessions. Senders send chat messages with a `body_bytes` body to their receiver at a fixed total `rate_per_second`. | Delivery latency, on-time deliveries, server CPU. |
 | `rooms` | Opens `rooms` x `occupants_per_room` sessions and fills one chat room (XEP-0045) with each group. Occupants send `groupchat` messages with a `body_bytes` body at a fixed total `rate_per_second` over all rooms. The room reflects each message to every occupant, the sender included. | Deliveries per second, missing deliveries, latency to the last occupant, server CPU per delivery. |
+| `pep` | Opens `groups` x `accounts_per_group` sessions. The accounts of a group are contacts of each other, and each session asks for the notifications of one personal eventing node (XEP-0163). Accounts publish items of `item_bytes` to their own node at a fixed total `rate_per_second` over all groups. The server stores each item, answers the publisher and notifies every session of the group, the publisher's own included. | Latency to the reply, latency to the last notification, refused publishes, server CPU per publish. |
 | `churn` | Repeats full connect, STARTTLS, authenticate, bind and close cycles over `accounts` at a fixed total `rate_per_second`. | Per-stage login latency, clean cycles per second. |
 
 All sessions use STARTTLS and SCRAM-SHA-256. TLS session resumption is
@@ -76,7 +77,15 @@ The local server uses a fixed benchmark policy: SCRAM-SHA-256 only, one
 resource per account, the roster and offline extensions, and rate limits high
 enough not to interfere. It is not a recommended production configuration. A
 `rooms` workload also needs `muc` in `extensions`, and it raises the server's
-occupant limit to `occupants_per_room` when that is over 256.
+occupant limit to `occupants_per_room` when that is over 256. A `pep` workload
+needs `roster`, `disco` and `pep` in `extensions`. It fills the rosters before
+the server starts, and it sets the server's item limit to `item_bytes` plus
+1,024 bytes for the markup.
+
+The database is in the temporary directory of the system. When that is a file
+system in memory, such as `/tmp` on many Linux distributions, a write never
+waits for a disk. Set `TMPDIR` to a directory on a disk to include that wait.
+It matters most for `pep`, which writes to the database for each publish.
 
 The server and the tool share the same machine and compete for CPU and memory.
 `server_workers` and `driver_workers` set the thread count of each side.
@@ -91,6 +100,8 @@ The server and the tool share the same machine and compete for CPU and memory.
 | `examples/bench/rooms.toml` | 10 rooms of 50 occupants, 100 messages/s, 5,000 deliveries/s. |
 | `examples/bench/rooms-large.toml` | 1 room of 250 occupants, 40 messages/s, 10,000 deliveries/s. It shows the limit of one room, which one task serves. |
 | `examples/bench/rooms-persistent.toml` | As `rooms.toml` with persistent rooms. Use it to measure room archives. |
+| `examples/bench/pep.toml` | 10 groups of 20 contacts, 100 publishes/s of 256-byte items, 2,000 notifications/s. |
+| `examples/bench/pep-avatars.toml` | 10 groups of 10 contacts, 50 publishes/s of 100,000-byte items, 500 notifications/s. The items have the size of an avatar. |
 | `examples/bench/remote.toml` | Template for a remote server. |
 
 The local examples use 10 s of warmup, 60 s of measurement and a ramp of 100
@@ -135,6 +146,7 @@ the file's directory. Unknown keys are rejected.
 | `messages` | `pairs = 50`, `rate_per_second = 1000`, `body_bytes = 256` |
 | `churn` | `accounts = 64`, `rate_per_second = 20` |
 | `rooms` | `rooms = 10`, `occupants_per_room = 50`, `rate_per_second = 100`, `body_bytes = 256`, `persistent = false` |
+| `pep` | `groups = 10`, `accounts_per_group = 20`, `rate_per_second = 100`, `item_bytes = 256` |
 
 Rates are totals across all pairs or accounts. A message workload uses two
 accounts per pair: account 0 sends to account 1, account 2 sends to account 3,
@@ -151,6 +163,19 @@ the total of messages over all rooms. These limits also apply:
 | `rate_per_second` | `rate_per_second` x `occupants_per_room` can be at most 250,000 deliveries per second. |
 | `persistent` | `true` needs a local target, because the rooms would stay on a remote server. |
 
+In a personal eventing workload, `rate_per_second` is the total of publishes
+over all groups, and accounts take turns to publish. These limits also apply:
+
+| Key | Accepted values |
+| --- | --- |
+| `groups` | 1 to 1,000. |
+| `accounts_per_group` | 2 to 200. |
+| `item_bytes` | 1 to 240,000. It counts the text of an item without its markup. `item_bytes` x `accounts_per_group` can be at most 12,000,000 bytes, because the server queues the newest items of a whole group for each session that comes online. |
+| `rate_per_second` | `rate_per_second` x `accounts_per_group` can be at most 250,000 notifications per second. |
+
+This workload needs a local target, because the contacts and the published
+items would stay on a remote server.
+
 ### `[measurement]`
 
 The examples override several of these defaults.
@@ -160,7 +185,7 @@ The examples override several of these defaults.
 | `warmup_ms` | `10000` | Load applied before the measurement window. Not reported. |
 | `duration_ms` | `60000` | Length of the measurement window. |
 | `operation_timeout_ms` | `10000` | Time an operation has, counted from its scheduled slot, before it times out. |
-| `setup_timeout_ms` | `900000` | Time allowed for everything before warmup: starting the server, creating accounts, connecting and, for `rooms`, filling the rooms. |
+| `setup_timeout_ms` | `900000` | Time allowed for everything before warmup: starting the server, creating accounts, connecting and, for `rooms` and `pep`, filling the rooms or the nodes. |
 | `shutdown_timeout_ms` | `10000` | Time allowed for closing sessions and stopping the server. |
 | `ramp_rate_per_second` | `10` | Highest rate of new sessions while connecting before warmup. The server's default policy allows 10 new connections per second from one address, so raise this for a remote server only when its policy allows more. |
 | `connect_concurrency` | `16` | Connection attempts in flight while connecting. |
@@ -207,15 +232,15 @@ degraded run says whether the driver or the server fell behind:
   driver started operations too late. The driver may be the bottleneck, not
   the server.
 - **Did not succeed on time** lists operations that timed out, failed, were
-  misrouted or lost their connection. These point at the server or the
-  network.
+  refused, were misrouted or lost their connection. These point at the server
+  or the network.
 
 A run fails instead of degrading when nothing succeeds during the measurement,
 or when a local server exits on its own.
 
-A degraded warmup does not stop the run. For messages, rooms and churn it does
-not affect the status either. For idle, a connection lost during warmup still
-degrades the run, because the measurement then holds fewer connections.
+A degraded warmup does not stop the run. For messages, rooms, pep and churn it
+does not affect the status either. For idle, a connection lost during warmup
+still degrades the run, because the measurement then holds fewer connections.
 
 The most useful fields in `result.json`:
 
@@ -225,6 +250,7 @@ The most useful fields in `result.json`:
 | `idle` | `counters.connections_at_measurement_end`, `telemetry.server.incremental_rss_per_connection_bytes` |
 | `messages` | `counters.dispatched`, `counters.received_on_time`, `latencies.message_schedule_to_receive` |
 | `rooms` | `rates.deliveries_per_second`, `counters.deliveries_expected`, `counters.deliveries_on_time`, `counters.deliveries_late`, `counters.deliveries_missing`, `latencies.message_schedule_to_occupant`, `latencies.message_schedule_to_receive` |
+| `pep` | `counters.replies_on_time`, `counters.replies_late`, `counters.replies_missing`, `counters.publishes_refused`, the `counters.deliveries_*` fields of `rooms`, `latencies.publish_schedule_to_reply`, `latencies.publish_schedule_to_notification`, `latencies.message_schedule_to_receive` |
 | `churn` | `rates.closed_cycles_per_second`, `latencies.login_connect_to_bound`, plus `tcp_connect`, `starttls`, `authenticate`, `bind` and `close` |
 
 Each resource field is an object. Read its `value` together with its
@@ -240,6 +266,34 @@ time. `message_schedule_to_receive` has one sample for each message, and it
 ends when the last occupant has its copy. A server drops the copy of an
 occupant whose queue is full without an error. `deliveries_missing` shows these
 copies, and their messages count as timed out.
+
+In a `pep` run, a delivery is one notification that one session receives, and
+three latencies show the steps of a publish:
+
+- `publish_schedule_to_reply` ends when the publisher has the reply of the
+  server. A slower write or check moves this latency and the two below.
+- `publish_schedule_to_notification` has one sample for each notification on
+  time.
+- `message_schedule_to_receive` has one sample for each publish, and it ends
+  when the last session of the group has its notification. When only the
+  notifications get slower, this latency grows and the first one does not.
+
+A publish counts in `received_on_time` when its reply and all its
+notifications came on time.
+
+The server refuses a publish with `resource-constraint` when the changes that
+wait for their notifications take all 32 places of the account. A stored item,
+its markup included, takes one place for each 65,536 bytes or part of them. So
+32 small items can wait, 16 items of 100,000 bytes or 8 of 240,000 bytes.
+`publishes_refused` counts the refused publishes, and the tool expects no
+notifications for them. Any other error counts as a failed operation.
+
+`compare` also shows the server CPU for each publish with a reply on time.
+`summary.md` shows the CPU only in cores.
+
+Before the warmup, the tool gives each node a first item and waits until every
+session has the newest item of each node of its group. These items never count
+as deliveries.
 
 ## Comparing runs
 
@@ -345,10 +399,10 @@ For a `rooms` workload, the server must serve rooms at
 
 ## Limits
 
-- **SCRAM key derivation.** Each idle, messages or rooms session, and each churn
-  account once, derives SCRAM keys with 100,000 PBKDF2 iterations. Local mode
-  also derives each account's server credentials before starting the server. The tool runs this work on all CPU
-  cores. On a 24-core desktop, creating 1,000 local accounts takes about 2 s,
+- **SCRAM key derivation.** Each idle, messages, rooms or pep session, and each
+  churn account once, derives SCRAM keys with 100,000 PBKDF2 iterations. Local
+  mode also derives each account's server credentials before starting the
+  server. The tool runs this work on all CPU cores. On a 24-core desktop, creating 1,000 local accounts takes about 2 s,
   and connecting them at a ramp of 200 sessions per second takes 5 s.
 - **Per-sender rate.** Each sender queues one message behind the one it is
   writing. If it is still busy when its next slot comes, the slot is skipped
@@ -356,9 +410,9 @@ For a `rooms` workload, the server must serve rooms at
   per sender) skipped between 0% and 4% of the slots from one run to the next,
   while 500 pairs at the same rate skipped none. Spread a high rate over more
   pairs.
-- **Room deliveries.** The tool reads every delivery, so in local mode a high
-  delivery rate also loads the CPU that the server needs. When a run skips
-  messages, raise `driver_workers` and repeat it.
+- **Room deliveries and notifications.** The tool reads every copy, so in local
+  mode a high delivery rate also loads the CPU that the server needs. When a
+  run skips operations, raise `driver_workers` and repeat it.
 - **File descriptors.** The tool needs one descriptor per account plus 128.
   In local mode, the server needs the same plus 8 per worker. The tool checks
   `ulimit -n` before it starts.

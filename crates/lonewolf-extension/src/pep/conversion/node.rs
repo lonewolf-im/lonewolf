@@ -275,10 +275,11 @@ impl ListItem {
             },
             stored: self.stored,
         };
+        let limit = profile.item_bytes(LEGACY_NAMESPACE);
         let check = |text| {
             if is_deleted() {
                 Err(Denial::Hidden)
-            } else if text > profile.max_item_bytes.get() {
+            } else if text > limit {
                 Err(ListFault::TooBig.into())
             } else {
                 Ok(())
@@ -287,7 +288,7 @@ impl ListItem {
         let mut arena = scratch()?;
         let list = view.build_in(transaction, check, &mut arena).await?;
         let list = list.resolve(&arena).map_err(Refusal::from)?;
-        let payload = encode_payload(&list, Inherited::default(), profile, &mut scratch()?).await?;
+        let payload = encode_payload(&list, Inherited::default(), limit, &mut scratch()?).await?;
         Ok(StoredPubsubItem {
             payload,
             ..self.item

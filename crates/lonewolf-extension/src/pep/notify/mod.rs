@@ -61,6 +61,9 @@ const MAX_RETRACTIONS: usize = 64;
 /// and the addresses and the node name can add about 20 KiB.
 const MAX_RETRACTION_BYTES: usize = 32_768;
 
+/// A larger item takes several places among the changes that wait.
+const MAX_BYTES_PER_PLACE: usize = 65_536;
+
 /// Contacts and nodes that one piece of work gets to before others have their turn.
 const MAX_WORK: usize = 128;
 
@@ -103,13 +106,13 @@ impl Changes {
         &self.pending.node
     }
 
-    /// How many places they take among the changes that wait, so that a list of new items cannot hide as one change.
+    /// How many places they take among the changes that wait, so that neither a list of new items nor a large one can
+    /// hide as one change.
     fn weight(&self) -> usize {
-        self.events
-            .iter()
-            .filter(|event| is_item(event))
-            .count()
-            .max(1)
+        let items = self.events.iter().filter(|event| is_item(event)).count();
+        let parts = self.payloads.iter();
+        let parts = parts.map(|payload| payload.len().div_ceil(MAX_BYTES_PER_PLACE));
+        items.max(parts.sum()).max(1)
     }
 }
 

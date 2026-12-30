@@ -905,7 +905,7 @@ fn reference_configuration_settings_match_documented_defaults() -> TestResult {
                     toml::Table::from_iter([
                         ("max_nodes".into(), toml::Value::Integer(128)),
                         ("max_items".into(), toml::Value::Integer(1_024)),
-                        ("max_item_bytes".into(), toml::Value::Integer(65_536)),
+                        ("max_item_bytes".into(), toml::Value::Integer(240_000)),
                         ("max_bytes".into(), toml::Value::Integer(4_194_304)),
                     ]),
                 ),

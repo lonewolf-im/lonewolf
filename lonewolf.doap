@@ -179,7 +179,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0048.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.2</xmpp:version>
-        <xmpp:note xml:lang="en">Clients that keep one bookmark list, in the storage:bookmarks node or in private XML, share their rooms with clients of native bookmarks. Clients that ask for the node are sent the whole list after a change, unless it exceeds the size limit of an item. Unknown parts of a room are not kept. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Clients that keep one bookmark list, in the storage:bookmarks node or in private XML, share their rooms with clients of native bookmarks. Clients that ask for the node are sent the whole list after a change, unless it is larger than 64 KiB. Unknown parts of a room are not kept. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

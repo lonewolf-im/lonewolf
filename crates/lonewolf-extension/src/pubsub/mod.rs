@@ -45,6 +45,9 @@ pub const OWNER_NAMESPACE: &str = "http://jabber.org/protocol/pubsub#owner";
 pub const EVENT_NAMESPACE: &str = "http://jabber.org/protocol/pubsub#event";
 pub const ERRORS_NAMESPACE: &str = "http://jabber.org/protocol/pubsub#errors";
 
+/// The most bytes of an item besides its text, because parsed markup takes up to 57 times its bytes.
+pub(crate) const MAX_MARKUP_BYTES: usize = 65_536;
+
 /// Fixed per adapter.
 #[derive(Clone, Debug)]
 pub struct Profile {
@@ -54,7 +57,7 @@ pub struct Profile {
     pub reserved: Vec<(&'static str, NodeConfig)>,
     /// Caps the items of every node, and is what `max` stands for.
     pub max_items: NonZeroU32,
-    /// Counts the payload as it is stored.
+    /// Counts the payload as it is stored. An item of a reserved node has at most 65,536 bytes.
     pub max_item_bytes: NonZeroUsize,
     pub quota: PubsubQuota,
 }
@@ -69,6 +72,13 @@ impl Profile {
     /// The configuration of a new node.
     pub(crate) fn defaults_of(&self, node: &str) -> &NodeConfig {
         self.reserved(node).unwrap_or(&self.defaults)
+    }
+
+    /// The most bytes that a new item of the node can have.
+    pub(crate) fn item_bytes(&self, node: &str) -> usize {
+        let limit = self.max_item_bytes.get();
+        self.reserved(node)
+            .map_or(limit, |_| limit.min(MAX_MARKUP_BYTES))
     }
 
     /// The configuration of a stored node, or `None` when it cannot be read. A reserved node has its own access model,

@@ -7,8 +7,8 @@ use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, mutually_subscribe};
 
 use super::fixtures::{
-    EXTENSIONS, INFO, NOT_FOUND, PUBSUB, TUNE, ask_at, assert_refused, close, commits,
-    expect_items, expect_news, expect_refusal, expect_settings, item, item_with, publish,
+    EXTENSIONS, INFO, PUBSUB, TUNE, ask_at, assert_refused, close, commits, expect_items,
+    expect_news, expect_nothing_found, expect_settings, item, item_with, publish,
     receive_other_than_presence, retract, retraction, stored, user, want,
 };
 
@@ -315,7 +315,7 @@ fn a_list_stored_without_personal_eventing_shows_no_room_until_a_client_saves_it
     reconfigure(&mut suite, WITHOUT, &with)?;
     let mut phone = connect(&suite, "phone")?;
     let all = format!("<items node='{NATIVE}'/>");
-    expect_refusal(&mut phone, "get", &all, NOT_FOUND)?;
+    expect_nothing_found(&mut phone, &all)?;
     let mut desk = connect(&suite, "desk")?;
     expect_list(&mut desk, URL)?;
     close([phone, desk])?;

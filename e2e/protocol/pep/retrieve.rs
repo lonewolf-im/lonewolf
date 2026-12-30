@@ -3,7 +3,7 @@
 use crate::support::TestResult;
 
 use super::fixtures::{
-    NOT_FOUND, TUNE, expect_items, expect_owner_refusal, expect_refusal, paged, publish,
+    TUNE, expect_items, expect_nothing_found, expect_owner_refusal, expect_refusal, paged, publish,
     publish_options, publish_with, retract, retrieve, suite, user,
 };
 
@@ -24,7 +24,7 @@ fn named_items_empty_nodes_and_missing_nodes_are_told_apart() -> TestResult {
     publish(&mut alice, "empty", "a", TUNE)?;
     retract(&mut alice, "empty", "a")?;
     expect_items(&mut alice, "empty", "")?;
-    expect_refusal(&mut alice, "get", "<items node='missing'/>", NOT_FOUND)?;
+    expect_nothing_found(&mut alice, "<items node='missing'/>")?;
     alice.close()
 }
 

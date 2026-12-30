@@ -124,9 +124,11 @@
 # max_nodes = 128
 # Limit how many items one node keeps. When a node is full, each new item replaces the oldest one.
 # max_items = 1_024
-# Limit the size of one item in bytes. Raise this value when clients publish large avatars.
+# Limit the size of one item in bytes. The default leaves room for a photo as an avatar.
+# Keep this limit below max_stanza_bytes of the client listeners. Otherwise, a client that publishes a larger item loses its connection instead of getting an error.
 # The size counts stored XML, including the namespace, language, and whitespace markup that Lonewolf adds.
-# max_item_bytes = 65_536
+# Tags, attributes, and escaped characters can take up to 65_536 bytes of an item. A bookmark is limited to 65_536 bytes in all.
+# max_item_bytes = 240_000
 # Limit the bytes that one account keeps in all its nodes.
 # Subscriptions to these nodes count too. Contacts can add them only while the account uses less than half of this limit.
 # max_bytes = 4_194_304

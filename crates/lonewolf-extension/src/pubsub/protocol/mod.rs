@@ -727,7 +727,7 @@ impl Refusal {
                 };
             }
             Self::PayloadTooComplex => {
-                "The item payload has too many elements or attributes. Simplify the payload."
+                "The item payload has too many elements, attributes or escaped characters. Simplify the payload."
             }
             Self::TooLong => {
                 "The node name, the item name or the node configuration is too long. Use a shorter value."

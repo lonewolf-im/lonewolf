@@ -3,11 +3,11 @@
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, mutually_subscribe};
 
 use super::fixtures::{
-    CLIENT_NODE, EXTENSIONS, NOT_FOUND, PUBSUB, Refusal, TUNE, answer, ask_at, assert_refused,
-    capabilities, check_notification, close, expect_items, expect_news, expect_refusal,
-    expect_request, expect_settings, item_with, manage, publish, publish_options, publish_with,
-    publishing, receive_other_than_presence, request, retract, retraction, subscribe_to_items,
-    user, want,
+    CLIENT_NODE, EXTENSIONS, PUBSUB, Refusal, TUNE, answer, ask_at, assert_nothing_found,
+    assert_refused, capabilities, check_notification, close, expect_items, expect_news,
+    expect_nothing_found, expect_refusal, expect_request, expect_settings, item_with, manage,
+    publish, publish_options, publish_with, publishing, receive_other_than_presence, request,
+    retract, retraction, subscribe_to_items, user, want,
 };
 use super::private_bookmarks::{
     ALICE, BOB, DESK, LEGACY, NATIVE, PHONE, URL, conversions, expect_list, expect_no_more_news,
@@ -73,7 +73,7 @@ fn an_account_that_never_published_a_list_reads_its_native_bookmarks_as_one() ->
     let suite = suite("")?;
     let mut desk = user(&suite, "alice")?;
     let all = format!("<items node='{LEGACY}'/>");
-    expect_refusal(&mut desk, "get", &all, NOT_FOUND)?;
+    expect_nothing_found(&mut desk, &all)?;
     publish(&mut desk, NATIVE, "a@r", &native("A"))?;
     expect_node(&mut desk, &room("a@r", "A"))?;
     let one = format!("<items node='{LEGACY}'><item id='{CURRENT}'/></items>");
@@ -204,7 +204,7 @@ fn the_legacy_node_is_created_private_and_stays_private() -> TestResult {
     expect_refusal(&mut desk, "set", &publish, NO_SUCH_ACCESS)?;
     for node in [LEGACY, NATIVE] {
         let items = format!("<items node='{node}'/>");
-        expect_refusal(&mut desk, "get", &items, NOT_FOUND)?;
+        expect_nothing_found(&mut desk, &items)?;
     }
 
     let as_clients_send = publish_options(&[
@@ -235,7 +235,7 @@ fn a_contact_learns_nothing_of_the_legacy_node() -> TestResult {
     };
     publish(&mut desk, NATIVE, "a@r", &native("A"))?;
     for node in [LEGACY, "missing"] {
-        assert_refused(&read(node)?, NOT_FOUND)?;
+        assert_nothing_found(read(node)?, &format!("<items node='{node}'/>"))?;
     }
     publish_list(&mut desk, &room("b@r", "B"))?;
     let closed = ("cancel", "not-allowed", Some("closed-node"));

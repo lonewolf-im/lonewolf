@@ -124,7 +124,7 @@ impl Default for PepOptions {
         Self {
             max_nodes: const { NonZeroUsize::new(128).unwrap() },
             max_items: const { NonZeroU32::new(1_024).unwrap() },
-            max_item_bytes: const { NonZeroUsize::new(65_536).unwrap() },
+            max_item_bytes: const { NonZeroUsize::new(240_000).unwrap() },
             max_bytes: const { NonZeroUsize::new(4_194_304).unwrap() },
         }
     }
@@ -565,7 +565,16 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                 })
             }
             .await;
-            self.answer(operation, result)
+            self.answer(operation, result).map_err(|error| {
+                let nothing_found = operation == Operation::Items
+                    && error.condition() == StanzaErrorCondition::ItemNotFound;
+                // Some clients publish their first list of devices only when this error repeats their request.
+                if nothing_found {
+                    (*error.handler_error()).into()
+                } else {
+                    error
+                }
+            })
         })
     }
 

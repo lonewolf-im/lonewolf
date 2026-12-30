@@ -6,14 +6,14 @@ use lonewolf_storage::pubsub::{
     NewPubsubItem, PubsubError, PubsubItemIdPage, PubsubPageLimits, PubsubQuota, PubsubReads,
     PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
-use lonewolf_util::arena::{Arena, ChunkAllocator, GlobalChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::Parsed;
-use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef, escaped_len, rsm};
+use lonewolf_xmpp::stanza::{BuildError, Element, ElementRef, NodeRef, escaped_len, rsm};
 
 use super::protocol::{MAX_REPLY_ITEMS, configuration_in, item_in, published_in, retrieved_in};
 use super::{
-    ConfigChange, ConfigForm, Create, Event, Items, NAMESPACE, NodeConfig, Profile, Publish,
-    Refusal, Retract, Standing, parse_payload, read_access,
+    ConfigChange, ConfigForm, Create, Event, Items, MAX_MARKUP_BYTES, NAMESPACE, NodeConfig,
+    Profile, Publish, Refusal, Retract, Standing, parse_payload, read_access,
 };
 use crate::detached::{self, EncodeError, Inherited, Unreadable};
 use crate::discovery::{Identity, info_in, item_in as entry_in, items_with_set_in};
@@ -154,7 +154,8 @@ pub(crate) async fn encode_publication<A: ChunkAllocator>(
         lang: request.lang.or(publication.lang),
         space: request.space.or(publication.space),
     };
-    encode_payload(&request.payload, inherited, context.profile, scratch).await
+    let limit = context.profile.item_bytes(request.node);
+    encode_payload(&request.payload, inherited, limit, scratch).await
 }
 
 async fn store_publication<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
@@ -884,19 +885,34 @@ async fn create_node<T: PubsubWrites>(
 pub(crate) async fn encode_payload<A: ChunkAllocator>(
     payload: &ElementRef<'_, Arena<A>>,
     inherited: Inherited<'_>,
-    profile: &Profile,
+    limit: usize,
     scratch: &mut Arena<A>,
 ) -> Result<String, Refusal> {
+    let dense = text_len(payload)? + MAX_MARKUP_BYTES;
     detached::encode(
         payload,
         inherited,
-        profile.max_item_bytes.get(),
-        Some(profile.max_item_bytes),
+        limit.min(dense),
+        NonZeroUsize::new(limit.min(dense)),
         scratch,
         |root| root.name() == payload.name() && root.namespace() == payload.namespace(),
     )
     .await
-    .map_err(encode_refusal)
+    .map_err(|error| match error {
+        EncodeError::TooLarge { .. } if dense < limit => Refusal::PayloadTooComplex,
+        error => encode_refusal(error),
+    })
+}
+
+/// The bytes of all text in the element, without what escapes add.
+fn text_len<R: ArenaRead>(element: &ElementRef<'_, R>) -> Result<usize, HandleError> {
+    element.children()?.try_fold(0, |bytes, node| {
+        Ok(bytes
+            + match node? {
+                NodeRef::Element(child) => text_len(&child)?,
+                NodeRef::Text(text) => text.len(),
+            })
+    })
 }
 
 /// Stores an item with an encoded payload and returns what changed.

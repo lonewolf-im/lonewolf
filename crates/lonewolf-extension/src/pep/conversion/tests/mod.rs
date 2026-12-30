@@ -23,7 +23,9 @@ use crate::pep::stored_nodes;
 use crate::pep::tests::{TestRegistry, exchange_while, key};
 use crate::presence::PresenceTransition;
 use crate::private::NAMESPACE as PRIVATE;
-use crate::pubsub::{AccessModel, NAMESPACE, NodeConfig, OWNER_NAMESPACE, PARSED_BYTES};
+use crate::pubsub::{
+    AccessModel, MAX_MARKUP_BYTES, NAMESPACE, NodeConfig, OWNER_NAMESPACE, PARSED_BYTES,
+};
 use crate::{Extensions, HostSelection};
 
 mod node;
@@ -1109,7 +1111,7 @@ fn heavy_rooms_are_parsed_only_to_announce_them_and_one_at_a_time() -> TestResul
 }
 
 #[test]
-fn a_payload_that_needs_no_check_is_always_readable() {
+fn a_payload_within_the_limit_of_a_room_is_always_readable() {
     let many: String = (0..200).map(|index| format!(" a{index}=''")).collect();
     for dense in [
         "<a/>",
@@ -1121,7 +1123,7 @@ fn a_payload_that_needs_no_check_is_always_readable() {
         &format!("<a{many}/>"),
     ] {
         let (start, end) = (r#"<a xml:lang="" xml:space="default">"#, "</a>");
-        let count = (READABLE_BYTES - start.len() - end.len()) / dense.len();
+        let count = (MAX_MARKUP_BYTES - start.len() - end.len()) / dense.len();
         let payload = format!("{start}{}{end}", dense.repeat(count));
         assert!(block_on(parse_payload(&payload)).is_ok(), "{dense}");
     }
@@ -1172,46 +1174,55 @@ fn a_deleted_account_announces_no_more_of_a_list() -> TestResult {
 }
 
 #[test]
-fn a_large_room_changes_only_if_a_parser_can_read_the_result() -> TestResult {
-    for (elements, is_readable) in [(28_000, true), (60_000, false)] {
-        let account = Account::new(Some("max_item_bytes = 1000000"))?;
-        let extensions = "<a/>".repeat(elements);
-        let content = format!("><extensions>{extensions}</extensions></conference>");
-        let large = |name| native(name).replace("/>", &content);
-        account.save(&room("a@r", "A"))??;
-        account.write(async |transaction| put(transaction, "a@r", &large("A")).await)?;
-        assert_eq!(block_on(parse_payload(&large("A"))).is_ok(), is_readable);
+fn a_room_over_the_limit_can_be_read_kept_and_removed_but_not_changed() -> TestResult {
+    let account = Account::new(Some("max_item_bytes = 1000000"))?;
+    let extensions = "<a/>".repeat(MAX_MARKUP_BYTES / 4);
+    let content = format!("><extensions>{extensions}</extensions></conference>");
+    let large = |name| native(name).replace("/>", &content);
+    account.save(&room("a@r", "A"))??;
+    account.write(async |transaction| put(transaction, "a@r", &large("A")).await)?;
+    let items = format!("<items node='{NATIVE_NODE}'/>");
+    let (registry, query) = (&account.0.registry, ["pubsub", NAMESPACE]);
+    let ask = account.request(registry, IqRequestType::Get, [PHONE, ALICE], query, &items);
+    let read = block_on(ask)??;
+    assert!(read.contains(&extensions));
 
-        let saved = account.save(&room("a@r", "B"))?;
-        let (expected, name) = if is_readable {
-            (Ok(()), "B")
-        } else {
-            (Err(Refused("resource-constraint")), "A")
-        };
-        assert_eq!(saved.map(|_| ()), expected);
-        assert_eq!(account.native()?[0].1, large(name));
-    }
+    account.save(&(room("a@r", "A") + &room("b@r", "B")))??;
+    let kept = [("a@r".into(), large("A")), ("b@r".into(), native("B"))];
+    assert_eq!(account.native()?, kept);
+    assert_eq!(
+        account.read()??,
+        view(&(listed("a@r", "A") + &listed("b@r", "B")))
+    );
+
+    let changed = account.save(&(room("a@r", "C") + &room("b@r", "C")))?;
+    assert_eq!(changed, Err(Refused("resource-constraint")));
+    let publish = format!(
+        "<publish node='{NATIVE_NODE}'><item id='a@r'>{}</item></publish>",
+        large("C")
+    );
+    let published = account.0.set_in(NAMESPACE, PHONE, &publish)?;
+    assert_eq!(published, Err(Refused("not-acceptable")));
+    assert_eq!(account.native()?, kept);
+
+    account.save(&room("b@r", "B"))??;
+    assert_eq!(account.native()?, kept[1..]);
     Ok(())
 }
 
 #[test]
 fn the_work_on_large_rooms_yields_only_outside_the_write_transaction() -> TestResult {
-    let account = Account::new(Some("max_item_bytes = 1000000"))?;
+    let account = Account::new(None)?;
     account.save(&numbered(0..3, room))??;
-    let content = format!(
-        "><extensions>{}</extensions></conference>",
-        "<a/>".repeat(20_000)
-    );
     let store = async |transaction: &mut _, rooms: std::ops::Range<usize>| -> TestResult {
         for index in rooms {
-            let payload = native("A").replace("/>", &content);
-            put(transaction, &format!("r{index}@rooms.example"), &payload).await?;
+            put(transaction, &format!("r{index}@rooms.example"), &heavy("A")).await?;
         }
         Ok(())
     };
     account.write(async |transaction| store(transaction, 0..3).await)?;
     let named = |name| list(&numbered(0..3, room).replace("'A'", name));
-    // Returns the large rooms that each poll parsed.
+    // Returns the rooms whose shown fields each poll parsed.
     let rooms_by_poll = |list: &str, changed: std::ops::Range<usize>| -> TestResult<Vec<usize>> {
         let (saved, parsed) = parsed_by_poll(account.request_while(
             &account.0.registry,
@@ -1227,16 +1238,16 @@ fn the_work_on_large_rooms_yields_only_outside_the_write_transaction() -> TestRe
             },
         ));
         saved??;
-        let rooms = parsed.iter().map(|bytes| bytes / content.len());
+        let rooms = parsed.iter().map(|bytes| bytes / native("A").len());
         Ok(rooms.filter(|rooms| *rooms > 0).collect())
     };
     assert_eq!(rooms_by_poll(&named("'B'"), 0..0)?, [1, 1, 1]);
     // The write transaction repeats only the work on the rooms that changed, and must not stay open for longer.
     assert_eq!(rooms_by_poll(&named("'C'"), 0..1)?, [1, 1, 1, 1]);
     assert_eq!(rooms_by_poll(&named("'D'"), 0..3)?, [1, 1, 1, 3]);
-    let name = "n".repeat(content.len());
+    let name = "n".repeat(60_000);
     let with_another = list(&(numbered(0..3, room).replace("'A'", "'E'") + &room("a@r", &name)));
-    assert_eq!(rooms_by_poll(&with_another, 0..1)?, [1, 1, 1, 1, 1]);
+    assert_eq!(rooms_by_poll(&with_another, 0..1)?, [1, 1, 1, 1]);
     Ok(())
 }
 

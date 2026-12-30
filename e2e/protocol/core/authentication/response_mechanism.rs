@@ -90,6 +90,25 @@ fn right_password_succeeds_whatever_the_response_names() -> TestResult {
 }
 
 #[test]
+fn certificate_login_succeeds_whatever_the_response_names() -> TestResult {
+    let (suite, certificates, _) = external_suite("")?;
+    suite.create_account("alice", ALTERNATE_PASSWORD)?;
+    for value in ["EXTERNAL", "SCRAM-SHA-1", ""] {
+        let mut client =
+            certificate_client(&suite, std::sync::Arc::clone(&certificates.trusted), None)?;
+        client.send_external_auth(None)?;
+        client.expect_xml("<challenge xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>")?;
+        client.send_sasl_response_with_attributes("", &format!("mechanism='{value}'"))?;
+        client.expect_xml("<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl'/>")?;
+        let mut client = client.restart();
+        client.open()?;
+        assert_eq!(client.bind(Some("desk"))?, "alice@localhost/desk");
+        client.close()?;
+    }
+    Ok(())
+}
+
+#[test]
 fn wrong_password_fails_and_counts_whatever_the_response_names() -> TestResult {
     let suite = C2sSuite::start()?;
     suite.create_account("alice", ALTERNATE_PASSWORD)?;

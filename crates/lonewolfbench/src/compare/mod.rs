@@ -462,12 +462,32 @@ fn metrics(run: &RunReport) -> Vec<Metric> {
                     Unit::Ratio,
                     ratio(c.replies_on_time, c.dispatched),
                 );
+                for (key, label, value) in [
+                    ("counters.replies_late", "Replies late", c.replies_late),
+                    (
+                        "counters.replies_missing",
+                        "Replies missing",
+                        c.replies_missing,
+                    ),
+                    (
+                        "counters.publishes_refused",
+                        "Refused because too many changes wait",
+                        c.publishes_refused,
+                    ),
+                    (
+                        "counters.failed",
+                        "Failed to send",
+                        c.write_failed + c.unreceived_send_failed,
+                    ),
+                ] {
+                    add(Section::Outcome, key, label, Unit::Count, count(value));
+                }
                 add(
                     Section::Outcome,
-                    "counters.publishes_refused",
-                    "Refused because too many changes wait",
-                    Unit::Count,
-                    count(c.publishes_refused),
+                    "ratios.on_time",
+                    "Answered and notified on time of sent",
+                    Unit::Ratio,
+                    ratio(c.received_on_time, c.dispatched),
                 );
             }
             add(

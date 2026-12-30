@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::report::{
-    RESULT_FILE, ReasonCode, RunReason,
+    RESULT_FILE, ReasonCode, RunReason, summary,
     tests::{TestResult, sample_report},
 };
 use std::os::unix::fs::PermissionsExt;
@@ -230,6 +230,33 @@ fn room_comparisons_list_delivery_metrics_and_cpu_per_delivery() -> TestResult {
 }
 
 #[test]
+fn every_counter_of_a_publish_shows_in_the_summary_and_the_comparison() -> TestResult {
+    let mut run = sample_report("pep")?;
+    run.counters.deliveries_expected = 20_000;
+    run.counters.deliveries_on_time = 15_000;
+    let counters = serde_json::to_value(&run.counters)?;
+    for (name, value) in counters.as_object().ok_or("counters")? {
+        let is_shown = ["replies_", "publishes_", "deliveries_"]
+            .iter()
+            .any(|prefix| name.starts_with(prefix))
+            || ["received_on_time", "unreceived_send_failed"].contains(&name.as_str());
+        if !is_shown {
+            continue;
+        }
+        let mut changed = counters.clone();
+        changed[name] = (value.as_u64().ok_or("count")? * 2 + 100).into();
+        let mut other = run.clone();
+        other.counters = serde_json::from_value(changed)?;
+        let has_row = compare_runs(&run, &other).metrics.iter().any(|metric| {
+            metric.section == Section::Outcome && metric.baseline != metric.candidate
+        });
+        assert!(has_row, "{name}");
+        assert_ne!(summary::render(&run), summary::render(&other), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn pep_comparisons_list_replies_refusals_notifications_and_cpu_per_publish() -> TestResult {
     let mut run = sample_report("pep")?;
     run.counters.replies_on_time = 800;
@@ -249,7 +276,11 @@ fn pep_comparisons_list_replies_refusals_notifications_and_cpu_per_publish() -> 
         "rates.dispatched_in_window_per_second".into(),
         "counters.driver_skips".into(),
         "ratios.replies_on_time".into(),
+        "counters.replies_late".into(),
+        "counters.replies_missing".into(),
         "counters.publishes_refused".into(),
+        "counters.failed".into(),
+        "ratios.on_time".into(),
         "rates.deliveries_per_second".into(),
         "ratios.deliveries_on_time".into(),
         "counters.deliveries_late".into(),

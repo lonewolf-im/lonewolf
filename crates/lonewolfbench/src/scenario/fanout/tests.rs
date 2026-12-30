@@ -181,6 +181,18 @@ fn a_late_reply_ends_a_publish_late_and_a_missing_one_never_ends_it() -> TestRes
 }
 
 #[test]
+fn a_second_reply_does_not_make_a_publish_late() -> TestResult {
+    let start = Instant::now();
+    let late = start + TIMEOUT + Duration::from_nanos(1);
+    let mut fanout = publishes(1)?;
+    fanout.dispatched(0, start);
+    assert_eq!(fanout.reply(0, start)?, Delivery::Counted);
+    assert_eq!(fanout.reply(0, late)?, Delivery::Duplicate);
+    assert_eq!(fanout.deliver(0, 0, start)?, Delivery::Complete(start));
+    Ok(())
+}
+
+#[test]
 fn a_refused_publish_expects_no_more_notifications() -> TestResult {
     let start = Instant::now();
     let mut fanout = publishes(3)?;

@@ -173,9 +173,10 @@ impl Fanout {
         else {
             return Ok(Delivery::Untracked);
         };
-        if pending.refused || pending.replied_at.replace(at).is_some() {
+        if pending.refused || pending.replied_at.is_some() {
             return Ok(Delivery::Duplicate);
         }
+        pending.replied_at = Some(at);
         replies.count(pending.latency(at)?, self.timeout)?;
         self.progress(sequence)
     }

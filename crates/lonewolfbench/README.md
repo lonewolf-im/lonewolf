@@ -279,11 +279,17 @@ three latencies show the steps of a publish:
   notifications get slower, this latency grows and the first one does not.
 
 A publish counts in `received_on_time` when its reply and all its
-notifications came on time. The server refuses a publish with
-`resource-constraint` when 32 earlier changes of the same account still wait
-for their notifications. `publishes_refused` counts these publishes, and the
-tool expects no notifications for them. Any other error counts as a failed
-operation.
+notifications came on time.
+
+The server refuses a publish with `resource-constraint` when the changes that
+wait for their notifications take all 32 places of the account. A stored item,
+its markup included, takes one place for each 65,536 bytes or part of them. So
+32 small items can wait, 16 items of 100,000 bytes or 8 of 240,000 bytes.
+`publishes_refused` counts the refused publishes, and the tool expects no
+notifications for them. Any other error counts as a failed operation.
+
+`compare` also shows the server CPU for each publish with a reply on time.
+`summary.md` shows the CPU only in cores.
 
 Before the warmup, the tool gives each node a first item and waits until every
 session has the newest item of each node of its group. These items never count

@@ -192,8 +192,9 @@ fn publication<'a>(node: &'a str, item: (&'a str, String), publisher: &'a str) -
     }
 }
 
-/// The id of the avatar, which the newest metadata names. A picture at a URL has no item. The id is empty when the
-/// metadata is too large to parse, so that no vCard shows the avatar and the next saved one changes it.
+/// The id of the picture that a vCard shows, which the newest metadata names. It prefers a PNG, because other pictures
+/// can have a format that no vCard shows. A picture at a URL has no item. The id is empty when the metadata is too large
+/// to parse, so that no vCard shows the avatar and the next saved one changes it.
 async fn current<T: PubsubReads>(
     owner: &AccountKey,
     transaction: &T,
@@ -213,16 +214,20 @@ async fn current<T: PubsubReads>(
         Err(Unreadable::Corrupt) => return Ok(None),
         Err(Unreadable::Overloaded) => return Err(Refusal::Overloaded),
     };
+    let mut first = None;
     for node in document.value().resolve(document.arena())?.children()? {
         if let NodeRef::Element(info) = node?
             && (info.name(), info.namespace()) == ("info", METADATA_NODE)
             && info.attribute("url", "")?.is_none()
             && let Some(id) = info.attribute("id", "")?
         {
-            return Ok(Some(id.into()));
+            if info.attribute("type", "")? == Some("image/png") {
+                return Ok(Some(id.into()));
+            }
+            first.get_or_insert_with(|| id.into());
         }
     }
-    Ok(None)
+    Ok(first)
 }
 
 /// The picture of an item, unless its content is not what the id says.

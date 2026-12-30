@@ -58,16 +58,18 @@ impl Photo {
         format!("<data xmlns='{DATA}'>{}</data>", self.base64)
     }
 
-    fn metadata(&self) -> String {
+    fn info(&self) -> String {
         let Self {
             id,
             bytes,
             media_type,
             ..
         } = self;
-        format!(
-            "<metadata xmlns='{METADATA}'><info bytes='{bytes}' id='{id}' type='{media_type}'/></metadata>"
-        )
+        format!("<info bytes='{bytes}' id='{id}' type='{media_type}'/>")
+    }
+
+    fn metadata(&self) -> String {
+        format!("<metadata xmlns='{METADATA}'>{}</metadata>", self.info())
     }
 
     /// The element as the server writes it in an answer.
@@ -370,6 +372,45 @@ fn a_photo_that_does_not_fit_in_the_memory_of_the_answer_is_left_out() -> TestRe
         assert_photo(&card, None);
         assert_eq!(card.matches("<a ").count(), 12_000);
     }
+    close([alice, bob])
+}
+
+#[test]
+fn a_vcard_shows_the_png_among_the_pictures_of_an_avatar() -> TestResult {
+    let suite = start("")?;
+    let mut alice = user(&suite, "alice")?;
+    let mut bob = user(&suite, "bob")?;
+    let png = Photo::png(900);
+    let jpeg = Photo::new("image/jpeg", b"\xff\xd8\xff", 800);
+    let avif = Photo::new("image/avif", b"\0\0\0\x20ftypavif", 700);
+    let options = publish_options(&[("pubsub#access_model", "open"), ("pubsub#max_items", "3")]);
+    for photo in [&png, &jpeg, &avif] {
+        publish_with(&mut alice, DATA, &photo.id, &photo.data(), &options)?;
+    }
+    let options = publish_options(&[("pubsub#access_model", "open")]);
+    let publish_all = |alice: &mut Client, photos: &[&Photo]| -> TestResult<String> {
+        let infos: String = photos.iter().map(|photo| photo.info()).collect();
+        let metadata = format!("<metadata xmlns='{METADATA}'>{infos}</metadata>");
+        publish_with(alice, METADATA, &png.id, &metadata, &options)?;
+        let metadata = stored(&metadata);
+        Ok(format!("<item id='{}'>{metadata}</item>", png.id))
+    };
+    for (photos, shown) in [
+        (&[&avif, &png][..], &png),
+        (&[&jpeg, &avif, &png], &png),
+        (&[&png, &jpeg], &png),
+        (&[&jpeg, &avif], &jpeg),
+    ] {
+        let metadata = publish_all(&mut alice, photos)?;
+        assert_photo(&answer(&mut bob, Some(ALICE))?, Some(shown));
+        save(&mut alice, &[NAME, &shown.element()].concat())?;
+        expect_items(&mut alice, METADATA, &metadata)?;
+    }
+
+    publish_all(&mut alice, &[&avif])?;
+    assert_photo(&answer(&mut bob, Some(ALICE))?, None);
+    save(&mut alice, NAME)?;
+    expect_items(&mut alice, DATA, "")?;
     close([alice, bob])
 }
 

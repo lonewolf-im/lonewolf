@@ -12,7 +12,7 @@ use crate::vcard::{assert_raw, seed};
 use super::fixtures::{
     EXTENSIONS, TUNE, close, commits, configure, create, expect_items, expect_news, expect_silence,
     item, item_with, manage, publish, publish_options, publish_with, receive_other_than_presence,
-    receive_raw, regroup, retract, retrieve, retrieve_from, suite, user, want,
+    receive_raw, regroup, retract, retrieve, retrieve_from, stored, suite, user, want,
 };
 
 const DATA: &str = "urn:xmpp:avatar:data";
@@ -46,6 +46,12 @@ impl Photo {
 
     fn png(size: usize) -> Self {
         Self::new("image/png", b"\x89PNG\r\n\x1a\n", size)
+    }
+
+    /// The Base64 in lines, as some clients write it.
+    fn lines(&self) -> TestResult<String> {
+        let lines: Vec<_> = self.base64.as_bytes().chunks(76).collect();
+        Ok(String::from_utf8(lines.join(&b"&#13;\n"[..]))?)
     }
 
     fn data(&self) -> String {
@@ -181,12 +187,12 @@ fn a_published_avatar_is_the_photo_of_the_vcard_with_the_type_of_its_content() -
     for (media_type, signature) in [
         ("image/png", &b"\x89PNG\r\n\x1a\n"[..]),
         ("image/jpeg", b"\xff\xd8\xff"),
+        ("image/gif", b"GIF87a"),
         ("image/gif", b"GIF89a"),
         ("image/webp", b"RIFF\0\0\0\0WEBP"),
     ] {
         let photo = Photo::new(media_type, signature, 3_000);
-        let lines: Vec<_> = photo.base64.as_bytes().chunks(76).collect();
-        let lines = String::from_utf8(lines.join(&b"\n"[..]))?;
+        let lines = photo.lines()?;
         let options = publish_options(&[("pubsub#access_model", "open")]);
         let data = format!("<data xmlns='{DATA}'>\n{lines}\n</data>");
         let metadata = format!(
@@ -202,6 +208,23 @@ fn a_published_avatar_is_the_photo_of_the_vcard_with_the_type_of_its_content() -
         }
     }
     close([alice, bob])
+}
+
+#[test]
+fn an_avatar_with_an_id_in_capitals_is_the_same_avatar() -> TestResult {
+    let suite = start("")?;
+    let mut alice = user(&suite, "alice")?;
+    let photo = Photo::png(900);
+    let capitals = Photo {
+        id: photo.id.to_uppercase(),
+        ..Photo::png(900)
+    };
+    publish_avatar(&mut alice, &capitals, "open")?;
+    assert_photo(&answer(&mut alice, None)?, Some(&photo));
+    save(&mut alice, &photo.element())?;
+    let page = retrieve(&mut alice, &format!("<items node='{METADATA}'/>"))?;
+    assert_eq!(page.ids(), [&capitals.id]);
+    close([alice])
 }
 
 #[test]
@@ -418,6 +441,78 @@ fn a_photo_goes_only_to_the_readers_that_the_other_avatar_node_has() -> TestResu
         }
     }
     close([alice, plain, bob, stranger])
+}
+
+#[test]
+fn the_first_photo_with_data_counts_and_a_link_is_no_photo() -> TestResult {
+    let suite = start("")?;
+    let mut alice = user(&suite, "alice")?;
+    let mut bob = user(&suite, "bob")?;
+    let photo = Photo::new("image/jpeg", b"\xff\xd8\xff", 900);
+    let claimed = photo.element().replace("image/jpeg", "image/png");
+    let claimed = claimed.replace(&photo.base64, &photo.lines()?);
+    let other = Photo::png(700).element();
+    let link = "<PHOTO><EXTVAL>https://a.example/a.png</EXTVAL></PHOTO>";
+    let empty = "<PHOTO><TYPE>image/png</TYPE><BINVAL/></PHOTO>";
+    save(&mut alice, &[NAME, link, empty, &claimed, &other].concat())?;
+    for client in [&mut alice, &mut bob] {
+        assert_photo(&answer(client, Some(ALICE))?, Some(&photo));
+    }
+    for (node, payload) in [(DATA, photo.data()), (METADATA, photo.metadata())] {
+        let payload = stored(&payload);
+        let items = format!("<item id='{}'>{payload}</item>", photo.id);
+        expect_items(&mut alice, node, &items)?;
+    }
+
+    save(&mut alice, &[NAME, link].concat())?;
+    for client in [&mut alice, &mut bob] {
+        let card = answer(client, Some(ALICE))?;
+        assert_photo(&card, None);
+        assert!(card.contains(NAME), "{card}");
+    }
+    expect_items(&mut alice, DATA, "")?;
+    close([alice, bob])
+}
+
+#[test]
+fn an_avatar_with_needless_markup_shows_no_photo_until_a_vcard_changes_it() -> TestResult {
+    let suite = start("")?;
+    let mut alice = user(&suite, "alice")?;
+    let mut plain = user(&suite, "plain")?;
+    let mut bob = user(&suite, "bob")?;
+    save(&mut plain, NAME)?;
+    let photo = Photo::png(900);
+    let (data, metadata) = (photo.data(), photo.metadata());
+    let with = |xml: &str, more: &str| xml.replacen("'>", &format!("'>{more}"), 1);
+    let other_sizes =
+        "<info bytes='9' id='a' type='image/png' url='https://a.example/a'/>".repeat(20);
+    let replaced = [NAME, &photo.element()].concat();
+    for (data, metadata, is_shown) in [
+        (&data, with(&metadata, &other_sizes), true),
+        (&data, with(&metadata, &"<a/>".repeat(1_024)), false),
+        (&with(&data, "<a/>"), metadata.clone(), false),
+        (&with(&data, "&amp;"), metadata.clone(), false),
+    ] {
+        for fields in [&*replaced, NAME] {
+            save(&mut alice, NAME)?;
+            publish_avatar(&mut alice, &photo, "open")?;
+            publish(&mut alice, DATA, &photo.id, data)?;
+            publish(&mut alice, METADATA, &photo.id, &metadata)?;
+            if is_shown {
+                assert_photo(&answer(&mut bob, Some(ALICE))?, Some(&photo));
+            } else {
+                assert_hidden(&mut bob)?;
+            }
+
+            save(&mut alice, fields)?;
+            let is_replaced = fields != NAME;
+            let card = answer(&mut bob, Some(ALICE))?;
+            assert_photo(&card, is_replaced.then_some(&photo));
+            let page = retrieve(&mut alice, &format!("<items node='{DATA}'/>"))?;
+            assert_eq!(page.ids().len(), usize::from(is_replaced));
+        }
+    }
+    close([alice, plain, bob])
 }
 
 #[test]

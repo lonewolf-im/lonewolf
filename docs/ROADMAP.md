@@ -356,7 +356,8 @@ order may change when feature dependencies permit it.
 Define each release's scope and verification checks for the features and
 dependencies it includes. Verify their interaction with existing supported
 features, including failure and shutdown paths. Apply checks for deferred
-features when those features are introduced. Release notes must identify the
+features when those features are introduced. Before each minor release, repeat
+the [benchmark baselines](BENCHMARKS.md). Release notes must identify the
 shipped capabilities and the compliance level established by the evidence.
 
 Retain the single-node deployment throughout this roadmap. Preserve the project's

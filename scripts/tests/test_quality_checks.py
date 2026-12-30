@@ -278,3 +278,65 @@ class StandardsTest(unittest.TestCase):
                 "XEP-0003: since 0.2.0 is not a release in lonewolf.doap",
                 "XEP-0007: the note in lonewolf.doap has 501 characters, more than 500",
             ])
+
+
+class BaselinesTest(unittest.TestCase):
+    def test_servers_take_turns_and_only_clear_differences_are_shown(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            examples = root / "examples"
+            examples.mkdir()
+            local = '[target]\nmode = "local"\n'
+            (examples / "idle.toml").write_text(local + '[scenario]\nkind = "idle"\nconnections = 2\n')
+            (examples / "pep.toml").write_text(local + 'extensions = ["pep", "muc"]\n[scenario]\nkind = "pep"\n')
+            (examples / "remote.toml").write_text('[target]\nmode = "remote"\n')
+            bench = root / "bench"
+            bench.write_text(f"""#!{sys.executable}
+import json, os, sys, tomllib
+from pathlib import Path
+config, server, output = map(Path, sys.argv[3::2])
+extensions = tomllib.loads(config.read_text())["target"]["extensions"]
+assert "roster" in extensions and ("pep" in extensions) == (server.name == "new"), extensions
+assert ("muc" in extensions) == config.name.startswith("pep"), extensions
+assert Path(os.environ["TMPDIR"]) == output.parent
+workload, side, number, *repeated = output.name.split("-")
+passed = side == "baseline" and number != "2" or workload == "idle" and (side == "candidate" or bool(repeated))
+memory = int(number) ** 2 + (10 if side == "candidate" else 0) + (100 if not passed else 0)
+output.mkdir()
+(output / "result.json").write_text(json.dumps(dict(
+    status="passed" if passed else "degraded",
+    target=dict(server_build=dict(version="1.0", commit=server.name)),
+    telemetry=dict(server=dict(
+        rss_peak_bytes=dict(value=memory * 1024 * 1024),
+        cpu_average_cores=dict(value=(int(number) + (0.5 if side == "candidate" else 0)) / 1000),
+    )),
+)))
+sys.exit(0 if passed else 3)
+""")
+            bench.chmod(0o700)
+            result = subprocess.run([sys.executable, SCRIPTS / "run-baselines.py", "--bench", bench,
+                                     "--baseline", root / "old", "--candidate", root / "new",
+                                     "--baseline-lacks", "pep", "--rounds", "3", "--examples", examples,
+                                     "--output", root / "results"], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stderr.replace(":", "").split(), [
+                "idle-baseline-1", "idle-candidate-1", "pep-candidate-1", "pep-candidate-1-repeated",
+                "idle-candidate-2", "idle-baseline-2", "idle-baseline-2-repeated",
+                "pep-candidate-2", "pep-candidate-2-repeated",
+                "idle-baseline-3", "idle-candidate-3", "pep-candidate-3", "pep-candidate-3-repeated",
+            ])
+            idle, pep = result.stdout.split("### ")[1:]
+            self.assertEqual(idle, """idle
+
+Load: `connections = 2`
+
+|  | 1.0 (old) | 1.0 (new) | Change |
+| --- | ---: | ---: | ---: |
+| Server memory per connection (KiB) | no value | no value | no value |
+| Server CPU (ms per second) | 2.0 (1.0 to 3.0) | 2.5 (1.5 to 3.5) | - |
+| Server peak memory (MiB) | 4.0 (1.0 to 9.0) | 14.0 (11.0 to 19.0) | +250.0% |
+
+""")
+            self.assertIn("|  | 1.0 (new) |\n", pep)
+            self.assertIn("| Server peak memory (MiB) | 114.0 (111.0 to 119.0) |\n", pep)
+            self.assertIn("Round 3 of the candidate was degraded twice.\n", pep)

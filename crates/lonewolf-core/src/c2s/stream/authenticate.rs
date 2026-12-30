@@ -679,7 +679,10 @@ fn parse_sasl_message<A: ChunkAllocator>(
                 },
             }))
         }
-        "response" if attribute_count == 0 => Ok(SaslMessage::Response(decode_sasl_text(content)?)),
+        // Some clients repeat the mechanism here, but only the one named by the auth element applies.
+        "response" if attribute_count == usize::from(mechanism.is_some()) => {
+            Ok(SaslMessage::Response(decode_sasl_text(content)?))
+        }
         "abort" if attribute_count == 0 && content.is_none() => Ok(SaslMessage::Abort),
         _ => Err(SaslFailure::MalformedRequest),
     }

@@ -252,8 +252,16 @@ impl Client {
     }
 
     pub fn send_sasl_response(&mut self, response: &str) -> TestResult {
+        self.send_sasl_response_with_attributes(response, "")
+    }
+
+    pub fn send_sasl_response_with_attributes(
+        &mut self,
+        response: &str,
+        attributes: &str,
+    ) -> TestResult {
         self.send(&format!(
-            "<response xmlns='{SASL_NAMESPACE}'>{}</response>",
+            "<response xmlns='{SASL_NAMESPACE}' {attributes}>{}</response>",
             STANDARD.encode(response)
         ))
     }
@@ -400,7 +408,36 @@ impl Client {
             Some(_) => return Err("unsupported test channel binding".into()),
             None => {}
         }
-        self.scram_exchange(username, password, mechanism, &gs2, &channel)
+        self.scram_exchange(
+            username,
+            password,
+            mechanism,
+            &gs2,
+            &channel,
+            |client, first| client.send_sasl_auth(mechanism, first),
+        )
+    }
+
+    pub fn begin_scram_without_initial_response(
+        &mut self,
+        username: &str,
+        password: &str,
+        mechanism: &str,
+        response_attributes: &str,
+    ) -> TestResult<ScramExchange> {
+        let gs2 = "n,,";
+        self.scram_exchange(
+            username,
+            password,
+            mechanism,
+            gs2,
+            gs2.as_bytes(),
+            |client, first| {
+                client.send_sasl_auth(mechanism, "")?;
+                assert!(client.receive_sasl_challenge()?.is_empty());
+                client.send_sasl_response_with_attributes(first, response_attributes)
+            },
+        )
     }
 
     pub fn begin_scram_with_channel_binding(
@@ -414,7 +451,14 @@ impl Client {
         let gs2 = format!("p={binding},,");
         let mut channel = gs2.as_bytes().to_vec();
         channel.extend_from_slice(data);
-        self.scram_exchange(username, password, mechanism, &gs2, &channel)
+        self.scram_exchange(
+            username,
+            password,
+            mechanism,
+            &gs2,
+            &channel,
+            |client, first| client.send_sasl_auth(mechanism, first),
+        )
     }
 
     fn scram_exchange(
@@ -424,6 +468,7 @@ impl Client {
         mechanism: &str,
         gs2: &str,
         channel: &[u8],
+        send_first: impl FnOnce(&mut Self, &str) -> TestResult,
     ) -> TestResult<ScramExchange> {
         if !matches!(
             mechanism,
@@ -441,10 +486,7 @@ impl Client {
         let nonce = STANDARD.encode(random);
         let username = username.replace('=', "=3D").replace(',', "=2C");
         let first = format!("n={username},r={nonce}");
-        self.send(&format!(
-            "<auth xmlns='{SASL_NAMESPACE}' mechanism='{mechanism}'>{}</auth>",
-            STANDARD.encode(format!("{gs2}{first}")),
-        ))?;
+        send_first(self, &format!("{gs2}{first}"))?;
         let challenge = self.receive()?;
         assert_eq!(challenge.name, "challenge", "{challenge:?}");
         assert_eq!(challenge.namespace, SASL_NAMESPACE);
@@ -483,7 +525,15 @@ impl Client {
     }
 
     pub fn finish_scram(&mut self, exchange: ScramExchange) -> TestResult<Element> {
-        self.send_sasl_response(&exchange.response)?;
+        self.finish_scram_with_attributes(exchange, "")
+    }
+
+    pub fn finish_scram_with_attributes(
+        &mut self,
+        exchange: ScramExchange,
+        attributes: &str,
+    ) -> TestResult<Element> {
+        self.send_sasl_response_with_attributes(&exchange.response, attributes)?;
         let success = self.receive()?;
         if success.name != "success" || success.namespace != SASL_NAMESPACE {
             return Ok(success);

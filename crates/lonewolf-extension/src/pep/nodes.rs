@@ -161,7 +161,7 @@ impl<A: ChunkAllocator, S: Storage> AccountNodes<A, S> for Pep<S> {
                     account.as_str(),
                     &mut applied,
                     transaction,
-                    (hosts, Some(sessions)),
+                    (hosts, sessions),
                 )
                 .await?;
             Ok(Some(self.effects(|_| {}, news_of(account, announcement))))

@@ -9,7 +9,6 @@ use std::collections::{HashMap, HashSet};
 use std::mem::take;
 
 use lonewolf_storage::account::AccountKey;
-use lonewolf_storage::bookmarks::{BookmarkError, BookmarkReads, BookmarkSource, BookmarkWrites};
 use lonewolf_storage::private::{PrivateXmlError, PrivateXmlReads};
 use lonewolf_storage::pubsub::{MAX_PUBSUB_ITEM_ID_BYTES, PubsubReads, StoredPubsubItem};
 use lonewolf_storage::{Storage, StorageErrorKind};
@@ -19,33 +18,28 @@ use lonewolf_xmpp::stanza::{
     ApplicationCondition, Element, ElementRef, StanzaErrorCondition, StanzaErrorText,
 };
 
-use super::metrics::{BookmarkChange, ChangeSource, LegacyOperation, LegacyOutcome, PepMetrics};
+use super::metrics::{BookmarkChange, LegacyOperation, LegacyOutcome, Method, PepMetrics};
 use super::{Denial, Pace, Pep, RequestOutcome, news_of, storage_refusal, unix_now};
 use crate::bookmarks::{
-    Bookmark, Change, LEGACY_ELEMENT, LEGACY_NAMESPACE, ListError, ListMode, NATIVE_NODE,
-    NativePayload, PrivateBookmarks, import_rooms, is_legacy_list, legacy_changes, legacy_view,
-    native_payload, read_legacy, read_native,
+    Bookmark, Change, LEGACY_ELEMENT, LEGACY_NAMESPACE, ListError, NATIVE_NODE, NativePayload,
+    PrivateBookmarks, is_legacy_list, legacy_changes, legacy_view, native_payload, read_legacy,
+    read_native,
 };
 use crate::delivery::{HandlerError, HostLookup};
 use crate::detached::Unreadable;
 use crate::iq::IqRequest;
 use crate::pubsub::{
-    Applied, Context, ERRORS_NAMESPACE, Edit, Edited, Profile, Refusal, Standing, build_refusal,
-    edit, every_item, item_limit, parse_payload, unreadable,
+    Applied, Context, ERRORS_NAMESPACE, Edit, Profile, Refusal, Standing, build_refusal, edit,
+    every_item, item_limit, parse_payload, unreadable,
 };
 use crate::{Effects, ExtensionFuture};
 
-mod import;
 mod node;
 
-pub(super) use import::BookmarkImport;
 pub(super) use node::ListItem;
 
 type Document = Parsed<Element, GlobalChunkAllocator>;
-/// The text of a stored list, unless it is not even text.
-type StoredList = Result<Box<str>, Unreadable>;
 
-const LIST_DECODE: &str = "private_xml_decode";
 const ITEM_DECODE: &str = "pubsub_item_decode";
 
 /// A payload of this size stays within the limits of a parser, however many elements it has.
@@ -214,9 +208,7 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
         Box::pin(async move {
             let list = async {
                 let view = View {
-                    owner,
                     context: self.owned(owner)?,
-                    source: BookmarkSource::PrivateXml,
                     stored: stored_list(owner, transaction).await?,
                 };
                 view.build_in(transaction, |_| Ok(()), response).await
@@ -226,7 +218,7 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
                 .as_ref()
                 .map_or_else(|denial| denial.outcome().into(), |_| LegacyOutcome::Ok);
             self.metrics
-                .legacy_request(BookmarkSource::PrivateXml, LegacyOperation::Read, outcome);
+                .legacy_request(Method::PrivateXml, LegacyOperation::Read, outcome);
             list.map_err(HandlerError::from)
         })
     }
@@ -238,19 +230,15 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
         snapshot: &'a S::Read,
     ) -> ExtensionFuture<'a, Result<Option<ListPlan>, HandlerError>> {
         Box::pin(async move {
-            let plan = async {
-                let plan = self
-                    .plan_list(owner, list, ListPlan::default(), snapshot, Pace::default())
-                    .await?;
-                let is_change = plan.changes_a_room()
-                    || !is_imported(owner, BookmarkSource::PrivateXml, snapshot).await?;
-                Ok((is_change, plan))
-            };
-            let (is_change, plan) = plan.await.map_err(|denial| self.refuse_list(denial))?;
-            if !is_change {
-                count_list(BookmarkSource::PrivateXml, plan.tally, &self.metrics);
+            let plan = self
+                .plan_list(owner, list, ListPlan::default(), snapshot, Pace::default())
+                .await
+                .map_err(|denial| self.refuse_list(denial))?;
+            if plan.changes_a_room() {
+                return Ok(Some(plan));
             }
-            Ok(is_change.then_some(plan))
+            count_list(Method::PrivateXml, plan.tally, &self.metrics);
+            Ok(None)
         })
     }
 
@@ -265,17 +253,17 @@ impl<A: ChunkAllocator, S: Storage> PrivateBookmarks<A, S> for Pep<S> {
     ) -> ExtensionFuture<'a, Result<Effects<A>, HandlerError>> {
         Box::pin(async move {
             let changes = async {
-                let source = BookmarkSource::PrivateXml;
                 let publisher = request.sender.as_str();
                 let (mut applied, tally) = self
-                    .replace_rooms((owner, publisher), source, list, plan, transaction)
+                    .replace_rooms(owner, publisher, list, plan, transaction)
                     .await?;
-                let routing = (hosts, Some(request.sessions));
+                let routing = (hosts, request.sessions);
                 let announcement = self
                     .notifier
                     .prepare(owner, publisher, &mut applied, transaction, routing)
                     .await?;
-                let count = move |metrics: &PepMetrics| count_list(source, tally, metrics);
+                let count =
+                    move |metrics: &PepMetrics| count_list(Method::PrivateXml, tally, metrics);
                 Ok(self.effects(count, news_of(owner, announcement)))
             };
             changes.await.map_err(|denial| self.refuse_list(denial))
@@ -299,23 +287,22 @@ impl ListPlan {
     }
 }
 
-fn count_list(source: BookmarkSource, tally: Tally, metrics: &PepMetrics) {
-    metrics.legacy_request(source, LegacyOperation::Write, LegacyOutcome::Ok);
-    tally.record(source.into(), metrics);
+fn count_list(method: Method, tally: Tally, metrics: &PepMetrics) {
+    metrics.legacy_request(method, LegacyOperation::Write, LegacyOutcome::Ok);
+    tally.record(method, metrics);
 }
 
 /// The list that the clients of one method see: the native rooms, and what else that method stored.
 struct View<'a> {
-    owner: &'a AccountKey,
     context: Context<'a>,
-    source: BookmarkSource,
-    stored: Option<StoredList>,
+    /// Its rooms are never shown, because only the native node holds rooms.
+    stored: Option<Box<str>>,
 }
 
 impl View<'_> {
-    /// Fails when any part of the list cannot be read. A client that got a shorter list would save it and so remove the
+    /// Fails when a native room cannot be read. A client that got a shorter list would save it and so remove the
     /// rest. `check` gets the bytes of text of the native rooms after each one, and can stop the work with an error.
-    async fn build_in<A: ChunkAllocator, T: PubsubReads + BookmarkReads>(
+    async fn build_in<A: ChunkAllocator, T: PubsubReads>(
         &self,
         transaction: &T,
         check: impl Fn(usize) -> Result<(), Denial>,
@@ -332,14 +319,8 @@ impl View<'_> {
             check(text)?;
             pace.spend(item.payload.len()).await;
         }
-        let is_imported = is_imported(self.owner, self.source, transaction).await?;
         let document = match &self.stored {
-            Some(xml) => match load_list(xml).await {
-                Ok(document) => Some(document),
-                // The import left out this list, so the native rooms are all that there are.
-                Err(Unreadable::Corrupt) if is_imported => None,
-                Err(error) => return Err(unreadable(error, LIST_DECODE).into()),
-            },
+            Some(xml) => load_list(xml).await?,
             None => None,
         };
         let stored = document
@@ -347,13 +328,7 @@ impl View<'_> {
             .map(|document| document.value().resolve(document.arena()))
             .transpose()
             .map_err(Refusal::from)?;
-        let mut rooms: Vec<_> = native.iter().map(Room::bookmark).collect();
-        if let Some(stored) = &stored
-            && !is_imported
-        {
-            let list = read_legacy(stored, ListMode::Lenient)?;
-            rooms.extend(import_rooms(&list, native.iter().map(|room| room.id)).rooms);
-        }
+        let rooms = native.iter().map(Room::bookmark);
         legacy_view(rooms, stored.as_ref(), response).map_err(|error| {
             match build_refusal(error, Refusal::ReplyTooComplex) {
                 Refusal::ReplyTooComplex => ListFault::TooBig.into(),
@@ -366,7 +341,7 @@ impl View<'_> {
 impl<S: Storage> Pep<S> {
     fn refuse_list(&self, denial: Denial) -> HandlerError {
         self.metrics.legacy_request(
-            BookmarkSource::PrivateXml,
+            Method::PrivateXml,
             LegacyOperation::Write,
             denial.outcome().into(),
         );
@@ -388,8 +363,9 @@ impl<S: Storage> Pep<S> {
         if self.notifier.is_behind(owner) {
             return Err(Denial::Behind);
         }
-        let list = read_legacy(list, ListMode::Strict)?;
-        if !list.rooms().iter().all(has_valid_id) {
+        let list = read_legacy(list)?;
+        let mut ids = list.rooms().iter().map(|room| room.jid);
+        if ids.any(|id| id.len() > MAX_PUBSUB_ITEM_ID_BYTES) {
             return Err(ListFault::AddressTooLong.into());
         }
         let context = self.owned(owner)?;
@@ -440,7 +416,6 @@ impl<S: Storage> Pep<S> {
             replaced,
             removed: removed.len(),
             unchanged: list.rooms().len() - published.len(),
-            skipped: 0,
         };
         Ok(ListPlan {
             items,
@@ -450,12 +425,11 @@ impl<S: Storage> Pep<S> {
         })
     }
 
-    /// Makes the rooms those of `list`, which a client saved by the method `source`. Drop the transaction when this
-    /// fails.
+    /// Makes the rooms those of `list`, which a client saved. Drop the transaction when this fails.
     async fn replace_rooms<A: ChunkAllocator>(
         &self,
-        (owner, publisher): (&AccountKey, &str),
-        source: BookmarkSource,
+        owner: &AccountKey,
+        publisher: &str,
         list: &ElementRef<'_, Arena<A>>,
         plan: ListPlan,
         transaction: &mut S::Write,
@@ -474,16 +448,7 @@ impl<S: Storage> Pep<S> {
             publisher,
             published_at: unix_now(),
         };
-        let Edited {
-            applied,
-            stopped_by,
-        } = edit(&context, changes, transaction).await?;
-        if let Some(refusal) = stopped_by {
-            return Err(refusal.into());
-        }
-        if !is_imported(owner, source, transaction).await? {
-            mark_imported(owner, source, transaction).await?;
-        }
+        let applied = edit(&context, changes, transaction).await?;
         Ok((applied, plan.tally))
     }
 
@@ -503,25 +468,19 @@ struct Tally {
     replaced: usize,
     removed: usize,
     unchanged: usize,
-    skipped: usize,
 }
 
 impl Tally {
-    fn record(self, source: ChangeSource, metrics: &PepMetrics) {
+    fn record(self, method: Method, metrics: &PepMetrics) {
         for (change, rooms) in [
             (BookmarkChange::Added, self.added),
             (BookmarkChange::Replaced, self.replaced),
             (BookmarkChange::Removed, self.removed),
             (BookmarkChange::Unchanged, self.unchanged),
-            (BookmarkChange::Skipped, self.skipped),
         ] {
-            metrics.bookmark_changes(source, change, rooms);
+            metrics.bookmark_changes(method, change, rooms);
         }
     }
-}
-
-fn has_valid_id(room: &Bookmark<'_>) -> bool {
-    room.jid.len() <= MAX_PUBSUB_ITEM_ID_BYTES
 }
 
 fn write_room(
@@ -553,53 +512,34 @@ async fn encode_room(
     Ok(payload)
 }
 
-/// Loads a stored list, or fails when no client can have meant it as one.
-async fn load_list(xml: &StoredList) -> Result<Document, Unreadable> {
-    let document = parse_payload(xml.as_deref().map_err(|error| *error)?).await?;
-    let is_list = document
-        .value()
-        .resolve(document.arena())
-        .is_ok_and(|root| is_legacy_list(&root));
-    is_list.then_some(document).ok_or(Unreadable::Corrupt)
+/// Returns nothing for a document that is no list, because an error would keep the client from its rooms at every read.
+async fn load_list(xml: &str) -> Result<Option<Document>, Refusal> {
+    let document = match parse_payload(xml).await {
+        Ok(document) => document,
+        Err(Unreadable::Corrupt) => return Ok(None),
+        Err(Unreadable::Overloaded) => return Err(Refusal::Overloaded),
+    };
+    let root = document.value().resolve(document.arena())?;
+    let is_list = is_legacy_list(&root);
+    Ok(is_list.then_some(document))
 }
 
+/// Returns nothing for data that is not text, which counts like a document that is no list.
 async fn stored_list<T: PrivateXmlReads>(
     owner: &AccountKey,
     transaction: &T,
-) -> Result<Option<StoredList>, Refusal> {
+) -> Result<Option<Box<str>>, Refusal> {
     let stored = transaction
         .private_xml(owner, LEGACY_NAMESPACE, LEGACY_ELEMENT)
         .await;
     match stored {
-        Ok(stored) => Ok(stored.map(|stored| Ok(stored.xml))),
+        Ok(stored) => Ok(stored.map(|stored| stored.xml)),
         Err(PrivateXmlError::Storage(error)) if error.kind() == StorageErrorKind::CorruptData => {
-            Ok(Some(Err(Unreadable::Corrupt)))
+            Ok(None)
         }
         Err(PrivateXmlError::Storage(error)) => Err(storage_refusal(&error, "private_xml_read")),
         Err(PrivateXmlError::NoAccount | PrivateXmlError::QuotaExceeded) => Err(Refusal::Internal),
     }
-}
-
-async fn is_imported<T: BookmarkReads>(
-    owner: &AccountKey,
-    source: BookmarkSource,
-    transaction: &T,
-) -> Result<bool, Refusal> {
-    transaction
-        .bookmarks_imported(owner, source)
-        .await
-        .map_err(|BookmarkError::Storage(error)| storage_refusal(&error, "bookmark_mark_read"))
-}
-
-async fn mark_imported<T: BookmarkWrites>(
-    owner: &AccountKey,
-    source: BookmarkSource,
-    transaction: &mut T,
-) -> Result<(), Refusal> {
-    transaction
-        .mark_bookmarks_imported(owner, source)
-        .await
-        .map_err(|BookmarkError::Storage(error)| storage_refusal(&error, "bookmark_mark_write"))
 }
 
 #[cfg(test)]

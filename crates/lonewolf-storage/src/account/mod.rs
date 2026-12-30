@@ -9,7 +9,6 @@ use std::num::NonZeroUsize;
 
 use lonewolf_auth::scram::{ScramCredentials, ScramHash, ScramVerifier};
 
-use crate::bookmarks::{BookmarkError, BookmarkWrites};
 use crate::error::domain_error;
 use crate::pubsub::{PubsubError, PubsubWrites};
 use crate::{StorageError, StorageErrorKind};
@@ -125,7 +124,7 @@ pub trait AccountWrites {
 /// # Errors
 ///
 /// Returns the error of the storage operation that failed.
-pub async fn clear_personal_eventing<W: PubsubWrites + BookmarkWrites>(
+pub async fn clear_personal_eventing<W: PubsubWrites>(
     transaction: &mut W,
     key: &AccountKey,
 ) -> Result<(), StorageError> {
@@ -136,11 +135,7 @@ pub async fn clear_personal_eventing<W: PubsubWrites + BookmarkWrites>(
     transaction
         .clear_pubsub_subscriber(key.as_str())
         .await
-        .map_err(pubsub_failure)?;
-    transaction
-        .clear_bookmark_marks(key)
-        .await
-        .map_err(|BookmarkError::Storage(error)| error)
+        .map_err(pubsub_failure)
 }
 
 fn pubsub_failure(error: PubsubError) -> StorageError {

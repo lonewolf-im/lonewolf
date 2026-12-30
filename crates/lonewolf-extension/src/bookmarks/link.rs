@@ -16,8 +16,8 @@ use crate::{Effects, ExtensionFuture, HostOptions};
 
 /// Keeps the bookmark list in the private XML of an account the same as its other bookmarks.
 pub(crate) trait PrivateBookmarks<A: ChunkAllocator, S: Storage>: Send + Sync {
-    /// Builds the whole list, and fails when any part of it cannot be read. A client that got a shorter list would save
-    /// it and so remove the rest.
+    /// Builds the whole list, and fails when a room cannot be read. A client that got a shorter list would save it and
+    /// so remove the rest.
     fn read<'a>(
         &'a self,
         owner: &'a AccountKey,

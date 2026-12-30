@@ -6,18 +6,17 @@ use std::mem::take;
 
 use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
-use lonewolf_storage::bookmarks::{BookmarkReads, BookmarkSource};
 use lonewolf_storage::pubsub::{PubsubReads, StoredPubsubItem};
 use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::stanza::{Element, ElementRef};
 
 use super::super::metrics::{
-    LegacyOperation, LegacyOutcome, Operation, PepMetrics, RequestOutcome,
+    LegacyOperation, LegacyOutcome, Method, Operation, PepMetrics, RequestOutcome,
 };
 use super::super::notify::Announcement;
 use super::super::requester::pubsub_refusal;
 use super::super::{Denial, Pace, Pep, news_of, require_account, storage_refusal};
-use super::{ListFault, ListPlan, StoredList, View, count_list};
+use super::{ListFault, ListPlan, View, count_list};
 use crate::bookmarks::{LEGACY_NAMESPACE, NATIVE_NODE, is_legacy_list};
 use crate::delivery::{HostLookup, SessionLookup};
 use crate::detached::Inherited;
@@ -25,10 +24,10 @@ use crate::gates::Turn;
 use crate::iq::{IqError, IqFuture, IqReply, PlannedSet, PreparedSet};
 use crate::pubsub::{
     Action, Context, Envelope, Items, Profile, Publication, Publish, Refusal, Request, Standing,
-    close_node, encode_payload, encode_publication, publish_encoded, retrieve, retrieve_showing,
+    encode_payload, encode_publication, publish_encoded, retrieve, retrieve_showing,
 };
 
-const SOURCE: BookmarkSource = BookmarkSource::LegacyNode;
+const METHOD: Method = Method::LegacyNode;
 /// The item that XEP-0048 keeps the list in.
 const CURRENT: &str = "current";
 
@@ -128,12 +127,7 @@ impl<S: Storage> Pep<S> {
         let mut is_shown = false;
         let show = async |response: &mut Arena<A>| {
             is_shown = true;
-            let view = View {
-                owner,
-                context,
-                source: SOURCE,
-                stored,
-            };
+            let view = View { context, stored };
             view.build_in(transaction, |_| Ok(()), response).await
         };
         let reply = retrieve_showing(&context, request, &item, show, transaction, response).await;
@@ -142,7 +136,7 @@ impl<S: Storage> Pep<S> {
                 .as_ref()
                 .map_or_else(|denial| denial.outcome().into(), |_| LegacyOutcome::Ok);
             self.metrics
-                .legacy_request(SOURCE, LegacyOperation::Read, outcome);
+                .legacy_request(METHOD, LegacyOperation::Read, outcome);
         }
         reply
     }
@@ -151,7 +145,7 @@ impl<S: Storage> Pep<S> {
         let outcome = denial.outcome();
         self.metrics.request(Operation::Publish, outcome);
         self.metrics
-            .legacy_request(SOURCE, LegacyOperation::Write, outcome.into());
+            .legacy_request(METHOD, LegacyOperation::Write, outcome.into());
         denial.into()
     }
 }
@@ -182,10 +176,9 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for ListPublish<'_, A, S> {
                 require_account(&owner, transaction).await?;
                 let list = &publish.payload;
                 let (mut rooms, tally) = pep
-                    .replace_rooms((&owner, publisher), SOURCE, list, plan, transaction)
+                    .replace_rooms(&owner, publisher, list, plan, transaction)
                     .await?;
                 let context = pep.owned(&owner)?;
-                close_node(&context, LEGACY_NAMESPACE, transaction).await?;
                 let mut item = publish_encoded(
                     &context,
                     &publish,
@@ -196,7 +189,7 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for ListPublish<'_, A, S> {
                 )
                 .await?;
                 let notifier = &pep.notifier;
-                let routing = (hosts, Some(sessions));
+                let routing = (hosts, sessions);
                 let list = notifier
                     .prepare(&owner, publisher, &mut item, transaction, routing)
                     .await?;
@@ -210,7 +203,7 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for ListPublish<'_, A, S> {
             let (reply, news, tally) = result.await.map_err(|denial| pep.refuse_publish(denial))?;
             let count = move |metrics: &PepMetrics| {
                 metrics.request(Operation::Publish, RequestOutcome::Ok);
-                count_list(SOURCE, tally, metrics);
+                count_list(METHOD, tally, metrics);
                 // The effects follow the commit, so the next save of the account finds this one stored.
                 drop(turn);
             };
@@ -223,7 +216,8 @@ impl<A: ChunkAllocator, S: Storage> PlannedSet<A, S> for ListPublish<'_, A, S> {
 pub(in crate::pep) struct ListItem {
     /// Without its payload. The newest item of the node, or a made-up one when the account published no list.
     pub(in crate::pep) item: StoredPubsubItem,
-    stored: Option<StoredList>,
+    /// The list as the account published it.
+    stored: Option<Box<str>>,
 }
 
 /// The item of an account without bookmarks.
@@ -252,7 +246,7 @@ impl ListItem {
         let mut found = last_item(owner, LEGACY_NAMESPACE, transaction)
             .await?
             .map(|mut item| Self {
-                stored: Some(Ok(take(&mut item.payload).into())),
+                stored: Some(take(&mut item.payload).into()),
                 item,
             });
         if let Some(room) = last_item(owner, NATIVE_NODE, transaction).await? {
@@ -266,7 +260,7 @@ impl ListItem {
     }
 
     /// Fills in the payload that a client could publish as this list, and refuses one that the service would not take.
-    pub(in crate::pep) async fn build<T: BookmarkReads + PubsubReads>(
+    pub(in crate::pep) async fn build<T: PubsubReads>(
         self,
         owner: &AccountKey,
         profile: &Profile,
@@ -274,13 +268,11 @@ impl ListItem {
         transaction: &T,
     ) -> Result<StoredPubsubItem, Denial> {
         let view = View {
-            owner,
             context: Context {
                 service: owner.as_str(),
                 profile,
                 standing: &Standing::Owner,
             },
-            source: SOURCE,
             stored: self.stored,
         };
         let check = |text| {
@@ -307,7 +299,7 @@ fn scratch() -> Result<Arena<GlobalChunkAllocator>, Refusal> {
     Arena::try_new(ArenaConfig::default()).map_err(|_| Refusal::Overloaded)
 }
 
-pub(super) async fn last_item<T: PubsubReads>(
+async fn last_item<T: PubsubReads>(
     owner: &AccountKey,
     node: &str,
     transaction: &T,

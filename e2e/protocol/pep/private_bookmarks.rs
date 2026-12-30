@@ -7,9 +7,9 @@ use crate::support::xml::Element;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, mutually_subscribe};
 
 use super::fixtures::{
-    EXTENSIONS, INFO, PUBSUB, TUNE, ask_at, assert_refused, close, commits, expect_items,
-    expect_news, expect_settings, item, item_with, publish, receive_other_than_presence, retract,
-    retraction, stored, user, want,
+    EXTENSIONS, INFO, NOT_FOUND, PUBSUB, TUNE, ask_at, assert_refused, close, commits,
+    expect_items, expect_news, expect_refusal, expect_settings, item, item_with, publish,
+    receive_other_than_presence, retract, retraction, stored, user, want,
 };
 
 pub(super) const NATIVE: &str = "urn:xmpp:bookmarks:1";
@@ -297,14 +297,14 @@ fn a_contact_hears_nothing_of_a_saved_list() -> TestResult {
 }
 
 #[test]
-fn a_list_stored_without_personal_eventing_is_imported_once_and_kept() -> TestResult {
+fn a_list_stored_without_personal_eventing_shows_no_room_until_a_client_saves_it() -> TestResult {
     const WITHOUT: &str = "extensions = ['disco', 'private']";
     let with = format!("extensions = [{EXTENSIONS}, 'private']");
     let mut suite = C2sSuite::with_hosts(&format!("[hosts.localhost]\n{WITHOUT}"))?;
-    let [a, b, c] = [("a@r", "A"), ("b@r", "B"), ("c@r", "C")];
-    let rooms = [a, b, c].map(|(jid, name)| room(jid, name));
-    let items = [a, b, c].map(|(jid, name)| kept(jid, name));
-    let as_saved = [&*rooms[0], URL, &rooms[1], &rooms[2]].concat();
+    let connect = |suite: &C2sSuite, resource| suite.connect("alice", PASSWORD, resource);
+    let rooms = room("a@r", "A") + &room("b@r", "B");
+    let items = kept("a@r", "A") + &kept("b@r", "B");
+    let as_saved = [&room("a@r", "A"), URL, &room("b@r", "B")].concat();
     let as_stored = stored(&list(&as_saved));
 
     let mut desk = user(&suite, "alice")?;
@@ -313,29 +313,37 @@ fn a_list_stored_without_personal_eventing_is_imported_once_and_kept() -> TestRe
     desk.close()?;
 
     reconfigure(&mut suite, WITHOUT, &with)?;
-    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
-    expect_items(&mut phone, NATIVE, &items.concat())?;
-    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
-    expect_list(&mut desk, &(rooms.concat() + URL))?;
-    retract(&mut phone, NATIVE, "b@r")?;
-    close([phone, desk])?;
-
-    let mut phone = suite.connect("alice", PASSWORD, "phone")?;
-    expect_items(&mut phone, NATIVE, &[&*items[0], &items[2]].concat())?;
-    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
-    expect_list(&mut desk, &[&*rooms[0], &rooms[2], URL].concat())?;
+    let mut phone = connect(&suite, "phone")?;
+    let all = format!("<items node='{NATIVE}'/>");
+    expect_refusal(&mut phone, "get", &all, NOT_FOUND)?;
+    let mut desk = connect(&suite, "desk")?;
+    expect_list(&mut desk, URL)?;
     close([phone, desk])?;
 
     reconfigure(&mut suite, &with, WITHOUT)?;
-    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
+    let mut desk = connect(&suite, "desk")?;
     expect_element(&mut desk, &list(""), &as_stored)?;
-    save(&mut desk, &room("d@r", "D"))?;
     desk.close()?;
 
     reconfigure(&mut suite, WITHOUT, &with)?;
-    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
-    expect_items(&mut desk, NATIVE, &[&*items[0], &items[2]].concat())?;
-    expect_list(&mut desk, &[&*rooms[0], &rooms[2]].concat())?;
+    let mut desk = connect(&suite, "desk")?;
+    save(&mut desk, &as_saved)?;
+    desk.close()?;
+    suite.restart()?;
+    let mut phone = connect(&suite, "phone")?;
+    expect_items(&mut phone, NATIVE, &items)?;
+    let mut desk = connect(&suite, "desk")?;
+    expect_list(&mut desk, &(rooms.clone() + URL))?;
+    close([phone, desk])?;
+
+    reconfigure(&mut suite, &with, WITHOUT)?;
+    let mut desk = connect(&suite, "desk")?;
+    save(&mut desk, &room("c@r", "C"))?;
+    desk.close()?;
+    reconfigure(&mut suite, WITHOUT, &with)?;
+    let mut desk = connect(&suite, "desk")?;
+    expect_items(&mut desk, NATIVE, &items)?;
+    expect_list(&mut desk, &rooms)?;
     desk.close()?;
     suite.stop()
 }
@@ -350,13 +358,8 @@ fn a_stored_list_that_is_no_text_hides_no_bookmark() -> TestResult {
     expect_list(&mut alice, "")?;
     publish(&mut alice, NATIVE, PLAY, &native("The Play"))?;
     expect_list(&mut alice, &room(PLAY, "The Play"))?;
-    expect_samples(
-        &suite,
-        &[
-            r#"legacy_requests_total{method="private_xml",operation="read",outcome="ok"} 2"#,
-            r#"imports_total{source="private_xml",outcome="nothing"} 1"#,
-        ],
-    )?;
+    let reads = r#"legacy_requests_total{method="private_xml",operation="read",outcome="ok"} 2"#;
+    expect_samples(&suite, &[reads])?;
     save(&mut alice, &room(ORCHARD, "Orchard"))?;
     expect_list(&mut alice, &room(ORCHARD, "Orchard"))?;
     alice.close()?;
@@ -365,7 +368,7 @@ fn a_stored_list_that_is_no_text_hides_no_bookmark() -> TestResult {
 
 #[test]
 fn the_conversion_is_counted_by_method_and_outcome() -> TestResult {
-    let mut suite = suite("max_items = 2")?;
+    let suite = suite("max_items = 2")?;
     let mut desk = user(&suite, "alice")?;
     let [a, b] = ["a@r", "b@r"].map(|jid| room(jid, "A"));
     save(&mut desk, &format!("{a}{b}"))?;
@@ -389,34 +392,7 @@ fn the_conversion_is_counted_by_method_and_outcome() -> TestResult {
         r#"changes_total{source="private_xml",change="unchanged"} 1"#,
     ];
     expect_samples(&suite, &samples)?;
-    desk.close()?;
-
-    let config = suite.fixture_path().join("lonewolf.toml");
-    let with = fs::read_to_string(&config)?;
-    fs::write(
-        &config,
-        with.replace(EXTENSIONS, "'disco'")
-            .replace("[hosts.localhost.pep]\nmax_items = 2", ""),
-    )?;
-    suite.restart()?;
-    suite.create_account("carol", PASSWORD)?;
-    let mut carol = suite.connect("carol", PASSWORD, "desk")?;
-    save(
-        &mut carol,
-        &format!("{a}<conference/>{b}{}", room("c@r", "C")),
-    )?;
-    carol.close()?;
-    fs::write(&config, with)?;
-    suite.restart()?;
-    let mut carol = suite.connect("carol", PASSWORD, "desk")?;
-    let samples = [
-        r#"changes_total{source="import",change="added"} 2"#,
-        r#"changes_total{source="import",change="skipped"} 2"#,
-        r#"imports_total{source="private_xml",outcome="limit"} 1"#,
-    ];
-    expect_samples(&suite, &samples)?;
-    carol.close()?;
-    suite.stop()
+    desk.close()
 }
 
 /// Expects these samples of the conversion and no others.

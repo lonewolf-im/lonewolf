@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
-use lonewolf_storage::bookmarks::BookmarkSource;
 use lonewolf_storage::pubsub::{PubsubQuota, PubsubReads};
 use lonewolf_storage::roster::RosterReads;
 use lonewolf_storage::{Storage, StorageError};
@@ -46,8 +45,8 @@ mod notify;
 mod operator;
 mod requester;
 
+use conversion::ListFault;
 pub(crate) use conversion::ListPlan;
-use conversion::{BookmarkImport, ListFault};
 use metrics::{Operation, PepCollector, PepMetrics, RequestOutcome};
 use notify::{Announcement, Newcomer, Notifier};
 pub use operator::{StoredNode, delete_stored_node, stored_nodes};
@@ -295,15 +294,9 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for PepExtension<A, S> {
         for feature in ACCOUNT_FEATURES {
             slots.disco_feature(DiscoScope::Account, feature);
         }
-        let mut sources: &[_] = &[BookmarkSource::LegacyNode];
         if self.link.stores_private(host) {
             slots.disco_feature(DiscoScope::Account, COMPAT_FEATURE);
-            sources = &[BookmarkSource::PrivateXml, BookmarkSource::LegacyNode];
         }
-        slots.session_observer(Arc::new(BookmarkImport {
-            pep: pep.clone(),
-            sources,
-        }));
         slots.disco_identity(DiscoScope::Server, IDENTITY);
         slots.disco_feature(DiscoScope::Server, PUBLISH_OPTIONS_FEATURE);
         let observer = Arc::new(pep.notifier.observer());
@@ -729,7 +722,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                         request.sender.as_str(),
                         &mut applied,
                         transaction,
-                        (hosts, Some(request.sessions)),
+                        (hosts, request.sessions),
                     )
                     .await?;
                 Ok(Answer {

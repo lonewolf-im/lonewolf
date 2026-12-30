@@ -18,14 +18,12 @@ use super::{
     PubsubReads, PubsubUsage, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
 use crate::account::{AccountError, AccountReads, AccountWrites, NewAccount};
-use crate::bookmarks::{BookmarkReads, BookmarkSource};
 use crate::tests::{TestResult, assert_storage_error, key, new_account, write};
 use crate::{RedbBackend, RedbStorage, Storage, StorageErrorKind, WriteTransaction};
 
 const SERVICE: &str = "a@x";
 const NODE: &str = "urn:example:node";
 const PUBLISHER: &str = "a@x/desk";
-const SOURCES: [BookmarkSource; 2] = [BookmarkSource::PrivateXml, BookmarkSource::LegacyNode];
 const PUBLISHED_AT: i64 = 1_700_000_000;
 
 const QUOTA: PubsubQuota = PubsubQuota {
@@ -1317,10 +1315,6 @@ async fn seed_address(writer: &mut impl WriteTransaction, address: &str) -> Test
             .put_pubsub_subscription("c@x", "n", &jid, b"value", QUOTA)
             .await?;
     }
-    let owner = key(address)?;
-    for source in SOURCES {
-        writer.mark_bookmarks_imported(&owner, source).await?;
-    }
     Ok(())
 }
 
@@ -1348,13 +1342,7 @@ fn a_new_account_inherits_nothing_that_was_left_for_its_address<S: Storage + AsR
         writer.create_account(new_account(SERVICE, 1)?).await?;
         writer.commit().await?;
         assert_eq!(rows(&storage)?, without);
-        assert_counters_match_rows(&storage).await?;
-        let reader = storage.begin_read().await?;
-        for source in SOURCES {
-            assert!(!reader.bookmarks_imported(&key(SERVICE)?, source).await?);
-            assert!(reader.bookmarks_imported(&key("b@x")?, source).await?);
-        }
-        Ok(())
+        assert_counters_match_rows(&storage).await
     })
 }
 
@@ -1391,12 +1379,6 @@ fn a_refused_creation_of_an_account_clears_nothing<S: Storage + AsRef<Database>>
         ));
         writer.commit().await?;
         assert_eq!(rows(&storage)?, before);
-        let reader = storage.begin_read().await?;
-        for address in [SERVICE, "b@x"] {
-            for source in SOURCES {
-                assert!(reader.bookmarks_imported(&key(address)?, source).await?);
-            }
-        }
         Ok(())
     })
 }

@@ -1322,6 +1322,8 @@ fn property_a_room_that_a_list_changed_can_be_read() -> TestResult {
     let account = Account::new(None)?;
     let counts = [0..=66_usize, 0..=256, 0..=256, 0..=123];
     proptest!(|(counts in counts, prefix in prop::sample::select(&["", "b"]))| {
+        // An account with too many waiting notifications may not change its rooms.
+        account.0.run().expect("sent notifications");
         let payload = crowded(counts, prefix);
         check_that_a_changed_room_is_readable(&account, &payload).expect("a readable room");
     });

@@ -123,9 +123,11 @@ extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version
 
 ### When a host gets `pep`
 
-You do not have to convert anything, whether `pep` comes with an upgrade or with a change of the list. When the first client of a user connects, Lonewolf adds the rooms that clients saved in private XML to the shared bookmarks. It does this once for each account. Rooms that exceed a limit of `pep` are left out, and Lonewolf logs `bookmark import reached a limit` with the account.
+**Rooms that clients saved in private XML before are not in the shared bookmarks.** This holds whether `pep` comes with an upgrade or with a change of the list, and a host that does not set `extensions` gets `pep` with the upgrade. Clients that use private XML then show no rooms until some client of the user saves one. Other entries of the old list, such as links to web pages, are still there.
 
-The old list stays in the database as it was, until a client saves its bookmarks in private XML again.
+Tell your users to write down their rooms before the change, and to add them again in one of their clients after it. All their clients then see them.
+
+Lonewolf does not delete or change the old list by itself. If a user has no copy of it, turn `pep` off for a while, and the clients that use private XML show the old list again. To turn it off, take `pep` out of `extensions`. If the host does not set `extensions`, set the list above without `pep`. This works only as long as no client saved its bookmarks in private XML while `pep` was on, because that replaces the old list.
 
 ### When a host loses `pep`
 
@@ -134,7 +136,7 @@ This happens when you remove `pep` from the list or return to a release without 
 - Clients that use private XML get the list that one of them saved last. It can be from before the upgrade. It misses what other clients changed since then, so rooms that the user removed can come back.
 - Clients that use personal eventing find no bookmarks, and that includes older ones that keep their list there. These bookmarks stay in the database.
 
-When `pep` is back, clients see the shared bookmarks from before it was gone. Lonewolf imports the list of an account only once, so it usually ignores a list that a client saved in private XML meanwhile.
+When `pep` is back, clients see the shared bookmarks from before it was gone. Rooms that a client saved in private XML meanwhile are not in them, so users have to add these rooms again.
 
 A release without personal eventing that deletes an account leaves the user's bookmarks in the database. If it then creates an account with the same name, the new user finds them after the next upgrade, with any room passwords in them, until you delete the account and create it once more with the newer release. That also deletes what the new user stored. A release with personal eventing does not have this problem, even on a host without `pep`.
 

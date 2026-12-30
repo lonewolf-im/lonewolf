@@ -9,8 +9,8 @@ use lonewolf_xmpp::parser::{Parsed, ParserConfig, parse_element};
 use lonewolf_xmpp::stanza::{Element, ElementRef, NodeRef, XML_NAMESPACE};
 
 use super::{
-    Bookmark, Change, LEGACY_NAMESPACE, ListError, ListMode, NATIVE_NODE, NativePayload,
-    import_rooms, legacy_changes, legacy_view, native_payload, read_legacy, read_native,
+    Bookmark, Change, LEGACY_NAMESPACE, ListError, NATIVE_NODE, NativePayload, legacy_changes,
+    legacy_view, native_payload, read_legacy, read_native,
 };
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -89,7 +89,7 @@ fn a_legacy_list_gives_its_rooms_in_order_and_its_other_children_apart() -> Test
           <conference jid='orchard@conference.underhill.org'><password>hollow</password></conference>
         </storage>",
     )?;
-    let list = read_legacy(&root(&document)?, ListMode::Strict)?;
+    let list = read_legacy(&root(&document)?)?;
     assert_eq!(
         list.rooms(),
         [
@@ -107,7 +107,6 @@ fn a_legacy_list_gives_its_rooms_in_order_and_its_other_children_apart() -> Test
     );
     let others: Vec<_> = list.others().iter().map(ElementRef::name).collect();
     assert_eq!(others, ["url"]);
-    assert_eq!(list.skipped(), 0);
     Ok(())
 }
 
@@ -118,7 +117,7 @@ fn only_elements_of_the_format_namespace_are_read() -> TestResult {
          <conference jid='a@example.org'><nick xmlns='urn:example'>x</nick>\
          <password xmlns='urn:example'>y</password></conference>",
     )?;
-    let list = read_legacy(&root(&document)?, ListMode::Strict)?;
+    let list = read_legacy(&root(&document)?)?;
     assert_eq!(list.rooms(), [room("a@example.org")]);
     assert_eq!(list.others().len(), 1);
     Ok(())
@@ -131,7 +130,7 @@ fn another_element_is_not_a_legacy_list() -> TestResult {
         "<conference xmlns='storage:bookmarks'/>",
     ] {
         let document = parse(xml)?;
-        let result = read_legacy(&root(&document)?, ListMode::Lenient);
+        let result = read_legacy(&root(&document)?);
         assert_eq!(result.err(), Some(ListError::NotALegacyList), "{xml}");
     }
     Ok(())
@@ -147,7 +146,7 @@ fn autojoin_is_true_only_for_its_two_true_spellings() -> TestResult {
         ("", false),
     ] {
         let document = storage(&format!("<conference jid='{COUNCIL}'{attribute}/>"))?;
-        let list = read_legacy(&root(&document)?, ListMode::Strict)?;
+        let list = read_legacy(&root(&document)?)?;
         assert_eq!(list.rooms()[0].autojoin, expected, "{attribute}");
 
         let document = parse(&format!("<conference xmlns='{NATIVE_NODE}'{attribute}/>"))?;
@@ -158,7 +157,7 @@ fn autojoin_is_true_only_for_its_two_true_spellings() -> TestResult {
 }
 
 fn round_trip(legacy: &Document) -> TestResult<(Document, Document)> {
-    let list = read_legacy(&root(legacy)?, ListMode::Strict)?;
+    let list = read_legacy(&root(legacy)?)?;
     let mut payloads = Vec::new();
     for room in list.rooms() {
         payloads.push((room.jid, parse(&native_payload(room, None)?)?));
@@ -171,7 +170,7 @@ fn round_trip(legacy: &Document) -> TestResult<(Document, Document)> {
     let mut views = arena()?;
     let view = legacy_view(items, NO_ELEMENT, &mut views)?;
     let view = written(view, &views)?;
-    let again = read_legacy(&root(&view)?, ListMode::Strict)?;
+    let again = read_legacy(&root(&view)?)?;
     assert_eq!(again.rooms(), list.rooms());
     let (_, first) = payloads.into_iter().next().ok_or("no room")?;
     Ok((first, view))
@@ -188,11 +187,11 @@ fn a_missing_nick_and_an_empty_nick_both_survive_a_round_trip() -> TestResult {
         let legacy = storage(&format!(
             "<conference jid='{COUNCIL}'>{children}</conference>"
         ))?;
-        let list = read_legacy(&root(&legacy)?, ListMode::Strict)?;
+        let list = read_legacy(&root(&legacy)?)?;
         assert_eq!(list.rooms()[0].nick, expected, "{children}");
 
         let (_, view) = round_trip(&legacy)?;
-        let view = read_legacy(&root(&view)?, ListMode::Strict)?;
+        let view = read_legacy(&root(&view)?)?;
         assert_eq!(view.rooms()[0].nick, expected, "{children}");
     }
     Ok(())
@@ -203,7 +202,7 @@ fn a_nick_or_password_that_holds_elements_is_not_carried() -> TestResult {
     let document = storage(&format!(
         "<conference jid='{COUNCIL}'><nick><b/></nick><password>a<b/>c</password></conference>"
     ))?;
-    let list = read_legacy(&root(&document)?, ListMode::Strict)?;
+    let list = read_legacy(&root(&document)?)?;
     assert_eq!(list.rooms(), [room(COUNCIL)]);
     Ok(())
 }
@@ -252,22 +251,16 @@ fn an_unset_name_and_a_false_autojoin_are_left_out() -> TestResult {
 }
 
 #[test]
-fn strict_mode_refuses_a_room_without_an_address_and_lenient_mode_counts_it() -> TestResult {
+fn a_list_with_a_room_without_an_address_is_an_error() -> TestResult {
     for conference in ["<conference name='a'/>", "<conference jid=''/>"] {
-        let document = storage(conference)?;
-        let result = read_legacy(&root(&document)?, ListMode::Strict);
+        let document = storage(&format!("<conference jid='{COUNCIL}'/>{conference}"))?;
+        let result = read_legacy(&root(&document)?);
         assert_eq!(
             result.err(),
             Some(ListError::MissingAddress),
             "{conference}"
         );
     }
-    let document = storage(&format!(
-        "<conference name='a'/><conference jid='{COUNCIL}'/><conference jid=''/>"
-    ))?;
-    let list = read_legacy(&root(&document)?, ListMode::Lenient)?;
-    assert_eq!(list.rooms(), [room(COUNCIL)]);
-    assert_eq!(list.skipped(), 2);
     Ok(())
 }
 
@@ -278,7 +271,7 @@ fn a_repeated_address_keeps_only_the_last_room() -> TestResult {
          <conference jid='b@example.org'/>
          <conference jid='a@example.org' name='last'/>",
     )?;
-    let list = read_legacy(&root(&document)?, ListMode::Strict)?;
+    let list = read_legacy(&root(&document)?)?;
     assert_eq!(
         list.rooms(),
         [
@@ -461,20 +454,20 @@ fn a_legacy_write_adds_replaces_and_removes_only_what_differs() -> TestResult {
     });
 
     let document = storage(&conferences(&entries))?;
-    let list = read_legacy(&root(&document)?, ListMode::Strict)?;
+    let list = read_legacy(&root(&document)?)?;
     let write = legacy_changes(&list, &items);
     assert_eq!(write.changes, [renamed]);
     assert_eq!(write.unchanged, 9);
 
     entries.remove(7);
     let document = storage(&conferences(&entries))?;
-    let list = read_legacy(&root(&document)?, ListMode::Strict)?;
+    let list = read_legacy(&root(&document)?)?;
     let write = legacy_changes(&list, &items);
     assert_eq!(write.changes, [renamed, Change::Remove(&jids[7])]);
     assert_eq!(write.unchanged, 8);
 
     let document = storage("")?;
-    let list = read_legacy(&root(&document)?, ListMode::Strict)?;
+    let list = read_legacy(&root(&document)?)?;
     let write = legacy_changes(&list, &items);
     let removed: Vec<_> = jids.iter().map(|jid| Change::Remove(jid)).collect();
     assert_eq!(write.changes, removed);
@@ -487,7 +480,7 @@ fn a_legacy_write_orders_changes_by_list_then_removes_in_item_order() -> TestRes
     let document = storage(
         "<conference jid='new@example.org'/><conference jid='b@example.org' autojoin='true'/>",
     )?;
-    let list = read_legacy(&root(&document)?, ListMode::Strict)?;
+    let list = read_legacy(&root(&document)?)?;
     let items = [
         room("a@example.org"),
         room("b@example.org"),
@@ -518,24 +511,11 @@ fn another_spelling_of_autojoin_is_not_a_replacement() -> TestResult {
         let document = storage(&format!(
             "<conference jid='{COUNCIL}' autojoin='{written}'/>"
         ))?;
-        let list = read_legacy(&root(&document)?, ListMode::Strict)?;
+        let list = read_legacy(&root(&document)?)?;
         let write = legacy_changes(&list, &[item]);
         assert!(write.changes.is_empty(), "{stored} {written}");
         assert_eq!(write.unchanged, 1);
     }
-    Ok(())
-}
-
-#[test]
-fn an_import_gives_the_rooms_without_a_native_item() -> TestResult {
-    let document = storage(
-        "<conference jid='a@example.org'/><conference/><conference jid='b@example.org'/>
-         <conference jid='c@example.org'/>",
-    )?;
-    let list = read_legacy(&root(&document)?, ListMode::Lenient)?;
-    let import = import_rooms(&list, ["b@example.org"]);
-    assert_eq!(import.rooms, [room("a@example.org"), room("c@example.org")]);
-    assert_eq!(import.skipped, 1);
     Ok(())
 }
 
@@ -548,7 +528,7 @@ fn markup_characters_in_a_field_survive_a_round_trip() -> TestResult {
          <nick>{escaped}</nick><password>{escaped}</password></conference>"
     ))?;
     let (_, view) = round_trip(&legacy)?;
-    let view = read_legacy(&root(&view)?, ListMode::Strict)?;
+    let view = read_legacy(&root(&view)?)?;
     assert_eq!(
         view.rooms(),
         [Bookmark {

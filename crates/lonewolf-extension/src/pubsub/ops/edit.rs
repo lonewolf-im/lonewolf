@@ -21,20 +21,14 @@ pub(crate) struct Edit<'a> {
     pub(crate) published_at: i64,
 }
 
-pub(crate) struct Edited {
-    pub(crate) applied: Applied,
-    /// The storage limit that kept the rest of the items out.
-    pub(crate) stopped_by: Option<Refusal>,
-}
-
-/// Removes items, then publishes others in their order until one exceeds a storage limit.
+/// Removes items, then publishes others in their order. Drop the transaction when this fails.
 ///
 /// Before that, gives a reserved node its access model. Creates a missing node only when there is an item to publish.
 pub(crate) async fn edit<T: PubsubReads + PubsubWrites>(
     context: &Context<'_>,
     edit: Edit<'_>,
     transaction: &mut T,
-) -> Result<Edited, Refusal> {
+) -> Result<Applied, Refusal> {
     require_owner(context)?;
     let Edit {
         node,
@@ -53,16 +47,8 @@ pub(crate) async fn edit<T: PubsubReads + PubsubWrites>(
     };
     let config = match read_node(context, node, transaction).await? {
         Some((stored, config)) => close(context, stored, config, transaction).await?,
-        None if published.is_empty() => {
-            return Ok(Edited {
-                applied,
-                stopped_by: None,
-            });
-        }
-        None => match create_node(context, node, &ConfigChange::default(), transaction).await {
-            Ok(config) => config,
-            Err(refusal) => return stopped(applied, refusal),
-        },
+        None if published.is_empty() => return Ok(applied),
+        None => create_node(context, node, &ConfigChange::default(), transaction).await?,
     };
     let mut items = Vec::with_capacity(removed.len());
     for item in removed {
@@ -89,42 +75,15 @@ pub(crate) async fn edit<T: PubsubReads + PubsubWrites>(
             published_at,
             payload: &payload,
         };
-        match put_item(context, node, config, item, transaction).await {
-            Ok(events) => applied.events.extend(events),
-            Err(refusal) => return stopped(applied, refusal),
-        }
+        let events = put_item(context, node, config, item, transaction).await?;
+        applied.events.extend(events);
         applied.published.push(payload);
     }
-    Ok(Edited {
-        applied,
-        stopped_by: None,
-    })
-}
-
-fn stopped(applied: Applied, refusal: Refusal) -> Result<Edited, Refusal> {
-    match refusal {
-        Refusal::NodeLimit { .. } | Refusal::ByteLimit { .. } | Refusal::TooLong => Ok(Edited {
-            applied,
-            stopped_by: Some(refusal),
-        }),
-        refusal => Err(refusal),
-    }
-}
-
-/// Stores the access model of a reserved node, when the node exists with another one.
-pub(crate) async fn close_node<T: PubsubReads + PubsubWrites>(
-    context: &Context<'_>,
-    node: &str,
-    transaction: &mut T,
-) -> Result<(), Refusal> {
-    if let Some((stored, config)) = read_node(context, node, transaction).await? {
-        close(context, stored, config, transaction).await?;
-    }
-    Ok(())
+    Ok(applied)
 }
 
 /// Stores the access model of a reserved node when its record has another one, and keeps the rest of the record.
-async fn close<T: PubsubWrites>(
+pub(super) async fn close<T: PubsubWrites>(
     context: &Context<'_>,
     stored: StoredPubsubNode,
     config: NodeConfig,
@@ -133,7 +92,9 @@ async fn close<T: PubsubWrites>(
     let Context {
         service, profile, ..
     } = *context;
-    if NodeConfig::decode(&stored.record).is_some_and(|old| old.access == config.access) {
+    if profile.reserved(&stored.node).is_none()
+        || NodeConfig::decode(&stored.record).is_some_and(|old| old.access == config.access)
+    {
         return Ok(config);
     }
     // An account without a byte left must be able to close its node too.
@@ -183,20 +144,4 @@ pub(crate) async fn every_item<T: PubsubReads>(
     let mut items = found.items;
     items.reverse();
     Ok(items)
-}
-
-/// The ids of all items, newest first.
-pub(crate) async fn every_item_id<T: PubsubReads>(
-    context: &Context<'_>,
-    node: &str,
-    transaction: &T,
-) -> Result<Vec<String>, Refusal> {
-    let found = transaction
-        .pubsub_item_ids_before(context.service, node, None, NO_LIMIT, NO_LIMIT)
-        .await
-        .map_err(|error| refusal(error, &context.profile.quota, "pubsub_item_read"))?;
-    if !found.complete {
-        return Err(Refusal::Internal);
-    }
-    Ok(found.items.into_iter().map(|(_, id)| id).collect())
 }

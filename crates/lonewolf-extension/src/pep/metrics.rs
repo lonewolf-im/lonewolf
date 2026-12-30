@@ -4,7 +4,6 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use lonewolf_storage::bookmarks::BookmarkSource;
 use prometheus_client::collector::Collector;
 use prometheus_client::encoding::{DescriptorEncoder, EncodeMetric};
 use prometheus_client::metrics::MetricType;
@@ -115,15 +114,6 @@ label! {
     }
 }
 
-impl From<BookmarkSource> for Method {
-    fn from(source: BookmarkSource) -> Self {
-        match source {
-            BookmarkSource::PrivateXml => Self::PrivateXml,
-            BookmarkSource::LegacyNode => Self::LegacyNode,
-        }
-    }
-}
-
 label! {
     pub(super) LegacyOperation {
         Read => "read",
@@ -155,41 +145,11 @@ impl From<RequestOutcome> for LegacyOutcome {
 }
 
 label! {
-    pub(super) ChangeSource {
-        PrivateXml => "private_xml",
-        LegacyNode => "legacy_node",
-        Import => "import",
-    }
-}
-
-impl From<BookmarkSource> for ChangeSource {
-    fn from(source: BookmarkSource) -> Self {
-        match source {
-            BookmarkSource::PrivateXml => Self::PrivateXml,
-            BookmarkSource::LegacyNode => Self::LegacyNode,
-        }
-    }
-}
-
-label! {
     pub(super) BookmarkChange {
         Added => "added",
         Replaced => "replaced",
         Removed => "removed",
         Unchanged => "unchanged",
-        /// The import left out the room.
-        Skipped => "skipped",
-    }
-}
-
-label! {
-    pub(super) ImportOutcome {
-        Imported => "imported",
-        /// The list held no room that the account lacked.
-        Nothing => "nothing",
-        /// A limit left out at least one room.
-        Limit => "limit",
-        Failed => "failed",
     }
 }
 
@@ -204,8 +164,7 @@ pub(super) struct PepMetrics {
     tracking_evictions: [AtomicU64; EvictionReason::ALL.len()],
     legacy_requests:
         [[[AtomicU64; LegacyOutcome::ALL.len()]; LegacyOperation::ALL.len()]; Method::ALL.len()],
-    bookmark_changes: [[AtomicU64; BookmarkChange::ALL.len()]; ChangeSource::ALL.len()],
-    bookmark_imports: [[AtomicU64; ImportOutcome::ALL.len()]; Method::ALL.len()],
+    bookmark_changes: [[AtomicU64; BookmarkChange::ALL.len()]; Method::ALL.len()],
 }
 
 impl PepMetrics {
@@ -227,27 +186,17 @@ impl PepMetrics {
 
     pub(super) fn legacy_request(
         &self,
-        source: BookmarkSource,
+        method: Method,
         operation: LegacyOperation,
         outcome: LegacyOutcome,
     ) {
-        self.legacy_requests[Method::from(source) as usize][operation as usize][outcome as usize]
+        self.legacy_requests[method as usize][operation as usize][outcome as usize]
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub(super) fn bookmark_changes(
-        &self,
-        source: ChangeSource,
-        change: BookmarkChange,
-        rooms: usize,
-    ) {
+    pub(super) fn bookmark_changes(&self, source: Method, change: BookmarkChange, rooms: usize) {
         self.bookmark_changes[source as usize][change as usize]
             .fetch_add(rooms as u64, Ordering::Relaxed);
-    }
-
-    pub(super) fn bookmark_import(&self, source: BookmarkSource, outcome: ImportOutcome) {
-        self.bookmark_imports[Method::from(source) as usize][outcome as usize]
-            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub(super) fn set_tracked(&self, origin: Origin, resources: usize) {
@@ -368,26 +317,12 @@ impl Collector for PepCollector {
         encode_counter(
             &mut encoder,
             "pep_bookmark_changes",
-            "Bookmarks that a list or an import compared with the native ones, by source and change.",
-            ChangeSource::ALL.into_iter().flat_map(|source| {
+            "Bookmarks that a saved list compared with the native ones, by source and change.",
+            Method::ALL.into_iter().flat_map(|source| {
                 BookmarkChange::ALL.map(|change| {
                     (
                         [("source", source.as_str()), ("change", change.as_str())],
                         metrics.bookmark_changes[source as usize][change as usize]
-                            .load(Ordering::Relaxed),
-                    )
-                })
-            }),
-        )?;
-        encode_counter(
-            &mut encoder,
-            "pep_bookmark_imports",
-            "Imports of a stored bookmark list, by source and outcome.",
-            Method::ALL.into_iter().flat_map(|source| {
-                ImportOutcome::ALL.map(|outcome| {
-                    (
-                        [("source", source.as_str()), ("outcome", outcome.as_str())],
-                        metrics.bookmark_imports[source as usize][outcome as usize]
                             .load(Ordering::Relaxed),
                     )
                 })

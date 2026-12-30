@@ -11,7 +11,7 @@ use super::fixtures::{
 use super::legacy_bookmarks::{CURRENT, expect_node, list_news, publish_list};
 use super::private_bookmarks::{
     ALICE, DESK, LEGACY, NATIVE, PHONE, URL, conversions, expect_element, expect_list, kept, list,
-    native, reconfigure, room, save, suite,
+    native, room, save, suite,
 };
 
 const TABLET: &str = "alice@localhost/tablet";
@@ -178,9 +178,7 @@ fn a_room_that_a_list_leaves_out_is_gone_for_every_method() -> TestResult {
 
 #[test]
 fn a_new_account_starts_without_the_bookmarks_of_a_deleted_one() -> TestResult {
-    let with = format!("extensions = [{EXTENSIONS}, 'private']");
-    let without = with.replace(", 'pep'", "");
-    let mut suite = C2sSuite::with_hosts(&format!("[hosts.localhost]\n{with}"))?;
+    let suite = suite("")?;
     suite.create_account("alice", PASSWORD)?;
     let mut clients = connect(&suite)?;
     let [phone, tablet, desk] = &mut clients;
@@ -199,17 +197,7 @@ fn a_new_account_starts_without_the_bookmarks_of_a_deleted_one() -> TestResult {
         expect_refusal(client, "get", &items, NOT_FOUND)?;
     }
     expect_list(desk, "")?;
-    close(clients)?;
-
-    reconfigure(&mut suite, &with, &without)?;
-    let mut desk = suite.connect("alice", PASSWORD, "desk")?;
-    save(&mut desk, &room("d@r", "D"))?;
-    desk.close()?;
-    reconfigure(&mut suite, &without, &with)?;
-    let mut clients = connect(&suite)?;
-    expect_rooms(&mut clients, &kept("d@r", "D"), &room("d@r", "D"))?;
-    close(clients)?;
-    suite.stop()
+    close(clients)
 }
 
 #[test]

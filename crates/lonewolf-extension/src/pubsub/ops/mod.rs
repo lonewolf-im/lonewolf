@@ -22,7 +22,8 @@ use crate::iq::XmlSpace;
 mod edit;
 mod subscriptions;
 
-pub(crate) use edit::{Edit, Edited, close_node, edit, every_item, every_item_id, item_limit};
+use edit::close;
+pub(crate) use edit::{Edit, edit, every_item, item_limit};
 pub use subscriptions::{Subscribed, subscribe, unsubscribe};
 pub(crate) use subscriptions::{subscribed_resources, subscribers};
 
@@ -126,7 +127,7 @@ pub(crate) async fn publish_encoded<A: ChunkAllocator, T: PubsubReads + PubsubWr
     .await
 }
 
-/// The configuration of the node, which this creates when there is none.
+/// The configuration of the node, which this creates when there is none. Gives a reserved node its access model.
 async fn published_under<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
     context: &Context<'_>,
     request: &Publish<'_, Arena<A>>,
@@ -137,7 +138,7 @@ async fn published_under<A: ChunkAllocator, T: PubsubReads + PubsubWrites>(
         Some((_, config)) if !request.options.is_met_by(&config) => {
             Err(Refusal::PreconditionNotMet)
         }
-        Some((_, config)) => Ok(config),
+        Some((stored, config)) => close(context, stored, config, transaction).await,
         None => create_node(context, request.node, &request.options, transaction).await,
     }
 }

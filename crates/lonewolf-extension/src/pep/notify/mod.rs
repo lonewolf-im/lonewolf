@@ -9,7 +9,6 @@ use std::num::NonZeroUsize;
 use std::sync::{Arc, OnceLock};
 
 use lonewolf_storage::account::AccountKey;
-use lonewolf_storage::bookmarks::{BookmarkReads, BookmarkSource};
 use lonewolf_storage::pubsub::{
     PubsubError, PubsubReads, PubsubWrites, StoredPubsubItem, StoredPubsubNode,
 };
@@ -25,7 +24,7 @@ use lonewolf_xmpp::stanza::{Element, RoutedStanza, escaped_len};
 
 use super::conversion::ListItem;
 use super::interest::{Directory, InterestSink, Introduction, Observer, Tracked, tracked_jid};
-use super::metrics::{LegacyOperation, LegacyOutcome, NotificationKind, PepMetrics};
+use super::metrics::{LegacyOperation, LegacyOutcome, Method, NotificationKind, PepMetrics};
 use super::{Denial, Pace, Profiles};
 use crate::Deliver;
 use crate::bookmarks::{LEGACY_NAMESPACE, NATIVE_NODE};
@@ -240,7 +239,7 @@ impl<S: Storage> Notifier<S> {
     }
 
     /// Works out what to announce. Removes the subscriptions that can no longer get anything, also when nothing is
-    /// announced. Without `sessions`, those of clients of this server that are offline stay until the next change.
+    /// announced.
     ///
     /// Reads the roster only for the contacts that subscribed, because the whole server waits for this transaction.
     pub(super) async fn prepare<T: PubsubReads + PubsubWrites + RosterReads>(
@@ -249,7 +248,7 @@ impl<S: Storage> Notifier<S> {
         requester: &str,
         applied: &mut Applied,
         transaction: &mut T,
-        (hosts, sessions): (&dyn HostLookup, Option<&dyn SessionLookup>),
+        (hosts, sessions): (&dyn HostLookup, &dyn SessionLookup),
     ) -> Result<Option<Announcement>, Refusal> {
         let config = applied.config.take();
         let mut events = std::mem::take(&mut applied.events);
@@ -492,7 +491,7 @@ impl<S: Storage> Notifier<S> {
 
     /// The last item of the node that holds the list, for a resource of the account itself, or `None` if it `waits`. A
     /// client that got the list that was published last would save it, and so undo every later change.
-    async fn last_list<T: BookmarkReads + PubsubReads>(
+    async fn last_list<T: PubsubReads>(
         &self,
         owner: &AccountKey,
         config: &NodeConfig,
@@ -507,7 +506,7 @@ impl<S: Storage> Notifier<S> {
     }
 
     /// Builds the list of an item. Returns `None` when no item can hold it.
-    async fn list<T: BookmarkReads + PubsubReads>(
+    async fn list<T: PubsubReads>(
         &self,
         owner: &AccountKey,
         item: ListItem,
@@ -530,7 +529,7 @@ impl<S: Storage> Notifier<S> {
             .as_ref()
             .map_or_else(|denial| denial.outcome().into(), |_| LegacyOutcome::Ok);
         self.metrics
-            .legacy_request(BookmarkSource::LegacyNode, LegacyOperation::Notify, outcome);
+            .legacy_request(Method::LegacyNode, LegacyOperation::Notify, outcome);
         match item {
             Ok(item) => {
                 let payload = payload(&item.payload).await?;
@@ -1195,7 +1194,7 @@ async fn reach_of<T: RosterReads>(
     subscriber: &str,
     config: &NodeConfig,
     transaction: &T,
-    (hosts, sessions): (&dyn HostLookup, Option<&dyn SessionLookup>),
+    (hosts, sessions): (&dyn HostLookup, &dyn SessionLookup),
 ) -> Result<Reach, Refusal> {
     let local;
     let account = if subscriber == owner.as_str() {
@@ -1214,9 +1213,6 @@ async fn reach_of<T: RosterReads>(
         }
         local = AccountKey::try_from(&contact).map_err(|_| Refusal::Internal)?;
         &local
-    };
-    let Some(sessions) = sessions else {
-        return Ok(Reach::Everyone);
     };
     let bound = sessions.resources(account).await;
     bound.map(Reach::Bound).map_err(|_| Refusal::Internal)

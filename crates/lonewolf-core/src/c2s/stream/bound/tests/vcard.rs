@@ -181,9 +181,9 @@ fn vcard_submitted_commit_finishes_after_the_pending_request_is_dropped() -> Tes
 }
 
 #[derive(Clone, Debug, Default)]
-pub(super) struct UncertainCommitBackend {
+struct UncertainCommitBackend {
     inner: Arc<redb::backends::InMemoryBackend>,
-    pub(super) fail_next_sync: Arc<AtomicBool>,
+    fail_next_sync: Arc<AtomicBool>,
 }
 
 impl redb::StorageBackend for UncertainCommitBackend {
@@ -209,7 +209,7 @@ impl redb::StorageBackend for UncertainCommitBackend {
     }
 }
 
-pub(super) fn memory_storage(backend: UncertainCommitBackend) -> TestResult<RedbStorage> {
+fn memory_storage(backend: UncertainCommitBackend) -> TestResult<RedbStorage> {
     Ok(RedbStorage::new(
         redb::Database::builder()
             .set_cache_size(1024 * 1024)

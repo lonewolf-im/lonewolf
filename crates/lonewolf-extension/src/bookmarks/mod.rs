@@ -59,19 +59,10 @@ impl fmt::Debug for Change<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ListMode {
-    /// For a client's write: a room without an address is an error.
-    Strict,
-    /// For stored data: a room without an address is skipped and counted.
-    Lenient,
-}
-
 /// A legacy list in which each address names one room.
 pub struct LegacyList<'a, R: ArenaRead> {
     rooms: Vec<Bookmark<'a>>,
     others: Vec<ElementRef<'a, R>>,
-    skipped: usize,
 }
 
 impl<'a, R: ArenaRead> LegacyList<'a, R> {
@@ -83,10 +74,6 @@ impl<'a, R: ArenaRead> LegacyList<'a, R> {
     /// The child elements that are not rooms, in document order.
     pub fn others(&self) -> &[ElementRef<'a, R>] {
         &self.others
-    }
-
-    pub fn skipped(&self) -> usize {
-        self.skipped
     }
 }
 
@@ -128,14 +115,12 @@ pub fn is_legacy_list<R: ArenaRead>(element: &ElementRef<'_, R>) -> bool {
 
 pub fn read_legacy<'a, R: ArenaRead>(
     storage: &ElementRef<'a, R>,
-    mode: ListMode,
 ) -> Result<LegacyList<'a, R>, ListError> {
     if !is_legacy_list(storage) {
         return Err(ListError::NotALegacyList);
     }
     let mut rooms = Vec::new();
     let mut others = Vec::new();
-    let mut skipped = 0;
     for node in storage.children()? {
         let NodeRef::Element(child) = node? else {
             continue;
@@ -144,21 +129,14 @@ pub fn read_legacy<'a, R: ArenaRead>(
             others.push(child);
             continue;
         }
-        match child.attribute("jid", "")?.filter(|jid| !jid.is_empty()) {
-            Some(jid) => rooms.push(bookmark(jid, &child)?),
-            None if mode == ListMode::Strict => return Err(ListError::MissingAddress),
-            None => skipped += 1,
-        }
+        let jid = child.attribute("jid", "")?.filter(|jid| !jid.is_empty());
+        rooms.push(bookmark(jid.ok_or(ListError::MissingAddress)?, &child)?);
     }
     let mut seen = HashSet::with_capacity(rooms.len());
     rooms.reverse();
     rooms.retain(|room| seen.insert(room.jid));
     rooms.reverse();
-    Ok(LegacyList {
-        rooms,
-        others,
-        skipped,
-    })
+    Ok(LegacyList { rooms, others })
 }
 
 /// A payload that is not a native conference gives a room with no fields set.
@@ -228,29 +206,6 @@ pub fn legacy_changes<'a, R: ArenaRead>(
             .map(|item| Change::Remove(item.jid)),
     );
     LegacyWrite { changes, unchanged }
-}
-
-#[derive(Debug, Eq, PartialEq)]
-pub struct Import<'a> {
-    pub rooms: Vec<Bookmark<'a>>,
-    pub skipped: usize,
-}
-
-/// The rooms of `list` that no native item id names.
-pub fn import_rooms<'a, 'i, R: ArenaRead>(
-    list: &LegacyList<'a, R>,
-    ids: impl IntoIterator<Item = &'i str>,
-) -> Import<'a> {
-    let ids: HashSet<&str> = ids.into_iter().collect();
-    Import {
-        rooms: list
-            .rooms()
-            .iter()
-            .filter(|room| !ids.contains(room.jid))
-            .copied()
-            .collect(),
-        skipped: list.skipped(),
-    }
 }
 
 fn is_legacy_room<R: ArenaRead>(element: &ElementRef<'_, R>) -> bool {

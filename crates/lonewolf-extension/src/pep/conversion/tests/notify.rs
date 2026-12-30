@@ -108,19 +108,13 @@ fn a_change_that_no_native_client_hears_of_still_brings_the_list() -> TestResult
 }
 
 #[test]
-fn the_import_of_a_session_brings_the_list_to_the_others() -> TestResult {
-    let account = Account::new(None)?;
-    account.store_rooms(&room("a@r", "Private"))?;
-    let stored = stored_xml(&(room("b@r", "Node") + URL));
-    account.open(LEGACY_NAMESPACE, AccessModel::Whitelist, ("x", &stored))?;
-    account
-        .0
-        .presence(DESK, PresenceTransition::Initial, LISTS)?;
-    account.0.run()?;
-    block_on(account.bind(PHONE))?;
-    let rooms = listed("a@r", "Private") + &listed("b@r", "Node") + LISTED_URL;
-    let list = list_news(DESK, &rooms).replace(CURRENT, "x");
-    assert_eq!(account.0.run()?, [list]);
+fn a_list_that_is_sent_has_no_room_that_only_the_stored_one_has() -> TestResult {
+    let account = with_reader(None)?;
+    let stored = stored_xml(&(room("b@r", "Stored") + URL));
+    account.open(LEGACY_NAMESPACE, AccessModel::Whitelist, (CURRENT, &stored))?;
+    account.publish("a@r", &native("A"))?;
+    let rooms = listed("a@r", "A") + LISTED_URL;
+    assert_eq!(account.0.run()?, [list_news(DESK, &rooms)]);
     Ok(())
 }
 

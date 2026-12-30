@@ -13,6 +13,7 @@ use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::stanza::{Element, StanzaErrorCondition};
 use serde::Deserialize;
 
+use crate::avatar::AvatarLink;
 use crate::delivery::{Failure, FailureKind, HandlerError, HostLookup};
 use crate::discovery::DiscoScope;
 use crate::iq::{
@@ -26,7 +27,18 @@ use crate::{
 pub const NAME: &str = "vcard";
 pub const NAMESPACE: &str = "vcard-temp";
 
-pub struct VCardFactory;
+/// Holds the photo of an account that stores no vCard.
+const EMPTY: &str = r#"<vCard xmlns="vcard-temp" xml:lang="" xml:space="default"/>"#;
+
+pub struct VCardFactory<A, S> {
+    avatars: Arc<AvatarLink<A, S>>,
+}
+
+impl<A, S> VCardFactory<A, S> {
+    pub(crate) fn linked(avatars: Arc<AvatarLink<A, S>>) -> Self {
+        Self { avatars }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -42,7 +54,7 @@ impl Default for VCardOptions {
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for VCardFactory {
+impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for VCardFactory<A, S> {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -65,18 +77,26 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for VCardFactory {
                 );
             }
         }
-        Ok(Arc::new(VCard::new(limits)))
+        let avatars = Arc::clone(&self.avatars);
+        Ok(Arc::new(VCard { limits, avatars }))
     }
 }
 
-#[derive(Default)]
-pub struct VCard {
+pub struct VCard<A, S> {
     limits: BTreeMap<Box<str>, VCardQuota>,
+    avatars: Arc<AvatarLink<A, S>>,
 }
 
-impl VCard {
+impl<A, S> Default for VCard<A, S> {
+    fn default() -> Self {
+        Self::new(BTreeMap::new())
+    }
+}
+
+impl<A, S> VCard<A, S> {
     pub fn new(limits: BTreeMap<Box<str>, VCardQuota>) -> Self {
-        Self { limits }
+        let avatars = Arc::default();
+        Self { limits, avatars }
     }
 
     fn quota(&self, owner: &AccountKey) -> VCardQuota {
@@ -84,7 +104,7 @@ impl VCard {
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> Extension<A, S> for VCard {
+impl<A: ChunkAllocator, S: Storage> Extension<A, S> for VCard<A, S> {
     fn name(&self) -> &'static str {
         NAME
     }
@@ -119,7 +139,7 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for VCard {
     }
 }
 
-impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for VCard {
+impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for VCard<A, S> {
     fn get<'a>(
         &'a self,
         request: IqRequest<'a, A>,
@@ -137,7 +157,13 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for VCard {
                     .vcard(&owner)
                     .await
                     .map_err(|error| storage_error(error, "vcard_read"))?;
-                let Some(stored) = stored else {
+                let avatars = self.avatars.avatars(owner.domain());
+                let picture = match avatars {
+                    Some(avatars) => avatars.show(&owner, request.sender, transaction).await?,
+                    None => None,
+                };
+                let card = stored.as_ref().map(|stored| &*stored.xml);
+                let Some(card) = card.or(picture.as_ref().map(|_| EMPTY)) else {
                     return Err(if request.target == request.sender.bare() {
                         StanzaErrorCondition::ItemNotFound
                     } else {
@@ -145,7 +171,14 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for VCard {
                     }
                     .into());
                 };
-                let payload = xml::decode(&stored.xml, response).await?;
+                let mut payload = xml::decode(card, response).await?;
+                if avatars.is_some() {
+                    // Leaves out a photo that was stored before the account had avatars, because it could be one that
+                    // the user has removed since.
+                    let quota = self.quota(&owner);
+                    payload = xml::with_photo(&payload, picture.as_ref(), quota, response)
+                        .map_err(xml::build_error)?;
+                }
                 Ok(IqReply::new(Some(payload), Effects::none()))
             }
             .await;
@@ -167,7 +200,7 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for VCard {
         &'a self,
         request: IqRequest<'a, A>,
         transaction: &'a mut S::Write,
-        _hosts: &'a dyn HostLookup,
+        hosts: &'a dyn HostLookup,
         response: &'a mut Arena<A>,
     ) -> IqFuture<'a, A> {
         Box::pin(async move {
@@ -178,11 +211,13 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for VCard {
                 let owner = AccountKey::try_from(request.sender.bare())
                     .map_err(|_| HandlerError::from(StanzaErrorCondition::InternalServerError))?;
                 let quota = self.quota(&owner);
+                let avatars = self.avatars.avatars(owner.domain());
                 let document = xml::encode(
                     &request.payload,
                     request.lang,
                     request.space,
                     quota,
+                    avatars.is_none(),
                     response,
                 )
                 .await?;
@@ -193,7 +228,16 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for VCard {
                         VCardError::QuotaExceeded => xml::byte_quota(quota.max_bytes.get()),
                         error => storage_error(error, "vcard_write"),
                     })?;
-                Ok(IqReply::new(None, Effects::none()))
+                let effects = match avatars {
+                    Some(avatars) => {
+                        let picture = xml::picture(&request.payload)?;
+                        avatars
+                            .replace(&owner, &request, picture, transaction, hosts)
+                            .await?
+                    }
+                    None => Effects::none(),
+                };
+                Ok(IqReply::new(None, effects))
             }
             .await;
             result.map_err(IqError::without_payload)

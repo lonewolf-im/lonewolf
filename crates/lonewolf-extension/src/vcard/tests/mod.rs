@@ -139,7 +139,7 @@ impl Call {
 
 struct TestVCard {
     storage: RedbStorage,
-    extension: VCard,
+    extension: VCard<GlobalChunkAllocator, RedbStorage>,
     _directory: tempfile::TempDir,
 }
 impl TestVCard {

@@ -140,6 +140,16 @@ When `pep` is back, clients see the shared bookmarks from before it was gone. Ro
 
 A release without personal eventing that deletes an account leaves the user's bookmarks in the database. If it then creates an account with the same name, the new user finds them after the next upgrade, with any room passwords in them, until you delete the account and create it once more with the newer release. That also deletes what the new user stored. A release with personal eventing does not have this problem, even on a host without `pep`.
 
+## Avatars
+
+Newer clients keep a user's avatar in personal eventing, and older ones in the vCard. With the extensions `pep` and `vcard`, all clients share the avatar in personal eventing. The vCard shows it as its photo, and a photo that a client saves there becomes the avatar. Both extensions are on by default.
+
+A photo in a saved vCard must fit in `pep.max_item_bytes`, or the whole vCard is refused. When an avatar makes the vCard larger than `vcard.max_bytes`, the vCard is shown without it. Both limits count the Base64 text, which is a third larger than the picture.
+
+**Photos that clients saved in vCards before are not shown once a host has `pep`.** This holds whether `pep` comes with an upgrade or with a change of the list. Tell your users to set their avatar again if they set it only in a client that keeps it in the vCard. The rest of their vCard stays.
+
+Lonewolf deletes such a photo when the user saves the vCard the next time. Until then, it is shown again if you turn `pep` off. A host without `pep` keeps the photo that a client saves in the vCard, and does not show avatars from personal eventing. They stay in the database until `pep` is back.
+
 ## Troubleshooting
 
 Lonewolf stops when it cannot use its certificate state, and prints the state path with the cause:

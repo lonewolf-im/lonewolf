@@ -28,7 +28,7 @@ fn strict_options_defaults_boundaries_and_host_quota_isolation() -> TestResult {
         let table: Result<toml::Table, _> = toml::from_str(invalid);
         if let Ok(table) = table {
             let factory: &dyn ExtensionFactory<GlobalChunkAllocator, RedbStorage> =
-                &super::super::VCardFactory;
+                &super::super::VCardFactory::linked(Default::default());
             assert!(
                 factory
                     .build(&[HostOptions {
@@ -40,7 +40,7 @@ fn strict_options_defaults_boundaries_and_host_quota_isolation() -> TestResult {
             );
         }
     }
-    let extension = VCard::new(BTreeMap::from([
+    let extension = VCard::<GlobalChunkAllocator, RedbStorage>::new(BTreeMap::from([
         ("example.com".into(), quota(100)?),
         ("other.example".into(), quota(200)?),
     ]));

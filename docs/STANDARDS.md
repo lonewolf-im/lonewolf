@@ -34,6 +34,7 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 | [XEP-0288: Bidirectional Server-to-Server Connections, 1.0.1 (2016-10-17)][x0288] | One connection for both directions, for one pair of domains, without Dialback | `s2s.bidirectional` | [bidi](../e2e/protocol/core/s2s/bidi.rs) |
 | [XEP-0297: Stanza Forwarding, 1.0 (2013-10-02)][x0297] | Only as the format of Carbons copies | `carbons` | [carbons](../e2e/protocol/carbons/) |
 | [XEP-0368: SRV records for XMPP over TLS, 1.1.0 (2019-08-20)][x0368] | Direct TLS for clients and servers | `tls_mode = "direct"` | [direct_tls](../e2e/protocol/core/direct_tls/) |
+| [XEP-0398: User Avatar to vCard-Based Avatars Conversion, 1.0.0 (2024-05-06)][x0398] | One avatar for all clients of a user ([limits](#xep-0398)) | `pep`, `vcard` | [vcard_photo](../e2e/protocol/pep/vcard_photo.rs) |
 | [XEP-0402: PEP Native Bookmarks, 1.2.0 (2024-08-15)][x0402] | One set of rooms for new and old clients ([limits](#xep-0048-and-xep-0402)) | `pep` | [bookmarks](../e2e/protocol/pep/bookmarks.rs) |
 | [XEP-0410: MUC Self-Ping (Schrödinger's Chat), 1.1.0 (2019-09-25)][x0410] | Clients can check that they are still in a room | `muc` | [sessions](../e2e/protocol/muc/sessions.rs) |
 | [XEP-0440: SASL Channel-Binding Type Capability, 1.0.0 (2025-12-08)][x0440] | Tells clients which channel bindings work | Always on | [stream](../e2e/protocol/core/stream.rs) |
@@ -70,8 +71,9 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 
 ### XEP-0054
 
-- A vCard can have 256 KiB (`vcard.max_bytes`). Its content is not checked.
-- vCard4 and avatars in vCards are not supported.
+- A vCard can have 256 KiB (`vcard.max_bytes`). Its content is not checked, except for the photo on a host with `pep`.
+- On a host with `pep`, the photo is the user's avatar, as [XEP-0398](#xep-0398) describes. Without `pep`, the vCard keeps the photo as the client saved it.
+- vCard4 is not supported.
 
 ### XEP-0059
 
@@ -135,6 +137,18 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 - Room messages are not copied, but room invitations are.
 - A private message from a room occupant is not copied, but one that the user sends is.
 - Errors are copied even when the original message was not, so `urn:xmpp:carbons:rules:0` is not advertised.
+
+### XEP-0398
+
+- Presence does not carry the hash of the avatar (XEP-0153) yet, and the conversion is not announced. Clients that learn of avatars only from presence do not notice a new one.
+- Only someone who may read both avatar nodes sees the photo. For anyone else, the vCard looks like one of a user without an avatar.
+- An avatar node that a saved photo creates is open. If the other avatar node exists, the new one takes its access model.
+- A photo must be a PNG, JPEG, GIF or WebP picture that fits in an item, or the whole vCard is refused. With several photos, the first one with data counts.
+- The type of a published picture comes from its content, because clients send wrong ones. XEP-0398, section 3.2, asks for the type that the vCard gives.
+- When an avatar lists several pictures, the vCard shows the one marked as PNG, or else the first one. Pictures at a URL do not count.
+- These avatars are not shown: one in another format, one whose content does not match its hash, one with more than 4,096 bytes of metadata, and one that makes the vCard too large or too complex.
+- Saving a vCard without a photo removes the avatar, also one that the vCard does not show. Only an avatar at a URL stays. A photo that is only a link counts as no photo.
+- Photos that clients saved in vCards before are not shown. The [deployment guide](DEPLOYMENT.md#avatars) explains upgrades.
 
 ### XEP-0478
 
@@ -347,6 +361,7 @@ Tests: [component](../e2e/protocol/core/component/), [roster](../e2e/protocol/ro
 [x0288]: https://xmpp.org/extensions/xep-0288.html
 [x0297]: https://xmpp.org/extensions/xep-0297.html
 [x0368]: https://xmpp.org/extensions/xep-0368.html
+[x0398]: https://xmpp.org/extensions/xep-0398.html
 [x0402]: https://xmpp.org/extensions/attic/xep-0402-1.2.0.html
 [x0410]: https://xmpp.org/extensions/attic/xep-0410-1.1.0.html
 [x0440]: https://xmpp.org/extensions/attic/xep-0440-1.0.0.html

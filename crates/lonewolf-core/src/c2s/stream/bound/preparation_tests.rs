@@ -634,9 +634,11 @@ fn iq_snapshot_handoff_and_global_fixing_progress_while_output_is_blocked() -> T
     })
 }
 
+type VCard = lonewolf_extension::vcard::VCard<GlobalChunkAllocator, RedbStorage>;
+
 struct VCardPreparation {
     gate: Arc<Gate>,
-    handler: lonewolf_extension::vcard::VCard,
+    handler: VCard,
 }
 
 impl IqHandler<GlobalChunkAllocator, RedbStorage> for VCardPreparation {
@@ -646,12 +648,7 @@ impl IqHandler<GlobalChunkAllocator, RedbStorage> for VCardPreparation {
         transaction: &'a RedbRead,
         response: &'a mut Arena<GlobalChunkAllocator>,
     ) -> IqFuture<'a, GlobalChunkAllocator> {
-        <lonewolf_extension::vcard::VCard as IqHandler<GlobalChunkAllocator, RedbStorage>>::get(
-            &self.handler,
-            request,
-            transaction,
-            response,
-        )
+        self.handler.get(request, transaction, response)
     }
 
     fn set<'a>(
@@ -662,11 +659,10 @@ impl IqHandler<GlobalChunkAllocator, RedbStorage> for VCardPreparation {
         response: &'a mut Arena<GlobalChunkAllocator>,
     ) -> IqFuture<'a, GlobalChunkAllocator> {
         Box::pin(async move {
-            let reply = <lonewolf_extension::vcard::VCard as IqHandler<
-                GlobalChunkAllocator,
-                RedbStorage,
-            >>::set(&self.handler, request, transaction, hosts, response)
-            .await?;
+            let reply = self
+                .handler
+                .set(request, transaction, hosts, response)
+                .await?;
             self.gate.wait().await;
             Ok(reply)
         })
@@ -690,7 +686,7 @@ fn vcard_staged_cancellation_rolls_back_but_submitted_commit_outlives_requester(
             let fixed = fixture.storage.begin_read().await?;
             let handler = Arc::new(VCardPreparation {
                 gate: Arc::clone(&gate),
-                handler: lonewolf_extension::vcard::VCard::new(Default::default()),
+                handler: VCard::new(Default::default()),
             });
             let (mut session, output_entered, output_release) = session(&fixture, false).await?;
             let (request, mut arena) = parsed("<iq type='set' id='vcard-cancel'><vCard xmlns='vcard-temp'><FN>new</FN></vCard></iq>").await?.into_parts();
@@ -738,7 +734,7 @@ fn vcard_waiting_writer_is_cancelled_by_retirement_before_deleted_account_recrea
         let fixture = enable(fixture, &gate)?;
         let (mut session, _, _) = session(&fixture, false).await?;
         let owner = fixture.registration.account();
-        let handler = Arc::new(VCardPreparation { gate: Arc::clone(&gate), handler: lonewolf_extension::vcard::VCard::new(Default::default()) });
+        let handler = Arc::new(VCardPreparation { gate: Arc::clone(&gate), handler: VCard::new(Default::default()) });
         let mut deletion = fixture.storage.begin_write().await?;
         let (request, mut arena) = parsed("<iq type='set' id='retiring'><vCard xmlns='vcard-temp'><FN>must not resurrect</FN></vCard></iq>").await?.into_parts();
         let sender = Jid::parse_in("bob@localhost/preparing", &mut arena)?;

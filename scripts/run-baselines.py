@@ -72,8 +72,9 @@ def table(kind, runs):
         if len(runs) == 2:
             before, after = medians
             spread = max(max(side) - min(side) for side in sides)
-            # A single run has no spread, so it cannot show a clear difference.
-            row.append(f"{(after - before) / before:+.1%}" if before and 0 < spread < abs(after - before) else "-")
+            # A single run does not show its spread, so it cannot show a clear difference.
+            clear = min(map(len, sides)) > 1 and spread < abs(after - before)
+            row.append(f"{(after - before) / before:+.1%}" if before and clear else "-")
         rows.append(row)
     return "\n".join(f"| {' | '.join(row)} |" for row in rows)
 
@@ -87,7 +88,10 @@ def measure(args, config, binary, output):
             raise KeyboardInterrupt
         if run.returncode == 0:
             break
-    return json.loads((attempt / "result.json").read_text())
+    try:
+        return json.loads((attempt / "result.json").read_text())
+    except (OSError, ValueError):
+        return {"status": "no readable result.json", "target": {"server_build": None}}
 
 
 def main():
@@ -113,6 +117,8 @@ def main():
         settings = tomllib.loads(text)
         if settings["target"]["mode"] != "local":
             continue
+        if (kind := settings["scenario"]["kind"]) not in METRICS:
+            sys.exit(f"{example}: the script has no metrics for the kind {kind!r}")
         needed = settings["target"].get("extensions", [])
         text = re.sub(r"^extensions = .*\n", "", text, flags=re.MULTILINE)
         sides = []
@@ -142,7 +148,7 @@ def main():
         for name, _, _, runs in sides:
             for number, run in enumerate(runs, 1):
                 if run["status"] != "passed":
-                    print(f"Round {number} of the {name} was {run['status']} twice.\n")
+                    print(f"Round {number} of the {name} did not pass in two attempts: {run['status']}.\n")
 
 
 if __name__ == "__main__":

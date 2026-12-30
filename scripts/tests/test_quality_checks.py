@@ -301,12 +301,15 @@ assert ("muc" in extensions) == config.name.startswith("pep"), extensions
 assert Path(os.environ["TMPDIR"]) == output.parent
 workload, side, number, *repeated = output.name.split("-")
 passed = side == "baseline" and number != "2" or workload == "idle" and (side == "candidate" or bool(repeated))
+if workload == "pep" and number == "2":
+    sys.exit(1)
 memory = int(number) ** 2 + (10 if side == "candidate" else 0) + (100 if not passed else 0)
 output.mkdir()
 (output / "result.json").write_text(json.dumps(dict(
     status="passed" if passed else "degraded",
     target=dict(server_build=dict(version="1.0", commit=server.name)),
     telemetry=dict(server=dict(
+        incremental_rss_per_connection_bytes=dict(value=4096 if side == "baseline" else 3072),
         rss_peak_bytes=dict(value=memory * 1024 * 1024),
         cpu_average_cores=dict(value=(int(number) + (0.5 if side == "candidate" else 0)) / 1000),
     )),
@@ -314,10 +317,13 @@ output.mkdir()
 sys.exit(0 if passed else 3)
 """)
             bench.chmod(0o700)
-            result = subprocess.run([sys.executable, SCRIPTS / "run-baselines.py", "--bench", bench,
-                                     "--baseline", root / "old", "--candidate", root / "new",
-                                     "--baseline-lacks", "pep", "--rounds", "3", "--examples", examples,
-                                     "--output", root / "results"], capture_output=True, text=True)
+            def run(rounds, output):
+                return subprocess.run([sys.executable, SCRIPTS / "run-baselines.py", "--bench", bench,
+                                       "--baseline", root / "old", "--candidate", root / "new",
+                                       "--baseline-lacks", "pep", "--rounds", rounds, "--examples", examples,
+                                       "--output", root / output], capture_output=True, text=True)
+
+            result = run("3", "results")
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stderr.replace(":", "").split(), [
                 "idle-baseline-1", "idle-candidate-1", "pep-candidate-1", "pep-candidate-1-repeated",
@@ -332,11 +338,22 @@ Load: `connections = 2`
 
 |  | 1.0 (old) | 1.0 (new) | Change |
 | --- | ---: | ---: | ---: |
-| Server memory per connection (KiB) | no value | no value | no value |
+| Server memory per connection (KiB) | 4.0 (4.0 to 4.0) | 3.0 (3.0 to 3.0) | -25.0% |
 | Server CPU (ms per second) | 2.0 (1.0 to 3.0) | 2.5 (1.5 to 3.5) | - |
 | Server peak memory (MiB) | 4.0 (1.0 to 9.0) | 14.0 (11.0 to 19.0) | +250.0% |
 
 """)
             self.assertIn("|  | 1.0 (new) |\n", pep)
-            self.assertIn("| Server peak memory (MiB) | 114.0 (111.0 to 119.0) |\n", pep)
-            self.assertIn("Round 3 of the candidate was degraded twice.\n", pep)
+            self.assertIn("| Notifications per second | no value |\n", pep)
+            self.assertIn("| Server peak memory (MiB) | 115.0 (111.0 to 119.0) |\n", pep)
+            self.assertIn("Round 2 of the candidate did not pass in two attempts: no readable result.json.\n", pep)
+            self.assertIn("Round 3 of the candidate did not pass in two attempts: degraded.\n", pep)
+
+            result = run("1", "single")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("| 4.0 (4.0 to 4.0) | 3.0 (3.0 to 3.0) | - |\n", result.stdout)
+
+            (examples / "other.toml").write_text(local + '[scenario]\nkind = "other"\n')
+            result = run("1", "unknown")
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr, f"{examples / 'other.toml'}: the script has no metrics for the kind 'other'\n")

@@ -126,7 +126,7 @@ fn photo_data<R: ArenaRead>(card: &ElementRef<'_, R>) -> Result<Option<String>, 
     Ok(None)
 }
 
-/// Makes `picture` the only photo of a card in `response`, unless the card is then too large.
+/// Makes `picture` the only photo of a card in `response`, unless the card is then too large to send or to build.
 pub(super) fn with_photo<A: ChunkAllocator>(
     card: &Element,
     picture: Option<&Picture>,
@@ -140,10 +140,18 @@ pub(super) fn with_photo<A: ChunkAllocator>(
     let Some(picture) = picture else {
         return Ok(rest);
     };
-    let photo = picture.photo_in(response)?;
-    let whole = rest.derive_in(response)?.child(photo)?.build()?;
-    let fits = detached::fits(&whole.resolve(response)?, quota.max_bytes.get());
-    Ok(if fits { whole } else { rest })
+    let whole = picture
+        .photo_in(response)
+        .and_then(|photo| rest.derive_in(response)?.child(photo)?.build());
+    match whole {
+        Ok(whole) if detached::fits(&whole.resolve(response)?, quota.max_bytes.get()) => Ok(whole),
+        Ok(_)
+        | Err(
+            BuildError::Allocation(ArenaError::ArenaLimitExceeded | ArenaError::CapacityOverflow)
+            | BuildError::TreeLimitExceeded,
+        ) => Ok(rest),
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) async fn decode<A: ChunkAllocator>(

@@ -358,6 +358,22 @@ fn a_photo_that_does_not_fit_in_the_answer_is_left_out() -> TestResult {
 }
 
 #[test]
+fn a_photo_that_does_not_fit_in_the_memory_of_the_answer_is_left_out() -> TestResult {
+    let suite = start("")?;
+    let mut alice = user(&suite, "alice")?;
+    let mut bob = user(&suite, "bob")?;
+    let dense = "<a b='c' d='e'>f</a>".repeat(12_000);
+    save(&mut alice, &dense)?;
+    publish_avatar(&mut alice, &Photo::png(60_000), "open")?;
+    for client in [&mut alice, &mut bob] {
+        let card = answer(client, Some(ALICE))?;
+        assert_photo(&card, None);
+        assert_eq!(card.matches("<a ").count(), 12_000);
+    }
+    close([alice, bob])
+}
+
+#[test]
 fn a_saved_vcard_publishes_its_photo_once_and_removes_it() -> TestResult {
     let suite = start("")?;
     let mut alice = user(&suite, "alice")?;

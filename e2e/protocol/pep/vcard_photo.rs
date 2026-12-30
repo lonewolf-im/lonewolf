@@ -616,7 +616,7 @@ fn a_vcard_with_only_a_photo_from_before_is_empty_for_everyone() -> TestResult {
 
 type Removal = fn(&C2sSuite, &mut Client, &Photo) -> TestResult;
 
-const REMOVALS: [Removal; 9] = [
+const REMOVALS: [Removal; 10] = [
     |_, alice, _| publish(alice, METADATA, "none", NO_METADATA),
     |_, alice, photo| retract(alice, METADATA, &photo.id),
     |_, alice, photo| retract(alice, DATA, &photo.id),
@@ -633,6 +633,10 @@ const REMOVALS: [Removal; 9] = [
         Ok(())
     },
     |_, alice, _| save(alice, NAME),
+    |_, alice, _| {
+        manage(alice, &format!("<delete node='{DATA}'/>"))?;
+        save(alice, NAME)
+    },
 ];
 
 #[test]

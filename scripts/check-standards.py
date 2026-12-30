@@ -9,6 +9,10 @@ RESOURCE = "{http://www.w3.org/1999/02/22-rdf-syntax-ns#}resource"
 ROW = re.compile(r"^\| \[XEP-(\d{4}): [^\]]*?, (\d+(?:\.\d+)+)", re.M)
 UNRELEASED = "Not in a release yet."
 NOTE_LIMIT = 500
+ROW_LIMIT = 200
+TEXT_LIMIT = 300
+LINK = re.compile(r"\[([^\]]*)\](?:\([^)]*\)|\[[^\]]*\])")
+LINK_DEFINITION = re.compile(r"\[[^\]]+\]: ")
 
 
 def text(element, name):
@@ -16,7 +20,18 @@ def text(element, name):
     return "" if child is None or child.text is None else child.text.strip()
 
 
+def check_lengths(standards):
+    for number, line in enumerate(standards.read_text().splitlines(), 1):
+        if LINK_DEFINITION.match(line):
+            continue
+        kind, limit = ("table row", ROW_LIMIT) if line.startswith("|") else ("line", TEXT_LIMIT)
+        length = len(LINK.sub(r"\1", line))
+        if length > limit:
+            yield f"{standards}:{number}: the {kind} has {length} characters without link targets, more than {limit}"
+
+
 def check(standards, doap):
+    yield from check_lengths(standards)
     documented = dict(ROW.findall(standards.read_text()))
     project = ET.parse(doap).getroot()
     releases = {revision.text.strip() for revision in project.iter(DOAP + "revision")}

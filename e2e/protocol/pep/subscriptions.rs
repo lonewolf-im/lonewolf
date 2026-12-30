@@ -4,8 +4,9 @@ use crate::support::{Client, PASSWORD, TestResult, barrier, mutually_subscribe};
 
 use super::fixtures::{
     NOT_FOUND, PUBSUB, TUNE, UNNAMED, ask_at, assert_refused, close, commits, configure, create,
-    expect_news, expect_silence, item, manage, publish, regroup, remove_contact, retract_with,
-    retraction, subscribe, subscribe_to_items, subscription, suite, unsubscribe, user, want,
+    expect_news, expect_silence, item, manage, publish, receive_other_than_presence,
+    receive_subscribed_item, regroup, remove_contact, request, retract_with, retraction, subscribe,
+    subscribe_to_items, subscription, suite, unsubscribe, user, want,
 };
 
 const ALICE: &str = "alice@localhost";
@@ -19,6 +20,17 @@ const TO_BOB: [&str; 3] = [ALICE, BOB_DESK, DESK];
 fn appear(client: &mut Client) -> TestResult {
     client.send("<presence/>")?;
     expect_silence(client)
+}
+
+/// Returns when every earlier subscription of Bob brought the last item or found none, because an account gets them in
+/// turn. Without this, an item that is published right after a subscription can come twice.
+fn settle(bob: &mut Client) -> TestResult {
+    publish(bob, "settled", "1", TUNE)?;
+    let actions = subscription("subscribe", "settled", BOB_DESK);
+    bob.send(&request("set", None, &actions))?;
+    let receive = || receive_other_than_presence(bob);
+    let route = [BOB, BOB_DESK, BOB_DESK];
+    receive_subscribed_item(receive, route, "settled", &item("settled", "1"))
 }
 
 #[test]
@@ -35,6 +47,7 @@ fn a_subscribed_resource_hears_of_a_node_without_announcing_any_interest() -> Te
         subscribe(&mut bob, ALICE, node, BOB_DESK)?;
         subscribe(&mut bob, ALICE, node, BOB_DESK)?;
     }
+    settle(&mut bob)?;
 
     publish(&mut alice, "tune", "1", TUNE)?;
     expect_news(&mut bob, TO_BOB, &item("tune", "1"))?;
@@ -226,6 +239,7 @@ fn a_contact_that_leaves_the_allowed_group_loses_its_subscription() -> TestResul
         ],
     )?;
     subscribe(&mut bob, ALICE, "friends", BOB_DESK)?;
+    settle(&mut bob)?;
     publish(&mut alice, "friends", "1", TUNE)?;
     expect_news(&mut bob, TO_BOB, &item("friends", "1"))?;
 
@@ -257,6 +271,7 @@ fn the_subscription_of_a_resource_that_is_gone_ends_with_the_next_change() -> Te
         appear(client)?;
         subscribe(client, ALICE, "tune", jid)?;
     }
+    settle(&mut bob)?;
     close([phone])?;
     publish(&mut alice, "tune", "1", TUNE)?;
     expect_news(&mut bob, TO_BOB, &item("tune", "1"))?;

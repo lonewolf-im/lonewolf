@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use lonewolf_extension::pubsub::EVENT_NAMESPACE;
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::StreamEvent;
 use lonewolf_xmpp::stanza::{
-    CopyError, IqType, NodeRef, RoutedStanza, STANZA_ERROR_NAMESPACE, STREAM_NAMESPACE, Stanza,
-    StanzaError, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace, StanzaRef, StanzaType,
-    error_element_in,
+    CopyError, IqType, MessageType, NodeRef, RoutedStanza, STANZA_ERROR_NAMESPACE,
+    STREAM_NAMESPACE, Stanza, StanzaError, StanzaErrorClass, StanzaErrorCondition, StanzaNamespace,
+    StanzaRef, StanzaType, error_element_in,
 };
 use lonewolf_xmpp::stream::{STREAM_ERROR_NAMESPACE, StreamError, StreamErrorCondition};
 
@@ -76,6 +77,33 @@ pub(crate) fn charged_extent<A: ChunkAllocator>(
         extent.len.max(retained_charge(stanza).min(limit))
     };
     Some((len, extent.declarations))
+}
+
+/// Whether this is a notification of personal eventing, which goes out from the bare address of an account.
+/// Clients always send from a full address, so theirs never count as one.
+pub(crate) fn is_notification<A: ChunkAllocator>(stanza: &RoutedStanza<A>) -> bool {
+    stanza.resolve().is_ok_and(|view| {
+        view.stanza_type() == StanzaType::Message(MessageType::Headline)
+            && matches!(view.from(), Ok(Some(from)) if from.is_bare() && from.localpart().is_some())
+            && matches!(view.child("event", EVENT_NAMESPACE), Ok(Some(_)))
+    })
+}
+
+/// Returns what a queue holds of `limit` after it takes a stanza, or `None` when the stanza does not fit.
+///
+/// Notifications leave half of the limit to other stanzas, but an empty queue takes any single one within the limit.
+pub(crate) fn with_queued(
+    used: usize,
+    added: usize,
+    limit: usize,
+    is_notification: bool,
+) -> Option<usize> {
+    let share = if is_notification && used > 0 {
+        limit / 2
+    } else {
+        limit
+    };
+    used.checked_add(added).filter(|sum| *sum <= share)
 }
 
 fn defined_condition(answer: &StanzaRef<'_, impl ArenaRead>) -> Option<StanzaErrorCondition> {

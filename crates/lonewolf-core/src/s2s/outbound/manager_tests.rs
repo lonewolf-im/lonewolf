@@ -21,7 +21,7 @@ use tokio_util::compat::FuturesAsyncReadCompatExt;
 use super::*;
 use crate::config::{Config, S2sRouteEndpoint};
 use crate::retention_fixtures::{
-    self, REMOTE_CHAT, charged_len, declarations, rescoped, serialized_len,
+    self, NOTIFICATION, REMOTE_CHAT, charged_len, declarations, rescoped, serialized_len,
 };
 use crate::router::{Router, RouterError, local::LocalRouter};
 use crate::s2s::stream::response_header_xml;
@@ -333,6 +333,120 @@ fn count_and_byte_refusals_release_only_their_own_reservations() -> TestResult {
         assert_eq!(task.queue.counters.bytes.load(Ordering::Relaxed), 0);
         drop(task.guard);
         manager.join(Instant::now() + TIMEOUT).await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn notifications_leave_half_of_the_stanzas_of_a_link_to_others() -> TestResult {
+    run(async {
+        let manager = manager(S2sLimits {
+            max_queued_stanzas_per_link: NonZeroUsize::new(9).ok_or("count")?,
+            ..Default::default()
+        })?;
+        let [notification, message] = [stanza(NOTIFICATION).await?, message().await?];
+        let admit =
+            |stanza: &RoutedStanza<_>| manager.admit("localhost", "remote.test", stanza.clone());
+        let task = admit(&notification).map_err(|_| "empty")?.ok_or("launch")?;
+        for _ in 1..4 {
+            admit(&notification).map_err(|_| "first half")?;
+        }
+        assert!(matches!(admit(&notification), Err(RemoteError::Busy)));
+        for _ in 4..9 {
+            admit(&message).map_err(|_| "second half")?;
+        }
+        assert!(matches!(admit(&message), Err(RemoteError::Busy)));
+        assert!(
+            render(&manager.inner.metrics)?
+                .contains("s2s_admission_rejections_total{reason=\"queue_full\"} 2")
+        );
+        for _ in 0..5 {
+            drop(task.queue.receiver.recv().await?);
+        }
+        assert!(matches!(admit(&notification), Err(RemoteError::Busy)));
+        drop(task.queue.receiver.recv().await?);
+        admit(&notification).map_err(|_| "drained")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn notifications_leave_half_of_the_bytes_of_a_link_to_others() -> TestResult {
+    run(async {
+        let [notification, message] = [stanza(NOTIFICATION).await?, message().await?];
+        let bytes = |stanza| charged_len(stanza, StanzaNamespace::Server, usize::MAX).ok_or("size");
+        let [large, small] = [bytes(&notification)?, bytes(&message)?];
+        for (limit, taken) in [(4 * large, 2), (4 * large - 1, 1)] {
+            let manager = manager(S2sLimits {
+                max_queued_bytes_per_link: NonZeroUsize::new(limit).ok_or("bytes")?,
+                ..Default::default()
+            })?;
+            let admit = |stanza: &RoutedStanza<_>| {
+                manager.admit("localhost", "remote.test", stanza.clone())
+            };
+            let task = admit(&notification).map_err(|_| "empty")?.ok_or("launch")?;
+            for _ in 1..taken {
+                admit(&notification).map_err(|_| "first half")?;
+            }
+            assert!(matches!(admit(&notification), Err(RemoteError::Busy)));
+            let used = &task.queue.counters.bytes;
+            assert_eq!(used.load(Ordering::Relaxed), taken * large);
+            for _ in 0..(limit - taken * large) / small {
+                admit(&message).map_err(|_| "second half")?;
+            }
+            assert!(matches!(admit(&message), Err(RemoteError::Busy)));
+            while let Ok(queued) = task.queue.receiver.try_recv() {
+                drop(queued);
+            }
+            admit(&notification).map_err(|_| "drained")?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn an_empty_link_queue_takes_a_notification_that_fills_it() -> TestResult {
+    run(async {
+        let notification = stanza(NOTIFICATION).await?;
+        let bytes =
+            charged_len(&notification, StanzaNamespace::Server, usize::MAX).ok_or("size")?;
+        let manager = manager(S2sLimits {
+            max_queued_stanzas_per_link: NonZeroUsize::MIN,
+            max_queued_bytes_per_link: NonZeroUsize::new(bytes).ok_or("bytes")?,
+            ..Default::default()
+        })?;
+        let admit = || manager.admit("localhost", "remote.test", notification.clone());
+        let task = admit().map_err(|_| "empty")?.ok_or("launch")?;
+        assert!(matches!(admit(), Err(RemoteError::Busy)));
+        drop(task.queue.receiver.recv().await?);
+        admit().map_err(|_| "drained")?;
+        Ok(())
+    })
+}
+
+#[test]
+fn only_a_notification_from_an_account_leaves_room_to_others() -> TestResult {
+    const EVENT: &str = "<event xmlns='http://jabber.org/protocol/pubsub#event'/>";
+    run(async {
+        for (from, kind, payload, fills) in [
+            ("alice@localhost", "headline", EVENT, false),
+            ("alice@localhost/desk", "headline", EVENT, true),
+            ("localhost", "headline", EVENT, true),
+            ("alice@localhost", "normal", EVENT, true),
+            ("alice@localhost", "headline", "<body>news</body>", true),
+        ] {
+            let manager = manager(S2sLimits {
+                max_queued_stanzas_per_link: NonZeroUsize::new(2).ok_or("count")?,
+                ..Default::default()
+            })?;
+            let stanza = stanza(&format!(
+                "<message from='{from}' to='bob@remote.test/phone' type='{kind}'>{payload}</message>"
+            ))
+            .await?;
+            let admit = || manager.admit("localhost", "remote.test", stanza.clone());
+            let _task = admit().map_err(|_| "empty")?.ok_or("launch")?;
+            assert_eq!(admit().is_ok(), fills, "{from} {kind} {payload}");
+        }
         Ok(())
     })
 }

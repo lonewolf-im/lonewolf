@@ -16,7 +16,8 @@ use lonewolf_xmpp::stanza::{MessageType, Stanza, StanzaNamespace, StanzaType};
 
 use super::*;
 use crate::retention_fixtures::{
-    self, REMOTE_CHAT, charged_len, declarations, parse_from, rescoped, serialized_len,
+    self, NOTIFICATION, REMOTE_CHAT, charged_len, declarations, parse_from, rescoped,
+    serialized_len,
 };
 use crate::xml_stream::retained_charge;
 
@@ -229,6 +230,43 @@ fn queued_stanzas_are_compacted_and_charged_at_most_the_byte_limit() -> TestResu
             registry.enqueue("muc.localhost", dense),
             Err(EnqueueError::Busy)
         );
+        Ok(())
+    })
+}
+
+#[test]
+fn notifications_leave_half_of_a_component_queue_to_others() -> TestResult {
+    run(async {
+        let notification = retention_fixtures::parse(NOTIFICATION, GlobalChunkAllocator).await?;
+        let notification = RoutedStanza::from_parsed(notification);
+        let message = stanza(Some("alice@source.test/r"), "muc.localhost", "0")?;
+        let bytes = |stanza| {
+            charged_len(stanza, StanzaNamespace::ComponentAccept, usize::MAX).ok_or("charge")
+        };
+        let [large, small] = [bytes(&notification)?, bytes(&message)?];
+        for (stanzas, limit, taken, others) in [
+            (9, 65536, 4, 5),
+            (1, large, 1, 0),
+            (64, 4 * large, 2, 2 * large / small),
+            (64, 4 * large - 1, 1, (3 * large - 1) / small),
+        ] {
+            let registry = registry(ComponentBalancing::Source, 1, stanzas, limit)?;
+            let mut link = registry.attach("muc.localhost").map_err(|_| "attach")?;
+            let enqueue =
+                |stanza: &RoutedStanza<_>| registry.enqueue("muc.localhost", stanza.clone());
+            for _ in 0..taken {
+                assert_eq!(enqueue(&notification), Ok(()));
+            }
+            assert_eq!(enqueue(&notification), Err(EnqueueError::Busy));
+            assert_eq!(registry.inner.snapshot().stanzas, taken);
+            assert_eq!(registry.inner.snapshot().bytes, taken * large as u64);
+            for _ in 0..others {
+                assert_eq!(enqueue(&message), Ok(()));
+            }
+            assert_eq!(enqueue(&message), Err(EnqueueError::Busy));
+            while link.try_next().is_some() {}
+            assert_eq!(enqueue(&notification), Ok(()));
+        }
         Ok(())
     })
 }

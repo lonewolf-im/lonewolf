@@ -20,6 +20,8 @@ type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 pub(crate) const REMOTE_CHAT: &str =
     "<message from='alice@remote.test/desk' to='bob@localhost/desk' type='chat' id='m'>";
 
+pub(crate) const NOTIFICATION: &str = "<message from='alice@localhost' to='bob@remote.test/phone' type='headline'><event xmlns='http://jabber.org/protocol/pubsub#event'><items node='tune'/></event></message>";
+
 /// Counts the bytes a stream in `namespace` writes, reporting `limit + 1` for a longer stanza.
 pub(crate) fn serialized_len<A: ChunkAllocator>(
     stanza: &RoutedStanza<A>,

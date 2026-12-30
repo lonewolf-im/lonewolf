@@ -339,10 +339,12 @@
 # max_outbound_links = 1_024
 
 # Limit queued stanzas per link; a full queue rejects new stanzas with resource-constraint.
+# Notifications of personal eventing (PEP) find room only while the whole queue stays at most half full.
 # max_queued_stanzas_per_link = 512
 
 # Limit queued bytes per link; a full queue rejects new stanzas with resource-constraint.
 # Queued stanzas count the memory they keep as well as their length, about 1 KiB for a small stanza.
+# Notifications of personal eventing (PEP) find room only while the whole queue stays at most half full. Raise the limit when many contacts on one server miss large items.
 # max_queued_bytes_per_link = 4_194_304
 
 # Close idle links after this many seconds without traffic and announce the interval to peers.
@@ -381,10 +383,12 @@
 # incoming_xml_per_connection = { bytes_per_second = 4_194_304, burst_bytes = 16_777_216 }
 
 # Increase the stanza allowance per connection when short traffic bursts fill its queue.
+# Notifications of personal eventing (PEP) find room only while the whole queue stays at most half full.
 # max_queued_stanzas = 4_096
 
 # Increase the byte allowance per connection when queued stanzas reach it.
 # Queued stanzas count the memory they keep as well as their length, about 1 KiB for a small stanza.
+# Notifications of personal eventing (PEP) find room only while the whole queue stays at most half full.
 # max_queued_bytes = 16_777_216
 
 # Allow more seconds without write progress for components on slower networks.

@@ -19,6 +19,7 @@ use prometheus_client::collector::Collector;
 use serde::Deserialize;
 
 use crate::account::AccountHandler;
+use crate::avatar::AvatarLink;
 use crate::bookmarks::{COMPAT_FEATURE, COMPAT_PEP_FEATURE, LEGACY_NAMESPACE, Link, NATIVE_NODE};
 use crate::delivery::{HandlerError, HostLookup};
 use crate::discovery::{DiscoScope, Identity};
@@ -37,6 +38,7 @@ use crate::{
     OptionsError, RegistrationError, Slots, disco, roster,
 };
 
+mod avatar;
 mod conversion;
 mod interest;
 mod metrics;
@@ -96,17 +98,18 @@ const MAX_NODE_SUBSCRIPTIONS: NonZeroUsize = NonZeroUsize::new(256).unwrap();
 
 pub struct PepFactory<A, S> {
     link: Arc<Link<A, S>>,
+    avatars: Arc<AvatarLink<A, S>>,
 }
 
 impl<A, S> Default for PepFactory<A, S> {
     fn default() -> Self {
-        Self::linked(Arc::default())
+        Self::linked(Arc::default(), Arc::default())
     }
 }
 
 impl<A, S> PepFactory<A, S> {
-    pub(crate) fn linked(link: Arc<Link<A, S>>) -> Self {
-        Self { link }
+    pub(crate) fn linked(link: Arc<Link<A, S>>, avatars: Arc<AvatarLink<A, S>>) -> Self {
+        Self { link, avatars }
     }
 }
 
@@ -193,6 +196,7 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for PepFactory<A, S> 
             saves: self.link.saves(),
         });
         self.link.keep_bookmarks(hosts, pep.clone());
+        self.avatars.keep(pep.clone());
         Ok(Arc::new(PepExtension {
             pep,
             link: Arc::clone(&self.link),

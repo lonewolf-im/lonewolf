@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 
 pub mod account;
 pub mod archive;
+mod avatar;
 pub mod blocking;
 pub mod bookmarks;
 pub mod caps;
@@ -432,9 +433,10 @@ pub fn builtin<A: ChunkAllocator, S: Storage>(
     server_version: &'static str,
 ) -> [Box<dyn ExtensionFactory<A, S>>; 11] {
     let bookmarks = Arc::<bookmarks::Link<A, S>>::default();
+    let avatars = Arc::<avatar::AvatarLink<A, S>>::default();
     [
         Box::new(roster::RosterFactory),
-        Box::new(vcard::VCardFactory),
+        Box::new(vcard::VCardFactory::linked(Arc::clone(&avatars))),
         Box::new(offline::OfflineFactory),
         Box::new(Shared(Arc::new(disco::Disco))),
         Box::new(Shared(Arc::new(ping::Ping))),
@@ -443,7 +445,7 @@ pub fn builtin<A: ChunkAllocator, S: Storage>(
         Box::new(private::PrivateFactory::linked(Arc::clone(&bookmarks))),
         Box::new(Shared(Arc::new(blocking::Blocking))),
         Box::new(muc::MucFactory),
-        Box::new(pep::PepFactory::linked(bookmarks)),
+        Box::new(pep::PepFactory::linked(bookmarks, avatars)),
     ]
 }
 

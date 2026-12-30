@@ -450,7 +450,7 @@ impl<S: Storage> Pep<S> {
     }
 
     /// The service of the account, for a change that the server makes in the name of its owner.
-    fn owned<'a>(&'a self, owner: &'a AccountKey) -> Result<Context<'a>, Refusal> {
+    pub(super) fn owned<'a>(&'a self, owner: &'a AccountKey) -> Result<Context<'a>, Refusal> {
         Ok(Context {
             service: owner.as_str(),
             profile: self.profile(owner)?,

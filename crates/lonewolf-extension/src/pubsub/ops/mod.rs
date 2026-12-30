@@ -895,6 +895,7 @@ pub(crate) async fn encode_payload<A: ChunkAllocator>(
         limit.min(dense),
         NonZeroUsize::new(limit.min(dense)),
         scratch,
+        None,
         |root| root.name() == payload.name() && root.namespace() == payload.namespace(),
     )
     .await

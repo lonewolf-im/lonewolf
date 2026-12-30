@@ -323,6 +323,14 @@ pub struct ConfigChange {
 }
 
 impl ConfigChange {
+    pub(crate) fn readers(access: AccessModel, roster_groups: Vec<String>) -> Self {
+        Self {
+            access: Some(access),
+            roster_groups: Some(roster_groups),
+            ..Self::default()
+        }
+    }
+
     /// Reads a submitted form that must name `wanted` as its form type. A field that is unknown, that repeats or that
     /// holds a value the service does not allow makes the whole form unacceptable. The node takes `access_models`.
     pub fn read<R: ArenaRead>(

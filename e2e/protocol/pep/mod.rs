@@ -20,9 +20,10 @@ mod recreation;
 mod retrieve;
 mod s2s;
 mod subscriptions;
+mod vcard_photo;
 
 pub use discovery::account_features;
-pub use fixtures::{commits, write_transactions};
+pub use fixtures::{commits, configure, write_transactions};
 
 #[path = "../../support/pep.rs"]
 mod fixtures;

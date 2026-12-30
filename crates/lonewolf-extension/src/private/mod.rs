@@ -449,7 +449,7 @@ async fn documents<'a, A: ChunkAllocator>(
             continue;
         }
         items = items.checked_sub(1).ok_or_else(|| quota_error(quota))?;
-        let document = detached::encode(&element, inherited, bytes, None, scratch, |root| {
+        let document = detached::encode(&element, inherited, bytes, None, scratch, None, |root| {
             (root.name(), root.namespace()) == key
         })
         .await

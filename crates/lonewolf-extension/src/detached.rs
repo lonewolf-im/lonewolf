@@ -98,6 +98,17 @@ impl BoundedOutput {
 }
 
 /// Accepts only `default` and `preserve` for every `xml:space` in the subtree.
+/// Whether the XML of the element takes at most `limit` bytes.
+pub(crate) fn fits<R: ArenaRead>(element: &ElementRef<'_, R>, limit: usize) -> bool {
+    let mut output = BoundedOutput {
+        bytes: 0,
+        limit,
+        exceeded: false,
+        output: None,
+    };
+    output.write(element).is_ok()
+}
+
 pub(crate) fn check_space<R: ArenaRead>(element: &ElementRef<'_, R>) -> Result<(), SpaceError> {
     if let Some(value) = element
         .attribute("space", XML_NAMESPACE)
@@ -126,6 +137,7 @@ pub(crate) async fn encode<A: ChunkAllocator>(
     limit: usize,
     ceiling: Option<NonZeroUsize>,
     scratch: &mut Arena<A>,
+    left_out: Option<&str>,
     check: impl FnOnce(&ElementRef<'_, Arena<GlobalChunkAllocator>>) -> bool,
 ) -> Result<String, EncodeError> {
     check_space(element).map_err(|error| match error {
@@ -166,6 +178,11 @@ pub(crate) async fn encode<A: ChunkAllocator>(
     let mut builder = element
         .to_builder_detached_in(scratch)
         .map_err(EncodeError::Build)?;
+    if let Some(name) = left_out {
+        builder = builder
+            .remove_children(name, element.namespace())
+            .map_err(EncodeError::Build)?;
+    }
     if lang_missing {
         builder = builder
             .attribute("lang", XML_NAMESPACE, inherited.lang.unwrap_or(""))
@@ -303,6 +320,7 @@ mod tests {
                     500,
                     ceiling,
                     &mut scratch,
+                    None,
                     |_| true,
                 )
                 .await

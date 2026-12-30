@@ -776,3 +776,35 @@ fn the_id_of_a_leave_comes_back_to_the_leaver_alone() -> TestResult {
     bob.close()?;
     alice.close()
 }
+
+#[test]
+fn an_occupant_sees_only_the_avatar_that_everyone_may_see() -> TestResult {
+    const PHOTO: &str = "<PHOTO><TYPE>image/png</TYPE><BINVAL>iVBORw0KGgo=</BINVAL></PHOTO>";
+    let suite = C2sSuite::with_extensions("'roster', 'disco', 'muc', 'pep', 'vcard'")?;
+    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    bob.send(&format!(
+        "<iq type='set' id='publish'><vCard xmlns='vcard-temp'><FN>Third Witch</FN>{PHOTO}</vCard></iq>"
+    ))?;
+    bob.expect_xml(&format!(
+        "<iq xmlns='{CLIENT}' type='result' id='publish' to='{BOB}'/>"
+    ))?;
+
+    for (access_model, photo) in [("open", PHOTO), ("presence", "")] {
+        super::super::pep::configure(
+            &mut bob,
+            "urn:xmpp:avatar:metadata",
+            &[("pubsub#access_model", access_model)],
+        )?;
+        alice.send(&format!(
+            "<iq type='get' to='{THIRDWITCH}' id='card'><vCard xmlns='vcard-temp'/></iq>"
+        ))?;
+        alice.expect_xml(&format!(
+            "<iq xmlns='{CLIENT}' type='result' id='card' from='{THIRDWITCH}' to='{ALICE}'><vCard xmlns='vcard-temp' xml:lang='' xml:space='default'><FN>Third Witch</FN>{photo}</vCard></iq>"
+        ))?;
+    }
+
+    depart(&mut bob, THIRDWITCH, &mut [&mut alice])?;
+    depart(&mut alice, FIRSTWITCH, &mut [])?;
+    bob.close()?;
+    alice.close()
+}

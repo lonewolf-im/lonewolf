@@ -4,12 +4,13 @@ use std::num::NonZeroUsize;
 
 use lonewolf_storage::StorageErrorKind;
 use lonewolf_storage::vcard::{MAX_VCARD_BYTES, VCardQuota};
-use lonewolf_util::arena::{Arena, ArenaError, ArenaRead, ChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaError, ArenaRead, ChunkAllocator, HandleError};
 use lonewolf_xmpp::stanza::{
     BuildError, Element, ElementRef, NodeRef, StanzaErrorCondition, StanzaErrorText,
 };
 
 use super::{NAMESPACE, failure};
+use crate::avatar::{PHOTO, Picture, base64_in};
 use crate::delivery::HandlerError;
 use crate::detached::{self, EncodeError, Inherited, SpaceError};
 use crate::iq::XmlSpace;
@@ -55,6 +56,7 @@ pub(super) async fn encode<A: ChunkAllocator>(
     inherited_lang: Option<&str>,
     inherited_space: Option<XmlSpace>,
     quota: VCardQuota,
+    keeps_photo: bool,
     scratch: &mut Arena<A>,
 ) -> Result<String, HandlerError> {
     if payload.name() != "vCard" || payload.namespace() != NAMESPACE {
@@ -74,6 +76,7 @@ pub(super) async fn encode<A: ChunkAllocator>(
         limit.get(),
         Some(limit),
         scratch,
+        (!keeps_photo).then_some(PHOTO),
         |root| validate(root).is_ok(),
     )
     .await
@@ -90,6 +93,57 @@ pub(super) async fn encode<A: ChunkAllocator>(
         EncodeError::Build(error) => build_error(error),
         EncodeError::Internal => StanzaErrorCondition::InternalServerError.into(),
     })
+}
+
+/// The first photo of the card that has data.
+pub(super) fn picture<R: ArenaRead>(
+    card: &ElementRef<'_, R>,
+) -> Result<Option<Picture>, HandlerError> {
+    let base64 = photo_data(card).map_err(|_| StanzaErrorCondition::InternalServerError)?;
+    let picture = base64.map(|base64| {
+        Picture::read(base64).ok_or(HandlerError::described(
+            StanzaErrorCondition::NotAcceptable,
+            StanzaErrorText::Static(
+                "The photo of a vCard must be a PNG, JPEG, GIF or WebP picture in Base64.",
+            ),
+        ))
+    });
+    picture.transpose()
+}
+
+fn photo_data<R: ArenaRead>(card: &ElementRef<'_, R>) -> Result<Option<String>, HandleError> {
+    for node in card.children()? {
+        if let NodeRef::Element(photo) = node?
+            && (photo.name(), photo.namespace()) == (PHOTO, NAMESPACE)
+            && let Some(data) = photo.child("BINVAL", NAMESPACE)?
+        {
+            let base64 = base64_in(&data)?;
+            if !base64.is_empty() {
+                return Ok(Some(base64));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Makes `picture` the only photo of a card in `response`, unless the card is then too large.
+pub(super) fn with_photo<A: ChunkAllocator>(
+    card: &Element,
+    picture: Option<&Picture>,
+    quota: VCardQuota,
+    response: &mut Arena<A>,
+) -> Result<Element, BuildError> {
+    let rest = card
+        .derive_in(response)?
+        .remove_children(PHOTO, NAMESPACE)?
+        .build()?;
+    let Some(picture) = picture else {
+        return Ok(rest);
+    };
+    let photo = picture.photo_in(response)?;
+    let whole = rest.derive_in(response)?.child(photo)?.build()?;
+    let fits = detached::fits(&whole.resolve(response)?, quota.max_bytes.get());
+    Ok(if fits { whole } else { rest })
 }
 
 pub(super) async fn decode<A: ChunkAllocator>(
@@ -125,7 +179,7 @@ fn structural(text: &'static str) -> HandlerError {
     )
 }
 
-fn build_error(error: BuildError) -> HandlerError {
+pub(super) fn build_error(error: BuildError) -> HandlerError {
     match error {
         BuildError::Allocation(ArenaError::ArenaLimitExceeded | ArenaError::CapacityOverflow) => {
             structural(

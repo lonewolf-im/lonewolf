@@ -18,6 +18,7 @@ async fn encoded(
         lang,
         space,
         quota(limit)?,
+        true,
         &mut scratch,
     )
     .await)
@@ -185,6 +186,7 @@ fn only_namespace_declarations_inside_the_card_survive_detachment() -> TestResul
             Some("en"),
             Some(XmlSpace::Preserve),
             VCardQuota::default(),
+            true,
             &mut scratch,
         )
         .await
@@ -265,6 +267,7 @@ fn original_size_count_rejects_before_any_context_clone_and_added_context_counts
             Some("en"),
             Some(XmlSpace::Preserve),
             quota(1)?,
+            true,
             &mut scratch,
         )
         .await
@@ -278,6 +281,7 @@ fn original_size_count_rejects_before_any_context_clone_and_added_context_counts
             Some("en"),
             Some(XmlSpace::Preserve),
             quota(source_bytes)?,
+            true,
             &mut scratch,
         )
         .await
@@ -313,7 +317,7 @@ fn inherited_namespace_declarations_are_left_out_of_the_exact_quota() -> TestRes
         let parent = parsed.value().resolve(parsed.arena())?;
         let root = parent.child("vCard", NAMESPACE)?.ok_or("card")?;
         let mut scratch = arena()?;
-        let exact = encode(&root, None, None, VCardQuota::default(), &mut scratch)
+        let exact = encode(&root, None, None, VCardQuota::default(), true, &mut scratch)
             .await
             .map_err(|error| format!("{error:?}"))?;
         assert_eq!(
@@ -322,7 +326,7 @@ fn inherited_namespace_declarations_are_left_out_of_the_exact_quota() -> TestRes
         );
         for (limit, succeeds) in [(exact.len(), true), (exact.len() - 1, false)] {
             let mut scratch = arena()?;
-            let result = encode(&root, None, None, quota(limit)?, &mut scratch).await;
+            let result = encode(&root, None, None, quota(limit)?, true, &mut scratch).await;
             if succeeds {
                 assert_eq!(result.map_err(|error| format!("{error:?}"))?, exact);
             } else {
@@ -359,7 +363,7 @@ fn stream_and_iq_declarations_are_left_out_of_the_document_and_the_exact_quota()
         let view = parsed.value().resolve(parsed.arena())?;
         let card = view.child("vCard", NAMESPACE)?.ok_or("vCard")?;
         let mut scratch = arena()?;
-        let exact = encode(&card, None, None, VCardQuota::default(), &mut scratch)
+        let exact = encode(&card, None, None, VCardQuota::default(), true, &mut scratch)
             .await
             .map_err(|error| format!("{error:?}"))?;
         assert_eq!(
@@ -368,7 +372,7 @@ fn stream_and_iq_declarations_are_left_out_of_the_document_and_the_exact_quota()
         );
         for (limit, succeeds) in [(exact.len(), true), (exact.len() - 1, false)] {
             let mut scratch = arena()?;
-            let result = encode(&card, None, None, quota(limit)?, &mut scratch).await;
+            let result = encode(&card, None, None, quota(limit)?, true, &mut scratch).await;
             if succeeds {
                 assert_eq!(result.map_err(|error| format!("{error:?}"))?, exact);
             } else {
@@ -380,7 +384,7 @@ fn stream_and_iq_declarations_are_left_out_of_the_document_and_the_exact_quota()
         }
         let mut scratch = arena()?;
         let before = scratch.stats();
-        let error = encode(&card, None, None, quota(1)?, &mut scratch)
+        let error = encode(&card, None, None, quota(1)?, true, &mut scratch)
             .await
             .err()
             .ok_or("oversize accepted")?;

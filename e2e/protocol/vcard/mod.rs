@@ -11,6 +11,8 @@ use crate::support::{C2sSuite, Client, OPEN, PASSWORD, TestResult, barrier, decl
 #[path = "../../support/vcard.rs"]
 mod fixtures;
 
+pub use fixtures::{assert_raw, seed};
+
 const VCARD: &str = "vcard-temp";
 const XML: &str = "http://www.w3.org/XML/1998/namespace";
 const MARKER: &str = "PRIVATE-VCARD-MARKER-469";

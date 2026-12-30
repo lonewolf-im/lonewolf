@@ -110,6 +110,34 @@ This example assumes the image runs Lonewolf from `/app`. Run `lonewolfctl` insi
 docker compose exec lonewolf /app/lonewolfctl account create alice@xmpp.example.com
 ```
 
+## Shared bookmarks
+
+Clients save the rooms that a user bookmarks in different places. Newer clients keep native bookmarks in personal eventing. Older ones keep one list, in personal eventing or in private XML storage. With the extensions `pep` and `private`, all clients of a user see the same rooms. Both are on by default.
+
+A host that sets `extensions` has only what its list names. A list from a release without personal eventing does not name `pep`. Add it to get personal eventing and shared bookmarks:
+
+```toml
+[hosts."xmpp.example.com"]
+extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version", "private", "blocking", "pep"]
+```
+
+### When a host gets `pep`
+
+You do not have to convert anything, whether `pep` comes with an upgrade or with a change of the list. When the first client of a user connects, Lonewolf adds the rooms that clients saved in private XML to the shared bookmarks. It does this once for each account. Rooms that exceed a limit of `pep` are left out, and Lonewolf logs `bookmark import reached a limit` with the account.
+
+The old list stays in the database as it was, until a client saves its bookmarks in private XML again.
+
+### When a host loses `pep`
+
+This happens when you remove `pep` from the list or return to a release without it. Lonewolf deletes no bookmarks, but clients no longer share them:
+
+- Clients that use private XML get the list that one of them saved last. It can be from before the upgrade. It misses what other clients changed since then, so rooms that the user removed can come back.
+- Clients that use personal eventing find no bookmarks, and that includes older ones that keep their list there. These bookmarks stay in the database.
+
+When `pep` is back, clients see the shared bookmarks from before it was gone. Lonewolf imports the list of an account only once, so it usually ignores a list that a client saved in private XML meanwhile.
+
+A release without personal eventing that deletes an account leaves the user's bookmarks in the database. If it then creates an account with the same name, the new user finds them after the next upgrade, with any room passwords in them, until you delete the account and create it once more with the newer release. That also deletes what the new user stored. A release with personal eventing does not have this problem, even on a host without `pep`.
+
 ## Troubleshooting
 
 Lonewolf stops when it cannot use its certificate state, and prints the state path with the cause:

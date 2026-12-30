@@ -2,6 +2,7 @@
 
 mod access;
 mod avatar;
+mod bookmark_methods;
 mod bookmarks;
 mod capabilities;
 mod discovery;

@@ -371,7 +371,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0402.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.2.0</xmpp:version>
-        <xmpp:note xml:lang="en">Keeps native bookmarks the same as the older lists in private XML and in the storage:bookmarks node, and imports lists that were stored before. Only the account owner can read the nodes. Does not convert URL entries or unknown parts of a room. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Keeps native bookmarks the same as the older lists in private XML (urn:xmpp:bookmarks:1#compat) and in the storage:bookmarks node (urn:xmpp:bookmarks:1#compat-pep), and imports lists that were stored before. Only the account owner can read the nodes. A saved list replaces all rooms. Does not convert URL entries or unknown parts of a room. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

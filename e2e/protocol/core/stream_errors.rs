@@ -764,18 +764,18 @@ fn stream_restart_after_binding_closes_the_stream_and_withdraws_the_resource() -
     let mut observer = suite.connect("alice", ALTERNATE_PASSWORD, "observer")?;
     observer.send("<presence/>")?;
     observer.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     let mut client = suite.connect("alice", ALTERNATE_PASSWORD, "desktop")?;
     client.send("<presence/>")?;
     client.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     client.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     observer.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
 
     client.send(OPEN)?;
@@ -977,7 +977,7 @@ fn fatal_errors_in_rejected_envelopes_withdraw_the_bound_resource() -> TestResul
     let mut observer = suite.connect("alice", ALTERNATE_PASSWORD, "observer")?;
     observer.send("<presence/>")?;
     observer.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     for (input, condition) in [
         (
@@ -1006,12 +1006,12 @@ fn fatal_errors_in_rejected_envelopes_withdraw_the_bound_resource() -> TestResul
     ] {
         let mut client = suite.connect("alice", ALTERNATE_PASSWORD, "invalid")?;
         client.send("<presence/>")?;
-        client.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'/>")?;
+        client.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
         client.expect_xml(
-            "<presence xmlns='jabber:client' from='alice@localhost/invalid' to='alice@localhost'/>",
+            "<presence xmlns='jabber:client' from='alice@localhost/invalid' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
         )?;
         observer.expect_xml(
-            "<presence xmlns='jabber:client' from='alice@localhost/invalid' to='alice@localhost'/>",
+            "<presence xmlns='jabber:client' from='alice@localhost/invalid' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
         )?;
         client.send(&input)?;
         client.expect_stream_error(condition)?;

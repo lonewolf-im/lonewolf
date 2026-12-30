@@ -40,7 +40,7 @@ fn full_jid_normal_and_chat_reach_unavailable_and_negative_priority_resources() 
             bob.send(&format!(
                 "<presence><priority>{priority}</priority></presence>"
             ))?;
-            bob.expect_xml(&format!("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>{priority}</priority></presence>"))?;
+            bob.expect_xml(&format!("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>{priority}</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>"))?;
         }
         for kind in ["normal", "chat"] {
             alice.send(&format!("<message to='bob@localhost/phone' type='{kind}' id='hello'><body>Hello</body></message>"))?;
@@ -60,7 +60,7 @@ fn bare_chat_reaches_the_highest_priority_resource() -> TestResult {
 
     desktop.send(r#"<presence/>"#)?;
     desktop.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.send(
         r#"<presence>
@@ -68,17 +68,17 @@ fn bare_chat_reaches_the_highest_priority_resource() -> TestResult {
      </presence>"#,
     )?;
     phone.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>5</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     desktop.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>5</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     desktop.send(r#"<message to='alice@localhost' type='chat' id='hello'/>"#)?;
@@ -97,7 +97,7 @@ fn bare_normal_reaches_the_highest_priority_resource() -> TestResult {
 
     desktop.send(r#"<presence/>"#)?;
     desktop.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.send(
         r#"<presence>
@@ -105,17 +105,17 @@ fn bare_normal_reaches_the_highest_priority_resource() -> TestResult {
      </presence>"#,
     )?;
     phone.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>5</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     desktop.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>5</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     desktop.send(r#"<message to='alice@localhost' type='normal' id='hello'/>"#)?;
@@ -134,7 +134,7 @@ fn unavailable_resource_stops_receiving_bare_messages() -> TestResult {
 
     desktop.send(r#"<presence/>"#)?;
     desktop.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.send(
         r#"<presence>
@@ -142,17 +142,17 @@ fn unavailable_resource_stops_receiving_bare_messages() -> TestResult {
      </presence>"#,
     )?;
     phone.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>5</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     desktop.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>5</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     phone.send(r#"<presence type='unavailable'/>"#)?;
@@ -173,7 +173,7 @@ fn full_jid_delivery_ignores_unavailable_presence() -> TestResult {
 
     alice.send(r#"<presence/>"#)?;
     alice.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     alice.send(r#"<presence type='unavailable'/>"#)?;
     alice.expect_xml(r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost' type='unavailable'/>"#)?;
@@ -221,7 +221,7 @@ fn full_jid_delivery_ignores_negative_priority() -> TestResult {
     alice.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'>
         <priority>-1</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     alice.send(r#"<message to='alice@localhost/desk' type='chat' id='hello'/>"#)?;
@@ -238,7 +238,7 @@ fn equal_priorities_route_chat_to_the_oldest_resource() -> TestResult {
 
     desktop.send(r#"<presence/>"#)?;
     desktop.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.send(
         r#"<presence>
@@ -246,17 +246,17 @@ fn equal_priorities_route_chat_to_the_oldest_resource() -> TestResult {
      </presence>"#,
     )?;
     phone.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>0</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     desktop.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>0</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     desktop.send(r#"<message to='alice@localhost' type='chat' id='hello'/>"#)?;
@@ -275,7 +275,7 @@ fn headline_reaches_every_available_resource() -> TestResult {
 
     desktop.send(r#"<presence/>"#)?;
     desktop.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.send(
         r#"<presence>
@@ -283,17 +283,17 @@ fn headline_reaches_every_available_resource() -> TestResult {
      </presence>"#,
     )?;
     phone.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>0</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     desktop.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>0</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     desktop.send(r#"<message to='alice@localhost' type='headline' id='news'/>"#)?;
@@ -313,7 +313,7 @@ fn headline_skips_a_negative_priority_resource() -> TestResult {
 
     desktop.send(r#"<presence/>"#)?;
     desktop.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.send(
         r#"<presence>
@@ -321,17 +321,17 @@ fn headline_skips_a_negative_priority_resource() -> TestResult {
      </presence>"#,
     )?;
     phone.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>-1</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     desktop.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>-1</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     desktop.send(r#"<message to='alice@localhost' type='headline' id='news'/>"#)?;
@@ -351,7 +351,7 @@ fn missing_full_jid_chat_falls_back_without_changing_the_destination() -> TestRe
 
     alice.send(r#"<presence/>"#)?;
     alice.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     alice.send(r#"<message to='alice@localhost/missing' type='chat' id='hello'/>"#)?;
@@ -367,7 +367,7 @@ fn missing_full_jid_normal_returns_service_unavailable() -> TestResult {
 
     alice.send(r#"<presence/>"#)?;
     alice.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     alice.send(r#"<message to='alice@localhost/missing' type='normal' id='hello'/>"#)?;
@@ -385,7 +385,7 @@ fn missing_full_jid_headline_returns_service_unavailable() -> TestResult {
 
     alice.send(r#"<presence/>"#)?;
     alice.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     alice.send(r#"<message to='alice@localhost/missing' type='headline' id='hello'/>"#)?;
@@ -403,7 +403,7 @@ fn missing_full_jid_groupchat_returns_service_unavailable() -> TestResult {
 
     alice.send(r#"<presence/>"#)?;
     alice.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     alice.send(r#"<message to='alice@localhost/missing' type='groupchat' id='hello'/>"#)?;
@@ -518,7 +518,11 @@ fn remote_error_stanzas_and_iq_results_are_silent_in_a_mixed_sequence() -> TestR
         for (kind, id, payload) in [
             ("message", "message", ""),
             ("iq", "iq", "<query xmlns='urn:test'/>"),
-            ("presence", "presence", ""),
+            (
+                "presence",
+                "presence",
+                "<x xmlns='vcard-temp:x:update'><photo/></x>",
+            ),
         ] {
             alice.expect_xml(&format!("<{kind} xmlns='jabber:client' type='error' from='{target}' id='{id}' to='alice@localhost/desk'>{payload}<error type='cancel'><remote-server-not-found xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The server cannot deliver this request to a remote domain.</text></error></{kind}>"))?;
         }
@@ -660,7 +664,7 @@ fn bare_error_is_dropped_but_full_jid_error_is_delivered() -> TestResult {
 
     alice.send(r#"<presence/>"#)?;
     alice.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     alice.send(r#"<message to='alice@localhost' type='error' id='bare-error'>
@@ -683,7 +687,7 @@ fn message_without_destination_routes_to_own_bare_jid() -> TestResult {
 
     alice.send(r#"<presence/>"#)?;
     alice.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     alice.send(r#"<message id='self' xml:lang='es'><body>Hola &amp; adiós</body><x xmlns='urn:test:outer'><value xmlns='urn:test:inner'>✓</value></x></message>"#)?;
@@ -704,7 +708,7 @@ fn presence_sender_is_replaced_with_the_authenticated_full_jid() -> TestResult {
     alice.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'>
         <priority>7</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     alice.close()
 }
@@ -944,7 +948,7 @@ fn stream_close_broadcasts_unavailable_and_releases_the_resource() -> TestResult
 
     desktop.send(r#"<presence/>"#)?;
     desktop.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.send(
         r#"<presence>
@@ -952,17 +956,17 @@ fn stream_close_broadcasts_unavailable_and_releases_the_resource() -> TestResult
      </presence>"#,
     )?;
     phone.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>5</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     desktop.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>5</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     phone.close()?;
@@ -985,7 +989,7 @@ fn tcp_disconnect_broadcasts_unavailable_and_releases_the_resource() -> TestResu
 
     desktop.send(r#"<presence/>"#)?;
     desktop.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.send(
         r#"<presence>
@@ -993,17 +997,17 @@ fn tcp_disconnect_broadcasts_unavailable_and_releases_the_resource() -> TestResu
      </presence>"#,
     )?;
     phone.expect_xml(
-        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'/>"#,
+        r#"<presence xmlns='jabber:client' from='alice@localhost/desktop' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     phone.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>5</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
     desktop.expect_xml(
         r#"<presence xmlns='jabber:client' from='alice@localhost/phone' to='alice@localhost'>
         <priority>5</priority>
-     </presence>"#,
+     <x xmlns='vcard-temp:x:update'><photo/></x></presence>"#,
     )?;
 
     drop(phone);
@@ -1256,14 +1260,14 @@ fn unknown_message_type_uses_normal_routing_and_preserves_the_original_xml() -> 
     let mut phone = suite.connect("bob", OTHER_PASSWORD, "phone")?;
     desktop.send("<presence/>")?;
     desktop.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/desktop' to='bob@localhost'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/desktop' to='bob@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     phone.send("<presence><priority>5</priority></presence>")?;
     phone.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/desktop' to='bob@localhost'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/desktop' to='bob@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
-    phone.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>5</priority></presence>")?;
-    desktop.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>5</priority></presence>")?;
+    phone.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>5</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
+    desktop.expect_xml("<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><priority>5</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
 
     alice.send("<message to='bob@localhost' from='mallory@localhost' type='future-type' id='bare' custom='kept'><body>Hello</body><extra xmlns='urn:test:payload'>value</extra></message>")?;
     phone.expect_xml("<message xmlns='jabber:client' from='alice@localhost/sender' to='bob@localhost' type='future-type' id='bare' custom='kept' xml:lang='es'><body>Hello</body><extra xmlns='urn:test:payload'>value</extra></message>")?;
@@ -1500,7 +1504,7 @@ fn alice_and_available_bob(priority: i8) -> TestResult<(C2sSuite, Client, Client
     bob.send(&format!(
         "<presence><priority>{priority}</priority></presence>"
     ))?;
-    bob.expect_xml(&format!("<presence xmlns='jabber:client' from='bob@localhost/desk' to='bob@localhost'><priority>{priority}</priority></presence>"))?;
+    bob.expect_xml(&format!("<presence xmlns='jabber:client' from='bob@localhost/desk' to='bob@localhost'><priority>{priority}</priority><x xmlns='vcard-temp:x:update'><photo/></x></presence>"))?;
     Ok((suite, alice, bob))
 }
 

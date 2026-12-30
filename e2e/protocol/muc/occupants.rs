@@ -10,7 +10,7 @@ use super::{
     SECONDWITCH, SERVICE, STANZAS, THIRDWITCH, alice, assert_departure, depart,
     enter_as_participant, enter_with_history, expect_delayed, expect_refusal, forged_delays,
     groupchat, item, join, open, presence, renamed_item, room_with_bob, stanza_error, statuses,
-    subject, unavailable, user,
+    subject, unavailable, unlock, user,
 };
 
 pub(super) const OLDHAG: &str = "room@conference.localhost/oldhag";
@@ -781,7 +781,14 @@ fn the_id_of_a_leave_comes_back_to_the_leaver_alone() -> TestResult {
 fn an_occupant_sees_only_the_avatar_that_everyone_may_see() -> TestResult {
     const PHOTO: &str = "<PHOTO><TYPE>image/png</TYPE><BINVAL>iVBORw0KGgo=</BINVAL></PHOTO>";
     let suite = C2sSuite::with_extensions("'roster', 'disco', 'muc', 'pep', 'vcard'")?;
-    let (mut alice, mut bob) = room_with_bob(&suite)?;
+    let mut alice = alice(&suite)?;
+    let mut bob = user(&suite, "bob", "phone")?;
+    join(&mut alice, FIRSTWITCH)?;
+    while alice.receive()?.name != "message" {}
+    unlock(&mut alice, ALICE)?;
+    join(&mut bob, THIRDWITCH)?;
+    while bob.receive()?.name != "message" {}
+    assert_eq!(alice.receive()?.attribute("from"), Some(THIRDWITCH));
     bob.send(&format!(
         "<iq type='set' id='publish'><vCard xmlns='vcard-temp'><FN>Third Witch</FN>{PHOTO}</vCard></iq>"
     ))?;

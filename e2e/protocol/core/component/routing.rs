@@ -167,7 +167,7 @@ fn component_probes_without_presence_access_return_only_unsubscribed_to_each_ori
     suite.create_account("alice", PASSWORD)?;
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
     alice.send("<presence><status>private</status></presence>")?;
-    alice.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><status>private</status></presence>")?;
+    alice.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><status>private</status><x xmlns='vcard-temp:x:update'><photo/></x></presence>")?;
     let mut failed = ComponentClient::connect(suite.component_address(0)?)?;
     failed.open(DOMAIN, None)?;
     failed.send("<handshake>wrong</handshake>")?;
@@ -456,7 +456,7 @@ fn generated_replies_keep_connection_affinity_while_authorized_client_results_fo
         .collect();
     assert_eq!(presence.len(), 1);
     presence[0].assert_xml(&format!(
-        "<presence xmlns='{NAMESPACE}' from='alice@localhost/desk' to='room@muc.localhost'/>"
+        "<presence xmlns='{NAMESPACE}' from='alice@localhost/desk' to='room@muc.localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"
     ))?;
     assert!(
         distribution[owner]

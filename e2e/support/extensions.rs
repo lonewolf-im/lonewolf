@@ -32,7 +32,7 @@ use lonewolf_extension::offline::Offline;
 use lonewolf_extension::policy::{Direction, PolicyFuture, PolicyHandler, PolicyRequest, Verdict};
 use lonewolf_extension::presence::{
     PresenceAudience, PresenceDecorator, PresenceFuture, PresenceHandler, PresenceRequest,
-    PresenceRequestType, PresenceTransition, PresenceUpdate,
+    PresenceRequestType, PresenceScope, PresenceTransition, PresenceUpdate,
 };
 use lonewolf_extension::service::{Sent, ServiceContext, ServiceHandler, ServiceSender};
 use lonewolf_extension::{
@@ -147,6 +147,7 @@ pub fn catalog() -> TestResult<Extensions<Arc<PooledChunkAllocator>, RedbStorage
         DecorationKind::Valid,
         DecorationKind::Failing,
         DecorationKind::Conflicting,
+        DecorationKind::Misnamed,
     ] {
         extensions.register(Arc::new(TestDecoration(kind)))?;
     }
@@ -2785,6 +2786,7 @@ enum DecorationKind {
     Valid,
     Failing,
     Conflicting,
+    Misnamed,
 }
 
 struct TestDecoration(DecorationKind);
@@ -2795,6 +2797,7 @@ impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestDecoration {
             DecorationKind::Valid => "test-decoration",
             DecorationKind::Failing => "test-failing-decoration",
             DecorationKind::Conflicting => "test-conflicting-decoration",
+            DecorationKind::Misnamed => "test-misnamed-decoration",
         }
     }
 
@@ -2808,6 +2811,7 @@ impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestDecoration {
                 ("x", "urn:lonewolf:test:decoration")
             }
             DecorationKind::Failing => ("y", "urn:lonewolf:test:failing"),
+            DecorationKind::Misnamed => ("y", "urn:lonewolf:test:misnamed"),
         };
         slots.presence_decoration(name, namespace, self)
     }
@@ -2817,6 +2821,8 @@ impl<A: ChunkAllocator> PresenceDecorator<A, RedbStorage> for TestDecoration {
     fn decorate<'a>(
         &'a self,
         _: &'a AccountKey,
+        _: Stanza,
+        scope: PresenceScope,
         _: &'a RedbRead,
         arena: &'a mut Arena<A>,
     ) -> PresenceFuture<'a, Option<Element>> {
@@ -2829,6 +2835,9 @@ impl<A: ChunkAllocator> PresenceDecorator<A, RedbStorage> for TestDecoration {
                         operation: "test_decoration",
                     },
                 });
+            }
+            if scope == PresenceScope::Directed {
+                return Ok(None);
             }
             Element::builder_in("x", "urn:lonewolf:test:decoration", arena)
                 .and_then(|builder| builder.attribute("n", "", "1"))

@@ -22,7 +22,7 @@ fn component_chat_is_stored_offline_and_replayed_with_delay_at_next_available_lo
     let mut bob = suite.connect("bob", PASSWORD, "desk")?;
     bob.send("<presence/>")?;
     bob.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/desk' to='bob@localhost'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/desk' to='bob@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     let mut saved = bob.receive()?;
     let delay = saved.child("urn:xmpp:delay", "delay")?;
@@ -55,7 +55,7 @@ fn room_chat_sent_while_offline_reaches_the_next_available_login_with_delay() ->
     let mut bob = suite.connect("bob", PASSWORD, "next")?;
     bob.send("<presence/>")?;
     bob.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/next' to='bob@localhost'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/next' to='bob@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     let mut stanza = bob.receive()?;
     let delay = stanza.child("urn:xmpp:delay", "delay")?;

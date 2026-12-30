@@ -2,6 +2,8 @@
 
 //! Shares the avatar of an account with the clients of its vCard (XEP-0398).
 
+use std::num::NonZeroUsize;
+
 use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::pubsub::{PubsubReads, PubsubWrites};
@@ -15,9 +17,10 @@ use crate::avatar::{Avatars, Picture};
 use crate::delivery::{HandlerError, HostLookup};
 use crate::detached::Unreadable;
 use crate::iq::IqRequest;
+use crate::presence::PresenceScope;
 use crate::pubsub::{
-    Access, AccessModel, Applied, ConfigChange, Create, Edit, NodeConfig, Refusal, create, edit,
-    parse_payload, purge, random_id, read_access,
+    Access, AccessModel, Applied, ConfigChange, Create, Edit, NodeConfig, Refusal, Standing,
+    create, edit, parse_payload, purge, random_id, read_access,
 };
 use crate::{Effects, ExtensionFuture};
 
@@ -28,6 +31,8 @@ const NO_METADATA: &str =
     r#"<metadata xmlns="urn:xmpp:avatar:metadata" xml:lang="" xml:space="default"/>"#;
 /// The most metadata that is parsed. Avatars need far less, and parsing markup is slow.
 const MAX_METADATA_BYTES: usize = 4_096;
+/// The most ids that are read to find a stored picture, in bytes. This is enough for about 1,000 pictures.
+const MAX_ID_BYTES: NonZeroUsize = NonZeroUsize::new(131_072).unwrap();
 
 impl<A: ChunkAllocator, S: Storage> Avatars<A, S> for Pep<S> {
     fn serves(&self, host: &str) -> bool {
@@ -49,18 +54,39 @@ impl<A: ChunkAllocator, S: Storage> Avatars<A, S> for Pep<S> {
                 Groups::new()
             };
             let groups: Vec<_> = groups.iter().map(|group| &**group).collect();
-            let standing = relation.standing(&groups);
             // Looks at both nodes before any item, so that the time does not tell of a hidden picture.
-            for node in [DATA_NODE, METADATA_NODE] {
-                let config = self.config(owner, node, transaction).await?;
-                if config.is_none_or(|config| read_access(&config, &standing) != Access::Granted) {
-                    return Ok(None);
-                }
+            if !self
+                .is_shown_to(owner, &relation.standing(&groups), transaction)
+                .await?
+            {
+                return Ok(None);
             }
             let Some(id) = current(owner, transaction).await? else {
                 return Ok(None);
             };
             Ok(stored_picture(owner, &id, transaction).await?)
+        })
+    }
+
+    fn hash<'a>(
+        &'a self,
+        owner: &'a AccountKey,
+        scope: PresenceScope,
+        transaction: &'a S::Read,
+    ) -> ExtensionFuture<'a, Result<Option<String>, HandlerError>> {
+        Box::pin(async move {
+            let mut id = current(owner, transaction).await?.unwrap_or_default();
+            let (standing, hidden) = match scope {
+                // Without a group, so that only what every contact may see counts. An empty hash would make some
+                // clients remove the picture for the contacts who may see it.
+                PresenceScope::Broadcast => (Standing::Contact { groups: &[] }, None),
+                PresenceScope::Directed => (Standing::Other, Some(String::new())),
+            };
+            if !id.is_empty() && !self.is_shown_to(owner, &standing, transaction).await? {
+                return Ok(hidden);
+            }
+            id.make_ascii_lowercase();
+            Ok(Some(id))
         })
     }
 
@@ -109,6 +135,22 @@ impl<A: ChunkAllocator, S: Storage> Avatars<A, S> for Pep<S> {
 }
 
 impl<S: Storage> Pep<S> {
+    /// Whether this standing lets somebody read both nodes of the avatar.
+    async fn is_shown_to<T: PubsubReads>(
+        &self,
+        owner: &AccountKey,
+        standing: &Standing<'_>,
+        transaction: &T,
+    ) -> Result<bool, Refusal> {
+        for node in [DATA_NODE, METADATA_NODE] {
+            let config = self.config(owner, node, transaction).await?;
+            if config.is_none_or(|config| read_access(&config, standing) != Access::Granted) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn config<T: PubsubReads>(
         &self,
         owner: &AccountKey,
@@ -192,9 +234,10 @@ fn publication<'a>(node: &'a str, item: (&'a str, String), publisher: &'a str) -
     }
 }
 
-/// The id of the picture that a vCard shows, which the newest metadata names. It prefers a PNG, because other pictures
-/// can have a format that no vCard shows. A picture at a URL has no item. The id is empty when the metadata is too large
-/// to parse, so that no vCard shows the avatar and the next saved one changes it.
+/// The id of the picture that a vCard shows, which the newest metadata names and the data node holds. It prefers a PNG,
+/// because other pictures can have a format that no vCard shows. A picture at a URL has no item. The id is empty when
+/// the metadata is too large to parse or none of its pictures is stored, so that no vCard shows the avatar and the next
+/// saved one changes it.
 async fn current<T: PubsubReads>(
     owner: &AccountKey,
     transaction: &T,
@@ -214,20 +257,40 @@ async fn current<T: PubsubReads>(
         Err(Unreadable::Corrupt) => return Ok(None),
         Err(Unreadable::Overloaded) => return Err(Refusal::Overloaded),
     };
-    let mut first = None;
+    let mut named = Vec::new();
     for node in document.value().resolve(document.arena())?.children()? {
         if let NodeRef::Element(info) = node?
             && (info.name(), info.namespace()) == ("info", METADATA_NODE)
             && info.attribute("url", "")?.is_none()
             && let Some(id) = info.attribute("id", "")?
         {
-            if info.attribute("type", "")? == Some("image/png") {
-                return Ok(Some(id.into()));
-            }
-            first.get_or_insert_with(|| id.into());
+            named.push((info.attribute("type", "")? != Some("image/png"), id));
         }
     }
-    Ok(first)
+    if named.is_empty() {
+        return Ok(None);
+    }
+    named.sort_by_key(|(is_other, _)| *is_other);
+    let stored = transaction
+        .pubsub_item_ids_before(
+            owner.as_str(),
+            DATA_NODE,
+            None,
+            NonZeroUsize::MAX,
+            MAX_ID_BYTES,
+        )
+        .await
+        .map_err(|error| pubsub_refusal(&error))?;
+    let shown = named
+        .into_iter()
+        .map(|(_, id)| id)
+        .find(|id| is_hash(id) && stored.items.iter().any(|(_, stored)| stored == id));
+    Ok(Some(shown.unwrap_or_default().into()))
+}
+
+/// Whether the id can be the SHA-1 hash of a picture.
+fn is_hash(id: &str) -> bool {
+    id.len() == 40 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// The picture of an item, unless its content is not what the id says.

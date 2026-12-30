@@ -497,18 +497,18 @@ fn unavailable_presence_and_resource_retirement_precede_a_silent_peer_wait() -> 
     let mut observer = suite.connect("alice", ALTERNATE_PASSWORD, "observer")?;
     observer.send("<presence/>")?;
     observer.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     let mut retiring = suite.connect("alice", ALTERNATE_PASSWORD, "desk")?;
     retiring.send("<presence/>")?;
     retiring.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/observer' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     retiring.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     observer.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     retiring.send("<unsupported/>")?;
     retiring.receive()?;

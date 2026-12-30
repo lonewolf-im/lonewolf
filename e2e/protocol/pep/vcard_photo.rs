@@ -15,24 +15,24 @@ use super::fixtures::{
     receive_raw, regroup, retract, retrieve, retrieve_from, stored, suite, user, want,
 };
 
-const DATA: &str = "urn:xmpp:avatar:data";
-const METADATA: &str = "urn:xmpp:avatar:metadata";
+pub(super) const DATA: &str = "urn:xmpp:avatar:data";
+pub(super) const METADATA: &str = "urn:xmpp:avatar:metadata";
 const ALICE: &str = "alice@localhost";
 const DESK: &str = "alice@localhost/desk";
 const BOB: &str = "bob@localhost/desk";
 const NAME: &str = "<FN>Same Name</FN>";
-const NO_METADATA: &str = "<metadata xmlns='urn:xmpp:avatar:metadata'/>";
+pub(super) const NO_METADATA: &str = "<metadata xmlns='urn:xmpp:avatar:metadata'/>";
 
 /// A picture that clients can send.
-struct Photo {
-    id: String,
+pub(super) struct Photo {
+    pub(super) id: String,
     bytes: usize,
     media_type: &'static str,
     base64: String,
 }
 
 impl Photo {
-    fn new(media_type: &'static str, signature: &[u8], size: usize) -> Self {
+    pub(super) fn new(media_type: &'static str, signature: &[u8], size: usize) -> Self {
         let mut image = signature.to_vec();
         image.resize(size, 0xa5);
         let id = Sha1::digest(&image);
@@ -44,7 +44,7 @@ impl Photo {
         }
     }
 
-    fn png(size: usize) -> Self {
+    pub(super) fn png(size: usize) -> Self {
         Self::new("image/png", b"\x89PNG\r\n\x1a\n", size)
     }
 
@@ -54,11 +54,11 @@ impl Photo {
         Ok(String::from_utf8(lines.join(&b"&#13;\n"[..]))?)
     }
 
-    fn data(&self) -> String {
+    pub(super) fn data(&self) -> String {
         format!("<data xmlns='{DATA}'>{}</data>", self.base64)
     }
 
-    fn info(&self) -> String {
+    pub(super) fn info(&self) -> String {
         let Self {
             id,
             bytes,
@@ -68,12 +68,12 @@ impl Photo {
         format!("<info bytes='{bytes}' id='{id}' type='{media_type}'/>")
     }
 
-    fn metadata(&self) -> String {
+    pub(super) fn metadata(&self) -> String {
         format!("<metadata xmlns='{METADATA}'>{}</metadata>", self.info())
     }
 
     /// The element as the server writes it in an answer.
-    fn element(&self) -> String {
+    pub(super) fn element(&self) -> String {
         format!(
             "<PHOTO><TYPE>{}</TYPE><BINVAL>{}</BINVAL></PHOTO>",
             self.media_type, self.base64
@@ -81,13 +81,13 @@ impl Photo {
     }
 }
 
-fn with_vcard(options: &str) -> String {
+pub(super) fn with_vcard(options: &str) -> String {
     format!(
         "[hosts.localhost]\nextensions = [{EXTENSIONS}, 'blocking', 'vcard']\n[hosts.localhost.pep]\n{options}"
     )
 }
 
-fn start(options: &str) -> TestResult<C2sSuite> {
+pub(super) fn start(options: &str) -> TestResult<C2sSuite> {
     C2sSuite::with_hosts(&with_vcard(options))
 }
 
@@ -111,7 +111,7 @@ fn stored_card(fields: &str) -> String {
 }
 
 /// Publishes the avatar as clients do, with this access model for both nodes.
-fn publish_avatar(client: &mut Client, photo: &Photo, access: &str) -> TestResult {
+pub(super) fn publish_avatar(client: &mut Client, photo: &Photo, access: &str) -> TestResult {
     let options = publish_options(&[
         ("pubsub#access_model", access),
         ("pubsub#roster_groups_allowed", "Friends"),
@@ -121,7 +121,7 @@ fn publish_avatar(client: &mut Client, photo: &Photo, access: &str) -> TestResul
 }
 
 /// Returns the exact answer to a request for the vCard of `to`, or of the client's own account.
-fn answer(client: &mut Client, to: Option<&str>) -> TestResult<String> {
+pub(super) fn answer(client: &mut Client, to: Option<&str>) -> TestResult<String> {
     let to = to.map(|to| format!(" to='{to}'")).unwrap_or_default();
     client.send(&format!(
         "<iq type='get' id='card'{to}><vCard xmlns='vcard-temp'/></iq>"
@@ -136,7 +136,7 @@ fn photo_in(answer: &str) -> Option<&str> {
 }
 
 #[track_caller]
-fn assert_photo(answer: &str, photo: Option<&Photo>) {
+pub(super) fn assert_photo(answer: &str, photo: Option<&Photo>) {
     assert!(answer.contains("type=\"result\""), "{answer}");
     let expected = photo.map(Photo::element);
     let is_expected = photo_in(answer) == expected.as_deref();
@@ -159,7 +159,7 @@ fn send_card(client: &mut Client, fields: &str) -> TestResult {
     ))
 }
 
-fn save(client: &mut Client, fields: &str) -> TestResult {
+pub(super) fn save(client: &mut Client, fields: &str) -> TestResult {
     send_card(client, fields)?;
     let reply = receive_other_than_presence(client)?;
     assert_eq!(reply.attribute("id"), Some("save"), "{reply:?}");
@@ -671,26 +671,32 @@ fn a_vcard_with_only_a_photo_from_before_is_empty_for_everyone() -> TestResult {
     close([alice, bob])
 }
 
-type Removal = fn(&C2sSuite, &mut Client, &Photo) -> TestResult;
+/// Deletes both nodes as the operator and returns the status of each answer.
+pub(super) fn delete_nodes(suite: &C2sSuite, account: &str) -> TestResult<[u16; 2]> {
+    let account = account.replace('@', "%40");
+    let delete = |node: &str| {
+        let node = node.replace(':', "%3A");
+        suite.admin_delete(&format!("/v1/accounts/{account}/nodes/{node}"), None)
+    };
+    Ok([delete(DATA)?.0, delete(METADATA)?.0])
+}
 
-const REMOVALS: [Removal; 10] = [
-    |_, alice, _| publish(alice, METADATA, "none", NO_METADATA),
-    |_, alice, photo| retract(alice, METADATA, &photo.id),
-    |_, alice, photo| retract(alice, DATA, &photo.id),
-    |_, alice, _| manage(alice, &format!("<purge node='{METADATA}'/>")),
-    |_, alice, _| manage(alice, &format!("<purge node='{DATA}'/>")),
-    |_, alice, _| manage(alice, &format!("<delete node='{METADATA}'/>")),
-    |_, alice, _| manage(alice, &format!("<delete node='{DATA}'/>")),
-    |suite, _, _| {
-        for node in [DATA, METADATA] {
-            let node = node.replace(':', "%3A");
-            let target = format!("/v1/accounts/alice%40localhost/nodes/{node}");
-            assert_eq!(suite.admin_delete(&target, None)?.0, 204);
-        }
+pub(super) type Removal = fn(&C2sSuite, &str, &mut Client, &Photo) -> TestResult;
+
+pub(super) const REMOVALS: [Removal; 10] = [
+    |_, _, alice, _| publish(alice, METADATA, "none", NO_METADATA),
+    |_, _, alice, photo| retract(alice, METADATA, &photo.id),
+    |_, _, alice, photo| retract(alice, DATA, &photo.id),
+    |_, _, alice, _| manage(alice, &format!("<purge node='{METADATA}'/>")),
+    |_, _, alice, _| manage(alice, &format!("<purge node='{DATA}'/>")),
+    |_, _, alice, _| manage(alice, &format!("<delete node='{METADATA}'/>")),
+    |_, _, alice, _| manage(alice, &format!("<delete node='{DATA}'/>")),
+    |suite, account, _, _| {
+        assert_eq!(delete_nodes(suite, account)?, [204, 204]);
         Ok(())
     },
-    |_, alice, _| save(alice, NAME),
-    |_, alice, _| {
+    |_, _, alice, _| save(alice, NAME),
+    |_, _, alice, _| {
         manage(alice, &format!("<delete node='{DATA}'/>"))?;
         save(alice, NAME)
     },
@@ -706,19 +712,11 @@ fn every_removal_of_the_avatar_removes_it_from_the_vcard() -> TestResult {
     for remove in REMOVALS {
         publish_avatar(&mut alice, &photo, "open")?;
         assert_photo(&answer(&mut bob, Some(ALICE))?, Some(&photo));
-        remove(&suite, &mut alice, &photo)?;
+        remove(&suite, ALICE, &mut alice, &photo)?;
         for client in [&mut alice, &mut bob] {
             assert_photo(&answer(client, Some(ALICE))?, None);
         }
-        for node in [DATA, METADATA] {
-            suite.admin_delete(
-                &format!(
-                    "/v1/accounts/alice%40localhost/nodes/{}",
-                    node.replace(':', "%3A")
-                ),
-                None,
-            )?;
-        }
+        delete_nodes(&suite, ALICE)?;
     }
     close([alice, bob])
 }

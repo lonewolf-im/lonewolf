@@ -100,7 +100,7 @@ fn default_host_answers_roster_get_and_delivers_offline_messages_on_login() -> T
     let mut bob = suite.connect("bob", OTHER_PASSWORD, "phone")?;
     bob.send("<presence/>")?;
     bob.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     receive_stored(
         &mut bob,
@@ -810,7 +810,7 @@ fn unknown_message_type_round_trips_through_offline_storage_with_inherited_langu
     let mut bob = suite.connect("bob", OTHER_PASSWORD, "phone")?;
     bob.send("<presence/>")?;
     bob.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     receive_stored(
         &mut bob,
@@ -943,7 +943,7 @@ fn replay_after_midnight_keeps_the_original_delay_stamp() -> TestResult {
     let mut bob = suite.connect("bob", OTHER_PASSWORD, "phone")?;
     bob.send("<presence/>")?;
     bob.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     bob.expect_xml(
         "<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='stored'><body>Hello</body><delay xmlns='urn:xmpp:delay' from='localhost' stamp='2026-01-31T23:59:58Z'/></message>",
@@ -965,7 +965,7 @@ fn stored_stanzas_preserve_local_and_stream_namespace_bindings() -> TestResult {
     let mut bob = suite.connect("bob", ALTERNATE_PASSWORD, "phone")?;
     bob.send("<presence/>")?;
     bob.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     let delivered = bob.receive()?;
     delivered.assert_name("jabber:client", "message");
@@ -1015,7 +1015,7 @@ fn messages_refused_for_a_child_in_another_stanza_namespace_are_not_stored() -> 
     let mut bob = suite.connect("bob", OTHER_PASSWORD, "phone")?;
     bob.send("<presence/>")?;
     bob.expect_xml(
-        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'/>",
+        "<presence xmlns='jabber:client' from='bob@localhost/phone' to='bob@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     receive_stored(
         &mut bob,

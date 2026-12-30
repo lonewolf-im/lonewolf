@@ -152,7 +152,11 @@ fn pressure(
                 "get",
                 "<query xmlns='urn:test:loss'><item>preserve</item></query>".into(),
             ),
-            (true, 3) => ("presence", "", "<status>directed</status>".into()),
+            (true, 3) => (
+                "presence",
+                "",
+                "<status>directed</status><x xmlns='vcard-temp:x:update'><photo/></x>".into(),
+            ),
             _ => ("message", "chat", format!("<body>{body}</body>")),
         };
         let input = Input {

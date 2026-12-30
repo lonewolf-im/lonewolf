@@ -29,7 +29,7 @@ fn message_presence_and_iq_share_one_burst_then_resume_in_order() -> TestResult 
     alice.send("<message to='alice@localhost/desk' type='chat' id='first'/><presence/><iq type='get' id='roster'><query xmlns='jabber:iq:roster'/></iq><message to='alice@localhost/desk' type='chat' id='last'/>")?;
     expect_self_message(&mut alice, "desk", "first")?;
     alice.expect_xml(
-        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'/>",
+        "<presence xmlns='jabber:client' from='alice@localhost/desk' to='alice@localhost'><x xmlns='vcard-temp:x:update'><photo/></x></presence>",
     )?;
     alice.expect_xml("<iq xmlns='jabber:client' type='result' id='roster' to='alice@localhost/desk'><query xmlns='jabber:iq:roster'/></iq>")?;
     suite.wait_for_metric(&throttled(0, 1))?;

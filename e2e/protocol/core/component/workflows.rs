@@ -24,7 +24,7 @@ fn occupant(from: &str, to: &str, kind: &str, ns: &str) -> String {
 fn join(client: &mut Client, component: &mut ComponentClient, jid: &str, nick: &str) -> TestResult {
     let target = format!("{ROOM}/{nick}");
     client.send(&format!("<presence to='{target}'/>"))?;
-    component.expect_xml(&occupant(jid, &target, "", NAMESPACE))
+    component.expect_xml(&format!("<presence xmlns='{NAMESPACE}' from='{jid}' to='{target}'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"))
 }
 
 fn reflect_presence(

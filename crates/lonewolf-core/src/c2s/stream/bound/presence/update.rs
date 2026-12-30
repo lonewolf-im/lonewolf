@@ -6,7 +6,9 @@ use std::{mem, sync::Arc};
 use futures_channel::oneshot;
 use lonewolf_extension::delivery::HandlerError;
 use lonewolf_extension::observer::{SessionChange, SessionEvent};
-use lonewolf_extension::presence::{PresenceAudience, PresenceRequestType, PresenceUpdate};
+use lonewolf_extension::presence::{
+    PresenceAudience, PresenceRequestType, PresenceScope, PresenceUpdate,
+};
 use lonewolf_storage::roster::{PendingPage, RosterJid};
 use lonewolf_storage::{RedbRead, Storage};
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator};
@@ -20,7 +22,7 @@ use lonewolf_xmpp::stanza::{
 use super::super::{BoundSession, CloseOutcome, OutboxWriter, Output, close_storage_failure};
 use super::minimal_unavailable;
 use super::withdrawal::WithdrawalDelivery;
-use super::{AvailabilityHandlers, PresenceContext, PresenceOutcome, PresenceWork};
+use super::{AvailabilityHandlers, PresenceContext, PresenceOutcome, PresenceWork, decorate};
 use crate::c2s::metrics::{C2sWorkerMetrics, ReplayKind, ReplayOutcome};
 use crate::delivery::{Pending, after_turn, report_handler_failure};
 use crate::order::Ticket;
@@ -230,14 +232,14 @@ impl<A: ChunkAllocator + Clone> AvailabilityRequest<A> {
             mut arena,
             unavailable,
             change,
-            over_element_limit,
+            mut over_element_limit,
         } = self;
         let priority = change.current;
         let available = priority.is_some();
         let decorations = stage
             .router
             .presence_decorations(registration.account().domain());
-        let decorate = available && !decorations.is_empty();
+        let decorated = available && !decorations.is_empty();
         let backlog_reader = handlers
             .messages
             .as_deref()
@@ -247,7 +249,7 @@ impl<A: ChunkAllocator + Clone> AvailabilityRequest<A> {
         let explicit = router.has_explicit_policy();
         let needs_snapshot = handlers.presence.is_some()
             || backlog_reader.is_some()
-            || decorate
+            || decorated
             || (!available && explicit);
         let (result, ticket, snapshot) = if needs_snapshot {
             let owner = registration.account();
@@ -322,34 +324,13 @@ impl<A: ChunkAllocator + Clone> AvailabilityRequest<A> {
                     );
                 }
             }
-            if decorate {
-                let mut children = Vec::with_capacity(decorations.len());
-                for (extension, name, namespace, handler) in decorations {
-                    match handler.decorate(owner, &transaction, &mut arena).await {
-                        Ok(Some(element)) => {
-                            let child = element.resolve(&arena)?;
-                            if child.name() == *name && child.namespace() == *namespace {
-                                children.push((*name, *namespace, element));
-                            } else {
-                                tracing::error!(
-                                    extension,
-                                    operation = "presence_decoration",
-                                    outcome = "misnamed",
-                                    "internal operation failed"
-                                );
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(error) => report_handler_failure(&error, owner),
-                    }
-                }
-                if !children.is_empty() {
-                    let mut builder = stamped.derive_in(&mut arena)?;
-                    for (name, namespace, element) in children {
-                        builder = builder.remove_children(name, namespace)?.child(element)?;
-                    }
-                    stamped = builder.build()?;
-                }
+            if decorated {
+                let scope = PresenceScope::Broadcast;
+                stamped =
+                    decorate(stamped, &mut arena, owner, scope, decorations, &transaction).await?;
+                over_element_limit = !stamped
+                    .resolve(&arena)?
+                    .has_at_most_descendant_elements(MAX_PRESENCE_ELEMENTS)?;
             }
             (result, ticket, explicit.then_some(transaction))
         } else {

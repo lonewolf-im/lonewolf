@@ -18,10 +18,12 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 | [XEP-0059: Result Set Management, 1.0 (2006-09-20)][x0059] | Paging of room lists and node items ([limits](#xep-0059)) | `muc`, `pep` | [paging](../e2e/protocol/muc/paging.rs) |
 | [XEP-0060: Publish-Subscribe, 1.30.0 (2025-11-11)][x0060] | Nodes on user accounts ([limits](#xep-0060)) | `pep` | [nodes](../e2e/protocol/pep/nodes.rs) |
 | [XEP-0077: In-Band Registration, 2.4 (2012-01-25)][x0077] | Room nicknames and membership requests ([limits](#xep-0077)) | `muc` | [nicknames](../e2e/protocol/muc/nicknames.rs) |
+| [XEP-0084: User Avatar, 1.1.5 (2026-08-23)][x0084] | Avatars in personal eventing | `pep` | [avatar](../e2e/protocol/pep/avatar.rs) |
 | [XEP-0092: Software Version, 1.1 (2007-02-15)][x0092] | Server name and version. `version.show_os` adds the operating system | `version` | [version](../e2e/protocol/version/) |
 | [XEP-0114: Jabber Component Protocol, 1.6 (2012-01-25)][x0114] | Gateways and other external services ([details](#external-components)) | `components.domains` | [component](../e2e/protocol/core/component/) |
 | [XEP-0115: Entity Capabilities, 1.6.0 (2022-03-08)][x0115] | Finds out which notifications a client wants ([limits](#xep-0115)) | `pep` | [capabilities](../e2e/protocol/pep/capabilities.rs) |
 | [XEP-0128: Service Discovery Extensions, 1.0.1 (2019-07-30)][x0128] | Room information in discovery, and nothing else | `muc` | [discovery](../e2e/protocol/muc/discovery.rs) |
+| [XEP-0153: vCard-Based Avatars, 1.1.1 (2024-06-10)][x0153] | The hash of the avatar in presence ([limits](#xep-0153)) | `pep`, `vcard` | [presence_hash](../e2e/protocol/pep/presence_hash.rs) |
 | [XEP-0160: Best Practices for Handling Offline Messages, 1.0.1 (2016-10-07)][x0160] | Messages wait for offline users ([limits](#xep-0160)) | `offline` | [offline](../e2e/protocol/offline/) |
 | [XEP-0163: Personal Eventing Protocol, 1.2.2 (2022-02-16)][x0163] | Avatars, encryption keys, bookmarks and other published data ([limits](#xep-0163)) | `pep` | [pep](../e2e/protocol/pep/) |
 | [XEP-0178: Best Practices for Use of SASL EXTERNAL with Certificates, 1.2 (2020-08-19)][x0178] | Certificate login for clients and [servers](#federation) | `tls.client_auth`, `s2s.tls` | [authentication](../e2e/protocol/core/authentication/mod.rs) |
@@ -106,6 +108,15 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 - Lonewolf refuses answers with more than 32 identities, 512 features or 16 forms, and is stricter than the XEP about ill-formed ones.
 - It keeps 8 clients per contact, 1,024 for all contacts of an account, and 64 nodes per client.
 
+### XEP-0153
+
+- The hash is that of the avatar in personal eventing. Without `pep`, presence stays as the client sent it.
+- Without an avatar, an available presence says so with an empty `<photo/>`, also in place of a hash that the client sent. An avatar at a URL counts as none.
+- Contacts get the hash when both avatar nodes are `open` or `presence`. When only some contacts may read the avatar, presence says nothing of it, because some clients would remove the picture for those who may.
+- A room, or another address that a presence is sent to, gets the hash only when both nodes are `open`. Otherwise the presence says that there is no avatar, also to a contact who may read it.
+- After a change of the avatar or its access model, contacts and rooms keep the old hash until the client sends its next presence.
+- The server does not read the picture for a presence. So the hash can name an avatar that the vCard does not show, such as one in another format or one that is too large.
+
 ### XEP-0160
 
 - An account can store 100 messages (`offline.max_messages_per_account`).
@@ -140,12 +151,12 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 
 ### XEP-0398
 
-- Presence does not carry the hash of the avatar (XEP-0153) yet, and the conversion is not announced. Clients that learn of avatars only from presence do not notice a new one.
+- Presence carries the hash of the avatar within the limits of [XEP-0153](#xep-0153).
 - Only someone who may read both avatar nodes sees the photo. For anyone else, the vCard looks like one of a user without an avatar.
 - An avatar node that a saved photo creates is open. If the other avatar node exists, the new one takes its access model.
 - A photo must be a PNG, JPEG, GIF or WebP picture that fits in an item, or the whole vCard is refused. With several photos, the first one with data counts.
 - The type of a published picture comes from its content, because clients send wrong ones. XEP-0398, section 3.2, asks for the type that the vCard gives.
-- When an avatar lists several pictures, the vCard shows the one marked as PNG, or else the first one. Pictures at a URL do not count.
+- When an avatar lists several pictures, the vCard shows a stored one that is marked as PNG, or else the first stored one. Pictures at a URL do not count.
 - These avatars are not shown: one in another format, one whose content does not match its hash, one with more than 4,096 bytes of metadata, and one that makes the vCard too large or too complex.
 - Saving a vCard without a photo removes the avatar, also one that the vCard does not show. Only an avatar at a URL stays. A photo that is only a link counts as no photo.
 - Photos that clients saved in vCards before are not shown. The [deployment guide](DEPLOYMENT.md#avatars) explains upgrades.
@@ -345,10 +356,12 @@ Tests: [component](../e2e/protocol/core/component/), [roster](../e2e/protocol/ro
 [x0059]: https://xmpp.org/extensions/xep-0059.html
 [x0060]: https://xmpp.org/extensions/attic/xep-0060-1.30.0.html
 [x0077]: https://xmpp.org/extensions/xep-0077.html
+[x0084]: https://xmpp.org/extensions/attic/xep-0084-1.1.5.html
 [x0092]: https://xmpp.org/extensions/xep-0092.html
 [x0114]: https://xmpp.org/extensions/xep-0114.html
 [x0115]: https://xmpp.org/extensions/attic/xep-0115-1.6.0.html
 [x0128]: https://xmpp.org/extensions/attic/xep-0128-1.0.1.html
+[x0153]: https://xmpp.org/extensions/attic/xep-0153-1.1.1.html
 [x0160]: https://xmpp.org/extensions/xep-0160.html
 [x0163]: https://xmpp.org/extensions/attic/xep-0163-1.2.2.html
 [x0178]: https://xmpp.org/extensions/attic/xep-0178-1.2.html

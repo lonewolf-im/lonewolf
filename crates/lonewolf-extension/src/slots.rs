@@ -133,7 +133,7 @@ impl<'r, A: ChunkAllocator, S: Storage> Slots<'r, A, S> {
             .push((self.extension, handler));
     }
 
-    /// Claims the broadcast presence child for this host.
+    /// Claims a child of the available presence that the accounts of this host send.
     pub fn presence_decoration(
         &mut self,
         name: &'static str,

@@ -21,8 +21,11 @@ use crate::router::{MailboxEntry, Registration, RoutedStanza, RouterHandle, Sess
 use crate::stages::Stage;
 use crate::stages::service::ServicePresenceLease;
 
+mod decoration;
 mod update;
 mod withdrawal;
+
+pub(super) use decoration::decorate;
 
 #[derive(Default)]
 pub(super) struct ResourcePresence {

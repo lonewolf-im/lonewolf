@@ -7,7 +7,7 @@ use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::roster::{PendingPage, RosterJid, RosterQuota};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::JidRef;
-use lonewolf_xmpp::stanza::{Element, PresenceType, RoutedStanza, StanzaErrorCondition};
+use lonewolf_xmpp::stanza::{Element, PresenceType, RoutedStanza, Stanza, StanzaErrorCondition};
 
 use crate::delivery::{HandlerError, HostLookup};
 use crate::{Effects, ExtensionFuture, RegistrationError};
@@ -200,11 +200,23 @@ impl<A: ChunkAllocator, S: Storage> PresenceRegistry<A, S> {
     }
 }
 
+/// Who can see an available presence.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PresenceScope {
+    /// Every contact with a subscription, including one that gets it only later.
+    Broadcast,
+    /// Whoever is at one address, which can be a room full of strangers.
+    Directed,
+}
+
 pub trait PresenceDecorator<A: ChunkAllocator, S: Storage>: Send + Sync {
-    /// The child must match the registered name and namespace.
+    /// Returns the child that replaces all children with the registered name and namespace, which must be its own too.
+    /// `None` leaves the presence as it is, and an error removes these children.
     fn decorate<'a>(
         &'a self,
         owner: &'a AccountKey,
+        presence: Stanza,
+        scope: PresenceScope,
         transaction: &'a S::Read,
         arena: &'a mut Arena<A>,
     ) -> PresenceFuture<'a, Option<Element>>;

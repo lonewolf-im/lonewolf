@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+mod presence;
 mod xml;
 
 use std::collections::BTreeMap;
@@ -26,6 +27,9 @@ use crate::{
 
 pub const NAME: &str = "vcard";
 pub const NAMESPACE: &str = "vcard-temp";
+
+/// Says that the avatar is the same in personal eventing, the vCard and presence (XEP-0398 §2).
+const CONVERSION_FEATURE: &str = "urn:xmpp:pep-vcard-conversion:0";
 
 /// Holds the photo of an account that stores no vCard.
 const EMPTY: &str = r#"<vCard xmlns="vcard-temp" xml:lang="" xml:space="default"/>"#;
@@ -111,7 +115,7 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for VCard<A, S> {
 
     fn register(
         self: Arc<Self>,
-        _host: &str,
+        host: &str,
         slots: &mut Slots<'_, A, S>,
     ) -> Result<(), RegistrationError> {
         for kind in [IqRequestType::Get, IqRequestType::Set] {
@@ -135,6 +139,10 @@ impl<A: ChunkAllocator, S: Storage> Extension<A, S> for VCard<A, S> {
         )?;
         slots.disco_feature(DiscoScope::Server, NAMESPACE);
         slots.disco_feature(DiscoScope::Account, NAMESPACE);
+        if self.avatars.avatars(host).is_some() {
+            slots.disco_feature(DiscoScope::Account, CONVERSION_FEATURE);
+            slots.presence_decoration(presence::UPDATE, presence::UPDATE_NAMESPACE, self)?;
+        }
         Ok(())
     }
 }

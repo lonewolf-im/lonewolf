@@ -252,11 +252,11 @@ fn remote_directed_presence_is_withdrawn_from_the_component_on_logout() -> TestR
     let mut component = ComponentClient::authenticated(&pair.a, DOMAIN, SECRET)?;
     bob.send("<presence xml:lang='en'/>")?;
     bob.expect_xml(&format!(
-        "<presence xml:lang='en' xmlns='jabber:client' from='{BOB}' to='bob@b.test'/>"
+        "<presence xml:lang='en' xmlns='jabber:client' from='{BOB}' to='bob@b.test'><x xmlns='vcard-temp:x:update'><photo/></x></presence>"
     ))?;
     let before = pair.a.scrape_metrics()?;
     bob.send("<presence xml:lang='en' to='room@muc.a.test/bob'><show>chat</show><status>room participant</status></presence>")?;
-    component.expect_xml(&format!("<presence xml:lang='en' xmlns='{NAMESPACE}' from='{BOB}' to='{ROOM}/bob'><show>chat</show><status>room participant</status></presence>"))?;
+    component.expect_xml(&format!("<presence xml:lang='en' xmlns='{NAMESPACE}' from='{BOB}' to='{ROOM}/bob'><show>chat</show><status>room participant</status><x xmlns='vcard-temp:x:update'><photo/></x></presence>"))?;
     bob.close()?;
     component.expect_xml(&format!(
         "<presence xml:lang='en' xmlns='{NAMESPACE}' type='unavailable' from='{BOB}' to='{ROOM}/bob'/>"

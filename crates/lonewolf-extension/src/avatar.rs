@@ -17,6 +17,7 @@ use sha1::{Digest, Sha1};
 
 use crate::delivery::{HandlerError, HostLookup};
 use crate::iq::IqRequest;
+use crate::presence::PresenceScope;
 use crate::{Effects, ExtensionFuture, vcard};
 
 pub(crate) const PHOTO: &str = "PHOTO";
@@ -129,6 +130,16 @@ pub(crate) trait Avatars<A: ChunkAllocator, S: Storage>: Send + Sync {
         reader: JidRef<'a>,
         transaction: &'a S::Read,
     ) -> ExtensionFuture<'a, Result<Option<Picture>, HandlerError>>;
+
+    /// The hash of the avatar for a presence of the owner, or an empty one when the presence must say that there is no
+    /// avatar. `None` means that it must not say anything of the avatar. Does not read the picture, so the vCard can
+    /// still show none.
+    fn hash<'a>(
+        &'a self,
+        owner: &'a AccountKey,
+        scope: PresenceScope,
+        transaction: &'a S::Read,
+    ) -> ExtensionFuture<'a, Result<Option<String>, HandlerError>>;
 
     /// Makes `picture` the avatar of the owner, who sent `request`, or removes the avatar. Drop the transaction when
     /// this fails.

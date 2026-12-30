@@ -66,6 +66,7 @@
 # namespace, language, and whitespace-context markup.
 # The listener's complete-stanza limit can be smaller.
 # Reducing this budget does not delete or hide stored profiles; new documents must fit.
+# With pep enabled, the profile shows the user's avatar as its photo. An avatar that does not fit in this budget is left out.
 # [hosts."example.com".vcard]
 # max_bytes = 262_144
 
@@ -125,6 +126,7 @@
 # Limit how many items one node keeps. When a node is full, each new item replaces the oldest one.
 # max_items = 1_024
 # Limit the size of one item in bytes. The default leaves room for a photo as an avatar.
+# A photo that a client saves in a profile must fit in this limit too.
 # Keep this limit below max_stanza_bytes of the client listeners. Otherwise, a client that publishes a larger item loses its connection instead of getting an error.
 # The size counts stored XML, including the namespace, language, and whitespace markup that Lonewolf adds.
 # Tags, attributes, and escaped characters can take up to 65_536 bytes of an item. A bookmark is limited to 65_536 bytes in all.

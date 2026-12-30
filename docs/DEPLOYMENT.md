@@ -144,7 +144,7 @@ A release without personal eventing that deletes an account leaves the user's bo
 
 Newer clients keep a user's avatar in personal eventing, and older ones in the vCard. With the extensions `pep` and `vcard`, all clients share the avatar in personal eventing. The vCard shows it as its photo, and a photo that a client saves there becomes the avatar. Both extensions are on by default.
 
-Older clients learn of an avatar from presence, where Lonewolf puts its hash. They see a new avatar only when a client of the user sends its next presence, for example with another status. In a chat room, the others see an avatar only when its owner lets everyone read it.
+Older clients learn of an avatar from presence, where Lonewolf puts its hash. They notice a new or removed avatar only when a client of the user sends its next presence, for example with another status. In a chat room, the others see an avatar only when its owner lets everyone read it.
 
 A photo in a saved vCard must fit in `pep.max_item_bytes`, or the whole vCard is refused. When an avatar makes the vCard larger than `vcard.max_bytes`, the vCard is shown without it. Both limits count the Base64 text, which is a third larger than the picture.
 

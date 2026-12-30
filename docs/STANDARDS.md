@@ -110,10 +110,11 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 
 ### XEP-0153
 
-- The hash is that of the avatar in personal eventing. Without such an avatar, or without `pep`, presence stays as the client sent it.
-- Contacts get the hash when both avatar nodes are `open` or `presence`. A room, or another address that a presence is sent to, gets it only when both are `open`. Otherwise the server also removes a hash that the client sent.
+- The hash is that of the avatar in personal eventing. Without `pep`, presence stays as the client sent it.
+- Without an avatar, an available presence says so with an empty `<photo/>`, also in place of a hash that the client sent. An avatar at a URL counts as none.
+- Contacts get the hash when both avatar nodes are `open` or `presence`. When only some contacts may read the avatar, presence says nothing of it, because some clients would remove the picture for those who may.
+- A room, or another address that a presence is sent to, gets the hash only when both nodes are `open`. Otherwise the presence says that there is no avatar, also to a contact who may read it.
 - After a change of the avatar or its access model, contacts and rooms keep the old hash until the client sends its next presence.
-- After a removal, the next presence has no hash, but no empty `<photo/>` either. Some clients then keep showing the old picture.
 - The server does not read the picture for a presence. So the hash can name an avatar that the vCard does not show, such as one in another format or one that is too large.
 
 ### XEP-0160

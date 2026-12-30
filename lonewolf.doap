@@ -274,7 +274,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0153.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.1.1</xmpp:version>
-        <xmpp:note xml:lang="en">The server puts the hash of the avatar in personal eventing into presence and replaces an older one. Contacts get it when all of them may read the avatar. Rooms and other addresses that a presence is sent to get it only when everyone may read the avatar. A changed avatar shows with the next presence. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Presence carries the hash of the avatar in personal eventing, or says that there is none. Contacts get the hash when all of them may read the avatar. Rooms and other addresses that a presence is sent to get it only when everyone may. Otherwise the presence tells them that there is no avatar. A changed avatar shows with the next presence. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

@@ -17,7 +17,7 @@ use lonewolfbench::cpu::CpuPool;
 use lonewolfbench::{
     client::{self, KeyMode},
     compare::compare_runs,
-    config::{ScenarioConfig, TargetConfig},
+    config::{RunConfig, ScenarioConfig, TargetConfig},
     fixture::{LocalFixture, StopOutcome},
     report::{PhaseName, RunStatus},
     run::{
@@ -50,6 +50,14 @@ fn one_room(persistent: bool) -> ScenarioConfig {
     }
 }
 
+fn with_extensions(scenario: ScenarioConfig, names: &[&str]) -> RunConfig {
+    let mut config = local_config(server(), scenario);
+    if let TargetConfig::Local { extensions, .. } = &mut config.target {
+        extensions.extend(names.iter().map(|&name| name.to_owned()));
+    }
+    config
+}
+
 #[tokio::test]
 async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -72,12 +80,23 @@ async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() 
         ),
         ("rooms", one_room(false)),
         ("rooms-persistent", one_room(true)),
+        (
+            "pep",
+            ScenarioConfig::Pep {
+                groups: 2,
+                accounts_per_group: 3,
+                rate_per_second: 4,
+                item_bytes: 256,
+            },
+        ),
     ] {
-        let rooms = matches!(scenario, ScenarioConfig::Rooms { .. });
-        let mut config = local_config(server(), scenario);
-        if rooms && let TargetConfig::Local { extensions, .. } = &mut config.target {
-            extensions.push("muc".into());
-        }
+        let extensions: &[_] = match scenario {
+            ScenarioConfig::Rooms { .. } => &["muc"],
+            ScenarioConfig::Pep { .. } => &["disco", "pep"],
+            _ => &[],
+        };
+        let has_setup = !extensions.is_empty();
+        let config = with_extensions(scenario, extensions);
         let output = directory.path().join(name);
         let (observer, mut events) =
             RunObserver::bounded(NonZeroUsize::new(128).ok_or("capacity")?);
@@ -93,7 +112,7 @@ async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() 
             report.reasons
         );
         let persisted = artifacts::complete(&output, RunStatus::Passed)?;
-        assert_eq!(persisted.phases.len(), if rooms { 11 } else { 10 });
+        assert_eq!(persisted.phases.len(), if has_setup { 11 } else { 10 });
         assert!(persisted.target.negotiated_tls.is_some());
         assert!(persisted.target.cipher.is_some());
         assert!(persisted.target.scram_iterations.is_some());
@@ -139,6 +158,17 @@ async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() 
                 assert_eq!(persisted.counters.deliveries_on_time, 6);
                 assert_eq!(persisted.counters.message_body_bytes_write_succeeded, 512);
             }
+            "pep" => {
+                assert_eq!(persisted.counters.planned, 4);
+                assert_eq!(persisted.counters.received_on_time, 4);
+                assert_eq!(persisted.counters.replies_on_time, 4);
+                assert_eq!(persisted.counters.publishes_refused, 0);
+                assert_eq!(persisted.counters.deliveries_expected, 12);
+                assert_eq!(persisted.counters.deliveries_on_time, 12);
+                assert_eq!(persisted.counters.unexpected_stanzas, 0);
+                assert_eq!(persisted.counters.duplicates, 0);
+                assert_eq!(persisted.counters.message_body_bytes_write_succeeded, 1024);
+            }
             _ => {
                 assert_eq!(persisted.counters.connection_attempts, 2);
                 assert_eq!(persisted.counters.login_succeeded, 2);
@@ -156,7 +186,7 @@ async fn all_local_scenarios_persist_complete_accounting_and_release_sessions() 
         bench_support::assert_no_secret_outside(
             &output,
             None,
-            &["PRIVATE KEY", "password", "<auth", "<message"],
+            &["PRIVATE KEY", "password", "<auth", "<message", "<iq"],
             &[branch, server().to_str().ok_or("server path")?],
         )?;
         assert!(output.join("server.log").is_file());
@@ -210,7 +240,7 @@ async fn simultaneous_fresh_fixtures_get_distinct_assigned_ports_and_reap_childr
 #[tokio::test]
 async fn repeated_real_runs_have_fresh_fixtures_and_comparable_a_a_results() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let config = local_config(
+    let messages = local_config(
         server(),
         ScenarioConfig::Messages {
             pairs: 1,
@@ -218,14 +248,26 @@ async fn repeated_real_runs_have_fresh_fixtures_and_comparable_a_a_results() -> 
             body_bytes: 64,
         },
     );
-    let a = lonewolfbench::run(config.clone(), &directory.path().join("a")).await?;
-    let b = lonewolfbench::run(config, &directory.path().join("b")).await?;
-    assert_eq!(a.status, RunStatus::Passed);
-    assert_eq!(b.status, RunStatus::Passed);
-    assert_ne!(a.run_id, b.run_id);
-    let comparison = compare_runs(&a, &b);
-    assert!(comparison.comparable, "{:?}", comparison.refusals);
-    assert!(!comparison.metrics.is_empty());
+    let large_items = with_extensions(
+        ScenarioConfig::Pep {
+            groups: 1,
+            accounts_per_group: 2,
+            rate_per_second: 2,
+            item_bytes: 240_000,
+        },
+        &["disco", "pep"],
+    );
+    for (name, config) in [("messages", messages), ("pep", large_items)] {
+        let output = |run| directory.path().join(format!("{name}-{run}"));
+        let a = lonewolfbench::run(config.clone(), &output("a")).await?;
+        let b = lonewolfbench::run(config, &output("b")).await?;
+        assert_eq!(a.status, RunStatus::Passed, "{name}: {:?}", a.reasons);
+        assert_eq!(b.status, RunStatus::Passed, "{name}: {:?}", b.reasons);
+        assert_ne!(a.run_id, b.run_id);
+        let comparison = compare_runs(&a, &b);
+        assert!(comparison.comparable, "{:?}", comparison.refusals);
+        assert!(!comparison.metrics.is_empty());
+    }
     Ok(())
 }
 

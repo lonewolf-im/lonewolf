@@ -235,6 +235,14 @@ fn describe(scenario: &ScenarioConfig) -> String {
         } => format!(
             "rooms with {rooms} rooms of {occupants_per_room} occupants at {rate_per_second}/s, {body_bytes}-byte bodies and persistent = {persistent}"
         ),
+        ScenarioConfig::Pep {
+            groups,
+            accounts_per_group,
+            rate_per_second,
+            item_bytes,
+        } => format!(
+            "pep with {groups} groups of {accounts_per_group} accounts at {rate_per_second}/s and {item_bytes}-byte items"
+        ),
     }
 }
 
@@ -422,7 +430,9 @@ fn metrics(run: &RunReport) -> Vec<Metric> {
                 TAIL_QUANTILES,
             );
         }
-        ScenarioConfig::Rooms { .. } => {
+        ScenarioConfig::Rooms { .. } | ScenarioConfig::Pep { .. } => {
+            let pep = matches!(run.config.scenario, ScenarioConfig::Pep { .. });
+            let copies = if pep { "Notifications" } else { "Deliveries" };
             add(
                 Section::Load,
                 "rates.offered_rate_per_second",
@@ -444,10 +454,46 @@ fn metrics(run: &RunReport) -> Vec<Metric> {
                 Unit::Count,
                 count(c.driver_skips()),
             );
+            if pep {
+                add(
+                    Section::Outcome,
+                    "ratios.replies_on_time",
+                    "Replies on time of sent",
+                    Unit::Ratio,
+                    ratio(c.replies_on_time, c.dispatched),
+                );
+                for (key, label, value) in [
+                    ("counters.replies_late", "Replies late", c.replies_late),
+                    (
+                        "counters.replies_missing",
+                        "Replies missing",
+                        c.replies_missing,
+                    ),
+                    (
+                        "counters.publishes_refused",
+                        "Refused because too many changes wait",
+                        c.publishes_refused,
+                    ),
+                    (
+                        "counters.failed",
+                        "Failed to send",
+                        c.write_failed + c.unreceived_send_failed,
+                    ),
+                ] {
+                    add(Section::Outcome, key, label, Unit::Count, count(value));
+                }
+                add(
+                    Section::Outcome,
+                    "ratios.on_time",
+                    "Answered and notified on time of sent",
+                    Unit::Ratio,
+                    ratio(c.received_on_time, c.dispatched),
+                );
+            }
             add(
                 Section::Outcome,
                 "rates.deliveries_per_second",
-                "Deliveries on time",
+                &format!("{copies} on time"),
                 Unit::PerSecond,
                 r.deliveries_per_second,
             );
@@ -461,14 +507,14 @@ fn metrics(run: &RunReport) -> Vec<Metric> {
             add(
                 Section::Outcome,
                 "counters.deliveries_late",
-                "Deliveries late",
+                &format!("{copies} late"),
                 Unit::Count,
                 count(c.deliveries_late),
             );
             add(
                 Section::Outcome,
                 "counters.deliveries_missing",
-                "Deliveries missing",
+                &format!("{copies} missing"),
                 Unit::Count,
                 count(c.deliveries_missing),
             );
@@ -479,30 +525,45 @@ fn metrics(run: &RunReport) -> Vec<Metric> {
                 Unit::Count,
                 count(c.unexpected_disconnects),
             );
+            let kinds: &[_] = if pep {
+                &[
+                    LatencyKind::PublishScheduleToReply,
+                    LatencyKind::PublishScheduleToNotification,
+                ]
+            } else {
+                &[LatencyKind::MessageScheduleToOccupant]
+            };
+            for &kind in kinds {
+                latency(&mut add, run, kind, ALL_QUANTILES);
+            }
             for (kind, quantiles) in [
-                (LatencyKind::MessageScheduleToOccupant, ALL_QUANTILES),
                 (LatencyKind::MessageScheduleToReceive, ALL_QUANTILES),
                 (LatencyKind::DispatchSchedulingLag, TAIL_QUANTILES),
             ] {
                 latency(&mut add, run, kind, quantiles);
             }
-            let cpu_per_delivery = run
+            let (key, label, successes) = if pep {
+                (
+                    "ratios.server_cpu_per_publish_us",
+                    "Server CPU per publish",
+                    c.replies_on_time,
+                )
+            } else {
+                (
+                    "ratios.server_cpu_per_delivery_us",
+                    "Server CPU per delivery",
+                    c.deliveries_on_time,
+                )
+            };
+            let cpu = run
                 .telemetry
                 .server
                 .cpu_average_cores
                 .value
                 .zip(r.window_seconds)
-                .filter(|_| c.deliveries_on_time > 0)
-                .map(|(cores, seconds)| {
-                    cores * seconds * 1_000_000.0 / c.deliveries_on_time as f64
-                });
-            add(
-                Section::Resources,
-                "ratios.server_cpu_per_delivery_us",
-                "Server CPU per delivery",
-                Unit::Microseconds,
-                cpu_per_delivery,
-            );
+                .filter(|_| successes > 0)
+                .map(|(cores, seconds)| cores * seconds * 1_000_000.0 / successes as f64);
+            add(Section::Resources, key, label, Unit::Microseconds, cpu);
         }
     }
     resources(&mut add, "server", "Server", &run.telemetry.server, true);

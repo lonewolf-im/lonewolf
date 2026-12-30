@@ -472,6 +472,27 @@ pub fn subscribe_to_items(
     stamp.ok_or_else(|| format!("no stamp: {content}").into())
 }
 
+/// Receives the reply to a subscription and the last item that it brings, which can come first. A change that stored the
+/// item and is still on its way comes before the last item.
+pub fn receive_subscribed_item(
+    mut receive: impl FnMut() -> TestResult<Element>,
+    route: [&str; 3],
+    node: &str,
+    content: &str,
+) -> TestResult {
+    let (mut is_subscribed, mut stamp) = (false, None);
+    while !is_subscribed || stamp.is_none() {
+        let stanza = receive()?;
+        if stanza.name == "iq" {
+            assert_subscribed(&stanza, node, route[1])?;
+            is_subscribed = true;
+        } else {
+            (_, stamp) = check_notification(&stanza, route, content)?;
+        }
+    }
+    Ok(())
+}
+
 /// Ends the subscription of an address of the client and returns whether there was one.
 pub fn unsubscribe(client: &mut Client, owner: &str, node: &str, jid: &str) -> TestResult<bool> {
     let actions = subscription("unsubscribe", node, jid);

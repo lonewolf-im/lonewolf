@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    fmt::{Display, Write},
     future::{Future, poll_fn},
     num::NonZeroUsize,
     sync::{
@@ -30,7 +31,7 @@ use zeroize::Zeroizing;
 
 use super::{
     BenchResult, ConnectFailureKind, ConnectObservation, ConnectStage, ConnectTimings, EventSink,
-    KeyMode, MessageRoute, NegotiatedTls, PreparedAccount, ReceiveRoute, ReceivedEvent,
+    KeyMode, MessageRoute, NegotiatedTls, PepRoute, PreparedAccount, ReceiveRoute, ReceivedEvent,
     ReceivedKind, ResolvedTarget, RoomRoute, SessionIdentity, StageFailure, WriteCommand,
     WriterEvent, failure, micros, scram::Exchange, xml,
 };
@@ -106,6 +107,7 @@ pub struct ClientSession {
 pub(super) enum SessionRoute {
     Direct(ReceiveRoute),
     Room(RoomRoute),
+    Pep(PepRoute),
 }
 
 impl ClientSession {
@@ -128,6 +130,14 @@ impl ClientSession {
             return Err(failure("route_invalid"));
         }
         self.route = Some(SessionRoute::Room(RoomRoute { room, ..route }));
+        Ok(())
+    }
+
+    pub fn set_pep_route(&mut self, route: PepRoute) -> BenchResult<()> {
+        if route.accounts.is_empty() || route.item_bytes > 262_000 {
+            return Err(failure("route_invalid"));
+        }
+        self.route = Some(SessionRoute::Pep(route));
         Ok(())
     }
 
@@ -447,6 +457,7 @@ impl SessionReader {
                 };
                 let outcome = event.and_then(|event| match &route {
                     Some(SessionRoute::Room(route)) => xml::room_received(event, &bound_jid, route),
+                    Some(SessionRoute::Pep(route)) => xml::pep_received(event, &bound_jid, route),
                     Some(SessionRoute::Direct(route)) => {
                         xml::received(event, &bound_jid, Some(route)).map(Some)
                     }
@@ -549,14 +560,31 @@ impl Drop for SessionReader {
 enum MessageKind {
     Chat,
     Groupchat,
+    Publish,
 }
 
 impl MessageKind {
-    fn name(self) -> &'static str {
-        match self {
+    fn write(
+        self,
+        stanza: &mut String,
+        route: Option<&MessageRoute>,
+        id: impl Display,
+        payload: &str,
+    ) -> BenchResult<()> {
+        let name = match self {
             Self::Chat => "chat",
             Self::Groupchat => "groupchat",
-        }
+            Self::Publish => return xml::publish(stanza, id, payload),
+        };
+        let route = route.ok_or_else(|| failure("route_invalid"))?;
+        stanza.push_str("<message type='");
+        stanza.push_str(name);
+        stanza.push_str("' to='");
+        xml::escape(stanza, &route.to)?;
+        write!(stanza, "' id='{id}'><body>").map_err(|_| failure("xml_encode"))?;
+        stanza.push_str(payload);
+        stanza.push_str("</body></message>");
+        Ok(())
     }
 }
 
@@ -577,6 +605,11 @@ impl MessageSetup {
         Self::build(MessageKind::Groupchat, routes, payload)
     }
 
+    /// Every account publishes to its own node, so there are no routes.
+    pub(crate) fn publish(payload: Arc<str>) -> BenchResult<Self> {
+        Self::build(MessageKind::Publish, Arc::from([]), payload)
+    }
+
     fn build(
         kind: MessageKind,
         routes: Arc<[MessageRoute]>,
@@ -585,23 +618,26 @@ impl MessageSetup {
         if !payload.bytes().all(|byte| byte == b'x') || payload.len() > 262_000 {
             return Err(failure("payload_invalid"));
         }
-        let mut escaped = String::new();
-        let mut max_to_bytes = 0;
+        let mut markup = String::new();
+        let mut longest = 0;
+        let mut measure = |route| {
+            markup.clear();
+            kind.write(&mut markup, route, format_args!("{:055}", 0), "")?;
+            longest = longest.max(markup.len());
+            Ok::<_, crate::error::BenchError>(())
+        };
         for route in routes.iter() {
             if xml::canonical_jid(&route.to)? != route.to
                 || route.to.contains('/') != (kind == MessageKind::Chat)
             {
                 return Err(failure("route_invalid"));
             }
-            escaped.clear();
-            xml::escape(&mut escaped, &route.to)?;
-            max_to_bytes = max_to_bytes.max(escaped.len());
+            measure(Some(route))?;
         }
-        let stanza_capacity = max_to_bytes
-            + payload.len()
-            + 55
-            + kind.name().len()
-            + "<message type='' to='' id=''><body></body></message>".len();
+        if kind == MessageKind::Publish {
+            measure(None)?;
+        }
+        let stanza_capacity = longest + payload.len();
         if stanza_capacity > 262_144 {
             return Err(failure("stanza_size"));
         }
@@ -677,21 +713,13 @@ impl<W: AsyncWrite + Unpin> Writer<W> {
         if command.phase != command.operation.phase || command.operation.sequence >= 10_000_000 {
             return Err(failure("command_invalid"));
         }
-        let route = self
-            .routes
-            .get(command.route_index as usize)
-            .ok_or_else(|| failure("route_invalid"))?;
         self.buffer.clear();
-        self.buffer.push_str("<message type='");
-        self.buffer.push_str(self.kind.name());
-        self.buffer.push_str("' to='");
-        xml::escape(&mut self.buffer, &route.to)?;
-        self.buffer.push_str("' id='");
-        use std::fmt::Write;
-        write!(self.buffer, "{}", command.operation).map_err(|_| failure("xml_encode"))?;
-        self.buffer.push_str("'><body>");
-        self.buffer.push_str(&self.payload);
-        self.buffer.push_str("</body></message>");
+        self.kind.write(
+            &mut self.buffer,
+            self.routes.get(command.route_index as usize),
+            command.operation,
+            &self.payload,
+        )?;
         if self.buffer.len() > 262_144 {
             return Err(failure("stanza_size"));
         }

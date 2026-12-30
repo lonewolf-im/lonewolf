@@ -8,6 +8,7 @@ mod xml;
 mod tests;
 
 use std::{
+    collections::HashMap,
     fmt,
     net::SocketAddr,
     sync::{
@@ -27,7 +28,7 @@ pub use transport::{
     remote_tls_config, shutdown,
 };
 pub(crate) use transport::{MessageSetup, connect_observed};
-pub(crate) use xml::{room_configuration, room_join};
+pub(crate) use xml::{available, capabilities, publish_first, room_configuration, room_join};
 
 pub struct ResolvedTarget {
     pub address: SocketAddr,
@@ -191,6 +192,13 @@ pub struct RoomRoute {
     pub body_bytes: usize,
 }
 
+#[derive(Clone, Debug)]
+pub struct PepRoute {
+    /// The index of each account, by its bare JID.
+    pub accounts: Arc<HashMap<String, u32>>,
+    pub item_bytes: usize,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct MessageCommand {
     pub operation: OperationId,
@@ -236,6 +244,23 @@ pub enum ReceivedKind {
         /// The account number in the sender's nickname.
         sender: Option<u32>,
         /// The addresses and the body are the expected ones.
+        valid: bool,
+    },
+    /// The server asks what the capabilities of this session stand for.
+    CapabilitiesRequest {
+        id: Box<str>,
+    },
+    /// The server stored the item of this publish.
+    Published {
+        correlation: Option<CorrelationId>,
+    },
+    Notification {
+        correlation: Option<CorrelationId>,
+        /// The index of the account that owns the node.
+        owner: Option<u32>,
+        /// The item is older than this session.
+        newest: bool,
+        /// The recipient, the node and the item are the expected ones.
         valid: bool,
     },
     StreamEnd,

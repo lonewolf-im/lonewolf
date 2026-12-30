@@ -269,6 +269,8 @@ fn operator_examples_parse_without_accessing_remote_endpoints() -> BenchResult<(
         "rooms",
         "rooms-large",
         "rooms-persistent",
+        "pep",
+        "pep-avatars",
         "remote",
     ] {
         RunConfig::load(&root.join(format!("{name}.toml")), None)?;
@@ -352,5 +354,89 @@ fn each_room_rule_refuses_values_outside_its_limits() -> BenchResult<()> {
         refusal(&format!("{remote}\npersistent=true")),
         Some("persistent rooms require a local target")
     );
+    Ok(())
+}
+
+fn pep(keys: &str) -> String {
+    local("pep").replace(
+        "[scenario]",
+        "extensions = ['roster', 'disco', 'pep']\n[scenario]",
+    ) + keys
+}
+
+#[test]
+fn pep_defaults_and_derived_rates() -> BenchResult<()> {
+    let config = parse(&pep(""))?;
+    assert_eq!(
+        config.scenario,
+        ScenarioConfig::Pep {
+            groups: 10,
+            accounts_per_group: 20,
+            rate_per_second: 100,
+            item_bytes: 256,
+        }
+    );
+    assert_eq!(config.scenario.kind(), "pep");
+    assert_eq!(config.account_count(), 200);
+    assert_eq!(config.offered_rate(), Some(100));
+    assert_eq!(config.delivery_rate(), 2000);
+    Ok(())
+}
+
+#[test]
+fn each_pep_rule_refuses_values_outside_its_limits() -> BenchResult<()> {
+    for keys in [
+        "groups = 1\naccounts_per_group = 2",
+        "groups = 1000\naccounts_per_group = 2",
+        "groups = 1\naccounts_per_group = 200",
+        "item_bytes = 1",
+        "item_bytes = 240000",
+        "accounts_per_group = 50\nitem_bytes = 240000",
+        "accounts_per_group = 50\nrate_per_second = 5000",
+    ] {
+        parse(&pep(keys))?;
+    }
+    for (keys, context) in [
+        ("groups = 0", "group count is out of bounds"),
+        ("groups = 1001", "group count is out of bounds"),
+        (
+            "accounts_per_group = 1",
+            "accounts per group are out of bounds",
+        ),
+        (
+            "accounts_per_group = 201",
+            "accounts per group are out of bounds",
+        ),
+        ("item_bytes = 0", "item size is out of bounds"),
+        ("item_bytes = 240001", "item size is out of bounds"),
+        (
+            "accounts_per_group = 50\nitem_bytes = 240001",
+            "item size is out of bounds",
+        ),
+        (
+            "accounts_per_group = 51\nitem_bytes = 240000",
+            "items of a group are too large together",
+        ),
+        (
+            "accounts_per_group = 50\nrate_per_second = 5001",
+            "notification rate is out of bounds",
+        ),
+        (
+            "groups = 1000\naccounts_per_group = 101",
+            "account count is out of bounds",
+        ),
+        ("rate_per_second = 0", "rate is out of bounds"),
+    ] {
+        assert_eq!(refusal(&pep(keys)), Some(context), "{keys}");
+    }
+    for extensions in ["'roster', 'disco'", "'roster', 'pep'", "'disco', 'pep'"] {
+        assert_eq!(
+            refusal(&pep("").replace("'roster', 'disco', 'pep'", extensions)),
+            Some("pep requires the roster, disco and pep extensions"),
+            "{extensions}"
+        );
+    }
+    let remote = "[target]\nmode='remote'\nconnect_host='127.0.0.1'\nport=5222\nxmpp_domain='example.org'\ncredentials_file='credentials.json'\n[scenario]\nkind='pep'";
+    assert_eq!(refusal(remote), Some("pep requires a local target"));
     Ok(())
 }

@@ -5,6 +5,7 @@ use crate::{
     client::ReceivedKind,
     error::BenchResult,
     run::{events::RunEvent, failure},
+    scenario::setup::Setup,
 };
 use std::sync::Arc;
 
@@ -45,19 +46,22 @@ impl RoomSetup {
             layout,
         }
     }
+}
+
+impl Setup for RoomSetup {
+    type Action = Action;
+    const WRITER_BUSY: &'static str = "room_setup_writer_busy";
+    const DISCONNECTED: &'static str = "room_setup_disconnected";
+    const DEADLINE: &'static str = "room_setup_deadline";
 
     /// The owner of each room joins first.
-    pub(super) fn begin(&mut self, actions: &mut Vec<(u32, Action)>) {
+    fn begin(&mut self, actions: &mut Vec<(u32, Action)>) {
         actions.extend(
             (0..self.layout.rooms()).map(|room| (self.layout.account(room, 0), Action::Join)),
         );
     }
 
-    pub(super) fn observe(
-        &mut self,
-        event: &RunEvent,
-        actions: &mut Vec<(u32, Action)>,
-    ) -> BenchResult<()> {
+    fn observe(&mut self, event: &RunEvent, actions: &mut Vec<(u32, Action)>) -> BenchResult<()> {
         match event {
             RunEvent::Received { index, event } => match event.kind {
                 ReceivedKind::RoomJoined { created } => self.room_joined(*index, created, actions),
@@ -71,10 +75,12 @@ impl RoomSetup {
         }
     }
 
-    pub(super) fn is_done(&self) -> bool {
+    fn is_done(&self) -> bool {
         self.open_rooms == 0
     }
+}
 
+impl RoomSetup {
     fn room_joined(
         &mut self,
         account: u32,

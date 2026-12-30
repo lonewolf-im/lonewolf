@@ -280,9 +280,9 @@ fn all_rates_use_exact_nominal_window_and_distinct_populations() {
     let rooms = result.rates(
         Duration::from_millis(100),
         101,
-        LedgerTopology::Rooms {
-            rooms: NonZeroU32::MIN,
-            occupants: NonZeroU32::MIN,
+        LedgerTopology::Groups {
+            groups: NonZeroU32::MIN,
+            members: NonZeroU32::MIN,
         },
     );
     assert_eq!(rooms.cohort_receipts_per_second, Some(70.0));
@@ -382,5 +382,63 @@ fn room_summary_shows_the_workload_and_every_delivery_outcome() -> TestResult {
     };
     *persistent = true;
     assert!(summary::render(&report).contains("256-byte bodies, persistent |"));
+    Ok(())
+}
+
+#[test]
+fn a_result_without_publish_fields_still_loads() -> TestResult {
+    let report = sample_report("messages")?;
+    let mut value = serde_json::to_value(&report)?;
+    for field in [
+        "replies_on_time",
+        "replies_late",
+        "replies_missing",
+        "publishes_refused",
+    ] {
+        assert!(
+            value["counters"]
+                .as_object_mut()
+                .and_then(|counters| counters.remove(field))
+                .is_some()
+        );
+    }
+    assert_eq!(serde_json::from_value::<RunReport>(value)?, report);
+    Ok(())
+}
+
+#[test]
+fn pep_summary_shows_replies_refusals_and_notifications_apart() -> TestResult {
+    let mut report = sample_report("pep")?;
+    report.counters.received_on_time = 980;
+    report.counters.replies_on_time = 990;
+    report.counters.replies_late = 2;
+    report.counters.replies_missing = 1;
+    report.counters.publishes_refused = 7;
+    report.counters.deliveries_expected = 20_000;
+    report.counters.deliveries_on_time = 19_990;
+    report.counters.deliveries_late = 4;
+    report.counters.deliveries_missing = 6;
+    report.rates.deliveries_per_second = Some(1999.0);
+    report.reasons.push(RunReason {
+        code: ReasonCode::OperationsFailed,
+        context: Some("message_operations_failed".into()),
+    });
+    report.status = status_of(&report.reasons);
+    let text = summary::render(&report);
+    for expected in [
+        "| Workload | 10 groups of 20 accounts, 100 publishes/s in total, 256-byte items |",
+        "- Replies on time: 990, 99.00% of sent\n",
+        "- Replies late: 2\n",
+        "- Replies missing: 1\n",
+        "- Refused because too many changes wait: 7\n",
+        "- Answered and notified to the whole group on time: 980, 98.00% of sent",
+        "- Notifications on time: 19,990, 99.95% of expected (1,999.0/s)\n",
+        "- Notifications late: 4\n",
+        "- Notifications missing: 6\n",
+        "did not succeed on time: 7 refused because too many changes wait.",
+    ] {
+        assert!(text.contains(expected), "{expected}\n{text}");
+    }
+    assert!(!text.contains("failed to send"));
     Ok(())
 }

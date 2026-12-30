@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::{
+    collections::HashMap,
     error::Error,
     future::Future,
     io,
@@ -17,7 +18,8 @@ use std::{
 use crate::cpu::CpuPool;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use lonewolf_util::arena::GlobalChunkAllocator;
-use lonewolf_xmpp::parser::StreamEvent;
+use lonewolf_xmpp::{parser::StreamEvent, stanza::NodeRef};
+use sha1::Digest;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::time::{Instant, timeout};
 
@@ -1196,4 +1198,241 @@ fn message_routes_need_a_resource_for_chat_and_none_for_rooms() {
     assert!(MessageSetup::groupchat(routes(&occupant), payload.clone()).is_err());
     assert!(MessageSetup::new(routes(&occupant), payload.clone()).is_ok());
     assert!(MessageSetup::new(routes(ROOM), payload).is_err());
+}
+
+const CAROL: &str = "carol@localhost";
+
+fn pep_route() -> PepRoute {
+    PepRoute {
+        accounts: Arc::new(HashMap::from([
+            ("bob@localhost".to_owned(), 0),
+            (CAROL.to_owned(), 1),
+        ])),
+        item_bytes: 3,
+    }
+}
+
+async fn pep_kind(stanza: &str) -> Result<Option<ReceivedKind>, Box<dyn Error>> {
+    Ok(xml::pep_received(parsed(stanza).await?, BOB, &pep_route())?.map(|event| event.kind))
+}
+
+fn event_message(children: &str) -> String {
+    format!(
+        "<message xmlns='jabber:client' type='headline' id='a' from='{CAROL}' to='{BOB}'>{children}</message>"
+    )
+}
+
+fn item_event() -> String {
+    format!(
+        "<event xmlns='http://jabber.org/protocol/pubsub#event'><items node='urn:lonewolf:bench:pep'><item id='{}'><data xmlns='urn:lonewolf:bench:pep'>xxx</data></item></items></event><addresses xmlns='http://jabber.org/protocol/address'><address type='replyto' jid='{CAROL}/bench'/></addresses>",
+        id()
+    )
+}
+
+#[tokio::test]
+async fn notifications_name_the_owner_and_the_publish_and_check_the_item() -> TestResult {
+    let good = event_message(&item_event());
+    let data = "<data xmlns='urn:lonewolf:bench:pep'>xxx</data>";
+    for (stanza, owner, valid) in [
+        (good.clone(), Some(1), true),
+        (good.replace("from='carol", "from='bob"), Some(0), true),
+        (good.replace("from='carol", "from='dave"), None, true),
+        (
+            good.replace(&format!("to='{BOB}'"), "to='bob@localhost/pc'"),
+            Some(1),
+            false,
+        ),
+        (
+            good.replace("node='urn:lonewolf:bench:pep'", "node='other'"),
+            Some(1),
+            false,
+        ),
+        (good.replace(">xxx<", ">xxy<"), Some(1), false),
+        (good.replace(">xxx<", ">xxxx<"), Some(1), false),
+        (good.replace(data, &data.repeat(2)), Some(1), false),
+        (good.replace(data, ""), Some(1), false),
+    ] {
+        let kind = pep_kind(&stanza).await?;
+        assert!(
+            matches!(
+                kind,
+                Some(ReceivedKind::Notification {
+                    correlation: Some(correlation),
+                    owner: actual_owner,
+                    newest: false,
+                    valid: actual_valid,
+                }) if correlation == id() && actual_owner == owner && actual_valid == valid
+            ),
+            "{stanza}: {kind:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_delayed_notification_is_a_newest_item() -> TestResult {
+    let delay = "<delay xmlns='urn:xmpp:delay' stamp='2026-12-30T00:00:00Z'/>";
+    let first = item_event().replace(&id().to_string(), "first");
+    let kind = pep_kind(&event_message(&(first + delay))).await?;
+    assert!(
+        matches!(
+            kind,
+            Some(ReceivedKind::Notification {
+                correlation: None,
+                owner: Some(1),
+                newest: true,
+                valid: true,
+            })
+        ),
+        "{kind:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_event_that_does_not_hold_one_item_is_not_valid() -> TestResult {
+    let namespace = "http://jabber.org/protocol/pubsub#event";
+    for content in [
+        "",
+        "<items node='urn:lonewolf:bench:pep'/>",
+        "<items node='urn:lonewolf:bench:pep'><retract id='a'/></items>",
+        "<items node='urn:lonewolf:bench:pep'><item id='a'/><item id='b'/></items>",
+        "<purge node='urn:lonewolf:bench:pep'/>",
+    ] {
+        let stanza = event_message(&format!("<event xmlns='{namespace}'>{content}</event>"));
+        let kind = pep_kind(&stanza).await?;
+        assert!(
+            matches!(
+                kind,
+                Some(ReceivedKind::Notification {
+                    correlation: None,
+                    valid: false,
+                    ..
+                })
+            ),
+            "{stanza}: {kind:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_pep_session_tells_replies_requests_and_errors_apart() -> TestResult {
+    let result = format!(
+        "<iq xmlns='jabber:client' type='result' id='{}' from='bob@localhost' to='{BOB}'/>",
+        id()
+    );
+    for reply in [result.clone(), result.replace(" from='bob@localhost'", "")] {
+        let kind = pep_kind(&reply).await?;
+        assert!(
+            matches!(kind, Some(ReceivedKind::Published { correlation: Some(c) }) if c == id()),
+            "{reply}: {kind:?}"
+        );
+    }
+    let request = "<iq xmlns='jabber:client' type='get' id='q1' from='localhost' to='bob@localhost/phone'><query xmlns='http://jabber.org/protocol/disco#info' node='a#b'/></iq>";
+    assert!(matches!(
+        pep_kind(request).await?,
+        Some(ReceivedKind::CapabilitiesRequest { id }) if &*id == "q1"
+    ));
+    let error = result.replace("type='result'", "type='error'").replace(
+        "/>",
+        "><error type='wait'><resource-constraint xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></iq>",
+    );
+    assert!(matches!(
+        pep_kind(&error).await?,
+        Some(ReceivedKind::StanzaError {
+            correlation: Some(c),
+            condition: "resource-constraint",
+        }) if c == id()
+    ));
+    for presence in ["", " type='unavailable'"] {
+        let presence =
+            format!("<presence xmlns='jabber:client'{presence} from='{CAROL}/bench' to='{BOB}'/>");
+        assert!(pep_kind(&presence).await?.is_none(), "{presence}");
+    }
+    for unexpected in [
+        result.replace("bob@localhost'", "carol@localhost'"),
+        request.replace("disco#info", "disco#items"),
+        event_message("<body>xxx</body>"),
+        format!("<presence xmlns='jabber:client' type='subscribe' from='{CAROL}' to='{BOB}'/>"),
+        chat(),
+    ] {
+        assert!(
+            matches!(pep_kind(&unexpected).await?, Some(ReceivedKind::Unexpected)),
+            "{unexpected}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn publishes_and_their_setup_stanzas_are_written_as_given() -> TestResult {
+    let publish = |id: &str| {
+        format!(
+            "<iq type='set' id='{id}'><pubsub xmlns='http://jabber.org/protocol/pubsub'><publish node='urn:lonewolf:bench:pep'><item id='{id}'><data xmlns='urn:lonewolf:bench:pep'>xxx</data></item></publish></pubsub></iq>"
+        )
+    };
+    assert_eq!(publish_first("xxx")?, publish("first"));
+    let (transport, _) = probe(None, false);
+    let output = transport.bytes.clone();
+    let mut writer = Writer::new(transport, Retirement::new());
+    writer.configure_prepared_messages(&MessageSetup::publish(Arc::from("xxx"))?)?;
+    let (sink, _events) = sink(2);
+    writer.send(&command(), &sink).await?;
+    let bytes = output.lock().map_err(|_| "output lock")?;
+    assert_eq!(std::str::from_utf8(&bytes)?, publish(&id().to_string()));
+
+    assert!(MessageSetup::publish(Arc::from("x".repeat(240_000))).is_ok());
+    assert!(MessageSetup::publish(Arc::from("x".repeat(261_990))).is_err());
+    assert!(MessageSetup::publish(Arc::from("xyx")).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_capability_reply_hashes_to_the_version_in_the_presence() -> TestResult {
+    let reply = capabilities("localhost", "<7>")?;
+    assert!(reply.starts_with("<iq type='result' to='localhost' id='&lt;7&gt;'>"));
+    let reply = reply.replace("<iq ", "<iq xmlns='jabber:client' ");
+    let StreamEvent::Stanza(stanza) = parsed(&reply).await? else {
+        return Err("capability reply".into());
+    };
+    let stanza = stanza.value().resolve(stanza.arena())?;
+    let query = stanza
+        .child("query", "http://jabber.org/protocol/disco#info")?
+        .ok_or("query")?;
+    let (mut identities, mut features) = (Vec::new(), Vec::new());
+    for child in query.children()? {
+        let NodeRef::Element(child) = child? else {
+            return Err("capability text".into());
+        };
+        let value = |name| {
+            child
+                .attribute(name, "")
+                .map(|value| value.unwrap_or_default())
+        };
+        match child.name() {
+            "identity" => identities.push(format!(
+                "{}/{}//{}<",
+                value("category")?,
+                value("type")?,
+                value("name")?
+            )),
+            _ => features.push(format!("{}<", value("var")?)),
+        }
+    }
+    identities.sort_unstable();
+    features.sort_unstable();
+    assert!(features.contains(&"urn:lonewolf:bench:pep+notify<".to_owned()));
+    let version = STANDARD.encode(sha1::Sha1::digest(identities.concat() + &features.concat()));
+    assert_eq!(
+        query.attribute("node", "")?,
+        Some(format!("urn:lonewolf:bench:pep#{version}").as_str())
+    );
+    assert_eq!(
+        available(),
+        format!(
+            "<presence><c xmlns='http://jabber.org/protocol/caps' hash='sha-1' node='urn:lonewolf:bench:pep' ver='{version}'/></presence>"
+        )
+    );
+    Ok(())
 }

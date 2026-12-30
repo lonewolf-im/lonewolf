@@ -111,6 +111,7 @@ fn reconcile(c: &crate::report::CounterReport) {
             + c.unreceived_connection_closed
             + c.unreceived_send_failed
             + c.unreceived_cancelled
+            + c.publishes_refused
     );
     assert_eq!(
         c.received_on_time,
@@ -843,6 +844,50 @@ fn settled_delivery_survives_later_stanza_failure_and_closure() {
     reconcile(&result.counters);
     assert_eq!(result.counters.received_on_time, 1);
     assert_eq!(result.counters.unreceived_send_failed, 0);
+}
+
+#[test]
+fn a_refused_operation_ends_with_its_write_in_any_event_order() {
+    for order in [[0, 1, 2], [1, 0, 2], [1, 2, 0]] {
+        let mut ledger = ledger(1, 1);
+        let at = ledger_context_start(&ledger);
+        let id = admit(&mut ledger, 0);
+        for step in order {
+            assert!(!ledger.is_settled());
+            match step {
+                0 => ledger
+                    .observe(OperationEvent::Refused {
+                        operation: id,
+                        at: at + ms(2),
+                    })
+                    .unwrap(),
+                1 => started(&mut ledger, id, at),
+                _ => completed(&mut ledger, id, at + ms(1), true),
+            }
+        }
+        assert!(ledger.is_settled());
+        let result = finish(ledger);
+        reconcile(&result.counters);
+        assert_eq!(result.counters.publishes_refused, 1);
+        assert_eq!(result.counters.write_succeeded, 1);
+        assert_eq!(result.status(), RunStatus::Degraded);
+    }
+}
+
+#[test]
+fn a_refusal_whose_write_never_ends_is_no_timeout() {
+    let mut ledger = ledger(1, 1);
+    let at = ledger_context_start(&ledger);
+    let id = admit(&mut ledger, 0);
+    started(&mut ledger, id, at);
+    let refusal = OperationEvent::Refused { operation: id, at };
+    ledger.observe(refusal.clone()).unwrap();
+    assert!(ledger.observe(refusal).is_err());
+    let result = finish(ledger);
+    reconcile(&result.counters);
+    let c = &result.counters;
+    assert_eq!((c.publishes_refused, c.unreceived_timeout), (1, 0));
+    assert_eq!(c.write_cancelled, 1);
 }
 
 #[test]

@@ -80,6 +80,17 @@ pub enum ScenarioConfig {
         #[serde(default)]
         persistent: bool,
     },
+    Pep {
+        #[serde(default = "groups")]
+        groups: usize,
+        #[serde(default = "accounts_per_group")]
+        accounts_per_group: usize,
+        /// Publishes over all groups.
+        #[serde(default = "publish_rate")]
+        rate_per_second: u32,
+        #[serde(default = "body_size")]
+        item_bytes: usize,
+    },
 }
 
 impl ScenarioConfig {
@@ -89,6 +100,7 @@ impl ScenarioConfig {
             Self::Messages { .. } => "messages",
             Self::Churn { .. } => "churn",
             Self::Rooms { .. } => "rooms",
+            Self::Pep { .. } => "pep",
         }
     }
 }
@@ -176,6 +188,15 @@ fn occupants_per_room() -> usize {
     50
 }
 fn room_message_rate() -> u32 {
+    100
+}
+fn groups() -> usize {
+    10
+}
+fn accounts_per_group() -> usize {
+    20
+}
+fn publish_rate() -> u32 {
     100
 }
 
@@ -360,6 +381,11 @@ impl RunConfig {
                 occupants_per_room,
                 ..
             } => rooms.checked_mul(occupants_per_room).unwrap_or_default(),
+            ScenarioConfig::Pep {
+                groups,
+                accounts_per_group,
+                ..
+            } => groups.checked_mul(accounts_per_group).unwrap_or_default(),
         }
     }
 
@@ -374,18 +400,26 @@ impl RunConfig {
             }
             | ScenarioConfig::Rooms {
                 rate_per_second, ..
+            }
+            | ScenarioConfig::Pep {
+                rate_per_second, ..
             } => Some(rate_per_second),
         }
     }
 
-    /// Message copies that the server is asked to deliver each second.
+    /// Message copies or notifications that the server is asked to deliver each second.
     pub fn delivery_rate(&self) -> usize {
         match self.scenario {
             ScenarioConfig::Rooms {
-                occupants_per_room,
+                occupants_per_room: members,
                 rate_per_second,
                 ..
-            } => occupants_per_room.saturating_mul(rate_per_second as usize),
+            }
+            | ScenarioConfig::Pep {
+                accounts_per_group: members,
+                rate_per_second,
+                ..
+            } => members.saturating_mul(rate_per_second as usize),
             _ => 0,
         }
     }
@@ -425,8 +459,48 @@ impl RunConfig {
         }
     }
 
+    fn validate_pep(&self) -> BenchResult<()> {
+        let ScenarioConfig::Pep {
+            groups,
+            accounts_per_group,
+            item_bytes,
+            ..
+        } = self.scenario
+        else {
+            return Ok(());
+        };
+        require((1..=1000).contains(&groups), "group count is out of bounds")?;
+        require(
+            (2..=200).contains(&accounts_per_group),
+            "accounts per group are out of bounds",
+        )?;
+        require(
+            (1..=240_000).contains(&item_bytes),
+            "item size is out of bounds",
+        )?;
+        // A session gets the newest items of its group at once, and the server queues 16 MiB for it.
+        require(
+            accounts_per_group * item_bytes <= 12_000_000,
+            "items of a group are too large together",
+        )?;
+        require(
+            self.delivery_rate() <= 250_000,
+            "notification rate is out of bounds",
+        )?;
+        let TargetConfig::Local { extensions, .. } = &self.target else {
+            return Err(invalid("pep requires a local target"));
+        };
+        require(
+            ["roster", "disco", "pep"]
+                .iter()
+                .all(|required| extensions.iter().any(|extension| extension == required)),
+            "pep requires the roster, disco and pep extensions",
+        )
+    }
+
     pub fn validate(&self) -> BenchResult<()> {
         self.validate_rooms()?;
+        self.validate_pep()?;
         require(
             (1..=MAX_ACCOUNTS).contains(&self.account_count()),
             "account count is out of bounds",

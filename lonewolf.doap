@@ -228,6 +228,14 @@
     </implements>
     <implements>
       <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0084.html"/>
+        <xmpp:status>complete</xmpp:status>
+        <xmpp:version>1.1.5</xmpp:version>
+        <xmpp:note xml:lang="en">Clients keep the avatar of a user in personal eventing, and the contacts who may read it get notifications. Not in a release yet.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0092.html"/>
         <xmpp:status>complete</xmpp:status>
         <xmpp:version>1.1</xmpp:version>
@@ -259,6 +267,14 @@
         <xmpp:version>1.0.1</xmpp:version>
         <xmpp:since>0.4.0</xmpp:since>
         <xmpp:note xml:lang="en">Only multi-user chat rooms add extended information to discovery, as room information.</xmpp:note>
+      </xmpp:SupportedXep>
+    </implements>
+    <implements>
+      <xmpp:SupportedXep>
+        <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0153.html"/>
+        <xmpp:status>partial</xmpp:status>
+        <xmpp:version>1.1.1</xmpp:version>
+        <xmpp:note xml:lang="en">The server puts the hash of the avatar in personal eventing into presence and replaces an older one. Contacts get it when all of them may read the avatar. Rooms and other addresses that a presence is sent to get it only when everyone may read the avatar. A changed avatar shows with the next presence. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>
@@ -371,7 +387,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0398.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.0.0</xmpp:version>
-        <xmpp:note xml:lang="en">The vCard shows the avatar of personal eventing as its photo, to readers who may read both avatar nodes. A photo in a saved vCard becomes the avatar, with the type of its content. A vCard without a photo removes the avatar, also one in a format that the vCard does not show. Presence does not carry the hash of the avatar, and the conversion is not announced. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">The vCard shows the avatar of personal eventing as its photo, to readers who may read both avatar nodes. A photo in a saved vCard becomes the avatar, with the type of its content. A vCard without a photo removes the avatar, also one in a format that the vCard does not show. Presence carries the hash of the avatar. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

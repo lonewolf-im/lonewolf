@@ -7,7 +7,7 @@ This document keeps one baseline for each workload of [`lonewolfbench`](../crate
 - Use the figures to compare versions, not as the capacity of a server. The server and the program that sends the load shared one machine, and the load was fixed and far below its limit.
 - Each cell has the median of the runs and, in parentheses, the lowest and the highest run. `p50` and `p99` are percentiles within one run, so the cell of a `p99` has the median of the `p99` of each run.
 - **Change** compares the two medians. It shows a figure only when the difference is larger than the spread between the runs of the same server. A `-` means that the runs show no clear difference.
-- Latency starts at the time when an operation was due, so it includes the time that a late operation waits.
+- Latency starts at the time when an operation was due, so it includes the time that a late operation waits. `churn` is different: its latencies start when the login or the stage starts, so they leave out the time that a late login waits.
 - Server CPU is the processor time that the server uses in each second. 1,000 ms per second is one busy core.
 - Server memory is resident memory. It includes the used part of the stanza pool, whose size depends on the workload.
 - `main` still reports version 0.4.5, so the headings of the tables also have the commit.
@@ -28,7 +28,7 @@ This document keeps one baseline for each workload of [`lonewolfbench`](../crate
 
 Both servers ran with the policy that `lonewolfbench` sets for local servers, with two worker threads. The enabled extensions are the ones that each version turns on by default, plus `muc` for the rooms. The only difference is `pep`: it does not exist in v0.4.5, and `main` turns it on by default. So the figures show what each version does for an operator who keeps the default extensions.
 
-The clients of `churn`, `idle` and `messages` never send presence. So these figures do not include the work that `pep` does when a user comes online.
+No workload measures the work that `pep` does when a user comes online. The clients of the `pep` workloads come online before the measurement starts, and all other clients never announce that they are online.
 
 ## Results
 

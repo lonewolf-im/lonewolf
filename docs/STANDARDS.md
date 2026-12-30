@@ -144,8 +144,10 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 - Only someone who may read both avatar nodes sees the photo. For anyone else, the vCard looks like one of a user without an avatar.
 - An avatar node that a saved photo creates is open. If the other avatar node exists, the new one takes its access model.
 - A photo must be a PNG, JPEG, GIF or WebP picture that fits in an item, or the whole vCard is refused. With several photos, the first one with data counts.
-- These avatars are not shown: one at a URL, one with more than 4,096 bytes of metadata, and one too large for `vcard.max_bytes`.
-- Saving a vCard without a photo removes the avatar. A photo that is only a link counts as no photo.
+- The type of a published picture comes from its content, because clients send wrong ones. XEP-0398, section 3.2, asks for the type that the vCard gives.
+- When an avatar lists several pictures, the vCard shows the one marked as PNG, or else the first one. Pictures at a URL do not count.
+- These avatars are not shown: one in another format, one whose content does not match its hash, one with more than 4,096 bytes of metadata, and one that makes the vCard too large or too complex.
+- Saving a vCard without a photo removes the avatar, also one that the vCard does not show. Only an avatar at a URL stays. A photo that is only a link counts as no photo.
 - Photos that clients saved in vCards before are not shown. The [deployment guide](DEPLOYMENT.md#avatars) explains upgrades.
 
 ### XEP-0478

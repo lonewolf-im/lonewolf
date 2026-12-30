@@ -371,7 +371,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0398.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>1.0.0</xmpp:version>
-        <xmpp:note xml:lang="en">The vCard shows the avatar of personal eventing as its photo, to readers who may read both avatar nodes. A photo in a saved vCard becomes the avatar, and a vCard without one removes it. Presence does not carry the hash of the avatar, and the conversion is not announced. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">The vCard shows the avatar of personal eventing as its photo, to readers who may read both avatar nodes. A photo in a saved vCard becomes the avatar, with the type of its content. A vCard without a photo removes the avatar, also one in a format that the vCard does not show. Presence does not carry the hash of the avatar, and the conversion is not announced. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

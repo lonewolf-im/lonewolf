@@ -127,7 +127,7 @@ extensions = ["roster", "offline", "disco", "ping", "vcard", "carbons", "version
 
 Tell your users to write down their rooms before the change, and to add them again in one of their clients after it. All their clients then see them.
 
-Lonewolf does not delete or change the old list by itself. If a user has no copy of it, take `pep` out of `extensions` for a while, and the clients that use private XML show the old list again. This works only as long as no client saved its bookmarks in private XML while `pep` was on, because that replaces the old list.
+Lonewolf does not delete or change the old list by itself. If a user has no copy of it, turn `pep` off for a while, and the clients that use private XML show the old list again. To turn it off, take `pep` out of `extensions`. If the host does not set `extensions`, set the list above without `pep`. This works only as long as no client saved its bookmarks in private XML while `pep` was on, because that replaces the old list.
 
 ### When a host loses `pep`
 

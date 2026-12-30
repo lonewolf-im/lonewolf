@@ -134,7 +134,9 @@ Do not add AI or tool attribution anywhere in commits or pull requests.
 ## 14. Standards Reference Rule
 
 - Keep `docs/STANDARDS.md` as the reference for every supported XEP and RFC. Keep `lonewolf.doap` as its [XEP-0453](https://xmpp.org/extensions/xep-0453.html) summary for software directories such as xmpp.org.
-- When a change adds, removes, or changes support for a XEP or RFC, update both files in the same change. This covers the reviewed XEP version and the support status. Document the limits in `docs/STANDARDS.md`.
+- When a change adds, removes, or changes support for a XEP or RFC, update both files in the same change. This covers the reviewed XEP version and the support status. Document the main limits in `docs/STANDARDS.md`.
+- Keep `docs/STANDARDS.md` short. Give each XEP or RFC one table row of at most 200 characters, and put its limits in bullets of one or two sentences, at most 300 characters each. Link targets do not count.
+- In `docs/STANDARDS.md`, document only main limits, unsupported features, and deliberate differences from a specification. Leave protocol steps, error cases, and races to the tests. Link tests by file or directory, not by line.
 - Keep each note in `lonewolf.doap` a short summary of at most 500 characters. Name only the main limits, and do not repeat the reference.
 - In `lonewolf.doap`, mark a XEP `partial` when `docs/STANDARDS.md` lists a limit within that XEP's own scope. Otherwise mark it `complete`.
 - When no part of a XEP is in a release yet, omit `since` and end the XEP's note with "Not in a release yet."

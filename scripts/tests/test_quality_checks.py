@@ -240,6 +240,12 @@ class StandardsTest(unittest.TestCase):
                 "| [XEP-0005: Fifth, 0.1.0](https://example.org) | |\n"
                 "| [XEP-0006: Sixth, 1.0](https://example.org) | |\n"
                 "| [XEP-0007: Seventh, 1.0](https://example.org) | |\n"
+                + "| " + "a" * 196 + " |\n"
+                + "| " + "a" * 197 + " |\n"
+                + "| [a](https://example.org/" + "a" * 200 + ") | [a][" + "a" * 200 + "] |\n"
+                + "\n" + "a" * 300 + "\n"
+                + "\n" + "a" * 301 + "\n"
+                + "\n[a]: https://example.org/" + "a" * 300 + "\n"
             )
             def xep(number, version, since, note):
                 since = f"<xmpp:since>{since}</xmpp:since>" if since else ""
@@ -262,6 +268,8 @@ class StandardsTest(unittest.TestCase):
                                     cwd=root, capture_output=True, text=True)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual(result.stderr.splitlines(), [
+                "docs/STANDARDS.md:10: the table row has 201 characters without link targets, more than 200",
+                "docs/STANDARDS.md:15: the line has 301 characters without link targets, more than 300",
                 "XEP-0005: listed in docs/STANDARDS.md but not in lonewolf.doap",
                 "XEP-0004: listed in lonewolf.doap but not in docs/STANDARDS.md",
                 "XEP-0002: version 2.1 in lonewolf.doap differs from 2.0 in docs/STANDARDS.md",

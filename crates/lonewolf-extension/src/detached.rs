@@ -97,7 +97,6 @@ impl BoundedOutput {
     }
 }
 
-/// Accepts only `default` and `preserve` for every `xml:space` in the subtree.
 /// Whether the XML of the element takes at most `limit` bytes.
 pub(crate) fn fits<R: ArenaRead>(element: &ElementRef<'_, R>, limit: usize) -> bool {
     let mut output = BoundedOutput {
@@ -109,6 +108,7 @@ pub(crate) fn fits<R: ArenaRead>(element: &ElementRef<'_, R>, limit: usize) -> b
     output.write(element).is_ok()
 }
 
+/// Accepts only `default` and `preserve` for every `xml:space` in the subtree.
 pub(crate) fn check_space<R: ArenaRead>(element: &ElementRef<'_, R>) -> Result<(), SpaceError> {
     if let Some(value) = element
         .attribute("space", XML_NAMESPACE)

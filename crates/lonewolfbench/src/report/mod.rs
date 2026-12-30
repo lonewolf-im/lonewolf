@@ -66,6 +66,7 @@ pub enum PhaseName {
     TargetSetup,
     AccountPrimingConnections,
     RoomSetup,
+    PepSetup,
     Warmup,
     WarmupDrain,
     Measurement,
@@ -117,6 +118,8 @@ pub enum LatencyKind {
     MessageWriteStartToReceive,
     MessageWriteDuration,
     MessageScheduleToOccupant,
+    PublishScheduleToReply,
+    PublishScheduleToNotification,
     LoginScheduleToBound,
     LoginConnectToBound,
     TcpConnect,
@@ -135,6 +138,8 @@ impl LatencyKind {
             Self::MessageWriteStartToReceive => "Write to receive",
             Self::MessageWriteDuration => "Write duration",
             Self::MessageScheduleToOccupant => "Schedule to each occupant",
+            Self::PublishScheduleToReply => "Schedule to reply",
+            Self::PublishScheduleToNotification => "Schedule to each notification",
             Self::LoginScheduleToBound => "Schedule to bound",
             Self::LoginConnectToBound => "Connect to bound",
             Self::TcpConnect => "TCP connect",
@@ -267,6 +272,14 @@ pub struct CounterReport {
     pub deliveries_late: u64,
     #[serde(default)]
     pub deliveries_missing: u64,
+    #[serde(default)]
+    pub replies_on_time: u64,
+    #[serde(default)]
+    pub replies_late: u64,
+    #[serde(default)]
+    pub replies_missing: u64,
+    #[serde(default)]
+    pub publishes_refused: u64,
     pub connection_attempts: u64,
     pub login_succeeded: u64,
     pub login_failed: u64,

@@ -268,6 +268,9 @@ impl RunContext {
             ScenarioConfig::Rooms { .. } => {
                 crate::scenario::rooms::run(self).await?;
             }
+            ScenarioConfig::Pep { .. } => {
+                crate::scenario::pep::run(self).await?;
+            }
         }
         self.require_progress();
         Ok(())
@@ -278,9 +281,9 @@ impl RunContext {
         let c = &self.report.counters;
         let stalled = match self.config.scenario {
             ScenarioConfig::Idle { .. } => c.connections_at_measurement_end == 0,
-            ScenarioConfig::Messages { .. } | ScenarioConfig::Rooms { .. } => {
-                c.planned > 0 && c.received_on_time == 0
-            }
+            ScenarioConfig::Messages { .. }
+            | ScenarioConfig::Rooms { .. }
+            | ScenarioConfig::Pep { .. } => c.planned > 0 && c.received_on_time == 0,
             ScenarioConfig::Churn { .. } => c.planned > 0 && c.closed_cleanly == 0,
         };
         if stalled {
@@ -777,7 +780,7 @@ pub(crate) fn policy(config: &RunConfig) -> DispatchPolicy {
     }
 }
 
-/// `delivery_rate` adds room for one second of room deliveries.
+/// `delivery_rate` adds room for one second of deliveries to groups.
 fn event_capacity(
     max_in_flight: usize,
     accounts: usize,

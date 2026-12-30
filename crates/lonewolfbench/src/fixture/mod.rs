@@ -17,6 +17,9 @@ use lonewolf_auth::scram::{SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramItera
 use lonewolf_storage::{
     RedbStorage, Storage, WriteTransaction,
     account::{AccountKey, AccountWrites, NewAccount},
+    roster::{
+        RosterItem, RosterJid, RosterQuota, RosterSubscription, RosterWrites, SubscriptionState,
+    },
 };
 use lonewolf_util::arena::{Arena, ArenaConfig};
 use lonewolf_xmpp::jid::Jid;
@@ -327,6 +330,7 @@ impl LocalFixture {
                 RedbStorage::open(path).map_err(|_| failure("fixture_storage"))
             })
             .await?;
+        let mut contacts = Contacts::new(&config.scenario);
         for chunk in credentials.accounts.chunks(256) {
             control.check()?;
             #[cfg(test)]
@@ -375,6 +379,7 @@ impl LocalFixture {
                         probe.transaction_started().await?;
                     }
                     for account in batch {
+                        contacts.add(&account.key);
                         transaction
                             .create_account(account)
                             .await
@@ -391,6 +396,9 @@ impl LocalFixture {
                     Ok(())
                 })
                 .await?;
+        }
+        for group in contacts.groups() {
+            control.wait(befriend(&storage, group)).await?;
         }
         control.check()?;
         drop(storage);
@@ -618,19 +626,87 @@ fn validate_limits(config: &RunConfig) -> BenchResult<()> {
     {
         return Err(failure("fixture_workload_exceeds_bench_profile"));
     }
-    if let ScenarioConfig::Messages {
-        rate_per_second,
-        pairs,
-        body_bytes,
-    } = config.scenario
-    {
-        let sender_rate = u64::from(rate_per_second).div_ceil(pairs.max(1) as u64);
-        if body_bytes + 1024 > 262_144 || sender_rate * (body_bytes as u64 + 1024) > 1_073_741_824 {
-            return Err(failure("fixture_workload_exceeds_bench_profile"));
-        }
+    let (rate, senders, bytes) = match config.scenario {
+        ScenarioConfig::Messages {
+            rate_per_second,
+            pairs,
+            body_bytes,
+        } => (rate_per_second, pairs, body_bytes),
+        ScenarioConfig::Pep {
+            rate_per_second,
+            item_bytes,
+            ..
+        } => (rate_per_second, config.account_count(), item_bytes),
+        _ => return Ok(()),
+    };
+    let sender_rate = u64::from(rate).div_ceil(senders.max(1) as u64);
+    if bytes + 1024 > 262_144 || sender_rate * (bytes as u64 + 1024) > 1_073_741_824 {
+        return Err(failure("fixture_workload_exceeds_bench_profile"));
     }
     Ok(())
 }
+
+/// The accounts that get each other as contacts.
+struct Contacts {
+    keys: Vec<AccountKey>,
+    /// Zero when the workload has no contacts.
+    group_size: usize,
+}
+
+impl Contacts {
+    fn new(scenario: &ScenarioConfig) -> Self {
+        let group_size = match scenario {
+            ScenarioConfig::Pep {
+                accounts_per_group, ..
+            } => *accounts_per_group,
+            _ => 0,
+        };
+        Self {
+            keys: Vec::new(),
+            group_size,
+        }
+    }
+
+    fn add(&mut self, key: &AccountKey) {
+        if self.group_size > 0 {
+            self.keys.push(key.clone());
+        }
+    }
+
+    fn groups(&self) -> impl Iterator<Item = &[AccountKey]> {
+        self.keys.chunks(self.group_size.max(1))
+    }
+}
+
+async fn befriend(storage: &RedbStorage, group: &[AccountKey]) -> BenchResult<()> {
+    let mut transaction = storage
+        .begin_write()
+        .await
+        .map_err(|_| failure("fixture_storage"))?;
+    for contact in group {
+        let item = RosterItem {
+            jid: RosterJid::from(contact),
+            name: None,
+            groups: Vec::new(),
+            subscription: RosterSubscription {
+                state: SubscriptionState::Both,
+                pending_out: false,
+                approved: false,
+            },
+        };
+        for owner in group.iter().filter(|owner| *owner != contact) {
+            transaction
+                .put_roster_item(owner, &item, RosterQuota::default())
+                .await
+                .map_err(|_| failure("fixture_storage"))?;
+        }
+    }
+    transaction
+        .commit()
+        .await
+        .map_err(|_| failure("fixture_storage"))
+}
+
 fn provision_accounts(
     secrets: Vec<(String, Zeroizing<String>)>,
     cancelled: &AtomicBool,
@@ -668,12 +744,17 @@ fn server_config(
     scenario: &ScenarioConfig,
 ) -> String {
     let extensions = extensions.join("\", \"");
-    let muc = match scenario {
+    let host_limits = match scenario {
         ScenarioConfig::Rooms {
             occupants_per_room, ..
         } => format!(
             "[hosts.localhost.muc]\nmax_occupants_per_room = {}\n",
             (*occupants_per_room).max(256)
+        ),
+        // The server also counts the markup around the text of an item.
+        ScenarioConfig::Pep { item_bytes, .. } => format!(
+            "[hosts.localhost.pep]\nmax_item_bytes = {}\n",
+            item_bytes + 1024
         ),
         _ => String::new(),
     };
@@ -689,7 +770,7 @@ extensions = ["{extensions}"]
 provider = "files"
 certificate_chain_path = "certificate.pem"
 private_key_path = "key.pem"
-{muc}[[c2s.listeners]]
+{host_limits}[[c2s.listeners]]
 address = "127.0.0.1:0"
 auth_mechanisms = ["SCRAM-SHA-256"]
 limits = "bench"

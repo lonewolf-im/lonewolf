@@ -127,6 +127,7 @@ fn config_file(directory: &Path, name: &str, config: &RunConfig) -> TestResult<P
                 "kind='rooms'\nrooms={rooms}\noccupants_per_room={occupants_per_room}\nrate_per_second={rate_per_second}\nbody_bytes={body_bytes}\npersistent={persistent}\n"
             )
         }
+        ScenarioConfig::Pep { .. } => return Err("pep needs a local target".into()),
     }
     text += "[measurement]\n";
     let measurement = serde_json::to_value(&config.measurement)?;

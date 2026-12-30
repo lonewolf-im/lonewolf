@@ -36,7 +36,7 @@ use lonewolf_extension::observer::{
 use lonewolf_extension::policy::{Direction, Verdict};
 #[cfg(test)]
 use lonewolf_extension::presence::{PresenceAudience, PresenceUpdate};
-use lonewolf_extension::presence::{PresenceHandler, PresenceRequestType};
+use lonewolf_extension::presence::{PresenceHandler, PresenceRequestType, PresenceScope};
 #[cfg(test)]
 use lonewolf_extension::presence::{PresenceRequest, PresenceSend};
 use lonewolf_storage::account::{AccountError, AccountKey, AccountReads};
@@ -672,7 +672,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
         parsed: Parsed<Stanza, A>,
         route: ServiceRoute<A>,
     ) -> Result<(), CloseOutcome> {
-        let routed = self.stamp(parsed)?;
+        let routed = self.stamp_decorated(parsed).await?;
         let liveness = self.registration.liveness();
         let account = self.registration.account();
         let kind = routed.resolve()?.stanza_type();
@@ -1494,10 +1494,10 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
         parsed: Parsed<Stanza, A>,
         available: bool,
     ) -> Result<(), CloseOutcome> {
-        let routed = self.stamp(parsed)?;
-        if !self.admit_routed(&routed)? {
+        if !self.admit_recipient(&parsed.value().resolve(parsed.arena())?)? {
             return Ok(());
         }
+        let routed = self.stamp_decorated(parsed).await?;
         let (target, full) = {
             let view = routed.resolve()?;
             let to = view.to()?.ok_or(CloseOutcome::InternalError)?;
@@ -1788,6 +1788,41 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
         let (stanza, mut arena) = parsed.into_parts();
         let needs_to = stanza.resolve(&arena)?.to()?.is_none();
         let (stanza, _, _) = self.stamp_in(stanza, &mut arena, needs_to)?;
+        Ok(RoutedStanza::from_parts(stanza, arena))
+    }
+
+    /// Stamps a stanza for one address. An available presence also gets what the extensions add for that address.
+    async fn stamp_decorated(
+        &mut self,
+        parsed: Parsed<Stanza, A>,
+    ) -> Result<RoutedStanza<A>, CloseOutcome> {
+        let (stanza, mut arena) = parsed.into_parts();
+        let (stanza, _, _) = self.stamp_in(stanza, &mut arena, false)?;
+        let account = self.registration.account();
+        let decorations = self.router.presence_decorations(account.domain());
+        let available = StanzaType::Presence(PresenceType::Available);
+        if decorations.is_empty() || stanza.resolve(&arena)?.stanza_type() != available {
+            return Ok(RoutedStanza::from_parts(stanza, arena));
+        }
+        let decorated = async {
+            let transaction = self.storage.begin_read().await.map_err(|error| {
+                close_storage_failure(error, "presence_decoration_begin_read", account)
+            })?;
+            let scope = PresenceScope::Directed;
+            presence::decorate(
+                stanza,
+                &mut arena,
+                account,
+                scope,
+                decorations,
+                &transaction,
+            )
+            .await
+        };
+        let stanza = self
+            .outbox
+            .drain_until(&self.registration, pin!(decorated))
+            .await??;
         Ok(RoutedStanza::from_parts(stanza, arena))
     }
 

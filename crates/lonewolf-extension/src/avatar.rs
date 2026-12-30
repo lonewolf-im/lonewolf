@@ -17,6 +17,7 @@ use sha1::{Digest, Sha1};
 
 use crate::delivery::{HandlerError, HostLookup};
 use crate::iq::IqRequest;
+use crate::presence::PresenceScope;
 use crate::{Effects, ExtensionFuture, vcard};
 
 pub(crate) const PHOTO: &str = "PHOTO";
@@ -118,6 +119,16 @@ pub(crate) fn base64_in<R: ArenaRead>(element: &ElementRef<'_, R>) -> Result<Str
     Ok(base64)
 }
 
+/// What the receivers of a presence may know of an avatar.
+pub(crate) enum AvatarHash {
+    /// The vCard shows no avatar to anyone.
+    Missing,
+    /// Not all of them may see the avatar.
+    Hidden,
+    /// In lowercase hexadecimal digits.
+    Known(String),
+}
+
 /// Keeps the avatars of the hosts that it serves.
 pub(crate) trait Avatars<A: ChunkAllocator, S: Storage>: Send + Sync {
     fn serves(&self, host: &str) -> bool;
@@ -129,6 +140,15 @@ pub(crate) trait Avatars<A: ChunkAllocator, S: Storage>: Send + Sync {
         reader: JidRef<'a>,
         transaction: &'a S::Read,
     ) -> ExtensionFuture<'a, Result<Option<Picture>, HandlerError>>;
+
+    /// The hash of the avatar that [`Self::show`] shows, for a presence of the owner. Does not read the picture, so the
+    /// avatar can still have a content that no vCard shows.
+    fn hash<'a>(
+        &'a self,
+        owner: &'a AccountKey,
+        scope: PresenceScope,
+        transaction: &'a S::Read,
+    ) -> ExtensionFuture<'a, Result<AvatarHash, HandlerError>>;
 
     /// Makes `picture` the avatar of the owner, who sent `request`, or removes the avatar. Drop the transaction when
     /// this fails.

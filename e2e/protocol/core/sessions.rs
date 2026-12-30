@@ -182,24 +182,22 @@ fn broadcast_presence_carries_the_decoration() -> TestResult {
 }
 
 #[test]
-fn failing_decorations_leave_the_presence_undecorated() -> TestResult {
+fn failing_decorations_remove_the_children_that_they_claim() -> TestResult {
     let suite = C2sSuite::with_extensions_and_setup(
-        "'roster', 'test-decoration', 'test-failing-decoration'",
+        "'roster', 'test-decoration', 'test-failing-decoration', 'test-misnamed-decoration'",
         seed_mutual_subscription,
     )?;
     let mut alice = suite.connect("alice", PASSWORD, "a")?;
     let mut bob = suite.connect("bob", PASSWORD, "b")?;
     bob.send("<presence id='bob'/>")?;
     assert_eq!(bob.receive()?.attribute("id"), Some("bob"));
-    alice.send("<presence id='alice'/>")?;
+    let own = "<y xmlns='urn:lonewolf:test:failing'/><y xmlns='urn:lonewolf:test:misnamed'/>";
+    alice.send(&format!("<presence id='alice'>{own}</presence>"))?;
     assert_decoration(&alice.receive()?);
     let presence = bob.receive()?;
     assert_decoration(&presence);
     assert!(
-        !presence
-            .children
-            .iter()
-            .any(|child| child.name == "y" && child.namespace == "urn:lonewolf:test:failing"),
+        !presence.children.iter().any(|child| child.name == "y"),
         "{presence:?}"
     );
     assert_eq!(alice.receive()?.attribute("id"), Some("bob"));
@@ -209,13 +207,16 @@ fn failing_decorations_leave_the_presence_undecorated() -> TestResult {
 }
 
 #[test]
-fn directed_presence_is_not_decorated() -> TestResult {
+fn a_decoration_can_leave_a_directed_presence_as_it_is() -> TestResult {
     let suite = C2sSuite::with_extensions("'roster', 'test-decoration'")?;
     accounts(&suite)?;
     let mut alice = suite.connect("alice", PASSWORD, "a")?;
     let mut bob = suite.connect("bob", PASSWORD, "b")?;
-    alice.send("<presence to='bob@localhost/b' id='directed'/>")?;
-    bob.expect_xml("<presence xmlns='jabber:client' from='alice@localhost/a' to='bob@localhost/b' id='directed'/>")?;
+    let own = "<x xmlns='urn:lonewolf:test:decoration' n='client'/>";
+    alice.send(&format!(
+        "<presence to='bob@localhost/b' id='directed'>{own}</presence>"
+    ))?;
+    bob.expect_xml(&format!("<presence xmlns='jabber:client' from='alice@localhost/a' to='bob@localhost/b' id='directed'>{own}</presence>"))?;
     alice.close()?;
     let withdrawal = bob.receive()?;
     assert_eq!(withdrawal.attribute("type"), Some("unavailable"));

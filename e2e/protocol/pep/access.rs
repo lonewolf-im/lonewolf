@@ -4,10 +4,10 @@ use crate::blocking::change_rule;
 use crate::support::{C2sSuite, PASSWORD, TestResult, barrier, mutually_subscribe};
 
 use super::fixtures::{
-    EXTENSIONS, NOT_FOUND, OWNER, PUBSUB, TUNE, ask_at, assert_refused, close, configuration,
-    configure, create, creation, expect_items, expect_settings, page_of, publish, publish_options,
-    publish_with, publishing, receive_raw, regroup, remove_contact, request, request_in,
-    retrieve_from, subscribe, subscription, suite, user, write_transactions,
+    EXTENSIONS, OWNER, PUBSUB, TUNE, ask_at, assert_nothing_found, assert_refused, close,
+    configuration, configure, create, creation, expect_items, expect_settings, page_of, publish,
+    publish_options, publish_with, publishing, receive_raw, regroup, remove_contact, request,
+    request_in, retrieve_from, subscribe, subscription, suite, user, write_transactions,
 };
 
 const ALICE: &str = "alice@localhost";
@@ -235,7 +235,7 @@ fn a_contact_retrieves_the_items_of_every_node_that_it_may_read() -> TestResult 
         &ask(&mut bob, "whitelist")?,
         ("cancel", "not-allowed", Some("closed-node")),
     )?;
-    assert_refused(&ask(&mut bob, "missing")?, NOT_FOUND)?;
+    assert_nothing_found(ask(&mut bob, "missing")?, "<items node='missing'/>")?;
     let outside = ("auth", "not-authorized", Some("not-in-roster-group"));
     assert_refused(&ask(&mut bob, "roster")?, outside)?;
     regroup(&mut alice, "bob@localhost", "Friends")?;

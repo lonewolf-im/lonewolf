@@ -9,8 +9,8 @@ use lonewolf_xmpp::jid::Jid;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult, mutually_subscribe};
 
 use super::fixtures::{
-    NOT_FOUND, PUBSUB, TUNE, ask_at, assert_refused, close, create, expect_silence, item, publish,
-    receive_raw, remove_contact, request, subscribe_to_items, suite, unsubscribe, user,
+    TUNE, close, create, expect_nothing_found, expect_silence, item, publish, receive_raw,
+    remove_contact, request, subscribe_to_items, suite, unsubscribe, user,
 };
 
 const ALICE: &str = "alice@localhost";
@@ -58,7 +58,7 @@ fn an_account_created_again_inherits_nothing_that_an_older_release_left() -> Tes
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
     let mut bob = user(&suite, "bob")?;
     let items = "<items node='tune'/>";
-    assert_refused(&ask_at(&mut bob, None, PUBSUB, "get", items)?, NOT_FOUND)?;
+    expect_nothing_found(&mut bob, items)?;
     let mut ask = |target| {
         alice.send(&request("get", Some(target), items))?;
         receive_raw(&mut alice)

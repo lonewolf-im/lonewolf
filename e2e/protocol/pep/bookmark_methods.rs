@@ -4,8 +4,8 @@ use crate::blocking::host_reader;
 use crate::support::{C2sSuite, Client, PASSWORD, TestResult};
 
 use super::fixtures::{
-    EXTENSIONS, NOT_FOUND, TUNE, check_notification, close, expect_items, expect_news,
-    expect_refusal, expect_silence, item, item_with, publish, publish_options, publishing,
+    EXTENSIONS, TUNE, check_notification, close, expect_items, expect_news, expect_nothing_found,
+    expect_silence, item, item_with, publish, publish_options, publishing,
     receive_reply_and_message, request, retraction, stored, want,
 };
 use super::legacy_bookmarks::{CURRENT, expect_node, list_news, publish_list};
@@ -194,7 +194,7 @@ fn a_new_account_starts_without_the_bookmarks_of_a_deleted_one() -> TestResult {
     let [phone, tablet, desk] = &mut clients;
     for (client, node) in [(phone, NATIVE), (tablet, LEGACY)] {
         let items = format!("<items node='{node}'/>");
-        expect_refusal(client, "get", &items, NOT_FOUND)?;
+        expect_nothing_found(client, &items)?;
     }
     expect_list(desk, "")?;
     close(clients)

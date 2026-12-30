@@ -4,8 +4,9 @@ use crate::support::{Client, TestResult};
 
 use super::fixtures::{
     NOT_FOUND, OWNER, Refusal, TUNE, UNNAMED, configuration, configuration_form, configure, create,
-    creation, expect_items, expect_owner_refusal, expect_refusal, expect_settings, manage, publish,
-    publish_options, publish_with, publishing, retrieve, suite, user,
+    creation, expect_items, expect_nothing_found, expect_owner_refusal, expect_refusal,
+    expect_settings, manage, publish, publish_options, publish_with, publishing, retrieve, suite,
+    user,
 };
 
 const BAD_REQUEST: Refusal<'_> = ("modify", "bad-request", None);
@@ -280,7 +281,7 @@ fn a_purge_keeps_the_node_and_a_deletion_removes_it() -> TestResult {
         &mut alice,
         "<delete node='notes'><redirect uri='xmpp:alice@localhost?;node=other'/></delete>",
     )?;
-    expect_refusal(&mut alice, "get", "<items node='notes'/>", NOT_FOUND)?;
+    expect_nothing_found(&mut alice, "<items node='notes'/>")?;
     create(&mut alice, "notes", &[("pubsub#access_model", "open")])?;
     expect_items(&mut alice, "notes", "")?;
     expect_settings(
@@ -314,6 +315,6 @@ fn a_missing_node_and_a_missing_name_are_told_apart() -> TestResult {
         let unnamed = actions.replace(" node='missing'", "");
         expect_owner_refusal(&mut alice, kind, &unnamed, UNNAMED)?;
     }
-    expect_refusal(&mut alice, "get", "<items node='missing'/>", NOT_FOUND)?;
+    expect_nothing_found(&mut alice, "<items node='missing'/>")?;
     alice.close()
 }

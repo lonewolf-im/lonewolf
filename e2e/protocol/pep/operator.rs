@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use crate::support::{C2sSuite, PASSWORD, TestResult, mutually_subscribe};
 
 use super::fixtures::{
-    EXTENSIONS, NOT_FOUND, TUNE, close, create, expect_news, expect_refusal, expect_silence, item,
-    item_with, publish, publishing, retrieve, subscribe_to_items, suite, user, want,
+    EXTENSIONS, TUNE, close, create, expect_news, expect_nothing_found, expect_refusal,
+    expect_silence, item, item_with, publish, publishing, retrieve, subscribe_to_items, suite,
+    user, want,
 };
 
 const ALICE: &str = "alice@localhost";
@@ -122,7 +123,7 @@ fn operator_deletes_a_node_and_everyone_who_followed_it_is_told() -> TestResult 
     expect_news(&mut bob, [ALICE, BOB, ALICE], deletion)?;
     expect_news(&mut carol, [ALICE, CAROL, ALICE], deletion)?;
     expect_silence(&mut alice)?;
-    expect_refusal(&mut alice, "get", "<items node='tune'/>", NOT_FOUND)?;
+    expect_nothing_found(&mut alice, "<items node='tune'/>")?;
     assert_eq!(retrieve(&mut alice, "<items node='mood'/>")?.ids(), ["1"]);
     assert_eq!(
         delete(&suite, "tune")?,
@@ -193,7 +194,7 @@ fn operator_reaches_the_nodes_of_a_host_that_turned_personal_eventing_off() -> T
 
     restart_with(&mut suite, off, &on)?;
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
-    expect_refusal(&mut alice, "get", "<items node='tune'/>", NOT_FOUND)?;
+    expect_nothing_found(&mut alice, "<items node='tune'/>")?;
     assert_eq!(retrieve(&mut alice, "<items node='mood'/>")?.ids(), ["1"]);
     close([alice])
 }

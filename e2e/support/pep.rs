@@ -409,6 +409,17 @@ pub fn expect_refusal(
     assert_refused(&ask(client, kind, actions)?, refusal)
 }
 
+/// Expects the error of a read that finds nothing, which repeats the request.
+pub fn assert_nothing_found(mut reply: Element, items: &str) -> TestResult {
+    let request = reply.children.remove(0);
+    request.assert_xml(&format!("<pubsub xmlns='{PUBSUB}'>{items}</pubsub>"))?;
+    assert_refused(&reply, NOT_FOUND)
+}
+
+pub fn expect_nothing_found(client: &mut Client, items: &str) -> TestResult {
+    assert_nothing_found(ask(client, "get", items)?, items)
+}
+
 pub fn expect_owner_refusal(
     client: &mut Client,
     kind: &str,

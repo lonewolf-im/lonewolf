@@ -565,7 +565,16 @@ impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Pep<S> {
                 })
             }
             .await;
-            self.answer(operation, result)
+            self.answer(operation, result).map_err(|error| {
+                let nothing_found = operation == Operation::Items
+                    && error.condition() == StanzaErrorCondition::ItemNotFound;
+                // Some clients publish their first list of devices only when this error repeats their request.
+                if nothing_found {
+                    (*error.handler_error()).into()
+                } else {
+                    error
+                }
+            })
         })
     }
 

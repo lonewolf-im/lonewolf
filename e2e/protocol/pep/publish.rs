@@ -3,8 +3,9 @@
 use crate::support::{Client, PASSWORD, TestResult};
 
 use super::fixtures::{
-    NOT_FOUND, Refusal, STORED_TUNE, TUNE, expect_items, expect_refusal, publish, publish_options,
-    publish_unnamed, publish_with, publishing, retract, retrieve, suite, user,
+    NOT_FOUND, Refusal, STORED_TUNE, TUNE, expect_items, expect_nothing_found, expect_refusal,
+    publish, publish_options, publish_unnamed, publish_with, publishing, retract, retrieve, suite,
+    user,
 };
 
 const CONFLICT: Refusal<'_> = ("cancel", "conflict", Some("precondition-not-met"));
@@ -185,7 +186,7 @@ fn unusable_publish_options_create_no_node() -> TestResult {
     ] {
         let actions = format!("{}{options}", publishing("notes", "a", &note("a")));
         expect_refusal(&mut alice, "set", &actions, ("modify", condition, pubsub))?;
-        expect_refusal(&mut alice, "get", "<items node='notes'/>", NOT_FOUND)?;
+        expect_nothing_found(&mut alice, "<items node='notes'/>")?;
     }
     alice.close()
 }
@@ -194,7 +195,7 @@ fn expect_unchanged(alice: &mut Client) -> TestResult {
     for node in ["a", "b"] {
         expect_items(alice, node, &stored("1", "kept"))?;
     }
-    expect_refusal(alice, "get", "<items node='c'/>", NOT_FOUND)
+    expect_nothing_found(alice, "<items node='c'/>")
 }
 
 #[test]
@@ -333,6 +334,6 @@ fn items_outlive_the_session_and_the_server_but_not_the_account() -> TestResult 
 
     suite.delete_account("alice")?;
     let mut alice = user(&suite, "alice")?;
-    expect_refusal(&mut alice, "get", "<items node='notes'/>", NOT_FOUND)?;
+    expect_nothing_found(&mut alice, "<items node='notes'/>")?;
     alice.close()
 }

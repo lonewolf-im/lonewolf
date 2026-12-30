@@ -773,7 +773,10 @@ fn contacts_learn_why_they_cannot_read_a_node() -> TestResult {
             match expected {
                 None => assert!(read.is_ok_and(lists_item), "{node}"),
                 Some(refusal) => {
-                    assert_eq!(read, refused(refusal), "{node}");
+                    let error = read.expect_err("read accepted");
+                    let repeated = error.payload() == IqErrorPayload::Include;
+                    assert_eq!(repeated, node == "missing", "{node}");
+                    assert_eq!(*error.handler_error(), refusal.into(), "{node}");
                     let subscribe = format!("<subscribe node='{node}' jid='{CONTACT}'/>");
                     let answer = test.ask(IqRequestType::Set, CONTACT, &subscribe).await?;
                     assert_eq!(answer, refused(refusal), "{node}");

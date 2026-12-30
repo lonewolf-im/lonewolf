@@ -7,6 +7,7 @@ use rustls::{ProtocolVersion, SupportedProtocolVersion, version};
 
 use crate::support::{C2sSuite, Client, OPEN, SASL_NAMESPACE, STREAM_ERRORS, TestResult};
 
+mod response_mechanism;
 mod sha512;
 
 // The budget includes the test's CRL release, so it must absorb delays on loaded runners.

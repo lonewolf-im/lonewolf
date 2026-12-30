@@ -14,7 +14,7 @@ use parking_lot::Mutex as PlMutex;
 
 use super::metrics::{AdmissionReason, ComponentMetrics, DropReason, QueueSnapshot, QueueStats};
 use crate::config::{ComponentBalancing, ComponentLimits, ComponentsConfig};
-use crate::xml_stream::{charged_extent, compact, refusal_of_answer};
+use crate::xml_stream::{charged_extent, compact, is_notification, refusal_of_answer, with_queued};
 
 pub(crate) const NOT_CONNECTED_TEXT: &str =
     "The service at this domain is not connected. Try again later.";
@@ -336,12 +336,12 @@ impl<A: ChunkAllocator> Attachment<A> {
         bytes: usize,
         limits: &QueueLimits,
     ) -> Result<(), (EnqueueError, RoutedStanza<A>)> {
+        let is_notification = is_notification(&stanza);
         if self
             .counters
             .bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes)
-                    .filter(|total| *total <= limits.bytes)
+                with_queued(used, bytes, limits.bytes, is_notification)
             })
             .is_err()
         {
@@ -351,7 +351,13 @@ impl<A: ChunkAllocator> Attachment<A> {
             .counters
             .stanzas
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(1)
+                // The channel enforces the whole limit and tells a full queue from a closed one.
+                let limit = if is_notification {
+                    limits.stanzas
+                } else {
+                    usize::MAX
+                };
+                with_queued(used, 1, limit, is_notification)
             })
             .is_err()
         {

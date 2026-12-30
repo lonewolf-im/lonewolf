@@ -43,7 +43,7 @@ use crate::hosts::{Hosts, peer_identity::PeerTrust};
 use crate::router::RouterHandle;
 use crate::shutdown::until_deadline;
 use crate::xml_stream::traffic::ObservedIo;
-use crate::xml_stream::{charged_extent, compact, refusal_of_answer};
+use crate::xml_stream::{charged_extent, compact, is_notification, refusal_of_answer, with_queued};
 
 mod bidi;
 pub(crate) mod connect;
@@ -414,19 +414,20 @@ impl<A: ChunkAllocator> LinkHandle<A> {
         bytes: usize,
         limits: &S2sLimits,
     ) -> Result<(), RemoteError> {
+        let is_notification = is_notification(&stanza);
         self.counters
             .count
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(1)
-                    .filter(|sum| *sum <= limits.max_queued_stanzas_per_link.get())
+                let limit = limits.max_queued_stanzas_per_link.get();
+                with_queued(used, 1, limit, is_notification)
             })
             .map_err(|_| RemoteError::Busy)?;
         if self
             .counters
             .bytes
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                used.checked_add(bytes)
-                    .filter(|sum| *sum <= limits.max_queued_bytes_per_link.get())
+                let limit = limits.max_queued_bytes_per_link.get();
+                with_queued(used, bytes, limit, is_notification)
             })
             .is_err()
         {

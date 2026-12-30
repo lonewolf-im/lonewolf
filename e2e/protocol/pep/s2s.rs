@@ -511,3 +511,86 @@ fn a_photo_reaches_a_contact_on_another_server() -> TestResult {
     peer.close()?;
     fixture.stop()
 }
+
+/// Connects contacts of Alice who all want the node `tune`.
+fn start_with_contacts(
+    options: &str,
+    contacts: usize,
+) -> TestResult<(SingleServer, RawS2sPeer, Client)> {
+    let fixture = SingleServer::start_bidirectional_with_extensions(options, EXTENSIONS)?;
+    let mut peer = authenticated(&fixture)?;
+    let mut alice = user(&fixture.suite, "alice")?;
+    let ver = verification(&["tune"]);
+    let client = |contact: usize| format!("u{contact}@b.test/desk");
+    for contact in 0..contacts {
+        alice.send(&format!(
+            "<presence type='subscribed' to='u{contact}@b.test'/>"
+        ))?;
+        barrier(&mut alice)?;
+        peer.send(&format!(
+            "<presence type='subscribe' from='u{contact}@b.test' to='alice@a.test'/>"
+        ))?;
+        let approval = peer.receive()?;
+        assert_eq!(approval.attribute("type"), Some("subscribed"));
+        announce_from(&mut peer, &client(contact), &ver)?;
+        if contact == 0 {
+            let id = expect_contact_request(&mut peer, &client(contact), &ver)?;
+            answer_from(&mut peer, &client(contact), &id, &["tune"])?;
+        }
+    }
+    fixture.suite.wait_for_metric(&format!(
+        "lonewolf_pep_tracked_resources{{origin=\"remote\"}} {contacts}"
+    ))?;
+    expect_nothing_more(&mut peer)?;
+    Ok((fixture, peer, alice))
+}
+
+fn notifications(body: &str, outcome: &str) -> usize {
+    let series =
+        format!("lonewolf_pep_notifications_total{{kind=\"item\",outcome=\"{outcome}\"}} ");
+    body.lines()
+        .find_map(|line| line.strip_prefix(&series)?.parse().ok())
+        .unwrap_or_default()
+}
+
+#[test]
+fn messages_find_room_beside_the_notifications_to_a_server_that_does_not_read() -> TestResult {
+    const CONTACTS: usize = 64;
+    let options = "[limits.s2s]\nmax_queued_stanzas_per_link = 8";
+    let (mut fixture, mut peer, mut alice) = start_with_contacts(options, CONTACTS)?;
+    let mut carol = user(&fixture.suite, "carol")?;
+    let payload = format!("<tune xmlns='urn:t'>{}</tune>", "x".repeat(200_000));
+    let mut published = 0;
+    let mut delivered = 0;
+    loop {
+        publish(&mut alice, "tune", "1", &payload)?;
+        published += CONTACTS;
+        let body = fixture.suite.wait_for_metrics("notifications", |body| {
+            notifications(body, "delivered") + notifications(body, "busy") == published
+        })?;
+        let before = std::mem::replace(&mut delivered, notifications(&body, "delivered"));
+        if delivered == before {
+            break;
+        }
+    }
+
+    let messages = ["1", "2", "3", "4"];
+    for id in messages {
+        carol.send(&format!(
+            "<message type='chat' to='dave@b.test/desk' id='{id}'><body>hi</body></message>"
+        ))?;
+    }
+    expect_silence(&mut carol)?;
+    for _ in 0..delivered {
+        let message = receive_other_than_presence(&mut peer)?;
+        assert_eq!(message.attribute("type"), Some("headline"));
+    }
+    for id in messages {
+        let message = receive_other_than_presence(&mut peer)?;
+        assert_eq!(message.attribute("id"), Some(id));
+    }
+    close([alice, carol])?;
+    expect_nothing_more(&mut peer)?;
+    peer.close()?;
+    fixture.stop()
+}

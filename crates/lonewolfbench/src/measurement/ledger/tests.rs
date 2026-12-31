@@ -621,6 +621,31 @@ fn settled_phase_finalizes_expired_operations_as_degraded_timeouts() {
 }
 
 #[test]
+fn a_settled_phase_finalizes_once_every_deadline_has_passed_in_any_order() {
+    for (expired, status) in [
+        (&[13][..], RunStatus::Invalid),
+        (&[14], RunStatus::Degraded),
+        (&[14, 1], RunStatus::Degraded),
+    ] {
+        let mut ledger = ledger(3, 3);
+        let at = ledger_context_start(&ledger);
+        for (sequence, scheduled) in [(1, 4), (0, 0), (2, 2)] {
+            admit_at(&mut ledger, sequence, at + ms(scheduled), at + ms(4));
+        }
+        for &now in expired {
+            ledger.expire_through(at + ms(now)).unwrap();
+        }
+        let result = ledger.finish(FinishReason {
+            termination: Termination::Completed,
+            barrier: PhaseBarrier::Settled,
+        });
+        assert_eq!(result.status(), status, "expired through {expired:?}");
+        let lost = if status == RunStatus::Degraded { 3 } else { 0 };
+        assert_eq!(result.counters.unreceived_timeout, lost);
+    }
+}
+
+#[test]
 fn timestamp_window_splits_and_rates_use_actual_population() {
     let mut ledger = ledger(1, 1);
     let at = ledger_context_start(&ledger);

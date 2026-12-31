@@ -372,6 +372,71 @@ async fn pending_change(
     Ok(pending)
 }
 
+async fn held_block<W: WriteTransaction + 'static>(
+    stage: &Stage<'_, GlobalChunkAllocator>,
+    writer: &Registration<GlobalChunkAllocator>,
+    rule: &str,
+    hold: impl FnOnce(RedbWrite) -> (W, oneshot::Sender<()>),
+) -> TestResult<(IqPending<GlobalChunkAllocator>, oneshot::Sender<()>)> {
+    let owner = writer.account();
+    let delivery = RouterDelivery::new(stage.router, stage.storage, stage.allocator, Some(writer));
+    let mut answer = blocklist_answer(
+        writer,
+        IqType::Set,
+        "block",
+        &[rule],
+        StanzaNamespace::Client,
+    )?;
+    let view = answer.request.resolve(&answer.arena)?;
+    let request = lonewolf_extension::iq::IqRequest {
+        sender: view.from()?.ok_or("missing sender")?,
+        target: view.to()?.ok_or("missing target")?,
+        discovery: stage
+            .router
+            .discovery(owner.domain())
+            .ok_or("missing discovery")?,
+        sessions: &delivery,
+        requester: None,
+        lang: None,
+        space: None,
+        payload: view
+            .children()?
+            .next()
+            .transpose()?
+            .ok_or("missing command")?,
+    };
+    let mut transaction = stage.storage.begin_write().await?;
+    let reply = <Blocking as IqHandler<_, RedbStorage>>::set(
+        &Blocking,
+        request,
+        &mut transaction,
+        &delivery,
+        &mut answer.response,
+    )
+    .await
+    .map_err(|_| "block write was not staged")?;
+    assert_eq!(transaction.blocklist(owner).await?.len(), 1);
+    answer.reply = Ok(reply.payload);
+    answer.results = reply.results;
+    let before = Arc::new(stage.storage.begin_read().await?);
+    let delivery = delivery.with_presence_snapshot(Some(before));
+    let (transaction, release) = hold(transaction);
+    let pending = commit_and_deliver(
+        stage.work.start(),
+        Arc::clone(stage.router.order()),
+        transaction,
+        reply.effects,
+        delivery,
+        Some(writer.mailbox()),
+        EffectsDiagnostics {
+            identity: EffectsIdentity::Account(owner.clone()),
+            commit_operation: "iq_set_commit",
+            delivery_operation: "iq_set_effects",
+        },
+    );
+    Ok((IqPending::Set { pending, answer }, release))
+}
+
 async fn pending_get(
     stage: &Stage<'_, GlobalChunkAllocator>,
     reader: &Registration<GlobalChunkAllocator>,
@@ -1460,66 +1525,15 @@ fn failed_block_commit_returns_no_success_or_push() -> TestResult {
         let writer = handle.register(owner, Some("writer"), limit).await?;
         let reader = handle.register(owner, Some("reader"), limit).await?;
         reader.handle().tag(SessionTag::Blocklist).await?;
-        let delivery = RouterDelivery::new(
-            &handle,
-            &fixture.storage,
-            &GlobalChunkAllocator,
-            Some(&writer),
-        );
-        let mut answer = blocklist_answer(
-            &writer,
-            IqType::Set,
-            "block",
-            &["Peer.EXAMPLE"],
-            StanzaNamespace::Client,
-        )?;
-        let view = answer.request.resolve(&answer.arena)?;
-        let discovery = handle
-            .discovery(owner.domain())
-            .ok_or("missing discovery")?;
-        let request = lonewolf_extension::iq::IqRequest {
-            sender: view.from()?.ok_or("missing sender")?,
-            target: view.to()?.ok_or("missing target")?,
-            discovery,
-            sessions: &delivery,
-            requester: None,
-            lang: None,
-            space: None,
-            payload: view
-                .children()?
-                .next()
-                .transpose()?
-                .ok_or("missing command")?,
+        let stage = Stage {
+            router: &handle,
+            storage: &fixture.storage,
+            allocator: &GlobalChunkAllocator,
+            work: &fixture.work.handle(),
         };
-        let mut transaction = fixture.storage.begin_write().await?;
-        let reply = <Blocking as IqHandler<_, RedbStorage>>::set(
-            &Blocking,
-            request,
-            &mut transaction,
-            &delivery,
-            &mut answer.response,
-        )
-        .await
-        .map_err(|_| "block write was not staged")?;
-        assert_eq!(transaction.blocklist(owner).await?.len(), 1);
-        answer.reply = Ok(reply.payload);
-        answer.results = reply.results;
-        let (transaction, release) = fail_commit(transaction);
-        let pending = commit_and_deliver(
-            fixture.work.handle().start(),
-            Arc::clone(handle.order()),
-            transaction,
-            reply.effects,
-            delivery,
-            Some(writer.mailbox()),
-            EffectsDiagnostics {
-                identity: EffectsIdentity::Account(owner.clone()),
-                commit_operation: "iq_set_commit",
-                delivery_operation: "iq_set_effects",
-            },
-        );
+        let (change, release) = held_block(&stage, &writer, "Peer.EXAMPLE", fail_commit).await?;
         release.send(()).map_err(|_| "commit was cancelled")?;
-        let result = IqPending::Set { pending, answer }.finished().await;
+        let result = change.finished().await;
         assert!(matches!(result, Some(Err(_))));
         assert!(writer.take_queued().is_empty());
         assert!(reader.take_queued().is_empty());

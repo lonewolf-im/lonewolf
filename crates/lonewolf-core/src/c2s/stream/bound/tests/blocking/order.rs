@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::*;
+use crate::component::registry::ComponentLink;
 use crate::delivery::failure_tests::hold_commit;
 use crate::router::Destination;
 use crate::stages::ingress::iq::{self, IqInput};
@@ -41,20 +42,42 @@ impl Traffic {
 }
 
 struct StanzaGate {
+    skipped: usize,
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
 }
 
-/// Holds the next message or request after it has its ticket and its view.
+/// As a policy, holds the next stanza after it has its ticket and its view.
 #[derive(Default)]
 struct StanzaGates(PlMutex<Option<StanzaGate>>);
 
 impl StanzaGates {
     fn arm(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.arm_after(0)
+    }
+
+    /// Presence sent directly to a service is checked twice, and it is recorded under the ticket of the second check.
+    fn arm_after(&self, skipped: usize) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, held) = oneshot::channel();
         let (free, release) = oneshot::channel();
-        *self.0.lock() = Some(StanzaGate { entered, release });
+        *self.0.lock() = Some(StanzaGate {
+            skipped,
+            entered,
+            release,
+        });
         (held, free)
+    }
+
+    async fn pass(&self) {
+        let gate = self.0.lock().take_if(|gate| {
+            let held = gate.skipped == 0;
+            gate.skipped = gate.skipped.saturating_sub(1);
+            held
+        });
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.await;
+        }
     }
 }
 
@@ -74,16 +97,58 @@ impl Extension<GlobalChunkAllocator, RedbStorage> for StanzaGates {
 }
 
 impl PolicyHandler<RedbStorage> for StanzaGates {
-    fn check<'a>(&'a self, request: PolicyRequest<'a>, _: &'a RedbRead) -> PolicyFuture<'a> {
+    fn check<'a>(&'a self, _: PolicyRequest<'a>, _: &'a RedbRead) -> PolicyFuture<'a> {
         Box::pin(async move {
-            if !matches!(request.kind, StanzaType::Presence(_)) {
-                let gate = self.0.lock().take();
-                if let Some(gate) = gate {
-                    let _ = gate.entered.send(());
-                    let _ = gate.release.await;
-                }
-            }
+            self.pass().await;
             Ok(Verdict::Allow)
+        })
+    }
+
+    fn checks_explicit_addresses(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Service {
+    Room,
+    Gateway,
+}
+
+impl Service {
+    fn domain(self) -> &'static str {
+        match self {
+            Self::Room => "rooms.example",
+            Self::Gateway => "gateway.example",
+        }
+    }
+
+    async fn presence(self) -> TestResult<Parsed<Stanza, GlobalChunkAllocator>> {
+        parsed(&format!("<presence to='room@{}/bob'/>", self.domain())).await
+    }
+}
+
+#[derive(Default)]
+struct Rooms {
+    gates: StanzaGates,
+    arrived: PlMutex<Vec<PresenceType>>,
+}
+
+impl ServiceHandler<GlobalChunkAllocator, RedbStorage> for Rooms {
+    fn route<'a>(
+        &'a self,
+        stanza: RoutedStanza<GlobalChunkAllocator>,
+        _: ServiceContext<'a, GlobalChunkAllocator, RedbStorage>,
+    ) -> ExtensionFuture<'a, Result<(), HandlerError>> {
+        Box::pin(async move {
+            self.gates.pass().await;
+            let view = stanza
+                .resolve()
+                .map_err(|_| StanzaErrorCondition::InternalServerError)?;
+            if let StanzaType::Presence(kind) = view.stanza_type() {
+                self.arrived.lock().push(kind);
+            }
+            Ok(())
         })
     }
 }
@@ -92,6 +157,8 @@ struct Scene {
     fixture: Fixture,
     router: Router<GlobalChunkAllocator>,
     gates: Arc<StanzaGates>,
+    rooms: Arc<Rooms>,
+    gateway: PlMutex<ComponentLink<GlobalChunkAllocator>>,
     alice: Registration<GlobalChunkAllocator>,
     bob: Registration<GlobalChunkAllocator>,
     carol: Registration<GlobalChunkAllocator>,
@@ -106,6 +173,18 @@ impl Scene {
         extensions.register(Arc::new(Roster::default()))?;
         extensions.register(Arc::clone(&gates) as _)?;
         let names = [NAME, "roster", "stanza-gates"];
+        let config: ComponentsConfig =
+            toml::from_str("[domains.'gateway.example']\nsecret = 'fixture-component-secret'")?;
+        let registry = ComponentRegistry::new(
+            &config,
+            component_credentials::load(&config)?,
+            &ComponentLimits::default(),
+            ComponentMetrics::new(1, 1),
+        );
+        let gateway = registry
+            .attach("gateway.example")
+            .map_err(|_| "attach component")?;
+        let rooms = Arc::new(Rooms::default());
         let router = Router::new(
             Hosts::new(&Config::default().hosts, None)?,
             LocalRouter::new(GlobalChunkAllocator),
@@ -113,7 +192,17 @@ impl Scene {
         .with_extensions(BTreeMap::from([(
             "localhost".into(),
             extensions.enable_host("localhost", names)?,
-        )]));
+        )]))
+        .with_services(BTreeMap::from([
+            (
+                "rooms.example".into(),
+                ServiceRoute::extension(Arc::from("rooms.example"), Arc::clone(&rooms) as _),
+            ),
+            (
+                "gateway.example".into(),
+                ServiceRoute::component(Arc::from("gateway.example"), registry),
+            ),
+        ]));
         let alice = test_account("alice@localhost")?;
         let carol = test_account("carol@localhost")?;
         let mut write = fixture.storage.begin_write().await?;
@@ -167,6 +256,8 @@ impl Scene {
             fixture,
             router,
             gates,
+            rooms,
+            gateway: PlMutex::new(gateway),
             alice,
             bob,
             carol,
@@ -194,6 +285,43 @@ impl Scene {
         )
         .await?;
         Ok(pending)
+    }
+
+    /// The rule is in new views, but the block has its place only after the returned sender is used.
+    async fn held_block(
+        &self,
+        rule: &str,
+    ) -> TestResult<(IqPending<GlobalChunkAllocator>, oneshot::Sender<()>)> {
+        let stage = Stage {
+            router: &self.router.handle(),
+            storage: &self.fixture.storage,
+            allocator: &GlobalChunkAllocator,
+            work: &self.fixture.work.handle(),
+        };
+        let held = held_block(&stage, &self.bob, rule, hold_commit).await?;
+        assert_committed_rule(&self.fixture.storage, self.bob.account(), rule, true).await?;
+        Ok(held)
+    }
+
+    async fn tablet(&self) -> TestResult<BoundSession<'_, GlobalChunkAllocator, ControlledWriter>> {
+        let router = self.router.handle();
+        let limit = NonZeroUsize::new(2).ok_or("resource limit")?;
+        let tablet = router
+            .register(self.bob.account(), Some("tablet"), limit)
+            .await?;
+        let incoming = async_channel::bounded(1).1;
+        self.fixture
+            .bound_session(GlobalChunkAllocator, tablet, router, incoming)
+    }
+
+    fn presences_at_services(&self) -> TestResult<Vec<PresenceType>> {
+        let mut arrived = self.rooms.arrived.lock();
+        while let Some(stanza) = self.gateway.lock().try_next() {
+            if let StanzaType::Presence(kind) = stanza.resolve()?.stanza_type() {
+                arrived.push(kind);
+            }
+        }
+        Ok(arrived.clone())
     }
 
     /// Returns after every change that was stored before the call had time to reach its turn.
@@ -461,5 +589,129 @@ fn a_contact_that_is_removed_while_a_session_ends_sees_it_go_offline() -> TestRe
         assert_eq!(notices, 1);
         drop(router);
         scene.finish().await
+    }))?
+}
+
+async fn until_held(
+    presence: impl Future<Output = Result<(), CloseOutcome>> + Unpin,
+    held: oneshot::Receiver<()>,
+) -> TestResult {
+    match select(presence, held).await {
+        Either::Right((held, _)) => Ok(held?),
+        Either::Left((handled, _)) => Err(format!("not held: {handled:?}").into()),
+    }
+}
+
+#[test]
+fn a_service_that_is_blocked_while_a_presence_is_on_its_way_sees_the_user_leave() -> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(20), async {
+        for service in [Service::Room, Service::Gateway] {
+            for block_has_its_place in [false, true] {
+                let scene = Scene::new().await?;
+                let mut tablet = scene.tablet().await?;
+                let (held, free) = scene.gates.arm_after(1);
+                let mut presence = Box::pin(tablet.handle_stanza(service.presence().await?));
+                until_held(presence.as_mut(), held).await?;
+                let (block, stored) = scene.held_block(service.domain()).await?;
+                let mut block = pin!(assert_successful_change(block));
+                if block_has_its_place {
+                    stored.send(()).map_err(|()| "the block is gone")?;
+                    scene.unrelated_change().await?;
+                    assert!(poll!(block.as_mut()).is_pending(), "{service:?}");
+                    free.send(()).map_err(|()| "the presence is gone")?;
+                    presence.await.map_err(|error| format!("{error:?}"))?;
+                } else {
+                    free.send(()).map_err(|()| "the presence is gone")?;
+                    presence.await.map_err(|error| format!("{error:?}"))?;
+                    assert_eq!(scene.presences_at_services()?, [PresenceType::Available]);
+                    stored.send(()).map_err(|()| "the block is gone")?;
+                }
+                block.await?;
+                tablet
+                    .withdraw_blocked_services()
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                let seen = [PresenceType::Available, PresenceType::Unavailable];
+                assert_eq!(scene.presences_at_services()?, seen, "{service:?}");
+                tablet
+                    .handle_stanza(service.presence().await?)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                tablet.end().await.map_err(|error| format!("{error:?}"))?;
+                assert_eq!(scene.presences_at_services()?, seen, "{service:?}");
+                drop(tablet);
+                scene.finish().await?;
+            }
+        }
+        Ok(())
+    }))?
+}
+
+#[test]
+fn a_presence_that_is_sent_after_the_block_of_a_service_is_stored_does_not_reach_it() -> TestResult
+{
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(20), async {
+        for service in [Service::Room, Service::Gateway] {
+            let scene = Scene::new().await?;
+            let mut tablet = scene.tablet().await?;
+            tablet
+                .handle_stanza(service.presence().await?)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            let (block, stored) = scene.held_block(service.domain()).await?;
+            tablet
+                .handle_stanza(service.presence().await?)
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(scene.presences_at_services()?, [PresenceType::Available]);
+            stored.send(()).map_err(|()| "the block is gone")?;
+            assert_successful_change(block).await?;
+            tablet
+                .withdraw_blocked_services()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            assert_eq!(
+                scene.presences_at_services()?,
+                [PresenceType::Available, PresenceType::Unavailable],
+                "{service:?}"
+            );
+            drop(tablet);
+            scene.finish().await?;
+        }
+        Ok(())
+    }))?
+}
+
+#[test]
+fn a_presence_on_its_way_to_a_room_does_not_outlive_its_session() -> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(20), async {
+        for in_the_room in [false, true] {
+            let scene = Scene::new().await?;
+            let rooms = Arc::clone(&scene.rooms);
+            let mut tablet = scene.tablet().await?;
+            let (change, stored) = scene.held_block("peer.example").await?;
+            let ((held, free), seen): (_, &[_]) = if in_the_room {
+                let seen = &[PresenceType::Available, PresenceType::Unavailable];
+                (rooms.gates.arm(), seen)
+            } else {
+                (scene.gates.arm_after(1), &[])
+            };
+            let mut presence = Box::pin(tablet.handle_stanza(Service::Room.presence().await?));
+            until_held(presence.as_mut(), held).await?;
+            drop(presence);
+            let mut end = Box::pin(tablet.end());
+            assert!(poll!(end.as_mut()).is_pending());
+            stored.send(()).map_err(|()| "the change is gone")?;
+            scene.unrelated_change().await?;
+            assert!(poll!(end.as_mut()).is_pending());
+            assert!(rooms.arrived.lock().is_empty());
+            free.send(()).map_err(|()| "the presence is gone")?;
+            end.await.map_err(|error| format!("{error:?}"))?;
+            assert_successful_change(change).await?;
+            drop(tablet);
+            scene.finish().await?;
+            assert_eq!(*rooms.arrived.lock(), seen);
+        }
+        Ok(())
     }))?
 }

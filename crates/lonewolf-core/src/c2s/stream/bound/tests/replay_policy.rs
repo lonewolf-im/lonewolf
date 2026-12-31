@@ -7,6 +7,8 @@ use lonewolf_extension::blocking::Blocking;
 use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
 
 use super::*;
+use crate::delivery::failure_tests::hold_commit;
+use crate::delivery::{StoredDelivery, commit_and_store};
 
 fn record(sender: &str, id: &str) -> String {
     let mut xml = format!(
@@ -134,6 +136,52 @@ fn replay_preserves_deferred_sequence_for_unblocked_sibling() -> TestResult {
         );
         await_empty(&fixture).await?;
         drop(sibling);
+        fixture.finish().await
+    }))?
+}
+
+#[test]
+fn a_message_that_is_stored_while_a_session_comes_online_arrives_once() -> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
+        let fixture = fixture(&[]).await?;
+        let mut session = bind(&fixture, "desk").await?;
+        let recipient = session.registration.account().clone();
+        let record =
+            "<message from='alice@remote.test/desk' to='bob@localhost' type='chat' id='stored'/>";
+        let mut tx = fixture.storage.begin_write().await?;
+        let sequence = tx
+            .push_offline_message(&recipient, 0, record.as_bytes())
+            .await?;
+        let (tx, stored) = hold_commit(tx);
+        let storing = commit_and_store(
+            fixture.work.start(),
+            fixture.router.handle(),
+            tx,
+            Arc::new(Offline::new(Default::default())),
+            StoredDelivery {
+                source: None,
+                recipient,
+                sequence,
+                stanza: RoutedStanza::from_parsed(parsed(record).await?),
+                policy: None,
+            },
+        );
+        drop(fixture.storage.begin_write().await?);
+        assert_eq!(fixture.count().await?, 1);
+        let released = async { stored.send(()).map_err(|()| "the commit is gone") };
+        let (online, released) = join(available(&mut session), released).await;
+        online?;
+        released?;
+        assert!(matches!(storing.finished().await, Some(Ok(_))));
+        let queued = session.registration.take_queued();
+        session.outbox.delivered(queued);
+        session
+            .outbox
+            .flush()
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        assert_messages(&session.outbox.writer, &["stored"]);
+        drop(session);
         fixture.finish().await
     }))?
 }

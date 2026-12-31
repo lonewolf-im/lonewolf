@@ -618,11 +618,7 @@ impl<'a, A: ChunkAllocator + Clone> ResourceIqWork<'a, A> {
                 .is_some_and(|source| !self.router.policies(source.domain()).is_empty())
                 || !self.router.policies(self.target.domain()).is_empty());
         if !self.request && !policies {
-            let ((), ticket) = self
-                .router
-                .order()
-                .fix(accounts, async { Ok::<_, RouterError>(()) })
-                .await?;
+            let ticket = self.router.order().ticket(accounts);
             return Ok(ResourceAuthorization::Allowed {
                 work: self,
                 subscribed: false,
@@ -632,7 +628,7 @@ impl<'a, A: ChunkAllocator + Clone> ResourceIqWork<'a, A> {
         let (transaction, ticket) = self
             .router
             .order()
-            .fix(accounts, self.storage.begin_read())
+            .read(accounts, || self.storage.begin_read())
             .await
             .map_err(|error| {
                 report_failure(

@@ -106,7 +106,7 @@ pub(crate) async fn fix_explicit_snapshot<A: ChunkAllocator + Clone>(
     let accounts = source.into_iter().chain(recipient).cloned().collect();
     router
         .order()
-        .fix(accounts, storage.begin_read())
+        .read(accounts, || storage.begin_read())
         .await
         .map(Some)
         .map_err(|error| {

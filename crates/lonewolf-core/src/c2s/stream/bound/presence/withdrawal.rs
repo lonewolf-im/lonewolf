@@ -43,6 +43,7 @@ impl<A: ChunkAllocator + Clone> PresenceContext<A> {
                         .presence_handlers(account.domain())
                         .and_then(|handlers| handlers.find(PresenceRequestType::Unavailable))
                 });
+                // Without the lock, a contact that is removed now could miss both this notice and that of the removal.
                 let (transaction, admitted) = self
                     .router
                     .order()

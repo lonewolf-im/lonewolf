@@ -253,6 +253,7 @@ impl<A: ChunkAllocator + Clone> AvailabilityRequest<A> {
             || (!available && explicit);
         let (result, ticket, snapshot) = if needs_snapshot {
             let owner = registration.account();
+            // Without the lock, a message that is stored now could be in this view and also reach the session.
             let (transaction, ticket) = router
                 .order()
                 .fix(vec![owner.clone()], storage.begin_read())
@@ -334,12 +335,7 @@ impl<A: ChunkAllocator + Clone> AvailabilityRequest<A> {
             }
             (result, ticket, explicit.then_some(transaction))
         } else {
-            let ((), ticket) = router
-                .order()
-                .fix(vec![registration.account().clone()], async {
-                    Ok::<_, CloseOutcome>(())
-                })
-                .await?;
+            let ticket = router.order().ticket(vec![registration.account().clone()]);
             (Ok((None, None)), ticket, None)
         };
         let (audience, backlog) = match result {

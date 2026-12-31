@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::cell::Cell;
 use std::error::Error;
 use std::future::Future;
 use std::pin::{Pin, pin};
@@ -258,6 +259,116 @@ fn tickets_follow_the_order_in_which_views_are_fixed() -> TestResult {
     assert!(!is_ready(&mut fast_ticket));
     drop(slow_ticket);
     assert!(is_ready(&mut fast_ticket));
+    Ok(())
+}
+
+#[test]
+fn a_block_stored_while_a_view_opens_waits_for_that_view() -> TestResult {
+    let order = Order::new();
+    let sender = account("alice@example.com")?;
+    let owner = account("bob@example.com")?;
+    let (release, gate) = oneshot::channel::<()>();
+    let gate = Cell::new(Some(gate));
+    let mut read = pin!(order.read(vec![sender, owner.clone()], async || {
+        gate.take()
+            .ok_or("the view opened twice")?
+            .await
+            .map_err(|_| "gate dropped")
+    }));
+    assert!(poll_once(read.as_mut()).is_pending());
+    let mut block = block_on(order.fix_block(
+        &owner,
+        vec![owner.clone()],
+        async { Ok::<_, &str>(()) },
+        async |_, _| {},
+    ))??;
+    release.send(()).map_err(|()| "gate closed")?;
+    let ((), mut stanza) = block_on(read)??;
+    assert!(
+        !is_ready(&mut block),
+        "the block was confirmed before a stanza that did not know it"
+    );
+    assert!(is_ready(&mut stanza));
+    drop(stanza);
+    assert!(is_ready(&mut block));
+    Ok(())
+}
+
+#[test]
+fn views_and_plain_tickets_do_not_wait_for_a_change_that_is_being_stored() -> TestResult {
+    let order = Order::new();
+    let alice = account("alice@example.com")?;
+    let (release, gate) = oneshot::channel::<()>();
+    let mut change = pin!(order.fix(vec![alice.clone()], gate));
+    assert!(poll_once(change.as_mut()).is_pending());
+    let read = pin!(order.read(vec![alice.clone()], async || Ok::<_, &str>(7)));
+    let Poll::Ready(Ok((7, mut stanza))) = poll_once(read) else {
+        return Err("the view waited for the change".into());
+    };
+    let mut plain = order.ticket(vec![alice]);
+    release.send(()).map_err(|()| "gate closed")?;
+    let ((), mut change) = block_on(change)??;
+    assert!(is_ready(&mut stanza));
+    assert!(!is_ready(&mut plain));
+    drop(stanza);
+    assert!(is_ready(&mut plain));
+    assert!(!is_ready(&mut change));
+    drop(plain);
+    assert!(is_ready(&mut change));
+    Ok(())
+}
+
+#[test]
+fn a_view_of_an_account_in_deletion_is_ordered_after_the_deletion() -> TestResult {
+    let order = Order::new();
+    let sender = account("alice@example.com")?;
+    let deleted = account("bob@example.com")?;
+    let mark = order.mark_deletion(&deleted);
+    let (release, gate) = oneshot::channel::<()>();
+    let mut deletion = pin!(order.fix_all(gate));
+    assert!(poll_once(deletion.as_mut()).is_pending());
+    let opened = Cell::new(0);
+    let open = async || {
+        opened.set(opened.get() + 1);
+        Ok::<_, &str>(opened.get())
+    };
+    let mut read = pin!(order.read(vec![sender.clone(), deleted.clone()], open));
+    assert!(poll_once(read.as_mut()).is_pending());
+    assert!(
+        order.lines.lock().waiting.is_empty(),
+        "a view that waits for the lock keeps its place"
+    );
+    assert!(poll_once(pin!(order.read(vec![sender], open))).is_ready());
+    release.send(()).map_err(|()| "gate closed")?;
+    let ((), mut deletion) = block_on(deletion)??;
+    let (view, mut stanza) = block_on(read)??;
+    assert_eq!(view, 3, "the view from before the deletion was kept");
+    assert!(is_ready(&mut deletion));
+    assert!(!is_ready(&mut stanza));
+    drop(deletion);
+    assert!(is_ready(&mut stanza));
+
+    drop(mark);
+    let (_release, gate) = oneshot::channel::<()>();
+    let mut change = pin!(order.fix(Vec::new(), gate));
+    assert!(poll_once(change.as_mut()).is_pending());
+    assert!(poll_once(pin!(order.read(vec![deleted], open))).is_ready());
+    Ok(())
+}
+
+#[test]
+fn a_view_that_opens_while_a_deletion_starts_opens_again() -> TestResult {
+    let order = Order::new();
+    let deleted = account("bob@example.com")?;
+    let mark = Cell::new(None);
+    let opened = Cell::new(0);
+    let read = order.read(vec![deleted.clone()], async || {
+        opened.set(opened.get() + 1);
+        mark.set(Some(order.mark_deletion(&deleted)));
+        Ok::<_, &str>(opened.get())
+    });
+    let (view, _ticket) = block_on(read)??;
+    assert_eq!(view, 2);
     Ok(())
 }
 

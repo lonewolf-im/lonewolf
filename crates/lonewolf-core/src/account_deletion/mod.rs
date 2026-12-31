@@ -119,6 +119,7 @@ async fn delete<A: ChunkAllocator + Clone>(
         })?;
     clear_personal_eventing(&mut transaction, account).await?;
     transaction.delete_blocklist(account).await?;
+    let _mark = router.order().mark_deletion(account);
     let ((), mut ticket) = router.order().fix_all(transaction.commit()).await?;
     tracing::info!(
         operation = "cleanup",

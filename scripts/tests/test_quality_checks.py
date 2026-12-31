@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from xml.etree import ElementTree
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 
@@ -281,79 +282,121 @@ class StandardsTest(unittest.TestCase):
 
 
 class BaselinesTest(unittest.TestCase):
-    def test_servers_take_turns_and_only_clear_differences_are_shown(self):
-        with tempfile.TemporaryDirectory() as work:
-            root = Path(work)
-            examples = root / "examples"
-            examples.mkdir()
-            local = '[target]\nmode = "local"\n'
-            (examples / "idle.toml").write_text(local + '[scenario]\nkind = "idle"\nconnections = 2\n')
-            (examples / "pep.toml").write_text(local + 'extensions = ["pep", "muc"]\n[scenario]\nkind = "pep"\n')
-            (examples / "remote.toml").write_text('[target]\nmode = "remote"\n')
-            bench = root / "bench"
-            bench.write_text(f"""#!{sys.executable}
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        for server in ("old", "new"):
+            (self.root / server).write_text(server)
+        self.bench = self.root / "bench"
+        self.bench.write_text(f"""#!{sys.executable}
 import json, os, sys, tomllib
 from pathlib import Path
-config, server, output = map(Path, sys.argv[3::2])
-extensions = tomllib.loads(config.read_text())["target"]["extensions"]
-assert "roster" in extensions and ("pep" in extensions) == (server.name == "new"), extensions
-assert ("muc" in extensions) == config.name.startswith("pep"), extensions
+config, output = map(Path, sys.argv[3::2])
+settings = tomllib.loads(config.read_text())
+target, scenario = settings["target"], settings["scenario"]
+kind, server = scenario["kind"], Path(target["server_binary"]).name
+assert "roster" in target["extensions"] and ("pep" in target["extensions"]) == (server == "new"), target
+assert ("muc" in target["extensions"]) == (kind == "rooms"), target
 assert Path(os.environ["TMPDIR"]) == output.parent
-workload, side, number, *repeated = output.name.split("-")
-passed = side == "baseline" and number != "2" or workload == "idle" and (side == "candidate" or bool(repeated))
-if workload == "pep" and number == "2":
-    sys.exit(1)
-memory = int(number) ** 2 + (10 if side == "candidate" else 0) + (100 if not passed else 0)
+label, _, number = output.name.removesuffix("-repeated").rpartition("-")
+number, repeated = int(number), output.name.endswith("-repeated")
+rate = scenario.get("rate_per_second", 0)
+limits = dict(messages=30_000 * target["server_workers"], pep=800, churn=2_500)
+passed = rate <= limits.get(kind, rate) and (repeated or (kind, number) != ("idle", 2))
+status, code = ("passed", 0) if passed else ("degraded", 3)
+if (output.parent / "stop").exists() and output.name == "pep-100-2":
+    status, code = "interrupted", 130
+latency = dict(p50_us=1000 * number + (500 if server == "old" else 0), p99_us=9000 if server == "new" else 6000)
 output.mkdir()
 (output / "result.json").write_text(json.dumps(dict(
-    status="passed" if passed else "degraded",
-    target=dict(server_build=dict(version="1.0", commit=server.name)),
-    telemetry=dict(server=dict(
-        incremental_rss_per_connection_bytes=dict(value=4096 if side == "baseline" else 3072),
-        rss_peak_bytes=dict(value=memory * 1024 * 1024),
-        cpu_average_cores=dict(value=(int(number) + (0.5 if side == "candidate" else 0)) / 1000),
-    )),
+    status=status,
+    target=dict(server_build=dict(version="1.0", commit=server)),
+    counters=dict(planned=100, received_on_time=100 if passed else 90, skipped_scheduler=0, skipped_in_flight=0 if passed else 7),
+    latencies=dict() if kind == "idle" else dict(
+        login_connect_to_bound=latency if kind == "churn" else dict(p50_us=None, p99_us=None),
+        message_write_start_to_receive=dict(p50_us=None, p99_us=None) if kind == "churn" else latency),
+    telemetry=dict(
+        generator=dict(cpu_average_cores=dict(value=0.5)),
+        server=dict(
+            incremental_rss_per_connection_bytes=dict(value=2048 if kind == "idle" else None),
+            rss_peak_bytes=dict(value=number * 1024 * 1024),
+            cpu_average_cores=dict(value=0.25))),
 )))
-sys.exit(0 if passed else 3)
+sys.exit(code)
 """)
-            bench.chmod(0o700)
-            def run(rounds, output):
-                return subprocess.run([sys.executable, SCRIPTS / "run-baselines.py", "--bench", bench,
-                                       "--baseline", root / "old", "--candidate", root / "new",
-                                       "--baseline-lacks", "pep", "--rounds", rounds, "--examples", examples,
-                                       "--output", root / output], capture_output=True, text=True)
+        self.bench.chmod(0o700)
 
-            result = run("3", "results")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(result.stderr.replace(":", "").split(), [
-                "idle-baseline-1", "idle-candidate-1", "pep-candidate-1", "pep-candidate-1-repeated",
-                "idle-candidate-2", "idle-baseline-2", "idle-baseline-2-repeated",
-                "pep-candidate-2", "pep-candidate-2-repeated",
-                "idle-baseline-3", "idle-candidate-3", "pep-candidate-3", "pep-candidate-3-repeated",
-            ])
-            idle, pep = result.stdout.split("### ")[1:]
-            self.assertEqual(idle, """idle
+    def run_script(self, command, *options):
+        result = subprocess.run([sys.executable, "-B", SCRIPTS / "run-baselines.py", command, "--bench", self.bench,
+                                 "--output", self.root / command, *options], capture_output=True, text=True)
+        return result, result.stderr.replace(":", "").split()
 
-Load: `connections = 2`
+    def measure(self):
+        return self.run_script("measure", "--server", self.root / "new", "--rounds", "2", "--images", self.root / "images")
+
+    def test_a_measurement_continues_and_each_curve_ends_at_its_limit(self):
+        stop = self.root / "measure/stop"
+        stop.parent.mkdir()
+        stop.touch()
+        result, runs = self.measure()
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertTrue(result.stderr.endswith("pep-100-2: Repeat the command to continue.\n"), result.stderr)
+        self.assertEqual(runs[:7], ["chat-1-1000-1", "chat-1-3000-1", "chat-1-10000-1", "chat-1-20000-1", "chat-1-30000-1",
+                                    "chat-1-40000-1", "chat-1-40000-1-repeated"])
+        self.assertEqual(runs[7], "chat-2-1000-1")
+
+        stop.unlink()
+        result, runs = self.measure()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runs[:2], ["pep-100-2", "pep-200-2"])
+        self.assertEqual(runs[-2:], ["idle-10000-2", "idle-10000-2-repeated"])
+        for row in (
+            "| Load | p50 (ms) | p99 (ms) | Server CPU (cores) | Server memory |",
+            "| --- | ---: | ---: | ---: | ---: |",
+            "| Chat: 20,000 messages/s, 1,000 pairs | 1.50 (1.00 to 2.00) | 9.00 (9.00 to 9.00) | 0.25 (0.25 to 0.25) "
+            "| 1.5 (1.0 to 2.0) MiB |",
+            "| Highest login rate: 2,500 logins/s, one worker thread | 1.50 (1.00 to 2.00) | 9.00 (9.00 to 9.00) "
+            "| 0.25 (0.25 to 0.25) | 1.5 (1.0 to 2.0) MiB |",
+            "| Idle connections: 10,000 connections | - | - | 0.25 (0.25 to 0.25) | 2.0 (2.0 to 2.0) KiB for each connection |",
+            "| Messages per second | Worker threads | Delivered | Skipped | p50 (ms) | p99 (ms) | Server CPU (cores) "
+            "| Generator CPU (cores) |",
+            "| 60,000 | 2 | 100.0% | 0.0% | 1.50 (1.00 to 2.00) | 9.00 (9.00 to 9.00) | 0.25 (0.25 to 0.25) | 0.50 (0.50 to 0.50) |",
+            "| 80,000 | 2 | 90.0% | 7.0% | - | - | 0.25 (0.25 to 0.25) | 0.50 (0.50 to 0.50) |",
+        ):
+            self.assertIn(row, result.stdout.splitlines())
+        for name, points, ends in (("chat", 5 + 7 + 10, ["1 thread", "2", "4"]), ("room", 7, []), ("pep", 6, ["1,000"])):
+            image = ElementTree.parse(self.root / f"images/{name}.svg").getroot()
+            self.assertEqual(len(image.findall(".//{*}circle")), 2 * points, name)
+            self.assertEqual([text.text for text in image.findall("{*}text[@class='name']")], [*ends, "p50", "p99"])
+
+        (self.root / "new").write_text("newer")
+        result, runs = self.measure()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("chat-1-1000.toml is from another program or load.", result.stderr)
+
+    def test_two_servers_take_turns_and_only_clear_differences_are_shown(self):
+        servers = ["--baseline", self.root / "old", "--candidate", self.root / "new", "--baseline-lacks", "pep"]
+        result, runs = self.run_script("compare", *servers, "--rounds", "2")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(runs[:2], ["chat-2-20000-baseline-1", "chat-2-20000-candidate-1"])
+        self.assertEqual(runs[-4:], ["idle-10000-candidate-2", "idle-10000-candidate-2-repeated",
+                                     "idle-10000-baseline-2", "idle-10000-baseline-2-repeated"])
+        self.assertNotIn("Highest login rate", result.stdout)
+        chat, *_, eventing, avatars, logins, idle = result.stdout.split("### ")[1:]
+        self.assertEqual(chat, """Chat: 20,000 messages/s, 1,000 pairs
 
 |  | 1.0 (old) | 1.0 (new) | Change |
 | --- | ---: | ---: | ---: |
-| Server memory per connection (KiB) | 4.0 (4.0 to 4.0) | 3.0 (3.0 to 3.0) | -25.0% |
-| Server CPU (ms per second) | 2.0 (1.0 to 3.0) | 2.5 (1.5 to 3.5) | - |
-| Server peak memory (MiB) | 4.0 (1.0 to 9.0) | 14.0 (11.0 to 19.0) | +250.0% |
+| p50 (ms) | 2.00 (1.50 to 2.50) | 1.50 (1.00 to 2.00) | - |
+| p99 (ms) | 6.00 (6.00 to 6.00) | 9.00 (9.00 to 9.00) | +50.0% |
+| Server CPU (cores) | 0.25 (0.25 to 0.25) | 0.25 (0.25 to 0.25) | - |
+| Generator CPU (cores) | 0.50 (0.50 to 0.50) | 0.50 (0.50 to 0.50) | - |
+| Peak memory | 1.5 (1.0 to 2.0) MiB | 1.5 (1.0 to 2.0) MiB | - |
 
 """)
-            self.assertIn("|  | 1.0 (new) |\n", pep)
-            self.assertIn("| Notifications per second | no value |\n", pep)
-            self.assertIn("| Server peak memory (MiB) | 115.0 (111.0 to 119.0) |\n", pep)
-            self.assertIn("Round 2 of the candidate did not pass in two attempts: no readable result.json.\n", pep)
-            self.assertIn("Round 3 of the candidate did not pass in two attempts: degraded.\n", pep)
+        self.assertIn("|  | 1.0 (new) |\n", eventing)
+        self.assertNotIn("p50", idle)
 
-            result = run("1", "single")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("| 4.0 (4.0 to 4.0) | 3.0 (3.0 to 3.0) | - |\n", result.stdout)
-
-            (examples / "other.toml").write_text(local + '[scenario]\nkind = "other"\n')
-            result = run("1", "unknown")
-            self.assertEqual(result.returncode, 1)
-            self.assertEqual(result.stderr, f"{examples / 'other.toml'}: the script has no metrics for the kind 'other'\n")
+        result, _ = self.run_script("compare", *servers, "--rounds", "1")
+        self.assertIn("| p99 (ms) | 6.00 (6.00 to 6.00) | 9.00 (9.00 to 9.00) | - |\n", result.stdout)

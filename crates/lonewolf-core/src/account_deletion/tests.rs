@@ -22,6 +22,7 @@ use lonewolf_auth::scram::{
 use lonewolf_extension::account::AccountHandler;
 use lonewolf_extension::blocking::Blocking;
 use lonewolf_extension::delivery::{HandlerError, HostLookup};
+use lonewolf_extension::service::Sent;
 use lonewolf_extension::{
     Deliver, Effects, Extension, ExtensionFuture, Extensions, RegistrationError, Slots,
 };
@@ -50,10 +51,11 @@ use crate::config::{Config, HostConfig, HostTlsConfig, HostTlsSource};
 use crate::delivery::WorkGroup;
 use crate::hosts::Hosts;
 use crate::order::Order;
-use crate::router::local::{LocalRouter, RetireCause, SessionLiveness};
+use crate::router::local::{LocalRouter, Registration, RetireCause, SessionLiveness};
 use crate::router::{RoutedStanza, Router};
 use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
 use crate::stages::Stage;
+use crate::stages::account::send_headline;
 use crate::stages::ingress::{Origin, message};
 use crate::test_time::timeout;
 
@@ -1214,64 +1216,116 @@ fn account_sends_during_deletion_follow_the_deleted_accounts_blocklist() -> Test
     })
 }
 
+struct BlockedContact {
+    storage: RedbStorage,
+    router: Router<GlobalChunkAllocator>,
+    alice: Registration<GlobalChunkAllocator>,
+    bob: Registration<GlobalChunkAllocator>,
+}
+
+impl BlockedContact {
+    async fn new(backend: impl StorageBackend) -> TestResult<Self> {
+        let storage = storage(backend)?;
+        let mut extensions = Extensions::default();
+        extensions.register(Arc::new(Blocking))?;
+        let hosts = BTreeMap::from([("example.com".to_owned(), other_host())]);
+        let router = Router::new(
+            Hosts::new(&hosts, None)?,
+            LocalRouter::new(GlobalChunkAllocator),
+        )
+        .with_extensions(BTreeMap::from([(
+            "example.com".to_owned(),
+            extensions.enable_host("example.com", ["blocking"])?,
+        )]));
+        let (alice, bob) = (key("alice@example.com")?, key("bob@example.com")?);
+        seed(&storage, &alice, CARD).await?;
+        seed(&storage, &bob, OTHER_CARD).await?;
+        let mut writer = storage.begin_write().await?;
+        writer
+            .change_blocklist(&alice, BlockChange::Block(&[RosterJid::from(&bob)]))
+            .await?;
+        writer.commit().await?;
+        let handle = router.handle();
+        let limit = NonZeroUsize::MIN;
+        Ok(Self {
+            storage,
+            alice: handle.register(&alice, Some("desk"), limit).await?,
+            bob: handle.register(&bob, Some("desk"), limit).await?,
+            router,
+        })
+    }
+
+    fn parties(&self, sender: &str) -> [&Registration<GlobalChunkAllocator>; 2] {
+        match sender {
+            "alice" => [&self.alice, &self.bob],
+            _ => [&self.bob, &self.alice],
+        }
+    }
+
+    /// Runs the deletion of Alice until it is stored and has its place in the order.
+    async fn store(
+        &self,
+        deletion: Pin<&mut impl Future<Output = Result<bool, DeleterError>>>,
+    ) -> TestResult {
+        let stored = pin!(async {
+            let alice = self.alice.account();
+            while self
+                .storage
+                .begin_read()
+                .await?
+                .account(alice)
+                .await?
+                .is_some()
+            {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let handle = self.router.handle();
+            let next = handle.order().fix(Vec::new(), async { Ok(()) });
+            next.await.map(drop)
+        });
+        match select(deletion, stored).await {
+            Either::Left(_) => Err("the deletion ended first".into()),
+            Either::Right((stored, _)) => stored,
+        }
+    }
+
+    async fn finish(self) -> TestResult {
+        drop((self.alice, self.bob));
+        self.router.shutdown().await?;
+        Ok(())
+    }
+}
+
 #[test]
 fn a_blocked_contact_is_refused_until_the_sessions_of_a_deleted_account_are_closed() -> TestResult {
     run_test(async {
-        for (from, to) in [
-            ("bob@example.com/desk", "alice@example.com/desk"),
-            ("alice@example.com/desk", "bob@example.com/desk"),
-        ] {
+        for from in ["alice", "bob"] {
             let backend = FailingSyncBackend::default();
-            let storage = storage(backend.clone())?;
-            let mut extensions = Extensions::default();
-            extensions.register(Arc::new(Blocking))?;
-            let hosts = BTreeMap::from([("example.com".to_owned(), other_host())]);
-            let router = Router::new(
-                Hosts::new(&hosts, None)?,
-                LocalRouter::new(GlobalChunkAllocator),
-            )
-            .with_extensions(BTreeMap::from([(
-                "example.com".to_owned(),
-                extensions.enable_host("example.com", ["blocking"])?,
-            )]));
-            let handle = router.handle();
-            let (alice, bob) = (key("alice@example.com")?, key("bob@example.com")?);
-            seed(&storage, &alice, CARD).await?;
-            seed(&storage, &bob, OTHER_CARD).await?;
-            let mut writer = storage.begin_write().await?;
-            writer
-                .change_blocklist(&alice, BlockChange::Block(&[RosterJid::from(&bob)]))
-                .await?;
-            writer.commit().await?;
-            let alice_session = handle
-                .register(&alice, Some("desk"), NonZeroUsize::MIN)
-                .await?;
-            let bob_session = handle
-                .register(&bob, Some("desk"), NonZeroUsize::MIN)
-                .await?;
-            let (sender, recipient) = if from.starts_with("alice") {
-                (&alice_session, &bob_session)
-            } else {
-                (&bob_session, &alice_session)
-            };
+            let scene = BlockedContact::new(backend.clone()).await?;
+            let (storage, handle) = (&scene.storage, scene.router.handle());
+            let [sender, recipient] = scene.parties(from);
             let mut work = WorkGroup::new();
             let stage = Stage {
                 router: &handle,
-                storage: &storage,
+                storage,
                 allocator: &GlobalChunkAllocator,
                 work: &work.handle(),
             };
-            let xml =
-                format!("<message type='chat' from='{from}' to='{to}'><body>1</body></message>");
+            let xml = format!(
+                "<message type='chat' from='{}' to='{}'><body>1</body></message>",
+                sender.full_jid(),
+                recipient.full_jid()
+            );
             let stanza = crate::retention_fixtures::parse(&xml, GlobalChunkAllocator).await?;
 
-            let mut deletion = pin!(delete(&alice, &storage, &handle, &GlobalChunkAllocator));
+            let alice = scene.alice.account();
+            let mut deletion = Box::pin(delete(alice, storage, &handle, &GlobalChunkAllocator));
             drop(
                 backend
                     .hold_commit(deletion.as_mut(), handle.order())
                     .await?,
             );
-            while storage.begin_read().await?.account(&alice).await?.is_some() {
+            while storage.begin_read().await?.account(alice).await?.is_some() {
                 sleep(Duration::from_millis(1)).await;
             }
             let origin = Origin::Session(sender);
@@ -1284,10 +1338,54 @@ fn a_blocked_contact_is_refused_until_the_sessions_of_a_deleted_account_are_clos
             let (sent, deleted) = join(message, deletion).await;
             sent.map_err(|_| "the message failed")?;
             assert!(deleted?);
-            assert!(recipient.take_queued().is_empty(), "{from} reached {to}");
+            assert!(recipient.take_queued().is_empty(), "from {from}");
             work.drain().await;
-            drop((alice_session, bob_session));
-            router.shutdown().await?;
+            scene.finish().await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_headline_on_its_way_is_refused_when_one_of_its_accounts_is_deleted() -> TestResult {
+    run_test(async {
+        for from in ["alice", "bob"] {
+            let scene = BlockedContact::new(InMemoryBackend::new()).await?;
+            let handle = scene.router.handle();
+            let [sender, recipient] = scene.parties(from);
+            let mut work = WorkGroup::new();
+            let stage = Stage {
+                router: &handle,
+                storage: &scene.storage,
+                allocator: &GlobalChunkAllocator,
+                work: &work.handle(),
+            };
+            let xml = format!(
+                "<message type='headline' from='{}' to='{}'/>",
+                sender.account().as_str(),
+                recipient.full_jid()
+            );
+            let stanza = crate::retention_fixtures::parse(&xml, GlobalChunkAllocator).await?;
+            let unrelated = vec![key("carol@example.com")?];
+            let open_sessions = handle.order().ticket(unrelated);
+            let stanza = RoutedStanza::from_parsed(stanza);
+            let headline = send_headline(&stage, None, false, stanza).shared();
+            headline.clone().now_or_never();
+            let alice = scene.alice.account();
+            let mut deletion = Box::pin(delete(
+                alice,
+                &scene.storage,
+                &handle,
+                &GlobalChunkAllocator,
+            ));
+            scene.store(deletion.as_mut()).await?;
+            assert_eq!(headline.await, Sent::Filtered, "from {from}");
+            assert!(scene.alice.liveness().is_alive());
+            assert!(recipient.take_queued().is_empty(), "from {from}");
+            drop(open_sessions);
+            assert!(deletion.await?);
+            work.drain().await;
+            scene.finish().await?;
         }
         Ok(())
     })

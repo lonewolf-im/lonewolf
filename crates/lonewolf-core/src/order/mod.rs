@@ -51,6 +51,7 @@ pub(crate) struct Ticket {
     order: Arc<Order>,
     id: u64,
     ready: Option<oneshot::Receiver<()>>,
+    met_deletion: bool,
 }
 
 pub(crate) struct DeletionMark {
@@ -100,7 +101,9 @@ impl Order {
             return Ok((view, ticket));
         };
         drop((view, ticket));
-        self.fix(accounts, open()).await
+        let (view, mut ticket) = self.fix(accounts, open()).await?;
+        ticket.met_deletion = true;
+        Ok((view, ticket))
     }
 
     /// Takes a place in the order for work that needs no view.
@@ -215,6 +218,7 @@ impl Order {
             order: Arc::clone(self),
             id,
             ready: Some(readiness),
+            met_deletion: false,
         }
     }
 
@@ -316,6 +320,11 @@ impl Ticket {
             let _ = ready.await;
             self.ready = None;
         }
+    }
+
+    /// Reports that the view can lack the blocklist of an account whose sessions can stay open until this turn.
+    pub(crate) fn met_deletion(&self) -> bool {
+        self.met_deletion
     }
 }
 

@@ -45,6 +45,14 @@ pub(crate) async fn admit<A: ChunkAllocator + Clone, R: ArenaRead>(
     let ordered =
         checks::fix_explicit_snapshot(stage.router, stage.storage, Some(account), recipient)
             .await?;
+    // This stanza does not wait for its turn, so without the lost rules it could still reach an open session.
+    if before.is_none()
+        && ordered
+            .as_ref()
+            .is_some_and(|(_, ticket)| ticket.met_deletion())
+    {
+        return Ok(Admission::Refused(Sent::Filtered));
+    }
     let snapshot = ordered
         .as_ref()
         .map_or(Snapshot::Fresh, |(read, _)| Snapshot::Ordered(read));

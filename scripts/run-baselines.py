@@ -202,9 +202,15 @@ def measure(args):
                 times = [cell(metric, results) if load in full[curve] else "-" for metric in metrics[:2]]
                 rows.append([f"{load:,}", str(CURVES[curve][0]), f"{delivered:.1%}", f"{skipped:.1%}", *times,
                              cell("Server CPU (cores)", results), cell("Generator CPU (cores)", results)])
-        (args.images / f"{image}.svg").write_text(chart(title, subtitle, unit, ticks, lines))
         header = [unit.capitalize(), "Worker threads", "Delivered", "Skipped", *metrics, "Generator CPU (cores)"]
         print(f"### {title}\n\n{table(header, rows)}")
+        file = args.images / f"{image}.svg"
+        if all(points for _, points, _ in lines):
+            file.write_text(chart(title, subtitle, unit, ticks, lines))
+        else:
+            # An older chart would not match the new table.
+            file.unlink(missing_ok=True)
+            print(f"There is no {file.name}, because a curve has no load that was delivered in full.\n")
 
 
 def compare(args):

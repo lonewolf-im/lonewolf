@@ -409,6 +409,19 @@ sys.exit(code)
                 for (name, (left, right, down)), (other, (start, end, height)) in itertools.combinations(boxes.items(), 2):
                     self.assertTrue(right <= start or end <= left or abs(down - height) >= 13, (name, other))
 
+    def test_a_curve_without_a_load_in_full_leaves_no_chart_but_the_tables(self):
+        (self.root / "images").mkdir()
+        (self.root / "images/pep.svg").write_text("older chart")
+        result, _ = self.measure(rounds=1, pep_2=40)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(result.stdout.endswith("""
+| 50 | 2 | 90.0% | 7.0% | - | - | 0.25 (0.25 to 0.25) | 0.50 (0.50 to 0.50) |
+
+There is no pep.svg, because a curve has no load that was delivered in full.
+
+"""), result.stdout)
+        self.assertEqual(sorted(image.name for image in (self.root / "images").iterdir()), ["chat.svg", "room.svg"])
+
     def test_two_servers_take_turns_and_only_clear_differences_are_shown(self):
         servers = ["--baseline", self.root / "old", "--candidate", self.root / "new", "--baseline-lacks", "pep"]
         result, runs = self.run_script("compare", *servers, "--rounds", "2")

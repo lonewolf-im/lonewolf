@@ -1347,6 +1347,42 @@ fn a_blocked_contact_is_refused_until_the_sessions_of_a_deleted_account_are_clos
 }
 
 #[test]
+fn a_view_that_opens_after_a_deletion_is_stored_is_used_after_the_sessions_are_closed() -> TestResult
+{
+    run_test(async {
+        let scene = BlockedContact::new(InMemoryBackend::new()).await?;
+        let handle = scene.router.handle();
+        let (alice, bob) = (scene.alice.account(), scene.bob.account());
+        let session = scene.alice.liveness();
+        let (open, opened) = oneshot::channel::<()>();
+        let opened = opened.shared();
+        let mut message = Box::pin(async {
+            let accounts = vec![bob.clone(), alice.clone()];
+            let view = async || {
+                let _ = opened.clone().await;
+                scene.storage.begin_read().await
+            };
+            let (view, mut ticket) = handle.order().read(accounts, view).await?;
+            ticket.turn().await;
+            TestResult::Ok((view.blocklist(alice).await?.len(), session.is_alive()))
+        });
+        assert!(poll!(message.as_mut()).is_pending());
+        let mut deletion = Box::pin(delete(
+            alice,
+            &scene.storage,
+            &handle,
+            &GlobalChunkAllocator,
+        ));
+        scene.store(deletion.as_mut()).await?;
+        open.send(()).map_err(|()| "the message is gone")?;
+        let (message, deleted) = join(message, deletion).await;
+        assert!(deleted?);
+        assert_eq!(message?, (0, false));
+        scene.finish().await
+    })
+}
+
+#[test]
 fn a_headline_on_its_way_is_refused_when_one_of_its_accounts_is_deleted() -> TestResult {
     run_test(async {
         for from in ["alice", "bob"] {

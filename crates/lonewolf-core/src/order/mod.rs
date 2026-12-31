@@ -113,6 +113,7 @@ impl Order {
 
     /// Makes new views of the account take the ordering lock while the mark exists.
     /// Hold it from before the commit, which removes the blocklist, until the sessions are closed.
+    /// Only one deletion of an account may run at a time, because marks are not counted.
     pub(crate) fn mark_deletion(self: &Arc<Self>, account: &AccountKey) -> DeletionMark {
         self.lines.lock().deleting.insert(account.clone());
         DeletionMark {

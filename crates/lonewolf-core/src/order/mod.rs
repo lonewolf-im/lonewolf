@@ -11,7 +11,7 @@ use lonewolf_storage::metrics::DURATION_BUCKETS;
 use parking_lot::Mutex as PlMutex;
 use prometheus_client::metrics::histogram::Histogram;
 
-/// Orders deliveries by fixed storage view.
+/// Gives the deliveries and changes of each account one order.
 pub(crate) struct Order {
     lines: PlMutex<Lines>,
     /// Prevents a later commit from taking an earlier delivery ticket.

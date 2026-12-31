@@ -142,7 +142,7 @@ Use a machine that does nothing else, on mains power. This measures one server, 
 
 ```sh
 cargo build --release -p lonewolf -p lonewolfbench --locked
-python3 scripts/run-baselines.py measure \
+python3 -B scripts/run-baselines.py measure \
   --bench target/release/lonewolfbench \
   --server target/release/lonewolf \
   --output ~/lonewolf-benchmarks > tables.md
@@ -153,7 +153,7 @@ This runs the loads of the first table on two servers in turns, and shows which 
 ```sh
 git worktree add ../lonewolf-old v0.4.5
 (cd ../lonewolf-old && cargo build --release -p lonewolf --locked)
-python3 scripts/run-baselines.py compare \
+python3 -B scripts/run-baselines.py compare \
   --bench target/release/lonewolfbench \
   --baseline ../lonewolf-old/target/release/lonewolf \
   --candidate target/release/lonewolf \

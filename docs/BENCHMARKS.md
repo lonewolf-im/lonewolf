@@ -1,205 +1,173 @@
 # Benchmarks
 
-This document keeps one baseline for each workload of [`lonewolfbench`](../crates/lonewolfbench/README.md). It compares v0.4.5 with the `main` branch before v0.5.0. Personal eventing is new in v0.5.0, so its two workloads have figures only for `main`.
+This document shows what Lonewolf does under load, in one table and three charts. The figures come from [`lonewolfbench`](../crates/lonewolfbench/README.md).
+
+**Version:** `main` before v0.5.0, commit `8608dedb`, measured on 2026-12-31. These are development figures. Those of v0.5.0 will replace them.
 
 ## How to read it
 
-- Use the figures to compare versions, not as the capacity of a server. The server and the program that sends the load shared one machine, and the load was fixed and far below its limit.
-- Each cell has the median of the runs and, in parentheses, the lowest and the highest run. `p50` and `p99` are percentiles within one run, so the cell of a `p99` has the median of the `p99` of each run.
-- **Change** compares the two medians. It shows a figure only when the difference is larger than the spread between the runs of the same server. A `-` means that the runs show no clear difference.
-- Latency starts at the time when an operation was due, so it includes the time that a late operation waits. `churn` is different: its latencies start when the login or the stage starts, so they leave out the time that a late login waits.
-- Server CPU is the processor time that the server uses in each second. 1,000 ms per second is one busy core.
-- Server memory is resident memory. It includes the used part of the stanza pool, whose size depends on the workload.
-- `main` still reports version 0.4.5, so the headings of the tables also have the commit.
+- The server and the program that sends the load, the generator, shared one machine. The figures show how the server behaves, not the capacity of your machine.
+- Each cell has the median of three runs and, in parentheses, the lowest and the highest run.
+- Half of the measured times are shorter than `p50`, and 99% are shorter than `p99`.
+- The time of a message starts when the sender writes it and ends when it arrives. In a room it ends when the last occupant has it, and in personal eventing when the last account has its notification. The time of a login starts with the connection and ends when the client can send.
+- A load is delivered in full when the generator skipped nothing and everything arrived within 2 seconds. A run that did not deliver in full was repeated once.
+- A curve ends at the first load that was not delivered in full in one of the rounds. That load has no times, because they would leave out what did not arrive. The last point before it is close to the limit, so its times can depend on the length of the run.
+- **Delivered** and **Skipped** show the worst round. The generator skips an operation when too many others have not ended yet, so a server that is behind also causes skipped operations.
+- CPU is the number of busy cores: 1.00 is one core that never rests.
+- Memory is the peak of the resident memory. For idle connections it is the memory that they added, divided by their number.
+
+## Results
+
+These loads are far from the limit of the server, except the highest login rate. The server had two worker threads where the row does not say one.
+
+| Load | p50 (ms) | p99 (ms) | Server CPU (cores) | Server memory |
+| --- | ---: | ---: | ---: | ---: |
+| Chat: 20,000 messages/s, 1,000 pairs | 0.54 (0.49 to 0.58) | 1.02 (0.93 to 1.08) | 0.57 (0.57 to 0.58) | 184.6 (184.1 to 185.3) MiB |
+| One room: 10,000 copies/s, 200 occupants | 1.68 (1.67 to 1.70) | 1.99 (1.99 to 2.00) | 0.10 (0.10 to 0.10) | 71.5 (70.8 to 73.3) MiB |
+| Many rooms: 25,000 copies/s, 20 rooms of 50 occupants | 0.93 (0.91 to 0.93) | 1.33 (1.33 to 1.35) | 0.41 (0.40 to 0.41) | 141.4 (140.9 to 143.8) MiB |
+| Personal eventing: 400 publishes/s, 8,000 notifications/s | 2.04 (2.03 to 2.13) | 5.83 (4.98 to 7.15) | 0.44 (0.44 to 0.45) | 71.7 (71.6 to 71.8) MiB |
+| Avatars: 100 publishes/s of 100,000 bytes, 1,000 notifications/s | 4.44 (4.42 to 4.49) | 6.81 (6.76 to 6.88) | 0.32 (0.32 to 0.32) | 114.4 (112.7 to 115.3) MiB |
+| Logins: 1,000 logins/s, one worker thread | 1.17 (1.15 to 1.17) | 2.07 (1.95 to 2.34) | 0.47 (0.47 to 0.47) | 54.9 (54.7 to 55.1) MiB |
+| Highest login rate: 2,500 logins/s, one worker thread | 3.26 (2.42 to 3.40) | 4.41 (3.62 to 4.48) | 0.85 (0.84 to 0.89) | 57.8 (57.7 to 58.0) MiB |
+| Idle connections: 10,000 connections | - | - | 0.00 (0.00 to 0.01) | 67.3 (67.2 to 67.3) KiB for each connection |
+
+The highest login rate is the last one that was delivered in full. At 3,000 logins/s the server completed 93% to 96% and used 0.97 cores, so its one worker thread was the limit.
+
+### Chat
+
+1,000 pairs of accounts send messages of 256 bytes to each other. **The server was the limit.** At the last load of each curve it used 0.94 of 1 core, 1.84 of 2 and 3.73 of 4. The generator was not: with the same settings it delivered 160,000 messages/s in full to a server with 8 worker threads.
+
+![Latency of chat messages against messages per second. A server with 1, 2 and 4 worker threads stops keeping up at 60,000, 100,000 and 160,000 messages per second.](benchmarks/chat.svg)
+
+<details>
+<summary>Numbers of this chart</summary>
+
+| Messages per second | Worker threads | Delivered | Skipped | p50 (ms) | p99 (ms) | Server CPU (cores) | Generator CPU (cores) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1 | 100.0% | 0.0% | 0.20 (0.17 to 0.21) | 0.50 (0.49 to 0.51) | 0.06 (0.06 to 0.06) | 0.09 (0.09 to 0.09) |
+| 3,000 | 1 | 100.0% | 0.0% | 0.23 (0.23 to 0.27) | 0.56 (0.45 to 0.60) | 0.11 (0.10 to 0.11) | 0.15 (0.14 to 0.15) |
+| 10,000 | 1 | 100.0% | 0.0% | 0.56 (0.50 to 0.69) | 0.95 (0.84 to 1.00) | 0.26 (0.26 to 0.27) | 0.31 (0.28 to 0.31) |
+| 20,000 | 1 | 100.0% | 0.0% | 0.93 (0.74 to 1.09) | 1.87 (1.35 to 1.96) | 0.51 (0.51 to 0.51) | 0.49 (0.48 to 0.50) |
+| 30,000 | 1 | 100.0% | 0.0% | 1.03 (0.93 to 1.12) | 2.10 (2.05 to 2.21) | 0.74 (0.74 to 0.75) | 0.68 (0.68 to 0.69) |
+| 40,000 | 1 | 100.0% | 0.0% | 221.82 (169.73 to 232.32) | 338.69 (211.58 to 358.91) | 0.94 (0.94 to 0.94) | 0.81 (0.81 to 0.82) |
+| 60,000 | 1 | 67.2% | 30.3% | - | - | 0.94 (0.94 to 0.94) | 0.82 (0.81 to 0.82) |
+| 1,000 | 2 | 100.0% | 0.0% | 0.36 (0.35 to 0.37) | 0.65 (0.65 to 0.67) | 0.13 (0.12 to 0.13) | 0.10 (0.10 to 0.10) |
+| 3,000 | 2 | 100.0% | 0.0% | 0.22 (0.20 to 0.23) | 0.47 (0.46 to 0.50) | 0.14 (0.13 to 0.14) | 0.14 (0.13 to 0.14) |
+| 10,000 | 2 | 100.0% | 0.0% | 0.43 (0.37 to 0.45) | 0.71 (0.65 to 0.77) | 0.31 (0.31 to 0.31) | 0.30 (0.29 to 0.30) |
+| 20,000 | 2 | 100.0% | 0.0% | 0.54 (0.49 to 0.58) | 1.02 (0.93 to 1.08) | 0.57 (0.57 to 0.58) | 0.51 (0.50 to 0.51) |
+| 30,000 | 2 | 100.0% | 0.0% | 0.65 (0.60 to 0.74) | 1.12 (1.12 to 1.52) | 0.83 (0.81 to 0.83) | 0.70 (0.67 to 0.70) |
+| 40,000 | 2 | 100.0% | 0.0% | 0.84 (0.84 to 0.89) | 1.89 (1.76 to 2.05) | 1.08 (1.08 to 1.08) | 0.84 (0.83 to 0.84) |
+| 60,000 | 2 | 100.0% | 0.0% | 0.96 (0.90 to 1.06) | 2.41 (2.40 to 2.62) | 1.57 (1.57 to 1.58) | 1.16 (1.16 to 1.17) |
+| 80,000 | 2 | 100.0% | 0.0% | 57.41 (57.41 to 59.36) | 770.56 (520.19 to 785.92) | 1.87 (1.87 to 1.88) | 1.34 (1.33 to 1.35) |
+| 100,000 | 2 | 76.9% | 21.4% | - | - | 1.84 (1.84 to 1.84) | 1.29 (1.29 to 1.29) |
+| 1,000 | 4 | 100.0% | 0.0% | 0.44 (0.43 to 0.44) | 0.68 (0.67 to 0.68) | 0.16 (0.16 to 0.16) | 0.09 (0.08 to 0.09) |
+| 3,000 | 4 | 100.0% | 0.0% | 0.34 (0.34 to 0.36) | 0.65 (0.65 to 0.68) | 0.27 (0.25 to 0.27) | 0.14 (0.13 to 0.14) |
+| 10,000 | 4 | 100.0% | 0.0% | 0.31 (0.28 to 0.31) | 0.60 (0.58 to 0.63) | 0.40 (0.40 to 0.41) | 0.31 (0.31 to 0.31) |
+| 20,000 | 4 | 100.0% | 0.0% | 0.37 (0.32 to 0.40) | 0.79 (0.71 to 0.85) | 0.67 (0.66 to 0.69) | 0.49 (0.49 to 0.52) |
+| 30,000 | 4 | 100.0% | 0.0% | 0.40 (0.32 to 0.47) | 0.95 (0.72 to 1.04) | 0.96 (0.93 to 0.98) | 0.70 (0.67 to 0.71) |
+| 40,000 | 4 | 100.0% | 0.0% | 0.52 (0.49 to 0.62) | 1.17 (1.01 to 1.35) | 1.21 (1.20 to 1.24) | 0.83 (0.83 to 0.85) |
+| 60,000 | 4 | 100.0% | 0.0% | 0.75 (0.57 to 0.79) | 1.73 (1.46 to 1.82) | 1.74 (1.73 to 1.75) | 1.15 (1.15 to 1.19) |
+| 80,000 | 4 | 100.0% | 0.0% | 0.78 (0.78 to 1.07) | 1.86 (1.82 to 2.43) | 2.26 (2.25 to 2.26) | 1.46 (1.45 to 1.48) |
+| 100,000 | 4 | 100.0% | 0.0% | 0.86 (0.84 to 0.90) | 2.27 (2.11 to 2.29) | 2.78 (2.76 to 2.79) | 1.77 (1.75 to 1.77) |
+| 120,000 | 4 | 100.0% | 0.0% | 0.80 (0.78 to 0.85) | 2.48 (2.32 to 2.48) | 3.28 (3.27 to 3.28) | 2.03 (2.03 to 2.05) |
+| 140,000 | 4 | 100.0% | 0.0% | 17.97 (10.45 to 20.50) | 64.48 (43.52 to 92.09) | 3.64 (3.64 to 3.69) | 2.31 (2.28 to 2.35) |
+| 160,000 | 4 | 95.5% | 4.5% | - | - | 3.73 (3.72 to 3.74) | 2.47 (2.43 to 2.50) |
+
+</details>
+
+### One room
+
+The room always sends 10,000 copies per second, so a larger room gets fewer messages. **Neither the server nor the generator reached a limit.** Both used less than a quarter of a core. The time grows because the copies of a message leave one after another. 1,000 occupants is the most that the generator allows.
+
+![Latency of messages in one room against its occupants, always with 10,000 copies per second. The time grows from less than 1 ms with 10 occupants to 8 ms with 1,000.](benchmarks/room.svg)
+
+<details>
+<summary>Numbers of this chart</summary>
+
+| Occupants | Worker threads | Delivered | Skipped | p50 (ms) | p99 (ms) | Server CPU (cores) | Generator CPU (cores) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 2 | 100.0% | 0.0% | 0.47 (0.46 to 0.56) | 0.83 (0.82 to 0.84) | 0.20 (0.19 to 0.23) | 0.17 (0.16 to 0.18) |
+| 20 | 2 | 100.0% | 0.0% | 0.65 (0.61 to 0.70) | 0.97 (0.93 to 1.02) | 0.18 (0.18 to 0.18) | 0.16 (0.16 to 0.16) |
+| 50 | 2 | 100.0% | 0.0% | 0.90 (0.85 to 0.91) | 1.19 (1.18 to 1.20) | 0.13 (0.13 to 0.14) | 0.13 (0.13 to 0.13) |
+| 100 | 2 | 100.0% | 0.0% | 1.27 (1.24 to 1.27) | 1.51 (1.50 to 1.51) | 0.11 (0.11 to 0.11) | 0.11 (0.11 to 0.11) |
+| 200 | 2 | 100.0% | 0.0% | 1.68 (1.67 to 1.70) | 1.99 (1.99 to 2.00) | 0.10 (0.10 to 0.10) | 0.11 (0.11 to 0.11) |
+| 500 | 2 | 100.0% | 0.0% | 3.65 (3.62 to 3.69) | 4.53 (4.47 to 4.55) | 0.11 (0.10 to 0.11) | 0.12 (0.11 to 0.12) |
+| 1,000 | 2 | 100.0% | 0.0% | 7.92 (7.78 to 8.07) | 9.24 (8.95 to 9.83) | 0.13 (0.13 to 0.13) | 0.13 (0.13 to 0.13) |
+
+</details>
+
+### Personal eventing
+
+10 groups of 20 accounts publish items of 256 bytes, and each item notifies the 20 accounts of its group. **The server was the limit, but not its processor.** It used 1.0 core and the generator 0.3. The database saves one publish after another, and at 1,200 publishes/s it saved between 900 and 990 in each second while about 195 others waited, as the storage metrics of the server show. So at 1,000 publishes/s the queue already grows, and a longer run would not be delivered in full.
+
+![Latency of notifications against publishes per second. The server stops keeping up at 1,200 publishes per second.](benchmarks/pep.svg)
+
+<details>
+<summary>Numbers of this chart</summary>
+
+| Publishes per second | Worker threads | Delivered | Skipped | p50 (ms) | p99 (ms) | Server CPU (cores) | Generator CPU (cores) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50 | 2 | 100.0% | 0.0% | 3.27 (3.22 to 3.71) | 5.39 (5.13 to 5.54) | 0.07 (0.07 to 0.08) | 0.04 (0.04 to 0.04) |
+| 100 | 2 | 100.0% | 0.0% | 2.49 (2.48 to 2.50) | 4.28 (4.25 to 4.54) | 0.13 (0.13 to 0.14) | 0.07 (0.06 to 0.07) |
+| 200 | 2 | 100.0% | 0.0% | 2.07 (2.03 to 2.08) | 3.12 (3.02 to 3.15) | 0.24 (0.23 to 0.25) | 0.11 (0.09 to 0.11) |
+| 400 | 2 | 100.0% | 0.0% | 2.04 (2.03 to 2.13) | 5.83 (4.98 to 7.15) | 0.44 (0.44 to 0.45) | 0.15 (0.15 to 0.15) |
+| 600 | 2 | 100.0% | 0.0% | 2.06 (2.03 to 2.08) | 7.23 (7.19 to 7.76) | 0.67 (0.66 to 0.68) | 0.20 (0.19 to 0.20) |
+| 800 | 2 | 100.0% | 0.0% | 2.53 (2.48 to 2.92) | 13.71 (13.57 to 16.85) | 0.94 (0.90 to 0.94) | 0.26 (0.25 to 0.26) |
+| 1,000 | 2 | 100.0% | 0.0% | 460.54 (95.23 to 500.48) | 1,502.21 (611.84 to 1,770.49) | 1.02 (1.01 to 1.11) | 0.30 (0.29 to 0.31) |
+| 1,200 | 2 | 32.6% | 0.0% | - | - | 1.02 (1.00 to 1.14) | 0.30 (0.29 to 0.31) |
+
+</details>
+
+### Not covered
+
+The size of messages and rooms with an archive made little difference so far. No workload measures the work of personal eventing when a user comes online.
 
 ## Setup
 
 | | |
 | --- | --- |
-| Date | 2026-12-30 |
-| Older version | v0.4.5, commit `7013e92b` |
-| Newer version | `main`, commit `9c60f4e1` |
 | Rust | 1.101.0, release builds |
 | Processor | Intel Core Ultra 9 275HX, 8 performance and 16 efficiency cores, `performance` governor |
 | Memory | 32 GB |
 | Disk | NVMe SSD, Btrfs with zstd compression on an encrypted volume |
 | System | Fedora 44, Linux 7.3.11 |
-| Runs | 5 rounds. Each round ran every workload on both servers, and each round changed which server went first. All runs passed. |
+| Generator | `lonewolfbench` of the change that added these figures, with four driver threads |
+| Runs | 3 rounds of all loads. Each run had 5 seconds of warmup and 20 seconds of measurement. |
 
-Both servers ran with the policy that `lonewolfbench` sets for local servers, with two worker threads. The enabled extensions are the ones that each version turns on by default, plus `muc` for the rooms. The only difference is `pep`: it does not exist in v0.4.5, and `main` turns it on by default. So the figures show what each version does for an operator who keeps the default extensions.
-
-No workload measures the work that `pep` does when a user comes online. The clients of the `pep` workloads come online before the measurement starts, and all other clients never announce that they are online.
-
-## Results
-
-Each workload has the name of its file in [`examples/bench`](../examples/bench).
-
-### churn
-
-Load: `accounts = 64`, `rate_per_second = 20`
-
-These clients log in without sending presence, so the figures leave out the work that `pep` does when a user comes online.
-
-|  | 0.4.5 (7013e92b) | 0.4.5 (9c60f4e1) | Change |
-| --- | ---: | ---: | ---: |
-| Clean logins per second | 20.0 (20.0 to 20.0) | 20.0 (20.0 to 20.0) | - |
-| Whole login, p50 (ms) | 3.44 (3.31 to 3.49) | 3.43 (3.38 to 3.52) | - |
-| Whole login, p99 (ms) | 4.63 (4.54 to 4.86) | 4.59 (4.52 to 4.65) | - |
-| STARTTLS, p50 (ms) | 1.53 (1.48 to 1.53) | 1.51 (1.50 to 1.53) | - |
-| STARTTLS, p99 (ms) | 1.79 (1.75 to 1.93) | 1.79 (1.74 to 1.80) | - |
-| Authentication, p50 (ms) | 1.15 (1.07 to 1.17) | 1.16 (1.14 to 1.19) | - |
-| Authentication, p99 (ms) | 1.72 (1.71 to 1.78) | 1.73 (1.72 to 1.74) | - |
-| Resource binding, p50 (ms) | 0.58 (0.53 to 0.62) | 0.59 (0.55 to 0.66) | - |
-| Resource binding, p99 (ms) | 1.10 (1.09 to 1.14) | 1.07 (1.06 to 1.10) | - |
-| Server CPU (ms per second) | 19.7 (19.4 to 20.1) | 20.0 (19.6 to 20.3) | - |
-| Server peak memory (MiB) | 19.9 (19.5 to 20.0) | 21.1 (21.1 to 21.4) | +6.3% |
-
-### idle
-
-Load: `connections = 100`
-
-|  | 0.4.5 (7013e92b) | 0.4.5 (9c60f4e1) | Change |
-| --- | ---: | ---: | ---: |
-| Server memory per connection (KiB) | 105.8 (105.6 to 106.4) | 104.2 (103.6 to 105.0) | -1.5% |
-| Server CPU (ms per second) | 0.4 (0.4 to 0.4) | 0.4 (0.4 to 0.5) | - |
-| Server peak memory (MiB) | 25.8 (25.4 to 25.9) | 26.9 (26.8 to 27.0) | +4.2% |
-
-### messages
-
-Load: `pairs = 50`, `rate_per_second = 1000`, `body_bytes = 256`
-
-|  | 0.4.5 (7013e92b) | 0.4.5 (9c60f4e1) | Change |
-| --- | ---: | ---: | ---: |
-| Messages delivered per second | 1,000.0 (1,000.0 to 1,000.0) | 1,000.0 (1,000.0 to 1,000.0) | - |
-| Delivery, p50 (ms) | 0.90 (0.83 to 1.04) | 0.89 (0.84 to 1.20) | - |
-| Delivery, p99 (ms) | 2.00 (1.75 to 2.32) | 1.94 (1.71 to 2.57) | - |
-| Server CPU (ms per second) | 106.1 (94.1 to 108.4) | 107.1 (90.3 to 110.8) | - |
-| Server peak memory (MiB) | 26.3 (26.2 to 26.5) | 27.9 (27.7 to 28.1) | +5.8% |
-
-### messages-blocking
-
-Load: `pairs = 200`, `rate_per_second = 20000`, `body_bytes = 256`
-
-|  | 0.4.5 (7013e92b) | 0.4.5 (9c60f4e1) | Change |
-| --- | ---: | ---: | ---: |
-| Messages delivered per second | 20,000.0 (20,000.0 to 20,000.0) | 20,000.0 (20,000.0 to 20,000.0) | - |
-| Delivery, p50 (ms) | 1.11 (1.06 to 1.72) | 1.67 (1.27 to 1.69) | - |
-| Delivery, p99 (ms) | 2.33 (2.16 to 3.33) | 3.31 (2.91 to 3.48) | - |
-| Server CPU (ms per second) | 419.1 (395.1 to 420.0) | 396.1 (395.8 to 409.8) | - |
-| Server peak memory (MiB) | 53.5 (53.0 to 53.6) | 55.1 (54.9 to 55.2) | +2.9% |
-
-### pep
-
-Load: `groups = 10`, `accounts_per_group = 20`, `rate_per_second = 100`, `item_bytes = 256`
-
-|  | 0.4.5 (9c60f4e1) |
-| --- | ---: |
-| Notifications per second | 2,000.0 (2,000.0 to 2,000.0) |
-| Reply to the publisher, p50 (ms) | 2.49 (2.35 to 2.85) |
-| Reply to the publisher, p99 (ms) | 4.14 (3.91 to 4.92) |
-| Each notification, p50 (ms) | 2.91 (2.77 to 3.14) |
-| Each notification, p99 (ms) | 4.80 (4.63 to 5.41) |
-| Last notification, p50 (ms) | 3.18 (3.00 to 3.43) |
-| Last notification, p99 (ms) | 5.09 (4.93 to 5.67) |
-| Server CPU (ms per second) | 136.2 (131.5 to 137.7) |
-| Server peak memory (MiB) | 71.0 (70.4 to 71.3) |
-
-### pep-avatars
-
-Load: `groups = 10`, `accounts_per_group = 10`, `rate_per_second = 50`, `item_bytes = 100000`
-
-|  | 0.4.5 (9c60f4e1) |
-| --- | ---: |
-| Notifications per second | 500.0 (500.0 to 500.0) |
-| Reply to the publisher, p50 (ms) | 4.39 (4.02 to 4.50) |
-| Reply to the publisher, p99 (ms) | 6.05 (5.93 to 6.52) |
-| Each notification, p50 (ms) | 5.72 (5.32 to 6.02) |
-| Each notification, p99 (ms) | 8.10 (7.84 to 8.35) |
-| Last notification, p50 (ms) | 6.52 (6.11 to 6.93) |
-| Last notification, p99 (ms) | 8.55 (8.20 to 8.80) |
-| Server CPU (ms per second) | 168.0 (166.5 to 173.8) |
-| Server peak memory (MiB) | 113.7 (113.3 to 115.1) |
-
-### rooms
-
-Load: `rooms = 10`, `occupants_per_room = 50`, `rate_per_second = 100`, `body_bytes = 256`, `persistent = false`
-
-|  | 0.4.5 (7013e92b) | 0.4.5 (9c60f4e1) | Change |
-| --- | ---: | ---: | ---: |
-| Copies delivered per second | 5,000.0 (5,000.0 to 5,000.0) | 5,000.0 (5,000.0 to 5,000.0) | - |
-| Delivery to each occupant, p50 (ms) | 1.82 (1.60 to 1.96) | 1.82 (1.59 to 2.06) | - |
-| Delivery to each occupant, p99 (ms) | 2.76 (2.40 to 3.04) | 2.81 (2.40 to 3.24) | - |
-| Delivery to the last occupant, p50 (ms) | 1.94 (1.70 to 2.06) | 1.93 (1.69 to 2.18) | - |
-| Delivery to the last occupant, p99 (ms) | 2.85 (2.48 to 3.13) | 2.89 (2.48 to 3.33) | - |
-| Server CPU (ms per second) | 79.0 (78.8 to 79.4) | 79.1 (79.1 to 79.8) | - |
-| Server peak memory (MiB) | 87.9 (87.6 to 88.4) | 90.6 (89.7 to 93.8) | - |
-
-### rooms-large
-
-Load: `rooms = 1`, `occupants_per_room = 250`, `rate_per_second = 40`, `body_bytes = 256`, `persistent = false`
-
-|  | 0.4.5 (7013e92b) | 0.4.5 (9c60f4e1) | Change |
-| --- | ---: | ---: | ---: |
-| Copies delivered per second | 10,000.0 (10,000.0 to 10,000.0) | 10,000.0 (10,000.0 to 10,000.0) | - |
-| Delivery to each occupant, p50 (ms) | 2.47 (2.30 to 2.52) | 2.52 (2.16 to 2.74) | - |
-| Delivery to each occupant, p99 (ms) | 3.53 (3.21 to 3.77) | 3.73 (3.20 to 4.00) | - |
-| Delivery to the last occupant, p50 (ms) | 2.90 (2.70 to 2.98) | 2.96 (2.62 to 3.13) | - |
-| Delivery to the last occupant, p99 (ms) | 3.77 (3.40 to 4.01) | 3.97 (3.48 to 4.20) | - |
-| Server CPU (ms per second) | 95.7 (95.6 to 96.0) | 95.9 (95.1 to 96.4) | - |
-| Server peak memory (MiB) | 78.5 (77.0 to 79.1) | 77.9 (77.4 to 78.5) | - |
-
-### rooms-persistent
-
-Load: `rooms = 10`, `occupants_per_room = 50`, `rate_per_second = 100`, `body_bytes = 256`, `persistent = true`
-
-|  | 0.4.5 (7013e92b) | 0.4.5 (9c60f4e1) | Change |
-| --- | ---: | ---: | ---: |
-| Copies delivered per second | 5,000.0 (5,000.0 to 5,000.0) | 5,000.0 (5,000.0 to 5,000.0) | - |
-| Delivery to each occupant, p50 (ms) | 1.90 (1.81 to 2.02) | 1.82 (1.69 to 2.08) | - |
-| Delivery to each occupant, p99 (ms) | 2.93 (2.75 to 3.17) | 2.94 (2.51 to 3.23) | - |
-| Delivery to the last occupant, p50 (ms) | 2.00 (1.93 to 2.12) | 1.94 (1.80 to 2.19) | - |
-| Delivery to the last occupant, p99 (ms) | 3.02 (2.85 to 3.26) | 3.04 (2.61 to 3.32) | - |
-| Server CPU (ms per second) | 79.2 (78.6 to 80.2) | 79.3 (78.8 to 79.8) | - |
-| Server peak memory (MiB) | 88.8 (88.0 to 94.0) | 89.7 (89.6 to 95.6) | - |
-
-## What changed
-
-- **Chat, rooms and logins show no slowdown.** No latency and no processor time of the server changed by more than the spread.
-- **The server needs 1.1 to 1.6 MiB more memory in `churn`, `idle`, `messages` and `messages-blocking`.** An extra check with `churn` and `idle` shows that this is mostly the program itself. Its file grew by 10%, and about 1.1 MiB more of it is in memory. The data that the server allocates grew by at most 0.3 MiB. `pep` is not the main cause: with `pep` off, `main` still needs about 1 MiB more than v0.4.5.
-- **An idle connection needs 1.5% less memory.** The cause is not known.
-
-The delivery times of `messages-blocking` look worse on `main`, but the runs do not show that the server became slower. With either version, the `p50` of a run lands anywhere between 1.0 and 1.8 ms, and about two thirds of that difference is time that passes before `lonewolfbench` sends the message. An extra check of 20 rounds, with 10 seconds of measurement in each run, gave the opposite order: 1.52 ms for v0.4.5 and 1.37 ms for `main`.
+The server ran with the policy that `lonewolfbench` sets for local servers. The enabled extensions are the ones that are on by default, plus `muc` for the rooms.
 
 ## How to repeat it
 
-Use a machine that does nothing else, on mains power. Build both versions with the same Rust version, and the tool from the newer one:
+Use a machine that does nothing else, on mains power. This measures one server, prints the tables and writes the charts to `docs/benchmarks`. It takes about an hour and a half:
+
+```sh
+cargo build --release -p lonewolf -p lonewolfbench --locked
+python3 scripts/run-baselines.py measure \
+  --bench target/release/lonewolfbench \
+  --server target/release/lonewolf \
+  --output ~/lonewolf-benchmarks > tables.md
+```
+
+This runs the loads of the first table on two servers in turns, and shows which differences are larger than the spread between the runs. It takes about 40 minutes:
 
 ```sh
 git worktree add ../lonewolf-old v0.4.5
 (cd ../lonewolf-old && cargo build --release -p lonewolf --locked)
-cargo build --release -p lonewolf -p lonewolfbench --locked
-```
-
-Then run all workloads in turns. Each round takes about 20 minutes:
-
-```sh
-python3 scripts/run-baselines.py \
+python3 scripts/run-baselines.py compare \
   --bench target/release/lonewolfbench \
   --baseline ../lonewolf-old/target/release/lonewolf \
   --candidate target/release/lonewolf \
   --baseline-lacks pep \
-  --rounds 5 \
-  --output ~/lonewolf-baselines > tables.md
+  --output ~/lonewolf-comparison > comparison.md
 ```
 
-- `--output` must be a new directory on a real disk, because the databases of the servers go there too. In memory, a write would never wait for a disk. Keep its path under 70 characters, because Unix sockets go there and their paths have a limit.
-- `--baseline-lacks` names an extension that is on by default and that the older version does not know. The script leaves it out for that server, and skips the workloads that need it. Drop the option when both versions have the same extensions.
-- The script repeats a run once when it does not pass. If the second run does not pass either, a line under the table says so, and the table uses the second run.
-- Ctrl-C ends the script early, with the tables of the runs that finished.
-- The output directory keeps the complete result of each run. To look closer at one pair, use `lonewolfbench compare`.
+- `--output` must be on a real disk, because the databases of the servers go there too. In memory, a write would never wait for a disk. Keep its path under 70 characters, because Unix sockets go there and their paths have a limit.
+- `--baseline-lacks` names an extension that is on by default and that the older version does not know. The script leaves it out for that server, and skips the loads that need it. Drop the option when both versions have the same extensions.
+- After an interruption, the same command continues where it stopped.
+- The output directory keeps the complete result of each run. To look closer at two of them, use `lonewolfbench compare`.
 
-## When to repeat it
+## When to update it
 
-Repeat the baseline before each minor release, and for a change that is meant to make the server faster. The new baseline replaces this one, and Git keeps the history. The complete results stay out of the repository.
+Update the figures, the charts and the limits with each minor release, measured on the commit of the release. A patch release does not need it, so a security fix does not wait for it.
 
-A clear slowdown gets its own issue, or a reason under [What changed](#what-changed).
+The pull request of a minor release also has the comparison with the release before. Measure both versions on the same day and machine. The figures of an older document are no baseline, because the kernel and the compiler change too. A clear slowdown gets its own issue, or a reason in that pull request.

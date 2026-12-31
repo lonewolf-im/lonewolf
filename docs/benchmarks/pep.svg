@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400" viewBox="0 0 800 400">
+<title>Personal eventing</title>
+<style>
+text { font: 13px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #59636e }
+.title { font-size: 16px; font-weight: 600 }
+.title, .name { fill: #1f2328 }
+.card, .hollow { fill: #ffffff }
+.grid { stroke: #e4e8ec }
+.line0 { color: #1f6fd0 } .line1 { color: #c2500f } .line2 { color: #00836a }
+@media (prefers-color-scheme: dark) {
+text { fill: #9198a1 }
+.title, .name { fill: #f0f6fc }
+.card, .hollow { fill: #0d1117 }
+.grid { stroke: #262c34 }
+.line0 { color: #4a9bf0 } .line1 { color: #e5692c } .line2 { color: #00b795 }
+}
+</style>
+<rect class="card" width="800" height="400" rx="6"/>
+<text x="20" y="30" class="title" text-anchor="start">Personal eventing</text>
+<text x="20" y="52" class="" text-anchor="start">Time from publishing an item until the last of 20 accounts has its notification</text>
+<text x="20" y="72" class="" text-anchor="start">Half of the measured times are shorter than p50, and 99% are shorter than p99.</text>
+<path class="grid" d="M72 344.0H780"/>
+<text x="64" y="348.0" class="" text-anchor="end">1</text>
+<path class="grid" d="M72 314.1H780"/>
+<text x="64" y="318.1" class="" text-anchor="end">3</text>
+<path class="grid" d="M72 281.3H780"/>
+<text x="64" y="285.3" class="" text-anchor="end">10</text>
+<path class="grid" d="M72 251.4H780"/>
+<text x="64" y="255.4" class="" text-anchor="end">30</text>
+<path class="grid" d="M72 218.6H780"/>
+<text x="64" y="222.6" class="" text-anchor="end">100</text>
+<path class="grid" d="M72 188.7H780"/>
+<text x="64" y="192.7" class="" text-anchor="end">300</text>
+<path class="grid" d="M72 155.9H780"/>
+<text x="64" y="159.9" class="" text-anchor="end">1,000</text>
+<path class="grid" d="M72 126.0H780"/>
+<text x="64" y="130.0" class="" text-anchor="end">3,000 ms</text>
+<text x="120.0" y="364" class="" text-anchor="middle">50</text>
+<text x="258.7" y="364" class="" text-anchor="middle">100</text>
+<text x="397.4" y="364" class="" text-anchor="middle">200</text>
+<text x="536.1" y="364" class="" text-anchor="middle">400</text>
+<text x="674.9" y="364" class="" text-anchor="middle">800</text>
+<text x="426.0" y="384" class="" text-anchor="middle">publishes per second</text>
+<text x="20" y="104" class="" text-anchor="start">First load not delivered in full:</text>
+<g class="line0" stroke="currentColor" stroke-width="2" fill="none">
+<path d="M120.0 311.7L258.7 319.2L397.4 324.2L536.1 324.6L617.3 324.3L674.9 318.7L719.5 177.0"/>
+<path d="M719.5 177.0L756.0 108" stroke-width="1"/>
+<circle cx="120.0" cy="311.7" r="3.5" fill="currentColor"/>
+<circle cx="258.7" cy="319.2" r="3.5" fill="currentColor"/>
+<circle cx="397.4" cy="324.2" r="3.5" fill="currentColor"/>
+<circle cx="536.1" cy="324.6" r="3.5" fill="currentColor"/>
+<circle cx="617.3" cy="324.3" r="3.5" fill="currentColor"/>
+<circle cx="674.9" cy="318.7" r="3.5" fill="currentColor"/>
+<circle cx="719.5" cy="177.0" r="3.5" fill="currentColor"/>
+<path d="M120.0 298.1L258.7 304.4L397.4 313.1L536.1 296.0L617.3 290.1L674.9 272.7L719.5 144.8" stroke-dasharray="6 4"/>
+<path d="M719.5 144.8L756.0 108" stroke-width="1"/>
+<circle cx="120.0" cy="298.1" r="3.5" class="hollow"/>
+<circle cx="258.7" cy="304.4" r="3.5" class="hollow"/>
+<circle cx="397.4" cy="313.1" r="3.5" class="hollow"/>
+<circle cx="536.1" cy="296.0" r="3.5" class="hollow"/>
+<circle cx="617.3" cy="290.1" r="3.5" class="hollow"/>
+<circle cx="674.9" cy="272.7" r="3.5" class="hollow"/>
+<circle cx="719.5" cy="144.8" r="3.5" class="hollow"/>
+<path d="M751.0 95l10 10m0-10l-10 10"/>
+</g>
+<text x="756.0" y="88" class="name" text-anchor="middle">1,200</text>
+<text x="110" y="315.7" class="name" text-anchor="end">p50</text>
+<text x="110" y="302.1" class="name" text-anchor="end">p99</text>
+</svg>

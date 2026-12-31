@@ -248,13 +248,19 @@ The most useful fields in `result.json`:
 | --- | --- |
 | all | `status`, `reasons`, `telemetry.server.cpu_average_cores`, `telemetry.server.rss_peak_bytes` |
 | `idle` | `counters.connections_at_measurement_end`, `telemetry.server.incremental_rss_per_connection_bytes` |
-| `messages` | `counters.dispatched`, `counters.received_on_time`, `latencies.message_schedule_to_receive` |
-| `rooms` | `rates.deliveries_per_second`, `counters.deliveries_expected`, `counters.deliveries_on_time`, `counters.deliveries_late`, `counters.deliveries_missing`, `latencies.message_schedule_to_occupant`, `latencies.message_schedule_to_receive` |
-| `pep` | `counters.replies_on_time`, `counters.replies_late`, `counters.replies_missing`, `counters.publishes_refused`, the `counters.deliveries_*` fields of `rooms`, `latencies.publish_schedule_to_reply`, `latencies.publish_schedule_to_notification`, `latencies.message_schedule_to_receive` |
+| `messages` | `counters.dispatched`, `counters.received_on_time`, `latencies.message_schedule_to_receive`, `latencies.message_write_start_to_receive` |
+| `rooms` | `rates.deliveries_per_second`, `counters.deliveries_expected`, `counters.deliveries_on_time`, `counters.deliveries_late`, `counters.deliveries_missing`, `latencies.message_schedule_to_occupant`, `latencies.message_schedule_to_receive`, `latencies.message_write_start_to_receive` |
+| `pep` | `counters.replies_on_time`, `counters.replies_late`, `counters.replies_missing`, `counters.publishes_refused`, the `counters.deliveries_*` fields of `rooms`, `latencies.publish_schedule_to_reply`, `latencies.publish_schedule_to_notification`, `latencies.message_schedule_to_receive`, `latencies.message_write_start_to_receive` |
 | `churn` | `rates.closed_cycles_per_second`, `latencies.login_connect_to_bound`, plus `tcp_connect`, `starttls`, `authenticate`, `bind` and `close` |
 
 Each resource field is an object. Read its `value` together with its
 `sample_count`. A missing sample leaves `value` as `null`.
+
+Two latencies end at the same moment, when the last copy or notification of an
+operation arrives. `message_schedule_to_receive` starts when the operation was
+due, so it includes the delay of the tool. `message_write_start_to_receive`
+starts when the tool begins to write it, so it shows only the server and the
+connection. [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md) uses the second one.
 
 Latency histograms include successful operations only. Always read them
 together with the success counts. A low p99 with half of the messages missing
@@ -347,6 +353,11 @@ compare each pair. Never average percentiles across runs.
 To find a limit, repeat a workload while raising only `rate_per_second` or
 `connections`, and watch where the run turns degraded and why.
 
+To compare two releases, use `scripts/run-baselines.py compare`. It runs the
+loads of the table in [`docs/BENCHMARKS.md`](../../docs/BENCHMARKS.md) on two
+servers in turns. `scripts/run-baselines.py measure` measures one server and
+writes the tables and the charts of that document.
+
 ## Remote servers
 
 A remote run measures a server you deployed yourself. The tool never changes
@@ -419,3 +430,7 @@ For a `rooms` workload, the server must serve rooms at
 - **Shared hardware.** In local mode, the tool and the server compete for the
   same CPU, memory and scheduler. The tool can become the bottleneck before
   the server does.
+- **Late operations.** An operation that arrives after `operation_timeout_ms`
+  still takes a place of `max_in_flight` until the phase ends. When a server is
+  far behind, the late operations fill it, the tool stops sending, and the CPU
+  figures of that run become too low.

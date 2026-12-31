@@ -212,7 +212,6 @@ struct Active {
     on_time: bool,
     receive_start_attempted: bool,
     write_duration_attempted: bool,
-    expired: bool,
     connection_closed: bool,
     send_failed: bool,
     refused: bool,
@@ -254,6 +253,7 @@ pub struct Ledger {
     timeout: Duration,
     entries: Vec<LedgerEntry>,
     active: HashMap<u64, Active>,
+    expired_through: Instant,
     max_in_flight: usize,
     counters: CounterReport,
     histograms: BTreeMap<LatencyKind, LatencyHistogram>,
@@ -322,6 +322,7 @@ impl Ledger {
             timeout,
             entries,
             active,
+            expired_through: context.start,
             max_in_flight,
             counters: CounterReport {
                 planned,
@@ -439,7 +440,6 @@ impl Ledger {
                 on_time: false,
                 receive_start_attempted: false,
                 write_duration_attempted: false,
-                expired: false,
                 connection_closed: false,
                 send_failed: false,
                 refused: false,
@@ -541,12 +541,9 @@ impl Ledger {
         Ok(())
     }
 
+    /// Every event loop turn calls this, so it must not visit the operations in flight.
     pub fn expire_through(&mut self, now: Instant) -> BenchResult<()> {
-        for active in self.active.values_mut() {
-            if active.deadline <= now {
-                active.expired = true;
-            }
-        }
+        self.expired_through = self.expired_through.max(now);
         Ok(())
     }
 
@@ -943,7 +940,10 @@ impl Ledger {
             Termination::Completed => {}
         }
         let may_finalize = reason.barrier == PhaseBarrier::RetiredAndDrained
-            || self.active.values().all(|active| active.expired);
+            || self
+                .active
+                .values()
+                .all(|active| active.deadline <= self.expired_through);
         if !may_finalize {
             self.reason(ReasonCode::AccountingError);
         }

@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="800" height="400" viewBox="0 0 800 400">
+<title>Chat</title>
+<style>
+text { font: 13px system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: #59636e }
+.title { font-size: 16px; font-weight: 600 }
+.title, .name { fill: #1f2328 }
+.card, .hollow { fill: #ffffff }
+.grid { stroke: #e4e8ec }
+.line0 { color: #1f6fd0 } .line1 { color: #c2500f } .line2 { color: #00836a }
+@media (prefers-color-scheme: dark) {
+text { fill: #9198a1 }
+.title, .name { fill: #f0f6fc }
+.card, .hollow { fill: #0d1117 }
+.grid { stroke: #262c34 }
+.line0 { color: #4a9bf0 } .line1 { color: #e5692c } .line2 { color: #00b795 }
+}
+</style>
+<rect class="card" width="800" height="400" rx="6"/>
+<text x="20" y="30" class="title" text-anchor="start">Chat</text>
+<text x="20" y="52" class="" text-anchor="start">Time from sending a message until it arrives, for a server with 1, 2 and 4 worker threads</text>
+<text x="20" y="72" class="" text-anchor="start">Half of the measured times are shorter than p50, and 99% are shorter than p99.</text>
+<path class="grid" d="M72 344.0H780"/>
+<text x="64" y="348.0" class="" text-anchor="end">0.1</text>
+<path class="grid" d="M72 318.0H780"/>
+<text x="64" y="322.0" class="" text-anchor="end">0.3</text>
+<path class="grid" d="M72 289.5H780"/>
+<text x="64" y="293.5" class="" text-anchor="end">1</text>
+<path class="grid" d="M72 263.5H780"/>
+<text x="64" y="267.5" class="" text-anchor="end">3</text>
+<path class="grid" d="M72 235.0H780"/>
+<text x="64" y="239.0" class="" text-anchor="end">10</text>
+<path class="grid" d="M72 209.0H780"/>
+<text x="64" y="213.0" class="" text-anchor="end">30</text>
+<path class="grid" d="M72 180.5H780"/>
+<text x="64" y="184.5" class="" text-anchor="end">100</text>
+<path class="grid" d="M72 154.5H780"/>
+<text x="64" y="158.5" class="" text-anchor="end">300</text>
+<path class="grid" d="M72 126.0H780"/>
+<text x="64" y="130.0" class="" text-anchor="end">1,000 ms</text>
+<text x="120.0" y="364" class="" text-anchor="middle">1,000</text>
+<text x="257.7" y="364" class="" text-anchor="middle">3,000</text>
+<text x="408.6" y="364" class="" text-anchor="middle">10,000</text>
+<text x="546.2" y="364" class="" text-anchor="middle">30,000</text>
+<text x="697.1" y="364" class="" text-anchor="middle">100,000</text>
+<text x="426.0" y="384" class="" text-anchor="middle">messages per second</text>
+<text x="20" y="104" class="" text-anchor="start">First load not delivered in full:</text>
+<g class="line0" stroke="currentColor" stroke-width="2" fill="none">
+<path d="M120.0 327.5L257.7 323.8L408.6 303.4L495.4 291.3L546.2 288.8L582.3 161.6"/>
+<path d="M582.3 161.6L633.1 108" stroke-width="1"/>
+<circle cx="120.0" cy="327.5" r="3.5" fill="currentColor"/>
+<circle cx="257.7" cy="323.8" r="3.5" fill="currentColor"/>
+<circle cx="408.6" cy="303.4" r="3.5" fill="currentColor"/>
+<circle cx="495.4" cy="291.3" r="3.5" fill="currentColor"/>
+<circle cx="546.2" cy="288.8" r="3.5" fill="currentColor"/>
+<circle cx="582.3" cy="161.6" r="3.5" fill="currentColor"/>
+<path d="M120.0 305.7L257.7 303.2L408.6 290.7L495.4 274.6L546.2 272.0L582.3 151.6" stroke-dasharray="6 4"/>
+<path d="M582.3 151.6L633.1 108" stroke-width="1"/>
+<circle cx="120.0" cy="305.7" r="3.5" class="hollow"/>
+<circle cx="257.7" cy="303.2" r="3.5" class="hollow"/>
+<circle cx="408.6" cy="290.7" r="3.5" class="hollow"/>
+<circle cx="495.4" cy="274.6" r="3.5" class="hollow"/>
+<circle cx="546.2" cy="272.0" r="3.5" class="hollow"/>
+<circle cx="582.3" cy="151.6" r="3.5" class="hollow"/>
+<path d="M628.1 95l10 10m0-10l-10 10"/>
+</g>
+<text x="633.1" y="88" class="name" text-anchor="middle">1 thread</text>
+<g class="line1" stroke="currentColor" stroke-width="2" fill="none">
+<path d="M120.0 313.8L257.7 325.8L408.6 309.4L495.4 304.1L546.2 299.8L582.3 293.5L633.1 290.3L669.1 193.6"/>
+<path d="M669.1 193.6L697.1 108" stroke-width="1"/>
+<circle cx="120.0" cy="313.8" r="3.5" fill="currentColor"/>
+<circle cx="257.7" cy="325.8" r="3.5" fill="currentColor"/>
+<circle cx="408.6" cy="309.4" r="3.5" fill="currentColor"/>
+<circle cx="495.4" cy="304.1" r="3.5" fill="currentColor"/>
+<circle cx="546.2" cy="299.8" r="3.5" fill="currentColor"/>
+<circle cx="582.3" cy="293.5" r="3.5" fill="currentColor"/>
+<circle cx="633.1" cy="290.3" r="3.5" fill="currentColor"/>
+<circle cx="669.1" cy="193.6" r="3.5" fill="currentColor"/>
+<path d="M120.0 299.6L257.7 307.5L408.6 297.6L495.4 288.9L546.2 286.8L582.3 274.4L633.1 268.7L669.1 132.2" stroke-dasharray="6 4"/>
+<path d="M669.1 132.2L697.1 108" stroke-width="1"/>
+<circle cx="120.0" cy="299.6" r="3.5" class="hollow"/>
+<circle cx="257.7" cy="307.5" r="3.5" class="hollow"/>
+<circle cx="408.6" cy="297.6" r="3.5" class="hollow"/>
+<circle cx="495.4" cy="288.9" r="3.5" class="hollow"/>
+<circle cx="546.2" cy="286.8" r="3.5" class="hollow"/>
+<circle cx="582.3" cy="274.4" r="3.5" class="hollow"/>
+<circle cx="633.1" cy="268.7" r="3.5" class="hollow"/>
+<circle cx="669.1" cy="132.2" r="3.5" class="hollow"/>
+<path d="M692.1 95l10 10m0-10l-10 10"/>
+</g>
+<text x="697.1" y="88" class="name" text-anchor="middle">2</text>
+<g class="line2" stroke="currentColor" stroke-width="2" fill="none">
+<path d="M120.0 309.0L257.7 314.8L408.6 317.2L495.4 313.0L546.2 311.2L582.3 305.1L633.1 296.3L669.1 295.3L697.1 293.0L719.9 294.7L739.3 221.1"/>
+<path d="M739.3 221.1L756.0 108" stroke-width="1"/>
+<circle cx="120.0" cy="309.0" r="3.5" fill="currentColor"/>
+<circle cx="257.7" cy="314.8" r="3.5" fill="currentColor"/>
+<circle cx="408.6" cy="317.2" r="3.5" fill="currentColor"/>
+<circle cx="495.4" cy="313.0" r="3.5" fill="currentColor"/>
+<circle cx="546.2" cy="311.2" r="3.5" fill="currentColor"/>
+<circle cx="582.3" cy="305.1" r="3.5" fill="currentColor"/>
+<circle cx="633.1" cy="296.3" r="3.5" fill="currentColor"/>
+<circle cx="669.1" cy="295.3" r="3.5" fill="currentColor"/>
+<circle cx="697.1" cy="293.0" r="3.5" fill="currentColor"/>
+<circle cx="719.9" cy="294.7" r="3.5" fill="currentColor"/>
+<circle cx="739.3" cy="221.1" r="3.5" fill="currentColor"/>
+<path d="M120.0 298.8L257.7 299.6L408.6 301.7L495.4 295.1L546.2 290.8L582.3 285.8L633.1 276.5L669.1 274.8L697.1 270.1L719.9 268.0L739.3 190.9" stroke-dasharray="6 4"/>
+<path d="M739.3 190.9L756.0 108" stroke-width="1"/>
+<circle cx="120.0" cy="298.8" r="3.5" class="hollow"/>
+<circle cx="257.7" cy="299.6" r="3.5" class="hollow"/>
+<circle cx="408.6" cy="301.7" r="3.5" class="hollow"/>
+<circle cx="495.4" cy="295.1" r="3.5" class="hollow"/>
+<circle cx="546.2" cy="290.8" r="3.5" class="hollow"/>
+<circle cx="582.3" cy="285.8" r="3.5" class="hollow"/>
+<circle cx="633.1" cy="276.5" r="3.5" class="hollow"/>
+<circle cx="669.1" cy="274.8" r="3.5" class="hollow"/>
+<circle cx="697.1" cy="270.1" r="3.5" class="hollow"/>
+<circle cx="719.9" cy="268.0" r="3.5" class="hollow"/>
+<circle cx="739.3" cy="190.9" r="3.5" class="hollow"/>
+<path d="M751.0 95l10 10m0-10l-10 10"/>
+</g>
+<text x="756.0" y="88" class="name" text-anchor="middle">4</text>
+<text x="110" y="320.8" class="name" text-anchor="end">p50</text>
+<text x="110" y="305.4" class="name" text-anchor="end">p99</text>
+</svg>

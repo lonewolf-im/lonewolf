@@ -356,9 +356,11 @@ order may change when feature dependencies permit it.
 Define each release's scope and verification checks for the features and
 dependencies it includes. Verify their interaction with existing supported
 features, including failure and shutdown paths. Apply checks for deferred
-features when those features are introduced. Before each minor release, repeat
-the [benchmark baselines](BENCHMARKS.md). Release notes must identify the
-shipped capabilities and the compliance level established by the evidence.
+features when those features are introduced. Each minor release needs new figures
+in the [benchmarks](BENCHMARKS.md), measured on the commit of the release, and a
+comparison with the release before in its pull request. A patch release needs
+neither. Release notes must identify the shipped capabilities and the compliance
+level established by the evidence.
 
 Retain the single-node deployment throughout this roadmap. Preserve the project's
 allocation, logging, dependency, configuration-reference, and test-organization

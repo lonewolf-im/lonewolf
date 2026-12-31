@@ -31,12 +31,16 @@ def chart(title, subtitle, unit, ticks, lines):
     steps = [factor * 10.0 ** power for power in range(-3, 6) for factor in (1, 3)]
     low = max(step for step in steps if step <= min(values))
     high = min(step for step in steps if step >= max(values))
+    ends = [end for *_, end in lines if end]
+    # A name goes above its cross, or beside the last point without a cross or with another cross near it.
+    above = [end and sum(max(end, other) < 1.3 * min(end, other) for other in ends) == 1 for *_, end in lines]
+    margin = 24 if all(over or not name for over, (name, *_) in zip(above, lines)) else 64
 
     def scale(value, start, end, first, last):
         return first + (last - first) * math.log(value / start) / math.log(end / start)
 
     def x(load):
-        return round(scale(load, min(loads), max(loads), LEFT + 48, RIGHT - 24), 1)
+        return round(scale(load, min(loads), max(loads), LEFT + 48, RIGHT - margin), 1)
 
     def y(value):
         return round(scale(value, low, high, BOTTOM, TOP), 1)
@@ -52,12 +56,13 @@ def chart(title, subtitle, unit, ticks, lines):
         if low <= value <= high:
             body.append(f'<path class="grid" d="M{LEFT} {y(value)}H{RIGHT}"/>')
             text(LEFT - 8, y(value) + 4, f"{value:,g}" + " ms" * (value == high), anchor="end")
-    for load in ticks:
+    for load in [tick for tick in ticks if tick <= max(loads)]:
         text(x(load), BOTTOM + 20, f"{load:,}", anchor="middle")
     text((LEFT + RIGHT) / 2, BOTTOM + 40, unit, anchor="middle")
-    ended = any(end for *_, end in lines)
-    text(20, TOP - 22, "First load not delivered in full:" if ended else "Every load was delivered in full.")
+    some = ":" if len(ends) == len(lines) else ", if any:"
+    text(20, TOP - 22, f"First load not delivered in full{some}" if ends else "Every load was delivered in full.")
 
+    beside = []
     for number, (name, points, end) in enumerate(lines):
         body.append(f'<g class="line{number}" stroke="currentColor" stroke-width="2" fill="none">')
         for column, dash, dot in ((1, "", 'fill="currentColor"'), (2, ' stroke-dasharray="6 4"', 'class="hollow"')):
@@ -69,8 +74,15 @@ def chart(title, subtitle, unit, ticks, lines):
         if end:
             body.append(f'<path d="M{x(end) - 5} {TOP - 31}l10 10m0-10l-10 10"/>')
         body.append("</g>")
-        if end:
+        if above[number]:
             text(x(end), TOP - 38, name or f"{end:,}", "name", "middle")
+        elif name:
+            beside.append((y(points[-1][1]), x(points[-1][0]), number, name))
+    height = HEIGHT
+    for down, across, number, name in sorted(beside, reverse=True):
+        height = min(down, height - 14)
+        body.append(f'<path class="line{number}" stroke="currentColor" d="M{across} {down}L{RIGHT - 52} {height}"/>')
+        text(RIGHT - 50, height + 4, name, "name")
     for column, name in ((1, "p50"), (2, "p99")):
         starts = [y(points[0][column]) for _, points, _ in lines]
         text(LEFT + 38, round(sum(starts) / len(starts), 1) + 4, name, "name", "end")

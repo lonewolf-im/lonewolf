@@ -1,4 +1,7 @@
+import itertools
+import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -302,8 +305,9 @@ assert Path(os.environ["TMPDIR"]) == output.parent
 label, _, number = output.name.removesuffix("-repeated").rpartition("-")
 number, repeated = int(number), output.name.endswith("-repeated")
 rate = scenario.get("rate_per_second", 0)
-limits = dict(messages=30_000 * target["server_workers"], pep=800, churn=2_500)
-passed = rate <= limits.get(kind, rate) and (repeated or (kind, number) != ("idle", 2))
+limits = dict(messages_1=30_000, messages_2=60_000, messages_4=120_000, pep_2=800, churn_1=2_500)
+limits.update(json.loads(os.environ["LIMITS"]))
+passed = rate <= limits.get(f"{{kind}}_{{target['server_workers']}}", rate) and (repeated or (kind, number) != ("idle", 2))
 status, code = ("passed", 0) if passed else ("degraded", 3)
 if (output.parent / "stop").exists() and output.name == "pep-100-2":
     status, code = "interrupted", 130
@@ -327,13 +331,15 @@ sys.exit(code)
 """)
         self.bench.chmod(0o700)
 
-    def run_script(self, command, *options):
+    def run_script(self, command, *options, **limits):
         result = subprocess.run([sys.executable, "-B", SCRIPTS / "run-baselines.py", command, "--bench", self.bench,
-                                 "--output", self.root / command, *options], capture_output=True, text=True)
+                                 "--output", self.root / command, *options], capture_output=True, text=True,
+                                env={**os.environ, "LIMITS": json.dumps(limits)})
         return result, result.stderr.replace(":", "").split()
 
-    def measure(self):
-        return self.run_script("measure", "--server", self.root / "new", "--rounds", "2", "--images", self.root / "images")
+    def measure(self, rounds=2, **limits):
+        return self.run_script("measure", "--server", self.root / "new", "--rounds", str(rounds),
+                               "--images", self.root / "images", **limits)
 
     def test_a_measurement_continues_and_each_curve_ends_at_its_limit(self):
         stop = self.root / "measure/stop"
@@ -374,6 +380,34 @@ sys.exit(code)
         result, runs = self.measure()
         self.assertEqual(result.returncode, 1)
         self.assertIn("chat-1-1000.toml is from another program or load.", result.stderr)
+
+    def test_every_curve_has_a_name_inside_the_image(self):
+        for one, two, four, strip in (
+            (30_000, 60_000, 160_000, "First load not delivered in full, if any:"),
+            (160_000, 160_000, 160_000, "Every load was delivered in full."),
+            (100_000, 100_000, 100_000, "First load not delivered in full:"),
+            (100_000, 120_000, 160_000, "First load not delivered in full, if any:"),
+            (10_000, 30_000, 60_000, "First load not delivered in full:"),
+        ):
+            with self.subTest(one=one, two=two, four=four):
+                shutil.rmtree(self.root / "measure", ignore_errors=True)
+                result, _ = self.measure(rounds=1, messages_1=one, messages_2=two, messages_4=four)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                image = ElementTree.parse(self.root / "images/chat.svg").getroot()
+                texts = image.findall("{*}text")
+                last = max(float(dot.get("cx")) for dot in image.findall(".//{*}circle"))
+                self.assertIn(strip, [text.text for text in texts])
+                boxes = {}
+                for text in texts:
+                    width = 7 * len(text.text)
+                    left = float(text.get("x")) - width * {"start": 0, "middle": 0.5, "end": 1}[text.get("text-anchor")]
+                    self.assertTrue(0 <= left and left + width <= 800, text.text)
+                    if text.get("class") == "name":
+                        self.assertTrue(left > last or text.get("text-anchor") != "start", text.text)
+                        boxes[text.text] = left, left + width, float(text.get("y"))
+                self.assertEqual(sorted(boxes), ["1 thread", "2", "4", "p50", "p99"])
+                for (name, (left, right, down)), (other, (start, end, height)) in itertools.combinations(boxes.items(), 2):
+                    self.assertTrue(right <= start or end <= left or abs(down - height) >= 13, (name, other))
 
     def test_two_servers_take_turns_and_only_clear_differences_are_shown(self):
         servers = ["--baseline", self.root / "old", "--candidate", self.root / "new", "--baseline-lacks", "pep"]

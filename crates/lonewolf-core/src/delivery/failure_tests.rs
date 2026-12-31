@@ -47,19 +47,20 @@ pub(crate) fn seeded_error(kind: StorageErrorKind) -> StorageError {
     StorageError::with_source(kind, std::io::Error::other(SENSITIVE_SOURCE))
 }
 
-struct FailedCommit {
-    kind: StorageErrorKind,
+struct HeldCommit {
+    error: Option<StorageErrorKind>,
     release: oneshot::Receiver<()>,
     transaction: Option<lonewolf_storage::RedbWrite>,
 }
 
-pub(crate) fn fail_commit(
+fn held_commit(
     transaction: lonewolf_storage::RedbWrite,
+    error: Option<StorageErrorKind>,
 ) -> (impl WriteTransaction, oneshot::Sender<()>) {
     let (release, blocked) = oneshot::channel();
     (
-        FailedCommit {
-            kind: StorageErrorKind::Unavailable,
+        HeldCommit {
+            error,
             release: blocked,
             transaction: Some(transaction),
         },
@@ -67,21 +68,42 @@ pub(crate) fn fail_commit(
     )
 }
 
-impl ReadTransaction for FailedCommit {}
-impl WriteTransaction for FailedCommit {
+/// The commit fails when the returned sender is used or dropped.
+pub(crate) fn fail_commit(
+    transaction: lonewolf_storage::RedbWrite,
+) -> (impl WriteTransaction, oneshot::Sender<()>) {
+    held_commit(transaction, Some(StorageErrorKind::Unavailable))
+}
+
+/// New views show the commit, but its future ends only when the returned sender is used or dropped.
+pub(crate) fn hold_commit(
+    transaction: lonewolf_storage::RedbWrite,
+) -> (impl WriteTransaction, oneshot::Sender<()>) {
+    held_commit(transaction, None)
+}
+
+impl ReadTransaction for HeldCommit {}
+impl WriteTransaction for HeldCommit {
     async fn commit_observed(
         self,
         mut observer: impl lonewolf_storage::CommitObserver,
     ) -> Result<(), StorageError> {
+        let Some(error) = self.error else {
+            if let Some(transaction) = self.transaction {
+                transaction.commit_observed(observer).await?;
+            }
+            let _ = self.release.await;
+            return Ok(());
+        };
         let _ = self.release.await;
         observer.before_commit();
         drop(self.transaction);
         observer.after_commit(false);
-        Err(seeded_error(self.kind))
+        Err(seeded_error(error))
     }
 }
 
-impl AccountReads for FailedCommit {
+impl AccountReads for HeldCommit {
     async fn account(&self, _key: &AccountKey) -> Result<Option<Account>, AccountError> {
         unreachable!("commit test cannot use storage operations")
     }
@@ -101,7 +123,7 @@ impl AccountReads for FailedCommit {
     }
 }
 
-impl AccountWrites for FailedCommit {
+impl AccountWrites for HeldCommit {
     async fn create_account(&mut self, _account: NewAccount) -> Result<(), AccountError> {
         unreachable!("commit test cannot use storage operations")
     }
@@ -117,13 +139,13 @@ impl AccountWrites for FailedCommit {
     }
 }
 
-impl VCardReads for FailedCommit {
+impl VCardReads for HeldCommit {
     async fn vcard(&self, _: &AccountKey) -> Result<Option<StoredVCard>, VCardError> {
         unreachable!("commit test cannot use storage operations")
     }
 }
 
-impl VCardWrites for FailedCommit {
+impl VCardWrites for HeldCommit {
     async fn replace_vcard(
         &mut self,
         _: &AccountKey,
@@ -138,7 +160,7 @@ impl VCardWrites for FailedCommit {
     }
 }
 
-impl MucRoomReads for FailedCommit {
+impl MucRoomReads for HeldCommit {
     async fn muc_rooms_after(
         &self,
         _: &str,
@@ -159,7 +181,7 @@ impl MucRoomReads for FailedCommit {
     }
 }
 
-impl MucRoomWrites for FailedCommit {
+impl MucRoomWrites for HeldCommit {
     async fn put_muc_room(&mut self, _: &str, _: &str, _: &[u8]) -> Result<(), MucRoomError> {
         unreachable!("commit test cannot use storage operations")
     }
@@ -188,7 +210,7 @@ impl MucRoomWrites for FailedCommit {
     }
 }
 
-impl PrivateXmlReads for FailedCommit {
+impl PrivateXmlReads for HeldCommit {
     async fn private_xml(
         &self,
         _: &AccountKey,
@@ -206,7 +228,7 @@ impl PrivateXmlReads for FailedCommit {
     }
 }
 
-impl PrivateXmlWrites for FailedCommit {
+impl PrivateXmlWrites for HeldCommit {
     async fn update_private_xml(
         &mut self,
         _: &AccountKey,
@@ -221,7 +243,7 @@ impl PrivateXmlWrites for FailedCommit {
     }
 }
 
-impl PubsubReads for FailedCommit {
+impl PubsubReads for HeldCommit {
     async fn pubsub_node(&self, _: &str, _: &str) -> Result<Option<StoredPubsubNode>, PubsubError> {
         unreachable!("commit test cannot use storage operations")
     }
@@ -297,7 +319,7 @@ impl PubsubReads for FailedCommit {
     }
 }
 
-impl PubsubWrites for FailedCommit {
+impl PubsubWrites for HeldCommit {
     async fn create_pubsub_node(
         &mut self,
         _: &str,
@@ -371,7 +393,7 @@ impl PubsubWrites for FailedCommit {
     }
 }
 
-impl BlockingReads for FailedCommit {
+impl BlockingReads for HeldCommit {
     async fn blocklist(&self, _: &AccountKey) -> Result<Vec<RosterJid>, BlockError> {
         unreachable!("commit test cannot use storage operations")
     }
@@ -381,7 +403,7 @@ impl BlockingReads for FailedCommit {
     }
 }
 
-impl BlockingWrites for FailedCommit {
+impl BlockingWrites for HeldCommit {
     async fn change_blocklist(
         &mut self,
         _: &AccountKey,
@@ -395,7 +417,7 @@ impl BlockingWrites for FailedCommit {
     }
 }
 
-impl OfflineReads for FailedCommit {
+impl OfflineReads for HeldCommit {
     async fn offline_messages(
         &self,
         _owner: &AccountKey,
@@ -425,7 +447,7 @@ impl OfflineReads for FailedCommit {
     }
 }
 
-impl OfflineWrites for FailedCommit {
+impl OfflineWrites for HeldCommit {
     async fn push_offline_message(
         &mut self,
         _owner: &AccountKey,
@@ -453,7 +475,7 @@ impl OfflineWrites for FailedCommit {
     }
 }
 
-impl RosterReads for FailedCommit {
+impl RosterReads for HeldCommit {
     async fn roster(
         &self,
         _owner: &AccountKey,
@@ -547,7 +569,7 @@ impl RosterReads for FailedCommit {
     }
 }
 
-impl RosterWrites for FailedCommit {
+impl RosterWrites for HeldCommit {
     type Snapshot = Self;
     async fn put_roster_item(
         &mut self,
@@ -636,8 +658,8 @@ fn detached_commit_failures_keep_categories_and_finish_after_requester_cancellat
                 let pending = commit_and_deliver(
                     group.start(),
                     Order::new(),
-                    FailedCommit {
-                        kind,
+                    HeldCommit {
+                        error: Some(kind),
                         release: blocked,
                         transaction: None,
                     },

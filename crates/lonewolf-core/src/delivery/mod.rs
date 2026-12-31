@@ -24,7 +24,7 @@ use lonewolf_extension::{Deliver, Effects, ExtensionFuture};
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::offline::OfflineSequence;
 use lonewolf_storage::roster::RosterJid;
-use lonewolf_storage::{RedbRead, RedbStorage, RedbWrite, StorageError, WriteTransaction};
+use lonewolf_storage::{RedbRead, RedbStorage, StorageError, WriteTransaction};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{IqType, StanzaKind, StanzaType};
@@ -346,7 +346,7 @@ pub(crate) struct StoreAdmission {
 pub(crate) fn commit_and_store<A: ChunkAllocator + Clone + 'static>(
     guard: WorkGuard,
     router: RouterHandle<A>,
-    transaction: RedbWrite,
+    transaction: impl WriteTransaction + 'static,
     handler: Arc<dyn MessageHandler<A, RedbStorage>>,
     stored: StoredDelivery<A>,
 ) -> Pending<Result<StoreAdmission, EffectsError>> {

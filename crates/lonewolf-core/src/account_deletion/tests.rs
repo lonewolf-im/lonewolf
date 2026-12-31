@@ -5,13 +5,15 @@ use std::error::Error;
 use std::future::Future;
 use std::io;
 use std::num::NonZeroUsize;
-use std::pin::pin;
-use std::sync::Arc;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use compio::runtime::Runtime;
 use compio::time::sleep;
+use futures_channel::oneshot;
+use futures_util::future::{Either, join, select};
 use futures_util::{FutureExt, poll, select_biased};
 use lonewolf_admin::DeleterError;
 use lonewolf_auth::scram::{
@@ -20,6 +22,7 @@ use lonewolf_auth::scram::{
 use lonewolf_extension::account::AccountHandler;
 use lonewolf_extension::blocking::Blocking;
 use lonewolf_extension::delivery::{HandlerError, HostLookup};
+use lonewolf_extension::service::Sent;
 use lonewolf_extension::{
     Deliver, Effects, Extension, ExtensionFuture, Extensions, RegistrationError, Slots,
 };
@@ -45,10 +48,15 @@ use redb::{
 
 use super::delete;
 use crate::config::{Config, HostConfig, HostTlsConfig, HostTlsSource};
+use crate::delivery::WorkGroup;
 use crate::hosts::Hosts;
-use crate::router::local::{LocalRouter, RetireCause, SessionLiveness};
+use crate::order::Order;
+use crate::router::local::{LocalRouter, Registration, RetireCause, SessionLiveness};
 use crate::router::{RoutedStanza, Router};
 use crate::s2s::outbound::test_support::{AdmissionState, Fixture as RemoteFixture};
+use crate::stages::Stage;
+use crate::stages::account::send_headline;
+use crate::stages::ingress::{Origin, message};
 use crate::test_time::timeout;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -414,10 +422,42 @@ fn deletion_waits_for_older_effects_before_session_retirement_and_completion() -
     })
 }
 
+type HeldSync = (oneshot::Sender<()>, mpsc::Receiver<()>);
+
 #[derive(Clone, Debug, Default)]
 struct FailingSyncBackend {
     inner: Arc<InMemoryBackend>,
     fail_next_sync: Arc<AtomicBool>,
+    held_sync: Arc<PlMutex<Option<HeldSync>>>,
+}
+
+impl FailingSyncBackend {
+    fn hold_next_sync(&self) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+        let (entered, held) = oneshot::channel();
+        let (free, release) = mpsc::channel();
+        *self.held_sync.lock() = Some((entered, release));
+        (held, free)
+    }
+
+    /// Runs the deletion into its commit, which continues when the returned sender is dropped.
+    async fn hold_commit(
+        &self,
+        mut deletion: Pin<&mut impl Future<Output = Result<bool, DeleterError>>>,
+        order: &Arc<Order>,
+    ) -> TestResult<mpsc::Sender<()>> {
+        let (mut held, mut free) = self.hold_next_sync();
+        loop {
+            let Either::Right((Ok(()), _)) = select(deletion.as_mut(), held).await else {
+                return Err("the deletion ended before its commit".into());
+            };
+            // A table that grows also syncs, but only the commit has the ordering lock.
+            let lock = order.fix(Vec::new(), async { TestResult::Ok(()) });
+            if lock.now_or_never().is_none() {
+                return Ok(free);
+            }
+            (held, free) = self.hold_next_sync();
+        }
+    }
 }
 
 impl StorageBackend for FailingSyncBackend {
@@ -434,6 +474,11 @@ impl StorageBackend for FailingSyncBackend {
     }
 
     fn sync_data(&self) -> Result<(), BackendError> {
+        let held = self.held_sync.lock().take();
+        if let Some((entered, release)) = held {
+            let _ = entered.send(());
+            let _ = release.recv();
+        }
         self.inner.sync_data()?;
         if self.fail_next_sync.swap(false, Ordering::SeqCst) {
             Err(io::Error::other("injected sync failure").into())
@@ -1167,6 +1212,251 @@ fn account_sends_during_deletion_follow_the_deleted_accounts_blocklist() -> Test
             .finish(Instant::now() + Duration::from_secs(1))
             .await?;
         router.shutdown().await?;
+        Ok(())
+    })
+}
+
+struct BlockedContact {
+    storage: RedbStorage,
+    router: Router<GlobalChunkAllocator>,
+    alice: Registration<GlobalChunkAllocator>,
+    bob: Registration<GlobalChunkAllocator>,
+}
+
+impl BlockedContact {
+    async fn new(backend: impl StorageBackend) -> TestResult<Self> {
+        let storage = storage(backend)?;
+        let mut extensions = Extensions::default();
+        extensions.register(Arc::new(Blocking))?;
+        let hosts = BTreeMap::from([("example.com".to_owned(), other_host())]);
+        let router = Router::new(
+            Hosts::new(&hosts, None)?,
+            LocalRouter::new(GlobalChunkAllocator),
+        )
+        .with_extensions(BTreeMap::from([(
+            "example.com".to_owned(),
+            extensions.enable_host("example.com", ["blocking"])?,
+        )]));
+        let (alice, bob) = (key("alice@example.com")?, key("bob@example.com")?);
+        seed(&storage, &alice, CARD).await?;
+        seed(&storage, &bob, OTHER_CARD).await?;
+        let mut writer = storage.begin_write().await?;
+        writer
+            .change_blocklist(&alice, BlockChange::Block(&[RosterJid::from(&bob)]))
+            .await?;
+        writer.commit().await?;
+        let handle = router.handle();
+        let limit = NonZeroUsize::MIN;
+        Ok(Self {
+            storage,
+            alice: handle.register(&alice, Some("desk"), limit).await?,
+            bob: handle.register(&bob, Some("desk"), limit).await?,
+            router,
+        })
+    }
+
+    fn parties(&self, sender: &str) -> [&Registration<GlobalChunkAllocator>; 2] {
+        match sender {
+            "alice" => [&self.alice, &self.bob],
+            _ => [&self.bob, &self.alice],
+        }
+    }
+
+    /// Runs the deletion of Alice until it is stored and has its place in the order.
+    async fn store(
+        &self,
+        deletion: Pin<&mut impl Future<Output = Result<bool, DeleterError>>>,
+    ) -> TestResult {
+        let stored = pin!(async {
+            let alice = self.alice.account();
+            while self
+                .storage
+                .begin_read()
+                .await?
+                .account(alice)
+                .await?
+                .is_some()
+            {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let handle = self.router.handle();
+            let next = handle.order().fix(Vec::new(), async { Ok(()) });
+            next.await.map(drop)
+        });
+        match select(deletion, stored).await {
+            Either::Left(_) => Err("the deletion ended first".into()),
+            Either::Right((stored, _)) => stored,
+        }
+    }
+
+    async fn finish(self) -> TestResult {
+        drop((self.alice, self.bob));
+        self.router.shutdown().await?;
+        Ok(())
+    }
+}
+
+#[test]
+fn a_blocked_contact_is_refused_until_the_sessions_of_a_deleted_account_are_closed() -> TestResult {
+    run_test(async {
+        for from in ["alice", "bob"] {
+            let backend = FailingSyncBackend::default();
+            let scene = BlockedContact::new(backend.clone()).await?;
+            let (storage, handle) = (&scene.storage, scene.router.handle());
+            let [sender, recipient] = scene.parties(from);
+            let mut work = WorkGroup::new();
+            let stage = Stage {
+                router: &handle,
+                storage,
+                allocator: &GlobalChunkAllocator,
+                work: &work.handle(),
+            };
+            let xml = format!(
+                "<message type='chat' from='{}' to='{}'><body>1</body></message>",
+                sender.full_jid(),
+                recipient.full_jid()
+            );
+            let stanza = crate::retention_fixtures::parse(&xml, GlobalChunkAllocator).await?;
+
+            let alice = scene.alice.account();
+            let mut deletion = Box::pin(delete(alice, storage, &handle, &GlobalChunkAllocator));
+            drop(
+                backend
+                    .hold_commit(deletion.as_mut(), handle.order())
+                    .await?,
+            );
+            while storage.begin_read().await?.account(alice).await?.is_some() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            let origin = Origin::Session(sender);
+            let message = message::handle(
+                &stage,
+                &origin,
+                RoutedStanza::from_parsed(stanza),
+                MessageType::Chat,
+            );
+            let (sent, deleted) = join(message, deletion).await;
+            sent.map_err(|_| "the message failed")?;
+            assert!(deleted?);
+            assert!(recipient.take_queued().is_empty(), "from {from}");
+            work.drain().await;
+            scene.finish().await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn a_view_that_opens_after_a_deletion_is_stored_is_used_after_the_sessions_are_closed() -> TestResult
+{
+    run_test(async {
+        let scene = BlockedContact::new(InMemoryBackend::new()).await?;
+        let handle = scene.router.handle();
+        let (alice, bob) = (scene.alice.account(), scene.bob.account());
+        let session = scene.alice.liveness();
+        let (open, opened) = oneshot::channel::<()>();
+        let opened = opened.shared();
+        let mut message = Box::pin(async {
+            let accounts = vec![bob.clone(), alice.clone()];
+            let view = async || {
+                let _ = opened.clone().await;
+                scene.storage.begin_read().await
+            };
+            let (view, mut ticket) = handle.order().read(accounts, view).await?;
+            ticket.turn().await;
+            TestResult::Ok((view.blocklist(alice).await?.len(), session.is_alive()))
+        });
+        assert!(poll!(message.as_mut()).is_pending());
+        let mut deletion = Box::pin(delete(
+            alice,
+            &scene.storage,
+            &handle,
+            &GlobalChunkAllocator,
+        ));
+        scene.store(deletion.as_mut()).await?;
+        open.send(()).map_err(|()| "the message is gone")?;
+        let (message, deleted) = join(message, deletion).await;
+        assert!(deleted?);
+        assert_eq!(message?, (0, false));
+        scene.finish().await
+    })
+}
+
+#[test]
+fn a_headline_on_its_way_is_refused_when_one_of_its_accounts_is_deleted() -> TestResult {
+    run_test(async {
+        for from in ["alice", "bob"] {
+            let scene = BlockedContact::new(InMemoryBackend::new()).await?;
+            let handle = scene.router.handle();
+            let [sender, recipient] = scene.parties(from);
+            let mut work = WorkGroup::new();
+            let stage = Stage {
+                router: &handle,
+                storage: &scene.storage,
+                allocator: &GlobalChunkAllocator,
+                work: &work.handle(),
+            };
+            let xml = format!(
+                "<message type='headline' from='{}' to='{}'/>",
+                sender.account().as_str(),
+                recipient.full_jid()
+            );
+            let stanza = crate::retention_fixtures::parse(&xml, GlobalChunkAllocator).await?;
+            let unrelated = vec![key("carol@example.com")?];
+            let open_sessions = handle.order().ticket(unrelated);
+            let stanza = RoutedStanza::from_parsed(stanza);
+            let headline = send_headline(&stage, None, false, stanza).shared();
+            headline.clone().now_or_never();
+            let alice = scene.alice.account();
+            let mut deletion = Box::pin(delete(
+                alice,
+                &scene.storage,
+                &handle,
+                &GlobalChunkAllocator,
+            ));
+            scene.store(deletion.as_mut()).await?;
+            assert_eq!(headline.await, Sent::Filtered, "from {from}");
+            assert!(scene.alice.liveness().is_alive());
+            assert!(recipient.take_queued().is_empty(), "from {from}");
+            drop(open_sessions);
+            assert!(deletion.await?);
+            work.drain().await;
+            scene.finish().await?;
+        }
+        Ok(())
+    })
+}
+
+#[test]
+fn views_do_not_wait_for_the_lock_after_a_deletion_that_failed_or_was_cancelled() -> TestResult {
+    run_test(async {
+        for cancelled in [true, false] {
+            let backend = FailingSyncBackend::default();
+            let storage = storage(backend.clone())?;
+            let router = router()?;
+            let handle = router.handle();
+            let alice = key("alice@example.com")?;
+            seed(&storage, &alice, CARD).await?;
+            {
+                let mut deletion = pin!(delete(&alice, &storage, &handle, &GlobalChunkAllocator));
+                let commit = backend
+                    .hold_commit(deletion.as_mut(), handle.order())
+                    .await?;
+                if !cancelled {
+                    backend.fail_next_sync.store(true, Ordering::SeqCst);
+                    drop(commit);
+                    assert!(deletion.await.is_err());
+                }
+            }
+            let (_stored, commit) = oneshot::channel::<()>();
+            let mut change = pin!(handle.order().fix(Vec::new(), commit));
+            assert!(poll!(change.as_mut()).is_pending());
+            let read = handle
+                .order()
+                .read(vec![alice], async || TestResult::Ok(()));
+            assert!(read.now_or_never().is_some(), "cancelled: {cancelled}");
+            router.shutdown().await?;
+        }
         Ok(())
     })
 }

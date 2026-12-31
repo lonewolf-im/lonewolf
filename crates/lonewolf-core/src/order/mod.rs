@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
@@ -11,7 +11,7 @@ use lonewolf_storage::metrics::DURATION_BUCKETS;
 use parking_lot::Mutex as PlMutex;
 use prometheus_client::metrics::histogram::Histogram;
 
-/// Orders deliveries by fixed storage view.
+/// Gives the deliveries and changes of each account one order.
 pub(crate) struct Order {
     lines: PlMutex<Lines>,
     /// Prevents a later commit from taking an earlier delivery ticket.
@@ -26,6 +26,7 @@ struct Lines {
     queues: HashMap<AccountKey, VecDeque<u64>>,
     waiting: BTreeMap<u64, Waiting>,
     globals: BTreeSet<u64>,
+    deleting: HashSet<AccountKey>,
 }
 
 struct Waiting {
@@ -50,6 +51,12 @@ pub(crate) struct Ticket {
     order: Arc<Order>,
     id: u64,
     ready: Option<oneshot::Receiver<()>>,
+    met_deletion: bool,
+}
+
+pub(crate) struct DeletionMark {
+    order: Arc<Order>,
+    account: AccountKey,
 }
 
 impl Order {
@@ -78,6 +85,50 @@ impl Order {
     ) -> Result<(T, Ticket), E> {
         self.fixing(async { Ok((fix.await?, self.admit(accounts, TicketKind::Accounts))) })
             .await
+    }
+
+    /// Takes a ticket and opens the newest view without the ordering lock.
+    /// The view can hold a change with a later ticket, so the caller must allow a change to take effect early.
+    pub(crate) async fn read<T, E>(
+        self: &Arc<Self>,
+        accounts: Vec<AccountKey>,
+        open: impl AsyncFn() -> Result<T, E>,
+    ) -> Result<(T, Ticket), E> {
+        // With the view first, a block could be stored and confirmed before a stanza that passed the old list gets its ticket.
+        let ticket = self.ticket(accounts);
+        let view = open().await?;
+        let Some(accounts) = self.accounts_in_deletion(&ticket) else {
+            return Ok((view, ticket));
+        };
+        drop((view, ticket));
+        let (view, mut ticket) = self.fix(accounts, open()).await?;
+        ticket.met_deletion = true;
+        Ok((view, ticket))
+    }
+
+    /// Takes a place in the order for work that needs no view.
+    pub(crate) fn ticket(self: &Arc<Self>, accounts: Vec<AccountKey>) -> Ticket {
+        self.admit(accounts, TicketKind::Accounts)
+    }
+
+    /// Makes new views of the account take the ordering lock while the mark exists.
+    /// Hold it from before the commit, which removes the blocklist, until the sessions are closed.
+    /// Only one deletion of an account may run at a time, because marks are not counted.
+    pub(crate) fn mark_deletion(self: &Arc<Self>, account: &AccountKey) -> DeletionMark {
+        self.lines.lock().deleting.insert(account.clone());
+        DeletionMark {
+            order: Arc::clone(self),
+            account: account.clone(),
+        }
+    }
+
+    fn accounts_in_deletion(&self, ticket: &Ticket) -> Option<Vec<AccountKey>> {
+        let lines = self.lines.lock();
+        let accounts = &lines.waiting.get(&ticket.id)?.accounts;
+        accounts
+            .iter()
+            .any(|account| lines.deleting.contains(account))
+            .then(|| accounts.clone())
     }
 
     pub(crate) async fn fix_directed_grant<T, E>(
@@ -168,6 +219,7 @@ impl Order {
             order: Arc::clone(self),
             id,
             ready: Some(readiness),
+            met_deletion: false,
         }
     }
 
@@ -270,6 +322,11 @@ impl Ticket {
             self.ready = None;
         }
     }
+
+    /// Reports that the view can lack the blocklist of an account whose sessions can stay open until this turn.
+    pub(crate) fn met_deletion(&self) -> bool {
+        self.met_deletion
+    }
 }
 
 impl Drop for Ticket {
@@ -278,5 +335,13 @@ impl Drop for Ticket {
     }
 }
 
+impl Drop for DeletionMark {
+    fn drop(&mut self) {
+        self.order.lines.lock().deleting.remove(&self.account);
+    }
+}
+
+#[cfg(test)]
+mod random_tests;
 #[cfg(test)]
 mod tests;

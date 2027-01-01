@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::{Jid, JidError};
@@ -14,8 +13,6 @@ use lonewolf_xmpp::stanza::{
     Stanza, StanzaBuilder, StanzaError, StanzaErrorClass, StanzaErrorCondition, StanzaErrorText,
     StanzaNamespace, StanzaRef, StanzaType, XML_NAMESPACE,
 };
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use super::invite::Invitation;
 use super::message::{DELAY_NAMESPACE, HISTORY_CEILING, SUBJECT_CEILING, room_claims};
@@ -32,10 +29,9 @@ use super::{
 use crate::delivery::DeliveryError;
 use crate::retained::{self, Skip};
 use crate::service::ServiceSender;
+use crate::time::{STAMP_BYTES, stamp};
 
 const CLIENT: StanzaNamespace = StanzaNamespace::Client;
-/// The length of an XEP-0082 UTC date and time with whole seconds: `YYYY-MM-DDThh:mm:ssZ`.
-pub(super) const STAMP_BYTES: usize = 20;
 /// Stands in for the stamp of a history stanza that is only counted, which is formatted later but has the same length.
 const COUNTED_STAMP: &str = "1970-01-01T00:00:00Z";
 const _: () = assert!(COUNTED_STAMP.len() == STAMP_BYTES);
@@ -452,19 +448,6 @@ fn notice<A: ChunkAllocator>(
         .to(Some(to))?
         .child(user)?
         .build()
-}
-
-pub(super) fn stamp(time: SystemTime, into: &mut [u8; STAMP_BYTES]) -> Result<&str, DeliveryError> {
-    let seconds = match time.duration_since(UNIX_EPOCH) {
-        Ok(after) => i64::try_from(after.as_secs()),
-        Err(before) => i64::try_from(before.duration().as_secs()).map(|seconds| -seconds),
-    }
-    .map_err(|_| DeliveryError)?;
-    let time = OffsetDateTime::from_unix_timestamp(seconds).map_err(|_| DeliveryError)?;
-    let written = time
-        .format_into(&mut into.as_mut_slice(), &Rfc3339)
-        .map_err(|_| DeliveryError)?;
-    std::str::from_utf8(&into[..written]).map_err(|_| DeliveryError)
 }
 
 /// A groupchat from `from` with the children of a retained `root` and its language, then one `<delay/>` from `room`.

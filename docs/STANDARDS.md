@@ -8,14 +8,14 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 
 | Specification and reviewed version | What you get | Enable with | Tests |
 | --- | --- | --- | --- |
-| [XEP-0004: Data Forms, 2.13.2 (2024-08-30)][x0004] | Forms for rooms and node settings ([limits](#xep-0004)) | `muc`, `pep` | [config](../e2e/protocol/muc/config.rs) |
+| [XEP-0004: Data Forms, 2.13.2 (2024-08-30)][x0004] | Forms for rooms, node settings and archive queries ([limits](#xep-0004)) | `muc`, `pep`, `mam` | [config](../e2e/protocol/muc/config.rs) |
 | [XEP-0030: Service Discovery, 2.5.0 (2024-04-30)][x0030] | Features, services, resources and nodes ([limits](#xep-0030)) | `disco` | [disco](../e2e/protocol/disco/) |
 | [XEP-0033: Extended Stanza Addressing, 1.2.1 (2017-01-11)][x0033] | Only the `replyto` address in node notifications | `pep` | [notifications](../e2e/protocol/pep/notifications.rs) |
 | [XEP-0045: Multi-User Chat, 1.35.6 (2026-11-12)][x0045] | Chat rooms for local and remote users ([details](#multi-user-chat)) | `muc` | [muc](../e2e/protocol/muc/) |
 | [XEP-0048: Bookmarks, 1.2 (2020-08-04)][x0048] | Older bookmark lists, shared with native bookmarks ([limits](#xep-0048-and-xep-0402)) | `pep`, `private` | [legacy_bookmarks](../e2e/protocol/pep/legacy_bookmarks.rs) |
 | [XEP-0049: Private XML Storage, 1.2 (2004-03-01)][x0049] | Private client settings on the server ([limits](#xep-0049)) | `private` | [private](../e2e/protocol/private/) |
 | [XEP-0054: vcard-temp, 1.3.0 (2024-06-27)][x0054] | Public vCards ([limits](#xep-0054)) | `vcard` | [vcard](../e2e/protocol/vcard/) |
-| [XEP-0059: Result Set Management, 1.0 (2006-09-20)][x0059] | Paging of room lists and node items ([limits](#xep-0059)) | `muc`, `pep` | [paging](../e2e/protocol/muc/paging.rs) |
+| [XEP-0059: Result Set Management, 1.0 (2006-09-20)][x0059] | Paging of room lists, node items and archived messages ([limits](#xep-0059)) | `muc`, `pep`, `mam` | [paging](../e2e/protocol/muc/paging.rs), [query](../e2e/protocol/mam/query.rs) |
 | [XEP-0060: Publish-Subscribe, 1.30.0 (2025-11-11)][x0060] | Nodes on user accounts ([limits](#xep-0060)) | `pep` | [nodes](../e2e/protocol/pep/nodes.rs) |
 | [XEP-0077: In-Band Registration, 2.4 (2012-01-25)][x0077] | Room nicknames and membership requests ([limits](#xep-0077)) | `muc` | [nicknames](../e2e/protocol/muc/nicknames.rs) |
 | [XEP-0084: User Avatar, 1.1.5 (2026-08-23)][x0084] | Avatars in personal eventing | `pep` | [avatar](../e2e/protocol/pep/avatar.rs) |
@@ -29,12 +29,13 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 | [XEP-0178: Best Practices for Use of SASL EXTERNAL with Certificates, 1.2 (2020-08-19)][x0178] | Certificate login for clients and [servers](#federation) | `tls.client_auth`, `s2s.tls` | [authentication](../e2e/protocol/core/authentication/mod.rs) |
 | [XEP-0191: Blocking Command, 1.3 (2015-03-12)][x0191] | Blocks local, remote and component addresses ([limits](#xep-0191)) | `blocking` | [blocking](../e2e/protocol/blocking/) |
 | [XEP-0199: XMPP Ping, 2.0.1 (2019-03-26)][x0199] | Answers pings, but never sends its own | `ping` | [ping](../e2e/protocol/ping/) |
-| [XEP-0203: Delayed Delivery, 2.0 (2009-09-15)][x0203] | Original times on stored messages, room history and node items ([limits](#xep-0203)) | Always on | [offline](../e2e/protocol/offline/mod.rs) |
+| [XEP-0203: Delayed Delivery, 2.0 (2009-09-15)][x0203] | Original times on stored and archived messages, room history and node items ([limits](#xep-0203)) | Always on | [offline](../e2e/protocol/offline/mod.rs) |
 | [XEP-0223: Persistent Storage of Private Data via PubSub, 1.1.1 (2023-03-23)][x0223] | Private data in nodes that only the owner reads | `pep` | [private_data](../e2e/protocol/pep/private_data.rs) |
 | [XEP-0249: Direct MUC Invitations, 1.2 (2011-09-22)][x0249] | Delivered like any other message, and not advertised | Always on | [invitations](../e2e/protocol/muc/invitations.rs) |
 | [XEP-0280: Message Carbons, 1.0.1 (2021-12-26)][x0280] | The same conversation on all clients of a user ([limits](#xep-0280)) | `carbons` | [carbons](../e2e/protocol/carbons/) |
 | [XEP-0288: Bidirectional Server-to-Server Connections, 1.0.1 (2016-10-17)][x0288] | One connection for both directions, for one pair of domains, without Dialback | `s2s.bidirectional` | [bidi](../e2e/protocol/core/s2s/bidi.rs) |
-| [XEP-0297: Stanza Forwarding, 1.0 (2013-10-02)][x0297] | Only as the format of Carbons copies | `carbons` | [carbons](../e2e/protocol/carbons/) |
+| [XEP-0297: Stanza Forwarding, 1.0 (2013-10-02)][x0297] | Only as the format of Carbons copies and archived messages | `carbons`, `mam` | [carbons](../e2e/protocol/carbons/), [query](../e2e/protocol/mam/query.rs) |
+| [XEP-0313: Message Archive Management, 1.1.3 (2025-04-09)][x0313] | Users read the messages that they sent and received ([limits](#xep-0313)) | `mam` | [mam](../e2e/protocol/mam/) |
 | [XEP-0334: Message Processing Hints, 1.0.0 (2024-04-17)][x0334] | Clients choose which messages are archived or copied ([limits](#xep-0334)) | `mam`, `carbons` | [mam](../e2e/protocol/mam/) |
 | [XEP-0359: Unique and Stable Stanza IDs, 0.7.0 (2023-02-20)][x0359] | The archive ID on each archived message ([limits](#xep-0359)) | `mam` | [mam](../e2e/protocol/mam/) |
 | [XEP-0368: SRV records for XMPP over TLS, 1.1.0 (2019-08-20)][x0368] | Direct TLS for clients and servers | `tls_mode = "direct"` | [direct_tls](../e2e/protocol/core/direct_tls/) |
@@ -49,7 +50,7 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 ### XEP-0004
 
 - When a form repeats `FORM_TYPE`, the first one counts. XEP-0004 asks for unique fields, but some clients send this one twice.
-- Rooms ignore unknown fields in a configuration form. Personal eventing refuses them with `not-acceptable`.
+- Rooms ignore unknown fields in a configuration form. Personal eventing refuses them with `not-acceptable`, and archive queries with `feature-not-implemented`.
 
 ### XEP-0030
 
@@ -83,6 +84,7 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 
 - Rooms page the public room list and the role and affiliation lists. A page has at most 256 entries and 10,000 bytes, but always at least one entry of a role or affiliation list.
 - Node items are paged only from the newest to the oldest. Other requests get `feature-not-implemented`.
+- Archived messages are paged by archive ID. They have no item count, and no page can be asked for by its position.
 - All other lists ignore paging, which the specification allows.
 
 ### XEP-0060
@@ -150,6 +152,15 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 - Room messages are not copied, but room invitations are.
 - A private message from a room occupant is not copied, but one that the user sends is.
 - Errors are copied even when the original message was not, so `urn:xmpp:carbons:rules:0` is not advertised.
+
+### XEP-0313
+
+- Only user accounts have an archive, and only the user can read it. Rooms have none, and room messages are not in the user's archive.
+- Users cannot choose what is archived, except with the hints of [XEP-0334](#xep-0334) on each message. `mam.max_archive_bytes` limits an archive, and the oldest messages are removed first.
+- A page has 50 messages unless the client asks for another number, and never more than 100. It ends earlier when its messages are large, so a client must not take a short page for the last one.
+- Results carry no count and no position.
+- A message that nests too deeply or takes too much memory is returned without its content, so that the client can go on with the next one. Only unusual messages reach these limits.
+- A `queryid` can have 1,024 bytes, and the `ids` field 100 values.
 
 ### XEP-0334
 
@@ -385,6 +396,7 @@ Tests: [component](../e2e/protocol/core/component/), [roster](../e2e/protocol/ro
 [x0280]: https://xmpp.org/extensions/attic/xep-0280-1.0.1.html
 [x0288]: https://xmpp.org/extensions/xep-0288.html
 [x0297]: https://xmpp.org/extensions/xep-0297.html
+[x0313]: https://xmpp.org/extensions/attic/xep-0313-1.1.3.html
 [x0334]: https://xmpp.org/extensions/attic/xep-0334-1.0.0.html
 [x0359]: https://xmpp.org/extensions/attic/xep-0359-0.7.0.html
 [x0368]: https://xmpp.org/extensions/xep-0368.html

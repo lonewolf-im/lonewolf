@@ -3,13 +3,15 @@
 use std::num::NonZeroUsize;
 
 use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator};
-use lonewolf_xmpp::stanza::{MessageType, StanzaRef};
+use lonewolf_xmpp::stanza::{
+    BuildError, CLIENT_NAMESPACE, Element, ElementRef, MessageType, NodeRef, StanzaRef, StanzaType,
+    XML_NAMESPACE,
+};
 
 use crate::archive::{ArchiveDirection, ArchiveRequest};
 use crate::delivery::DeliveryError;
-use crate::record::{field, field_len};
-#[cfg(test)]
-use crate::record::{framed, utf8};
+use crate::mam::query::Render;
+use crate::record::{field, field_len, framed, utf8};
 use crate::retained::{RetainError, pause, retain};
 
 pub(crate) const MAX_PAYLOAD_BYTES: NonZeroUsize = NonZeroUsize::new(1_048_576).unwrap();
@@ -80,7 +82,6 @@ impl AccountMeta<'_> {
     }
 
     /// Skips fields and trailing bytes that it does not know, so that a record from a later version still decodes.
-    #[cfg(test)]
     pub(crate) fn decode(bytes: &[u8]) -> Option<AccountMeta<'_>> {
         let (mut direction, mut kind) = (None, None);
         let (mut from, mut to, mut id, mut lang) = (None, None, None, None);
@@ -117,6 +118,50 @@ impl AccountMeta<'_> {
             id,
             lang,
         })
+    }
+}
+
+pub(super) struct AccountRenderer;
+
+impl<A: ChunkAllocator> Render<A> for AccountRenderer {
+    fn matches(&self, meta: &[u8], full: &str) -> bool {
+        AccountMeta::decode(meta).is_some_and(|meta| meta.from == full || meta.to == full)
+    }
+
+    fn message<R: ArenaRead>(
+        &self,
+        meta: &[u8],
+        content: Option<&ElementRef<'_, R>>,
+        arena: &mut Arena<A>,
+    ) -> Result<Option<Element>, BuildError> {
+        let Some(meta) = AccountMeta::decode(meta) else {
+            return Ok(None);
+        };
+        let mut children = Vec::new();
+        if let Some(content) = content {
+            let copy = content.clone_in(arena)?;
+            for node in copy.resolve(&*arena)?.children()? {
+                if let NodeRef::Element(child) = node? {
+                    children.push(child.handle());
+                }
+            }
+        }
+        let mut message = Element::builder_in("message", CLIENT_NAMESPACE, arena)?
+            .attribute("from", "", meta.from)?
+            .attribute("to", "", meta.to)?;
+        if let Some(id) = meta.id {
+            message = message.attribute("id", "", id)?;
+        }
+        if let Some(kind) = StanzaType::Message(meta.kind).as_str() {
+            message = message.attribute("type", "", kind)?;
+        }
+        if let Some(lang) = meta.lang {
+            message = message.attribute("lang", XML_NAMESPACE, lang)?;
+        }
+        for child in children {
+            message = message.child(child)?;
+        }
+        message.build().map(Some)
     }
 }
 

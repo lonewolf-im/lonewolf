@@ -12,11 +12,11 @@ use lonewolf_xmpp::stanza::{BuildError, CLIENT_NAMESPACE, ElementRef, RoutedStan
 
 use super::USER_NAMESPACE;
 use super::options::MAX_MESSAGE_BYTES;
-use super::presence::timestamp;
 use super::render;
 use super::room::{HistoryCopy, MAX_HISTORY_BYTES};
 use crate::delivery::DeliveryError;
 use crate::retained::{self, RetainError, Skip};
+use crate::time::{self, STAMP_BYTES, timestamp};
 
 const MESSAGE_BYTES_PER_ELEMENT: usize = 32;
 const COPY_FIXED_BYTES: usize = 16 * 1024;
@@ -230,7 +230,7 @@ fn carried_time<R: ArenaRead>(
     Ok(stamp
         .flatten()
         .and_then(timestamp)
-        .filter(|&time| render::stamp(time, &mut [0; render::STAMP_BYTES]).is_ok()))
+        .filter(|&time| time::stamp(time, &mut [0; STAMP_BYTES]).is_ok()))
 }
 
 /// Keeps the children that a reflection keeps, without any `<delay/>`, because a history copy carries only the room's.

@@ -35,6 +35,8 @@ pub struct IqRequestKey {
 pub enum IqDestinationRule {
     /// Allows an omitted target or an exact match for the authenticated sender's bare JID.
     SenderBare,
+    /// Allows what [`Self::SenderBare`] allows, but routes a request from a local sender to another host.
+    OwnAccount,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]

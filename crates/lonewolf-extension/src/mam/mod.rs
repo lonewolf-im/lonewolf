@@ -2,6 +2,7 @@
 
 mod entry;
 mod metrics;
+mod query;
 pub(crate) mod select;
 #[cfg(test)]
 mod tests;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 
 use lonewolf_storage::Storage;
 use lonewolf_storage::account::AccountKey;
-use lonewolf_util::arena::{Arena, ChunkAllocator};
+use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator, GlobalChunkAllocator};
 use lonewolf_xmpp::stanza::{StanzaErrorCondition, StanzaType};
 use prometheus_client::collector::Collector;
 use serde::Deserialize;
@@ -23,13 +24,18 @@ use crate::archive::{
 };
 use crate::delivery::{DeliveryError, Failure, FailureKind, HandlerError};
 use crate::discovery::DiscoScope;
+use crate::iq::{
+    IqDestinationRule, IqError, IqFuture, IqHandler, IqReply, IqRequest, IqRequestKey,
+    IqRequestType, IqRoute, IqScope, Requester,
+};
 use crate::retained::RetainError;
 use crate::{
-    CollectorSource, Extension, ExtensionFactory, HostOptions, OptionsError, RegistrationError,
-    Slots,
+    CollectorSource, Effects, Extension, ExtensionFactory, HostOptions, OptionsError,
+    RegistrationError, Slots,
 };
-use entry::AccountMeta;
-use metrics::{MamCollector, MamMetrics, Outcome, RemovalReason};
+use entry::{AccountMeta, AccountRenderer};
+use metrics::{MamCollector, MamMetrics, Outcome, QueryKind, QueryOutcome, RemovalReason};
+use query::Scope;
 use select::{Selection, select};
 
 pub const NAME: &str = "mam";
@@ -37,6 +43,8 @@ pub const STANZA_ID_FEATURE: &str = STANZA_ID_NAMESPACE;
 const DEFAULT_MAX_ARCHIVE_BYTES: NonZeroU64 = NonZeroU64::new(16_777_216).unwrap();
 const MIN_ARCHIVE_BYTES: u64 = 1_048_576;
 const MAX_ARCHIVE_BYTES: u64 = 1_073_741_824;
+const QUERY: &str = "query";
+const METADATA: &str = "metadata";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct MamLimits {
@@ -123,6 +131,13 @@ impl Mam {
         );
     }
 
+    fn answered<T>(&self, kind: QueryKind, answer: &Result<T, HandlerError>) {
+        let outcome = answer
+            .as_ref()
+            .map_or_else(QueryOutcome::from, |_| QueryOutcome::Ok);
+        self.metrics.query(kind, outcome);
+    }
+
     async fn entry<A: ChunkAllocator + Clone>(
         &self,
         request: &ArchiveRequest<'_, A>,
@@ -183,10 +198,123 @@ impl<A: ChunkAllocator + Clone, S: Storage> Extension<A, S> for Mam {
         _host: &str,
         slots: &mut Slots<'_, A, S>,
     ) -> Result<(), RegistrationError> {
-        slots.disco_feature(DiscoScope::Account, STANZA_ID_FEATURE);
+        for feature in [
+            STANZA_ID_FEATURE,
+            query::NAMESPACE,
+            query::EXTENDED_FEATURE,
+            query::GROUPCHAT_FIELD_FEATURE,
+        ] {
+            slots.disco_feature(DiscoScope::Account, feature);
+        }
+        for (kind, name) in [
+            (IqRequestType::Set, QUERY),
+            (IqRequestType::Get, QUERY),
+            (IqRequestType::Get, METADATA),
+        ] {
+            let route = IqRoute {
+                scope: IqScope::Account,
+                kind,
+                namespace: query::NAMESPACE,
+                name,
+            };
+            match kind {
+                IqRequestType::Get => slots.iq(route, self.clone())?,
+                IqRequestType::Set => slots.iq_query(route, self.clone())?,
+            }
+            let key = IqRequestKey {
+                kind,
+                namespace: query::NAMESPACE,
+                name,
+            };
+            slots.iq_destination(key, IqDestinationRule::OwnAccount)?;
+        }
         slots.collector(self.clone());
         slots.archive(self)
     }
+}
+
+impl<A: ChunkAllocator, S: Storage> IqHandler<A, S> for Mam {
+    fn get<'a>(
+        &'a self,
+        request: IqRequest<'a, A>,
+        transaction: &'a S::Read,
+        response: &'a mut Arena<A>,
+    ) -> IqFuture<'a, A> {
+        Box::pin(async move {
+            let kind = if request.payload.name() == METADATA {
+                QueryKind::Metadata
+            } else {
+                QueryKind::Form
+            };
+            let answer = async {
+                let scope = scope(&request)?;
+                match kind {
+                    QueryKind::Metadata => query::metadata(transaction, &scope, response).await,
+                    _ => query::form(scope.groupchat_field, response)
+                        .map_err(|_| StanzaErrorCondition::InternalServerError.into()),
+                }
+            }
+            .await;
+            self.answered(kind, &answer);
+            answer
+                .map(|payload| IqReply::new(Some(payload), Effects::none()))
+                .map_err(IqError::without_payload)
+        })
+    }
+
+    fn query<'a>(
+        &'a self,
+        request: IqRequest<'a, A>,
+        transaction: &'a S::Read,
+        response: &'a mut Arena<A>,
+    ) -> IqFuture<'a, A> {
+        Box::pin(async move {
+            // A request that does not parse counts as a page.
+            let mut kind = QueryKind::Page;
+            let answer = async {
+                let scope = scope(&request)?;
+                let mut names = Arena::<GlobalChunkAllocator>::try_new(ArenaConfig::default())
+                    .map_err(|_| StanzaErrorCondition::InternalServerError)?;
+                let query = query::parse(&request.payload, &mut names)?;
+                if !query.ids.is_empty() {
+                    kind = QueryKind::Ids;
+                }
+                let render = &AccountRenderer;
+                query::run(
+                    transaction,
+                    &scope,
+                    &query,
+                    request.sender,
+                    render,
+                    response,
+                )
+                .await
+            }
+            .await;
+            self.answered(kind, &answer);
+            let answer = answer.map_err(IqError::without_payload)?;
+            self.metrics.returned(answer.results.len());
+            Ok(IqReply::new(Some(answer.fin), Effects::none()).with_results(answer.results))
+        })
+    }
+}
+
+/// The whole archive of the target account, which only its owner may read.
+fn scope<'a, A: ChunkAllocator>(request: &IqRequest<'a, A>) -> Result<Scope<'a>, HandlerError> {
+    if request
+        .requester
+        .is_some_and(|requester| requester != Requester::Owner)
+        || request.target != request.sender.bare()
+        || request.sender.is_bare()
+    {
+        return Err(StanzaErrorCondition::Forbidden.into());
+    }
+    Ok(Scope {
+        archive: request.target,
+        oldest: 0,
+        with_allowed: true,
+        groupchat_field: true,
+    })
 }
 
 impl<A: ChunkAllocator + Clone> ArchiveHandler<A> for Mam {

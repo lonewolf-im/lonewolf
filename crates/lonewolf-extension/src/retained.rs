@@ -28,9 +28,12 @@ const _: () = assert!(
     "the next hop must accept every copy"
 );
 
+/// The longest document that a task handles before it lets other tasks run.
+pub(crate) const PAUSE_BYTES: usize = 8_192;
+
 /// Lets other tasks run between two steps with a long document, because each can take milliseconds.
 pub(crate) async fn pause(document_bytes: usize) {
-    if document_bytes > 8_192 {
+    if document_bytes > PAUSE_BYTES {
         yield_to_runtime().await;
     }
 }

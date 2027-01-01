@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-use std::io::Write;
-
 use lonewolf_storage::account::AccountKey;
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
@@ -10,7 +8,7 @@ use lonewolf_xmpp::stanza::{
 };
 
 use super::NAMESPACE;
-use crate::archive::{ArchiveId, STANZA_ID_NAMESPACE, stanza_ids_by};
+use crate::archive::{ARCHIVE_ID_BYTES, ArchiveId, STANZA_ID_NAMESPACE, id_text, stanza_ids_by};
 use crate::delivery::{DeliveryError, HostLookup};
 use crate::observer::MessageRole;
 use crate::retained::Skip;
@@ -66,12 +64,9 @@ pub fn build<A: ChunkAllocator>(
             MessageRole::Received => view.to_element_in(&mut arena)?,
             MessageRole::Sent => {
                 let archive_id = if let Some(id) = original.archived {
-                    let mut buffer = [0; 36];
-                    write!(buffer.as_mut_slice(), "{id}").map_err(|_| BuildError::InvalidText)?;
-                    let id = std::str::from_utf8(&buffer).map_err(|_| BuildError::InvalidText)?;
                     Some(
                         Element::builder_in("stanza-id", STANZA_ID_NAMESPACE, &mut arena)?
-                            .attribute("id", "", id)?
+                            .attribute("id", "", id_text(id, &mut [0; ARCHIVE_ID_BYTES])?)?
                             .attribute("by", "", owner.as_str())?
                             .build()?,
                     )

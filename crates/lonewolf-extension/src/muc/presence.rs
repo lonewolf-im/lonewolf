@@ -2,18 +2,16 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use lonewolf_util::arena::{Arena, ArenaRead, ChunkAllocator, GlobalChunkAllocator, HandleError};
 use lonewolf_xmpp::parser::Parsed;
 use lonewolf_xmpp::stanza::{Element, NodeRef, StanzaErrorCondition, StanzaRef};
-use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 use super::room::{HistoryRequest, RoomSecret};
 use super::{NAMESPACE, USER_NAMESPACE};
 use crate::delivery::DeliveryError;
 use crate::retained::{self, RetainError};
+use crate::time::timestamp;
 
 pub(super) const MAX_RETAINED_PRESENCE_BYTES: usize = 2_048;
 const CEILING: NonZeroUsize = NonZeroUsize::new(MAX_RETAINED_PRESENCE_BYTES).unwrap();
@@ -81,17 +79,6 @@ pub(super) fn carries_password<R: ArenaRead>(view: &StanzaRef<'_, R>) -> Result<
         return Ok(false);
     };
     Ok(muc.child("password", NAMESPACE)?.is_some())
-}
-
-/// None for a malformed timestamp or a time the platform clock cannot hold.
-pub(super) fn timestamp(value: &str) -> Option<SystemTime> {
-    let time = OffsetDateTime::parse(value, &Rfc3339).ok()?;
-    let seconds = time.unix_timestamp();
-    let whole = match u64::try_from(seconds) {
-        Ok(after) => UNIX_EPOCH.checked_add(Duration::from_secs(after)),
-        Err(_) => UNIX_EPOCH.checked_sub(Duration::from_secs(seconds.unsigned_abs())),
-    };
-    whole?.checked_add(Duration::from_nanos(time.nanosecond().into()))
 }
 
 /// The presence's `<priority>`, or 0 when it has none or the first one is not a number from -128 to 127.

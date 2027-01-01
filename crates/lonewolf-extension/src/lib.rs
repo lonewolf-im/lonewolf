@@ -57,6 +57,7 @@ mod slots;
 mod steps;
 #[cfg(test)]
 mod test_allocator;
+mod time;
 pub mod vcard;
 pub mod version;
 

@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use lonewolf_util::arena::GlobalChunkAllocator;
 use prometheus_client::encoding::text::encode;
@@ -75,10 +74,10 @@ fn query_families_have_their_names_and_labels() -> TestResult {
     let metrics = Arc::<MamMetrics>::default();
     for kind in QueryKind::ALL {
         for outcome in QueryOutcome::ALL {
-            metrics.queries[kind as usize][outcome as usize].store(1, Ordering::Relaxed);
+            metrics.query(kind, outcome);
         }
     }
-    metrics.results.store(7, Ordering::Relaxed);
+    metrics.returned(7);
     let mut expected = Vec::new();
     for kind in ["page", "ids", "metadata", "form"] {
         for outcome in [

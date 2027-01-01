@@ -47,7 +47,7 @@ pub enum ArchiveReport {
     },
     NoAccount,
     TooLarge,
-    /// The message was refused, or its session ended before the entry was stored.
+    /// The message was refused or dropped, or its session ended before the entry was stored.
     Failed,
 }
 
@@ -55,12 +55,14 @@ pub type PrepareFuture<'a> = ExtensionFuture<'a, Result<Option<PreparedEntry>, H
 
 pub trait ArchiveHandler<A: ChunkAllocator>: Send + Sync {
     /// Builds the entry for the request's owner without storage access, or selects none.
+    /// The message holds its accounts' place in the order while this runs, so never await work that needs a turn here.
     fn prepare<'a>(
         &'a self,
         request: ArchiveRequest<'a, A>,
         scratch: &'a mut Arena<A>,
     ) -> PrepareFuture<'a>;
 
-    /// Runs once for each prepared entry, after the stage knows its outcome.
+    /// Runs once for each prepared entry, when its outcome is known or its message is dropped.
+    /// A write that has started can still finish after the message is dropped, so a `Failed` entry may be stored.
     fn report(&self, _owner: &AccountKey, _report: ArchiveReport) {}
 }

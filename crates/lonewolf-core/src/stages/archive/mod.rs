@@ -83,9 +83,17 @@ impl<'a, A: ChunkAllocator + Clone> Side<'a, A> {
             direction,
         })
     }
+}
 
-    fn report(&self, report: ArchiveReport) {
-        self.handler.report(self.owner, report);
+/// Reports a prepared entry when it is dropped, and as failed unless the outcome is known.
+struct Reporter<'a, A: ChunkAllocator> {
+    side: Side<'a, A>,
+    report: ArchiveReport,
+}
+
+impl<A: ChunkAllocator> Drop for Reporter<'_, A> {
+    fn drop(&mut self) {
+        self.side.handler.report(self.side.owner, self.report);
     }
 }
 
@@ -136,9 +144,6 @@ pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
     let mut ids = Ids::default();
     if !prepared.is_empty() {
         if liveness.is_some_and(|session| !session.is_alive()) {
-            for (side, _) in &prepared {
-                side.report(ArchiveReport::Failed);
-            }
             return Ok(ArchiveStep::Accepted(Archived::none(routed)));
         }
         let Ok(stored) = append(stage, prepared, received_at).await else {
@@ -167,7 +172,7 @@ pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
     }))
 }
 
-type PreparedSides<'a, A> = Vec<(Side<'a, A>, PreparedEntry)>;
+type PreparedSides<'a, A> = Vec<(Reporter<'a, A>, PreparedEntry)>;
 
 async fn prepare<'a, A: ChunkAllocator + Clone>(
     stage: &Stage<'_, A>,
@@ -195,13 +200,13 @@ async fn prepare<'a, A: ChunkAllocator + Clone>(
             received_at,
         };
         match side.handler.prepare(request, &mut scratch).await {
-            Ok(Some(entry)) => prepared.push((side, entry)),
+            Ok(Some(entry)) => {
+                let report = ArchiveReport::Failed;
+                prepared.push((Reporter { side, report }, entry));
+            }
             Ok(None) => {}
             Err(error) => {
                 report_handler_failure(&error, side.owner);
-                for (side, _) in &prepared {
-                    side.report(ArchiveReport::Failed);
-                }
                 return Ok(Err(error));
             }
         }
@@ -220,19 +225,20 @@ async fn append<A: ChunkAllocator + Clone>(
     let received_at = received_at
         .duration_since(UNIX_EPOCH)
         .map_or(0, |age| u64::try_from(age.as_micros()).unwrap_or(u64::MAX));
-    let (sides, entries): (Vec<_>, Vec<_>) = prepared
+    let (mut reporters, entries): (Vec<_>, Vec<_>) = prepared
         .into_iter()
-        .map(|(side, entry)| {
+        .map(|(reporter, entry)| {
+            let owner = reporter.side.owner;
             let entry = NewArchiveEntry {
-                archive: side.owner.as_str().into(),
-                guard: ArchiveGuard::Account(side.owner.clone()),
+                archive: owner.as_str().into(),
+                guard: ArchiveGuard::Account(owner.clone()),
                 received_at,
                 peer: entry.peer,
                 meta: entry.meta,
                 payload: entry.payload,
                 max_bytes: entry.max_bytes,
             };
-            (side, entry)
+            (reporter, entry)
         })
         .unzip();
     let outcomes = match stage.storage.append_archive(entries).await {
@@ -242,20 +248,17 @@ async fn append<A: ChunkAllocator + Clone>(
                 ArchiveError::Storage(error) => error,
                 ArchiveError::InvalidName => StorageError::new(StorageErrorKind::Other),
             };
-            if let Some(side) = sides.first() {
+            if let Some(Reporter { side, .. }) = reporters.first() {
                 report_failure(storage_failure(error, "archive_append"), side.owner);
-            }
-            for side in &sides {
-                side.report(ArchiveReport::Failed);
             }
             return Err(AppendFailure);
         }
     };
     let mut ids = Ids::default();
-    for (side, outcome) in sides.iter().zip(outcomes) {
-        side.report(match outcome {
+    for (reporter, outcome) in reporters.iter_mut().zip(outcomes) {
+        reporter.report = match outcome {
             ArchiveAppend::Stored { id, evicted } => {
-                match side.direction {
+                match reporter.side.direction {
                     ArchiveDirection::Sent => ids.sent = Some(id),
                     ArchiveDirection::Received => ids.received = Some(id),
                 }
@@ -263,7 +266,7 @@ async fn append<A: ChunkAllocator + Clone>(
             }
             ArchiveAppend::GuardMissing => ArchiveReport::NoAccount,
             ArchiveAppend::TooLarge => ArchiveReport::TooLarge,
-        });
+        };
     }
     Ok(ids)
 }

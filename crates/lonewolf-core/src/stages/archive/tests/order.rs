@@ -645,7 +645,7 @@ fn only_an_archived_message_stored_offline_keeps_its_turn_until_its_copies_are_q
 }
 
 #[test]
-fn a_cancelled_message_releases_its_turn() -> TestResult {
+fn a_cancelled_message_releases_its_turn_and_reports_its_entries() -> TestResult {
     run(async {
         let fixture = Fixture::new(&[ARCHIVE])?;
         fixture.accounts(&[ALICE, BOB]).await?;
@@ -660,6 +660,8 @@ fn a_cancelled_message_releases_its_turn() -> TestResult {
         assert!(fixture.is_held(BOB)?);
 
         drop(message);
+        let failed = [ALICE, BOB].map(|owner| (owner.into(), ArchiveReport::Failed));
+        assert_eq!(fixture.archive.take_reports(), failed);
         assert!(!fixture.is_held(ALICE)?);
         assert!(!fixture.is_held(BOB)?);
         drop(writer);

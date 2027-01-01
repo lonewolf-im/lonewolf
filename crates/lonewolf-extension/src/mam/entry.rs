@@ -2,17 +2,23 @@
 
 use std::num::NonZeroUsize;
 
-use lonewolf_util::arena::{Arena, ArenaConfig, ChunkAllocator};
-use lonewolf_xmpp::stanza::MessageType;
+use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator};
+use lonewolf_xmpp::stanza::{MessageType, StanzaRef};
 
 use crate::archive::{ArchiveDirection, ArchiveRequest, stanza_ids_by};
 use crate::delivery::DeliveryError;
-use crate::record::field;
+use crate::record::{field, field_len};
 #[cfg(test)]
 use crate::record::{framed, utf8};
-use crate::retained::{RetainError, Skip, retain};
+use crate::retained::{RetainError, Skip, pause, retain};
 
 pub(crate) const MAX_PAYLOAD_BYTES: NonZeroUsize = NonZeroUsize::new(1_048_576).unwrap();
+
+/// Bounds a document by the length of its message, because each child declares again every namespace that the message
+/// declares once. Otherwise a few short messages could fill an archive.
+const MAX_GROWTH: usize = 2;
+/// Small enough that a flood of short messages at the stanza rate fills an archive slower than plain text does.
+const GROWTH_ALLOWANCE: NonZeroUsize = NonZeroUsize::new(4_096).unwrap();
 
 const DIRECTION: u8 = 1;
 const KIND: u8 = 2;
@@ -50,19 +56,27 @@ const fn kind_code(kind: MessageType) -> u8 {
 }
 
 impl AccountMeta<'_> {
-    pub(crate) fn encode(&self, output: &mut Vec<u8>) {
-        field(output, DIRECTION, &[direction_code(self.direction)]);
-        field(output, KIND, &[kind_code(self.kind)]);
-        for (tag, value) in [
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let texts = [
             (FROM, Some(self.from)),
             (TO, Some(self.to)),
             (ID, self.id),
             (LANG, self.lang),
-        ] {
-            if let Some(value) = value {
-                field(output, tag, value.as_bytes());
-            }
+        ];
+        let texts = texts
+            .iter()
+            .filter_map(|(tag, text)| Some((*tag, (*text)?)));
+        let length = texts
+            .clone()
+            .map(|(_, text)| field_len(text.len()))
+            .sum::<usize>();
+        let mut output = Vec::with_capacity(2 * field_len(1) + length);
+        field(&mut output, DIRECTION, &[direction_code(self.direction)]);
+        field(&mut output, KIND, &[kind_code(self.kind)]);
+        for (tag, text) in texts {
+            field(&mut output, tag, text.as_bytes());
         }
+        output
     }
 
     /// Skips fields and trailing bytes that it does not know, so that a record from a later version still decodes.
@@ -106,6 +120,15 @@ impl AccountMeta<'_> {
     }
 }
 
+fn payload_limit<R: ArenaRead>(message: &StanzaRef<'_, R>) -> Result<NonZeroUsize, DeliveryError> {
+    let written = message
+        .written_len_as(message.namespace(), MAX_PAYLOAD_BYTES.get())
+        .map_err(|_| DeliveryError)?;
+    Ok(GROWTH_ALLOWANCE
+        .saturating_add(written.saturating_mul(MAX_GROWTH))
+        .min(MAX_PAYLOAD_BYTES))
+}
+
 /// The message's children as a retained document, less every stanza ID that names the archive's owner.
 pub(super) async fn payload<A: ChunkAllocator + Clone>(
     request: &ArchiveRequest<'_, A>,
@@ -114,18 +137,13 @@ pub(super) async fn payload<A: ChunkAllocator + Clone>(
     let stanza = request.stanza;
     let arena = || Arena::try_new_in(ArenaConfig::default(), stanza.allocator().clone());
     let view = stanza.resolve().map_err(DeliveryError::from)?;
+    let limit = payload_limit(&view)?;
+    pause(limit.get()).await;
     let claims = stanza_ids_by(&view, &[request.owner.as_str()], || Ok(arena()?))?;
     let mut skip = Skip::new(&claims);
     let mut build = arena().map_err(DeliveryError::from)?;
     if stanza.wipes_on_release() {
         build.wipe_on_release();
     }
-    retain(
-        &view,
-        |_, _| skip.keeps_next(),
-        MAX_PAYLOAD_BYTES,
-        &mut build,
-        scratch,
-    )
-    .await
+    retain(&view, |_, _| skip.keeps_next(), limit, &mut build, scratch).await
 }

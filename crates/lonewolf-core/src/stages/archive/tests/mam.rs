@@ -88,7 +88,7 @@ fn a_message_of_many_elements_has_an_entry_for_both_parties() -> TestResult {
         let fixture = Fixture::new(&[MAM])?;
         fixture.accounts(&[ALICE, BOB]).await?;
         let alice = fixture.session("alice@localhost/desk").await?;
-        let children = format!("{BODY}{}", "<a/>".repeat(17_000));
+        let children = format!("{BODY}<a xmlns='urn:a'>{}</a>", "<a/>".repeat(17_000));
         let stanza = chat("alice@localhost/desk", "bob@localhost/phone", &children).await?;
         let bob = fixture.session("bob@localhost/phone").await?;
         fixture.send(&Origin::Session(&alice), stanza).await?;

@@ -4,7 +4,7 @@ use lonewolf_xmpp::stanza::MessageType;
 
 use super::{JULIET, NURSE, Rig, TestResult, byte_limit, children, meta};
 use crate::archive::ArchiveDirection;
-use crate::mam::entry::{AccountMeta, MAX_PAYLOAD_BYTES};
+use crate::mam::entry::AccountMeta;
 use crate::tests::{declarations, from_stream};
 
 const BODY: &str = r#"<body xmlns="jabber:client">Anon</body>"#;
@@ -177,11 +177,7 @@ fn a_message_that_no_entry_can_hold_is_not_kept() -> TestResult {
         .map(|index| format!(" a{index}='v'"))
         .collect::<String>();
     for (name, declared, children) in [
-        (
-            "size",
-            "",
-            format!("<a>{}</a>", "x".repeat(MAX_PAYLOAD_BYTES.get())),
-        ),
+        ("size", "", format!("<a>{}</a>", "x".repeat(1_048_576))),
         (
             "repeated declarations",
             long_namespace.as_str(),
@@ -215,9 +211,7 @@ fn a_message_that_no_entry_can_hold_is_not_kept() -> TestResult {
 
 #[test]
 fn a_message_that_fills_what_a_client_may_send_is_stored() -> TestResult {
-    let prefixed = (0..54)
-        .map(|index| format!("<p{index}:a/>"))
-        .collect::<String>();
+    let prefixed = "<p0:a/><p53:a/>";
     for (name, declared, sent, kept) in [
         (
             "depth",
@@ -225,7 +219,7 @@ fn a_message_that_fills_what_a_client_may_send_is_stored() -> TestResult {
             format!("{}{}", "<a>".repeat(126), "</a>".repeat(126)),
             1,
         ),
-        ("declarations", &*declarations(54), prefixed, 54),
+        ("declarations", &*declarations(54), prefixed.into(), 2),
         (
             "stream namespace",
             "",
@@ -244,6 +238,31 @@ fn a_message_that_fills_what_a_client_may_send_is_stored() -> TestResult {
 }
 
 #[test]
+fn a_document_far_longer_than_its_message_is_not_kept() -> TestResult {
+    let long = format!(" xmlns:p='urn:{}'", "n".repeat(2_500));
+    let usual = (0..6)
+        .map(|index| format!(" xmlns:n{index}='urn:xmpp:some:extension:{index}'"))
+        .collect::<String>();
+    let used = (0..6).map(|index| format!("<n{index}:a/>")).collect();
+    for (declared, children, kept) in [
+        (&long, "<p:a/>".repeat(2), 1),
+        (&long, "<p:a/>".repeat(3), 0),
+        (&long, "<p:a/>".repeat(410), 0),
+        (&usual, used, 1),
+        (&String::new(), "<a b=''/>".repeat(1_000), 0),
+        (&String::new(), "<a xmlns='u' b=''/>".repeat(1_000), 1),
+    ] {
+        let rig = Rig::new()?;
+        rig.send(&to_romeo(declared, &children))?;
+        assert_eq!(rig.entries(JULIET)?.len(), kept, "{}", children.len());
+        let outcome = ["not_kept", "stored"][kept];
+        let sample = format!("mam_messages_total{{outcome=\"{outcome}\"}} 1");
+        assert_eq!(rig.samples()?, [sample]);
+    }
+    Ok(())
+}
+
+#[test]
 fn a_record_with_unknown_trailing_bytes_decodes() {
     let meta = AccountMeta {
         direction: ArchiveDirection::Received,
@@ -253,8 +272,8 @@ fn a_record_with_unknown_trailing_bytes_decodes() {
         id: None,
         lang: Some(""),
     };
-    let mut record = Vec::new();
-    meta.encode(&mut record);
+    let record = meta.encode();
+    assert_eq!(record.capacity(), record.len());
     assert_eq!(AccountMeta::decode(&record), Some(meta));
     for trailing in [&[200, 0, 2, 7, 7][..], &[200], &[200, 1, 0, 7], &[0; 9]] {
         let mut later = record.clone();

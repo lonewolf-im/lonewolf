@@ -84,7 +84,7 @@ Anyone who can open the admin socket is the operator: access to it relies only o
 - Rate limits and admission checks run before the work they protect.
 - A slow or stalled peer is closed by its timeout. It does not hold a worker or delay other connections.
 - Cancellation, errors, timeouts, and shutdown release every slot, counter, and quota a connection holds. A leaked slot slowly denies service, and a doubly released one lets a peer exceed its limit.
-- On a host with `mam`, anyone who can send messages to an account can fill its archive up to `mam.max_archive_bytes`. Each new message then removes the oldest ones, so a sender can push out the user's earlier messages, but not use more space.
+- On a host with `mam`, anyone who can send messages to an account can fill its archive up to `mam.max_archive_bytes`. Each new message then removes the oldest ones, so a sender can push out the user's earlier messages, but not use more space. An entry takes at most twice the length of its message and 4 KiB more, so a few short messages cannot do this.
 
 ### Storage
 

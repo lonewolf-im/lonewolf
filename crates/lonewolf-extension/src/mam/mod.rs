@@ -141,8 +141,7 @@ impl Mam {
             Selection::Skip => return Ok(None),
         }
         let payload = entry::payload(request, scratch).await?;
-        let mut meta = Vec::new();
-        AccountMeta {
+        let meta = AccountMeta {
             direction: request.direction,
             kind,
             from: view
@@ -157,12 +156,11 @@ impl Mam {
                 .as_str(),
             id: view.id().map_err(DeliveryError::from)?,
             lang: view.lang().map_err(DeliveryError::from)?,
-        }
-        .encode(&mut meta);
+        };
         let limits = self.limits.get(request.owner.domain());
         Ok(Some(PreparedEntry {
             peer: request.peer.bare().as_str().into(),
-            meta: meta.into(),
+            meta: meta.encode().into(),
             payload: payload.into_bytes().into(),
             max_bytes: limits.copied().unwrap_or_default().max_archive_bytes,
         }))

@@ -13,14 +13,19 @@ use crate::tests::TIMEOUT;
 
 /// Shares its memory between clones, so a database can be reopened over it.
 #[derive(Clone, Debug, Default)]
-pub(super) struct FailingSyncBackend {
+pub(crate) struct FailingSyncBackend {
     inner: Arc<InMemoryBackend>,
     fail_next_sync: Arc<AtomicBool>,
+    panic_in_next_sync: Arc<AtomicBool>,
 }
 
 impl FailingSyncBackend {
-    pub(super) fn fail_next_sync(&self) {
+    pub(crate) fn fail_next_sync(&self) {
         self.fail_next_sync.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn panic_in_next_sync(&self) {
+        self.panic_in_next_sync.store(true, Ordering::SeqCst);
     }
 }
 
@@ -39,6 +44,10 @@ impl StorageBackend for FailingSyncBackend {
 
     fn sync_data(&self) -> Result<(), BackendError> {
         self.inner.sync_data()?;
+        assert!(
+            !self.panic_in_next_sync.swap(false, Ordering::SeqCst),
+            "injected panic"
+        );
         if self.fail_next_sync.swap(false, Ordering::SeqCst) {
             Err(io::Error::other("injected sync failure").into())
         } else {

@@ -166,56 +166,18 @@ impl ArchiveWrites for RedbBackendWrite {
         &mut self,
         entry: &NewArchiveEntry,
     ) -> Result<ArchiveAppend, ArchiveError> {
-        check_archive(&entry.archive)?;
-        check_peer(&entry.peer)?;
-        let nonce = getrandom::u64()
-            .map_err(|error| StorageError::with_source(StorageErrorKind::Other, error))?
-            & MAX_NONCE;
-        let archive = entry.archive.clone();
-        let guard = entry.guard.clone();
-        let received = position_of(entry.received_at);
-        let max_bytes = entry.max_bytes.get();
-        let row = EntryRow::encode(entry, nonce);
+        let (nonce, row) = encode(entry)?;
+        let prepared = PreparedAppend {
+            archive: entry.archive.clone(),
+            guard: entry.guard.clone(),
+            received: position_of(entry.received_at),
+            max_bytes: entry.max_bytes.get(),
+            nonce,
+            row,
+        };
         self.run(move |transaction| {
-            let guard = guard_row(&guard);
-            {
-                let accounts = transaction.open_table(ACCOUNTS).map_err(storage_error)?;
-                let rooms = transaction.open_table(MUC_ROOMS).map_err(storage_error)?;
-                if !guard_exists(&accounts, &rooms, guard)? {
-                    return Ok(ArchiveAppend::GuardMissing);
-                }
-            }
-            let Some(row) = row else {
-                return Ok(ArchiveAppend::TooLarge);
-            };
-            let entry = EntryRow::decode(&row)?;
-            let free = max_bytes.checked_sub(entry.bytes()).ok_or_else(corrupt)?;
-            let mut usage = transaction.open_table(USAGE).map_err(storage_error)?;
-            let stored = usage
-                .get(&*archive)
-                .map_err(storage_error)?
-                .map(|row| Totals::from(row.value()));
-            let totals = match stored {
-                Some(totals) => totals,
-                None => Totals {
-                    last_position: deleted_floor(transaction)?,
-                    ..Totals::default()
-                },
-            };
-            let mut rows = ArchiveRows::open(transaction, &archive, totals)?;
-            let before = rows.totals.bytes;
-            let removable = entry.bytes().saturating_add(EXCESS_BYTES_PER_APPEND);
-            let evicted = rows.remove_oldest(u64::MAX, usize::MAX, |bytes| {
-                bytes > free && before - bytes < removable
-            })?;
-            let position = rows.append(received, &entry, &row)?;
-            usage
-                .insert(&*archive, rows.totals.row(guard))
-                .map_err(storage_error)?;
-            Ok(ArchiveAppend::Stored {
-                id: ArchiveId::new(position, nonce),
-                evicted,
-            })
+            let mut excess = EXCESS_BYTES_PER_COMMIT;
+            prepared.store(transaction, &mut excess)
         })
         .await
     }
@@ -285,6 +247,97 @@ impl ArchiveWrites for RedbBackendWrite {
             Ok(entries)
         })
         .await
+    }
+}
+
+/// Checks the names, and returns a new nonce with the row, or without one for an entry that is too large.
+fn encode(entry: &NewArchiveEntry) -> Result<(u64, Option<Vec<u8>>), ArchiveError> {
+    check_archive(&entry.archive)?;
+    check_peer(&entry.peer)?;
+    let nonce = getrandom::u64()
+        .map_err(|error| StorageError::with_source(StorageErrorKind::Other, error))?
+        & MAX_NONCE;
+    Ok((nonce, EntryRow::encode(entry, nonce)))
+}
+
+/// An entry that only needs a transaction to be stored.
+pub(crate) struct PreparedAppend {
+    archive: Box<str>,
+    guard: ArchiveGuard,
+    received: u64,
+    max_bytes: u64,
+    nonce: u64,
+    /// `None` for an entry that is too large to store.
+    row: Option<Vec<u8>>,
+}
+
+impl PreparedAppend {
+    pub(crate) fn from_entry(entry: NewArchiveEntry) -> Result<Self, ArchiveError> {
+        let (nonce, row) = encode(&entry)?;
+        Ok(Self {
+            archive: entry.archive,
+            guard: entry.guard,
+            received: position_of(entry.received_at),
+            max_bytes: entry.max_bytes.get(),
+            nonce,
+            row,
+        })
+    }
+
+    pub(crate) fn row_bytes(&self) -> usize {
+        self.row.as_ref().map_or(0, Vec::len)
+    }
+
+    /// Takes from `excess` what it removes besides the room that the entry needs.
+    pub(crate) fn store(
+        &self,
+        transaction: &WriteTransaction,
+        excess: &mut u64,
+    ) -> Result<ArchiveAppend, ArchiveError> {
+        let guard = guard_row(&self.guard);
+        {
+            let accounts = transaction.open_table(ACCOUNTS).map_err(storage_error)?;
+            let rooms = transaction.open_table(MUC_ROOMS).map_err(storage_error)?;
+            if !guard_exists(&accounts, &rooms, guard)? {
+                return Ok(ArchiveAppend::GuardMissing);
+            }
+        }
+        let Some(row) = &self.row else {
+            return Ok(ArchiveAppend::TooLarge);
+        };
+        let entry = EntryRow::decode(row)?;
+        let free = self
+            .max_bytes
+            .checked_sub(entry.bytes())
+            .ok_or_else(corrupt)?;
+        let mut usage = transaction.open_table(USAGE).map_err(storage_error)?;
+        let stored = usage
+            .get(&*self.archive)
+            .map_err(storage_error)?
+            .map(|row| Totals::from(row.value()));
+        let totals = match stored {
+            Some(totals) => totals,
+            None => Totals {
+                last_position: deleted_floor(transaction)?,
+                ..Totals::default()
+            },
+        };
+        let mut rows = ArchiveRows::open(transaction, &self.archive, totals)?;
+        let before = rows.totals.bytes;
+        let removable = entry.bytes().saturating_add(*excess);
+        let evicted = rows.remove_oldest(u64::MAX, usize::MAX, |bytes| {
+            bytes > free && before - bytes < removable
+        })?;
+        let removed = before - rows.totals.bytes;
+        *excess = excess.saturating_sub(removed.saturating_sub(entry.bytes()));
+        let position = rows.append(self.received, &entry, row)?;
+        usage
+            .insert(&*self.archive, rows.totals.row(guard))
+            .map_err(storage_error)?;
+        Ok(ArchiveAppend::Stored {
+            id: ArchiveId::new(position, self.nonce),
+            evicted,
+        })
     }
 }
 
@@ -402,8 +455,8 @@ impl<'a> ArchiveRows<'a> {
 
 const ROW_HEADER_BYTES: usize = 12;
 
-/// Bounds the transaction of one append to an archive that is over a limit lowered since.
-const EXCESS_BYTES_PER_APPEND: u64 = 1_048_576;
+/// Bounds a transaction that appends to archives that are over a limit lowered since.
+pub(crate) const EXCESS_BYTES_PER_COMMIT: u64 = 1_048_576;
 
 /// Holds the metadata and the payload together, so that a page copies them at once.
 struct EntryRow<'a> {

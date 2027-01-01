@@ -2,6 +2,7 @@
 
 use crate::roster::RosterQuota;
 
+mod appends;
 mod backend;
 mod snapshots;
 
@@ -61,6 +62,12 @@ pub(crate) fn storage() -> TestResult<RedbStorage> {
 
 pub(crate) fn observed_storage() -> TestResult<(RedbStorage, ObservedBackend)> {
     let backend = ObservedBackend::default();
+    let storage = RedbStorage::new(database(backend.clone(), 1024 * 1024)?)?;
+    Ok((storage, backend))
+}
+
+pub(crate) fn failing_storage() -> TestResult<(RedbStorage, FailingSyncBackend)> {
+    let backend = FailingSyncBackend::default();
     let storage = RedbStorage::new(database(backend.clone(), 1024 * 1024)?)?;
     Ok((storage, backend))
 }

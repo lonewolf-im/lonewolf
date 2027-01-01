@@ -112,7 +112,7 @@ fn the_sent_copy_of_another_resource_carries_the_archive_id_of_the_sender() -> T
     let mut bob = suite.connect("bob", PASSWORD, "phone")?;
     enable(&mut tablet, "alice@localhost/tablet")?;
     desk.send(&format!("<message type='chat' to='bob@localhost/phone' id='m1'>{HELLO}<stanza-id xmlns='urn:xmpp:sid:0' by='ALICE@localhost' id='forged'/></message>"))?;
-    bob.receive()?;
+    stanza_id(&bob.receive()?, "bob@localhost")?;
     let sent = tablet.receive()?;
     let inner = sent
         .child("urn:xmpp:carbons:2", "sent")?

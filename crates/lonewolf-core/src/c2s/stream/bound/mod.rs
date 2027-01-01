@@ -733,7 +733,12 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                         Some(&liveness),
                     )
                     .await?;
-                    let archive::Archived { stanza, sent, .. } = match archived {
+                    let archive::Archived {
+                        stanza,
+                        unstamped,
+                        sent,
+                        ..
+                    } = match archived {
                         archive::ArchiveStep::Accepted(archived) => archived,
                         archive::ArchiveStep::Rejected {
                             stanza,
@@ -766,6 +771,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                         // A built-in service can wait for a turn of this account, so its message must not keep one.
                         ticket: ticket.take_if(|_| sent.is_some() && route.component.is_some()),
                         stanza,
+                        written: unstamped,
                         route,
                     };
                     let pending = Pending::spawn(self.work.start(), work.run());
@@ -2422,6 +2428,8 @@ struct ServiceWork<A: ChunkAllocator> {
     /// Keeps the copies of archived messages in the order of their archive entries.
     ticket: Option<Ticket>,
     stanza: RoutedStanza<A>,
+    /// The message as the sender wrote it, when `stanza` is not that.
+    written: Option<RoutedStanza<A>>,
     route: ServiceRoute<A>,
 }
 
@@ -2435,7 +2443,12 @@ impl<A: ChunkAllocator + Clone + 'static> ServiceWork<A> {
         };
         let ticket = self.ticket;
         let observed = self.observer.map(|session| (session, self.stanza.clone()));
-        let outcome = service::dispatch(&stage, &self.route, self.stanza).await?;
+        let mut outcome = service::dispatch(&stage, &self.route, self.stanza).await?;
+        if let ServiceOutcome::Rejected { stanza, .. } = &mut outcome
+            && let Some(written) = self.written
+        {
+            *stanza = written;
+        }
         if let Some((sender, observed)) = observed {
             let id = sender.session_id();
             let account = sender.account().clone();

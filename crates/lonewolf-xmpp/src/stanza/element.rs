@@ -117,6 +117,31 @@ pub struct Element {
     data: Handle<ElementData>,
 }
 
+impl Element {
+    /// Replaces the value of an attribute without a namespace in place, which takes no memory.
+    ///
+    /// Returns false when the element has no such attribute, or when the new value has another length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuildError::InvalidText`] for invalid XML characters or [`BuildError::Access`] for a different arena.
+    pub fn overwrite_attribute<A: ChunkAllocator>(
+        self,
+        name: &str,
+        value: &str,
+        arena: &mut Arena<A>,
+    ) -> Result<bool, BuildError> {
+        xml::validate_text(value)?;
+        for attribute in arena.get(self.data)?.attributes.get(arena)? {
+            if attribute.name.matches(name, "", arena)? {
+                let stored = attribute.value;
+                return Ok(arena.overwrite_str(stored, value)?);
+            }
+        }
+        Ok(false)
+    }
+}
+
 pub struct ElementRef<'a, R: ArenaRead> {
     handle: Element,
     arena: &'a R,

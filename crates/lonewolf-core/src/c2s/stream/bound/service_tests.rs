@@ -874,3 +874,48 @@ fn only_an_archived_message_to_a_component_keeps_its_turn_until_its_copies_are_q
         Ok(())
     }))?
 }
+
+#[test]
+fn a_service_gets_no_id_in_the_name_of_the_sender_and_its_error_returns_the_message_as_written()
+-> TestResult {
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
+        let mut errors = Vec::new();
+        for names in [&[][..], &[ARCHIVE], &[ARCHIVE, WATCHER]] {
+            let (registry, mut link) = attached_component()?;
+            let domain = Arc::from("echo.localhost");
+            let route = ServiceRoute::component(domain, registry);
+            let mut fixture = fixture_with_route(route).await?;
+            let mut catalog = Extensions::default();
+            catalog.register(Arc::new(Archive::new(|_| Ok(Some(prepared_entry())))))?;
+            catalog.register(Arc::new(Watcher::default()))?;
+            fixture.router = fixture.router.with_extensions(BTreeMap::from([(
+                "localhost".into(),
+                catalog.enable_host("localhost", names.iter().copied())?,
+            )]));
+            let own = fixture.registration.account().as_str().to_uppercase();
+            let message = format!("<message to='bot@echo.localhost' type='chat' id='m'><stanza-id xmlns='urn:xmpp:sid:0' by='{own}' id='claimed'/><stanza-id xmlns='urn:xmpp:sid:0' by='room@muc.test' id='kept'/></message>");
+            let mut session = session(&fixture).await?;
+            handle(&mut session, &message).await?;
+            let received = link.try_next().ok_or("missing component message")?;
+            let mut xml = String::new();
+            received.resolve()?.write_xml(&mut xml)?;
+            assert!(xml.contains("kept"), "{xml}");
+            assert_eq!(xml.contains("claimed"), names.is_empty(), "{xml}");
+
+            drop((received, link));
+            handle(&mut session, &message).await?;
+            session
+                .outbox
+                .flush()
+                .await
+                .map_err(|error| format!("{error:?}"))?;
+            errors.push(session.outbox.writer.written.pop().ok_or("no error")?);
+            drop(session);
+            fixture.work.drain().await;
+            fixture.finish().await?;
+        }
+        assert!(errors[0].contains("claimed"), "{}", errors[0]);
+        assert!(errors.iter().all(|error| *error == errors[0]), "{errors:?}");
+        Ok(())
+    }))?
+}

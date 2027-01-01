@@ -472,6 +472,21 @@ impl<A: ChunkAllocator> Arena<A> {
         Ok(unsafe { handle.pointer.as_mut() })
     }
 
+    /// Replaces a stored string in place, unless `value` has another length. Returns whether it did.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HandleError::WrongArena`] if another arena issued the handle.
+    pub fn overwrite_str(&mut self, handle: Handle<str>, value: &str) -> Result<bool, HandleError> {
+        let stored = self.get_mut(handle)?;
+        if stored.len() != value.len() {
+            return Ok(false);
+        }
+        // Whole strings replace each other, so the stored bytes stay valid UTF-8.
+        unsafe { stored.as_bytes_mut() }.copy_from_slice(value.as_bytes());
+        Ok(true)
+    }
+
     /// Transfers ownership without copying or allocating.
     ///
     /// Existing handles remain valid, but mutable borrows are no longer available.

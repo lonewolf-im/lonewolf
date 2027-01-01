@@ -50,6 +50,7 @@ use crate::stages::{Stage, StageFailure};
 mod mam;
 mod order;
 mod replies;
+mod stamps;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Allocator = GlobalChunkAllocator;

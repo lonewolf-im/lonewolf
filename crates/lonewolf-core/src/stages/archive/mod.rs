@@ -55,7 +55,7 @@ pub(crate) enum ArchiveStep<A: ChunkAllocator> {
     },
 }
 
-/// Whether a message between these local accounts can be archived, so that it needs a place in the order.
+/// Whether a message of this type between these local accounts can be archived, so that it needs a place in the order.
 pub(crate) fn applies<A: ChunkAllocator + Clone>(
     router: &RouterHandle<A>,
     sender: Option<&AccountKey>,
@@ -109,7 +109,8 @@ struct Ids {
     received: Option<ArchiveId>,
 }
 
-/// Commits the local sender's and recipient's entries in one transaction before routing.
+/// Removes the stanza IDs in the name of an archiving party, then commits the local sender's and recipient's entries in
+/// one transaction before routing. An error message only loses these IDs.
 ///
 /// The caller must hold the message's turn, and no snapshot, because this waits for the store's writer.
 pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
@@ -119,16 +120,11 @@ pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
     recipient: Option<&AccountKey>,
     liveness: Option<&SessionLiveness>,
 ) -> Result<ArchiveStep<A>, StageFailure> {
-    if !applies(
-        stage.router,
-        sender,
-        recipient,
-        routed.resolve()?.stanza_type(),
-    ) {
+    let StanzaType::Message(kind) = routed.resolve()?.stanza_type() else {
         return Ok(ArchiveStep::Accepted(Archived::none(routed)));
-    }
+    };
     let same_account = recipient.is_some() && sender == recipient;
-    let sides = [
+    let mut sides = [
         Side::of(stage.router, sender, ArchiveDirection::Sent),
         Side::of(
             stage.router,
@@ -136,7 +132,13 @@ pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
             ArchiveDirection::Received,
         ),
     ];
+    if sides.iter().all(Option::is_none) {
+        return Ok(ArchiveStep::Accepted(Archived::none(routed)));
+    }
     let claims = own_ids(stage, &routed, &sides).await?;
+    if kind == MessageType::Error {
+        sides = [None, None];
+    }
     let stripped = if claims.is_empty() {
         None
     } else {

@@ -73,12 +73,15 @@ fn another_server_gets_no_id_in_the_name_of_an_account_that_archives() -> TestRe
     let (aj, bj) = (format!("{an}@{ad}"), format!("{bn}@{bd}"));
     let mut a = pair.a.connect(an, PASSWORD, "desk")?;
     let mut b = pair.b.connect(bn, PASSWORD, "phone")?;
-    a.send(&format!(
-        "<message type='chat' to='{bj}/phone' id='m1'>{HELLO}{}{}</message>",
-        stamp(&aj.to_uppercase(), "forged"),
-        stamp("room@muc.test", "kept"),
-    ))?;
-    assert_eq!(stanza_id(&b.receive()?, "room@muc.test")?, "kept");
+    let error = "<error type='cancel'><gone xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error>";
+    for (kind, error) in [("chat", ""), ("error", error)] {
+        a.send(&format!(
+            "<message type='{kind}' to='{bj}/phone' id='m1'>{HELLO}{}{}{error}</message>",
+            stamp(&aj.to_uppercase(), "forged"),
+            stamp("room@muc.test", "kept"),
+        ))?;
+        assert_eq!(stanza_id(&b.receive()?, "room@muc.test")?, "kept");
+    }
     a.close()?;
     b.close()?;
     pair.stop()?;

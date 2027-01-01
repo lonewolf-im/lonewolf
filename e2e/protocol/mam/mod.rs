@@ -133,7 +133,8 @@ fn an_offline_message_is_delivered_with_its_archive_id() -> TestResult {
     accounts(&suite)?;
     let mut alice = suite.connect("alice", PASSWORD, "desk")?;
     alice.send(&format!(
-        "<message type='chat' to='bob@localhost' id='m1'>{HELLO}</message>"
+        "<message type='chat' to='bob@localhost' id='m1'>{HELLO}{}</message>",
+        stamp("Bob@localhost", "forged")
     ))?;
     barrier(&mut alice)?;
     let mut bob = suite.connect("bob", PASSWORD, "phone")?;

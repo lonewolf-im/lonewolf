@@ -76,6 +76,15 @@ pub(crate) fn write_count(storage: &RedbStorage) -> TestResult<u64> {
 
 /// Returns the IDs of the account's archive, oldest first.
 pub(crate) async fn archive_ids(storage: &RedbStorage, owner: &str) -> TestResult<Vec<ArchiveId>> {
+    let records = archive_records(storage, owner).await?;
+    Ok(records.into_iter().map(|(id, _)| id).collect())
+}
+
+/// Returns the ID, metadata and payload of each entry, oldest first.
+pub(crate) async fn archive_records(
+    storage: &RedbStorage,
+    owner: &str,
+) -> TestResult<Vec<(ArchiveId, String)>> {
     let range = ArchiveRange {
         from: 0,
         through: u64::MAX,
@@ -95,7 +104,10 @@ pub(crate) async fn archive_ids(storage: &RedbStorage, owner: &str) -> TestResul
         )
         .await
         .map_err(|error| format!("{error:?}"))?;
-    Ok(page.iter().map(|(header, _)| header.id).collect())
+    Ok(page
+        .iter()
+        .map(|(header, record)| (header.id, String::from_utf8_lossy(record).into_owned()))
+        .collect())
 }
 
 pub(crate) struct Gate {

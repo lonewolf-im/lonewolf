@@ -17,7 +17,7 @@ use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
 use lonewolf_storage::roster::{
     RosterItem, RosterJid, RosterReads, RosterSubscription, RosterWrites, SubscriptionState,
 };
-use lonewolf_util::arena::GlobalChunkAllocator;
+use lonewolf_util::arena::{DEFAULT_MAX_RESERVED_BYTES, GlobalChunkAllocator};
 use parking_lot::Mutex as PlMutex;
 
 use super::tests::{ControlledWriter, Fixture};
@@ -194,15 +194,23 @@ async fn observer(fixture: &Fixture) -> TestResult<Registration<GlobalChunkAlloc
 }
 
 async fn parsed(xml: &str) -> TestResult<Parsed<Stanza, GlobalChunkAllocator>> {
+    parsed_with(4096, DEFAULT_MAX_RESERVED_BYTES, xml).await
+}
+
+async fn parsed_with(
+    stanza_bytes: usize,
+    arena_bytes: usize,
+    xml: &str,
+) -> TestResult<Parsed<Stanza, GlobalChunkAllocator>> {
     let input = tokio::io::AsyncReadExt::chain(STORED_STANZA_STREAM_HEADER, xml.as_bytes());
-    let mut parser = XmppParser::new(
-        input,
-        ParserConfig {
-            max_stanza_bytes: NonZeroUsize::new(4096).ok_or("zero stanza limit")?,
-            arena: ArenaConfig::default(),
+    let config = ParserConfig {
+        max_stanza_bytes: NonZeroUsize::new(stanza_bytes).ok_or("zero stanza limit")?,
+        arena: ArenaConfig {
+            max_reserved_bytes: NonZeroUsize::new(arena_bytes).ok_or("zero arena limit")?,
+            ..ArenaConfig::default()
         },
-        GlobalChunkAllocator,
-    );
+    };
+    let mut parser = XmppParser::new(input, config, GlobalChunkAllocator);
     assert!(matches!(
         parser.next_event().await?,
         Some(StreamEvent::StreamStart { .. })
@@ -893,16 +901,30 @@ fn a_service_gets_no_id_in_the_name_of_the_sender_and_its_error_returns_the_mess
                 catalog.enable_host("localhost", names.iter().copied())?,
             )]));
             let own = fixture.registration.account().as_str().to_uppercase();
-            let message = format!("<message to='bot@echo.localhost' type='chat' id='m'><stanza-id xmlns='urn:xmpp:sid:0' by='{own}' id='claimed'/><stanza-id xmlns='urn:xmpp:sid:0' by='room@muc.test' id='kept'/></message>");
+            let ids = format!("<stanza-id xmlns='urn:xmpp:sid:0' by='{own}' id='claimed'/><stanza-id xmlns='urn:xmpp:sid:0' by='room@muc.test' id='kept'/>");
+            let message = format!("<message to='bot@echo.localhost' type='chat' id='m'>{ids}</message>");
+            let error = format!("<message to='bot@echo.localhost' type='error' id='m'>{ids}<error type='cancel'><gone xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></message>");
             let mut session = session(&fixture).await?;
-            handle(&mut session, &message).await?;
-            let received = link.try_next().ok_or("missing component message")?;
-            let mut xml = String::new();
-            received.resolve()?.write_xml(&mut xml)?;
-            assert!(xml.contains("kept"), "{xml}");
-            assert_eq!(xml.contains("claimed"), names.is_empty(), "{xml}");
+            for message in [&message, &error] {
+                handle(&mut session, message).await?;
+                let received = link.try_next().ok_or("missing component message")?;
+                let mut xml = String::new();
+                received.resolve()?.write_xml(&mut xml)?;
+                assert!(xml.contains("kept"), "{xml}");
+                assert_eq!(xml.contains("claimed"), names.is_empty(), "{xml}");
+            }
 
-            drop((received, link));
+            if !names.is_empty() {
+                let filler = "<a b=''/>".repeat(60_000);
+                let large = error.replace("<error", &format!("{filler}<error"));
+                let large = parsed_with(1_048_576, 67_108_864, &large).await?;
+                session
+                    .handle_stanza(large)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                assert!(link.try_next().is_none());
+            }
+            drop(link);
             handle(&mut session, &message).await?;
             session
                 .outbox

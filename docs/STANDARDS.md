@@ -159,6 +159,7 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 
 - Only messages that are archived get an ID, and only for the local recipient. The sender's other clients find the sender's ID in the Carbons copy.
 - Rooms give their messages no ID.
+- A message that waits for an offline user from before `mam` was enabled keeps the IDs that it arrived with.
 
 ### XEP-0398
 

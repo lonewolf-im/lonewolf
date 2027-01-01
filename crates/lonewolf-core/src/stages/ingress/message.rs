@@ -160,6 +160,12 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
         received,
     } = match archived {
         archive::ArchiveStep::Accepted(archived) => archived,
+        archive::ArchiveStep::Rejected { .. } if kind == MessageType::Error => {
+            return Ok(Handled {
+                disposition: MessageDisposition::Done,
+                refusal: Some(Refusal::Declined),
+            });
+        }
         archive::ArchiveStep::Rejected {
             stanza,
             condition,

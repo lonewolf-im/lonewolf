@@ -745,14 +745,12 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                             condition,
                             text,
                         } => {
-                            return Ok(ServiceAdmission::Refused(
-                                Verdict::Reject {
-                                    condition,
-                                    application: None,
-                                    text: Some(text),
-                                },
-                                stanza,
-                            ));
+                            let verdict = Verdict::Reject {
+                                condition,
+                                application: None,
+                                text: Some(text),
+                            };
+                            return Ok(ServiceAdmission::Refused(verdict.for_stanza(kind), stanza));
                         }
                     };
                     if !liveness.is_alive() {

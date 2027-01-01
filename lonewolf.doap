@@ -386,7 +386,7 @@
         <xmpp:xep rdf:resource="https://xmpp.org/extensions/xep-0359.html"/>
         <xmpp:status>partial</xmpp:status>
         <xmpp:version>0.7.0</xmpp:version>
-        <xmpp:note xml:lang="en">Each archived message reaches its local recipient with the ID of its archive entry, and the Carbons copy of a sent message has the ID of the sender. IDs that claim to be from the account are removed. Rooms give their messages no ID. Not in a release yet.</xmpp:note>
+        <xmpp:note xml:lang="en">Each archived message reaches its local recipient with the ID of its archive entry, and the Carbons copy of a sent message has the ID of the sender. IDs that claim to be from the account, or that have an invalid address, are removed. Rooms give their messages no ID. Not in a release yet.</xmpp:note>
       </xmpp:SupportedXep>
     </implements>
     <implements>

@@ -109,6 +109,8 @@ impl<A: ChunkAllocator, S: Storage> MessageObserver<A, S> for Carbons {
                 },
             ];
             for original in originals.into_iter().flatten() {
+                let left_out =
+                    copy::left_out(event.account, &original, delivery, || delivery.arena()).await?;
                 delivery
                     .copy_to_tagged(
                         event.account,
@@ -118,7 +120,7 @@ impl<A: ChunkAllocator, S: Storage> MessageObserver<A, S> for Carbons {
                             let copies = copy::build(
                                 event.account,
                                 original,
-                                delivery,
+                                &left_out,
                                 targets,
                                 delivery.arena()?,
                             )?;

@@ -36,6 +36,7 @@ pub mod disco;
 pub mod discovery;
 mod gates;
 pub mod iq;
+pub mod mam;
 pub mod message;
 mod metrics;
 pub mod muc;
@@ -48,6 +49,7 @@ pub mod presence;
 pub mod private;
 pub mod pubsub;
 mod record;
+mod retained;
 pub mod roster;
 pub mod service;
 mod slots;
@@ -433,9 +435,9 @@ impl<A: ChunkAllocator, S: Storage> ExtensionFactory<A, S> for Shared<A, S> {
 }
 
 /// `server_version` is the release that software version replies report.
-pub fn builtin<A: ChunkAllocator, S: Storage>(
+pub fn builtin<A: ChunkAllocator + Clone, S: Storage>(
     server_version: &'static str,
-) -> [Box<dyn ExtensionFactory<A, S>>; 11] {
+) -> [Box<dyn ExtensionFactory<A, S>>; 12] {
     let bookmarks = Arc::<bookmarks::Link<A, S>>::default();
     let avatars = Arc::<avatar::AvatarLink<A, S>>::default();
     [
@@ -450,6 +452,7 @@ pub fn builtin<A: ChunkAllocator, S: Storage>(
         Box::new(Shared(Arc::new(blocking::Blocking))),
         Box::new(muc::MucFactory),
         Box::new(pep::PepFactory::linked(bookmarks, avatars)),
+        Box::new(mam::MamFactory),
     ]
 }
 

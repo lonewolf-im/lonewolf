@@ -269,6 +269,8 @@ pub trait ArchiveReads {
 /// Every other error and outcome leaves the transaction committable.
 pub trait ArchiveWrites {
     /// Assigns the next position, and removes the oldest entries when the new one does not fit `max_bytes`.
+    ///
+    /// An archive far over `max_bytes` stays over it for some appends, and each one shrinks it by about 1 MiB.
     fn append_archive_entry(
         &mut self,
         entry: &NewArchiveEntry,

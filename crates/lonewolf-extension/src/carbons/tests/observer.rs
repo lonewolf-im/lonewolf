@@ -30,6 +30,7 @@ struct Call {
 
 #[derive(Default)]
 struct RecordingDelivery {
+    arenas: Cell<usize>,
     calls: RefCell<Vec<Call>>,
     fail_call: Cell<Option<usize>>,
 }
@@ -42,6 +43,7 @@ impl HostLookup for RecordingDelivery {
 
 impl DeliveryHandle<GlobalChunkAllocator> for RecordingDelivery {
     fn arena(&self) -> Result<Arena<GlobalChunkAllocator>, DeliveryError> {
+        self.arenas.set(self.arenas.get() + 1);
         Ok(Arena::try_new(ArenaConfig::default())?)
     }
 
@@ -321,6 +323,25 @@ fn observer_adds_the_senders_archive_id_only_to_sent_copies() -> TestResult {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_addresses_of_stanza_ids_are_read_in_memory_of_the_server() -> TestResult {
+    let account = owner()?;
+    for (role, by, arenas) in [
+        (MessageRole::Sent, "alice@localhost", 1),
+        (MessageRole::Sent, "room@conference", 2),
+        (MessageRole::Received, "room@conference", 1),
+    ] {
+        let original = parse(&format!(
+            "<message to='bob@localhost' type='chat'><stanza-id xmlns='urn:xmpp:sid:0' by='{by}'/></message>"
+        ))?;
+        let delivery = RecordingDelivery::default();
+        let event = event(&account, &original, role, MessageOutcome::Routed);
+        observe(event, &delivery)??;
+        assert_eq!(delivery.arenas.get(), arenas, "{role:?} {by}");
     }
     Ok(())
 }

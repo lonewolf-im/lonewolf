@@ -217,6 +217,27 @@ fn builds_message_with_normalized_addresses_and_extensions() -> TestResult {
 }
 
 #[test]
+fn an_attribute_is_overwritten_only_by_a_value_of_the_same_length() -> TestResult {
+    let mut arena = Arena::try_new(Default::default())?;
+    let element = Element::builder_in("a", "urn:a", &mut arena)?
+        .attribute("id", "urn:other", "000")?
+        .attribute("id", "", "000")?
+        .build()?;
+    for (name, value) in [("id", "12"), ("id", "1234"), ("by", "123")] {
+        assert!(!element.overwrite_attribute(name, value, &mut arena)?);
+    }
+    let invalid = element.overwrite_attribute("id", "1\u{0}3", &mut arena);
+    assert!(matches!(invalid, Err(BuildError::InvalidText)));
+    assert_eq!(element.resolve(&arena)?.attribute("id", "")?, Some("000"));
+
+    assert!(element.overwrite_attribute("id", "1<3", &mut arena)?);
+    let view = element.resolve(&arena)?;
+    assert_eq!(view.attribute("id", "")?, Some("1<3"));
+    assert_eq!(view.attribute("id", "urn:other")?, Some("000"));
+    Ok(())
+}
+
+#[test]
 fn filtered_copy_preserves_headers_attributes_and_retained_child_order() -> TestResult {
     let mut source = Arena::try_new(ArenaConfig::default())?;
     let from = Jid::parse_in("alice@example.com/desk", &mut source)?;

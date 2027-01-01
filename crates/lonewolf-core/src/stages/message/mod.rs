@@ -51,6 +51,15 @@ pub(crate) enum DeliveryOutcome<A: ChunkAllocator> {
     },
 }
 
+impl<A: ChunkAllocator> DeliveryOutcome<A> {
+    /// Replaces the message of a refusal, which every reply to the sender repeats.
+    pub(crate) fn refuse_as(&mut self, message: RoutedStanza<A>) {
+        if let Self::Policy { stanza, .. } | Self::Rejected { stanza, .. } = self {
+            *stanza = message;
+        }
+    }
+}
+
 /// Separates a policy verdict from a routing failure for callers that act on the difference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Refusal {

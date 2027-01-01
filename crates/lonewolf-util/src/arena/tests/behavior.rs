@@ -203,13 +203,17 @@ fn values_slices_and_strings_survive_mutation_and_freezing()
     arena.get_mut(slice)?[1] = 5;
     arena.get_mut(text)?.make_ascii_uppercase();
     let address = arena.get(text)?.as_ptr();
+    assert!(!arena.overwrite_str(text, "HELLO")?);
+    assert_eq!(arena.get(text)?, "HéLLO");
+    assert!(arena.overwrite_str(text, "wörld")?);
+    assert_eq!(arena.get(text)?, "wörld");
     assert_eq!(arena.stats().used_bytes, 8 + 6 + 12 + "héllo".len());
 
     let shared = arena.freeze();
     assert_eq!(*shared.get(number)?, 99);
     assert_eq!(shared.get(slice)?, [1, 5, 3]);
     assert_eq!(shared.get(filled)?, [7, 7, 7]);
-    assert_eq!(shared.get(text)?, "HéLLO");
+    assert_eq!(shared.get(text)?, "wörld");
     assert_eq!(shared.get(text)?.as_ptr(), address);
     Ok(())
 }

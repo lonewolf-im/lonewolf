@@ -14,9 +14,9 @@ use super::USER_NAMESPACE;
 use super::options::MAX_MESSAGE_BYTES;
 use super::presence::timestamp;
 use super::render;
-use super::retained::{self, RetainError};
 use super::room::{HistoryCopy, MAX_HISTORY_BYTES};
 use crate::delivery::DeliveryError;
+use crate::retained::{self, RetainError, Skip};
 
 const MESSAGE_BYTES_PER_ELEMENT: usize = 32;
 const COPY_FIXED_BYTES: usize = 16 * 1024;
@@ -78,7 +78,9 @@ pub(super) async fn retain_subject<A: ChunkAllocator, R: ArenaRead>(
     scratch: &mut Arena<A>,
 ) -> Result<Arc<str>, RetainError> {
     let keep = |name: &str, namespace: &str| name == "subject" && namespace == CLIENT_NAMESPACE;
-    retained::retain(view, keep, SUBJECT_CEILING, build, scratch).await
+    retained::retain(view, keep, SUBJECT_CEILING, build, scratch)
+        .await
+        .map(Arc::from)
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -203,31 +205,6 @@ pub(super) fn room_claims<A: ChunkAllocator, R: ArenaRead>(
     Ok(claims)
 }
 
-/// Walks the ascending positions of the dropped children while the children are visited in order,
-/// so each child costs one comparison however many children a message carries.
-pub(super) struct Skip<'a> {
-    claims: &'a [usize],
-    position: usize,
-}
-
-impl<'a> Skip<'a> {
-    pub(super) fn new(claims: &'a [usize]) -> Self {
-        Self {
-            claims,
-            position: 0,
-        }
-    }
-
-    pub(super) fn keeps_next(&mut self) -> bool {
-        let dropped = self.claims.first() == Some(&self.position);
-        if dropped {
-            self.claims = &self.claims[1..];
-        }
-        self.position += 1;
-        !dropped
-    }
-}
-
 fn is_delay(name: &str, namespace: &str) -> bool {
     name == "delay" && namespace == DELAY_NAMESPACE
 }
@@ -268,26 +245,13 @@ pub(super) async fn history_copy<A: ChunkAllocator, R: ArenaRead>(
     let mut skip = Skip::new(&claims);
     let keep = |name: &str, namespace: &str| skip.keeps_next() && !is_delay(name, namespace);
     let (mut build, mut scratch) = (arena()?, arena()?);
-    let xml = retained::retain(view, keep, HISTORY_CEILING, &mut build, &mut scratch).await?;
+    let xml: Arc<str> = retained::retain(view, keep, HISTORY_CEILING, &mut build, &mut scratch)
+        .await?
+        .into();
     let chars = render::history_chars(room, id, &xml, &mut scratch)?;
     Ok(HistoryCopy {
         xml,
         chars,
         carried: carried_time(view, &claims).map_err(DeliveryError::from)?,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Skip;
-
-    #[test]
-    fn skipping_claimed_children_is_linear() {
-        let claims = [0, 3, 4, 99_999];
-        let mut skip = Skip::new(&claims);
-        let kept: Vec<usize> = (0..100_000).filter(|_| skip.keeps_next()).collect();
-        assert_eq!(kept.len(), 100_000 - claims.len());
-        assert!(kept.iter().all(|position| !claims.contains(position)));
-        assert!(skip.claims.is_empty(), "every claim was consumed once");
-    }
 }

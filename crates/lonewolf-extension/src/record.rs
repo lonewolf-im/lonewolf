@@ -29,6 +29,11 @@ pub(crate) fn field(out: &mut Vec<u8>, tag: u8, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+/// The bytes that [`field`] writes for a value of `length` bytes.
+pub(crate) const fn field_len(length: usize) -> usize {
+    3 + length
+}
+
 pub(crate) fn utf8(value: &[u8]) -> Result<&str, RecordError> {
     std::str::from_utf8(value).map_err(|_| RecordError)
 }

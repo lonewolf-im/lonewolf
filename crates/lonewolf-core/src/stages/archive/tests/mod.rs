@@ -16,6 +16,7 @@ use lonewolf_extension::archive::{ArchiveDirection, ArchiveId, ArchiveReport};
 use lonewolf_extension::blocking::{Blocking, NAME as BLOCKING};
 use lonewolf_extension::carbons::{Carbons, NAME as CARBONS};
 use lonewolf_extension::delivery::HandlerError;
+use lonewolf_extension::mam::MamFactory;
 use lonewolf_extension::message::{MessageHandler, StoreFuture, UndeliverableMessage};
 use lonewolf_extension::observer::{MessageOutcome, MessageRole};
 use lonewolf_extension::offline::{NAME as OFFLINE, Offline};
@@ -25,15 +26,17 @@ use lonewolf_storage::archive::ArchiveReads;
 use lonewolf_storage::{RedbStorage, RedbWrite, Storage};
 use lonewolf_util::arena::{Arena, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
-use lonewolf_xmpp::stanza::{MessageType, RoutedStanza, StanzaErrorCondition, StanzaErrorText};
+use lonewolf_xmpp::stanza::{
+    MessageType, RoutedStanza, StanzaErrorCondition, StanzaErrorText, StanzaType,
+};
 use parking_lot::Mutex as PlMutex;
 use redb::backends::InMemoryBackend;
 use redb::{BackendError, Database, StorageBackend};
 
 use super::{ArchiveStep, STANZA_ID_NAMESPACE, archive_addressed};
 use crate::archive_fixtures::{
-    ARCHIVE, Archive, Gate, Prepared, Request, WATCHER, Watcher, archive_ids, create_accounts,
-    prepared_entry, write_count,
+    ARCHIVE, Archive, Gate, Prepared, Request, WATCHER, Watcher, archive_ids, archive_records,
+    create_accounts, prepared_entry, write_count,
 };
 use crate::clock::FrozenWall;
 use crate::config::{Config, HostConfig, HostTlsConfig, HostTlsSource};
@@ -46,7 +49,10 @@ use crate::stages::ingress::Origin;
 use crate::stages::ingress::message::{MessageDisposition, Reply, handle};
 use crate::stages::{Stage, StageFailure};
 
+mod mam;
 mod order;
+mod replies;
+mod stamps;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Allocator = GlobalChunkAllocator;
@@ -139,6 +145,7 @@ impl Fixture {
         extensions.register(archive.clone())?;
         extensions.register(watcher.clone())?;
         extensions.register(offline.clone())?;
+        extensions.register_factory(Box::new(MamFactory))?;
         extensions.register(Arc::new(Blocking))?;
         extensions.register(Arc::new(Carbons))?;
         extensions.register(Arc::new(Offline::new(BTreeMap::new())))?;
@@ -203,7 +210,10 @@ impl Fixture {
             allocator: &GlobalChunkAllocator,
             work: &work,
         };
-        handle(&stage, origin, stanza, MessageType::Chat)
+        let StanzaType::Message(kind) = stanza.resolve()?.stanza_type() else {
+            return Err("not a message".into());
+        };
+        handle(&stage, origin, stanza, kind)
             .await
             .map_err(|StageFailure| "the message stage failed".into())
     }
@@ -230,7 +240,24 @@ fn account(bare: &str) -> TestResult<AccountKey> {
 }
 
 async fn chat(from: &str, to: &str, children: &str) -> TestResult<RoutedStanza<Allocator>> {
-    let xml = format!("<message from='{from}' to='{to}' type='chat' id='m'>{children}</message>");
+    message("chat", from, to, children).await
+}
+
+async fn message(
+    kind: &str,
+    from: &str,
+    to: &str,
+    children: &str,
+) -> TestResult<RoutedStanza<Allocator>> {
+    let error = match kind {
+        "error" => {
+            "<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error>"
+        }
+        _ => "",
+    };
+    let xml = format!(
+        "<message from='{from}' to='{to}' type='{kind}' id='m'>{children}{error}</message>"
+    );
     Ok(RoutedStanza::from_parsed(
         parse(&xml, GlobalChunkAllocator).await?,
     ))
@@ -681,6 +708,7 @@ fn stamping_adds_the_received_id_and_removes_spoofed_ones() -> TestResult {
             stanza_id("BoB@LOCALHOST", "forged"),
             stanza_id("bob@localhost/phone", "resource"),
             stanza_id("bob@@", "invalid"),
+            stanza_id("bob@localhost/", "invalid"),
             stanza_id("\u{ff22}ob@localhost.", "forged"),
         ]
         .concat();
@@ -698,7 +726,6 @@ fn stamping_adds_the_received_id_and_removes_spoofed_ones() -> TestResult {
                 [
                     ("room@muc.test".into(), "kept".into()),
                     ("bob@localhost/phone".into(), "resource".into()),
-                    ("bob@@".into(), "invalid".into()),
                     (BOB.into(), id.to_string()),
                 ]
             );
@@ -769,13 +796,11 @@ fn error_messages_are_never_archived() -> TestResult {
         let alice = fixture.session("alice@localhost/desk").await?;
         let bob = fixture.session("bob@localhost/phone").await?;
         let _ahead = fixture.handle.order().ticket(vec![account(BOB)?]);
-        let xml = format!(
-            "<message from='alice@localhost/desk' to='bob@localhost/phone' type='error' id='m'>{}<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error></message>",
-            stanza_id(BOB, "original")
-        );
-        let stanza = RoutedStanza::from_parsed(parse(&xml, GlobalChunkAllocator).await?);
+        let (from, to) = ("alice@localhost/desk", "bob@localhost/phone");
+        let stanza = message("error", from, to, &stanza_id(BOB, "original")).await?;
+        let stripped = message("error", from, to, "").await?;
         let mut expected = String::new();
-        stanza.resolve()?.write_xml(&mut expected)?;
+        stripped.resolve()?.write_xml(&mut expected)?;
         let work = fixture.work.handle();
         let stage = Stage {
             router: &fixture.handle,

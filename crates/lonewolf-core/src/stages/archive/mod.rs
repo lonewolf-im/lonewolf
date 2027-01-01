@@ -6,15 +6,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use lonewolf_extension::archive::{
     ArchiveDirection, ArchiveHandler, ArchiveId, ArchiveReport, ArchiveRequest, PreparedEntry,
+    STANZA_ID_NAMESPACE, stanza_ids_by,
 };
-use lonewolf_extension::delivery::HandlerError;
+use lonewolf_extension::delivery::{DeliveryError, HandlerError};
 use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::archive::{ArchiveAppend, ArchiveError, ArchiveGuard, NewArchiveEntry};
 use lonewolf_storage::{Storage, StorageError, StorageErrorKind};
-use lonewolf_util::arena::{Arena, ArenaConfig, ArenaRead, ChunkAllocator};
-use lonewolf_xmpp::jid::{Jid, JidError};
+use lonewolf_util::arena::{Arena, ArenaConfig, ArenaError, ChunkAllocator};
 use lonewolf_xmpp::stanza::{
-    Element, ElementRef, MessageType, StanzaErrorCondition, StanzaErrorText, StanzaType,
+    BuildError, Element, MessageType, Stanza, StanzaErrorCondition, StanzaErrorText, StanzaType,
 };
 
 use super::{Stage, StageFailure};
@@ -22,10 +22,14 @@ use crate::delivery::{report_failure, report_handler_failure, storage_failure};
 use crate::router::local::SessionLiveness;
 use crate::router::{RoutedStanza, RouterHandle};
 
-pub(crate) const STANZA_ID_NAMESPACE: &str = "urn:xmpp:sid:0";
+/// The ID in a stamped copy until the store assigns the real one, which has the same length.
+const PENDING_ID: &str = "00000000-0000-0000-0000-000000000000";
 
 pub(crate) struct Archived<A: ChunkAllocator> {
+    /// Only the recipient may see it, because it can carry an ID of the recipient's archive.
     pub(crate) stanza: RoutedStanza<A>,
+    /// The message as the sender wrote it, when `stanza` is not that. Replies to the sender repeat this one.
+    pub(crate) unstamped: Option<RoutedStanza<A>>,
     pub(crate) sent: Option<ArchiveId>,
     /// Equals `sent` when both parties are one account, which has one entry.
     pub(crate) received: Option<ArchiveId>,
@@ -35,6 +39,7 @@ impl<A: ChunkAllocator> Archived<A> {
     pub(crate) fn none(stanza: RoutedStanza<A>) -> Self {
         Self {
             stanza,
+            unstamped: None,
             sent: None,
             received: None,
         }
@@ -50,7 +55,7 @@ pub(crate) enum ArchiveStep<A: ChunkAllocator> {
     },
 }
 
-/// Whether a message between these local accounts can be archived, so that it needs a place in the order.
+/// Whether a message of this type between these local accounts can be archived, so that it needs a place in the order.
 pub(crate) fn applies<A: ChunkAllocator + Clone>(
     router: &RouterHandle<A>,
     sender: Option<&AccountKey>,
@@ -104,7 +109,8 @@ struct Ids {
     received: Option<ArchiveId>,
 }
 
-/// Commits the local sender's and recipient's entries in one transaction before routing.
+/// Removes the stanza IDs in the name of an archiving party, then commits the local sender's and recipient's entries in
+/// one transaction before routing. An error message only loses these IDs.
 ///
 /// The caller must hold the message's turn, and no snapshot, because this waits for the store's writer.
 pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
@@ -114,16 +120,11 @@ pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
     recipient: Option<&AccountKey>,
     liveness: Option<&SessionLiveness>,
 ) -> Result<ArchiveStep<A>, StageFailure> {
-    if !applies(
-        stage.router,
-        sender,
-        recipient,
-        routed.resolve()?.stanza_type(),
-    ) {
+    let StanzaType::Message(kind) = routed.resolve()?.stanza_type() else {
         return Ok(ArchiveStep::Accepted(Archived::none(routed)));
-    }
+    };
     let same_account = recipient.is_some() && sender == recipient;
-    let sides = [
+    let mut sides = [
         Side::of(stage.router, sender, ArchiveDirection::Sent),
         Side::of(
             stage.router,
@@ -131,8 +132,27 @@ pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
             ArchiveDirection::Received,
         ),
     ];
+    if sides.iter().all(Option::is_none) {
+        return Ok(ArchiveStep::Accepted(Archived::none(routed)));
+    }
+    let claims = own_ids(stage, &routed, &sides).await?;
+    if kind == MessageType::Error {
+        sides = [None, None];
+    }
+    let stripped = if claims.is_empty() {
+        None
+    } else {
+        match without(stage, &routed, &claims) {
+            Ok(stripped) => Some(stripped),
+            Err(error) if error.exceeds_stanza_limit() => {
+                return Ok(rejected(routed, StanzaErrorCondition::PolicyViolation));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    let message = stripped.as_ref().unwrap_or(&routed);
     let received_at = crate::clock::wall_now();
-    let prepared = match prepare(stage, &routed, sides, received_at).await? {
+    let mut prepared = match prepare(stage, message, sides, received_at).await? {
         Ok(prepared) => prepared,
         Err(error) => {
             return Ok(ArchiveStep::Rejected {
@@ -142,35 +162,59 @@ pub(crate) async fn archive_addressed<A: ChunkAllocator + Clone>(
             });
         }
     };
+    if liveness.is_some_and(|session| !session.is_alive()) {
+        prepared.clear();
+    }
+    let mut stamp = None;
+    if let Some(recipient) = recipient
+        && let Some(own) = prepared
+            .iter()
+            .position(|(reporter, _)| reporter.side.owner == recipient)
+    {
+        match Stamped::new(stage, message, recipient) {
+            Ok(stamped) => stamp = Some(stamped),
+            Err(error) if error.exceeds_stanza_limit() => {
+                let (mut reporter, _) = prepared.swap_remove(own);
+                reporter.report = ArchiveReport::TooLarge;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
     let mut ids = Ids::default();
     if !prepared.is_empty() {
-        if liveness.is_some_and(|session| !session.is_alive()) {
-            return Ok(ArchiveStep::Accepted(Archived::none(routed)));
-        }
         let Ok(stored) = append(stage, prepared, received_at).await else {
-            let condition = StanzaErrorCondition::InternalServerError;
-            return Ok(ArchiveStep::Rejected {
-                stanza: routed,
-                condition,
-                text: condition.default_text(),
-            });
+            return Ok(rejected(routed, StanzaErrorCondition::InternalServerError));
         };
         ids = stored;
     }
     if same_account {
         ids.received = ids.sent;
     }
-    let stanza = match recipient {
-        Some(recipient) if stage.router.archive_handler(recipient.domain()).is_some() => {
-            stamp(stage, routed, recipient, ids.received)?
-        }
-        _ => routed,
+    let delivered = match (stamp, ids.received) {
+        (Some(stamp), Some(id)) => Some(stamp.with(id)?),
+        _ => stripped,
+    };
+    let (stanza, unstamped) = match delivered {
+        Some(delivered) => (delivered, Some(routed)),
+        None => (routed, None),
     };
     Ok(ArchiveStep::Accepted(Archived {
         stanza,
+        unstamped,
         sent: ids.sent,
         received: ids.received,
     }))
+}
+
+fn rejected<A: ChunkAllocator>(
+    stanza: RoutedStanza<A>,
+    condition: StanzaErrorCondition,
+) -> ArchiveStep<A> {
+    ArchiveStep::Rejected {
+        stanza,
+        condition,
+        text: condition.default_text(),
+    }
 }
 
 type PreparedSides<'a, A> = Vec<(Reporter<'a, A>, PreparedEntry)>;
@@ -182,13 +226,13 @@ async fn prepare<'a, A: ChunkAllocator + Clone>(
     received_at: SystemTime,
 ) -> Result<Result<PreparedSides<'a, A>, HandlerError>, StageFailure> {
     let view = routed.resolve()?;
-    let mut scratch = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
-    // The entry copies the stanza, so the scratch space holds whatever secret made the stanza ask for a wipe.
-    if routed.wipes_on_release() {
-        scratch.wipe_on_release();
-    }
     let mut prepared: PreparedSides<'a, A> = Vec::new();
+    let mut scratch = arena_for(stage, routed)?;
     for side in sides.into_iter().flatten() {
+        // Each side needs the whole arena, or a large message could have an entry for only one of its parties.
+        if scratch.stats().used_bytes > 0 {
+            scratch = arena_for(stage, routed)?;
+        }
         let peer = match side.direction {
             ArchiveDirection::Sent => view.to()?,
             ArchiveDirection::Received => view.from()?,
@@ -272,82 +316,88 @@ async fn append<A: ChunkAllocator + Clone>(
     Ok(ids)
 }
 
-/// Whether a stanza ID names the recipient, in any spelling that normalizes to its bare JID.
-fn names_recipient<A: ChunkAllocator + Clone, R: ArenaRead>(
-    child: &ElementRef<'_, R>,
-    recipient: &AccountKey,
-    scratch: &mut Option<Arena<A>>,
-    allocator: &A,
-) -> Result<bool, StageFailure> {
-    if child.name() != "stanza-id" || child.namespace() != STANZA_ID_NAMESPACE {
-        return Ok(false);
-    }
-    let Some(by) = child.attribute("by", "")? else {
-        return Ok(false);
+/// The positions of the stanza IDs that name an archiving party, whose server alone may give them.
+async fn own_ids<A: ChunkAllocator + Clone>(
+    stage: &Stage<'_, A>,
+    routed: &RoutedStanza<A>,
+    sides: &[Option<Side<'_, A>>; 2],
+) -> Result<Vec<usize>, StageFailure> {
+    let [sender, recipient] = sides
+        .each_ref()
+        .map(|side| side.as_ref().map(|side| side.owner.as_str()));
+    let Some(accounts) = sender.or(recipient).zip(recipient.or(sender)) else {
+        return Ok(Vec::new());
     };
-    if by == recipient.as_str() {
-        return Ok(true);
-    }
-    let scratch = match scratch {
-        Some(scratch) => scratch,
-        None => scratch.insert(Arena::try_new_in(
-            ArenaConfig::default(),
-            allocator.clone(),
-        )?),
-    };
-    match Jid::parse_in(by, scratch) {
-        Ok(jid) => Ok(jid.resolve(scratch)?.as_str() == recipient.as_str()),
-        Err(JidError::AllocationFailed(_)) => Err(StageFailure),
-        Err(_) => Ok(false),
-    }
+    stanza_ids_by(&routed.resolve()?, &<[_; 2]>::from(accounts), || {
+        Ok(arena_for(stage, routed)?)
+    })
+    .await
+    .map_err(|DeliveryError| StageFailure)
 }
 
-/// Replaces every stanza ID that names the recipient with the server's own, or with none.
-fn stamp<A: ChunkAllocator + Clone>(
+/// An arena that holds as much as one stanza may, and is wiped if `routed` is.
+fn arena_for<A: ChunkAllocator + Clone>(
     stage: &Stage<'_, A>,
-    routed: RoutedStanza<A>,
-    recipient: &AccountKey,
-    id: Option<ArchiveId>,
-) -> Result<RoutedStanza<A>, StageFailure> {
-    let view = routed.resolve()?;
-    let mut forged = Vec::new();
-    let mut scratch = None;
-    for (position, child) in view.children()?.enumerate() {
-        if names_recipient(&child?, recipient, &mut scratch, stage.allocator)? {
-            forged.push(position);
-        }
-    }
-    if forged.is_empty() && id.is_none() {
-        return Ok(routed);
-    }
-    let mut arena = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
+    routed: &RoutedStanza<A>,
+) -> Result<Arena<A>, ArenaError> {
+    let arena = Arena::try_new_in(ArenaConfig::default(), stage.allocator.clone())?;
     if routed.wipes_on_release() {
         arena.wipe_on_release();
     }
-    let own = id
-        .map(|id| {
-            let mut buffer = [0; 36];
-            write!(buffer.as_mut_slice(), "{id}").map_err(|_| StageFailure)?;
-            let id = std::str::from_utf8(&buffer).map_err(|_| StageFailure)?;
-            Ok::<_, StageFailure>(
-                Element::builder_in("stanza-id", STANZA_ID_NAMESPACE, &mut arena)?
-                    .attribute("id", "", id)?
-                    .attribute("by", "", recipient.as_str())?
-                    .build()?,
-            )
-        })
-        .transpose()?;
-    let mut forged = forged.into_iter().peekable();
+    Ok(arena)
+}
+
+/// A copy of the message without the children at the ascending positions of `claims`.
+fn without<A: ChunkAllocator + Clone>(
+    stage: &Stage<'_, A>,
+    routed: &RoutedStanza<A>,
+    claims: &[usize],
+) -> Result<RoutedStanza<A>, BuildError> {
+    let mut arena = arena_for(stage, routed)?;
+    let mut claims = claims.iter().peekable();
     let mut position = 0..;
-    let mut builder = view.to_builder_in_filtered(&mut arena, |_| {
-        let position = position.next();
-        Ok(forged.next_if(|forged| Some(*forged) == position).is_none())
-    })?;
-    if let Some(own) = own {
-        builder = builder.child(own)?;
-    }
-    let stanza = builder.build()?;
+    let stanza = routed
+        .resolve()?
+        .to_builder_in_filtered(&mut arena, |_| {
+            let position = position.next();
+            Ok(claims.next_if(|claim| Some(**claim) == position).is_none())
+        })?
+        .build()?;
     Ok(RoutedStanza::from_parts(stanza, arena))
+}
+
+/// The copy for the recipient, made before the append so that nothing about it can exceed a limit afterwards.
+struct Stamped<A: ChunkAllocator> {
+    stanza: Stanza,
+    own: Element,
+    arena: Arena<A>,
+}
+
+impl<A: ChunkAllocator + Clone> Stamped<A> {
+    fn new(
+        stage: &Stage<'_, A>,
+        routed: &RoutedStanza<A>,
+        recipient: &AccountKey,
+    ) -> Result<Self, BuildError> {
+        let mut arena = arena_for(stage, routed)?;
+        let own = Element::builder_in("stanza-id", STANZA_ID_NAMESPACE, &mut arena)?
+            .attribute("id", "", PENDING_ID)?
+            .attribute("by", "", recipient.as_str())?
+            .build()?;
+        let builder = routed.resolve()?.to_builder_in(&mut arena)?;
+        let stanza = builder.child(own)?.build()?;
+        Ok(Self { stanza, own, arena })
+    }
+
+    fn with(mut self, id: ArchiveId) -> Result<RoutedStanza<A>, StageFailure> {
+        let mut buffer = [0; PENDING_ID.len()];
+        write!(buffer.as_mut_slice(), "{id}").map_err(|_| StageFailure)?;
+        let id = std::str::from_utf8(&buffer).map_err(|_| StageFailure)?;
+        if !self.own.overwrite_attribute("id", id, &mut self.arena)? {
+            return Err(StageFailure);
+        }
+        Ok(RoutedStanza::from_parts(self.stanza, self.arena))
+    }
 }
 
 #[cfg(test)]

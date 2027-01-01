@@ -36,6 +36,7 @@ fn builtin_catalog() -> Result<TestExtensions, RegistrationError> {
             crate::blocking::NAME,
             crate::muc::NAME,
             crate::pep::NAME,
+            crate::mam::NAME,
         ]
     );
     for factory in factories {

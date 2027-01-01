@@ -741,7 +741,7 @@ fn copies_are_not_observed_or_archived_again() -> TestResult {
         &mut desk,
         [("alice@localhost", "sent"), ("bob@localhost", "received")],
     )?;
-    bob.expect_xml(&format!("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='alice@localhost' id='forged'/><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/><stanza-id xmlns='urn:xmpp:sid:0' by='bob@localhost' id='{received}'/></message>"))?;
+    bob.expect_xml(&format!("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/><stanza-id xmlns='urn:xmpp:sid:0' by='bob@localhost' id='{received}'/></message>"))?;
     copy(
         &mut phone,
         "alice@localhost/phone",
@@ -757,7 +757,7 @@ fn copies_are_not_observed_or_archived_again() -> TestResult {
         "received",
         " type='chat'",
         &format!(
-            "<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='alice@localhost' id='forged'/><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/><stanza-id xmlns='urn:xmpp:sid:0' by='bob@localhost' id='{received}'/></message>"
+            "<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/><stanza-id xmlns='urn:xmpp:sid:0' by='bob@localhost' id='{received}'/></message>"
         ),
     )?;
     desk.send("<iq type='get' to='localhost' id='events'><messages xmlns='urn:lonewolf:test:observer'/></iq>")?;

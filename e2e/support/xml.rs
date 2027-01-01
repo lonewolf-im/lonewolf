@@ -296,7 +296,7 @@ impl<R: Read> XmlStream<R> {
             .ok_or_else(|| "stream ended before response".into())
     }
 
-    fn receive_with_max_bytes(&mut self, max_bytes: u64) -> TestResult<Element> {
+    pub fn receive_with_max_bytes(&mut self, max_bytes: u64) -> TestResult<Element> {
         self.receive_or_footer_with_max_bytes(max_bytes)?
             .ok_or_else(|| "stream ended before response".into())
     }

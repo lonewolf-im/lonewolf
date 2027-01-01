@@ -879,10 +879,17 @@ fn reference_configuration_settings_match_documented_defaults() -> TestResult {
             federation: true,
             extensions: DEFAULT_EXTENSIONS
                 .into_iter()
-                .chain(["muc"])
+                .chain(["muc", "mam"])
                 .map(String::from)
                 .collect(),
             options: BTreeMap::from([
+                (
+                    "mam".into(),
+                    toml::Table::from_iter([(
+                        "max_archive_bytes".into(),
+                        toml::Value::Integer(16_777_216),
+                    )]),
+                ),
                 (
                     "muc".into(),
                     toml::Table::from_iter([
@@ -1003,7 +1010,7 @@ fn reference_configuration_extensions_enable_for_each_host() -> TestResult {
     assert_eq!(loaded.hosts["localhost"].extensions, DEFAULT_EXTENSIONS);
     assert_eq!(
         loaded.hosts["example.com"].extensions,
-        [DEFAULT_EXTENSIONS.as_slice(), &["muc"]].concat()
+        [DEFAULT_EXTENSIONS.as_slice(), &["muc", "mam"]].concat()
     );
     let mut extensions = Extensions::<GlobalChunkAllocator, RedbStorage>::default();
     for factory in lonewolf_extension::builtin(env!("CARGO_PKG_VERSION")) {

@@ -14,8 +14,10 @@ use super::rooms::{
 };
 use super::support::{El, G, Harness, el, stanza};
 use crate::delivery::DeliveryError;
+use crate::mam::select::{Selection, select};
 use crate::muc::invite::{self, Invitation, UserMessage};
 use crate::muc::{USER_NAMESPACE, invite::MAX_INVITES_PER_MESSAGE};
+use crate::tests::from_stream;
 
 const THREAD: &str = "e0ffe42b28561960c6b12b944a092794b9683a38";
 const HECATE: &str = "hecate@localhost";
@@ -296,6 +298,42 @@ fn the_owner_invites_through_the_room_and_gets_no_answer() {
         ]
     );
     assert!(h.routed().is_empty());
+}
+
+#[test]
+fn an_account_archive_passes_over_the_room_password_in_an_invitation() {
+    let h = Harness::new(None);
+    room_with_bob(&h);
+    configure(
+        &h,
+        ALICE,
+        vec![
+            field("muc#roomconfig_membersonly", &["1"]),
+            field("muc#roomconfig_passwordprotectedroom", &["1"]),
+            field("muc#roomconfig_roomsecret", &["cauldronburn"]),
+        ],
+    )
+    .unwrap();
+    h.delivered();
+
+    let member = because(item("member", HECATE), "Invitation from the Bard.");
+    h.send(iq(IqType::Set, ALICE, ROOM, query(vec![member])))
+        .unwrap();
+    let invitation = h
+        .delivered()
+        .into_iter()
+        .find(|out| out.to == HECATE)
+        .unwrap()
+        .xml;
+    assert!(
+        invitation.contains("<password>cauldronburn</password>"),
+        "{invitation}"
+    );
+    let invitation = from_stream("jabber:client", &invitation);
+    assert_eq!(
+        select(&invitation.resolve().unwrap()).unwrap(),
+        Selection::Skip
+    );
 }
 
 #[test]

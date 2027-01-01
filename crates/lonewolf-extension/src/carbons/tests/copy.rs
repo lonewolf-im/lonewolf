@@ -9,8 +9,8 @@ use lonewolf_xmpp::stanza::{
 use super::*;
 use crate::archive::ArchiveId;
 use crate::carbons::NAMESPACE;
-use crate::carbons::copy::{Original, build};
-use crate::delivery::HostLookup;
+use crate::carbons::copy::{Original, build, left_out};
+use crate::delivery::{DeliveryError, HostLookup};
 use crate::observer::MessageRole;
 
 struct Hosts;
@@ -26,14 +26,19 @@ fn copies(
     role: MessageRole,
     archived: Option<ArchiveId>,
 ) -> TestResult<Vec<Message>> {
+    let owner = owner()?;
+    let original = Original {
+        stanza: original,
+        role,
+        archived,
+    };
+    let left_out = block_on(left_out(&owner, &original, &Hosts, || {
+        arena().map_err(|_| DeliveryError)
+    }))?;
     Ok(build(
-        &owner()?,
-        Original {
-            stanza: original,
-            role,
-            archived,
-        },
-        &Hosts,
+        &owner,
+        original,
+        &left_out,
         &["alice@localhost/phone", "alice@localhost/tablet"],
         arena()?,
     )?)
@@ -221,12 +226,45 @@ fn sent_copies_replace_owner_and_local_recipient_archive_ids() -> TestResult {
             "",
         )?;
     }
-    let payload = r#"<stanza-id xmlns="other" by="alice@localhost"/><stanza-id xmlns="urn:xmpp:sid:0"/><stanza-id xmlns="urn:xmpp:sid:0" by="alice@localhost/desk"/><x xmlns="urn:xmpp:sid:0" by="alice@localhost"/><outer><stanza-id xmlns="urn:xmpp:sid:0" by="alice@localhost"/></outer>"#;
+    let payload = r#"<stanza-id xmlns="other" by="alice@localhost"/><stanza-id xmlns="urn:xmpp:sid:0"/><stanza-id xmlns="urn:xmpp:sid:0" by=""/><stanza-id xmlns="urn:xmpp:sid:0" by="alice@localhost/desk"/><x xmlns="urn:xmpp:sid:0" by="alice@localhost"/><outer><stanza-id xmlns="urn:xmpp:sid:0" by="alice@localhost"/></outer>"#;
     let original = parse(&format!("<message>{payload}</message>"))?;
     assert_copies(
         &copies(&original, MessageRole::Sent, None)?,
         &format!(r#"<message xmlns="jabber:client">{payload}</message>"#),
         MessageRole::Sent,
+        "",
+    )
+}
+
+#[test]
+fn sent_copies_replace_archive_ids_in_any_spelling_of_the_address() -> TestResult {
+    let id = |by: &str| format!(r#"<stanza-id xmlns="urn:xmpp:sid:0" id="i" by="{by}"/>"#);
+    let kept = [
+        id("Alice@LOCALHOST/desk"),
+        id("Bob@Remote"),
+        id("Room@conference"),
+    ]
+    .concat();
+    let payload = [
+        id("Alice@LOCALHOST"),
+        id("BOB@localhost"),
+        kept.clone(),
+        id("alice@localhost/"),
+        id("alice@@"),
+        id("\u{ff22}ob@localhost."),
+    ]
+    .concat();
+    let original = parse(&format!("<message to='bob@localhost'>{payload}</message>"))?;
+    assert_copies(
+        &copies(&original, MessageRole::Sent, None)?,
+        &format!(r#"<message xmlns="jabber:client" to="bob@localhost">{kept}</message>"#),
+        MessageRole::Sent,
+        "",
+    )?;
+    assert_copies(
+        &copies(&original, MessageRole::Received, None)?,
+        &format!(r#"<message xmlns="jabber:client" to="bob@localhost">{payload}</message>"#),
+        MessageRole::Received,
         "",
     )
 }

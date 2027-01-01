@@ -90,7 +90,7 @@ fn carried_ids(stanza: &RoutedStanza<Allocator>) -> TestResult<Vec<(String, Stri
 }
 
 /// Returns what the session received before it came online.
-async fn come_online(
+pub(super) async fn come_online(
     session: &Registration<Allocator>,
     priority: i8,
 ) -> TestResult<Vec<MailboxEntry<Allocator>>> {

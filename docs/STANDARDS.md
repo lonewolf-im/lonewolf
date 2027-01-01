@@ -35,6 +35,8 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 | [XEP-0280: Message Carbons, 1.0.1 (2021-12-26)][x0280] | The same conversation on all clients of a user ([limits](#xep-0280)) | `carbons` | [carbons](../e2e/protocol/carbons/) |
 | [XEP-0288: Bidirectional Server-to-Server Connections, 1.0.1 (2016-10-17)][x0288] | One connection for both directions, for one pair of domains, without Dialback | `s2s.bidirectional` | [bidi](../e2e/protocol/core/s2s/bidi.rs) |
 | [XEP-0297: Stanza Forwarding, 1.0 (2013-10-02)][x0297] | Only as the format of Carbons copies | `carbons` | [carbons](../e2e/protocol/carbons/) |
+| [XEP-0334: Message Processing Hints, 1.0.0 (2024-04-17)][x0334] | Clients choose which messages are archived or copied ([limits](#xep-0334)) | `mam`, `carbons` | [mam](../e2e/protocol/mam/) |
+| [XEP-0359: Unique and Stable Stanza IDs, 0.7.0 (2023-02-20)][x0359] | The archive ID on each archived message ([limits](#xep-0359)) | `mam` | [mam](../e2e/protocol/mam/) |
 | [XEP-0368: SRV records for XMPP over TLS, 1.1.0 (2019-08-20)][x0368] | Direct TLS for clients and servers | `tls_mode = "direct"` | [direct_tls](../e2e/protocol/core/direct_tls/) |
 | [XEP-0398: User Avatar to vCard-Based Avatars Conversion, 1.0.0 (2024-05-06)][x0398] | One avatar for all clients of a user ([limits](#xep-0398)) | `pep`, `vcard` | [vcard_photo](../e2e/protocol/pep/vcard_photo.rs) |
 | [XEP-0402: PEP Native Bookmarks, 1.2.0 (2024-08-15)][x0402] | One set of rooms for new and old clients ([limits](#xep-0048-and-xep-0402)) | `pep` | [bookmarks](../e2e/protocol/pep/bookmarks.rs) |
@@ -148,6 +150,16 @@ These extensions are on by default: `roster`, `offline`, `disco`, `ping`, `vcard
 - Room messages are not copied, but room invitations are.
 - A private message from a room occupant is not copied, but one that the user sends is.
 - Errors are copied even when the original message was not, so `urn:xmpp:carbons:rules:0` is not advertised.
+
+### XEP-0334
+
+- Offline storage ignores `no-store` and `no-permanent-store`, so these messages still wait for offline users.
+
+### XEP-0359
+
+- Only messages that are archived get an ID, and only for the local recipient. The sender's other clients find the sender's ID in the Carbons copy.
+- Rooms give their messages no ID.
+- A message that waits for an offline user from before `mam` was enabled keeps the IDs that it arrived with.
 
 ### XEP-0398
 
@@ -373,6 +385,8 @@ Tests: [component](../e2e/protocol/core/component/), [roster](../e2e/protocol/ro
 [x0280]: https://xmpp.org/extensions/attic/xep-0280-1.0.1.html
 [x0288]: https://xmpp.org/extensions/xep-0288.html
 [x0297]: https://xmpp.org/extensions/xep-0297.html
+[x0334]: https://xmpp.org/extensions/attic/xep-0334-1.0.0.html
+[x0359]: https://xmpp.org/extensions/attic/xep-0359-0.7.0.html
 [x0368]: https://xmpp.org/extensions/xep-0368.html
 [x0398]: https://xmpp.org/extensions/xep-0398.html
 [x0402]: https://xmpp.org/extensions/attic/xep-0402-1.2.0.html

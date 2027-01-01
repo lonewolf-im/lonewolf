@@ -296,6 +296,7 @@ on_each_backend!(
     a_full_archive_drops_its_oldest_entries,
     an_entry_over_the_limit_is_refused_and_changes_nothing,
     a_lowered_limit_drops_entries_until_the_new_one_fits,
+    an_archive_far_over_a_lowered_limit_shrinks_with_every_append,
     pages_follow_the_order_and_the_bounds_of_the_range,
     pages_stop_at_the_entry_limit_and_at_the_payload_bytes,
     pages_of_a_peer_hold_only_its_entries,
@@ -572,6 +573,31 @@ async fn a_lowered_limit_drops_entries_until_the_new_one_fits(storage: impl Back
     assert!(matches!(outcome, ArchiveAppend::Stored { evicted: 4, .. }));
     assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["5", "6"]);
     assert_usage_matches_rows(&storage).await
+}
+
+async fn an_archive_far_over_a_lowered_limit_shrinks_with_every_append(
+    storage: impl Backend,
+) -> TestResult {
+    let quarter = "x".repeat(262_144);
+    append_all(&storage, ARCHIVE, &[&*quarter; 12]).await?;
+    let one = size(&entry(ARCHIVE, &quarter)?);
+    for (payload, expected) in [("1", 4), (&*quarter, 5), ("2", 3), ("3", 1)] {
+        let new = NewArchiveEntry {
+            max_bytes: bytes(one + 2 * size(&entry(ARCHIVE, "1")?)),
+            ..entry(ARCHIVE, payload)?
+        };
+        let outcome = append(&storage, new).await?;
+        let ArchiveAppend::Stored { evicted, .. } = outcome else {
+            return Err(format!("{outcome:?}").into());
+        };
+        assert_eq!(evicted, expected);
+        assert_usage_matches_rows(&storage).await?;
+    }
+    assert_eq!(
+        all_payloads(&storage, ARCHIVE).await?,
+        [&*quarter, "2", "3"]
+    );
+    Ok(())
 }
 
 async fn pages_follow_the_order_and_the_bounds_of_the_range(storage: impl Backend) -> TestResult {

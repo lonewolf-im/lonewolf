@@ -254,6 +254,7 @@ fn invalid_or_failed_read_cannot_stage_an_interest_effect() -> Result<(), Box<dy
                 requester: Some(requester),
                 lang: None,
                 space: None,
+                received_at: std::time::SystemTime::UNIX_EPOCH,
                 payload: element.resolve(&arena)?,
             })
         };
@@ -315,6 +316,7 @@ fn explicit_non_owner_and_failed_write_cannot_stage_a_push() -> Result<(), Box<d
                 requester,
                 lang: None,
                 space: None,
+                received_at: std::time::SystemTime::UNIX_EPOCH,
                 payload: payload.resolve(&arena)?,
             })
         };

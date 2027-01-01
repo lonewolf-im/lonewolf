@@ -17,6 +17,8 @@ fn get_work(fixture: &Fixture, transaction: RedbRead) -> TestResult<GetWork<Glob
     .child(payload)?
     .build()?;
     Ok(GetWork {
+        query: false,
+        received_at: std::time::SystemTime::UNIX_EPOCH,
         diagnostics: Diagnostics::Session(fixture.registration.account().clone()),
         target_account: Some(fixture.registration.account().clone()),
         transaction,
@@ -114,6 +116,7 @@ fn vcard_submitted_commit_finishes_after_the_pending_request_is_dropped() -> Tes
                     requester: None,
                     lang: None,
                     space: None,
+                    received_at: std::time::SystemTime::UNIX_EPOCH,
                     payload: payload.resolve(&arena)?,
                 },
                 &mut transaction,

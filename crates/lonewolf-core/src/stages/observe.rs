@@ -268,7 +268,7 @@ mod tests {
                 role: MessageRole::Sent,
                 stanza: &stanza,
                 outcome: MessageOutcome::Routed,
-                archived: Some(ArchiveId::new(7)),
+                archived: Some(ArchiveId::new(7, 0)),
                 holders: &[],
                 rejection: None,
             };
@@ -279,7 +279,7 @@ mod tests {
                 MessageEvent {
                     account: &recipient,
                     role: MessageRole::Received,
-                    archived: Some(ArchiveId::new(8)),
+                    archived: Some(ArchiveId::new(8, 0)),
                     ..event
                 },
             )
@@ -292,21 +292,21 @@ mod tests {
                         "alice@localhost".into(),
                         MessageRole::Sent,
                         MessageOutcome::Routed,
-                        Some(ArchiveId::new(7))
+                        Some(ArchiveId::new(7, 0))
                     ),
                     (
                         "a-second",
                         "alice@localhost".into(),
                         MessageRole::Sent,
                         MessageOutcome::Routed,
-                        Some(ArchiveId::new(7))
+                        Some(ArchiveId::new(7, 0))
                     ),
                     (
                         "a-second",
                         "bob@other.localhost".into(),
                         MessageRole::Received,
                         MessageOutcome::Routed,
-                        Some(ArchiveId::new(8))
+                        Some(ArchiveId::new(8, 0))
                     ),
                 ]
             );

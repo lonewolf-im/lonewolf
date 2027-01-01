@@ -38,6 +38,16 @@ impl<'r, A: ChunkAllocator, S: Storage> Slots<'r, A, S> {
         self.registry.iq.register(route, handler)
     }
 
+    /// Registers a `set` route that the server answers from a read snapshot with `IqHandler::query`.
+    /// `route.kind` must be `IqRequestType::Set`.
+    pub fn iq_query(
+        &mut self,
+        route: IqRoute,
+        handler: Arc<dyn IqHandler<A, S>>,
+    ) -> Result<(), RegistrationError> {
+        self.registry.iq.register_query(route, handler)
+    }
+
     pub fn session_iq(
         &mut self,
         namespace: &'static str,
@@ -106,7 +116,7 @@ impl<'r, A: ChunkAllocator, S: Storage> Slots<'r, A, S> {
 
     pub fn archive(
         &mut self,
-        handler: Arc<dyn ArchiveHandler<A, S>>,
+        handler: Arc<dyn ArchiveHandler<A>>,
     ) -> Result<(), RegistrationError> {
         if self.registry.archive.is_some() {
             return Err(RegistrationError::DuplicateArchiveHandler);

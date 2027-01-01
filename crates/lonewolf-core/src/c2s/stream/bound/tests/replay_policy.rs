@@ -8,7 +8,7 @@ use lonewolf_storage::blocking::{BlockChange, BlockingWrites};
 
 use super::*;
 use crate::delivery::failure_tests::hold_commit;
-use crate::delivery::{StoredDelivery, commit_and_store};
+use crate::delivery::{StoreAdmission, StoredDelivery, commit_and_store};
 
 fn record(sender: &str, id: &str) -> String {
     let mut xml = format!(
@@ -164,6 +164,7 @@ fn a_message_that_is_stored_while_a_session_comes_online_arrives_once() -> TestR
                 sequence,
                 stanza: RoutedStanza::from_parsed(parsed(record).await?),
                 policy: None,
+                ordered: None,
             },
         );
         drop(fixture.storage.begin_write().await?);
@@ -172,7 +173,10 @@ fn a_message_that_is_stored_while_a_session_comes_online_arrives_once() -> TestR
         let (online, released) = join(available(&mut session), released).await;
         online?;
         released?;
-        assert!(matches!(storing.finished().await, Some(Ok(_))));
+        assert!(matches!(
+            storing.finished().await,
+            Some(Ok(StoreAdmission { ticket: None, .. }))
+        ));
         let queued = session.registration.take_queued();
         session.outbox.delivered(queued);
         session

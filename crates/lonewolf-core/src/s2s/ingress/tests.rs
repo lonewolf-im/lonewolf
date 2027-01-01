@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::s2s::log_domain;
 use lonewolf_extension::archive::{
-    ArchiveDirection, ArchiveFuture, ArchiveHandler, ArchiveId, ArchiveOutcome, ArchiveRequest,
+    ArchiveDirection, ArchiveHandler, ArchiveId, ArchiveRequest, PrepareFuture,
 };
 use lonewolf_extension::delivery::{
     DeliveryFuture, DeliveryHandle, HandlerError, SessionId, SessionTag,
@@ -28,6 +28,7 @@ use lonewolf_xmpp::stanza::{
 use parking_lot::Mutex as PlMutex;
 
 use super::*;
+use crate::archive_fixtures::{archive_ids, create_accounts, prepared_entry};
 use crate::delivery::WorkGroup;
 use crate::retention_fixtures::declarations;
 use crate::router::{MailboxBudget, Router, local::LocalRouter};
@@ -385,16 +386,12 @@ impl PolicyHandler<RedbStorage> for Messages {
     }
 }
 
-impl ArchiveHandler<GlobalChunkAllocator, RedbStorage> for Messages {
-    fn selects(&self, _: &ArchiveRequest<'_, GlobalChunkAllocator>) -> bool {
-        true
-    }
-    fn archive<'a>(
+impl ArchiveHandler<GlobalChunkAllocator> for Messages {
+    fn prepare<'a>(
         &'a self,
         request: ArchiveRequest<'a, GlobalChunkAllocator>,
-        _: &'a mut RedbWrite,
         _: &'a mut Arena<GlobalChunkAllocator>,
-    ) -> ArchiveFuture<'a> {
+    ) -> PrepareFuture<'a> {
         assert_eq!(request.owner.as_str(), "bob@example.com");
         assert_eq!(request.peer.as_str(), "alice@remote.test/desk");
         assert_eq!(request.direction, ArchiveDirection::Received);
@@ -406,7 +403,7 @@ impl ArchiveHandler<GlobalChunkAllocator, RedbStorage> for Messages {
                     StanzaErrorText::Static("Archive rejected request."),
                 ))
             } else {
-                Ok(ArchiveOutcome::Archived(ArchiveId::new(7)))
+                Ok(Some(prepared_entry()))
             }
         })
     }
@@ -425,8 +422,10 @@ impl MessageObserver<GlobalChunkAllocator, RedbStorage> for Messages {
         let view = event.stanza.resolve();
         assert!(view.is_ok());
         let stamped = view.and_then(|view| view.child("stanza-id", "urn:xmpp:sid:0"));
+        let id = event.archived.map(|id| id.to_string());
+        assert!(id.is_some());
         assert!(
-            matches!(stamped, Ok(Some(stamp)) if stamp.attribute("id", "") == Ok(Some("7")) && stamp.attribute("by", "") == Ok(Some("bob@example.com")))
+            matches!(stamped, Ok(Some(stamp)) if stamp.attribute("id", "") == Ok(id.as_deref()) && stamp.attribute("by", "") == Ok(Some("bob@example.com")))
         );
         self.steps.lock().push(Step::Observe(
             event.outcome,
@@ -446,6 +445,7 @@ fn inbound_delivery_archives_and_observes_actual_holders_and_received_carbons() 
         extensions.register(Arc::new(lonewolf_extension::carbons::Carbons))?;
         let fixture = Fixture::new(extensions, &["messages", "carbons"])?;
         let owner = account()?;
+        create_accounts(&fixture.context.storage, &[&owner]).await?;
         let phone = fixture.context.router.register(&owner, Some("phone"), NonZeroUsize::new(4).ok_or("capacity")?).await?;
         phone.handle().set_presence(Some(0), parsed("<presence from='bob@example.com/phone'/>").await?, None).await?;
         let sibling = fixture.context.router.register(&owner, Some("tablet"), NonZeroUsize::new(4).ok_or("capacity")?).await?;
@@ -467,7 +467,9 @@ fn inbound_delivery_archives_and_observes_actual_holders_and_received_carbons() 
             assert_eq!(original.attribute("id", "")?, Some("delivered"));
             assert_eq!(original.attribute("from", "")?, Some("alice@remote.test/desk"));
             assert!(original.child("stanza-id", "urn:xmpp:sid:0")?.is_some());
-            assert_eq!(*messages.steps.lock(), [Step::Policy, Step::Archive, Step::Observe(MessageOutcome::Routed, vec![phone.session_id()], Some(ArchiveId::new(7)))]);
+            let stored = archive_ids(&fixture.context.storage, owner.as_str()).await?.last().copied();
+            assert!(stored.is_some());
+            assert_eq!(*messages.steps.lock(), [Step::Policy, Step::Archive, Step::Observe(MessageOutcome::Routed, vec![phone.session_id()], stored)]);
             assert!(fixture.remote.receive()?.is_none());
             assert_eq!(fixture.remote.occupancy(), (0, 0));
         }
@@ -562,18 +564,13 @@ fn discarded_and_rejected_delivery_emit_no_received_event() -> TestResult {
 
 #[test]
 fn existing_offline_account_stores_before_received_observation() -> TestResult {
-    use lonewolf_auth::scram::{
-        SCRAM_POLICY_ITERATIONS, ScramCredentials, ScramSha1Verifier, ScramVerifier,
-    };
     compio::runtime::Runtime::new()?.block_on(async {
         let messages = Arc::new(Messages { verdict: Verdict::Allow, archive_reject: false, steps: PlMutex::new(Vec::new()) });
         let mut extensions = Extensions::default();
         extensions.register(messages.clone())?;
         extensions.register(Arc::new(lonewolf_extension::offline::Offline::new(BTreeMap::new())))?;
         let fixture = Fixture::new(extensions, &["messages", "offline"])?;
-        let mut transaction = fixture.context.storage.begin_write().await?;
-        transaction.create_account(NewAccount { key: account()?, credentials: ScramCredentials::new(ScramVerifier::Sha1(ScramSha1Verifier::new([11; 16], SCRAM_POLICY_ITERATIONS, [12; 20], [13; 20]))) }).await?;
-        transaction.commit().await?;
+        create_accounts(&fixture.context.storage, &[&account()?]).await?;
         fixture.dispatch("<message type='headline' from='alice@remote.test/desk' to='bob@example.com' id='headline'><body>offline headline</body></message>").await?;
         assert_eq!(fixture.context.storage.begin_read().await?.offline_count(&account()?).await?, 0);
         assert_eq!(*messages.steps.lock(), [Step::Policy, Step::Archive]);
@@ -582,7 +579,9 @@ fn existing_offline_account_stores_before_received_observation() -> TestResult {
         messages.steps.lock().clear();
         fixture.dispatch("<message type='chat' from='alice@remote.test/desk' to='bob@example.com' id='stored'><body>offline</body></message>").await?;
         assert_eq!(fixture.context.storage.begin_read().await?.offline_count(&account()?).await?, 1);
-        assert_eq!(*messages.steps.lock(), [Step::Policy, Step::Archive, Step::Observe(MessageOutcome::Stored, vec![], Some(ArchiveId::new(7)))]);
+        let stored = archive_ids(&fixture.context.storage, "bob@example.com").await?.last().copied();
+        assert!(stored.is_some());
+        assert_eq!(*messages.steps.lock(), [Step::Policy, Step::Archive, Step::Observe(MessageOutcome::Stored, vec![], stored)]);
         assert!(fixture.remote.receive()?.is_none());
         assert_eq!(fixture.remote.occupancy(), (0, 0));
         fixture.finish().await

@@ -36,6 +36,8 @@ use prometheus_client::registry::Registry;
 mod account_deletion;
 mod acme;
 mod admission;
+#[cfg(test)]
+mod archive_fixtures;
 mod c2s;
 mod clock;
 mod component;

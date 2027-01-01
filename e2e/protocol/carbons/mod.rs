@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use rustls::pki_types::ServerName;
 
+use crate::core::archive::archived_ids;
 use crate::support::{C2sSuite, Client, OPEN, PASSWORD, TestResult, barrier};
 
 const UNAVAILABLE: &str = "<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/><text xmlns='urn:ietf:params:xml:ns:xmpp-stanzas' xml:lang='en'>The requested service or operation is unavailable for this target. Check the address and requested feature.</text></error>";
@@ -736,25 +737,36 @@ fn copies_are_not_observed_or_archived_again() -> TestResult {
     enable(&mut bob_phone, "bob@localhost/phone")?;
     available(&mut bob, "bob@localhost/desk", 0)?;
     desk.send("<message type='chat' to='bob@localhost' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='alice@localhost' id='forged'/><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/></message>")?;
-    bob.expect_xml("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='alice@localhost' id='forged'/><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/><stanza-id xmlns='urn:xmpp:sid:0' by='bob@localhost' id='2'/></message>")?;
+    let [sent, received] = archived_ids(
+        &mut desk,
+        [("alice@localhost", "sent"), ("bob@localhost", "received")],
+    )?;
+    bob.expect_xml(&format!("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='alice@localhost' id='forged'/><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/><stanza-id xmlns='urn:xmpp:sid:0' by='bob@localhost' id='{received}'/></message>"))?;
     copy(
         &mut phone,
         "alice@localhost/phone",
         "sent",
         " type='chat'",
-        "<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/><stanza-id xmlns='urn:xmpp:sid:0' by='alice@localhost' id='1'/></message>",
+        &format!(
+            "<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/><stanza-id xmlns='urn:xmpp:sid:0' by='alice@localhost' id='{sent}'/></message>"
+        ),
     )?;
     copy(
         &mut bob_phone,
         "bob@localhost/phone",
         "received",
         " type='chat'",
-        "<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='alice@localhost' id='forged'/><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/><stanza-id xmlns='urn:xmpp:sid:0' by='bob@localhost' id='2'/></message>",
+        &format!(
+            "<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat' id='archived'><body>one</body><stanza-id xmlns='urn:xmpp:sid:0' by='alice@localhost' id='forged'/><stanza-id xmlns='urn:xmpp:sid:0' by='carol@localhost' id='third'/><stanza-id xmlns='urn:xmpp:sid:0' by='bob@localhost' id='{received}'/></message>"
+        ),
     )?;
     desk.send("<iq type='get' to='localhost' id='events'><messages xmlns='urn:lonewolf:test:observer'/></iq>")?;
-    desk.expect_xml("<iq xmlns='jabber:client' from='localhost' to='alice@localhost/desk' type='result' id='events'><messages xmlns='urn:lonewolf:test:observer'><event account='alice@localhost' role='sent' outcome='routed' archived='1'/><event account='bob@localhost' role='received' outcome='routed' archived='2'/></messages></iq>")?;
-    desk.send("<iq type='get' to='localhost' id='archive'><entries xmlns='urn:lonewolf:test:archive'/></iq>")?;
-    desk.expect_xml("<iq xmlns='jabber:client' from='localhost' to='alice@localhost/desk' type='result' id='archive'><entries xmlns='urn:lonewolf:test:archive'><entry owner='alice@localhost' direction='sent' id='1'/><entry owner='bob@localhost' direction='received' id='2'/></entries></iq>")?;
+    desk.expect_xml(&format!("<iq xmlns='jabber:client' from='localhost' to='alice@localhost/desk' type='result' id='events'><messages xmlns='urn:lonewolf:test:observer'><event account='alice@localhost' role='sent' outcome='routed' archived='{sent}'/><event account='bob@localhost' role='received' outcome='routed' archived='{received}'/></messages></iq>"))?;
+    let archived = archived_ids(
+        &mut desk,
+        [("alice@localhost", "sent"), ("bob@localhost", "received")],
+    )?;
+    assert_eq!(archived, [sent, received]);
     desk.close()?;
     phone.close()?;
     bob.close()?;

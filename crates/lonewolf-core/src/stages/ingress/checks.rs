@@ -8,7 +8,7 @@ use lonewolf_storage::account::AccountKey;
 use lonewolf_storage::{RedbRead, RedbStorage, Storage};
 use lonewolf_util::arena::{ArenaRead, ChunkAllocator};
 use lonewolf_xmpp::jid::JidRef;
-use lonewolf_xmpp::stanza::{RoutedStanza, StanzaKind, StanzaRef};
+use lonewolf_xmpp::stanza::{RoutedStanza, StanzaKind, StanzaRef, StanzaType};
 
 use super::Origin;
 use crate::delivery::{RouterDelivery, report_failure, storage_failure};
@@ -17,7 +17,7 @@ use crate::router::local::SessionHandle;
 use crate::router::{Destination, RouterHandle};
 use crate::stages::message::DeliveryOutcome;
 use crate::stages::policy::Evaluated;
-use crate::stages::{Stage, StageFailure, observe, policy};
+use crate::stages::{Stage, StageFailure, archive, observe, policy};
 
 pub(crate) struct Parties {
     pub(crate) local_recipient: bool,
@@ -52,6 +52,8 @@ pub(crate) fn parties_for<A: ChunkAllocator + Clone>(
                     && sender.is_some_and(|sender| {
                         policy::Selection::Explicit.configured(router, sender.domain())
                     }))
+                    || sender
+                        .is_some_and(|sender| router.archive_handler(sender.domain()).is_some())
                     || router.archive_handler(to.domainpart()).is_some()
                     || !router.message_observers(to.domainpart()).is_empty())));
     Ok(Parties {
@@ -116,6 +118,29 @@ pub(crate) async fn fix_explicit_snapshot<A: ChunkAllocator + Clone>(
             );
             StageFailure
         })
+}
+
+/// Takes a message's place in the order, with the view that an explicit policy needs.
+///
+/// A message that can be archived always gets a place, so that it is delivered in the order of its archive entry.
+pub(crate) async fn order_message<A: ChunkAllocator + Clone>(
+    router: &RouterHandle<A>,
+    storage: &RedbStorage,
+    source: Option<&AccountKey>,
+    recipient: Option<&AccountKey>,
+    kind: StanzaType,
+) -> Result<(Option<RedbRead>, Option<Ticket>), StageFailure> {
+    if let Some((snapshot, ticket)) =
+        fix_explicit_snapshot(router, storage, source, recipient).await?
+    {
+        return Ok((Some(snapshot), Some(ticket)));
+    }
+    let ticket = archive::applies(router, source, recipient, kind).then(|| {
+        let recipient = recipient.filter(|recipient| Some(*recipient) != source);
+        let accounts = source.into_iter().chain(recipient).cloned().collect();
+        router.order().ticket(accounts)
+    });
+    Ok((None, ticket))
 }
 
 pub(crate) fn explicit_applies<A: ChunkAllocator + Clone>(
@@ -314,27 +339,37 @@ pub(crate) async fn observe_message<A: ChunkAllocator + Clone>(
     rejection: Option<&RoutedStanza<A>>,
 ) {
     let session = origin.session().map(crate::router::Registration::handle);
-    observe_from(
-        stage,
-        session.as_ref(),
-        parties,
+    let observed = Observed {
         stanza,
-        outcome,
         archived,
         rejection,
-    )
-    .await;
+        role: None,
+    };
+    observe_from(stage, session.as_ref(), parties, observed, outcome).await;
+}
+
+pub(crate) struct Observed<'a, A: ChunkAllocator> {
+    pub(crate) stanza: &'a RoutedStanza<A>,
+    /// The sender's and the recipient's archive entries.
+    pub(crate) archived: (Option<ArchiveId>, Option<ArchiveId>),
+    pub(crate) rejection: Option<&'a RoutedStanza<A>>,
+    /// None observes the message for both parties.
+    pub(crate) role: Option<MessageRole>,
 }
 
 pub(crate) async fn observe_from<A: ChunkAllocator + Clone>(
     stage: &Stage<'_, A>,
     session: Option<&SessionHandle<A>>,
     parties: &Parties,
-    stanza: &RoutedStanza<A>,
+    observed: Observed<'_, A>,
     delivery_outcome: &mut DeliveryOutcome<A>,
-    archived: (Option<ArchiveId>, Option<ArchiveId>),
-    rejection: Option<&RoutedStanza<A>>,
 ) {
+    let Observed {
+        stanza,
+        archived,
+        rejection,
+        role,
+    } = observed;
     let outcome = MessageOutcome::from(&*delivery_outcome);
     let (admitted, copies) = match delivery_outcome {
         DeliveryOutcome::Routed { admitted, copies }
@@ -359,7 +394,9 @@ pub(crate) async fn observe_from<A: ChunkAllocator + Clone>(
         stage.allocator,
         session.cloned(),
     );
-    if let Some(session) = session {
+    if let Some(session) = session
+        && role != Some(MessageRole::Received)
+    {
         observe::message(
             stage,
             &delivery,
@@ -379,7 +416,8 @@ pub(crate) async fn observe_from<A: ChunkAllocator + Clone>(
         )
         .await;
     }
-    if matches!(outcome, MessageOutcome::Routed | MessageOutcome::Stored)
+    if role != Some(MessageRole::Sent)
+        && matches!(outcome, MessageOutcome::Routed | MessageOutcome::Stored)
         && let Some(recipient) = parties.recipient.as_ref()
     {
         if let Some(copies) = copies {

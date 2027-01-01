@@ -910,6 +910,72 @@ fn session_iq_routes_conflict_with_account_set_routes_in_both_orders()
 }
 
 #[test]
+fn read_only_set_routes_conflict_with_every_other_set_route() -> Result<(), RegistrationError> {
+    let route = IqRoute {
+        kind: IqRequestType::Set,
+        ..ROUTE
+    };
+    type Register = fn(
+        &mut Slots<'_, GlobalChunkAllocator, RedbStorage>,
+        IqRoute,
+    ) -> Result<(), RegistrationError>;
+    let query: Register = |slots, route| slots.iq_query(route, Arc::new(Fake::default()));
+    let set: Register = |slots, route| slots.iq(route, Arc::new(Fake::default()));
+    let session: Register =
+        |slots, route| slots.session_iq(route.namespace, route.name, Arc::new(Fake::default()));
+    for (first, second) in [
+        (query, set),
+        (set, query),
+        (query, session),
+        (session, query),
+        (query, query),
+    ] {
+        let mut registry = super::ExtensionRegistry::default();
+        let mut slots = Slots::new(&mut registry, "query");
+        first(&mut slots, route)?;
+        assert_eq!(
+            second(&mut slots, route),
+            Err(RegistrationError::DuplicateRoute(route))
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn only_a_registered_set_can_be_read_only() -> Result<(), RegistrationError> {
+    let set = IqRoute {
+        kind: IqRequestType::Set,
+        ..ROUTE
+    };
+    let other = IqRoute {
+        name: "other",
+        ..set
+    };
+    let mut registry = super::ExtensionRegistry::<GlobalChunkAllocator, RedbStorage>::default();
+    let mut slots = Slots::new(&mut registry, "query");
+    let handler = Arc::new(Fake::default());
+    assert_eq!(
+        slots.iq_query(ROUTE, handler.clone()),
+        Err(RegistrationError::InvalidQueryRoute(ROUTE))
+    );
+    slots.iq_query(set, handler.clone())?;
+    slots.iq(other, handler)?;
+    let iq = registry.iq();
+    assert!(iq.is_query(set.scope, set.namespace, set.name));
+    assert!(!iq.is_query(other.scope, other.namespace, other.name));
+    assert!(!iq.is_query(super::iq::IqScope::Server, set.namespace, set.name));
+    assert!(
+        iq.find(set.scope, set.kind, set.namespace, set.name)
+            .is_some()
+    );
+    assert!(
+        iq.find(ROUTE.scope, ROUTE.kind, set.namespace, set.name)
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn session_iq_routes_conflict_with_each_other() -> Result<(), RegistrationError> {
     let mut registry = super::ExtensionRegistry::<GlobalChunkAllocator, RedbStorage>::default();
     let mut slots = Slots::new(&mut registry, "session");

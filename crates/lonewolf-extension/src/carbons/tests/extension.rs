@@ -186,6 +186,7 @@ fn enable_and_disable_change_only_the_requesting_session() -> TestResult {
                     IqRequest {
                         sender,
                         target: view.to()?.unwrap_or_else(|| sender.bare()),
+                        received_at: std::time::SystemTime::UNIX_EPOCH,
                         payload: payload.resolve(&response)?,
                         discovery: registry.discovery(),
                         sessions: &UnexpectedSessions,

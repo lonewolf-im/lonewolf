@@ -477,6 +477,7 @@ fn a_published_list_keeps_its_turn_until_the_commit() -> TestResult {
             requester: None,
             lang: None,
             space: None,
+            received_at: std::time::SystemTime::UNIX_EPOCH,
             payload: payload.value().resolve(payload.arena())?,
         };
         let prepared = handler.prepare_set(request, storage, &NoRouting, &mut response);

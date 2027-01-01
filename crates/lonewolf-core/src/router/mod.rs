@@ -684,10 +684,7 @@ impl<A: ChunkAllocator + Clone> RouterHandle<A> {
         self.extensions.get(domain).map(ExtensionRegistry::iq)
     }
 
-    pub(crate) fn archive_handler(
-        &self,
-        domain: &str,
-    ) -> Option<&Arc<dyn ArchiveHandler<A, RedbStorage>>> {
+    pub(crate) fn archive_handler(&self, domain: &str) -> Option<&Arc<dyn ArchiveHandler<A>>> {
         self.extensions
             .get(domain)
             .and_then(ExtensionRegistry::archive)

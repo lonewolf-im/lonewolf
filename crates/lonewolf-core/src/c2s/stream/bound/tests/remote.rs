@@ -520,29 +520,18 @@ impl PolicyHandler<RedbStorage> for Messages {
     }
 }
 
-impl lonewolf_extension::archive::ArchiveHandler<GlobalChunkAllocator, RedbStorage> for Messages {
-    fn selects(
-        &self,
-        _: &lonewolf_extension::archive::ArchiveRequest<'_, GlobalChunkAllocator>,
-    ) -> bool {
-        true
-    }
-    fn archive<'a>(
+impl lonewolf_extension::archive::ArchiveHandler<GlobalChunkAllocator> for Messages {
+    fn prepare<'a>(
         &'a self,
         request: lonewolf_extension::archive::ArchiveRequest<'a, GlobalChunkAllocator>,
-        _: &'a mut RedbWrite,
         _: &'a mut Arena<GlobalChunkAllocator>,
-    ) -> lonewolf_extension::archive::ArchiveFuture<'a> {
+    ) -> lonewolf_extension::archive::PrepareFuture<'a> {
         self.steps.lock().push(MessageStep::Archive(
             request.owner.as_str().into(),
             request.direction,
             request.peer.as_str().into(),
         ));
-        Box::pin(async {
-            Ok(lonewolf_extension::archive::ArchiveOutcome::Archived(
-                lonewolf_extension::archive::ArchiveId::new(7),
-            ))
-        })
+        Box::pin(async { Ok(Some(crate::archive_fixtures::prepared_entry())) })
     }
 }
 
@@ -571,6 +560,9 @@ fn remote_messages_keep_sender_policy_archive_sent_observers_and_carbons() -> Te
 
     Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
+        let mut arena = Arena::try_new(Default::default())?;
+        let owner = AccountKey::try_from(Jid::parse_in("alice@example.com", &mut arena)?.resolve(&arena)?)?;
+        crate::archive_fixtures::create_accounts(&fixture.storage, &[&owner]).await?;
         for kind in [MessageType::Chat, MessageType::Headline, MessageType::Error] {
             for verdict in [Verdict::Allow, rejection(true, true), Verdict::Drop] {
                 let mut remote = RemoteFixture::new(AdmissionState::Link)?;
@@ -581,23 +573,22 @@ fn remote_messages_keep_sender_policy_archive_sent_observers_and_carbons() -> Te
                 let router = Router::new(remote.hosts(), LocalRouter::new(GlobalChunkAllocator))
                     .with_remote(remote.remote())
                     .with_extensions(BTreeMap::from([("example.com".into(), extensions.enable_host("example.com", ["remote-messages", "carbons"])?)]));
-                let mut arena = Arena::try_new(Default::default())?;
-                let owner = AccountKey::try_from(Jid::parse_in("alice@example.com", &mut arena)?.resolve(&arena)?)?;
                 let registration = router.handle().register(&owner, Some("desk"), NonZeroUsize::new(4).ok_or("limit")?).await?;
                 let sender = registration.session_id();
                 let sibling = router.handle().register(&owner, Some("phone"), NonZeroUsize::new(4).ok_or("limit")?).await?;
                 sibling.handle().tag(SessionTag::Carbons).await?;
                 let (_, incoming) = async_channel::bounded(1);
                 let mut session = fixture.bound_session(GlobalChunkAllocator, registration, router.handle(), incoming)?;
-                session.outbox.account = owner;
+                session.outbox.account = owner.clone();
                 let error = if kind == MessageType::Error { "<error type='cancel'><service-unavailable xmlns='urn:ietf:params:xml:ns:xmpp-stanzas'/></error>" } else { "" };
                 let xml = format!("<message from='mallory@elsewhere/spy' to='bob@remote.test' type='{}' id='observed'><body>Hello</body>{error}</message>", StanzaType::Message(kind).as_str().ok_or("type")?);
                 session.handle_message(parsed(&xml).await?, kind).await.map_err(|error| format!("{error:?}"))?;
                 session.outbox.flush().await.map_err(|error| format!("{error:?}"))?;
                 let mut expected = vec![MessageStep::Policy];
                 if verdict == Verdict::Allow {
+                    let newest = crate::archive_fixtures::archive_ids(&fixture.storage, owner.as_str()).await?.last().copied();
                     if kind != MessageType::Error { expected.push(MessageStep::Archive("alice@example.com".into(), ArchiveDirection::Sent, "bob@remote.test".into())); }
-                    expected.push(MessageStep::Observe(MessageRole::Sent, MessageOutcome::Routed, vec![sender], (kind != MessageType::Error).then_some(lonewolf_extension::archive::ArchiveId::new(7))));
+                    expected.push(MessageStep::Observe(MessageRole::Sent, MessageOutcome::Routed, vec![sender], newest.filter(|_| kind != MessageType::Error)));
                     let delivered = remote.receive()?.ok_or("missing message")?;
                     let view = delivered.resolve()?;
                     assert_eq!(view.from()?.ok_or("from")?.as_str(), "alice@example.com/desk");
@@ -616,7 +607,7 @@ fn remote_messages_keep_sender_policy_archive_sent_observers_and_carbons() -> Te
                         if kind == MessageType::Chat {
                             let archived = message.child("stanza-id", "urn:xmpp:sid:0")?.ok_or("missing sender archive stamp in carbon")?;
                             assert_eq!(archived.attribute("by", "")?, Some("alice@example.com"));
-                            assert_eq!(archived.attribute("id", "")?, Some("7"));
+                            assert_eq!(archived.attribute("id", "")?, newest.map(|id| id.to_string()).as_deref());
                         } else {
                             assert!(message.child("stanza-id", "urn:xmpp:sid:0")?.is_none());
                             assert!(message.child("error", "jabber:client")?.is_some());

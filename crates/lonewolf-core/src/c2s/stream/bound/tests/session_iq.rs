@@ -16,6 +16,7 @@ struct Observation {
     target: String,
     lang: Option<String>,
     space: Option<XmlSpace>,
+    received_at: std::time::SystemTime,
     name: String,
 }
 
@@ -76,6 +77,7 @@ impl SessionIqHandler<GlobalChunkAllocator> for Handler {
             target: request.target.as_str().into(),
             lang: request.lang.map(str::to_owned),
             space: request.space,
+            received_at: request.received_at,
             name: request.payload.name().into(),
         });
         if let Some(error) = *self.error.lock() {
@@ -206,6 +208,8 @@ fn presence(id: &str, full: bool) -> TestResult<RoutedStanza<GlobalChunkAllocato
 
 #[test]
 fn session_iq_sets_never_open_storage() -> TestResult {
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(7);
+    let _clock = crate::clock::FrozenWall::at(now);
     Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
         let fixture = Fixture::new(&[]).await?;
         let handler = Arc::new(Handler {
@@ -240,6 +244,7 @@ fn session_iq_sets_never_open_storage() -> TestResult {
                 assert_eq!(call.target, "bob@localhost");
                 assert_eq!(call.lang.as_deref(), Some("en"));
                 assert_eq!(call.space, Some(XmlSpace::Preserve));
+                assert_eq!(call.received_at, now);
                 assert_eq!(call.name, "control");
             }
         }

@@ -10,14 +10,14 @@ use futures_channel::oneshot;
 use futures_util::FutureExt;
 use futures_util::future::{Either, select};
 use lonewolf_extension::archive::{
-    ArchiveDirection, ArchiveFuture, ArchiveHandler, ArchiveId, ArchiveOutcome, ArchiveRequest,
+    ArchiveDirection, ArchiveHandler, ArchiveId, ArchiveRequest, PrepareFuture,
 };
 use lonewolf_extension::blocking::{Blocking, NAME as BLOCKING};
 use lonewolf_extension::delivery::{DeliveryError, DeliveryFuture, DeliveryHandle, SessionId};
 use lonewolf_extension::observer::{MessageEvent, MessageObserver, MessageOutcome, MessageRole};
 use lonewolf_extension::policy::{Direction, PolicyFuture, PolicyHandler, PolicyRequest, Verdict};
 use lonewolf_extension::{Extension, Extensions, RegistrationError, Slots};
-use lonewolf_storage::{RedbRead, RedbStorage, RedbWrite};
+use lonewolf_storage::{RedbRead, RedbStorage};
 use lonewolf_util::arena::{Arena, GlobalChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{
@@ -26,6 +26,7 @@ use lonewolf_xmpp::stanza::{
 use parking_lot::Mutex as PlMutex;
 
 use super::{TestResult, account, stanza};
+use crate::archive_fixtures::{archive_ids, create_accounts, prepared_entry};
 use crate::config::Config;
 use crate::delivery::{WorkGroup, WorkHandle};
 use crate::hosts::Hosts;
@@ -94,16 +95,12 @@ impl PolicyHandler<RedbStorage> for Recorder {
     }
 }
 
-impl ArchiveHandler<GlobalChunkAllocator, RedbStorage> for Recorder {
-    fn selects(&self, _: &ArchiveRequest<'_, GlobalChunkAllocator>) -> bool {
-        true
-    }
-    fn archive<'a>(
+impl ArchiveHandler<GlobalChunkAllocator> for Recorder {
+    fn prepare<'a>(
         &'a self,
         request: ArchiveRequest<'a, GlobalChunkAllocator>,
-        _: &'a mut RedbWrite,
         _: &'a mut Arena<GlobalChunkAllocator>,
-    ) -> ArchiveFuture<'a> {
+    ) -> PrepareFuture<'a> {
         self.calls.lock().push(Call::Archive(
             request.owner.as_str().into(),
             request.direction,
@@ -112,12 +109,7 @@ impl ArchiveHandler<GlobalChunkAllocator, RedbStorage> for Recorder {
             if self.archive_rejects {
                 Err(StanzaErrorCondition::NotAcceptable.into())
             } else {
-                Ok(ArchiveOutcome::Archived(ArchiveId::new(
-                    match request.direction {
-                        ArchiveDirection::Sent => 7,
-                        ArchiveDirection::Received => 8,
-                    },
-                )))
+                Ok(Some(prepared_entry()))
             }
         })
     }
@@ -425,6 +417,7 @@ fn origins_share_policy_archive_delivery_and_observer_composition() -> TestResul
             .handle
             .register(&account("bob@localhost")?, Some("phone"), NonZeroUsize::MIN)
             .await?;
+        create_accounts(&fixture.storage, &[&sender, &account("bob@localhost")?]).await?;
         let mut arena = Arena::try_new(Default::default())?;
         let from = Jid::parse_in("bob@localhost/phone", &mut arena)?;
         let presence = Stanza::builder_in(
@@ -495,7 +488,10 @@ fn origins_share_policy_archive_delivery_and_observer_composition() -> TestResul
                         } else {
                             MessageOutcome::Rejected
                         },
-                        archived: Some(ArchiveId::new(7)),
+                        archived: archive_ids(&fixture.storage, "alice@localhost")
+                            .await?
+                            .last()
+                            .copied(),
                         holders: vec![session.session_id()],
                         rejection: !local_recipient,
                     });
@@ -505,7 +501,10 @@ fn origins_share_policy_archive_delivery_and_observer_composition() -> TestResul
                         account: "bob@localhost".into(),
                         role: MessageRole::Received,
                         outcome: MessageOutcome::Routed,
-                        archived: Some(ArchiveId::new(8)),
+                        archived: archive_ids(&fixture.storage, "bob@localhost")
+                            .await?
+                            .last()
+                            .copied(),
                         holders: vec![recipient.session_id()],
                         rejection: false,
                     });
@@ -544,6 +543,16 @@ fn origins_share_policy_archive_delivery_and_observer_composition() -> TestResul
                 fixture.recorder.calls.lock().clear();
             }
         }
+        assert_eq!(
+            archive_ids(&fixture.storage, "alice@localhost")
+                .await?
+                .len(),
+            3
+        );
+        assert_eq!(
+            archive_ids(&fixture.storage, "bob@localhost").await?.len(),
+            6
+        );
         assert_eq!(fixture.handle.metrics().messages(MetricOutcome::Routed), 6);
         assert_eq!(
             fixture.handle.metrics().messages(MetricOutcome::Rejected),

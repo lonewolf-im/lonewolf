@@ -422,6 +422,7 @@ fn request<'a>(
     Ok(IqRequest {
         sender: sender.resolve(arena)?,
         target: target.resolve(arena)?,
+        received_at: std::time::SystemTime::UNIX_EPOCH,
         payload: payload.resolve(arena)?,
         discovery,
         sessions: &UnexpectedSessions,

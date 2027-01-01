@@ -96,6 +96,7 @@ fn a_personal_eventing_write_counts_as_done_only_once_it_commits() -> TestResult
                 requester: None,
                 lang: None,
                 space: None,
+                received_at: std::time::SystemTime::UNIX_EPOCH,
                 payload: payload.value().resolve(payload.arena())?,
             };
             let mut response = Arena::try_new(Default::default())?;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use lonewolf_storage::Storage;
 use lonewolf_util::arena::{Arena, ChunkAllocator};
@@ -84,6 +85,8 @@ pub struct IqRequest<'a, A: ChunkAllocator> {
     pub lang: Option<&'a str>,
     /// The enclosing IQ space directive is independent of payload attributes.
     pub space: Option<XmlSpace>,
+    /// The server's wall clock when the request was dispatched.
+    pub received_at: SystemTime,
     pub payload: ElementRef<'a, Arena<A>>,
 }
 
@@ -211,6 +214,18 @@ pub trait IqHandler<A: ChunkAllocator, S: Storage>: Send + Sync {
         Err(StanzaErrorCondition::ServiceUnavailable.into())
     }
 
+    /// Answers a `set` that only reads, from one consistent snapshot, for a route registered with `Slots::iq_query`.
+    ///
+    /// The result stanzas precede the reply on the requester's stream.
+    fn query<'a>(
+        &'a self,
+        _request: IqRequest<'a, A>,
+        _transaction: &'a S::Read,
+        _response: &'a mut Arena<A>,
+    ) -> IqFuture<'a, A> {
+        Box::pin(async { Err(StanzaErrorCondition::ServiceUnavailable.into()) })
+    }
+
     /// Refuses a `set` that a snapshot of `storage` shows to be useless, so that it opens no write transaction.
     ///
     /// Return `Ok` when unsure. [`Self::set`] must refuse the same requests, because the snapshot can be out of date.
@@ -272,8 +287,14 @@ pub trait SessionIqHandler<A: ChunkAllocator>: Send + Sync {
 
 type SessionHandler<A> = ((&'static str, &'static str), Arc<dyn SessionIqHandler<A>>);
 
+struct Registered<A: ChunkAllocator, S: Storage> {
+    route: IqRoute,
+    query: bool,
+    handler: Arc<dyn IqHandler<A, S>>,
+}
+
 pub struct IqRegistry<A: ChunkAllocator, S: Storage> {
-    handlers: Vec<(IqRoute, Arc<dyn IqHandler<A, S>>)>,
+    handlers: Vec<Registered<A, S>>,
     destinations: Vec<(IqRequestKey, IqDestinationRule)>,
     sessions: Vec<SessionHandler<A>>,
 }
@@ -294,6 +315,26 @@ impl<A: ChunkAllocator, S: Storage> IqRegistry<A, S> {
         route: IqRoute,
         handler: Arc<dyn IqHandler<A, S>>,
     ) -> Result<(), RegistrationError> {
+        self.insert(route, false, handler)
+    }
+
+    pub(crate) fn register_query(
+        &mut self,
+        route: IqRoute,
+        handler: Arc<dyn IqHandler<A, S>>,
+    ) -> Result<(), RegistrationError> {
+        if route.kind != IqRequestType::Set {
+            return Err(RegistrationError::InvalidQueryRoute(route));
+        }
+        self.insert(route, true, handler)
+    }
+
+    fn insert(
+        &mut self,
+        route: IqRoute,
+        query: bool,
+        handler: Arc<dyn IqHandler<A, S>>,
+    ) -> Result<(), RegistrationError> {
         if route.scope == IqScope::Account
             && route.kind == IqRequestType::Set
             && self.find_session(route.namespace, route.name).is_some()
@@ -302,11 +343,16 @@ impl<A: ChunkAllocator, S: Storage> IqRegistry<A, S> {
         }
         match self
             .handlers
-            .binary_search_by_key(&route, |(entry, _)| *entry)
+            .binary_search_by_key(&route, |entry| entry.route)
         {
             Ok(_) => Err(RegistrationError::DuplicateRoute(route)),
             Err(index) => {
-                self.handlers.insert(index, (route, handler));
+                let registered = Registered {
+                    route,
+                    query,
+                    handler,
+                };
+                self.handlers.insert(index, registered);
                 Ok(())
             }
         }
@@ -361,14 +407,31 @@ impl<A: ChunkAllocator, S: Storage> IqRegistry<A, S> {
         namespace: &str,
         name: &str,
     ) -> Option<&Arc<dyn IqHandler<A, S>>> {
+        self.registered(scope, kind, namespace, name)
+            .map(|entry| &entry.handler)
+    }
+
+    /// Whether [`IqHandler::query`] answers a `set` on this route.
+    pub fn is_query(&self, scope: IqScope, namespace: &str, name: &str) -> bool {
+        self.registered(scope, IqRequestType::Set, namespace, name)
+            .is_some_and(|entry| entry.query)
+    }
+
+    fn registered(
+        &self,
+        scope: IqScope,
+        kind: IqRequestType,
+        namespace: &str,
+        name: &str,
+    ) -> Option<&Registered<A, S>> {
         let index = self
             .handlers
-            .binary_search_by(|(route, _)| {
+            .binary_search_by(|Registered { route, .. }| {
                 (route.scope, route.kind, route.namespace, route.name)
                     .cmp(&(scope, kind, namespace, name))
             })
             .ok()?;
-        Some(&self.handlers[index].1)
+        Some(&self.handlers[index])
     }
 
     pub(crate) fn register_destination(

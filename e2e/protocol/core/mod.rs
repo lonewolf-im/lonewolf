@@ -2,7 +2,7 @@
 
 mod account_delivery;
 mod addresses;
-mod archive;
+pub(crate) mod archive;
 mod authentication;
 mod binding;
 mod component;

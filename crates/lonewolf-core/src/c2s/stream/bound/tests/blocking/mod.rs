@@ -399,6 +399,7 @@ async fn held_block<W: WriteTransaction + 'static>(
         requester: None,
         lang: None,
         space: None,
+        received_at: std::time::SystemTime::UNIX_EPOCH,
         payload: view
             .children()?
             .next()

@@ -233,6 +233,7 @@ pub(super) async fn commit_while(
             requester: None,
             lang: None,
             space: None,
+            received_at: std::time::SystemTime::UNIX_EPOCH,
             payload: payload.value().resolve(payload.arena())?,
         })
     };
@@ -385,6 +386,7 @@ impl Harness {
             requester: None,
             lang: None,
             space: None,
+            received_at: std::time::SystemTime::UNIX_EPOCH,
             payload: payload.value().resolve(payload.arena())?,
         };
         Ok(self
@@ -1075,6 +1077,7 @@ fn a_missing_account_answers_like_one_that_hides_its_service() -> TestResult {
                 requester: None,
                 lang: None,
                 space: None,
+                received_at: std::time::SystemTime::UNIX_EPOCH,
                 payload: payload.value().resolve(payload.arena())?,
             };
             let answer = test

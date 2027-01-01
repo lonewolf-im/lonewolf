@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use lonewolf_extension::Effects;
 use lonewolf_extension::delivery::{Failure, FailureKind};
@@ -53,6 +54,20 @@ impl<A: ChunkAllocator + Clone> IqInput<A> {
             Self::Owned { request, arena, .. } => request.resolve(arena)?.to()?,
             Self::Routed(stanza) => stanza.resolve()?.to()?,
         })
+    }
+
+    /// Whether the target's host answers this `set` from a read snapshot.
+    fn is_query(
+        &self,
+        router: &RouterHandle<A>,
+        destination: Destination,
+    ) -> Result<bool, StageFailure> {
+        match self {
+            Self::Owned { request, arena, .. } => {
+                addresses_query(router, &request.resolve(arena)?, destination)
+            }
+            Self::Routed(stanza) => addresses_query(router, &stanza.resolve()?, destination),
+        }
     }
 
     fn id(&self) -> Result<Option<&str>, StageFailure> {
@@ -133,6 +148,29 @@ impl<A: ChunkAllocator + Clone> IqInput<A> {
                 Ok((request, arena, None))
             }
         }
+    }
+}
+
+fn addresses_query<A: ChunkAllocator + Clone, R: ArenaRead>(
+    router: &RouterHandle<A>,
+    view: &StanzaRef<'_, R>,
+    destination: Destination,
+) -> Result<bool, StageFailure> {
+    let Some(registry) = view
+        .to()?
+        .and_then(|to| router.iq_handlers(to.domainpart()))
+    else {
+        return Ok(false);
+    };
+    let payload = view.children()?.next().transpose()?.ok_or(StageFailure)?;
+    Ok(registry.is_query(iq_scope(destination)?, payload.namespace(), payload.name()))
+}
+
+fn iq_scope(destination: Destination) -> Result<IqScope, StageFailure> {
+    match destination {
+        Destination::Account => Ok(IqScope::Account),
+        Destination::Server => Ok(IqScope::Server),
+        _ => Err(StageFailure),
     }
 }
 
@@ -255,7 +293,8 @@ pub(crate) async fn handle<A: ChunkAllocator + Clone + 'static>(
     let explicit_set = addressed_peer
         && account_or_server
         && request_type == Some(IqRequestType::Set)
-        && checks::explicit_applies(stage.router, origin.sender(), target_account.as_ref());
+        && checks::explicit_applies(stage.router, origin.sender(), target_account.as_ref())
+        && !input.is_query(stage.router, destination)?;
     let selection = if policies {
         Selection::All
     } else {
@@ -727,7 +766,11 @@ impl<'a, A: ChunkAllocator + Clone> ResourceIqWork<'a, A> {
 
 enum Handler<A: ChunkAllocator> {
     Session(Arc<dyn SessionIqHandler<A>>),
-    Regular(Option<Arc<dyn IqHandler<A, RedbStorage>>>),
+    Regular {
+        handler: Arc<dyn IqHandler<A, RedbStorage>>,
+        query: bool,
+    },
+    Absent,
 }
 
 fn lookup<A: ChunkAllocator + Clone, R: ArenaRead>(
@@ -740,25 +783,25 @@ fn lookup<A: ChunkAllocator + Clone, R: ArenaRead>(
 ) -> Result<Handler<A>, StageFailure> {
     let target = view.to()?.unwrap_or_else(|| sender.bare());
     let payload = view.children()?.next().transpose()?.ok_or(StageFailure)?;
-    let scope = match destination {
-        Destination::Account => IqScope::Account,
-        Destination::Server => IqScope::Server,
-        _ => return Err(StageFailure),
+    let scope = iq_scope(destination)?;
+    let Some(registry) = stage.router.iq_handlers(target.domainpart()) else {
+        return Ok(Handler::Absent);
     };
-    let registry = stage.router.iq_handlers(target.domainpart());
     if origin.session().is_some()
         && kind == IqRequestType::Set
         && scope == IqScope::Account
-        && let Some(handler) =
-            registry.and_then(|registry| registry.find_session(payload.namespace(), payload.name()))
+        && let Some(handler) = registry.find_session(payload.namespace(), payload.name())
     {
         return Ok(Handler::Session(Arc::clone(handler)));
     }
-    Ok(Handler::Regular(
-        registry
-            .and_then(|registry| registry.find(scope, kind, payload.namespace(), payload.name()))
-            .map(Arc::clone),
-    ))
+    let (namespace, name) = (payload.namespace(), payload.name());
+    Ok(match registry.find(scope, kind, namespace, name) {
+        Some(handler) => Handler::Regular {
+            handler: Arc::clone(handler),
+            query: kind == IqRequestType::Set && registry.is_query(scope, namespace, name),
+        },
+        None => Handler::Absent,
+    })
 }
 
 fn effective_sender<'a, A: ChunkAllocator>(
@@ -770,6 +813,11 @@ fn effective_sender<'a, A: ChunkAllocator>(
         Some(sender) => sender.resolve(arena)?,
         None => request.resolve(arena)?.from()?.ok_or(StageFailure)?,
     })
+}
+
+struct ReadAdmission {
+    query: bool,
+    ordered: Option<(RedbRead, Ticket)>,
 }
 
 struct RequestAdmission {
@@ -880,7 +928,7 @@ async fn handle_admitted_request<A: ChunkAllocator + Clone + 'static>(
     } else {
         target_account
     };
-    let Handler::Regular(Some(handler)) = handler else {
+    let Handler::Regular { handler, query } = handler else {
         return Ok(IqDisposition::Unavailable {
             input,
             condition: StanzaErrorCondition::ServiceUnavailable,
@@ -901,14 +949,12 @@ async fn handle_admitted_request<A: ChunkAllocator + Clone + 'static>(
         reply: Ok(None),
         results: Vec::new(),
     };
-    match kind {
-        IqRequestType::Get => {
-            prepare_ordered_get(stage, origin, answer, handler, target_account, ordered).await
-        }
-        IqRequestType::Set => {
-            prepare_checked_set(stage, origin, answer, handler, target_account, explicit_set).await
-        }
+    if kind == IqRequestType::Set && !query {
+        return prepare_checked_set(stage, origin, answer, handler, target_account, explicit_set)
+            .await;
     }
+    let admission = ReadAdmission { query, ordered };
+    prepare_ordered_read(stage, origin, answer, handler, target_account, admission).await
 }
 
 pub(crate) enum Diagnostics {
@@ -943,17 +989,22 @@ pub(crate) async fn prepare_get<A: ChunkAllocator + Clone + 'static>(
     handler: Arc<dyn IqHandler<A, RedbStorage>>,
     target_account: Option<AccountKey>,
 ) -> Result<IqDisposition<A>, StageFailure> {
-    prepare_ordered_get(stage, origin, answer, handler, target_account, None).await
+    let admission = ReadAdmission {
+        query: false,
+        ordered: None,
+    };
+    prepare_ordered_read(stage, origin, answer, handler, target_account, admission).await
 }
 
-async fn prepare_ordered_get<A: ChunkAllocator + Clone + 'static>(
+async fn prepare_ordered_read<A: ChunkAllocator + Clone + 'static>(
     stage: &Stage<'_, A>,
     origin: &Origin<'_, A>,
     answer: IqAnswer<A>,
     handler: Arc<dyn IqHandler<A, RedbStorage>>,
     target_account: Option<AccountKey>,
-    ordered: Option<(RedbRead, Ticket)>,
+    ReadAdmission { query, ordered }: ReadAdmission,
 ) -> Result<IqDisposition<A>, StageFailure> {
+    let received_at = crate::clock::wall_now();
     let sender = effective_sender(&answer.request, &answer.arena, answer.sender)?;
     let target = answer
         .request
@@ -985,7 +1036,14 @@ async fn prepare_ordered_get<A: ChunkAllocator + Clone + 'static>(
             .await
             .map_err(|error| {
                 origin.report(
-                    storage_failure(error, "iq_get_begin_read"),
+                    storage_failure(
+                        error,
+                        if query {
+                            "iq_query_begin_read"
+                        } else {
+                            "iq_get_begin_read"
+                        },
+                    ),
                     diagnostic_account(origin, target_account.as_ref()),
                 );
                 StageFailure
@@ -1004,6 +1062,8 @@ async fn prepare_ordered_get<A: ChunkAllocator + Clone + 'static>(
         ..
     } = answer;
     let work = GetWork {
+        query,
+        received_at,
         diagnostics,
         target_account,
         transaction,
@@ -1051,6 +1111,7 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
     target_account: Option<AccountKey>,
     explicit: bool,
 ) -> Result<IqDisposition<A>, StageFailure> {
+    let received_at = crate::clock::wall_now();
     let sender = effective_sender(&answer.request, &answer.arena, answer.sender)?;
     let target = answer
         .request
@@ -1080,6 +1141,7 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
                     &discovery,
                     &delivery,
                     None,
+                    received_at,
                 )?,
                 stage.storage,
                 &delivery,
@@ -1175,6 +1237,7 @@ async fn prepare_checked_set<A: ChunkAllocator + Clone + 'static>(
                         &discovery,
                         &delivery,
                         None,
+                        received_at,
                     )?,
                     &mut transaction,
                     &delivery,
@@ -1270,6 +1333,7 @@ fn request_context<'a, A: ChunkAllocator + Clone>(
     discovery: &'a Discovery,
     delivery: &'a RouterDelivery<A>,
     requester: Option<Requester>,
+    received_at: SystemTime,
 ) -> Result<IqRequest<'a, A>, StageFailure> {
     let sender = effective_sender(request, arena, sender)?;
     let view = request.resolve(arena)?;
@@ -1283,11 +1347,15 @@ fn request_context<'a, A: ChunkAllocator + Clone>(
         space: view
             .attribute("space", XML_NAMESPACE)?
             .map(XmlSpace::from_attribute),
+        received_at,
         payload: view.children()?.next().transpose()?.ok_or(StageFailure)?,
     })
 }
 
 pub(crate) struct GetWork<A: ChunkAllocator> {
+    /// The request is a `set` that only reads.
+    pub(crate) query: bool,
+    pub(crate) received_at: SystemTime,
     pub(crate) diagnostics: Diagnostics,
     pub(crate) target_account: Option<AccountKey>,
     pub(crate) transaction: RedbRead,
@@ -1301,59 +1369,87 @@ pub(crate) struct GetWork<A: ChunkAllocator> {
 }
 
 impl<A: ChunkAllocator + Clone> GetWork<A> {
+    async fn query(&mut self) -> Result<Result<IqReply<A>, IqError>, StageFailure> {
+        let account = self.target_account.as_ref();
+        if let Err(error) = require_iq_account(&self.transaction, account).await {
+            return Ok(Err(error.into()));
+        }
+        let request = request_context(
+            &self.request,
+            &self.arena,
+            self.sender,
+            &self.discovery,
+            &self.delivery,
+            None,
+            self.received_at,
+        )?;
+        Ok(self
+            .handler
+            .query(request, &self.transaction, &mut self.response)
+            .await)
+    }
+
+    async fn get(&mut self) -> Result<Result<IqReply<A>, IqError>, StageFailure> {
+        let target = match iq_target(&self.transaction, self.target_account.as_ref()).await {
+            Ok(target) => target,
+            Err(error) => return Ok(Err(error.into())),
+        };
+        let sender = effective_sender(&self.request, &self.arena, self.sender)?;
+        let requester = match target {
+            IqTarget::Server => None,
+            IqTarget::Present => {
+                let requester = iq_requester(
+                    self.delivery.router(),
+                    self.target_account.as_ref().ok_or(StageFailure)?,
+                    sender,
+                    &self.transaction,
+                )
+                .await;
+                match requester {
+                    Ok(requester) => Some(requester),
+                    Err(error) => return Ok(Err(error.into())),
+                }
+            }
+            IqTarget::Missing => Some(
+                if sender.bare().as_str()
+                    == self.target_account.as_ref().ok_or(StageFailure)?.as_str()
+                {
+                    Requester::Owner
+                } else {
+                    Requester::Other
+                },
+            ),
+        };
+        let request = request_context(
+            &self.request,
+            &self.arena,
+            self.sender,
+            &self.discovery,
+            &self.delivery,
+            requester,
+            self.received_at,
+        )?;
+        Ok(match target {
+            IqTarget::Missing => self
+                .handler
+                .get_missing_account(request, &mut self.response)
+                .map(|payload| IqReply::new(payload, Effects::none())),
+            IqTarget::Server | IqTarget::Present => {
+                self.handler
+                    .get(request, &self.transaction, &mut self.response)
+                    .await
+            }
+        })
+    }
+
     pub(crate) async fn run(
         mut self,
         queued: Vec<MailboxEntry<A>>,
     ) -> Result<IqCompletion<A>, StageFailure> {
-        let reply = match iq_target(&self.transaction, self.target_account.as_ref()).await {
-            Err(error) => Err(error.into()),
-            Ok(target) => {
-                let sender = effective_sender(&self.request, &self.arena, self.sender)?;
-                let requester = match target {
-                    IqTarget::Server => Ok(None),
-                    IqTarget::Present => iq_requester(
-                        self.delivery.router(),
-                        self.target_account.as_ref().ok_or(StageFailure)?,
-                        sender,
-                        &self.transaction,
-                    )
-                    .await
-                    .map(Some),
-                    IqTarget::Missing => Ok(Some(
-                        if sender.bare().as_str()
-                            == self.target_account.as_ref().ok_or(StageFailure)?.as_str()
-                        {
-                            Requester::Owner
-                        } else {
-                            Requester::Other
-                        },
-                    )),
-                };
-                match requester {
-                    Err(error) => Err(error.into()),
-                    Ok(requester) => {
-                        let request = request_context(
-                            &self.request,
-                            &self.arena,
-                            self.sender,
-                            &self.discovery,
-                            &self.delivery,
-                            requester,
-                        )?;
-                        match target {
-                            IqTarget::Missing => self
-                                .handler
-                                .get_missing_account(request, &mut self.response)
-                                .map(|payload| IqReply::new(payload, Effects::none())),
-                            _ => {
-                                self.handler
-                                    .get(request, &self.transaction, &mut self.response)
-                                    .await
-                            }
-                        }
-                    }
-                }
-            }
+        let reply = if self.query {
+            self.query().await?
+        } else {
+            self.get().await?
         };
         drop(self.transaction);
         let (reply, results) = match reply {

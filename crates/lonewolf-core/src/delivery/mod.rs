@@ -335,11 +335,14 @@ pub(crate) struct StoredDelivery<A: ChunkAllocator> {
     pub(crate) sequence: OfflineSequence,
     pub(crate) stanza: RoutedStanza<A>,
     pub(crate) policy: Option<(A, RedbRead)>,
+    /// Hears that the message has its new place in the order, and makes the admission keep that place.
+    pub(crate) ordered: Option<oneshot::Sender<()>>,
 }
 
 pub(crate) struct StoreAdmission {
     pub(crate) admitted: Admitted,
     pub(crate) copies: Option<Vec<SessionId>>,
+    pub(crate) ticket: Option<Ticket>,
 }
 
 /// A preceding availability snapshot misses this commit, so retry routing after its ticket turns.
@@ -377,8 +380,17 @@ pub(crate) fn commit_and_store<A: ChunkAllocator + Clone + 'static>(
                 recipient_jid = ?stored.recipient.as_str(),
                 "offline message handled"
             );
+            let keeps_turn = stored.ordered.is_some();
+            if let Some(ordered) = stored.ordered {
+                let _ = ordered.send(());
+            }
             ticket.turn().await;
             let _ = report_turned.send(());
+            let admission = |admitted, copies| StoreAdmission {
+                admitted,
+                copies,
+                ticket: keeps_turn.then_some(ticket),
+            };
             let copies = if let Some((allocator, snapshot)) = &stored.policy {
                 match concrete_recipients(
                     &router,
@@ -392,10 +404,7 @@ pub(crate) fn commit_and_store<A: ChunkAllocator + Clone + 'static>(
                 {
                     Ok(MessageRecipients::Allowed(copies)) => copies,
                     Ok(MessageRecipients::Refused(_)) | Err(_) => {
-                        return Ok(StoreAdmission {
-                            admitted: Admitted::None,
-                            copies: Some(Vec::new()),
-                        });
+                        return Ok(admission(Admitted::None, Some(Vec::new())));
                     }
                 }
             } else {
@@ -447,7 +456,7 @@ pub(crate) fn commit_and_store<A: ChunkAllocator + Clone + 'static>(
                     Admitted::None
                 }
             };
-            Ok(StoreAdmission { admitted, copies })
+            Ok(admission(admitted, copies))
         }
         .await;
         if let Err(error) = &result {

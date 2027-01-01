@@ -309,6 +309,8 @@ fn omitted_get_set_and_missing_account_errors_reply_once_and_set_rolls_back() ->
                         .map_err(|error| format!("{error:?}"))?;
                 } else {
                     let work = GetWork {
+                        query: false,
+                        received_at: std::time::SystemTime::UNIX_EPOCH,
                         diagnostics: Diagnostics::Session(fixture.registration.account().clone()),
                         target_account: Some(target),
                         transaction: fixture.storage.begin_read().await?,

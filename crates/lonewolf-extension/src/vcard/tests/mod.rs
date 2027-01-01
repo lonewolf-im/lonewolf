@@ -132,6 +132,7 @@ impl Call {
             requester,
             lang,
             space,
+            received_at: std::time::SystemTime::UNIX_EPOCH,
             payload: self.payload_element.resolve(self.payload.arena())?,
         })
     }
@@ -740,6 +741,7 @@ fn client_from_and_profile_identity_never_replace_authenticated_storage_owner() 
                     requester: None,
                     lang: view.lang()?,
                     space: None,
+                    received_at: std::time::SystemTime::UNIX_EPOCH,
                     payload,
                 },
                 &mut transaction,

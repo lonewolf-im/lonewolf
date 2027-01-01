@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use futures_channel::oneshot;
 use lonewolf_extension::delivery::{HandlerError, SessionId};
 use lonewolf_extension::message::{StoreOutcome, UndeliverableMessage};
 use lonewolf_extension::policy::{Direction, Verdict};
@@ -11,8 +12,8 @@ use lonewolf_xmpp::stanza::{MessageType, StanzaErrorCondition, StanzaType};
 
 use super::{Stage, StageFailure};
 use crate::delivery::{
-    Pending, StoredDelivery, commit_and_store, report_failure, report_handler_failure,
-    storage_failure,
+    EffectsError, Pending, StoreAdmission, StoredDelivery, commit_and_store, report_failure,
+    report_handler_failure, storage_failure,
 };
 use crate::order::Ticket;
 use crate::router::local::SessionLiveness;
@@ -59,9 +60,23 @@ pub(crate) enum Refusal {
     Declined,
 }
 
+/// The place in the order that an archived message keeps until its copies are queued.
+pub(crate) enum Turn {
+    Released,
+    Held(Ticket),
+    /// The message is stored offline, and its second place waits for the first one.
+    Stored {
+        first: Ticket,
+        rerouting: Rerouting,
+    },
+}
+
+pub(crate) type Rerouting = Pending<Result<StoreAdmission, EffectsError>>;
+
 pub(crate) struct Resolved<A: ChunkAllocator> {
     pub(crate) outcome: DeliveryOutcome<A>,
     pub(crate) refusal: Option<Refusal>,
+    pub(crate) turn: Turn,
 }
 
 impl<A: ChunkAllocator> Resolved<A> {
@@ -69,6 +84,7 @@ impl<A: ChunkAllocator> Resolved<A> {
         Self {
             outcome,
             refusal: None,
+            turn: Turn::Released,
         }
     }
 
@@ -76,6 +92,7 @@ impl<A: ChunkAllocator> Resolved<A> {
         Self {
             outcome,
             refusal: Some(refusal),
+            turn: Turn::Released,
         }
     }
 }
@@ -93,7 +110,7 @@ enum StorePreparation<A: ChunkAllocator> {
         verdict: Verdict,
         failed: bool,
     },
-    Committed(Pending<Result<crate::delivery::StoreAdmission, crate::delivery::EffectsError>>),
+    Committed(Rerouting),
 }
 
 pub(crate) enum MessageRecipients {
@@ -171,6 +188,8 @@ pub(crate) struct DeliveryAdmission<'a> {
     pub(crate) source: Option<&'a AccountKey>,
     pub(crate) liveness: Option<&'a SessionLiveness>,
     pub(crate) ticket: Option<Ticket>,
+    /// Returns the ticket in [`Resolved::turn`] instead of releasing it after the delivery.
+    pub(crate) keeps_turn: bool,
     pub(crate) recipients: Option<Vec<SessionId>>,
 }
 
@@ -193,9 +212,16 @@ pub(crate) async fn deliver_resolved<A: ChunkAllocator + Clone + 'static>(
     routed: RoutedStanza<A>,
     kind: MessageType,
     missing_recipient: MissingRecipientPolicy,
-    admission: DeliveryAdmission<'_>,
+    mut admission: DeliveryAdmission<'_>,
 ) -> Result<Resolved<A>, StageFailure> {
-    let result = deliver_unrecorded(stage, routed, kind, missing_recipient, admission).await;
+    let mut result =
+        deliver_unrecorded(stage, routed, kind, missing_recipient, &mut admission).await;
+    if admission.keeps_turn
+        && let Some(ticket) = admission.ticket
+        && let Ok(resolved) = &mut result
+    {
+        resolved.turn = Turn::Held(ticket);
+    }
     let outcome = match &result {
         Ok(Resolved {
             outcome: DeliveryOutcome::Routed { .. },
@@ -239,6 +265,7 @@ pub(crate) async fn deliver<A: ChunkAllocator + Clone + 'static>(
             source: None,
             liveness: None,
             ticket: None,
+            keeps_turn: false,
             recipients: None,
         },
     )
@@ -250,14 +277,12 @@ async fn deliver_unrecorded<A: ChunkAllocator + Clone + 'static>(
     routed: RoutedStanza<A>,
     kind: MessageType,
     missing_recipient: MissingRecipientPolicy,
-    admission: DeliveryAdmission<'_>,
+    admission: &mut DeliveryAdmission<'_>,
 ) -> Result<Resolved<A>, StageFailure> {
     let DeliveryAdmission {
-        source,
-        liveness,
-        ticket,
-        recipients,
-    } = admission;
+        source, liveness, ..
+    } = *admission;
+    let recipients = admission.recipients.take();
     if liveness.is_some_and(|session| !session.is_alive()) {
         return Ok(Resolved::plain(DeliveryOutcome::Retired));
     }
@@ -302,8 +327,12 @@ async fn deliver_unrecorded<A: ChunkAllocator + Clone + 'static>(
             if error == RouterError::Offline
                 && matches!(kind, MessageType::Normal | MessageType::Chat)
             {
-                drop(ticket);
-                return store_resolved(stage, routed, missing_recipient, source, liveness).await;
+                if !admission.keeps_turn {
+                    drop(admission.ticket.take());
+                }
+                let first = &mut admission.ticket;
+                return store_resolved(stage, routed, missing_recipient, source, liveness, first)
+                    .await;
             }
             let condition = match error {
                 RouterError::Busy
@@ -349,9 +378,16 @@ async fn store<A: ChunkAllocator + Clone + 'static>(
     source: Option<&AccountKey>,
     liveness: Option<&SessionLiveness>,
 ) -> Result<DeliveryOutcome<A>, StageFailure> {
-    store_resolved(stage, routed, missing_recipient, source, liveness)
-        .await
-        .map(|resolved| resolved.outcome)
+    store_resolved(
+        stage,
+        routed,
+        missing_recipient,
+        source,
+        liveness,
+        &mut None,
+    )
+    .await
+    .map(|resolved| resolved.outcome)
 }
 
 async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
@@ -360,7 +396,9 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
     missing_recipient: MissingRecipientPolicy,
     source: Option<&AccountKey>,
     liveness: Option<&SessionLiveness>,
+    first: &mut Option<Ticket>,
 ) -> Result<Resolved<A>, StageFailure> {
+    let (report_ordered, ordered) = first.is_some().then(oneshot::channel).unzip();
     let recipient = AccountKey::try_from(routed.resolve()?.to()?.ok_or(StageFailure)?.bare())
         .map_err(|_| StageFailure)?;
     let Some(handler) = stage.router.message_handler(recipient.domain()).cloned() else {
@@ -509,6 +547,7 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
                     sequence,
                     stanza: routed,
                     policy: snapshot.map(|snapshot| (stage.allocator.clone(), snapshot)),
+                    ordered: report_ordered,
                 },
             )),
         })
@@ -540,18 +579,34 @@ async fn store_resolved<A: ChunkAllocator + Clone + 'static>(
                 Refusal::Policy
             },
         )),
-        StorePreparation::Committed(pending) => {
-            let admission = pending
-                .finished()
-                .await
-                .ok_or(StageFailure)?
-                .map_err(|_| StageFailure)?;
+        StorePreparation::Committed(rerouting) => {
+            if let Some(ordered) = ordered
+                && ordered.await.is_ok()
+                && let Some(first) = first.take()
+            {
+                return Ok(Resolved {
+                    turn: Turn::Stored { first, rerouting },
+                    ..Resolved::plain(DeliveryOutcome::Stored {
+                        admitted: Admitted::None,
+                        copies: None,
+                    })
+                });
+            }
+            let admission = finish_rerouting(rerouting).await?;
             Ok(Resolved::plain(DeliveryOutcome::Stored {
                 admitted: admission.admitted,
                 copies: admission.copies,
             }))
         }
     }
+}
+
+pub(crate) async fn finish_rerouting(rerouting: Rerouting) -> Result<StoreAdmission, StageFailure> {
+    rerouting
+        .finished()
+        .await
+        .ok_or(StageFailure)?
+        .map_err(|_| StageFailure)
 }
 
 #[cfg(test)]

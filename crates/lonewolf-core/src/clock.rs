@@ -15,6 +15,10 @@ pub(crate) fn now() -> Instant {
 }
 
 pub(crate) fn wall_now() -> std::time::SystemTime {
+    #[cfg(test)]
+    if let Some(now) = FROZEN_WALL.get() {
+        return now;
+    }
     #[cfg(feature = "test-support")]
     if let Some(clock) = crate::test_support::ManualClock::current() {
         return clock.wall_now();
@@ -100,6 +104,29 @@ fn is_controlled() -> bool {
     #[cfg(not(feature = "test-support"))]
     {
         false
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static FROZEN_WALL: std::cell::Cell<Option<std::time::SystemTime>> = const { std::cell::Cell::new(None) };
+}
+
+/// Holds [`wall_now`] at `time` on this thread until dropped.
+#[cfg(test)]
+pub(crate) struct FrozenWall(Option<std::time::SystemTime>);
+
+#[cfg(test)]
+impl FrozenWall {
+    pub(crate) fn at(time: std::time::SystemTime) -> Self {
+        Self(FROZEN_WALL.replace(Some(time)))
+    }
+}
+
+#[cfg(test)]
+impl Drop for FrozenWall {
+    fn drop(&mut self) {
+        FROZEN_WALL.set(self.0);
     }
 }
 

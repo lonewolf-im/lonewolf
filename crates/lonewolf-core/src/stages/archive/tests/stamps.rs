@@ -101,19 +101,20 @@ fn a_message_is_delivered_however_much_memory_its_addresses_take() -> TestResult
         let bob = fixture.session("bob@localhost/phone").await?;
         let (from, to) = ("carol@remote.test/desk", "bob@localhost/phone");
         let stanza = chat(from, to, &stanza_id("BOB@localhost", "forged")).await?;
-        let by = format!("x@x/{}", "\u{958}".repeat(170));
+        // Normalization makes this character three times as long.
+        let by = format!("x@x/{}", "\u{1d160}".repeat(85));
         let origin = Origin::Remote {
             local: "localhost",
             remote: "remote.test",
         };
-        let stanza = repeated(stanza, &stanza_id(&by, "kept"), 6_500).await?;
+        let stanza = repeated(stanza, &stanza_id(&by, "kept"), 7_000).await?;
         fixture.send(&origin, stanza).await?;
         let delivered = bob.take_queued();
         assert_eq!(delivered.len(), 1);
         let ids = stanza_ids(&delivered[0].stanza)?;
-        assert!(ids[..6_500].iter().all(|(_, id)| id == "kept"));
+        assert!(ids[..7_000].iter().all(|(_, id)| id == "kept"));
         assert_eq!(
-            ids[6_500..],
+            ids[7_000..],
             [(BOB.into(), fixture.ids(BOB).await?[0].to_string())]
         );
         drop(bob);

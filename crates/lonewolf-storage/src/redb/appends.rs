@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::VecDeque;
+use std::mem;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -9,7 +10,7 @@ use futures_channel::oneshot;
 use parking_lot::Mutex;
 
 use super::{Inner, begin_write};
-use crate::archive::redb::{EXCESS_BYTES_PER_COMMIT, PreparedAppend};
+use crate::archive::redb::{PreparedAppend, Removal};
 use crate::archive::{ArchiveAppend, ArchiveError};
 use crate::metrics::StoreOperation;
 use crate::storage::NoObserver;
@@ -20,6 +21,9 @@ const MAX_CALLS: usize = 1_024;
 const MAX_BATCH_CALLS: usize = 256;
 /// Bounds how long a batch holds the writer, because remote users choose the size of messages.
 const MAX_BATCH_BYTES: usize = 1_048_576;
+/// Ends a batch early, because removing an old entry can read all of it from a slow disk. A batch usually removes as
+/// much as it adds, so this is well above the limit for new entries.
+const MAX_BATCH_REMOVED_BYTES: u64 = 4_194_304;
 
 pub(super) type AppendResult = Result<Vec<ArchiveAppend>, ArchiveError>;
 
@@ -47,7 +51,7 @@ impl Call {
     }
 }
 
-/// Archive appends that wait for a shared commit. The caller of the first one leads, so calls never wait without a leader.
+/// Archive appends that wait for a shared commit. The caller of the first one leads when no batch is open.
 pub(super) struct AppendQueue {
     slots: Arc<Semaphore>,
     state: Mutex<State>,
@@ -58,6 +62,8 @@ struct State {
     /// In the order of their tickets.
     calls: VecDeque<Call>,
     next_ticket: u64,
+    /// Nobody leads meanwhile, because the batch can still give calls back, and the first of them leads next.
+    batch_open: bool,
 }
 
 impl State {
@@ -88,7 +94,7 @@ impl AppendQueue {
         let mut state = self.state.lock();
         let ticket = state.next_ticket;
         state.next_ticket += 1;
-        let (sender, receiver) = if state.calls.is_empty() {
+        let (sender, receiver) = if state.calls.is_empty() && !state.batch_open {
             (None, None)
         } else {
             let (sender, receiver) = oneshot::channel();
@@ -109,10 +115,15 @@ impl AppendQueue {
     }
 
     /// Takes nothing when `leader` does not lead anymore.
-    pub(super) fn take_batch(&self, leader: u64) -> Vec<Call> {
+    pub(super) fn take_batch(&self, leader: u64) -> Batch<'_> {
+        let mut batch = Batch {
+            queue: self,
+            calls: Vec::new(),
+            open: false,
+        };
         let mut state = self.state.lock();
         if state.calls.front().map(|call| call.ticket) != Some(leader) {
-            return Vec::new();
+            return batch;
         }
         let mut bytes = 0;
         let fitting = state
@@ -124,11 +135,44 @@ impl AppendQueue {
                 bytes <= MAX_BATCH_BYTES
             })
             .count();
-        let batch = state.calls.drain(..fitting.max(1)).collect();
+        batch.calls.extend(state.calls.drain(..fitting.max(1)));
+        batch.open = true;
+        state.batch_open = true;
+        batch
+    }
+}
+
+pub(super) struct Batch<'a> {
+    queue: &'a AppendQueue,
+    pub(super) calls: Vec<Call>,
+    open: bool,
+}
+
+impl Batch<'_> {
+    /// Gives back the calls after the first `kept`, and lets the next caller lead.
+    pub(super) fn settle(&mut self, kept: usize) {
+        if !mem::take(&mut self.open) {
+            return;
+        }
+        let mut withdrawn = Vec::new();
+        let mut state = self.queue.state.lock();
+        for call in self.calls.drain(kept..).rev() {
+            if call.turn.as_ref().is_some_and(oneshot::Sender::is_canceled) {
+                withdrawn.push(call);
+            } else {
+                state.calls.push_front(call);
+            }
+        }
+        state.batch_open = false;
         let next = state.appoint_leader();
         drop(state);
         notify_leader(next);
-        batch
+    }
+}
+
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        self.settle(self.calls.len());
     }
 }
 
@@ -159,6 +203,10 @@ impl Place<'_> {
 
 impl Drop for Place<'_> {
     fn drop(&mut self) {
+        // A batch that holds the call must see this before it gives the call back.
+        if let Some(turn) = &mut self.turn {
+            turn.close();
+        }
         let mut state = self.queue.state.lock();
         let Ok(index) = state
             .calls
@@ -167,7 +215,7 @@ impl Drop for Place<'_> {
             return;
         };
         let withdrawn = state.calls.remove(index);
-        let next = if index == 0 {
+        let next = if withdrawn.as_ref().is_some_and(|call| call.turn.is_none()) {
             state.appoint_leader()
         } else {
             None
@@ -195,35 +243,37 @@ impl Inner {
         requested: Instant,
     ) -> AppendResult {
         let mut result = Err(StorageError::new(StorageErrorKind::Other).into());
-        let mut calls = self.appends.take_batch(leader);
+        let mut batch = self.appends.take_batch(leader);
         let mut requested = Some(requested);
-        while !calls.is_empty() {
-            match self.store_calls(&calls, &mut requested) {
+        while !batch.calls.is_empty() {
+            match self.store_calls(&mut batch, &mut requested) {
                 Ok(outcomes) => {
-                    for (call, outcomes) in calls.drain(..).zip(outcomes) {
+                    for (call, outcomes) in batch.calls.drain(..).zip(outcomes) {
                         call.finish(Ok(outcomes), &mut result);
                     }
                 }
                 // The others try again without it, so that one damaged archive does not fail the messages of other accounts.
                 Err(BatchError::Call(index, error)) => {
-                    calls.remove(index).finish(Err(error), &mut result);
+                    batch.calls.remove(index).finish(Err(error), &mut result);
                 }
                 Err(BatchError::Store(error)) => {
                     let error = Arc::new(error);
-                    for call in calls.drain(..) {
+                    for call in batch.calls.drain(..) {
                         let error = StorageError::with_source(error.kind(), Arc::clone(&error));
                         call.finish(Err(error.into()), &mut result);
                     }
                 }
             }
         }
+        drop(batch);
         drop(writer);
         result
     }
 
+    /// Settles the batch before the commit, so that the next leader waits for the writer in time.
     fn store_calls(
         &self,
-        calls: &[Call],
+        batch: &mut Batch<'_>,
         requested: &mut Option<Instant>,
     ) -> Result<Vec<Vec<ArchiveAppend>>, BatchError> {
         let transaction = begin_write(&self.database).map_err(|error| {
@@ -236,17 +286,21 @@ impl Inner {
                 .write_wait_duration()
                 .observe(requested.elapsed().as_secs_f64());
         }
-        let mut excess = EXCESS_BYTES_PER_COMMIT;
-        let mut outcomes = Vec::with_capacity(calls.len());
-        for (index, call) in calls.iter().enumerate() {
+        let mut removal = Removal::default();
+        let mut outcomes = Vec::with_capacity(batch.calls.len());
+        for (index, call) in batch.calls.iter().enumerate() {
+            if removal.bytes() >= MAX_BATCH_REMOVED_BYTES {
+                break;
+            }
             let stored = call
                 .entries
                 .iter()
-                .map(|entry| entry.store(&transaction, &mut excess))
+                .map(|entry| entry.store(&transaction, &mut removal))
                 .collect::<AppendResult>()
                 .map_err(|error| BatchError::Call(index, error))?;
             outcomes.push(stored);
         }
+        batch.settle(outcomes.len());
         if outcomes
             .iter()
             .flatten()

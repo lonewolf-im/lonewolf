@@ -175,11 +175,8 @@ impl ArchiveWrites for RedbBackendWrite {
             nonce,
             row,
         };
-        self.run(move |transaction| {
-            let mut excess = EXCESS_BYTES_PER_COMMIT;
-            prepared.store(transaction, &mut excess)
-        })
-        .await
+        self.run(move |transaction| prepared.store(transaction, &mut Removal::default()))
+            .await
     }
 
     async fn trim_archive(
@@ -288,11 +285,10 @@ impl PreparedAppend {
         self.row.as_ref().map_or(0, Vec::len)
     }
 
-    /// Takes from `excess` what it removes besides the room that the entry needs.
     pub(crate) fn store(
         &self,
         transaction: &WriteTransaction,
-        excess: &mut u64,
+        removal: &mut Removal,
     ) -> Result<ArchiveAppend, ArchiveError> {
         let guard = guard_row(&self.guard);
         {
@@ -324,12 +320,11 @@ impl PreparedAppend {
         };
         let mut rows = ArchiveRows::open(transaction, &self.archive, totals)?;
         let before = rows.totals.bytes;
-        let removable = entry.bytes().saturating_add(*excess);
+        let removable = entry.bytes().saturating_add(removal.excess);
         let evicted = rows.remove_oldest(u64::MAX, usize::MAX, |bytes| {
             bytes > free && before - bytes < removable
         })?;
-        let removed = before - rows.totals.bytes;
-        *excess = excess.saturating_sub(removed.saturating_sub(entry.bytes()));
+        removal.record(before - rows.totals.bytes, entry.bytes());
         let position = rows.append(self.received, &entry, row)?;
         usage
             .insert(&*self.archive, rows.totals.row(guard))
@@ -338,6 +333,33 @@ impl PreparedAppend {
             id: ArchiveId::new(position, self.nonce),
             evicted,
         })
+    }
+}
+
+/// What a transaction removed to make room for its new entries.
+pub(crate) struct Removal {
+    bytes: u64,
+    /// What it may still remove besides the room that an entry needs.
+    excess: u64,
+}
+
+impl Default for Removal {
+    fn default() -> Self {
+        Self {
+            bytes: 0,
+            excess: EXCESS_BYTES_PER_COMMIT,
+        }
+    }
+}
+
+impl Removal {
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    fn record(&mut self, removed: u64, needed: u64) {
+        self.bytes = self.bytes.saturating_add(removed);
+        self.excess = self.excess.saturating_sub(removed.saturating_sub(needed));
     }
 }
 
@@ -456,7 +478,7 @@ impl<'a> ArchiveRows<'a> {
 const ROW_HEADER_BYTES: usize = 12;
 
 /// Bounds a transaction that appends to archives that are over a limit lowered since.
-pub(crate) const EXCESS_BYTES_PER_COMMIT: u64 = 1_048_576;
+const EXCESS_BYTES_PER_COMMIT: u64 = 1_048_576;
 
 /// Holds the metadata and the payload together, so that a page copies them at once.
 struct EntryRow<'a> {

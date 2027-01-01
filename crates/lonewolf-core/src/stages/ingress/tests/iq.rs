@@ -27,8 +27,8 @@ use lonewolf_util::arena::{
 };
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{
-    ApplicationCondition, Element, IqType, RoutedStanza, STANZA_ERROR_NAMESPACE, Stanza,
-    StanzaErrorCondition, StanzaErrorText, StanzaNamespace, StanzaType,
+    ApplicationCondition, Element, IqType, MessageType, RoutedStanza, STANZA_ERROR_NAMESPACE,
+    Stanza, StanzaErrorCondition, StanzaErrorText, StanzaNamespace, StanzaType,
 };
 use parking_lot::Mutex as PlMutex;
 
@@ -407,6 +407,101 @@ fn misaddressed_results_answer_internal_server_error_for_every_origin() -> TestR
                         .child("internal-server-error", STANZA_ERROR_NAMESPACE)?
                         .is_some()
                 );
+            }
+        }
+        drop(session);
+        fixture.router.shutdown().await?;
+        Ok(())
+    })
+}
+
+#[test]
+fn a_reply_without_room_beside_its_content_answers_resource_constraint() -> TestResult {
+    Runtime::new()?.block_on(async {
+        let fixture = Fixture::new(false)?;
+        let session = fixture
+            .handle
+            .register(
+                &account("alice@localhost")?,
+                Some("desk"),
+                NonZeroUsize::MIN,
+            )
+            .await?;
+        for (origin, from) in [
+            (Origin::Session(&session), "alice@localhost/desk"),
+            (
+                Origin::Remote {
+                    local: "localhost",
+                    remote: "remote.test",
+                },
+                "alice@remote.test/desk",
+            ),
+            (
+                Origin::Service {
+                    domain: "service.test",
+                },
+                "service.test",
+            ),
+        ] {
+            for (id_bytes, fits) in [(1_000, true), (3_000_000, false)] {
+                for in_results in [false, true] {
+                    let id = "i".repeat(id_bytes);
+                    let (request, mut arena, sender) =
+                        request(GlobalChunkAllocator, from, "bob@localhost", "")?;
+                    let request = request.derive_in(&mut arena)?.id(Some(&id))?.build()?;
+                    let mut response = Arena::try_new(Default::default())?;
+                    let to = Jid::parse_in(from, &mut response)?;
+                    let content =
+                        Element::builder_in("content", "urn:test:shared-iq", &mut response)?
+                            .text(&"c".repeat(6_000_000))?
+                            .build()?;
+                    let (payload, results) = if in_results {
+                        let result = Stanza::builder_in(
+                            StanzaType::Message(MessageType::Normal),
+                            StanzaNamespace::Client,
+                            &mut response,
+                        )
+                        .to(Some(to))?
+                        .child(content)?
+                        .build()?;
+                        (None, vec![result])
+                    } else {
+                        (Some(content), Vec::new())
+                    };
+                    let answer = IqAnswer {
+                        request,
+                        arena,
+                        sender: origin.session().map(|_| sender),
+                        response,
+                        reply: Ok(payload),
+                        results,
+                    };
+                    let rendered = render_answer(&origin, &GlobalChunkAllocator, answer)
+                        .map_err(|_| "render failed")?;
+                    let (stanza, arena) = match rendered {
+                        AnswerStanzas::Shared(stanzas) => {
+                            assert!(fits && in_results);
+                            assert_eq!(stanzas.len(), 2);
+                            continue;
+                        }
+                        AnswerStanzas::One { stanza, arena } => (stanza, arena),
+                    };
+                    let view = stanza.resolve(&arena)?;
+                    assert!(view.id()? == Some(&*id));
+                    if fits {
+                        assert!(!in_results);
+                        assert_eq!(view.stanza_type(), StanzaType::Iq(IqType::Result));
+                        continue;
+                    }
+                    assert_eq!(view.stanza_type(), StanzaType::Iq(IqType::Error));
+                    let error = view.child("error", "jabber:client")?.ok_or("error")?;
+                    assert_eq!(error.attribute("type", "")?, Some("cancel"));
+                    assert!(
+                        error
+                            .child("resource-constraint", STANZA_ERROR_NAMESPACE)?
+                            .is_some()
+                    );
+                }
             }
         }
         drop(session);

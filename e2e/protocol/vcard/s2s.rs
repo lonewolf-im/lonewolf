@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::{LONG_ID_BYTES, store_large_card};
 use crate::support::federation::FederatedPair;
+use crate::support::federation::single::{SingleServer, authenticated};
 use crate::support::federation::workflow::{
     ACCOUNTS, iq_reply, stanza_error, traffic, workflow_options,
 };
@@ -130,4 +132,34 @@ fn vcard_stored_with_many_declarations_gets_a_resource_constraint_error_at_the_r
     a.close()?;
     pair.stop()?;
     Ok(())
+}
+
+#[test]
+fn a_large_vcard_without_room_for_the_request_id_gets_an_error_and_keeps_the_link() -> TestResult {
+    let mut fixture = SingleServer::start_bidirectional_with_extensions("", "'ping', 'vcard'")?;
+    store_large_card(&fixture.suite)?;
+    let mut peer = authenticated(&fixture)?;
+    let long_id = "i".repeat(LONG_ID_BYTES);
+    for (id, outcome) in [("short", "result"), (long_id.as_str(), "error")] {
+        peer.send(&format!(
+            "<iq type='get' id='{id}' from='bob@b.test/phone' to='alice@a.test'><vCard xmlns='vcard-temp'/></iq>"
+        ))?;
+        let reply = peer.receive()?;
+        reply.assert_name("jabber:server", "iq");
+        assert_eq!(reply.attribute("type"), Some(outcome));
+        assert!(reply.attribute("id") == Some(id));
+        if outcome == "error" {
+            let error = reply.child("jabber:server", "error")?;
+            assert_eq!(error.attribute("type"), Some("cancel"));
+            error.child("urn:ietf:params:xml:ns:xmpp-stanzas", "resource-constraint")?;
+        }
+    }
+    peer.send(
+        "<iq type='get' id='after' from='bob@b.test/phone' to='a.test'><ping xmlns='urn:xmpp:ping'/></iq>",
+    )?;
+    peer.receive()?.assert_xml(
+        "<iq xmlns='jabber:server' type='result' id='after' from='a.test' to='bob@b.test/phone'/>",
+    )?;
+    peer.close()?;
+    fixture.stop()
 }

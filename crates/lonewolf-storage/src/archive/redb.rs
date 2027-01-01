@@ -203,7 +203,11 @@ impl ArchiveWrites for RedbBackendWrite {
                 },
             };
             let mut rows = ArchiveRows::open(transaction, &archive, totals)?;
-            let evicted = rows.remove_oldest(u64::MAX, usize::MAX, |bytes| bytes > free)?;
+            let before = rows.totals.bytes;
+            let removable = entry.bytes().saturating_add(EXCESS_BYTES_PER_APPEND);
+            let evicted = rows.remove_oldest(u64::MAX, usize::MAX, |bytes| {
+                bytes > free && before - bytes < removable
+            })?;
             let position = rows.append(received, &entry, &row)?;
             usage
                 .insert(&*archive, rows.totals.row(guard))
@@ -397,6 +401,9 @@ impl<'a> ArchiveRows<'a> {
 }
 
 const ROW_HEADER_BYTES: usize = 12;
+
+/// Bounds the transaction of one append to an archive that is over a limit lowered since.
+const EXCESS_BYTES_PER_APPEND: u64 = 1_048_576;
 
 /// Holds the metadata and the payload together, so that a page copies them at once.
 struct EntryRow<'a> {

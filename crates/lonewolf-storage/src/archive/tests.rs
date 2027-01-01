@@ -20,11 +20,11 @@ use super::{
     ArchiveWrites, MAX_ARCHIVE_META_BYTES, MAX_ARCHIVE_NAME_BYTES, MAX_ARCHIVE_PEER_BYTES,
     NewArchiveEntry, StoredArchiveEntry,
 };
-use crate::account::AccountWrites;
+use crate::account::{AccountError, AccountWrites};
 use crate::metrics::StoreMetrics;
 use crate::muc::MucRoomWrites;
 use crate::tests::{TestResult, key, new_account, write};
-use crate::{RedbBackend, RedbStorage, Storage};
+use crate::{RedbBackend, RedbStorage, Storage, WriteTransaction};
 
 const ARCHIVE: &str = "a@x";
 const NEIGHBOUR: &str = "a@x.example";
@@ -304,6 +304,8 @@ on_each_backend!(
     positions_continue_after_every_entry_is_trimmed,
     clearing_an_archive_leaves_none_of_its_rows,
     positions_continue_above_a_cleared_archive,
+    a_new_account_inherits_no_archive_that_was_left_for_its_address,
+    a_refused_creation_of_an_account_clears_no_archive,
     archives_are_paged_in_name_order,
     the_guard_of_an_archive_follows_its_record,
     the_usage_keeps_the_guard_of_the_newest_entry,
@@ -829,6 +831,52 @@ async fn positions_continue_above_a_cleared_archive(storage: impl Backend) -> Te
     Ok(())
 }
 
+async fn a_new_account_inherits_no_archive_that_was_left_for_its_address(
+    storage: impl Backend,
+) -> TestResult {
+    append_all(&storage, NEIGHBOUR, &["kept"]).await?;
+    let kept = rows(&storage)?;
+    let last = append_all(&storage, ARCHIVE, &["old 1", "old 2"]).await?[1];
+    let owner = key(ARCHIVE)?;
+    write(&storage, async |writer| writer.delete_account(&owner).await).await?;
+    let left = rows(&storage)?;
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["old 1", "old 2"]);
+
+    let mut dropped = storage.begin_write().await?;
+    dropped.create_account(new_account(ARCHIVE, 2)?).await?;
+    drop(dropped);
+    assert_eq!(rows(&storage)?, left);
+
+    let account = new_account(ARCHIVE, 2)?;
+    write(&storage, async |writer| {
+        writer.create_account(account).await
+    })
+    .await?;
+    let mut expected = kept;
+    expected.push(format!("{DELETED_FLOOR} () {}", last.position()));
+    assert_eq!(rows(&storage)?, expected);
+
+    let early = NewArchiveEntry {
+        received_at: 0,
+        ..entry(ARCHIVE, "new")?
+    };
+    let next = stored_id(append(&storage, early).await?)?;
+    assert_eq!(next.position(), last.position() + 1);
+    assert_eq!(all_payloads(&storage, ARCHIVE).await?, ["new"]);
+    assert_usage_matches_rows(&storage).await
+}
+
+async fn a_refused_creation_of_an_account_clears_no_archive(storage: impl Backend) -> TestResult {
+    append_all(&storage, ARCHIVE, &["1", "2"]).await?;
+    let before = rows(&storage)?;
+    let mut writer = storage.begin_write().await?;
+    let result = writer.create_account(new_account(ARCHIVE, 2)?).await;
+    assert!(matches!(result, Err(AccountError::AlreadyExists)));
+    writer.commit().await?;
+    assert_eq!(rows(&storage)?, before);
+    Ok(())
+}
+
 async fn archives_are_paged_in_name_order(storage: impl Backend) -> TestResult {
     append(&storage, room_entry(ROOM)?).await?;
     append_all(&storage, NEIGHBOUR, &["1"]).await?;
@@ -897,6 +945,8 @@ async fn the_guard_of_an_archive_follows_its_record(storage: impl Backend) -> Te
         writer.create_account(account).await
     })
     .await?;
+    assert_eq!(exists().await?, (false, false));
+    append_all(&storage, ARCHIVE, &["2"]).await?;
     assert_eq!(exists().await?, (true, false));
     Ok(())
 }

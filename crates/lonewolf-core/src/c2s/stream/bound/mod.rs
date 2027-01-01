@@ -681,7 +681,6 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
             kind,
             StanzaType::Presence(PresenceType::Available | PresenceType::Unavailable)
         );
-        let archive_needed = is_message && self.router.archive_handler(account.domain()).is_some();
         let prepared = self
             .outbox
             .drain_until(
@@ -700,34 +699,24 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                         direction: Direction::Outbound,
                         peer,
                     }];
-                    let ordered = ingress::checks::fix_explicit_snapshot(
+                    let (snapshot, mut ticket) = ingress::checks::order_message(
                         stage.router,
                         stage.storage,
                         Some(account),
                         None,
+                        kind,
                     )
                     .await?;
-                    let (verdict, mut admission) = if let Some((snapshot, ticket)) = ordered {
-                        (
-                            policy::evaluate_in(
-                                stage.router,
-                                &snapshot,
-                                view.stanza_type(),
-                                &checks,
-                            )
-                            .await?,
-                            Some(ticket),
-                        )
-                    } else {
-                        (
-                            policy::evaluate(&stage, view.stanza_type(), &checks).await?,
-                            None,
-                        )
+                    let verdict = match snapshot {
+                        Some(snapshot) => {
+                            policy::evaluate_in(stage.router, &snapshot, kind, &checks).await?
+                        }
+                        None => policy::evaluate(&stage, kind, &checks).await?,
                     };
                     if verdict != Verdict::Allow {
                         return Ok(ServiceAdmission::Refused(verdict, routed));
                     }
-                    if let Some(ticket) = &mut admission {
+                    if let Some(ticket) = &mut ticket {
                         ticket.turn().await;
                     }
                     if !liveness.is_alive() {
@@ -736,22 +725,14 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                     if directed {
                         return Ok(ServiceAdmission::Directed(routed, route));
                     }
-                    let archived = if archive_needed {
-                        archive::archive_addressed(
-                            &stage,
-                            routed,
-                            Some(account),
-                            None,
-                            Some(&liveness),
-                        )
-                        .await?
-                    } else {
-                        archive::ArchiveStep::Accepted(archive::Archived {
-                            stanza: routed,
-                            sent: None,
-                            received: None,
-                        })
-                    };
+                    let archived = archive::archive_addressed(
+                        &stage,
+                        routed,
+                        Some(account),
+                        None,
+                        Some(&liveness),
+                    )
+                    .await?;
                     let archive::Archived { stanza, sent, .. } = match archived {
                         archive::ArchiveStep::Accepted(archived) => archived,
                         archive::ArchiveStep::Rejected {
@@ -782,11 +763,13 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                         work: self.work.clone(),
                         observer,
                         archived: sent,
+                        // A built-in service can wait for a turn of this account, so its message must not keep one.
+                        ticket: ticket.take_if(|_| sent.is_some() && route.component.is_some()),
                         stanza,
                         route,
                     };
                     let pending = Pending::spawn(self.work.start(), work.run());
-                    drop(admission);
+                    drop(ticket);
                     Ok::<_, CloseOutcome>(ServiceAdmission::Dispatched(pending))
                 }),
             )
@@ -1141,6 +1124,7 @@ impl<A: ChunkAllocator + Clone, W: OutboxWriter<A>> BoundSession<'_, A, W> {
                     space: stanza
                         .attribute("space", XML_NAMESPACE)?
                         .map(XmlSpace::from_attribute),
+                    received_at: crate::clock::wall_now(),
                     payload,
                 },
                 &mut response,
@@ -2435,6 +2419,8 @@ struct ServiceWork<A: ChunkAllocator> {
     work: WorkHandle,
     observer: Option<SessionHandle<A>>,
     archived: Option<lonewolf_extension::archive::ArchiveId>,
+    /// Keeps the copies of archived messages in the order of their archive entries.
+    ticket: Option<Ticket>,
     stanza: RoutedStanza<A>,
     route: ServiceRoute<A>,
 }
@@ -2447,6 +2433,7 @@ impl<A: ChunkAllocator + Clone + 'static> ServiceWork<A> {
             allocator: &self.allocator,
             work: &self.work,
         };
+        let ticket = self.ticket;
         let observed = self.observer.map(|session| (session, self.stanza.clone()));
         let outcome = service::dispatch(&stage, &self.route, self.stanza).await?;
         if let Some((sender, observed)) = observed {
@@ -2486,6 +2473,7 @@ impl<A: ChunkAllocator + Clone + 'static> ServiceWork<A> {
                 },
             )
             .await;
+            drop(ticket);
             return Ok(rejection.map(Reply::Built));
         }
         Ok(match outcome {

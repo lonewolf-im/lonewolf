@@ -28,6 +28,7 @@ use lonewolf_storage::{RedbRead, RedbStorage, StorageError, WriteTransaction};
 use lonewolf_util::arena::{Arena, ChunkAllocator};
 use lonewolf_xmpp::jid::Jid;
 use lonewolf_xmpp::stanza::{IqType, StanzaKind, StanzaType};
+use parking_lot::Mutex as PlMutex;
 
 use crate::order::{Order, PendingDirectedGrant, Ticket};
 use crate::router::iq_requests::{ID_PREFIX, MAX_TIMEOUT};
@@ -132,6 +133,7 @@ pub(crate) struct RouterDelivery<A: ChunkAllocator> {
     /// Server-initiated work has no session to tag.
     session: Option<SessionHandle<A>>,
     received_copies: Option<(AccountKey, Vec<SessionId>)>,
+    copied: Option<(AccountKey, CopiedSessions)>,
     presence_snapshot: Option<Arc<RedbRead>>,
     local_block: Option<LocalBlock>,
 }
@@ -174,6 +176,7 @@ impl<A: ChunkAllocator + Clone> RouterDelivery<A> {
             scope: DeliveryScope::ComponentAware,
             session,
             received_copies: None,
+            copied: None,
             presence_snapshot: None,
             local_block: None,
         }
@@ -195,6 +198,10 @@ impl<A: ChunkAllocator + Clone> RouterDelivery<A> {
         targets: Vec<SessionId>,
     ) {
         self.received_copies = Some((account.clone(), targets));
+    }
+
+    pub(crate) fn record_copies(&mut self, account: &AccountKey, copied: &CopiedSessions) {
+        self.copied = Some((account.clone(), Arc::clone(copied)));
     }
 
     fn stage(&self) -> Stage<'_, A> {
@@ -329,17 +336,56 @@ impl EffectsError {
     }
 }
 
+/// The recipient's sessions that got a copy of a message before its rerouting.
+pub(crate) type CopiedSessions = Arc<PlMutex<Vec<SessionId>>>;
+
 pub(crate) struct StoredDelivery<A: ChunkAllocator> {
     pub(crate) source: Option<AccountKey>,
     pub(crate) recipient: AccountKey,
     pub(crate) sequence: OfflineSequence,
     pub(crate) stanza: RoutedStanza<A>,
     pub(crate) policy: Option<(A, RedbRead)>,
+    /// Hears that the message has its new place in the order, and names the sessions that already have a copy.
+    pub(crate) ordered: Option<(oneshot::Sender<()>, CopiedSessions)>,
 }
 
 pub(crate) struct StoreAdmission {
     pub(crate) admitted: Admitted,
     pub(crate) copies: Option<Vec<SessionId>>,
+}
+
+/// Limits a rerouting to the sessions that have no copy yet.
+async fn without_copied<A: ChunkAllocator + Clone>(
+    router: &RouterHandle<A>,
+    recipient: &AccountKey,
+    stanza: &RoutedStanza<A>,
+    allowed: Option<Vec<SessionId>>,
+    copied: &[SessionId],
+) -> Result<Option<Vec<SessionId>>, RouterError> {
+    if copied.is_empty() {
+        return Ok(allowed);
+    }
+    let mut sessions = match allowed {
+        Some(allowed) => allowed,
+        None => {
+            let view = stanza.resolve().map_err(|_| RouterError::InvalidTarget)?;
+            let StanzaType::Message(kind) = view.stanza_type() else {
+                return Err(RouterError::InvalidTarget);
+            };
+            let to = view
+                .to()
+                .map_err(|_| RouterError::InvalidTarget)?
+                .ok_or(RouterError::InvalidTarget)?;
+            router
+                .message_targets(recipient, to.resourcepart(), kind)
+                .await?
+                .into_iter()
+                .map(|target| target.session)
+                .collect()
+        }
+    };
+    sessions.retain(|session| !copied.contains(session));
+    Ok(Some(sessions))
 }
 
 /// A preceding availability snapshot misses this commit, so retry routing after its ticket turns.
@@ -377,6 +423,10 @@ pub(crate) fn commit_and_store<A: ChunkAllocator + Clone + 'static>(
                 recipient_jid = ?stored.recipient.as_str(),
                 "offline message handled"
             );
+            let (ordered, copied) = stored.ordered.unzip();
+            if let Some(ordered) = ordered {
+                let _ = ordered.send(());
+            }
             ticket.turn().await;
             let _ = report_turned.send(());
             let copies = if let Some((allocator, snapshot)) = &stored.policy {
@@ -401,6 +451,16 @@ pub(crate) fn commit_and_store<A: ChunkAllocator + Clone + 'static>(
             } else {
                 None
             };
+            let copied = copied.map(|copied| std::mem::take(&mut *copied.lock()));
+            let copies = without_copied(
+                &router,
+                &stored.recipient,
+                &stored.stanza,
+                copies,
+                &copied.unwrap_or_default(),
+            )
+            .await
+            .unwrap_or_else(|_| Some(Vec::new()));
             let admitted = match router
                 .route_stored_message_to(
                     stored.stanza,
@@ -726,6 +786,7 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
             scope: self.scope,
             session: None,
             received_copies: None,
+            copied: None,
             presence_snapshot: None,
             local_block: None,
         };
@@ -838,8 +899,12 @@ impl<A: ChunkAllocator + Clone + 'static> DeliveryHandle<A> for RouterDelivery<A
             let targets = self.received_copies.as_ref().and_then(|(owner, targets)| {
                 (tag == SessionTag::Carbons && owner == account).then_some(targets.as_slice())
             });
+            let copied = self
+                .copied
+                .as_ref()
+                .and_then(|(owner, copied)| (owner == account).then_some(copied));
             self.router
-                .copy_to_tagged_for(account, tag, holders, targets, build)
+                .copy_to_tagged_for(account, tag, holders, targets, copied, build)
                 .await
                 .map_err(|_| DeliveryError)
         })

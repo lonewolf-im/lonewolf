@@ -683,6 +683,7 @@ fn filtered_delivery_cannot_inherit_a_retired_session_admission() -> TestResult 
                 SessionTag::Carbons,
                 &[],
                 Some(&approved),
+                None,
                 Box::new(|_| panic!("copy builder ran without a checked session")),
             )
             .await?;

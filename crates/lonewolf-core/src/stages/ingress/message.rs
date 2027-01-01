@@ -1,16 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use lonewolf_extension::archive::ArchiveId;
 use lonewolf_extension::policy::Verdict;
 use lonewolf_util::arena::ChunkAllocator;
 use lonewolf_xmpp::stanza::{
     ApplicationCondition, MessageType, RoutedStanza, StanzaErrorCondition, StanzaErrorText,
 };
 
-use super::checks::{self, Snapshot};
+use super::checks::{self, Observed, Snapshot};
 use super::{Origin, outbound_blocked_reply, rejection_reply};
 use crate::router::local::SessionHandle;
 use crate::stages::message::{
     self, DeliveryAdmission, DeliveryOutcome, MessageRecipients, MissingRecipientPolicy, Refusal,
+    Turn,
 };
 use crate::stages::{Stage, StageFailure, archive};
 
@@ -105,30 +107,29 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
         Some(parties) => parties,
         None => checks::parties_for(stage.router, sender, to, view.kind())?,
     };
-    let mut ordered = checks::fix_explicit_snapshot(
+    let recipient = parties.recipient.as_ref();
+    let (snapshot, mut ticket) = checks::order_message(
         stage.router,
         stage.storage,
         sender,
-        parties.recipient.as_ref(),
+        recipient,
+        view.stanza_type(),
     )
     .await?;
-    let snapshot = ordered
-        .as_ref()
-        .map_or(Snapshot::Fresh, |(read, _)| Snapshot::Ordered(read));
     let evaluated = checks::check_from_flagged(
         stage.router,
         stage.storage,
         sender,
-        parties.recipient.as_ref(),
+        recipient,
         &view,
         None,
-        snapshot,
+        snapshot.as_ref().map_or(Snapshot::Fresh, Snapshot::Ordered),
     )
     .await?;
     if evaluated.verdict != Verdict::Allow {
         return policy_handled(stage.allocator, routed, evaluated.verdict, evaluated.failed);
     }
-    if let Some((_, ticket)) = &mut ordered {
+    if let Some(ticket) = &mut ticket {
         ticket.turn().await;
     }
     let liveness = session.map(SessionHandle::liveness);
@@ -138,12 +139,9 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
     let recipients = match message::concrete_recipients(
         stage.router,
         stage.allocator,
-        ordered.as_ref().map(|(snapshot, _)| snapshot),
+        snapshot.as_ref(),
         sender,
-        parties
-            .recipient
-            .as_ref()
-            .filter(|_| parties.local_recipient),
+        recipient.filter(|_| parties.local_recipient),
         &routed,
     )
     .await?
@@ -153,19 +151,8 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
             return policy_handled(stage.allocator, routed, verdict, false);
         }
     };
-    let archive_needed = sender
-        .is_some_and(|sender| stage.router.archive_handler(sender.domain()).is_some())
-        || (parties.local_recipient && stage.router.archive_handler(to.domainpart()).is_some());
-    let archived = if archive_needed {
-        archive::archive_addressed(stage, routed, sender, parties.recipient.as_ref(), liveness)
-            .await?
-    } else {
-        archive::ArchiveStep::Accepted(archive::Archived {
-            stanza: routed,
-            sent: None,
-            received: None,
-        })
-    };
+    drop(snapshot);
+    let archived = archive::archive_addressed(stage, routed, sender, recipient, liveness).await?;
     let archive::Archived {
         stanza,
         sent,
@@ -195,7 +182,7 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
         || (parties.local_recipient
             && !stage.router.message_observers(to.domainpart()).is_empty()))
     .then(|| stanza.clone());
-    let message::Resolved { outcome, refusal } = message::deliver_resolved(
+    let resolved = message::deliver_resolved(
         stage,
         stanza,
         kind,
@@ -203,11 +190,37 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
         DeliveryAdmission {
             source: sender,
             liveness,
-            ticket: ordered.map(|(_, ticket)| ticket),
+            ticket,
+            keeps_turn: sent.is_some() || received.is_some(),
             recipients,
         },
     )
     .await?;
+    conclude(
+        stage,
+        session,
+        &parties,
+        observed.as_ref(),
+        (sent, received),
+        resolved,
+    )
+    .await
+}
+
+/// Lets the observers see the delivery, then decides what the sender hears.
+async fn conclude<A: ChunkAllocator + Clone + 'static>(
+    stage: &Stage<'_, A>,
+    session: Option<&SessionHandle<A>>,
+    parties: &checks::Parties,
+    stanza: Option<&RoutedStanza<A>>,
+    archived: (Option<ArchiveId>, Option<ArchiveId>),
+    resolved: message::Resolved<A>,
+) -> Result<Handled<A>, StageFailure> {
+    let message::Resolved {
+        outcome,
+        refusal,
+        turn,
+    } = resolved;
     let mut outcome = match outcome {
         DeliveryOutcome::Retired => return Ok(Handled::done()),
         DeliveryOutcome::Policy { stanza, verdict } => {
@@ -216,7 +229,7 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
         }
         accepted => accepted,
     };
-    let rejection = match (&observed, session, &outcome) {
+    let rejection = match (stanza, session, &outcome) {
         (
             Some(_),
             Some(_),
@@ -234,17 +247,28 @@ async fn handle_typed_from<A: ChunkAllocator + Clone + 'static>(
         )?),
         _ => None,
     };
-    if let Some(observed) = observed {
-        checks::observe_from(
-            stage,
-            session,
-            &parties,
-            &observed,
-            &mut outcome,
-            (sent, received),
-            rejection.as_ref(),
-        )
-        .await;
+    let (ticket, stored) = match turn {
+        Turn::Released => (None, None),
+        Turn::Held(ticket) => (Some(ticket), None),
+        Turn::Stored {
+            first,
+            copied,
+            rerouting,
+        } => (Some(first), Some((copied, rerouting))),
+    };
+    if let Some(stanza) = stanza {
+        let observed = Observed {
+            stanza,
+            archived,
+            rejection: rejection.as_ref(),
+            copied: stored.as_ref().map(|(copied, _)| copied),
+        };
+        checks::observe_from(stage, session, parties, observed, &mut outcome).await;
+    }
+    // The rerouting waits for a turn, so this one must end first.
+    drop(ticket);
+    if let Some((_, rerouting)) = stored {
+        message::finish_rerouting(rerouting).await?;
     }
     let disposition = match outcome {
         DeliveryOutcome::Rejected {

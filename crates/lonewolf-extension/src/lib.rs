@@ -191,6 +191,7 @@ pub enum RegistrationError {
     DuplicateExtension(&'static str),
     UnknownExtension(String),
     DuplicateRoute(IqRoute),
+    InvalidQueryRoute(IqRoute),
     DuplicateIqDestinationRule(IqRequestKey),
     DuplicatePresenceRoute(PresenceRequestType),
     DuplicatePresenceDecoration {
@@ -225,6 +226,9 @@ impl fmt::Display for RegistrationError {
             }
             Self::UnknownExtension(name) => write!(formatter, "unknown extension {name:?}"),
             Self::DuplicateRoute(route) => write!(formatter, "conflicting IQ route {route:?}"),
+            Self::InvalidQueryRoute(route) => {
+                write!(formatter, "read-only IQ route {route:?} must answer a set")
+            }
             Self::DuplicateIqDestinationRule(key) => {
                 write!(formatter, "conflicting IQ destination rule {key:?}")
             }
@@ -281,7 +285,7 @@ pub struct ExtensionRegistry<A: ChunkAllocator, S: Storage> {
     iq: IqRegistry<A, S>,
     presence: PresenceRegistry<A, S>,
     messages: Option<Arc<dyn MessageHandler<A, S>>>,
-    archive: Option<Arc<dyn ArchiveHandler<A, S>>>,
+    archive: Option<Arc<dyn ArchiveHandler<A>>>,
     services: Vec<RegisteredHandler<String, dyn ServiceHandler<A, S>>>,
     discovery: Arc<Discovery>,
     account_nodes: AccountNodesSlot<A, S>,
@@ -331,7 +335,7 @@ impl<A: ChunkAllocator, S: Storage> ExtensionRegistry<A, S> {
         &self.presence
     }
 
-    pub fn archive(&self) -> Option<&Arc<dyn ArchiveHandler<A, S>>> {
+    pub fn archive(&self) -> Option<&Arc<dyn ArchiveHandler<A>>> {
         self.archive.as_ref()
     }
 

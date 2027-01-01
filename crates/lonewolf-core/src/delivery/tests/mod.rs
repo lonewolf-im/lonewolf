@@ -222,6 +222,7 @@ fn stored_messages_report_the_rerouted_session() -> TestResult {
                     stanza: parsed("<message to='bob@localhost' type='chat' id='reported'/>")
                         .await?,
                     policy: None,
+                    ordered: None,
                 },
             );
             let committed = storage.begin_write().await?;
@@ -341,6 +342,7 @@ fn a_stored_message_reroutes_to_an_allowed_concrete_resource() -> TestResult {
                 )
                 .await?,
                 policy: Some((GlobalChunkAllocator, snapshot)),
+                ordered: None,
             },
         );
         let committed = storage.begin_write().await?;
@@ -441,6 +443,7 @@ fn stored_message_commits_and_reroutes_after_its_requester_drops_before_the_tick
                 sequence,
                 stanza,
                 policy: None,
+                ordered: None,
             },
         );
         drop(pending);

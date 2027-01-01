@@ -173,6 +173,31 @@ fn iq_results_arrive_in_order_before_the_reply() -> TestResult {
 }
 
 #[test]
+fn results_of_a_read_only_set_precede_the_reply_without_a_write_transaction() -> TestResult {
+    let writes = "lonewolf_storage_write_wait_duration_seconds_count{store=\"primary\"}";
+    let suite = C2sSuite::with_extensions("'test-iq-results', 'private'")?;
+    suite.create_account("alice", PASSWORD)?;
+    let mut alice = suite.connect("alice", PASSWORD, "desk")?;
+    let before = suite.metric_value(writes)?;
+
+    alice.send(
+        "<iq type='set' id='results'><query xmlns='urn:lonewolf:test:results' count='3'/></iq>",
+    )?;
+    for index in 0..3 {
+        alice.expect_xml(&format!("<message xmlns='jabber:client' from='localhost' to='alice@localhost/desk'><result xmlns='urn:lonewolf:test:results' index='{index}'/></message>"))?;
+    }
+    alice.expect_xml(
+        "<iq xmlns='jabber:client' type='result' id='results' to='alice@localhost/desk'/>",
+    )?;
+    assert_eq!(suite.metric_value(writes)?, before);
+
+    alice.send("<iq type='set' id='write'><query xmlns='jabber:iq:private'><note xmlns='urn:test:note'>kept</note></query></iq>")?;
+    assert_eq!(alice.receive()?.attribute("type"), Some("result"));
+    assert_eq!(suite.metric_value(writes)?, before + 1);
+    alice.close()
+}
+
+#[test]
 fn misaddressed_iq_results_become_an_internal_error() -> TestResult {
     let suite = C2sSuite::with_extensions("'test-iq-results'")?;
     suite.create_account("alice", PASSWORD)?;

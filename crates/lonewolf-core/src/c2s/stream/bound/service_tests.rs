@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use compio::runtime::Runtime;
-use futures_util::poll;
+use futures_util::{FutureExt, poll};
 use lonewolf_extension::blocking::Blocking;
 use lonewolf_extension::delivery::DeliveryError;
 use lonewolf_extension::offline::Offline;
@@ -22,6 +22,9 @@ use parking_lot::Mutex as PlMutex;
 
 use super::tests::{ControlledWriter, Fixture};
 use super::*;
+use crate::archive_fixtures::{
+    ARCHIVE, Archive, Gate, WATCHER, Watcher, archive_ids, prepared_entry,
+};
 use crate::component::metrics::ComponentMetrics;
 use crate::component::{
     credentials,
@@ -602,9 +605,10 @@ fn delayed_service_available_finishes_before_terminal_withdrawal_and_replacement
 
 const COMPONENT_CONTACT: &str = "bot@echo.localhost";
 
-async fn component_fixture(
-    service: Arc<TestService>,
-) -> TestResult<(Fixture, ComponentLink<GlobalChunkAllocator>)> {
+fn attached_component() -> TestResult<(
+    ComponentRegistry<GlobalChunkAllocator>,
+    ComponentLink<GlobalChunkAllocator>,
+)> {
     let config: crate::Config = toml::from_str(
         "[components.domains.'echo.localhost']\nsecret='component-test-secret-0001'",
     )?;
@@ -615,6 +619,13 @@ async fn component_fixture(
         ComponentMetrics::new(1, 1),
     );
     let link = registry.attach("echo.localhost").map_err(|_| "attach")?;
+    Ok((registry, link))
+}
+
+async fn component_fixture(
+    service: Arc<TestService>,
+) -> TestResult<(Fixture, ComponentLink<GlobalChunkAllocator>)> {
+    let (registry, link) = attached_component()?;
     let route = ServiceRoute {
         domain: Arc::from("echo.localhost"),
         handler: service,
@@ -795,4 +806,71 @@ fn subscriptions_to_extension_services_bypass_the_roster() -> TestResult {
         fixture.work.drain().await;
         fixture.finish().await
     })
+}
+
+#[test]
+fn only_an_archived_message_to_a_component_keeps_its_turn_until_its_copies_are_queued() -> TestResult
+{
+    Runtime::new()?.block_on(crate::test_time::timeout(Duration::from_secs(5), async {
+        for (to_component, archived) in [(true, true), (true, false), (false, true)] {
+            let domain = Arc::from("echo.localhost");
+            let (route, mut link) = if to_component {
+                let (registry, link) = attached_component()?;
+                (ServiceRoute::component(domain, registry), Some(link))
+            } else {
+                let service = Arc::new(TestService::default());
+                (ServiceRoute::extension(domain, service), None)
+            };
+            let mut fixture = fixture_with_route(route).await?;
+            let archive = Arc::new(Archive::new(move |_| Ok(archived.then(prepared_entry))));
+            let watcher = Arc::new(Watcher::default());
+            let mut catalog = Extensions::default();
+            catalog.register(archive.clone())?;
+            catalog.register(watcher.clone())?;
+            fixture.router = fixture.router.with_extensions(BTreeMap::from([(
+                "localhost".into(),
+                catalog.enable_host("localhost", [ARCHIVE, WATCHER])?,
+            )]));
+            let owner = fixture.registration.account().clone();
+            let order = fixture.router.handle().order().clone();
+            let is_held = || {
+                let mut ticket = order.ticket(vec![owner.clone()]);
+                ticket.turn().now_or_never().is_none()
+            };
+            let (gate, reached, resume) = Gate::new();
+            watcher.gates.lock().push((MessageRole::Sent, gate));
+
+            let mut session = session(&fixture).await?;
+            let request =
+                parsed("<message to='bot@echo.localhost' type='chat' id='archived'/>").await?;
+            let mut operation = Box::pin(session.handle_stanza(request));
+            entered(&mut operation, reached).await?;
+            if let Some(link) = &mut link {
+                let stanza = link.try_next().ok_or("missing component message")?;
+                let view = stanza.resolve()?;
+                assert_eq!(view.id()?, Some("archived"));
+                assert!(view.child("stanza-id", "urn:xmpp:sid:0")?.is_none());
+            }
+            assert_eq!(is_held(), to_component && archived);
+
+            resume.send(()).map_err(|()| "the observer is gone")?;
+            operation.await.map_err(|error| format!("{error:?}"))?;
+            drop(session);
+            fixture.work.drain().await;
+            assert!(!is_held());
+            let stored = archive_ids(&fixture.storage, owner.as_str()).await?;
+            assert_eq!(stored.len(), usize::from(archived));
+            assert_eq!(
+                *watcher.events.lock(),
+                [(
+                    MessageRole::Sent,
+                    MessageOutcome::Forwarded,
+                    stored.first().copied()
+                )]
+            );
+            drop(link);
+            fixture.finish().await?;
+        }
+        Ok(())
+    }))?
 }

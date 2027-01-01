@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use lonewolf_core::test_support::{
@@ -11,7 +11,7 @@ use lonewolf_core::test_support::{
     install_component_write_probe, install_stream_probe,
 };
 use lonewolf_extension::archive::{
-    ArchiveDirection, ArchiveFuture, ArchiveHandler, ArchiveId, ArchiveOutcome, ArchiveRequest,
+    ArchiveDirection, ArchiveHandler, ArchiveId, ArchiveRequest, PrepareFuture, PreparedEntry,
 };
 use lonewolf_extension::delivery::{
     DeliveryError, DeliveryFuture, DeliveryHandle, Failure, FailureKind, HandlerError, HostLookup,
@@ -39,6 +39,7 @@ use lonewolf_extension::{
     Effects, Extension, ExtensionFuture, Extensions, RegistrationError, Slots,
 };
 use lonewolf_storage::account::AccountKey;
+use lonewolf_storage::archive::{ArchiveOrder, ArchivePage, ArchiveRange, ArchiveReads};
 use lonewolf_storage::offline::{OfflinePage, OfflineReads, OfflineSequence, OfflineWrites};
 use lonewolf_storage::roster::{RosterJid, RosterReads, RosterWrites};
 use lonewolf_storage::{RedbRead, RedbStorage, RedbWrite, StorageError, StorageErrorKind};
@@ -134,8 +135,7 @@ pub fn catalog() -> TestResult<Extensions<Arc<PooledChunkAllocator>, RedbStorage
         occupants: PlMutex::new(Vec::new()),
     }))?;
     extensions.register(Arc::new(TestArchive {
-        next: AtomicU64::new(1),
-        entries: PlMutex::new(Vec::new()),
+        owners: PlMutex::new(Vec::new()),
     }))?;
     extensions.register(Arc::new(TestMessageObserver {
         events: PlMutex::new(Vec::new()),
@@ -1707,6 +1707,13 @@ impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestIqResults {
         _host: &str,
         slots: &mut Slots<'_, A, RedbStorage>,
     ) -> Result<(), RegistrationError> {
+        slots.iq_query(
+            IqRoute {
+                kind: IqRequestType::Set,
+                ..RESULTS_ROUTE
+            },
+            self.clone(),
+        )?;
         slots.iq(RESULTS_ROUTE, self)
     }
 }
@@ -1767,6 +1774,15 @@ impl<A: ChunkAllocator> IqHandler<A, RedbStorage> for TestIqResults {
             }
             Ok(IqReply::new(None, Effects::none()).with_results(results))
         })
+    }
+
+    fn query<'a>(
+        &'a self,
+        request: IqRequest<'a, A>,
+        read: &'a RedbRead,
+        response: &'a mut Arena<A>,
+    ) -> IqFuture<'a, A> {
+        self.get(request, read, response)
     }
 }
 
@@ -2390,8 +2406,7 @@ const ARCHIVE_ROUTE: IqRoute = IqRoute {
 };
 
 struct TestArchive {
-    next: AtomicU64,
-    entries: PlMutex<Vec<(String, ArchiveDirection, u64)>>,
+    owners: PlMutex<Vec<String>>,
 }
 
 impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestArchive {
@@ -2409,42 +2424,39 @@ impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestArchive {
     }
 }
 
-impl<A: ChunkAllocator> ArchiveHandler<A, RedbStorage> for TestArchive {
-    fn selects(&self, request: &ArchiveRequest<'_, A>) -> bool {
-        request.stanza.resolve().is_ok_and(|view| {
-            matches!(
-                view.stanza_type(),
-                StanzaType::Message(MessageType::Chat | MessageType::Normal)
-            )
-        })
-    }
-
-    fn archive<'a>(
+impl<A: ChunkAllocator> ArchiveHandler<A> for TestArchive {
+    fn prepare<'a>(
         &'a self,
         request: ArchiveRequest<'a, A>,
-        _: &'a mut RedbWrite,
         _: &'a mut Arena<A>,
-    ) -> ArchiveFuture<'a> {
+    ) -> PrepareFuture<'a> {
         Box::pin(async move {
-            let view = request
-                .stanza
-                .resolve()
-                .map_err(|_| StanzaErrorCondition::InternalServerError)?;
-            if let Some(body) = view
-                .child("body", "jabber:client")
-                .map_err(|_| StanzaErrorCondition::InternalServerError)?
-                && body
-                    .text()
-                    .map_err(|_| StanzaErrorCondition::InternalServerError)?
-                    == Some("reject")
+            let condition = StanzaErrorCondition::InternalServerError;
+            let view = request.stanza.resolve().map_err(|_| condition)?;
+            if !matches!(
+                view.stanza_type(),
+                StanzaType::Message(MessageType::Chat | MessageType::Normal)
+            ) {
+                return Ok(None);
+            }
+            if let Some(body) = view.child("body", "jabber:client").map_err(|_| condition)?
+                && body.text().map_err(|_| condition)? == Some("reject")
             {
                 return Err(StanzaErrorCondition::ResourceConstraint.into());
             }
-            let id = self.next.fetch_add(1, Ordering::Relaxed);
-            self.entries
-                .lock()
-                .push((request.owner.as_str().into(), request.direction, id));
-            Ok(ArchiveOutcome::Archived(ArchiveId::new(id)))
+            let mut owners = self.owners.lock();
+            if !owners.iter().any(|owner| owner == request.owner.as_str()) {
+                owners.push(request.owner.as_str().into());
+            }
+            Ok(Some(PreparedEntry {
+                peer: request.peer.bare().as_str().into(),
+                meta: Box::from(match request.direction {
+                    ArchiveDirection::Sent => b"sent".as_slice(),
+                    ArchiveDirection::Received => b"received",
+                }),
+                payload: Box::new([]),
+                max_bytes: NonZeroU64::MAX,
+            }))
         })
     }
 }
@@ -2453,50 +2465,49 @@ impl<A: ChunkAllocator> IqHandler<A, RedbStorage> for TestArchive {
     fn get<'a>(
         &'a self,
         _: IqRequest<'a, A>,
-        _: &'a RedbRead,
+        read: &'a RedbRead,
         response: &'a mut Arena<A>,
     ) -> IqFuture<'a, A> {
         Box::pin(async move {
-            let entries = self
-                .entries
-                .lock()
-                .iter()
-                .map(|(owner, direction, id)| {
-                    let mut buffer = [0; 20];
-                    let mut output = buffer.as_mut_slice();
-                    write!(&mut output, "{id}")
-                        .map_err(|_| StanzaErrorCondition::InternalServerError)?;
-                    let written = 20 - output.len();
-                    let id = std::str::from_utf8(&buffer[..written])
-                        .map_err(|_| StanzaErrorCondition::InternalServerError)?;
-                    Element::builder_in("entry", ARCHIVE_ROUTE.namespace, response)
-                        .and_then(|builder| builder.attribute("owner", "", owner))
-                        .and_then(|builder| {
-                            builder.attribute(
-                                "direction",
-                                "",
-                                match direction {
-                                    ArchiveDirection::Sent => "sent",
-                                    ArchiveDirection::Received => "received",
-                                },
-                            )
-                        })
-                        .and_then(|builder| builder.attribute("id", "", id))
-                        .and_then(|builder| builder.build())
-                        .map_err(|_| StanzaErrorCondition::InternalServerError)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let condition = StanzaErrorCondition::InternalServerError;
+            let owners = self.owners.lock().clone();
+            let mut entries = Vec::new();
+            for owner in &owners {
+                let range = ArchiveRange {
+                    from: 0,
+                    through: u64::MAX,
+                    peer: None,
+                };
+                let page = read
+                    .archive_page(
+                        owner,
+                        range,
+                        ArchiveOrder::OldestFirst,
+                        NonZeroUsize::MAX,
+                        NonZeroUsize::MAX,
+                        ArchivePage::default(),
+                    )
+                    .await
+                    .map_err(|_| condition)?;
+                for (header, direction) in page.iter() {
+                    let direction = std::str::from_utf8(direction).map_err(|_| condition)?;
+                    entries.push(
+                        Element::builder_in("entry", ARCHIVE_ROUTE.namespace, response)
+                            .and_then(|builder| builder.attribute("owner", "", owner))
+                            .and_then(|builder| builder.attribute("direction", "", direction))
+                            .and_then(|builder| builder.attribute("id", "", &header.id.to_string()))
+                            .and_then(|builder| builder.build())
+                            .map_err(|_| condition)?,
+                    );
+                }
+            }
             let mut builder =
                 Element::builder_in(ARCHIVE_ROUTE.name, ARCHIVE_ROUTE.namespace, response)
-                    .map_err(|_| StanzaErrorCondition::InternalServerError)?;
+                    .map_err(|_| condition)?;
             for entry in entries {
-                builder = builder
-                    .child(entry)
-                    .map_err(|_| StanzaErrorCondition::InternalServerError)?;
+                builder = builder.child(entry).map_err(|_| condition)?;
             }
-            let payload = builder
-                .build()
-                .map_err(|_| StanzaErrorCondition::InternalServerError)?;
+            let payload = builder.build().map_err(|_| condition)?;
             Ok(IqReply::new(Some(payload), Effects::none()))
         })
     }
@@ -2518,18 +2529,9 @@ impl<A: ChunkAllocator> Extension<A, RedbStorage> for TestSecondArchive {
     }
 }
 
-impl<A: ChunkAllocator> ArchiveHandler<A, RedbStorage> for TestSecondArchive {
-    fn selects(&self, _: &ArchiveRequest<'_, A>) -> bool {
-        false
-    }
-
-    fn archive<'a>(
-        &'a self,
-        _: ArchiveRequest<'a, A>,
-        _: &'a mut RedbWrite,
-        _: &'a mut Arena<A>,
-    ) -> ArchiveFuture<'a> {
-        Box::pin(async { Ok(ArchiveOutcome::Skipped) })
+impl<A: ChunkAllocator> ArchiveHandler<A> for TestSecondArchive {
+    fn prepare<'a>(&'a self, _: ArchiveRequest<'a, A>, _: &'a mut Arena<A>) -> PrepareFuture<'a> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -2652,15 +2654,8 @@ impl<A: ChunkAllocator> IqHandler<A, RedbStorage> for TestMessageObserver {
                             )
                             .map_err(|_| StanzaErrorCondition::InternalServerError)?;
                     if let Some(id) = archived {
-                        let mut buffer = [0; 20];
-                        let mut output = buffer.as_mut_slice();
-                        write!(&mut output, "{id}")
-                            .map_err(|_| StanzaErrorCondition::InternalServerError)?;
-                        let written = 20 - output.len();
-                        let id = std::str::from_utf8(&buffer[..written])
-                            .map_err(|_| StanzaErrorCondition::InternalServerError)?;
                         builder = builder
-                            .attribute("archived", "", id)
+                            .attribute("archived", "", &id.to_string())
                             .map_err(|_| StanzaErrorCondition::InternalServerError)?;
                     }
                     builder

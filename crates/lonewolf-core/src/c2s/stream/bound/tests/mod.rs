@@ -2736,6 +2736,8 @@ fn detached_iq_get_keeps_handler_and_effect_failures_and_finishes_after_requeste
                 .fix(vec![account.clone()], fixture.storage.begin_read())
                 .await?;
             let work = GetWork {
+                query: false,
+                received_at: std::time::SystemTime::UNIX_EPOCH,
                 target_account: Some(account.clone()),
                 diagnostics: Diagnostics::Session(account),
                 transaction,
@@ -2902,6 +2904,8 @@ fn account_get_work(
     .child(payload)?
     .build()?;
     Ok(GetWork {
+        query: false,
+        received_at: std::time::SystemTime::UNIX_EPOCH,
         diagnostics: Diagnostics::Session(fixture.registration.account().clone()),
         target_account: Some(fixture.registration.account().clone()),
         transaction,
@@ -3170,6 +3174,8 @@ fn iq_context_reaches_get_set_and_missing_account_handlers() -> TestResult {
                     assert!(reply.contains("type=\"result\""), "{reply}");
                 } else {
                     let work = GetWork {
+                        query: false,
+                        received_at: std::time::SystemTime::UNIX_EPOCH,
                         diagnostics: Diagnostics::Session(fixture.registration.account().clone()),
                         target_account: Some(target),
                         transaction: fixture.storage.begin_read().await?,

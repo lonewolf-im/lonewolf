@@ -48,13 +48,9 @@ pub fn build<A: ChunkAllocator>(
             MessageRole::Received => view.to_element_in(&mut arena)?,
             MessageRole::Sent => {
                 let archive_id = if let Some(id) = original.archived {
-                    let mut buffer = [0; 20];
-                    let capacity = buffer.len();
-                    let mut output = buffer.as_mut_slice();
-                    write!(&mut output, "{id}").map_err(|_| BuildError::InvalidText)?;
-                    let written = capacity - output.len();
-                    let id = std::str::from_utf8(&buffer[..written])
-                        .map_err(|_| BuildError::InvalidText)?;
+                    let mut buffer = [0; 36];
+                    write!(buffer.as_mut_slice(), "{id}").map_err(|_| BuildError::InvalidText)?;
+                    let id = std::str::from_utf8(&buffer).map_err(|_| BuildError::InvalidText)?;
                     Some(
                         Element::builder_in("stanza-id", STANZA_ID_NAMESPACE, &mut arena)?
                             .attribute("id", "", id)?

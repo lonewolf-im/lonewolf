@@ -273,6 +273,7 @@ fn missing_accounts_answer_like_hidden_ones() -> TestResult {
                     requester: Some(Requester::Other),
                     lang: None,
                     space: None,
+                    received_at: std::time::SystemTime::UNIX_EPOCH,
                     payload: query.resolve(&request_arena)?,
                 })
             };
@@ -406,6 +407,7 @@ fn ask_as_stranger(
         requester: Some(Requester::Other),
         lang: None,
         space: None,
+        received_at: std::time::SystemTime::UNIX_EPOCH,
         payload: query.resolve(&arena)?,
     };
     let handler = registry

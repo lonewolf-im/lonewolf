@@ -132,7 +132,7 @@ fn received_copies_keep_the_routed_stanza_and_its_archive_id() -> TestResult {
         "<message from='bob@localhost/desk' to='alice@localhost' type='chat'><body>hi</body><stanza-id xmlns='urn:xmpp:sid:0' id='42' by='alice@localhost'/></message>",
     )?;
     assert_copies(
-        &copies(&original, MessageRole::Received, Some(ArchiveId::new(7)))?,
+        &copies(&original, MessageRole::Received, Some(ArchiveId::new(7, 9)))?,
         r#"<message xmlns="jabber:client" from="bob@localhost/desk" to="alice@localhost" type="chat"><body>hi</body><stanza-id xmlns="urn:xmpp:sid:0" id="42" by="alice@localhost"/></message>"#,
         MessageRole::Received,
         r#" type="chat""#,
@@ -192,9 +192,9 @@ fn sent_copies_replace_owner_and_local_recipient_archive_ids() -> TestResult {
     for to in ["bob@localhost", "bob@localhost/desk"] {
         let original = parse(&format!("<message to='{to}'>{payload}</message>"))?;
         let before = serialize(&original)?;
-        for archived in [None, Some(ArchiveId::new(7))] {
+        for archived in [None, Some(ArchiveId::new(7, 9))] {
             let stamp = if archived.is_some() {
-                r#"<stanza-id xmlns="urn:xmpp:sid:0" id="7" by="alice@localhost"/>"#
+                r#"<stanza-id xmlns="urn:xmpp:sid:0" id="00000000-0000-7007-8000-000000000009" by="alice@localhost"/>"#
             } else {
                 ""
             };

@@ -36,6 +36,25 @@ fn metrics_endpoint_reports_build_information() -> TestResult {
 }
 
 #[test]
+fn metrics_of_an_extension_on_two_hosts_appear_once() -> TestResult {
+    let mut suite = C2sSuite::with_hosts(
+        "[hosts.localhost]\nextensions = ['roster', 'disco', 'pep']\n[hosts.\"other.localhost\"]\nextensions = ['roster', 'disco', 'pep']\n[hosts.\"other.localhost\".tls]\ncertificate_chain_path = 'certificate.pem'\nprivate_key_path = 'private-key.pem'",
+    )?;
+    let body = suite.scrape_metrics()?;
+    for line in [
+        "# TYPE lonewolf_pep_capability_cache_entries gauge",
+        "lonewolf_pep_capability_cache_entries 0",
+    ] {
+        assert_eq!(
+            body.lines().filter(|found| *found == line).count(),
+            1,
+            "{body}"
+        );
+    }
+    suite.stop()
+}
+
+#[test]
 fn storage_commits_are_reported_per_store() -> TestResult {
     let mut suite = C2sSuite::start()?;
     let series = "lonewolf_storage_commit_duration_seconds_count{store=\"primary\"}";

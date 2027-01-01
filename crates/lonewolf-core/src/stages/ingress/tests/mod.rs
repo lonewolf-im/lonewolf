@@ -31,6 +31,7 @@ use crate::stages::Stage;
 use crate::stages::message::DeliveryOutcome;
 
 mod iq;
+mod iq_query;
 mod message;
 mod presence;
 mod subscription;

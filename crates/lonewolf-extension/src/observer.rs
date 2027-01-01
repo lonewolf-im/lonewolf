@@ -55,6 +55,7 @@ impl<A: ChunkAllocator> Clone for MessageEvent<'_, A> {
 pub trait MessageObserver<A: ChunkAllocator, S: Storage>: Send + Sync {
     /// Runs after the outcome is known and cannot change the message.
     /// Read transactions must end before a delivery starts.
+    /// An archived message can hold its accounts' place in the order while this runs, so never await an IQ request here.
     fn observe<'a>(
         &'a self,
         event: MessageEvent<'a, A>,

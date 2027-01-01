@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::core::archive::archived_ids;
 use crate::support::PASSWORD;
 
 use crate::support::{C2sSuite, Client, TestResult};
@@ -87,11 +88,18 @@ fn archive_ids_reach_observers() -> TestResult {
     let mut bob = suite.connect("bob", PASSWORD, "desk")?;
     available(&mut bob)?;
     alice.send("<message type='chat' to='bob@localhost'><body>Hello</body></message>")?;
-    bob.expect_xml("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat'><body>Hello</body><stanza-id xmlns='urn:xmpp:sid:0' id='2' by='bob@localhost'/></message>")?;
+    let message = bob.receive()?;
+    let [sent, received] = archived_ids(
+        &mut alice,
+        [("alice@localhost", "sent"), ("bob@localhost", "received")],
+    )?;
+    message.assert_xml(&format!("<message xmlns='jabber:client' from='alice@localhost/desk' to='bob@localhost' type='chat'><body>Hello</body><stanza-id xmlns='urn:xmpp:sid:0' id='{received}' by='bob@localhost'/></message>"))?;
     events(
         &mut alice,
         "desk",
-        "<event account='alice@localhost' role='sent' outcome='routed' archived='1'/><event account='bob@localhost' role='received' outcome='routed' archived='2'/>",
+        &format!(
+            "<event account='alice@localhost' role='sent' outcome='routed' archived='{sent}'/><event account='bob@localhost' role='received' outcome='routed' archived='{received}'/>"
+        ),
     )?;
     alice.close()?;
     bob.close()

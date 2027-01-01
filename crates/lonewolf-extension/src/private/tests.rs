@@ -213,6 +213,7 @@ impl Harness {
                 requester: None,
                 lang,
                 space,
+                received_at: std::time::SystemTime::UNIX_EPOCH,
                 payload: payload.value().resolve(payload.arena())?,
             })
         };
@@ -256,6 +257,7 @@ impl Harness {
                     requester: Some(Requester::Owner),
                     lang: Some("reader-language"),
                     space: Some(XmlSpace::Invalid),
+                    received_at: std::time::SystemTime::UNIX_EPOCH,
                     payload: payload.value().resolve(payload.arena())?,
                 },
                 &transaction,
@@ -1244,6 +1246,7 @@ fn deleted_owner_accounts_answer_service_unavailable() -> TestResult {
                     requester: Some(Requester::Owner),
                     lang: None,
                     space: None,
+                    received_at: std::time::SystemTime::UNIX_EPOCH,
                     payload: payload.value().resolve(payload.arena())?,
                 },
                 &mut response,
@@ -1299,6 +1302,7 @@ fn a_save_waits_until_the_one_before_it_of_the_same_account_is_stored() -> TestR
                 requester: None,
                 lang: None,
                 space: None,
+                received_at: std::time::SystemTime::UNIX_EPOCH,
                 payload: payload.value().resolve(payload.arena())?,
             })
         };

@@ -283,7 +283,7 @@ fn observer_adds_the_senders_archive_id_only_to_sent_copies() -> TestResult {
                 MessageOutcome::Routed
             },
         );
-        event.archived = Some(ArchiveId::new(73));
+        event.archived = Some(ArchiveId::new(7, 9));
         event.rejection = Some(&rejection);
         observe(event, &delivery)??;
         let calls = delivery.calls.borrow();
@@ -312,7 +312,10 @@ fn observer_adds_the_senders_archive_id_only_to_sent_copies() -> TestResult {
                 if role == MessageRole::Sent && index == 0 {
                     let id = id.ok_or("missing archive ID")?;
                     assert_eq!(id.attribute("by", "")?, Some(account.as_str()));
-                    assert_eq!(id.attribute("id", "")?, Some("73"));
+                    assert_eq!(
+                        id.attribute("id", "")?,
+                        Some("00000000-0000-7007-8000-000000000009")
+                    );
                 } else {
                     assert!(id.is_none());
                 }

@@ -164,6 +164,7 @@ fn a_message_that_is_stored_while_a_session_comes_online_arrives_once() -> TestR
                 sequence,
                 stanza: RoutedStanza::from_parsed(parsed(record).await?),
                 policy: None,
+                ordered: None,
             },
         );
         drop(fixture.storage.begin_write().await?);

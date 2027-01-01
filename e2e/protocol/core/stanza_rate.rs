@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::core::archive::archived_ids;
 use crate::support::clock::{Clock, with_clock};
 
 use crate::support::{ALTERNATE_PASSWORD, OTHER_PASSWORD};
@@ -468,8 +469,10 @@ fn recipient_budget_precedes_policy_and_archive_processing() -> TestResult {
         alice.send(&format!("<message type='chat' to='{target}' id='denied'/>"))?;
         expect_policy_error(&mut alice, "message", target, "denied")?;
     }
-    alice.send("<iq type='get' to='localhost' id='entries'><entries xmlns='urn:lonewolf:test:archive'/></iq>")?;
-    alice.expect_xml("<iq xmlns='jabber:client' from='localhost' to='alice@localhost/desk' type='result' id='entries'><entries xmlns='urn:lonewolf:test:archive'><entry owner='alice@localhost' direction='sent' id='1'/><entry owner='bob@localhost' direction='received' id='2'/></entries></iq>")?;
+    archived_ids(
+        &mut alice,
+        [("alice@localhost", "sent"), ("bob@localhost", "received")],
+    )?;
     blocked.expect_no_tls_input()?;
     carol.expect_no_tls_input()?;
     alice.close()?;
